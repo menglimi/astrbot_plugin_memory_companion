@@ -3537,14 +3537,52 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._schedule_memory_embedding(memory_id, record)
         if record.reality_level == "bot_action":
             timeline_content = ""
-            if isinstance(record.metadata, dict):
+            rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+            if rec_meta:
                 timeline_content = self._sanitize_visible_timeline_text(
-                    record.metadata.get("clean_visible_text")
-                    or record.metadata.get("visible_text")
-                    or record.metadata.get("response_text")
+                    rec_meta.get("clean_visible_text")
+                    or rec_meta.get("visible_text")
+                    or rec_meta.get("response_text")
                 )
             if not timeline_content:
                 timeline_content = self._sanitize_visible_timeline_text(record.content)
+            timeline_meta: dict[str, Any] = {
+                "memory_id": memory_id,
+                "source_plugin": record.source_plugin,
+            }
+            platform_val = clean_text(record.platform or rec_meta.get("platform"), 80)
+            bot_val = clean_text(
+                record.owner_bot_id or rec_meta.get("owner_bot_id") or rec_meta.get("bot_id"),
+                120,
+            )
+            persona_val = clean_text(rec_meta.get("persona_id"), 96)
+            if platform_val:
+                timeline_meta["platform"] = platform_val
+            if bot_val and bot_val.casefold() not in {"self", "bot", "bot_self", "unknown"}:
+                timeline_meta["bot_id"] = bot_val
+                timeline_meta["owner_bot_id"] = bot_val
+            if persona_val:
+                timeline_meta["persona_id"] = persona_val
+            for key in ("user_id", "participant_user_id", "group_id", "source_group_id"):
+                val = clean_text(rec_meta.get(key), 120)
+                if val:
+                    timeline_meta[key] = val
+            # Synthetic proactive bridge mirrors or external bot_action events lacking a
+            # complete conversation identity are already stored as memories (memory_id);
+            # mark their timeline mirror pre-settled so they never stall as unbatchable orphans.
+            is_synthetic_proactive = (
+                clean_text(record.session_id, 200).startswith("private_companion_v2:proactive:")
+                or clean_text(record.memory_type, 80) == "proactive_message"
+            )
+            has_valid_summary_identity = bool(
+                platform_val
+                and platform_val != "cron"
+                and bot_val
+                and bot_val.casefold() not in {"self", "bot", "bot_self", "unknown"}
+                and persona_val
+                and not is_synthetic_proactive
+            )
+            timeline_summarized = "" if has_valid_summary_identity else f"external:{memory_id}"
             await self.store.add_timeline_event(
                 event_type=record.memory_type,
                 session_id=record.session_id,
@@ -3552,7 +3590,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 subject_id=record.subject.id or "self",
                 object_id=record.object.id,
                 content=timeline_content or record.content,
-                metadata={"memory_id": memory_id, "source_plugin": record.source_plugin},
+                metadata=timeline_meta,
+                summarized_at=timeline_summarized,
             )
         return memory_id
 

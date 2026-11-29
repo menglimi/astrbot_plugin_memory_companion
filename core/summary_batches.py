@@ -1171,3 +1171,89 @@ class SummaryBatchStore:
                         'originals': originals, 'counts': counts, 'memories': memories,
                         'raw_events': int(raw_events)}
         return await asyncio.to_thread(read)
+
+    async def archive_unbatched_orphan_windows(
+        self,
+        targets: list[tuple[str, str]],
+        *,
+        marker: str,
+    ) -> int:
+        """Mark unbatched orphan timeline rows as skipped without deleting chat logs."""
+        clean_marker = clean_text(marker, 80) or f"skipped:orphan_identity:{utc_now()}"
+        pairs = [
+            (clean_text(session_id, 200), clean_text(scope, 40))
+            for session_id, scope in (targets or [])
+            if clean_text(session_id, 200) and clean_text(scope, 40)
+        ]
+        if not pairs:
+            return 0
+
+        def write() -> int:
+            affected = 0
+            with self._lock, self._transaction_sync():
+                for session_id, scope in pairs:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE timeline
+                        SET summarized_at=?
+                        WHERE session_id=? AND scope=? AND summarized_at=''
+                          AND NOT EXISTS (
+                              SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id
+                          )
+                        """,
+                        (clean_marker, session_id, scope),
+                    )
+                    affected += max(0, int(cur.rowcount or 0))
+            return affected
+
+        return await asyncio.to_thread(write)
+
+    async def reconcile_unbatched_orphan_rows(
+        self,
+        plans: list[dict[str, Any]],
+    ) -> int:
+        """Normalize conflicting legacy bot/platform metadata on verified unbatched windows."""
+        if not plans:
+            return 0
+
+        def write() -> int:
+            affected = 0
+            with self._lock, self._transaction_sync():
+                for plan in plans:
+                    session_id = clean_text(plan.get('session_id'), 200)
+                    scope = clean_text(plan.get('scope'), 40)
+                    object_id = clean_text(plan.get('object_id'), 120)
+                    for row_id, bot_id, metadata in plan.get('updates') or ():
+                        clean_id = clean_text(row_id, 160)
+                        clean_bot = clean_text(bot_id, 120)
+                        if not clean_id or not clean_bot:
+                            continue
+                        safe_meta = json_dumps(redact_sensitive_value(metadata))
+                        if scope == 'group' and object_id:
+                            cur = self._conn.execute(
+                                """
+                                UPDATE timeline
+                                SET bot_id=?, object_id=?, metadata=?
+                                WHERE id=? AND session_id=? AND scope=? AND summarized_at=''
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id
+                                  )
+                                """,
+                                (clean_bot, object_id, safe_meta, clean_id, session_id, scope),
+                            )
+                        else:
+                            cur = self._conn.execute(
+                                """
+                                UPDATE timeline
+                                SET bot_id=?, metadata=?
+                                WHERE id=? AND session_id=? AND scope=? AND summarized_at=''
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id
+                                  )
+                                """,
+                                (clean_bot, safe_meta, clean_id, session_id, scope),
+                            )
+                        affected += max(0, int(cur.rowcount or 0))
+            return affected
+
+        return await asyncio.to_thread(write)

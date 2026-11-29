@@ -448,10 +448,17 @@ function renderRecoveryStatus(status) {
     .filter((key) => safeInt(waitsMap[key]) > 0)
     .map((key) => `${esc(labels[key])} ${safeInt(waitsMap[key])} 批`)
     .join(" · ");
+  const blockedWindows = Array.isArray(status.blocked_windows) ? status.blocked_windows : [];
+  const blockedCount = Math.max(blockedWindows.length, safeInt((originals.waits || {}).identity));
+  const blockedAge = safeInt(status.oldest_blocked_seconds);
+  const blockedLine = blockedCount > 0 || blockedAge > 0
+    ? `<p>另有 <b>${blockedCount}</b> 个历史窗口因来源身份受阻滞留（最久 ${formatWaitDuration(blockedAge)}），不影响正常对话记忆整理。</p>`
+    : "";
   node.hidden = false;
   node.innerHTML = `<summary>记忆整理：待处理 <b>${safeInt(status.pending_batches)}</b> 批</summary>
     <p>全局状态，包含所有机器人。最老等待 ${formatWaitDuration(status.oldest_wait_seconds)}。
     ${waits || "没有有效待处理批次"}。</p>
+    ${blockedLine}
     <p>未分批原文 ${safeInt(originals.events)} 条，下一轮达到条件且身份有效 ${safeInt(originals.eligible_events)} 条。
     正式会话记忆 ${safeInt(progress.adopted_memories)} 条，待审候选 ${safeInt(progress.review_candidates)} 条，隔离批次 ${safeInt(progress.quarantined_batches)} 批。</p>
     <p>查看状态不会调用模型或通过候选。<a data-console-link href="${esc(pageHref("./legacy.html"))}">在完整控制台查看详细等待原因</a></p>`;

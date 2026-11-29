@@ -165,6 +165,8 @@ UI_VIEW_ENDPOINTS = {
         "/maintenance",
         "/maintenance/db_health",
         "/maintenance/db_optimize",
+        "/maintenance/summary_orphans/preview",
+        "/maintenance/summary_orphans/resolve",
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
         "/maintenance/audit/apply",
@@ -289,6 +291,7 @@ UI_DANGEROUS_ENDPOINTS = frozenset(
         "/person/erase",
         # P8：配置写入可以改 visibility / bridge 闸门这类安全键，必须走确认与审计。
         "/config/module/update",
+        "/maintenance/summary_orphans/resolve",
     }
 )
 
@@ -307,6 +310,7 @@ UI_DANGEROUS_REASONS = {
     "/person/weight": "改一个人在她心里的分量与称呼，属于人工判断写入",
     "/person/erase": "擦掉一个人的全部分量、档案与相关记忆，不可撤销",
     "/config/module/update": "写插件配置，可改可见性与桥接闸门等安全键",
+    "/maintenance/summary_orphans/resolve": "归档跳过或修正身份受阻的未分批历史窗口，会改写时间线标记",
 }
 
 # 只读端点：不修改任何持久数据（方法可以是 GET，也可以是 POST 查询）。
@@ -355,6 +359,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/audit/status",
         "/maintenance/summary_batches",
         "/maintenance/summary_status",
+        "/maintenance/summary_orphans/preview",
         "/maintenance/db_health",
         "/import/livingmemory/preview",
         "/persona-state",
@@ -546,6 +551,8 @@ class PluginPageApi:
             ("/maintenance/release_summary_batch", self.release_summary_batch, ["POST"], "MemoryCompanion Page release quarantined summary batch"),
             ("/maintenance/summary_batches", self.summary_batches, ["GET"], "MemoryCompanion Page list quarantined summary batches"),
             ("/maintenance/summary_status", self.summary_status, ["GET"], "MemoryCompanion Page read-only recovery waits"),
+            ("/maintenance/summary_orphans/preview", self.summary_orphans_preview, ["GET"], "MemoryCompanion Page preview identity-blocked unbatched windows"),
+            ("/maintenance/summary_orphans/resolve", self.summary_orphans_resolve, ["POST"], "MemoryCompanion Page archive or reconcile identity-blocked unbatched windows"),
             ("/maintenance/summary_admission", self.summary_admission, ["POST"], "MemoryCompanion Page control summary admission"),
             ("/maintenance/db_health", self.db_health, ["GET"], "MemoryCompanion Page database health snapshot"),
             ("/maintenance/db_optimize", self.db_optimize, ["POST"], "MemoryCompanion Page database shrink and optimize"),
@@ -4274,6 +4281,45 @@ class PluginPageApi:
         if not self._is_bound_dashboard_admin():
             return self._admin_required_response()
         return self._ok({"status": await self.plugin.service.summary_recovery_status()})
+
+    async def summary_orphans_preview(self):
+        if not self._is_bound_dashboard_admin():
+            return self._admin_required_response()
+        return self._ok({"preview": await self.plugin.service.preview_summary_orphan_windows()})
+
+    async def summary_orphans_resolve(self):
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        action = clean_text(payload.get("action"), 24).lower()
+        raw_tokens = payload.get("window_tokens")
+        tokens = [
+            clean_text(item, 32)
+            for item in (raw_tokens if isinstance(raw_tokens, list) else [])
+            if clean_text(item, 32)
+        ][:100]
+        raw_all = payload.get("all")
+        all_windows = (
+            False
+            if isinstance(raw_all, str) and not raw_all.strip()
+            else self._bool(raw_all, False)
+        )
+        raw_dry_run = payload.get("dry_run")
+        dry_run = (
+            False
+            if isinstance(raw_dry_run, str) and not raw_dry_run.strip()
+            else self._bool(raw_dry_run, False)
+        )
+        try:
+            result = await self.plugin.service.resolve_summary_orphan_windows(
+                action=action,
+                window_tokens=tokens,
+                all_windows=all_windows,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 240), 400)
+        return self._ok({"data": result})
 
     async def summary_admission(self):
         """Operate on the live service through the existing admin/CSRF guard."""
