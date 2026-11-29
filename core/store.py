@@ -78,6 +78,27 @@ _RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 _PERSON_RELATION_FIELDS = ("relation_address", "relation_label", "relation_note")
 DEFAULT_SQLITE_ANALYSIS_LIMIT = 400
 SQLITE_IN_CHUNK_SIZE = 450
+_DYNAMIC_ROUTES_TO_RE = re.compile(
+    r"^(routes_to_(?:fact|topic|memory))_([0-9a-f]{6,16})$",
+    re.IGNORECASE,
+)
+
+
+def is_dynamic_routes_to_relation(relation_type: Any) -> bool:
+    """Return True when ``relation_type`` carries a legacy dynamic ``_<hex>`` suffix."""
+    cleaned = clean_text(relation_type, 60)
+    return bool(cleaned and _DYNAMIC_ROUTES_TO_RE.match(cleaned))
+
+
+def normalize_knowledge_relation_type(relation_type: Any) -> str:
+    """Normalize dynamic ``routes_to_{fact,topic,memory}_<hex>`` relations to canonical enum names."""
+    cleaned = clean_text(relation_type, 60)
+    if not cleaned:
+        return ""
+    match = _DYNAMIC_ROUTES_TO_RE.match(cleaned)
+    if match:
+        return match.group(1).lower()
+    return cleaned
 
 
 def _chunk_sequence(items: list[Any] | tuple[Any, ...], chunk_size: int = SQLITE_IN_CHUNK_SIZE) -> list[list[Any]]:
@@ -10241,10 +10262,14 @@ class MemoryStore(SummaryBatchStore):
     ) -> str:
         source_node_id = clean_text(source_node_id, 120)
         target_node_id = clean_text(target_node_id, 120)
-        relation_type = clean_text(relation_type, 60)
+        raw_relation = clean_text(relation_type, 60)
+        relation_match = _DYNAMIC_ROUTES_TO_RE.match(raw_relation) if raw_relation else None
+        relation_type = relation_match.group(1).lower() if relation_match else raw_relation
         source_memory_id = clean_text(source_memory_id, 120)
         evidence = redact_sensitive_text(evidence)
-        metadata = redact_sensitive_value(metadata)
+        metadata = redact_sensitive_value(dict(metadata) if isinstance(metadata, dict) else {})
+        if relation_match and isinstance(metadata, dict) and not metadata.get("association_fingerprint"):
+            metadata["association_fingerprint"] = relation_match.group(2).lower()
         if not source_node_id or not target_node_id or not relation_type:
             return ""
         edge_id = "kg_edge_" + stable_fingerprint(source_node_id, target_node_id, relation_type, source_memory_id)[:16]
@@ -10344,7 +10369,12 @@ class MemoryStore(SummaryBatchStore):
                 """,
                 params + [max(1, int(limit))],
             ).fetchall()
-        return [dict(row) for row in rows]
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["relation_type"] = normalize_knowledge_relation_type(item.get("relation_type"))
+            results.append(item)
+        return results
 
     async def query_knowledge_paths(
         self,
@@ -10527,11 +10557,201 @@ class MemoryStore(SummaryBatchStore):
         results: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
+            item["relation_type"] = normalize_knowledge_relation_type(item.get("relation_type"))
             for key in ("source_metadata", "target_metadata", "edge_metadata"):
                 parsed = json_loads(item.get(key), {})
                 item[key] = parsed if isinstance(parsed, dict) else {}
             results.append(item)
         return results
+
+    async def normalize_dynamic_knowledge_relations(
+        self,
+        *,
+        batch_size: int = 500,
+        max_rows: int | None = 10000,
+    ) -> dict[str, int]:
+        """Migrate legacy ``routes_to_{fact,topic,memory}_<hex>`` edges to canonical relation names."""
+        return await asyncio.to_thread(
+            self._normalize_dynamic_knowledge_relations_sync,
+            batch_size,
+            max_rows,
+        )
+
+    def _normalize_dynamic_knowledge_relations_sync(
+        self,
+        batch_size: int = 500,
+        max_rows: int | None = 10000,
+    ) -> dict[str, int]:
+        safe_batch = max(16, min(2000, int(batch_size or 500)))
+        if max_rows is None:
+            unlimited = True
+            limit_rows = 0
+        else:
+            parsed = int(max_rows)
+            unlimited = parsed < 0
+            limit_rows = max(0, parsed)
+        scanned = 0
+        normalized = 0
+        merged = 0
+        skipped = 0
+        if not unlimited and limit_rows == 0:
+            return {"scanned": 0, "normalized": 0, "merged": 0, "skipped": 0}
+        last_rowid = 0
+        while unlimited or scanned < limit_rows:
+            take = safe_batch if unlimited else min(safe_batch, limit_rows - scanned)
+            if take <= 0:
+                break
+            with self._read_conn_sync() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT rowid AS _rid, id, source_node_id, target_node_id, relation_type,
+                           source_memory_id, confidence, evidence, metadata, updated_at
+                    FROM knowledge_edges
+                    WHERE rowid > ?
+                      AND (
+                          relation_type LIKE 'routes_to_fact_%'
+                          OR relation_type LIKE 'routes_to_topic_%'
+                          OR relation_type LIKE 'routes_to_memory_%'
+                      )
+                    ORDER BY rowid ASC
+                    LIMIT ?
+                    """,
+                    (last_rowid, take),
+                ).fetchall()
+            if not rows:
+                break
+            last_rowid = int(rows[-1]["_rid"])
+            scanned += len(rows)
+            pending: list[tuple[Any, str, str]] = []
+            for row in rows:
+                raw_rel = clean_text(row["relation_type"], 60)
+                match = _DYNAMIC_ROUTES_TO_RE.match(raw_rel) if raw_rel else None
+                if not match:
+                    skipped += 1
+                    continue
+                pending.append((row, match.group(1).lower(), match.group(2).lower()))
+            if pending:
+                with self._lock, self._transaction_sync():
+                    for row, canonical_rel, suffix in pending:
+                        edge_id = clean_text(row["id"], 120)
+                        src = clean_text(row["source_node_id"], 120)
+                        dst = clean_text(row["target_node_id"], 120)
+                        mem_id = clean_text(row["source_memory_id"], 120)
+                        existing = self._conn.execute(
+                            """
+                            SELECT id, confidence, metadata
+                            FROM knowledge_edges
+                            WHERE source_node_id=? AND target_node_id=?
+                              AND relation_type=? AND source_memory_id=? AND id!=?
+                            LIMIT 1
+                            """,
+                            (src, dst, canonical_rel, mem_id, edge_id),
+                        ).fetchone()
+                        if existing is not None:
+                            keep_meta = json_loads(existing["metadata"], {})
+                            if not isinstance(keep_meta, dict):
+                                keep_meta = {}
+                            old_meta = json_loads(row["metadata"], {})
+                            if not isinstance(old_meta, dict):
+                                old_meta = {}
+                            old_tag = clean_text(old_meta.get("associative_tag"), 80)
+                            keep_tag = clean_text(keep_meta.get("associative_tag"), 80)
+                            if old_tag and not keep_tag:
+                                keep_meta["associative_tag"] = old_tag
+                            elif old_tag and keep_tag and old_tag != keep_tag:
+                                extra_tags = list(keep_meta.get("extra_associative_tags") or [])
+                                if old_tag not in extra_tags:
+                                    extra_tags.append(old_tag)
+                                keep_meta["extra_associative_tags"] = extra_tags[:8]
+                            merged_conf = max(
+                                float(existing["confidence"] or 0.0),
+                                float(row["confidence"] or 0.0),
+                            )
+                            self._conn.execute(
+                                "UPDATE knowledge_edges SET confidence=?, metadata=?, updated_at=? WHERE id=?",
+                                (merged_conf, json_dumps(keep_meta), utc_now(), existing["id"]),
+                            )
+                            self._conn.execute("DELETE FROM knowledge_edges WHERE id=?", (edge_id,))
+                            merged += 1
+                        else:
+                            meta = json_loads(row["metadata"], {})
+                            if not isinstance(meta, dict):
+                                meta = {}
+                            if not meta.get("association_fingerprint"):
+                                meta["association_fingerprint"] = suffix
+                            self._conn.execute(
+                                "UPDATE knowledge_edges SET relation_type=?, metadata=? WHERE id=?",
+                                (canonical_rel, json_dumps(meta), edge_id),
+                            )
+                            normalized += 1
+            if len(rows) < take:
+                break
+            time.sleep(0)
+        return {
+            "scanned": scanned,
+            "normalized": normalized,
+            "merged": merged,
+            "skipped": skipped,
+        }
+
+    async def prune_archived_knowledge_edges(
+        self,
+        *,
+        max_edges: int = 2000,
+        prune_orphan_nodes: bool = True,
+    ) -> dict[str, int]:
+        """Remove cold knowledge edges referencing archived or deleted memories, plus orphaned nodes."""
+        return await asyncio.to_thread(
+            self._prune_archived_knowledge_edges_sync,
+            max_edges,
+            prune_orphan_nodes,
+        )
+
+    def _prune_archived_knowledge_edges_sync(
+        self,
+        max_edges: int = 2000,
+        prune_orphan_nodes: bool = True,
+    ) -> dict[str, int]:
+        safe_limit = max(0, int(max_edges or 0))
+        if safe_limit == 0:
+            return {"deleted_edges": 0, "deleted_nodes": 0}
+        with self._lock, self._transaction_sync():
+            rows = self._conn.execute(
+                """
+                SELECT e.id, e.source_node_id, e.target_node_id
+                FROM knowledge_edges e
+                LEFT JOIN memories m ON m.id = e.source_memory_id
+                WHERE e.source_memory_id != ''
+                  AND (m.id IS NULL OR m.lifecycle = 'archived')
+                ORDER BY e.updated_at ASC, e.id ASC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            if not rows:
+                return {"deleted_edges": 0, "deleted_nodes": 0}
+            edge_ids = [clean_text(r["id"], 120) for r in rows if clean_text(r["id"], 120)]
+            candidate_nodes: set[str] = set()
+            for r in rows:
+                for nid in (r["source_node_id"], r["target_node_id"]):
+                    cleaned = clean_text(nid, 120)
+                    if cleaned:
+                        candidate_nodes.add(cleaned)
+            deleted_edges = 0
+            for chunk in _chunk_sequence(edge_ids, SQLITE_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in chunk)
+                deleted_edges += int(
+                    self._conn.execute(
+                        f"DELETE FROM knowledge_edges WHERE id IN ({placeholders})",
+                        chunk,
+                    ).rowcount or 0
+                )
+            deleted_nodes = (
+                self._delete_orphan_knowledge_nodes_sync(candidate_nodes)
+                if prune_orphan_nodes and candidate_nodes
+                else 0
+            )
+        return {"deleted_edges": deleted_edges, "deleted_nodes": deleted_nodes}
 
     async def related_knowledge_terms(
         self,
@@ -17312,6 +17532,8 @@ class MemoryStore(SummaryBatchStore):
         unsummarized_timeline_cutoff: str = "",
         injection_log_cutoff: str = "",
         limit: int = 2000,
+        summary_batch_cutoff: str = "",
+        tombstone_cutoff: str = "",
     ) -> dict[str, int]:
         return await asyncio.to_thread(
             self._prune_retained_rows_sync,
@@ -17319,6 +17541,8 @@ class MemoryStore(SummaryBatchStore):
             unsummarized_timeline_cutoff,
             injection_log_cutoff,
             limit,
+            summary_batch_cutoff,
+            tombstone_cutoff,
         )
 
     async def unsummarized_timeline_backlog(self) -> dict[str, Any]:
@@ -17380,12 +17604,24 @@ class MemoryStore(SummaryBatchStore):
         unsummarized_timeline_cutoff: str,
         injection_log_cutoff: str,
         limit: int,
+        summary_batch_cutoff: str = "",
+        tombstone_cutoff: str = "",
     ) -> dict[str, int]:
         summarized_timeline_cutoff = clean_text(summarized_timeline_cutoff, 80)
         unsummarized_timeline_cutoff = clean_text(unsummarized_timeline_cutoff, 80)
         injection_log_cutoff = clean_text(injection_log_cutoff, 80)
+        summary_batch_cutoff = clean_text(summary_batch_cutoff, 80)
+        tombstone_cutoff = clean_text(tombstone_cutoff, 80)
         safe_limit = max(1, int(limit or 1))
-        deleted = {"timeline": 0, "injection_logs": 0}
+        deleted = {
+            "timeline": 0,
+            "injection_logs": 0,
+        }
+        if summary_batch_cutoff:
+            deleted["summary_batches"] = 0
+            deleted["summary_batch_events"] = 0
+        if tombstone_cutoff:
+            deleted["tombstones"] = 0
         with self._lock:
             with self._transaction_sync():
                 if summarized_timeline_cutoff:
@@ -17442,6 +17678,81 @@ class MemoryStore(SummaryBatchStore):
                         result = {}
                         self._delete_many_by_ids("injection_logs", "id", ids, result)
                         deleted["injection_logs"] = result.get("injection_logs", 0)
+                if summary_batch_cutoff and self._table_exists_sync("summary_batches"):
+                    batch_rows = self._conn.execute(
+                        """
+                        SELECT b.id
+                        FROM summary_batches b
+                        WHERE b.state IN ('completed', 'no_memory')
+                          AND COALESCE(NULLIF(b.updated_at, ''), b.created_at) < ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM summary_batch_events e
+                              JOIN timeline t ON t.id = e.event_id
+                              WHERE e.batch_id = b.id AND t.summarized_at = ''
+                          )
+                        ORDER BY COALESCE(NULLIF(b.updated_at, ''), b.created_at) ASC
+                        LIMIT ?
+                        """,
+                        (summary_batch_cutoff, safe_limit),
+                    ).fetchall()
+                    batch_ids = [clean_text(row["id"], 160) for row in batch_rows if clean_text(row["id"], 160)]
+                    if batch_ids:
+                        for chunk in _chunk_sequence(batch_ids, SQLITE_IN_CHUNK_SIZE):
+                            placeholders = ",".join("?" for _ in chunk)
+                            deleted["summary_batch_events"] += int(
+                                self._conn.execute(
+                                    f"DELETE FROM summary_batch_events WHERE batch_id IN ({placeholders})",
+                                    chunk,
+                                ).rowcount or 0
+                            )
+                            self._conn.execute(
+                                f"DELETE FROM summary_batch_calls WHERE batch_id IN ({placeholders})",
+                                chunk,
+                            )
+                            deleted["summary_batches"] += int(
+                                self._conn.execute(
+                                    f"DELETE FROM summary_batches WHERE id IN ({placeholders})",
+                                    chunk,
+                                ).rowcount or 0
+                            )
+                if tombstone_cutoff and self._table_exists_sync("message_source_tombstones"):
+                    has_withdrawals = self._table_exists_sync("life_message_withdrawals")
+                    if has_withdrawals:
+                        tomb_rows = self._conn.execute(
+                            """
+                            SELECT t.source_id
+                            FROM message_source_tombstones t
+                            WHERE t.deleted_at < ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM life_message_withdrawals w
+                                  WHERE w.source_id = t.source_id
+                              )
+                            ORDER BY t.deleted_at ASC
+                            LIMIT ?
+                            """,
+                            (tombstone_cutoff, safe_limit),
+                        ).fetchall()
+                    else:
+                        tomb_rows = self._conn.execute(
+                            """
+                            SELECT source_id
+                            FROM message_source_tombstones
+                            WHERE deleted_at < ?
+                            ORDER BY deleted_at ASC
+                            LIMIT ?
+                            """,
+                            (tombstone_cutoff, safe_limit),
+                        ).fetchall()
+                    tomb_ids = [clean_text(row["source_id"], 160) for row in tomb_rows if clean_text(row["source_id"], 160)]
+                    if tomb_ids:
+                        for chunk in _chunk_sequence(tomb_ids, SQLITE_IN_CHUNK_SIZE):
+                            placeholders = ",".join("?" for _ in chunk)
+                            deleted["tombstones"] += int(
+                                self._conn.execute(
+                                    f"DELETE FROM message_source_tombstones WHERE source_id IN ({placeholders})",
+                                    chunk,
+                                ).rowcount or 0
+                            )
                 try:
                     self._conn.execute(
                         """
@@ -17452,6 +17763,19 @@ class MemoryStore(SummaryBatchStore):
                         )
                         """
                     )
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    if self._table_exists_sync("capture_changes"):
+                        self._conn.execute(
+                            """
+                            DELETE FROM capture_changes
+                            WHERE sequence <= (
+                                SELECT COALESCE(MAX(sequence), 0) - 8192
+                                FROM capture_changes
+                            )
+                            """
+                        )
                 except sqlite3.OperationalError:
                     pass
         return deleted

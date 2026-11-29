@@ -50,9 +50,11 @@ def initialize(db):
             persona_id TEXT NOT NULL, deleted_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS message_source_suppression ON message_source_tombstones(
             session_id,event_type,subject_id,message_id);
+        CREATE INDEX IF NOT EXISTS idx_message_source_tombstones_deleted_at ON message_source_tombstones(deleted_at);
         CREATE TABLE IF NOT EXISTS life_message_withdrawals (
             scope_key TEXT NOT NULL, operation_id TEXT NOT NULL, source_id TEXT NOT NULL,
             version TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(scope_key,operation_id));
+        CREATE INDEX IF NOT EXISTS idx_life_message_withdrawals_source ON life_message_withdrawals(source_id);
         CREATE TRIGGER IF NOT EXISTS life_message_source_deleted AFTER DELETE ON timeline
         WHEN OLD.event_type IN ('user_message','bot_response') BEGIN
             INSERT OR IGNORE INTO message_source_tombstones VALUES (
