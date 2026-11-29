@@ -2736,7 +2736,17 @@ function hexAlpha(hex, alpha) {
 /* ============================================================
    视图：记忆显微镜
    ============================================================ */
-const microState = { query: "", scope: "all", userId: "", groupId: "", topK: 8 };
+const microState = {
+  query: "",
+  scope: "all",
+  userId: "",
+  groupId: "",
+  botId: "",
+  personaId: "",
+  topK: 8,
+  botExplicit: false,
+  personaExplicit: false,
+};
 let microResult = null;
 
 function jsonPreview(value, maxDepth) {
@@ -2748,133 +2758,1044 @@ function jsonPreview(value, maxDepth) {
   }
 }
 
+const MICRO_EXAMPLE_QUERIES = [
+  "你最近记住我喜欢什么？",
+  "之前约好要做的事有哪些？",
+  "今天在群里聊了什么？",
+  "关于我的称呼和习惯",
+];
+
+const MICRO_TOPK_PRESETS = [4, 8, 12, 20];
+
+const MICRO_STAGE_LABELS = {
+  prefilter: "前置筛选",
+  visibility: "可见性与权限",
+  lifecycle: "生命周期校验",
+  scoring: "评分与重排",
+};
+
+function explainMicroBlockedRule(rawReason, item) {
+  const obj = item && typeof item === "object" ? item : {};
+  const raw = compact(rawReason || obj.reason);
+  const explicitCode = compact(obj.rule_code);
+  const codeBasis = explicitCode || raw;
+  const lower = codeBasis.toLowerCase();
+  const stageRaw = compact(obj.stage).toLowerCase();
+
+  let cat = "policy";
+  let catLabel = "策略拦截";
+  let tone = "warn";
+  let showAclLink = false;
+  let stage = stageRaw || "scoring";
+  let title = "规则拦截";
+  let summary = "这条候选记忆未满足当前召回规则条件，因此没有进入最终结果。";
+  let hint = "";
+
+  if (lower.indexOf("prefiltered_out_of_search_range") === 0) {
+    cat = "scope";
+    catLabel = "前置筛选";
+    tone = "accent";
+    stage = stageRaw || "prefilter";
+    const totalMatch = /^prefiltered_out_of_search_range:(\d+)/i.exec(raw);
+    const totalNum = totalMatch ? int(totalMatch[1]) : 0;
+    title = totalNum ? "前置筛选排除 " + totalNum.toLocaleString("zh-CN") + " 条候选" : "前置筛选阶段已排除";
+    summary = "在进入打分前，这批记忆因检索范围、机器人/人设上下文或生命周期规则被批量跳过。";
+  } else if (lower.indexOf("time_window_filtered") === 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "prefilter";
+    const rangeMatch = /range=([^;]+)/i.exec(raw);
+    const countMatch = /^time_window_filtered:(\d+)/i.exec(raw);
+    title = countMatch ? "时间窗口过滤 " + int(countMatch[1]).toLocaleString("zh-CN") + " 条" : "超出提问时间窗口";
+    summary = rangeMatch && compact(rangeMatch[1])
+      ? "提问指向特定时间范围（" + compact(rangeMatch[1]) + "），发生时间落在该区间之外的记忆已被过滤。"
+      : "提问包含时间限定词，记忆发生时间落在目标时间窗口之外。";
+  } else if (lower.indexOf("owner_bot_context_missing") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "lifecycle";
+    title = "缺少机器人上下文";
+    summary = "这条记忆归属于指定机器人（Bot），当前检索未携带对应机器人身份，系统为防串号将其隔离。";
+    hint = "在上方召回控制台选择对应的「机器人 (Bot)」后再试。";
+  } else if (lower.indexOf("owner_bot_mismatch") >= 0 || lower.indexOf("other_bot_owner") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "归属其他机器人";
+    summary = "这条记忆由另一位机器人账号记录，与当前指定的机器人身份不一致。";
+    hint = "可在上方控制台切换「机器人 (Bot)」或选择「全部机器人」。";
+  } else if (lower.indexOf("ambiguous_bot_owner") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "历史群摘要归属不明";
+    summary = "旧版群聊摘要未标记所属机器人，指定特定机器人检索时为防误召自动跳过。";
+  } else if (lower.indexOf("persona_context_missing") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "lifecycle";
+    title = "缺少人设上下文";
+    summary = "这条记忆绑定了特定角色人设，当前检索未指定人设标识，因此被隔离。";
+    hint = "在上方召回控制台填写对应的「人设」标识后再试。";
+  } else if (lower.indexOf("persona_mismatch") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "lifecycle";
+    title = "归属其他人设";
+    summary = "这条记忆属于另一个角色人设，与当前指定的人设标识不一致。";
+  } else if (lower.indexOf("acl_") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "ACL 跨窗隔离拦截";
+    summary = "权限拓扑规则禁止当前窗口读取来源窗口的记忆。";
+    hint = "如需跨窗共享，可点击「去权限拓扑调整」放行对应窗口。";
+  } else if (lower.indexOf("topology_disabled") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "跨窗记忆拓扑已关闭";
+    summary = "当前作用域的跨窗口拓扑总开关未开启，禁止跨窗口读取。";
+  } else if (lower.indexOf("private_pair_not_current_private") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "私聊记忆不进入群聊";
+    summary = "私聊专属记忆受隐私护栏保护，默认不会跨入群聊窗口。";
+  } else if (lower.indexOf("other_private_pair") >= 0 || lower.indexOf("other_person") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "其他私聊对象专属记忆";
+    summary = "这条记忆属于另一位私聊对象，默认按人隔离防止隐私泄露。";
+  } else if (lower.indexOf("other_group_public") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "其他群聊窗口隔离";
+    summary = "来源群聊当前未对目标会话开放读取权限。";
+  } else if (lower.indexOf("other_platform") >= 0 || lower.indexOf("other_legacy_together_session") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "跨平台会话隔离";
+    summary = "记忆来自其他聊天平台或未关联的旧会话，为防跨平台串话自动屏蔽。";
+  } else if (lower.indexOf("strict_session") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "严格单会话锁定";
+    summary = "当前处于严格单会话模式，仅允许召回本会话自身产生的记忆。";
+  } else if (lower.indexOf("scope_") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "作用域不匹配";
+    summary = "记忆所属的私聊/群聊作用域与本次模拟检索条件不一致。";
+  } else if (lower.indexOf("keyword_hit_too_weak") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    const hitsMatch = /hits=(\d+)\/(\d+)/i.exec(raw);
+    const hitNum = obj.keyword_hits !== undefined && obj.keyword_hits !== null ? int(obj.keyword_hits) : hitsMatch ? int(hitsMatch[1]) : null;
+    const totalHits = obj.keyword_total !== undefined && obj.keyword_total !== null ? int(obj.keyword_total) : hitsMatch ? int(hitsMatch[2]) : null;
+    title = hitNum !== null && totalHits !== null
+      ? "词面与语义均未达阈值（命中 " + hitNum + "/" + totalHits + " 词）"
+      : "词面与语义均未达阈值";
+    summary = "这条候选既未命中足够多的提问关键词，语义向量相似度也未达到语义直通门槛，因此未进入召回列表。";
+  } else if (lower.indexOf("no_query_terms") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "提问缺少有效关键词";
+    summary = "当前提问提取不到有效检索词，无法完成词面相关性匹配。";
+  } else if (lower.indexOf("validity=open_loop_expired") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "待办/约定已过期";
+    summary = "这条待办事项或约定已超过有效提醒窗口，不再主动召回。";
+  } else if (lower.indexOf("validity=expired") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "记忆已过有效期";
+    summary = "该记忆的有效期已结束，生命周期校验已将其拦截。";
+  } else if (lower.indexOf("validity=not_started") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "记忆尚未生效";
+    summary = "该记忆的生效时间晚于当前时刻，暂不参与召回。";
+  } else if (lower.indexOf("validity=") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "生命周期状态不可召回";
+    summary = "该记忆处于非活跃（失效、合并或停用）状态，已被生命周期校验拦截。";
+  } else if (lower === "archived" || lower.indexOf("archived") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "记忆已归档";
+    summary = "已归档记忆保存在历史库中，不参与常规对话召回。";
+  } else if (lower.indexOf("pending_review") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "visibility";
+    title = "待审阅记忆暂未放行";
+    summary = "系统已开启「隐藏待审阅记忆」，需在审阅后才会进入对话召回。";
+  } else if (lower.indexOf("sensitivity=restricted") >= 0 || lower === "internal") {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "内部或受限记忆";
+    summary = "该条目标记为系统内部或受限敏感级别，不会直接注入回复上下文。";
+  } else if (lower.indexOf("profile_state_missing") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "画像状态上下文缺失";
+    summary = "当前会话缺少匹配的用户画像状态信息，该画像类候选被跳过。";
+  } else if (lower.indexOf("placeholder_memory") >= 0 || lower.indexOf("raw_event_disabled") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "visibility";
+    title = lower.indexOf("placeholder") >= 0 ? "占位记忆跳过" : "原始事件不直接召回";
+    summary = "该条目属于内部占位符或未摘要原始事件，不会作为长期记忆直接注入。";
+  } else if (lower.indexOf("slot_capped") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "分槽配额已满";
+    summary = "对应记忆分槽已达到本轮上限，同槽较低分候选被编排截断。";
+  } else if (lower.indexOf("dedup") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "内容重复已去重";
+    summary = "与更高分命中记忆内容高度重复，已由去重机制合并折叠。";
+  } else if (lower.indexOf("low_score") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "综合得分低于阈值";
+    summary = "综合词面匹配、语义相似度与时间衰减后，最终得分未达到入选门槛。";
+  } else if (lower.indexOf("graph") >= 0 || lower.indexOf("livingmemory") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "图谱相关性守卫拦截";
+    summary = "导入的图谱/外部记忆未达到额外的相关性守卫要求，已被过滤。";
+  }
+
+  return {
+    cat,
+    label: catLabel,
+    tone,
+    showAclLink,
+    stage,
+    stageLabel: MICRO_STAGE_LABELS[stage] || "召回过滤",
+    title,
+    summary,
+    hint,
+    rawCode: raw || explicitCode,
+  };
+}
+
+function classifyMicroBlockedReason(rawReason, item) {
+  const explained = explainMicroBlockedRule(rawReason, item);
+  return {
+    cat: explained.cat,
+    label: explained.label,
+    tone: explained.tone,
+    showAclLink: explained.showAclLink,
+  };
+}
+
+function parseMicroPrefilterBreakdown(rawReason, item) {
+  const obj = item && typeof item === "object" ? item : {};
+  const raw = compact(rawReason || obj.reason);
+  const totalMatch = /^prefiltered_out_of_search_range:(\d+)/i.exec(raw);
+  let total = totalMatch ? int(totalMatch[1]) : 0;
+  let pairs = [];
+
+  if (Array.isArray(obj.breakdown) && obj.breakdown.length) {
+    pairs = obj.breakdown
+      .map((entry) => ({
+        code: compact(entry && (entry.code || entry.reason)),
+        count: int(entry && entry.count),
+      }))
+      .filter((entry) => entry.code && entry.count > 0);
+  } else if (raw.indexOf(";") >= 0) {
+    const tail = raw.slice(raw.indexOf(";") + 1);
+    pairs = tail
+      .split(/[;,]/)
+      .map((part) => compact(part))
+      .filter(Boolean)
+      .map((part) => {
+        const idx = part.lastIndexOf(":");
+        if (idx <= 0) return { code: part, count: 0 };
+        const count = int(part.slice(idx + 1));
+        return { code: compact(part.slice(0, idx)), count };
+      })
+      .filter((entry) => entry.code);
+  }
+
+  if (!total && pairs.length) {
+    total = pairs.reduce((sum, entry) => sum + int(entry.count), 0);
+  }
+
+  return {
+    total,
+    items: pairs.map((entry) => ({
+      code: entry.code,
+      count: entry.count,
+      explained: explainMicroBlockedRule(entry.code),
+    })),
+  };
+}
+
+function highlightMicroExcerpt(text, query) {
+  const source = String(text || "");
+  const q = compact(query);
+  if (!source || !q) return esc(source);
+  const tokens = Array.from(
+    new Set(
+      (q.match(/[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}/g) || [])
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+    )
+  )
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 6);
+  if (!tokens.length) return esc(source);
+  const escapedTokens = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp("(" + escapedTokens.join("|") + ")", "gi");
+  let out = "";
+  let last = 0;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    if (match.index > last) out += esc(source.slice(last, match.index));
+    out += "<mark>" + esc(match[0]) + "</mark>";
+    last = match.index + match[0].length;
+    if (match[0].length === 0) re.lastIndex += 1;
+  }
+  if (last < source.length) out += esc(source.slice(last));
+  return out;
+}
+
+function microBucketSuggestions(scope) {
+  const list = Array.isArray(state.buckets) ? state.buckets : [];
+  const seen = new Set();
+  const options = [];
+  list.forEach((b) => {
+    if (!b || compact(b.scope).toLowerCase() !== scope) return;
+    const tid = compact(b.target_id);
+    if (!tid || seen.has(tid)) return;
+    if (tid.indexOf("bot_personal:") === 0 || tid.indexOf("webchat!") === 0 || tid.indexOf("private_companion") === 0) {
+      return;
+    }
+    seen.add(tid);
+    const label = compact(b.display_name || b.target_name || b.label);
+    options.push({ id: tid, label: label && label !== tid ? label + " (" + tid + ")" : tid });
+  });
+  return options.slice(0, 30);
+}
+
+function microBotSuggestions() {
+  const rawList = Array.isArray(state.bots) && state.bots.length
+    ? state.bots
+    : Object.keys((state.stats && state.stats.by_owner_bot) || {}).map((key) => ({
+        id: key === "<empty>" ? "" : key,
+        name: "",
+        count: int(((state.stats && state.stats.by_owner_bot) || {})[key]),
+      }));
+  const seen = new Set();
+  const options = [];
+  rawList.forEach((item) => {
+    if (!item || typeof item !== "object") return;
+    const id = compact(item.id);
+    if (!id || id === "self" || seen.has(id)) return;
+    seen.add(id);
+    const name = compact(item.label || item.name);
+    const count = int(item.count);
+    const base = name && name !== id ? name + " (" + id + ")" : "Bot " + id;
+    options.push({
+      id,
+      count,
+      label: count > 0 ? base + " · " + count.toLocaleString("zh-CN") + " 条" : base,
+    });
+  });
+  return options;
+}
+
+function microPersonaSuggestions() {
+  const list = [];
+  const seen = new Set();
+  const push = (val) => {
+    const clean = compact(val);
+    if (!clean || clean === "legacy" || seen.has(clean)) return;
+    seen.add(clean);
+    list.push(clean);
+  };
+  push(state.activePersona);
+  if (microResult && microResult.search_context) push(microResult.search_context.persona_id);
+  return list;
+}
+
+function renderMicroBlockedCard(item) {
+  const isObj = typeof item === "object" && item !== null;
+  const rawText = typeof item === "string"
+    ? item
+    : compact(item.reason) || compact(item.rule_code) || compact(item.memory_type) || jsonPreview(item);
+  const memId = isObj ? compact(item.id) : "";
+  const fullContent = isObj ? compact(item.content) || compact(item.title) : "";
+  const explained = explainMicroBlockedRule(rawText, isObj ? item : null);
+  const isPrefilterAgg = !memId && rawText.toLowerCase().indexOf("prefiltered_out_of_search_range") === 0;
+
+  if (isPrefilterAgg) {
+    const parsed = parseMicroPrefilterBreakdown(rawText, item);
+    const hasCtxMissing = parsed.items.some(
+      (entry) =>
+        entry.code.toLowerCase().indexOf("owner_bot_context_missing") >= 0 ||
+        entry.code.toLowerCase().indexOf("persona_context_missing") >= 0
+    );
+    const topChips = parsed.items
+      .slice(0, 3)
+      .map(
+        (entry) =>
+          '<span class="block-bd-chip" title="' + esc(entry.code) + '">' +
+            esc(entry.explained.title) +
+            (entry.count > 0 ? " <b>" + entry.count.toLocaleString("zh-CN") + "</b>" : "") +
+          "</span>"
+      )
+      .join("");
+    const breakdownList = parsed.items.length
+      ? '<div class="block-bd-list">' +
+          parsed.items
+            .map(
+              (entry) =>
+                '<div class="block-bd-item">' +
+                  '<div class="block-bd-item-head">' +
+                    "<strong>" + esc(entry.explained.title) + "</strong>" +
+                    (entry.count > 0 ? badge(entry.count.toLocaleString("zh-CN") + " 条", entry.explained.tone) : "") +
+                  "</div>" +
+                  '<div class="block-bd-item-desc">' + esc(entry.explained.summary) + "</div>" +
+                  '<code class="block-raw-code">' + esc(entry.code) + "</code>" +
+                "</div>"
+            )
+            .join("") +
+        "</div>"
+      : "";
+    return (
+      '<details class="block-row is-expandable is-aggregate" data-block-cat="' + explained.cat + '">' +
+        '<summary class="block-row-summary">' +
+          '<div class="block-row-top">' +
+            '<span class="block-row-badges">' +
+              badge(explained.label, explained.tone) +
+              '<span class="block-row-rule-title">' + esc(explained.title) + "</span>" +
+            "</span>" +
+            '<span class="block-expand-cue">查看原因明细 ▾</span>' +
+          "</div>" +
+          (topChips ? '<div class="block-bd-chips">' + topChips + "</div>" : "") +
+        "</summary>" +
+        '<div class="block-row-detail">' +
+          '<p class="block-detail-desc">' + esc(explained.summary) + "</p>" +
+          breakdownList +
+          (hasCtxMissing
+            ? '<div class="block-detail-hint">💡 如需检索特定机器人或人设的记忆，请在上方「召回控制台」选择对应「机器人 (Bot)」或填写「人设」后重新检索。</div>'
+            : "") +
+          '<div class="block-detail-meta">' +
+            '<span class="block-meta-chip">阶段：' + esc(explained.stageLabel) + "</span>" +
+            '<code class="block-raw-code" title="原始规则码">' + esc(clip(explained.rawCode, 140)) + "</code>" +
+          "</div>" +
+        "</div>" +
+      "</details>"
+    );
+  }
+
+  const previewText = fullContent ? clip(fullContent, 92) : memId ? "记忆 ID：" + memId : "";
+  const scopeRaw = isObj ? compact(item.scope).toLowerCase() : "";
+  const scopeLabel = scopeRaw === "group" ? "群聊" : scopeRaw === "private" ? "私聊" : scopeRaw;
+  const memType = isObj ? compact(item.memory_type) : "";
+  const occurred = isObj ? compact(item.occurred_at) : "";
+  const vecScore = isObj && item.vector_score !== undefined && item.vector_score !== null && Number.isFinite(Number(item.vector_score))
+    ? Number(item.vector_score)
+    : null;
+  const kwHits = isObj && item.keyword_hits !== undefined && item.keyword_hits !== null ? int(item.keyword_hits) : null;
+  const kwTotal = isObj && item.keyword_total !== undefined && item.keyword_total !== null ? int(item.keyword_total) : null;
+
+  const metaChips = [
+    '<span class="block-meta-chip">阶段：' + esc(explained.stageLabel) + "</span>",
+    scopeLabel ? '<span class="block-meta-chip">范围：' + esc(scopeLabel) + "</span>" : "",
+    memType ? '<span class="block-meta-chip">类型：' + esc(memType) + "</span>" : "",
+    vecScore !== null ? '<span class="block-meta-chip is-mono">向量分 ' + esc(vecScore.toFixed(3)) + "</span>" : "",
+    kwHits !== null && kwTotal !== null ? '<span class="block-meta-chip is-mono">词面 ' + kwHits + "/" + kwTotal + "</span>" : "",
+    occurred ? '<span class="block-meta-chip is-mono">' + esc(fmtTime(occurred)) + "</span>" : "",
+  ].filter(Boolean).join("");
+
+  return (
+    '<details class="block-row is-expandable" data-block-cat="' + explained.cat + '"' + (memId ? ' data-block-id="' + esc(memId) + '"' : "") + ">" +
+      '<summary class="block-row-summary">' +
+        '<div class="block-row-top">' +
+          '<span class="block-row-badges">' +
+            badge(explained.label, explained.tone) +
+            '<span class="block-row-rule-title" title="' + esc(explained.rawCode) + '">' + esc(explained.title) + "</span>" +
+          "</span>" +
+          '<span class="block-row-top-right">' +
+            (explained.showAclLink
+              ? '<button class="block-acl-link" type="button" data-micro-go="acl">去权限拓扑调整 ›</button>'
+              : "") +
+            '<span class="block-expand-cue">详情 ▾</span>' +
+          "</span>" +
+        "</div>" +
+        (previewText ? '<div class="block-row-title">' + esc(previewText) + "</div>" : "") +
+      "</summary>" +
+      '<div class="block-row-detail">' +
+        '<p class="block-detail-desc">' + esc(explained.summary) + "</p>" +
+        (explained.hint ? '<div class="block-detail-hint">💡 ' + esc(explained.hint) + "</div>" : "") +
+        (fullContent ? '<div class="block-detail-excerpt">' + esc(fullContent) + "</div>" : "") +
+        '<div class="block-detail-meta">' +
+          metaChips +
+          (explained.rawCode ? '<code class="block-raw-code" title="原始规则码">' + esc(explained.rawCode) + "</code>" : "") +
+        "</div>" +
+        (memId || explained.showAclLink
+          ? '<div class="block-detail-actions">' +
+              (memId
+                ? '<button class="block-open-btn" type="button" data-memory="' + esc(memId) + '">查看完整记忆 ›</button>'
+                : "") +
+              (explained.showAclLink
+                ? '<button class="block-acl-link" type="button" data-micro-go="acl">去权限拓扑调整 ›</button>'
+                : "") +
+            "</div>"
+          : "") +
+      "</div>" +
+    "</details>"
+  );
+}
+
 defineView("microscope", {
   title: "记忆显微镜",
   navLabel: "记忆显微镜",
   eyebrow: "Insight · Microscope",
   hint: "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉",
   async load() {
+    if (!Array.isArray(state.bots) && typeof apiTry === "function" && typeof apiGet === "function") {
+      const botPayload = await apiTry(() => apiGet("/bots"), { bots: [], persona: "" });
+      state.bots = Array.isArray(botPayload && botPayload.bots) ? botPayload.bots : [];
+      if (botPayload && compact(botPayload.persona)) {
+        state.activePersona = compact(botPayload.persona);
+      }
+    }
     return { result: microResult, form: microState };
   },
   render(data) {
     const form = data.form || microState;
     const result = data.result;
+    const currentScope = form.scope === "private" || form.scope === "group" ? form.scope : "all";
+    const currentTopK = int(form.topK || 8) || 8;
+    const currentBotId = compact(form.botId);
+    const currentPersonaId = compact(form.personaId);
+    const scopeChoices = [
+      ["all", "全部可检索记忆（管理检索）"],
+      ["private", "指定私聊窗口"],
+      ["group", "指定群聊窗口"],
+    ];
+    const scopeShort = {
+      all: "全部可检索",
+      private: "指定私聊",
+      group: "指定群聊",
+    };
 
-    const queryPanel =
-      '<div class="config-form">' +
-      '<label class="field"><span>模拟提问</span><textarea id="microQuery" rows="4" placeholder="例如：你最近写了什么 / 那个蓝色渐变小猪是什么">' +
-      esc(form.query) + "</textarea></label>" +
-      '<label class="field"><span>检索范围</span><select id="microScope">' +
-        [["all", "全部可检索记忆（管理检索）"], ["private", "指定私聊窗口"], ["group", "指定群聊窗口"]]
-          .map((row) => '<option value="' + row[0] + '"' + (form.scope === row[0] ? " selected" : "") + ">" + row[1] + "</option>")
-          .join("") +
-      "</select></label>" +
-      '<label class="field is-inline"><span>用户 ID</span><input id="microUser" type="text" value="' + esc(form.userId) + '" placeholder="私聊时填写" /></label>' +
-      '<label class="field is-inline"><span>群 ID</span><input id="microGroup" type="text" value="' + esc(form.groupId) + '" placeholder="群聊时填写" /></label>' +
-      '<label class="field is-inline"><span>召回条数</span><input id="microTopK" type="number" min="1" max="50" value="' + int(form.topK || 8) + '" /></label>' +
-      '<div class="pill-row"><button class="btn is-primary" type="button" id="microRunBtn">开始检索</button>' +
-      '<button class="btn is-ghost" type="button" id="microClearBtn">清空结果</button></div>' +
+    const userSuggestions = microBucketSuggestions("private");
+    const groupSuggestions = microBucketSuggestions("group");
+    const botSuggestions = microBotSuggestions();
+    const personaSuggestions = microPersonaSuggestions();
+
+    const userDatalist = userSuggestions.length
+      ? '<datalist id="microUserOptions">' +
+        userSuggestions.map((item) => '<option value="' + esc(item.id) + '" label="' + esc(item.label) + '"></option>').join("") +
+        "</datalist>"
+      : "";
+    const groupDatalist = groupSuggestions.length
+      ? '<datalist id="microGroupOptions">' +
+        groupSuggestions.map((item) => '<option value="' + esc(item.id) + '" label="' + esc(item.label) + '"></option>').join("") +
+        "</datalist>"
+      : "";
+    const personaDatalist = personaSuggestions.length
+      ? '<datalist id="microPersonaOptions">' +
+        personaSuggestions.map((name) => '<option value="' + esc(name) + '"></option>').join("") +
+        "</datalist>"
+      : "";
+
+    const botDefaultLabel = currentScope === "all" ? "全部机器人（不限）" : "自动识别当前机器人";
+    const hasCurrentBotInList = !currentBotId || botSuggestions.some((b) => b.id === currentBotId);
+    const botOptionsHtml =
+      '<option value=""' + (!currentBotId ? " selected" : "") + ">" + esc(botDefaultLabel) + "</option>" +
+      botSuggestions
+        .map(
+          (b) =>
+            '<option value="' + esc(b.id) + '"' + (currentBotId === b.id ? " selected" : "") + ">" +
+              esc(b.label) +
+            "</option>"
+        )
+        .join("") +
+      (!hasCurrentBotInList
+        ? '<option value="' + esc(currentBotId) + '" selected>' + esc(currentBotId) + "</option>"
+        : "");
+
+    const examplesRow = !compact(form.query)
+      ? '<div class="micro-examples">' +
+        '<span class="micro-examples-label">试试示例：</span>' +
+        MICRO_EXAMPLE_QUERIES.map(
+          (text) => '<button class="micro-example-chip" type="button" data-micro-example="' + esc(text) + '">' + esc(text) + "</button>"
+        ).join("") +
+        "</div>"
+      : "";
+
+    let telemetryHtml = "";
+    let modeNoteHtml = "";
+    let hits =
+      '<div class="micro-empty">' +
+        '<span class="micro-empty-icon" aria-hidden="true">🔬</span>' +
+        "<strong>还没有检索结果</strong>" +
+        "<p>在上方输入一句模拟提问（或点一个示例词），即可观察每条记忆的命中得分、分槽归属与排序依据。</p>" +
       "</div>";
-
-    let hits = emptyState("还没有检索结果", "输入一句模拟提问，看看记忆库会召回什么。");
-    let blocked = emptyState("暂无过滤记录", "召回过程中被 ACL、作用域或策略拦截的记忆会列在这里。");
-    let retrieval = "";
+    let blocked =
+      '<div class="micro-empty">' +
+        '<span class="micro-empty-icon is-ok" aria-hidden="true">🛡️</span>' +
+        "<strong>暂无过滤记录</strong>" +
+        "<p>召回过程中被 ACL 隔离、作用域过滤或策略拦截的候选记忆会按中文规则说明整理在这里，点击可展开详情并查看完整记忆。</p>" +
+      "</div>";
+    let hitSubtitle = "待运行 · 尚未执行模拟检索";
+    let blockedSubtitle = "被拦截的候选记忆与中文规则诊断";
 
     if (result) {
       const rows = Array.isArray(result.results) ? result.results : [];
+      const blockedRows = Array.isArray(result.blocked) ? result.blocked : [];
+      const maxScore = rows.reduce((mx, m) => Math.max(mx, Number(m && m.score) || 0), 0) || 1;
+      hitSubtitle = rows.length
+        ? "命中 " + rows.length + " 条 · 点击任意条目查看完整记忆详情"
+        : "本次检索命中 0 条";
+
       hits = rows.length
         ? rows
             .map((memory, index) => {
               const tone = memoryTone(memory);
+              const scoreVal = Number(memory && memory.score) || 0;
+              const pct = Math.max(8, Math.min(100, Math.round((scoreVal / maxScore) * 100)));
+              const scopeText = compact(memory.scope) === "group" ? "群聊" : compact(memory.scope) === "private" ? "私聊" : compact(memory.scope);
+              const visLabel = VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-";
+              const rawReason = compact(memory.reason);
               return (
                 '<button class="hit" type="button" data-memory="' + esc(memory.id) + '" data-rank="' + (index + 1) + '">' +
-                '<span class="hit-rank">' + (index + 1) + "</span>" +
-                '<span class="hit-main"><span class="hit-content">' + esc(clip(memoryTitle(memory), 110)) + "</span>" +
-                '<span class="hit-meta">' +
-                  badge(typeLabel(memory), tone || "fact") +
-                  badge(VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-") +
-                  (compact(memory.reason) ? badge(clip(memory.reason, 24)) : "") +
-                  '<span class="hit-score">' + num(memory.score) + "</span>" +
-                "</span></span></button>"
+                  '<span class="hit-rank">' + (index + 1) + "</span>" +
+                  '<span class="hit-main">' +
+                    '<span class="hit-head">' +
+                      '<span class="hit-content">' + highlightMicroExcerpt(clip(memoryTitle(memory), 140), form.query) + "</span>" +
+                      '<span class="hit-score-wrap" title="综合召回得分 ' + esc(num(memory.score)) + '">' +
+                        '<span class="hit-score">' + esc(num(memory.score)) + "</span>" +
+                        '<span class="hit-meter"><i style="width:' + pct + '%"></i></span>' +
+                      "</span>" +
+                    "</span>" +
+                    '<span class="hit-meta">' +
+                      badge(typeLabel(memory), tone || "fact") +
+                      (scopeText ? badge(scopeText, compact(memory.scope) === "group" ? "group" : "private") : "") +
+                      badge(visLabel) +
+                      (rawReason ? '<span class="badge" title="' + esc(rawReason) + '">' + esc(clip(rawReason, 32)) + "</span>" : "") +
+                      '<span class="hit-open-cue">查看详情 ›</span>' +
+                    "</span>" +
+                  "</span>" +
+                "</button>"
               );
             })
             .join("")
-        : emptyState("没有召回任何记忆", "这句话没有命中记忆库，可以换个说法或放宽范围再试。");
+        : '<div class="micro-empty">' +
+            '<span class="micro-empty-icon" aria-hidden="true">🔍</span>' +
+            "<strong>没有召回任何记忆</strong>" +
+            "<p>这句话在当前上下文中没有命中可见记忆，可展开右侧被拦截诊断排查具体规则，或调整范围/机器人/人设再试。</p>" +
+          "</div>";
 
-      const blockedRows = Array.isArray(result.blocked) ? result.blocked : [];
-      blocked = blockedRows.length
-        ? blockedRows
-            .slice(0, 12)
-            .map((item) => {
-              const text =
-                typeof item === "string"
-                  ? item
-                  : compact(item.reason) || compact(item.memory_type) || jsonPreview(item);
-              const title =
-                typeof item === "object" && item !== null
-                  ? clip(compact(item.content) || compact(item.title) || compact(item.id), 60)
-                  : "";
-              return '<div class="block-row"><span>' + esc(text) + (title ? "<br /><b>" + esc(title) + "</b>" : "") + "</span></div>";
-            })
-            .join("")
-        : emptyState("没有过滤记录", "本次召回没有记忆被拦截。");
+      blockedSubtitle = blockedRows.length
+        ? "共记录 " + blockedRows.length + " 条拦截诊断 · 点击任意卡片展开规则详解"
+        : "本次召回无拦截记录";
+
+      if (blockedRows.length) {
+        const counts = { acl: 0, scope: 0, policy: 0 };
+        blockedRows.forEach((item) => {
+          const text = typeof item === "string"
+            ? item
+            : compact(item && item.reason) || compact(item && item.rule_code) || compact(item && item.memory_type);
+          const cls = classifyMicroBlockedReason(text, typeof item === "object" ? item : null);
+          counts[cls.cat] += 1;
+        });
+        const renderedBlocked = blockedRows
+          .slice(0, 16)
+          .map((item) => renderMicroBlockedCard(item))
+          .join("");
+        const summaryChips =
+          '<div class="micro-blocked-summary">' +
+            (counts.acl ? badge("ACL 隔离 " + counts.acl, "danger") : "") +
+            (counts.scope ? badge("作用域/前置筛选 " + counts.scope, "accent") : "") +
+            (counts.policy ? badge("策略拦截 " + counts.policy, "warn") : "") +
+          "</div>";
+        const moreNote = blockedRows.length > 16
+          ? '<div class="micro-blocked-more">已展示前 16 条，共 ' + blockedRows.length + " 条拦截记录</div>"
+          : "";
+        blocked = summaryChips + renderedBlocked + moreNote;
+      } else {
+        blocked =
+          '<div class="micro-empty">' +
+            '<span class="micro-empty-icon is-ok" aria-hidden="true">✅</span>' +
+            "<strong>没有过滤记录</strong>" +
+            "<p>本次模拟召回中，没有候选记忆被 ACL、作用域或策略拦截。</p>" +
+          "</div>";
+      }
 
       const info = result.retrieval || {};
       const slotCounts = info.slot_counts || {};
-      retrieval =
-        '<dl class="kv" style="margin-bottom:10px">' +
-        "<dt>检索模式</dt><dd>" + esc(compact((result.search_context || {}).mode) || "-") + "</dd>" +
-        "<dt>编排</dt><dd>" + (info.orchestration_enabled ? "已启用" : "未启用") + "</dd>" +
-        "<dt>Top K</dt><dd>" + int(info.top_k) + "</dd>" +
-        "<dt>命中</dt><dd>" + ((result.results || []).length) + " 条</dd>" +
-        "</dl>" +
-        (Object.keys(slotCounts).length
-          ? '<div class="tag-row">' + Object.keys(slotCounts).map((slot) => badge(slot + " " + int(slotCounts[slot]), "accent")).join("") + "</div>"
-          : "") +
-        ((info.capped_slots || []).length
-          ? '<div class="tag-row" style="margin-top:6px">' + info.capped_slots.map((slot) => badge("受限 " + slot, "warn")).join("") + "</div>"
-          : "");
+      const sctx = result.search_context || {};
+      const modeText = compact(sctx.mode) || (currentScope === "all" ? "all" : "session");
+      const effBot = compact(sctx.bot_id);
+      const effPersona = compact(sctx.persona_id);
+      const autoTag = sctx.auto_resolved ? " (自动)" : "";
+      telemetryHtml =
+        '<div class="micro-telemetry">' +
+          '<div class="micro-telemetry-metrics">' +
+            "<span>模式 <b>" + esc(modeText) + "</b></span>" +
+            "<span>编排 <b>" + (info.orchestration_enabled ? "已启用" : "未启用") + "</b></span>" +
+            "<span>Top K <b>" + int(info.top_k || currentTopK) + "</b></span>" +
+            "<span>命中 <b>" + rows.length + " 条</b></span>" +
+            "<span>过滤 <b>" + blockedRows.length + " 条</b></span>" +
+            (effBot ? "<span>机器人 <b>" + esc(effBot) + esc(autoTag) + "</b></span>" : "") +
+            (effPersona ? "<span>人设 <b>" + esc(effPersona) + esc(autoTag) + "</b></span>" : "") +
+          "</div>" +
+          (Object.keys(slotCounts).length || (info.capped_slots || []).length
+            ? '<div class="micro-telemetry-slots">' +
+                Object.keys(slotCounts).map((slot) => badge(slot + " " + int(slotCounts[slot]), "accent")).join("") +
+                (info.capped_slots || []).map((slot) => badge("受限 " + slot, "warn")).join("") +
+              "</div>"
+            : "") +
+        "</div>";
+      modeNoteHtml =
+        '<div class="micro-mode-note">' +
+          "说明：<b>记忆显微镜</b> 模拟真实对话综合召回（多路召回 + 时间衰减 + 重排 + 槽位编排）；如需按纯向量余弦相似度直搜，可前往 <b>记忆星图 · 探针</b>。" +
+        "</div>";
     }
 
+    const consoleBody =
+      '<div class="micro-console">' +
+        '<div class="micro-prompt-row">' +
+          '<div class="micro-prompt-box">' +
+            '<textarea id="microQuery" rows="2" placeholder="输入一句模拟提问，例如：你最近记住我喜欢什么？ / 之前约好要做的事（Ctrl + Enter 快速检索）">' +
+              esc(form.query) +
+            "</textarea>" +
+            examplesRow +
+          "</div>" +
+          '<div class="micro-prompt-actions">' +
+            '<button class="btn is-primary" type="button" id="microRunBtn">开始检索</button>' +
+            '<button class="btn is-ghost" type="button" id="microClearBtn">清空结果</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="micro-params">' +
+          '<div class="micro-param micro-scope-field">' +
+            '<span class="micro-param-label">检索范围</span>' +
+            '<div class="micro-scope-seg" role="radiogroup" aria-label="检索范围">' +
+              scopeChoices
+                .map(
+                  (row) =>
+                    '<button class="micro-scope-pill' + (currentScope === row[0] ? " is-active" : "") +
+                    '" type="button" role="radio" aria-checked="' + (currentScope === row[0] ? "true" : "false") +
+                    '" data-micro-scope="' + row[0] + '">' +
+                      esc(scopeShort[row[0]] || row[1]) +
+                    "</button>"
+                )
+                .join("") +
+            "</div>" +
+            '<select id="microScope" class="micro-scope-native" aria-label="检索范围选择">' +
+              scopeChoices
+                .map((row) => '<option value="' + row[0] + '"' + (currentScope === row[0] ? " selected" : "") + ">" + row[1] + "</option>")
+                .join("") +
+            "</select>" +
+          "</div>" +
+          '<label class="micro-param micro-id-field ' + (currentScope === "private" ? "is-active" : "is-muted") + '">' +
+            '<span class="micro-param-label">用户 ID<span class="micro-param-req" data-req-for="private"' + (currentScope === "private" ? "" : " hidden") + '>私聊必填</span></span>' +
+            '<input id="microUser" type="text" list="microUserOptions" value="' + esc(form.userId) + '" placeholder="' +
+              (currentScope === "private" ? "输入或选择私聊用户 ID" : "切换「指定私聊」后填写") + '" />' +
+          "</label>" +
+          '<label class="micro-param micro-id-field ' + (currentScope === "group" ? "is-active" : "is-muted") + '">' +
+            '<span class="micro-param-label">群 ID<span class="micro-param-req" data-req-for="group"' + (currentScope === "group" ? "" : " hidden") + '>群聊必填</span></span>' +
+            '<input id="microGroup" type="text" list="microGroupOptions" value="' + esc(form.groupId) + '" placeholder="' +
+              (currentScope === "group" ? "输入或选择群 ID" : "切换「指定群聊」后填写") + '" />' +
+          "</label>" +
+          '<label class="micro-param micro-bot-field">' +
+            '<span class="micro-param-label">机器人 (Bot)</span>' +
+            '<select id="microBot" aria-label="机器人选择">' + botOptionsHtml + "</select>" +
+          "</label>" +
+          '<label class="micro-param micro-persona-field">' +
+            '<span class="micro-param-label">人设（可选）</span>' +
+            '<input id="microPersona" type="text" list="microPersonaOptions" value="' + esc(currentPersonaId) + '" placeholder="' +
+              (state.activePersona ? "默认不限，如：" + esc(state.activePersona) : "留空则不限人设") + '" />' +
+          "</label>" +
+          '<div class="micro-param micro-topk-field">' +
+            '<span class="micro-param-label">召回条数</span>' +
+            '<div class="micro-topk-row">' +
+              '<input id="microTopK" class="micro-topk-input" type="number" min="1" max="50" value="' + currentTopK + '" aria-label="召回条数" />' +
+              MICRO_TOPK_PRESETS.map(
+                (n) =>
+                  '<button class="micro-topk-step' + (currentTopK === n ? " is-active" : "") + '" type="button" data-micro-topk="' + n + '">' + n + "</button>"
+              ).join("") +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        userDatalist +
+        groupDatalist +
+        personaDatalist +
+        telemetryHtml +
+        modeNoteHtml +
+      "</div>";
+
     return (
-      '<div class="micro-grid">' +
-      card("召回测试", "模拟一次真实提问", queryPanel + (retrieval ? '<div style="margin-top:14px">' + retrieval + "</div>" : "")) +
-      card("命中记忆", result ? (result.results || []).length + " 条" : "待运行", '<div class="row-list">' + hits + "</div>") +
-      card("过滤原因", "被拦截的记忆", '<div style="display:grid;gap:6px">' + blocked + "</div>") +
+      '<div class="micro-lab">' +
+        card(
+          "召回控制台",
+          "模拟一次真实提问 · 观察评分、槽位编排与权限拦截链路",
+          consoleBody,
+          badge("Ctrl + Enter 快速检索", ""),
+          "micro-console-card"
+        ) +
+        '<div class="micro-grid">' +
+          card("命中记忆", hitSubtitle, '<div class="micro-pane-body">' + hits + "</div>", "", "micro-results-card") +
+          card("过滤原因 · 被拦截诊断", blockedSubtitle, '<div class="micro-pane-body">' + blocked + "</div>", "", "micro-blocked-card") +
+        "</div>" +
       "</div>"
     );
   },
   mount(node) {
+    const botSel = $("#microBot", node);
+    const personaInput = $("#microPersona", node);
+
+    const syncScopeUi = (nextScope) => {
+      const scopeSel = $("#microScope", node);
+      if (scopeSel && scopeSel.value !== nextScope) scopeSel.value = nextScope;
+      microState.scope = nextScope;
+      $$("[data-micro-scope]", node).forEach((btn) => {
+        const active = btn.dataset.microScope === nextScope;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      });
+      const userInput = $("#microUser", node);
+      const groupInput = $("#microGroup", node);
+      const userField = userInput && userInput.closest(".micro-id-field");
+      const groupField = groupInput && groupInput.closest(".micro-id-field");
+      if (userField) {
+        userField.classList.toggle("is-active", nextScope === "private");
+        userField.classList.toggle("is-muted", nextScope !== "private");
+      }
+      if (groupField) {
+        groupField.classList.toggle("is-active", nextScope === "group");
+        groupField.classList.toggle("is-muted", nextScope !== "group");
+      }
+      if (userInput) {
+        userInput.placeholder = nextScope === "private" ? "输入或选择私聊用户 ID" : "切换「指定私聊」后填写";
+      }
+      if (groupInput) {
+        groupInput.placeholder = nextScope === "group" ? "输入或选择群 ID" : "切换「指定群聊」后填写";
+      }
+      $$("[data-req-for]", node).forEach((badgeEl) => {
+        badgeEl.hidden = badgeEl.dataset.reqFor !== nextScope;
+      });
+      if (botSel) {
+        const firstOpt = botSel.options && botSel.options[0];
+        if (firstOpt && firstOpt.value === "") {
+          firstOpt.textContent = nextScope === "all" ? "全部机器人（不限）" : "自动识别当前机器人";
+        }
+        if (nextScope === "all") {
+          if (!microState.botExplicit) {
+            microState.botId = "";
+            botSel.value = "";
+          }
+        } else if (!microState.botExplicit && !microState.botId) {
+          const suggestions = microBotSuggestions();
+          if (suggestions.length) {
+            microState.botId = suggestions[0].id;
+            botSel.value = suggestions[0].id;
+          }
+        }
+      }
+      if (personaInput) {
+        if (nextScope === "all") {
+          if (!microState.personaExplicit) {
+            microState.personaId = "";
+            personaInput.value = "";
+          }
+        } else if (!microState.personaExplicit && !microState.personaId && compact(state.activePersona)) {
+          microState.personaId = compact(state.activePersona);
+          personaInput.value = microState.personaId;
+        }
+      }
+    };
+
     const run = async () => {
       microState.query = $("#microQuery", node).value.trim();
       microState.scope = $("#microScope", node).value;
       microState.userId = $("#microUser", node).value.trim();
       microState.groupId = $("#microGroup", node).value.trim();
-      microState.topK = int($("#microTopK", node).value) || 8;
+      microState.botId = botSel ? botSel.value.trim() : microState.botId;
+      microState.personaId = personaInput ? personaInput.value.trim() : microState.personaId;
+      microState.topK = Math.max(1, Math.min(50, int($("#microTopK", node).value) || 8));
       if (!microState.query) {
         toast("请先输入一句模拟提问", "error");
+        return;
+      }
+      if (microState.scope === "private" && !microState.userId) {
+        toast("指定私聊窗口时请先填写用户 ID", "error");
+        $("#microUser", node).focus();
+        return;
+      }
+      if (microState.scope === "group" && !microState.groupId) {
+        toast("指定群聊窗口时请先填写群 ID", "error");
+        $("#microGroup", node).focus();
         return;
       }
       await withBusy("正在召回…", async () => {
         microResult = await apiPost("/search", {
           query: microState.query,
           scope: microState.scope === "all" ? "unknown" : microState.scope,
-          user_id: microState.userId,
-          group_id: microState.groupId,
+          user_id: microState.scope === "private" ? microState.userId : "",
+          group_id: microState.scope === "group" ? microState.groupId : "",
+          bot_id: microState.botId,
+          persona_id: microState.personaId,
           top_k: microState.topK,
           context_mode: microState.scope === "all" ? "all" : "session",
         });
         toast("召回完成", "ok");
-        go("microscope");
+        go("microscope", { inPlace: true });
       });
     };
+
     $("#microRunBtn", node).addEventListener("click", run);
     $("#microClearBtn", node).addEventListener("click", () => {
+      microState.query = "";
       microResult = null;
-      go("microscope");
+      go("microscope", { inPlace: true });
     });
+
+    const queryInput = $("#microQuery", node);
+    if (queryInput) {
+      queryInput.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          event.preventDefault();
+          run();
+        }
+      });
+    }
+
+    const scopeSel = $("#microScope", node);
+    if (scopeSel) {
+      scopeSel.addEventListener("change", () => syncScopeUi(scopeSel.value));
+    }
+    $$("[data-micro-scope]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.microScope || "all";
+        syncScopeUi(next);
+        if (next === "private" && $("#microUser", node)) $("#microUser", node).focus();
+        if (next === "group" && $("#microGroup", node)) $("#microGroup", node).focus();
+      });
+    });
+
+    if (botSel) {
+      botSel.addEventListener("change", () => {
+        microState.botId = botSel.value.trim();
+        microState.botExplicit = Boolean(microState.botId);
+      });
+    }
+    if (personaInput) {
+      personaInput.addEventListener("input", () => {
+        microState.personaId = personaInput.value.trim();
+        microState.personaExplicit = Boolean(microState.personaId);
+      });
+    }
+
+    const topKInput = $("#microTopK", node);
+    const syncTopKPills = (val) => {
+      $$("[data-micro-topk]", node).forEach((el) => {
+        el.classList.toggle("is-active", int(el.dataset.microTopk) === val);
+      });
+    };
+    if (topKInput) {
+      topKInput.addEventListener("input", () => {
+        const val = int(topKInput.value);
+        if (val >= 1 && val <= 50) microState.topK = val;
+        syncTopKPills(val);
+      });
+    }
+    $$("[data-micro-topk]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = int(btn.dataset.microTopk) || 8;
+        microState.topK = val;
+        if (topKInput) topKInput.value = String(val);
+        syncTopKPills(val);
+      });
+    });
+
+    $$("[data-micro-example]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const text = btn.dataset.microExample || "";
+        if (queryInput) queryInput.value = text;
+        microState.query = text;
+        run();
+      });
+    });
+
+    $$("[data-micro-go]", node).forEach((btn) => {
+      btn.addEventListener("click", (event) => {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        if (btn.dataset.microGo) go(btn.dataset.microGo);
+      });
+    });
+
     $$("[data-memory]", node).forEach((row) => {
-      row.addEventListener("click", () => openMemory(row.dataset.memory));
+      row.addEventListener("click", (event) => {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        openMemory(row.dataset.memory);
+      });
     });
   },
 });
