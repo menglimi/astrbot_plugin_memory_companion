@@ -60,7 +60,6 @@
       "向量精度",
       "存储精度",
       "vector_precision",
-      "vector_storage_precision",
       "float16",
       "float32",
       "fp16",

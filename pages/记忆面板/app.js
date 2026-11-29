@@ -632,8 +632,11 @@ function showInlineConfirmation(title, message, confirmLabel) {
       esc(confirmLabel || "继续") + "</button></div></section>";
     let settled = false;
     const onKeyDown = (event) => {
+      if (event && (event.isComposing || event.keyCode === 229)) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
         finish(false);
       }
     };
@@ -1868,7 +1871,16 @@ defineView("overview", {
       });
       if (resultCount) resultCount.textContent = visible + " RECORDS";
     };
-    search?.addEventListener("input", applySearch);
+    let terminalSearchComposing = false;
+    search?.addEventListener("compositionstart", () => { terminalSearchComposing = true; });
+    search?.addEventListener("compositionend", () => {
+      terminalSearchComposing = false;
+      applySearch();
+    });
+    search?.addEventListener("input", (event) => {
+      if (terminalSearchComposing || (event && event.isComposing)) return;
+      applySearch();
+    });
     records.forEach((record, index) => record.addEventListener("click", () => {
       select(index);
       if (record.dataset.memory) openMemory(record.dataset.memory);
@@ -2162,9 +2174,16 @@ defineView("inspect", {
         state.filters.q = $("#inspectQuery", node).value.trim();
         go("inspect");
       });
-      $("#inspectQuery", node).addEventListener("keydown", (event) => {
-        if (event.key === "Enter") applyBtn.click();
-      });
+      const inspectInput = $("#inspectQuery", node);
+      if (inspectInput) {
+        let inspectComposing = false;
+        inspectInput.addEventListener("compositionstart", () => { inspectComposing = true; });
+        inspectInput.addEventListener("compositionend", () => { inspectComposing = false; });
+        inspectInput.addEventListener("keydown", (event) => {
+          if (inspectComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+          if (event.key === "Enter") applyBtn.click();
+        });
+      }
     }
     const clearBtn = $("#clearFiltersBtn", node);
     if (clearBtn) {
@@ -3984,9 +4003,23 @@ defineView("migrate", {
       const targetEl = targetId ? $("#" + targetId, node) : null;
       if (targetEl) {
         requestAnimationFrame(() => {
-          try { targetEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" }); } catch (err) { /* 忽略 */ }
-          targetEl.classList.add("is-search-hit");
-          window.setTimeout(() => targetEl.classList.remove("is-search-hit"), 2200);
+          const hitBox =
+            typeof targetEl.closest === "function" && targetEl.closest(".tool-block")
+              ? targetEl.closest(".tool-block")
+              : targetEl;
+          try {
+            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          } catch (err) { /* 忽略 */ }
+          hitBox.classList.remove("is-search-hit");
+          void hitBox.offsetWidth;
+          hitBox.classList.add("is-search-hit");
+          window.setTimeout(() => hitBox.classList.remove("is-search-hit"), 2200);
+          if (typeof targetEl.focus === "function") {
+            if (typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex") && !/^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(String(targetEl.tagName || ""))) {
+              targetEl.setAttribute("tabindex", "-1");
+            }
+            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
         });
       }
     }
@@ -4342,7 +4375,6 @@ const CONFIG_COMMON_KEYS = {
   retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
   retrieval_advanced: [
     "vector_precision",
-    "vector_storage_precision",
     "embedding_top_k",
     "embedding_weight",
     "embedding_score_threshold",
@@ -4404,10 +4436,6 @@ const CONFIG_OPTION_LABELS = {
     pending: "进入待复核（pending）",
   },
   "retrieval_advanced.vector_precision": {
-    float32: "标准精度（float32 · 推荐）",
-    float16: "半精度省流（float16 · 空间直降 75%）",
-  },
-  "retrieval_advanced.vector_storage_precision": {
     float32: "标准精度（float32 · 推荐）",
     float16: "半精度省流（float16 · 空间直降 75%）",
   },
@@ -4475,7 +4503,6 @@ const VECTOR_PRECISION_CHOICES = {
 
 const CONFIG_CHOICE_CARDS = {
   "retrieval_advanced.vector_precision": VECTOR_PRECISION_CHOICES,
-  "retrieval_advanced.vector_storage_precision": VECTOR_PRECISION_CHOICES,
   "performance.profile": PERFORMANCE_PROFILE_CHOICES,
 };
 
@@ -4863,6 +4890,13 @@ const configSearchState = {
   pendingTarget: null,
   hitTimer: 0,
   closeTimer: 0,
+  debounceTimer: 0,
+  renderPending: false,
+  composing: false,
+  lastPointerX: null,
+  lastPointerY: null,
+  lastKeyboardNavAt: 0,
+  jumpToken: 0,
   lastFocus: null,
   fetchPromise: null,
   initialized: false,
@@ -5014,6 +5048,16 @@ function isEditableElement(target) {
   return false;
 }
 
+function isImeComposing(event, composingFlag) {
+  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+}
+
+function stopEventPropagation(event, immediate) {
+  if (!event) return;
+  if (typeof event.stopPropagation === "function") event.stopPropagation();
+  if (immediate && typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+}
+
 function buildConfigSearchCatalog(data) {
   const schema = (data && data.schema) || {};
   const guard = protectedConfigSets(data);
@@ -5142,12 +5186,13 @@ function buildConfigSearchCatalog(data) {
 
 function ensureConfigSearchIndex() {
   const data = state.configSchema;
-  if (!data || !data.schema) return null;
-  if (configSearchState.schemaRef === data && configSearchState.index) {
+  const hasSchema = Boolean(data && data.schema);
+  const schemaMarker = hasSchema ? data : "__static_only__";
+  if (configSearchState.schemaRef === schemaMarker && configSearchState.index) {
     return configSearchState.index;
   }
-  const built = buildConfigSearchCatalog(data);
-  configSearchState.schemaRef = data;
+  const built = buildConfigSearchCatalog(hasSchema ? data : { schema: {} });
+  configSearchState.schemaRef = schemaMarker;
   configSearchState.catalog = built.catalog;
   configSearchState.moduleCount = built.moduleCount;
   configSearchState.fieldCount = built.fieldCount;
@@ -5218,6 +5263,31 @@ async function ensureConfigSchemaLoaded() {
   return configSearchState.fetchPromise;
 }
 
+function scheduleConfigSearchRender(delayMs) {
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = true;
+  const ms = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 90;
+  if (ms === 0) {
+    configSearchState.renderPending = false;
+    renderConfigSearchResults();
+    return;
+  }
+  configSearchState.debounceTimer = window.setTimeout(() => {
+    configSearchState.debounceTimer = 0;
+    configSearchState.renderPending = false;
+    if (configSearchState.open) renderConfigSearchResults();
+  }, ms);
+}
+
+function flushConfigSearchRender() {
+  if (!configSearchState.renderPending && !configSearchState.debounceTimer) return;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  renderConfigSearchResults();
+}
+
 function ensureConfigSearchModal() {
   let modal = $("#configSearchModal");
   if (modal) return modal;
@@ -5233,7 +5303,7 @@ function ensureConfigSearchModal() {
             '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
           "</svg>" +
         "</span>" +
-        '<input id="configSearchInput" class="cfg-search-input" type="search" placeholder="搜索全部配置项：中文、简称、拼音、英文键或别名（如 向量精度 / xljd / float16 / 跨群）" autocomplete="off" spellcheck="false" aria-label="全局配置搜索" />' +
+        '<input id="configSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="configSearchBody" placeholder="搜索全部配置项：中文、简称、拼音、英文键或别名（如 向量精度 / xljd / float16 / 跨群）" autocomplete="off" spellcheck="false" aria-label="全局配置搜索" />' +
         '<button type="button" class="cfg-search-clear" id="configSearchClear" aria-label="清空搜索" hidden>×</button>' +
         '<span class="cfg-search-count" id="configSearchCount"></span>' +
         '<button type="button" class="cfg-search-esc" id="configSearchClose" aria-label="关闭配置搜索">Esc</button>' +
@@ -5260,7 +5330,7 @@ function ensureConfigSearchModal() {
         input.value = chip.dataset.searchChip || "";
         configSearchState.query = input.value;
         configSearchState.selectedIndex = 0;
-        renderConfigSearchResults();
+        scheduleConfigSearchRender(0);
         input.focus();
       }
       return;
@@ -5285,6 +5355,21 @@ function ensureConfigSearchModal() {
   });
 
   modal.addEventListener("mousemove", (event) => {
+    const cx = Number(event.clientX);
+    const cy = Number(event.clientY);
+    if (
+      Number.isFinite(cx) &&
+      Number.isFinite(cy) &&
+      cx === configSearchState.lastPointerX &&
+      cy === configSearchState.lastPointerY
+    ) {
+      return;
+    }
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      configSearchState.lastPointerX = cx;
+      configSearchState.lastPointerY = cy;
+    }
+    if (Date.now() - configSearchState.lastKeyboardNavAt < 180) return;
     const row = event.target.closest("[data-search-hit]");
     if (!row) return;
     const idx = Number(row.dataset.searchHit);
@@ -5298,53 +5383,111 @@ function ensureConfigSearchModal() {
   const clearBtn = $("#configSearchClear", modal);
   const closeBtn = $("#configSearchClose", modal);
 
-  input.addEventListener("input", () => {
-    configSearchState.query = input.value;
-    configSearchState.selectedIndex = 0;
-    renderConfigSearchResults();
-  });
+  if (input) {
+    input.addEventListener("compositionstart", () => {
+      configSearchState.composing = true;
+      window.clearTimeout(configSearchState.debounceTimer);
+      configSearchState.debounceTimer = 0;
+    });
 
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowDown") {
-      if (!configSearchState.hits.length) return;
-      event.preventDefault();
-      configSearchState.selectedIndex = (configSearchState.selectedIndex + 1) % configSearchState.hits.length;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "ArrowUp") {
-      if (!configSearchState.hits.length) return;
-      event.preventDefault();
-      configSearchState.selectedIndex =
-        (configSearchState.selectedIndex - 1 + configSearchState.hits.length) % configSearchState.hits.length;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "Home" && configSearchState.hits.length) {
-      event.preventDefault();
+    input.addEventListener("compositionend", () => {
+      configSearchState.composing = false;
+      configSearchState.query = input.value;
       configSearchState.selectedIndex = 0;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "End" && configSearchState.hits.length) {
-      event.preventDefault();
-      configSearchState.selectedIndex = configSearchState.hits.length - 1;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "Enter") {
-      const hit = configSearchState.hits[configSearchState.selectedIndex];
-      if (hit) {
+      scheduleConfigSearchRender(0);
+    });
+
+    input.addEventListener("input", (event) => {
+      configSearchState.query = input.value;
+      configSearchState.selectedIndex = 0;
+      if (clearBtn) clearBtn.hidden = !input.value;
+      if (isImeComposing(event, configSearchState.composing)) return;
+      scheduleConfigSearchRender(90);
+    });
+
+    input.addEventListener("keydown", (event) => {
+      if (isImeComposing(event, configSearchState.composing)) return;
+      const key = String(event.key || "");
+      if (key === "ArrowDown") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
         event.preventDefault();
-        activateConfigSearchHit(hit);
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = (configSearchState.selectedIndex + 1) % configSearchState.hits.length;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "ArrowUp") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex =
+          (configSearchState.selectedIndex - 1 + configSearchState.hits.length) % configSearchState.hits.length;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "PageDown") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = Math.min(configSearchState.hits.length - 1, configSearchState.selectedIndex + 5);
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "PageUp") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = Math.max(0, configSearchState.selectedIndex - 5);
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "Home" && (event.ctrlKey || event.metaKey || !input.value)) {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = 0;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "End" && (event.ctrlKey || event.metaKey || !input.value)) {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = configSearchState.hits.length - 1;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "Enter") {
+        flushConfigSearchRender();
+        const hit = configSearchState.hits[configSearchState.selectedIndex];
+        if (hit) {
+          event.preventDefault();
+          stopEventPropagation(event, false);
+          activateConfigSearchHit(hit);
+        }
+      } else if (key === "Escape") {
+        event.preventDefault();
+        stopEventPropagation(event, true);
+        closeConfigSearch();
+      } else if (key === "ArrowLeft" || key === "ArrowRight" || key === "/") {
+        stopEventPropagation(event, false);
       }
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      closeConfigSearch();
-    }
-  });
+    });
+  }
 
-  clearBtn.addEventListener("click", () => {
-    input.value = "";
-    configSearchState.query = "";
-    configSearchState.selectedIndex = 0;
-    renderConfigSearchResults();
-    input.focus();
-  });
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      if (input) input.value = "";
+      configSearchState.query = "";
+      configSearchState.selectedIndex = 0;
+      scheduleConfigSearchRender(0);
+      if (input) input.focus();
+    });
+  }
 
-  closeBtn.addEventListener("click", () => closeConfigSearch());
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => closeConfigSearch());
+  }
 
   document.body.appendChild(modal);
   return modal;
@@ -5352,14 +5495,23 @@ function ensureConfigSearchModal() {
 
 function syncConfigSearchSelection(modal, shouldScroll) {
   const rows = $$("[data-search-hit]", modal);
+  const input = $("#configSearchInput", modal);
+  let activeId = "";
   rows.forEach((row, idx) => {
     const active = idx === configSearchState.selectedIndex;
     row.classList.toggle("is-selected", active);
     row.setAttribute("aria-selected", active ? "true" : "false");
-    if (active && shouldScroll && typeof row.scrollIntoView === "function") {
-      try { row.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+    if (active) {
+      activeId = row.id || ("cfgSearchOpt-" + idx);
+      if (shouldScroll && typeof row.scrollIntoView === "function") {
+        try { row.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+      }
     }
   });
+  if (input && typeof input.setAttribute === "function") {
+    if (activeId) input.setAttribute("aria-activedescendant", activeId);
+    else if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+  }
 }
 
 function renderConfigSearchResults() {
@@ -5368,31 +5520,32 @@ function renderConfigSearchResults() {
   const body = $("#configSearchBody", modal);
   const countEl = $("#configSearchCount", modal);
   const clearBtn = $("#configSearchClear", modal);
+  const input = $("#configSearchInput", modal);
   const query = compact(configSearchState.query);
   if (clearBtn) clearBtn.hidden = !configSearchState.query;
 
-  if (configSearchState.loading && !state.configSchema) {
-    configSearchState.hits = [];
-    if (countEl) countEl.textContent = "索引中…";
-    body.innerHTML = '<div class="cfg-search-empty"><b>正在载入全部配置项索引…</b><span>涵盖全部模块与折叠高级项</span></div>';
-    return;
-  }
-
-  if (configSearchState.error && !state.configSchema) {
-    configSearchState.hits = [];
-    if (countEl) countEl.textContent = "加载失败";
-    body.innerHTML =
-      '<div class="cfg-search-empty"><b>配置索引未能加载</b><span>' + esc(configSearchState.error) + "</span>" +
-      '<button type="button" class="btn is-sm" data-search-retry style="margin-top:10px">重试加载</button></div>';
-    return;
-  }
-
   ensureConfigSearchIndex();
+  const hasSchema = Boolean(state.configSchema && state.configSchema.schema);
+  const statusBanner =
+    !hasSchema && configSearchState.loading
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在后台载入模块配置项… 快捷入口与面板视图已可直接搜索</span></div>'
+      : !hasSchema && configSearchState.error
+      ? '<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（' + esc(configSearchState.error) + '），仍可搜索快捷入口与面板视图</span><button type="button" class="btn is-sm" data-search-retry>重试加载</button></div>'
+      : "";
 
   if (!query) {
     configSearchState.hits = [];
+    if (input && typeof input.removeAttribute === "function") {
+      input.removeAttribute("aria-activedescendant");
+    }
     if (countEl) {
-      countEl.textContent = configSearchState.moduleCount + " 模块 · " + configSearchState.fieldCount + " 项";
+      if (hasSchema) {
+        countEl.textContent = configSearchState.moduleCount + " 模块 · " + configSearchState.fieldCount + " 项";
+      } else if (configSearchState.loading) {
+        countEl.textContent = "快捷入口可用 · 索引中…";
+      } else {
+        countEl.textContent = "快捷入口 · " + configSearchState.catalog.length + " 项";
+      }
     }
     const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS
       .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
@@ -5422,6 +5575,7 @@ function renderConfigSearchResults() {
       })
       .join("");
     body.innerHTML =
+      statusBanner +
       '<div class="cfg-search-welcome">' +
         '<div class="cfg-search-sec-label">快捷直达</div>' +
         '<div class="cfg-search-chips">' + chipsHtml + "</div>" +
@@ -5436,10 +5590,14 @@ function renderConfigSearchResults() {
   if (countEl) countEl.textContent = "命中 " + hits.length + " 项";
 
   if (!hits.length) {
+    if (input && typeof input.removeAttribute === "function") {
+      input.removeAttribute("aria-activedescendant");
+    }
     const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS.slice(0, 5)
       .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
       .join("");
     body.innerHTML =
+      statusBanner +
       '<div class="cfg-search-empty">' +
         '<b>未找到与「' + esc(query) + '」匹配的配置</b>' +
         "<span>可以尝试简称、同义词（如 省内存 / 小黑屋 / 跨群）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
@@ -5448,58 +5606,71 @@ function renderConfigSearchResults() {
     return;
   }
 
-  body.innerHTML = hits
-    .map((hit, idx) => {
-      const it = hit.item;
-      const selected = idx === configSearchState.selectedIndex;
-      const tags = [];
-      if (hit.matchKind === "alias" && hit.reason) {
-        tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
-      } else if (hit.matchKind === "pinyin") {
-        tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
-      } else if (hit.matchKind === "fuzzy") {
-        tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
-      }
-      if (it.kind === "module") {
-        tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
-      } else if (it.kind === "action") {
-        tags.push('<span class="cfg-search-tag is-mod">直达</span>');
-      } else if (it.kind === "view") {
-        tags.push('<span class="cfg-search-tag is-mod">视图</span>');
-      } else {
-        if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
-        if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
-      }
+  body.innerHTML =
+    statusBanner +
+    hits
+      .map((hit, idx) => {
+        const it = hit.item;
+        const selected = idx === configSearchState.selectedIndex;
+        const tags = [];
+        if (hit.matchKind === "alias" && hit.reason) {
+          tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
+        } else if (hit.matchKind === "pinyin") {
+          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+        } else if (hit.matchKind === "fuzzy") {
+          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+        }
+        if (it.kind === "module") {
+          tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
+        } else if (it.kind === "action") {
+          tags.push('<span class="cfg-search-tag is-mod">直达</span>');
+        } else if (it.kind === "view") {
+          tags.push('<span class="cfg-search-tag is-mod">视图</span>');
+        } else {
+          if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
+          if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
+        }
 
-      const crumb =
-        it.kind === "field"
-          ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
-            '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-            '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
-          : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
-            '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-            '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
+        const crumb =
+          it.kind === "field"
+            ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
+              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
+            : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
+              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
 
-      return (
-        '<button type="button" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
-        ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
-        ' data-search-hit="' + idx + '">' +
-        '<div class="cfg-search-row-top">' +
-          '<div class="cfg-search-crumb">' + crumb + "</div>" +
-          (tags.length ? '<div class="cfg-search-tags">' + tags.join("") + "</div>" : "") +
-        "</div>" +
-        (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
-        '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
-        "</button>"
-      );
-    })
-    .join("");
+        return (
+          '<button type="button" id="cfgSearchOpt-' + idx + '" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
+          ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
+          ' data-search-hit="' + idx + '">' +
+          '<div class="cfg-search-row-top">' +
+            '<div class="cfg-search-crumb">' + crumb + "</div>" +
+            (tags.length ? '<div class="cfg-search-tags">' + tags.join("") + "</div>" : "") +
+          "</div>" +
+          (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
+          '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
+          "</button>"
+        );
+      })
+      .join("");
+
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-activedescendant", "cfgSearchOpt-" + configSearchState.selectedIndex);
+  }
 }
 
 function openConfigSearch(initialQuery) {
   const modal = ensureConfigSearchModal();
   window.clearTimeout(configSearchState.closeTimer);
   configSearchState.closeTimer = 0;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  configSearchState.composing = false;
+  configSearchState.lastPointerX = null;
+  configSearchState.lastPointerY = null;
+  configSearchState.lastKeyboardNavAt = 0;
   if (!configSearchState.open) {
     configSearchState.lastFocus = document.activeElement;
   }
@@ -5520,6 +5691,9 @@ function openConfigSearch(initialQuery) {
   } else if (input) {
     input.value = configSearchState.query;
   }
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-expanded", "true");
+  }
   configSearchState.selectedIndex = 0;
   renderConfigSearchResults();
   if (!state.configSchema || !state.configSchema.schema) {
@@ -5535,9 +5709,17 @@ function closeConfigSearch(options) {
   const modal = $("#configSearchModal");
   if (!modal || !configSearchState.open) return;
   configSearchState.open = false;
+  configSearchState.composing = false;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
   window.clearTimeout(configSearchState.closeTimer);
   configSearchState.closeTimer = 0;
   modal.classList.remove("is-open");
+  const input = $("#configSearchInput", modal);
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-expanded", "false");
+  }
   if (prefersReducedMotion() || (options && options.immediate)) {
     modal.hidden = true;
   } else {
@@ -5560,6 +5742,7 @@ function closeConfigSearch(options) {
 async function activateConfigSearchHit(hit) {
   const item = hit && hit.item;
   if (!item) return;
+  configSearchState.jumpToken += 1;
   closeConfigSearch({ restoreFocus: false });
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
     if (item.focusTarget) {
@@ -5569,6 +5752,10 @@ async function activateConfigSearchHit(hit) {
     return;
   }
   if (item.moduleId) {
+    const sameModuleMounted =
+      state.view === "config" &&
+      state.configModule === item.moduleId &&
+      Boolean($("#content #configForm") || $("#configForm"));
     state.configModule = item.moduleId;
     if (item.kind === "field" && item.fieldKey) {
       configSearchState.pendingTarget = {
@@ -5578,6 +5765,10 @@ async function activateConfigSearchHit(hit) {
       };
     } else {
       configSearchState.pendingTarget = null;
+    }
+    if (sameModuleMounted) {
+      applyPendingConfigFocus($("#content"));
+      return;
     }
     await go("config", { useCachedSchema: Boolean(state.configSchema && state.configSchema.schema) });
   }
@@ -5594,10 +5785,14 @@ function applyPendingConfigFocus(rootNode) {
   const fieldEl = scope.querySelector('[data-config-field="' + safeKey + '"]');
   if (!fieldEl) return;
 
-  const details = fieldEl.closest("details.config-advanced");
-  if (details) {
+  let details = fieldEl.closest("details.config-advanced") || fieldEl.closest("details");
+  while (details) {
     if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
     if (!details.open) details.open = true;
+    details =
+      details.parentElement && typeof details.parentElement.closest === "function"
+        ? details.parentElement.closest("details")
+        : null;
   }
 
   let reducedMotion = false;
@@ -5631,21 +5826,39 @@ function applyPendingConfigFocus(rootNode) {
 }
 
 function mountConfigSearchTrigger() {
-  if ($("#configSearchBtn")) return;
   const foot = $(".rail-foot");
-  if (!foot) return;
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.id = "configSearchBtn";
-  btn.className = "rail-search-btn";
-  btn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
-  btn.setAttribute("aria-label", "搜索配置");
-  btn.innerHTML =
-    icon("search", "rail-search-icon") +
-    '<span class="rail-search-label">搜索配置</span>' +
-    '<kbd class="rail-search-kbd">' + esc(shortcutBadgeText()) + "</kbd>";
-  btn.addEventListener("click", () => openConfigSearch());
-  foot.insertBefore(btn, foot.firstChild);
+  if (foot && !$("#configSearchBtn")) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "configSearchBtn";
+    btn.className = "rail-search-btn";
+    btn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
+    btn.setAttribute("aria-label", "搜索配置");
+    btn.innerHTML =
+      icon("search", "rail-search-icon") +
+      '<span class="rail-search-label">搜索配置</span>' +
+      '<kbd class="rail-search-kbd">' + esc(shortcutBadgeText()) + "</kbd>";
+    btn.addEventListener("click", () => openConfigSearch());
+    foot.insertBefore(btn, foot.firstChild);
+  }
+
+  const tools = $(".topbar-tools");
+  if (tools && !$("#topbarConfigSearchBtn")) {
+    const topBtn = document.createElement("button");
+    topBtn.type = "button";
+    topBtn.id = "topbarConfigSearchBtn";
+    topBtn.className = "tool-btn topbar-config-search-btn";
+    topBtn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
+    topBtn.setAttribute("aria-label", "搜索配置");
+    topBtn.innerHTML = icon("search", "topbar-search-icon") + "<span>配置</span>";
+    topBtn.addEventListener("click", () => openConfigSearch());
+    const refreshBtn = $("#refreshBtn", tools);
+    if (refreshBtn && refreshBtn.parentNode === tools) {
+      tools.insertBefore(topBtn, refreshBtn);
+    } else {
+      tools.appendChild(topBtn);
+    }
+  }
 }
 
 function initConfigSearch() {
@@ -5657,6 +5870,7 @@ function initConfigSearch() {
     const key = String(event.key || "");
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key.toLowerCase() === "k") {
       event.preventDefault();
+      stopEventPropagation(event, true);
       if (configSearchState.open) {
         const input = $("#configSearchInput");
         if (input) {
@@ -5670,13 +5884,16 @@ function initConfigSearch() {
     }
 
     if (key === "Escape" && configSearchState.open) {
+      if (isImeComposing(event, configSearchState.composing)) return;
       event.preventDefault();
+      stopEventPropagation(event, true);
       closeConfigSearch();
       return;
     }
 
     if (
       key === "/" &&
+      !isImeComposing(event, false) &&
       !event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
@@ -5685,6 +5902,7 @@ function initConfigSearch() {
       !(state.mode === "cinema" && state.view === "overview")
     ) {
       event.preventDefault();
+      stopEventPropagation(event, false);
       openConfigSearch();
     }
   });
@@ -6097,12 +6315,18 @@ defineView("acl", {
 
     const queryInput = $("#aclQuery", node);
     if (queryInput) {
+      let aclComposing = false;
       const apply = () => {
         aclState.query = queryInput.value.trim();
         go("acl");
       };
-      queryInput.addEventListener("change", apply);
+      queryInput.addEventListener("compositionstart", () => { aclComposing = true; });
+      queryInput.addEventListener("compositionend", () => { aclComposing = false; });
+      queryInput.addEventListener("change", () => {
+        if (!aclComposing) apply();
+      });
       queryInput.addEventListener("keydown", (event) => {
+        if (aclComposing || (event && (event.isComposing || event.keyCode === 229))) return;
         if (event.key === "Enter") apply();
       });
     }
@@ -6724,11 +6948,19 @@ function bindShell() {
   }
 
   const search = $("#globalSearch");
+  let globalSearchComposing = false;
+  search.addEventListener("compositionstart", () => { globalSearchComposing = true; });
+  search.addEventListener("compositionend", () => { globalSearchComposing = false; });
   search.addEventListener("keydown", (event) => {
+    if (globalSearchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
     if (event.key !== "Enter") return;
     const value = search.value.trim();
     if (!value) return;
-    state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    if (state.view === "inspect") {
+      state.filters.q = value;
+    } else {
+      state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    }
     go("inspect");
   });
 
@@ -6775,12 +7007,14 @@ function bindShell() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
+    if (configSearchState.open) return;
     if (event.key === "Escape" && !$("#assemblyViewer")?.hidden) {
       event.preventDefault();
       closeAssemblyViewer();
       return;
     }
-    if (state.mode === "cinema" && state.view === "overview") {
+    if (state.mode === "cinema" && state.view === "overview" && !isEditableElement(event.target)) {
       const searchBox = $("#terminalSearch");
       if (event.key === "/" && document.activeElement !== searchBox) {
         event.preventDefault();
@@ -6791,7 +7025,6 @@ function bindShell() {
       const nextColumn = $("[data-terminal-column-next]");
       const prevRecord = $("[data-terminal-prev]");
       const nextRecord = $("[data-terminal-next]");
-      const records = $$("#terminalFeed .terminal-record:not([hidden])");
       if (event.key === "ArrowLeft" && prevColumn) {
         event.preventDefault();
         prevColumn.click();
@@ -6818,7 +7051,7 @@ function bindShell() {
         return;
       }
     }
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.defaultPrevented) {
       closeDrawer();
       const box = $(".lightbox");
       if (box) closeLightbox(box);
