@@ -44,6 +44,10 @@ function resolveInitialTheme() {
 
 const state = {
   items: [],
+  allItems: [],
+  allTotal: 0,
+  allBotId: "",
+  personIndex: null,
   bots: [],
   total: 0,
   query: "",
@@ -93,6 +97,26 @@ function pageHref(targetPath) {
     }
   } catch (_) {}
   return `${base}${searchText}${hash}`;
+}
+
+function consoleTargetHref(extraParams) {
+  const baseHref = pageHref("./legacy.html");
+  const extra = extraParams && typeof extraParams === "object" ? extraParams : {};
+  const keys = Object.keys(extra).filter((k) => extra[k] !== "" && extra[k] != null);
+  if (!keys.length) return baseHref;
+  const qIdx = baseHref.indexOf("?");
+  const base = qIdx >= 0 ? baseHref.slice(0, qIdx) : baseHref;
+  const existingSearch = qIdx >= 0 ? baseHref.slice(qIdx) : "";
+  try {
+    if (typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(existingSearch);
+      keys.forEach((k) => params.set(k, String(extra[k])));
+      const serialized = params.toString();
+      return `${base}${serialized ? `?${serialized}` : ""}`;
+    }
+  } catch (_) {}
+  const pairs = keys.map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(extra[k]))}`);
+  return `${base}${existingSearch ? `${existingSearch}&` : "?"}${pairs.join("&")}`;
 }
 
 function syncConsoleLinks() {
@@ -375,6 +399,75 @@ function personParams(extra) {
   return params;
 }
 
+function getSearchEngine() {
+  return typeof window !== "undefined" && window && window.MemorySearchEngine ? window.MemorySearchEngine : null;
+}
+
+function ensurePeopleSearchIndex() {
+  const engine = getSearchEngine();
+  if (!engine || typeof engine.prepare !== "function") return null;
+  if (state.personIndex && state.personIndex.sourceRef === state.allItems) {
+    return state.personIndex.index;
+  }
+  const index = engine.prepare(state.allItems, {
+    getTitle: (it) => String((it && (it.display_name || it.user_id)) || ""),
+    getDesc: (it) => {
+      const tops = Array.isArray(it && it.top) ? it.top.map((t) => String((t && t.content) || "")).join(" ") : "";
+      return [it && it.relation_note ? String(it.relation_note) : "", tops].filter(Boolean).join(" ");
+    },
+    getKey: (it) => String((it && it.user_id) || ""),
+    getGroup: (it) => String((it && (it.relation_label || it.band_label)) || ""),
+    getAliases: (it) => {
+      const out = [];
+      if (it && it.address) out.push(String(it.address));
+      if (it && it.relation_label) out.push(String(it.relation_label));
+      if (it && it.relation_note) out.push(String(it.relation_note));
+      if (it && Array.isArray(it.aliases)) {
+        it.aliases.forEach((a) => { if (a) out.push(String(a)); });
+      }
+      if (it && it.user_id) out.push(String(it.user_id));
+      return out;
+    },
+    getPriority: (it) => Math.round((Number(it && it.weight) || 0) / 10),
+  });
+  state.personIndex = { sourceRef: state.allItems, index };
+  return index;
+}
+
+function searchPeopleLocally(query) {
+  const q = String(query || "").trim();
+  if (!q) return state.allItems.slice();
+  const engine = getSearchEngine();
+  const idx = ensurePeopleSearchIndex();
+  if (engine && idx && typeof engine.search === "function") {
+    return engine.search(idx, q, { limit: Math.max(120, state.allItems.length) }).map((h) => h.item);
+  }
+  const needle = q.toLowerCase();
+  return state.allItems.filter((it) => {
+    const hay = [
+      it.display_name,
+      it.address,
+      it.relation_label,
+      it.relation_note,
+      it.user_id,
+      ...(Array.isArray(it.aliases) ? it.aliases : []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(needle);
+  });
+}
+
+function canUseLocalPeopleSearch() {
+  return (
+    state.allBotId === state.botId &&
+    state.allItems.length > 0 &&
+    state.allTotal <= state.allItems.length &&
+    Boolean(getSearchEngine())
+  );
+}
+
 async function load(options) {
   const silent = Boolean(options && options.silent);
   if (state.loading) return;
@@ -385,10 +478,25 @@ async function load(options) {
     grid.innerHTML = "";
   }
   try {
-    const data = await request("GET", "people", personParams({ q: state.query, sort: state.sort, limit: 120 }));
-    state.items = Array.isArray(data.items) ? data.items : [];
-    state.total = Number(data.total || state.items.length);
+    const activeQuery = state.query;
+    const data = await request("GET", "people", personParams({ q: activeQuery, sort: state.sort, limit: 120 }));
+    let items = Array.isArray(data.items) ? data.items : [];
+    let total = Number(data.total || items.length);
     state.bots = Array.isArray(data.bots) ? data.bots : [];
+    if (!activeQuery) {
+      state.allItems = items.slice();
+      state.allTotal = total;
+      state.allBotId = state.botId;
+      state.personIndex = null;
+    } else if (!items.length && state.allBotId === state.botId && state.allItems.length > 0 && getSearchEngine()) {
+      const pinyinHits = searchPeopleLocally(activeQuery);
+      if (pinyinHits.length) {
+        items = pinyinHits;
+        total = pinyinHits.length;
+      }
+    }
+    state.items = items;
+    state.total = total;
     renderSummary();
     renderBotFilter();
     renderGrid();
@@ -695,6 +803,7 @@ async function savePerson() {
   try {
     await request("POST", "person/weight", null, payload);
     toast("记住了");
+    if (state.query) { state.allItems = []; state.personIndex = null; }
     await Promise.all([
       load({ silent: true }),
       openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
@@ -711,6 +820,7 @@ async function resetWeight() {
   try {
     await request("POST", "person/weight", null, { user_id: data.user_id, platform: scope.platform, bot_id: scope.bot_id, weight: null, confirm: "CONFIRM:/person/weight" });
     toast("分量交回给她自己算");
+    if (state.query) { state.allItems = []; state.personIndex = null; }
     await Promise.all([
       load({ silent: true }),
       openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
@@ -771,6 +881,8 @@ async function erasePerson() {
       confirm: `ERASE:${data.user_id}`,
     });
     toast(`已经把「${name}」擦掉了`);
+    state.allItems = [];
+    state.personIndex = null;
     closeDrawer();
     await load();
   } catch (error) {
@@ -800,10 +912,29 @@ async function forgetMemory(memoryId) {
 
 let searchTimer = null;
 let searchComposing = false;
-function schedulePeopleSearch() {
+function applyPeopleSearch() {
   state.query = search.value.trim();
+  if (!state.query && state.allBotId === state.botId && state.allItems.length > 0) {
+    state.items = state.allItems.slice();
+    state.total = state.allTotal;
+    renderSummary();
+    renderGrid();
+    return;
+  }
+  if (state.query && canUseLocalPeopleSearch()) {
+    const matched = searchPeopleLocally(state.query);
+    state.items = matched;
+    state.total = matched.length;
+    renderSummary();
+    renderGrid();
+    return;
+  }
+  load();
+}
+function schedulePeopleSearch() {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(load, 260);
+  const delay = canUseLocalPeopleSearch() ? 90 : 260;
+  searchTimer = setTimeout(applyPeopleSearch, delay);
 }
 search.addEventListener("compositionstart", () => {
   searchComposing = true;
@@ -821,13 +952,976 @@ search.addEventListener("keydown", (event) => {
   if (searchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
   if (event && event.key === "Enter") {
     clearTimeout(searchTimer);
-    state.query = search.value.trim();
-    load();
+    applyPeopleSearch();
   }
 });
-sortSelect.addEventListener("change", () => { state.sort = sortSelect.value; load(); });
-botFilter.addEventListener("change", () => { state.botId = botFilter.value; load(); });
+
+/* ============================================================
+   全局配置与视图快搜（Ctrl+K / Cmd+K / / 快捷键 + 顶栏入口）
+   ============================================================ */
+const PEOPLE_MODULE_LABELS = {
+  appearance: "外观",
+  memory_capture: "记忆捕获",
+  scope_control: "范围控制",
+  portrait: "统一画像",
+  memory_assertions: "记忆断言",
+  memory_summary: "记忆摘要",
+  historical_chat_import: "历史聊天导入",
+  retrieval: "检索",
+  retrieval_advanced: "检索进阶",
+  source_semantic: "原文语义",
+  memory_injection: "记忆注入",
+  memory_humanization: "拟人化记忆",
+  conversation_memory: "对话记忆",
+  conversation_memory_advanced: "对话记忆进阶",
+  core_memory: "核心记忆",
+  context_orchestration: "上下文编排",
+  context_orchestration_advanced: "上下文编排进阶",
+  persona_memory: "记得这个人",
+  private_companion_bridge: "陪伴桥接",
+  visibility: "可见性",
+  memory_tools: "记忆工具",
+  memory_reconstruction: "记忆重建",
+  knowledge_graph: "知识图谱",
+  livingmemory_migration: "旧版记忆迁移",
+  maintenance: "维护",
+  maintenance_audit: "记忆审计",
+  maintenance_decay: "记忆衰减",
+  startup: "启动",
+  performance: "性能调优",
+  identity: "跨平台身份",
+};
+
+const PEOPLE_PERF_PARAM_ALIASES = {
+  "performance.sqlite_cache_size_mb": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"],
+  "performance.sqlite_mmap_size_mb": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿"],
+  "performance.sqlite_read_pool_size": ["连接池", "读连接池", "并发读", "read_pool", "多群卡顿"],
+  "performance.sqlite_synchronous": ["落盘", "同步策略", "synchronous", "机械硬盘", "防断电", "写盘"],
+  "retrieval_advanced.vector_precision": ["向量精度", "半精度", "float16", "float32", "省内存", "瘦身"],
+  "retrieval_advanced.vector_snapshot_cache_mb": ["向量缓存", "快照缓存", "vector_snapshot_cache_mb", "省内存", "大内存"],
+  "retrieval_advanced.startup_vector_warmup_enabled": ["启动预热", "向量预热", "冷启动", "开机卡顿"],
+  "retrieval_advanced.embedding_background_concurrency": ["向量并发", "补索引并发", "限流"],
+  "memory_injection.hook_request_budget_seconds": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆"],
+  "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
+  "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
+  "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
+};
+
+const PEOPLE_QUICK_CHIPS = [
+  "性能调优",
+  "一键瘦身",
+  "向量存储精度",
+  "跨群衔接",
+  "拟人化记忆",
+  "记得这个人",
+  "配色主题",
+  "总结模型",
+  "待复核",
+  "旧版记忆迁移",
+];
+
+const PEOPLE_STATIC_SHORTCUTS = [
+  {
+    key: "performance.tuning",
+    viewId: "performance",
+    focusTarget: "",
+    title: "性能调优（5 档一键配置）",
+    group: "快捷入口 · 设置",
+    desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
+    aliases: ["性能调优", "性能档位", "省资源", "均衡推荐", "高性能", "慢盘兼容", "智能自动", "低配机", "机械硬盘", "NAS", "卡顿", "OOM", "performance"],
+    priority: 24,
+  },
+  {
+    key: "performance.tier.auto",
+    viewId: "performance",
+    focusTarget: "tier:auto",
+    title: "性能档位 · 智能自动（默认推荐）",
+    group: "性能调优",
+    desc: "自动探测物理内存与容器 cgroup 内存上限，自动选择最稳妥档位并开启防爆限幅。",
+    aliases: ["智能自动", "自动档", "自动识别", "容器内存", "cgroup", "auto"],
+    priority: 10,
+  },
+  {
+    key: "performance.tier.eco",
+    viewId: "performance",
+    focusTarget: "tier:eco",
+    title: "性能档位 · 省资源（1–2G 低配云服 / 容器）",
+    group: "性能调优",
+    desc: "向量半精度省 75% 空间、关闭 mmap 与启动预热、缩小页缓存与并发读连接池，防止低配机器 OOM。",
+    aliases: ["省资源", "低配机", "低内存", "省内存", "容器", "Docker", "eco", "OOM"],
+    priority: 10,
+  },
+  {
+    key: "performance.tier.balanced",
+    viewId: "performance",
+    focusTarget: "tier:balanced",
+    title: "性能档位 · 均衡推荐（4–8G 日常主机）",
+    group: "性能调优",
+    desc: "标准精度无损召回，32MB 页缓存 + 256MB mmap + 3–6 路并发读池，速度与内存兼顾。",
+    aliases: ["均衡推荐", "均衡", "常规", "balanced"],
+    priority: 10,
+  },
+  {
+    key: "performance.tier.turbo",
+    viewId: "performance",
+    focusTarget: "tier:turbo",
+    title: "性能档位 · 高性能（16G+ 桌面机 / 大记忆库）",
+    group: "性能调优",
+    desc: "64MB 页缓存 + 最高 1GB 内存映射 + 6–12 路并行读连接池，海量记忆与多群高并发依然丝滑。",
+    aliases: ["高性能", "大内存", "大库", "多群", "turbo"],
+    priority: 10,
+  },
+  {
+    key: "performance.tier.compat",
+    viewId: "performance",
+    focusTarget: "tier:compat",
+    title: "性能档位 · 慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
+    group: "性能调优",
+    desc: "关闭 mmap、开启 FULL 严格落盘保护，并将回复前记忆等待上限放宽至 5 秒减少偶发超时。",
+    aliases: ["慢盘", "慢盘兼容", "稳妥兼容", "机械硬盘", "HDD", "NAS", "弱网", "防断电", "compat"],
+    priority: 10,
+  },
+  {
+    key: "maintenance.db_optimize",
+    viewId: "migrate",
+    focusTarget: "dbHealthCard",
+    title: "数据库体检与一键瘦身",
+    group: "快捷入口 · 维护与迁移",
+    desc: "查看主库 / WAL / 副库体积、可回收空闲页与向量精度分布；支持一键常规无损瘦身与深度整理压缩（全量 VACUUM）。",
+    aliases: ["数据库体检", "一键瘦身", "数据库瘦身", "瘦身", "体检", "压缩", "深度压缩", "释放空间", "空闲页", "VACUUM", "freelist", "db_health", "db_optimize"],
+    priority: 24,
+  },
+  {
+    key: "migrate.export",
+    viewId: "migrate",
+    focusTarget: "portableExportBtn",
+    title: "导出可移植记忆数据（JSONL）",
+    group: "快捷入口 · 维护与迁移",
+    desc: "一键导出记忆、身份、关系、时间线与 ACL 为 UTF-8 JSONL 备份文件。",
+    aliases: ["导出", "导出记忆", "备份记忆", "jsonl", "可移植数据", "export"],
+    priority: 14,
+  },
+  {
+    key: "migrate.import",
+    viewId: "migrate",
+    focusTarget: "portablePath",
+    title: "导入 JSONL 记忆数据",
+    group: "快捷入口 · 维护与迁移",
+    desc: "预览并导入允许目录内的可移植 JSONL 备份文件。",
+    aliases: ["导入", "导入记忆", "导入jsonl", "恢复备份", "import"],
+    priority: 12,
+  },
+  {
+    key: "migrate.livingmemory",
+    viewId: "migrate",
+    focusTarget: "lmPath",
+    title: "LivingMemory 旧库预览与迁移",
+    group: "快捷入口 · 维护与迁移",
+    desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
+    aliases: ["livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"],
+    priority: 14,
+  },
+  {
+    key: "migrate.maintenance",
+    viewId: "migrate",
+    focusTarget: "maintenanceBtn",
+    title: "手动运行维护检查",
+    group: "快捷入口 · 维护与迁移",
+    desc: "修复索引、刷新统计并整理数据库状态。",
+    aliases: ["运行维护", "维护检查", "修复索引", "手动维护"],
+    priority: 10,
+  },
+  {
+    key: "migrate.audit",
+    viewId: "migrate",
+    focusTarget: "auditPreviewBtn",
+    title: "可回滚记忆审计（预览 / 应用 / 回滚）",
+    group: "快捷入口 · 维护与迁移",
+    desc: "生成证据约束的审计预览，确认后应用，已应用批次支持随时回滚。",
+    aliases: ["记忆审计", "审计预览", "回滚", "audit", "rollback"],
+    priority: 10,
+  },
+  {
+    key: "migrate.clear_all",
+    viewId: "migrate",
+    focusTarget: "clearAllBtn",
+    title: "清空全部记忆（先自动备份）",
+    group: "快捷入口 · 维护与迁移",
+    desc: "清空前自动备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
+    aliases: ["清空记忆", "清空全部记忆", "重置记忆", "删库", "clear_all"],
+    priority: 8,
+  },
+  {
+    key: "acl.matrix",
+    viewId: "acl",
+    focusTarget: "aclQuery",
+    title: "跨窗口授权矩阵与单窗口策略",
+    group: "快捷入口 · 权限拓扑",
+    desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",
+    aliases: ["授权矩阵", "权限拓扑", "跨窗口权限", "窗口策略", "隔离", "acl"],
+    priority: 12,
+  },
+  {
+    key: "acl.scope",
+    viewId: "acl",
+    focusTarget: "aclScopeSave",
+    title: "私聊 / 群聊范围快捷开关",
+    group: "快捷入口 · 权限拓扑",
+    desc: "集中开关私聊与群聊的捕获、召回及参与拓扑能力，关闭不删除已有记忆。",
+    aliases: ["范围开关", "私聊开关", "群聊开关", "范围控制", "scope_control"],
+    priority: 10,
+  },
+];
+
+const PEOPLE_CONSOLE_VIEWS = [
+  { viewId: "overview", title: "总览", group: "面板视图 · 总览", desc: "记忆库、范围与联动的整体状态" },
+  { viewId: "navigate", title: "记忆导航", group: "面板视图 · 记忆库", desc: "按范围与对象快速定位记忆" },
+  { viewId: "inspect", title: "记忆检视", group: "面板视图 · 记忆库", desc: "筛选、查看与编辑每条记忆原文与证据" },
+  { viewId: "core", title: "核心记忆", group: "面板视图 · 记忆库", desc: "新建、编辑与提炼常驻核心记忆块" },
+  { viewId: "botlife", title: "Bot 日程与相册", group: "面板视图 · 记忆库", desc: "查看她的日程片段与个人相册" },
+  { viewId: "microscope", title: "记忆显微镜", group: "面板视图 · 洞察", desc: "输入问句测试记忆召回排序与命中细节" },
+  { viewId: "synergy", title: "互动协同", group: "面板视图 · 洞察", desc: "查看各模块之间的记忆协同状态" },
+  { viewId: "companion", title: "陪伴插件联动", group: "面板视图 · 联动", desc: "查看与「我会永远陪着你」的桥接联动状态" },
+  { viewId: "external", title: "外部接口记忆", group: "面板视图 · 联动", desc: "浏览其他插件写入的外部记忆记录" },
+  { viewId: "chatimport", title: "历史聊天导入", group: "面板视图 · 导入", desc: "从 QQ 历史记录或聊天文件整理导入长期记忆" },
+  { viewId: "migrate", title: "维护与迁移", group: "面板视图 · 导入", desc: "数据库体检瘦身、功能预设、导入导出与 LivingMemory 迁移" },
+  { viewId: "queue", title: "总结队列", group: "面板视图 · 导入", desc: "查看待整理的对话摘要批次队列" },
+  { viewId: "quarantine", title: "待修复批次", group: "面板视图 · 导入", desc: "复核被隔离或待审核的记忆批次" },
+  { viewId: "processed", title: "已处理批次", group: "面板视图 · 导入", desc: "回看历史已完成的记忆总结批次" },
+  { viewId: "config", title: "模块配置", group: "面板视图 · 设置", desc: "按模块调整全部插件配置项，保存后立即生效" },
+  { viewId: "performance", title: "性能调优", group: "面板视图 · 设置", desc: "按机器配置选择 5 档统一性能策略，或展开微调 12 项底层参数" },
+  { viewId: "acl", title: "权限拓扑", group: "面板视图 · 设置", desc: "可视化配置跨窗口读写授权与范围开关" },
+];
+
+const configSearch = {
+  open: false,
+  query: "",
+  selectedIndex: 0,
+  loading: false,
+  error: "",
+  schema: null,
+  schemaRef: null,
+  peopleRef: null,
+  moduleCount: 0,
+  fieldCount: 0,
+  catalog: [],
+  index: null,
+  hits: [],
+  composing: false,
+  debounceTimer: 0,
+  renderPending: false,
+  closeTimer: 0,
+  lastPointerX: null,
+  lastPointerY: null,
+  lastKeyboardNavAt: 0,
+  lastFocus: null,
+  fetchPromise: null,
+};
+
+function isPeopleMacPlatform() {
+  try {
+    const p = (typeof navigator !== "undefined" && navigator && (navigator.platform || navigator.userAgent)) || "";
+    return /mac|iphone|ipad|ipod/i.test(p);
+  } catch (_) {
+    return false;
+  }
+}
+
+function peopleShortcutText() {
+  return isPeopleMacPlatform() ? "⌘ K" : "Ctrl K";
+}
+
+function isPeopleEditableTarget(target) {
+  if (!target || typeof target !== "object") return false;
+  const tag = String(target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return false;
+}
+
+function isPeopleImeEvent(event, composingFlag) {
+  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+}
+
+function prefersReducedMotionPeople() {
+  try {
+    return Boolean(typeof window !== "undefined" && window && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+function peopleModuleLabel(id, modSchema) {
+  if (PEOPLE_MODULE_LABELS[id]) return PEOPLE_MODULE_LABELS[id];
+  const desc = String((modSchema && modSchema.description) || "").trim();
+  return desc || String(id || "");
+}
+
+function buildPeopleConfigCatalog(schemaData) {
+  const schema = (schemaData && schemaData.schema) || {};
+  const moduleIds = Object.keys(schema);
+  const catalog = [];
+  let fieldCount = 0;
+
+  for (let m = 0; m < moduleIds.length; m += 1) {
+    const moduleId = moduleIds[m];
+    const modSchema = schema[moduleId] || {};
+    const modLabel = peopleModuleLabel(moduleId, modSchema);
+    const modSub = String(modSchema.hint || modSchema.description || "").trim();
+    const items = modSchema.items || {};
+    const fieldKeys = Object.keys(items);
+
+    catalog.push({
+      kind: "module",
+      moduleId,
+      moduleLabel: modLabel,
+      fieldKey: "",
+      title: modLabel,
+      group: "模块配置",
+      desc: modSub && modSub !== modLabel ? modSub : `包含 ${fieldKeys.length} 个配置项`,
+      key: moduleId,
+      aliases: [moduleId, modSchema.description || ""].filter(Boolean),
+      fieldCount: fieldKeys.length,
+      priority: 22,
+    });
+
+    for (let f = 0; f < fieldKeys.length; f += 1) {
+      const fieldKey = fieldKeys[f];
+      const item = items[fieldKey] || {};
+      fieldCount += 1;
+      const fullKey = `${moduleId}.${fieldKey}`;
+      const title = String(item.description || "").trim() || fieldKey;
+      const hint = String(item.hint || "").trim();
+      const perfAliases = PEOPLE_PERF_PARAM_ALIASES[fullKey] || null;
+      const aliases = [moduleId, fieldKey, fullKey];
+      const opts = Array.isArray(item.options) ? item.options : Array.isArray(item.enum) ? item.enum : [];
+      opts.forEach((o) => aliases.push(String(o)));
+      if (perfAliases) perfAliases.forEach((a) => aliases.push(a));
+
+      catalog.push({
+        kind: "field",
+        moduleId,
+        moduleLabel: modLabel,
+        fieldKey,
+        perfParamKey: perfAliases ? fullKey : "",
+        title,
+        group: perfAliases ? "性能调优 · 高级微调" : modLabel,
+        desc: hint,
+        key: fullKey,
+        aliases,
+        priority: perfAliases ? 16 : 6,
+      });
+    }
+  }
+
+  PEOPLE_STATIC_SHORTCUTS.forEach((sc) => {
+    catalog.push({
+      kind: "action",
+      viewId: sc.viewId,
+      focusTarget: sc.focusTarget || "",
+      moduleId: "",
+      moduleLabel: sc.group,
+      fieldKey: "",
+      title: sc.title,
+      group: sc.group,
+      desc: sc.desc,
+      key: sc.key,
+      aliases: sc.aliases || [],
+      priority: sc.priority || 10,
+    });
+  });
+
+  PEOPLE_CONSOLE_VIEWS.forEach((vw) => {
+    catalog.push({
+      kind: "view",
+      viewId: vw.viewId,
+      focusTarget: "",
+      moduleId: "",
+      moduleLabel: vw.group,
+      fieldKey: "",
+      title: vw.title,
+      group: vw.group,
+      desc: vw.desc,
+      key: vw.viewId,
+      aliases: [vw.group, vw.viewId],
+      priority: -4,
+    });
+  });
+
+  if (Array.isArray(state.allItems) && state.allItems.length) {
+    state.allItems.forEach((person) => {
+      const spansRows =
+        (Array.isArray(person.platforms) ? person.platforms.length : 0) > 1 ||
+        (Array.isArray(person.bot_ids) ? person.bot_ids.length : 0) > 1;
+      catalog.push({
+        kind: "person",
+        userId: person.user_id,
+        platform: spansRows ? "" : person.platform || "",
+        botId: spansRows ? "" : person.bot_id || "",
+        title: person.display_name || person.user_id,
+        group: "她记得的人",
+        desc: [person.address ? `叫她「${person.address}」` : "", person.relation_label || "", person.relation_note || ""].filter(Boolean).join(" · "),
+        key: `person.${person.user_id}`,
+        aliases: [person.address, person.relation_label, person.relation_note, person.user_id, ...(Array.isArray(person.aliases) ? person.aliases : [])].filter(Boolean),
+        priority: -6,
+      });
+    });
+  }
+
+  return { catalog, moduleCount: moduleIds.length, fieldCount };
+}
+
+function ensurePeopleConfigIndex() {
+  const schemaMarker = configSearch.schema && configSearch.schema.schema ? configSearch.schema : "__static_only__";
+  const peopleMarker = state.allItems;
+  if (configSearch.schemaRef === schemaMarker && configSearch.peopleRef === peopleMarker && configSearch.index) {
+    return configSearch.index;
+  }
+  const built = buildPeopleConfigCatalog(configSearch.schema || { schema: {} });
+  configSearch.schemaRef = schemaMarker;
+  configSearch.peopleRef = peopleMarker;
+  configSearch.catalog = built.catalog;
+  configSearch.moduleCount = built.moduleCount;
+  configSearch.fieldCount = built.fieldCount;
+  const engine = getSearchEngine();
+  if (engine && typeof engine.prepare === "function") {
+    configSearch.index = engine.prepare(built.catalog, {
+      getTitle: (it) => it.title,
+      getDesc: (it) => it.desc,
+      getKey: (it) => it.key,
+      getGroup: (it) => it.group,
+      getAliases: (it) => it.aliases,
+      getPriority: (it) => it.priority,
+    });
+  } else {
+    configSearch.index = { fallback: true, items: built.catalog };
+  }
+  return configSearch.index;
+}
+
+function runPeopleConfigSearch(rawQuery) {
+  const query = String(rawQuery || "").trim();
+  const index = ensurePeopleConfigIndex();
+  if (!query || !index) return [];
+  const engine = getSearchEngine();
+  if (engine && typeof engine.search === "function" && !index.fallback) {
+    return engine.search(index, query, { limit: 36 });
+  }
+  const lower = query.toLowerCase();
+  return (index.items || [])
+    .filter((it) => [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase().includes(lower))
+    .slice(0, 36)
+    .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
+}
+
+function highlightPeopleSearchText(text, matchedTerms) {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.highlight === "function") {
+    return engine.highlight(text, matchedTerms, { markClass: "cfg-search-mark" });
+  }
+  return esc(text);
+}
+
+async function ensurePeopleConfigSchemaLoaded() {
+  if (configSearch.schema && configSearch.schema.schema) return configSearch.schema;
+  if (!configSearch.fetchPromise) {
+    configSearch.loading = true;
+    configSearch.error = "";
+    renderPeopleConfigSearchResults();
+    configSearch.fetchPromise = request("GET", "config/schema")
+      .then((result) => {
+        configSearch.schema = result;
+        configSearch.error = "";
+        return result;
+      })
+      .catch((error) => {
+        configSearch.error = (error && error.message) || "配置索引加载失败";
+        return null;
+      })
+      .finally(() => {
+        configSearch.loading = false;
+        configSearch.fetchPromise = null;
+        if (configSearch.open) renderPeopleConfigSearchResults();
+      });
+  }
+  return configSearch.fetchPromise;
+}
+
+function schedulePeopleConfigRender(delayMs) {
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = true;
+  const ms = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 90;
+  if (ms === 0) {
+    configSearch.renderPending = false;
+    renderPeopleConfigSearchResults();
+    return;
+  }
+  configSearch.debounceTimer = setTimeout(() => {
+    configSearch.debounceTimer = 0;
+    configSearch.renderPending = false;
+    if (configSearch.open) renderPeopleConfigSearchResults();
+  }, ms);
+}
+
+function flushPeopleConfigRender() {
+  if (!configSearch.renderPending && !configSearch.debounceTimer) return;
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = false;
+  renderPeopleConfigSearchResults();
+}
+
+function ensurePeopleConfigSearchModal() {
+  if (typeof document === "undefined" || !document || typeof document.createElement !== "function" || !document.body) {
+    return null;
+  }
+  let modal = el("peopleConfigSearchModal");
+  if (modal) return modal;
+  modal = document.createElement("div");
+  modal.id = "peopleConfigSearchModal";
+  modal.className = "cfg-search-overlay";
+  modal.hidden = true;
+  modal.innerHTML =
+    '<div class="cfg-search-dialog" role="dialog" aria-modal="true" aria-labelledby="peopleCfgSearchTitle">' +
+      '<div class="cfg-search-head">' +
+        '<span class="cfg-search-icon" aria-hidden="true">' +
+          '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+            '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
+          "</svg>" +
+        "</span>" +
+        '<input id="peopleConfigSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="peopleConfigSearchBody" placeholder="搜索全部配置项、性能调优、面板视图或人物（如 向量精度 / xljd / 一键瘦身）" autocomplete="off" spellcheck="false" aria-label="全局配置与视图搜索" />' +
+        '<button type="button" class="cfg-search-clear" id="peopleConfigSearchClear" aria-label="清空搜索" hidden>×</button>' +
+        '<span class="cfg-search-count" id="peopleConfigSearchCount"></span>' +
+        '<button type="button" class="cfg-search-esc" id="peopleConfigSearchClose" aria-label="关闭搜索">Esc</button>' +
+      "</div>" +
+      '<span id="peopleCfgSearchTitle" class="sr-only">全局配置与视图搜索</span>' +
+      '<div class="cfg-search-body" id="peopleConfigSearchBody" role="listbox" aria-label="配置搜索结果"></div>' +
+      '<div class="cfg-search-foot">' +
+        '<span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>' +
+        '<span><kbd>Enter</kbd> 直达控制台对应项</span>' +
+        '<span><kbd>Esc</kbd> 关闭</span>' +
+        '<span class="cfg-search-foot-right">支持同义词 · 拼音首字母 · 错字容错</span>' +
+      "</div>" +
+    "</div>";
+
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) {
+      closePeopleConfigSearch();
+      return;
+    }
+    const chip = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-chip]") : null;
+    if (chip) {
+      const input = el("peopleConfigSearchInput");
+      if (input) {
+        input.value = chip.dataset.searchChip || "";
+        configSearch.query = input.value;
+        configSearch.selectedIndex = 0;
+        schedulePeopleConfigRender(0);
+        input.focus();
+      }
+      return;
+    }
+    const retry = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-retry]") : null;
+    if (retry) {
+      ensurePeopleConfigSchemaLoaded();
+      return;
+    }
+    const row = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-hit]") : null;
+    if (row) {
+      const idx = Number(row.dataset.searchHit);
+      if (Number.isFinite(idx) && configSearch.hits[idx]) {
+        activatePeopleConfigSearchHit(configSearch.hits[idx]);
+      }
+      return;
+    }
+    const modBtn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-module]") : null;
+    if (modBtn) {
+      activatePeopleConfigSearchHit({ item: { kind: "module", moduleId: modBtn.dataset.searchModule } });
+    }
+  });
+
+  modal.addEventListener("mousemove", (event) => {
+    const cx = Number(event.clientX);
+    const cy = Number(event.clientY);
+    if (Number.isFinite(cx) && Number.isFinite(cy) && cx === configSearch.lastPointerX && cy === configSearch.lastPointerY) {
+      return;
+    }
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      configSearch.lastPointerX = cx;
+      configSearch.lastPointerY = cy;
+    }
+    if (Date.now() - configSearch.lastKeyboardNavAt < 180) return;
+    const row = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-hit]") : null;
+    if (!row) return;
+    const idx = Number(row.dataset.searchHit);
+    if (Number.isFinite(idx) && idx !== configSearch.selectedIndex) {
+      configSearch.selectedIndex = idx;
+      syncPeopleConfigSearchSelection(modal, false);
+    }
+  });
+
+  document.body.appendChild(modal);
+
+  const input = el("peopleConfigSearchInput");
+  const clearBtn = el("peopleConfigSearchClear");
+  const closeBtn = el("peopleConfigSearchClose");
+
+  if (input) {
+    input.addEventListener("compositionstart", () => {
+      configSearch.composing = true;
+      clearTimeout(configSearch.debounceTimer);
+      configSearch.debounceTimer = 0;
+    });
+    input.addEventListener("compositionend", () => {
+      configSearch.composing = false;
+      configSearch.query = input.value;
+      configSearch.selectedIndex = 0;
+      schedulePeopleConfigRender(0);
+    });
+    input.addEventListener("input", (event) => {
+      configSearch.query = input.value;
+      configSearch.selectedIndex = 0;
+      if (clearBtn) clearBtn.hidden = !input.value;
+      if (isPeopleImeEvent(event, configSearch.composing)) return;
+      schedulePeopleConfigRender(90);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (isPeopleImeEvent(event, configSearch.composing)) return;
+      const key = String(event.key || "");
+      if (key === "ArrowDown") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = (configSearch.selectedIndex + 1) % configSearch.hits.length;
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "ArrowUp") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = (configSearch.selectedIndex - 1 + configSearch.hits.length) % configSearch.hits.length;
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "PageDown") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = Math.min(configSearch.hits.length - 1, configSearch.selectedIndex + 5);
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "PageUp") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = Math.max(0, configSearch.selectedIndex - 5);
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "Enter") {
+        flushPeopleConfigRender();
+        const hit = configSearch.hits[configSearch.selectedIndex];
+        if (hit) {
+          event.preventDefault();
+          if (typeof event.stopPropagation === "function") event.stopPropagation();
+          activatePeopleConfigSearchHit(hit);
+        }
+      } else if (key === "Escape") {
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+        closePeopleConfigSearch();
+      }
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      if (input) input.value = "";
+      configSearch.query = "";
+      configSearch.selectedIndex = 0;
+      schedulePeopleConfigRender(0);
+      if (input) input.focus();
+    });
+  }
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => closePeopleConfigSearch());
+  }
+  return modal;
+}
+
+function syncPeopleConfigSearchSelection(modal, shouldScroll) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return;
+  const rows = modal.querySelectorAll("[data-search-hit]");
+  const input = el("peopleConfigSearchInput");
+  let activeId = "";
+  rows.forEach((row, idx) => {
+    const active = idx === configSearch.selectedIndex;
+    if (row.classList) row.classList.toggle("is-selected", active);
+    if (typeof row.setAttribute === "function") row.setAttribute("aria-selected", active ? "true" : "false");
+    if (active) {
+      activeId = row.id || `peopleCfgOpt-${idx}`;
+      if (shouldScroll && typeof row.scrollIntoView === "function") {
+        try { row.scrollIntoView({ block: "nearest" }); } catch (_) {}
+      }
+    }
+  });
+  if (input && typeof input.setAttribute === "function") {
+    if (activeId) input.setAttribute("aria-activedescendant", activeId);
+    else if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+  }
+}
+
+function renderPeopleConfigSearchResults() {
+  const modal = el("peopleConfigSearchModal");
+  if (!modal) return;
+  const body = el("peopleConfigSearchBody");
+  const countEl = el("peopleConfigSearchCount");
+  const clearBtn = el("peopleConfigSearchClear");
+  const input = el("peopleConfigSearchInput");
+  if (!body) return;
+  const query = String(configSearch.query || "").trim();
+  if (clearBtn) clearBtn.hidden = !configSearch.query;
+
+  ensurePeopleConfigIndex();
+  const hasSchema = Boolean(configSearch.schema && configSearch.schema.schema);
+  const statusBanner =
+    !hasSchema && configSearch.loading
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在载入全部模块配置项… 快捷入口、面板视图与人物已可搜索</span></div>'
+      : !hasSchema && configSearch.error
+      ? `<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（${esc(configSearch.error)}），仍可搜索快捷入口与视图</span><button type="button" class="cfg-search-retry" data-search-retry>重试</button></div>`
+      : "";
+
+  if (!query) {
+    configSearch.hits = [];
+    if (input && typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+    if (countEl) {
+      countEl.textContent = hasSchema
+        ? `${configSearch.moduleCount} 模块 · ${configSearch.fieldCount} 项`
+        : configSearch.loading
+        ? "快捷入口可用 · 索引中…"
+        : `快捷入口 · ${configSearch.catalog.length} 项`;
+    }
+    const chipsHtml = PEOPLE_QUICK_CHIPS
+      .map((label) => `<button type="button" class="cfg-search-chip" data-search-chip="${esc(label)}">${esc(label)}</button>`)
+      .join("");
+    const schema = (configSearch.schema && configSearch.schema.schema) || {};
+    const featuredIds = [
+      "retrieval_advanced",
+      "conversation_memory_advanced",
+      "memory_humanization",
+      "persona_memory",
+      "appearance",
+      "memory_summary",
+      "identity",
+      "livingmemory_migration",
+    ].filter((id) => Object.prototype.hasOwnProperty.call(schema, id));
+    const modGrid = featuredIds
+      .map((id) => {
+        const mod = schema[id] || {};
+        const count = Object.keys(mod.items || {}).length;
+        const sub = String(mod.hint || mod.description || "点击直达该模块配置").trim();
+        return `<button type="button" class="cfg-search-modcard" data-search-module="${esc(id)}"><b>${esc(peopleModuleLabel(id, mod))}</b><em>${count} 项</em><span>${esc(sub.length > 34 ? sub.slice(0, 34) + "…" : sub)}</span></button>`;
+      })
+      .join("");
+    body.innerHTML =
+      statusBanner +
+      '<div class="cfg-search-welcome">' +
+        '<div class="cfg-search-sec-label">快捷直达</div>' +
+        `<div class="cfg-search-chips">${chipsHtml}</div>` +
+        (modGrid ? `<div class="cfg-search-sec-label" style="margin-top:14px">常用配置模块</div><div class="cfg-search-modgrid">${modGrid}</div>` : "") +
+      "</div>";
+    return;
+  }
+
+  const hits = runPeopleConfigSearch(query);
+  configSearch.hits = hits;
+  if (configSearch.selectedIndex >= hits.length) configSearch.selectedIndex = 0;
+  if (countEl) countEl.textContent = `命中 ${hits.length} 项`;
+
+  if (!hits.length) {
+    if (input && typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+    const chipsHtml = PEOPLE_QUICK_CHIPS.slice(0, 5)
+      .map((label) => `<button type="button" class="cfg-search-chip" data-search-chip="${esc(label)}">${esc(label)}</button>`)
+      .join("");
+    body.innerHTML =
+      statusBanner +
+      '<div class="cfg-search-empty">' +
+        `<b>未找到与「${esc(query)}」匹配的设置或人物</b>` +
+        "<span>可以尝试中文简称、同义词（如 省内存 / 跨群 / 一键瘦身）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
+        `<div class="cfg-search-chips" style="justify-content:center;margin-top:10px">${chipsHtml}</div>` +
+      "</div>";
+    return;
+  }
+
+  body.innerHTML =
+    statusBanner +
+    hits
+      .map((hit, idx) => {
+        const it = hit.item;
+        const selected = idx === configSearch.selectedIndex;
+        const tags = [];
+        if (hit.matchKind === "alias" && hit.reason) {
+          tags.push(`<span class="cfg-search-tag is-alias">${esc(hit.reason)}</span>`);
+        } else if (hit.matchKind === "pinyin") {
+          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+        } else if (hit.matchKind === "fuzzy") {
+          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+        }
+        if (it.perfParamKey) {
+          tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+        } else if (it.kind === "person") {
+          tags.push('<span class="cfg-search-tag">人物</span>');
+        } else if (it.kind === "module") {
+          tags.push(`<span class="cfg-search-tag">模块 · ${esc(it.fieldCount)} 项</span>`);
+        } else if (it.kind === "action") {
+          tags.push('<span class="cfg-search-tag">直达</span>');
+        } else if (it.kind === "view") {
+          tags.push('<span class="cfg-search-tag">视图</span>');
+        }
+        const crumb =
+          `<span class="cfg-search-mod">${highlightPeopleSearchText(it.kind === "field" ? it.moduleLabel : it.group, hit.matchedTerms)}</span>` +
+          '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+          `<strong class="cfg-search-title">${highlightPeopleSearchText(it.title, hit.matchedTerms)}</strong>`;
+        return (
+          `<button type="button" id="peopleCfgOpt-${idx}" class="cfg-search-item${selected ? " is-selected" : ""}" role="option" aria-selected="${selected ? "true" : "false"}" data-search-hit="${idx}">` +
+          `<div class="cfg-search-row-top"><div class="cfg-search-crumb">${crumb}</div>${tags.length ? `<div class="cfg-search-tags">${tags.join("")}</div>` : ""}</div>` +
+          (it.desc ? `<div class="cfg-search-desc">${highlightPeopleSearchText(it.desc, hit.matchedTerms)}</div>` : "") +
+          `<div class="cfg-search-key">${highlightPeopleSearchText(it.key, hit.matchedTerms)}</div>` +
+          "</button>"
+        );
+      })
+      .join("");
+
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-activedescendant", `peopleCfgOpt-${configSearch.selectedIndex}`);
+  }
+}
+
+function openPeopleConfigSearch(initialQuery) {
+  const modal = ensurePeopleConfigSearchModal();
+  if (!modal) return;
+  clearTimeout(configSearch.closeTimer);
+  configSearch.closeTimer = 0;
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = false;
+  configSearch.composing = false;
+  configSearch.lastPointerX = null;
+  configSearch.lastPointerY = null;
+  configSearch.lastKeyboardNavAt = 0;
+  if (!configSearch.open && typeof document !== "undefined") {
+    configSearch.lastFocus = document.activeElement;
+  }
+  configSearch.open = true;
+  modal.hidden = false;
+  if (prefersReducedMotionPeople()) {
+    if (modal.classList) modal.classList.add("is-open");
+  } else {
+    void modal.offsetWidth;
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => { if (configSearch.open && modal.classList) modal.classList.add("is-open"); });
+    } else if (modal.classList) {
+      modal.classList.add("is-open");
+    }
+  }
+  const input = el("peopleConfigSearchInput");
+  if (typeof initialQuery === "string") {
+    configSearch.query = initialQuery;
+    if (input) input.value = initialQuery;
+  } else if (input) {
+    input.value = configSearch.query;
+  }
+  if (input && typeof input.setAttribute === "function") input.setAttribute("aria-expanded", "true");
+  configSearch.selectedIndex = 0;
+  renderPeopleConfigSearchResults();
+  if (!configSearch.schema || !configSearch.schema.schema) {
+    ensurePeopleConfigSchemaLoaded();
+  }
+  if (input && typeof input.focus === "function") {
+    input.focus();
+    if (input.value && typeof input.select === "function") input.select();
+  }
+}
+
+function closePeopleConfigSearch(options) {
+  const modal = el("peopleConfigSearchModal");
+  if (!modal || !configSearch.open) return;
+  configSearch.open = false;
+  configSearch.composing = false;
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = false;
+  clearTimeout(configSearch.closeTimer);
+  configSearch.closeTimer = 0;
+  if (modal.classList) modal.classList.remove("is-open");
+  const input = el("peopleConfigSearchInput");
+  if (input && typeof input.setAttribute === "function") input.setAttribute("aria-expanded", "false");
+  if (prefersReducedMotionPeople() || (options && options.immediate)) {
+    modal.hidden = true;
+  } else {
+    configSearch.closeTimer = setTimeout(() => {
+      configSearch.closeTimer = 0;
+      if (!configSearch.open) modal.hidden = true;
+    }, 180);
+  }
+  if (!options || options.restoreFocus !== false) {
+    const prev = configSearch.lastFocus;
+    configSearch.lastFocus = null;
+    if (prev && typeof prev.focus === "function" && (typeof document.contains !== "function" || document.contains(prev))) {
+      try { prev.focus({ preventScroll: true }); } catch (_) { prev.focus(); }
+    }
+  } else {
+    configSearch.lastFocus = null;
+  }
+}
+
+function resolvePeopleConfigHitHref(item) {
+  if (!item || typeof item !== "object") return "";
+  if (item.perfParamKey) {
+    return consoleTargetHref({ view: "performance", focus: `param:${item.perfParamKey}` });
+  }
+  if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    return consoleTargetHref({ view: item.viewId, focus: item.focusTarget || "" });
+  }
+  if (item.moduleId) {
+    return consoleTargetHref({ view: "config", module: item.moduleId, field: item.fieldKey || "" });
+  }
+  return "";
+}
+
+function activatePeopleConfigSearchHit(hit) {
+  const item = hit && hit.item;
+  if (!item) return;
+  closePeopleConfigSearch({ restoreFocus: false, immediate: true });
+  if (item.kind === "person" && item.userId) {
+    openPerson(item.userId, item.platform || "", item.botId || "");
+    return;
+  }
+  const href = resolvePeopleConfigHitHref(item);
+  if (!href) return;
+  if (typeof location !== "undefined" && location) {
+    if (typeof location.assign === "function") location.assign(href);
+    else location.href = href;
+  }
+}
+
+const configSearchBtn = el("configSearchBtn");
+const configSearchKbd = el("configSearchKbd");
+if (configSearchKbd) {
+  configSearchKbd.textContent = peopleShortcutText();
+}
+if (configSearchBtn && typeof configSearchBtn.addEventListener === "function") {
+  configSearchBtn.addEventListener("click", () => openPeopleConfigSearch());
+}
+
+sortSelect.addEventListener("change", () => { state.sort = sortSelect.value; state.allItems = []; state.personIndex = null; load(); });
+botFilter.addEventListener("change", () => { state.botId = botFilter.value; state.allItems = []; state.personIndex = null; load(); });
 el("refresh").addEventListener("click", () => {
+  state.allItems = [];
+  state.personIndex = null;
   load();
   loadRecoveryStatus();
 });
@@ -847,7 +1941,47 @@ document.addEventListener("click", (event) => {
 el("close").addEventListener("click", closeDrawer);
 scrim.addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !el("personConfirm").open) closeDrawer();
+  const key = String((event && event.key) || "");
+  if ((event && (event.ctrlKey || event.metaKey)) && !event.altKey && key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    if (configSearch.open) {
+      const input = el("peopleConfigSearchInput");
+      if (input && typeof input.focus === "function") {
+        input.focus();
+        if (typeof input.select === "function") input.select();
+      }
+    } else {
+      openPeopleConfigSearch();
+    }
+    return;
+  }
+  if (key === "Escape" && configSearch.open) {
+    if (isPeopleImeEvent(event, configSearch.composing)) return;
+    event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+    closePeopleConfigSearch();
+    return;
+  }
+  if (
+    key === "/" &&
+    !isPeopleImeEvent(event, false) &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !configSearch.open &&
+    drawer.hidden &&
+    !(el("personConfirm") && el("personConfirm").open) &&
+    !isPeopleEditableTarget(event.target)
+  ) {
+    event.preventDefault();
+    openPeopleConfigSearch();
+    return;
+  }
+  if (key === "Escape" && !isPeopleImeEvent(event, false) && !(el("personConfirm") && el("personConfirm").open)) {
+    closeDrawer();
+  }
 });
 
 applyTheme(state.theme, { persist: false });

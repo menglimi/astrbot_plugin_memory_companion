@@ -726,11 +726,12 @@ function peopleHref() {
   try {
     if (typeof URLSearchParams === "function") {
       const params = new URLSearchParams(search);
+      ["view", "module", "field", "focus"].forEach((k) => params.delete(k));
       if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
         params.set("theme", state.theme);
-        const serialized = params.toString();
-        return "./people.html" + (serialized ? "?" + serialized : "");
       }
+      const serialized = params.toString();
+      return "./people.html" + (serialized ? "?" + serialized : "");
     }
   } catch (error) { /* 忽略非法查询串 */ }
   return "./people.html" + search;
@@ -4915,6 +4916,21 @@ const CONFIG_SEARCH_QUICK_CHIPS = [
   "旧版记忆迁移",
 ];
 
+const PERFORMANCE_TUNING_PARAM_ALIASES = {
+  "performance.sqlite_cache_size_mb": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"],
+  "performance.sqlite_mmap_size_mb": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿"],
+  "performance.sqlite_read_pool_size": ["连接池", "读连接池", "并发读", "read_pool", "多群卡顿"],
+  "performance.sqlite_synchronous": ["落盘", "同步策略", "synchronous", "机械硬盘", "防断电", "写盘"],
+  "retrieval_advanced.vector_precision": ["向量精度", "半精度", "float16", "float32", "省内存", "瘦身"],
+  "retrieval_advanced.vector_snapshot_cache_mb": ["向量缓存", "快照缓存", "vector_snapshot_cache_mb", "省内存", "大内存"],
+  "retrieval_advanced.startup_vector_warmup_enabled": ["启动预热", "向量预热", "冷启动", "开机卡顿"],
+  "retrieval_advanced.embedding_background_concurrency": ["向量并发", "补索引并发", "限流"],
+  "memory_injection.hook_request_budget_seconds": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆"],
+  "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
+  "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
+  "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
+};
+
 const CONFIG_SEARCH_SHORTCUTS = [
   {
     key: "performance.tuning",
@@ -5025,6 +5041,128 @@ const CONFIG_SEARCH_SHORTCUTS = [
     ],
     priority: 24,
   },
+  {
+    key: "migrate.export",
+    viewId: "migrate",
+    focusTarget: "portableExportBtn",
+    title: "导出可移植记忆数据（JSONL）",
+    group: "快捷入口 · 维护与迁移",
+    desc: "一键导出记忆、身份、关系、时间线与 ACL 为 UTF-8 JSONL 备份文件。",
+    aliases: ["导出", "导出记忆", "备份记忆", "jsonl", "可移植数据", "export"],
+    priority: 14,
+  },
+  {
+    key: "migrate.import",
+    viewId: "migrate",
+    focusTarget: "portablePath",
+    title: "导入 JSONL 记忆数据",
+    group: "快捷入口 · 维护与迁移",
+    desc: "预览并导入允许目录内的可移植 JSONL 备份文件。",
+    aliases: ["导入", "导入记忆", "导入jsonl", "恢复备份", "import"],
+    priority: 12,
+  },
+  {
+    key: "migrate.livingmemory",
+    viewId: "migrate",
+    focusTarget: "lmPath",
+    title: "LivingMemory 旧库预览与迁移",
+    group: "快捷入口 · 维护与迁移",
+    desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
+    aliases: ["livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"],
+    priority: 14,
+  },
+  {
+    key: "migrate.maintenance",
+    viewId: "migrate",
+    focusTarget: "maintenanceBtn",
+    title: "手动运行维护检查",
+    group: "快捷入口 · 维护与迁移",
+    desc: "修复索引、刷新统计并整理数据库状态。",
+    aliases: ["运行维护", "维护检查", "修复索引", "手动维护"],
+    priority: 10,
+  },
+  {
+    key: "migrate.audit",
+    viewId: "migrate",
+    focusTarget: "auditPreviewBtn",
+    title: "可回滚记忆审计（预览 / 应用 / 回滚）",
+    group: "快捷入口 · 维护与迁移",
+    desc: "生成证据约束的审计预览，确认后应用，已应用批次支持随时回滚。",
+    aliases: ["记忆审计", "审计预览", "回滚", "audit", "rollback"],
+    priority: 10,
+  },
+  {
+    key: "migrate.clear_all",
+    viewId: "migrate",
+    focusTarget: "clearAllBtn",
+    title: "清空全部记忆（先自动备份）",
+    group: "快捷入口 · 维护与迁移",
+    desc: "清空前自动备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
+    aliases: ["清空记忆", "清空全部记忆", "重置记忆", "删库", "clear_all"],
+    priority: 8,
+  },
+  {
+    key: "acl.matrix",
+    viewId: "acl",
+    focusTarget: "aclQuery",
+    title: "跨窗口授权矩阵与单窗口策略",
+    group: "快捷入口 · 权限拓扑",
+    desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",
+    aliases: ["授权矩阵", "权限拓扑", "跨窗口权限", "窗口策略", "隔离", "acl"],
+    priority: 12,
+  },
+  {
+    key: "acl.scope",
+    viewId: "acl",
+    focusTarget: "aclScopeSave",
+    title: "私聊 / 群聊范围快捷开关",
+    group: "快捷入口 · 权限拓扑",
+    desc: "集中开关私聊与群聊的捕获、召回及参与拓扑能力，关闭不删除已有记忆。",
+    aliases: ["范围开关", "私聊开关", "群聊开关", "范围控制", "scope_control"],
+    priority: 10,
+  },
+  {
+    key: "chatimport.start",
+    viewId: "chatimport",
+    focusTarget: "",
+    title: "历史聊天记录导入（QQ / 文件）",
+    group: "快捷入口 · 导入",
+    desc: "从 QQ 历史记录或本地聊天记录文件导入并自动整理为长期记忆。",
+    aliases: ["qq导入", "导入聊天", "聊天记录", "文件导入", "chatimport"],
+    priority: 10,
+  },
+  {
+    key: "microscope.test",
+    viewId: "microscope",
+    focusTarget: "",
+    title: "召回显微镜（召回测试）",
+    group: "快捷入口 · 洞察",
+    desc: "输入模拟问句，实时查看各通道召回打分、精排结果与最终注入上下文。",
+    aliases: ["召回测试", "召回显微镜", "显微镜", "调试召回", "microscope"],
+    priority: 10,
+  },
+  {
+    key: "core.manage",
+    viewId: "core",
+    focusTarget: "",
+    title: "核心记忆（新建 / 提炼）",
+    group: "快捷入口 · 记忆库",
+    desc: "新建、编辑或一键提炼常驻核心记忆块（规则、边界、偏好与稳定事实）。",
+    aliases: ["新建核心记忆", "提炼核心记忆", "常驻记忆", "core_memory"],
+    priority: 10,
+  },
+  {
+    key: "people.panel",
+    kind: "page",
+    href: "./people.html",
+    viewId: "",
+    focusTarget: "",
+    title: "她记得的人（人物面板）",
+    group: "快捷入口 · 页面",
+    desc: "返回默认人物首页，浏览每位联系人分量、称呼、关系与刻骨记忆。",
+    aliases: ["人物面板", "返回首页", "人物页", "people"],
+    priority: -2,
+  },
 ];
 
 function isMacPlatform() {
@@ -5106,7 +5244,9 @@ function buildConfigSearchCatalog(data) {
       const opts = fieldOptions(item) || [];
       const optLabelMap = CONFIG_OPTION_LABELS[moduleId + "." + fieldKey] || null;
       const choiceMap = CONFIG_CHOICE_CARDS[moduleId + "." + fieldKey] || null;
-      const aliases = [moduleId, fieldKey, moduleId + "." + fieldKey];
+      const fullKey = moduleId + "." + fieldKey;
+      const perfAliases = PERFORMANCE_TUNING_PARAM_ALIASES[fullKey] || null;
+      const aliases = [moduleId, fieldKey, fullKey];
       for (let o = 0; o < opts.length; o += 1) {
         const optStr = String(opts[o]);
         aliases.push(optStr);
@@ -5117,30 +5257,35 @@ function buildConfigSearchCatalog(data) {
           if (choiceMap[optStr].desc) aliases.push(choiceMap[optStr].desc);
         }
       }
+      if (perfAliases) {
+        for (let p = 0; p < perfAliases.length; p += 1) aliases.push(perfAliases[p]);
+      }
 
       catalog.push({
         kind: "field",
         moduleId,
         moduleLabel: modLabel,
         fieldKey,
+        perfParamKey: perfAliases ? fullKey : "",
         title,
         group: modLabel,
         desc: hint,
-        key: moduleId + "." + fieldKey,
+        key: fullKey,
         aliases,
         isAdvanced,
         locked,
-        priority: isAdvanced ? 0 : 12,
+        priority: perfAliases ? 14 : isAdvanced ? 0 : 12,
       });
     }
   }
 
-  // 附带高价值快捷操作入口（性能调优 5 档与数据库体检一键瘦身）
+  // 附带高价值快捷操作入口（性能调优 5 档、数据库体检一键瘦身、运维动作与人物面板入口）
   for (let s = 0; s < CONFIG_SEARCH_SHORTCUTS.length; s += 1) {
     const sc = CONFIG_SEARCH_SHORTCUTS[s];
     catalog.push({
-      kind: "action",
-      viewId: sc.viewId,
+      kind: sc.kind || "action",
+      href: sc.href || "",
+      viewId: sc.viewId || "",
       focusTarget: sc.focusTarget || "",
       moduleId: "",
       moduleLabel: sc.group,
@@ -5152,7 +5297,7 @@ function buildConfigSearchCatalog(data) {
       aliases: sc.aliases || [],
       isAdvanced: false,
       locked: false,
-      priority: sc.priority || 10,
+      priority: sc.priority != null ? sc.priority : 10,
     });
   }
 
@@ -5622,12 +5767,15 @@ function renderConfigSearchResults() {
         }
         if (it.kind === "module") {
           tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
+        } else if (it.kind === "page") {
+          tags.push('<span class="cfg-search-tag is-mod">页面</span>');
         } else if (it.kind === "action") {
           tags.push('<span class="cfg-search-tag is-mod">直达</span>');
         } else if (it.kind === "view") {
           tags.push('<span class="cfg-search-tag is-mod">视图</span>');
         } else {
-          if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
+          if (it.perfParamKey) tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+          else if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
           if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
         }
 
@@ -5744,6 +5892,23 @@ async function activateConfigSearchHit(hit) {
   if (!item) return;
   configSearchState.jumpToken += 1;
   closeConfigSearch({ restoreFocus: false });
+  if (item.kind === "page" && item.href) {
+    const dest = item.href === "./people.html" && typeof peopleHref === "function" ? peopleHref() : item.href;
+    if (typeof location !== "undefined" && location) {
+      if (typeof location.assign === "function") location.assign(dest);
+      else location.href = dest;
+    }
+    return;
+  }
+  if (item.perfParamKey) {
+    state.pendingViewFocus = { viewId: "performance", target: "param:" + item.perfParamKey };
+    if (state.view === "performance" && $("#perfAdvancedDetails") && typeof applyPendingPerformanceFocus === "function") {
+      applyPendingPerformanceFocus($("#content"));
+      return;
+    }
+    await go("performance");
+    return;
+  }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
@@ -6405,6 +6570,26 @@ defineView("acl", {
         });
       });
     }
+
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "acl") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const targetEl = targetId ? $("#" + targetId, node) : null;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          const hitBox =
+            typeof targetEl.closest === "function" && targetEl.closest(".card")
+              ? targetEl.closest(".card")
+              : targetEl;
+          try {
+            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          } catch (err) { /* 忽略 */ }
+          if (typeof targetEl.focus === "function") {
+            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
+        });
+      }
+    }
   },
 });
 
@@ -6892,23 +7077,63 @@ defineView("performance", {
       });
     }
 
-    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance") {
-      const target = compact(state.pendingViewFocus.target);
-      state.pendingViewFocus = null;
-      if (target.startsWith("tier:")) {
-        const tierId = target.slice(5);
-        const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', node);
-        if (cardEl) {
-          requestAnimationFrame(() => {
-            try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-            cardEl.classList.add("is-search-hit");
-            window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
-          });
-        }
-      }
-    }
+    applyPendingPerformanceFocus(node);
   },
 });
+
+function applyPendingPerformanceFocus(rootNode) {
+  if (!state.pendingViewFocus || state.pendingViewFocus.viewId !== "performance") return;
+  const target = compact(state.pendingViewFocus.target);
+  state.pendingViewFocus = null;
+  const scope = rootNode || $("#content");
+  if (!scope || !target) return;
+
+  if (target.startsWith("tier:")) {
+    const tierId = target.slice(5);
+    const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', scope);
+    if (cardEl) {
+      requestAnimationFrame(() => {
+        try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        cardEl.classList.remove("is-search-hit");
+        void cardEl.offsetWidth;
+        cardEl.classList.add("is-search-hit");
+        window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
+        if (typeof cardEl.focus === "function") {
+          try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+    return;
+  }
+
+  if (target.startsWith("param:")) {
+    const paramKey = target.slice(6);
+    const advDetails = $("#perfAdvancedDetails", scope);
+    if (advDetails) {
+      if (typeof advDetails.__cancelSmoothAnim === "function") advDetails.__cancelSmoothAnim();
+      advDetails.open = true;
+      perfUiState.advancedOpen = true;
+    }
+    const safeKey = paramKey.replace(/["\\]/g, "\\$&");
+    const paramEl = $('[data-perf-param="' + safeKey + '"]', scope);
+    if (paramEl) {
+      requestAnimationFrame(() => {
+        try { paramEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        $$(".perf-param.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
+        void paramEl.offsetWidth;
+        paramEl.classList.add("is-search-hit");
+        window.setTimeout(() => paramEl.classList.remove("is-search-hit"), 2200);
+        const focusable =
+          typeof paramEl.querySelector === "function"
+            ? paramEl.querySelector("[data-perf-input]:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled])")
+            : null;
+        if (focusable && typeof focusable.focus === "function") {
+          try { focusable.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+  }
+}
 
 /* ============================================================
    启动
@@ -7059,6 +7284,20 @@ function bindShell() {
   });
 }
 
+function parseDeepLinkParams() {
+  const out = { view: "", module: "", field: "", focus: "" };
+  try {
+    const search = currentPageSearch();
+    if (!search || typeof URLSearchParams !== "function") return out;
+    const params = new URLSearchParams(search);
+    out.view = compact(params.get("view"));
+    out.module = compact(params.get("module"));
+    out.field = compact(params.get("field"));
+    out.focus = compact(params.get("focus"));
+  } catch (error) { /* 忽略非法查询串 */ }
+  return out;
+}
+
 async function boot() {
   bindShell();
   applyTheme(state.theme, { persist: false });
@@ -7067,8 +7306,24 @@ async function boot() {
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
 
+  const deepLink = parseDeepLinkParams();
   const initial = document.documentElement.dataset.initialNav;
-  const target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  if (deepLink.view && VIEWS[deepLink.view] && !VIEWS[deepLink.view].hidden) {
+    target = deepLink.view;
+    if (deepLink.view === "config") {
+      if (deepLink.module) state.configModule = deepLink.module;
+      if (deepLink.module && deepLink.field) {
+        configSearchState.pendingTarget = {
+          moduleId: deepLink.module,
+          fieldKey: deepLink.field,
+          isAdvanced: false,
+        };
+      }
+    } else if (deepLink.focus) {
+      state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };
+    }
+  }
 
   let prefsLoaded = false;
   try {
