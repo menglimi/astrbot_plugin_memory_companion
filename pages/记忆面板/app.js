@@ -559,9 +559,10 @@ function setBusyText(text) {
   if (el && text) el.textContent = text;
 }
 
-function openDrawer(title, eyebrow, html) {
+function openDrawer(title, eyebrow, html, options) {
   const drawer = $("#drawer");
   const scrim = $("#scrim");
+  const nonModal = Boolean(options && options.nonModal);
   if (drawer && !drawer.classList.contains("is-open")) {
     drawerLastFocus = document.activeElement;
   }
@@ -571,18 +572,25 @@ function openDrawer(title, eyebrow, html) {
   window.clearTimeout(scrimTimer);
   scrimTimer = 0;
   if (scrim) {
-    scrim.hidden = false;
-    if (prefersReducedMotion()) {
-      scrim.classList.add("is-open");
+    if (nonModal) {
+      scrim.classList.remove("is-open");
+      scrim.hidden = true;
     } else {
-      void scrim.offsetWidth;
-      requestAnimationFrame(() => {
-        if (drawer && drawer.classList.contains("is-open")) scrim.classList.add("is-open");
-      });
+      scrim.hidden = false;
+      if (prefersReducedMotion()) {
+        scrim.classList.add("is-open");
+      } else {
+        void scrim.offsetWidth;
+        requestAnimationFrame(() => {
+          if (drawer && drawer.classList.contains("is-open")) scrim.classList.add("is-open");
+        });
+      }
     }
   }
   if (drawer) {
     drawer.inert = false;
+    if (nonModal) drawer.classList.add("is-atlas-peek");
+    else drawer.classList.remove("is-atlas-peek");
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
   }
@@ -597,6 +605,7 @@ function closeDrawer() {
       active.blur();
     }
     drawer.classList.remove("is-open");
+    drawer.classList.remove("is-atlas-peek");
     drawer.setAttribute("aria-hidden", "true");
     drawer.inert = true;
   }
@@ -691,10 +700,16 @@ function applyPalette(key) {
   if (PALETTE_KEYS.has(value)) {
     document.documentElement.dataset.palette = value;
     try { window.localStorage.setItem(PALETTE_KEY, value); } catch (error) { /* 忽略存储禁用 */ }
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("mc:palette", { detail: value }));
+    }
     return value;
   }
   delete document.documentElement.dataset.palette;
   try { window.localStorage.removeItem(PALETTE_KEY); } catch (error) { /* 忽略存储禁用 */ }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("mc:palette", { detail: "" }));
+  }
   return "";
 }
 
@@ -814,7 +829,7 @@ const NAV = [
     id: "insight",
     label: "洞察",
     icon: "spark",
-    views: ["microscope", "synergy"],
+    views: ["atlas", "microscope", "synergy"],
   },
   {
     id: "bridge",
@@ -914,9 +929,13 @@ async function go(viewId, options) {
   if (!view || view.hidden) return;
   const opts = options || {};
   const host = $("#content");
+  const prevView = VIEWS[state.view];
   const isSameView = state.view === viewId;
   const hasMountedChild = Boolean(host && (host.firstElementChild || (host.children && host.children.length > 0)));
   const canInPlace = Boolean(opts.inPlace) && isSameView && hasMountedChild;
+  if (!canInPlace && prevView && typeof prevView.unmount === "function") {
+    try { prevView.unmount(); } catch (error) { /* 忽略卸载异常 */ }
+  }
   const prevScrollTop = canInPlace ? (host.scrollTop || 0) : 0;
   const prevWinScrollY = canInPlace && typeof window !== "undefined" ? (window.scrollY || 0) : 0;
   const activeEl = canInPlace && typeof document !== "undefined" ? document.activeElement : null;
@@ -1426,6 +1445,9 @@ function applyMode(mode) {
     window.localStorage.setItem(MODE_KEY, state.mode);
   } catch (error) {
     /* 忽略存储禁用 */
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("mc:mode", { detail: state.mode }));
   }
 }
 
@@ -2672,88 +2694,158 @@ function openLightbox(src, caption) {
    中央恒星 = 选中的核心记忆；卫星 = 关联记忆，按关联强度落在
    内 / 中 / 外三条星轨上，带透视与流动尾迹。
    ============================================================ */
-const ORBIT_TIERS = [
-  { key: "inner", label: "内轨 · 强关联", ratio: 0.34, speed: 4.0, color: "#a99bff" },
-  { key: "mid", label: "中轨 · 相关", ratio: 0.56, speed: 2.6, color: "#7c6cf0" },
-  { key: "outer", label: "外轨 · 弱相关", ratio: 0.79, speed: 1.7, color: "#4c5a7a" },
-];
-
-const TYPE_COLORS = {
-  profile: "#f472b6",
-  preference: "#f472b6",
-  relationship: "#f472b6",
-  fact: "#60a5fa",
-  state: "#60a5fa",
-  event: "#2dd4bf",
-  action: "#2dd4bf",
-  image_action: "#fb923c",
-  schedule: "#fb923c",
-  promise: "#fcd34d",
-  emotion: "#f87171",
-  thought: "#a99bff",
-};
-
-function satelliteColor(memory) {
-  const source = compact(memory.source_plugin);
-  if (source && source !== "self" && source !== "astrbot_plugin_memory_companion") return "#7dd3fc";
-  return TYPE_COLORS[compact(memory.memory_type)] || "#a99bff";
-}
-
 function typeLabel(memory) {
   const type = compact(memory.memory_type);
   return TYPE_LABEL[type] || type || "记忆";
 }
 
-function memoryTimestamp(memory) {
-  const value = compact(memory.occurred_at) || compact(memory.created_at) || compact(memory.updated_at);
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
+/* ============================================================
+   视图：记忆星图 · Memory Atlas（按需懒加载 atlas.css + atlas-view.js）
+   ============================================================ */
+let atlasAssetsPromise = null;
 
-function relationScore(center, other) {
-  if (!center || !other || center.id === other.id) return 0;
-  let score = 0;
-  const centerTags = new Set((Array.isArray(center.tags) ? center.tags : []).map((t) => compact(t)).filter(Boolean));
-  const otherTags = Array.isArray(other.tags) ? other.tags : [];
-  const sharedTags = otherTags.filter((tag) => centerTags.has(compact(tag)));
-  score += Math.min(3, sharedTags.length) * 0.22;
+const ATLAS_ASSET_VERSION = "2.6.10-atlas5";
 
-  const centerSubject = compact(center.subject && center.subject.id);
-  const otherSubject = compact(other.subject && other.subject.id);
-  if (centerSubject && centerSubject === otherSubject) score += 0.3;
-
-  const centerSession = compact(center.session_id);
-  if (centerSession && centerSession === compact(other.session_id)) score += 0.2;
-  const centerGroup = compact(center.group_id);
-  if (centerGroup && centerGroup === compact(other.group_id)) score += 0.16;
-
-  if (compact(center.scope) === compact(other.scope)) score += 0.1;
-  if (compact(center.memory_type) === compact(other.memory_type)) score += 0.08;
-
-  const batch = compact(center.import_batch_id);
-  if (batch && batch === compact(other.import_batch_id)) score += 0.18;
-
-  const ct = memoryTimestamp(center);
-  const ot = memoryTimestamp(other);
-  if (ct && ot) {
-    const days = Math.abs(ct - ot) / 86400000;
-    if (days <= 1) score += 0.16;
-    else if (days <= 7) score += 0.1;
-    else if (days <= 30) score += 0.05;
+function buildAtlasAssetUrl(relPath) {
+  const search = currentPageSearch();
+  try {
+    const params = new URLSearchParams(search);
+    params.set("v", ATLAS_ASSET_VERSION);
+    return relPath + "?" + params.toString();
+  } catch (error) {
+    return relPath + "?v=" + ATLAS_ASSET_VERSION;
   }
-  return clamp(score, 0, 1);
 }
 
-
-
-function hexAlpha(hex, alpha) {
-  const value = compact(hex).replace("#", "");
-  const full = value.length === 3 ? value.split("").map((c) => c + c).join("") : value;
-  const r = parseInt(full.slice(0, 2), 16) || 0;
-  const g = parseInt(full.slice(2, 4), 16) || 0;
-  const b = parseInt(full.slice(4, 6), 16) || 0;
-  return "rgba(" + r + "," + g + "," + b + "," + clamp(alpha, 0, 1).toFixed(3) + ")";
+function ensureAtlasHostBridge() {
+  if (typeof window === "undefined") return;
+  window.__MC_ATLAS_HOST__ = {
+    apiGet,
+    apiPost,
+    esc,
+    compact,
+    clip,
+    num,
+    fmtInt,
+    fmtTime,
+    toast,
+    showInlineConfirmation,
+    openDrawer,
+    closeDrawer,
+    openMemory,
+    go,
+    prefersReducedMotion,
+    state,
+    TYPE_LABEL,
+    SCOPE_META,
+    VISIBILITY_LABEL,
+    LIFECYCLE_LABEL,
+    DURABILITY_LABEL,
+    invalidatePool,
+    currentPageSearch,
+    peopleHref,
+    microState,
+  };
 }
+
+function ensureAtlasAssets() {
+  ensureAtlasHostBridge();
+  if (typeof window !== "undefined" && window.MemoryAtlasView) {
+    return Promise.resolve(window.MemoryAtlasView);
+  }
+  if (atlasAssetsPromise) return atlasAssetsPromise;
+  atlasAssetsPromise = new Promise((resolve, reject) => {
+    if (typeof document === "undefined" || !document.head) {
+      reject(new Error("当前环境不支持动态加载星图模块"));
+      return;
+    }
+    if (!document.getElementById("mcAtlasStylesheet")) {
+      const link = document.createElement("link");
+      link.id = "mcAtlasStylesheet";
+      link.rel = "stylesheet";
+      link.href = buildAtlasAssetUrl("./atlas.css");
+      document.head.appendChild(link);
+    }
+    const script = document.createElement("script");
+    script.id = "mcAtlasScript";
+    script.src = buildAtlasAssetUrl("./atlas-view.js");
+    script.async = true;
+    script.onload = () => {
+      if (window.MemoryAtlasView) resolve(window.MemoryAtlasView);
+      else reject(new Error("记忆星图模块未正确导出"));
+    };
+    script.onerror = () => {
+      atlasAssetsPromise = null;
+      reject(new Error("无法加载记忆星图脚本 atlas-view.js"));
+    };
+    document.head.appendChild(script);
+  });
+  return atlasAssetsPromise;
+}
+
+defineView("atlas", {
+  title: "记忆星图",
+  navLabel: "记忆星图",
+  eyebrow: "Insight · Memory Atlas",
+  hint: "在真实向量语义星海与人物话题脉络中漫游记忆",
+  aliases: [
+    "记忆星图",
+    "星图",
+    "知识图谱",
+    "向量空间",
+    "语义星海",
+    "脉络图谱",
+    "立体 3D",
+    "语义探针",
+    "时光轴",
+    "记忆明信片",
+    "明信片",
+    "atlas",
+    "memory atlas",
+    "jyxt",
+    "yyxh",
+    "mltp",
+    "yytz",
+    "sgz",
+    "mxp",
+  ],
+  async load() {
+    const mod = await ensureAtlasAssets();
+    return { ready: Boolean(mod) };
+  },
+  render() {
+    if (typeof window !== "undefined" && window.MemoryAtlasView) {
+      return window.MemoryAtlasView.render();
+    }
+    return emptyState("记忆星图准备中", "正在加载星图画布…");
+  },
+  mount(node, payload, opts) {
+    ensureAtlasHostBridge();
+    const mergedOpts = Object.assign({}, opts || {});
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "atlas") {
+      const target = compact(state.pendingViewFocus.target);
+      state.pendingViewFocus = null;
+      if (target === "tab:graph") mergedOpts.tab = "graph";
+      else if (target === "tab:vector") mergedOpts.tab = "vector";
+      else if (target === "dim:3d") {
+        mergedOpts.tab = "vector";
+        mergedOpts.dim = "3d";
+      } else if (target === "focus:probe") mergedOpts.focusAction = "probe";
+      else if (target === "focus:timeline") {
+        mergedOpts.tab = "vector";
+        mergedOpts.focusAction = "timeline";
+      } else if (target === "focus:postcard") mergedOpts.focusAction = "postcard";
+    }
+    if (typeof window !== "undefined" && window.MemoryAtlasView) {
+      window.MemoryAtlasView.mount(node, payload, mergedOpts);
+    }
+  },
+  unmount() {
+    if (typeof window !== "undefined" && window.MemoryAtlasView) {
+      window.MemoryAtlasView.unmount();
+    }
+  },
+});
 
 
 
@@ -4954,6 +5046,7 @@ const configSearchState = {
 };
 
 const CONFIG_SEARCH_QUICK_CHIPS = [
+  "记忆星图",
   "性能调优",
   "一键瘦身",
   "向量存储精度",
@@ -5026,6 +5119,174 @@ function collectLiveNavViewSignature() {
     : "";
   return navPart + "##" + viewPart;
 }
+
+const ATLAS_SEARCH_ENTRIES = [
+  {
+    key: "atlas.overview",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "",
+    href: "./legacy.html#atlas",
+    title: "记忆星图",
+    group: "快捷入口 · 洞察",
+    desc: "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片。",
+    aliases: [
+      "记忆星图",
+      "星图",
+      "知识图谱",
+      "向量空间",
+      "atlas",
+      "memory atlas",
+      "jyxt",
+      "xt",
+      "zstp",
+      "xlkj",
+    ],
+    priority: 26,
+  },
+  {
+    key: "atlas.vector_space",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "dim:3d",
+    href: "./legacy.html?view=atlas&tab=vector&dim=3d#atlas",
+    title: "记忆星图 · 语义星海与立体 3D",
+    group: "记忆星图 · 洞察",
+    desc: "在真实嵌入向量空间中探索记忆星团与聚类轮廓，支持 2D 与 WebGL2 立体 3D 无缝切换。",
+    aliases: [
+      "语义星海",
+      "立体 3D",
+      "立体3D",
+      "3D 星图",
+      "3D",
+      "向量空间",
+      "星海",
+      "星团",
+      "WebGL2",
+      "yyxh",
+      "lt3d",
+      "vector",
+      "3d",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.graph",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "tab:graph",
+    href: "./legacy.html?view=atlas&tab=graph#atlas",
+    title: "记忆星图 · 脉络图谱",
+    group: "记忆星图 · 洞察",
+    desc: "按人物、话题、群聊与 Bot 展开三层渐进式知识关系图谱与 1–2 跳星轨子图。",
+    aliases: [
+      "脉络图谱",
+      "知识图谱",
+      "关系图谱",
+      "人物脉络",
+      "星轨",
+      "mltp",
+      "zstp",
+      "graph",
+      "ego",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.probe",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "focus:probe",
+    href: "./legacy.html?view=atlas&focus=probe#atlas",
+    title: "记忆星图 · 语义探针",
+    group: "记忆星图 · 洞察",
+    desc: "输入自然语言实时发射语义射线，在向量星海中点亮最相近的 Top-K 记忆并查看相似度。",
+    aliases: [
+      "语义探针",
+      "探针",
+      "语义射线",
+      "向量探针",
+      "相似检索",
+      "yytz",
+      "probe",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.timeline",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "focus:timeline",
+    href: "./legacy.html?view=atlas&focus=timeline#atlas",
+    title: "记忆星图 · 时光轴回放",
+    group: "记忆星图 · 洞察",
+    desc: "沿月份直方图拖动或播放记忆成长轨迹，回看记忆星空逐渐点亮的过程。",
+    aliases: [
+      "时光轴",
+      "时光胶片",
+      "时间轴",
+      "时光回放",
+      "记忆轨迹",
+      "sgz",
+      "timeline",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.postcard",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "focus:postcard",
+    href: "./legacy.html?view=atlas&focus=postcard#atlas",
+    title: "记忆星图 · 记忆明信片与导出",
+    group: "记忆星图 · 洞察",
+    desc: "将当前星图视角定制为 2× 高清记忆明信片 PNG，或导出子图 JSON。",
+    aliases: [
+      "记忆明信片",
+      "明信片",
+      "星图快照",
+      "导出星图",
+      "导出明信片",
+      "jymxp",
+      "mxp",
+      "postcard",
+      "snapshot",
+      "atlas",
+    ],
+    priority: 18,
+  },
+];
+
+function registerAtlasPanelSearchEntries(entries) {
+  if (typeof window === "undefined" || !Array.isArray(entries) || !entries.length) return;
+  window.__MC_ATLAS_SEARCH_ENTRIES__ = entries.slice();
+  const queue = Array.isArray(window.__MC_PANEL_SEARCH_ENTRIES__) ? window.__MC_PANEL_SEARCH_ENTRIES__ : [];
+  const indexByKey = new Map();
+  for (let i = 0; i < queue.length; i += 1) {
+    if (queue[i] && queue[i].key) indexByKey.set(queue[i].key, i);
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || !entry.key) continue;
+    if (indexByKey.has(entry.key)) queue[indexByKey.get(entry.key)] = entry;
+    else {
+      indexByKey.set(entry.key, queue.length);
+      queue.push(entry);
+    }
+  }
+  window.__MC_PANEL_SEARCH_ENTRIES__ = queue;
+  if (window.MemorySearchEngine && typeof window.MemorySearchEngine.registerPanelSearchEntries === "function") {
+    try { window.MemorySearchEngine.registerPanelSearchEntries(entries); } catch (error) { /* 忽略注册异常 */ }
+  } else if (typeof window.registerPanelSearchEntries === "function") {
+    try { window.registerPanelSearchEntries(entries); } catch (error) { /* 忽略注册异常 */ }
+  }
+}
+
+registerAtlasPanelSearchEntries(ATLAS_SEARCH_ENTRIES);
 
 function isMacPlatform() {
   try {
