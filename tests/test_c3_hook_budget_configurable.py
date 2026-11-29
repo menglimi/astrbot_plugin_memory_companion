@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import math
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     from .package_bootstrap import bootstrap_package
@@ -24,16 +26,18 @@ from astrbot_plugin_memory_companion.core.latency import (
 )
 
 
+from astrbot_plugin_memory_companion.main import MemoryCompanionPlugin
+
 # 这些名字是 C3 引入的；用 getattr 取，保证本用例在未修复代码上会以
 # 行为断言失败（而不是收集期 ImportError），复现证据才可信。
 MIN_MEMORY_HOOK_BUDGET_SECONDS = getattr(
     latency_module, "MIN_MEMORY_HOOK_BUDGET_SECONDS", 0.0
 )
 DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = getattr(
-    latency_module, "DEFAULT_MEMORY_HOOK_BUDGET_SECONDS", 1.0
+    latency_module, "DEFAULT_MEMORY_HOOK_BUDGET_SECONDS", 2.0
 )
 MAX_MEMORY_HOOK_BUDGET_SECONDS = getattr(
-    latency_module, "MAX_MEMORY_HOOK_BUDGET_SECONDS", 1.0
+    latency_module, "MAX_MEMORY_HOOK_BUDGET_SECONDS", 3.0
 )
 
 
@@ -54,11 +58,11 @@ class HookBudgetConfigurabilityTests(unittest.TestCase):
 
     def test_values_above_the_safety_cap_are_clamped(self) -> None:
         """The cap stays: local failure must never hold a reply indefinitely."""
-        self.assertEqual(5.0, bounded_memory_hook_budget_seconds(5.0))
-        self.assertEqual(8.0, bounded_memory_hook_budget_seconds(8.0))
+        self.assertEqual(3.0, bounded_memory_hook_budget_seconds(5.0))
+        self.assertEqual(3.0, bounded_memory_hook_budget_seconds(8.0))
         self.assertEqual(MAX_MEMORY_HOOK_BUDGET_SECONDS, bounded_memory_hook_budget_seconds(30))
         self.assertEqual(MAX_MEMORY_HOOK_BUDGET_SECONDS, bounded_memory_hook_budget_seconds(8.5))
-        self.assertLessEqual(MAX_MEMORY_HOOK_BUDGET_SECONDS, 8.0)
+        self.assertLessEqual(MAX_MEMORY_HOOK_BUDGET_SECONDS, 3.0)
 
     def test_non_finite_values_are_treated_as_unset(self) -> None:
         """``inf`` is not a usable duration, so it falls back like any invalid value."""
@@ -90,8 +94,8 @@ class HookBudgetConfigurabilityTests(unittest.TestCase):
         self.assertEqual("float", entry["type"])
         self.assertEqual(DEFAULT_MEMORY_HOOK_BUDGET_SECONDS, entry["default"])
         self.assertEqual(0.0, entry["min"])
-        self.assertEqual(8.0, entry["max"])
-        self.assertEqual({"min": 0.0, "max": 8.0, "step": 0.1}, entry["slider"])
+        self.assertEqual(3.0, entry["max"])
+        self.assertEqual({"min": 0.0, "max": 3.0, "step": 0.1}, entry["slider"])
         self.assertLessEqual(entry["min"], DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
         self.assertIn(str(MAX_MEMORY_HOOK_BUDGET_SECONDS).rstrip("0").rstrip("."), entry["hint"])
 
@@ -106,6 +110,37 @@ class HookBudgetConfigurabilityTests(unittest.TestCase):
         self.assertIn("默认", hint)
         # Fail-safe semantics must stay documented, not turned into "raise it".
         self.assertIn("放行", hint)
+
+
+class HookTimeoutLogThrottleTests(unittest.TestCase):
+    def test_timeout_warning_is_throttled_per_session(self) -> None:
+        plugin = SimpleNamespace(
+            service=SimpleNamespace(
+                _fallback_session_context_sync=lambda _event: SimpleNamespace(session_id="session-1")
+            )
+        )
+        ticks = iter((100.0, 110.0, 160.0))
+        loop = SimpleNamespace(time=lambda: next(ticks))
+        records: list[str] = []
+        event = SimpleNamespace(unified_msg_origin="origin-1")
+
+        with (
+            patch("astrbot_plugin_memory_companion.main.asyncio.get_running_loop", return_value=loop),
+            patch(
+                "astrbot_plugin_memory_companion.main.logger.warning",
+                side_effect=lambda message, *args: records.append(message % args),
+            ),
+        ):
+            for elapsed in (2.1, 2.3, 2.6):
+                MemoryCompanionPlugin._log_hook_budget_timeout(
+                    plugin, event, "retrieval", 2.0, elapsed_seconds=elapsed
+                )
+
+        self.assertEqual(2, len(records))
+        self.assertIn("elapsed=2.10s", records[0])
+        self.assertIn("suppressed=0", records[0])
+        self.assertIn("elapsed=2.60s", records[1])
+        self.assertIn("suppressed=1", records[1])
 
 
 if __name__ == "__main__":

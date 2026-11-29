@@ -188,7 +188,7 @@ class RetrievalEngine:
         embedding_enabled: bool = False,
         embedding_candidate_limit: int = 1200,
         embedding_top_k: int = 32,
-        embedding_score_threshold: float = 0.34,
+        embedding_score_threshold: float = 0.30,
         embedding_weight: float = 0.55,
         embedding_timeout_ms: int = MAX_MODEL_CALL_TIMEOUT_MS,
         embedding_max_text_chars: int = 1200,
@@ -603,9 +603,7 @@ class RetrievalEngine:
                 selected.append(item)
                 selected_ids.add(item.memory.id)
 
-        # Slot limits are diversity budgets rather than global hard limits.
-        # Only explicitly capped slots stay inside their budget during ranked
-        # fallback; other highly relevant memory types may still fill top_k.
+        # Every slot remains inside its diversity budget during ranked fallback.
         if len(selected) < total:
             for item in ranked:
                 if len(selected) >= total:
@@ -618,7 +616,7 @@ class RetrievalEngine:
                 slot_limit = max(0, int(slot_limits.get(slot, 0) or 0))
                 if slot_limit <= 0:
                     continue
-                if slot in enforced_caps and len(slot_map.get(slot, [])) >= slot_limit:
+                if len(slot_map.get(slot, [])) >= slot_limit:
                     continue
                 if not secondary_allowed(slot):
                     continue
@@ -658,6 +656,17 @@ class RetrievalEngine:
                 if omitted >= 3:
                     break
         blocked = slot_capped + blocked
+        reasons = [str(item.get("reason", "")) for item in blocked if isinstance(item, dict)]
+        path_info = getattr(self, "last_path_info", None)
+        if not isinstance(path_info, dict):
+            path_info = {}
+            self.last_path_info = path_info
+        path_info["filtered_candidate_count"] = sum(
+            1 for reason in reasons if not reason.startswith("slot_capped:")
+        )
+        path_info["keyword_hit_too_weak_count"] = sum(
+            1 for reason in reasons if "keyword_hit_too_weak" in reason
+        )
         return selected, blocked, {slot: items for slot, items in slot_map.items() if items}
 
     def start_latency_budget(self) -> None:

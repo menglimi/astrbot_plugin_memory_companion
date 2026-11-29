@@ -140,7 +140,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertEqual(128, plan_compat.vector_snapshot_cache_mb)
         self.assertFalse(plan_compat.startup_vector_warmup_enabled)
         self.assertEqual(1, plan_compat.embedding_background_concurrency)
-        self.assertEqual(5.0, plan_compat.hook_request_budget_seconds)
+        self.assertEqual(3.0, plan_compat.hook_request_budget_seconds)
         self.assertEqual(3000, plan_compat.recall_latency_budget_ms)
         self.assertEqual(4 * 1024 * 1024, plan_compat.wal_checkpoint_min_bytes)
         self.assertEqual(120, plan_compat.background_grace_seconds)
@@ -243,7 +243,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
             hardware=hw,
         )
         self.assertEqual(2, len(plan1.overrides))
-        self.assertEqual(6.0, plan1.hook_request_budget_seconds)
+        self.assertEqual(3.0, plan1.hook_request_budget_seconds)
         self.assertEqual(24, plan1.sqlite_cache_size_mb)
         self.assertEqual(SQLITE_SENTINELS["performance.sqlite_mmap_size_mb"], raw["performance"]["sqlite_mmap_size_mb"])
 
@@ -255,7 +255,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
             hardware=hw,
         )
         self.assertEqual("turbo", plan2.effective_tier)
-        self.assertEqual(6.0, plan2.hook_request_budget_seconds)
+        self.assertEqual(3.0, plan2.hook_request_budget_seconds)
         self.assertEqual(24, plan2.sqlite_cache_size_mb)
         self.assertEqual(512, plan2.sqlite_mmap_size_mb)  # adopted turbo default
         self.assertEqual("float32", plan2.vector_precision)  # adopted turbo default
@@ -299,12 +299,12 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertEqual("turbo", plan_after_func.effective_tier)
         self.assertEqual(64, plan_after_func.sqlite_cache_size_mb)
 
-    def test_hook_budget_ceiling_8s_and_plugin_profile_fallback(self) -> None:
-        self.assertEqual(8.0, MAX_MEMORY_HOOK_BUDGET_SECONDS)
-        self.assertEqual(1.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
-        self.assertEqual(5.0, bounded_memory_hook_budget_seconds(5.0))
-        self.assertEqual(8.0, bounded_memory_hook_budget_seconds(8.0))
-        self.assertEqual(8.0, bounded_memory_hook_budget_seconds(15.0))
+    def test_hook_budget_ceiling_3s_and_plugin_profile_fallback(self) -> None:
+        self.assertEqual(3.0, MAX_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertEqual(2.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertEqual(3.0, bounded_memory_hook_budget_seconds(5.0))
+        self.assertEqual(3.0, bounded_memory_hook_budget_seconds(8.0))
+        self.assertEqual(3.0, bounded_memory_hook_budget_seconds(15.0))
 
         shell_empty = main_module.MemoryCompanionPlugin.__new__(main_module.MemoryCompanionPlugin)
         shell_empty.service = SimpleNamespace(config=ConfigView({}))
@@ -312,23 +312,23 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
 
         shell_compat = main_module.MemoryCompanionPlugin.__new__(main_module.MemoryCompanionPlugin)
         shell_compat.service = SimpleNamespace(config=ConfigView({"performance": {"profile": "compat"}}))
-        self.assertEqual(5.0, shell_compat._hook_request_budget_seconds())
+        self.assertEqual(3.0, shell_compat._hook_request_budget_seconds())
 
-        # Schema-materialized default 1.0 alongside performance section must align with performance plan
+        # Schema-materialized default 2.0 alongside performance section must align with performance plan
         hw_mid = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=False)
         with patch.object(perf_mod, "detect_host_hardware", return_value=hw_mid):
             for profile_name, expected_budget in (
                 ("auto", 3.0),
                 ("eco", 2.0),
                 ("balanced", 3.0),
-                ("compat", 5.0),
+                ("compat", 3.0),
             ):
                 shell = main_module.MemoryCompanionPlugin.__new__(main_module.MemoryCompanionPlugin)
                 shell.service = SimpleNamespace(
                     config=ConfigView(
                         {
                             "performance": {"profile": profile_name},
-                            "memory_injection": {"hook_request_budget_seconds": 1.0},
+                            "memory_injection": {"hook_request_budget_seconds": 2.0},
                         }
                     )
                 )
@@ -636,8 +636,8 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(cfg.save_calls, 1)
             saved_tuning = ok_resp.payload["tuning"]
             self.assertEqual("compat", saved_tuning["profile"])
-            self.assertEqual(6.5, saved_tuning["effective_values"]["memory_injection.hook_request_budget_seconds"])
-            self.assertEqual(1, saved_tuning["override_count"])
+            self.assertEqual(3.0, saved_tuning["effective_values"]["memory_injection.hook_request_budget_seconds"])
+            self.assertEqual(0, saved_tuning["override_count"])
             self.assertEqual(2, service.store._conn.execute("PRAGMA synchronous").fetchone()[0])
             self.assertEqual(0, service.store._conn.execute("PRAGMA mmap_size").fetchone()[0])
             self.assertEqual(1, service._embedding_background_concurrency)
@@ -762,7 +762,7 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
                 plan_external = resolve_performance_plan(cfg, hardware=hw_mid)
                 self.assertEqual("compat", plan_external.effective_tier)
                 self.assertEqual({}, plan_external.overrides)
-                self.assertEqual(5.0, plan_external.hook_request_budget_seconds)
+                self.assertEqual(3.0, plan_external.hook_request_budget_seconds)
                 self.assertEqual("FULL", plan_external.sqlite_synchronous)
             finally:
                 service.close()

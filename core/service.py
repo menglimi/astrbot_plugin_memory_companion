@@ -464,10 +464,10 @@ class MemoryRouteDecision:
 
 
 class _HookStageTimer:
-    """轻量阶段计时器：仅在 ``memory_injection.debug_stage_timing_enabled`` 打开时记录。
+    """始终保留轻量阶段耗时；正常请求仅在调试开启时输出。
 
     用于排障 on_llm_request 钩子内部各阶段（身份解析、注入、检索、编排等）的耗时分布，
-    关闭时几乎零开销。
+    阶段记录仅保存在当前请求计时器中，不写入持久状态。
     """
 
     __slots__ = ("enabled", "_marks", "_last", "_started")
@@ -479,19 +479,15 @@ class _HookStageTimer:
         self._started = self._last
 
     def mark(self, name: str) -> None:
-        if not self.enabled:
-            return
         now = time.perf_counter_ns()
         self._marks.append((name, int(round((now - self._last) / 1_000_000))))
         self._last = now
 
     def record_duration(self, name: str, elapsed_ns: int) -> None:
-        if self.enabled:
-            self._marks.append((name, int(round(elapsed_ns / 1_000_000))))
+        self._marks.append((name, int(round(elapsed_ns / 1_000_000))))
 
     def checkpoint(self) -> None:
-        if self.enabled:
-            self._last = time.perf_counter_ns()
+        self._last = time.perf_counter_ns()
 
     def summary(self) -> str:
         if not self._marks:
@@ -499,8 +495,6 @@ class _HookStageTimer:
         return " ".join(f"{name}={ms}ms" for name, ms in self._marks)
 
     def total_ms(self) -> int:
-        if not self.enabled:
-            return 0
         return int(round((time.perf_counter_ns() - self._started) / 1_000_000))
 
 
@@ -1551,9 +1545,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return await self._await_profiled_stage(awaitable, stage_timer, name)
             except asyncio.CancelledError:
                 self._emit_hook_stage_timing(
-                    stage_timer,
-                    ctx,
-                    note=f"cancelled:{name}",
+                    stage_timer, ctx, note=f"cancelled:{name}", force=True
+                )
+                raise
+            except Exception:
+                self._emit_hook_stage_timing(
+                    stage_timer, ctx, note=f"failed:{name}", force=True
                 )
                 raise
 
@@ -1592,10 +1589,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._sanitize_session_context_message_text(ctx)
         self._apply_companion_relationship_projection(ctx, event=event, req=req)
         self._apply_companion_expression_decision(ctx, event=event, req=req)
+        relation_started = time.perf_counter_ns()
         try:
             await self._absorb_relation_hints(ctx, req=req)
         except Exception as exc:  # 吸收失败绝不影响这一轮开口
-            logger.warning(
+            stage_timer.record_duration(
+                "relation_hints_failed", time.perf_counter_ns() - relation_started
+            )
+            self._emit_hook_stage_timing(
+                stage_timer, ctx, note="failed:relation_hints", force=True
+            )
+            logger.info(
                 "[MemoryCompanion] 关系提示吸收失败（跳过本轮）: session=%s error=%s",
                 getattr(ctx, "session_id", ""),
                 exc,
@@ -1688,11 +1692,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         stage_timer: _HookStageTimer | None,
         name: str,
     ) -> Any:
+        started = time.perf_counter_ns() if stage_timer is not None else 0
         try:
             return await awaitable
         except asyncio.CancelledError:
             if stage_timer is not None:
-                stage_timer.mark(f"{name}_cancelled")
+                stage_timer.record_duration(
+                    f"{name}_cancelled", time.perf_counter_ns() - started
+                )
+            raise
+        except Exception:
+            if stage_timer is not None:
+                stage_timer.record_duration(
+                    f"{name}_failed", time.perf_counter_ns() - started
+                )
             raise
 
     async def _load_static_memory_context(
@@ -1707,16 +1720,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
         async def run_stage(name: str, awaitable: Any) -> Any:
-            started = time.perf_counter_ns() if stage_timer and stage_timer.enabled else None
+            started = time.perf_counter_ns() if stage_timer is not None else None
             try:
                 result = await self._await_profiled_stage(awaitable, None, name)
             except asyncio.CancelledError:
-                if started is not None:
+                if started is not None and stage_timer is not None:
                     stage_timer.record_duration(
                         f"{name}_cancelled", time.perf_counter_ns() - started
                     )
                 raise
-            if started is not None:
+            except Exception:
+                if started is not None and stage_timer is not None:
+                    stage_timer.record_duration(
+                        f"{name}_failed", time.perf_counter_ns() - started
+                    )
+                raise
+            if started is not None and stage_timer is not None:
                 stage_timer.record_duration(name, time.perf_counter_ns() - started)
             return result
 
@@ -1743,8 +1762,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ctx: Any,
         *,
         note: str = "",
+        force: bool = False,
     ) -> None:
-        if not stage_timer.enabled:
+        if not stage_timer.enabled and not force:
             return
         retrieval_info = dict(getattr(self, "_last_retrieval_path_info", None) or {})
         retrieval_brief = {
@@ -1753,6 +1773,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "path", "mode", "candidate_count", "mmr_wall_ms", "cache", "reason",
                 "ranking_cpu_ms", "candidate_load_ms", "candidate_bundle", "fts_candidates",
                 "current_window_candidates", "keyword_candidates", "keyword_fallback_used",
+                "filtered_candidate_count", "keyword_hit_too_weak_count",
                 "bundle_lock_wait_ms", "bundle_queries_ms", "bundle_parse_ms", "bundle_inner_ms",
             )
             if key in retrieval_info
@@ -9883,30 +9904,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
     def ensure_request_prefix_contracts_on_fallback(self, event: Any, req: Any) -> None:
-        """Guarantee static system_prompt contracts and compact tool schemas on timeout/error.
-
-        When on_llm_request times out (e.g. during database init, identity
-        resolution, or async retrieval I/O) before handle_llm_request applies
-        static contracts, leaving memory_companion_query unprojected or dropping
-        static contracts would immediately bust downstream KV prefix caches.
-        """
+        """Keep static tool contracts and reuse only an identity-matched hot person card."""
         if bool(getattr(event, "private_companion_req036_denied", False)):
             return
         if self._private_companion_internal_generation_event(event):
             return
-        if getattr(req, "_memory_companion_static_prefix_applied", False):
-            return
         try:
             ctx = self._fallback_session_context_sync(event)
-            self._apply_remember_tool_contract(req)
-            self._apply_core_memory_tool_contract(req)
-            self._apply_static_recall_contract(req, ctx, event=event)
-            self._mark_request_static_prefix_applied(req, True)
         except Exception:
-            logger.debug(
-                "[MemoryCompanion] fallback static prefix projection skipped due to error",
-                exc_info=True,
-            )
+            logger.debug("[MemoryCompanion] fallback context unavailable", exc_info=True)
+            return
+        if not getattr(req, "_memory_companion_static_prefix_applied", False):
+            try:
+                self._apply_remember_tool_contract(req)
+                self._apply_core_memory_tool_contract(req)
+                self._apply_static_recall_contract(req, ctx, event=event)
+                self._mark_request_static_prefix_applied(req, True)
+            except Exception:
+                logger.debug(
+                    "[MemoryCompanion] fallback static prefix projection skipped due to error",
+                    exc_info=True,
+                )
+        if not self._scope_feature_enabled(ctx, "recall"):
+            return
+        try:
+            self._append_cached_person_card_on_fallback(ctx, req)
+        except Exception:
+            logger.debug("[MemoryCompanion] cached person-card fallback skipped", exc_info=True)
 
     @staticmethod
     def _apply_remember_tool_contract(req: Any) -> None:
@@ -12679,6 +12703,59 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return card
         return f"{card}\n{body}"
 
+    @staticmethod
+    def _person_card_cache_key(ctx: SessionContext) -> tuple[str, ...]:
+        return (
+            clean_text(getattr(ctx, "bot_id", ""), 120),
+            clean_text(getattr(ctx, "platform", ""), 40),
+            clean_text(getattr(ctx, "persona_id", ""), 96),
+            clean_text(getattr(ctx, "user_id", ""), 120),
+            clean_text(getattr(ctx, "scope", ""), 40),
+            clean_text(getattr(ctx, "group_id", ""), 120),
+        )
+
+    def _cached_person_card_for_fallback(self, ctx: SessionContext) -> str:
+        if not clean_text(getattr(ctx, "persona_id", ""), 96):
+            return ""
+        if not self.config.bool("persona_memory.enabled", True):
+            return ""
+        cache = getattr(self, "_person_card_cache", None)
+        if not isinstance(cache, dict):
+            return ""
+        cached = cache.get(self._person_card_cache_key(ctx))
+        if not isinstance(cached, tuple) or len(cached) != 3:
+            return ""
+        try:
+            age = time.time() - float(cached[0])
+        except (TypeError, ValueError):
+            return ""
+        address = clean_text(getattr(ctx, "preferred_address", ""), 60)
+        cached_address = clean_text(cached[2], 60)
+        if age < 0 or age >= 30.0 or (address and address != cached_address):
+            return ""
+        return str(cached[1] or "")
+
+    def _append_cached_person_card_on_fallback(self, ctx: SessionContext, req: Any) -> bool:
+        block = self._cached_person_card_for_fallback(ctx)
+        if not block:
+            return False
+        prompt = getattr(req, "prompt", "")
+        prompt = prompt if isinstance(prompt, str) else str(prompt or "")
+        parts = getattr(req, "extra_user_content_parts", None) or ()
+        if MEMORY_COMPANION_INJECTION_HEADER in prompt or any(
+            MEMORY_COMPANION_INJECTION_HEADER in str(getattr(part, "text", "") or "")
+            for part in parts
+        ):
+            return False
+        marked = (
+            f"{MEMORY_COMPANION_INJECTION_HEADER}\n{block}\n"
+            f"{MEMORY_COMPANION_INJECTION_FOOTER}"
+        )
+        if append_temp_text(req, marked):
+            return True
+        req.prompt = f"{prompt.rstrip()}\n\n{marked}" if prompt else marked
+        return True
+
     async def _compose_person_card_block(
         self,
         ctx: SessionContext,
@@ -12705,11 +12782,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._person_card_cache = cache
         scope = clean_text(getattr(ctx, "scope", ""), 40)
         group_id = clean_text(getattr(ctx, "group_id", ""), 120)
-        # 缓存键必须带场合：同一个人在同一场合的和在群里的卡不是同一张。
-        cache_key = f"{bot_id}|{platform}|{user_id}|{address}|{scope}|{group_id}"
+        # Cache identity includes persona and context, not just the user and Bot.
+        cache_key = self._person_card_cache_key(ctx)
         now = time.time()
         cached = cache.get(cache_key)
-        if isinstance(cached, tuple) and len(cached) == 2 and now - cached[0] < 30.0:
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and 0 <= now - float(cached[0]) < 30.0
+            and clean_text(cached[2], 60) == address
+        ):
             return str(cached[1] or "")
 
         snapshot = await self.store.person_snapshot(
@@ -12739,7 +12821,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     user_id=user_id, platform=platform, bot_id=bot_id
                 )
             except Exception as exc:  # 算不出来就按普通处理，别把注入拖死
-                logger.warning("[MemoryCompanion] 分量计算失败（先按普通处理）: %s", exc)
+                logger.info("[MemoryCompanion] 分量计算失败（先按普通处理）: %s", exc)
         # ctx 上这个字段默认是 0（表示「没人报过」），不能当成外部报了 0 分。
         external_score = getattr(ctx, "companion_relationship_score", None)
         try:
@@ -12787,7 +12869,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_items=items,
             max_item_chars=self.config.int("persona_memory.max_item_chars", 90),
         )
-        cache[cache_key] = (now, block)
+        cache[cache_key] = (now, block, address)
         if len(cache) > 256:
             for key in list(cache.keys())[:64]:
                 cache.pop(key, None)
@@ -12815,7 +12897,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         turn_signal = analyze_turn_signal(explicit_query or ctx.message_text)
         time_intent = parse_time_intent(explicit_query or ctx.message_text)
         route_text = explicit_query or ctx.message_text
-        decision = self._memory_route_decision(ctx, turn_signal, time_intent, route_text=route_text)
+        directed_at_bot = ctx.scope == "group" and self._message_is_directed_at_bot(ctx, event)
+        decision = self._memory_route_decision(
+            ctx, turn_signal, time_intent, route_text=route_text, directed_at_bot=directed_at_bot
+        )
         query_mode = decision.query_mode
         intent = self.intent_builder.build(
             ctx,
@@ -13197,6 +13282,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             time_intent,
             isolate_request_context=isolate_request_context,
             topic_shift_reason=topic_shift_reason,
+            directed_at_bot=(
+                ctx.scope == "group" and self._message_is_directed_at_bot(ctx, event)
+            ),
         )
         query_mode = decision.query_mode
         intent = self.intent_builder.build(
@@ -14221,6 +14309,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "当年",
             "上次",
             "还记得",
+            "记得",
+            "我说过",
+            "你忘了",
             "记不记得",
             "还记不记得",
             "想起之前",
@@ -14254,16 +14345,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         route_text: str = "",
         isolate_request_context: bool = False,
         topic_shift_reason: str = "",
+        directed_at_bot: bool = False,
         ) -> MemoryRouteDecision:
         text = clean_text(route_text or ctx.message_text, 1200)
         vague_recent_followup = self._message_is_vague_recent_followup(text)
         recent_context_request = self._message_requests_recent_context(text)
         temporal_request = self._message_requests_temporal_aggregate(text) or (time_intent.active and time_intent.summary_like)
+        long_term_recall_cue = self._message_has_long_term_recall_cue(text)
         explicit_memory = (
             (
-                self._message_is_contextual_memory_request(text)
-                and not vague_recent_followup
-                and (not recent_context_request or self._message_has_long_term_recall_cue(text))
+                (self._message_is_contextual_memory_request(text) or long_term_recall_cue)
+                and (not vague_recent_followup or long_term_recall_cue)
+                and (not recent_context_request or long_term_recall_cue)
             )
             or temporal_request
         )
@@ -14356,7 +14449,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 suppress_reason=reason,
                 guard_lines=["- 当前消息信息量较低；优先贴着当前消息与原始短上下文，不主动展开长期记忆。"],
             )
-        if bool(getattr(turn_signal, "context_dependent", False)) and not explicit_memory:
+        if (
+            bool(getattr(turn_signal, "context_dependent", False))
+            and not explicit_memory
+            and not directed_at_bot
+        ):
             return MemoryRouteDecision(
                 layer="short_context_followup",
                 query_mode="current_message",
@@ -16415,13 +16512,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (time_intent is not None and time_intent.active) or self._message_requests_temporal_aggregate(query):
             conversation_limit = max(conversation_limit, min(total, 8))
             open_loop_limit = max(open_loop_limit, min(total, 2))
+        per_slot_cap = max(1, total // 2)
         return {
-            "open_loop": min(total, open_loop_limit),
-            "self_timeline": min(total, self.config.int("context_orchestration.self_timeline_limit", 4)),
-            "user_profile": min(total, self.config.int("context_orchestration.user_profile_limit", 2)),
-            "current_window": min(total, self.config.int("context_orchestration.current_window_limit", 3)),
-            "conversation_summary": min(total, conversation_limit),
-            "stable_memory": min(total, self.config.int("context_orchestration.stable_memory_limit", 4)),
+            "open_loop": min(per_slot_cap, open_loop_limit),
+            "self_timeline": min(
+                per_slot_cap, self.config.int("context_orchestration.self_timeline_limit", 2)
+            ),
+            "user_profile": min(
+                per_slot_cap, self.config.int("context_orchestration.user_profile_limit", 2)
+            ),
+            "current_window": min(
+                per_slot_cap, self.config.int("context_orchestration.current_window_limit", 3)
+            ),
+            "conversation_summary": min(per_slot_cap, conversation_limit),
+            "stable_memory": min(
+                per_slot_cap, self.config.int("context_orchestration.stable_memory_limit", 4)
+            ),
         }
 
     def _slot_capped_slots(
@@ -16431,9 +16537,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         time_intent: TimeIntent | None = None,
         bot_id: str = "",
     ) -> set[str]:
-        # Both mutable personal timelines and unresolved commitments can be
-        # numerous.  Keep them inside their diversity budgets for ordinary
-        # questions; an explicit owner/focus may opt one of them into overflow.
+        # Keep unbounded timelines and commitments inside diversity budgets.
+        # Focus changes ranking, but the per-slot hard cap still applies.
         capped = {"self_timeline", "open_loop"}
         if self._query_focuses_self_timeline(query, time_intent=time_intent, bot_id=bot_id):
             capped.discard("self_timeline")

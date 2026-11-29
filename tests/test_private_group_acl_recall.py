@@ -24,16 +24,19 @@ from astrbot_plugin_memory_companion.core.time_intent import parse_time_intent
 
 
 class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
-    def make_service(self) -> MemoryCompanionService:
+    def make_service(self, config: dict | None = None) -> MemoryCompanionService:
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
+        merged = {
+            "retrieval": {"mode": "basic"},
+            "visibility": {"enable_acl_rules": True},
+            "memory_injection": {"enable_injection_logs": False, "max_chars": 3200},
+        }
+        if config:
+            merged.update(config)
         service = MemoryCompanionService(
             context=None,
-            config={
-                "retrieval": {"mode": "basic"},
-                "visibility": {"enable_acl_rules": True},
-                "memory_injection": {"enable_injection_logs": False, "max_chars": 3200},
-            },
+            config=merged,
             plugin_root=ROOT,
             data_dir=Path(temp_dir.name),
         )
@@ -520,8 +523,8 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(slot_map.get("self_timeline", [])))
         self.assertEqual([], slot_map.get("open_loop", []))
 
-    async def test_non_schedule_slot_can_fill_remaining_results(self) -> None:
-        service = self.make_service()
+    async def test_profile_slot_respects_half_of_top_k_cap(self) -> None:
+        service = self.make_service({"context_orchestration": {"user_profile_limit": 8}})
         ctx = SessionContext(
             session_id="qq:FriendMessage:u1",
             scope="private",
@@ -557,8 +560,8 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
             admin_read_all=True,
         )
 
-        self.assertEqual(8, len(results))
-        self.assertEqual(8, len(slot_map.get("user_profile", [])))
+        self.assertEqual(4, len(results))
+        self.assertEqual(4, len(slot_map.get("user_profile", [])))
 
     async def test_slot_selection_gives_each_available_slot_a_first_chance(self) -> None:
         service = self.make_service()
@@ -816,8 +819,8 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
             admin_read_all=True,
         )
 
-        self.assertEqual(5, len(results))
-        self.assertEqual(5, len(slot_map.get("self_timeline", [])))
+        self.assertEqual(2, len(results))
+        self.assertEqual(2, len(slot_map.get("self_timeline", [])))
         self.assertEqual([], slot_map.get("open_loop", []))
 
     async def test_explicit_schedule_query_can_fill_self_timeline_slot(self) -> None:
@@ -892,8 +895,8 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
             admin_read_all=True,
         )
 
-        self.assertEqual(8, len(results))
-        self.assertEqual(6, len(slot_map.get("self_timeline", [])))
+        self.assertEqual(4, len(results))
+        self.assertEqual(2, len(slot_map.get("self_timeline", [])))
         self.assertEqual(1, len(slot_map.get("user_profile", [])))
         self.assertEqual(1, len(slot_map.get("conversation_summary", [])))
 

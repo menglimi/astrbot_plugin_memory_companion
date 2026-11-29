@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -15,17 +16,27 @@ except ImportError:
 
 ROOT = bootstrap_package()
 
-from astrbot_plugin_memory_companion.core.service import _HookStageTimer
+from astrbot_plugin_memory_companion.core.service import MemoryCompanionService, _HookStageTimer
 
 
 class HookStageTimerTests(unittest.TestCase):
-    def test_disabled_timer_is_noop(self):
+    def test_disabled_timer_records_marks_and_forces_failure_timing(self):
         timer = _HookStageTimer(False)
         timer.mark("a")
         timer.mark("b")
-        self.assertEqual(timer.summary(), "no_stages")
-        self.assertEqual(timer.total_ms(), 0)
+        self.assertIn("a=", timer.summary())
+        self.assertIn("b=", timer.summary())
+        self.assertGreaterEqual(timer.total_ms(), 0)
         self.assertFalse(timer.enabled)
+
+        service = object.__new__(MemoryCompanionService)
+        with patch("astrbot_plugin_memory_companion.core.service.logger.info") as info:
+            service._emit_hook_stage_timing(timer, SimpleNamespace(session_id="s"), note="success")
+            info.assert_not_called()
+            service._emit_hook_stage_timing(
+                timer, SimpleNamespace(session_id="s"), note="failed:store", force=True
+            )
+            info.assert_called_once()
 
     def test_enabled_timer_records_marks(self):
         # Inject the nanosecond clock so rounding behavior is deterministic.
