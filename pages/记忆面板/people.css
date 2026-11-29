@@ -215,8 +215,49 @@ a:hover { text-decoration: underline; }
 
 main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
 
-.summary { color: var(--dim); font-size: 13px; margin: 4px 2px 18px; }
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  color: var(--dim);
+  font-size: 13px;
+  margin: 4px 2px 18px;
+}
 .summary b { color: var(--text); font-weight: 600; }
+.legacy-bot-hint {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+.legacy-bot-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--bg-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.legacy-bot-btn:hover {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+.legacy-bot-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
 
 .recovery {
   margin: -6px 0 18px;

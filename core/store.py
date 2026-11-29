@@ -22,7 +22,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .absorb import RELATION_SOURCE_USER
-from .identity import parse_scope_from_session
+from .identity import (
+    clean_group_display_name,
+    parse_scope_from_session,
+    sanitize_display_name,
+)
 from .astrbot_compat import logger
 from .memory_tier import (
     apply_tier_to_record,
@@ -8306,21 +8310,39 @@ class MemoryStore(SummaryBatchStore):
         if not entity_id:
             entity_id = "unknown"
         row_id = f"{platform or 'unknown'}:{entity.kind}:{entity_id}"
-        aliases = [clean_text(alias, 80) for alias in aliases if clean_text(alias, 80)]
-        if entity.name and entity.name not in aliases:
-            aliases.append(entity.name)
+        cleaner = (
+            clean_group_display_name
+            if entity.kind == "group"
+            else sanitize_display_name
+        )
+        sanitized_name = cleaner(entity.name)
+        aliases = [
+            cleaned
+            for alias in aliases
+            if (cleaned := cleaner(alias))
+        ]
+        if sanitized_name and sanitized_name not in aliases:
+            aliases.append(sanitized_name)
         old = self._conn.execute(
-            "SELECT aliases, profile, created_at FROM identities WHERE id=?",
+            "SELECT display_name, aliases, profile, created_at FROM identities WHERE id=?",
             (row_id,),
         ).fetchone()
         created_at = now
         if old:
             created_at = old["created_at"] or now
-            merged_aliases = list(dict.fromkeys(json_loads(old["aliases"], []) + aliases))
+            old_display_name = cleaner(old["display_name"])
+            if not sanitized_name and old_display_name:
+                sanitized_name = old_display_name
+            old_aliases = [
+                cleaned
+                for alias in json_loads(old["aliases"], [])
+                if (cleaned := cleaner(alias))
+            ]
+            merged_aliases = list(dict.fromkeys(old_aliases + aliases))
             merged_profile = json_loads(old["profile"], {})
             merged_profile.update(profile)
         else:
-            merged_aliases = aliases
+            merged_aliases = list(dict.fromkeys(aliases))
             merged_profile = profile
         self._conn.execute(
             """
@@ -8330,7 +8352,10 @@ class MemoryStore(SummaryBatchStore):
             )
             VALUES(?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(platform, entity_kind, entity_id) DO UPDATE SET
-                display_name=excluded.display_name,
+                display_name=CASE
+                    WHEN excluded.display_name!='' THEN excluded.display_name
+                    ELSE identities.display_name
+                END,
                 role=excluded.role,
                 aliases=excluded.aliases,
                 profile=excluded.profile,
@@ -8342,7 +8367,7 @@ class MemoryStore(SummaryBatchStore):
                 platform,
                 entity.kind,
                 entity_id,
-                clean_text(entity.name, 80),
+                sanitized_name,
                 clean_text(entity.role, 80),
                 json_dumps(merged_aliases),
                 json_dumps(merged_profile),
@@ -9464,6 +9489,25 @@ class MemoryStore(SummaryBatchStore):
     # ------------------------------------------------------------------
     # 人物面板（page API 用）：她记得的人
     # ------------------------------------------------------------------
+    ALL_BOTS_SENTINEL = "__all__"
+    EMPTY_BOT_ID_SENTINEL = "__empty__"
+    LEGACY_BOT_IDS = frozenset({"", "self"})
+
+    @classmethod
+    def _normalize_person_bot_filter(cls, bot_id: str) -> tuple[bool, str]:
+        """解析人物面板的 bot_id 筛选值：返回 (是否按 bot 过滤, 目标 bot_id)。
+
+        - "" 或 "__all__" -> (False, "")：不过滤，展示全部机器人合并视图（向后兼容旧调用）
+        - "__empty__" -> (True, "")：明确只看 bot_id='' 的未归属历史记录
+        - 其他非空字符串 -> (True, bot_id)：只看指定机器人
+        """
+        cleaned = clean_text(bot_id, 120)
+        if not cleaned or cleaned == cls.ALL_BOTS_SENTINEL:
+            return False, ""
+        if cleaned == cls.EMPTY_BOT_ID_SENTINEL:
+            return True, ""
+        return True, cleaned
+
     async def list_person_cards(
         self,
         *,
@@ -9540,12 +9584,26 @@ class MemoryStore(SummaryBatchStore):
                     if key in preferred:
                         relation[key] = preferred[key]
                 profile.update(relation)
+        clean_display = sanitize_display_name(
+            identity["display_name"] or named["display_name"], 80
+        )
+        if not clean_display:
+            for row in rows:
+                candidate = sanitize_display_name(row["display_name"], 80)
+                if candidate:
+                    clean_display = candidate
+                    break
+        clean_aliases = list(
+            dict.fromkeys(
+                cleaned
+                for alias in aliases
+                if (cleaned := sanitize_display_name(alias, 40))
+            )
+        )
         return {
             "platform": identity["platform"],
-            "display_name": clean_text(identity["display_name"] or named["display_name"], 80),
-            "aliases": [
-                clean_text(alias, 40) for alias in aliases if clean_text(alias, 40)
-            ],
+            "display_name": clean_display,
+            "aliases": clean_aliases,
             "profile": profile,
         }
 
@@ -9640,11 +9698,15 @@ class MemoryStore(SummaryBatchStore):
             "('archived', 'deleted', 'superseded', 'quarantined')"
         )
         params: list[Any] = [user_id]
-        if bot_id:
-            where += (
-                " AND (COALESCE(owner_bot_id, '')=? OR COALESCE(owner_bot_id, '')='')"
-            )
-            params.append(bot_id)
+        filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
+        if filter_by_bot:
+            if target_bot_id == "":
+                where += " AND COALESCE(owner_bot_id, '')=''"
+            else:
+                where += (
+                    " AND (COALESCE(owner_bot_id, '')=? OR COALESCE(owner_bot_id, '')='')"
+                )
+                params.append(target_bot_id)
         with self._read_conn_sync() as conn:
             rows = conn.execute(
                 f"""
@@ -9676,6 +9738,7 @@ class MemoryStore(SummaryBatchStore):
         if not user_ids:
             return grouped
         safe_limit = max(1, int(limit))
+        filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
         for chunk in self._chunk_ids(user_ids):
             placeholders = ",".join("?" for _ in chunk)
             where = (
@@ -9685,11 +9748,14 @@ class MemoryStore(SummaryBatchStore):
                 "('archived', 'deleted', 'superseded', 'quarantined')"
             )
             params: list[Any] = list(chunk)
-            if bot_id:
-                where += (
-                    " AND (COALESCE(owner_bot_id, '')=? OR COALESCE(owner_bot_id, '')='')"
-                )
-                params.append(bot_id)
+            if filter_by_bot:
+                if target_bot_id == "":
+                    where += " AND COALESCE(owner_bot_id, '')=''"
+                else:
+                    where += (
+                        " AND (COALESCE(owner_bot_id, '')=? OR COALESCE(owner_bot_id, '')='')"
+                    )
+                    params.append(target_bot_id)
             rows = conn.execute(
                 f"""
                 WITH ranked AS (
@@ -9726,7 +9792,7 @@ class MemoryStore(SummaryBatchStore):
     def _list_person_cards_sync(
         self, bot_id: str, query: str, limit: int, offset: int, sort: str
     ) -> dict[str, Any]:
-        bot_id = clean_text(bot_id, 120)
+        filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
         needle = clean_text(query, 120).casefold()
         try:
             limit = max(1, min(120, int(limit)))
@@ -9738,18 +9804,29 @@ class MemoryStore(SummaryBatchStore):
             offset = 0
         sort = clean_text(sort, 20) or "weight"
         with self._read_conn_sync() as conn:
+            # 始终按全量 person_weights 统计下拉选项，避免选中单个 bot 后其余选项消失导致无法切回。
+            bots: dict[str, int] = {}
+            for bot_row in conn.execute(
+                "SELECT bot_id, COUNT(DISTINCT user_id) AS people "
+                "FROM person_weights WHERE TRIM(user_id) != '' GROUP BY bot_id"
+            ).fetchall():
+                bots[clean_text(bot_row["bot_id"], 120)] = int(bot_row["people"] or 0)
+            bot_summary = [
+                {"bot_id": key, "people": value}
+                for key, value in sorted(bots.items(), key=lambda kv: (-kv[1], kv[0]))
+            ]
             sql = (
                 "SELECT bot_id, platform, user_id, weight, correction, band, source, "
                 "updated_at FROM person_weights"
             )
             params: list[Any] = []
-            if bot_id:
+            if filter_by_bot:
                 sql += " WHERE bot_id=?"
-                params.append(bot_id)
+                params.append(target_bot_id)
             sql += " ORDER BY weight DESC, updated_at DESC LIMIT 4000"
             rows = [dict(row) for row in conn.execute(sql, params).fetchall()]
             if not rows:
-                return {"items": [], "total": 0, "bots": [], "state": "empty"}
+                return {"items": [], "total": 0, "bots": bot_summary, "state": "empty"}
             user_ids = sorted(
                 {
                     clean_text(row.get("user_id"), 120)
@@ -9790,7 +9867,7 @@ class MemoryStore(SummaryBatchStore):
             # (bot_id, platform) 各占一个桶，只取其中一个会少算，和卡片下面列出的
             # 最近记忆对不上。按 bot 筛选时仍只看这个 bot 的桶，和筛选语义一致。
             person_stats: dict[str, dict[str, Any]] = {}
-            if not bot_id:
+            if not filter_by_bot:
                 for (_, stat_user), item in stats.items():
                     acc = person_stats.setdefault(
                         stat_user,
@@ -9807,7 +9884,6 @@ class MemoryStore(SummaryBatchStore):
                 if not user_id:
                     continue
                 groups.setdefault(user_id, []).append(row)
-            bots: dict[str, int] = {}
             cards: list[dict[str, Any]] = []
             for user_id, group in groups.items():
                 # 同一个人可能因为 bot / 平台不同被记成多行（空 bot_id、QQ、飞书、导入来源），
@@ -9816,18 +9892,13 @@ class MemoryStore(SummaryBatchStore):
                 row_bot = clean_text(row.get("bot_id"), 120)
                 platforms: list[str] = []
                 bot_ids: list[str] = []
-                group_bot_ids: list[str] = []
                 for item in group:
                     platform = clean_text(item.get("platform"), 40)
                     if platform and platform not in platforms:
                         platforms.append(platform)
                     item_bot = clean_text(item.get("bot_id"), 120)
-                    if item_bot not in group_bot_ids:
-                        group_bot_ids.append(item_bot)
                     if item_bot and item_bot not in bot_ids:
                         bot_ids.append(item_bot)
-                for item_bot in group_bot_ids:
-                    bots[item_bot] = bots.get(item_bot, 0) + 1
                 # 与人物卡打开详情时的范围一致。
                 identity_platform = (
                     platforms[0] if len(platforms) == 1 and len(bot_ids) <= 1 else ""
@@ -9836,11 +9907,17 @@ class MemoryStore(SummaryBatchStore):
                     identities.get(user_id, []), identity_platform
                 )
                 profile = identity.get("profile", {})
-                stat = (
-                    (stats.get((row_bot, user_id)) or stats.get(("", user_id)) or {})
-                    if bot_id
-                    else (person_stats.get(user_id) or {})
-                )
+                if filter_by_bot:
+                    if target_bot_id == "":
+                        stat = stats.get(("", user_id)) or {}
+                    else:
+                        stat = (
+                            stats.get((row_bot, user_id))
+                            or stats.get(("", user_id))
+                            or {}
+                        )
+                else:
+                    stat = person_stats.get(user_id) or {}
                 display_name = clean_text(identity.get("display_name"), 80)
                 address = clean_text(profile.get("relation_address"), 40)
                 relation = clean_text(profile.get("relation_label"), 40)
@@ -9902,7 +9979,14 @@ class MemoryStore(SummaryBatchStore):
             # 批量一次拉取本页全部人物的 Top-3 记忆，彻底消除 24× N+1 查询往返。
             top_by_bot: dict[str, list[str]] = {}
             for card in page_items:
-                scope_bot = card["bot_id"] if bot_id else ""
+                if filter_by_bot:
+                    scope_bot = (
+                        self.EMPTY_BOT_ID_SENTINEL
+                        if target_bot_id == ""
+                        else card["bot_id"]
+                    )
+                else:
+                    scope_bot = ""
                 top_by_bot.setdefault(scope_bot, []).append(card["user_id"])
             top_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for scope_bot, uids in top_by_bot.items():
@@ -9910,7 +9994,14 @@ class MemoryStore(SummaryBatchStore):
                 for uid, items in batched.items():
                     top_map[(scope_bot, uid)] = items
         for card in page_items:
-            scope_bot = card["bot_id"] if bot_id else ""
+            if filter_by_bot:
+                scope_bot = (
+                    self.EMPTY_BOT_ID_SENTINEL
+                    if target_bot_id == ""
+                    else card["bot_id"]
+                )
+            else:
+                scope_bot = ""
             top_rows = top_map.get((scope_bot, card["user_id"]), ())
             card["top"] = [
                 {
@@ -9927,11 +10018,175 @@ class MemoryStore(SummaryBatchStore):
         return {
             "items": page_items,
             "total": total,
-            "bots": [
-                {"bot_id": key, "people": value}
-                for key, value in sorted(bots.items(), key=lambda kv: -kv[1])
-            ],
+            "bots": bot_summary,
             "state": "ok",
+        }
+
+    async def merge_legacy_person_bots(
+        self,
+        *,
+        target_bot_id: str,
+        source_bot_ids: list[str] | tuple[str, ...] = ("", "self"),
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """将历史空 bot_id 或旧版 self 来源的人物分量与记忆安全合并到目标机器人。"""
+        return await asyncio.to_thread(
+            self._merge_legacy_person_bots_sync,
+            target_bot_id,
+            tuple(source_bot_ids),
+            bool(dry_run),
+        )
+
+    def _merge_legacy_person_bots_sync(
+        self,
+        target_bot_id: str,
+        source_bot_ids: tuple[str, ...],
+        dry_run: bool,
+    ) -> dict[str, Any]:
+        target_bot = clean_text(target_bot_id, 120)
+        if not target_bot or target_bot in self.LEGACY_BOT_IDS or target_bot in {
+            self.ALL_BOTS_SENTINEL,
+            self.EMPTY_BOT_ID_SENTINEL,
+        }:
+            raise ValueError("target_bot_id 必须是有效的真实机器人 ID")
+        normalized_sources: list[str] = []
+        for raw in source_bot_ids:
+            cleaned = clean_text(raw, 120)
+            if cleaned == self.EMPTY_BOT_ID_SENTINEL:
+                cleaned = ""
+            if cleaned not in self.LEGACY_BOT_IDS:
+                raise ValueError("仅允许合并历史空来源('')或旧版默认来源('self')")
+            if cleaned not in normalized_sources:
+                normalized_sources.append(cleaned)
+        if not normalized_sources:
+            raise ValueError("source_bot_ids 不能为空")
+
+        placeholders = ",".join("?" for _ in normalized_sources)
+        now = utc_now()
+        with self._lock, self._transaction_sync():
+            legacy_rows = [
+                dict(row)
+                for row in self._conn.execute(
+                    f"SELECT bot_id, platform, user_id, weight, base, correction, band, source "
+                    f"FROM person_weights WHERE bot_id IN ({placeholders})",
+                    normalized_sources,
+                ).fetchall()
+            ]
+            existing_target_rows = {
+                (clean_text(row["platform"], 40), clean_text(row["user_id"], 120)): dict(row)
+                for row in self._conn.execute(
+                    "SELECT platform, user_id, weight, base, correction, band, source "
+                    "FROM person_weights WHERE bot_id=?",
+                    (target_bot,),
+                ).fetchall()
+            }
+            affected_memories = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM memories "
+                    f"WHERE subject_kind='user' AND COALESCE(owner_bot_id, '') IN ({placeholders})",
+                    normalized_sources,
+                ).fetchone()[0]
+                or 0
+            )
+            affected_people = len(
+                {
+                    clean_text(row.get("user_id"), 120)
+                    for row in legacy_rows
+                    if clean_text(row.get("user_id"), 120)
+                }
+            )
+            will_merge_existing = 0
+            will_move_new = 0
+            seen_new_keys: set[tuple[str, str]] = set()
+            for row in legacy_rows:
+                key = (clean_text(row.get("platform"), 40), clean_text(row.get("user_id"), 120))
+                if key in existing_target_rows or key in seen_new_keys:
+                    will_merge_existing += 1
+                else:
+                    seen_new_keys.add(key)
+                    will_move_new += 1
+
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "target_bot_id": target_bot,
+                    "source_bot_ids": normalized_sources,
+                    "affected_weight_rows": len(legacy_rows),
+                    "affected_people": affected_people,
+                    "affected_memories": affected_memories,
+                    "will_move_new": will_move_new,
+                    "will_merge_existing": will_merge_existing,
+                }
+
+            moved_weight_rows = 0
+            merged_weight_rows = 0
+            for row in legacy_rows:
+                src_bot = clean_text(row.get("bot_id"), 120)
+                platform = clean_text(row.get("platform"), 40)
+                user_id = clean_text(row.get("user_id"), 120)
+                key = (platform, user_id)
+                existing = existing_target_rows.get(key)
+                if existing is not None:
+                    src_source = clean_text(row.get("source"), 20)
+                    dst_source = clean_text(existing.get("source"), 20)
+                    src_weight = clamp_weight(row.get("weight"))
+                    dst_weight = clamp_weight(existing.get("weight"))
+                    if (src_source == "user" and dst_source != "user") or (
+                        dst_source != "user" and src_weight > dst_weight
+                    ):
+                        next_source = "user" if src_source == "user" else dst_source or "auto"
+                        next_correction = int(row.get("correction") or 0)
+                        next_band = band_of(src_weight)
+                        self._conn.execute(
+                            "UPDATE person_weights SET weight=?, correction=?, band=?, source=?, updated_at=? "
+                            "WHERE bot_id=? AND platform=? AND user_id=?",
+                            (
+                                src_weight,
+                                next_correction,
+                                next_band,
+                                next_source,
+                                now,
+                                target_bot,
+                                platform,
+                                user_id,
+                            ),
+                        )
+                        existing["weight"] = src_weight
+                        existing["correction"] = next_correction
+                        existing["band"] = next_band
+                        existing["source"] = next_source
+                    self._conn.execute(
+                        "DELETE FROM person_weights WHERE bot_id=? AND platform=? AND user_id=?",
+                        (src_bot, platform, user_id),
+                    )
+                    merged_weight_rows += 1
+                else:
+                    self._conn.execute(
+                        "UPDATE person_weights SET bot_id=?, updated_at=? "
+                        "WHERE bot_id=? AND platform=? AND user_id=?",
+                        (target_bot, now, src_bot, platform, user_id),
+                    )
+                    existing_target_rows[key] = dict(row)
+                    moved_weight_rows += 1
+
+            cur = self._conn.execute(
+                "UPDATE memories SET owner_bot_id=?, updated_at=? "
+                f"WHERE subject_kind='user' AND COALESCE(owner_bot_id, '') IN ({placeholders})",
+                [target_bot, now, *normalized_sources],
+            )
+            updated_memories = int(cur.rowcount or 0)
+
+        self.invalidate_registered_caches(reason="merge_legacy_person_bots")
+        return {
+            "ok": True,
+            "dry_run": False,
+            "target_bot_id": target_bot,
+            "source_bot_ids": normalized_sources,
+            "affected_people": affected_people,
+            "moved_weight_rows": moved_weight_rows,
+            "merged_weight_rows": merged_weight_rows,
+            "updated_memories": updated_memories,
         }
 
     async def person_panel_detail(
@@ -9952,7 +10207,7 @@ class MemoryStore(SummaryBatchStore):
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
         platform = clean_text(platform, 40)
-        bot_id = clean_text(bot_id, 120)
+        filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
         try:
             limit = max(1, min(400, int(limit)))
         except (TypeError, ValueError):
@@ -9964,15 +10219,15 @@ class MemoryStore(SummaryBatchStore):
             identity = self._person_panel_identity(identity_rows.get(user_id, []), platform)
             weight_sql = "SELECT * FROM person_weights WHERE user_id=?"
             weight_params: list[Any] = [user_id]
-            if bot_id:
+            if filter_by_bot:
                 weight_sql += " AND bot_id=?"
-                weight_params.append(bot_id)
+                weight_params.append(target_bot_id)
             elif platform:
                 weight_sql += " AND platform=?"
                 weight_params.append(platform)
             weight_sql += " ORDER BY weight DESC LIMIT 1"
             weight_row = self._conn.execute(weight_sql, weight_params).fetchone()
-            if weight_row is None and (bot_id or platform):
+            if weight_row is None and (filter_by_bot or platform):
                 # 这个人是在别的 bot / 平台下被记过的：详情仍然要给出分量，
                 # 否则合并卡点开会显示成 0。
                 weight_row = self._conn.execute(
@@ -9990,9 +10245,9 @@ class MemoryStore(SummaryBatchStore):
             "AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted')"
         )
         params: list[Any] = [user_id]
-        if bot_id:
+        if filter_by_bot:
             where += " AND COALESCE(owner_bot_id, '')=?"
-            params.append(bot_id)
+            params.append(target_bot_id)
         elif platform:
             where += " AND platform=?"
             params.append(platform)
@@ -10039,7 +10294,9 @@ class MemoryStore(SummaryBatchStore):
         return {
             "user_id": user_id,
             "platform": clean_text(identity.get("platform"), 40) or platform,
-            "bot_id": bot_id,
+            "bot_id": self.EMPTY_BOT_ID_SENTINEL
+            if (filter_by_bot and target_bot_id == "")
+            else target_bot_id,
             "display_name": identity.get("display_name") or user_id,
             "aliases": identity.get("aliases", []),
             "profile": identity.get("profile", {}),
