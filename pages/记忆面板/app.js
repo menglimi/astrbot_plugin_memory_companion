@@ -742,7 +742,7 @@ function peopleHref() {
   try {
     if (typeof URLSearchParams === "function") {
       const params = new URLSearchParams(search);
-      ["view", "module", "field", "focus"].forEach((k) => params.delete(k));
+      ["view", "module", "field", "focus", "tab", "dim", "focus_person", "focus_memory", "focus_node", "probe", "bot_id"].forEach((k) => params.delete(k));
       if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
         params.set("theme", state.theme);
       }
@@ -1308,6 +1308,14 @@ function memoryDetailHtml(memory) {
   ].join("");
 
   const actions =
+    '<div class="drawer-section"><h4>星图关联与定位</h4>' +
+    '<div class="card is-tight" style="background:var(--surface-2);display:grid;gap:10px">' +
+      '<div class="pill-row">' +
+        '<button class="btn is-sm is-primary" type="button" id="locateInAtlasVectorBtn">在语义星海定位</button>' +
+        '<button class="btn is-sm" type="button" id="locateInAtlasGraphBtn">在脉络图谱查看</button>' +
+      "</div>" +
+      '<div id="memoryMiniAtlasWrap" class="section-note">正在读取关联星图预览…</div>' +
+    "</div></div>" +
     '<div class="drawer-section"><h4>操作</h4>' +
     '<div class="card is-tight" style="background:var(--surface-2)">' +
     '<div class="config-form">' +
@@ -1331,6 +1339,68 @@ function memoryDetailHtml(memory) {
 }
 
 function bindMemoryActions(memoryId) {
+  const vecBtn = $("#locateInAtlasVectorBtn");
+  if (vecBtn) {
+    vecBtn.addEventListener("click", () => {
+      closeDrawer();
+      go("atlas", { tab: "vector", focusMemory: memoryId });
+    });
+  }
+  const graphBtn = $("#locateInAtlasGraphBtn");
+  if (graphBtn) {
+    graphBtn.addEventListener("click", () => {
+      closeDrawer();
+      go("atlas", { tab: "graph", focusMemory: memoryId });
+    });
+  }
+  const miniWrap = $("#memoryMiniAtlasWrap");
+  if (miniWrap) {
+    apiGet("/atlas/ego?memory_id=" + encodeURIComponent(memoryId) + "&hops=1&max_nodes=14&max_edges=18")
+      .then((ego) => {
+        const cur = $("#memoryMiniAtlasWrap");
+        if (!cur || cur !== miniWrap) return;
+        const nodes = (ego && ego.nodes) || [];
+        const edges = (ego && ego.edges) || [];
+        if (!nodes.length) {
+          cur.textContent = "该记忆暂无直接知识图谱连边，可点击上方在语义星海中查看语义近邻。";
+          return;
+        }
+        const W = 280;
+        const H = 128;
+        const pos = new Map();
+        const centers = new Set(ego.center_ids || []);
+        const pts = nodes.map((n, i) => {
+          const isCenter = centers.has(n.id) || i === 0;
+          const ang = (Math.PI * 2 * i) / Math.max(1, nodes.length);
+          const x = W * 0.5 + (isCenter ? 0 : Math.cos(ang) * 96);
+          const y = H * 0.5 + (isCenter ? 0 : Math.sin(ang) * 44);
+          pos.set(n.id, { x, y, n, isCenter });
+          return { x, y, n, isCenter };
+        });
+        const lines = edges
+          .map((e) => {
+            const a = pos.get(e.source);
+            const b = pos.get(e.target);
+            if (!a || !b) return "";
+            return '<line x1="' + a.x.toFixed(1) + '" y1="' + a.y.toFixed(1) + '" x2="' + b.x.toFixed(1) + '" y2="' + b.y.toFixed(1) + '" stroke="var(--accent-line)" stroke-width="1.2" />';
+          })
+          .join("");
+        const circles = pts
+          .map(
+            (p) =>
+              '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (p.isCenter ? 6 : 4) + '" fill="' + (p.isCenter ? "var(--accent)" : "var(--c-fact)") + '" />' +
+              '<text x="' + p.x.toFixed(1) + '" y="' + (p.y - (p.isCenter ? 9 : 7)).toFixed(1) + '" text-anchor="middle" fill="var(--text-2)" font-size="9.5">' + esc(clip(p.n.label || p.n.id, 9)) + "</text>"
+          )
+          .join("");
+        cur.innerHTML =
+          '<svg viewBox="0 0 ' + W + " " + H + '" style="width:100%;height:128px;display:block;border-radius:var(--r-xs);background:var(--space-1)" aria-hidden="true">' +
+          lines + circles + "</svg>";
+      })
+      .catch(() => {
+        const cur = $("#memoryMiniAtlasWrap");
+        if (cur && cur === miniWrap) cur.textContent = "关联星图预览暂不可用。";
+      });
+  }
   const viewerBtn = $("#openAssemblyViewerBtn");
   if (viewerBtn) viewerBtn.addEventListener("click", () => openAssemblyViewer(memoryId));
   const saveBtn = $("#saveMemoryBtn");
@@ -2955,10 +3025,15 @@ defineView("microscope", {
           : "");
     }
 
+    const atlasHighlightBtn =
+      result && Array.isArray(result.results) && result.results.length
+        ? '<button class="btn is-sm is-primary" type="button" id="microOpenAtlasBtn">在记忆星图中高亮本次命中</button>'
+        : "";
+
     return (
       '<div class="micro-grid">' +
       card("召回测试", "模拟一次真实提问", queryPanel + (retrieval ? '<div style="margin-top:14px">' + retrieval + "</div>" : "")) +
-      card("命中记忆", result ? (result.results || []).length + " 条" : "待运行", '<div class="row-list">' + hits + "</div>") +
+      card("命中记忆", result ? (result.results || []).length + " 条" : "待运行", '<div class="row-list">' + hits + "</div>", atlasHighlightBtn) +
       card("过滤原因", "被拦截的记忆", '<div style="display:grid;gap:6px">' + blocked + "</div>") +
       "</div>"
     );
@@ -2992,6 +3067,16 @@ defineView("microscope", {
       microResult = null;
       go("microscope");
     });
+    const atlasBtn = $("#microOpenAtlasBtn", node);
+    if (atlasBtn && microResult && Array.isArray(microResult.results)) {
+      atlasBtn.addEventListener("click", () => {
+        go("atlas", {
+          tab: "vector",
+          probeQuery: microState.query,
+          highlightIds: microResult.results.map((item) => item.id).filter(Boolean),
+        });
+      });
+    }
     $$("[data-memory]", node).forEach((row) => {
       row.addEventListener("click", () => openMemory(row.dataset.memory));
     });
@@ -7176,6 +7261,30 @@ function applyDeepLinkState(deepLink) {
   return deepLink.view;
 }
 
+function parseUrlViewTarget() {
+  let urlView = "";
+  const urlOptions = {};
+  try {
+    const sp = new URLSearchParams(currentPageSearch());
+    const rawHash = currentPageHash().replace(/^#/, "");
+    const hashParts = rawHash.split("?");
+    const hashView = compact(hashParts[0]);
+    const hashSp = hashParts[1] ? new URLSearchParams(hashParts[1]) : null;
+    const pick = (key) => compact(sp.get(key)) || (hashSp ? compact(hashSp.get(key)) : "");
+    const vParam = compact(sp.get("view")) || hashView;
+    if (vParam && VIEWS[vParam]) urlView = vParam;
+    if (pick("tab")) urlOptions.tab = pick("tab");
+    if (pick("dim")) urlOptions.dim = pick("dim");
+    if (pick("focus")) urlOptions.focusAction = pick("focus");
+    if (pick("focus_person")) urlOptions.focusPerson = pick("focus_person");
+    if (pick("focus_memory")) urlOptions.focusMemory = pick("focus_memory");
+    if (pick("focus_node")) urlOptions.focusNode = pick("focus_node");
+    if (pick("probe")) urlOptions.probeQuery = pick("probe");
+    if (pick("bot_id")) urlOptions.botId = pick("bot_id");
+  } catch (error) { /* 忽略非法查询串或锚点 */ }
+  return { view: urlView, options: urlOptions };
+}
+
 async function boot() {
   bindShell();
   applyTheme(state.theme, { persist: false });
@@ -7185,8 +7294,11 @@ async function boot() {
   setRailStatus("loading", "正在连接…");
 
   const deepLink = parseDeepLinkParams();
+  const parsedUrl = parseUrlViewTarget();
+  const urlView = parsedUrl.view;
+  const urlOptions = parsedUrl.options;
   const initial = document.documentElement.dataset.initialNav;
-  let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  let target = urlView || (state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview"));
   const deepTarget = applyDeepLinkState(deepLink);
   if (deepTarget) {
     target = deepTarget;
@@ -7197,8 +7309,10 @@ async function boot() {
       if (!state.ready) return;
       const nextDeep = parseDeepLinkParams({ preferHash: true });
       const nextView = applyDeepLinkState(nextDeep);
-      if (nextView && (nextView !== state.view || nextDeep.focus || nextDeep.field)) {
-        go(nextView);
+      const nextUrl = parseUrlViewTarget();
+      const chosenView = nextView || (nextUrl.view && VIEWS[nextUrl.view] ? nextUrl.view : "");
+      if (chosenView && (chosenView !== state.view || nextDeep.focus || nextDeep.field || Object.keys(nextUrl.options || {}).length > 0)) {
+        go(chosenView, nextUrl.view === chosenView ? nextUrl.options : undefined);
       }
     });
   }
@@ -7225,7 +7339,7 @@ async function boot() {
   }
 
   state.ready = true;
-  await go(target);
+  await go(target, urlView ? urlOptions : undefined);
   // 配色放最后：不阻塞首屏，失败也不影响面板可用
   if (!prefsLoaded) syncPalette();
 }

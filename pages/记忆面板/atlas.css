@@ -818,15 +818,15 @@ body:has(.atlas-root) .toast,
   flex: none;
 }
 
-/* ---------- 语义探针结果浮层 ---------- */
+/* ---------- 语义探针结果浮层（Raycast / Museum 级高信号探索面板） ---------- */
 .atlas-probe-panel {
   position: absolute;
   top: 58px;
   right: 14px;
-  width: min(304px, calc(100% - 28px));
-  max-height: 48%;
+  width: min(352px, calc(100% - 28px));
+  max-height: min(66%, 560px);
   z-index: 12;
-  border-radius: 14px;
+  border-radius: 16px;
   background: var(--atlas-glass-strong);
   border: 1px solid var(--atlas-rim-accent);
   box-shadow: var(--atlas-shadow-lg);
@@ -836,25 +836,161 @@ body:has(.atlas-root) .toast,
 }
 
 .atlas-probe-head {
-  padding: 9px 12px;
+  padding: 11px 12px 9px;
   border-bottom: 1px solid var(--atlas-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: none;
+}
+
+.atlas-probe-head-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
-.atlas-probe-head b {
-  font-size: 12.5px;
+.atlas-probe-query-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.atlas-probe-spark {
+  flex: none;
+  font-size: 12px;
+  color: var(--c-gold);
+  line-height: 1;
+}
+
+.atlas-root[data-atlas-stage="light"] .atlas-probe-spark {
+  color: color-mix(in srgb, var(--accent) 82%, var(--atlas-ink));
+}
+
+.atlas-probe-query {
+  font-size: 13px;
+  font-weight: 600;
   color: var(--atlas-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: 0.01em;
+}
+
+.atlas-probe-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.atlas-probe-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--accent) 18%, var(--atlas-glass-soft));
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--atlas-ink);
+}
+
+.atlas-probe-engine-pill.is-fallback {
+  background: var(--atlas-glass-soft);
+  border-color: var(--atlas-rim);
+  color: var(--atlas-ink-2);
+}
+
+.atlas-probe-count-pill {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--atlas-ink-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.atlas-probe-kbd-hint {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--atlas-ink-3);
+  letter-spacing: 0.02em;
+}
+
+.atlas-probe-toolbar {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--atlas-divider);
+  background: var(--atlas-glass-soft);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.atlas-probe-tool-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--atlas-rim);
+  background: var(--atlas-glass);
+  color: var(--atlas-ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
+}
+
+.atlas-probe-tool-btn:hover {
+  color: var(--atlas-ink);
+  border-color: var(--atlas-rim-accent);
+  background: var(--atlas-hover-bg);
+}
+
+.atlas-probe-tool-btn.is-primary {
+  background: var(--atlas-active-bg);
+  border-color: var(--atlas-rim-accent);
+  color: var(--atlas-ink);
+  font-weight: 600;
+}
+
+.atlas-probe-tool-btn.is-primary:hover {
+  background: color-mix(in srgb, var(--accent) 30%, var(--atlas-active-bg));
+}
+
+.atlas-probe-tool-btn.is-clear {
+  margin-left: auto;
+  background: transparent;
+  border-color: transparent;
+  color: var(--atlas-ink-3);
+  padding: 5px 8px;
+}
+
+.atlas-probe-tool-btn.is-clear:hover {
+  color: var(--atlas-ink);
+  background: var(--atlas-hover-bg);
+  border-color: var(--atlas-rim);
 }
 
 .atlas-probe-list {
   overflow-y: auto;
-  padding: 6px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  flex: 1 1 auto;
 }
 
 .atlas-probe-hit {
@@ -862,44 +998,189 @@ body:has(.atlas-root) .toast,
   border: 1px solid var(--atlas-divider);
   background: var(--atlas-glass-soft);
   color: var(--atlas-ink);
-  border-radius: 9px;
-  padding: 7px 9px;
+  border-radius: 11px;
+  padding: 9px 11px;
   text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  transition: border-color 0.14s var(--ease), background 0.14s var(--ease);
+  gap: 6px;
+  box-shadow: inset 3px 0 0 transparent;
+  transition: border-color 0.14s var(--ease), background 0.14s var(--ease), box-shadow 0.14s var(--ease);
 }
 
-.atlas-probe-hit:hover {
+.atlas-probe-hit:hover,
+.atlas-probe-hit.is-active {
   border-color: var(--atlas-rim-accent);
   background: var(--atlas-active-bg);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
-.atlas-probe-hit-top {
+.atlas-probe-hit.is-top3:hover,
+.atlas-probe-hit.is-top3.is-active {
+  box-shadow: inset 3px 0 0 var(--c-gold);
+}
+
+.atlas-root[data-atlas-stage="light"] .atlas-probe-hit.is-top3:hover,
+.atlas-root[data-atlas-stage="light"] .atlas-probe-hit.is-top3.is-active {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.atlas-probe-hit-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.atlas-probe-hit-meta-wrap {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.atlas-probe-rank {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--atlas-ink-3) 16%, transparent);
+  color: var(--atlas-ink-2);
+}
+
+.atlas-probe-rank.is-top3 {
+  background: color-mix(in srgb, var(--c-gold) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-gold) 44%, transparent);
+  color: var(--c-gold);
+}
+
+.atlas-root[data-atlas-stage="light"] .atlas-probe-rank.is-top3 {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  color: color-mix(in srgb, var(--accent) 78%, var(--atlas-ink));
+}
+
+.atlas-probe-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--probe-dot, var(--accent));
+}
+
+.atlas-probe-meta {
   font-size: 11px;
   color: var(--atlas-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .atlas-probe-hit-score {
+  flex: none;
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
   color: var(--c-gold);
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: -0.01em;
 }
 
 .atlas-root[data-atlas-stage="light"] .atlas-probe-hit-score {
-  color: color-mix(in srgb, var(--accent) 76%, var(--atlas-ink));
+  color: color-mix(in srgb, var(--accent) 78%, var(--atlas-ink));
+}
+
+.atlas-probe-meter {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--atlas-ink-3) 22%, transparent);
+  overflow: hidden;
+}
+
+.atlas-probe-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 76%, var(--atlas-ink)), var(--accent));
+}
+
+.atlas-probe-hit.is-top3 .atlas-probe-meter-fill {
+  background: linear-gradient(90deg, var(--c-gold), color-mix(in srgb, var(--accent) 72%, var(--c-gold)));
+}
+
+.atlas-root[data-atlas-stage="light"] .atlas-probe-hit.is-top3 .atlas-probe-meter-fill {
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--c-gold) 45%, var(--accent)));
 }
 
 .atlas-probe-hit-text {
-  font-size: 12px;
+  font-size: 12.2px;
   color: var(--atlas-ink);
-  line-height: 1.42;
+  line-height: 1.48;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.atlas-probe-hit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--atlas-ink-3);
+}
+
+.atlas-probe-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--atlas-ink-3) 12%, transparent);
+  color: var(--atlas-ink-2);
+}
+
+.atlas-probe-tag.is-pin {
+  background: color-mix(in srgb, var(--c-gold) 18%, transparent);
+  color: var(--c-gold);
+}
+
+.atlas-root[data-atlas-stage="light"] .atlas-probe-tag.is-pin {
+  color: color-mix(in srgb, var(--c-gold) 65%, var(--atlas-ink));
+}
+
+.atlas-probe-go {
+  margin-left: auto;
+  color: var(--atlas-ink-3);
+  font-weight: 500;
+  transition: color 0.14s var(--ease), transform 0.14s var(--ease);
+}
+
+.atlas-probe-hit:hover .atlas-probe-go,
+.atlas-probe-hit.is-active .atlas-probe-go {
+  color: var(--atlas-ink);
+  transform: translateX(2px);
+}
+
+.atlas-probe-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--atlas-ink-2);
+  line-height: 1.6;
 }
 
 /* ---------- 底部浮窗：静谧遥测 + 交互图例 + 博物馆级时光轴 + 4键控制坞（14px 光学对齐框 + 36px 基准高度） ---------- */
@@ -2059,6 +2340,49 @@ body:has(.atlas-root) .toast,
   cursor: pointer;
 }
 
+/* 详情抽屉顶部：返回探针结果面包屑栏 */
+.atlas-probe-back-bar {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-line);
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-2));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease);
+}
+
+.atlas-probe-back-bar:hover {
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface-2));
+  border-color: var(--accent);
+}
+
+.atlas-probe-back-arrow {
+  flex: none;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.atlas-probe-back-q {
+  margin-left: auto;
+  min-width: 0;
+  max-width: 48%;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .atlas-drawer-actions-row {
   display: flex;
   flex-wrap: wrap;
@@ -2318,10 +2642,25 @@ body:has(.atlas-root) .toast,
     top: auto;
     left: 8px;
     right: 8px;
-    bottom: 58px;
+    bottom: 56px;
     width: auto;
-    max-height: 42%;
-    border-radius: 16px;
+    max-height: 52dvh;
+    border-radius: 18px;
+    z-index: 16;
+  }
+
+  .atlas-probe-kbd-hint {
+    display: none;
+  }
+
+  .atlas-probe-toolbar {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+
+  .atlas-probe-tool-btn {
+    min-height: 34px;
+    padding: 5px 9px;
   }
 
   /* 手机端底部紧凑不裁切微控条 */

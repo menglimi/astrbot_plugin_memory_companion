@@ -124,11 +124,257 @@ function consoleTargetHref(extraParams, options) {
   return `${base}${existingSearch ? `${existingSearch}&` : "?"}${pairs.join("&")}${hashSuffix}`;
 }
 
+function atlasPersonHref(userId, botId) {
+  const base = "./legacy.html";
+  try {
+    if (typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(currentSearch());
+      if (state.theme === "light" || state.theme === "dark") {
+        params.set("theme", state.theme);
+      }
+      params.set("view", "atlas");
+      params.set("tab", "graph");
+      if (userId) params.set("focus_person", String(userId));
+      if (botId) params.set("bot_id", String(botId));
+      return `${base}?${params.toString()}`;
+    }
+  } catch (_) {}
+  return `${base}?view=atlas&tab=graph&focus_person=${encodeURIComponent(String(userId || ""))}`;
+}
+
+function atlasViewHref(extraParams) {
+  const base = "./legacy.html";
+  const extras = extraParams && typeof extraParams === "object" ? extraParams : null;
+  try {
+    if (typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(currentSearch());
+      if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
+        params.set("theme", state.theme);
+      }
+      if (extras) {
+        for (const [k, v] of Object.entries(extras)) {
+          if (v !== undefined && v !== null && String(v) !== "") params.set(k, String(v));
+        }
+      }
+      const serialized = params.toString();
+      return `${base}${serialized ? `?${serialized}` : ""}#atlas`;
+    }
+  } catch (_) {}
+  if (extras) {
+    const pairs = Object.entries(extras)
+      .filter(([, v]) => v !== undefined && v !== null && String(v) !== "")
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+    if (pairs.length) return `${base}?${pairs.join("&")}#atlas`;
+  }
+  return `${base}#atlas`;
+}
+
+function buildAtlasSearchEntries() {
+  const overviewHref = atlasViewHref();
+  const vectorHref = atlasViewHref({ tab: "vector", dim: "3d" });
+  const graphHref = atlasViewHref({ tab: "graph" });
+  const probeHref = atlasViewHref({ focus: "probe" });
+  const timelineHref = atlasViewHref({ focus: "timeline" });
+  const postcardHref = atlasViewHref({ focus: "postcard" });
+  return [
+    {
+      key: "atlas.overview",
+      kind: "view",
+      view: "atlas",
+      viewId: "atlas",
+      hash: "#atlas",
+      href: overviewHref,
+      url: overviewHref,
+      focusTarget: "",
+      title: "记忆星图",
+      group: "快捷入口 · 洞察",
+      desc: "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片。",
+      aliases: [
+        "记忆星图",
+        "星图",
+        "知识图谱",
+        "向量空间",
+        "atlas",
+        "memory atlas",
+        "jyxt",
+        "xt",
+        "zstp",
+        "xlkj",
+      ],
+      priority: 26,
+    },
+    {
+      key: "atlas.vector_space",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      hash: "#atlas",
+      href: vectorHref,
+      url: vectorHref,
+      focusTarget: "dim:3d",
+      title: "记忆星图 · 语义星海与立体 3D",
+      group: "记忆星图 · 洞察",
+      desc: "在真实嵌入向量空间中探索记忆星团与聚类轮廓，支持 2D 与 WebGL2 立体 3D 无缝切换。",
+      aliases: [
+        "语义星海",
+        "立体 3D",
+        "立体3D",
+        "3D 星图",
+        "3D",
+        "向量空间",
+        "星海",
+        "星团",
+        "WebGL2",
+        "yyxh",
+        "lt3d",
+        "vector",
+        "3d",
+        "atlas",
+      ],
+      priority: 18,
+    },
+    {
+      key: "atlas.graph",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      hash: "#atlas",
+      href: graphHref,
+      url: graphHref,
+      focusTarget: "tab:graph",
+      title: "记忆星图 · 脉络图谱",
+      group: "记忆星图 · 洞察",
+      desc: "按人物、话题、群聊与 Bot 展开三层渐进式知识关系图谱与 1–2 跳星轨子图。",
+      aliases: [
+        "脉络图谱",
+        "知识图谱",
+        "关系图谱",
+        "人物脉络",
+        "星轨",
+        "mltp",
+        "zstp",
+        "graph",
+        "ego",
+        "atlas",
+      ],
+      priority: 18,
+    },
+    {
+      key: "atlas.probe",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      hash: "#atlas",
+      href: probeHref,
+      url: probeHref,
+      focusTarget: "focus:probe",
+      title: "记忆星图 · 语义探针",
+      group: "记忆星图 · 洞察",
+      desc: "输入自然语言实时发射语义射线，在向量星海中点亮最相近的 Top-K 记忆并查看相似度。",
+      aliases: [
+        "语义探针",
+        "探针",
+        "语义射线",
+        "向量探针",
+        "相似检索",
+        "yytz",
+        "probe",
+        "atlas",
+      ],
+      priority: 18,
+    },
+    {
+      key: "atlas.timeline",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      hash: "#atlas",
+      href: timelineHref,
+      url: timelineHref,
+      focusTarget: "focus:timeline",
+      title: "记忆星图 · 时光轴回放",
+      group: "记忆星图 · 洞察",
+      desc: "沿月份直方图拖动或播放记忆成长轨迹，回看记忆星空逐渐点亮的过程。",
+      aliases: [
+        "时光轴",
+        "时光胶片",
+        "时间轴",
+        "时光回放",
+        "记忆轨迹",
+        "sgz",
+        "timeline",
+        "atlas",
+      ],
+      priority: 18,
+    },
+    {
+      key: "atlas.postcard",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      hash: "#atlas",
+      href: postcardHref,
+      url: postcardHref,
+      focusTarget: "focus:postcard",
+      title: "记忆星图 · 记忆明信片与导出",
+      group: "记忆星图 · 洞察",
+      desc: "将当前星图视角定制为 2× 高清记忆明信片 PNG，或导出子图 JSON。",
+      aliases: [
+        "记忆明信片",
+        "明信片",
+        "星图快照",
+        "导出星图",
+        "导出明信片",
+        "jymxp",
+        "mxp",
+        "postcard",
+        "snapshot",
+        "atlas",
+      ],
+      priority: 18,
+    },
+  ];
+}
+
+function registerPeopleAtlasSearchEntries() {
+  if (typeof window === "undefined" || !window) return;
+  const entries = buildAtlasSearchEntries();
+  window.__MC_ATLAS_SEARCH_ENTRIES__ = entries.slice();
+  const queue = Array.isArray(window.__MC_PANEL_SEARCH_ENTRIES__) ? window.__MC_PANEL_SEARCH_ENTRIES__ : [];
+  const indexByKey = new Map();
+  for (let i = 0; i < queue.length; i += 1) {
+    if (queue[i] && queue[i].key) indexByKey.set(queue[i].key, i);
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || !entry.key) continue;
+    if (indexByKey.has(entry.key)) queue[indexByKey.get(entry.key)] = entry;
+    else {
+      indexByKey.set(entry.key, queue.length);
+      queue.push(entry);
+    }
+  }
+  window.__MC_PANEL_SEARCH_ENTRIES__ = queue;
+  if (window.MemorySearchEngine && typeof window.MemorySearchEngine.registerPanelSearchEntries === "function") {
+    try { window.MemorySearchEngine.registerPanelSearchEntries(entries); } catch (_) {}
+  } else if (typeof window.registerPanelSearchEntries === "function") {
+    try { window.registerPanelSearchEntries(entries); } catch (_) {}
+  }
+}
+
+registerPeopleAtlasSearchEntries();
+
 function syncConsoleLinks() {
+  registerPeopleAtlasSearchEntries();
   if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") return;
   const href = pageHref("./legacy.html");
   document.querySelectorAll('a[data-console-link], a[href^="./legacy.html"]').forEach((link) => {
-    if (link && typeof link.setAttribute === "function") link.setAttribute("href", href);
+    if (!link || typeof link.setAttribute !== "function") return;
+    if (link.dataset && link.dataset.atlasLink !== undefined) {
+      link.setAttribute("href", atlasPersonHref(link.dataset.atlasPerson || "", link.dataset.atlasBot || ""));
+      return;
+    }
+    link.setAttribute("href", href);
   });
 }
 
@@ -727,12 +973,13 @@ function renderDrawer(data) {
       </li>`;
     }).join("")
     : `<li><div class="text">她还没给这个人写下什么。</div></li>`;
+  const atlasUrl = atlasPersonHref(data.user_id, personScope().bot_id || "");
   drawerBody.innerHTML = `
     <div class="person-head">
       <span class="avatar">${esc(initials(name))}</span>
       <div><h2>${esc(name)}</h2><div class="sub">${esc(data.user_id)}${data.platform ? ` · ${esc(data.platform)}` : ""}</div></div>
     </div>
-    <div class="chips">${chips.join("")}</div>
+    <div class="chips">${chips.join("")}<a class="atlas-link" id="openAtlasPersonLink" data-atlas-link="1" data-atlas-person="${esc(data.user_id)}" data-atlas-bot="${esc(personScope().bot_id || "")}" href="${esc(atlasUrl)}" title="在记忆星图中查看 TA 的关系脉络">在记忆星图中查看脉络 ↗</a></div>
     <div class="block">
       <h3>她心里的分量</h3>
       <div class="weight-row">
@@ -1781,7 +2028,11 @@ document.addEventListener("click", (event) => {
     ? event.target.closest('a[data-console-link], a[href^="./legacy.html"]')
     : null;
   if (target && typeof target.setAttribute === "function") {
-    target.setAttribute("href", pageHref("./legacy.html"));
+    if (target.dataset && target.dataset.atlasLink !== undefined) {
+      target.setAttribute("href", atlasPersonHref(target.dataset.atlasPerson || "", target.dataset.atlasBot || ""));
+    } else {
+      target.setAttribute("href", pageHref("./legacy.html"));
+    }
   }
 });
 el("close").addEventListener("click", closeDrawer);

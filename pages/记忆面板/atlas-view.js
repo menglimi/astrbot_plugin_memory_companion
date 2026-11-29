@@ -703,13 +703,24 @@
           "</div>" +
         "</aside>" +
 
-        /* Probe Results Floating Card */
+        /* Probe Results Floating Card (Raycast / Museum Grade) */
         '<aside class="atlas-probe-panel" id="atlasProbePanel" hidden aria-label="语义探针命中">' +
           '<div class="atlas-probe-head">' +
-            '<b id="atlasProbeTitle">语义探针</b>' +
-            '<button class="atlas-search-clear" type="button" id="atlasProbePanelClose" aria-label="关闭探针结果">×</button>' +
+            '<div class="atlas-probe-head-top">' +
+              '<div class="atlas-probe-query-row">' +
+                '<span class="atlas-probe-spark" aria-hidden="true">✦</span>' +
+                '<span class="atlas-probe-query" id="atlasProbeTitle">语义探针</span>' +
+              "</div>" +
+              '<button class="atlas-search-clear" type="button" id="atlasProbePanelClose" aria-label="关闭探针结果">×</button>' +
+            "</div>" +
+            '<div class="atlas-probe-meta-row" id="atlasProbeMetaRow"></div>' +
           "</div>" +
-          '<div class="atlas-probe-list" id="atlasProbeList"></div>' +
+          '<div class="atlas-probe-toolbar" id="atlasProbeToolbar">' +
+            '<button class="atlas-probe-tool-btn is-primary" type="button" id="atlasProbeFocusAllBtn">聚焦全部</button>' +
+            '<button class="atlas-probe-tool-btn" type="button" id="atlasProbeToMicroBtn">显微镜深入 ›</button>' +
+            '<button class="atlas-probe-tool-btn is-clear" type="button" id="atlasProbeClearBtn">清除</button>' +
+          "</div>" +
+          '<div class="atlas-probe-list" id="atlasProbeList" role="listbox" aria-label="探针命中列表"></div>' +
         "</aside>" +
 
         /* Bottom HUD: Museum-Grade Timeline Dock + Whisper Telemetry/Legend + 4-Button Dock */
@@ -866,6 +877,10 @@
       probeBtn: q("#atlasProbeBtn"),
       probePanel: q("#atlasProbePanel"),
       probeTitle: q("#atlasProbeTitle"),
+      probeMetaRow: q("#atlasProbeMetaRow"),
+      probeFocusAllBtn: q("#atlasProbeFocusAllBtn"),
+      probeToMicroBtn: q("#atlasProbeToMicroBtn"),
+      probeClearBtn: q("#atlasProbeClearBtn"),
       probeList: q("#atlasProbeList"),
       probePanelClose: q("#atlasProbePanelClose"),
       statDot: q("#atlasStatDot"),
@@ -982,7 +997,7 @@
       filters: {
         colorBy: "cluster",
         scope: "",
-        bot: "",
+        bot: String(opts.botId || ""),
         person: "",
         session: "",
         type: "",
@@ -1003,8 +1018,11 @@
       hoverDwellTimer: 0,
       previewCache: new Map(),
       drawerDirty: false,
-      probeResult: null,     // { query, mode, probe_point, hits, hitSet }
+      probeResult: null,     // { query, mode, dimension, probe_point, hits, hitSet }
       probeAnimStart: 0,
+      probeHoverId: "",
+      probeActiveIdx: -1,
+      probeReturnOpen: false,
       highlightMemoryIds: new Set(Array.isArray(opts.highlightIds) ? opts.highlightIds : []),
 
       // Timeline playback
@@ -1895,10 +1913,14 @@
       }
       if (st.probeResult && Array.isArray(st.probeResult.hits)) {
         for (let i = 0; i < st.probeResult.hits.length; i += 1) {
-          const idx = st.vectorIdToIdx.get(st.probeResult.hits[i].memory_id);
+          const mid = st.probeResult.hits[i].memory_id;
+          const idx = st.vectorIdToIdx.get(mid);
           if (idx !== undefined && !dynamicDrawn.has(idx)) {
             dynamicDrawn.add(idx);
-            drawDynamicVectorStar(ctx, idx, w, h, t, nowMs, { isProbe: true });
+            drawDynamicVectorStar(ctx, idx, w, h, t, nowMs, {
+              isProbe: true,
+              isHov: Boolean(st.probeHoverId && mid === st.probeHoverId),
+            });
           }
         }
       }
@@ -1999,9 +2021,12 @@
       if (st.selected && st.selected.kind === "memory") addMemLabel(st.selected.index, 220, "focus");
       if (st.hovered && st.hovered.kind === "memory") addMemLabel(st.hovered.index, 210, "focus");
       if (st.probeResult && Array.isArray(st.probeResult.hits)) {
-        for (let i = 0; i < Math.min(6, st.probeResult.hits.length); i += 1) {
-          const idx = st.vectorIdToIdx.get(st.probeResult.hits[i].memory_id);
-          if (idx !== undefined) addMemLabel(idx, 185 - i * 3, "focus");
+        for (let i = 0; i < st.probeResult.hits.length; i += 1) {
+          const mid = st.probeResult.hits[i].memory_id;
+          const isPHov = Boolean(st.probeHoverId && mid === st.probeHoverId);
+          if (!isPHov && i >= 6) continue;
+          const idx = st.vectorIdToIdx.get(mid);
+          if (idx !== undefined) addMemLabel(idx, isPHov ? 228 : 185 - i * 3, "focus");
         }
       }
       if (neighbors) {
@@ -2482,32 +2507,41 @@
       const progress = easeOutCubic(elapsed);
       if (elapsed < 1) st.dirty = true;
 
+      const hovId = st.probeHoverId || "";
+      let hoveredBeam = null;
+
+      const resolveHitScreen = (hit) => {
+        const idx = st.vectorIdToIdx.get(hit.memory_id);
+        if (idx !== undefined && st.screenCoords && st.screenCoords[idx * 3 + 2] >= 0) {
+          return [st.screenCoords[idx * 3], st.screenCoords[idx * 3 + 1]];
+        }
+        const pt = worldToScreen(hit.x, hit.y, w, h);
+        return [pt[0], pt[1]];
+      };
+
       for (let i = 0; i < pr.hits.length; i += 1) {
         const hit = pr.hits[i];
-        const idx = st.vectorIdToIdx.get(hit.memory_id);
-        let tx, ty;
-        if (idx !== undefined && st.screenCoords && st.screenCoords[idx * 3 + 2] >= 0) {
-          tx = st.screenCoords[idx * 3];
-          ty = st.screenCoords[idx * 3 + 1];
-        } else {
-          const pt = worldToScreen(hit.x, hit.y, w, h);
-          tx = pt[0];
-          ty = pt[1];
+        const [tx, ty] = resolveHitScreen(hit);
+        const isHov = Boolean(hovId && hit.memory_id === hovId);
+        if (isHov) {
+          hoveredBeam = { hit, i, tx, ty };
+          continue;
         }
         const curX = px + (tx - px) * progress;
         const curY = py + (ty - py) * progress;
-        const strength = clamp(0.35 + (hit.score || 0.5) * 0.65, 0.35, 1.0);
+        const dimMul = hovId ? 0.32 : 1.0;
+        const strength = clamp(0.35 + (hit.score || 0.5) * 0.65, 0.35, 1.0) * dimMul;
         const grad = ctx.createLinearGradient(px, py, curX, curY);
         grad.addColorStop(0, rgba(t.gold, 0.92 * strength));
         grad.addColorStop(1, rgba(t.accent, 0.28 * strength));
         ctx.strokeStyle = grad;
-        ctx.lineWidth = i < 3 ? 1.9 : 1.15;
+        ctx.lineWidth = i < 3 ? 1.85 : 1.1;
         ctx.beginPath();
         ctx.moveTo(px, py);
         ctx.lineTo(curX, curY);
         ctx.stroke();
 
-        if (i < 3 && elapsed > 0.72) {
+        if (i < 3 && !hovId && elapsed > 0.72) {
           const tag = "#" + (i + 1) + " " + Math.round((hit.score || 0) * 100) + "%";
           ctx.font = "600 10.5px monospace";
           ctx.textAlign = "left";
@@ -2519,6 +2553,50 @@
           ctx.fillStyle = rgba(t.isLight ? t.accent : t.gold, 0.98);
           ctx.fillText(tag, tx + 9, ty);
         }
+      }
+
+      if (hoveredBeam) {
+        const { hit, i, tx, ty } = hoveredBeam;
+        const curX = px + (tx - px) * progress;
+        const curY = py + (ty - py) * progress;
+        // Soft luminous outer aura beam + crisp bright core
+        ctx.save();
+        ctx.strokeStyle = rgba(t.isLight ? t.accent : t.gold, 0.28);
+        ctx.lineWidth = 6.5;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(curX, curY);
+        ctx.stroke();
+
+        const grad = ctx.createLinearGradient(px, py, curX, curY);
+        grad.addColorStop(0, rgba(t.gold, 0.98));
+        grad.addColorStop(1, rgba(t.isLight ? t.accent : [255, 250, 224], 0.95));
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(curX, curY);
+        ctx.stroke();
+
+        // Crisp target halo ring on the hovered star
+        ctx.beginPath();
+        ctx.arc(tx, ty, 12.5, 0, Math.PI * 2);
+        ctx.strokeStyle = rgba(t.isLight ? t.accent : t.gold, 0.92);
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        const tag = "#" + (i + 1) + " · " + Math.round((hit.score || 0) * 100) + "%";
+        ctx.font = "700 11px monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.lineWidth = 3.6;
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = t.isLight ? "rgba(248,250,252,0.96)" : "rgba(5,8,16,0.96)";
+        ctx.strokeText(tag, tx + 15, ty);
+        ctx.fillStyle = rgba(t.isLight ? t.accent : t.gold, 1);
+        ctx.fillText(tag, tx + 15, ty);
+        ctx.restore();
       }
 
       const pulse = reducedMotion ? 1 : 1 + 0.22 * Math.sin(nowMs * 0.008);
@@ -2839,7 +2917,14 @@
       if (typeof host.closeDrawer === "function") host.closeDrawer();
       st.selected = null;
       sync3DSelection();
-      if (flyBack && st.savedCamera) {
+      if (st.probeResult && st.probeReturnOpen && els.probePanel) {
+        els.probePanel.hidden = false;
+        st.probeReturnOpen = false;
+        const activeCard = els.probeList && els.probeList.querySelector(".atlas-probe-hit.is-active");
+        if (activeCard && typeof activeCard.scrollIntoView === "function") {
+          activeCard.scrollIntoView({ block: "nearest" });
+        }
+      } else if (flyBack && st.savedCamera) {
         const back = st.savedCamera;
         st.savedCamera = null;
         flyToWorld(back.x, back.y, back.zoom, { drawerOffset: false, durationMs: 480 });
@@ -2978,6 +3063,10 @@
       const miniNbrList = getVectorFocusNeighbors(idx, 10);
       st.selected = { kind: "memory", id: mid, index: idx, neighbors: nbrList };
       announce("已选中记忆：" + stripRedundantFactPrefix(cols.lbl[idx] || mid));
+      if (st.probeResult && els.probePanel && !els.probePanel.hidden) {
+        st.probeReturnOpen = true;
+        els.probePanel.hidden = true;
+      }
 
       openPeekDrawer(
         truncateAtlasLabel((cols.lbl && cols.lbl[idx]) || mid, 18),
@@ -3074,6 +3163,15 @@
       if (mem.subject && mem.subject.name) metaTiles.push(["关联人物", mem.subject.name]);
       else if (mem.owner_bot_id) metaTiles.push(["归属角色", String(mem.owner_bot_id)]);
 
+      const probeBackBar =
+        st.probeResult && Array.isArray(st.probeResult.hits) && st.probeResult.hits.length
+          ? '<button class="atlas-probe-back-bar" type="button" id="atlasBackToProbeBtn">' +
+              '<span class="atlas-probe-back-arrow" aria-hidden="true">←</span>' +
+              "<span>返回探针结果（" + st.probeResult.hits.length + "）</span>" +
+              '<span class="atlas-probe-back-q">“' + esc(st.probeResult.query || "") + "”</span>" +
+            "</button>"
+          : "";
+
       const statusStripHtml =
         '<div class="atlas-ins-status-strip">' +
           '<span class="atlas-ins-pill ' + (isPinned ? "is-gold" : "is-accent") + '">' + (isPinned ? "● 刻骨置顶" : "● " + esc(durZh)) + "</span>" +
@@ -3082,6 +3180,7 @@
         "</div>";
 
       const html =
+        probeBackBar +
         statusStripHtml +
         '<div class="atlas-drawer-actions-row">' +
           '<button class="btn is-sm ' + (isPinned ? "is-primary" : "") + '" type="button" id="atlasQuickPinBtn">' + (isPinned ? "★ 已刻骨置顶" : "☆ 刻骨置顶") + "</button>" +
@@ -3169,6 +3268,13 @@
     function bindMemoryPeekDrawerActions(mem) {
       const body = document.getElementById("drawerBody");
       if (!body) return;
+      const backProbeBtn = body.querySelector("#atlasBackToProbeBtn");
+      if (backProbeBtn) {
+        backProbeBtn.addEventListener("click", async () => {
+          st.probeReturnOpen = true;
+          await closePeekDrawer(false);
+        });
+      }
       ["#atlasEditContent", "#atlasEditDur", "#atlasEditImp", "#atlasEditVis", "#atlasEditLife"].forEach((sel) => {
         const input = body.querySelector(sel);
         if (input) input.addEventListener("input", () => { st.drawerDirty = true; });
@@ -3688,11 +3794,16 @@
           items.map((it) => '<option value="' + esc(it.value) + '">' + esc(it.label) + "</option>").join("");
         selEl.value = prev;
       };
+      const botValues = (vs.bot_dict || []).filter(Boolean);
+      if (st.filters.bot && !botValues.includes(st.filters.bot)) {
+        botValues.unshift(st.filters.bot);
+      }
       fillSelect(
         els.fBot,
         "全部助手",
-        (vs.bot_dict || []).filter(Boolean).map((b) => ({ value: b, label: b }))
+        botValues.map((b) => ({ value: b, label: b }))
       );
+      if (els.fBot && st.filters.bot) els.fBot.value = st.filters.bot;
       fillSelect(
         els.fPerson,
         "全部人物",
@@ -4134,22 +4245,32 @@
         if (st.disposed || gen !== st.generation) return;
 
         const hits = (res && res.hits) || [];
+        const dim = Number(
+          (res && res.dimension) ||
+          (st.vectorData && st.vectorData.dimension) ||
+          (st.overview && st.overview.embedding_dim) ||
+          0
+        );
         st.probeResult = {
           query,
           mode: res.mode || "vector",
+          dimension: dim,
           fallback_reason: res.fallback_reason || "",
           probe_point: res.probe_point || null,
           hits,
           hitSet: new Set(hits.map((h) => h.memory_id)),
         };
         st.probeAnimStart = performance.now();
+        st.probeHoverId = "";
+        st.probeActiveIdx = -1;
+        st.probeReturnOpen = false;
+        const openDrawerEl = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+        if (openDrawerEl && openDrawerEl.classList.contains("is-open")) {
+          await closePeekDrawer(false);
+        }
         renderProbePanel();
-        if (res.probe_point) {
-          flyToWorld(res.probe_point.x, res.probe_point.y, Math.max(st.cam.zoom, 2.3), {
-            wz: res.probe_point.z || 0,
-            savePrev: true,
-            drawerOffset: false,
-          });
+        if (hits.length || res.probe_point) {
+          focusAllProbeHits({ savePrev: true });
         }
         if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setProbeResult === "function") {
           st.renderer3d.setProbeResult(st.probeResult);
@@ -4160,6 +4281,106 @@
       }
     }
 
+    function formatProbeShortDate(occurredAt, tsSec) {
+      let d = null;
+      if (tsSec && Number.isFinite(tsSec) && tsSec > 0) {
+        d = new Date(tsSec * 1000);
+      } else if (occurredAt) {
+        const parsed = Date.parse(String(occurredAt));
+        if (Number.isFinite(parsed)) d = new Date(parsed);
+      }
+      if (!d || Number.isNaN(d.getTime())) return "";
+      const nowY = new Date().getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      return d.getFullYear() === nowY ? mm + "/" + dd : d.getFullYear() + "/" + mm + "/" + dd;
+    }
+
+    function focusAllProbeHits(options) {
+      const o = options || {};
+      const pr = st.probeResult;
+      if (!pr) return;
+      const pts = [];
+      const cols = st.vectorData && st.vectorData.columns;
+      if (pr.probe_point && Number.isFinite(pr.probe_point.x) && Number.isFinite(pr.probe_point.y)) {
+        pts.push([pr.probe_point.x, pr.probe_point.y, pr.probe_point.z || 0]);
+      }
+      for (let i = 0; i < (pr.hits || []).length; i += 1) {
+        const h = pr.hits[i];
+        const idx = st.vectorIdToIdx.get(h.memory_id);
+        if (idx !== undefined && cols) {
+          pts.push([cols.x[idx], cols.y[idx], cols.z[idx] || 0]);
+        } else if (Number.isFinite(h.x) && Number.isFinite(h.y)) {
+          pts.push([h.x, h.y, h.z || 0]);
+        }
+      }
+      if (!pts.length) return;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (let i = 0; i < pts.length; i += 1) {
+        const [x, y, z] = pts[i];
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const cz = (minZ + maxZ) * 0.5;
+      const spanX = Math.max(0.18, maxX - minX);
+      const spanY = Math.max(0.18, maxY - minY);
+      const spanZ = Math.max(0.12, maxZ - minZ);
+      if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.flyTo === "function") {
+        const targetZoom3d = clamp(1.9 / Math.max(Math.hypot(spanX, spanY, spanZ), 0.45), 0.85, 3.2);
+        st.renderer3d.flyTo(cx, cy, cz, targetZoom3d, o);
+        return;
+      }
+      const { w, h } = stageSize();
+      const targetZoom = clamp(0.76 / Math.max(spanX, spanY, 0.24), 0.72, 3.5);
+      const baseScale = Math.min(w, h) * 0.40 * targetZoom;
+      // Offset gently away from the Probe Panel (right on desktop, bottom sheet on mobile)
+      const panelOpen = Boolean(els.probePanel && !els.probePanel.hidden);
+      const shiftX = panelOpen && w >= 900 ? 156 / baseScale : 0;
+      const shiftY = panelOpen && w < 768 ? (h * 0.16) / baseScale : 0;
+      flyToWorld(cx + shiftX, cy + shiftY, targetZoom, {
+        wz: cz,
+        savePrev: Boolean(o.savePrev),
+        drawerOffset: false,
+        durationMs: 520,
+      });
+    }
+
+    function setProbeHover(memId, activeIdx) {
+      const nextId = memId || "";
+      const nextIdx = Number.isFinite(activeIdx) ? activeIdx : -1;
+      if (st.probeHoverId === nextId && st.probeActiveIdx === nextIdx) return;
+      st.probeHoverId = nextId;
+      st.probeActiveIdx = nextIdx;
+      if (els.probeList) {
+        const cards = els.probeList.querySelectorAll(".atlas-probe-hit");
+        for (let i = 0; i < cards.length; i += 1) {
+          const isAct = i === nextIdx;
+          cards[i].classList.toggle("is-active", isAct);
+          cards[i].setAttribute("aria-selected", isAct ? "true" : "false");
+        }
+      }
+      if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setProbeHover === "function") {
+        st.renderer3d.setProbeHover(st.probeHoverId);
+      }
+      markDirty();
+    }
+
+    function openProbeHitAt(hitIdx) {
+      const pr = st.probeResult;
+      if (!pr || !Array.isArray(pr.hits) || hitIdx < 0 || hitIdx >= pr.hits.length) return;
+      const hit = pr.hits[hitIdx];
+      const idx = st.vectorIdToIdx.get(hit.memory_id);
+      if (idx === undefined) return;
+      st.probeActiveIdx = hitIdx;
+      st.probeHoverId = hit.memory_id;
+      st.probeReturnOpen = true;
+      if (els.probePanel) els.probePanel.hidden = true;
+      selectMemoryByIdx(idx);
+    }
+
     function renderProbePanel() {
       const pr = st.probeResult;
       if (!els.probePanel || !els.probeList) return;
@@ -4167,30 +4388,102 @@
         els.probePanel.hidden = true;
         return;
       }
-      const modeTag = pr.mode === "vector" ? "语义向量匹配" : "离线关键词匹配";
-      els.probeTitle.textContent = "探针命中（" + pr.hits.length + " · " + modeTag + "）";
-      els.probeList.innerHTML = pr.hits.length
-        ? pr.hits
-            .map(
-              (h) =>
-                '<button class="atlas-probe-hit" type="button" data-probe-mem="' + esc(h.memory_id) + '">' +
-                  '<div class="atlas-probe-hit-top"><span>#' + h.rank + " · " + esc(SCOPE_LABELS[h.scope] || h.scope || "") + '</span><span class="atlas-probe-hit-score">' + Math.round((h.score || 0) * 100) + "%</span></div>" +
-                  '<div class="atlas-probe-hit-text">' + esc(stripRedundantFactPrefix(h.snippet || h.memory_id).slice(0, 72)) + "</div>" +
+      const hits = Array.isArray(pr.hits) ? pr.hits : [];
+      if (els.probeTitle) {
+        els.probeTitle.textContent = "“" + (pr.query || "") + "”";
+        els.probeTitle.title = pr.query || "";
+      }
+      if (els.probeMetaRow) {
+        const isVec = pr.mode === "vector";
+        const engineText = isVec
+          ? "✦ 语义向量" + (pr.dimension > 0 ? " · " + pr.dimension + "D" : "")
+          : "关键词回退";
+        els.probeMetaRow.innerHTML =
+          '<span class="atlas-probe-engine-pill ' + (isVec ? "is-vector" : "is-fallback") + '">' + esc(engineText) + "</span>" +
+          '<span class="atlas-probe-count-pill">命中 ' + hits.length + " 条</span>" +
+          (hits.length ? '<span class="atlas-probe-kbd-hint">↑↓ 浏览 · ⏎ 查看</span>' : "");
+      }
+      if (els.probeFocusAllBtn) {
+        els.probeFocusAllBtn.disabled = !hits.length && !pr.probe_point;
+      }
+
+      const vs = st.vectorData;
+      const cols = vs && vs.columns;
+      const clusterMap = new Map();
+      if (vs && Array.isArray(vs.clusters)) {
+        for (let i = 0; i < vs.clusters.length; i += 1) {
+          clusterMap.set(vs.clusters[i].id, vs.clusters[i].label || "");
+        }
+      }
+
+      els.probeList.innerHTML = hits.length
+        ? hits
+            .map((h, i) => {
+              const rank = Number(h.rank || i + 1);
+              const isTop3 = rank <= 3;
+              const pct = Math.round(clamp(Number(h.score || 0), 0, 1) * 100);
+              const barPct = clamp(pct, 6, 100);
+              const vIdx = st.vectorIdToIdx.get(h.memory_id);
+              const dotRgb = vIdx !== undefined ? vectorPointColor(vIdx) : st.tokens.accent;
+              const dotCss = "rgb(" + dotRgb[0] + "," + dotRgb[1] + "," + dotRgb[2] + ")";
+              const clusterName =
+                vIdx !== undefined && cols && cols.c
+                  ? clusterMap.get(cols.c[vIdx]) || ""
+                  : "";
+              const scopeName = SCOPE_LABELS[h.scope] || h.scope || "";
+              const shortDate = formatProbeShortDate(
+                h.occurred_at,
+                vIdx !== undefined && cols && cols.ts ? cols.ts[vIdx] : 0
+              );
+              const metaStr = [clusterName, scopeName, shortDate].filter(Boolean).join(" · ");
+              const excerpt = stripRedundantFactPrefix(h.snippet || h.memory_id);
+              const isPin = String(h.durability || "") === "pinned";
+              const mTypeLbl =
+                (host.TYPE_LABEL && host.TYPE_LABEL[h.memory_type]) ||
+                (h.memory_type ? String(h.memory_type) : "");
+              const tagHtml = isPin
+                ? '<span class="atlas-probe-tag is-pin">★ 刻骨</span>'
+                : mTypeLbl
+                  ? '<span class="atlas-probe-tag">' + esc(mTypeLbl) + "</span>"
+                  : "";
+              const isAct = i === st.probeActiveIdx;
+              return (
+                '<button class="atlas-probe-hit' + (isTop3 ? " is-top3" : "") + (isAct ? " is-active" : "") + '" type="button" role="option" aria-selected="' + (isAct ? "true" : "false") + '" data-probe-mem="' + esc(h.memory_id) + '" data-probe-idx="' + i + '">' +
+                  '<div class="atlas-probe-hit-head">' +
+                    '<div class="atlas-probe-hit-meta-wrap">' +
+                      '<span class="atlas-probe-rank' + (isTop3 ? " is-top3" : "") + '">#' + rank + "</span>" +
+                      '<span class="atlas-probe-dot" style="--probe-dot:' + dotCss + '"></span>' +
+                      '<span class="atlas-probe-meta">' + esc(metaStr || "语义星点") + "</span>" +
+                    "</div>" +
+                    '<span class="atlas-probe-hit-score">' + pct + "%</span>" +
+                  "</div>" +
+                  '<div class="atlas-probe-meter"><div class="atlas-probe-meter-fill" style="width:' + barPct + '%"></div></div>' +
+                  '<div class="atlas-probe-hit-text">' + esc(excerpt) + "</div>" +
+                  '<div class="atlas-probe-hit-foot">' +
+                    tagHtml +
+                    '<span class="atlas-probe-go">查看详情 ›</span>' +
+                  "</div>" +
                 "</button>"
-            )
+              );
+            })
             .join("")
-        : '<p class="section-note" style="padding:10px">没有命中匹配的记忆，可以换个说法再试。</p>';
+        : '<div class="atlas-probe-empty">没有命中匹配的记忆<br/>可以换个关键词或更具体的说法再试。</div>';
+
       els.probePanel.hidden = false;
       els.probeList.querySelectorAll("[data-probe-mem]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const idx = st.vectorIdToIdx.get(btn.dataset.probeMem);
-          if (idx !== undefined) selectMemoryByIdx(idx);
-        });
+        const hitIdx = Number(btn.dataset.probeIdx || 0);
+        const memId = btn.dataset.probeMem || "";
+        btn.addEventListener("pointerenter", () => setProbeHover(memId, hitIdx));
+        btn.addEventListener("focus", () => setProbeHover(memId, hitIdx));
+        btn.addEventListener("click", () => openProbeHitAt(hitIdx));
       });
     }
 
     function clearProbe() {
       st.probeResult = null;
+      st.probeHoverId = "";
+      st.probeActiveIdx = -1;
+      st.probeReturnOpen = false;
       if (els.probeInput) els.probeInput.value = "";
       if (els.probeClear) els.probeClear.hidden = true;
       if (els.probePanel) els.probePanel.hidden = true;
@@ -4618,6 +4911,7 @@
         const params = new URLSearchParams({ tier: st.graphTier });
         if (st.filters.includeCues) params.set("include_cues", "1");
         if (st.filters.scope) params.set("scope", st.filters.scope);
+        if (st.filters.bot) params.set("bot_id", st.filters.bot);
         const g = await host.apiGet("/atlas/graph?" + params.toString());
         if (st.disposed || gen !== st.generation) return;
 
@@ -4645,6 +4939,10 @@
           const pid = st.pendingFocus.personId;
           st.pendingFocus.personId = "";
           await openEgoSubgraph({ person_id: pid, hops: 2, label: pid });
+        } else if (st.pendingFocus.memoryId) {
+          const mid = st.pendingFocus.memoryId;
+          st.pendingFocus.memoryId = "";
+          await openEgoSubgraph({ memory_id: mid, hops: 1, label: mid });
         } else if (st.pendingFocus.nodeId) {
           const nid = st.pendingFocus.nodeId;
           st.pendingFocus.nodeId = "";
@@ -5155,10 +5453,23 @@
 
       on(els.bannerClose, "click", () => updateBanner(""));
 
-      // Probe input
+      // Probe input & Raycast-grade Probe Panel toolbar
       on(els.probeBtn, "click", () => runSemanticProbe());
       on(els.probeClear, "click", () => clearProbe());
       on(els.probePanelClose, "click", () => clearProbe());
+      on(els.probeClearBtn, "click", () => clearProbe());
+      on(els.probeFocusAllBtn, "click", () => focusAllProbeHits({ savePrev: false }));
+      on(els.probeToMicroBtn, "click", async () => {
+        if (!st.probeResult) return;
+        if (!(await confirmDiscardDirty())) return;
+        if (host.microState) host.microState.query = st.probeResult.query || "";
+        st.probeReturnOpen = false;
+        await closePeekDrawer(false);
+        if (typeof host.go === "function") host.go("microscope");
+      });
+      on(els.probeList, "pointerleave", () => {
+        if (st.probeHoverId) setProbeHover("", -1);
+      });
       on(els.probeInput, "input", () => {
         if (els.probeClear) els.probeClear.hidden = !els.probeInput.value.trim();
       });
@@ -5179,6 +5490,7 @@
       });
 
       const onFilterChange = () => {
+        const prevBot = st.filters.bot;
         st.filters.colorBy = els.fColor.value;
         st.filters.scope = els.fScope.value;
         st.filters.bot = els.fBot.value;
@@ -5192,6 +5504,7 @@
         st.filters.legendIsolated = "";
         st.filters.legendMuted.clear();
         if (st.viewMode === "vector") applyVectorFilters();
+        else if (prevBot !== st.filters.bot) loadGraph(st.graphTier === "full" ? "full" : "macro", { confirmed: true });
         else applyGraphFilters();
       };
 
@@ -5530,6 +5843,40 @@
 
         if (inInput) return;
 
+        // Keyboard ↑ / ↓ / Enter stepping through Semantic Probe results
+        if (
+          st.probeResult &&
+          Array.isArray(st.probeResult.hits) &&
+          st.probeResult.hits.length &&
+          els.probePanel &&
+          !els.probePanel.hidden &&
+          els.indexPanel.hidden &&
+          !ev.altKey &&
+          !ev.ctrlKey &&
+          !ev.metaKey
+        ) {
+          const hits = st.probeResult.hits;
+          if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+            ev.preventDefault();
+            const delta = ev.key === "ArrowDown" ? 1 : -1;
+            const nextIdx =
+              st.probeActiveIdx < 0
+                ? delta > 0 ? 0 : hits.length - 1
+                : clamp(st.probeActiveIdx + delta, 0, hits.length - 1);
+            setProbeHover(hits[nextIdx].memory_id, nextIdx);
+            const card = els.probeList && els.probeList.querySelector('[data-probe-idx="' + nextIdx + '"]');
+            if (card && typeof card.scrollIntoView === "function") {
+              card.scrollIntoView({ block: "nearest" });
+            }
+            return;
+          }
+          if (ev.key === "Enter" && st.probeActiveIdx >= 0) {
+            ev.preventDefault();
+            openProbeHitAt(st.probeActiveIdx);
+            return;
+          }
+        }
+
         if (ev.altKey && ev.key === "ArrowLeft") {
           ev.preventDefault();
           stepCameraHistory(-1);
@@ -5643,6 +5990,16 @@
       }
       syncModeButtons();
       syncControlButtons();
+      if (els.fBot && st.filters.bot) {
+        const hasOpt = Array.from(els.fBot.options || []).some((o) => o.value === st.filters.bot);
+        if (!hasOpt) {
+          const opt = document.createElement("option");
+          opt.value = st.filters.bot;
+          opt.textContent = st.filters.bot;
+          els.fBot.appendChild(opt);
+        }
+        els.fBot.value = st.filters.bot;
+      }
       bindCanvas2DEvents();
       bindControls();
       resizeCanvases();

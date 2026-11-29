@@ -1711,6 +1711,27 @@ html, body {
   margin-left: auto;
 }
 
+.atlas-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.atlas-link:hover {
+  background: color-mix(in srgb, var(--accent) 22%, var(--card));
+  border-color: var(--accent);
+}
+
 @media (max-width: 720px) {
   .top { padding: 16px 14px 10px; gap: 12px; }
   main { padding: 6px 14px calc(48px + env(safe-area-inset-bottom)); }
