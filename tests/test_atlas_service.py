@@ -1,0 +1,682 @@
+"""Unit tests for clean-room MIT core/atlas_service.py."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+try:
+    from .package_bootstrap import bootstrap_package
+except ImportError:
+    from package_bootstrap import bootstrap_package
+
+ROOT = bootstrap_package()
+
+from astrbot_plugin_memory_companion.core import atlas_service
+from astrbot_plugin_memory_companion.core.atlas_service import AtlasService
+from astrbot_plugin_memory_companion.core.models import (
+    EntityRef,
+    MemoryRecord,
+    memory_embedding_text_hash,
+)
+from astrbot_plugin_memory_companion.core.store import MemoryStore, _pack_embedding_vector
+from astrbot_plugin_memory_companion.core.vector_search import VectorBlock, VectorCorpus, VectorRef
+
+
+class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "memory_companion.db"
+        self.cache_path = Path(self.tmp.name) / "atlas_cache.db"
+        self.store = MemoryStore(self.db_path)
+        self.store.initialize()
+        self.addCleanup(self.store.close)
+
+    def _make_record(
+        self,
+        mid: str,
+        *,
+        content: str,
+        tags: list[str] | None = None,
+        scope: str = "private",
+        memory_type: str = "conversation_summary",
+        durability: str = "normal",
+        importance: float = 0.6,
+        subject_id: str = "u1",
+        subject_name: str = "阿哲",
+        owner_bot_id: str = "bot1",
+        occurred_at: str = "2026-06-15T10:00:00+00:00",
+        validity_status: str = "active",
+        lifecycle: str = "stable_memory",
+        visibility: str = "private_pair",
+    ) -> MemoryRecord:
+        return MemoryRecord(
+            id=mid,
+            memory_type=memory_type,
+            subject=EntityRef(kind="user", id=subject_id, name=subject_name),
+            object=EntityRef.bot_self(owner_bot_id),
+            owner_bot_id=owner_bot_id,
+            scope=scope,
+            platform="qq",
+            session_id=f"qq:FriendMessage:{subject_id}" if scope == "private" else "qq:GroupMessage:g1",
+            group_id="" if scope == "private" else "g1",
+            visibility=visibility,
+            lifecycle=lifecycle,
+            validity_status=validity_status,
+            durability=durability,
+            importance=importance,
+            salience=importance,
+            tags=list(tags or []),
+            content=content,
+            occurred_at=occurred_at,
+            created_at=occurred_at,
+        )
+
+    def _seed_clustered_vectors(self, dim: int = 64, per_cluster: int = 12) -> tuple[list[float], list[float], list[float]]:
+        """Seed 3 distinct semantic clusters in high-dim space with tags, topics, and emotions."""
+        base_a = [1.0 if i < dim // 3 else 0.02 for i in range(dim)]
+        base_b = [1.0 if dim // 3 <= i < (2 * dim) // 3 else 0.02 for i in range(dim)]
+        base_c = [1.0 if i >= (2 * dim) // 3 else 0.02 for i in range(dim)]
+
+        specs = [
+            ("piano", base_a, "维也纳琴房钢琴练习曲目", ["钢琴", "练习"], "private", "2026-04-12T08:00:00+00:00", "pinned"),
+            ("coffee", base_b, "手冲咖啡豆烘焙风味记录", ["咖啡", "手冲"], "group", "2026-05-18T14:00:00+00:00", "durable"),
+            ("coding", base_c, "Python 算法优化与数据库索引", ["算法", "数据库"], "private", "2026-06-20T21:00:00+00:00", "normal"),
+        ]
+        with self.store._lock, self.store._conn:
+            for prefix, base, text_tpl, tags, scope, ts, dur in specs:
+                for idx in range(per_cluster):
+                    mid = f"mem_{prefix}_{idx:02d}"
+                    vec = [v + (0.04 * math.sin((idx + 1) * (j + 1))) for j, v in enumerate(base)]
+                    rec = self._make_record(
+                        mid,
+                        content=f"{text_tpl} 第{idx + 1}次笔记",
+                        tags=tags,
+                        scope=scope,
+                        durability=dur if idx < 3 else "normal",
+                        importance=0.88 if idx < 3 else 0.45,
+                        occurred_at=ts,
+                        visibility="group_public" if scope == "group" else "private_pair",
+                    )
+                    self.store._insert_memory_sync(rec, _commit=False)
+                    raw = json.dumps(vec) if idx == 0 else _pack_embedding_vector(vec)
+                    self.store._conn.execute(
+                        "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (mid, "test_embed", memory_embedding_text_hash(rec), dim, raw, ts, ts),
+                    )
+            # Add an emotion event matching piano session
+            self.store._conn.execute(
+                "INSERT INTO emotion_events(event_id, revision, session_id, event_type, occurred_at, created_at) "
+                "VALUES('ev1', 1, 'qq:FriendMessage:u1', 'warm_memory', '2026-04-12T08:05:00+00:00', '2026-04-12T08:05:00+00:00')"
+            )
+        return base_a, base_b, base_c
+
+    def _seed_knowledge_graph(self) -> None:
+        with self.store._lock, self.store._conn:
+            # Identities and person weights
+            self.store._conn.execute(
+                "INSERT INTO identities(id, platform, entity_kind, entity_id, display_name) "
+                "VALUES('id_u1', 'qq', 'user', 'u1', '阿哲')"
+            )
+            self.store._conn.execute(
+                "INSERT INTO person_weights(bot_id, platform, user_id, weight, band) "
+                "VALUES('bot1', 'qq', 'u1', 92, 'imprint')"
+            )
+            self.store._conn.execute(
+                "INSERT INTO person_weights(bot_id, platform, user_id, weight, band) "
+                "VALUES('bot1', 'qq', 'u2', 52, 'close')"
+            )
+
+            nodes = [
+                ("n_bot", "bot", "bot1", "小助手", "private", "qq:FriendMessage:u1", "", 1.0),
+                ("n_p1", "person", "u1", "u1", "private", "qq:FriendMessage:u1", "", 0.95),
+                ("n_p2", "person", "u2", "小李", "group", "qq:GroupMessage:g1", "g1", 0.8),
+                ("n_t1", "topic", "piano", "钢琴练习", "private", "qq:FriendMessage:u1", "", 0.9),
+                ("n_t2", "topic", "coffee", "手冲咖啡", "group", "qq:GroupMessage:g1", "g1", 0.85),
+                ("n_m1", "memory", "mem_piano_00", "钢琴记忆", "private", "qq:FriendMessage:u1", "", 0.9),
+                ("n_f1", "fact", "f_solo", "孤立事实", "group", "qq:GroupMessage:g1", "g1", 0.6),
+                ("n_cue1", "cue", "cue_internal_1", "内部线索词", "private", "qq:FriendMessage:u1", "", 0.5),
+            ]
+            for row in nodes:
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    row,
+                )
+
+            edges = [
+                ("e1", "n_p1", "n_m1", "participated_in", "private", "qq:FriendMessage:u1", "", "mem_piano_00", "一起练琴", 0.92),
+                ("e2", "n_m1", "n_t1", "has_topic", "private", "qq:FriendMessage:u1", "", "mem_piano_00", "钢琴话题", 0.90),
+                ("e3", "n_bot", "n_p1", "knows", "private", "qq:FriendMessage:u1", "", "mem_piano_00", "长期陪伴", 0.95),
+                ("e4", "n_p2", "n_t2", "about_topic", "group", "qq:GroupMessage:g1", "g1", "mem_coffee_00", "聊咖啡", 0.80),
+                ("e5", "n_t2", "n_f1", "has_fact", "group", "qq:GroupMessage:g1", "g1", "mem_coffee_00", "浅烘", 0.70),
+                ("e_route", "n_cue1", "n_m1", "routes_to_memory_abc123", "private", "qq:FriendMessage:u1", "", "mem_piano_00", "", 0.50),
+            ]
+            for row in edges:
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    row,
+                )
+
+            self.store._conn.execute(
+                "INSERT INTO relationship_edges(id, subject_kind, subject_id, subject_name, object_kind, object_id, object_name, relation_type, scope, group_id, evidence, confidence) "
+                "VALUES('re1', 'user', 'u1', '阿哲', 'group', 'g1', '音乐群', 'member_of_group', 'group', 'g1', '群内活跃', 0.88)"
+            )
+
+    async def test_svd_projection_clustering_and_cache_lifecycle(self) -> None:
+        self._seed_clustered_vectors(dim=64, per_cluster=10)
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+
+        # First call computes projection and writes to sidecar atlas_cache.db
+        first = await atlas.get_vector_space(mode="manifold")
+        self.assertEqual(30, first["count"])
+        self.assertEqual("embeddings", first["layout_source"])
+        self.assertFalse(first["cache_hit"])
+        self.assertTrue(self.cache_path.exists())
+        self.assertGreaterEqual(len(first["clusters"]), 2)
+        self.assertEqual(3, len(first["timeline"]["months"]))
+
+        # Verify Chinese cluster labels reflect the seeded topics/tags
+        all_labels = " ".join(c["label"] for c in first["clusters"])
+        self.assertTrue(any(word in all_labels for word in ("钢琴", "咖啡", "算法")), f"unexpected cluster labels: {all_labels}")
+        for cluster in first["clusters"]:
+            self.assertIn("hull", cluster)
+            self.assertTrue(len(cluster["hull"]) >= 1)
+
+        # Verify emotion correlation flag was populated for piano session
+        cols = first["columns"]
+        self.assertIn(1, cols["em"])  # warm emotion flag
+        self.assertIn(4, cols["d"])   # pinned durability rank
+
+        # Verify PCA mode switches primary coordinates cleanly and hits RAM cache
+        pca_res = await atlas.get_vector_space(mode="pca")
+        self.assertTrue(pca_res["cache_hit"])
+        self.assertEqual("pca", pca_res["mode"])
+        self.assertEqual(pca_res["columns"]["px"], pca_res["columns"]["x"])
+
+        # Cold AtlasService instance reads disk sidecar cache directly (cache_hit=True)
+        cold_atlas = AtlasService(self.store, cache_path=self.cache_path)
+        warm_disk = await cold_atlas.get_vector_space(mode="manifold")
+        self.assertTrue(warm_disk["cache_hit"])
+        self.assertEqual(first["columns"]["x"], warm_disk["columns"]["x"])
+        self.assertEqual(first["columns"]["y"], warm_disk["columns"]["y"])
+
+        # Adding 1 new memory increments vector_corpus_revision -> triggers incremental basis reuse
+        extra_vec = [1.0 if i < 21 else 0.02 for i in range(64)]
+        extra_rec = self._make_record("mem_piano_extra", content="钢琴曲目新增", tags=["钢琴"])
+        with self.store._lock, self.store._conn:
+            self.store._insert_memory_sync(extra_rec, _commit=False)
+            self.store._conn.execute(
+                "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("mem_piano_extra", "test_embed", memory_embedding_text_hash(extra_rec), 64, _pack_embedding_vector(extra_vec), extra_rec.created_at, extra_rec.created_at),
+            )
+        updated = await cold_atlas.get_vector_space(mode="manifold")
+        self.assertFalse(updated["cache_hit"])
+        self.assertEqual(31, updated["count"])
+        self.assertTrue(updated["incremental_basis"])
+
+    async def test_zero_mutation_of_main_database(self) -> None:
+        self._seed_clustered_vectors(dim=32, per_cluster=5)
+        self._seed_knowledge_graph()
+        # Flush WAL and snapshot main DB file hash + SQLite data_version
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        before_bytes = self.db_path.read_bytes()
+        before_hash = hashlib.sha256(before_bytes).hexdigest()
+
+        ro_store = MemoryStore(self.db_path, read_only=True)
+        self.addCleanup(ro_store.close)
+        atlas = AtlasService(ro_store, cache_path=self.cache_path)
+
+        ov = await atlas.get_overview()
+        self.assertEqual(15, ov["embedding_count"])
+        vs = await atlas.get_vector_space()
+        self.assertEqual(15, vs["count"])
+        g = await atlas.get_graph(tier="macro")
+        self.assertGreater(len(g["nodes"]), 0)
+        ego = await atlas.get_ego(person_id="u1", hops=2)
+        self.assertGreater(len(ego["nodes"]), 0)
+        pr = await atlas.probe("钢琴练习", top_k=5)
+        self.assertEqual("fts_fallback", pr["mode"])
+
+        after_hash = hashlib.sha256(self.db_path.read_bytes()).hexdigest()
+        self.assertEqual(before_hash, after_hash, "AtlasService must NEVER mutate memory_companion.db")
+
+    async def test_lock_free_vector_corpus_borrow_keeps_matrix_readonly(self) -> None:
+        self._seed_clustered_vectors(dim=16, per_cluster=4)
+        np = atlas_service._numpy()
+        self.assertIsNotNone(np)
+        # Seed a warm VectorCorpus in store._vector_corpus_cache matching current revision
+        conn = sqlite3.connect(str(self.db_path))
+        rev = int(conn.execute("SELECT revision FROM vector_corpus_revision WHERE singleton=1").fetchone()[0])
+        mids = [r[0] for r in conn.execute("SELECT memory_id FROM memory_embeddings ORDER BY memory_id")]
+        conn.close()
+
+        arr = np.eye(len(mids), 16, dtype=np.float32)
+        refs = tuple(VectorRef(memory_id=m, text_hash="h", updated_at="") for m in mids)
+        block = VectorBlock.from_array(refs, arr)
+        self.assertFalse(block.matrix.flags.writeable)
+        corpus = VectorCorpus(
+            corpus_key=("test_embed", 16, False, 512, "float32"),
+            corpus_revision=rev,
+            retrieval_revision="1",
+            last_change_seq=0,
+            batch_size=512,
+            vector_blocks=[block],
+        )
+        self.store._vector_corpus_cache[corpus.corpus_key] = corpus
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        res = await atlas.get_vector_space()
+        self.assertEqual(len(mids), res["count"])
+        self.assertFalse(block.matrix.flags.writeable)
+
+    async def test_three_tier_lod_graph_and_cue_filtering(self) -> None:
+        self._seed_clustered_vectors(dim=16, per_cluster=3)
+        self._seed_knowledge_graph()
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+
+        # Tier 1 Macro: excludes cue & routes_to_*, enriches person weights & identity name
+        macro = await atlas.get_graph(tier="macro")
+        self.assertEqual("macro", macro["tier"])
+        node_ids = {n["id"] for n in macro["nodes"]}
+        node_types = {n["node_type"] for n in macro["nodes"]}
+        self.assertNotIn("cue", node_types)
+        self.assertNotIn("n_cue1", node_ids)
+        self.assertTrue(all(not e["relation_type"].startswith("routes_to_") for e in macro["edges"]))
+        self.assertEqual(1, macro["filtered_cue_nodes"])
+        self.assertEqual(1, macro["filtered_route_edges"])
+        p1 = next(n for n in macro["nodes"] if n["id"] == "n_p1")
+        self.assertEqual("阿哲", p1["full_label"])
+        self.assertEqual(92, p1["person_weight"])
+        self.assertEqual("imprint", p1["band"])
+        # Relationship edge (member_of_group) bridged cleanly
+        self.assertTrue(any(e["relation_type"] == "member_of_group" for e in macro["edges"]))
+        # 2-hop person -> memory -> topic collapsed into co_memory backbone edge
+        self.assertTrue(any(e["relation_type"] == "co_memory" for e in macro["edges"]))
+
+        # Tier 2 Ego Subgraph (person_id='u1', hops=2): excludes cue by default, includes on expert toggle
+        ego_default = await atlas.get_ego(person_id="u1", hops=2, include_cues=False)
+        self.assertEqual("ego", ego_default["tier"])
+        self.assertNotIn("n_cue1", {n["id"] for n in ego_default["nodes"]})
+        self.assertIn("n_t1", {n["id"] for n in ego_default["nodes"]})
+
+        ego_expert = await atlas.get_ego(person_id="u1", hops=2, include_cues=True)
+        self.assertIn("n_cue1", {n["id"] for n in ego_expert["nodes"]})
+        self.assertTrue(any(e["relation_type"].startswith("routes_to_") for e in ego_expert["edges"]))
+
+        # Tier 2 Super-hub truncation protection
+        ego_capped = await atlas.get_ego(node_id="n_m1", hops=2, max_nodes=3, max_edges=2)
+        self.assertTrue(ego_capped["truncated"])
+        self.assertLessEqual(len(ego_capped["nodes"]), 3)
+        self.assertLessEqual(len(ego_capped["edges"]), 2)
+
+        # Tier 3 Full Graph: min_degree=2 prunes isolated leaf n_f1 (degree 1)
+        full_pruned = await atlas.get_graph(tier="full", min_degree=2, include_cues=False)
+        self.assertEqual("full", full_pruned["tier"])
+        self.assertNotIn("n_f1", {n["id"] for n in full_pruned["nodes"]})
+        self.assertNotIn("n_cue1", {n["id"] for n in full_pruned["nodes"]})
+
+        full_with_cues = await atlas.get_graph(tier="full", min_degree=0, include_cues=True)
+        self.assertIn("n_f1", {n["id"] for n in full_with_cues["nodes"]})
+        self.assertIn("n_cue1", {n["id"] for n in full_with_cues["nodes"]})
+
+    async def test_semantic_probe_online_vector_and_offline_fts_fallback(self) -> None:
+        base_a, _base_b, _base_c = self._seed_clustered_vectors(dim=32, per_cluster=6)
+
+        # 1. Online vector probe projecting into exact SVD basis
+        async def fake_embed(_query: str) -> list[float]:
+            return list(base_a)
+
+        atlas_online = AtlasService(self.store, cache_path=self.cache_path, embed_query_fn=fake_embed)
+        res = await atlas_online.probe("钢琴练习", top_k=5)
+        self.assertEqual("vector", res["mode"])
+        self.assertIsNotNone(res["probe_point"])
+        self.assertEqual(5, len(res["hits"]))
+        self.assertTrue(all(h["memory_id"].startswith("mem_piano_") for h in res["hits"]))
+        self.assertGreater(res["hits"][0]["score"], 0.85)
+
+        # 2. Offline FTS fallback when embedding raises error or is disabled
+        async def broken_embed(_query: str) -> list[float]:
+            raise RuntimeError("provider offline")
+
+        atlas_offline = AtlasService(self.store, cache_path=self.cache_path, embed_query_fn=broken_embed)
+        fb = await atlas_offline.probe("手冲咖啡", top_k=4)
+        self.assertEqual("fts_fallback", fb["mode"])
+        self.assertIn("embed_error", fb["fallback_reason"])
+        self.assertIsNotNone(fb["probe_point"])
+        self.assertEqual(4, len(fb["hits"]))
+        self.assertTrue(all(h["memory_id"].startswith("mem_coffee_") for h in fb["hits"]))
+
+    async def test_empty_small_and_no_numpy_fallbacks(self) -> None:
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+
+        # Empty DB
+        empty_vs = await atlas.get_vector_space()
+        self.assertEqual(0, empty_vs["count"])
+        self.assertEqual("empty", empty_vs["layout_source"])
+
+        # Memories exist but zero embeddings -> metadata_fallback
+        with self.store._lock, self.store._conn:
+            for i in range(4):
+                rec = self._make_record(f"m_no_vec_{i}", content=f"没有向量的记忆 {i}", tags=["日常"])
+                self.store._insert_memory_sync(rec, _commit=False)
+        no_vec = await atlas.get_vector_space(force_rebuild=True)
+        self.assertEqual(4, no_vec["count"])
+        self.assertEqual("metadata_fallback", no_vec["layout_source"])
+        self.assertEqual("no_embeddings", no_vec["fallback_reason"])
+
+        # No-NumPy graceful fallback even when embeddings exist
+        self._seed_clustered_vectors(dim=16, per_cluster=2)
+        with patch.object(atlas_service, "_numpy", return_value=None):
+            no_np = await atlas.get_vector_space(force_rebuild=True)
+            self.assertEqual("metadata_fallback", no_np["layout_source"])
+            self.assertGreater(no_np["count"], 0)
+
+        # Preview & Rebuild
+        prev = await atlas.get_preview(["mem_piano_00", "m_no_vec_0"])
+        self.assertIn("mem_piano_00", prev["items"])
+        self.assertIn("钢琴", prev["items"]["mem_piano_00"]["snippet"])
+        rebuilt = await atlas.rebuild(clear_cache=True)
+        self.assertTrue(rebuilt["rebuilt"])
+        self.assertGreater(rebuilt["vector_count"], 0)
+
+        # Corrupt sidecar cache auto-recovery
+        self.cache_path.write_bytes(b"corrupted-not-sqlite")
+        recovered = await atlas.get_vector_space()
+        self.assertGreater(recovered["count"], 0)
+
+    async def test_technical_tags_blacklisted_and_leading_dates_stripped(self) -> None:
+        base_a = [1.0 if i < 16 else 0.02 for i in range(32)]
+        base_b = [1.0 if i >= 16 else 0.02 for i in range(32)]
+        noisy_tags_a = [
+            "long_term",
+            "private_companion",
+            "bot_self_fact",
+            "group_origin",
+            "action",
+            "proactive",
+            "documents",
+        ]
+        noisy_tags_b = [
+            "short_term_candidate",
+            "self_experience",
+            "assertion",
+            "positive",
+            "dislike",
+            "like",
+        ]
+        noisy_tags = noisy_tags_a + noisy_tags_b
+        with self.store._lock, self.store._conn:
+            for idx in range(8):
+                mid_a = f"mem_clean_a_{idx}"
+                vec_a = [v + 0.03 * math.sin((idx + 1) * (j + 1)) for j, v in enumerate(base_a)]
+                rec_a = self._make_record(
+                    mid_a,
+                    content=f"2026年8月2日凌晨1点多，随后我在海边看流星雨 第{idx}次",
+                    tags=noisy_tags_a + ["流星雨"],
+                    occurred_at="2026-08-02T01:10:00+00:00",
+                )
+                self.store._insert_memory_sync(rec_a, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid_a, "test_embed", memory_embedding_text_hash(rec_a), 32, _pack_embedding_vector(vec_a), rec_a.created_at, rec_a.created_at),
+                )
+
+                mid_b = f"mem_clean_b_{idx}"
+                vec_b = [v + 0.03 * math.cos((idx + 1) * (j + 1)) for j, v in enumerate(base_b)]
+                rec_b = self._make_record(
+                    mid_b,
+                    content=f"2026-07-28晚上，其实推荐了抹茶巴斯克蛋糕店 第{idx}次",
+                    tags=noisy_tags_b + ["抹茶蛋糕"],
+                    occurred_at="2026-07-28T20:00:00+00:00",
+                )
+                self.store._insert_memory_sync(rec_b, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid_b, "test_embed", memory_embedding_text_hash(rec_b), 32, _pack_embedding_vector(vec_b), rec_b.created_at, rec_b.created_at),
+                )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        vs = await atlas.get_vector_space()
+        self.assertEqual(16, vs["count"])
+        all_cluster_labels = " ".join(c["label"] for c in vs["clusters"])
+        for bad in noisy_tags + ["随后", "我在"]:
+            self.assertNotIn(bad, all_cluster_labels.lower(), f"technical/filler tag leaked: {all_cluster_labels}")
+        self.assertTrue(
+            any(k in all_cluster_labels for k in ("流星雨", "抹茶蛋糕")),
+            f"expected human cluster labels, got: {all_cluster_labels}",
+        )
+        # Star labels must strip leading date prefixes cleanly
+        for lbl in vs["columns"]["lbl"]:
+            self.assertFalse(lbl.startswith("2026年8月2日"), f"leading date not stripped: {lbl}")
+            self.assertFalse(lbl.startswith("2026-07-28"), f"leading ISO date not stripped: {lbl}")
+
+    async def test_schema_v2_auto_purges_stale_v1_sidecar_cache(self) -> None:
+        self._seed_clustered_vectors(dim=32, per_cluster=4)
+        # Pre-seed a stale schema_version=1 sidecar DB with ugly legacy cluster labels
+        conn = sqlite3.connect(str(self.cache_path))
+        conn.executescript(
+            """
+            CREATE TABLE atlas_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE vector_projections (
+                cache_key TEXT PRIMARY KEY,
+                vector_revision INTEGER NOT NULL,
+                provider_id TEXT NOT NULL,
+                payload_zlib BLOB NOT NULL,
+                basis_blob BLOB NOT NULL DEFAULT X'',
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE graph_snapshots (
+                cache_key TEXT PRIMARY KEY,
+                knowledge_revision INTEGER NOT NULL,
+                payload_zlib BLOB NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+        conn.execute("INSERT INTO atlas_meta(key, value) VALUES('schema_version', '2')")
+        stale_blob = atlas_service.zlib.compress('{"stale":true,"clusters":[{"label":"action · proactive"}]}'.encode("utf-8"))
+        # Read actual vector_corpus_revision so it would wrongly hit cache if not auto-purged
+        mconn = sqlite3.connect(str(self.db_path))
+        vec_rev = int(mconn.execute("SELECT revision FROM vector_corpus_revision WHERE singleton=1").fetchone()[0])
+        mconn.close()
+        default_key = AtlasService._vector_cache_key(scope="", bot_id="", provider_id="", include_archived=False)
+        conn.execute(
+            "INSERT INTO vector_projections(cache_key, vector_revision, provider_id, payload_zlib, basis_blob, updated_at) "
+            "VALUES(?, ?, 'test_embed', ?, X'', 1.0)",
+            (default_key, vec_rev, stale_blob),
+        )
+        conn.commit()
+        conn.close()
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        vs = await atlas.get_vector_space()
+        self.assertFalse(vs["cache_hit"], "stale schema v1 cache must be purged and rebuilt")
+        self.assertNotIn("stale", vs)
+        self.assertEqual(12, vs["count"])
+
+        verify_conn = sqlite3.connect(str(self.cache_path))
+        ver = verify_conn.execute("SELECT value FROM atlas_meta WHERE key='schema_version'").fetchone()[0]
+        verify_conn.close()
+        self.assertEqual(str(atlas_service.ATLAS_SCHEMA_VERSION), ver)
+
+    async def test_arbitrary_and_mixed_embedding_dimensions_resilience(self) -> None:
+        # 1. Tiny 8D embeddings (rank < 24)
+        self._seed_clustered_vectors(dim=8, per_cluster=4)
+        atlas_8d = AtlasService(self.store, cache_path=self.cache_path)
+        vs_8d = await atlas_8d.get_vector_space(force_rebuild=True)
+        self.assertEqual(12, vs_8d["count"])
+        self.assertEqual(8, vs_8d["dimension"])
+        self.assertEqual("embeddings", vs_8d["layout_source"])
+        ov_8d = await atlas_8d.get_overview()
+        self.assertEqual(8, ov_8d["embedding_dim"])
+        self.assertFalse(ov_8d["has_mixed_dimensions"])
+
+        # 2. Fresh DB with 1024D active model + 384D legacy rows (mixed dimensions!)
+        tmp2 = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp2.cleanup)
+        db2 = Path(tmp2.name) / "mixed.db"
+        cache2 = Path(tmp2.name) / "atlas_cache.db"
+        store2 = MemoryStore(db2)
+        store2.initialize()
+        self.addCleanup(store2.close)
+
+        base_1024_a = [1.0 if i < 512 else 0.02 for i in range(1024)]
+        base_1024_b = [1.0 if i >= 512 else 0.02 for i in range(1024)]
+        with store2._lock, store2._conn:
+            for idx in range(6):
+                mid = f"m1024_a_{idx}"
+                vec = [v + 0.02 * math.sin((idx + 1) * (j + 1)) for j, v in enumerate(base_1024_a)]
+                rec = self._make_record(mid, content=f"高维1024天文观星笔记 {idx}", tags=["天文"])
+                store2._insert_memory_sync(rec, _commit=False)
+                store2._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "embed_v2", memory_embedding_text_hash(rec), 1024, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+            for idx in range(6):
+                mid = f"m1024_b_{idx}"
+                vec = [v + 0.02 * math.cos((idx + 1) * (j + 1)) for j, v in enumerate(base_1024_b)]
+                rec = self._make_record(mid, content=f"高维1024手绘水彩记录 {idx}", tags=["水彩"])
+                store2._insert_memory_sync(rec, _commit=False)
+                store2._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "embed_v2", memory_embedding_text_hash(rec), 1024, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+            # Legacy 384D rows under the SAME provider_id simulating model swap!
+            for idx in range(3):
+                mid = f"m384_old_{idx}"
+                vec_old = [0.5 + 0.1 * math.sin(j + idx) for j in range(384)]
+                rec = self._make_record(mid, content=f"旧模型384历史记录 {idx}", tags=["历史"])
+                store2._insert_memory_sync(rec, _commit=False)
+                store2._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "embed_v2", memory_embedding_text_hash(rec), 384, _pack_embedding_vector(vec_old), rec.created_at, rec.created_at),
+                )
+
+        async def embed_1024(_q: str) -> list[float]:
+            return list(base_1024_a)
+
+        atlas_mixed = AtlasService(store2, cache_path=cache2, embed_query_fn=embed_1024)
+        ov_mix = await atlas_mixed.get_overview()
+        self.assertEqual(1024, ov_mix["embedding_dim"])
+        self.assertTrue(ov_mix["has_mixed_dimensions"])
+        self.assertEqual({"1024": 12, "384": 3}, ov_mix["embedding_dimensions"])
+
+        vs_mix = await atlas_mixed.get_vector_space()
+        self.assertEqual(1024, vs_mix["dimension"])
+        self.assertEqual(12, vs_mix["count"])
+        self.assertEqual("embeddings", vs_mix["layout_source"])
+
+        probe_mix = await atlas_mixed.probe("天文观星", top_k=4)
+        self.assertEqual("vector", probe_mix["mode"])
+        self.assertTrue(all(h["memory_id"].startswith("m1024_a_") for h in probe_mix["hits"]))
+
+    async def test_graph_dedupes_bots_and_resolves_numeric_person_ids(self) -> None:
+        with self.store._lock, self.store._conn:
+            # Memory provides nickname for numeric ID 900012345 even without identities table entry
+            rec = self._make_record(
+                "m_qq_res",
+                content="和小林讨论登山路线",
+                subject_id="900012345",
+                subject_name="小林",
+            )
+            self.store._insert_memory_sync(rec, _commit=False)
+            nodes = [
+                ("b_sess_1", "bot", "bot:sess1", "Bot", "private", "s1", "", 1.0),
+                ("b_sess_2", "bot", "bot:sess2", "Bot", "group", "s2", "g1", 1.0),
+                ("b_sess_3", "bot", "bot:sess3", "Bot", "group", "s3", "g2", 1.0),
+                ("p_named", "person", "900012345", "900012345", "private", "s1", "", 0.9),
+                ("p_anon", "person", "880054321", "880054321", "group", "s2", "g1", 0.8),
+                ("t_hike", "topic", "hiking", "登山路线", "private", "s1", "", 0.9),
+            ]
+            for row in nodes:
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    row,
+                )
+            edges = [
+                ("eb1", "b_sess_1", "p_named", "knows", "private", "s1", "", "m_qq_res", "熟悉", 0.9),
+                ("eb2", "b_sess_2", "p_anon", "knows", "group", "s2", "g1", "", "同群", 0.8),
+                ("eb3", "p_named", "t_hike", "about_topic", "private", "s1", "", "m_qq_res", "聊登山", 0.9),
+            ]
+            for row in edges:
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    row,
+                )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        macro = await atlas.get_graph(tier="macro")
+        bot_nodes = [n for n in macro["nodes"] if n["node_type"] == "bot"]
+        self.assertEqual(1, len(bot_nodes), f"duplicate Bot nodes must merge: {bot_nodes}")
+        self.assertEqual("小助手", bot_nodes[0]["label"])
+        # Both edges from b_sess_1 and b_sess_2 must survive attached to canonical bot
+        bot_edges = [e for e in macro["edges"] if e["source"] == bot_nodes[0]["id"] or e["target"] == bot_nodes[0]["id"]]
+        self.assertEqual(2, len(bot_edges))
+
+        p_named = next(n for n in macro["nodes"] if n["id"] == "p_named")
+        self.assertEqual("小林", p_named["label"])
+        p_anon = next(n for n in macro["nodes"] if n["id"] == "p_anon")
+        self.assertFalse(p_anon["label"].isdigit(), f"raw numeric QQ leaked: {p_anon['label']}")
+        self.assertIn("4321", p_anon["label"])
+
+    async def test_probe_resolves_real_service_embedding_provider_method(self) -> None:
+        """Regression for live prod: probe() must wire to service._resolve_embedding_provider()."""
+        base_a, _base_b, _base_c = self._seed_clustered_vectors(dim=64, per_cluster=5)
+        fake_provider = object()
+        calls: list[tuple[str, str]] = []
+
+        class StubConfig:
+            def bool(self, key: str, default: bool = False) -> bool:
+                return True if key == "retrieval.embedding_enabled" else default
+
+        class StubMemoryService:
+            config = StubConfig()
+
+            async def _resolve_embedding_provider(self, ctx: object) -> tuple[object, str]:
+                return fake_provider, "test_embed"
+
+            async def _embed_text_with_provider(
+                self,
+                provider: object,
+                text: str,
+                *,
+                provider_id: str = "",
+                usage_task: str = "",
+            ) -> list[float]:
+                calls.append((provider_id, usage_task))
+                return list(base_a)
+
+        stub_svc = StubMemoryService()
+        self.assertFalse(hasattr(stub_svc, "_embedding_provider_for_context"))
+
+        atlas = AtlasService(self.store, service=stub_svc, cache_path=self.cache_path)
+        res = await atlas.probe("维也纳钢琴练习", top_k=4)
+        self.assertEqual("vector", res["mode"], f"must not fall back to FTS: {res}")
+        self.assertEqual("", res["fallback_reason"])
+        self.assertEqual("test_embed", res["provider_id"])
+        self.assertEqual(4, len(res["hits"]))
+        self.assertTrue(all(h["memory_id"].startswith("mem_piano_") for h in res["hits"]))
+        self.assertEqual([("test_embed", "atlas_probe")], calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
