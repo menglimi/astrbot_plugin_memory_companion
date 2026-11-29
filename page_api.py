@@ -2407,6 +2407,11 @@ class PluginPageApi:
             "group_id": clean_text(payload.get("group_id"), 120),
         }
         requested_bot_id = clean_text(payload.get("bot_id"), 120)
+        if requested_bot_id == "__all__":
+            requested_bot_id = ""
+        requested_persona_id = clean_text(payload.get("persona_id"), 96)
+        if requested_persona_id == "__all__":
+            requested_persona_id = ""
         context_mode = clean_text(
             payload.get("context_mode") or payload.get("search_mode"),
             20,
@@ -2467,6 +2472,9 @@ class PluginPageApi:
         admin_read_all = context_mode == "all" or (
             context_mode == "auto" and not has_context_intent
         )
+        effective_bot_id = requested_bot_id
+        effective_persona_id = requested_persona_id
+        auto_resolved_fields: list[str] = []
         if admin_read_all:
             normalized = {
                 "session_id": "",
@@ -2475,7 +2483,27 @@ class PluginPageApi:
                 "user_id": "",
                 "group_id": "",
             }
-            requested_bot_id = ""
+        elif not effective_bot_id or not effective_persona_id:
+            store = getattr(self.plugin.service, "store", None)
+            resolver = getattr(store, "resolve_search_window_context", None)
+            if callable(resolver):
+                try:
+                    resolved = await resolver(
+                        scope=normalized["scope"],
+                        session_id=normalized["session_id"],
+                        user_id=normalized["user_id"],
+                        group_id=normalized["group_id"],
+                        bot_id=effective_bot_id,
+                    )
+                except Exception:
+                    resolved = {}
+                if isinstance(resolved, dict):
+                    if not effective_bot_id and clean_text(resolved.get("bot_id"), 120):
+                        effective_bot_id = clean_text(resolved.get("bot_id"), 120)
+                        auto_resolved_fields.append("bot_id")
+                    if not effective_persona_id and clean_text(resolved.get("persona_id"), 96):
+                        effective_persona_id = clean_text(resolved.get("persona_id"), 96)
+                        auto_resolved_fields.append("persona_id")
         ctx = SessionContext(
             session_id=normalized["session_id"],
             scope=normalized["scope"],
@@ -2484,7 +2512,8 @@ class PluginPageApi:
             user_name=clean_text(payload.get("user_name"), 80),
             group_id=normalized["group_id"],
             group_name=clean_text(payload.get("group_name"), 80),
-            bot_id=requested_bot_id,
+            bot_id=effective_bot_id,
+            persona_id=effective_persona_id,
             message_text=query,
         )
         top_k = max(1, min(50, self._int(payload.get("top_k"), 8)))
@@ -2512,7 +2541,7 @@ class PluginPageApi:
         capped_slots: set[str] = set()
         cap_builder = getattr(self.plugin.service, "_slot_capped_slots", None)
         if callable(cap_builder):
-            capped_slots = set(cap_builder(query, bot_id=requested_bot_id) or set())
+            capped_slots = set(cap_builder(query, bot_id=effective_bot_id) or set())
         orchestration_enabled = callable(search_context_slots)
         config = getattr(self.plugin.service, "config", None)
         config_bool = getattr(config, "bool", None)
@@ -2544,7 +2573,10 @@ class PluginPageApi:
                     "session_id": normalized["session_id"],
                     "user_id": normalized["user_id"],
                     "group_id": normalized["group_id"],
-                    "bot_id": requested_bot_id,
+                    "bot_id": effective_bot_id,
+                    "persona_id": effective_persona_id,
+                    "auto_resolved": bool(auto_resolved_fields),
+                    "auto_resolved_fields": auto_resolved_fields,
                 },
             }
         )

@@ -373,14 +373,14 @@ class RetrievalEngine:
 
     async def revalidate_cached_diagnostics(
         self,
-        blocked: list[dict[str, str]],
+        blocked: list[dict[str, Any]],
         ctx: SessionContext,
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, Any]]:
         """Drop cached diagnostic snippets that are no longer readable."""
         memory_ids = [clean_text(item.get("id"), 120) for item in blocked if isinstance(item, dict)]
         current = await self.store.get_memories_by_ids([memory_id for memory_id in memory_ids if memory_id])
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
-        validated: list[dict[str, str]] = []
+        validated: list[dict[str, Any]] = []
         for item in blocked or []:
             if not isinstance(item, dict):
                 continue
@@ -394,8 +394,52 @@ class RetrievalEngine:
             visible_reason, blocked_reason = self._search_visibility_reason(memory, ctx, acl_state)
             if not visible_reason or blocked_reason:
                 continue
-            validated.append({**item, "content": clean_text(memory.content, 120)})
+            validated.append({**item, "content": clean_text(memory.content, 240)})
         return validated
+
+    @staticmethod
+    def _blocked_rule_code(reason: str) -> str:
+        text = clean_text(reason, 240)
+        if not text:
+            return "unknown"
+        head = text.split(";", 1)[0].split(" ", 1)[0]
+        if ":" in head:
+            head = head.split(":", 1)[0]
+        return head or "unknown"
+
+    @staticmethod
+    def _prefilter_rule_stage(code: str) -> str:
+        normalized = clean_text(code, 180)
+        if normalized.startswith(("validity=", "sensitivity=", "owner_bot_", "persona_", "lifecycle_")):
+            return "lifecycle"
+        if normalized.startswith(("acl_", "unknown_visibility")) or normalized in {
+            "archived",
+            "pending_review",
+            "raw_event_disabled",
+            "internal",
+            "strict_session_missing",
+            "strict_session_mismatch",
+            "other_platform",
+            "other_legacy_together_session",
+            "bot_self",
+            "other_person",
+            "private_pair_not_current_private",
+            "other_private_pair",
+            "other_group_public",
+            "other_bot_owner",
+            "ambiguous_bot_owner",
+            "not_visible",
+            "placeholder_memory",
+        }:
+            return "visibility"
+        return "prefilter"
+
+    @staticmethod
+    def _parse_keyword_hit_counts(reason: str) -> tuple[int | None, int | None]:
+        match = re.search(r"\bhits=(\d+)/(\d+)\b", clean_text(reason, 240))
+        if not match:
+            return None, None
+        return int(match.group(1)), int(match.group(2))
 
     async def filter_visible_candidates(
         self,
@@ -404,7 +448,7 @@ class RetrievalEngine:
         *,
         reason: str = "navigation_candidate",
         include_core_memory: bool = False,
-    ) -> tuple[list[SearchResult], list[dict[str, str]]]:
+    ) -> tuple[list[SearchResult], list[dict[str, Any]]]:
         """Apply the current visibility and ACL state to externally selected rows.
 
         Graph navigation and direct-ID lookups must pass through the same policy
@@ -414,7 +458,7 @@ class RetrievalEngine:
         """
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
         visible: list[SearchResult] = []
-        blocked: list[dict[str, str]] = []
+        blocked: list[dict[str, Any]] = []
         seen: set[str] = set()
         route_reason = clean_text(reason, 240) or "navigation_candidate"
         for memory in candidates or []:
@@ -423,7 +467,15 @@ class RetrievalEngine:
                 continue
             seen.add(memory_id)
             if is_memory_placeholder(memory):
-                blocked.append({"id": memory_id, "reason": "placeholder_memory", "content": ""})
+                blocked.append(
+                    {
+                        "id": memory_id,
+                        "reason": "placeholder_memory",
+                        "content": "",
+                        "stage": "visibility",
+                        "rule_code": "placeholder_memory",
+                    }
+                )
                 continue
             explicit_person_link = self.policy.explicit_person_link_matches(memory, ctx)
             # One question, one answer: cross-platform candidates survive only
@@ -435,15 +487,26 @@ class RetrievalEngine:
             # host adapter copies, so it could not distinguish a renamed adapter
             # from a different one. Both let a foreign platform through.
             if not self.policy.platform_identity_allows(memory, ctx):
-                blocked.append({"id": memory_id, "reason": "other_platform", "content": ""})
-                continue
-            owner_visible, owner_reason = self.policy._bot_owner_visible(memory, ctx)
-            if not owner_visible and not explicit_person_link:
                 blocked.append(
                     {
                         "id": memory_id,
-                        "reason": clean_text(owner_reason or "other_bot_owner", 180),
+                        "reason": "other_platform",
                         "content": "",
+                        "stage": "visibility",
+                        "rule_code": "other_platform",
+                    }
+                )
+                continue
+            owner_visible, owner_reason = self.policy._bot_owner_visible(memory, ctx)
+            if not owner_visible and not explicit_person_link:
+                reason_text = clean_text(owner_reason or "other_bot_owner", 180)
+                blocked.append(
+                    {
+                        "id": memory_id,
+                        "reason": reason_text,
+                        "content": "",
+                        "stage": "visibility",
+                        "rule_code": self._blocked_rule_code(reason_text),
                     }
                 )
                 continue
@@ -451,11 +514,14 @@ class RetrievalEngine:
                 memory, ctx, acl_state, include_core_memory=include_core_memory,
             )
             if not visibility_reason:
+                reason_text = clean_text(blocked_reason or "not_visible", 180)
                 blocked.append(
                     {
                         "id": memory_id,
-                        "reason": clean_text(blocked_reason or "not_visible", 180),
+                        "reason": reason_text,
                         "content": "",
+                        "stage": "visibility",
+                        "rule_code": self._blocked_rule_code(reason_text),
                     }
                 )
                 continue
@@ -1977,7 +2043,12 @@ class RetrievalEngine:
                 memory, ctx, acl_state
             )
             if visibility_reason:
-                lifecycle = evaluate_memory_lifecycle(memory, ctx, now=now_utc)
+                lifecycle = evaluate_memory_lifecycle(
+                    memory,
+                    ctx,
+                    now=now_utc,
+                    admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
+                )
                 if not lifecycle.eligible:
                     key = clean_text(lifecycle.reason or "lifecycle_ineligible", 180)
                     prefiltered[key] = prefiltered.get(key, 0) + 1
@@ -2021,13 +2092,31 @@ class RetrievalEngine:
             for memory_id, sources in candidate_sources.items()
         }
         results: list[SearchResult] = []
-        blocked: list[dict[str, str]] = []
+        blocked: list[dict[str, Any]] = []
         if prefiltered:
+            sorted_prefiltered = sorted(
+                (
+                    (clean_text(code, 180), max(0, int(count or 0)))
+                    for code, count in prefiltered.items()
+                    if clean_text(code, 180) and int(count or 0) > 0
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
             blocked.append(
                 {
                     "id": "",
                     "reason": self._prefilter_summary_reason(prefiltered),
                     "content": "",
+                    "stage": "prefilter",
+                    "rule_code": "prefiltered_out_of_search_range",
+                    "breakdown": [
+                        {
+                            "code": code,
+                            "count": count,
+                            "stage": self._prefilter_rule_stage(code),
+                        }
+                        for code, count in sorted_prefiltered
+                    ],
                 }
             )
         if time_filtered:
@@ -2036,6 +2125,15 @@ class RetrievalEngine:
                     "id": "",
                     "reason": f"time_window_filtered:{time_filtered};range={time_intent.display_range if time_intent else ''}",
                     "content": "",
+                    "stage": "prefilter",
+                    "rule_code": "time_window_filtered",
+                    "breakdown": [
+                        {
+                            "code": "time_window_filtered",
+                            "count": int(time_filtered),
+                            "stage": "prefilter",
+                        }
+                    ],
                 }
             )
         for memory, visibility_reason, lifecycle in searchable:
@@ -2061,13 +2159,28 @@ class RetrievalEngine:
             )
             if score <= 0:
                 if len(blocked) < 40:
-                    blocked.append(
-                        {
-                            "id": memory.id,
-                            "reason": reason,
-                            "content": clean_text(memory.content, 120),
-                        }
+                    rule_code = self._blocked_rule_code(reason)
+                    kw_hits, kw_total = self._parse_keyword_hit_counts(reason)
+                    item_stage = (
+                        "lifecycle"
+                        if rule_code.startswith(("validity=", "sensitivity=", "owner_bot_", "persona_", "lifecycle_"))
+                        else "scoring"
                     )
+                    entry: dict[str, Any] = {
+                        "id": memory.id,
+                        "reason": reason,
+                        "content": clean_text(memory.content, 240),
+                        "stage": item_stage,
+                        "rule_code": rule_code,
+                        "scope": clean_text(memory.scope, 40),
+                        "memory_type": clean_text(memory.memory_type, 80),
+                        "occurred_at": clean_text(memory.occurred_at or memory.created_at, 80),
+                        "vector_score": round(float(vector_scores.get(memory_id, 0.0) or 0.0), 4),
+                    }
+                    if kw_hits is not None and kw_total is not None:
+                        entry["keyword_hits"] = kw_hits
+                        entry["keyword_total"] = kw_total
+                    blocked.append(entry)
                 continue
             graph_reason = f";graph_terms={','.join(graph_terms[:6])}" if graph_terms else ""
             source_reason = self._candidate_source_reason(memory.id, candidate_sources)
@@ -2137,7 +2250,7 @@ class RetrievalEngine:
             ctx.identity_assurance, ctx.strict_session_only,
             self.policy.allow_self_timeline_everywhere, self.policy.allow_group_public_in_private,
             self.policy.hide_pending_review, self.policy.include_raw_events,
-            self.policy.enable_acl_rules, self.policy.admin_read_all,
+            self.policy.enable_acl_rules, bool(getattr(self.policy, "admin_read_all", False)),
             self.private_topology_enabled, self.group_topology_enabled,
         )
         ref_filter = None
@@ -2190,7 +2303,12 @@ class RetrievalEngine:
                     visible, blocked = self._search_visibility_reason(memory, ctx, current_acl_state)
                     return bool(
                         visible and not blocked
-                        and evaluate_memory_lifecycle(memory, ctx, now=selection_time).eligible
+                        and evaluate_memory_lifecycle(
+                            memory,
+                            ctx,
+                            now=selection_time,
+                            admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
+                        ).eligible
                     )
 
                 try:
@@ -3997,7 +4115,15 @@ class RetrievalEngine:
         score = lexical + scope_bonus + memory.importance * importance_weight + memory.confidence * 0.25 + age_bonus + vector_bonus + persona_bonus + dynamics_bonus + route_bonus + rrf_bonus + person_bonus
         # R2：删掉 "if not terms: importance * 0.8" 的兜底分支。无词查询只剩
         # 向量/多路召回证据才可能走到这里，importance 只按弱证据权重 0.28 计。
-        lifecycle = lifecycle if lifecycle is not None else evaluate_memory_lifecycle(memory, ctx)
+        lifecycle = (
+            lifecycle
+            if lifecycle is not None
+            else evaluate_memory_lifecycle(
+                memory,
+                ctx,
+                admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
+            )
+        )
         score = apply_lifecycle_score(score, lifecycle)
         source_weight, source_surface = self._source_surface_weight(memory)
         if source_weight < 1.0:

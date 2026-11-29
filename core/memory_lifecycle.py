@@ -136,6 +136,7 @@ def evaluate_memory_lifecycle(
     ctx: SessionContext,
     *,
     now: datetime | None = None,
+    admin_read_all: bool = False,
 ) -> LifecycleScore:
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     status = clean_text(_field(memory, "validity_status", "active"), 32).lower() or "active"
@@ -161,16 +162,19 @@ def evaluate_memory_lifecycle(
         owner_bot_id = ""
     context_bot_id = clean_text(getattr(ctx, "bot_id", ""), 160)
     # Empty, ``self``, or a platform label does not identify a specific bot.
-    if owner_bot_id and owner_bot_id != "self" and not context_bot_id:
-        return LifecycleScore(False, "owner_bot_context_missing", 0.0, 0.0, 0.0)
-    if owner_bot_id and owner_bot_id != "self" and owner_bot_id != context_bot_id:
-        return LifecycleScore(False, "owner_bot_mismatch", 0.0, 0.0, 0.0)
+    if owner_bot_id and owner_bot_id != "self":
+        if not context_bot_id:
+            if not admin_read_all:
+                return LifecycleScore(False, "owner_bot_context_missing", 0.0, 0.0, 0.0)
+        elif owner_bot_id != context_bot_id:
+            return LifecycleScore(False, "owner_bot_mismatch", 0.0, 0.0, 0.0)
     persona_id = clean_text(_field(memory, "persona_id", ""), 96)
     context_persona_id = clean_text(getattr(ctx, "persona_id", ""), 96)
     if persona_id and persona_id != "legacy":
         if not context_persona_id:
-            return LifecycleScore(False, "persona_context_missing", 0.0, 0.0, 0.0)
-        if persona_id != context_persona_id:
+            if not admin_read_all:
+                return LifecycleScore(False, "persona_context_missing", 0.0, 0.0, 0.0)
+        elif persona_id != context_persona_id:
             return LifecycleScore(False, "persona_mismatch", 0.0, 0.0, 0.0)
 
     durability = _durability(memory)

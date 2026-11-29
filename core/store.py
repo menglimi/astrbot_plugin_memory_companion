@@ -18092,6 +18092,171 @@ class MemoryStore(SummaryBatchStore):
             return "0"
         return str(int(row["revision"] or 0))
 
+    async def resolve_search_window_context(
+        self,
+        *,
+        scope: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        group_id: str = "",
+        bot_id: str = "",
+    ) -> dict[str, str]:
+        """Resolve dominant active owner_bot_id and persona_id for a panel search window."""
+        return await self._run_recoverable_database_operation(
+            self._resolve_search_window_context_sync,
+            clean_text(scope, 40).lower(),
+            clean_text(session_id, 200),
+            clean_text(user_id, 120),
+            clean_text(group_id, 120),
+            clean_text(bot_id, 120),
+        )
+
+    def _resolve_search_window_context_sync(
+        self,
+        scope: str,
+        session_id: str,
+        user_id: str,
+        group_id: str,
+        bot_id: str,
+    ) -> dict[str, str]:
+        generic_bot_labels = {
+            "",
+            "self",
+            "qq",
+            "qqbot",
+            "aiocqhttp",
+            "onebot",
+            "onebot_qq",
+            "napcat",
+            "go-cqhttp",
+            "webchat",
+            "telegram",
+            "discord",
+            "wechat",
+        }
+
+        def _specific_owner(raw_bot: Any, raw_platform: Any) -> str:
+            candidate = clean_text(raw_bot, 120)
+            plat = clean_text(raw_platform, 80)
+            if not candidate or candidate.casefold() in generic_bot_labels:
+                return ""
+            if plat and candidate.casefold() == plat.casefold():
+                return ""
+            return candidate
+
+        def _pick_dominant(stats: dict[str, tuple[int, str]]) -> str:
+            if not stats:
+                return ""
+            return max(stats.items(), key=lambda item: (item[1][0], item[1][1], item[0]))[0]
+
+        window_clauses: list[str] = ["lifecycle != 'archived'"]
+        window_params: list[Any] = []
+        or_parts: list[str] = []
+        if session_id:
+            or_parts.append("session_id = ?")
+            window_params.append(session_id)
+        if scope == "private" and user_id:
+            or_parts.append("(scope = 'private' AND (subject_id = ? OR object_id = ?))")
+            window_params.extend([user_id, user_id])
+        elif scope == "group" and group_id:
+            or_parts.append("((scope = 'group' OR visibility = 'group_public') AND group_id = ?)")
+            window_params.append(group_id)
+        if or_parts:
+            window_clauses.append("(" + " OR ".join(or_parts) + ")")
+
+        window_rows: list[Any] = []
+        with self._read_conn_sync() as conn:
+            if or_parts:
+                window_rows = conn.execute(
+                    f"""
+                    SELECT owner_bot_id, platform, metadata,
+                           COALESCE(NULLIF(occurred_at, ''), created_at) AS ts
+                    FROM memories
+                    WHERE {' AND '.join(window_clauses)}
+                    ORDER BY ts DESC
+                    LIMIT 400
+                    """,
+                    window_params,
+                ).fetchall()
+
+            bot_stats: dict[str, tuple[int, str]] = {}
+            parsed_rows: list[tuple[str, str, str]] = []
+            for row in window_rows:
+                meta = json_loads(row["metadata"], {})
+                meta_dict = meta if isinstance(meta, dict) else {}
+                row_bot = _specific_owner(row["owner_bot_id"], row["platform"]) or _specific_owner(
+                    meta_dict.get("owner_bot_id"), row["platform"]
+                )
+                row_persona = clean_text(meta_dict.get("persona_id"), 96)
+                if row_persona == "legacy":
+                    row_persona = ""
+                row_ts = clean_text(row["ts"], 80)
+                parsed_rows.append((row_bot, row_persona, row_ts))
+                if row_bot:
+                    prev_cnt, prev_ts = bot_stats.get(row_bot, (0, ""))
+                    bot_stats[row_bot] = (prev_cnt + 1, max(prev_ts, row_ts))
+
+            resolved_bot = clean_text(bot_id, 120)
+            if not resolved_bot:
+                resolved_bot = _pick_dominant(bot_stats)
+            if not resolved_bot:
+                # Fallback to global DB ONLY when there is a single unambiguous specific bot.
+                global_bots: set[str] = set()
+                for row in conn.execute(
+                    """
+                    SELECT owner_bot_id, platform
+                    FROM memories
+                    WHERE lifecycle != 'archived'
+                      AND COALESCE(owner_bot_id, '') NOT IN ('', 'self')
+                    GROUP BY owner_bot_id, platform
+                    LIMIT 20
+                    """
+                ).fetchall():
+                    specific = _specific_owner(row["owner_bot_id"], row["platform"])
+                    if specific:
+                        global_bots.add(specific)
+                if len(global_bots) == 1:
+                    resolved_bot = next(iter(global_bots))
+
+            persona_stats: dict[str, tuple[int, str]] = {}
+            for row_bot, row_persona, row_ts in parsed_rows:
+                if not row_persona:
+                    continue
+                if resolved_bot and row_bot and row_bot != resolved_bot:
+                    continue
+                prev_cnt, prev_ts = persona_stats.get(row_persona, (0, ""))
+                persona_stats[row_persona] = (prev_cnt + 1, max(prev_ts, row_ts))
+
+            resolved_persona = _pick_dominant(persona_stats)
+            if not resolved_persona:
+                # Fallback to global DB ONLY when there is a single unambiguous persona.
+                p_clauses = [
+                    "lifecycle != 'archived'",
+                    "json_valid(metadata)",
+                    "COALESCE(json_extract(metadata, '$.persona_id'), '') NOT IN ('', 'legacy')",
+                ]
+                p_params: list[Any] = []
+                if resolved_bot:
+                    p_clauses.append("COALESCE(owner_bot_id, '') IN ('', 'self', ?)")
+                    p_params.append(resolved_bot)
+                global_personas: set[str] = set()
+                for row in conn.execute(
+                    f"""
+                    SELECT DISTINCT json_extract(metadata, '$.persona_id') AS persona_id
+                    FROM memories
+                    WHERE {' AND '.join(p_clauses)}
+                    LIMIT 10
+                    """,
+                    p_params,
+                ).fetchall():
+                    pid = clean_text(row["persona_id"], 96)
+                    if pid and pid != "legacy":
+                        global_personas.add(pid)
+                if len(global_personas) == 1:
+                    resolved_persona = next(iter(global_personas))
+
+        return {"bot_id": resolved_bot, "persona_id": resolved_persona}
+
     async def owner_bot_counts(self) -> dict[str, int]:
         return await self._run_recoverable_database_operation(self._owner_bot_counts_sync)
 
