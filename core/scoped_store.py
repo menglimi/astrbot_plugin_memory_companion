@@ -150,12 +150,16 @@ class ScopedStore:
             tier = _sqlite_hardware_tier()
         except Exception:
             tier = "mid"
+        # req041_scoped.db holds compact namespace records that fit comfortably in SQLite's
+        # RAM page cache. Keeping mmap_size=0 avoids Windows ERROR_USER_MAPPED_FILE when a
+        # background thread runs VACUUM / incremental_vacuum while sibling thread-local
+        # connections remain open (which otherwise leaves an untruncated multi-MB file tail).
         if tier == "low":
             pragmas = ("PRAGMA cache_size=-4096", "PRAGMA temp_store=MEMORY", "PRAGMA mmap_size=0")
         elif tier == "high":
-            pragmas = ("PRAGMA cache_size=-16384", "PRAGMA temp_store=MEMORY", "PRAGMA mmap_size=134217728")
+            pragmas = ("PRAGMA cache_size=-16384", "PRAGMA temp_store=MEMORY", "PRAGMA mmap_size=0")
         else:
-            pragmas = ("PRAGMA cache_size=-8192", "PRAGMA temp_store=MEMORY", "PRAGMA mmap_size=33554432")
+            pragmas = ("PRAGMA cache_size=-8192", "PRAGMA temp_store=MEMORY", "PRAGMA mmap_size=0")
         for pragma in pragmas:
             try:
                 conn.execute(pragma)
@@ -1040,13 +1044,210 @@ class ScopedStore:
             "message": message,
         }
 
+    def _drain_incremental_vacuum_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        step_pages: int = 4096,
+        max_pages: int = 32768,
+    ) -> int:
+        """Drain freelist pages in bounded incremental_vacuum batches until empty or capped."""
+        step = max(1, int(step_pages or 4096))
+        budget = max(step, int(max_pages or step))
+        reclaimed_pages = 0
+        while reclaimed_pages < budget:
+            try:
+                before_free = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            except sqlite3.OperationalError:
+                break
+            if before_free <= 0:
+                break
+            take = min(step, budget - reclaimed_pages, before_free)
+            try:
+                conn.execute(f"PRAGMA incremental_vacuum({take})")
+            except sqlite3.OperationalError:
+                break
+            try:
+                after_free = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            except sqlite3.OperationalError:
+                break
+            freed_now = max(0, before_free - after_free)
+            if freed_now <= 0:
+                break
+            reclaimed_pages += freed_now
+        return reclaimed_pages
+
+    def compact_storage(
+        self,
+        *,
+        vacuum_pages: int = 4096,
+        max_incremental_pages: int = 32768,
+        run_full_vacuum: bool = False,
+        auto_compact_severe_waste: bool = True,
+        severe_waste_ratio: float = 0.5,
+        severe_waste_min_bytes: int = 4 * 1024 * 1024,
+        force_vacuum: bool = False,
+    ) -> dict[str, Any]:
+        """Reclaim freelist & untruncated file-tail bloat on ``req041_scoped.db`` safely."""
+        before_db = self.path.stat().st_size if self.path.exists() else 0
+        wal_path = Path(f"{self.path}-wal")
+        shm_path = Path(f"{self.path}-shm")
+        before_wal = wal_path.stat().st_size if wal_path.exists() else 0
+        before_shm = shm_path.stat().st_size if shm_path.exists() else 0
+        before_total = before_db + before_wal + before_shm
+
+        vacuumed = False
+        vacuum_mode = "none"
+        disk_preflight: dict[str, Any] | None = None
+        freelist_before = 0
+        freelist_after = 0
+        incremental_pages_reclaimed = 0
+
+        with self._lock:
+            with self._connection() as conn:
+                try:
+                    auto_vacuum = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
+                    page_size = int(conn.execute("PRAGMA page_size").fetchone()[0] or 4096)
+                    page_count = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+                    freelist_before = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                    prev_mmap = int(conn.execute("PRAGMA mmap_size").fetchone()[0] or 0)
+                except sqlite3.OperationalError:
+                    auto_vacuum = 0
+                    page_size = 4096
+                    page_count = 0
+                    freelist_before = 0
+                    prev_mmap = 0
+
+                db_bytes_now = self.path.stat().st_size if self.path.exists() else 0
+                logical_bytes = page_count * page_size
+                untruncated_tail = max(0, db_bytes_now - logical_bytes)
+                wasted_bytes = freelist_before * page_size + untruncated_tail
+                waste_ratio = (wasted_bytes / db_bytes_now) if db_bytes_now > 0 else 0.0
+
+                should_full_vacuum = bool(
+                    run_full_vacuum
+                    and (force_vacuum or auto_vacuum != 2 or freelist_before > 0 or untruncated_tail > 0)
+                )
+
+                # Temporarily drop mmap on this connection during vacuum/truncation so Windows
+                # releases mapped sections and truncates the file tail cleanly.
+                if prev_mmap > 0 and (should_full_vacuum or freelist_before > 0 or untruncated_tail > 0):
+                    try:
+                        conn.execute("PRAGMA mmap_size=0")
+                    except sqlite3.OperationalError:
+                        pass
+
+                try:
+                    if not should_full_vacuum and auto_vacuum == 2 and vacuum_pages > 0:
+                        incremental_pages_reclaimed = self._drain_incremental_vacuum_locked(
+                            conn,
+                            step_pages=vacuum_pages,
+                            max_pages=max(vacuum_pages, int(max_incremental_pages or vacuum_pages)),
+                        )
+                        if incremental_pages_reclaimed > 0 or freelist_before == 0:
+                            vacuumed = incremental_pages_reclaimed > 0 or vacuumed
+                            vacuum_mode = "incremental_vacuum"
+
+                        # Re-evaluate residual waste after incremental vacuum: Windows file-tail
+                        # bloat (file_size >> page_count * page_size) or severe residual freelist
+                        # requires a full VACUUM to actually shrink the file on disk.
+                        if auto_compact_severe_waste:
+                            try:
+                                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            except sqlite3.OperationalError:
+                                pass
+                            try:
+                                post_inc_pages = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+                                post_inc_free = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                            except sqlite3.OperationalError:
+                                post_inc_pages = page_count
+                                post_inc_free = freelist_before
+                            db_bytes_after_inc = self.path.stat().st_size if self.path.exists() else 0
+                            tail_after_inc = max(0, db_bytes_after_inc - post_inc_pages * page_size)
+                            waste_after_inc = post_inc_free * page_size + tail_after_inc
+                            ratio_after_inc = (
+                                (waste_after_inc / db_bytes_after_inc) if db_bytes_after_inc > 0 else 0.0
+                            )
+                            if (
+                                db_bytes_after_inc >= max(0, int(severe_waste_min_bytes))
+                                and ratio_after_inc >= float(severe_waste_ratio)
+                            ):
+                                should_full_vacuum = True
+
+                    if should_full_vacuum:
+                        db_bytes_vac = self.path.stat().st_size if self.path.exists() else 0
+                        disk_preflight = self._full_vacuum_disk_preflight(db_bytes_vac)
+                        if not disk_preflight["ok"]:
+                            reason = str(disk_preflight.get("reason") or "insufficient_disk_space")
+                            vacuum_mode = f"full_vacuum_blocked_{reason}"
+                            if auto_vacuum == 2 and vacuum_pages > 0 and incremental_pages_reclaimed == 0:
+                                incremental_pages_reclaimed = self._drain_incremental_vacuum_locked(
+                                    conn,
+                                    step_pages=vacuum_pages,
+                                    max_pages=max(vacuum_pages, int(max_incremental_pages or vacuum_pages)),
+                                )
+                                if incremental_pages_reclaimed > 0:
+                                    vacuumed = True
+                        else:
+                            try:
+                                if auto_vacuum != 2:
+                                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                                conn.execute("VACUUM")
+                                vacuumed = True
+                                vacuum_mode = (
+                                    "full_vacuum_incremental_enabled"
+                                    if run_full_vacuum
+                                    else "auto_full_vacuum_severe_waste"
+                                )
+                            except sqlite3.OperationalError:
+                                vacuum_mode = "full_vacuum_skipped"
+                finally:
+                    if prev_mmap > 0:
+                        try:
+                            conn.execute(f"PRAGMA mmap_size={prev_mmap}")
+                        except sqlite3.OperationalError:
+                            pass
+
+                _run_bounded_pragma_optimize(conn)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    freelist_after = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                except sqlite3.OperationalError:
+                    freelist_after = 0
+
+        after_db = self.path.stat().st_size if self.path.exists() else 0
+        after_wal = wal_path.stat().st_size if wal_path.exists() else 0
+        after_shm = shm_path.stat().st_size if shm_path.exists() else 0
+        after_total = after_db + after_wal + after_shm
+
+        result: dict[str, Any] = {
+            "vacuumed": vacuumed,
+            "vacuum_mode": vacuum_mode,
+            "incremental_pages_reclaimed": incremental_pages_reclaimed,
+            "freelist_pages_before": freelist_before,
+            "freelist_pages_after": freelist_after,
+            "before_bytes": before_total,
+            "after_bytes": after_total,
+            "bytes_reclaimed": max(0, before_total - after_total),
+        }
+        if disk_preflight is not None:
+            result["disk_preflight"] = disk_preflight
+            if not disk_preflight["ok"]:
+                result["vacuum_skipped_reason"] = str(disk_preflight.get("reason") or "insufficient_disk_space")
+                result["vacuum_skipped_message"] = str(disk_preflight.get("message") or "")
+        return result
+
     def prune_expired_operations(
         self,
         *,
         older_than_seconds: float = 14 * 86400.0,
         limit: int = 20000,
-        vacuum_pages: int = 256,
+        vacuum_pages: int = 4096,
         run_full_vacuum: bool = False,
+        auto_compact_severe_waste: bool = True,
     ) -> dict[str, Any]:
         """Prune aged idempotency rows from ``scoped_operations`` and reclaim free pages."""
         retention = max(60.0, float(older_than_seconds or (14 * 86400.0)))
@@ -1071,60 +1272,17 @@ class ScopedStore:
             deleted_total += removed
             if removed < take:
                 break
-        vacuumed = False
-        vacuum_mode = "none"
-        disk_preflight: dict[str, Any] | None = None
-        with self._lock:
-            with self._connection() as conn:
-                try:
-                    auto_vacuum = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
-                except sqlite3.OperationalError:
-                    auto_vacuum = 0
-                if run_full_vacuum and (deleted_total > 0 or auto_vacuum != 2):
-                    db_bytes = self.path.stat().st_size if self.path.exists() else 0
-                    disk_preflight = self._full_vacuum_disk_preflight(db_bytes)
-                    if not disk_preflight["ok"]:
-                        reason = str(disk_preflight.get("reason") or "insufficient_disk_space")
-                        vacuum_mode = f"full_vacuum_blocked_{reason}"
-                        if auto_vacuum == 2 and vacuum_pages > 0:
-                            try:
-                                conn.execute(f"PRAGMA incremental_vacuum({max(1, int(vacuum_pages))})")
-                                vacuumed = True
-                            except sqlite3.OperationalError:
-                                pass
-                    else:
-                        try:
-                            if auto_vacuum != 2:
-                                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                            conn.execute("VACUUM")
-                            vacuumed = True
-                            vacuum_mode = "full_vacuum_incremental_enabled"
-                        except sqlite3.OperationalError:
-                            vacuum_mode = "full_vacuum_skipped"
-                elif auto_vacuum == 2 and vacuum_pages > 0:
-                    try:
-                        conn.execute(f"PRAGMA incremental_vacuum({max(1, int(vacuum_pages))})")
-                        vacuumed = True
-                        vacuum_mode = "incremental_vacuum"
-                    except sqlite3.OperationalError:
-                        pass
-                _run_bounded_pragma_optimize(conn)
-                try:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except sqlite3.OperationalError:
-                    pass
-        result: dict[str, Any] = {
+        compacted = self.compact_storage(
+            vacuum_pages=vacuum_pages,
+            run_full_vacuum=run_full_vacuum,
+            auto_compact_severe_waste=auto_compact_severe_waste,
+            force_vacuum=bool(deleted_total > 0),
+        )
+        return {
             "deleted_operations": deleted_total,
             "cutoff_ts": cutoff,
-            "vacuumed": vacuumed,
-            "vacuum_mode": vacuum_mode,
+            **compacted,
         }
-        if disk_preflight is not None:
-            result["disk_preflight"] = disk_preflight
-            if not disk_preflight["ok"]:
-                result["vacuum_skipped_reason"] = str(disk_preflight.get("reason") or "insufficient_disk_space")
-                result["vacuum_skipped_message"] = str(disk_preflight.get("message") or "")
-        return result
 
     def health_snapshot(self) -> dict[str, Any]:
         """Read-only storage metrics for ``req041_scoped.db``."""
@@ -1142,6 +1300,13 @@ class ScopedStore:
             freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
             auto_vacuum = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
             journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "")
+        logical_bytes = page_count * page_size
+        freelist_bytes = freelist_count * page_size
+        used_bytes = max(0, (page_count - freelist_count) * page_size)
+        untruncated_tail_bytes = max(0, db_bytes - logical_bytes)
+        wasted_bytes = freelist_bytes + untruncated_tail_bytes
+        waste_ratio = round(wasted_bytes / db_bytes, 4) if db_bytes > 0 else 0.0
+        needs_compaction = bool(db_bytes >= 2 * 1024 * 1024 and waste_ratio >= 0.4)
         return {
             "path": str(self.path),
             "db_bytes": db_bytes,
@@ -1153,8 +1318,14 @@ class ScopedStore:
             "scoped_operations": operations,
             "page_size": page_size,
             "page_count": page_count,
+            "logical_bytes": logical_bytes,
+            "used_bytes": used_bytes,
             "freelist_count": freelist_count,
-            "freelist_bytes": freelist_count * page_size,
+            "freelist_bytes": freelist_bytes,
+            "untruncated_tail_bytes": untruncated_tail_bytes,
+            "wasted_bytes": wasted_bytes,
+            "waste_ratio": waste_ratio,
+            "needs_compaction": needs_compaction,
             "auto_vacuum": auto_vacuum,
             "journal_mode": journal_mode,
             "synchronous": self._synchronous,

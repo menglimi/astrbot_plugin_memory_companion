@@ -167,6 +167,67 @@ def normalize_session_context_fields(
     }
 
 
+_GROUP_DUMP_RE = re.compile(
+    r"(?:^|\s)Group\s*ID\s*:|\bAvatar\s*:\s*N/A\b|\bOwner\s*ID\s*:|^Group\s*\(|<\w[\w.]*\s+object\s+at\s+0x[0-9a-fA-F]+>",
+    re.IGNORECASE,
+)
+_GROUP_DUMP_NAME_RE = re.compile(
+    r"\bName\s*:\s*(.+?)(?=\s+(?:Avatar|Owner\s*ID|Admin|Member|Group\s*ID|Memo|Notice|Description|Count|ID)\s*:|$)",
+    re.IGNORECASE,
+)
+_GROUP_REPR_NAME_RE = re.compile(
+    r"\b(?:group_name|groupname|name)\s*=\s*['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+_EMPTY_GROUP_NAME_TOKENS = frozenset({"", "n/a", "none", "null", "unknown", "nil"})
+
+
+def is_bloated_group_name_dump(value: Any) -> bool:
+    """Return True when ``value`` looks like a stringified AstrBot Group object dump."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    return bool(_GROUP_DUMP_RE.search(text))
+
+
+def sanitize_group_name(value: Any, max_len: int = 80) -> str:
+    """Extract a clean human-readable group name and never stringify Group objects.
+
+    Prevents AstrBot's ``message_obj.group`` object from being serialized via
+    ``str(...)`` into ``Group ID: ... Name: ... Avatar: N/A Owner ID: N/A ...``
+    inside ``SessionContext.group_name`` and ``timeline.metadata``.
+    """
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, dict):
+        for key in ("group_name", "groupname", "name"):
+            cand = value.get(key)
+            if isinstance(cand, str) and cand.strip():
+                return sanitize_group_name(cand, max_len=max_len)
+        return ""
+    if not isinstance(value, str):
+        for attr in ("group_name", "groupname", "name"):
+            cand = getattr(value, attr, None)
+            if isinstance(cand, str) and cand.strip():
+                return sanitize_group_name(cand, max_len=max_len)
+        return ""
+
+    raw = clean_text(value, max(max_len * 4, 320))
+    if not raw or raw.casefold() in _EMPTY_GROUP_NAME_TOKENS:
+        return ""
+    if _GROUP_DUMP_RE.search(raw):
+        match = _GROUP_DUMP_NAME_RE.search(raw) or _GROUP_REPR_NAME_RE.search(raw)
+        if not match:
+            return ""
+        extracted = clean_text(match.group(1), max_len)
+        if extracted.casefold() in _EMPTY_GROUP_NAME_TOKENS:
+            return ""
+        return extracted
+    return clean_text(raw, max_len)
+
+
 def _tail_after_token(original: str, normalized: str, token: str) -> str:
     index = normalized.rfind(token)
     if index < 0:
@@ -207,7 +268,7 @@ class IdentityResolver:
             scope = "group"
         elif scope == "group" and parsed_target:
             group_id = parsed_target
-        group_name = await self._call(event, "get_group_name")
+        group_name = sanitize_group_name(await self._call(event, "get_group_name"), 80)
         if not group_name:
             message_obj = getattr(event, "message_obj", None)
             for source in (event, message_obj):
@@ -216,13 +277,14 @@ class IdentityResolver:
                 for attr in ("group_name", "groupname", "group"):
                     value = getattr(source, attr, "")
                     if value:
-                        group_name = clean_text(value, 80)
-                        break
+                        group_name = sanitize_group_name(value, 80)
+                        if group_name:
+                            break
                 if group_name:
                     break
             raw = getattr(message_obj, "raw_message", None)
             if not group_name and isinstance(raw, dict):
-                group_name = clean_text(raw.get("group_name") or raw.get("group") or "", 80)
+                group_name = sanitize_group_name(raw.get("group_name") or raw.get("group") or "", 80)
 
         user_id = await self._call(event, "get_sender_id")
         if not user_id and scope == "private" and parsed_target:
