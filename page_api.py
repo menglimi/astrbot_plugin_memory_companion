@@ -302,6 +302,7 @@ UI_ENDPOINT_EXPOSURE = {
     # 2.5.0 以人为主的新面板（people.html）专用端点：由人物面板首屏调用，
     # 不进入旧控制台视图，因此在这里登记用途，避免“后端有路由但没有消费方”。
     "/people": {"exposure": "internal", "reason": "人物面板首屏「她记得的人」目录，由 people.html 调用"},
+    "/people/merge-legacy-bots": {"exposure": "internal", "reason": "人物面板把历史空来源或旧版 self 归属合并到当前机器人，由 people.html 确认后调用"},
     "/person": {"exposure": "internal", "reason": "人物面板单人详情，由 people.html 点开卡片时调用"},
     "/person/weight": {"exposure": "internal", "reason": "人物面板里改称呼/关系/分量，由 people.html 的编辑表单调用"},
     "/person/erase": {"exposure": "internal", "reason": "人物面板「擦掉这个人的一切」，由 people.html 二次确认后调用"},
@@ -325,6 +326,7 @@ UI_DANGEROUS_ENDPOINTS = frozenset(
         # 2.6.0 安全整改：改分量与擦除一个人都不可撤销，统一走确认与审计。
         "/person/weight",
         "/person/erase",
+        "/people/merge-legacy-bots",
         # P8：配置写入可以改 visibility / bridge 闸门这类安全键，必须走确认与审计。
         "/config/module/update",
     }
@@ -344,6 +346,7 @@ UI_DANGEROUS_REASONS = {
     "/import/livingmemory/run": "执行 LivingMemory 迁移，会写入记忆库",
     "/person/weight": "改一个人在她心里的分量与称呼，属于人工判断写入",
     "/person/erase": "擦掉一个人的全部分量、档案与相关记忆，不可撤销",
+    "/people/merge-legacy-bots": "将历史空来源或旧版 self 的人物分量与记忆归属合并到指定机器人",
     "/config/module/update": "写插件配置，可改可见性与桥接闸门等安全键",
 }
 
@@ -517,6 +520,12 @@ class PluginPageApi:
             ),
             ("/stats", self.stats, ["GET"], "MemoryCompanion Page stats"),
             ("/people", self.people, ["GET"], "MemoryCompanion people panel cards"),
+            (
+                "/people/merge-legacy-bots",
+                self.people_merge_legacy_bots,
+                ["POST"],
+                "MemoryCompanion merge legacy person bot records",
+            ),
             ("/person", self.person, ["GET"], "MemoryCompanion people panel person detail"),
             ("/person/weight", self.person_weight_update, ["POST"], "MemoryCompanion people panel person weight update"),
             ("/person/erase", self.person_erase, ["POST"], "MemoryCompanion people panel erase one person"),
@@ -1225,6 +1234,53 @@ class PluginPageApi:
         except OSError as exc:
             logger.warning("[MemoryCompanion] 保存面板偏好失败: %s", exc)
 
+    def _decorate_people_bots(self, bots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """为人物面板的 bot 筛选项补充稳定筛选值与新手友好的中文展示名。"""
+        persona_name = self._current_persona_name()
+        real_bots = [
+            clean_text(item.get("bot_id"), 120)
+            for item in bots
+            if isinstance(item, dict)
+            and clean_text(item.get("bot_id"), 120) not in {"", "self"}
+        ]
+        decorated: list[dict[str, Any]] = []
+        for item in bots:
+            if not isinstance(item, dict):
+                continue
+            raw_id = clean_text(item.get("bot_id"), 120)
+            people_count = int(item.get("people") or 0)
+            if raw_id == "":
+                filter_value = "__empty__"
+                label = "未归属历史记录（空来源）"
+                legacy = True
+            elif raw_id == "self":
+                filter_value = "self"
+                label = "旧版默认来源（self）"
+                legacy = True
+            else:
+                filter_value = raw_id
+                label = (
+                    f"{persona_name}（{raw_id}）"
+                    if persona_name and len(real_bots) == 1
+                    else raw_id
+                )
+                legacy = False
+            decorated.append(
+                {
+                    "bot_id": raw_id,
+                    "filter_value": filter_value,
+                    "label": label,
+                    "legacy": legacy,
+                    "people": people_count,
+                }
+            )
+        return decorated
+
+    @staticmethod
+    def _normalize_person_write_bot_id(raw: Any) -> str:
+        bot_id = clean_text(raw, 120)
+        return "" if bot_id in {"__all__", "__empty__"} else bot_id
+
     async def people(self):
         """人物面板：她记得的人。一个人一张卡，带分量和最近记得的事。"""
         bot_id = clean_text(request.args.get("bot_id", ""), 120)
@@ -1245,7 +1301,46 @@ class PluginPageApi:
             offset=offset,
             sort=sort,
         )
+        if isinstance(data, dict):
+            data = dict(data)
+            data["bots"] = self._decorate_people_bots(data.get("bots") or [])
         return self._ok(data)
+
+    async def people_merge_legacy_bots(self):
+        """人物面板：将历史空来源或旧版 self 归属合并到指定机器人（支持 dry_run 预览）。"""
+        payload = await self._json()
+        target_bot_id = clean_text(payload.get("target_bot_id"), 120)
+        if not target_bot_id:
+            return self._err("missing target_bot_id", 400)
+        raw_sources = payload.get("source_bot_ids")
+        if raw_sources is None:
+            source_bot_ids: list[str] = ["", "self"]
+        elif isinstance(raw_sources, list):
+            source_bot_ids = [
+                "" if clean_text(item, 120) == "__empty__" else clean_text(item, 120)
+                for item in raw_sources
+            ]
+        else:
+            return self._err("source_bot_ids 必须是列表", 400)
+        raw_dry_run = payload.get("dry_run")
+        dry_run = (
+            False
+            if isinstance(raw_dry_run, str) and not raw_dry_run.strip()
+            else self._bool(raw_dry_run, False)
+        )
+        store = getattr(getattr(self.plugin, "service", None), "store", None)
+        merger = getattr(store, "merge_legacy_person_bots", None)
+        if not callable(merger):
+            return self._err("store 不支持合并历史来源", 501)
+        try:
+            result = await merger(
+                target_bot_id=target_bot_id,
+                source_bot_ids=source_bot_ids,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            return self._err(str(exc), 400)
+        return self._ok(result)
 
     async def person(self):
         """人物面板：点开一个人，看档案、分量和她记得的事。"""
@@ -1273,7 +1368,8 @@ class PluginPageApi:
         if not user_id:
             return self._err("missing user_id", 400)
         platform = clean_text(payload.get("platform"), 40)
-        bot_id = clean_text(payload.get("bot_id"), 120)
+        raw_bot_id = clean_text(payload.get("bot_id"), 120)
+        bot_id = self._normalize_person_write_bot_id(raw_bot_id)
         store = self.plugin.service.store
         raw_weight = payload.get("weight")
         weight: int | None = None
@@ -1308,7 +1404,7 @@ class PluginPageApi:
         detail = await store.person_panel_detail(
             user_id=user_id,
             platform=platform,
-            bot_id=bot_id,
+            bot_id=raw_bot_id,
             limit=20,
         )
         return self._ok(
@@ -1334,7 +1430,7 @@ class PluginPageApi:
         if not user_id:
             return self._err("missing user_id", 400)
         platform = clean_text(payload.get("platform"), 40)
-        bot_id = clean_text(payload.get("bot_id"), 120)
+        bot_id = self._normalize_person_write_bot_id(payload.get("bot_id"))
         store = getattr(getattr(self.plugin, "service", None), "store", None)
         eraser = getattr(store, "erase_person_data", None)
         if not callable(eraser):

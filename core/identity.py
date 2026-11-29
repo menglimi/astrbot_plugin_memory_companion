@@ -128,6 +128,9 @@ _GROUP_DUMP_RE = re.compile(
 )
 _GROUP_REPR_NAME_RE = re.compile(r"\b(?:group_name|groupname|name)\s*=\s*(['\"])(.*?)\1", re.IGNORECASE)
 _EMPTY_GROUP_NAME_TOKENS = frozenset({"", "n/a", "none", "null", "unknown", "nil"})
+_DISPLAY_NAME_REACTION_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:回应了你的消息\s*[:：].*|撤回了一条消息.*|(?:拍了拍|戳了戳)你.*|已将你(?:移出|禁言).*))+$"
+)
 
 
 def is_bloated_group_name_dump(value: Any) -> bool:
@@ -150,6 +153,7 @@ def clean_group_display_name(value: Any) -> str:
         match = _GROUP_REPR_NAME_RE.search(text)
         text = match.group(2) if match else ""
     else:
+        text = _GROUP_REPR_TAIL_RE.sub("", text).strip()
         text = _GROUP_REPR_PREFIX_RE.sub("", text)
     cleaned = clean_text(text, 80)
     if cleaned.casefold() in _EMPTY_GROUP_NAME_TOKENS:
@@ -180,6 +184,32 @@ def sanitize_group_name(value: Any) -> str:
     return clean_group_display_name(value)
 
 
+def is_noisy_display_name(value: Any) -> bool:
+    """Return True if a display name contains QQ reaction/system prank suffixes or object dumps."""
+    text = clean_text(value, 160)
+    if not text:
+        return False
+    if _DISPLAY_NAME_REACTION_SUFFIX_RE.search(text):
+        return True
+    if re.match(r"^Group\s*ID\s*[:：]\s*", text, re.IGNORECASE):
+        return True
+    if _GROUP_REPR_TAIL_RE.search(text):
+        return True
+    return False
+
+
+def sanitize_display_name(value: Any, limit: int = 80) -> str:
+    """Strip QQ fake-reaction/system suffixes and object repr noise from a sender display name."""
+    text = clean_text(value, max(160, limit))
+    if not text:
+        return ""
+    if re.match(r"^Group\s*ID\s*[:：]\s*", text, re.IGNORECASE) or _GROUP_REPR_TAIL_RE.search(text):
+        text = clean_group_display_name(text)
+    if not text:
+        return ""
+    stripped = _DISPLAY_NAME_REACTION_SUFFIX_RE.sub("", text).strip()
+    stripped = stripped.rstrip(" :：-—·")
+    return clean_text(stripped, limit)
 def parse_scope_from_session(session_id: str) -> tuple[str, str]:
     normalized = session_id.lower()
     if ":groupmessage:" in normalized:
@@ -300,7 +330,7 @@ class IdentityResolver:
         if not user_id and scope == "private" and parsed_target:
             user_id = parsed_target
 
-        user_name = await self._call(event, "get_sender_name")
+        user_name = sanitize_display_name(await self._call(event, "get_sender_name"))
         bot_id = await self._call(event, "get_self_id")
         if not bot_id and callable(self.bot_id_fallback):
             try:

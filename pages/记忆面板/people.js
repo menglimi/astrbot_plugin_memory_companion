@@ -5,6 +5,8 @@
    动作复用 /memory/update 与 /memory/delete。 */
 const API = "/api/plug/astrbot_plugin_memory_companion/page";
 const PAGE_ENDPOINT_PREFIX = "page";
+const BOT_FILTER_ALL = "__all__";
+const BOT_FILTER_EMPTY = "__empty__";
 const PALETTE_KEYS = new Set([
   "huangbaiyou", "tianpiao", "haitianxia", "yingying", "oubi", "qingming",
   "zipu", "shanlan", "qielan", "tuihong", "congqing", "yuebai", "mocan", "gupiao",
@@ -52,7 +54,7 @@ const state = {
   total: 0,
   query: "",
   sort: "weight",
-  botId: "",
+  botId: BOT_FILTER_ALL,
   selected: null,
   selectedScope: { platform: "", bot_id: "" },
   loading: false,
@@ -311,6 +313,7 @@ function unwrap(payload) {
 const WRITE_CONFIRM_ROUTES = new Set([
   "person/weight",
   "person/erase",
+  "people/merge-legacy-bots",
   "memory/delete",
   "core-memory/delete",
   "maintenance/clear_all",
@@ -398,9 +401,38 @@ async function rawRequest(method, path, params, body) {
   return unwrap(await response.json());
 }
 
+function isBotFiltered() {
+  return Boolean(state.botId && state.botId !== BOT_FILTER_ALL);
+}
+
+function botOptionValue(bot) {
+  if (bot && typeof bot.filter_value === "string" && bot.filter_value) {
+    return bot.filter_value;
+  }
+  const raw = bot && typeof bot.bot_id === "string" ? bot.bot_id.trim() : "";
+  return raw || BOT_FILTER_EMPTY;
+}
+
+function botOptionLabel(bot) {
+  if (bot && typeof bot.label === "string" && bot.label.trim()) {
+    return bot.label.trim();
+  }
+  const raw = bot && typeof bot.bot_id === "string" ? bot.bot_id.trim() : "";
+  if (!raw) return "未归属历史记录（空来源）";
+  if (raw === "self") return "旧版默认来源（self）";
+  return raw;
+}
+
+function isLegacyBotItem(bot) {
+  if (!bot || typeof bot !== "object") return false;
+  if (typeof bot.legacy === "boolean") return bot.legacy;
+  const raw = typeof bot.bot_id === "string" ? bot.bot_id.trim() : "";
+  return raw === "" || raw === "self";
+}
+
 function personParams(extra) {
   const params = Object.assign({}, extra || {});
-  if (state.botId) params.bot_id = state.botId;
+  if (isBotFiltered()) params.bot_id = state.botId;
   return params;
 }
 
@@ -570,29 +602,106 @@ function renderRecoveryStatus(status) {
     <p>查看状态不会调用模型或通过候选。<a data-console-link href="${esc(pageHref("./legacy.html"))}">在完整控制台查看详细等待原因</a></p>`;
 }
 
+function findLegacyMergeCandidate() {
+  const legacyBots = state.bots.filter(isLegacyBotItem);
+  const realBots = state.bots.filter((bot) => !isLegacyBotItem(bot));
+  if (!legacyBots.length || !realBots.length) return null;
+  const target = realBots[0];
+  const legacyPeople = legacyBots.reduce((sum, bot) => sum + safeInt(bot.people), 0);
+  return {
+    legacyBots,
+    legacyPeople,
+    sourceBotIds: legacyBots.map((bot) => (bot.bot_id ? bot.bot_id : BOT_FILTER_EMPTY)),
+    targetBotId: target.bot_id,
+    targetLabel: botOptionLabel(target),
+  };
+}
+
+async function mergeLegacyBots(button) {
+  const candidate = findLegacyMergeCandidate();
+  if (!candidate) return;
+  if (button) button.disabled = true;
+  try {
+    const preview = await request("POST", "people/merge-legacy-bots", null, {
+      target_bot_id: candidate.targetBotId,
+      source_bot_ids: candidate.sourceBotIds,
+      dry_run: true,
+      confirm: "CONFIRM:/people/merge-legacy-bots",
+    });
+    const rowsCount = safeInt(preview.affected_weight_rows);
+    const peopleCount = safeInt(preview.affected_people);
+    const memCount = safeInt(preview.affected_memories);
+    if (!rowsCount && !memCount) {
+      toast("没有需要归并的历史记录");
+      return;
+    }
+    const confirmed = await confirmPersonAction(
+      "归并历史未归属/旧版来源",
+      `将把 ${peopleCount} 位人物（${rowsCount} 条分量记录，${memCount} 条关联记忆）安全归并到「${candidate.targetLabel}」，保留已有手动称呼与较高分量，不删除任何聊天记录。是否继续？`,
+      "确认归并",
+    );
+    if (!confirmed) return;
+    const result = await request("POST", "people/merge-legacy-bots", null, {
+      target_bot_id: candidate.targetBotId,
+      source_bot_ids: candidate.sourceBotIds,
+      dry_run: false,
+      confirm: "CONFIRM:/people/merge-legacy-bots",
+    });
+    const moved = safeInt(result.moved_weight_rows) + safeInt(result.merged_weight_rows);
+    const memUpdated = safeInt(result.updated_memories);
+    toast(`已归并 ${moved} 条人物分量、${memUpdated} 条记忆到「${candidate.targetLabel}」`);
+    state.botId = BOT_FILTER_ALL;
+    state.allItems = [];
+    state.personIndex = null;
+    await load();
+  } catch (error) {
+    toast(`归并失败：${error.message || error}`);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function renderSummary() {
   const imprint = state.items.filter((item) => item.band === "imprint").length;
   summary.hidden = false;
-  summary.innerHTML = state.total
-    ? `她心里记着 <b>${state.total}</b> 个人${imprint ? `，其中 <b>${imprint}</b> 个是刻骨的` : ""}。`
+  const baseText = state.total
+    ? `<span>她心里记着 <b>${state.total}</b> 个人${imprint ? `，其中 <b>${imprint}</b> 个是刻骨的` : ""}。</span>`
     : "";
+  const candidate = findLegacyMergeCandidate();
+  const legacyHtml = candidate
+    ? `<span class="legacy-bot-hint">含历史未归属/旧版来源记录（${candidate.legacyBots.map((b) => `${esc(botOptionLabel(b))} ${safeInt(b.people)} 人`).join(" · ")}）<button id="mergeLegacyBotsBtn" class="legacy-bot-btn" type="button">归并到 ${esc(candidate.targetLabel)}</button></span>`
+    : "";
+  summary.innerHTML = `${baseText}${legacyHtml}`;
+  if (candidate && typeof summary.querySelector === "function") {
+    const btn = summary.querySelector("#mergeLegacyBotsBtn");
+    if (btn && typeof btn.addEventListener === "function") {
+      btn.addEventListener("click", () => mergeLegacyBots(btn));
+    }
+  }
   subtitle.textContent = state.total ? "点开任何一个人，都能改她怎么叫、怎么想这个人。" : "正在想…";
 }
 
 function renderBotFilter() {
-  if (state.bots.length <= 1) {
+  if (state.bots.length <= 1 && !isBotFiltered()) {
     botFilter.hidden = true;
     return;
   }
   botFilter.hidden = false;
-  botFilter.innerHTML = [`<option value="">所有 bot</option>`].concat(
-    state.bots.map((bot) => `<option value="${esc(bot.bot_id)}"${bot.bot_id === state.botId ? " selected" : ""}>${esc(bot.bot_id)}（${bot.people} 人）</option>`),
+  botFilter.innerHTML = [
+    `<option value="${BOT_FILTER_ALL}"${!isBotFiltered() ? " selected" : ""}>所有来源（合并视图）</option>`,
+  ].concat(
+    state.bots.map((bot) => {
+      const value = botOptionValue(bot);
+      const label = botOptionLabel(bot);
+      return `<option value="${esc(value)}"${value === state.botId ? " selected" : ""}>${esc(label)}（${safeInt(bot.people)} 人）</option>`;
+    }),
   ).join("");
+  botFilter.value = isBotFiltered() ? state.botId : BOT_FILTER_ALL;
 }
 
 function renderGrid() {
   if (!state.items.length) {
-    const hasQuery = Boolean(state.query || state.botId);
+    const hasQuery = Boolean(state.query || isBotFiltered());
     empty.hidden = false;
     empty.innerHTML = hasQuery
       ? "<h2>这个人她还没记住</h2><p>换个名字试试，或者清掉筛选。她只会记住真的聊过的人。</p>"
@@ -611,7 +720,11 @@ function renderGrid() {
       (Array.isArray(item.platforms) ? item.platforms.length : 0) > 1 ||
       (Array.isArray(item.bot_ids) ? item.bot_ids.length : 0) > 1;
     const platform = spansRows ? "" : item.platform || "";
-    const botId = spansRows ? "" : item.bot_id || "";
+    const botId = spansRows
+      ? ""
+      : state.botId === BOT_FILTER_EMPTY && !item.bot_id
+        ? BOT_FILTER_EMPTY
+        : item.bot_id || "";
     return `<button class="card" type="button" data-user="${esc(item.user_id)}" data-platform="${esc(platform)}" data-bot="${esc(botId)}">
       <div class="card-head">
         <span class="avatar">${esc(initials(item.display_name))}</span>
@@ -1764,7 +1877,7 @@ if (configSearchBtn && typeof configSearchBtn.addEventListener === "function") {
 }
 
 sortSelect.addEventListener("change", () => { state.sort = sortSelect.value; state.allItems = []; state.personIndex = null; load(); });
-botFilter.addEventListener("change", () => { state.botId = botFilter.value; state.allItems = []; state.personIndex = null; load(); });
+botFilter.addEventListener("change", () => { state.botId = botFilter.value || BOT_FILTER_ALL; state.allItems = []; state.personIndex = null; load(); });
 el("refresh").addEventListener("click", () => {
   state.allItems = [];
   state.personIndex = null;

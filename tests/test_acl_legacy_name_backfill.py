@@ -63,6 +63,13 @@ class LegacyDirtyGroupNameBackfillTests(unittest.IsolatedAsyncioTestCase):
             platform="onebot_qq",
             entity=EntityRef(kind="group", id="200001", name=dirty),
         )
+        # Simulate a legacy pre-sanitization row already stored in SQLite.
+        with store._lock:
+            store._conn.execute(
+                "UPDATE identities SET display_name=? WHERE entity_id='200001'",
+                (dirty,),
+            )
+            store._conn.commit()
         await store.upsert_identity(
             platform="onebot_qq",
             entity=EntityRef(kind="group", id="200002", name=clean_other),
