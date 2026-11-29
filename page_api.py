@@ -1968,52 +1968,129 @@ class PluginPageApi:
                 ),
                 include_archive=True,
             )
+            rules = await store.list_acl_rules(enabled_only=False)
+            policies = await store.list_acl_policies()
+            filtered_rules = [
+                {
+                    "id": clean_text(r.get("id"), 120),
+                    "owner_scope": clean_text(r.get("owner_scope"), 40),
+                    "owner_id": clean_text(r.get("owner_id"), 160),
+                    "reader_scope": clean_text(r.get("reader_scope"), 40),
+                    "reader_id": clean_text(r.get("reader_id"), 160),
+                    "effect": r.get("effect") or "allow",
+                    "enabled": bool(r.get("enabled", True)),
+                }
+                for r in rules
+                if clean_text(r.get("owner_scope"), 40) in topology_scopes
+                and clean_text(r.get("reader_scope"), 40) in topology_scopes
+            ]
+            filtered_policies = [
+                {
+                    "window_scope": clean_text(p.get("window_scope"), 40),
+                    "window_id": clean_text(p.get("window_id"), 160),
+                    "read_mode": p.get("read_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
+                    "share_mode": p.get("share_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
+                    "capture_enabled": p.get("capture_enabled"),
+                    "recall_enabled": p.get("recall_enabled"),
+                }
+                for p in policies
+                if clean_text(p.get("window_scope"), 40) in topology_scopes
+            ]
+            referenced_windows: set[tuple[str, str]] = set()
+            for r in filtered_rules:
+                if r["owner_id"]:
+                    referenced_windows.add((r["owner_scope"], r["owner_id"]))
+                if r["reader_id"]:
+                    referenced_windows.add((r["reader_scope"], r["reader_id"]))
+            for p in filtered_policies:
+                if p["window_id"]:
+                    referenced_windows.add((p["window_scope"], p["window_id"]))
+
             windows: list[dict[str, Any]] = []
+            seen_windows: set[tuple[str, str]] = set()
+            known_user_names: dict[str, str] = {}
             for b in buckets:
                 scope = clean_text(b.get("scope"), 40)
                 tid = clean_text(b.get("target_id"), 160)
-                if scope in topology_scopes and tid:
-                    windows.append({
-                        "scope": scope,
-                        "id": tid,
-                        "label": clean_text(b.get("label"), 120),
-                        "target_name": clean_text(b.get("target_name"), 120),
-                        "target_kind": clean_text(b.get("target_kind"), 40),
-                        "sample_session_id": clean_text(b.get("sample_session_id"), 200),
-                        "sample_group_id": clean_text(b.get("sample_group_id"), 120),
-                        "memory_count": b.get("memory_count", 0),
-                    })
-            rules = await store.list_acl_rules(enabled_only=False)
-            policies = await store.list_acl_policies()
+                if scope == "private" and tid:
+                    tname = clean_text(b.get("target_name"), 120)
+                    if tname and tname != tid:
+                        known_user_names[tid] = tname
+            for b in buckets:
+                scope = clean_text(b.get("scope"), 40)
+                tid = clean_text(b.get("target_id"), 160)
+                if scope not in topology_scopes or not tid:
+                    continue
+                key = (scope, tid)
+                is_bot_personal_only = bool(b.get("is_bot_personal_only"))
+                category = clean_text(b.get("window_category"), 40)
+                if not category:
+                    category, is_system = store.classify_window_category(
+                        scope,
+                        tid,
+                        clean_text(b.get("sample_session_id"), 200),
+                        bot_personal_only=is_bot_personal_only,
+                    )
+                else:
+                    is_system = bool(b.get("is_system"))
+                # Prevent storage-only bot_personal_bridge archives from polluting ACL topology
+                # unless an existing ACL rule or policy explicitly references them.
+                if (is_bot_personal_only or category == "bot_personal_archive") and key not in referenced_windows:
+                    continue
+                memory_count = int(b.get("memory_count") or 0)
+                searchable_count = int(b.get("searchable_count") or 0)
+                archived_count = int(b.get("archived_count") or 0)
+                display_name = clean_text(b.get("display_name"), 120) or store.friendly_window_display_name(
+                    scope,
+                    tid,
+                    target_name=clean_text(b.get("target_name"), 120),
+                    label=clean_text(b.get("label"), 120),
+                    window_category=category,
+                    known_user_names=known_user_names,
+                )
+                windows.append({
+                    "scope": scope,
+                    "id": tid,
+                    "label": clean_text(b.get("label"), 120),
+                    "target_name": clean_text(b.get("target_name"), 120),
+                    "display_name": display_name,
+                    "target_kind": clean_text(b.get("target_kind"), 40),
+                    "window_category": category,
+                    "is_system": is_system,
+                    "is_archived": searchable_count == 0 and archived_count > 0,
+                    "searchable_count": searchable_count,
+                    "sample_session_id": clean_text(b.get("sample_session_id"), 200),
+                    "sample_group_id": clean_text(b.get("sample_group_id"), 120),
+                    "memory_count": memory_count,
+                })
+                seen_windows.add(key)
+            for scope, tid in sorted(referenced_windows - seen_windows):
+                category, is_system = store.classify_window_category(scope, tid)
+                windows.append({
+                    "scope": scope,
+                    "id": tid,
+                    "label": "",
+                    "target_name": "",
+                    "display_name": store.friendly_window_display_name(
+                        scope,
+                        tid,
+                        window_category=category,
+                        known_user_names=known_user_names,
+                    ),
+                    "target_kind": store._bucket_target_kind(scope, tid),
+                    "window_category": category,
+                    "is_system": is_system,
+                    "is_archived": False,
+                    "searchable_count": 0,
+                    "sample_session_id": "",
+                    "sample_group_id": tid if scope == "group" else "",
+                    "memory_count": 0,
+                })
             return self._ok({
                 "scope_control": scope_control,
                 "windows": windows,
-                "rules": [
-                    {
-                        "id": clean_text(r.get("id"), 120),
-                        "owner_scope": clean_text(r.get("owner_scope"), 40),
-                        "owner_id": clean_text(r.get("owner_id"), 160),
-                        "reader_scope": clean_text(r.get("reader_scope"), 40),
-                        "reader_id": clean_text(r.get("reader_id"), 160),
-                        "effect": r.get("effect") or "allow",
-                        "enabled": bool(r.get("enabled", True)),
-                    }
-                    for r in rules
-                    if clean_text(r.get("owner_scope"), 40) in topology_scopes
-                    and clean_text(r.get("reader_scope"), 40) in topology_scopes
-                ],
-                "policies": [
-                    {
-                        "window_scope": clean_text(p.get("window_scope"), 40),
-                        "window_id": clean_text(p.get("window_id"), 160),
-                        "read_mode": p.get("read_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
-                        "share_mode": p.get("share_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
-                        "capture_enabled": p.get("capture_enabled"),
-                        "recall_enabled": p.get("recall_enabled"),
-                    }
-                    for p in policies
-                    if clean_text(p.get("window_scope"), 40) in topology_scopes
-                ],
+                "rules": filtered_rules,
+                "policies": filtered_policies,
             })
         except Exception as exc:
             return self._err(f"权限矩阵读取失败: {exc}", 500)
