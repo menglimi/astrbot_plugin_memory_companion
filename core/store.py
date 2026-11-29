@@ -15386,6 +15386,89 @@ class MemoryStore(SummaryBatchStore):
     def _clean_window_display_name(value: Any) -> str:
         return clean_group_display_name(value)
 
+    @staticmethod
+    def _looks_like_dirty_group_repr(value: Any) -> bool:
+        text = clean_text(value, 200)
+        if not text:
+            return False
+        if re.match(r"^Group\s*ID\s*[:：]", text, re.IGNORECASE):
+            return True
+        if re.match(r"^\d{4,}\s+(?:Group\s*)?Name\s*[:：]", text, re.IGNORECASE):
+            return True
+        return bool(
+            re.search(
+                r"\s+(?:Avatar|Owner\s*ID|Admin\s*IDs?|Member\s*Count|Max\s*Member\s*Count)\s*[:：]",
+                text,
+                re.IGNORECASE,
+            )
+        )
+
+    async def repair_dirty_group_names(self, *, dry_run: bool = True) -> dict[str, Any]:
+        """Preview or atomically clean legacy stringified Group reprs across storage tables."""
+        return await asyncio.to_thread(self._repair_dirty_group_names_sync, dry_run)
+
+    def _repair_dirty_group_names_sync(self, dry_run: bool = True) -> dict[str, Any]:
+        like_clause = "(%s LIKE 'Group ID:%%' OR %s LIKE '%%Name:%%' OR %s LIKE '%%Avatar:%%')"
+        samples: list[dict[str, str]] = []
+        seen_samples: set[tuple[str, str]] = set()
+        table_specs = (
+            ("identities", "id", "display_name", "entity_kind='group'"),
+            ("memories", "id", "object_name", "object_kind='group'"),
+            ("relationship_edges", "id", "object_name", "object_kind='group'"),
+        )
+        plans: dict[str, list[tuple[str, str]]] = {t: [] for t, _, _, _ in table_specs}
+        with self._lock:
+            for table, pk_col, name_col, kind_filter in table_specs:
+                cond = like_clause % (name_col, name_col, name_col)
+                rows = self._conn.execute(
+                    f"SELECT {pk_col} AS pk, {name_col} AS raw_name FROM {table} "
+                    f"WHERE {kind_filter} AND {name_col}!='' AND {cond}"
+                ).fetchall()
+                for row in rows:
+                    raw_name = str(row["raw_name"] or "")
+                    if not self._looks_like_dirty_group_repr(raw_name):
+                        continue
+                    cleaned = self._clean_window_display_name(raw_name)
+                    if not cleaned or cleaned == raw_name:
+                        continue
+                    plans[table].append((cleaned, str(row["pk"])))
+                    pair_key = (raw_name, cleaned)
+                    if pair_key not in seen_samples and len(samples) < 20:
+                        seen_samples.add(pair_key)
+                        samples.append({"before": raw_name, "after": cleaned, "table": table})
+
+            counts = {table: len(items) for table, items in plans.items()}
+            total = sum(counts.values())
+            if dry_run or total == 0:
+                return {
+                    "dry_run": bool(dry_run),
+                    "applied": False,
+                    "total_candidates": total,
+                    "by_table": counts,
+                    "samples": samples,
+                }
+
+            now = utc_now()
+            with self._transaction_sync():
+                for table, pk_col, name_col, _ in table_specs:
+                    updates = plans[table]
+                    if not updates:
+                        continue
+                    self._conn.executemany(
+                        f"UPDATE {table} SET {name_col}=?, updated_at=? WHERE {pk_col}=?",
+                        [(cleaned, now, pk) for cleaned, pk in updates],
+                    )
+            with self._buckets_cache_lock:
+                self._buckets_cache.clear()
+        return {
+            "dry_run": False,
+            "applied": True,
+            "total_candidates": total,
+            "updated_total": total,
+            "by_table": counts,
+            "samples": samples,
+        }
+
     async def list_acl_rules(
         self,
         *,
