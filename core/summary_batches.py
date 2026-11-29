@@ -526,7 +526,7 @@ class SummaryBatchStore:
                 event_rows = self._conn.execute(
                     """
                     SELECT t.id, t.event_type, t.session_id, t.scope, t.subject_id, t.object_id,
-                           t.metadata
+                           t.bot_id, t.metadata
                     FROM summary_batch_events e
                     JOIN timeline t ON t.id=e.event_id
                     WHERE e.batch_id=?
@@ -546,6 +546,7 @@ class SummaryBatchStore:
                             "event_type": clean_text(row["event_type"], 40),
                             "session_id": clean_text(row["session_id"], 200),
                             "scope": clean_text(row["scope"], 40),
+                            "bot_id": clean_text(row["bot_id"], 120),
                             "subject_id": clean_text(row["subject_id"], 120),
                             "object_id": clean_text(row["object_id"], 120),
                             "metadata": (
@@ -1130,7 +1131,7 @@ class SummaryBatchStore:
                         placeholders = ",".join("?" for _ in chunk)
                         for row in conn.execute(f"""
                             SELECT e.batch_id,t.id,t.event_type,t.session_id,t.scope,
-                                   t.subject_id,t.object_id,t.metadata
+                                   t.subject_id,t.object_id,t.bot_id,t.metadata
                             FROM summary_batch_events e JOIN timeline t ON t.id=e.event_id
                             WHERE e.batch_id IN ({placeholders})
                             ORDER BY e.batch_id,t.created_at,t.id
@@ -1145,7 +1146,7 @@ class SummaryBatchStore:
                 originals_content_clause = "" if all_nonempty else f"AND {meaningful}"
                 for row in conn.execute(f"""
                     SELECT t.id,t.event_type,t.session_id,t.scope,t.subject_id,t.object_id,
-                           t.metadata,t.occurred_at,t.created_at
+                           t.bot_id,t.metadata,t.occurred_at,t.created_at
                     FROM timeline t WHERE t.summarized_at='' {originals_content_clause}
                       AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=t.id)
                     ORDER BY COALESCE(julianday(NULLIF(t.occurred_at,'')),
