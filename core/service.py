@@ -4936,6 +4936,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         time_intent: TimeIntent | None = None,
         slot_limits: dict[str, int] | None = None,
         capped_slots: set[str] | None = None,
+        target_filter: Any = None,
     ) -> str:
         try:
             revision = await self.store.memory_revision()
@@ -5057,6 +5058,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "identity_assurance": clean_text(ctx.identity_assurance, 40),
             },
             "time": time_payload,
+            "target": (
+                target_filter.cache_key_dict()
+                if target_filter is not None and hasattr(target_filter, "cache_key_dict")
+                else {}
+            ),
             "slots": slot_limits or {},
             "capped_slots": sorted(clean_text(slot, 60) for slot in (capped_slots or set()) if clean_text(slot, 60)),
             "config": config_payload,
@@ -5217,6 +5223,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         admin_read_all: bool = False,
         time_intent: TimeIntent | None = None,
+        target_filter: Any = None,
     ):
         ctx = self._normalized_session_context(ctx)
         if not admin_read_all and not self._scope_feature_enabled(ctx, "recall"):
@@ -5243,12 +5250,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             time_intent=time_intent,
             slot_limits=slot_limits,
             capped_slots=capped_slots,
+            target_filter=target_filter,
         )
         cached = self._get_retrieval_cache(cache_key)
         if isinstance(cached, dict):
             results = deepcopy(cached.get("results") or [])
             engine = self._retrieval_validation_engine(admin_read_all=admin_read_all)
             results = await engine.revalidate_cached_results(results, ctx)
+            if target_filter is not None and hasattr(target_filter, "matches_memory"):
+                results = [item for item in results if target_filter.matches_memory(item.memory)]
             blocked = deepcopy(cached.get("blocked") or [])
             blocked = await engine.revalidate_cached_diagnostics(blocked, ctx)
             slot_map = deepcopy(cached.get("slot_map") or {})
@@ -5276,7 +5286,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return results, blocked, slot_map
         engine = await self._retrieval_engine(ctx, admin_read_all=admin_read_all)
         if not self.config.bool("context_orchestration.enabled", True):
-            results, blocked = await engine.search_with_diagnostics(query, ctx, top_k, time_intent=time_intent)
+            results, blocked = await engine.search_with_diagnostics(
+                query,
+                ctx,
+                top_k,
+                time_intent=time_intent,
+                target_filter=target_filter,
+            )
             self._last_retrieval_path_info = dict(engine.last_path_info or {})
             self._last_retrieval_path_info["cache"] = "miss"
             slot_map = {"stable_memory": results}
@@ -5302,6 +5318,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             total_limit=top_k,
             time_intent=time_intent,
             capped_slots=capped_slots,
+            target_filter=target_filter,
         )
         self._last_retrieval_path_info = dict(engine.last_path_info or {})
         self._last_retrieval_path_info["cache"] = "miss"
@@ -10371,13 +10388,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         query: str,
         top_k: int = 5,
         *,
+        target_person: str = "",
+        target_scope: str = "auto",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
     ) -> dict[str, Any]:
+        from .target_resolver import (
+            normalize_target_scope,
+            resolve_authorized_target_person,
+        )
+
         ctx = await query_context(self, event)
         query = clean_text(query, 1000)
         if not query:
             return {"ok": False, "error": "empty query", "memories": []}
+        try:
+            normalized_scope = normalize_target_scope(target_scope)
+        except ValueError as exc:
+            return {"ok": False, "error": "invalid_target_scope", "message": str(exc), "memories": []}
         if not self._scope_feature_enabled(ctx, "recall"):
             return {
                 "ok": False,
@@ -10398,6 +10426,51 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "error": p5_gate.get("error_code", "p5_attestation_required"),
                 "memories": [],
             }
+
+        target_filter = None
+        target_needle = clean_text(target_person, 120)
+        if target_needle:
+            validation_engine = self._retrieval_validation_engine()
+            acl_state = (
+                await validation_engine._acl_state()
+                if validation_engine.policy.enable_acl_rules
+                else validation_engine._empty_acl_state()
+            )
+            resolution = await resolve_authorized_target_person(
+                self.store,
+                validation_engine.policy,
+                acl_state,
+                ctx,
+                target_needle,
+                normalized_scope,
+            )
+            if resolution.status == "no_authorized_target":
+                return {
+                    "ok": True,
+                    "state": p5_gate.get("state", "legacy"),
+                    "usage": "",
+                    "memories": [],
+                    "target_resolution": {
+                        "status": "no_authorized_target",
+                        "scope": normalized_scope,
+                    },
+                    "hint": "在当前会话有权访问的记忆范围内未找到匹配对象，未返回其他窗口记忆。",
+                }
+            if resolution.status == "ambiguous":
+                return {
+                    "ok": True,
+                    "state": p5_gate.get("state", "legacy"),
+                    "usage": "",
+                    "memories": [],
+                    "target_resolution": {
+                        "status": "ambiguous",
+                        "scope": normalized_scope,
+                        "ambiguous_targets": list(resolution.ambiguous_targets),
+                    },
+                    "hint": "当前授权范围内存在多个相近或重名对象，请结合上下文或向用户确认具体对象后再检索。",
+                }
+            target_filter = resolution.target
+
         limit = max(1, min(10, int(top_k or 5)))
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
@@ -10405,6 +10478,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ctx,
             limit,
             time_intent=time_intent if time_intent.active else None,
+            target_filter=target_filter,
         )
         if ctx.scope == "group" and results:
             filtered, _blocked = self._filter_group_actor_memory_slots(
@@ -10433,7 +10507,36 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             "memories": [serialize_memory(item.memory, item.score, item.reason) for item in results],
         }
-        if not results and self._remaining_reconstruction_steps(event, ctx) > 0:
+        if target_filter is not None:
+            payload["target_resolution"] = {
+                "status": "resolved",
+                "display_name": target_filter.display_name,
+                "scope": target_filter.scope,
+                "match_tier": target_filter.match_tier,
+            }
+            if (
+                not results
+                and target_filter.explicit_private_acl
+                and target_filter.allow_private
+                and ctx.scope == "private"
+                and time_intent is not None
+                and time_intent.active
+                and callable(getattr(self.store, "count_unsummarized_private_timeline", None))
+            ):
+                pending_count = await self.store.count_unsummarized_private_timeline(
+                    user_id=target_filter.user_id,
+                    start_at=time_intent.start_at,
+                    end_at=time_intent.end_at,
+                    bot_id=ctx.bot_id,
+                    platform=ctx.platform,
+                )
+                if pending_count > 0:
+                    payload["unsummarized_notice"] = {
+                        "has_pending_private_timeline": True,
+                        "pending_event_count": pending_count,
+                        "hint": "该已授权对象在此时间范围内尚有未总结的私聊对话，当前仅返回已生成的长期记忆摘要（不会跨私聊读取原始聊天记录）。",
+                    }
+        if not results and "unsummarized_notice" not in payload and self._remaining_reconstruction_steps(event, ctx) > 0:
             payload["hint"] = _RECALL_EMPTY_HINT
         return payload
 

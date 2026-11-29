@@ -483,9 +483,17 @@ class RetrievalEngine:
         top_k: int = 6,
         *,
         time_intent: TimeIntent | None = None,
+        target_filter: Any = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         self.start_latency_budget()
-        results, blocked = await self._rank_candidates(query, ctx, time_intent=time_intent)
+        if target_filter is not None:
+            results, blocked = await self._rank_candidates(
+                query, ctx, time_intent=time_intent, target_filter=target_filter
+            )
+        else:
+            results, blocked = await self._rank_candidates(
+                query, ctx, time_intent=time_intent
+            )
         results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
         # 默认 0.0 关闭，行为与历史版本完全一致；MMR 多样化仍然保留。
@@ -510,9 +518,17 @@ class RetrievalEngine:
         total_limit: int = 6,
         time_intent: TimeIntent | None = None,
         capped_slots: set[str] | None = None,
+        target_filter: Any = None,
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
         self.start_latency_budget()
-        ranked, blocked = await self._rank_candidates(query, ctx, time_intent=time_intent)
+        if target_filter is not None:
+            ranked, blocked = await self._rank_candidates(
+                query, ctx, time_intent=time_intent, target_filter=target_filter
+            )
+        else:
+            ranked, blocked = await self._rank_candidates(
+                query, ctx, time_intent=time_intent
+            )
         total = max(1, int(total_limit or 1))
         ranked = await self._maybe_rerank_results(query, ranked, total)
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
@@ -1679,6 +1695,7 @@ class RetrievalEngine:
         ctx: SessionContext,
         *,
         time_intent: TimeIntent | None = None,
+        target_filter: Any = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         query = clean_text(query, 1000)
         terms = self._terms(query)
@@ -1710,14 +1727,19 @@ class RetrievalEngine:
         time_window_spec: tuple[str, str, int] | None = None
         if time_intent is not None and time_intent.active:
             time_window_spec = (time_intent.start_at, time_intent.end_at, 1600)
+        target_spec = (
+            target_filter.store_query_spec(limit=max(600, self.current_window_candidate_limit))
+            if target_filter is not None and hasattr(target_filter, "store_query_spec")
+            else None
+        )
         bundle_error_type = ""
 
         async def load_candidate_bundle() -> dict[str, Any] | None:
             nonlocal bundle_error_type
             try:
-                return await self.store.list_retrieval_candidate_bundle(
-                    materialize_limit=self.DEFAULT_MATERIALIZE_LIMIT,
-                    current_window={
+                bundle_kwargs: dict[str, Any] = {
+                    "materialize_limit": self.DEFAULT_MATERIALIZE_LIMIT,
+                    "current_window": {
                         "scope": ctx.scope,
                         "session_id": ctx.session_id,
                         "user_id": ctx.user_id,
@@ -1726,14 +1748,17 @@ class RetrievalEngine:
                         "identity_assurance": ctx.identity_assurance,
                         "limit": self.current_window_candidate_limit,
                     },
-                    fts_terms=keyword_terms,
-                    fts_limit=1200,
-                    keyword_terms=keyword_terms,
-                    keyword_limit=1200,
-                    keyword_fallback_min_fts=self.keyword_fallback_min_fts_candidates,
-                    time_window=time_window_spec,
-                    include_pending=include_pending,
-                )
+                    "fts_terms": keyword_terms,
+                    "fts_limit": 1200,
+                    "keyword_terms": keyword_terms,
+                    "keyword_limit": 1200,
+                    "keyword_fallback_min_fts": self.keyword_fallback_min_fts_candidates,
+                    "time_window": time_window_spec,
+                    "include_pending": include_pending,
+                }
+                if target_spec is not None:
+                    bundle_kwargs["target_filter"] = target_spec
+                return await self.store.list_retrieval_candidate_bundle(**bundle_kwargs)
             except Exception as error:
                 bundle_error_type = type(error).__name__
                 return None
@@ -1771,6 +1796,7 @@ class RetrievalEngine:
             fts_candidates = bundle["fts_candidates"]
             keyword_candidates = bundle["keyword_candidates"]
             time_window_candidates = bundle["time_window_candidates"]
+            target_person_candidates = bundle.get("target_person_candidates") or []
             use_keyword_fallback = bool(bundle["keyword_fallback_used"])
         else:
             bundle_timing = None
@@ -1782,11 +1808,20 @@ class RetrievalEngine:
                     limit=time_window_spec[2],
                     include_pending=include_pending,
                 )
+            target_person_task = None
+            if target_spec is not None and callable(
+                getattr(self.store, "list_target_person_candidate_memories", None)
+            ):
+                target_person_task = self.store.list_target_person_candidate_memories(
+                    target_spec,
+                    include_pending=include_pending,
+                )
             (
                 ranked_candidates,
                 current_window_candidates,
                 fts_candidates,
                 time_window_candidates,
+                target_person_candidates,
             ) = await asyncio.gather(
                 self.store.list_candidate_memories(
                     limit=self.DEFAULT_MATERIALIZE_LIMIT,
@@ -1808,6 +1843,7 @@ class RetrievalEngine:
                     include_pending=include_pending,
                 ),
                 time_window_task if time_window_task is not None else asyncio.sleep(0, result=[]),
+                target_person_task if target_person_task is not None else asyncio.sleep(0, result=[]),
             )
             use_keyword_fallback = len(fts_candidates) < self.keyword_fallback_min_fts_candidates
             keyword_candidates = (
@@ -1836,6 +1872,7 @@ class RetrievalEngine:
                 "fts_candidates": len(fts_candidates),
                 "keyword_fallback_used": use_keyword_fallback,
                 "keyword_candidates": len(keyword_candidates),
+                "target_person_candidates": len(target_person_candidates),
             }
         )
         block_profile_retrieval = self._query_blocks_profile_retrieval(query)
@@ -1847,6 +1884,7 @@ class RetrievalEngine:
             for group in (
                 ranked_candidates,
                 current_window_candidates,
+                target_person_candidates,
                 fts_candidates,
                 keyword_candidates,
                 vector_candidates,
@@ -1890,6 +1928,8 @@ class RetrievalEngine:
             block_profile_retrieval,
             person_strengths,
             emotion_mood,
+            target_person_candidates,
+            target_filter,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -1947,18 +1987,23 @@ class RetrievalEngine:
         block_profile_retrieval: bool,
         person_strengths: dict[str, float] | None = None,
         emotion_mood: dict[str, object] | None = None,
+        target_person_candidates: list[MemoryRecord] | None = None,
+        target_filter: Any = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
-        route_lists = (
+        target_candidates = list(target_person_candidates or ())
+        route_lists: list[tuple[str, list[MemoryRecord]]] = [
             ("fts", fts_candidates),
             ("current_window", current_window_candidates),
             ("keyword", keyword_candidates),
             ("time_window", time_window_candidates),
             ("vector", vector_candidates),
             ("priority", ranked_candidates),
-        )
-        reciprocal_rank_scores = self._reciprocal_rank_scores(route_lists)
+        ]
+        if target_candidates:
+            route_lists.insert(1, ("target_person", target_candidates))
+        reciprocal_rank_scores = self._reciprocal_rank_scores(tuple(route_lists))
         candidates, candidate_sources = self._merge_candidate_memories(
             ranked_candidates,
             current_window_candidates,
@@ -1966,6 +2011,7 @@ class RetrievalEngine:
             keyword_candidates,
             vector_candidates,
             time_window_candidates,
+            target_candidates,
         )
         searchable: list[tuple[MemoryRecord, str, LifecycleScore]] = []
         prefiltered: dict[str, int] = {}
@@ -1977,6 +2023,15 @@ class RetrievalEngine:
                 memory, ctx, acl_state
             )
             if visibility_reason:
+                if (
+                    target_filter is not None
+                    and hasattr(target_filter, "matches_memory")
+                    and not target_filter.matches_memory(memory)
+                ):
+                    prefiltered["target_person_filtered"] = (
+                        prefiltered.get("target_person_filtered", 0) + 1
+                    )
+                    continue
                 lifecycle = evaluate_memory_lifecycle(memory, ctx, now=now_utc)
                 if not lifecycle.eligible:
                     key = clean_text(lifecycle.reason or "lifecycle_ineligible", 180)
@@ -2078,6 +2133,29 @@ class RetrievalEngine:
                     reason=f"{visibility_reason};{source_reason};{reason}{graph_reason}",
                 )
             )
+        if target_filter is not None and not results and searchable:
+            is_open_ended = (
+                target_filter.is_open_ended_query(query)
+                if hasattr(target_filter, "is_open_ended_query")
+                else not expanded_terms
+            )
+            if is_open_ended:
+                for memory, visibility_reason, _lifecycle in searchable:
+                    importance = float(getattr(memory, "importance", 0.5) or 0.5)
+                    occurred_dt = self._parse_time(memory.occurred_at) or self._parse_time(memory.created_at)
+                    recency_bonus = 0.0
+                    if occurred_dt is not None:
+                        age_days = max(0.0, (now_utc - occurred_dt).total_seconds() / 86400.0)
+                        recency_bonus = 0.35 / (1.0 + age_days / 7.0)
+                    fallback_score = round(max(0.05, min(1.0, 0.30 + importance * 0.35 + recency_bonus)), 4)
+                    source_reason = self._candidate_source_reason(memory.id, candidate_sources)
+                    results.append(
+                        SearchResult(
+                            memory=memory,
+                            score=fallback_score,
+                            reason=f"{visibility_reason};{source_reason};target_person_subpool_fallback",
+                        )
+                    )
         results.sort(key=lambda item: item.score, reverse=True)
         return results, blocked, {
             "candidate_count": len(candidates),
@@ -2797,6 +2875,7 @@ class RetrievalEngine:
         keyword_candidates: list[MemoryRecord],
         vector_candidates: list[MemoryRecord] | None = None,
         time_window_candidates: list[MemoryRecord] | None = None,
+        target_person_candidates: list[MemoryRecord] | None = None,
     ) -> tuple[list[MemoryRecord], dict[str, set[str]]]:
         merged: list[MemoryRecord] = []
         sources: dict[str, set[str]] = {}
@@ -2811,6 +2890,8 @@ class RetrievalEngine:
                 if memory_id:
                     seen_ids.add(memory_id)
 
+        for memory in target_person_candidates or []:
+            add(memory, "target_person")
         for memory in fts_candidates:
             add(memory, "fts")
         for memory in current_window_candidates:

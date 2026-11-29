@@ -28,7 +28,7 @@ PLUGIN_MODULE = "astrbot_plugin_memory_companion.main"
 # 宿主只按 docstring 生成工具参数（star_handler.register_llm_tool），少写一个参数
 # 模型就永远传不进来，所以这里把每个工具的完整参数集合钉死。
 EXPECTED_TOOL_PARAMS = {
-    "memory_companion_recall": {"query", "top_k"},
+    "memory_companion_recall": {"query", "top_k", "target_person", "target_scope"},
     "memory_companion_query": {"operation", "parameters"},
     "memory_companion_discover_sources": {"query", "terms", "start_at", "end_at", "limit"},
     "memory_companion_sources": {

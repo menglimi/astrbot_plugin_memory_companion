@@ -373,21 +373,30 @@ class MemoryCompanionPlugin(Star):
         """按主题或关键词回忆当前会话可见的长期记忆。
 
         返回内容为候选证据，仅与当前话题相关时自然使用；群聊中 acl_allowed 私聊候选仅在发言者确实问及本人事实时使用，禁止主动公开。
+        问及特定人物时可传 target_person（昵称/称呼/用户ID）与可选 target_scope（auto/private/group），仅在已授权范围内缩小检索池，避免串味。
 
         Args:
             query(string): 要回忆的关键词或自然语言问题。
             top_k(number): 最多返回几条，默认 5，最多 10。
+            target_person(string): 可选目标人物（昵称、称呼、别名或用户ID）；不传则按当前可见池全局检索。
+            target_scope(string): 可选检索范围：auto（默认，覆盖已授权私聊与群聊）、private（仅对方授权私聊）、group（仅授权群聊）。
         """
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
             return blocked
         if not self.service.config.bool("memory_tools.enable_recall_tool", True):
             return json_dumps({"ok": False, "error": "recall tool disabled"})
-        result = await self.service.query_for_model(
-            event, "recall",
-            query=str(kwargs.get("query") or ""),
-            top_k=max(1, min(10, int(kwargs.get("top_k") or 5))),
-        )
+        recall_kwargs: dict[str, Any] = {
+            "query": str(kwargs.get("query") or ""),
+            "top_k": max(1, min(10, int(kwargs.get("top_k") or 5))),
+        }
+        raw_target_person = kwargs.get("target_person")
+        if raw_target_person is not None and str(raw_target_person).strip():
+            recall_kwargs["target_person"] = str(raw_target_person).strip()
+        raw_target_scope = kwargs.get("target_scope")
+        if raw_target_scope is not None and str(raw_target_scope).strip():
+            recall_kwargs["target_scope"] = str(raw_target_scope).strip()
+        result = await self.service.query_for_model(event, "recall", **recall_kwargs)
         return json_dumps(result)
 
     @filter.llm_tool(name="memory_companion_query")
