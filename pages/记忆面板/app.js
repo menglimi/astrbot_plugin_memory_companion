@@ -4883,6 +4883,8 @@ const configSearchState = {
   loading: false,
   error: "",
   schemaRef: null,
+  registryVersion: -1,
+  viewSignature: "",
   moduleCount: 0,
   fieldCount: 0,
   catalog: [],
@@ -4931,239 +4933,58 @@ const PERFORMANCE_TUNING_PARAM_ALIASES = {
   "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
 };
 
-const CONFIG_SEARCH_SHORTCUTS = [
-  {
-    key: "performance.tuning",
-    viewId: "performance",
-    focusTarget: "",
-    title: "性能调优（5 档一键配置）",
-    group: "快捷入口 · 设置",
-    desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
-    aliases: [
-      "性能调优",
-      "性能档位",
-      "省资源",
-      "均衡推荐",
-      "高性能",
-      "慢盘兼容",
-      "稳妥兼容",
-      "智能自动",
-      "低配机",
-      "机械硬盘",
-      "NAS",
-      "卡顿",
-      "OOM",
-      "防爆内存",
-      "performance",
-      "eco",
-      "balanced",
-      "turbo",
-      "compat",
-      "auto",
-    ],
-    priority: 24,
-  },
-  {
-    key: "performance.tier.auto",
-    viewId: "performance",
-    focusTarget: "tier:auto",
-    title: "性能档位 · 智能自动（默认推荐）",
-    group: "性能调优",
-    desc: "自动探测物理内存与容器 cgroup 内存上限，自动选择最稳妥档位并开启防爆限幅。",
-    aliases: ["智能自动", "自动档", "自动识别", "容器内存", "cgroup", "auto"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.eco",
-    viewId: "performance",
-    focusTarget: "tier:eco",
-    title: "性能档位 · 省资源（1–2G 低配云服 / 容器）",
-    group: "性能调优",
-    desc: "向量半精度省 75% 空间、关闭 mmap 与启动预热、缩小页缓存与并发读连接池，防止低配机器 OOM。",
-    aliases: ["省资源", "低配机", "低内存", "省内存", "1G", "2G", "容器", "Docker", "eco", "OOM"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.balanced",
-    viewId: "performance",
-    focusTarget: "tier:balanced",
-    title: "性能档位 · 均衡推荐（4–8G 日常主机）",
-    group: "性能调优",
-    desc: "标准精度无损召回，32MB 页缓存 + 256MB mmap + 3–6 路并发读池，速度与内存兼顾。",
-    aliases: ["均衡推荐", "均衡", "常规", "4G", "8G", "balanced"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.turbo",
-    viewId: "performance",
-    focusTarget: "tier:turbo",
-    title: "性能档位 · 高性能（16G+ 桌面机 / 大记忆库）",
-    group: "性能调优",
-    desc: "64MB 页缓存 + 最高 1GB 内存映射 + 6–12 路并行读连接池，海量记忆与多群高并发依然丝滑。",
-    aliases: ["高性能", "狂暴", "大内存", "16G", "32G", "大库", "多群", "turbo"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.compat",
-    viewId: "performance",
-    focusTarget: "tier:compat",
-    title: "性能档位 · 慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
-    group: "性能调优",
-    desc: "关闭 mmap、开启 FULL 严格落盘保护，并将回复前记忆等待上限放宽至 5 秒减少偶发超时。",
-    aliases: ["慢盘", "慢盘兼容", "稳妥兼容", "机械硬盘", "HDD", "NAS", "弱网", "防断电", "卡顿", "compat"],
-    priority: 10,
-  },
-  {
-    key: "maintenance.db_optimize",
-    viewId: "migrate",
-    focusTarget: "dbHealthCard",
-    title: "数据库体检与一键瘦身",
-    group: "快捷入口 · 维护与迁移",
-    desc: "查看主库 / WAL / 副库体积、可回收空闲页与向量精度分布；支持一键常规无损瘦身与深度整理压缩（全量 VACUUM）。",
-    aliases: [
-      "数据库体检",
-      "一键瘦身",
-      "数据库瘦身",
-      "瘦身",
-      "体检",
-      "压缩",
-      "深度压缩",
-      "深度整理压缩",
-      "释放空间",
-      "空闲页",
-      "VACUUM",
-      "vacuum",
-      "freelist",
-      "db_health",
-      "db_optimize",
-      "省空间",
-      "转码",
-    ],
-    priority: 24,
-  },
-  {
-    key: "migrate.export",
-    viewId: "migrate",
-    focusTarget: "portableExportBtn",
-    title: "导出可移植记忆数据（JSONL）",
-    group: "快捷入口 · 维护与迁移",
-    desc: "一键导出记忆、身份、关系、时间线与 ACL 为 UTF-8 JSONL 备份文件。",
-    aliases: ["导出", "导出记忆", "备份记忆", "jsonl", "可移植数据", "export"],
-    priority: 14,
-  },
-  {
-    key: "migrate.import",
-    viewId: "migrate",
-    focusTarget: "portablePath",
-    title: "导入 JSONL 记忆数据",
-    group: "快捷入口 · 维护与迁移",
-    desc: "预览并导入允许目录内的可移植 JSONL 备份文件。",
-    aliases: ["导入", "导入记忆", "导入jsonl", "恢复备份", "import"],
-    priority: 12,
-  },
-  {
-    key: "migrate.livingmemory",
-    viewId: "migrate",
-    focusTarget: "lmPath",
-    title: "LivingMemory 旧库预览与迁移",
-    group: "快捷入口 · 维护与迁移",
-    desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
-    aliases: ["livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"],
-    priority: 14,
-  },
-  {
-    key: "migrate.maintenance",
-    viewId: "migrate",
-    focusTarget: "maintenanceBtn",
-    title: "手动运行维护检查",
-    group: "快捷入口 · 维护与迁移",
-    desc: "修复索引、刷新统计并整理数据库状态。",
-    aliases: ["运行维护", "维护检查", "修复索引", "手动维护"],
-    priority: 10,
-  },
-  {
-    key: "migrate.audit",
-    viewId: "migrate",
-    focusTarget: "auditPreviewBtn",
-    title: "可回滚记忆审计（预览 / 应用 / 回滚）",
-    group: "快捷入口 · 维护与迁移",
-    desc: "生成证据约束的审计预览，确认后应用，已应用批次支持随时回滚。",
-    aliases: ["记忆审计", "审计预览", "回滚", "audit", "rollback"],
-    priority: 10,
-  },
-  {
-    key: "migrate.clear_all",
-    viewId: "migrate",
-    focusTarget: "clearAllBtn",
-    title: "清空全部记忆（先自动备份）",
-    group: "快捷入口 · 维护与迁移",
-    desc: "清空前自动备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
-    aliases: ["清空记忆", "清空全部记忆", "重置记忆", "删库", "clear_all"],
-    priority: 8,
-  },
-  {
-    key: "acl.matrix",
-    viewId: "acl",
-    focusTarget: "aclQuery",
-    title: "跨窗口授权矩阵与单窗口策略",
-    group: "快捷入口 · 权限拓扑",
-    desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",
-    aliases: ["授权矩阵", "权限拓扑", "跨窗口权限", "窗口策略", "隔离", "acl"],
-    priority: 12,
-  },
-  {
-    key: "acl.scope",
-    viewId: "acl",
-    focusTarget: "aclScopeSave",
-    title: "私聊 / 群聊范围快捷开关",
-    group: "快捷入口 · 权限拓扑",
-    desc: "集中开关私聊与群聊的捕获、召回及参与拓扑能力，关闭不删除已有记忆。",
-    aliases: ["范围开关", "私聊开关", "群聊开关", "范围控制", "scope_control"],
-    priority: 10,
-  },
-  {
-    key: "chatimport.start",
-    viewId: "chatimport",
-    focusTarget: "",
-    title: "历史聊天记录导入（QQ / 文件）",
-    group: "快捷入口 · 导入",
-    desc: "从 QQ 历史记录或本地聊天记录文件导入并自动整理为长期记忆。",
-    aliases: ["qq导入", "导入聊天", "聊天记录", "文件导入", "chatimport"],
-    priority: 10,
-  },
-  {
-    key: "microscope.test",
-    viewId: "microscope",
-    focusTarget: "",
-    title: "召回显微镜（召回测试）",
-    group: "快捷入口 · 洞察",
-    desc: "输入模拟问句，实时查看各通道召回打分、精排结果与最终注入上下文。",
-    aliases: ["召回测试", "召回显微镜", "显微镜", "调试召回", "microscope"],
-    priority: 10,
-  },
-  {
-    key: "core.manage",
-    viewId: "core",
-    focusTarget: "",
-    title: "核心记忆（新建 / 提炼）",
-    group: "快捷入口 · 记忆库",
-    desc: "新建、编辑或一键提炼常驻核心记忆块（规则、边界、偏好与稳定事实）。",
-    aliases: ["新建核心记忆", "提炼核心记忆", "常驻记忆", "core_memory"],
-    priority: 10,
-  },
-  {
-    key: "people.panel",
-    kind: "page",
-    href: "./people.html",
-    viewId: "",
-    focusTarget: "",
-    title: "她记得的人（人物面板）",
-    group: "快捷入口 · 页面",
-    desc: "返回默认人物首页，浏览每位联系人分量、称呼、关系与刻骨记忆。",
-    aliases: ["人物面板", "返回首页", "人物页", "people"],
-    priority: -2,
-  },
-];
+function mergeSearchAliases(base, extra) {
+  const out = [];
+  const seen = new Set();
+  const sources = [base, extra];
+  for (let s = 0; s < sources.length; s += 1) {
+    const arr = sources[s];
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 1) {
+      const val = compact(arr[i]);
+      if (!val) continue;
+      const low = val.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function getSharedPanelSearchEntries() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchEntries === "function") {
+    return engine.getPanelSearchEntries();
+  }
+  if (engine && Array.isArray(engine.PANEL_NAV_ENTRIES)) {
+    return engine.PANEL_NAV_ENTRIES.slice();
+  }
+  return [];
+}
+
+function getSharedSearchRegistryVersion() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchRegistryVersion === "function") {
+    return engine.getPanelSearchRegistryVersion();
+  }
+  return 0;
+}
+
+function collectLiveNavViewSignature() {
+  const navPart = Array.isArray(NAV)
+    ? NAV.map((g) => (g && g.id ? g.id : "") + ":" + (Array.isArray(g && g.views) ? g.views.join(",") : "")).join(";")
+    : "";
+  const viewPart = VIEWS && typeof VIEWS === "object"
+    ? Object.keys(VIEWS)
+        .map((id) => {
+          const vw = VIEWS[id];
+          return id + (vw && vw.hidden ? "!" : "") + ":" + compact(vw && (vw.title || vw.navLabel));
+        })
+        .join("|")
+    : "";
+  return navPart + "##" + viewPart;
+}
 
 function isMacPlatform() {
   try {
@@ -5279,52 +5100,167 @@ function buildConfigSearchCatalog(data) {
     }
   }
 
-  // 附带高价值快捷操作入口（性能调优 5 档、数据库体检一键瘦身、运维动作与人物面板入口）
-  for (let s = 0; s < CONFIG_SEARCH_SHORTCUTS.length; s += 1) {
-    const sc = CONFIG_SEARCH_SHORTCUTS[s];
-    catalog.push({
-      kind: sc.kind || "action",
-      href: sc.href || "",
-      viewId: sc.viewId || "",
-      focusTarget: sc.focusTarget || "",
+  // 1) 读入 search-engine.js 统一维护的面板导航 / 快捷入口 / 动态注册表（与 people.html 共享单一真相源）
+  const sharedEntries = getSharedPanelSearchEntries();
+  const viewEntryMap = new Map();
+  const extraEntryMap = new Map();
+
+  for (let s = 0; s < sharedEntries.length; s += 1) {
+    const entry = sharedEntries[s];
+    if (!entry || !entry.title) continue;
+    const item = {
+      kind: entry.kind || "action",
+      href: entry.href || "",
+      viewId: entry.viewId || "",
+      focusTarget: entry.focusTarget || "",
+      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
       moduleId: "",
-      moduleLabel: sc.group,
+      moduleLabel: entry.group,
       fieldKey: "",
-      title: sc.title,
-      group: sc.group,
-      desc: sc.desc,
-      key: sc.key,
-      aliases: sc.aliases || [],
+      title: entry.title,
+      group: entry.group,
+      desc: entry.desc || "",
+      key: entry.key || entry.viewId || entry.title,
+      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
       isAdvanced: false,
       locked: false,
-      priority: sc.priority != null ? sc.priority : 10,
-    });
+      priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
+    };
+    if (item.kind === "view" && item.viewId) {
+      viewEntryMap.set(item.viewId, item);
+    } else {
+      extraEntryMap.set(item.kind + ":" + item.key, item);
+    }
   }
 
-  // 附带控制台功能视图入口，便于一键切换页面
-  for (let g = 0; g < NAV.length; g += 1) {
-    const group = NAV[g];
-    for (let v = 0; v < group.views.length; v += 1) {
-      const viewId = group.views[v];
-      const view = VIEWS[viewId];
-      if (!view || view.hidden || viewId === "config") continue;
-      catalog.push({
+  // 2) 自动收割全部已注册的侧栏 NAV、defineView(VIEWS) 以及侧栏 DOM 视图（含 config 及任意新增扩展视图）
+  //    确保即便未来新功能未手工写进注册表，在控制台 Ctrl+K 中也 100% 立即可搜。
+  function upsertLiveViewEntry(viewId, groupLabel, viewObj, domLabel) {
+    const vid = compact(viewId);
+    if (!vid) return;
+    if (viewObj && viewObj.hidden) {
+      viewEntryMap.delete(vid);
+      return;
+    }
+    const liveTitle = compact(viewObj && (viewObj.title || viewObj.navLabel)) || compact(domLabel);
+    const liveDesc = compact(viewObj && viewObj.hint);
+    const liveGroup = groupLabel ? "面板视图 · " + groupLabel : "";
+    const liveAliases = mergeSearchAliases(
+      [
+        groupLabel || "",
+        compact(viewObj && viewObj.navLabel),
+        compact(viewObj && viewObj.title),
+        compact(viewObj && viewObj.eyebrow),
+        compact(domLabel),
+        vid,
+      ],
+      (Array.isArray(viewObj && viewObj.aliases) ? viewObj.aliases : []).concat(
+        Array.isArray(viewObj && viewObj.searchAliases) ? viewObj.searchAliases : []
+      )
+    );
+
+    if (viewEntryMap.has(vid)) {
+      const existing = viewEntryMap.get(vid);
+      if (liveTitle) existing.title = liveTitle;
+      if (liveDesc) existing.desc = liveDesc;
+      if (liveGroup) {
+        existing.group = liveGroup;
+        existing.moduleLabel = groupLabel;
+      }
+      existing.aliases = mergeSearchAliases(existing.aliases, liveAliases);
+    } else {
+      viewEntryMap.set(vid, {
         kind: "view",
-        viewId,
+        href: "",
+        viewId: vid,
+        focusTarget: "",
+        queryParams: null,
         moduleId: "",
-        moduleLabel: group.label,
+        moduleLabel: groupLabel || "面板视图",
         fieldKey: "",
-        title: view.title || view.navLabel || viewId,
-        group: "面板视图 · " + group.label,
-        desc: compact(view.hint),
-        key: viewId,
-        aliases: [group.label, view.navLabel || "", view.eyebrow || ""].filter(Boolean),
+        title: liveTitle || vid,
+        group: liveGroup || "面板视图",
+        desc: liveDesc,
+        key: vid,
+        aliases: liveAliases,
         isAdvanced: false,
         locked: false,
         priority: -4,
       });
     }
+
+    if (viewObj && Array.isArray(viewObj.searchEntries)) {
+      for (let e = 0; e < viewObj.searchEntries.length; e += 1) {
+        const sub = viewObj.searchEntries[e];
+        if (!sub || !sub.title) continue;
+        const subKind = sub.kind || "action";
+        const subKey = compact(sub.key) || vid + "." + e;
+        extraEntryMap.set(subKind + ":" + subKey, {
+          kind: subKind,
+          href: sub.href || "",
+          viewId: compact(sub.viewId || sub.view) || vid,
+          focusTarget: compact(sub.focusTarget || sub.focus),
+          queryParams: sub.queryParams && typeof sub.queryParams === "object" ? Object.assign({}, sub.queryParams) : null,
+          moduleId: "",
+          moduleLabel: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          fieldKey: "",
+          title: sub.title,
+          group: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          desc: compact(sub.desc || sub.hint),
+          key: subKey,
+          aliases: mergeSearchAliases(Array.isArray(sub.aliases) ? sub.aliases : [], [vid]),
+          isAdvanced: false,
+          locked: false,
+          priority: sub.priority != null ? sub.priority : 10,
+        });
+      }
+    }
   }
+
+  const navGroupByView = new Map();
+  if (Array.isArray(NAV)) {
+    for (let g = 0; g < NAV.length; g += 1) {
+      const group = NAV[g];
+      if (!group || !Array.isArray(group.views)) continue;
+      for (let v = 0; v < group.views.length; v += 1) {
+        const viewId = group.views[v];
+        navGroupByView.set(viewId, group.label || "");
+        upsertLiveViewEntry(viewId, group.label || "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (VIEWS && typeof VIEWS === "object") {
+    const definedIds = Object.keys(VIEWS);
+    for (let i = 0; i < definedIds.length; i += 1) {
+      const viewId = definedIds[i];
+      if (!navGroupByView.has(viewId)) {
+        upsertLiveViewEntry(viewId, "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+    try {
+      const domNavItems = document.querySelectorAll("#railNav [data-view], #railNav [data-v], .nav-item[data-v], .nav-sub[data-v]");
+      for (let i = 0; i < domNavItems.length; i += 1) {
+        const node = domNavItems[i];
+        if (!node) continue;
+        const vid = compact(
+          (node.dataset && (node.dataset.view || node.dataset.v)) ||
+            (typeof node.getAttribute === "function" && (node.getAttribute("data-view") || node.getAttribute("data-v")))
+        );
+        if (!vid || viewEntryMap.has(vid)) continue;
+        const label = compact(
+          node.textContent || (typeof node.getAttribute === "function" && node.getAttribute("title"))
+        );
+        upsertLiveViewEntry(vid, navGroupByView.get(vid) || "", VIEWS[vid], label);
+      }
+    } catch (error) { /* 忽略精简 DOM 环境 */ }
+  }
+
+  extraEntryMap.forEach((item) => catalog.push(item));
+  viewEntryMap.forEach((item) => catalog.push(item));
 
   return { catalog, moduleCount: moduleIds.length, fieldCount };
 }
@@ -5333,11 +5269,20 @@ function ensureConfigSearchIndex() {
   const data = state.configSchema;
   const hasSchema = Boolean(data && data.schema);
   const schemaMarker = hasSchema ? data : "__static_only__";
-  if (configSearchState.schemaRef === schemaMarker && configSearchState.index) {
+  const regVersion = getSharedSearchRegistryVersion();
+  const viewSig = collectLiveNavViewSignature();
+  if (
+    configSearchState.schemaRef === schemaMarker &&
+    configSearchState.registryVersion === regVersion &&
+    configSearchState.viewSignature === viewSig &&
+    configSearchState.index
+  ) {
     return configSearchState.index;
   }
   const built = buildConfigSearchCatalog(hasSchema ? data : { schema: {} });
   configSearchState.schemaRef = schemaMarker;
+  configSearchState.registryVersion = regVersion;
+  configSearchState.viewSignature = viewSig;
   configSearchState.catalog = built.catalog;
   configSearchState.moduleCount = built.moduleCount;
   configSearchState.fieldCount = built.fieldCount;
@@ -5913,7 +5858,8 @@ async function activateConfigSearchHit(hit) {
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
     }
-    await go(item.viewId);
+    const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : undefined;
+    await go(item.viewId, goOpts);
     return;
   }
   if (item.moduleId) {
@@ -7284,18 +7230,76 @@ function bindShell() {
   });
 }
 
-function parseDeepLinkParams() {
+function currentPageHash() {
+  if (typeof location !== "undefined" && location && typeof location.hash === "string") {
+    return location.hash;
+  }
+  if (typeof window !== "undefined" && window && window.location && typeof window.location.hash === "string") {
+    return window.location.hash;
+  }
+  return "";
+}
+
+function parseDeepLinkParams(options) {
+  const preferHash = Boolean(options && options.preferHash);
   const out = { view: "", module: "", field: "", focus: "" };
   try {
     const search = currentPageSearch();
-    if (!search || typeof URLSearchParams !== "function") return out;
-    const params = new URLSearchParams(search);
-    out.view = compact(params.get("view"));
-    out.module = compact(params.get("module"));
-    out.field = compact(params.get("field"));
-    out.focus = compact(params.get("focus"));
+    if (search && typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(search);
+      out.view = compact(params.get("view"));
+      out.module = compact(params.get("module"));
+      out.field = compact(params.get("field"));
+      out.focus = compact(params.get("focus"));
+    }
   } catch (error) { /* 忽略非法查询串 */ }
+  try {
+    const rawHash = compact(currentPageHash()).replace(/^#\/?/, "");
+    if (rawHash) {
+      const qIdx = rawHash.indexOf("?");
+      const head = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+      const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx + 1) : "";
+      if (head.includes("=") && typeof URLSearchParams === "function") {
+        const hp = new URLSearchParams(head);
+        if (preferHash || !out.view) out.view = compact(hp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(hp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(hp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(hp.get("focus")) || out.focus;
+      } else if (/^[a-z0-9_-]+$/i.test(head) && (preferHash || !out.view)) {
+        out.view = head;
+        if (preferHash) {
+          out.module = "";
+          out.field = "";
+          out.focus = "";
+        }
+      }
+      if (hashQuery && typeof URLSearchParams === "function") {
+        const qp = new URLSearchParams(hashQuery);
+        if (preferHash || !out.view) out.view = compact(qp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(qp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(qp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(qp.get("focus")) || out.focus;
+      }
+    }
+  } catch (error) { /* 忽略非法 hash */ }
   return out;
+}
+
+function applyDeepLinkState(deepLink) {
+  if (!deepLink || !deepLink.view || !VIEWS[deepLink.view] || VIEWS[deepLink.view].hidden) return "";
+  if (deepLink.view === "config") {
+    if (deepLink.module) state.configModule = deepLink.module;
+    if (deepLink.module && deepLink.field) {
+      configSearchState.pendingTarget = {
+        moduleId: deepLink.module,
+        fieldKey: deepLink.field,
+        isAdvanced: false,
+      };
+    }
+  } else if (deepLink.focus) {
+    state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };
+  }
+  return deepLink.view;
 }
 
 async function boot() {
@@ -7309,20 +7313,20 @@ async function boot() {
   const deepLink = parseDeepLinkParams();
   const initial = document.documentElement.dataset.initialNav;
   let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
-  if (deepLink.view && VIEWS[deepLink.view] && !VIEWS[deepLink.view].hidden) {
-    target = deepLink.view;
-    if (deepLink.view === "config") {
-      if (deepLink.module) state.configModule = deepLink.module;
-      if (deepLink.module && deepLink.field) {
-        configSearchState.pendingTarget = {
-          moduleId: deepLink.module,
-          fieldKey: deepLink.field,
-          isAdvanced: false,
-        };
+  const deepTarget = applyDeepLinkState(deepLink);
+  if (deepTarget) {
+    target = deepTarget;
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("hashchange", () => {
+      if (!state.ready) return;
+      const nextDeep = parseDeepLinkParams({ preferHash: true });
+      const nextView = applyDeepLinkState(nextDeep);
+      if (nextView && (nextView !== state.view || nextDeep.focus || nextDeep.field)) {
+        go(nextView);
       }
-    } else if (deepLink.focus) {
-      state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };
-    }
+    });
   }
 
   let prefsLoaded = false;

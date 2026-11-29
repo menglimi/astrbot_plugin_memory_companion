@@ -8,14 +8,14 @@
      5) 1 字错字容错（Damerau-Levenshtein + 紧凑有序子序列）
    ============================================================ */
 (function (root, factory) {
-  const api = factory();
+  const api = factory(root);
   if (typeof module === "object" && module && module.exports) {
     module.exports = api;
   }
   if (root && typeof root === "object") {
     root.MemorySearchEngine = api;
   }
-})(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, function () {
+})(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, function (globalRoot) {
   "use strict";
 
   // 3,770 常用汉字（GB2312 一级字全集 + 配置 schema 与面板词表）按拼音音节分组
@@ -1502,8 +1502,702 @@
     return out;
   }
 
+  // ============================================================
+  // 面板统一导航与功能搜索注册表（legacy.html 与 people.html 唯一单一真相源）
+  // 后续扩展视图（如记忆星图等）只需调用 MemorySearchEngine.registerPanelSearchEntries(...)
+  // 即可同时在控制台与「她记得的人」首页的 Ctrl+K 中立即可搜。
+  // ============================================================
+  const PANEL_PERF_PARAM_ALIASES = Object.freeze({
+    "performance.sqlite_cache_size_mb": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"],
+    "performance.sqlite_mmap_size_mb": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿"],
+    "performance.sqlite_read_pool_size": ["连接池", "读连接池", "并发读", "read_pool", "多群卡顿"],
+    "performance.sqlite_synchronous": ["落盘", "同步策略", "synchronous", "机械硬盘", "防断电", "写盘"],
+    "retrieval_advanced.vector_precision": ["向量精度", "半精度", "float16", "float32", "省内存", "瘦身"],
+    "retrieval_advanced.vector_snapshot_cache_mb": ["向量缓存", "快照缓存", "vector_snapshot_cache_mb", "省内存", "大内存"],
+    "retrieval_advanced.startup_vector_warmup_enabled": ["启动预热", "向量预热", "冷启动", "开机卡顿"],
+    "retrieval_advanced.embedding_background_concurrency": ["向量并发", "补索引并发", "限流"],
+    "memory_injection.hook_request_budget_seconds": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆"],
+    "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
+    "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
+    "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
+  });
+
+  const PANEL_NAV_ENTRIES = [
+    // ---------- 17 个控制台主视图 ----------
+    {
+      key: "overview",
+      kind: "view",
+      viewId: "overview",
+      title: "总览",
+      navLabel: "总览",
+      group: "面板视图 · 总览",
+      desc: "记忆库规模、范围分布与联动状态的整体快照",
+      aliases: ["总览", "概览", "首页", "状态总览", "记忆终端", "记忆库总览", "Overview", "overview"],
+      priority: -4,
+    },
+    {
+      key: "navigate",
+      kind: "view",
+      viewId: "navigate",
+      title: "记忆导航",
+      navLabel: "记忆导航",
+      group: "面板视图 · 记忆库",
+      desc: "按记忆归属进入：私聊、群聊、用户档案、Bot 个人、核心记忆与外部接口",
+      aliases: ["记忆导航", "记忆库", "按范围浏览", "私聊记忆", "群聊记忆", "用户档案", "Library", "Navigate", "navigate"],
+      priority: -4,
+    },
+    {
+      key: "inspect",
+      kind: "view",
+      viewId: "inspect",
+      title: "记忆检视",
+      navLabel: "记忆检视",
+      group: "面板视图 · 记忆库",
+      desc: "按范围、类型、可见性和生命周期筛选，逐条核对 46 项记忆参数",
+      aliases: ["记忆检视", "记忆库", "记忆列表", "记忆明细", "编辑记忆", "检索记忆", "Library", "Inspect", "inspect"],
+      priority: -4,
+    },
+    {
+      key: "core",
+      kind: "view",
+      viewId: "core",
+      title: "核心记忆",
+      navLabel: "核心记忆",
+      group: "面板视图 · 记忆库",
+      desc: "始终参与注入的稳定事实、规则与边界，按作用域与优先级排序",
+      aliases: ["核心记忆", "记忆库", "常驻记忆", "核心规则", "稳定事实", "边界偏好", "Core", "core", "core_memory"],
+      priority: -4,
+    },
+    {
+      key: "botlife",
+      kind: "view",
+      viewId: "botlife",
+      title: "Bot 日程与相册",
+      navLabel: "Bot 日程与相册",
+      group: "面板视图 · 记忆库",
+      desc: "Bot 自己的一天：日程安排、每日状态、相册、主观记忆与细化片段",
+      aliases: ["Bot日程与相册", "日程与相册", "日程相册", "Bot日程", "个人相册", "每日状态", "主观记忆", "记忆库", "Bot Self", "botlife"],
+      priority: -4,
+    },
+    {
+      key: "microscope",
+      kind: "view",
+      viewId: "microscope",
+      title: "记忆显微镜",
+      navLabel: "记忆显微镜",
+      group: "面板视图 · 洞察",
+      desc: "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉",
+      aliases: ["记忆显微镜", "召回显微镜", "显微镜", "召回测试", "模拟召回", "洞察", "Microscope", "microscope"],
+      priority: -4,
+    },
+    {
+      key: "synergy",
+      kind: "view",
+      viewId: "synergy",
+      title: "互动协同",
+      navLabel: "互动协同",
+      group: "面板视图 · 洞察",
+      desc: "表达权威归属、记忆触动趋势与情绪连续性 —— 只读，由陪伴插件主导",
+      aliases: ["互动协同", "记忆触动", "情绪连续性", "表达权威", "协同趋势", "洞察", "Synergy", "synergy"],
+      priority: -4,
+    },
+    {
+      key: "companion",
+      kind: "view",
+      viewId: "companion",
+      title: "陪伴插件联动",
+      navLabel: "陪伴插件",
+      group: "面板视图 · 联动",
+      desc: "主动陪伴插件的桥接状态、能力开关与个人记忆产出",
+      aliases: ["陪伴插件联动", "陪伴插件", "联动状态", "桥接状态", "我会永远陪着你", "能力开关", "联动", "Companion", "companion"],
+      priority: -4,
+    },
+    {
+      key: "external",
+      kind: "view",
+      viewId: "external",
+      title: "外部接口记忆",
+      navLabel: "外部接口",
+      group: "面板视图 · 联动",
+      desc: "由其他插件经 bridge 写入的记忆，按来源插件归类并可单独检索",
+      aliases: ["外部接口记忆", "外部接口", "外部记忆", "其他插件记忆", "桥接写入", "联动", "External", "external"],
+      priority: -4,
+    },
+    {
+      key: "chatimport",
+      kind: "view",
+      viewId: "chatimport",
+      title: "历史聊天导入",
+      navLabel: "历史聊天",
+      group: "面板视图 · 导入",
+      desc: "从当前 QQ 连接读取时段记录，或导入已有聊天文件，确认身份后再生成记忆",
+      aliases: ["历史聊天导入", "历史聊天", "聊天记录导入", "QQ历史导入", "QQ导入", "文件导入", "导入", "Chat", "chatimport"],
+      priority: -4,
+    },
+    {
+      key: "migrate",
+      kind: "view",
+      viewId: "migrate",
+      title: "维护与迁移",
+      navLabel: "维护与迁移",
+      group: "面板视图 · 导入",
+      desc: "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
+      aliases: ["维护与迁移", "数据库体检", "一键瘦身", "功能预设", "运维诊断", "可移植数据", "旧库迁移", "导入", "Maintenance", "migrate"],
+      priority: -4,
+    },
+    {
+      key: "queue",
+      kind: "view",
+      viewId: "queue",
+      title: "排队处理",
+      navLabel: "排队处理",
+      group: "面板视图 · 导入",
+      desc: "排队等待整理的批次，只读；具体等待原因见整理进度，总结失败的会进入「待修复」",
+      aliases: ["排队处理", "总结队列", "待整理批次", "等待队列", "整理进度", "导入", "Queue", "Pending", "queue"],
+      priority: -4,
+    },
+    {
+      key: "quarantine",
+      kind: "view",
+      viewId: "quarantine",
+      title: "待修复批次",
+      navLabel: "待修复批次",
+      group: "面板视图 · 导入",
+      desc: "被隔离的总结批次：原文事件已冻结，需人工复核后重新排队或放弃",
+      aliases: ["待修复批次", "待修复", "隔离批次", "小黑屋", "总结失败", "导入", "Quarantine", "quarantine"],
+      priority: -4,
+    },
+    {
+      key: "processed",
+      kind: "view",
+      viewId: "processed",
+      title: "已处理批次",
+      navLabel: "已处理批次",
+      group: "面板视图 · 导入",
+      desc: "已经总结完的批次：产出记忆或确认没有新增，只读",
+      aliases: ["已处理批次", "已处理", "历史批次", "已完成批次", "总结历史", "导入", "Processed", "processed"],
+      priority: -4,
+    },
+    {
+      key: "config",
+      kind: "view",
+      viewId: "config",
+      title: "模块配置",
+      navLabel: "模块配置",
+      group: "面板视图 · 设置",
+      desc: "按模块调整检索、注入、编排与维护策略，保存后立即写入插件配置",
+      aliases: ["模块配置", "全部配置", "插件配置", "参数设置", "设置", "Config", "config"],
+      priority: -4,
+    },
+    {
+      key: "performance",
+      kind: "view",
+      viewId: "performance",
+      title: "性能调优",
+      navLabel: "性能调优",
+      group: "面板视图 · 设置",
+      desc: "按机器配置选择 5 档统一性能策略，也可展开微调数据库与检索底层参数",
+      aliases: ["性能调优", "性能档位", "5档一键配置", "防爆内存", "设置", "Performance", "performance"],
+      priority: -4,
+    },
+    {
+      key: "acl",
+      kind: "view",
+      viewId: "acl",
+      title: "权限拓扑",
+      navLabel: "权限拓扑",
+      group: "面板视图 · 设置",
+      desc: "谁可以读到哪个窗口的记忆 —— 授权矩阵、单个窗口策略与全局范围开关",
+      aliases: ["权限拓扑", "授权矩阵", "跨窗口权限", "窗口策略", "范围开关", "设置", "ACL", "acl"],
+      priority: -4,
+    },
+
+    // ---------- 高价值快捷操作与功能入口 ----------
+    {
+      key: "performance.tuning",
+      kind: "action",
+      viewId: "performance",
+      focusTarget: "",
+      title: "性能调优（5 档一键配置）",
+      group: "快捷入口 · 设置",
+      desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
+      aliases: [
+        "性能调优",
+        "性能档位",
+        "省资源",
+        "均衡推荐",
+        "高性能",
+        "慢盘兼容",
+        "稳妥兼容",
+        "智能自动",
+        "低配机",
+        "机械硬盘",
+        "NAS",
+        "卡顿",
+        "OOM",
+        "防爆内存",
+        "performance",
+        "eco",
+        "balanced",
+        "turbo",
+        "compat",
+        "auto",
+      ],
+      priority: 24,
+    },
+    {
+      key: "performance.tier.auto",
+      kind: "action",
+      viewId: "performance",
+      focusTarget: "tier:auto",
+      title: "性能档位 · 智能自动（默认推荐）",
+      group: "性能调优",
+      desc: "自动探测物理内存与容器 cgroup 内存上限，自动选择最稳妥档位并开启防爆限幅。",
+      aliases: ["智能自动", "自动档", "自动识别", "容器内存", "cgroup", "auto"],
+      priority: 10,
+    },
+    {
+      key: "performance.tier.eco",
+      kind: "action",
+      viewId: "performance",
+      focusTarget: "tier:eco",
+      title: "性能档位 · 省资源（1–2G 低配云服 / 容器）",
+      group: "性能调优",
+      desc: "向量半精度省 75% 空间、关闭 mmap 与启动预热、缩小页缓存与并发读连接池，防止低配机器 OOM。",
+      aliases: ["省资源", "低配机", "低内存", "省内存", "1G", "2G", "容器", "Docker", "eco", "OOM"],
+      priority: 10,
+    },
+    {
+      key: "performance.tier.balanced",
+      kind: "action",
+      viewId: "performance",
+      focusTarget: "tier:balanced",
+      title: "性能档位 · 均衡推荐（4–8G 日常主机）",
+      group: "性能调优",
+      desc: "标准精度无损召回，32MB 页缓存 + 256MB mmap + 3–6 路并发读池，速度与内存兼顾。",
+      aliases: ["均衡推荐", "均衡", "常规", "4G", "8G", "balanced"],
+      priority: 10,
+    },
+    {
+      key: "performance.tier.turbo",
+      kind: "action",
+      viewId: "performance",
+      focusTarget: "tier:turbo",
+      title: "性能档位 · 高性能（16G+ 桌面机 / 大记忆库）",
+      group: "性能调优",
+      desc: "64MB 页缓存 + 最高 1GB 内存映射 + 6–12 路并行读连接池，海量记忆与多群高并发依然丝滑。",
+      aliases: ["高性能", "狂暴", "大内存", "16G", "32G", "大库", "多群", "turbo"],
+      priority: 10,
+    },
+    {
+      key: "performance.tier.compat",
+      kind: "action",
+      viewId: "performance",
+      focusTarget: "tier:compat",
+      title: "性能档位 · 慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
+      group: "性能调优",
+      desc: "关闭 mmap、开启 FULL 严格落盘保护，并将回复前记忆等待上限放宽至 5 秒减少偶发超时。",
+      aliases: ["慢盘", "慢盘兼容", "稳妥兼容", "机械硬盘", "HDD", "NAS", "弱网", "防断电", "卡顿", "compat"],
+      priority: 10,
+    },
+    {
+      key: "maintenance.db_optimize",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "dbHealthCard",
+      title: "数据库体检与一键瘦身",
+      group: "快捷入口 · 维护与迁移",
+      desc: "查看主库 / WAL / 副库体积、可回收空闲页与向量精度分布；支持一键常规无损瘦身与深度整理压缩（全量 VACUUM）。",
+      aliases: [
+        "数据库体检",
+        "一键瘦身",
+        "数据库瘦身",
+        "瘦身",
+        "体检",
+        "压缩",
+        "深度压缩",
+        "深度整理压缩",
+        "释放空间",
+        "空闲页",
+        "VACUUM",
+        "vacuum",
+        "freelist",
+        "db_health",
+        "db_optimize",
+        "省空间",
+        "转码",
+      ],
+      priority: 24,
+    },
+    {
+      key: "migrate.export",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "portableExportBtn",
+      title: "导出可移植记忆数据（JSONL）",
+      group: "快捷入口 · 维护与迁移",
+      desc: "一键导出记忆、身份、关系、时间线与 ACL 为 UTF-8 JSONL 备份文件。",
+      aliases: ["导出", "导出记忆", "备份记忆", "jsonl", "可移植数据", "export"],
+      priority: 14,
+    },
+    {
+      key: "migrate.import",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "portablePath",
+      title: "导入 JSONL 记忆数据",
+      group: "快捷入口 · 维护与迁移",
+      desc: "预览并导入允许目录内的可移植 JSONL 备份文件。",
+      aliases: ["导入", "导入记忆", "导入jsonl", "恢复备份", "import"],
+      priority: 12,
+    },
+    {
+      key: "migrate.livingmemory",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "lmPath",
+      title: "LivingMemory 旧库预览与迁移",
+      group: "快捷入口 · 维护与迁移",
+      desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
+      aliases: ["livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"],
+      priority: 14,
+    },
+    {
+      key: "migrate.maintenance",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "maintenanceBtn",
+      title: "手动运行维护检查",
+      group: "快捷入口 · 维护与迁移",
+      desc: "修复索引、刷新统计并整理数据库状态。",
+      aliases: ["运行维护", "维护检查", "修复索引", "手动维护"],
+      priority: 10,
+    },
+    {
+      key: "migrate.audit",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "auditPreviewBtn",
+      title: "可回滚记忆审计（预览 / 应用 / 回滚）",
+      group: "快捷入口 · 维护与迁移",
+      desc: "生成证据约束的审计预览，确认后应用，已应用批次支持随时回滚。",
+      aliases: ["记忆审计", "审计预览", "回滚", "audit", "rollback"],
+      priority: 10,
+    },
+    {
+      key: "migrate.clear_all",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "clearAllBtn",
+      title: "清空全部记忆（先自动备份）",
+      group: "快捷入口 · 维护与迁移",
+      desc: "清空前自动备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
+      aliases: ["清空记忆", "清空全部记忆", "重置记忆", "删库", "clear_all"],
+      priority: 8,
+    },
+    {
+      key: "acl.matrix",
+      kind: "action",
+      viewId: "acl",
+      focusTarget: "aclQuery",
+      title: "跨窗口授权矩阵与单窗口策略",
+      group: "快捷入口 · 权限拓扑",
+      desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",
+      aliases: ["授权矩阵", "权限拓扑", "跨窗口权限", "窗口策略", "隔离", "acl"],
+      priority: 12,
+    },
+    {
+      key: "acl.scope",
+      kind: "action",
+      viewId: "acl",
+      focusTarget: "aclScopeSave",
+      title: "私聊 / 群聊范围快捷开关",
+      group: "快捷入口 · 权限拓扑",
+      desc: "集中开关私聊与群聊的捕获、召回及参与拓扑能力，关闭不删除已有记忆。",
+      aliases: ["范围开关", "私聊开关", "群聊开关", "范围控制", "scope_control"],
+      priority: 10,
+    },
+    {
+      key: "chatimport.start",
+      kind: "action",
+      viewId: "chatimport",
+      focusTarget: "",
+      title: "历史聊天记录导入（QQ / 文件）",
+      group: "快捷入口 · 导入",
+      desc: "从 QQ 历史记录或本地聊天记录文件导入并自动整理为长期记忆。",
+      aliases: ["qq导入", "导入聊天", "聊天记录", "文件导入", "chatimport"],
+      priority: 10,
+    },
+    {
+      key: "microscope.test",
+      kind: "action",
+      viewId: "microscope",
+      focusTarget: "",
+      title: "召回显微镜（召回测试）",
+      group: "快捷入口 · 洞察",
+      desc: "输入模拟问句，实时查看各通道召回打分、精排结果与最终注入上下文。",
+      aliases: ["召回测试", "召回显微镜", "显微镜", "调试召回", "microscope"],
+      priority: 10,
+    },
+    {
+      key: "core.manage",
+      kind: "action",
+      viewId: "core",
+      focusTarget: "",
+      title: "核心记忆（新建 / 提炼）",
+      group: "快捷入口 · 记忆库",
+      desc: "新建、编辑或一键提炼常驻核心记忆块（规则、边界、偏好与稳定事实）。",
+      aliases: ["新建核心记忆", "提炼核心记忆", "常驻记忆", "core_memory"],
+      priority: 10,
+    },
+    {
+      key: "people.panel",
+      kind: "page",
+      href: "./people.html",
+      viewId: "",
+      focusTarget: "",
+      title: "她记得的人（人物面板）",
+      group: "快捷入口 · 页面",
+      desc: "返回默认人物首页，浏览每位联系人分量、称呼、关系与刻骨记忆。",
+      aliases: ["她记得的人", "人物面板", "返回首页", "人物页", "people"],
+      priority: -2,
+    },
+  ];
+
+  const dynamicPanelEntryMap = new Map();
+  let panelSearchRegistryVersion = 0;
+  let lastExternalEntriesSig = "";
+
+  function syncExternalPanelSearchEntries() {
+    try {
+      if (!globalRoot || typeof globalRoot !== "object") return;
+      if (Array.isArray(globalRoot.__MC_PANEL_SEARCH_QUEUE__) && globalRoot.__MC_PANEL_SEARCH_QUEUE__.length) {
+        const pending = globalRoot.__MC_PANEL_SEARCH_QUEUE__.splice(0);
+        registerPanelSearchEntries(pending);
+      }
+      if (Array.isArray(globalRoot.__MC_PANEL_SEARCH_ENTRIES__) && globalRoot.__MC_PANEL_SEARCH_ENTRIES__.length) {
+        const arr = globalRoot.__MC_PANEL_SEARCH_ENTRIES__;
+        const sig = arr
+          .map((e) => (e && typeof e === "object" ? String(e.key || e.viewId || e.view || e.title || "") + "|" + String(e.href || "") : ""))
+          .join(";;");
+        if (sig !== lastExternalEntriesSig) {
+          lastExternalEntriesSig = sig;
+          registerPanelSearchEntries(arr);
+        }
+      }
+    } catch (error) { /* 忽略非浏览器环境 */ }
+  }
+
+  function toStringList(value) {
+    if (!value) return [];
+    if (Array.isArray(value)) {
+      const out = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const s = String(value[i] ?? "").trim();
+        if (s) out.push(s);
+      }
+      return out;
+    }
+    if (typeof value === "string") {
+      return value
+        .split(/[\n,，/]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return [];
+  }
+
+  function mergeUniqueStrings(base, extra) {
+    const out = [];
+    const seen = new Set();
+    const lists = [base, extra];
+    for (let l = 0; l < lists.length; l += 1) {
+      const arr = lists[l];
+      if (!Array.isArray(arr)) continue;
+      for (let i = 0; i < arr.length; i += 1) {
+        const s = String(arr[i] ?? "").trim();
+        if (!s) continue;
+        const low = s.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  function panelEntryDedupeKey(entry) {
+    if (entry.kind === "view" && entry.viewId) return "view:" + entry.viewId;
+    return (entry.kind || "action") + ":" + (entry.key || entry.viewId || entry.title);
+  }
+
+  function normalizePanelSearchEntry(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const rawKind = String(raw.kind || "").trim().toLowerCase();
+    const viewId = String(raw.viewId || raw.view || raw.view_id || (rawKind === "view" ? raw.id : "") || "").trim();
+    const focusTarget = String(raw.focusTarget || raw.focus || raw.focus_target || raw.target || "").trim();
+    const href = String(raw.href || raw.url || "").trim();
+    const kind = rawKind || (href && !viewId ? "page" : focusTarget ? "action" : viewId ? "view" : "action");
+    const title = String(raw.title || raw.label || raw.navLabel || raw.name || viewId || raw.key || raw.id || "").trim();
+    if (!title) return null;
+    const key =
+      String(raw.key || raw.id || "").trim() ||
+      (kind === "view" && viewId ? viewId : viewId ? viewId + (focusTarget ? "." + focusTarget : "") : title);
+    const navLabel = String(raw.navLabel || raw.nav_label || "").trim();
+    const group =
+      String(raw.group || "").trim() ||
+      (kind === "view" ? "面板视图" : kind === "page" ? "快捷入口 · 页面" : "快捷入口");
+    const desc = String(raw.desc || raw.description || raw.hint || raw.subtitle || "").trim();
+    const eyebrow = String(raw.eyebrow || "").trim();
+    const aliases = mergeUniqueStrings(
+      toStringList(raw.aliases),
+      toStringList(raw.keywords)
+        .concat(toStringList(raw.tags))
+        .concat(toStringList(raw.pinyin))
+        .concat([navLabel, eyebrow, viewId].filter(Boolean))
+    );
+    const priority = Number.isFinite(Number(raw.priority)) ? Number(raw.priority) : kind === "view" ? -2 : 10;
+    const queryParams =
+      raw.queryParams && typeof raw.queryParams === "object"
+        ? Object.assign({}, raw.queryParams)
+        : raw.viewOptions && typeof raw.viewOptions === "object"
+        ? Object.assign({}, raw.viewOptions)
+        : null;
+    return {
+      key,
+      kind,
+      viewId,
+      focusTarget,
+      href,
+      title,
+      navLabel,
+      group,
+      desc,
+      aliases,
+      priority,
+      queryParams,
+    };
+  }
+
+  function clonePanelSearchEntry(entry) {
+    return {
+      key: entry.key,
+      kind: entry.kind,
+      viewId: entry.viewId || "",
+      focusTarget: entry.focusTarget || "",
+      href: entry.href || "",
+      title: entry.title,
+      navLabel: entry.navLabel || "",
+      group: entry.group,
+      desc: entry.desc || "",
+      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
+      priority: entry.priority,
+      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
+    };
+  }
+
+  function mergePanelSearchEntry(existing, incoming) {
+    return {
+      key: incoming.key || existing.key,
+      kind: incoming.kind || existing.kind,
+      viewId: incoming.viewId || existing.viewId || "",
+      focusTarget: incoming.focusTarget !== "" ? incoming.focusTarget : existing.focusTarget || "",
+      href: incoming.href || existing.href || "",
+      title: incoming.title || existing.title,
+      navLabel: incoming.navLabel || existing.navLabel || "",
+      group: incoming.group || existing.group,
+      desc: incoming.desc || existing.desc || "",
+      aliases: mergeUniqueStrings(existing.aliases, incoming.aliases),
+      priority: Number.isFinite(incoming.priority) ? incoming.priority : existing.priority,
+      queryParams: incoming.queryParams
+        ? Object.assign({}, existing.queryParams || {}, incoming.queryParams)
+        : existing.queryParams
+        ? Object.assign({}, existing.queryParams)
+        : null,
+    };
+  }
+
+  function registerPanelSearchEntries(entries) {
+    const list = Array.isArray(entries) ? entries : entries ? [entries] : [];
+    let changed = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const normalized = normalizePanelSearchEntry(list[i]);
+      if (!normalized) continue;
+      const dedupeKey = panelEntryDedupeKey(normalized);
+      if (dynamicPanelEntryMap.has(dedupeKey)) {
+        dynamicPanelEntryMap.set(dedupeKey, mergePanelSearchEntry(dynamicPanelEntryMap.get(dedupeKey), normalized));
+      } else {
+        dynamicPanelEntryMap.set(dedupeKey, normalized);
+      }
+      changed += 1;
+    }
+    if (changed > 0) {
+      panelSearchRegistryVersion += 1;
+      try {
+        if (globalRoot && typeof globalRoot.dispatchEvent === "function" && typeof CustomEvent === "function") {
+          globalRoot.dispatchEvent(
+            new CustomEvent("mc:search-registry-updated", { detail: { version: panelSearchRegistryVersion } })
+          );
+        }
+      } catch (error) { /* 忽略非浏览器环境 */ }
+    }
+    return panelSearchRegistryVersion;
+  }
+
+  function clearDynamicPanelSearchEntries() {
+    lastExternalEntriesSig = "";
+    if (dynamicPanelEntryMap.size > 0) {
+      dynamicPanelEntryMap.clear();
+      panelSearchRegistryVersion += 1;
+    }
+    return panelSearchRegistryVersion;
+  }
+
+  function getPanelSearchRegistryVersion() {
+    syncExternalPanelSearchEntries();
+    return panelSearchRegistryVersion;
+  }
+
+  function getPanelSearchEntries(options) {
+    syncExternalPanelSearchEntries();
+    const opts = options && typeof options === "object" ? options : {};
+    const excludeKeys = new Set(toStringList(opts.excludeKeys).concat(opts.excludeKey ? [String(opts.excludeKey)] : []));
+    const allowedKinds = Array.isArray(opts.kinds) && opts.kinds.length ? new Set(opts.kinds) : null;
+    const merged = new Map();
+
+    for (let i = 0; i < PANEL_NAV_ENTRIES.length; i += 1) {
+      const normalized = normalizePanelSearchEntry(PANEL_NAV_ENTRIES[i]);
+      if (!normalized) continue;
+      merged.set(panelEntryDedupeKey(normalized), normalized);
+    }
+    dynamicPanelEntryMap.forEach((entry, dedupeKey) => {
+      if (merged.has(dedupeKey)) {
+        merged.set(dedupeKey, mergePanelSearchEntry(merged.get(dedupeKey), entry));
+      } else {
+        merged.set(dedupeKey, entry);
+      }
+    });
+
+    const out = [];
+    merged.forEach((entry) => {
+      if (excludeKeys.has(entry.key)) return;
+      if (allowedKinds && !allowedKinds.has(entry.kind)) return;
+      out.push(clonePanelSearchEntry(entry));
+    });
+    return out;
+  }
+
+  // 若扩展视图脚本在 search-engine.js 之前推入了待注册队列或全局条目表，立即消费
+  syncExternalPanelSearchEntries();
+
   return {
     DEFAULT_SYNONYMS,
+    PANEL_NAV_ENTRIES,
+    PANEL_PERF_PARAM_ALIASES,
+    registerPanelSearchEntries,
+    getPanelSearchEntries,
+    getPanelSearchRegistryVersion,
+    clearDynamicPanelSearchEntries,
     escapeHtml,
     normalize,
     compactText,

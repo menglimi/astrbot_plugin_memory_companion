@@ -99,24 +99,29 @@ function pageHref(targetPath) {
   return `${base}${searchText}${hash}`;
 }
 
-function consoleTargetHref(extraParams) {
+function consoleTargetHref(extraParams, options) {
   const baseHref = pageHref("./legacy.html");
   const extra = extraParams && typeof extraParams === "object" ? extraParams : {};
+  const opts = options && typeof options === "object" ? options : {};
+  const rawHash = String(opts.hash || "").trim().replace(/^#/, "");
+  const hashSuffix = rawHash ? `#${encodeURIComponent(rawHash)}` : "";
   const keys = Object.keys(extra).filter((k) => extra[k] !== "" && extra[k] != null);
-  if (!keys.length) return baseHref;
-  const qIdx = baseHref.indexOf("?");
-  const base = qIdx >= 0 ? baseHref.slice(0, qIdx) : baseHref;
-  const existingSearch = qIdx >= 0 ? baseHref.slice(qIdx) : "";
+  const hashIdx = baseHref.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? baseHref.slice(0, hashIdx) : baseHref;
+  if (!keys.length) return `${withoutHash}${hashSuffix}`;
+  const qIdx = withoutHash.indexOf("?");
+  const base = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const existingSearch = qIdx >= 0 ? withoutHash.slice(qIdx) : "";
   try {
     if (typeof URLSearchParams === "function") {
       const params = new URLSearchParams(existingSearch);
       keys.forEach((k) => params.set(k, String(extra[k])));
       const serialized = params.toString();
-      return `${base}${serialized ? `?${serialized}` : ""}`;
+      return `${base}${serialized ? `?${serialized}` : ""}${hashSuffix}`;
     }
   } catch (_) {}
   const pairs = keys.map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(extra[k]))}`);
-  return `${base}${existingSearch ? `${existingSearch}&` : "?"}${pairs.join("&")}`;
+  return `${base}${existingSearch ? `${existingSearch}&` : "?"}${pairs.join("&")}${hashSuffix}`;
 }
 
 function syncConsoleLinks() {
@@ -992,21 +997,6 @@ const PEOPLE_MODULE_LABELS = {
   identity: "跨平台身份",
 };
 
-const PEOPLE_PERF_PARAM_ALIASES = {
-  "performance.sqlite_cache_size_mb": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"],
-  "performance.sqlite_mmap_size_mb": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿"],
-  "performance.sqlite_read_pool_size": ["连接池", "读连接池", "并发读", "read_pool", "多群卡顿"],
-  "performance.sqlite_synchronous": ["落盘", "同步策略", "synchronous", "机械硬盘", "防断电", "写盘"],
-  "retrieval_advanced.vector_precision": ["向量精度", "半精度", "float16", "float32", "省内存", "瘦身"],
-  "retrieval_advanced.vector_snapshot_cache_mb": ["向量缓存", "快照缓存", "vector_snapshot_cache_mb", "省内存", "大内存"],
-  "retrieval_advanced.startup_vector_warmup_enabled": ["启动预热", "向量预热", "冷启动", "开机卡顿"],
-  "retrieval_advanced.embedding_background_concurrency": ["向量并发", "补索引并发", "限流"],
-  "memory_injection.hook_request_budget_seconds": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆"],
-  "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
-  "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
-  "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
-};
-
 const PEOPLE_QUICK_CHIPS = [
   "性能调优",
   "一键瘦身",
@@ -1020,178 +1010,29 @@ const PEOPLE_QUICK_CHIPS = [
   "旧版记忆迁移",
 ];
 
-const PEOPLE_STATIC_SHORTCUTS = [
-  {
-    key: "performance.tuning",
-    viewId: "performance",
-    focusTarget: "",
-    title: "性能调优（5 档一键配置）",
-    group: "快捷入口 · 设置",
-    desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
-    aliases: ["性能调优", "性能档位", "省资源", "均衡推荐", "高性能", "慢盘兼容", "智能自动", "低配机", "机械硬盘", "NAS", "卡顿", "OOM", "performance"],
-    priority: 24,
-  },
-  {
-    key: "performance.tier.auto",
-    viewId: "performance",
-    focusTarget: "tier:auto",
-    title: "性能档位 · 智能自动（默认推荐）",
-    group: "性能调优",
-    desc: "自动探测物理内存与容器 cgroup 内存上限，自动选择最稳妥档位并开启防爆限幅。",
-    aliases: ["智能自动", "自动档", "自动识别", "容器内存", "cgroup", "auto"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.eco",
-    viewId: "performance",
-    focusTarget: "tier:eco",
-    title: "性能档位 · 省资源（1–2G 低配云服 / 容器）",
-    group: "性能调优",
-    desc: "向量半精度省 75% 空间、关闭 mmap 与启动预热、缩小页缓存与并发读连接池，防止低配机器 OOM。",
-    aliases: ["省资源", "低配机", "低内存", "省内存", "容器", "Docker", "eco", "OOM"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.balanced",
-    viewId: "performance",
-    focusTarget: "tier:balanced",
-    title: "性能档位 · 均衡推荐（4–8G 日常主机）",
-    group: "性能调优",
-    desc: "标准精度无损召回，32MB 页缓存 + 256MB mmap + 3–6 路并发读池，速度与内存兼顾。",
-    aliases: ["均衡推荐", "均衡", "常规", "balanced"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.turbo",
-    viewId: "performance",
-    focusTarget: "tier:turbo",
-    title: "性能档位 · 高性能（16G+ 桌面机 / 大记忆库）",
-    group: "性能调优",
-    desc: "64MB 页缓存 + 最高 1GB 内存映射 + 6–12 路并行读连接池，海量记忆与多群高并发依然丝滑。",
-    aliases: ["高性能", "大内存", "大库", "多群", "turbo"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.compat",
-    viewId: "performance",
-    focusTarget: "tier:compat",
-    title: "性能档位 · 慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
-    group: "性能调优",
-    desc: "关闭 mmap、开启 FULL 严格落盘保护，并将回复前记忆等待上限放宽至 5 秒减少偶发超时。",
-    aliases: ["慢盘", "慢盘兼容", "稳妥兼容", "机械硬盘", "HDD", "NAS", "弱网", "防断电", "compat"],
-    priority: 10,
-  },
-  {
-    key: "maintenance.db_optimize",
-    viewId: "migrate",
-    focusTarget: "dbHealthCard",
-    title: "数据库体检与一键瘦身",
-    group: "快捷入口 · 维护与迁移",
-    desc: "查看主库 / WAL / 副库体积、可回收空闲页与向量精度分布；支持一键常规无损瘦身与深度整理压缩（全量 VACUUM）。",
-    aliases: ["数据库体检", "一键瘦身", "数据库瘦身", "瘦身", "体检", "压缩", "深度压缩", "释放空间", "空闲页", "VACUUM", "freelist", "db_health", "db_optimize"],
-    priority: 24,
-  },
-  {
-    key: "migrate.export",
-    viewId: "migrate",
-    focusTarget: "portableExportBtn",
-    title: "导出可移植记忆数据（JSONL）",
-    group: "快捷入口 · 维护与迁移",
-    desc: "一键导出记忆、身份、关系、时间线与 ACL 为 UTF-8 JSONL 备份文件。",
-    aliases: ["导出", "导出记忆", "备份记忆", "jsonl", "可移植数据", "export"],
-    priority: 14,
-  },
-  {
-    key: "migrate.import",
-    viewId: "migrate",
-    focusTarget: "portablePath",
-    title: "导入 JSONL 记忆数据",
-    group: "快捷入口 · 维护与迁移",
-    desc: "预览并导入允许目录内的可移植 JSONL 备份文件。",
-    aliases: ["导入", "导入记忆", "导入jsonl", "恢复备份", "import"],
-    priority: 12,
-  },
-  {
-    key: "migrate.livingmemory",
-    viewId: "migrate",
-    focusTarget: "lmPath",
-    title: "LivingMemory 旧库预览与迁移",
-    group: "快捷入口 · 维护与迁移",
-    desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
-    aliases: ["livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"],
-    priority: 14,
-  },
-  {
-    key: "migrate.maintenance",
-    viewId: "migrate",
-    focusTarget: "maintenanceBtn",
-    title: "手动运行维护检查",
-    group: "快捷入口 · 维护与迁移",
-    desc: "修复索引、刷新统计并整理数据库状态。",
-    aliases: ["运行维护", "维护检查", "修复索引", "手动维护"],
-    priority: 10,
-  },
-  {
-    key: "migrate.audit",
-    viewId: "migrate",
-    focusTarget: "auditPreviewBtn",
-    title: "可回滚记忆审计（预览 / 应用 / 回滚）",
-    group: "快捷入口 · 维护与迁移",
-    desc: "生成证据约束的审计预览，确认后应用，已应用批次支持随时回滚。",
-    aliases: ["记忆审计", "审计预览", "回滚", "audit", "rollback"],
-    priority: 10,
-  },
-  {
-    key: "migrate.clear_all",
-    viewId: "migrate",
-    focusTarget: "clearAllBtn",
-    title: "清空全部记忆（先自动备份）",
-    group: "快捷入口 · 维护与迁移",
-    desc: "清空前自动备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
-    aliases: ["清空记忆", "清空全部记忆", "重置记忆", "删库", "clear_all"],
-    priority: 8,
-  },
-  {
-    key: "acl.matrix",
-    viewId: "acl",
-    focusTarget: "aclQuery",
-    title: "跨窗口授权矩阵与单窗口策略",
-    group: "快捷入口 · 权限拓扑",
-    desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",
-    aliases: ["授权矩阵", "权限拓扑", "跨窗口权限", "窗口策略", "隔离", "acl"],
-    priority: 12,
-  },
-  {
-    key: "acl.scope",
-    viewId: "acl",
-    focusTarget: "aclScopeSave",
-    title: "私聊 / 群聊范围快捷开关",
-    group: "快捷入口 · 权限拓扑",
-    desc: "集中开关私聊与群聊的捕获、召回及参与拓扑能力，关闭不删除已有记忆。",
-    aliases: ["范围开关", "私聊开关", "群聊开关", "范围控制", "scope_control"],
-    priority: 10,
-  },
-];
+function getPeoplePerfParamAliases() {
+  const engine = getSearchEngine();
+  return (engine && engine.PANEL_PERF_PARAM_ALIASES) || {};
+}
 
-const PEOPLE_CONSOLE_VIEWS = [
-  { viewId: "overview", title: "总览", group: "面板视图 · 总览", desc: "记忆库、范围与联动的整体状态" },
-  { viewId: "navigate", title: "记忆导航", group: "面板视图 · 记忆库", desc: "按范围与对象快速定位记忆" },
-  { viewId: "inspect", title: "记忆检视", group: "面板视图 · 记忆库", desc: "筛选、查看与编辑每条记忆原文与证据" },
-  { viewId: "core", title: "核心记忆", group: "面板视图 · 记忆库", desc: "新建、编辑与提炼常驻核心记忆块" },
-  { viewId: "botlife", title: "Bot 日程与相册", group: "面板视图 · 记忆库", desc: "查看她的日程片段与个人相册" },
-  { viewId: "microscope", title: "记忆显微镜", group: "面板视图 · 洞察", desc: "输入问句测试记忆召回排序与命中细节" },
-  { viewId: "synergy", title: "互动协同", group: "面板视图 · 洞察", desc: "查看各模块之间的记忆协同状态" },
-  { viewId: "companion", title: "陪伴插件联动", group: "面板视图 · 联动", desc: "查看与「我会永远陪着你」的桥接联动状态" },
-  { viewId: "external", title: "外部接口记忆", group: "面板视图 · 联动", desc: "浏览其他插件写入的外部记忆记录" },
-  { viewId: "chatimport", title: "历史聊天导入", group: "面板视图 · 导入", desc: "从 QQ 历史记录或聊天文件整理导入长期记忆" },
-  { viewId: "migrate", title: "维护与迁移", group: "面板视图 · 导入", desc: "数据库体检瘦身、功能预设、导入导出与 LivingMemory 迁移" },
-  { viewId: "queue", title: "总结队列", group: "面板视图 · 导入", desc: "查看待整理的对话摘要批次队列" },
-  { viewId: "quarantine", title: "待修复批次", group: "面板视图 · 导入", desc: "复核被隔离或待审核的记忆批次" },
-  { viewId: "processed", title: "已处理批次", group: "面板视图 · 导入", desc: "回看历史已完成的记忆总结批次" },
-  { viewId: "config", title: "模块配置", group: "面板视图 · 设置", desc: "按模块调整全部插件配置项，保存后立即生效" },
-  { viewId: "performance", title: "性能调优", group: "面板视图 · 设置", desc: "按机器配置选择 5 档统一性能策略，或展开微调 12 项底层参数" },
-  { viewId: "acl", title: "权限拓扑", group: "面板视图 · 设置", desc: "可视化配置跨窗口读写授权与范围开关" },
-];
+function getPeopleSharedPanelEntries() {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.getPanelSearchEntries === "function") {
+    return engine.getPanelSearchEntries();
+  }
+  if (engine && Array.isArray(engine.PANEL_NAV_ENTRIES)) {
+    return engine.PANEL_NAV_ENTRIES.slice();
+  }
+  return [];
+}
+
+function getPeopleSearchRegistryVersion() {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.getPanelSearchRegistryVersion === "function") {
+    return engine.getPanelSearchRegistryVersion();
+  }
+  return 0;
+}
 
 const configSearch = {
   open: false,
@@ -1202,6 +1043,7 @@ const configSearch = {
   schema: null,
   schemaRef: null,
   peopleRef: null,
+  registryVersion: -1,
   moduleCount: 0,
   fieldCount: 0,
   catalog: [],
@@ -1263,6 +1105,7 @@ function buildPeopleConfigCatalog(schemaData) {
   const catalog = [];
   let fieldCount = 0;
 
+  const perfAliasMap = getPeoplePerfParamAliases();
   for (let m = 0; m < moduleIds.length; m += 1) {
     const moduleId = moduleIds[m];
     const modSchema = schema[moduleId] || {};
@@ -1292,7 +1135,7 @@ function buildPeopleConfigCatalog(schemaData) {
       const fullKey = `${moduleId}.${fieldKey}`;
       const title = String(item.description || "").trim() || fieldKey;
       const hint = String(item.hint || "").trim();
-      const perfAliases = PEOPLE_PERF_PARAM_ALIASES[fullKey] || null;
+      const perfAliases = perfAliasMap[fullKey] || null;
       const aliases = [moduleId, fieldKey, fullKey];
       const opts = Array.isArray(item.options) ? item.options : Array.isArray(item.enum) ? item.enum : [];
       opts.forEach((o) => aliases.push(String(o)));
@@ -1314,39 +1157,28 @@ function buildPeopleConfigCatalog(schemaData) {
     }
   }
 
-  PEOPLE_STATIC_SHORTCUTS.forEach((sc) => {
+  // 与 legacy.html 共用 search-engine.js 单一导航/功能/动态注册表，保证两端可搜项 100% 一致
+  const sharedEntries = getPeopleSharedPanelEntries();
+  for (let s = 0; s < sharedEntries.length; s += 1) {
+    const entry = sharedEntries[s];
+    if (!entry || !entry.title) continue;
     catalog.push({
-      kind: "action",
-      viewId: sc.viewId,
-      focusTarget: sc.focusTarget || "",
+      kind: entry.kind || "action",
+      href: entry.href || "",
+      viewId: entry.viewId || "",
+      focusTarget: entry.focusTarget || "",
+      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
       moduleId: "",
-      moduleLabel: sc.group,
+      moduleLabel: entry.group,
       fieldKey: "",
-      title: sc.title,
-      group: sc.group,
-      desc: sc.desc,
-      key: sc.key,
-      aliases: sc.aliases || [],
-      priority: sc.priority || 10,
+      title: entry.title,
+      group: entry.group,
+      desc: entry.desc || "",
+      key: entry.key || entry.viewId || entry.title,
+      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
+      priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
     });
-  });
-
-  PEOPLE_CONSOLE_VIEWS.forEach((vw) => {
-    catalog.push({
-      kind: "view",
-      viewId: vw.viewId,
-      focusTarget: "",
-      moduleId: "",
-      moduleLabel: vw.group,
-      fieldKey: "",
-      title: vw.title,
-      group: vw.group,
-      desc: vw.desc,
-      key: vw.viewId,
-      aliases: [vw.group, vw.viewId],
-      priority: -4,
-    });
-  });
+  }
 
   if (Array.isArray(state.allItems) && state.allItems.length) {
     state.allItems.forEach((person) => {
@@ -1374,12 +1206,19 @@ function buildPeopleConfigCatalog(schemaData) {
 function ensurePeopleConfigIndex() {
   const schemaMarker = configSearch.schema && configSearch.schema.schema ? configSearch.schema : "__static_only__";
   const peopleMarker = state.allItems;
-  if (configSearch.schemaRef === schemaMarker && configSearch.peopleRef === peopleMarker && configSearch.index) {
+  const regVersion = getPeopleSearchRegistryVersion();
+  if (
+    configSearch.schemaRef === schemaMarker &&
+    configSearch.peopleRef === peopleMarker &&
+    configSearch.registryVersion === regVersion &&
+    configSearch.index
+  ) {
     return configSearch.index;
   }
   const built = buildPeopleConfigCatalog(configSearch.schema || { schema: {} });
   configSearch.schemaRef = schemaMarker;
   configSearch.peopleRef = peopleMarker;
+  configSearch.registryVersion = regVersion;
   configSearch.catalog = built.catalog;
   configSearch.moduleCount = built.moduleCount;
   configSearch.fieldCount = built.fieldCount;
@@ -1776,6 +1615,8 @@ function renderPeopleConfigSearchResults() {
           tags.push('<span class="cfg-search-tag">人物</span>');
         } else if (it.kind === "module") {
           tags.push(`<span class="cfg-search-tag">模块 · ${esc(it.fieldCount)} 项</span>`);
+        } else if (it.kind === "page") {
+          tags.push('<span class="cfg-search-tag">页面</span>');
         } else if (it.kind === "action") {
           tags.push('<span class="cfg-search-tag">直达</span>');
         } else if (it.kind === "view") {
@@ -1883,8 +1724,28 @@ function resolvePeopleConfigHitHref(item) {
   if (item.perfParamKey) {
     return consoleTargetHref({ view: "performance", focus: `param:${item.perfParamKey}` });
   }
+  if (item.kind === "page" && item.href) {
+    return item.href === "./people.html" ? "" : pageHref(item.href);
+  }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
-    return consoleTargetHref({ view: item.viewId, focus: item.focusTarget || "" });
+    const params = { view: item.viewId };
+    if (typeof item.href === "string" && item.href.startsWith("./legacy.html") && item.href.includes("?")) {
+      try {
+        const noHash = item.href.split("#")[0];
+        const qPart = noHash.slice(noHash.indexOf("?") + 1);
+        if (qPart && typeof URLSearchParams === "function") {
+          const parsed = new URLSearchParams(qPart);
+          parsed.forEach((v, k) => {
+            if (k && k !== "theme" && k !== "asset_token" && v !== "") params[k] = v;
+          });
+        }
+      } catch (_) {}
+    }
+    if (item.queryParams && typeof item.queryParams === "object") {
+      Object.assign(params, item.queryParams);
+    }
+    if (item.focusTarget && !params.focus) params.focus = item.focusTarget;
+    return consoleTargetHref(params, { hash: item.viewId });
   }
   if (item.moduleId) {
     return consoleTargetHref({ view: "config", module: item.moduleId, field: item.fieldKey || "" });
@@ -1898,6 +1759,13 @@ function activatePeopleConfigSearchHit(hit) {
   closePeopleConfigSearch({ restoreFocus: false, immediate: true });
   if (item.kind === "person" && item.userId) {
     openPerson(item.userId, item.platform || "", item.botId || "");
+    return;
+  }
+  if (item.kind === "page" && item.href === "./people.html") {
+    if (!drawer.hidden) closeDrawer();
+    if (search && typeof search.focus === "function") {
+      try { search.focus({ preventScroll: true }); } catch (_) { search.focus(); }
+    }
     return;
   }
   const href = resolvePeopleConfigHitHref(item);
