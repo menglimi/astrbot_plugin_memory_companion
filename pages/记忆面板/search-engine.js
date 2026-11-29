@@ -99,7 +99,9 @@
       "称呼",
       "persona_memory",
       "imprint",
-      "weight",
+      "person_weight",
+      "人物权重",
+      "人物分量",
     ],
     [
       "跨群",
@@ -273,7 +275,10 @@
       "记忆衰减",
       "自然衰减",
       "遗忘",
+      "忘记",
+      "忘掉",
       "自然遗忘",
+      "遗忘曲线",
       "先淡再忘",
       "褪色",
       "冷归档",
@@ -284,6 +289,10 @@
       "维护",
       "清理",
       "备份",
+      "导出",
+      "导入jsonl",
+      "可移植数据",
+      "export",
       "睡眠维护",
       "保留天数",
       "wal",
@@ -413,6 +422,9 @@
       "并发读连接池",
       "读连接池",
       "连接池",
+      "连库",
+      "连库数",
+      "数据库连接",
       "落盘同步",
       "同步策略",
       "sqlite_cache_size_mb",
@@ -422,6 +434,14 @@
       "cache_size",
       "mmap",
       "synchronous",
+    ],
+    [
+      "全局配置",
+      "模块配置",
+      "插件配置",
+      "设置",
+      "参数设置",
+      "config",
     ],
     [
       "数据库体检",
@@ -528,6 +548,23 @@
     return out;
   }
 
+  function makePinyinVariant(syls) {
+    const starts = new Set();
+    const ends = new Set();
+    let offset = 0;
+    for (let i = 0; i < syls.length; i += 1) {
+      starts.add(offset);
+      offset += syls[i].length;
+      ends.add(offset);
+    }
+    return {
+      text: syls.join(""),
+      syls: syls.slice(),
+      starts,
+      ends,
+    };
+  }
+
   function toPinyin(text) {
     const src = String(text ?? "");
     const primarySyls = [];
@@ -543,46 +580,64 @@
           primarySyls.push(readings[0]);
           const second = readings.length > 1 ? readings[1] : readings[0];
           altSyls.push(second);
-          if (second !== readings[0]) hasAlt = true;
-          charSpans.push({ index: i, char: ch, syl: readings[0], alt: second });
+          if (readings.length > 1) hasAlt = true;
+          charSpans.push({ index: i, char: ch, syl: readings[0], alt: second, readings });
         }
       } else if (/[a-zA-Z0-9]/.test(ch)) {
         const lower = ch.toLowerCase();
         primarySyls.push(lower);
         altSyls.push(lower);
-        charSpans.push({ index: i, char: ch, syl: lower, alt: lower });
+        charSpans.push({ index: i, char: ch, syl: lower, alt: lower, readings: [lower] });
       }
     }
 
-    const full = primarySyls.join("");
-    const initials = primarySyls.map((s) => s[0] || "").join("");
-    const fulls = full ? [full] : [];
-    const initialsList = initials ? [initials] : [];
+    const fullVariants = [];
+    const fullSeen = new Set();
+    const initialsList = [];
+    const initSeen = new Set();
+
+    const addVariant = (syls) => {
+      if (!syls.length) return;
+      const v = makePinyinVariant(syls);
+      if (v.text && !fullSeen.has(v.text)) {
+        fullSeen.add(v.text);
+        fullVariants.push(v);
+      }
+      const ini = syls.map((s) => s[0] || "").join("");
+      if (ini && !initSeen.has(ini)) {
+        initSeen.add(ini);
+        initialsList.push(ini);
+      }
+    };
+
+    addVariant(primarySyls);
 
     if (hasAlt) {
-      const altFull = altSyls.join("");
-      const altInit = altSyls.map((s) => s[0] || "").join("");
-      if (altFull && fulls.indexOf(altFull) < 0) fulls.push(altFull);
-      if (altInit && initialsList.indexOf(altInit) < 0) initialsList.push(altInit);
-      // 逐字单替换前 2 个多音字，覆盖混合短语（如「重排」+「长期」组合）
+      addVariant(altSyls);
+      // 逐字单替换前 3 个多音字的全部备选读音，覆盖混合短语及三音字（如「率」lv/lu/shuai）
       let swapped = 0;
-      for (let i = 0; i < charSpans.length && swapped < 2; i += 1) {
-        if (charSpans[i].alt !== charSpans[i].syl) {
+      for (let i = 0; i < charSpans.length && swapped < 3; i += 1) {
+        const readings = charSpans[i].readings || [charSpans[i].syl];
+        if (readings.length > 1) {
           swapped += 1;
-          const variant = primarySyls.slice();
-          variant[i] = charSpans[i].alt;
-          const vf = variant.join("");
-          const vi = variant.map((s) => s[0] || "").join("");
-          if (fulls.indexOf(vf) < 0) fulls.push(vf);
-          if (initialsList.indexOf(vi) < 0) initialsList.push(vi);
+          for (let r = 1; r < readings.length; r += 1) {
+            const variant = primarySyls.slice();
+            variant[i] = readings[r];
+            addVariant(variant);
+          }
         }
       }
     }
+
+    const full = fullVariants.length ? fullVariants[0].text : "";
+    const initials = initialsList.length ? initialsList[0] : "";
+    const fulls = fullVariants.map((v) => v.text);
 
     return {
       full,
       initials,
       fulls,
+      fullVariants,
       initialsList,
       charSpans,
       source: src,
@@ -598,15 +653,39 @@
     return pyInfo.source.slice(fromIdx, toIdx);
   }
 
-  function mapFullPinyinSpanToSource(pyInfo, matchedFull, startCharPos, len, useAlt) {
+  function mapInitialPositionsToTerms(pyInfo, positions, termsOut) {
+    if (!pyInfo || !pyInfo.charSpans || !Array.isArray(positions) || !positions.length) return;
+    let runStart = positions[0];
+    let runPrev = positions[0];
+    for (let i = 1; i <= positions.length; i += 1) {
+      const pos = positions[i];
+      if (i < positions.length && pos === runPrev + 1) {
+        runPrev = pos;
+        continue;
+      }
+      const span = mapInitialSpanToSource(pyInfo, runStart, runPrev - runStart + 1);
+      if (span) termsOut.add(span);
+      if (i < positions.length) {
+        runStart = pos;
+        runPrev = pos;
+      }
+    }
+  }
+
+  function mapFullPinyinSpanToSource(pyInfo, variantOrSyls, startCharPos, len) {
     if (!pyInfo || !pyInfo.charSpans || !pyInfo.charSpans.length) return "";
+    const syls = Array.isArray(variantOrSyls)
+      ? variantOrSyls
+      : variantOrSyls && Array.isArray(variantOrSyls.syls)
+      ? variantOrSyls.syls
+      : null;
     const targetEnd = startCharPos + len;
     let cursor = 0;
     let firstIdx = -1;
     let lastIdx = -1;
     for (let i = 0; i < pyInfo.charSpans.length; i += 1) {
       const span = pyInfo.charSpans[i];
-      const syl = useAlt ? span.alt : span.syl;
+      const syl = syls && syls[i] !== undefined ? syls[i] : span.syl;
       const next = cursor + syl.length;
       if (next > startCharPos && cursor < targetEnd) {
         if (firstIdx < 0) firstIdx = span.index;
@@ -674,7 +753,8 @@
     if (!query || !target) return null;
     const qLen = query.length;
     if (target.length < Math.max(2, qLen - maxDist)) return null;
-    if (target.indexOf(query) >= 0) return { dist: 0, slice: query };
+    const exactPos = target.indexOf(query);
+    if (exactPos >= 0) return { dist: 0, slice: query, start: exactPos, len: qLen };
 
     // 整串快速字符存在性预筛：至少应有 qLen - maxDist 个查询字符出现在 target 中
     let present = 0;
@@ -685,6 +765,7 @@
 
     let bestDist = maxDist + 1;
     let bestSlice = "";
+    let bestStart = -1;
     const minWin = Math.max(2, qLen - maxDist);
     const maxWin = Math.min(target.length, qLen + maxDist);
     for (let win = minWin; win <= maxWin; win += 1) {
@@ -694,32 +775,84 @@
         if (d < bestDist) {
           bestDist = d;
           bestSlice = sub;
-          if (d === 0) return { dist: 0, slice: bestSlice };
+          bestStart = start;
+          if (d === 0) return { dist: 0, slice: bestSlice, start: bestStart, len: bestSlice.length };
         }
       }
     }
-    return bestDist <= maxDist ? { dist: bestDist, slice: bestSlice } : null;
+    return bestDist <= maxDist ? { dist: bestDist, slice: bestSlice, start: bestStart, len: bestSlice.length } : null;
   }
 
-  function tightSubsequence(query, target) {
+  function findSyllableAlignedFuzzyPinyin(query, pyInfo, maxDist) {
+    if (!query || !pyInfo || !Array.isArray(pyInfo.fullVariants) || !pyInfo.fullVariants.length) return null;
+    const qLen = query.length;
+    let best = null;
+    for (let vIdx = 0; vIdx < pyInfo.fullVariants.length; vIdx += 1) {
+      const variant = pyInfo.fullVariants[vIdx];
+      const target = variant.text;
+      if (!target || target.length < Math.max(2, qLen - maxDist)) continue;
+      let present = 0;
+      for (let i = 0; i < qLen; i += 1) {
+        if (target.indexOf(query[i]) >= 0) present += 1;
+      }
+      if (present < qLen - maxDist) continue;
+      const minWin = Math.max(2, qLen - maxDist);
+      const maxWin = Math.min(target.length, qLen + maxDist);
+      variant.starts.forEach((start) => {
+        for (let win = minWin; win <= maxWin; win += 1) {
+          const end = start + win;
+          if (end > target.length || !variant.ends.has(end)) continue;
+          const sub = target.slice(start, end);
+          const d = editDistance(query, sub, maxDist);
+          if (d <= maxDist && (!best || d < best.dist)) {
+            best = { dist: d, slice: sub, start, len: win, variant };
+          }
+        }
+      });
+      if (best && best.dist === 0) break;
+    }
+    return best;
+  }
+
+  function tightSubsequence(query, target, options) {
     if (!query || !target || query.length > target.length) return null;
-    let qi = 0;
-    let first = -1;
-    let last = -1;
-    const hits = [];
-    for (let ti = 0; ti < target.length && qi < query.length; ti += 1) {
-      if (target[ti] === query[qi]) {
-        if (first < 0) first = ti;
-        last = ti;
-        hits.push(target[ti]);
-        qi += 1;
+    const opts = options || {};
+    const qLen = query.length;
+    const maxExtra = Number.isFinite(opts.maxExtra) ? opts.maxExtra : 2;
+    const maxGap = Number.isFinite(opts.maxGap) ? opts.maxGap : 2;
+    const minRatio = Number.isFinite(opts.minRatio) ? opts.minRatio : 0.6;
+    const maxSpan = qLen + maxExtra;
+
+    let best = null;
+    for (let startIdx = 0; startIdx <= target.length - qLen; startIdx += 1) {
+      if (target[startIdx] !== query[0]) continue;
+      let qi = 1;
+      let prevPos = startIdx;
+      let worstGap = 0;
+      const positions = [startIdx];
+      const hits = [target[startIdx]];
+      for (let ti = startIdx + 1; ti < target.length && qi < qLen; ti += 1) {
+        if (ti - startIdx + 1 > maxSpan) break;
+        if (target[ti] === query[qi]) {
+          const gap = ti - prevPos - 1;
+          if (gap > maxGap) break;
+          if (gap > worstGap) worstGap = gap;
+          prevPos = ti;
+          positions.push(ti);
+          hits.push(target[ti]);
+          qi += 1;
+        }
+      }
+      if (qi !== qLen) continue;
+      const span = prevPos - startIdx + 1;
+      const ratio = qLen / span;
+      if (span > maxSpan || ratio < minRatio) continue;
+      if (!best || span < best.span || (span === best.span && worstGap < best.maxGap)) {
+        best = { first: startIdx, last: prevPos, span, maxGap: worstGap, ratio, chars: hits, positions };
+        if (span === qLen) break;
       }
     }
-    if (qi !== query.length) return null;
-    const span = last - first + 1;
-    const maxSpan = Math.max(query.length + 3, Math.ceil(query.length * 2.4));
-    if (span > maxSpan) return null;
-    return { first, last, span, ratio: query.length / span, chars: hits };
+    return best;
   }
 
   function buildSynonymIndex(extraGroups) {
@@ -753,9 +886,12 @@
     return { groups: entries, byCompact };
   }
 
-  function expandQuerySynonyms(synIndex, rawToken) {
+  function expandQuerySynonyms(synIndex, rawToken, options) {
     const qCompact = compactText(rawToken);
     if (!qCompact || qCompact.length < 2) return [];
+    const opts = options || {};
+    const isMultiToken = Boolean(opts.isMultiToken);
+    const minIncludeRatio = isMultiToken ? 0.75 : 0.5;
     const matchedGroups = [];
     const seenGroup = new Set();
     const isAscii = /^[a-z0-9]+$/.test(qCompact);
@@ -783,7 +919,11 @@
           if (t.compact.startsWith(qCompact) && (t.isCjk || qCompact.length >= 3)) {
             matched = true;
             strength = 0.92;
-          } else if (qCompact.includes(t.compact) && t.compact.length >= (t.isCjk ? 2 : 4)) {
+          } else if (
+            qCompact.includes(t.compact) &&
+            t.compact.length >= (t.isCjk ? 2 : 4) &&
+            t.compact.length / qCompact.length >= minIncludeRatio
+          ) {
             matched = true;
             strength = 0.86;
           } else if (t.isCjk && qCompact.length >= 2 && t.compact.includes(qCompact)) {
@@ -1107,34 +1247,41 @@
           const span = mapInitialSpanToSource(pyInfo, pos, qAscii.length);
           if (span) termsOut.add(span);
         } else if (qAscii.length >= 3 && qAscii.length <= 8) {
-          // 紧缩首字母子序列（如 xljd -> xlccjd「向量存储精度」）
-          const sub = tightSubsequence(qAscii, ini);
+          // 紧缩首字母子序列（如 xljd -> xlccjd「向量存储精度」；严格限制最大跳字跨度避免跨 7 字拉丝误命）
+          const sub = tightSubsequence(qAscii, ini, {
+            maxExtra: Math.min(2, qAscii.length - 2),
+            maxGap: 2,
+            minRatio: 0.65,
+          });
           if (sub) {
             best = Math.max(best, Math.round(baseScore - 20 + sub.ratio * 45));
-            const span = mapInitialSpanToSource(pyInfo, sub.first, sub.span);
-            if (span) termsOut.add(span);
+            mapInitialPositionsToTerms(pyInfo, sub.positions, termsOut);
           }
         }
       }
     }
 
-    // 2) 全拼精确 / 前缀 / 子串
-    for (let i = 0; i < pyInfo.fulls.length; i += 1) {
-      const full = pyInfo.fulls[i];
+    // 2) 全拼精确 / 前缀 / 子串（每个多音变体携带独立音节表，彻底消除多音字偏移错位）
+    const variants =
+      Array.isArray(pyInfo.fullVariants) && pyInfo.fullVariants.length
+        ? pyInfo.fullVariants
+        : (pyInfo.fulls || []).map((text) => ({ text, syls: null }));
+    for (let i = 0; i < variants.length; i += 1) {
+      const variant = variants[i];
+      const full = variant.text;
       if (!full) continue;
-      const useAlt = i === 1;
       if (full === qAscii) {
         best = Math.max(best, baseScore + 170);
         if (pyInfo.source) termsOut.add(pyInfo.source);
       } else if (qAscii.length >= 2 && full.startsWith(qAscii)) {
         best = Math.max(best, baseScore + 95);
-        const span = mapFullPinyinSpanToSource(pyInfo, full, 0, qAscii.length, useAlt);
+        const span = mapFullPinyinSpanToSource(pyInfo, variant, 0, qAscii.length);
         if (span) termsOut.add(span);
       } else if (qAscii.length >= 3) {
         const pos = full.indexOf(qAscii);
         if (pos >= 0) {
           best = Math.max(best, baseScore + 40);
-          const span = mapFullPinyinSpanToSource(pyInfo, full, pos, qAscii.length, useAlt);
+          const span = mapFullPinyinSpanToSource(pyInfo, variant, pos, qAscii.length);
           if (span) termsOut.add(span);
         }
       }
@@ -1185,15 +1332,19 @@
             termsOut.add(w);
           }
         }
-        // 英文拼音 1 字打错容错（如 shuaidian -> shuaijian「衰减」）
+        // 英文拼音 1 字打错容错（严格按音节边界对齐并反标命中中文词，如 shuaidian -> shuaijian「衰减」）
         if (qLen >= 5) {
-          const pyFuzzyTitle = findFuzzySubstring(qCompact, entry.titlePy.full, 1);
+          const pyFuzzyTitle = findSyllableAlignedFuzzyPinyin(qCompact, entry.titlePy, 1);
           if (pyFuzzyTitle) {
             score = Math.max(score, 275 - pyFuzzyTitle.dist * 50);
+            const span = mapFullPinyinSpanToSource(entry.titlePy, pyFuzzyTitle.variant, pyFuzzyTitle.start, pyFuzzyTitle.len);
+            if (span) termsOut.add(span);
           }
-          const pyFuzzyGroup = findFuzzySubstring(qCompact, entry.groupPy.full, 1);
+          const pyFuzzyGroup = findSyllableAlignedFuzzyPinyin(qCompact, entry.groupPy, 1);
           if (pyFuzzyGroup) {
             score = Math.max(score, 235 - pyFuzzyGroup.dist * 45);
+            const span = mapFullPinyinSpanToSource(entry.groupPy, pyFuzzyGroup.variant, pyFuzzyGroup.start, pyFuzzyGroup.len);
+            if (span) termsOut.add(span);
           }
         }
       }
@@ -1208,12 +1359,12 @@
 
     // 2) 中文紧凑有序子序列（例如「向量精」命中「向量存储精度」）
     if (isCjkQuery && qLen >= 2) {
-      const titleSub = tightSubsequence(qCompact, entry.titleCompact);
+      const titleSub = tightSubsequence(qCompact, entry.titleCompact, { maxExtra: 2, maxGap: 2, minRatio: 0.6 });
       if (titleSub) {
         score = Math.max(score, Math.round(230 + titleSub.ratio * 95));
         for (let i = 0; i < titleSub.chars.length; i += 1) termsOut.add(titleSub.chars[i]);
       }
-      const groupSub = tightSubsequence(qCompact, entry.groupCompact);
+      const groupSub = tightSubsequence(qCompact, entry.groupCompact, { maxExtra: 2, maxGap: 2, minRatio: 0.6 });
       if (groupSub) {
         score = Math.max(score, Math.round(180 + groupSub.ratio * 75));
         for (let i = 0; i < groupSub.chars.length; i += 1) termsOut.add(groupSub.chars[i]);
@@ -1221,57 +1372,6 @@
     }
 
     return score;
-  }
-
-  function scoreSingleToken(entry, rawToken, synIndex, termsOut) {
-    const qNorm = normalize(rawToken);
-    const qCompact = compactText(rawToken);
-    if (!qCompact) return { score: 0, matchKind: "", reason: "", matchedAlias: "" };
-
-    const direct = scoreDirectLayer(entry, qNorm, qCompact, termsOut);
-    const bigramScore = direct.score < 660 ? scoreBigramLayer(entry, qCompact, termsOut) : 0;
-    const expansions = expandQuerySynonyms(synIndex, rawToken);
-    const synHit = scoreSynonymLayer(entry, expansions, termsOut);
-    const pyScore = scorePinyinLayer(entry, qCompact, termsOut);
-    const fuzzyScore = direct.score === 0 && pyScore === 0 ? scoreFuzzyLayer(entry, qCompact, termsOut) : 0;
-
-    let bestScore = direct.score;
-    let matchKind = direct.score > 0 ? "exact" : "";
-    let reason = "";
-    let matchedAlias = "";
-
-    if (synHit && synHit.score > bestScore) {
-      bestScore = synHit.score;
-      matchKind = "alias";
-      matchedAlias = synHit.cue;
-      reason = "别名：" + synHit.cue;
-    } else if (synHit && direct.score > 0) {
-      // 同义词同时命中给予平滑加权
-      bestScore += Math.round(synHit.score * 0.16);
-    }
-
-    if (pyScore > bestScore) {
-      bestScore = pyScore;
-      matchKind = "pinyin";
-      reason = "拼音匹配";
-      matchedAlias = "";
-    }
-
-    if (bigramScore > bestScore) {
-      bestScore = bigramScore;
-      matchKind = "bigram";
-      reason = "语义切词";
-      matchedAlias = "";
-    }
-
-    if (fuzzyScore > bestScore) {
-      bestScore = fuzzyScore;
-      matchKind = "fuzzy";
-      reason = "容错匹配";
-      matchedAlias = "";
-    }
-
-    return { score: bestScore, matchKind, reason, matchedAlias };
   }
 
   function search(index, rawQuery, options) {
@@ -1288,7 +1388,7 @@
     const results = [];
 
     // 预计算整句与各词元的同义词展开，避免对 300 条重复查表
-    const wholeExpansions = expandQuerySynonyms(synIndex, qNorm);
+    const wholeExpansions = expandQuerySynonyms(synIndex, qNorm, { isMultiToken: qTokens.length > 1 });
     const tokenExpansions = qTokens.length > 1 ? qTokens.map((t) => expandQuerySynonyms(synIndex, t)) : null;
 
     const entries = index.entries;
@@ -1398,13 +1498,19 @@
         if (hitCount > 0) {
           const avg = Math.round(tokenSum / qTokens.length);
           const allHit = hitCount === qTokens.length;
-          const multiScore = allHit ? avg + 340 : hitCount / qTokens.length >= 0.5 ? Math.round(avg * 0.72) : 0;
+          // 双词查询要求全命中（避免「向量 随便乱打」靠单侧词高分误命）；3 词及以上仅允许最多缺失 1 词且严格降权
+          const partialOk = !allHit && qTokens.length >= 3 && hitCount >= qTokens.length - 1 && hitCount / qTokens.length >= 0.67;
+          const multiScore = allHit ? avg + 340 : partialOk ? Math.round(avg * 0.45) : 0;
           if (multiScore > score) {
             score = multiScore;
             matchKind = tokenKind || "exact";
             reason = tokenReason;
             matchedAlias = tokenAlias;
+          } else if (!allHit && !partialOk && direct.score === 0 && pyScore === 0) {
+            score = 0;
           }
+        } else if (direct.score === 0 && pyScore === 0) {
+          score = 0;
         }
       }
 

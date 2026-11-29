@@ -122,7 +122,7 @@ function loadAppConfigRuntime() {
 
   vm.runInNewContext(
     slice +
-      "\nthis.__exports = { MODULE_LABELS, moduleLabel, moduleSubtitle, CONFIG_COMMON_KEYS, CONFIG_OPTION_LABELS, CONFIG_CHOICE_CARDS, orderedCommonKeys, renderChoiceCards, buildConfigSearchCatalog, runConfigSearchQuery, applyPendingConfigFocus, configSearchState, activateConfigSearchHit, openConfigSearch, closeConfigSearch, bindSmoothDetails };",
+      "\nthis.__exports = { MODULE_LABELS, moduleLabel, moduleSubtitle, CONFIG_COMMON_KEYS, CONFIG_OPTION_LABELS, CONFIG_CHOICE_CARDS, PERFORMANCE_TUNING_PARAM_ALIASES, orderedCommonKeys, renderChoiceCards, buildConfigSearchCatalog, runConfigSearchQuery, applyPendingConfigFocus, configSearchState, activateConfigSearchHit, openConfigSearch, closeConfigSearch, bindSmoothDetails, ensureConfigSearchModal, flushConfigSearchRender, renderConfigSearchResults };",
     sandbox
   );
 
@@ -1615,4 +1615,713 @@ test("migrate view displays allowed server directories with one-click copy butto
   await copyButton.click();
   assert.deepEqual(copied, ["/AstrBot/data/plugin_data"]);
   assert.equal(toasts[0].tone, "ok");
+});
+
+test("schema hygiene: zero stale vector_storage_precision keys, 100% real schema keys, and aligned people.html search-engine asset", () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const engineSource = fs.readFileSync(ENGINE_PATH, "utf8");
+  const peopleJsSource = fs.readFileSync(path.join(PANEL_DIR, "people.js"), "utf8");
+  const peopleHtmlSource = fs.readFileSync(path.join(PANEL_DIR, "people.html"), "utf8");
+  const perfPySource = fs.readFileSync(path.join(ROOT, "core", "performance_tuning.py"), "utf8");
+
+  assert.equal(appSource.includes("vector_storage_precision"), false, "app.js 不应残留过期键 vector_storage_precision");
+  assert.equal(engineSource.includes("vector_storage_precision"), false, "search-engine.js 不应残留过期键 vector_storage_precision");
+  assert.equal(peopleJsSource.includes("vector_storage_precision"), false, "people.js 不应残留过期键 vector_storage_precision");
+  assert.equal(engineSource.includes("function scoreSingleToken("), false, "search-engine.js 应移除未使用的死函数 scoreSingleToken");
+
+  const rt = loadAppConfigRuntime();
+  const { CONFIG_COMMON_KEYS, CONFIG_OPTION_LABELS, CONFIG_CHOICE_CARDS, PERFORMANCE_TUNING_PARAM_ALIASES } = rt.exports;
+
+  for (const [modId, keys] of Object.entries(CONFIG_COMMON_KEYS)) {
+    assert.ok(realSchema[modId], `CONFIG_COMMON_KEYS 引用了不存在的模块: ${modId}`);
+    for (const k of keys) {
+      assert.ok(realSchema[modId].items && realSchema[modId].items[k], `CONFIG_COMMON_KEYS 引用了不存在的键: ${modId}.${k}`);
+    }
+  }
+  for (const fullKey of [...Object.keys(CONFIG_OPTION_LABELS), ...Object.keys(CONFIG_CHOICE_CARDS), ...Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES)]) {
+    const [modId, fieldKey] = fullKey.split(".");
+    assert.ok(realSchema[modId] && realSchema[modId].items && realSchema[modId].items[fieldKey], `配置元数据引用了不存在的 schema 键: ${fullKey}`);
+  }
+
+  // 核对前端 12 个性能调优参数键与 core/performance_tuning.py 严格一致
+  const pyPerfKeys = Array.from(perfPySource.matchAll(/PerformanceParamSpec\(\s*key="([^"]+)"/g), (m) => m[1]).sort();
+  assert.equal(pyPerfKeys.length, 12, "performance_tuning.py 应定义 12 个调优参数");
+  assert.deepEqual(Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES).sort(), pyPerfKeys, "app.js 性能参数清单应与后端 12 项严格一致");
+
+  // 核对 people.html 以一致版本号在 people.js 之前加载 search-engine.js
+  const pSearch = /src="\.\/search-engine\.js\?v=([^"]+)"/.exec(peopleHtmlSource);
+  const pApp = /src="\.\/people\.js\?v=([^"]+)"/.exec(peopleHtmlSource);
+  assert.ok(pSearch && pApp, "people.html 必须带版本加载 search-engine.js 与 people.js");
+  assert.equal(pSearch[1], pApp[1], "people.html 的 search-engine.js 与 people.js 版本号必须一致");
+  assert.ok(pSearch.index < pApp.index, "people.html 必须在 people.js 之前加载 search-engine.js");
+});
+
+test("search-engine ranking & highlight precision: no weight cross-pollution, strict multi-token, tight initials, fuzzy matchedTerms, polyphone offsets", () => {
+  const rt = loadAppConfigRuntime();
+  const { catalog } = rt.exports.buildConfigSearchCatalog({
+    schema: realSchema,
+    values: {},
+    protected_keys: [],
+    protected_modules: [],
+  });
+  const index = engine.prepare(catalog, {
+    getTitle: (it) => it.title,
+    getDesc: (it) => it.desc,
+    getKey: (it) => it.key,
+    getGroup: (it) => it.group,
+    getAliases: (it) => it.aliases,
+    getPriority: (it) => it.priority,
+  });
+
+  // 1) 同义词去污染：「她记得的人」命中人物面板与 persona_memory，不得串扰出 mmr_redundancy_weight / source_surface_weights
+  const personHits = engine.search(index, "她记得的人", { limit: 10 });
+  assert.ok(personHits.length > 0 && personHits.slice(0, 3).some((h) => h.item.key === "persona_memory"), "「她记得的人」Top-3 应包含 persona_memory");
+  assert.ok(personHits.slice(0, 3).some((h) => h.item.key === "people.panel"), "「她记得的人」Top-3 应包含返回人物面板快捷入口");
+  assert.ok(
+    !personHits.some((h) => h.item.key === "retrieval_advanced.mmr_redundancy_weight" || h.item.key === "retrieval_advanced.source_surface_weights"),
+    "「她记得的人」不得被泛用词 weight 串扰出检索权重配置"
+  );
+
+  // 2) 多词严格过滤：含胡乱词的双词查询必须返回空
+  const bogusMulti = engine.search(index, "向量 随便乱打不存在的词", { limit: 5 });
+  assert.deepEqual(bogusMulti, [], "含不存在词的双词查询不得高分误命中");
+
+  // 3) 首字母紧缩子序列收紧：「xljd」首位为向量精度，不得跨 7 字拉丝误命「查询时可保留简短理解」
+  const xljdHits = engine.search(index, "xljd", { limit: 10 });
+  assert.ok(xljdHits.length > 0 && xljdHits[0].item.key === "retrieval_advanced.vector_precision", "xljd 第 1 名应为向量存储精度");
+  assert.ok(
+    !xljdHits.some((h) => h.item.key === "memory_tools.enable_query_notes"),
+    "xljd 不得跨 7 字拉丝误命 memory_tools.enable_query_notes"
+  );
+
+  // 4) 拼音模糊层：beilu 不得误命「每轮...」(meilun)；shuaidian 命中衰减且必须回填 matchedTerms
+  const beiluHits = engine.search(index, "beilu", { limit: 10 });
+  assert.ok(beiluHits.length > 0 && beiluHits[0].item.key === "retrieval.rerank_candidate_multiplier");
+  assert.ok(
+    !beiluHits.some((h) => String(h.item.title || "").includes("每轮")),
+    "beilu 不得通过跨音节编辑距离误命「每轮」相关项"
+  );
+  const shuaidianHits = engine.search(index, "shuaidian", { limit: 5 });
+  assert.ok(shuaidianHits.length > 0 && shuaidianHits.some((h) => /decay/i.test(h.item.key)));
+  for (const hit of shuaidianHits) {
+    assert.ok(hit.matchedTerms.length > 0, `拼音容错命中 ${hit.item.key} 必须回填 matchedTerms 以便界面高亮`);
+  }
+  assert.ok(shuaidianHits[0].matchedTerms.some((t) => t.includes("衰减")), "shuaidian 命中应反标中文词「衰减」");
+
+  // 5) 多音字变体高亮偏移精确：双/三多音字长度不同时仍精准反标对应汉字
+  const polyIdx = engine.prepare([
+    { title: "重排读取次数测试", desc: "", key: "poly.a", group: "测试", aliases: [], priority: 0 },
+    { title: "率读数测试", desc: "", key: "poly.b", group: "测试", aliases: [], priority: 0 },
+  ]);
+  const douqu = engine.search(polyIdx, "douqu", { limit: 2 });
+  assert.equal(douqu.length, 1);
+  assert.ok(douqu[0].matchedTerms.includes("读取"), `douqu 应精准反标「读取」，实际: ${JSON.stringify(douqu[0].matchedTerms)}`);
+  assert.ok(!douqu[0].matchedTerms.includes("取次"), "douqu 不得因多音字长度偏移错标「取次」");
+
+  const doushu = engine.search(polyIdx, "doushu", { limit: 2 });
+  assert.equal(doushu.length, 1);
+  assert.ok(doushu[0].matchedTerms.includes("读数"), `doushu 应精准反标「读数」，实际: ${JSON.stringify(doushu[0].matchedTerms)}`);
+
+  const shuaidu = engine.search(polyIdx, "shuaidu", { limit: 2 });
+  assert.equal(shuaidu.length, 1);
+  assert.ok(shuaidu[0].matchedTerms.includes("率读"), `shuaidu 应支持「率」第三读音 shuai 并精准反标「率读」，实际: ${JSON.stringify(shuaidu[0].matchedTerms)}`);
+
+  // 6) 高频口语同义词与运维快捷入口
+  for (const [q, re] of [
+    ["忘记", /decay|遗忘|forget/i],
+    ["连库", /sqlite|performance/i],
+    ["设置", /appearance|config|memory_capture/i],
+    ["导出", /migrate\.export|maintenance/i],
+  ]) {
+    const res = engine.search(index, q, { limit: 5 });
+    assert.ok(res.length > 0 && res.some((h) => re.test(h.item.key + " " + h.item.title)), `高频词「${q}」应有精准命中`);
+  }
+});
+
+test("config search IME safety, 90ms debounce, Escape isolation, mousemove guard, and static index availability without schema", () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const sIdx = appSource.indexOf("/* ============================================================\r\n   视图：模块配置");
+  const sAlt = appSource.indexOf("/* ============================================================\n   视图：模块配置");
+  const start = sIdx >= 0 ? sIdx : sAlt;
+  const eIdx = appSource.indexOf("/* ============================================================\r\n   视图：权限拓扑");
+  const eAlt = appSource.indexOf("/* ============================================================\n   视图：权限拓扑");
+  const end = eIdx >= 0 ? eIdx : eAlt;
+
+  const timers = [];
+  const goCalls = [];
+  const docListeners = {};
+
+  function makeEl(id) {
+    const listeners = {};
+    const attrs = {};
+    const classes = new Set();
+    return {
+      id,
+      hidden: false,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      offsetWidth: 800,
+      dataset: {},
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      getAttribute: (k) => attrs[k],
+      removeAttribute: (k) => { delete attrs[k]; },
+      addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+      fire: (t, ev) => (listeners[t] || []).forEach((fn) => fn(ev || {})),
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+    };
+  }
+
+  let modalNode = null;
+  const inputNode = makeEl("configSearchInput");
+  const bodyNode = makeEl("configSearchBody");
+  const countNode = makeEl("configSearchCount");
+  const clearNode = makeEl("configSearchClear");
+  const closeNode = makeEl("configSearchClose");
+  let rowNodes = [];
+
+  const views = {
+    overview: { id: "overview", title: "总览", navLabel: "总览", hint: "记忆库整体状态" },
+    acl: { id: "acl", title: "权限拓扑", navLabel: "权限拓扑", hint: "窗口授权矩阵" },
+    performance: { id: "performance", title: "性能调优", navLabel: "性能调优", hint: "5 档性能策略" },
+    migrate: { id: "migrate", title: "维护与迁移", navLabel: "维护与迁移", hint: "数据库体检瘦身" },
+  };
+  const state = { view: "overview", group: "overview", theme: "dark", mode: "cinema", configSchema: null, configModule: "appearance" };
+
+  const sandbox = {
+    Date,
+    window: {
+      MemorySearchEngine: engine,
+      setTimeout: (fn, ms) => { timers.push({ fn, ms, cleared: false }); return timers.length; },
+      clearTimeout: (id) => { if (id > 0 && timers[id - 1]) timers[id - 1].cleared = true; },
+      matchMedia: () => ({ matches: false }),
+    },
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      activeElement: null,
+      contains: () => true,
+      addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+      createElement: () => {
+        modalNode = makeEl("configSearchModal");
+        return modalNode;
+      },
+      body: { appendChild: () => {} },
+    },
+    requestAnimationFrame: (fn) => fn(),
+    prefersReducedMotion: () => false,
+    state,
+    NAV: [
+      { id: "overview", label: "总览", icon: "gauge", views: ["overview"] },
+      { id: "import", label: "导入", icon: "download", views: ["migrate"] },
+      { id: "settings", label: "设置", icon: "sliders", views: ["config", "performance", "acl"] },
+    ],
+    VIEWS: views,
+    defineView: (id, cfg) => { views[id] = Object.assign({ id }, cfg); },
+    $: (sel) => {
+      if (sel === "#configSearchModal") return modalNode;
+      if (sel === "#configSearchInput") return inputNode;
+      if (sel === "#configSearchBody") return bodyNode;
+      if (sel === "#configSearchCount") return countNode;
+      if (sel === "#configSearchClear") return clearNode;
+      if (sel === "#configSearchClose") return closeNode;
+      return null;
+    },
+    $$: (sel) => (sel === "[data-search-hit]" ? rowNodes : []),
+    esc: engine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    clip: (v) => String(v ?? ""),
+    fmtInt: (v) => String(v),
+    icon: () => "",
+    card: () => "",
+    emptyState: () => "",
+    apiGet: async () => new Promise(() => {}), // 故意永不返回，模拟 /config/schema 加载中
+    apiPost: async () => ({}),
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    syncPalette: () => {},
+    go: async (view, opts) => { goCalls.push({ view, opts }); state.view = view; },
+  };
+
+  vm.runInNewContext(
+    appSource.slice(start, end) + "\nthis.__api = { openConfigSearch, closeConfigSearch, configSearchState, runConfigSearchQuery, initConfigSearch };",
+    sandbox
+  );
+
+  // 1) /config/schema 尚未返回时（state.configSchema === null），静态快捷入口与面板视图依然完全可搜！
+  sandbox.__api.openConfigSearch();
+  assert.equal(sandbox.__api.configSearchState.open, true);
+  assert.ok(bodyNode.innerHTML.includes("快捷入口与面板视图已可直接搜索"), "加载中应显示非阻塞提示");
+  const staticHits = sandbox.__api.runConfigSearchQuery("性能调优");
+  assert.ok(staticHits.length > 0 && staticHits[0].item.viewId === "performance", "schema 加载中应可搜出性能调优");
+  const staticViewHits = sandbox.__api.runConfigSearchQuery("权限拓扑");
+  assert.ok(staticViewHits.length > 0 && staticViewHits.some((h) => h.item.viewId === "acl"), "schema 加载中应可搜出静态视图");
+
+  // 2) IME 组词保护：compositionstart 后 input/Enter/Escape 全部被安全放行给输入法，不误触发搜索/跳转/关闭
+  inputNode.fire("compositionstart");
+  inputNode.value = "xing'neng";
+  inputNode.fire("input", { isComposing: true });
+  assert.equal(timers.filter((t) => t.ms === 90).length, 0, "IME 组词期间不得触发防抖搜索");
+
+  let enterPrevented = false;
+  inputNode.fire("keydown", { key: "Enter", isComposing: true, keyCode: 229, preventDefault: () => { enterPrevented = true; } });
+  assert.equal(enterPrevented, false, "IME 上屏 Enter 不得被搜索弹窗劫持");
+  assert.equal(sandbox.__api.configSearchState.open, true);
+  assert.equal(goCalls.length, 0);
+
+  let escPrevented = false;
+  inputNode.fire("keydown", { key: "Escape", isComposing: true, keyCode: 229, preventDefault: () => { escPrevented = true; } });
+  assert.equal(escPrevented, false, "IME 取消候选 Escape 不得关闭搜索弹窗");
+  assert.equal(sandbox.__api.configSearchState.open, true);
+
+  // compositionend 后立即刷新结果
+  inputNode.value = "性能调优";
+  inputNode.fire("compositionend");
+  assert.ok(sandbox.__api.configSearchState.hits.length >= 2, "compositionend 后应立即刷新搜索结果");
+
+  // 3) 90ms 防抖与按键前 flush
+  inputNode.value = "瘦身";
+  inputNode.fire("input", { isComposing: false });
+  assert.ok(timers.some((t) => t.ms === 90 && !t.cleared), "普通输入应走 90ms 防抖");
+  // 未满 90ms 直接按 ArrowDown -> 必须先 flush 最新查询再移动选中项
+  rowNodes = [makeEl("opt0"), makeEl("opt1")];
+  let arrowStopped = false;
+  inputNode.fire("keydown", {
+    key: "ArrowDown",
+    preventDefault: () => {},
+    stopPropagation: () => { arrowStopped = true; },
+  });
+  assert.equal(arrowStopped, true, "ArrowDown 应阻止冒泡避免 cinema 模式劫持");
+  assert.equal(sandbox.__api.configSearchState.hits[0].item.key, "maintenance.db_optimize", "按键前必须先 flush 待渲染的查询");
+
+  // 4) mousemove 无坐标位移 / 键盘冷却期不得抢回焦点
+  const prevIdx = sandbox.__api.configSearchState.selectedIndex;
+  const fakeRow0 = { dataset: { searchHit: "0" } };
+  modalNode.fire("mousemove", { clientX: 200, clientY: 200, target: { closest: () => fakeRow0 } });
+  assert.equal(sandbox.__api.configSearchState.selectedIndex, prevIdx, "键盘导航后 180ms 冷却期内 mousemove 不得抢夺选区");
+  // 冷却期过后，静止坐标也不抢；移动坐标才切选
+  sandbox.__api.configSearchState.lastKeyboardNavAt = Date.now() - 300;
+  modalNode.fire("mousemove", { clientX: 200, clientY: 200, target: { closest: () => fakeRow0 } });
+  assert.equal(sandbox.__api.configSearchState.selectedIndex, prevIdx, "鼠标坐标未变化时不得抢夺选区");
+  modalNode.fire("mousemove", { clientX: 215, clientY: 220, target: { closest: () => fakeRow0 } });
+  assert.equal(sandbox.__api.configSearchState.selectedIndex, 0, "鼠标真实移动后应正常切选");
+
+  // 5) Home/End 在输入框有内容时不劫持光标
+  let homePrevented = false;
+  inputNode.fire("keydown", { key: "Home", preventDefault: () => { homePrevented = true; } });
+  assert.equal(homePrevented, false, "输入框非空时 Home 应保留给文本光标移动");
+
+  // 6) Escape 关闭弹窗时必须 stopPropagation + stopImmediatePropagation，防止穿透双关抽屉/灯箱
+  let escStopped = false;
+  let escImmStopped = false;
+  inputNode.fire("keydown", {
+    key: "Escape",
+    preventDefault: () => {},
+    stopPropagation: () => { escStopped = true; },
+    stopImmediatePropagation: () => { escImmStopped = true; },
+  });
+  assert.equal(sandbox.__api.configSearchState.open, false);
+  assert.equal(escStopped, true);
+  assert.equal(escImmStopped, true);
+});
+
+test("12 performance tuning params jump directly to performance view and auto-expand #perfAdvancedDetails", async () => {
+  const rt = loadAppConfigRuntime();
+  const data = { schema: realSchema, values: {}, protected_keys: [], protected_modules: [] };
+  const { catalog } = rt.exports.buildConfigSearchCatalog(data);
+  const perfKeys = Object.keys(rt.exports.PERFORMANCE_TUNING_PARAM_ALIASES);
+  assert.equal(perfKeys.length, 12);
+
+  for (const key of perfKeys) {
+    const entry = catalog.find((it) => it.kind === "field" && it.key === key);
+    assert.ok(entry, `catalog 应包含性能调优参数 ${key}`);
+    assert.equal(entry.perfParamKey, key, `${key} 必须标记 perfParamKey`);
+    rt.goCalls.length = 0;
+    rt.state.pendingViewFocus = null;
+    await rt.exports.activateConfigSearchHit({ item: entry });
+    assert.equal(rt.goCalls.length, 1);
+    assert.equal(rt.goCalls[0].view, "performance", `点击性能参数 ${key} 应直达 performance 视图`);
+    assert.equal(rt.state.pendingViewFocus.viewId, "performance");
+    assert.equal(rt.state.pendingViewFocus.target, "param:" + key);
+  }
+
+  // 验证 performance 视图 mount / applyPendingPerformanceFocus 自动展开 #perfAdvancedDetails 并高亮聚焦目标参数
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const perfStart = appSource.indexOf("/* ============================================================\r\n   视图：性能调优");
+  const perfAlt = appSource.indexOf("/* ============================================================\n   视图：性能调优");
+  const pStart = perfStart >= 0 ? perfStart : perfAlt;
+  const bootStart = appSource.indexOf("/* ============================================================\r\n   启动");
+  const bootAlt = appSource.indexOf("/* ============================================================\n   启动");
+  const pEnd = bootStart >= 0 ? bootStart : bootAlt;
+
+  const timers = [];
+  const advDetails = { open: false, addEventListener: () => {}, __cancelSmoothAnim: () => {} };
+  const paramClasses = new Set();
+  let scrolled = null;
+  let inputFocused = false;
+  const paramEl = {
+    offsetWidth: 400,
+    scrollIntoView: (opts) => { scrolled = opts; },
+    classList: {
+      add: (c) => paramClasses.add(c),
+      remove: (c) => paramClasses.delete(c),
+    },
+    querySelector: () => ({ focus: () => { inputFocused = true; } }),
+  };
+  const perfViews = {};
+  const perfState = {
+    view: "performance",
+    pendingViewFocus: { viewId: "performance", target: "param:retrieval_advanced.vector_precision" },
+    configSchema: null,
+  };
+  vm.runInNewContext(appSource.slice(pStart, pEnd), {
+    window: {
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout: () => {},
+    },
+    state: perfState,
+    defineView: (id, cfg) => { perfViews[id] = cfg; },
+    $: (sel) => {
+      if (sel === "#perfAdvancedDetails") return advDetails;
+      if (sel.includes("retrieval_advanced.vector_precision")) return paramEl;
+      return null;
+    },
+    $$: () => [],
+    esc: engine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    num: (v) => String(v),
+    int: (v) => Math.round(Number(v) || 0),
+    fmtInt: (v) => String(Math.round(Number(v) || 0)),
+    fmtBytes: (b) => `${b} B`,
+    icon: () => "",
+    card: (_t, _s, b) => b,
+    apiGet: async () => ({}),
+    apiPost: async () => ({}),
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    bindSmoothDetails: () => {},
+    prefersReducedMotion: () => false,
+    requestAnimationFrame: (fn) => fn(),
+    go: async () => {},
+  });
+
+  perfViews.performance.mount({}, { profile: "balanced", override_count: 0, overrides: {}, params: [] });
+  assert.equal(advDetails.open, true, "param:* 跳转必须自动展开 #perfAdvancedDetails");
+  assert.ok(scrolled && scrolled.block === "center", "必须平滑居中滚动至目标参数");
+  assert.equal(paramClasses.has("is-search-hit"), true, "目标性能参数必须施加脉冲高亮");
+  assert.equal(inputFocused, true, "必须自动聚焦参数控件");
+  assert.equal(timers[0].ms, 2200);
+  timers[0].fn();
+  assert.equal(paramClasses.has("is-search-hit"), false, "2.2s 后应清除高亮类");
+});
+
+test("people.js: IME guard, local pinyin person search, Ctrl+K config search modal, deep-link URLs, and Escape isolation from drawer", async () => {
+  const peopleSource = fs.readFileSync(path.join(PANEL_DIR, "people.js"), "utf8");
+  const nodes = {};
+  const docListeners = {};
+  const apiGetCalls = [];
+  const assignedHrefs = [];
+
+  function makeNode(id) {
+    const attrs = {};
+    const listeners = {};
+    const classes = new Set();
+    return {
+      id,
+      hidden: id === "drawer" || id === "scrim",
+      open: false,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      offsetWidth: 640,
+      dataset: {},
+      attrs,
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      getAttribute: (k) => attrs[k],
+      removeAttribute: (k) => { delete attrs[k]; },
+      addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+      fire: (t, ev) => (listeners[t] || []).forEach((fn) => fn(ev || {})),
+      querySelectorAll: () => [],
+      focus: () => {},
+      select: () => {},
+      scrollIntoView: () => {},
+    };
+  }
+
+  const samplePeople = [
+    { user_id: "u1", display_name: "小王", address: "阿哲", relation_label: "恋人", weight: 90, band: "imprint", band_label: "刻骨的人", memory_count: 5, imprint_count: 1, top: [{ content: "一起看过海" }] },
+    { user_id: "u2", display_name: "陈思远", address: "老陈", relation_label: "同事", weight: 40, band: "acquaintance", band_label: "熟人", memory_count: 2, imprint_count: 0, top: [] },
+  ];
+
+  const bridge = {
+    onContext: () => () => {},
+    apiGet: async (endpoint, query) => {
+      apiGetCalls.push({ endpoint, query });
+      if (endpoint === "page/people") return { success: true, data: { items: samplePeople, bots: [], total: 2 } };
+      if (endpoint === "page/config/schema") return { success: true, data: { schema: realSchema, values: {} } };
+      if (endpoint === "page/ui-preferences") return { success: true, data: { palette: "yuebai", dark_mode: false, dark_mode_saved: true } };
+      if (endpoint === "page/maintenance/summary_status") return { success: true, data: { status: null } };
+      return { success: true, data: {} };
+    },
+    apiPost: async () => ({ success: true, data: {} }),
+  };
+
+  let createdModal = null;
+  const ctx = vm.createContext({
+    Date,
+    location: {
+      search: "?theme=light&asset_token=tok123",
+      origin: "null",
+      assign: (href) => assignedHrefs.push(href),
+    },
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: { dataset: { theme: "light" } },
+      activeElement: null,
+      contains: () => true,
+      getElementById: (id) => {
+        if (id === "peopleConfigSearchModal") return createdModal;
+        return nodes[id] || (nodes[id] = makeNode(id));
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => {
+        createdModal = makeNode("peopleConfigSearchModal");
+        return createdModal;
+      },
+      body: { appendChild: () => {} },
+      addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+    },
+    window: {
+      AstrBotPluginPage: bridge,
+      MemorySearchEngine: engine,
+      matchMedia: () => ({ matches: false }),
+      addEventListener: () => {},
+    },
+  });
+
+  vm.runInContext(
+    peopleSource + "\nthis.__test = { state, configSearch, resolvePeopleConfigHitHref, consoleTargetHref, openPeopleConfigSearch, closePeopleConfigSearch };",
+    ctx
+  );
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1) IME 组词时输入拼音不触发人物搜索请求
+  const beforeSearchApi = apiGetCalls.filter((c) => c.endpoint === "page/people").length;
+  nodes.search.fire("compositionstart");
+  nodes.search.value = "xiao";
+  nodes.search.fire("input", { isComposing: true });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(apiGetCalls.filter((c) => c.endpoint === "page/people").length, beforeSearchApi, "IME 组词期间不得向 /people 发请求");
+
+  // 2) compositionend 后本地拼音秒搜：「azhe」「xw」命中「小王（阿哲）」，零额外后端请求
+  nodes.search.value = "azhe";
+  nodes.search.fire("compositionend");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(ctx.__test.state.items.map((x) => x.user_id), ["u1"], "拼音 azhe 应命中称呼「阿哲」");
+  assert.equal(apiGetCalls.filter((c) => c.endpoint === "page/people").length, beforeSearchApi, "全量已缓存时应本地拼音秒搜，不发多余请求");
+
+  nodes.search.value = "csy";
+  nodes.search.fire("input", { isComposing: false });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(ctx.__test.state.items.map((x) => x.user_id), ["u2"], "拼音首字母 csy 应命中「陈思远」");
+
+  // 3) Ctrl+K 在 people.html 拉起全局配置搜索弹窗，且 Escape 不穿透关闭下方人物抽屉
+  nodes.drawer.hidden = false;
+  (docListeners.keydown || []).forEach((fn) =>
+    fn({ key: "k", ctrlKey: true, preventDefault: () => {}, stopPropagation: () => {} })
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(ctx.__test.configSearch.open, true, "Ctrl+K 应在 people.html 打开全局配置搜索弹窗");
+  assert.ok(apiGetCalls.some((c) => c.endpoint === "page/config/schema"), "首次打开弹窗应懒加载 /config/schema");
+
+  // 按 Escape 仅关闭配置搜索弹窗，人物抽屉保持打开
+  let escStopped = false;
+  (docListeners.keydown || []).forEach((fn) =>
+    fn({
+      key: "Escape",
+      preventDefault: () => {},
+      stopPropagation: () => { escStopped = true; },
+      stopImmediatePropagation: () => {},
+    })
+  );
+  assert.equal(ctx.__test.configSearch.open, false);
+  assert.equal(escStopped, true);
+  assert.equal(nodes.drawer.hidden, false, "按 Esc 关闭搜索弹窗时不得连带关闭人物详情抽屉");
+
+  // 4) 校验直达 legacy.html 深链 URL（保留 theme 与 asset_token，并区分性能调优参数与普通配置项）
+  const perfHref = ctx.__test.resolvePeopleConfigHitHref({
+    kind: "field",
+    moduleId: "retrieval_advanced",
+    fieldKey: "vector_precision",
+    perfParamKey: "retrieval_advanced.vector_precision",
+  });
+  assert.equal(
+    perfHref,
+    "./legacy.html?theme=light&asset_token=tok123&view=performance&focus=param%3Aretrieval_advanced.vector_precision"
+  );
+  const cfgHref = ctx.__test.resolvePeopleConfigHitHref({
+    kind: "field",
+    moduleId: "memory_humanization",
+    fieldKey: "vivid_full_days",
+    perfParamKey: "",
+  });
+  assert.equal(
+    cfgHref,
+    "./legacy.html?theme=light&asset_token=tok123&view=config&module=memory_humanization&field=vivid_full_days"
+  );
+});
+
+test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link boot parsing, and clean peopleHref back-link", () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const docListeners = {};
+  const nodeMap = {};
+  let drawerClosed = 0;
+  let terminalFocusCount = 0;
+  let prevColClicked = 0;
+  let nextRecClicked = 0;
+  const goCalls = [];
+
+  function makeShellEl(id) {
+    const listeners = {};
+    return {
+      id,
+      value: "",
+      hidden: true,
+      inert: false,
+      textContent: "",
+      innerHTML: "",
+      classList: { contains: () => false, add: () => {}, remove: () => {}, toggle: () => {} },
+      setAttribute: () => {},
+      addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+      fire: (t, ev) => (listeners[t] || []).forEach((fn) => fn(ev || {})),
+      focus: () => { if (id === "terminalSearch") terminalFocusCount += 1; },
+      click: () => {
+        if (id === "prevCol") prevColClicked += 1;
+        if (id === "nextRec") nextRecClicked += 1;
+      },
+      insertBefore: () => {},
+      appendChild: () => {},
+    };
+  }
+
+  ["themeToggle", "drawer", "drawerClose", "scrim", "refreshBtn", "modeToggle", "globalSearch", "railNav", "terminalSearch", "prevCol", "nextRec"].forEach((id) => {
+    nodeMap[id] = makeShellEl(id);
+  });
+
+  const ctx = vm.createContext({
+    location: { search: "?theme=dark&asset_token=tok9&view=performance&focus=param%3Aretrieval_advanced.vector_precision" },
+    URLSearchParams,
+    CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: { dataset: { theme: "dark" } },
+      readyState: "loading",
+      activeElement: null,
+      contains: () => true,
+      body: { appendChild: () => {} },
+      createElement: () => makeShellEl("created"),
+      addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+      querySelector: (sel) => {
+        if (sel === "#themeToggle") return nodeMap.themeToggle;
+        if (sel === "#drawer") return nodeMap.drawer;
+        if (sel === "#drawerClose") return nodeMap.drawerClose;
+        if (sel === "#scrim") return nodeMap.scrim;
+        if (sel === "#refreshBtn") return nodeMap.refreshBtn;
+        if (sel === "#modeToggle") return nodeMap.modeToggle;
+        if (sel === "#globalSearch") return nodeMap.globalSearch;
+        if (sel === "#railNav") return nodeMap.railNav;
+        if (sel === "#terminalSearch") return nodeMap.terminalSearch;
+        if (sel === "[data-terminal-column-prev]") return nodeMap.prevCol;
+        if (sel === "[data-terminal-next]") return nodeMap.nextRec;
+        return null;
+      },
+      querySelectorAll: () => [],
+    },
+    window: {
+      MemorySearchEngine: engine,
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+      setTimeout,
+      clearTimeout,
+      matchMedia: () => ({ matches: false }),
+    },
+  });
+
+  vm.runInContext(appSource, ctx);
+  vm.runInContext(
+    `closeDrawer = () => { __drawerClosed(); };
+     go = async (v, o) => { __go(v, o); };
+     bindShell();`,
+    Object.assign(ctx, {
+      __drawerClosed: () => { drawerClosed += 1; },
+      __go: (v, o) => goCalls.push({ v, o }),
+    })
+  );
+
+  // 1) deep-link URL 解析 & peopleHref 返回链接剥离瞬态深链参数但保留 theme/asset_token
+  const parsed = vm.runInContext("parseDeepLinkParams()", ctx);
+  assert.equal(parsed.view, "performance");
+  assert.equal(parsed.focus, "param:retrieval_advanced.vector_precision");
+  const backHref = vm.runInContext("peopleHref()", ctx);
+  assert.equal(backHref, "./people.html?theme=dark&asset_token=tok9", "返回人物页链接应剥离 view/focus 等瞬态深链参数");
+
+  // 2) #globalSearch IME 保护：isComposing Enter 不触发跳转
+  nodeMap.globalSearch.value = "向量";
+  nodeMap.globalSearch.fire("compositionstart");
+  nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: true, keyCode: 229 });
+  assert.equal(goCalls.length, 0, "globalSearch IME 组词回车不得误跳转");
+  nodeMap.globalSearch.fire("compositionend");
+  nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: false });
+  assert.equal(goCalls.length, 1);
+  assert.equal(goCalls[0].v, "inspect");
+
+  // 3) cinema + overview 下，当 configSearchState.open === true 或焦点在可编辑输入框时，不劫持 / 和方向键，也不双关抽屉
+  vm.runInContext('state.mode = "cinema"; state.view = "overview"; configSearchState.open = true;', ctx);
+  const keyListeners = docListeners.keydown || [];
+  // 模拟在配置搜索打开时按键（bindShell 的监听器是最后一个注册的 keydown）
+  const shellKeydown = keyListeners[keyListeners.length - 1];
+  shellKeydown({ key: "/", target: { tagName: "INPUT" }, preventDefault: () => {} });
+  shellKeydown({ key: "ArrowLeft", target: { tagName: "INPUT" }, preventDefault: () => {} });
+  shellKeydown({ key: "ArrowDown", target: { tagName: "INPUT" }, preventDefault: () => {} });
+  shellKeydown({ key: "Escape", target: { tagName: "INPUT" }, preventDefault: () => {} });
+  assert.equal(terminalFocusCount, 0, "配置搜索打开时 cinema 不得抢走 /");
+  assert.equal(prevColClicked, 0, "配置搜索打开时 cinema 不得抢走 ArrowLeft");
+  assert.equal(nextRecClicked, 0, "配置搜索打开时 cinema 不得抢走 ArrowDown");
+  assert.equal(drawerClosed, 0, "配置搜索打开时 Esc 不得触发底层 closeDrawer");
+
+  // 关闭配置搜索，但焦点在可编辑输入框时，cinema 同样不劫持 / 与方向键
+  vm.runInContext("configSearchState.open = false;", ctx);
+  shellKeydown({ key: "/", target: { tagName: "INPUT" }, preventDefault: () => {} });
+  shellKeydown({ key: "ArrowLeft", target: { tagName: "TEXTAREA" }, preventDefault: () => {} });
+  assert.equal(terminalFocusCount, 0, "输入框内按 / 不得被 cinema 劫持");
+  assert.equal(prevColClicked, 0, "输入框内按 ArrowLeft 不得被 cinema 劫持");
+
+  // 焦点不在输入框且搜索框关闭时，cinema 快捷键正常工作
+  shellKeydown({ key: "/", target: { tagName: "BODY" }, preventDefault: () => {} });
+  shellKeydown({ key: "ArrowLeft", target: { tagName: "BODY" }, preventDefault: () => {} });
+  assert.equal(terminalFocusCount, 1);
+  assert.equal(prevColClicked, 1);
 });

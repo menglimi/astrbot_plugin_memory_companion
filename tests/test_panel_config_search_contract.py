@@ -15,8 +15,10 @@ SCHEMA = ROOT / "_conf_schema.json"
 METADATA = ROOT / "metadata.yaml"
 APP_JS = PANEL / "app.js"
 APP_CSS = PANEL / "app.css"
+PEOPLE_JS = PANEL / "people.js"
 SEARCH_ENGINE_JS = PANEL / "search-engine.js"
 LEGACY_HTML = PANEL / "legacy.html"
+PEOPLE_HTML = PANEL / "people.html"
 NODE_TEST_FILE = ROOT / "tests" / "test_config_search_and_ui.cjs"
 
 PALETTE_KEYS = (
@@ -248,10 +250,17 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
             self.legacy_html.index(f'./search-engine.js?v={version}'),
             self.legacy_html.index(f'./app.js?v={version}'),
         )
+        people_html = PEOPLE_HTML.read_text(encoding="utf-8")
+        self.assertIn(f'./search-engine.js?v={version}', people_html)
+        self.assertIn(f'./people.js?v={version}', people_html)
+        self.assertLess(
+            people_html.index(f'./search-engine.js?v={version}'),
+            people_html.index(f'./people.js?v={version}'),
+        )
 
     @unittest.skipIf(shutil.which("node") is None, "当前环境无 node，跳过 JS 语法与单测")
     def test_js_syntax_and_node_unit_tests_pass(self) -> None:
-        for script in (SEARCH_ENGINE_JS, APP_JS):
+        for script in (SEARCH_ENGINE_JS, APP_JS, PEOPLE_JS):
             check = subprocess.run(["node", "--check", str(script)], capture_output=True, text=True, timeout=60)
             self.assertEqual(0, check.returncode, check.stdout + check.stderr)
 
