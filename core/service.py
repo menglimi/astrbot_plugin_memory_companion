@@ -10399,10 +10399,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memories": [],
             }
         limit = max(1, min(10, int(top_k or 5)))
+        time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,
             ctx,
             limit,
+            time_intent=time_intent if time_intent.active else None,
         )
         if ctx.scope == "group" and results:
             filtered, _blocked = self._filter_group_actor_memory_slots(
@@ -13565,9 +13567,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         timeline_ids = [ref["id"] for ref in refs if ref["id"] in timeline_items]
         if timeline_ids:
             rows = await self.store.get_timeline_by_ids([key.removeprefix("timeline_") for key in timeline_ids])
+            group_policy: dict[str, Any] | None = None
+            if ctx.scope == "private" and any(
+                row is not None and clean_text(row.get("scope"), 40) == "group"
+                for row in rows.values()
+            ):
+                group_policy = await self._authorized_private_group_read_policy(ctx)
             for key in timeline_ids:
                 row = rows.get(key.removeprefix("timeline_"))
-                if row and row.get("session_id") == ctx.session_id and row.get("scope") == ctx.scope:
+                if not row:
+                    continue
+                same_window = (
+                    row.get("session_id") == ctx.session_id
+                    and row.get("scope") == ctx.scope
+                )
+                authorized_group_self = (
+                    not same_window
+                    and self._is_authorized_group_self_timeline_row(ctx, row, group_policy)
+                )
+                if same_window or authorized_group_self:
                     record = self._timeline_row_as_memory(ctx, row)
                     if record is not None:
                         records[key] = record
@@ -16676,6 +16694,64 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return f"{line}\n{base}" if base else line
         return base
 
+    @staticmethod
+    def _is_authorized_group_self_timeline_row(
+        ctx: SessionContext,
+        row: dict[str, Any],
+        group_policy: dict[str, Any] | None,
+    ) -> bool:
+        """Check whether a group timeline row is an authorized self-authored cross-window row for a private reader."""
+        if (
+            ctx.scope != "private"
+            or ctx.strict_session_only
+            or not isinstance(group_policy, dict)
+            or not group_policy.get("enabled")
+        ):
+            return False
+        if clean_text(row.get("scope"), 40) != "group":
+            return False
+        row_group_id = clean_text(row.get("object_id"), 120)
+        if not row_group_id:
+            return False
+        if row_group_id in (group_policy.get("denied_groups") or ()):
+            return False
+        if not group_policy.get("allow_all_groups") and row_group_id not in (group_policy.get("allowed_groups") or ()):
+            return False
+        sender_id = clean_text(ctx.user_id, 120)
+        if not sender_id:
+            return False
+        if clean_text(row.get("event_type"), 40) != "user_message":
+            return False
+        if clean_text(row.get("subject_id"), 120) != sender_id:
+            return False
+        raw_meta = row.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+        meta = meta if isinstance(meta, dict) else {}
+        participant_id = clean_text(meta.get("participant_user_id"), 120)
+        if participant_id and participant_id != sender_id:
+            return False
+        current_bot_id = clean_text(ctx.bot_id, 120)
+        row_bot_id = clean_text(row.get("bot_id"), 120)
+        if current_bot_id and row_bot_id and row_bot_id != current_bot_id:
+            return False
+        row_owner_bot = clean_text(meta.get("owner_bot_id"), 120)
+        if row_owner_bot == "self":
+            return False
+        if current_bot_id and row_owner_bot and row_owner_bot != current_bot_id:
+            return False
+        row_meta_bot = clean_text(meta.get("bot_id"), 120)
+        if current_bot_id and row_meta_bot and row_meta_bot != current_bot_id:
+            return False
+        current_persona_id = clean_text(ctx.persona_id, 96)
+        row_persona = clean_text(meta.get("persona_id"), 96)
+        if row_persona not in {"", "legacy", current_persona_id}:
+            return False
+        current_platform = clean_text(ctx.platform, 80).lower()
+        row_platform = clean_text(meta.get("platform"), 80).lower()
+        if current_platform and row_platform and row_platform != current_platform:
+            return False
+        return True
+
     async def _add_time_window_timeline_slot(
         self,
         ctx: SessionContext,
@@ -16711,9 +16787,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     allowed_group_ids=tuple(group_policy["allowed_groups"]),
                     denied_group_ids=tuple(group_policy["denied_groups"]),
                 )
-                sender_id = clean_text(ctx.user_id, 120)
-                current_bot_id = clean_text(ctx.bot_id, 120)
-                current_persona_id = clean_text(ctx.persona_id, 96)
                 merged_by_id: dict[str, dict[str, Any]] = {
                     clean_text(row.get("id"), 160): row
                     for row in rows
@@ -16723,26 +16796,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     row_id = clean_text(row.get("id"), 160)
                     if not row_id or row_id in merged_by_id:
                         continue
-                    if clean_text(row.get("event_type"), 40) != "user_message":
-                        continue
-                    if clean_text(row.get("subject_id"), 120) != sender_id:
-                        continue
-                    raw_meta = row.get("metadata")
-                    meta = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
-                    meta = meta if isinstance(meta, dict) else {}
-                    participant_id = clean_text(meta.get("participant_user_id"), 120)
-                    if participant_id and participant_id != sender_id:
-                        continue
-                    row_owner_bot = clean_text(meta.get("owner_bot_id"), 120)
-                    if row_owner_bot == "self":
-                        continue
-                    if current_bot_id and row_owner_bot and row_owner_bot != current_bot_id:
-                        continue
-                    row_meta_bot = clean_text(meta.get("bot_id"), 120)
-                    if current_bot_id and row_meta_bot and row_meta_bot != current_bot_id:
-                        continue
-                    row_persona = clean_text(meta.get("persona_id"), 96)
-                    if row_persona not in {"", "legacy", current_persona_id}:
+                    if not self._is_authorized_group_self_timeline_row(ctx, row, group_policy):
                         continue
                     merged_by_id[row_id] = row
 
