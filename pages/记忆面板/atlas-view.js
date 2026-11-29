@@ -4687,6 +4687,24 @@
       }
     }
 
+    function recreateCanvas3D(visible) {
+      const old = els.canvas3d;
+      if (!old) return null;
+      if (old.parentNode && typeof document !== "undefined" && typeof document.createElement === "function") {
+        const fresh = document.createElement("canvas");
+        fresh.className = old.className || "atlas-canvas-3d";
+        fresh.id = old.id || "atlasCanvas3d";
+        fresh.setAttribute("role", old.getAttribute("role") || "img");
+        fresh.setAttribute("aria-label", old.getAttribute("aria-label") || "记忆星图三维空间画布");
+        fresh.hidden = !visible;
+        old.parentNode.replaceChild(fresh, old);
+        els.canvas3d = fresh;
+        return fresh;
+      }
+      old.hidden = !visible;
+      return old;
+    }
+
     async function switchDimension(nextDim) {
       const target = nextDim === "3d" ? "3d" : "2d";
       if (target === st.dimMode && (target === "2d" || st.renderer3d)) return;
@@ -4695,6 +4713,8 @@
         if (st.renderer3d && typeof st.renderer3d.dispose === "function") {
           st.renderer3d.dispose();
           st.renderer3d = null;
+          // Dispose invokes WEBGL_lose_context; swap in a fresh canvas so next 3D entry never hits a lost context
+          recreateCanvas3D(false);
         }
         st.dimMode = "2d";
         if (els.canvas3d) els.canvas3d.hidden = true;
@@ -4706,22 +4726,26 @@
         return;
       }
 
+      if (st.switching3d) return;
+      st.switching3d = true;
       try {
         let engineFactory = root.MemoryAtlas3D;
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          if (!params.has("v")) params.set("v", "2.6.10");
-          const modUrl = new URL("./assets/atlas-3d.js?" + params.toString(), location.href).href;
+          params.set("v", "2.6.10-atlas5");
+          const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
         }
         if (!engineFactory || typeof engineFactory.create !== "function") {
           throw new Error("3D 引擎模块暂未加载");
         }
+        // Always mount WebGL2 onto a brand-new, visible canvas (prevents lost-context & 0x0 hidden-canvas issues)
+        const canvas3d = recreateCanvas3D(true);
         const { w, h } = stageSize();
         const instance = engineFactory.create({
-          canvas: els.canvas3d,
+          canvas: canvas3d,
           overlayLabels: els.overlayLabels,
           tokens: st.tokens,
           stageTheme: st.stageTheme,
@@ -4729,6 +4753,8 @@
           width: w,
           height: h,
           reducedMotion,
+          motionEnabled: st.motionEnabled,
+          onNeedFrame: markDirty,
           onSelect: (hit) => {
             if (!hit) closePeekDrawer(true);
             else if (hit.kind === "memory") selectMemoryByIdx(hit.index);
@@ -4753,10 +4779,13 @@
         syncModeButtons();
         markDirty();
       } catch (err) {
+        if (els.canvas3d) els.canvas3d.hidden = true;
         if (typeof host.toast === "function") {
           host.toast("当前环境暂不支持 WebGL2 3D（" + (err && err.message ? err.message : "已回退 2D") + "）", "ok");
         }
         switchDimension("2d");
+      } finally {
+        st.switching3d = false;
       }
     }
 

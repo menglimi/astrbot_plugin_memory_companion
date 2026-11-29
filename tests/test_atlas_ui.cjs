@@ -1,0 +1,789 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const { pathToFileURL } = require("node:url");
+
+const ROOT = path.resolve(__dirname, "..");
+const PANEL_DIR = path.join(ROOT, "pages", "记忆面板");
+const ATLAS_CSS_PATH = path.join(PANEL_DIR, "atlas.css");
+const ATLAS_JS_PATH = path.join(PANEL_DIR, "atlas-view.js");
+const ATLAS_3D_PATH = path.join(PANEL_DIR, "atlas-3d.js");
+const LEGACY_HTML_PATH = path.join(PANEL_DIR, "legacy.html");
+const PEOPLE_JS_PATH = path.join(PANEL_DIR, "people.js");
+const PEOPLE_CSS_PATH = path.join(PANEL_DIR, "people.css");
+const APP_JS_PATH = path.join(PANEL_DIR, "app.js");
+const SEARCH_ENGINE_PATH = path.join(PANEL_DIR, "search-engine.js");
+const SCHEMA_PATH = path.join(ROOT, "_conf_schema.json");
+
+const atlasView = require(ATLAS_JS_PATH);
+
+test("atlas.css and people.css .atlas-link contain zero hardcoded hex colors (14-palette Light/Dark/Cinema native)", () => {
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss), "atlas.css 不得包含硬编码十六进制色值");
+  assert.ok(atlasCss.includes("color-mix(in srgb,"), "atlas.css 应使用 color-mix() 派生层次色");
+  assert.ok(atlasCss.includes('[data-theme="light"]'), "atlas.css 应原生支持浅色宣纸模式");
+  assert.ok(atlasCss.includes('[data-ui-mode="cinema"]'), "atlas.css 应原生支持放映馆模式");
+  assert.ok(atlasCss.includes("prefers-reduced-motion: reduce"), "atlas.css 应尊重减少动效偏好");
+
+  const peopleCss = fs.readFileSync(PEOPLE_CSS_PATH, "utf8");
+  const linkBlocks = peopleCss.match(/\.atlas-link(?::hover)?\s*\{[\s\S]*?\}/g) || [];
+  assert.ok(linkBlocks.length >= 2, "people.css 应包含 .atlas-link 与 .atlas-link:hover 规则");
+  for (const blk of linkBlocks) {
+    assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(blk), ".atlas-link 不得包含硬编码色值");
+  }
+  // Ensure every color-mix() percentage across atlas.css and .atlas-link is valid CSS Color 5 (<= 100%)
+  for (const src of [atlasCss, ...linkBlocks]) {
+    for (const m of src.matchAll(/color-mix\([^)]*?(\d+(?:\.\d+)?)%/g)) {
+      const pct = Number(m[1]);
+      assert.ok(pct >= 0 && pct <= 100, `color-mix() 百分比必须 <= 100%，发现 ${m[0]}`);
+    }
+  }
+});
+
+test("legacy.html has 0 B first-paint overhead for Memory Atlas (lazy-loaded on view entry)", () => {
+  const legacyHtml = fs.readFileSync(LEGACY_HTML_PATH, "utf8");
+  assert.ok(!legacyHtml.includes("atlas-view.js"), "legacy.html 不应首屏急切加载 atlas-view.js");
+  assert.ok(!legacyHtml.includes("atlas-3d.js"), "legacy.html 不应首屏急切加载 atlas-3d.js");
+  assert.ok(!legacyHtml.includes("atlas.css"), "legacy.html 不应首屏急切加载 atlas.css");
+
+  const stat3d = fs.statSync(ATLAS_3D_PATH);
+  assert.ok(stat3d.size < 45 * 1024, `atlas-3d.js 应保持极致轻量，实测 ${stat3d.size} B`);
+});
+
+test("readThemeTokens dynamically reads live Light/Dark/Cinema CSS custom properties", () => {
+  const makeFakeDoc = (theme, palette, mode, vars) => {
+    const fakeDoc = {
+      documentElement: {
+        dataset: { theme, palette, uiMode: mode },
+      },
+    };
+    global.getComputedStyle = () => ({
+      getPropertyValue: (name) => vars[name] || "",
+    });
+    return fakeDoc;
+  };
+
+  try {
+    const darkYuebai = atlasView.readThemeTokens(
+      makeFakeDoc("dark", "yuebai", "standard", {
+        "--bg": "#090c0e",
+        "--accent": "#d4e5ef",
+        "--c-private": "#a99bff",
+        "--c-group": "#2dd4bf",
+      })
+    );
+    assert.equal(darkYuebai.isLight, false);
+    assert.equal(darkYuebai.palette, "yuebai");
+    assert.deepEqual(darkYuebai.accent, [212, 229, 239]);
+    assert.equal(darkYuebai.clusterPalette.length, 10);
+
+    const lightHaitianxia = atlasView.readThemeTokens(
+      makeFakeDoc("light", "haitianxia", "cinema", {
+        "--bg": "#f5f2f0",
+        "--accent": "#c85b4c",
+      })
+    );
+    assert.equal(lightHaitianxia.isLight, true);
+    assert.equal(lightHaitianxia.isCinema, true);
+    assert.deepEqual(lightHaitianxia.accent, [200, 91, 76]);
+
+    // Stage polarity isolation: Dark Stage under Light host stays deep obsidian; Light Stage under Dark host stays rice-paper
+    const darkStageUnderLightHost = atlasView.readThemeTokens(
+      makeFakeDoc("light", "yuebai", "standard", { "--bg": "#f5f6f7", "--text": "#182025", "--accent": "#2f6b9a" }),
+      "dark"
+    );
+    assert.equal(darkStageUnderLightHost.isLight, false);
+    assert.ok(darkStageUnderLightHost.bg[0] < 35 && darkStageUnderLightHost.text[0] > 220, "浅色外框下的深空星幕必须保持纯正深空底色与浅色星字");
+
+    const lightStageUnderDarkHost = atlasView.readThemeTokens(
+      makeFakeDoc("dark", "yuebai", "standard", { "--bg": "#090c0e", "--text": "#edf0f3", "--accent": "#d4e5ef" }),
+      "light"
+    );
+    assert.equal(lightStageUnderDarkHost.isLight, true);
+    assert.ok(lightStageUnderDarkHost.bg[0] > 220 && lightStageUnderDarkHost.text[0] < 50, "深色外框下的宣纸浅幕必须保持通透宣纸底色与深色墨字");
+  } finally {
+    delete global.getComputedStyle;
+  }
+});
+
+test("SpatialGrid performs accurate O(1) picking with desktop and 18px touch tolerance", () => {
+  const grid = new atlasView.SpatialGrid(24);
+  grid.insert("star-a", 100, 100, 4);
+  grid.insert("star-b", 120, 100, 4);
+  grid.insert("star-c", 420, 310, 5);
+
+  assert.equal(grid.pick(101, 101, 6), "star-a");
+  assert.equal(grid.pick(119, 100, 6), "star-b");
+  assert.equal(grid.pick(135, 100, 6), null);
+  // 18px touch tolerance catches nearby target reliably on mobile
+  assert.equal(grid.pick(135, 100, 18), "star-b");
+  assert.equal(grid.pick(422, 312, 6), "star-c");
+  grid.clear();
+  assert.equal(grid.pick(100, 100, 18), null);
+});
+
+test("computeVisibleMask filters multi-facet dimensions, timeline window, and interactive legend cleanly", () => {
+  const sample = {
+    count: 4,
+    scope_dict: ["private", "group"],
+    type_dict: ["conversation_summary", "fact"],
+    durability_dict: ["ephemeral", "short", "normal", "durable", "pinned"],
+    emotion_dict: ["none", "warm", "scar"],
+    bot_dict: ["bot1", "bot2"],
+    person_dict: [{ id: "u1", name: "阿哲" }, { id: "u2", name: "小李" }],
+    session_dict: ["s1", "s2"],
+    columns: {
+      id: ["m0", "m1", "m2", "m3"],
+      x: [0.1, 0.2, -0.3, 0.5],
+      y: [0.1, -0.2, 0.4, 0.5],
+      z: [0, 0, 0, 0],
+      t: [0, 1, 0, 1],
+      s: [0, 0, 1, 1],
+      d: [4, 2, 3, 2],
+      w: [90, 40, 75, 20],
+      c: [0, 0, 1, 1],
+      ts: [1700000000, 1710000000, 1720000000, 1730000000],
+      em: [1, 0, 2, 0],
+      b: [0, 0, 1, 1],
+      p: [0, 0, 1, -1],
+      sess: [0, 0, 1, 1],
+      st: [0, 0, 0, 1], // m3 is archived
+      lbl: ["钢琴练习", "普通笔记", "咖啡群聊", "归档内容"],
+    },
+  };
+
+  // Default excludes archived m3
+  const base = atlasView.computeVisibleMask(sample, {});
+  assert.equal(base.visibleCount, 3);
+  assert.equal(base.mask[3], 0);
+
+  // Include archived shows all 4
+  const withArch = atlasView.computeVisibleMask(sample, { includeArchived: true });
+  assert.equal(withArch.visibleCount, 4);
+
+  // Pinned-only filter (durabilityMin = 4)
+  const pinnedOnly = atlasView.computeVisibleMask(sample, { durabilityMin: 4 });
+  assert.equal(pinnedOnly.visibleCount, 1);
+  assert.equal(pinnedOnly.mask[0], 1);
+
+  // Emotion + scope + person filter
+  const warmU1 = atlasView.computeVisibleMask(sample, { scope: "private", person: "u1", emotion: "warm" });
+  assert.equal(warmU1.visibleCount, 1);
+  assert.equal(warmU1.mask[0], 1);
+
+  // Timeline window filter
+  const timeWin = atlasView.computeVisibleMask(sample, { tsMin: 1705000000, tsMax: 1725000000 });
+  assert.equal(timeWin.visibleCount, 2);
+  assert.equal(timeWin.mask[1], 1);
+  assert.equal(timeWin.mask[2], 1);
+
+  // Interactive legend isolation & mute
+  const isoGroup = atlasView.computeVisibleMask(sample, { colorBy: "scope", legendIsolated: "group" });
+  assert.equal(isoGroup.visibleCount, 1);
+  assert.equal(isoGroup.mask[2], 1);
+
+  const mutedPriv = atlasView.computeVisibleMask(sample, { colorBy: "scope", legendMuted: new Set(["private"]) });
+  assert.equal(mutedPriv.visibleCount, 1);
+  assert.equal(mutedPriv.mask[2], 1);
+});
+
+test("stripRedundantFactPrefix, truncateAtlasLabel and buildExportSubgraph produce clean summaries and JSON exports", () => {
+  assert.equal(atlasView.stripRedundantFactPrefix("[2026-06-15 10:30] 事实：阿哲喜欢浅烘手冲咖啡"), "阿哲喜欢浅烘手冲咖啡");
+  assert.equal(atlasView.stripRedundantFactPrefix("2026/05/01: 维也纳练琴"), "维也纳练琴");
+  assert.equal(atlasView.truncateAtlasLabel("一个超级长的中文昵称超过十二个字符会被优雅截断", 12), "一个超级长的中文昵称超过…");
+  assert.equal(atlasView.truncateAtlasLabel("钢琴练习", 12), "钢琴练习");
+  assert.equal(atlasView.translateMemoryType("self_action"), "自身行动");
+  assert.equal(atlasView.translateMemoryType("conversation_summary"), "对话摘要");
+  assert.equal(atlasView.translateMemoryType("stable_memory"), "稳定记忆");
+  assert.equal(atlasView.translateMemoryType("user_profile"), "人物印象");
+  assert.equal(atlasView.translateMemoryType("open_loop"), "待续事项");
+  assert.equal(atlasView.translateMemoryType("emotion_event"), "情绪时刻");
+  assert.equal(atlasView.translateMemoryType("preference"), "偏好习惯");
+  assert.equal(atlasView.translateMemoryType("fact"), "客观事实");
+  assert.equal(atlasView.translateMemoryType("unknown_snake_code"), "记忆片段");
+
+  const exportedGraph = atlasView.buildExportSubgraph({
+    viewMode: "graph",
+    graphData: {
+      tier: "macro",
+      revision: 12,
+      nodes: [{ id: "n1", label: "阿哲" }, { id: "n2", label: "钢琴" }, { id: "n3", label: "隐藏" }],
+      edges: [
+        { id: "e1", source: "n1", target: "n2" },
+        { id: "e2", source: "n2", target: "n3" },
+      ],
+      communities: [{ id: 0, label: "阿哲 · 钢琴" }],
+    },
+    visibleNodeIds: new Set(["n1", "n2"]),
+  });
+  assert.equal(exportedGraph.node_count, 2);
+  assert.equal(exportedGraph.edge_count, 1);
+});
+
+test("4-way deep links preserve asset_token and wire people.js, app.js, and microscope cleanly", () => {
+  const peopleJs = fs.readFileSync(PEOPLE_JS_PATH, "utf8");
+  assert.ok(peopleJs.includes("function atlasPersonHref"), "people.js 应提供 atlasPersonHref");
+  assert.ok(peopleJs.includes('params.set("view", "atlas")'), "people.js 应深链到 view=atlas");
+  assert.ok(peopleJs.includes('params.set("focus_person"'), "people.js 应传递 focus_person");
+  assert.ok(peopleJs.includes("data-atlas-link"), "people.js 应防止 click 监听覆盖星图深链参数");
+
+  const appJs = fs.readFileSync(APP_JS_PATH, "utf8");
+  assert.ok(appJs.includes('views: ["atlas", "microscope", "synergy"]'), "洞察分组首位应为记忆星图");
+  assert.ok(appJs.includes("locateInAtlasVectorBtn"), "记忆详情抽屉应含语义星海定位按钮");
+  assert.ok(appJs.includes("locateInAtlasGraphBtn"), "记忆详情抽屉应含脉络图谱查看按钮");
+  assert.ok(appJs.includes("memoryMiniAtlasWrap"), "记忆详情抽屉应含内嵌迷你星图预览");
+  assert.ok(appJs.includes("microOpenAtlasBtn"), "记忆显微镜应支持在星图中高亮本次命中");
+  assert.ok(appJs.includes('pick("focus_person")') || appJs.includes('sp.get("focus_person")'), "app.js boot 应解析 focus_person 深链");
+  assert.ok(appJs.includes('pick("bot_id")') || appJs.includes('sp.get("bot_id")'), "app.js boot 应解析 bot_id 深链并透传至星图");
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  assert.ok(atlasJs.includes("bot: String(opts.botId || \"\")"), "atlas-view.js 应从 opts.botId 初始化 bot 筛选态");
+  assert.ok(atlasJs.includes('params.set("bot_id", st.filters.bot)'), "atlas-view.js 图谱请求应透传 bot_id 筛选参数");
+  assert.ok(!appJs.includes("ORBIT_TIERS"), "旧版死图谱残留代码 ORBIT_TIERS 应已清理");
+  assert.ok(appJs.includes("function typeLabel(memory)"), "microscope 依赖的 typeLabel 必须保留");
+});
+
+test("atlas-3d.js native WebGL2 engine: 3D math, shaders, Blob Worker, and strict GPU dispose()", async () => {
+  const mod3d = await import(pathToFileURL(ATLAS_3D_PATH).href);
+
+  // 1. Verify clean-room 3D projection math
+  const proj = mod3d.perspectiveMatrix(Math.PI / 3, 16 / 9, 0.1, 50);
+  const view = mod3d.lookAtMatrix([0, 0, 3], [0, 0, 0], [0, 1, 0]);
+  const mvp = mod3d.mulMat4(proj, view);
+  const center = mod3d.projectPoint3D(0, 0, 0, mvp, 800, 450);
+  assert.ok(center, "原点应成功投影到屏幕中心");
+  assert.ok(Math.abs(center.sx - 400) < 1e-2);
+  assert.ok(Math.abs(center.sy - 225) < 1e-2);
+
+  // 2. Verify graceful error when WebGL2 is unavailable (triggers 2D fallback)
+  assert.throws(() => {
+    mod3d.create({ canvas: { getContext: () => null } });
+  }, /WebGL2/);
+
+  // 3. Full mock WebGL2 + Blob Worker lifecycle verifying strict resource disposal
+  const counters = {
+    createdBuffers: 0,
+    deletedBuffers: 0,
+    createdVaos: 0,
+    deletedVaos: 0,
+    createdPrograms: 0,
+    deletedPrograms: 0,
+    drawArrays: 0,
+    contextLostCalled: 0,
+    workerTerminated: 0,
+    workerPosted: 0,
+  };
+
+  const blendCalls = [];
+  let ctxOpts = null;
+  const mockGl = {
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    ARRAY_BUFFER: 5,
+    FLOAT: 6,
+    STATIC_DRAW: 7,
+    COLOR_BUFFER_BIT: 8,
+    DEPTH_BUFFER_BIT: 16,
+    BLEND: 32,
+    DEPTH_TEST: 64,
+    LEQUAL: 128,
+    ONE: 1,
+    SRC_ALPHA: 256,
+    ONE_MINUS_SRC_ALPHA: 512,
+    LINES: 1,
+    POINTS: 0,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    deleteShader: () => {},
+    createProgram: () => { counters.createdPrograms += 1; return {}; },
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    deleteProgram: () => { counters.deletedPrograms += 1; },
+    getUniformLocation: () => ({}),
+    createVertexArray: () => { counters.createdVaos += 1; return {}; },
+    deleteVertexArray: () => { counters.deletedVaos += 1; },
+    bindVertexArray: () => {},
+    createBuffer: () => { counters.createdBuffers += 1; return {}; },
+    deleteBuffer: () => { counters.deletedBuffers += 1; },
+    bindBuffer: () => {},
+    bufferData: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    viewport: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    enable: () => {},
+    depthFunc: () => {},
+    blendFunc: (src, dst) => { blendCalls.push([src, dst, src, dst]); },
+    blendFuncSeparate: (srcRgb, dstRgb, srcA, dstA) => { blendCalls.push([srcRgb, dstRgb, srcA, dstA]); },
+    isContextLost: () => false,
+    depthMask: () => {},
+    useProgram: () => {},
+    uniformMatrix4fv: () => {},
+    uniform3fv: () => {},
+    uniform1f: () => {},
+    drawArrays: () => { counters.drawArrays += 1; },
+    getExtension: (name) => name === "WEBGL_lose_context" ? { loseContext: () => { counters.contextLostCalled += 1; } } : null,
+  };
+
+  const prevWorker = global.Worker;
+  const prevCreateObjUrl = URL.createObjectURL;
+  const prevRevokeObjUrl = URL.revokeObjectURL;
+  const listeners = new Map();
+
+  global.Worker = class MockWorker {
+    postMessage() { counters.workerPosted += 1; }
+    terminate() { counters.workerTerminated += 1; }
+  };
+  URL.createObjectURL = () => "blob:mock-atlas-worker";
+  URL.revokeObjectURL = () => {};
+
+  const mockCanvas = {
+    width: 0,
+    height: 0,
+    getContext: (kind, opts) => {
+      if (kind === "webgl2") {
+        ctxOpts = opts || null;
+        return mockGl;
+      }
+      return null;
+    },
+    addEventListener: (evt, fn) => listeners.set(evt, fn),
+    removeEventListener: (evt) => listeners.delete(evt),
+  };
+  const overlayLabels = { innerHTML: "" };
+
+  try {
+    const engine = mod3d.create({
+      canvas: mockCanvas,
+      overlayLabels,
+      width: 800,
+      height: 500,
+      dpr: 2,
+      reducedMotion: true,
+    });
+
+    engine.setVectorData(
+      {
+        count: 2,
+        scope_dict: ["private", "group"],
+        emotion_dict: ["none", "warm"],
+        clusters: [{ id: 0, label: "钢琴 · 练习", cx: 0.1, cy: 0.1, cz: 0, count: 2 }],
+        knn_links: [[0, 1, 0.85]],
+        columns: {
+          id: ["m1", "m2"],
+          x: [0.1, -0.2],
+          y: [0.1, 0.2],
+          z: [0, 0.1],
+          s: [0, 1],
+          d: [4, 2],
+          w: [85, 50],
+          c: [0, 0],
+          em: [1, 0],
+          lbl: ["钢琴练习", "咖啡聚会"],
+        },
+      },
+      new Uint8Array([1, 1]),
+      "scope"
+    );
+    engine.setProbeResult({
+      probe_point: { x: 0, y: 0, z: 0 },
+      hits: [{ memory_id: "m1", x: 0.1, y: 0.1, z: 0, score: 0.92 }],
+      hitSet: new Set(["m1"]),
+    });
+    engine.setProbeHover("m1");
+    engine.render(1000);
+    engine.setProbeHover("");
+    assert.equal(ctxOpts && ctxOpts.premultipliedAlpha, true, "WebGL2 应使用 premultipliedAlpha:true 配合 blendFuncSeparate 实现精确 Porter-Duff 合成");
+    assert.ok(counters.drawArrays >= 2, "应执行线条与点精灵批量绘制");
+    assert.ok(overlayLabels.innerHTML.includes("钢琴"), "3D DOM 标签层应渲染集群/重点标签");
+    assert.ok(blendCalls.some(([s, d]) => s === mockGl.SRC_ALPHA && d === mockGl.ONE), "深空星幕点精灵应使用柔和加法星光混合");
+
+    // Verify selecting a star lights up focus + neighbor labels and Light Stage strictly uses exact Porter-Duff alpha
+    blendCalls.length = 0;
+    engine.setSelection({ kind: "memory", id: "m1", index: 0, neighbors: [1] });
+    engine.setTokens({ isLight: true, accent: [60, 124, 161], gold: [180, 130, 40], surface: [255, 255, 255], clusterPalette: [[60, 124, 161]] }, "light");
+    engine.render(1150);
+    assert.ok(
+      blendCalls.every(([sr, dr, sa, da]) => sr === mockGl.SRC_ALPHA && dr === mockGl.ONE_MINUS_SRC_ALPHA && sa === mockGl.ONE && da === mockGl.ONE_MINUS_SRC_ALPHA),
+      "宣纸浅幕必须全程使用精确 Porter-Duff 混合（fbRGB <= fbA），杜绝发白过曝与暗环"
+    );
+    assert.ok(overlayLabels.innerHTML.includes("is-focus"), "选中星点应在 3D DOM 层高亮焦点标签");
+    assert.ok(overlayLabels.innerHTML.includes("is-neighbor"), "选中星点应同步点亮近邻星点标签");
+
+    engine.setGraphData(
+      {
+        nodes: [
+          { id: "n1", node_type: "bot", label: "助手", x: 0, y: 0, z: 0, degree: 3 },
+          { id: "n2", node_type: "person", label: "阿哲", x: 0.3, y: 0.2, z: 0.1, person_weight: 90, degree: 2 },
+          { id: "n3", node_type: "topic", label: "钢琴", x: -0.3, y: 0.1, z: -0.1, degree: 2 },
+          { id: "n4", node_type: "group", label: "音乐群", x: 0.2, y: -0.3, z: 0, degree: 1 },
+        ],
+        edges: [{ source: "n1", target: "n2" }, { source: "n2", target: "n3" }],
+      },
+      new Set(["n1", "n2", "n3", "n4"])
+    );
+    assert.equal(counters.workerPosted, 1, "图谱 3D 布局细化应异步派发至 Blob Worker");
+    engine.render(1200);
+
+    // Strict disposal verification (zero GPU or Worker leak)
+    engine.dispose();
+    assert.equal(counters.deletedBuffers, counters.createdBuffers, "所有 WebGL Buffer 必须全量销毁");
+    assert.equal(counters.deletedVaos, counters.createdVaos, "所有 VAO 必须全量销毁");
+    assert.equal(counters.deletedPrograms, counters.createdPrograms, "所有 Shader Program 必须全量销毁");
+    assert.equal(counters.contextLostCalled, 1, "离开时必须调用 WEBGL_lose_context");
+    assert.equal(counters.workerTerminated, 1, "离开时必须 terminate Blob Worker");
+    assert.equal(listeners.size, 0, "所有 Canvas 事件监听器必须清空");
+    assert.equal(overlayLabels.innerHTML, "", "DOM 标签层必须清空");
+
+    // Verify calm meditative 3D drift (<=0.02 rad/s), empty-sky pointer keeps drifting, direct star hover / select / pause halts drift
+    const calmEngine = mod3d.create({
+      canvas: mockCanvas,
+      overlayLabels,
+      width: 800,
+      height: 500,
+      dpr: 1,
+      reducedMotion: false,
+      motionEnabled: true,
+    });
+    calmEngine.setVectorData(
+      {
+        count: 1,
+        scope_dict: ["private"],
+        emotion_dict: ["none"],
+        clusters: [],
+        knn_links: [],
+        columns: { id: ["m0"], x: [0], y: [0], z: [0], s: [0], d: [2], w: [60], c: [0], em: [0], lbl: ["星心"] },
+      },
+      new Uint8Array([1]),
+      "scope"
+    );
+    calmEngine.render(1000);
+    const yaw0 = calmEngine.getOrbitState().yaw;
+    const pitch0 = calmEngine.getOrbitState().pitch;
+    for (let t = 1020; t <= 2000; t += 20) calmEngine.render(t);
+    const yaw1 = calmEngine.getOrbitState().yaw;
+    const pitch1 = calmEngine.getOrbitState().pitch;
+    assert.ok(yaw1 > yaw0 && yaw1 - yaw0 <= 0.02, `3D 自转速度必须舒缓无眩晕感 (<=0.02 rad/s)，实测 ${(yaw1 - yaw0).toFixed(4)}`);
+    assert.equal(pitch1, pitch0, "3D 自动漂移不得引入仰俯晃动");
+    // Moving mouse onto empty 3D starfield MUST NOT pause drift!
+    listeners.get("pointermove")({ clientX: 20, clientY: 20, pointerId: 1, pointerType: "mouse" });
+    assert.equal(calmEngine.getOrbitState().hoveringHit, false, "移入星海空白处不应触发悬停冻结");
+    assert.equal(calmEngine.needsFrame(), 33, "移入星海空白处应保持 30fps 平静巡航");
+    const yawEmpty0 = calmEngine.getOrbitState().yaw;
+    for (let t = 2020; t <= 2400; t += 20) calmEngine.render(t);
+    assert.ok(calmEngine.getOrbitState().yaw > yawEmpty0, "移入星海空白处时 3D 漂移必须继续流畅运行");
+    // Selecting a star/node pauses drift cleanly (0 GPU idle) and deselecting resumes
+    calmEngine.setSelection({ kind: "memory", id: "m0", index: 0, neighbors: [] });
+    assert.equal(calmEngine.needsFrame(), 0, "选中星点时 needsFrame() 必须返回 0 实现零 GPU 空转与静驻");
+    const yawSel0 = calmEngine.getOrbitState().yaw;
+    for (let t = 2420; t <= 2800; t += 20) calmEngine.render(t);
+    assert.ok(Math.abs(calmEngine.getOrbitState().yaw - yawSel0) < 1e-4, "选中星点时 3D 漂移必须安静停驻");
+    calmEngine.setSelection(null);
+    assert.equal(calmEngine.needsFrame(), 33, "取消选中后应恢复 30fps 平静巡航");
+    // Manual pause button halts drift cleanly (0 GPU idle)
+    calmEngine.setMotionEnabled(false);
+    assert.equal(calmEngine.needsFrame(), 0, "手动暂停微动后 needsFrame() 必须返回 0");
+    const yawPaused = calmEngine.getOrbitState().yaw;
+    for (let t = 2820; t <= 3200; t += 20) calmEngine.render(t);
+    assert.ok(Math.abs(calmEngine.getOrbitState().yaw - yawPaused) < 1e-4, "手动暂停微动后 3D 漂移应保持静止");
+    calmEngine.dispose();
+  } finally {
+    global.Worker = prevWorker;
+    URL.createObjectURL = prevCreateObjUrl;
+    URL.revokeObjectURL = prevRevokeObjUrl;
+  }
+});
+
+test("atlas-view.js renders complete cinema-grade HUD markup with accessible roles and zero raw script tags", () => {
+  const html = atlasView.render();
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  assert.ok(atlasCss.includes(".atlas-root [hidden]"), "atlas.css 必须包含 .atlas-root [hidden] { display: none !important; } 防止隐藏控件泄露");
+  assert.ok(atlasCss.includes('[data-atlas-stage="light"]'), "atlas.css 应支持深空星幕与宣纸浅幕双舞台切换");
+  assert.ok(html.includes('data-atlas-stage="dark"'), "默认舞台应为深空星幕");
+  assert.ok(html.includes('data-atlas-mode="vector"') && html.includes("星海 · 相似内容"), "应包含新手直觉版星海切换器");
+  assert.ok(html.includes('data-atlas-mode="graph"') && html.includes("图谱 · 人物关系"), "应包含新手直觉版图谱切换器");
+  assert.ok(html.includes('data-atlas-dim="2d"') && html.includes('data-atlas-dim="3d"'), "应包含 2D/3D 切换器");
+  assert.ok(html.includes('id="atlasViewPopover"') && html.includes("自然星系（推荐）") && html.includes("核心关系网（推荐）"), "视图设置浮层应使用通俗中文选项");
+  assert.ok(html.includes('id="atlasProbeInput"'), "应包含语义探针输入框");
+  assert.ok(html.includes('id="atlasProbeFocusAllBtn"') && html.includes('id="atlasProbeToMicroBtn"') && html.includes('id="atlasProbeClearBtn"'), "探针结果面板应包含聚焦全部、显微镜深入与清除快捷操作栏");
+  assert.ok(atlasCss.includes("::-webkit-search-cancel-button") && atlasCss.includes("appearance: none"), "atlas.css 必须抑制浏览器原生蓝色搜索清空按钮防止双 × 重复");
+  assert.ok(atlasCss.includes(".atlas-probe-meter-fill") && atlasCss.includes("tabular-nums") && atlasCss.includes(".atlas-probe-back-bar"), "探针结果面板应具备相似度进度条、等宽数字与详情抽屉返回探针结果面包屑样式");
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  assert.ok(atlasJs.includes("function focusAllProbeHits") && atlasJs.includes("function setProbeHover") && atlasJs.includes("atlasBackToProbeBtn") && atlasJs.includes("返回探针结果"), "atlas-view.js 应支持探针聚焦全部、悬停/键盘联动与 ← 返回探针结果流程");
+  assert.ok(html.includes('id="atlasTimeline"') && html.includes("最热月份"), "应包含博物馆级时光轴悬浮坞");
+  assert.ok(html.includes('id="atlasPostcardModal"') && html.includes("16:9") && html.includes("9:16"), "应包含纪念明信片与壁纸工坊弹窗");
+  assert.ok(html.includes('id="atlasIndexPanel"'), "应包含全量可搜索目录面板");
+  assert.ok(html.includes('class="atlas-dock-sep') && html.includes("⏸ 暂停") && html.includes("↺ 复位") && html.includes("⛶ 沉浸"), "右下角控制坞应使用统一图标+文案按钮与精致分隔线");
+  assert.ok(!html.includes('class="atlas-pill-btn is-active atlas-desktop-only" type="button" id="atlasMotionBtn"'), "运行态下暂停按钮不得带突兀蓝色选中框");
+  assert.ok(atlasCss.includes("@media (hover: none), (pointer: coarse)") && atlasCss.includes("height: 36px;") && atlasCss.includes("border-radius: 9px;"), "atlas.css 应具备同心圆角 36px 基准控制坞与触屏悬停气泡抑制");
+  assert.ok(html.includes('id="atlasShortcuts"'), "应包含快捷键速查卡片");
+  assert.ok(html.includes('aria-live="polite"'), "应包含无障碍播报区");
+  assert.ok(html.includes('role="img"'), "Canvas 应声明 role=img 与动态 aria-label");
+  assert.ok(!/<script/i.test(html), "render() 片段不得包含内联 script 标签");
+});
+
+test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rendering branches and strict lifecycle safety", async () => {
+  const mod3d = await import(pathToFileURL(ATLAS_3D_PATH).href);
+  const api3d = mod3d.default || mod3d;
+  const src3d = fs.readFileSync(ATLAS_3D_PATH, "utf8");
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  const appJs = fs.readFileSync(APP_JS_PATH, "utf8");
+
+  assert.ok(api3d.POINT_VERT_SRC.startsWith("#version 300 es\n"), "顶点着色器必须以 #version 300 es 零前导空白起首");
+  assert.ok(api3d.POINT_FRAG_SRC.startsWith("#version 300 es\n"), "片元着色器必须以 #version 300 es 零前导空白起首");
+  assert.ok(api3d.POINT_FRAG_SRC.includes("uIsLight"), "片元着色器应原生区分浅色宣纸与深色水墨模式");
+  assert.ok(api3d.POINT_FRAG_SRC.includes("uAccent"), "片元着色器应动态消费当前传统色强调色");
+  assert.ok(api3d.LINE_VERT_SRC.includes("uLodDist"), "连线着色器应支持距离自适应 LOD 衰减");
+
+  // GLSL ES 3.00 §8.3: every smoothstep(edge0, edge1, x) must strictly satisfy edge0 < edge1
+  for (const m of api3d.POINT_FRAG_SRC.matchAll(/smoothstep\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,/g)) {
+    assert.ok(Number(m[1]) < Number(m[2]), `smoothstep 参数违反 GLSL ES 3.00 规范（edge0 >= edge1）：${m[0]}`);
+  }
+  assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
+  assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
+  assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
+  assert.ok(atlasJs.includes("2.6.10-atlas5") && appJs.includes("2.6.10-atlas5"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
+  assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
+  assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
+  assert.ok(atlasJs.includes("function drawPillRect") && atlasJs.includes("memDustPts") && atlasJs.includes("pillX - 5"), "2D 渲染器应具备半透明胶囊标签、微星尘批处理与宽松零重叠 AABB 碰撞排斥");
+  assert.ok(atlasCss.includes('.drawer.is-atlas-inspector[data-atlas-stage="dark"]') && atlasCss.includes('.drawer.is-atlas-inspector[data-atlas-stage="light"]') && atlasCss.includes(".atlas-ins-meta-grid") && atlasCss.includes(".atlas-mini-card") && atlasCss.includes(".atlas-ins-range"), "atlas.css 应具备深空曜石/宣纸浅幕双舞台检视抽屉、2列元信息网格、星轨微图卡片与自定义分量滑块");
+  assert.ok(atlasJs.includes("function renderInteractiveMiniSvg") && atlasJs.includes("is-atlas-inspector") && !atlasJs.includes("语义近邻星点"), "atlas-view.js 应提供交互式星轨微图、舞台匹配检视抽屉与高信噪比相似度近邻列表");
+  assert.ok(src3d.includes("translate3d(") && src3d.includes("needsFrame"), "3D 引擎应使用 GPU 合成层 translate3d 复用标签池与零空转自适应帧率");
+  assert.ok(atlasCss.includes('[data-theme="light"] .atlas-root[data-atlas-stage="dark"]'), "浅色外框下深空星幕必须锁定纯正深空背景");
+  assert.ok(atlasCss.includes('[data-theme="dark"] .atlas-root[data-atlas-stage="light"]'), "深色外框下宣纸浅幕必须锁定纯正宣纸背景");
+  assert.ok(atlasCss.includes("body.is-atlas-active .toast"), "星图视图激活时应抬高全局提示条避免遮挡左下角图例");
+  assert.ok(!src3d.includes("pointerInside") && src3d.includes("hoveringHit"), "3D 星图仅在选中星点或直接悬停星点时停驻，移入空白星海不停");
+  assert.ok(src3d.includes("setMotionEnabled"), "3D 星图应响应底部暂停/微动控制按钮");
+});
+
+test("mobile <=768px HUD stays single-row with collapsible search, glass bottom sheet, touch-action:none and non-clipping bottom bar", () => {
+  const html = atlasView.render();
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  assert.ok(html.includes('id="atlasMobileSearchToggle"'), "手机端应提供折叠搜索图标按钮");
+  assert.ok(html.includes('id="atlasMobileLegendToggle"'), "手机端应提供可折叠图例微胶囊按钮");
+  assert.ok(html.includes('id="atlasMobFilterBtn"') && html.includes('id="atlasMobPostcardBtn"'), "手机端设置底抽屉应包含快捷筛选与明信片入口");
+  assert.ok(html.includes('class="atlas-lbl-short"'), "手机端顶栏应提供短文案防止换行堆积");
+
+  const mobileIdx = atlasCss.indexOf("@media (max-width: 768px)");
+  assert.ok(mobileIdx > 0, "atlas.css 必须包含 <=768px 移动端专属适配规则");
+  const mobileCss = atlasCss.slice(mobileIdx);
+  assert.ok(/\.atlas-hud-top[\s\S]*?flex-wrap:\s*nowrap/.test(mobileCss), "手机端顶栏必须保持单行 flex-wrap: nowrap");
+  assert.ok(/\.atlas-bottom-row[\s\S]*?flex-wrap:\s*nowrap/.test(mobileCss), "手机端底栏必须保持单行不溢出裁切");
+  assert.ok(mobileCss.includes(".is-mobile-search-open"), "手机端搜索栏应按需展开，默认不遮挡星海");
+  assert.ok(mobileCss.includes(".is-mobile-legend-open"), "手机端图例应默认收起并在点击后单行横滑展开");
+  assert.ok(mobileCss.includes("max-height: 52dvh"), "手机端点击星点抽屉应限制 <=52dvh 保留上半屏星空可见");
+  assert.ok(atlasCss.includes("touch-action: none"), "2D/3D 星图画布必须声明 touch-action: none 保障单指拖动与双指缩放流畅");
+});
+
+test("Memory Atlas & capabilities are discoverable in global Ctrl+K search on BOTH legacy.html and people.html", async () => {
+  const searchEngine = require(SEARCH_ENGINE_PATH);
+  const realSchema = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8"));
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const peopleSource = fs.readFileSync(PEOPLE_JS_PATH, "utf8");
+
+  // 1. legacy.html (app.js): buildConfigSearchCatalog + registerPanelSearchEntries spy + activation
+  const startIdx = appSource.indexOf("/* ============================================================\r\n   视图：模块配置") >= 0
+    ? appSource.indexOf("/* ============================================================\r\n   视图：模块配置")
+    : appSource.indexOf("/* ============================================================\n   视图：模块配置");
+  const endIdx = appSource.indexOf("/* ============================================================\r\n   视图：权限拓扑") >= 0
+    ? appSource.indexOf("/* ============================================================\r\n   视图：权限拓扑")
+    : appSource.indexOf("/* ============================================================\n   视图：权限拓扑");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "应能在 app.js 中定位全局搜索区块");
+
+  const registeredFromApp = [];
+  const goCalls = [];
+  const appState = { view: "overview", group: "overview", theme: "light", mode: "standard", configSchema: null, configModule: "appearance", pendingViewFocus: null };
+  const appSandbox = {
+    window: {
+      MemorySearchEngine: Object.assign({}, searchEngine, {
+        registerPanelSearchEntries: (entries) => { registeredFromApp.push(...entries); },
+      }),
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      matchMedia: () => ({ matches: false }),
+    },
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: { activeElement: null, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, body: { appendChild: () => {} } },
+    requestAnimationFrame: (fn) => fn(),
+    prefersReducedMotion: () => false,
+    state: appState,
+    NAV: [{ id: "insight", label: "洞察", icon: "spark", views: ["atlas"] }],
+    VIEWS: { atlas: { id: "atlas", title: "记忆星图", navLabel: "记忆星图", hint: "记忆星图" } },
+    defineView: () => {},
+    $: () => null,
+    $$: () => [],
+    esc: searchEngine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    clip: (v) => String(v ?? ""),
+    fmtInt: (v) => String(v),
+    icon: () => "",
+    card: () => "",
+    emptyState: () => "",
+    apiGet: async () => ({}),
+    apiPost: async () => ({}),
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    syncPalette: () => {},
+    go: async (view, opts) => { goCalls.push({ view, opts }); appState.view = view; },
+  };
+  vm.runInNewContext(
+    appSource.slice(startIdx, endIdx) +
+      "\nthis.__exports = { ATLAS_SEARCH_ENTRIES, CONFIG_SEARCH_QUICK_CHIPS, buildConfigSearchCatalog, activateConfigSearchHit };",
+    appSandbox
+  );
+
+  assert.ok(appSandbox.__exports.CONFIG_SEARCH_QUICK_CHIPS.includes("记忆星图"), "快捷搜索词应包含「记忆星图」");
+  assert.ok(registeredFromApp.some((e) => e.key === "atlas.overview"), "app.js 应兼容调用 MemorySearchEngine.registerPanelSearchEntries");
+  assert.ok(Array.isArray(appSandbox.window.__MC_PANEL_SEARCH_ENTRIES__) && appSandbox.window.__MC_PANEL_SEARCH_ENTRIES__.length >= 6, "app.js 应写入无序安全队列 __MC_PANEL_SEARCH_ENTRIES__");
+
+  const { catalog } = appSandbox.__exports.buildConfigSearchCatalog({
+    schema: realSchema,
+    values: {},
+    protected_keys: [],
+    protected_modules: [],
+  });
+  const legacyIndex = searchEngine.prepare(catalog, {
+    getTitle: (it) => it.title,
+    getDesc: (it) => it.desc,
+    getKey: (it) => it.key,
+    getGroup: (it) => it.group,
+    getAliases: (it) => it.aliases,
+    getPriority: (it) => it.priority,
+  });
+
+  const requiredCases = [
+    ["记忆星图", "atlas.overview"],
+    ["jyxt", "atlas.overview"],
+    ["星图", "atlas.overview"],
+    ["向量空间", "atlas.overview"],
+    ["知识图谱", "atlas.overview|atlas.graph"],
+    ["atlas", "atlas.overview"],
+    ["memory atlas", "atlas.overview"],
+    ["语义星海", "atlas.vector_space"],
+    ["yyxh", "atlas.vector_space"],
+    ["立体 3D", "atlas.vector_space"],
+    ["脉络图谱", "atlas.graph"],
+    ["mltp", "atlas.graph"],
+    ["语义探针", "atlas.probe"],
+    ["yytz", "atlas.probe"],
+    ["时光轴", "atlas.timeline"],
+    ["sgz", "atlas.timeline"],
+    ["记忆明信片", "atlas.postcard"],
+    ["明信片", "atlas.postcard"],
+    ["mxp", "atlas.postcard"],
+  ];
+
+  for (const [query, expected] of requiredCases) {
+    const hits = searchEngine.search(legacyIndex, query, { limit: 5 });
+    assert.ok(hits.length > 0, `legacy.html Ctrl+K 查询「${query}」必须有命中`);
+    const re = new RegExp(`^(${expected})$`);
+    assert.ok(
+      hits.slice(0, 3).some((h) => re.test(h.item.key) && h.item.viewId === "atlas"),
+      `legacy.html Ctrl+K 查询「${query}」Top-3 应命中 /${expected}/，实际为: ${hits.slice(0, 3).map((h) => h.item.key).join(", ")}`
+    );
+  }
+
+  // Clicking capability shortcuts routes to atlas with matching pendingViewFocus
+  for (const [q, expectedKey, expectedTarget] of [
+    ["时光轴", "atlas.timeline", "focus:timeline"],
+    ["明信片", "atlas.postcard", "focus:postcard"],
+    ["脉络图谱", "atlas.graph", "tab:graph"],
+    ["语义探针", "atlas.probe", "focus:probe"],
+  ]) {
+    const hit = searchEngine.search(legacyIndex, q, { limit: 3 }).find((h) => h.item.key === expectedKey);
+    assert.ok(hit, `查询「${q}」应命中 ${expectedKey}`);
+    await appSandbox.__exports.activateConfigSearchHit(hit);
+    assert.equal(goCalls[goCalls.length - 1].view, "atlas");
+    assert.equal(appState.pendingViewFocus.viewId, "atlas");
+    assert.equal(appState.pendingViewFocus.target, expectedTarget);
+  }
+
+  // Verify #atlas hash & ?view=atlas routing parser in app.js
+  const parseStart = appSource.indexOf("function currentPageHash()");
+  const parseEnd = appSource.indexOf("async function boot()");
+  assert.ok(parseStart > 0 && parseEnd > parseStart, "app.js 应定义 currentPageHash/parseUrlViewTarget");
+  for (const [searchStr, hashStr, expView, expTab, expFocus] of [
+    ["", "#atlas", "atlas", undefined, undefined],
+    ["?asset_token=tok1&focus=postcard", "#atlas", "atlas", undefined, "postcard"],
+    ["?asset_token=tok1", "#atlas?tab=graph&focus=probe", "atlas", "graph", "probe"],
+  ]) {
+    const routeSb = {
+      location: { search: searchStr, hash: hashStr },
+      window: { location: { search: searchStr, hash: hashStr } },
+      URLSearchParams,
+      VIEWS: { atlas: { id: "atlas" } },
+      currentPageSearch: () => searchStr,
+      compact: (v) => String(v ?? "").trim(),
+    };
+    vm.runInNewContext(appSource.slice(parseStart, parseEnd) + "\nthis.__res = parseUrlViewTarget();", routeSb);
+    assert.equal(routeSb.__res.view, expView, `路由 (${searchStr}, ${hashStr}) 应解析为 ${expView}`);
+    assert.equal(routeSb.__res.options.tab, expTab);
+    assert.equal(routeSb.__res.options.focusAction, expFocus);
+  }
+
+  // 2. people.html (people.js): verify Atlas entries register cleanly and jump to ./legacy.html#atlas
+  const peopleBlockStart = peopleSource.indexOf("function atlasPersonHref(");
+  const peopleBlockEnd = peopleSource.indexOf("function syncConsoleLinks(");
+  assert.ok(peopleBlockStart > 0 && peopleBlockEnd > peopleBlockStart, "people.js 应包含 Atlas 搜索入口注册块");
+  const peopleSlice = peopleSource.slice(peopleBlockStart, peopleBlockEnd);
+
+  const registeredFromPeople = [];
+  const peopleSbClean = {
+    state: { theme: "dark" },
+    currentSearch: () => "",
+    URLSearchParams,
+    window: {
+      MemorySearchEngine: Object.assign({}, searchEngine, {
+        registerPanelSearchEntries: (entries) => { registeredFromPeople.push(...entries); },
+      }),
+    },
+  };
+  vm.runInNewContext(peopleSlice + "\nthis.__entries = buildAtlasSearchEntries();", peopleSbClean);
+  assert.equal(peopleSbClean.__entries[0].href, "./legacy.html#atlas", "people.html 无查询参数时记忆星图主入口应跳转 ./legacy.html#atlas");
+  assert.ok(registeredFromPeople.length >= 6, "people.js 应向 MemorySearchEngine.registerPanelSearchEntries 注册全部星图入口");
+  assert.equal(peopleSbClean.window.__MC_PANEL_SEARCH_ENTRIES__.length, 6, "people.js 独立队列应包含 6 条无重复星图入口");
+
+  // Also verify asset_token + theme preservation from people.html
+  const peopleSbToken = {
+    state: { theme: "light" },
+    currentSearch: () => "?asset_token=tok_abc&theme=dark",
+    URLSearchParams,
+    window: {},
+  };
+  vm.runInNewContext(peopleSlice + "\nthis.__entries = buildAtlasSearchEntries();", peopleSbToken);
+  const overviewTokenHref = peopleSbToken.__entries.find((e) => e.key === "atlas.overview").href;
+  const postcardTokenHref = peopleSbToken.__entries.find((e) => e.key === "atlas.postcard").href;
+  assert.ok(overviewTokenHref.includes("asset_token=tok_abc") && overviewTokenHref.includes("theme=light") && overviewTokenHref.endsWith("#atlas"), "people.html 星图入口应保留 asset_token 与当前 theme 并以 #atlas 结尾");
+  assert.ok(postcardTokenHref.includes("asset_token=tok_abc") && postcardTokenHref.includes("focus=postcard") && postcardTokenHref.endsWith("#atlas"), "people.html 子能力入口应携带 focus 参数与 #atlas");
+
+  const peopleIndex = searchEngine.prepare(peopleSbClean.window.__MC_PANEL_SEARCH_ENTRIES__, {
+    getTitle: (it) => it.title,
+    getDesc: (it) => it.desc,
+    getKey: (it) => it.key,
+    getGroup: (it) => it.group,
+    getAliases: (it) => it.aliases,
+    getPriority: (it) => it.priority,
+  });
+
+  for (const [query, expected] of requiredCases) {
+    const hits = searchEngine.search(peopleIndex, query, { limit: 5 });
+    assert.ok(hits.length > 0, `people.html Ctrl+K 查询「${query}」必须有命中`);
+    const re = new RegExp(`^(${expected})$`);
+    assert.ok(
+      hits.slice(0, 3).some((h) => re.test(h.item.key) && h.item.viewId === "atlas" && String(h.item.href).endsWith("#atlas")),
+      `people.html Ctrl+K 查询「${query}」Top-3 应命中 /${expected}/ 且指向 #atlas，实际为: ${hits.slice(0, 3).map((h) => h.item.key).join(", ")}`
+    );
+  }
+});
