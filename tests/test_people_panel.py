@@ -914,7 +914,7 @@ async function runScenario({ search, prefs, initialHostIsDark }) {
         self.assertIn('id="topbarPeopleLink" data-people-link href="./people.html"', legacy_html)
         self.assertIn('URLSearchParams(location.search).get("theme")', legacy_html)
 
-        # 2) 运行 app.js 验证侧栏渲染、总览「六个常用工作区」6 张卡片与 location.search 全链路透传。
+        # 2) 运行 app.js 验证侧栏渲染、总览「七个常用工作区」7 张卡片与 location.search 全链路透传。
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is needed only for the app.js console nav check")
@@ -972,13 +972,13 @@ process.stdout.write(JSON.stringify({
         self.assertEqual("./people.html?theme=dark&asset_token=tok777", data["darkHref"])
         self.assertEqual("./people.html?theme=dark&asset_token=tok777", data["syncedTopbarHref"])
 
-        # 核对总览「功能入口」副标题「六个常用工作区」与实际渲染卡片数量严格一致（6 张卡）。
+        # 核对总览「功能入口」副标题「七个常用工作区」与实际渲染卡片数量严格一致（7 张卡）。
         overview = data["overviewHtml"]
-        self.assertIn("六个常用工作区", overview)
-        m = re.search(r'<h3>功能入口</h3><div class="card-sub">六个常用工作区</div></div></div><div class="row-list">(.*?)</div></section>', overview)
+        self.assertIn("七个常用工作区", overview)
+        m = re.search(r'<h3>功能入口</h3><div class="card-sub">七个常用工作区</div></div></div><div class="row-list">(.*?)</div></section>', overview)
         self.assertIsNotNone(m, "找不到总览「功能入口」卡片")
         entry_rows = re.findall(r'<(?:a|button)\s+class="row"', m.group(1))
-        self.assertEqual(6, len(entry_rows), f"「六个常用工作区」应渲染 6 个入口，实际 {len(entry_rows)}")
+        self.assertEqual(7, len(entry_rows), f"「七个常用工作区」应渲染 7 个入口，实际 {len(entry_rows)}")
         self.assertIn('href="./people.html?theme=light&amp;asset_token=tok777"', m.group(1))
         self.assertIn("她记得的人", m.group(1))
         self.assertIn("peopleHref", app_js)

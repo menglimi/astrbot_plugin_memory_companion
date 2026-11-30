@@ -102,6 +102,7 @@ class MemoryCompanionPlugin(Star):
             plugin_root=Path(__file__).resolve().parent,
             data_dir=data_dir,
             defer_database_initialization=True,
+            plugin_version=PLUGIN_VERSION,
         )
         self.memory_companion = MemoryCompanionBridge(self.service)
         self.memory_companion.bind_cache_invalidation(self.service.store)

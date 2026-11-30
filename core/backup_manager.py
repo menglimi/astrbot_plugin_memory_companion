@@ -1,0 +1,861 @@
+"""Consistent SQLite snapshot backup manager with integrity verification and rolling retention.
+
+All backups live strictly inside ``<data_dir>/backups/`` with a manifest file
+tracking trigger type, plugin/schema versions, byte size, SHA-256 checksum,
+and ``PRAGMA integrity_check`` status.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+
+TRIGGER_TYPES = frozenset({"version_upgrade", "pre_migration", "daily_auto", "manual"})
+MIN_TOTAL_MB = 64
+MAX_TOTAL_MB = 51200
+DEFAULT_MAX_TOTAL_MB = 512
+MIN_RETENTION_DAYS = 1
+MAX_RETENTION_DAYS = 365
+DEFAULT_RETENTION_DAYS = 7
+MANIFEST_FILENAME = "manifest.json"
+MANIFEST_VERSION = 1
+
+
+def clamp_backup_max_total_mb(value: Any, *, default: int = DEFAULT_MAX_TOTAL_MB) -> int:
+    """Clamp user-configured rolling backup quota (MB) to ``[64, 51200]`` (up to 50 GB)."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(MIN_TOTAL_MB, min(MAX_TOTAL_MB, parsed))
+
+
+def clamp_backup_retention_days(value: Any, *, default: int = DEFAULT_RETENTION_DAYS) -> int:
+    """Clamp user-configured rolling backup retention window (days) to ``[1, 365]``."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, parsed))
+
+_SAFE_BACKUP_ID_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}\.(?:version_upgrade|pre_migration|daily_auto|manual)\.\d{8}T\d{6}(?:\d{6})?Z\.[0-9a-fA-F]{4,16}\.db$"
+)
+_FILENAME_TRIGGER_RE = re.compile(r"\.(version_upgrade|pre_migration|daily_auto|manual)\.")
+_HASH_CHUNK_BYTES = 64 * 1024
+
+_FORBIDDEN_WINDOWS_ROOT_DIRS = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "system volume information",
+        "$recycle.bin",
+        "recovery",
+        "boot",
+    }
+)
+_FORBIDDEN_POSIX_ROOT_DIRS = frozenset(
+    {
+        "bin",
+        "sbin",
+        "usr",
+        "etc",
+        "var",
+        "sys",
+        "proc",
+        "dev",
+        "boot",
+        "lib",
+        "lib64",
+    }
+)
+
+
+def _is_forbidden_system_dir(resolved: Path) -> bool:
+    if resolved == resolved.parent:
+        return True
+    parts = resolved.parts
+    if resolved.drive:
+        return len(parts) >= 2 and parts[1].casefold() in _FORBIDDEN_WINDOWS_ROOT_DIRS
+    if len(parts) >= 2 and parts[1].lower() in _FORBIDDEN_POSIX_ROOT_DIRS:
+        return True
+    return False
+
+
+def validate_custom_backup_dir(
+    raw_path: Any,
+    *,
+    db_path: Path | None = None,
+    check_writable: bool = False,
+) -> Path | None:
+    """Validate an optional custom backup directory path.
+
+    Returns ``None`` when ``raw_path`` is empty (meaning use the default
+    ``<data_dir>/backups/`` directory). Raises ``ValueError`` with a clear
+    Chinese user-facing explanation if unsafe or unwritable.
+    """
+    if raw_path is None:
+        return None
+    if not isinstance(raw_path, str):
+        raise ValueError("自动备份保存目录必须是字符串路径")
+    if "\x00" in raw_path or "\n" in raw_path or "\r" in raw_path:
+        raise ValueError("自动备份保存目录包含非法控制字符")
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 400:
+        raise ValueError("自动备份保存目录路径过长（最多 400 字符）")
+    if cleaned.startswith(("\\\\", "//")):
+        raise ValueError("不支持网络共享或设备命名空间路径，请填写本地磁盘绝对目录")
+
+    raw_parts = [part for part in re.split(r"[\\/]+", cleaned) if part]
+    if ".." in raw_parts:
+        raise ValueError("自动备份保存目录不允许包含上级目录跳转（..）")
+
+    # Reject POSIX system roots even when passed on Windows or cross-platform tests.
+    if cleaned.startswith("/") and not (len(cleaned) >= 3 and cleaned[1] == ":"):
+        posix_parts = PurePosixPath(cleaned).parts
+        if len(posix_parts) <= 1:
+            raise ValueError("不允许直接将文件系统根目录设为备份目录，请指定独立子目录")
+        if posix_parts[1].lower() in _FORBIDDEN_POSIX_ROOT_DIRS:
+            raise ValueError("不允许将系统关键目录设为备份目录，请选择独立数据目录")
+
+    candidate = Path(cleaned)
+    if not candidate.is_absolute():
+        raise ValueError("自动备份保存目录必须填写绝对路径（例如 D:\\AstrBotBackups\\memory_companion）")
+    if os.name == "nt" and not candidate.drive:
+        raise ValueError("自动备份保存目录必须包含盘符的绝对路径（例如 D:\\AstrBotBackups\\memory_companion）")
+
+    for ancestor in (candidate, *candidate.parents):
+        if ancestor == ancestor.parent:
+            break
+        try:
+            if ancestor.is_symlink():
+                if os.name == "nt" or str(ancestor) not in {"/tmp", "/var"}:
+                    raise ValueError("自动备份保存目录不能指向或经过符号链接")
+        except OSError as exc:
+            raise ValueError("无法校验该目录路径，请检查路径是否存在或权限是否正确") from exc
+
+    try:
+        if candidate.exists() and not candidate.is_dir():
+            raise ValueError("指定路径已存在且不是目录，请填写文件夹路径")
+    except OSError as exc:
+        raise ValueError("无法访问指定备份目录，请检查磁盘与权限") from exc
+
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError as exc:
+        raise ValueError("无法解析该备份目录路径") from exc
+
+    if resolved == resolved.parent:
+        raise ValueError("不允许直接将磁盘或文件系统根目录设为备份目录，请指定独立子目录")
+    if _is_forbidden_system_dir(resolved):
+        raise ValueError("不允许将系统关键目录设为备份目录，请选择独立数据目录")
+
+    if db_path is not None:
+        live_db_path = Path(db_path).resolve(strict=False)
+        if resolved == live_db_path or resolved == live_db_path.parent:
+            raise ValueError("不能直接将记忆主库所在目录设为备份目录，请使用 backups 子目录或其他独立目录")
+
+    if check_writable:
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            _best_effort_chmod(resolved, 0o700)
+            if resolved.is_symlink() or not resolved.is_dir():
+                raise ValueError("备份目录不是有效的本地文件夹")
+            probe = resolved / f".backup_write_probe_{secrets.token_hex(4)}.tmp"
+            try:
+                probe.write_bytes(b"ok")
+            finally:
+                if probe.exists():
+                    try:
+                        probe.unlink()
+                    except OSError:
+                        pass
+        except ValueError:
+            raise
+        except OSError as exc:
+            raise ValueError("备份目录无法创建或不可写，请检查磁盘权限与路径是否正确") from exc
+
+    return resolved
+
+
+def _disk_usage_for_dir(path: Path) -> tuple[int, int]:
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+        return max(0, int(usage.free)), max(0, int(usage.total))
+    except OSError:
+        return 0, 0
+
+
+class BackupError(RuntimeError):
+    """Base error raised when a managed SQLite backup fails."""
+
+    def __init__(self, message: str, *, code: str = "backup_failed") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class BackupIntegrityError(BackupError):
+    """Raised when a backup snapshot fails ``PRAGMA integrity_check``."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="backup_integrity_failed")
+
+
+def _utc_now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso_utc(dt: datetime | None = None) -> str:
+    value = dt or _utc_now_dt()
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _clean_label(value: Any, limit: int = 160) -> str:
+    return " ".join(str(value or "").strip().split())[:limit]
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _integrity_check_connection(conn: sqlite3.Connection) -> tuple[bool, str]:
+    rows = conn.execute("PRAGMA integrity_check").fetchall()
+    messages = [str(row[0] or "").strip() for row in rows if row]
+    if len(messages) == 1 and messages[0].lower() == "ok":
+        return True, "ok"
+    detail = "; ".join(messages[:5]) or "integrity_check returned empty result"
+    return False, detail
+
+
+def _integrity_check_file(path: Path) -> tuple[bool, str]:
+    uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+    with closing(conn):
+        return _integrity_check_connection(conn)
+
+
+def _sanitize_integrity_error(exc: BaseException) -> str:
+    if isinstance(exc, sqlite3.DatabaseError):
+        msg = _clean_label(exc, 160).lower()
+        if "not a database" in msg:
+            return "file is not a database"
+        if "malformed" in msg:
+            return "database disk image is malformed"
+        if "encrypted" in msg:
+            return "database is encrypted or unreadable"
+        return f"sqlite_error:{type(exc).__name__}"
+    return f"check_failed:{type(exc).__name__}"
+
+
+def _cleanup_sqlite_sidecars(path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path.with_name(f"{path.name}{suffix}")
+        try:
+            if sidecar.exists() and not sidecar.is_symlink():
+                sidecar.unlink()
+        except OSError:
+            pass
+
+
+def _is_safe_backup_id(value: Any) -> bool:
+    raw = str(value or "").strip()
+    return bool(
+        raw
+        and "/" not in raw
+        and "\\" not in raw
+        and "\x00" not in raw
+        and ".." not in raw
+        and _SAFE_BACKUP_ID_RE.match(raw)
+    )
+
+
+def _best_effort_chmod(path: Path, mode: int) -> None:
+    try:
+        path.chmod(mode)
+    except OSError:
+        pass
+
+
+class BackupManager:
+    """Manage consistent SQLite snapshots, integrity verification, and rolling retention."""
+
+    def __init__(self, backups_dir: Path, *, db_stem: str = "memory_companion") -> None:
+        self.backups_dir = Path(backups_dir)
+        safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", str(db_stem or "memory_companion")).strip("_")
+        self.db_stem = safe_stem or "memory_companion"
+        self.manifest_path = self.backups_dir / MANIFEST_FILENAME
+        self._lock = threading.RLock()
+
+    def _ensure_dir(self) -> Path:
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        _best_effort_chmod(self.backups_dir, 0o700)
+        return self.backups_dir
+
+    def resolve_safe_path(self, backup_id: str) -> Path:
+        """Resolve ``backup_id`` strictly inside ``self.backups_dir``; reject any traversal."""
+        raw = str(backup_id or "").strip()
+        if not _is_safe_backup_id(raw):
+            raise ValueError("invalid_backup_id")
+        root = self.backups_dir.resolve()
+        candidate = root / raw
+        if candidate.is_symlink():
+            raise ValueError("invalid_backup_id")
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError as exc:
+            raise ValueError("invalid_backup_id") from exc
+        if resolved.parent != root or resolved.name != raw:
+            raise ValueError("invalid_backup_id")
+        return resolved
+
+    def _read_manifest_locked(self) -> dict[str, dict[str, Any]]:
+        if not self.manifest_path.exists():
+            return {}
+        try:
+            raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        entries = raw.get("backups") if isinstance(raw, dict) else None
+        if not isinstance(entries, list):
+            return {}
+        by_id: dict[str, dict[str, Any]] = {}
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            bid = str(item.get("id") or item.get("filename") or "").strip()
+            if not _is_safe_backup_id(bid):
+                continue
+            by_id[bid] = self._normalize_entry(bid, item)
+        return by_id
+
+    @staticmethod
+    def _normalize_entry(backup_id: str, item: dict[str, Any], *, file_stat: os.stat_result | None = None) -> dict[str, Any]:
+        trigger = str(item.get("trigger") or "").strip().lower()
+        if trigger not in TRIGGER_TYPES:
+            match = _FILENAME_TRIGGER_RE.search(backup_id)
+            trigger = match.group(1) if match else "manual"
+        created_at = str(item.get("created_at") or "").strip()
+        if _parse_iso_utc(created_at) is None:
+            if file_stat is not None:
+                created_at = _iso_utc(datetime.fromtimestamp(file_stat.st_mtime, tz=timezone.utc))
+            else:
+                created_at = _iso_utc()
+        size_bytes = int(file_stat.st_size) if file_stat is not None else max(0, int(item.get("size_bytes") or 0))
+        status = str(item.get("integrity_status") or "unchecked").strip().lower()
+        if status not in {"ok", "corrupted", "unchecked"}:
+            status = "unchecked"
+        return {
+            "id": backup_id,
+            "filename": backup_id,
+            "trigger": trigger,
+            "created_at": created_at,
+            "plugin_version": _clean_label(item.get("plugin_version"), 64),
+            "schema_version": _clean_label(item.get("schema_version"), 64),
+            "size_bytes": size_bytes,
+            "sha256": _clean_label(item.get("sha256"), 128),
+            "integrity_status": status,
+            "integrity_checked_at": _clean_label(item.get("integrity_checked_at"), 64),
+            "integrity_detail": _clean_label(item.get("integrity_detail"), 240),
+            "pinned": bool(item.get("pinned", False)),
+            "note": _clean_label(item.get("note"), 200),
+        }
+
+    def _write_manifest_locked(self, entries_by_id: dict[str, dict[str, Any]]) -> None:
+        self._ensure_dir()
+        ordered = sorted(
+            entries_by_id.values(),
+            key=lambda row: (row.get("created_at") or "", row.get("id") or ""),
+            reverse=True,
+        )
+        payload = {
+            "manifest_version": MANIFEST_VERSION,
+            "updated_at": _iso_utc(),
+            "backups": ordered,
+        }
+        tmp_path = self.backups_dir / f".{MANIFEST_FILENAME}.{secrets.token_hex(4)}.tmp"
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            _best_effort_chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.manifest_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def _reconcile_entries_locked(self) -> tuple[dict[str, dict[str, Any]], bool]:
+        manifest = self._read_manifest_locked()
+        if not self.backups_dir.exists():
+            return {}, bool(manifest)
+        reconciled: dict[str, dict[str, Any]] = {}
+        changed = False
+        root = self.backups_dir.resolve()
+        for child in sorted(self.backups_dir.iterdir(), key=lambda p: p.name):
+            if child.name == MANIFEST_FILENAME or child.name.startswith("."):
+                continue
+            if child.is_symlink() or not child.is_file():
+                continue
+            if not _is_safe_backup_id(child.name):
+                continue
+            try:
+                resolved = child.resolve(strict=True)
+                if resolved.parent != root:
+                    continue
+                stat = child.stat()
+            except OSError:
+                continue
+            prior = manifest.get(child.name)
+            entry = self._normalize_entry(child.name, prior or {}, file_stat=stat)
+            reconciled[child.name] = entry
+            if prior is None or prior.get("size_bytes") != entry["size_bytes"]:
+                changed = True
+        if set(manifest.keys()) != set(reconciled.keys()):
+            changed = True
+        return reconciled, changed
+
+    def create_backup(
+        self,
+        source_conn: sqlite3.Connection,
+        *,
+        trigger: str = "manual",
+        plugin_version: str = "",
+        schema_version: str = "",
+        note: str = "",
+        pinned: bool = False,
+        auto_prune: bool = True,
+        max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
+        max_total_bytes: int | None = None,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Take a consistent online SQLite backup, verify integrity, and register it in manifest."""
+        clean_trigger = str(trigger or "manual").strip().lower()
+        if clean_trigger not in TRIGGER_TYPES:
+            raise ValueError(f"unsupported backup trigger: {clean_trigger}")
+
+        created_dt = now or _utc_now_dt()
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
+        stamp = created_dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        filename = f"{self.db_stem}.{clean_trigger}.{stamp}.{secrets.token_hex(2)}.db"
+
+        with self._lock:
+            self._ensure_dir()
+            final_path = self.resolve_safe_path(filename)
+            temp_path = self.backups_dir / f".{filename}.tmp"
+            try:
+                try:
+                    source_conn.commit()
+                except sqlite3.Error:
+                    pass
+                with closing(sqlite3.connect(str(temp_path), timeout=30.0)) as dest_conn:
+                    source_conn.backup(dest_conn)
+                    dest_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                    ok, detail = _integrity_check_connection(dest_conn)
+                _cleanup_sqlite_sidecars(temp_path)
+                if not ok:
+                    raise BackupIntegrityError(f"backup failed PRAGMA integrity_check: {detail}")
+                _best_effort_chmod(temp_path, 0o600)
+                os.replace(temp_path, final_path)
+            except BackupError:
+                _cleanup_sqlite_sidecars(temp_path)
+                if temp_path.exists():
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+            except Exception as exc:
+                _cleanup_sqlite_sidecars(temp_path)
+                if temp_path.exists():
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
+                raise BackupError(f"backup snapshot failed: {type(exc).__name__}: {exc}") from exc
+
+            stat = final_path.stat()
+            checksum = _file_sha256(final_path)
+            checked_at = _iso_utc(created_dt)
+            entry = self._normalize_entry(
+                filename,
+                {
+                    "id": filename,
+                    "filename": filename,
+                    "trigger": clean_trigger,
+                    "created_at": checked_at,
+                    "plugin_version": plugin_version,
+                    "schema_version": schema_version,
+                    "size_bytes": stat.st_size,
+                    "sha256": checksum,
+                    "integrity_status": "ok",
+                    "integrity_checked_at": checked_at,
+                    "integrity_detail": "ok",
+                    "pinned": bool(pinned),
+                    "note": note,
+                },
+                file_stat=stat,
+            )
+            entries, _ = self._reconcile_entries_locked()
+            entries[filename] = entry
+            self._write_manifest_locked(entries)
+
+            prune_report: dict[str, Any] = {
+                "pruned_count": 0,
+                "pruned_ids": [],
+                "freed_bytes": 0,
+            }
+            if auto_prune:
+                try:
+                    prune_report = self._prune_locked(
+                        entries,
+                        max_total_mb=max_total_mb,
+                        max_total_bytes=max_total_bytes,
+                        retention_days=retention_days,
+                        now=created_dt,
+                        protect_ids={filename},
+                    )
+                except Exception:
+                    # Never turn an already-verified backup (especially pre_migration)
+                    # into a failure because pruning hit an external file lock.
+                    pass
+
+            return {**entry, "path": str(final_path), "pruned": prune_report}
+
+    def list_backups(
+        self,
+        *,
+        max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
+        max_total_bytes: int | None = None,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+        daily_enabled: bool = True,
+        plugin_version: str = "",
+        last_backup_plugin_version: str = "",
+        last_pre_migration_backup: str = "",
+        db_size_bytes: int = 0,
+        using_custom_dir: bool = False,
+        configured_backup_dir: str = "",
+    ) -> dict[str, Any]:
+        """List backups newest-first along with rolling capacity and policy summary."""
+        with self._lock:
+            entries, changed = self._reconcile_entries_locked()
+            if changed and self.backups_dir.exists():
+                try:
+                    self._write_manifest_locked(entries)
+                except OSError:
+                    pass
+            ordered = sorted(
+                entries.values(),
+                key=lambda row: (row.get("created_at") or "", row.get("id") or ""),
+                reverse=True,
+            )
+            total_bytes = sum(int(item.get("size_bytes") or 0) for item in ordered)
+            safe_max_mb = min(MAX_TOTAL_MB, max(0, int(max_total_mb)))
+            resolved_max_bytes = (
+                max(0, int(max_total_bytes))
+                if max_total_bytes is not None
+                else safe_max_mb * 1024 * 1024
+            )
+            safe_days = min(MAX_RETENTION_DAYS, max(0, int(retention_days)))
+            safe_db_bytes = max(0, int(db_size_bytes or 0))
+            disk_free_bytes, disk_total_bytes = _disk_usage_for_dir(self.backups_dir)
+            newest = ordered[0] if ordered else None
+            return {
+                "backups": ordered,
+                "summary": {
+                    "total_count": len(ordered),
+                    "total_bytes": total_bytes,
+                    "db_size_bytes": safe_db_bytes,
+                    "disk_free_bytes": disk_free_bytes,
+                    "disk_total_bytes": disk_total_bytes,
+                    "using_custom_dir": bool(using_custom_dir),
+                    "configured_backup_dir": str(configured_backup_dir or "").strip()[:400] if using_custom_dir else "",
+                    "max_total_mb": safe_max_mb,
+                    "max_total_bytes": resolved_max_bytes,
+                    "max_total_mb_min": MIN_TOTAL_MB,
+                    "max_total_mb_limit": MAX_TOTAL_MB,
+                    "retention_days": safe_days,
+                    "retention_days_min": MIN_RETENTION_DAYS,
+                    "retention_days_limit": MAX_RETENTION_DAYS,
+                    "daily_enabled": bool(daily_enabled),
+                    "plugin_version": _clean_label(plugin_version, 64),
+                    "last_backup_plugin_version": _clean_label(last_backup_plugin_version, 64),
+                    "last_backup_at": newest["created_at"] if newest else "",
+                    "last_trigger": newest["trigger"] if newest else "",
+                    "last_pre_migration_backup": _clean_label(last_pre_migration_backup, 220),
+                    "backups_dir_name": self.backups_dir.name,
+                },
+            }
+
+    def verify_backup(self, backup_id: str) -> dict[str, Any]:
+        """Run ``PRAGMA integrity_check`` and SHA-256 verification on one snapshot."""
+        with self._lock:
+            target = self.resolve_safe_path(backup_id)
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(backup_id)
+            entries, _ = self._reconcile_entries_locked()
+            stat = target.stat()
+            entry = entries.get(target.name) or self._normalize_entry(target.name, {}, file_stat=stat)
+            try:
+                ok, detail = _integrity_check_file(target)
+            except Exception as exc:
+                ok, detail = False, _sanitize_integrity_error(exc)
+            actual_sha256 = _file_sha256(target)
+            expected_sha256 = str(entry.get("sha256") or "").strip()
+            sha256_match = (not expected_sha256) or (actual_sha256 == expected_sha256)
+            if ok and not sha256_match:
+                ok = False
+                detail = "sha256_mismatch"
+            checked_at = _iso_utc()
+            entry["size_bytes"] = int(stat.st_size)
+            if not expected_sha256:
+                entry["sha256"] = actual_sha256
+            entry["integrity_status"] = "ok" if ok else "corrupted"
+            entry["integrity_checked_at"] = checked_at
+            entry["integrity_detail"] = _clean_label(detail, 240)
+            entries[target.name] = entry
+            self._write_manifest_locked(entries)
+            return {
+                "ok": ok,
+                "id": target.name,
+                "integrity_status": entry["integrity_status"],
+                "integrity_detail": entry["integrity_detail"],
+                "sha256_match": sha256_match,
+                "size_bytes": entry["size_bytes"],
+                "checked_at": checked_at,
+            }
+
+    def delete_backup(self, backup_id: str) -> dict[str, Any]:
+        """Safely delete one backup file strictly inside ``backups_dir``."""
+        with self._lock:
+            target = self.resolve_safe_path(backup_id)
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(backup_id)
+            freed = int(target.stat().st_size)
+            target.unlink()
+            _cleanup_sqlite_sidecars(target)
+            entries, _ = self._reconcile_entries_locked()
+            entries.pop(target.name, None)
+            self._write_manifest_locked(entries)
+            return {
+                "ok": True,
+                "id": target.name,
+                "freed_bytes": freed,
+            }
+
+    def prune_backups(
+        self,
+        *,
+        max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
+        max_total_bytes: int | None = None,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+        now: datetime | None = None,
+        protect_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Prune expired and over-capacity non-pinned snapshots while keeping the newest verified snapshot."""
+        with self._lock:
+            entries, _ = self._reconcile_entries_locked()
+            return self._prune_locked(
+                entries,
+                max_total_mb=max_total_mb,
+                max_total_bytes=max_total_bytes,
+                retention_days=retention_days,
+                now=now or _utc_now_dt(),
+                protect_ids=set(protect_ids or ()),
+            )
+
+    def _prune_locked(
+        self,
+        entries: dict[str, dict[str, Any]],
+        *,
+        max_total_mb: int,
+        max_total_bytes: int | None = None,
+        retention_days: int,
+        now: datetime,
+        protect_ids: set[str],
+    ) -> dict[str, Any]:
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        ordered_newest = sorted(
+            entries.values(),
+            key=lambda row: (row.get("created_at") or "", row.get("id") or ""),
+            reverse=True,
+        )
+        protected: set[str] = set(protect_ids)
+        for item in ordered_newest:
+            if item.get("pinned"):
+                protected.add(item["id"])
+        # Always preserve the newest verified snapshot so the user is never left
+        # without a valid rollback point even if a single DB exceeds max_total_mb.
+        newest_verified = next(
+            (item["id"] for item in ordered_newest if item.get("integrity_status") == "ok"),
+            None,
+        )
+        if newest_verified:
+            protected.add(newest_verified)
+
+        pruned_ids: list[str] = []
+        freed_bytes = 0
+
+        def _remove_item(item: dict[str, Any]) -> bool:
+            nonlocal freed_bytes
+            bid = item["id"]
+            if bid in protected:
+                return False
+            try:
+                path = self.resolve_safe_path(bid)
+                if path.exists() and path.is_file():
+                    size = int(path.stat().st_size)
+                    path.unlink()
+                    _cleanup_sqlite_sidecars(path)
+                else:
+                    size = int(item.get("size_bytes") or 0)
+                    _cleanup_sqlite_sidecars(path)
+            except (ValueError, OSError):
+                return False
+            entries.pop(bid, None)
+            pruned_ids.append(bid)
+            freed_bytes += size
+            return True
+
+        # Pass 1: retention window (oldest first).
+        safe_days = min(MAX_RETENTION_DAYS, max(0, int(retention_days)))
+        if safe_days > 0:
+            cutoff = now.astimezone(timezone.utc) - timedelta(days=safe_days)
+            for item in reversed(ordered_newest):
+                if item["id"] not in entries or item["id"] in protected:
+                    continue
+                created_dt = _parse_iso_utc(item.get("created_at"))
+                if created_dt is not None and created_dt < cutoff:
+                    _remove_item(item)
+
+        # Pass 2: capacity cap (oldest first).
+        safe_max_bytes = (
+            max(0, int(max_total_bytes))
+            if max_total_bytes is not None
+            else min(MAX_TOTAL_MB, max(0, int(max_total_mb))) * 1024 * 1024
+        )
+        if safe_max_bytes > 0:
+            remaining_oldest = sorted(
+                entries.values(),
+                key=lambda row: (row.get("created_at") or "", row.get("id") or ""),
+            )
+            total_bytes = sum(int(item.get("size_bytes") or 0) for item in remaining_oldest)
+            for item in remaining_oldest:
+                if total_bytes <= safe_max_bytes:
+                    break
+                if item["id"] in protected:
+                    continue
+                size = int(item.get("size_bytes") or 0)
+                if _remove_item(item):
+                    total_bytes -= size
+
+        if pruned_ids:
+            self._write_manifest_locked(entries)
+
+        remaining_bytes = sum(int(item.get("size_bytes") or 0) for item in entries.values())
+        return {
+            "pruned_count": len(pruned_ids),
+            "pruned_ids": pruned_ids,
+            "freed_bytes": freed_bytes,
+            "remaining_count": len(entries),
+            "remaining_bytes": remaining_bytes,
+        }
+
+    def needs_daily_backup(self, *, now: datetime | None = None) -> bool:
+        """Return True if no verified ``daily_auto`` snapshot exists for the current UTC day."""
+        current = now or _utc_now_dt()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        today_key = current.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            entries, _ = self._reconcile_entries_locked()
+            for item in entries.values():
+                if item.get("trigger") != "daily_auto" or item.get("integrity_status") != "ok":
+                    continue
+                created_dt = _parse_iso_utc(item.get("created_at"))
+                if created_dt is not None and created_dt.astimezone(timezone.utc).strftime("%Y-%m-%d") == today_key:
+                    return False
+            return True
+
+    def maybe_create_daily_backup(
+        self,
+        source_conn: sqlite3.Connection,
+        *,
+        enabled: bool = True,
+        plugin_version: str = "",
+        schema_version: str = "",
+        max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
+        max_total_bytes: int | None = None,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Create today's rolling ``daily_auto`` backup if enabled and not yet taken today."""
+        if not enabled:
+            return {"ok": True, "skipped": True, "reason": "daily_backup_disabled"}
+        current = now or _utc_now_dt()
+        with self._lock:
+            if not self.needs_daily_backup(now=current):
+                pruned = self.prune_backups(
+                    max_total_mb=max_total_mb,
+                    max_total_bytes=max_total_bytes,
+                    retention_days=retention_days,
+                    now=current,
+                )
+                return {"ok": True, "skipped": True, "reason": "already_backed_up_today", "pruned": pruned}
+            created = self.create_backup(
+                source_conn,
+                trigger="daily_auto",
+                plugin_version=plugin_version,
+                schema_version=schema_version,
+                note="每日自动滚动备份",
+                auto_prune=True,
+                max_total_mb=max_total_mb,
+                max_total_bytes=max_total_bytes,
+                retention_days=retention_days,
+                now=current,
+            )
+            return {"ok": True, "skipped": False, "backup": created}
