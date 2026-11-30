@@ -73,6 +73,30 @@ PRIVATE_COMPANION_MARKERS = (
     "<!-- private_companion_capability_boundary_v1 -->",
 )
 
+# 陪伴插件 V2（companion_v2）使用原生片段标记和中文关系/状态标题，不再注入旧版
+# <!-- private_companion_*_v1 --> 注释，需要单独识别以避免关系称呼提示冲突。
+PRIVATE_COMPANION_V2_RELATIONSHIP_MARKERS = (
+    "【当前私聊关系资料】",
+    "【相处背景】",
+    "【当前群聊发言者】",
+    "【群成员与近期互动】",
+)
+
+PRIVATE_COMPANION_V2_GROUP_MARKERS = (
+    "【当前群聊发言者】",
+    "【群成员与近期互动】",
+    "【群聊参与参考】",
+)
+
+PRIVATE_COMPANION_V2_MARKERS = (
+    "<!-- companion_v2_native_",
+    *PRIVATE_COMPANION_V2_RELATIONSHIP_MARKERS,
+    "【角色当前状态】",
+    "【群聊参与参考】",
+    "【角色生活】",
+    "【本窗口已发送的主动消息与提醒】",
+)
+
 _PRIVATE_COMPANION_BLOCK_RE = re.compile(
     r"\n*\s*<!--\s*private_companion_[a-z0-9_]+_v1\s*-->.*?"
     r"(?=\n\s*<!--\s*private_companion_[a-z0-9_]+_v1\s*-->|\Z)",
@@ -605,15 +629,56 @@ def detect_private_companion_request(req: Any) -> dict[str, Any]:
         texts.extend(_plain_request_text(item) for item in fragments)
 
     surface = "\n".join(text for text in texts if text)
-    markers = [marker for marker in PRIVATE_COMPANION_MARKERS if marker in surface]
+    v1_markers = [marker for marker in PRIVATE_COMPANION_MARKERS if marker in surface]
+    v2_markers = [marker for marker in PRIVATE_COMPANION_V2_MARKERS if marker in surface]
+    markers = [*v1_markers, *v2_markers]
+
+    has_v2_relationship_markers = any(
+        marker in surface for marker in PRIVATE_COMPANION_V2_RELATIONSHIP_MARKERS
+    )
+    has_v2_group_markers = any(
+        marker in surface for marker in PRIVATE_COMPANION_V2_GROUP_MARKERS
+    )
+    has_v2_native = "<!-- companion_v2_native_" in surface
+    has_v2_attr_relationship = False
+    for attr in (
+        "private_companion_context",
+        "companion_context",
+        "memory_companion_context",
+    ):
+        payload = getattr(req, attr, None)
+        if not isinstance(payload, dict):
+            continue
+        rel_proj = payload.get("relationship_projection")
+        if not isinstance(rel_proj, dict):
+            continue
+        version = str(rel_proj.get("version") or "").strip().lower()
+        authority = str(rel_proj.get("authority") or "").strip()
+        if version == "v2" or authority == "private_companion.v2.relationship_profile":
+            has_v2_attr_relationship = True
+            break
+    has_v2_preferred_address = bool(
+        getattr(req, "_private_companion_preferred_address_locked", False)
+        and str(getattr(req, "_private_companion_preferred_address", "") or "").strip()
+    )
+    has_v2_relationship_context = bool(
+        has_v2_relationship_markers or has_v2_attr_relationship
+    )
+    has_v2 = bool(v2_markers or has_v2_attr_relationship or has_v2_preferred_address)
+
     return {
-        "has_any": bool("private_companion_" in surface or markers or fragments),
+        "has_any": bool("private_companion_" in surface or markers or fragments or has_v2),
         "has_state": "<!-- private_companion_state_v1 -->" in surface,
         "has_group_context": "<!-- private_companion_group_context_v1 -->" in surface,
         "has_self_timeline": "<!-- private_companion_self_timeline_v1 -->" in surface,
         "has_recall_query": "<!-- private_companion_recall_query_v1 -->" in surface,
         "has_turn_fragments": "<!-- private_companion_turn_fragments_start -->" in surface or isinstance(fragments, list),
+        "has_v2": has_v2,
+        "has_v2_native": has_v2_native,
+        "has_v2_relationship_context": has_v2_relationship_context,
+        "has_v2_group_context": has_v2_group_markers,
         "markers": markers,
+        "v2_markers": v2_markers,
     }
 
 

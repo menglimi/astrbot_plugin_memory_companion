@@ -905,6 +905,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._window_reset_boundaries: OrderedDict[str, tuple[datetime, float, float]] = OrderedDict()
         self._WINDOW_RESET_BOUNDARY_MAX = 2048
         self._WINDOW_RESET_BOUNDARY_TTL = 24 * 3600.0
+        self._memory_recall_emotion_cooldown: dict[tuple[str, str, str], float] = {}
         self._relationship_phase_state: dict[str, dict[str, Any]] = {}
         self._RELATIONSHIP_PHASE_FILE = self.data_dir / "memory_companion_relationship_phase.json"
         self._RELATIONSHIP_PHASE_STATE_TTL = 180 * 86400.0
@@ -1686,7 +1687,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 await await_hook_stage(
                     self._apply_user_reaction_feedback(ctx), "feedback"
                 )
-                self._update_address_evolution(ctx, ctx.message_text or "")
+                self._update_address_evolution(
+                    ctx,
+                    ctx.message_text or "",
+                    event=event,
+                    req=req,
+                )
             stage_timer.mark("feedback")
 
             self._hook_stage_timer = stage_timer
@@ -4927,6 +4933,44 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 break
         return open_loops
 
+    _MEMORY_RECALL_EMOTION_COOLDOWN_SECONDS = 21600.0
+    _MEMORY_RECALL_EMOTION_COOLDOWN_MAX = 4096
+    _SCAR_PAIN_MARKERS = (
+        "冲突",
+        "吵架",
+        "误会",
+        "生气",
+        "受伤",
+        "失望",
+        "崩溃",
+        "委屈",
+        "哭",
+        "别再",
+        "不要再",
+    )
+
+    @classmethod
+    def _is_genuine_scar_memory(
+        cls,
+        memory: Any,
+        metadata: dict[str, Any],
+        scar_w: float,
+    ) -> bool:
+        """Guard against legacy positive/non-conflict rows carrying stale scar_weight."""
+        if scar_w < 0.55:
+            return False
+        sentiment = clean_text(metadata.get("sentiment"), 40).lower()
+        if sentiment == "positive":
+            return False
+        phase = clean_text(metadata.get("relationship_phase"), 40).lower()
+        if phase in {"closeness", "promise", "repair", "comfort", "neutral"}:
+            return False
+        if phase == "sensitive" and sentiment != "negative":
+            content = clean_text(getattr(memory, "content", ""), 600)
+            if content and not any(marker in content for marker in cls._SCAR_PAIN_MARKERS):
+                return False
+        return True
+
     def _collect_and_queue_emotional_events(
         self,
         ctx: SessionContext,
@@ -4940,7 +4984,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not results:
             return []
         now = time.time()
+        cooldown_seconds = max(60.0, float(getattr(self, "_MEMORY_RECALL_EMOTION_COOLDOWN_SECONDS", 21600.0)))
+        cooldown_map = self.__dict__.setdefault("_memory_recall_emotion_cooldown", {})
+        cooldown_bucket = int(now // cooldown_seconds)
+        session_key = clean_text(ctx.session_id, 200)
         events: list[dict[str, Any]] = []
+        pending_cooldown_keys: list[tuple[str, str, str]] = []
+        seen_in_call: set[tuple[str, str, str]] = set()
         for item in results:
             memory = getattr(item, "memory", None)
             if memory is None:
@@ -4956,7 +5006,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             event_type = ""
             energy_delta = 0.0
             mood_hint = ""
-            if scar_w >= 0.55:
+            if self._is_genuine_scar_memory(memory, metadata, scar_w):
                 event_type = "scar_touched"
                 energy_delta = -min(8.0, scar_w * 10.0)
                 mood_hint = "低落"
@@ -4970,6 +5020,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 mood_hint = "柔软"
             if not event_type:
                 continue
+            memory_key = clean_text(getattr(memory, "id", ""), 120)
+            cooldown_key = (session_key, memory_key, event_type)
+            if cooldown_key in seen_in_call:
+                continue
+            last_emitted_at = cooldown_map.get(cooldown_key)
+            if isinstance(last_emitted_at, (int, float)) and 0.0 <= (now - float(last_emitted_at)) < cooldown_seconds:
+                continue
             refs = memory_emotion_refs(memory, ctx)
             if refs is None:
                 continue
@@ -4980,9 +5037,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     energy_delta *= 0.5
                 if event_type == "scar_touched" and any(kw in mood_lower for kw in ("开心", "愉快", "兴奋")):
                     energy_delta *= 0.6
-            event_key = clean_text(ctx.message_id, 160) or str(int(now))
+            dedupe_key = f"{ctx.session_id}|recall:{cooldown_bucket}|{memory.id}|{event_type}"
             event_id = hashlib.sha1(
-                f"{ctx.session_id}|{event_key}|{memory.id}|{event_type}".encode("utf-8", errors="ignore")
+                dedupe_key.encode("utf-8", errors="ignore")
             ).hexdigest()[:20]
             event = normalize_emotion_event({
                 "event_id": f"emo_{event_id}",
@@ -5002,7 +5059,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "vulnerability_hint": max(vulnerability_w, 0.6 if event_type == "vulnerable_resonance" else 0.0),
                 "source_rule": event_type,
                 "occurred_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds"),
-                "dedupe_key": f"{ctx.session_id}|{event_key}|{memory.id}|{event_type}",
+                "dedupe_key": dedupe_key,
                 "payload_hash": hashlib.sha256(memory.id.encode("utf-8", errors="ignore")).hexdigest(),
                 "privacy_level": "redacted",
                 "applied_energy_delta": round(energy_delta, 2),
@@ -5018,13 +5075,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "scar_weight": round(scar_w, 3),
                 "emotional_weight": round(emotional_w, 3),
             })
+            seen_in_call.add(cooldown_key)
+            pending_cooldown_keys.append(cooldown_key)
             events.append(event)
         if not events:
             return []
         self._cleanup_emotional_event_queue(now=now)
         queue = self._emotional_event_queue.setdefault(ctx.session_id, [])
         existing_ids = {clean_text(item.get("id"), 80) for item in queue if isinstance(item, dict)}
-        fresh_events = [event for event in events if clean_text(event.get("id"), 80) not in existing_ids]
+        fresh_events: list[dict[str, Any]] = []
+        for event, cooldown_key in zip(events, pending_cooldown_keys):
+            if clean_text(event.get("id"), 80) not in existing_ids:
+                fresh_events.append(event)
+                cooldown_map[cooldown_key] = now
+        if len(cooldown_map) > self._MEMORY_RECALL_EMOTION_COOLDOWN_MAX:
+            overflow = len(cooldown_map) - self._MEMORY_RECALL_EMOTION_COOLDOWN_MAX
+            for stale_key, _ts in sorted(cooldown_map.items(), key=lambda pair: float(pair[1] or 0.0))[:overflow]:
+                cooldown_map.pop(stale_key, None)
         queue.extend(fresh_events)
         # Trim old events
         queue[:] = [e for e in queue if (now - e.get("ts", 0)) < self._EMOTIONAL_EVENT_TTL]
@@ -5077,6 +5144,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self._emotional_event_queue[session_id] = fresh[-self._EMOTIONAL_EVENT_MAX_PER_SESSION:]
             elif session_id in self._emotional_event_queue:
                 self._emotional_event_queue.pop(session_id, None)
+        cooldown_map = self.__dict__.get("_memory_recall_emotion_cooldown")
+        if isinstance(cooldown_map, dict) and cooldown_map:
+            cooldown_seconds = max(60.0, float(getattr(self, "_MEMORY_RECALL_EMOTION_COOLDOWN_SECONDS", 21600.0)))
+            for cooldown_key, ts in list(cooldown_map.items()):
+                try:
+                    age = current - float(ts or 0.0)
+                except (TypeError, ValueError):
+                    cooldown_map.pop(cooldown_key, None)
+                    continue
+                if age < 0.0 or age >= cooldown_seconds:
+                    cooldown_map.pop(cooldown_key, None)
 
     @staticmethod
     def _same_private_emotion_domain(event: Any, ctx: SessionContext) -> bool:
@@ -12107,6 +12185,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         await self._relationship_phase_writer.flush_async()
         self._emotional_event_queue.clear()
         self._window_reset_boundaries.clear()
+        cooldown_map = self.__dict__.get("_memory_recall_emotion_cooldown")
+        if isinstance(cooldown_map, dict):
+            cooldown_map.clear()
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
@@ -12200,6 +12281,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self._window_reset_boundaries.pop(session_id, None)
             elif target_type == "group_member" and scope == "group" and normalized["group_id"] == group_id:
                 self._window_reset_boundaries.pop(session_id, None)
+        cooldown_map = self.__dict__.get("_memory_recall_emotion_cooldown")
+        if isinstance(cooldown_map, dict) and cooldown_map:
+            for cooldown_key in list(cooldown_map):
+                c_session_id = cooldown_key[0] if isinstance(cooldown_key, tuple) and cooldown_key else ""
+                normalized = normalize_session_context_fields(session_id=c_session_id, scope="unknown")
+                scope = normalized["scope"]
+                if target_type == "group" and scope == "group" and normalized["group_id"] == group_id:
+                    cooldown_map.pop(cooldown_key, None)
+                elif target_type == "private" and scope == "private" and normalized["user_id"] == user_id:
+                    cooldown_map.pop(cooldown_key, None)
+                elif target_type == "group_member" and scope == "group" and normalized["group_id"] == group_id:
+                    cooldown_map.pop(cooldown_key, None)
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
 
@@ -13842,7 +13935,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             companion_bot_energy=merged_bot_energy,
             time_of_day=scene_time_of_day,
             cross_window_emotional_hint=self._get_cross_window_emotional_hint(ctx),
-            address_hint=self._address_hint_for_injection(ctx),
+            address_hint=self._address_hint_for_injection(
+                ctx,
+                companion_state=companion_state,
+                event=event,
+                req=req,
+            ),
             recent_fact_context=recent_fact_context,
             recent_cross_window_context=recent_cross_window_context,
             included_memory_ids=included_memory_ids,
@@ -13863,7 +13961,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             companion_bot_energy=merged_bot_energy,
             emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
         )
-        self._maybe_record_persona_touch(ctx, results, emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"))
+        self._maybe_record_persona_touch(
+            ctx,
+            results,
+            emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
+            intimacy_level=getattr(turn_signal, "intimacy_level", 0.0),
+            companion_state=companion_state,
+            event=event,
+            req=req,
+        )
         self._log_injection_debug(
             ctx=ctx,
             intent=intent,
@@ -14243,7 +14349,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             companion_bot_energy=_bot_energy,
             time_of_day=scene_time_of_day,
             cross_window_emotional_hint=self._get_cross_window_emotional_hint(ctx),
-            address_hint=self._address_hint_for_injection(ctx),
+            address_hint=self._address_hint_for_injection(
+                ctx,
+                companion_state=companion_state,
+                event=event,
+                req=req,
+            ),
             recent_fact_context=recent_fact_context,
             recent_cross_window_context=recent_cross_window_context,
             included_memory_ids=actual_injected_memory_ids,
@@ -14267,7 +14378,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             companion_bot_energy=_bot_energy,
             emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
         )
-        self._maybe_record_persona_touch(ctx, results, emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"))
+        self._maybe_record_persona_touch(
+            ctx,
+            results,
+            emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
+            intimacy_level=getattr(turn_signal, "intimacy_level", 0.0),
+            companion_state=companion_state,
+            event=event,
+            req=req,
+        )
         if stage_timer:
             stage_timer.mark("emotion")
         self._log_injection_debug(
@@ -17853,15 +17972,62 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return "evening"
         return "night"
 
+    @staticmethod
+    def _companion_v2_owns_relationship(
+        ctx: SessionContext,
+        *,
+        companion_state: dict[str, Any] | None = None,
+        event: Any = None,
+        req: Any = None,
+    ) -> bool:
+        """Detect when private_companion V2 already owns relationship tone/profile context."""
+        if isinstance(companion_state, dict) and companion_state.get("has_v2_relationship_context"):
+            return True
+        if companion_state is None and req is not None:
+            detected = detect_private_companion_request(req)
+            if detected.get("has_v2_relationship_context"):
+                return True
+        for target in (event, req):
+            if target is None:
+                continue
+            for attr in (
+                "private_companion_context",
+                "companion_context",
+                "memory_companion_context",
+            ):
+                payload = getattr(target, attr, None)
+                if not isinstance(payload, dict):
+                    continue
+                rel_proj = payload.get("relationship_projection")
+                if not isinstance(rel_proj, dict):
+                    continue
+                version = clean_text(rel_proj.get("version"), 24).lower()
+                authority = clean_text(rel_proj.get("authority"), 80)
+                if version == "v2" or authority == "private_companion.v2.relationship_profile":
+                    return True
+        return False
+
     def _maybe_record_persona_touch(
         self,
         ctx: SessionContext,
         results: list[Any],
         *,
         emotional_tone: str = "neutral",
+        intimacy_level: float = 0.0,
+        companion_state: dict[str, Any] | None = None,
+        event: Any = None,
+        req: Any = None,
     ) -> None:
-        """Record a lightweight persona touch log when emotional resonance is high."""
-        if not results:
+        """Record a lightweight persona touch log from positive/resonant recall or warm interaction.
+
+        Passive recall of historical memories must never subtract relationship momentum.
+        """
+        if self._companion_v2_owns_relationship(
+            ctx,
+            companion_state=companion_state,
+            event=event,
+            req=req,
+        ):
             return
         message_id = clean_text(ctx.message_id, 160)
         if not message_id:
@@ -17869,8 +18035,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         emotional_w = 0.0
         relationship_w = 0.0
         scar_w = 0.0
-        resonance = 0.0
-        for item in results:
+        positive_resonance = 0.0
+        for item in results or []:
             memory = getattr(item, "memory", None)
             if memory is None:
                 continue
@@ -17884,14 +18050,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             emotional_w = max(emotional_w, item_emotional_w)
             relationship_w = max(relationship_w, item_relationship_w)
             scar_w = max(scar_w, item_scar_w)
-            resonance = max(
-                resonance,
+            positive_resonance = max(
+                positive_resonance,
                 item_emotional_w * 0.5 + item_relationship_w * 0.3,
-                item_scar_w * 0.7,
             )
-        if resonance < 0.45:
+        tone = clean_text(emotional_tone, 40).lower() or "neutral"
+        try:
+            intimacy = max(0.0, min(1.0, float(intimacy_level or 0.0)))
+        except (TypeError, ValueError):
+            intimacy = 0.0
+        if positive_resonance >= 0.35 or emotional_w >= 0.50 or relationship_w >= 0.40:
+            touch_type = "warm" if emotional_w >= 0.50 else "resonance"
+        elif tone in {"warm", "playful", "nostalgic", "vulnerable"} or intimacy >= 0.35:
+            touch_type = "warm" if tone in {"warm", "playful"} else "resonance"
+            emotional_w = max(emotional_w, 0.45 if touch_type == "warm" else 0.35)
+            relationship_w = max(relationship_w, intimacy)
+        else:
             return
-        touch_type = "scar" if scar_w >= 0.55 else "warm" if emotional_w >= 0.50 else "resonance"
         self._update_relationship_phase_momentum(
             ctx,
             message_id=message_id,
@@ -17899,7 +18074,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             emotional_w=emotional_w,
             relationship_w=relationship_w,
             scar_w=scar_w,
-            emotional_tone=emotional_tone,
+            emotional_tone=tone,
+            origin="memory_recall",
+            companion_state=companion_state,
+            event=event,
+            req=req,
         )
 
     _PHASES = ["acquaintance", "familiar", "close", "intimate", "deeply_bonded"]
@@ -18070,6 +18249,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         relationship_w: float = 0.0,
         scar_w: float = 0.0,
         emotional_tone: str = "neutral",
+        origin: str = "interaction",
+        companion_state: dict[str, Any] | None = None,
+        event: Any = None,
+        req: Any = None,
     ) -> bool:
         message_id = clean_text(message_id or ctx.message_id, 160)
         if not message_id:
@@ -18077,6 +18260,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (
             ctx.relationship_authority_source == "private_companion.relationship_score"
             or ctx.companion_expression_contract
+            or self._companion_v2_owns_relationship(
+                ctx,
+                companion_state=companion_state,
+                event=event,
+                req=req,
+            )
         ):
             return False
         state = self._get_relationship_phase(ctx)
@@ -18088,16 +18277,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return False
         delta = 0.0
         if touch_type == "warm":
-            delta = 0.02 + emotional_w * 0.01
+            delta = 0.025 + emotional_w * 0.015
         elif touch_type == "resonance":
-            delta = 0.015 + relationship_w * 0.008
+            delta = 0.02 + relationship_w * 0.01
         elif touch_type == "scar":
-            delta = -0.05
-            if emotional_tone == "vulnerable":
-                delta *= 0.5
+            if origin == "memory_recall":
+                delta = 0.0
+            else:
+                delta = -0.05
+                if emotional_tone == "vulnerable":
+                    delta *= 0.5
+        current_momentum = float(state.get("momentum", 0.0) or 0.0)
+        if delta > 0.0 and current_momentum < 0.0:
+            # 清理历史误判遗留的负动量（例如长期卡在 -0.3 的 acquaintance 状态），
+            # 让正常正向互动可以自然爬升；高阶段真实负动量则平滑减半恢复而非一步清零。
+            if state.get("phase", "acquaintance") == "acquaintance":
+                current_momentum = 0.0
+            else:
+                current_momentum = current_momentum * 0.5
         state["momentum"] = max(
             self._PHASE_MOMENTUM_MIN,
-            min(self._PHASE_MOMENTUM_MAX, state.get("momentum", 0.0) + delta),
+            min(self._PHASE_MOMENTUM_MAX, current_momentum + delta),
         )
         state["touch_count"] = state.get("touch_count", 0) + 1
         recent_ids.append(message_id)
@@ -18176,11 +18376,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     return phase
         return ""
 
-    def _update_address_evolution(self, ctx: SessionContext, text: str) -> None:
+    def _update_address_evolution(
+        self,
+        ctx: SessionContext,
+        text: str,
+        *,
+        companion_state: dict[str, Any] | None = None,
+        event: Any = None,
+        req: Any = None,
+    ) -> None:
         """Track address evolution in the relationship phase state."""
         if (
             ctx.relationship_authority_source == "private_companion.relationship_score"
             or ctx.companion_expression_contract
+            or self._companion_v2_owns_relationship(
+                ctx,
+                companion_state=companion_state,
+                event=event,
+                req=req,
+            )
         ):
             return
         phase = self._detect_address_phase(text)
@@ -18203,7 +18417,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             state["current_address_phase"] = phase
             self._save_relationship_phase_state()
 
-    def _address_hint_for_injection(self, ctx: SessionContext) -> str:
+    def _address_hint_for_injection(
+        self,
+        ctx: SessionContext,
+        *,
+        companion_state: dict[str, Any] | None = None,
+        event: Any = None,
+        req: Any = None,
+    ) -> str:
         """Generate address hint for injection context.
 
         Combines user-side address phase detection with bot-side address suggestions
@@ -18231,6 +18452,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 f"基础语气按“{tone or '自然、尊重当前节奏'}”，称呼尺度按“{address or '沿用已确认称呼'}”。"
                 "Memory 仅提供记忆触动趋势和相关事实，不得用自身阶段另行升级称呼、语气或权限。"
             )
+        if self._companion_v2_owns_relationship(
+            ctx,
+            companion_state=companion_state,
+            event=event,
+            req=req,
+        ):
+            return ""
         state = self._get_relationship_phase(ctx)
         user_address_phase = state.get("current_address_phase", "")
         relationship_phase = state.get("phase", "acquaintance")
@@ -18278,7 +18506,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     scar_w = float(metadata.get("scar_weight") or 0.0)
                 except Exception:
                     scar_w = 0.0
-                if scar_w >= 0.55 and (is_late_night or low_energy):
+                if self._is_genuine_scar_memory(memory, metadata, scar_w) and (is_late_night or low_energy):
                     policy = clean_text(metadata.get("mention_policy"), 60)
                     if policy != "avoid_unless_asked":
                         metadata = dict(metadata)
