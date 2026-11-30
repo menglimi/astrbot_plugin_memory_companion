@@ -952,6 +952,152 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(abs(v) < 1.221 for v in vs_pca["columns"]["x"]))
         self.assertTrue(all(abs(v) < 1.221 for v in vs_pca["columns"]["y"]))
 
+    async def test_cluster_naming_preserves_full_person_names_and_filters_template_noise(self) -> None:
+        """Full person names must never be sliced into 2-char prefixes and template boilerplate must be filtered."""
+        self.assertEqual("日常交流星团", atlas_service._humanize_cluster_label("主动向 · 发送"))
+        self.assertEqual(
+            "星澜若 · 交响乐",
+            atlas_service._humanize_cluster_label("星澜 · 交响乐", known_names=("星澜若", "慕青岚")),
+        )
+
+        # Seed synthetic identities & memories containing template boilerplate + 3-char person names
+        bases = [
+            ([1.0 if i < 16 else 0.02 for i in range(32)], "u_s1", "星澜若", "主动向星澜若发送私聊中分享近况，一起听交响乐排练", ["交响乐"]),
+            ([1.0 if i >= 16 else 0.02 for i in range(32)], "u_s2", "慕青岚", "在群聊里提到慕青岚分享日常，研究天文望远镜观星", ["望远镜"]),
+        ]
+        with self.store._lock, self.store._conn:
+            for c_idx, (base_v, uid, uname, body, tags) in enumerate(bases):
+                for j in range(6):
+                    mid = f"mem_cname_{c_idx}_{j}"
+                    vec = [v + 0.02 * math.sin((j + 1) * (k + 1)) for k, v in enumerate(base_v)]
+                    rec = self._make_record(
+                        mid,
+                        content=f"{body} 第{j}次",
+                        tags=tags,
+                        subject_id=uid,
+                        subject_name=uname,
+                    )
+                    self.store._insert_memory_sync(rec, _commit=False)
+                    self.store._conn.execute(
+                        "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (mid, "test_embed", memory_embedding_text_hash(rec), 32, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                    )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        vs = await atlas.get_vector_space(force_rebuild=True)
+        labels = [str(c["label"]) for c in vs["clusters"]]
+        joined = " ".join(labels)
+        for noise in ("主动向", "发送", "私聊中", "群聊里", "近况"):
+            self.assertNotIn(noise, joined, f"template noise leaked into cluster labels: {labels}")
+        # Verify 2-char sliced person prefixes never appear isolated without the full name
+        for lbl in labels:
+            parts = [p.strip() for p in lbl.split("·")]
+            self.assertNotIn("星澜", parts, f"person name sliced in label: {lbl}")
+            self.assertNotIn("慕青", parts, f"person name sliced in label: {lbl}")
+
+        # Verify warm v3 cache read heals cached noise & sliced prefixes using stored person_dict
+        policy = atlas.tier_policy()
+        cache_key = AtlasService._vector_cache_key(
+            scope="", bot_id="", provider_id="", include_archived=False, max_stars=policy.max_stars
+        )
+        legacy_payload = dict(vs)
+        legacy_payload["clusters"] = [
+            dict(vs["clusters"][0], label="主动向 · 发送"),
+            dict(vs["clusters"][1], label="星澜 · 交响乐"),
+            *vs["clusters"][2:],
+        ]
+        atlas._sidecar.put_vector(cache_key, int(vs["revision"]), str(vs.get("provider_id") or ""), legacy_payload, b"")
+
+        warm = AtlasService(self.store, cache_path=self.cache_path)
+        warm_vs = await warm.get_vector_space(allow_stale=True)
+        self.assertTrue(warm_vs["cache_hit"])
+        self.assertNotIn("主动向", warm_vs["clusters"][0]["label"])
+        self.assertEqual("星澜若 · 交响乐", warm_vs["clusters"][1]["label"])
+
+    async def test_full_graph_widescreen_elliptical_hub_and_filament_layout(self) -> None:
+        """Full graph layout must spread across a 16:9 widescreen ellipse and anchor memories near their connected hubs."""
+        with self.store._lock, self.store._conn:
+            # 1 bot + 4 distinct synthetic communities (each with person + topic + 30 memory dust nodes)
+            self.store._conn.execute(
+                "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                "VALUES('n_bot', 'bot', 'bot:main', '助手', 'private', 's0', '', 1.0)"
+            )
+            comm_defs = [
+                ("c0", "星澜若", "交响乐"),
+                ("c1", "慕青岚", "天文观星"),
+                ("c2", "陆知遥", "手冲咖啡"),
+                ("c3", "苏清禾", "胶片摄影"),
+            ]
+            e_idx = 0
+            for cid, pname, tname in comm_defs:
+                pid = f"p_{cid}"
+                tid = f"t_{cid}"
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'person', ?, ?, 'private', ?, '', 0.95)",
+                    (pid, f"uid_{cid}", pname, f"s_{cid}"),
+                )
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'topic', ?, ?, 'private', ?, '', 0.90)",
+                    (tid, f"top_{cid}", tname, f"s_{cid}"),
+                )
+                e_idx += 1
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                    "VALUES(?, 'n_bot', ?, 'knows', 'private', ?, '', '', '熟悉', 0.95)",
+                    (f"e_{e_idx}", pid, f"s_{cid}"),
+                )
+                e_idx += 1
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                    "VALUES(?, ?, ?, 'about_topic', 'private', ?, '', '', '常聊', 0.90)",
+                    (f"e_{e_idx}", pid, tid, f"s_{cid}"),
+                )
+                for m_i in range(30):
+                    mid = f"mem_{cid}_{m_i}"
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                        "VALUES(?, 'memory', ?, ?, 'private', ?, '', 0.80)",
+                        (mid, mid, f"{tname}记录{m_i}", f"s_{cid}"),
+                    )
+                    e_idx += 1
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                        "VALUES(?, ?, ?, 'mentions', 'private', ?, '', '', '关联', 0.82)",
+                        (f"e_{e_idx}", mid, pid, f"s_{cid}"),
+                    )
+                    e_idx += 1
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                        "VALUES(?, ?, ?, 'about_topic', 'private', ?, '', '', '主题', 0.82)",
+                        (f"e_{e_idx}", mid, tid, f"s_{cid}"),
+                    )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        g = await atlas.get_graph(tier="full", force_rebuild=True)
+        nodes = g["nodes"]
+        self.assertGreaterEqual(len(nodes), 120)
+        xs = [float(n["x"]) for n in nodes]
+        ys = [float(n["y"]) for n in nodes]
+        zs = [float(n["z"]) for n in nodes]
+        span_x = max(xs) - min(xs)
+        span_y = max(ys) - min(ys)
+        self.assertGreater(span_x, span_y * 1.15, f"expected 16:9 widescreen spread (span_x > 1.15*span_y), got {span_x:.3f} vs {span_y:.3f}")
+        self.assertTrue(all(abs(x) <= 1.40 and abs(y) <= 0.90 and abs(z) <= 0.60 for x, y, z in zip(xs, ys, zs)))
+
+        # Barycentric hub-and-filament check: c0 memories sit closer to (p_c0, t_c0) midpoint than to c1 hubs
+        by_id = {n["id"]: n for n in nodes}
+        p0, t0 = by_id["p_c0"], by_id["t_c0"]
+        p1, t1 = by_id["p_c1"], by_id["t_c1"]
+        mid0 = ((p0["x"] + t0["x"]) * 0.5, (p0["y"] + t0["y"]) * 0.5)
+        mid1 = ((p1["x"] + t1["x"]) * 0.5, (p1["y"] + t1["y"]) * 0.5)
+        c0_mems = [n for n in nodes if n["id"].startswith("mem_c0_")]
+        avg_to_own = sum(math.hypot(n["x"] - mid0[0], n["y"] - mid0[1]) for n in c0_mems) / len(c0_mems)
+        avg_to_other = sum(math.hypot(n["x"] - mid1[0], n["y"] - mid1[1]) for n in c0_mems) / len(c0_mems)
+        self.assertLess(avg_to_own, avg_to_other * 0.6, f"memories must anchor near their connected hubs: own={avg_to_own:.3f} other={avg_to_other:.3f}")
+
 
 if __name__ == "__main__":
     unittest.main()

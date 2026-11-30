@@ -350,20 +350,25 @@ export function create(options) {
     const nbrs = selI >= 0 ? resolveNbrs(vs, selI, S.selection.neighbors).slice(0, 6) : [], nbrSet = new Set(nbrs);
     const pSet = S.probeResult ? S.probeResult.hitSet : null, dim = Boolean(selI >= 0 || (pSet && pSet.size));
     const gold = rgb01(S.tokens.gold), isL = Boolean(S.tokens.isLight), pHov = S.probeHoverId;
-    const baseA = n > 3000 ? (isL ? 0.80 : 0.74) : (isL ? 0.88 : 0.84), heroes = [];
-    const emit = (i, isPin, isSel, isNbr, isPH, isPHov) => {
+    const baseA = n > 3000 ? (isL ? 0.78 : 0.68) : (isL ? 0.86 : 0.80), heroes = [];
+    const emit = (i, isPin, isSel, isNbr, isPH, isPHov, isMagHero) => {
       const mid = c.id[i], rgb = ptColor(vs, i), imp = (c.w[i] || 30) / 100, cl = isSel || isPHov ? gold : rgb;
+      const isMid = !isPin && !isMagHero && (c.d[i] === 3 || imp >= 0.62);
       pos.push(c.x[i], c.y[i], c.z[i] || 0); col.push(cl[0], cl[1], cl[2]);
-      sz.push(isSel || isPHov ? 11.5 : isPH ? 8.8 : isNbr ? 6.6 : isPin ? 6.4 : 2.6 + imp * 2.1);
-      al.push(isSel || isPHov || isPH ? 1.0 : isNbr ? 0.96 : isPin ? 0.94 : dim ? (isL ? 0.18 : 0.15) : baseA);
-      kd.push(isSel || isPHov ? 2.0 : isPin ? 1.0 : 0.0);
+      sz.push(isSel || isPHov ? 11.5 : isPH ? 8.8 : isNbr ? 6.6 : isPin ? 6.8 : isMagHero ? 5.6 : isMid ? 3.8 : 2.2 + imp * 0.9);
+      al.push(isSel || isPHov || isPH ? 1.0 : isNbr ? 0.96 : isPin || isMagHero ? 0.94 : dim ? (isL ? 0.18 : 0.15) : isMid ? 0.88 : baseA);
+      kd.push(isSel || isPHov ? 2.0 : isPin || isMagHero ? 1.0 : 0.0);
       meta.push({ kind: "memory", id: mid, index: i, label: stripLeadingDate((c.lbl && c.lbl[i]) || mid), role: isSel || isPHov || isPH ? "focus" : isNbr ? "neighbor" : "normal", priority: isSel ? 240 : isPHov ? 235 : isPH ? 210 : isNbr ? 170 : (isPin ? 86 : 28) + (c.w[i] || 0) * 0.4 });
     };
+    const heroCap = Math.min(140, Math.max(12, Math.round(n * 0.05)));
+    let magHeroes = 0;
     for (let i = 0; i < n; i += 1) {
       if (mask && !mask[i]) continue;
       const mid = c.id[i], isPin = c.d[i] === 4, isSel = i === selI, isNbr = nbrSet.has(i), isPH = Boolean(pSet && pSet.has(mid)), isPHov = Boolean(pHov && mid === pHov);
-      if (isSel || isPHov || isPH || isNbr || isPin) heroes.push([i, isPin, isSel, isNbr, isPH, isPHov]);
-      else emit(i, false, false, false, false, false);
+      const isMagHero = !isPin && (c.w[i] || 0) >= 84 && magHeroes < heroCap;
+      if (isMagHero) magHeroes += 1;
+      if (isSel || isPHov || isPH || isNbr || isPin || isMagHero) heroes.push([i, isPin, isSel, isNbr, isPH, isPHov, isMagHero]);
+      else emit(i, false, false, false, false, false, false);
     }
     for (let k = 0; k < heroes.length; k += 1) emit(...heroes[k]);
     upPts(pos, col, sz, al, kd, meta);
@@ -389,36 +394,39 @@ export function create(options) {
   function uploadGraph() {
     const g = S.graphData;
     if (!g || !Array.isArray(g.nodes) || !g.nodes.length) { S.ptCount = 0; S.lnCount = 0; return; }
-    const vis = S.visibleNodeIds, t = S.tokens, selId = S.selection && S.selection.kind === "node" ? S.selection.id : "", sNbr = new Set();
+    const vis = S.visibleNodeIds, t = S.tokens, nc = t.nodeColors || {}, selId = S.selection && S.selection.kind === "node" ? S.selection.id : "", sNbr = new Set();
     if (selId) for (const e of g.edges || []) { if (e.source === selId) sNbr.add(e.target); else if (e.target === selId) sNbr.add(e.source); }
-    const pos = [], col = [], sz = [], al = [], kd = [], meta = [], nPos = new Map(), fNodes = [];
+    const pos = [], col = [], sz = [], al = [], kd = [], meta = [], nPos = new Map(), nMap = new Map(), fNodes = [], denseG = g.nodes.length > 500;
+    const nodeCol = (tp) => rgb01(nc[tp] || (tp === "person" ? t.gold : tp === "topic" ? t.relation : tp === "group" ? t.group : tp === "memory" ? t.private : t.accent));
     const emit = (n, isSel, isNbr) => {
-      const ld = Math.log2(1 + Math.max(0, Number(n.degree || 0)));
-      let rgb = rgb01(t.accent), k = 0.0, s = 4.2 + ld * 0.85;
-      if (n.node_type === "bot") { k = 2.0; s = 10.5; }
-      else if (n.node_type === "person") { rgb = rgb01((n.person_weight || 0) >= 65 ? t.gold : t.personal); k = (n.person_weight || 0) >= 35 ? 2.0 : 0.0; s = 5.4 + ((n.person_weight || 0) / 100) * 3.8 + ld * 0.45; }
-      else if (n.node_type === "topic") { rgb = rgb01(t.gold); k = 3.0; s = 4.4 + ld * 0.9; }
-      else if (n.node_type === "group") { rgb = rgb01(t.group); k = 2.0; s = 7.6 + ld * 0.45; }
-      else { rgb = rgb01(t.fact); s = 3.4 + ld * 0.5; }
+      const ld = Math.log2(1 + Math.max(0, Number(n.degree || 0))), tp = n.node_type || "topic";
+      const rgb = nodeCol(tp), isDust = tp === "memory" || tp === "cue";
+      let k = 0.0, s = 3.8 + ld * 0.7;
+      if (tp === "bot") { k = 2.0; s = 10.8; }
+      else if (tp === "person") { k = (n.person_weight || 0) >= 35 ? 2.0 : 0.0; s = 5.8 + ((n.person_weight || 0) / 100) * 3.8 + ld * 0.45; }
+      else if (tp === "topic") { k = 3.0; s = 4.6 + ld * 0.9; }
+      else if (tp === "group" || tp === "window") { k = 2.0; s = 7.2 + ld * 0.45; }
+      else if (isDust) { s = 2.0 + Math.min(0.8, ld * 0.2); }
+      const baseA = isDust ? (denseG ? 0.34 : 0.46) : 0.94;
       pos.push(n.x || 0, n.y || 0, n.z || 0); col.push(rgb[0], rgb[1], rgb[2]);
-      sz.push(isSel ? Math.max(s * 1.32, 11.2) : isNbr ? s * 1.12 : s);
-      al.push(selId ? (isSel ? 1.0 : isNbr ? 0.96 : 0.16) : 0.90);
+      sz.push(isSel ? Math.max(s * 1.32, 11.2) : isNbr ? s * 1.15 : s);
+      al.push(selId ? (isSel ? 1.0 : isNbr ? 0.96 : isDust ? 0.09 : 0.18) : baseA);
       kd.push(isSel ? 2.0 : k);
-      meta.push({ kind: "node", id: n.id, data: n, label: stripLeadingDate(n.label || n.id), role: isSel ? "focus" : isNbr ? "neighbor" : "normal", priority: (isSel ? 240 : isNbr ? 172 : 58) + (n.person_weight || 0) * 0.4 + (n.degree || 0) });
+      meta.push({ kind: "node", id: n.id, data: n, label: stripLeadingDate(n.label || n.id), role: isSel ? "focus" : isNbr ? "neighbor" : "normal", priority: (isSel ? 240 : isNbr ? 172 : isDust ? 18 : 62) + (n.person_weight || 0) * 0.4 + (n.degree || 0) });
     };
     for (const n of g.nodes) {
       if (vis && !vis.has(n.id)) continue;
-      nPos.set(n.id, [n.x || 0, n.y || 0, n.z || 0]);
+      nPos.set(n.id, [n.x || 0, n.y || 0, n.z || 0]); nMap.set(n.id, n);
       const isSel = n.id === selId, isNbr = sNbr.has(n.id);
-      if (isSel || isNbr || n.node_type === "bot") fNodes.push([n, isSel, isNbr]);
+      if (isSel || isNbr || (n.node_type !== "memory" && n.node_type !== "cue")) fNodes.push([n, isSel, isNbr]);
       else emit(n, false, false);
     }
     for (let k = 0; k < fNodes.length; k += 1) emit(...fNodes[k]);
     upPts(pos, col, sz, al, kd, meta);
     const lP = [], lC = [], edges = g.edges || [], denseE = edges.length > 350;
     addRings(lP, lC);
-    const gold = rgb01(t.gold), acc = rgb01(t.accent), muted = rgb01(t.isLight ? t.text2 : t.accent);
-    let fRay = 0;
+    const gold = rgb01(t.gold), acc = rgb01(t.accent), muted = rgb01(t.isLight ? t.text2 : t.accent), dustC = nodeCol("memory");
+    let fRay = 0, dustE = 0;
     for (const e of edges) {
       const a = nPos.get(e.source), b = nPos.get(e.target);
       if (!a || !b) continue;
@@ -428,8 +436,17 @@ export function create(options) {
         fRay += 1;
         appendArc(lP, lC, a[0], a[1], a[2], b[0], b[1], b[2], t.isLight ? [acc[0], acc[1], acc[2], 0.84] : [gold[0], gold[1], gold[2], 0.90], t.isLight ? [acc[0], acc[1], acc[2], 0.44] : [acc[0], acc[1], acc[2], 0.50], 6, 0.14);
       } else {
-        const la = (denseE ? (t.isLight ? 0.11 : 0.08) : (t.isLight ? 0.16 : 0.12)) * (selId ? 0.22 : 1);
-        appendArc(lP, lC, a[0], a[1], a[2], b[0], b[1], b[2], [muted[0], muted[1], muted[2], la], [muted[0], muted[1], muted[2], la], 3, 0.10);
+        const na = nMap.get(e.source), nb = nMap.get(e.target);
+        const isLeaf = (na && (na.node_type === "memory" || na.node_type === "cue")) || (nb && (nb.node_type === "memory" || nb.node_type === "cue"));
+        if (isLeaf && denseE) {
+          if (dustE >= (S.edgeDensity === "all" ? 1200 : 320)) continue;
+          dustE += 1;
+          const la = 0.045 * (selId ? 0.20 : 1);
+          appendArc(lP, lC, a[0], a[1], a[2], b[0], b[1], b[2], [dustC[0], dustC[1], dustC[2], la], [dustC[0], dustC[1], dustC[2], la], 2, 0.08);
+        } else {
+          const la = (denseE ? (t.isLight ? 0.11 : 0.095) : (t.isLight ? 0.16 : 0.12)) * (selId ? 0.22 : 1);
+          appendArc(lP, lC, a[0], a[1], a[2], b[0], b[1], b[2], [muted[0], muted[1], muted[2], la], [muted[0], muted[1], muted[2], la], 3, 0.10);
+        }
       }
     }
     upLns(lP, lC);
@@ -464,13 +481,20 @@ export function create(options) {
       cands.push({ text: txt, sx: p.sx, sy: p.sy - 11, priority: m.role === "normal" && deep ? m.priority + Math.max(0, 48 - p.depth * 24) : m.priority, cls: m.role === "focus" ? "is-focus" : m.role === "neighbor" ? "is-neighbor" : "", op: m.role === "normal" && hasFocus ? 0.30 : 1.0 });
     }
     cands.sort((a, b) => b.priority - a.priority);
-    const placed = [], chosen = [], maxL = S.selection ? (S.mode === "graph" ? 16 : 7) : (S.w < 640 ? 11 : deep ? 20 : 16);
+    const placed = [], chosen = [], seenTxt = new Set(), isG = S.mode === "graph";
+    const maxL = S.selection ? (isG ? 16 : 7) : (S.w < 640 ? 11 : deep ? 20 : 16);
+    const padX = isG ? 10 : 6, padY = isG ? 6 : 4;
     for (let i = 0; i < cands.length && placed.length < maxL; i += 1) {
       const c = cands[i];
       if (c.sx < 44 || c.sx > S.w - 44 || c.sy < 64 || c.sy > S.h - 64) continue;
+      if (isG && !S.selection && !deep && c.cls === "") {
+        const tk = c.text.replace(/[…\s]+$/g, "").toLowerCase();
+        if (seenTxt.has(tk)) continue;
+        seenTxt.add(tk);
+      }
       const wb = labelW(c.text);
       const tryP = (y) => {
-        const b = { x1: c.sx - wb * 0.5 - 6, y1: y - 25, x2: c.sx + wb * 0.5 + 6, y2: y + 4 };
+        const b = { x1: c.sx - wb * 0.5 - padX, y1: y - 24 - padY, x2: c.sx + wb * 0.5 + padX, y2: y + padY };
         return placed.some((p) => !(b.x2 <= p.x1 || b.x1 >= p.x2 || b.y2 <= p.y1 || b.y1 >= p.y2)) ? null : b;
       };
       let dy = c.sy, box = tryP(dy);

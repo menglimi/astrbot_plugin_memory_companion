@@ -556,7 +556,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.10-atlas8") && appJs.includes("2.6.10-atlas8"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.10-atlas9") && appJs.includes("2.6.10-atlas9"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -1038,4 +1038,73 @@ test("3D & 2D deep-zoom clarity: zero additive white-out, sub-linear point size,
   const pcaVs = { mode: "pca", count: m, clusters: [{ id: 0, cx: 0.4, cy: -0.2, cz: 0, count: m }], columns: { x: pcaXs, y: pcaYs, z: pcaZs, c: cs } };
   atlasView.openDenseClusterCoords(pcaVs);
   assert.deepEqual(pcaXs, pcaBefore, "严格语义坐标 pca 模式不得被星系质心二次拉散");
+});
+
+test("Starfield observatory cartography & Full Graph constellation redesign: unified palette, deduplicated labels, safe viewport framing, and magnitude hierarchy", () => {
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  const src3d = fs.readFileSync(ATLAS_3D_PATH, "utf8");
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+
+  // 1. Single-source NODE_TYPE_PALETTE shared by 2D Canvas, 3D WebGL2 & Legend (zero color mismatch!)
+  const darkTok = atlasView.readThemeTokens(null, "dark");
+  const lightTok = atlasView.readThemeTokens(null, "light");
+  for (const tok of [darkTok, lightTok]) {
+    assert.ok(tok.nodeColors && tok.nodeColors.memory && tok.nodeColors.person && tok.nodeColors.topic, "主题令牌必须提供统一 nodeColors 语义色板");
+    const cMem = atlasView.resolveGraphNodeColor("memory", tok);
+    const cPer = atlasView.resolveGraphNodeColor("person", tok, 80);
+    const cTop = atlasView.resolveGraphNodeColor("topic", tok);
+    const cFac = atlasView.resolveGraphNodeColor("fact", tok);
+    assert.notDeepEqual(cMem, cFac, "记忆星尘与事实片段色值应清晰区分且与图例同源");
+    assert.notDeepEqual(cPer, cTop, "人物星核(金琥珀)与主题枢纽(柔玫紫)色值应清晰区分");
+  }
+  assert.ok(atlasJs.includes('resolveGraphNodeColor("memory", t)') && atlasJs.includes("resolveGraphNodeColor(ntype, t)"), "2D 画布星尘与交互图例必须共享 resolveGraphNodeColor 唯一数据源");
+  assert.ok(src3d.includes("t.nodeColors"), "3D WebGL2 图谱必须消费统一 t.nodeColors 确保图例与画布 1:1 一致");
+
+  // 2. Template-noise filtering & sliced person-name restoration on cached v3/IDB labels
+  assert.equal(atlasView.formatAtlasClusterLabel("主动向 · 发送", "共同回忆星团"), "共同回忆星团");
+  assert.equal(
+    atlasView.formatAtlasClusterLabel("星澜 · 交响乐", "日常交流星团", [{ id: "u1", name: "星澜若" }, { id: "u2", name: "慕青岚" }]),
+    "星澜若 · 交响乐"
+  );
+
+  // 3. Ambient duplicate label deduplication (never floats 5x bare identical names)
+  const deduped = atlasView.deduplicateAmbientLabels([
+    { id: "g:1", text: "星澜若", priority: 180, kind: "normal" },
+    { id: "g:2", text: "星澜若", priority: 110, kind: "normal" },
+    { id: "g:3", text: "星澜若 ", priority: 95, kind: "normal" },
+    { id: "g:4", text: "交响乐", priority: 140, kind: "normal" },
+    { id: "g:5", text: "星澜若", priority: 230, kind: "focus" },
+  ]);
+  const normalDupes = deduped.filter((x) => x.kind === "normal" && x.text.trim() === "星澜若");
+  assert.equal(normalDupes.length, 1, "默认全景态同名标签应去重仅保留权重最高主节点");
+  assert.equal(normalDupes[0].id, "g:1");
+  assert.ok(deduped.some((x) => x.id === "g:5"), "焦点标签不得被常态去重规则过滤");
+
+  // 4. Safe HUD viewport framing keeps all stars/constellations clear of top 68px & bottom 62px bars
+  const w = 1440, h = 900;
+  const wx = [-1.36, -0.7, 0, 0.8, 1.36];
+  const wy = [-0.84, -0.3, 0.1, 0.5, 0.84];
+  const fit = atlasView.computeSafeFitCamera(wx, wy, w, h, "graph");
+  const baseScale = Math.min(w, h) * 0.44 * fit.zoom;
+  for (let i = 0; i < wx.length; i += 1) {
+    const sy = h * 0.5 + (wy[i] - fit.y) * baseScale;
+    assert.ok(sy >= 64 && sy <= h - 58, `安全区初始视角应避免顶/底栏裁切，第 ${i} 点 sy=${sy.toFixed(1)}`);
+  }
+
+  // 5. Observatory cartography shoulder anchoring keeps galaxy cores unobstructed
+  const shoulder = atlasView.computeClusterShoulderAnchor(
+    { id: 0, cx: 0.55, cy: -0.35, radius: 0.28 },
+    1440,
+    900,
+    (x, y, ww, hh) => [ww * 0.5 + x * 360, hh * 0.5 + y * 360, 360]
+  );
+  const coreX = 1440 * 0.5 + 0.55 * 360;
+  const coreY = 900 * 0.5 - 0.35 * 360;
+  assert.ok(Math.hypot(shoulder.sx - coreX, shoulder.sy - coreY) >= 18, "星团标题应错位停靠在外缘肩部，避免黑框死贴星团亮核");
+
+  // 6. Structural assertions & hard guards (< 45 KiB, 0 #hex, 0 backdrop-filter)
+  assert.ok(atlasJs.includes("isCartoCluster") && atlasJs.includes("fineBuckets") && atlasJs.includes("midBuckets"), "2D 星海应具备天文星图无黑盒肩标与三层视星等分级渲染");
+  assert.ok(atlasJs.includes("colPadX = c.isGraphLabel ? 10 : 5") && src3d.includes("seenTxt") && src3d.includes("padX = isG ? 10 : 6"), "2D/3D 图谱均应具备同名去重与宽松防叠碰撞留白");
+  assert.ok(fs.statSync(ATLAS_3D_PATH).size < 46080, `atlas-3d.js 必须严格小于 45 KiB，实测 ${fs.statSync(ATLAS_3D_PATH).size} B`);
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss) && !atlasCss.includes("backdrop-filter:"), "atlas.css 仍须保持零硬编码 hex 与零 backdrop-filter");
 });

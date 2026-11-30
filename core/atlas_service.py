@@ -308,6 +308,9 @@ _CLUSTER_STOPWORDS = frozenset(
         "你也", "我都", "我就", "我觉", "我感", "我说", "我想", "我看",
         "凌晨", "上午", "下午", "晚上", "早上", "中午", "深夜", "昨晚", "今晚", "前天", "刚才",
         "此时", "当时", "之后", "之前", "其中", "开始", "结束", "继续", "准备", "打算", "认为",
+        "主动向", "发送", "发送了", "发了", "分享", "分享了", "近况", "日常", "私聊中", "群聊里",
+        "群聊中", "私聊里", "询问", "交流", "交流了", "进行了", "聊天中", "对话中", "消息中",
+        "问候了", "向其", "对方发", "对方聊", "一次", "一条", "一段", "一些事", "这个事",
         "the", "and", "for", "with", "that", "this", "from", "have", "were", "been", "about",
         "summary", "memory", "memories", "chat", "chats", "user", "users", "bot", "group",
         "groups", "private", "unknown", "none", "null", "other", "general", "default",
@@ -562,14 +565,45 @@ def _translate_cluster_token(term: str) -> str:
     return cleaned
 
 
-def _humanize_cluster_label(label: str, fallback: str = "日常交流星团") -> str:
-    """Ensure any cluster label (fresh or v3-cached) renders as harmonious pure Chinese."""
+_TEMPLATE_NOISE_SEGMENTS = frozenset(
+    {
+        "主动向", "主动", "发送", "发送了", "分享", "分享了", "近况", "日常",
+        "私聊中", "群聊里", "群聊中", "私聊里", "提到", "进行", "表示", "认为",
+        "觉得", "时候", "一些", "什么", "今天", "昨天", "凌晨", "上午", "下午",
+        "晚上", "对话", "聊天", "消息", "记录", "回复", "询问",
+    }
+)
+
+
+def _restore_sliced_person_name(token: str, known_names: tuple[str, ...] | list[str] | set[str]) -> str:
+    """Restore a broken 2-char CJK prefix/suffix back to its unique full person display name."""
+    if not token or not known_names or len(token) != 2 or not _has_cjk(token):
+        return token
+    if token in known_names:
+        return token
+    prefix_hits = [name for name in known_names if len(name) >= 3 and name.startswith(token)]
+    if len(prefix_hits) == 1:
+        return prefix_hits[0]
+    suffix_hits = [name for name in known_names if len(name) >= 3 and name.endswith(token)]
+    if len(suffix_hits) == 1:
+        return suffix_hits[0]
+    return token
+
+
+def _humanize_cluster_label(
+    label: str,
+    fallback: str = "日常交流星团",
+    *,
+    known_names: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> str:
+    """Ensure any cluster label (fresh or v3-cached) renders as harmonious pure Chinese without template noise or sliced names."""
     raw = clean_text(label, 80).strip()
     if not raw:
         return fallback
     parts = [p.strip() for p in re.split(r"\s*[·•|/]\s*", raw) if p.strip()]
     if not parts:
         return fallback
+    names = tuple(n for n in (known_names or ()) if isinstance(n, str) and len(n) >= 2 and not _is_numeric_like_id(n))
     out: list[str] = []
     for part in parts:
         tok = part
@@ -579,6 +613,11 @@ def _humanize_cluster_label(label: str, fallback: str = "日常交流星团") ->
                 tok = mapped
             elif _is_technical_term(tok):
                 continue
+        else:
+            if tok in _TEMPLATE_NOISE_SEGMENTS:
+                continue
+            if names:
+                tok = _restore_sliced_person_name(tok, names)
         if any(tok in prev or prev in tok for prev in out):
             continue
         out.append(tok)
@@ -717,21 +756,48 @@ def _convex_hull_2d(points: list[tuple[float, float]]) -> list[list[float]]:
     return [[round(p[0], 4), round(p[1], 4)] for p in hull]
 
 
-def _extract_tokens(text: str) -> list[str]:
+def _build_sliced_name_fragments(known_names: set[str]) -> set[str]:
+    """Collect proper 2-char prefix/suffix fragments of >=3-char person names so tokenization never emits sliced names."""
+    frags: set[str] = set()
+    for name in known_names:
+        if len(name) >= 3 and _has_cjk(name):
+            head = name[:2]
+            tail = name[-2:]
+            if head not in known_names:
+                frags.add(head)
+            if tail not in known_names:
+                frags.add(tail)
+    return frags
+
+
+def _extract_tokens(
+    text: str,
+    *,
+    known_names: list[str] | tuple[str, ...] | None = None,
+    sliced_fragments: set[str] | None = None,
+) -> list[str]:
     if not text:
         return []
     cleaned = _strip_leading_datetime(text)
     tokens: list[str] = []
-    for match in _TOKEN_RE.findall(cleaned):
-        if _is_technical_term(match):
+    masked = cleaned
+    if known_names:
+        # Match full known person display names FIRST so long CJK spans never chop a person's name in half
+        for name in known_names:
+            if name in masked:
+                tokens.append(name)
+                masked = masked.replace(name, " ")
+    blocked_frags = sliced_fragments or set()
+    for match in _TOKEN_RE.findall(masked):
+        if _is_technical_term(match) or match in blocked_frags:
             continue
         if len(match) > 4 and all("\u4e00" <= ch <= "\u9fff" for ch in match):
-            # Split long CJK spans into 2-char informative grams
+            # Split long CJK spans into 2-char informative grams (skipping sliced person-name fragments)
             head = match[:2]
             tail = match[-2:]
-            if not _is_technical_term(head):
+            if not _is_technical_term(head) and head not in blocked_frags:
                 tokens.append(head)
-            if tail != head and not _is_technical_term(tail):
+            if tail != head and not _is_technical_term(tail) and tail not in blocked_frags:
                 tokens.append(tail)
         else:
             tokens.append(match)
@@ -1415,7 +1481,7 @@ class AtlasService:
             )
             default_graph_key = (
                 f"graph:t=macro:s=*:b=*:d=2:c=0:"
-                f"n={policy.graph_macro_nodes}:e={policy.graph_macro_edges}"
+                f"n={policy.graph_macro_nodes}:e={policy.graph_macro_edges}:lv=2"
             )
             cache_rev = 0
             with self._mem_lock:
@@ -1947,6 +2013,11 @@ class AtlasService:
         out["columns"] = active_cols
         raw_clusters = stored.get("clusters")
         if isinstance(raw_clusters, list) and raw_clusters:
+            known_person_names = tuple(
+                str(p.get("name") or "").strip()
+                for p in (stored.get("person_dict") or ())
+                if isinstance(p, dict) and str(p.get("name") or "").strip()
+            )
             clean_clusters: list[dict[str, Any]] = []
             changed = False
             for idx, cl in enumerate(raw_clusters):
@@ -1954,8 +2025,11 @@ class AtlasService:
                     clean_clusters.append(cl)
                     continue
                 orig_lbl = str(cl.get("label") or "")
-                fb = f"{_FALLBACK_CLUSTER_TITLES[idx % len(_FALLBACK_CLUSTER_TITLES)]}星团"
-                clean_lbl = _humanize_cluster_label(orig_lbl, fallback=fb)
+                dom_type = str(cl.get("dominant_type") or "")
+                zh_type = MEMORY_TYPE_ZH.get(dom_type)
+                fb_base = zh_type if zh_type else _FALLBACK_CLUSTER_TITLES[idx % len(_FALLBACK_CLUSTER_TITLES)]
+                fb = f"{fb_base}星团"
+                clean_lbl = _humanize_cluster_label(orig_lbl, fallback=fb, known_names=known_person_names)
                 if clean_lbl != orig_lbl:
                     cl_copy = dict(cl)
                     cl_copy["label"] = clean_lbl
@@ -2983,6 +3057,19 @@ class AtlasService:
         """Compute clean Chinese cluster titles, centroids, hulls, and constellation links."""
         n = len(ids)
         id_names = identity_names or {}
+        known_name_set: set[str] = set()
+        for nm in id_names.values():
+            cn = clean_text(nm, 40).strip()
+            if len(cn) >= 2 and not _is_numeric_like_id(cn) and not _is_technical_term(cn):
+                known_name_set.add(cn)
+        for info in meta_map.values():
+            cn = clean_text(info.get("subject_name"), 40).strip()
+            if len(cn) >= 2 and not _is_numeric_like_id(cn) and not _is_technical_term(cn):
+                known_name_set.add(cn)
+        # Longest-first matching guarantees full display names are preserved intact
+        known_names_ordered = sorted(known_name_set, key=lambda s: (-len(s), s))
+        sliced_name_frags = _build_sliced_name_fragments(known_name_set)
+
         members_by_cluster: dict[int, list[int]] = defaultdict(list)
         for i, cid in enumerate(cluster_ids):
             members_by_cluster[cid].append(i)
@@ -3001,29 +3088,33 @@ class AtlasService:
                 info = meta_map.get(mid) or {}
                 for topic in topic_map.get(mid, ()):
                     t_clean = _translate_cluster_token(topic)
-                    if t_clean:
-                        term_scores[t_clean] += 3.6
+                    if t_clean and t_clean not in sliced_name_frags:
+                        term_scores[t_clean] += 4.2
                 for tag in info.get("tags") or ():
                     t_clean = _translate_cluster_token(tag)
-                    if t_clean:
-                        term_scores[t_clean] += 2.8
+                    if t_clean and t_clean not in sliced_name_frags:
+                        term_scores[t_clean] += 3.0
                 raw_subj_id = clean_text(info.get("subject_id"), 120)
                 raw_subj_name = clean_text(info.get("subject_name"), 40)
                 subj = self._resolve_person_display_name(
                     raw_subj_id, raw_subj_name, id_names, mask_numeric=False
                 )
                 subj_clean = _translate_cluster_token(subj) if subj else ""
-                if subj_clean:
-                    term_scores[subj_clean] += 1.25
+                if subj_clean and subj_clean not in sliced_name_frags:
+                    term_scores[subj_clean] += 1.6
                 if (
                     snippet_stride == 1
                     or (pos_in_c % snippet_stride) == 0
                     or float(info.get("importance") or 0.0) >= 0.85
                 ):
                     w_tok = float(snippet_stride) if snippet_stride > 1 and (pos_in_c % snippet_stride) == 0 else 1.0
-                    for tok in _extract_tokens(info.get("content_snippet") or ""):
+                    for tok in _extract_tokens(
+                        info.get("content_snippet") or "",
+                        known_names=known_names_ordered,
+                        sliced_fragments=sliced_name_frags,
+                    ):
                         tok_clean = _translate_cluster_token(tok)
-                        if tok_clean:
+                        if tok_clean and tok_clean not in sliced_name_frags:
                             term_scores[tok_clean] += w_tok
             cluster_terms[cid] = term_scores
             for term in term_scores:
@@ -3078,7 +3169,11 @@ class AtlasService:
             fallback_base = zh_type if zh_type else _FALLBACK_CLUSTER_TITLES[cid % len(_FALLBACK_CLUSTER_TITLES)]
             fallback_label = f"{fallback_base}星团"
             if chosen_terms:
-                label = _humanize_cluster_label(" · ".join(chosen_terms[:2]), fallback=fallback_label)
+                label = _humanize_cluster_label(
+                    " · ".join(chosen_terms[:2]),
+                    fallback=fallback_label,
+                    known_names=known_names_ordered,
+                )
             else:
                 label = fallback_label
 
@@ -3504,7 +3599,7 @@ class AtlasService:
 
         cache_key = (
             f"graph:t={tier_clean}:s={scope_clean or '*'}:b={bot_clean or '*'}:"
-            f"d={deg_floor}:c={int(bool(include_cues))}:n={node_cap}:e={edge_cap}"
+            f"d={deg_floor}:c={int(bool(include_cues))}:n={node_cap}:e={edge_cap}:lv=2"
         )
 
         conn, close_after = self._open_ro_conn()
@@ -4676,12 +4771,20 @@ class AtlasService:
 
     @staticmethod
     def _layout_graph_nodes(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
-        """Multi-community airy 2D/3D star-constellation layout (replaces rigid type rings)."""
+        """16:9 widescreen golden-angle elliptical galaxy with organic hub-and-filament barycentric layout.
+
+        Eliminates vertical snowman stacking and circular polka-dot petri dishes even on 6,000+ node full graphs:
+        1. Communities spread horizontally across a balanced 16:9 widescreen ellipse (rx ≈ 1.38, ry ≈ 0.84).
+        2. Structural hubs (bot/person/topic/group/window/fact) are laid out on spacious non-colliding inner
+           constellation orbits and refined via fast hub-only spring + repulsion forces.
+        3. Memory/cue dust nodes anchor organically via weighted barycentric pull between their connected hubs
+           with soft deterministic Gaussian filament spread, creating luminous bridges & nebulae between people.
+        """
         if not nodes:
             return
 
         by_cid = AtlasService._assign_graph_communities(nodes, edges)
-        cids = sorted(by_cid.keys())
+        cids = sorted(by_cid.keys(), key=lambda c: (-len(by_cid[c]), c))
         num_c = len(cids)
         cid_to_idx = {cid: idx for idx, cid in enumerate(cids)}
 
@@ -4696,27 +4799,43 @@ class AtlasService:
             pair = (ca, cb) if ca < cb else (cb, ca)
             comm_edges[pair] += min(5.0, float(e.get("weight") or 1.0))
 
+        # 16:9 widescreen elliptical galaxy geometry (rx=1.38, ry=0.84)
+        ellipse_rx = 1.38
+        ellipse_ry = 0.84
         max_members = max(len(by_cid[c]) for c in cids)
         c_rad: dict[int, float] = {}
         c_pos: list[list[float]] = []
         golden_angle = math.pi * (3.0 - math.sqrt(5.0))
+
+        # Horizontal-first major-hub anchors prevent top-3 communities from stacking vertically down x=0!
+        major_anchors = (
+            (-0.46, 0.04, 0.06),
+            (0.54, -0.06, -0.06),
+            (0.02, 0.42, 0.14),
+            (-0.88, -0.34, -0.10),
+            (0.86, 0.34, 0.08),
+        )
         for idx, cid in enumerate(cids):
             m = len(by_cid[cid])
-            c_rad[cid] = 0.72 if num_c == 1 else (0.15 + 0.22 * math.sqrt(m / max(1.0, float(max_members))))
+            size_ratio = math.sqrt(m / max(1.0, float(max_members)))
+            c_rad[cid] = 0.78 if num_c == 1 else (0.15 + 0.24 * size_ratio)
             if num_c == 1:
                 c_pos.append([0.0, 0.0, 0.0])
-            elif idx == 0 and num_c >= 4:
-                c_pos.append([0.0, 0.0, 0.06])
+            elif idx < len(major_anchors) and num_c >= 3:
+                ax, ay, az = major_anchors[idx]
+                c_pos.append([ax, ay, az])
             else:
-                angle = golden_angle * idx
-                ring_r = 0.50 + 0.34 * math.sqrt((idx + 0.5) / max(1.0, float(num_c)))
+                angle = golden_angle * (idx + 1) + 0.35
+                frac = math.sqrt((idx + 0.5) / max(1.0, float(num_c)))
+                rx = (0.48 + 0.72 * frac) * (ellipse_rx / 1.15)
+                ry = (0.36 + 0.44 * frac) * (ellipse_ry / 0.80)
                 z_wave = 0.28 * math.sin(angle * 1.7 + idx * 0.6)
-                c_pos.append([ring_r * math.cos(angle), ring_r * math.sin(angle), z_wave])
+                c_pos.append([rx * math.cos(angle), ry * math.sin(angle), z_wave])
 
-        # Relax community centers cleanly in 3D
+        # Relax community centers cleanly inside 16:9 widescreen ellipse
         if num_c >= 2:
-            for step in range(36):
-                lr = 0.24 * (1.0 - 0.65 * (step / 36.0))
+            for step in range(44):
+                lr = 0.24 * (1.0 - 0.65 * (step / 44.0))
                 forces = [[0.0, 0.0, 0.0] for _ in range(num_c)]
                 for a in range(num_c):
                     ca = cids[a]
@@ -4727,39 +4846,66 @@ class AtlasService:
                         dz = c_pos[a][2] - c_pos[b][2]
                         dist = math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-5
                         ux, uy, uz = dx / dist, dy / dist, dz / dist
-                        min_sep = (c_rad[ca] + c_rad[cb]) * 1.38 + 0.14
+                        min_sep = (c_rad[ca] + c_rad[cb]) * 1.42 + 0.14
                         if dist < min_sep:
-                            push = (min_sep - dist) * 1.1
-                            forces[a][0] += ux * push
-                            forces[a][1] += uy * push
-                            forces[a][2] += uz * push
-                            forces[b][0] -= ux * push
-                            forces[b][1] -= uy * push
-                            forces[b][2] -= uz * push
+                            push = (min_sep - dist) * 1.15
+                            forces[a][0] += ux * push * 1.18
+                            forces[a][1] += uy * push * 0.88
+                            forces[a][2] += uz * push * 0.65
+                            forces[b][0] -= ux * push * 1.18
+                            forces[b][1] -= uy * push * 0.88
+                            forces[b][2] -= uz * push * 0.65
                         else:
                             pair = (ca, cb) if ca < cb else (cb, ca)
                             aff = comm_edges.get(pair, 0.0)
                             if aff > 0.0:
-                                pull = min(0.35, 0.05 * math.log1p(aff)) * (dist - min_sep)
+                                pull = min(0.32, 0.045 * math.log1p(aff)) * (dist - min_sep)
                                 forces[a][0] -= ux * pull
                                 forces[a][1] -= uy * pull
-                                forces[a][2] -= uz * pull
+                                forces[a][2] -= uz * pull * 0.6
                                 forces[b][0] += ux * pull
                                 forces[b][1] += uy * pull
-                                forces[b][2] += uz * pull
+                                forces[b][2] += uz * pull * 0.6
+                # Gentle 16:9 elliptical boundary containment so layout stays widescreen (no vertical snowman!)
                 for a in range(num_c):
-                    c_pos[a][0] += max(-0.12, min(0.12, forces[a][0] * lr))
-                    c_pos[a][1] += max(-0.12, min(0.12, forces[a][1] * lr))
+                    ex = c_pos[a][0] / ellipse_rx
+                    ey = c_pos[a][1] / ellipse_ry
+                    er = math.sqrt(ex * ex + ey * ey)
+                    if er > 0.92:
+                        excess = (er - 0.92) * 0.95
+                        forces[a][0] -= (ex / er) * excess * ellipse_rx
+                        forces[a][1] -= (ey / er) * excess * ellipse_ry
+                    c_pos[a][0] += max(-0.14, min(0.14, forces[a][0] * lr))
+                    c_pos[a][1] += max(-0.10, min(0.10, forces[a][1] * lr))
                     c_pos[a][2] += max(-0.08, min(0.08, forces[a][2] * lr))
 
-        # Place nodes inside each community: core hubs near heart, members fanning out organically
+        # Partition structural hubs vs memory/cue nebula dust
+        dust_types = {"memory", "cue"}
+        hub_nodes: list[dict[str, Any]] = []
+        dust_nodes: list[dict[str, Any]] = []
+        hub_ids: set[str] = set()
+        for n in nodes:
+            if n.get("node_type") in dust_types:
+                dust_nodes.append(n)
+            else:
+                hub_nodes.append(n)
+                hub_ids.add(n["id"])
+
+        # Step 2A: Place structural hubs on spacious non-colliding inner orbits inside each community
+        hubs_by_cid: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for n in hub_nodes:
+            hubs_by_cid[int(n.get("community", 0))].append(n)
+
+        type_rank = {"bot": 0, "person": 1, "group": 2, "window": 3, "topic": 4, "fact": 5}
         for cid in cids:
-            members = by_cid[cid]
+            members = hubs_by_cid.get(cid) or []
+            if not members:
+                continue
             members.sort(
                 key=lambda x: (
-                    0 if x.get("node_type") == "bot" else (1 if x.get("node_type") == "person" else 2),
-                    -x.get("person_weight", 0),
-                    -x.get("degree", 0),
+                    type_rank.get(str(x.get("node_type") or ""), 6),
+                    -float(x.get("person_weight") or 0),
+                    -int(x.get("degree") or 0),
                     x["id"],
                 )
             )
@@ -4774,103 +4920,177 @@ class AtlasService:
                     continue
                 t = idx / max(1, m - 1)
                 ux, uy, uz = _deterministic_unit_vec(node["id"])
-                # Core hub sits close to constellation heart; satellites spiral outward with golden angle
-                r_local = 0.0 if (idx == 0 and m >= 3) else rad * (0.18 + 0.86 * (t ** 0.62))
-                angle = golden_angle * (idx + 1) + (cid * 0.77) + ux * 0.25
-                z_local = rad * 0.42 * math.sin(angle * 1.5 + uz * 1.4) * (0.35 + 0.65 * t)
-                node["x"] = round(cx + r_local * math.cos(angle), 4)
-                node["y"] = round(cy + r_local * math.sin(angle), 4)
+                # Core bot/top-person sits near center; remaining people & topics fan out on spacious elliptical orbits
+                r_local = 0.0 if (idx == 0 and node.get("node_type") == "bot") else rad * (0.20 + 0.72 * math.sqrt(t))
+                angle = golden_angle * (idx + 1) + (cid * 0.89) + ux * 0.22
+                z_local = rad * 0.44 * math.sin(angle * 1.5 + uz * 1.4) * (0.35 + 0.65 * t)
+                node["x"] = round(cx + r_local * math.cos(angle) * 1.12, 4)
+                node["y"] = round(cy + r_local * math.sin(angle) * 0.90, 4)
                 node["z"] = round(cz + z_local, 4)
 
-        # Fruchterman-Reingold style attraction + local repulsion to eliminate overlaps & center squish
-        n_nodes = len(nodes)
-        if n_nodes >= 2 and n_nodes <= 1200:
-            pos = [[float(n["x"]), float(n["y"]), float(n["z"])] for n in nodes]
-            id_to_i = {n["id"]: i for i, n in enumerate(nodes)}
-            adj: list[list[tuple[int, float]]] = [[] for _ in range(n_nodes)]
+        # Step 2B: Fast hub-only spring attraction + pairwise repulsion (scales cleanly even on 6,000+ node full graphs!)
+        n_hubs = len(hub_nodes)
+        if 2 <= n_hubs <= 1400:
+            h_pos = [[float(n.get("x", 0.0)), float(n.get("y", 0.0)), float(n.get("z", 0.0))] for n in hub_nodes]
+            h_id_to_i = {n["id"]: i for i, n in enumerate(hub_nodes)}
+            h_adj: list[list[tuple[int, float]]] = [[] for _ in range(n_hubs)]
             for e in edges:
-                u = id_to_i.get(e["source"])
-                v = id_to_i.get(e["target"])
+                u = h_id_to_i.get(e["source"])
+                v = h_id_to_i.get(e["target"])
                 if u is None or v is None or u == v:
                     continue
                 w = min(4.0, float(e.get("weight") or 1.0))
-                adj[u].append((v, w))
-                adj[v].append((u, w))
+                h_adj[u].append((v, w))
+                h_adj[v].append((u, w))
 
-            # Ideal local spacing scales gently with node count
-            k_sep = max(0.065, min(0.18, 1.35 / math.sqrt(max(4, n_nodes))))
-            steps = 16 if n_nodes <= 450 else 10
+            k_sep = max(0.085, min(0.20, 1.45 / math.sqrt(max(4, n_hubs))))
+            steps = 18 if n_hubs <= 450 else 11
             for step in range(steps):
-                lr = 0.22 * (1.0 - 0.68 * (step / max(1, steps)))
-                disp = [[0.0, 0.0, 0.0] for _ in range(n_nodes)]
+                lr = 0.22 * (1.0 - 0.65 * (step / max(1, steps)))
+                disp = [[0.0, 0.0, 0.0] for _ in range(n_hubs)]
 
-                # Edge spring attraction (pulls directly connected stars toward comfortable edge length)
-                for i in range(n_nodes):
-                    nbrs = adj[i]
+                for i in range(n_hubs):
+                    nbrs = h_adj[i]
                     if not nbrs:
                         continue
-                    px, py, pz = pos[i]
+                    px, py, pz = h_pos[i]
                     for j, w in nbrs:
-                        dx = pos[j][0] - px
-                        dy = pos[j][1] - py
-                        dz = pos[j][2] - pz
+                        dx = h_pos[j][0] - px
+                        dy = h_pos[j][1] - py
+                        dz = h_pos[j][2] - pz
                         dist = math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-5
-                        same_c = nodes[i].get("community") == nodes[j].get("community")
-                        target_len = k_sep * (1.35 if same_c else 2.6)
+                        same_c = hub_nodes[i].get("community") == hub_nodes[j].get("community")
+                        target_len = k_sep * (1.45 if same_c else 2.8)
                         if dist > target_len:
-                            pull = (dist - target_len) * (0.14 if same_c else 0.045) * (0.7 + 0.15 * w)
+                            pull = (dist - target_len) * (0.12 if same_c else 0.04) * (0.7 + 0.14 * w)
                             disp[i][0] += (dx / dist) * pull
                             disp[i][1] += (dy / dist) * pull
                             disp[i][2] += (dz / dist) * pull * 0.65
 
-                # Short-range repulsion prevents node overlaps while preserving community clusters
-                rep_radius = k_sep * 2.4
+                rep_radius = k_sep * 2.6
                 rep_rad_sq = rep_radius * rep_radius
-                for i in range(n_nodes):
-                    px, py, pz = pos[i]
-                    # For medium/large graphs, sample stride keeps O(n) fast and deterministic
-                    stride = 1 if n_nodes <= 380 else max(1, n_nodes // 260)
-                    start_j = i + 1
-                    for j in range(start_j, n_nodes, stride):
-                        dx = px - pos[j][0]
-                        dy = py - pos[j][1]
-                        dz = pz - pos[j][2]
+                stride = 1 if n_hubs <= 420 else max(1, n_hubs // 300)
+                for i in range(n_hubs):
+                    px, py, pz = h_pos[i]
+                    is_hero_i = hub_nodes[i].get("node_type") in ("bot", "person")
+                    for j in range(i + 1, n_hubs, stride):
+                        dx = px - h_pos[j][0]
+                        dy = py - h_pos[j][1]
+                        dz = pz - h_pos[j][2]
                         d2 = dx * dx + dy * dy + dz * dz
                         if d2 >= rep_rad_sq:
                             continue
                         dist = math.sqrt(d2) + 1e-4
-                        push = ((rep_radius - dist) / rep_radius) * k_sep * 0.62
+                        hero_boost = 1.38 if (is_hero_i and hub_nodes[j].get("node_type") in ("bot", "person")) else 1.0
+                        push = ((rep_radius - dist) / rep_radius) * k_sep * 0.68 * hero_boost
                         ux, uy, uz = dx / dist, dy / dist, dz / dist
-                        disp[i][0] += ux * push
-                        disp[i][1] += uy * push
+                        disp[i][0] += ux * push * 1.15
+                        disp[i][1] += uy * push * 0.90
                         disp[i][2] += uz * push * 0.45
-                        disp[j][0] -= ux * push
-                        disp[j][1] -= uy * push
+                        disp[j][0] -= ux * push * 1.15
+                        disp[j][1] -= uy * push * 0.90
                         disp[j][2] -= uz * push * 0.45
 
-                for i in range(n_nodes):
-                    pos[i][0] += max(-0.09, min(0.09, disp[i][0] * lr))
-                    pos[i][1] += max(-0.09, min(0.09, disp[i][1] * lr))
-                    pos[i][2] += max(-0.06, min(0.06, disp[i][2] * lr))
+                for i in range(n_hubs):
+                    h_pos[i][0] += max(-0.09, min(0.09, disp[i][0] * lr))
+                    h_pos[i][1] += max(-0.08, min(0.08, disp[i][1] * lr))
+                    h_pos[i][2] += max(-0.06, min(0.06, disp[i][2] * lr))
 
-            # Center and normalize cleanly to [-1.05, 1.05] with graceful 3D z-depth
-            mx = sum(p[0] for p in pos) / n_nodes
-            my = sum(p[1] for p in pos) / n_nodes
-            mz = sum(p[2] for p in pos) / n_nodes
-            max_xy = 0.0
-            max_z = 0.0
-            for p in pos:
-                p[0] -= mx
-                p[1] -= my
-                p[2] -= mz
-                max_xy = max(max_xy, math.sqrt(p[0] * p[0] + p[1] * p[1]))
-                max_z = max(max_z, abs(p[2]))
-            xy_scale = (0.98 / max_xy) if max_xy > 1e-5 else 1.0
-            z_scale = (0.56 / max_z) if max_z > 0.56 else 1.0
-            for i, node in enumerate(nodes):
-                node["x"] = round(pos[i][0] * xy_scale, 4)
-                node["y"] = round(pos[i][1] * xy_scale, 4)
-                node["z"] = round(pos[i][2] * z_scale, 4)
+            for i, node in enumerate(hub_nodes):
+                node["x"] = round(h_pos[i][0], 4)
+                node["y"] = round(h_pos[i][1], 4)
+                node["z"] = round(h_pos[i][2], 4)
+
+        # Step 3: Barycentric Hub-and-Filament placement for memory/cue dust (luminous nebulae & bridges, NOT polka-dot discs!)
+        if dust_nodes:
+            hub_coords: dict[str, tuple[float, float, float]] = {
+                n["id"]: (float(n.get("x", 0.0)), float(n.get("y", 0.0)), float(n.get("z", 0.0)))
+                for n in hub_nodes
+            }
+            dust_links: dict[str, list[tuple[str, float]]] = defaultdict(list)
+            for e in edges:
+                src, dst = e["source"], e["target"]
+                w = min(4.0, float(e.get("weight") or 1.0))
+                if src in hub_ids and dst not in hub_ids:
+                    dust_links[dst].append((src, w))
+                elif dst in hub_ids and src not in hub_ids:
+                    dust_links[src].append((dst, w))
+
+            for idx, node in enumerate(dust_nodes):
+                nid = node["id"]
+                cid = int(node.get("community", 0))
+                cx, cy, cz = c_pos[cid_to_idx.get(cid, 0)]
+                rad = c_rad.get(cid, 0.28)
+                ux, uy, uz = _deterministic_unit_vec(nid)
+                ux2, uy2, uz2 = _deterministic_unit_vec(nid + ":g")
+                # Deterministic pseudo-Gaussian radial factor for soft organic cosmic nebula density
+                gauss_r = min(2.2, math.sqrt(-2.0 * math.log(max(0.04, (abs(ux2) + 0.04) * 0.92)))) * 0.45
+                linked = dust_links.get(nid)
+                if linked and len(linked) >= 2:
+                    # Multi-hub memory: form a curved starlight filament bridge between connected person/topic hubs!
+                    w_sum = 0.0
+                    bx = by = bz = 0.0
+                    h0 = hub_coords[linked[0][0]]
+                    h1 = hub_coords[linked[1][0]]
+                    for hid, w in linked[:5]:
+                        hx, hy, hz = hub_coords[hid]
+                        bx += hx * w
+                        by += hy * w
+                        bz += hz * w
+                        w_sum += w
+                    bx /= max(1e-5, w_sum)
+                    by /= max(1e-5, w_sum)
+                    bz /= max(1e-5, w_sum)
+                    # Gentle perpendicular filament bow + soft nebula thickness along the bridge
+                    seg_dx = h1[0] - h0[0]
+                    seg_dy = h1[1] - h0[1]
+                    seg_len = math.hypot(seg_dx, seg_dy) + 1e-4
+                    px_n, py_n = -seg_dy / seg_len, seg_dx / seg_len
+                    along = ux * min(0.18, seg_len * 0.30)
+                    perp = (uy * gauss_r) * min(0.12, max(0.035, seg_len * 0.22))
+                    node["x"] = round(bx + (seg_dx / seg_len) * along + px_n * perp, 4)
+                    node["y"] = round(by + (seg_dy / seg_len) * along + py_n * perp, 4)
+                    node["z"] = round(bz + uz * max(0.04, rad * 0.28) * gauss_r, 4)
+                elif linked:
+                    # Single-hub memory: soft radial Gaussian nebula halo orbiting its parent person/topic hub
+                    hx, hy, hz = hub_coords[linked[0][0]]
+                    sigma = max(0.055, min(0.24, rad * 0.52)) * (0.28 + gauss_r)
+                    ang = math.atan2(uy, ux) + uz2 * 0.8
+                    node["x"] = round(hx + math.cos(ang) * sigma * 1.12, 4)
+                    node["y"] = round(hy + math.sin(ang) * sigma * 0.90, 4)
+                    node["z"] = round(hz + uz * sigma * 0.55, 4)
+                else:
+                    # Unlinked memory: soft elliptical galactic veil around its community centroid
+                    ang = golden_angle * (idx + 1) + ux * 0.45
+                    r_veil = rad * (0.25 + 0.82 * math.sqrt(((idx * 37) % 97) / 97.0)) * (0.7 + 0.4 * gauss_r)
+                    node["x"] = round(cx + math.cos(ang) * r_veil * 1.18, 4)
+                    node["y"] = round(cy + math.sin(ang) * r_veil * 0.84, 4)
+                    node["z"] = round(cz + uz * rad * 0.38, 4)
+
+        # Step 4: Normalize final constellation cleanly into 16:9 widescreen [-1.36, 1.36] x [-0.84, 0.84] x [-0.54, 0.54]
+        n_total = len(nodes)
+        if n_total >= 2:
+            mx = sum(float(n.get("x", 0.0)) for n in nodes) / n_total
+            my = sum(float(n.get("y", 0.0)) for n in nodes) / n_total
+            mz = sum(float(n.get("z", 0.0)) for n in nodes) / n_total
+            max_x = max(abs(float(n.get("x", 0.0)) - mx) for n in nodes)
+            max_y = max(abs(float(n.get("y", 0.0)) - my) for n in nodes)
+            max_z = max(abs(float(n.get("z", 0.0)) - mz) for n in nodes)
+            # Preserve natural proportions while filling 16:9 widescreen cleanly (zero snowman column!)
+            scale_x = (1.36 / max_x) if max_x > 1e-5 else 1.0
+            scale_y = (0.84 / max_y) if max_y > 1e-5 else 1.0
+            # Keep aspect gentle (don't over-stretch tiny 2-node graphs!)
+            if n_total >= 12:
+                sx_eff = min(scale_x, scale_y * 1.65)
+                sy_eff = min(scale_y, scale_x * 0.85)
+            else:
+                uni = min(scale_x, scale_y)
+                sx_eff = sy_eff = uni
+            sz_eff = (0.54 / max_z) if max_z > 0.54 else 1.0
+            for node in nodes:
+                node["x"] = round((float(node.get("x", 0.0)) - mx) * sx_eff, 4)
+                node["y"] = round((float(node.get("y", 0.0)) - my) * sy_eff, 4)
+                node["z"] = round((float(node.get("z", 0.0)) - mz) * sz_eff, 4)
 
     @staticmethod
     def _layout_ego_nodes(nodes: list[dict[str, Any]], center_ids: list[str]) -> None:

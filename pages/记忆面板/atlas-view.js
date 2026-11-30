@@ -6,15 +6,33 @@
   "use strict";
 
   const NODE_TYPE_META = {
-    bot: { label: "助手星核", token: "accent", priority: 100 },
-    person: { label: "记得的人", token: "personal", priority: 92 },
+    bot: { label: "助手星核", token: "bot", priority: 100 },
+    person: { label: "记得的人", token: "person", priority: 92 },
     group: { label: "群聊空间", token: "group", priority: 82 },
-    topic: { label: "常聊主题", token: "gold", priority: 76 },
-    window: { label: "会话窗口", token: "external", priority: 64 },
-    memory: { label: "记忆节点", token: "private", priority: 55 },
+    topic: { label: "常聊主题", token: "topic", priority: 76 },
+    window: { label: "会话窗口", token: "window", priority: 64 },
+    memory: { label: "记忆节点", token: "memory", priority: 55 },
     fact: { label: "事实片段", token: "fact", priority: 48 },
-    cue: { label: "检索线索", token: "text3", priority: 20 },
+    cue: { label: "检索线索", token: "cue", priority: 20 },
   };
+
+  /**
+   * Single source of truth for graph node colors across 2D Canvas, 3D WebGL2,
+   * and Interactive Legend pills (eliminating legend-vs-canvas color drift).
+   */
+  function resolveGraphNodeColor(nodeType, tokens, personWeight) {
+    const t = tokens || {};
+    const nc = t.nodeColors || {};
+    const key = String(nodeType || "topic");
+    if (key === "person") {
+      const base = nc.person || t.gold || [252, 198, 108];
+      const w = Number(personWeight || 0);
+      if (w >= 65) return mixRgb(base, t.isLight ? [120, 74, 14] : [255, 240, 192], 0.28);
+      return base;
+    }
+    if (nc[key]) return nc[key];
+    return t.accent || [180, 214, 240];
+  }
 
   const SCOPE_LABELS = {
     private: "私聊",
@@ -414,22 +432,47 @@
     habits: "习惯", schedule: "日程",
   };
 
+  const TEMPLATE_NOISE_SEGMENTS = new Set([
+    "主动向", "主动", "发送", "发送了", "分享", "分享了", "近况", "日常",
+    "私聊中", "群聊里", "群聊中", "私聊里", "提到", "进行", "表示", "认为",
+    "觉得", "时候", "一些", "什么", "今天", "昨天", "凌晨", "上午", "下午",
+    "晚上", "对话", "聊天", "消息", "记录", "回复", "询问",
+  ]);
+
   function hasCjkChars(str) {
     return /[\u4e00-\u9fff]/.test(String(str || ""));
   }
 
-  function formatAtlasClusterLabel(rawLabel, fallback) {
+  function restoreSlicedPersonName(tok, knownNames) {
+    if (!tok || !knownNames || !knownNames.length || tok.length !== 2 || !hasCjkChars(tok)) return tok;
+    if (knownNames.includes(tok)) return tok;
+    const pref = knownNames.filter((n) => n.length >= 3 && n.startsWith(tok));
+    if (pref.length === 1) return pref[0];
+    const suff = knownNames.filter((n) => n.length >= 3 && n.endsWith(tok));
+    if (suff.length === 1) return suff[0];
+    return tok;
+  }
+
+  function formatAtlasClusterLabel(rawLabel, fallback, personDict) {
     const fb = String(fallback || "日常交流星团");
     const raw = String(rawLabel || "").trim();
     if (!raw) return fb;
     const parts = raw.split(/\s*[·•|/]\s*/).map((s) => s.trim()).filter(Boolean);
     if (!parts.length) return fb;
+    const knownNames = Array.isArray(personDict)
+      ? personDict
+          .map((p) => (typeof p === "string" ? p : (p && p.name) || "").trim())
+          .filter((nm) => nm.length >= 2 && !/^\d{4,}$/.test(nm))
+      : [];
     const out = [];
     for (let i = 0; i < parts.length; i += 1) {
       let tok = parts[i];
       if (/^[A-Za-z0-9_-]+$/.test(tok)) {
         const mapped = ENGLISH_CLUSTER_TOKEN_ZH[tok.toLowerCase()];
         if (mapped) tok = mapped;
+      } else {
+        if (TEMPLATE_NOISE_SEGMENTS.has(tok)) continue;
+        if (knownNames.length) tok = restoreSlicedPersonName(tok, knownNames);
       }
       if (out.some((prev) => prev.includes(tok) || tok.includes(prev))) continue;
       out.push(tok);
@@ -442,6 +485,90 @@
       finalParts = filtered.length ? filtered : cjkParts;
     }
     return finalParts.slice(0, 2).join(" · ");
+  }
+
+  /**
+   * Deduplicate ambient (unselected) graph labels by normalized label string so
+   * identical names never float 4-5x around the viewport; keeps highest-priority hub.
+   */
+  function deduplicateAmbientLabels(candidates) {
+    if (!Array.isArray(candidates) || !candidates.length) return [];
+    const sorted = candidates.slice().sort((a, b) => (b.priority || 0) - (a.priority || 0));
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      const c = sorted[i];
+      if (c.kind === "focus" || c.kind === "neighbor") {
+        out.push(c);
+        continue;
+      }
+      const key = String(c.text || "").replace(/[…\s·•]+$/g, "").trim().toLowerCase();
+      if (!key) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(c);
+    }
+    return out;
+  }
+
+  /**
+   * Compute initial safe-zone camera fit keeping all clusters / constellations cleanly
+   * framed inside HUD margins (top 68px, bottom 62px, side 24px).
+   */
+  function computeSafeFitCamera(xs, ys, w, h, viewMode) {
+    const width = Math.max(240, Number(w) || 1280);
+    const height = Math.max(200, Number(h) || 720);
+    const topPad = width < 768 ? 56 : 68;
+    const bottomPad = width < 768 ? 54 : 62;
+    const sidePad = width < 768 ? 18 : 26;
+    const safeW = Math.max(120, width - sidePad * 2);
+    const safeH = Math.max(120, height - topPad - bottomPad);
+    const vFactor = viewMode === "graph" ? 0.44 : 0.40;
+    const baseUnit = Math.min(width, height) * vFactor;
+    if (!xs || !ys || !xs.length || baseUnit <= 0) {
+      return { x: 0, y: 0, zoom: 1.0 };
+    }
+    const sx = Array.from(xs).filter(Number.isFinite).sort((a, b) => a - b);
+    const sy = Array.from(ys).filter(Number.isFinite).sort((a, b) => a - b);
+    if (sx.length < 2 || sy.length < 2) return { x: 0, y: 0, zoom: 1.0 };
+    const loIdx = Math.floor(sx.length * 0.015);
+    const hiIdx = Math.min(sx.length - 1, Math.ceil(sx.length * 0.985) - 1);
+    const minX = sx[loIdx], maxX = sx[hiIdx];
+    const minY = sy[loIdx], maxY = sy[hiIdx];
+    const spanX = Math.max(0.24, maxX - minX);
+    const spanY = Math.max(0.24, maxY - minY);
+    const midX = (minX + maxX) * 0.5;
+    const midY = (minY + maxY) * 0.5;
+    const zoomX = (safeW * 0.92) / (spanX * baseUnit);
+    const zoomY = (safeH * 0.90) / (spanY * baseUnit);
+    const zoom = clamp(Math.min(zoomX, zoomY), 0.58, 1.32);
+    // Shift camera slightly so world midY lands at vertical midpoint of [topPad .. height-bottomPad]
+    const targetScreenY = topPad + safeH * 0.5;
+    const dyPx = targetScreenY - height * 0.5;
+    const camY = midY - dyPx / (baseUnit * zoom);
+    return { x: midX, y: camY, zoom };
+  }
+
+  /**
+   * Place observatory cartography cluster labels on the clear outer shoulder of each
+   * galaxy rather than covering its luminous core.
+   */
+  function computeClusterShoulderAnchor(cl, w, h, worldToScreenFn) {
+    const [cx, cy, scale] = worldToScreenFn(cl.cx, cl.cy, w, h);
+    const radPx = clamp((cl.radius || 0.22) * scale * 0.72, 20, 74);
+    const dx = cx - w * 0.5;
+    const dy = cy - h * 0.5;
+    const d = Math.hypot(dx, dy);
+    let ox = 0, oy = -radPx;
+    if (d > 24) {
+      const ux = dx / d, uy = dy / d;
+      ox = ux * radPx * 0.62;
+      oy = uy * radPx * 0.68 - 10;
+    }
+    return {
+      sx: clamp(cx + ox, 66, Math.max(66, w - 66)),
+      sy: clamp(cy + oy, 82, Math.max(82, h - 72)),
+    };
   }
 
   function estimateLegendPillWidth(label, countText) {
@@ -775,18 +902,57 @@
       return mixRgb(lifted, accentRgb, 0.08);
     };
 
-    const clusterPalette = [
-      adapt(cGold),
-      adapt(cFact),
-      adapt(cGroup),
-      adapt(cPersonal),
-      adapt(cPrivate),
-      adapt(cRelation),
-      adapt(accentRgb),
-      adapt(cExternal),
-      adapt(cOk),
-      adapt(mixRgb(cGold, cRelation, 0.45)),
+    // Curated Hubble / Observatory astronomical cluster palette (cohesive in BOTH Dark Obsidian & Light Rice-Paper)
+    const astroDark = [
+      [246, 212, 126], // Celestial Gold
+      [118, 178, 250], // Sapphire Starlight
+      [82, 216, 198],  // Aurora Teal
+      [238, 152, 196], // Nebula Soft Rose
+      [176, 152, 248], // Amethyst Violet
+      [248, 176, 110], // Warm Amber
+      [164, 206, 240], // Pale Silver-Blue
+      [112, 220, 168], // Jade Mist
+      [244, 148, 148], // Coral Blush
+      mixRgb(accentRgb, [238, 244, 255], 0.25),
     ];
+    const astroLight = [
+      [166, 112, 28],  // Ochre Gold
+      [42, 98, 162],   // Mineral Sapphire
+      [28, 128, 114],  // Mineral Jade-Teal
+      [164, 68, 118],  // Deep Rose Ink
+      [104, 72, 166],  // Amethyst Ink
+      [172, 94, 38],   // Burnt Amber
+      [64, 110, 148],  // Slate Sky
+      [42, 132, 88],   // Pine Green
+      [170, 74, 74],   // Vermilion Blush
+      mixRgb(accentRgb, [28, 42, 62], 0.24),
+    ];
+    const clusterPalette = (isLight ? astroLight : astroDark).map((rgb) =>
+      mixRgb(rgb, accentRgb, isLight ? 0.08 : 0.10)
+    );
+
+    // Unified single-source NODE_TYPE_PALETTE shared by 2D Canvas, 3D WebGL2, and Legend Pills
+    const nodeColors = isLight
+      ? {
+          bot: [132, 88, 22],       // Ivory-gold royal anchor
+          person: [176, 110, 26],   // Warm amber/gold person heroes
+          topic: [158, 66, 122],    // Soft-rose / violet constellation hubs
+          group: [30, 130, 112],    // Aurora emerald-teal
+          window: [34, 118, 150],   // Cyan-teal session beacon
+          fact: [42, 134, 88],      // Emerald glint
+          memory: [84, 102, 152],   // Muted mineral slate-indigo dust
+          cue: text3Rgb,
+        }
+      : {
+          bot: [255, 244, 204],     // Pure ivory-gold central anchor
+          person: [252, 204, 114],  // Warm luminous gold/amber hero stars
+          topic: [236, 148, 206],   // Radiant soft-rose / violet hubs
+          group: [78, 214, 186],    // Aurora teal
+          window: [98, 206, 236],   // Teal beacon
+          fact: [108, 224, 164],    // Emerald glint
+          memory: [132, 156, 222],  // Muted luminous indigo/slate-blue stardust
+          cue: text3Rgb,
+        };
 
     return {
       isLight,
@@ -814,6 +980,7 @@
       warn: adapt(cWarn),
       danger: adapt(cDanger),
       clusterPalette,
+      nodeColors,
     };
   }
 
@@ -1579,6 +1746,7 @@
       renderer3d: null,
       vectorCacheKey: "",
       graphCacheKey: "",
+      lastFittedViewKey: "",
       swrPollTimer: 0,
       swrPollAttempts: 0,
       pendingFocus: {
@@ -1762,13 +1930,44 @@
       markDirty();
     }
 
+    function computeDefaultCameraForActiveData() {
+      const { w, h } = stageSize();
+      if (st.viewMode === "graph" && st.graphData && Array.isArray(st.graphData.nodes) && st.graphData.nodes.length >= 2) {
+        const xs = [];
+        const ys = [];
+        for (const n of st.graphData.nodes) {
+          if (st.visibleNodeIds && st.visibleNodeIds.size && !st.visibleNodeIds.has(n.id)) continue;
+          xs.push(n.x || 0);
+          ys.push(n.y || 0);
+        }
+        return computeSafeFitCamera(xs, ys, w, h, "graph");
+      }
+      if (st.viewMode === "vector" && st.vectorData && st.vectorData.columns && st.vectorData.count >= 2) {
+        return computeSafeFitCamera(st.vectorData.columns.x, st.vectorData.columns.y, w, h, "vector");
+      }
+      return { x: 0, y: 0, zoom: 1.0 };
+    }
+
+    function fitCameraToSafeViewport(instant) {
+      const fit = computeDefaultCameraForActiveData();
+      if (instant) {
+        st.camAnim = null;
+        st.cam.x = fit.x;
+        st.cam.y = fit.y;
+        st.cam.zoom = fit.zoom;
+        markDirty();
+      } else {
+        flyToWorld(fit.x, fit.y, fit.zoom, { drawerOffset: false, durationMs: 480 });
+      }
+    }
+
     function resetCamera() {
       st.savedCamera = null;
       if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.resetCamera === "function") {
         st.renderer3d.resetCamera();
         return;
       }
-      flyToWorld(0, 0, 1.0, { drawerOffset: false, durationMs: 480 });
+      fitCameraToSafeViewport(false);
       announce("已回到全景默认视角");
     }
 
@@ -1828,15 +2027,7 @@
     }
 
     function graphNodeColor(node) {
-      const t = st.tokens;
-      if (node.node_type === "person") {
-        const w = Number(node.person_weight || 0);
-        if (w >= 65) return t.gold;
-        if (w >= 35) return t.personal;
-        return t.relation;
-      }
-      const meta = NODE_TYPE_META[node.node_type] || NODE_TYPE_META.topic;
-      return t[meta.token] || t.accent;
+      return resolveGraphNodeColor(node && node.node_type, st.tokens, node && node.person_weight);
     }
 
     /* ---------- Rich Semantic & Graph Focus Constellation ---------- */
@@ -2031,9 +2222,9 @@
 
       // Whisper-quiet astrolabe calibration rings anchored to world origin
       const [ox, oy, scale] = worldToScreen(0, 0, w, h);
-      const ringAlpha = t.isLight ? 0.065 : 0.038;
+      const ringAlpha = t.isLight ? 0.055 : 0.035;
       ctx.strokeStyle = rgba(t.isLight ? t.text : t.accent, ringAlpha);
-      ctx.lineWidth = 0.85;
+      ctx.lineWidth = 0.8;
       const radii = [0.36, 0.72, 1.08];
       for (let i = 0; i < radii.length; i += 1) {
         const r = radii[i] * scale;
@@ -2121,11 +2312,18 @@
       const pickFloor = zoom > 6 ? 2.2 : 3.5;
       const pinnedList = [];
 
-      // Group pinpoint stars by discrete palette color for ultra-fast batched path fills (<=16 fills for 10k+ stars!)
-      const buckets = new Map();
+      // Group pinpoint stars by discrete palette color + apparent-magnitude hierarchy:
+      // ~75% fine field stars (0.9-1.25px), ~20% luminous mid-tier jewels (1.55-2.15px), ~5% hero beacons (2.7-3.9px w/ 4-pt spikes!)
+      const fineBuckets = new Map();
+      const midBuckets = new Map();
       const specCoords = [];
       const heroDraws = [];
       const pinnedDraws = [];
+
+      // Fast deterministic magnitude cutoff for top ~5% hero beacons & top ~25% mid-tier jewels
+      const heroCap = Math.min(180, Math.max(18, Math.round(n * 0.05)));
+      const midImpFloor = 0.62;
+      const heroImpFloor = 0.82;
 
       for (let i = 0; i < n; i += 1) {
         if (mask && !mask[i]) {
@@ -2135,13 +2333,18 @@
         const sx = halfW + (cols.x[i] - cxCam) * baseScale;
         const sy = halfH + (cols.y[i] - cyCam) * baseScale;
         const imp = (cols.w[i] || 30) / 100;
+        const sal = cols.sal ? (cols.sal[i] || 30) / 100 : imp;
+        const magScore = imp * 0.7 + sal * 0.3;
         const dur = cols.d[i] || 2;
-        const isHero = dur !== 4 && imp >= 0.88 && heroDraws.length < 48 * 5;
+        const isHeroBeacon = dur !== 4 && magScore >= heroImpFloor && heroDraws.length < heroCap * 5;
+        const isMidJewel = dur !== 4 && !isHeroBeacon && (dur === 3 || magScore >= midImpFloor);
         const baseR = dur === 4
-          ? clamp(1.95 + imp * 0.52, 1.95, 2.5)
-          : isHero
-            ? clamp(1.8 + imp * 0.42, 1.85, 2.3)
-            : clamp(0.80 + imp * 0.52 + (dur === 3 ? 0.12 : 0), 0.80, 1.38);
+          ? clamp(2.8 + imp * 1.0, 2.8, 3.85)
+          : isHeroBeacon
+            ? clamp(2.5 + imp * 0.9, 2.5, 3.4)
+            : isMidJewel
+              ? clamp(1.55 + imp * 0.55, 1.55, 2.15)
+              : clamp(0.88 + imp * 0.38, 0.88, 1.28);
         const r = baseR * zoomR;
         sc[i * 3] = sx;
         sc[i * 3 + 1] = sy;
@@ -2154,32 +2357,33 @@
         if (dur === 4) {
           pinnedDraws.push(i, sx, sy, r, rgbKey, rgb);
           if (pinnedList.length < 36) pinnedList.push(i);
+        } else if (isHeroBeacon) {
+          heroDraws.push(sx, sy, r, rgbKey, rgb);
         } else {
-          let b = buckets.get(rgbKey);
+          const mapRef = isMidJewel ? midBuckets : fineBuckets;
+          let b = mapRef.get(rgbKey);
           if (!b) {
             b = { rgb, pts: [] };
-            buckets.set(rgbKey, b);
+            mapRef.set(rgbKey, b);
           }
           b.pts.push(sx, sy, r);
-          if (isHero) {
-            heroDraws.push(sx, sy, r, rgbKey, rgb);
-          } else if (!t.isLight && r >= 1.25) {
-            specCoords.push(sx, sy, r * 0.38);
+          if (isMidJewel && !t.isLight) {
+            specCoords.push(sx, sy, r * 0.42);
           }
         }
       }
       st.pinnedIndices = pinnedList;
 
-      // 3. Delicate Gossamer Constellation Bridges (single batched stroke)
+      // 3. Whisper-Delicate Curved Quadratic Bezier Starlight Arcs (alpha 0.048 ambient, glowing on hover/select!)
       const links = vs.knn_links || [];
       if (links.length > 0 && st.edgeDensity !== "focus") {
         const showAll = st.edgeDensity === "all";
-        const simFloor = showAll ? 0.38 : 0.64;
-        const maxDraw = showAll ? Math.min(links.length, 3000) : Math.min(links.length, 700);
-        bctx.lineWidth = t.isLight ? 0.68 : 0.62;
+        const simFloor = showAll ? 0.40 : 0.66;
+        const maxDraw = showAll ? Math.min(links.length, 2600) : Math.min(links.length, 620);
+        bctx.lineWidth = t.isLight ? 0.62 : 0.56;
         bctx.strokeStyle = rgba(
           t.isLight ? t.text2 : mixRgb(t.accent, [225, 238, 255], 0.35),
-          t.isLight ? 0.12 : 0.082
+          t.isLight ? 0.085 : 0.052
         );
         bctx.beginPath();
         for (let i = 0; i < maxDraw; i += 1) {
@@ -2193,11 +2397,25 @@
         bctx.stroke();
       }
 
-      // 4. Batched Pinpoint Star Pass (strictly non-blowout source-over alpha so 4,500-star cores NEVER white-out!)
-      const starAlpha = t.isLight ? 0.84 : (n > 3000 ? 0.78 : 0.86);
-      for (const bucket of buckets.values()) {
+      // 4A. Batched Fine Field Stars (~75% — crisp low-glare backdrop, zero white-out!)
+      const fineAlpha = t.isLight ? 0.72 : (n > 3000 ? 0.64 : 0.74);
+      for (const bucket of fineBuckets.values()) {
         const pts = bucket.pts;
-        bctx.fillStyle = rgba(bucket.rgb, starAlpha);
+        bctx.fillStyle = rgba(bucket.rgb, fineAlpha);
+        bctx.beginPath();
+        for (let k = 0; k < pts.length; k += 3) {
+          const sx = pts[k], sy = pts[k + 1], r = pts[k + 2];
+          bctx.moveTo(sx + r, sy);
+          bctx.arc(sx, sy, r, 0, TWO_PI);
+        }
+        bctx.fill();
+      }
+
+      // 4B. Batched Mid-Tier Luminous Jewels (~20% — richer presence + warm pearl cores!)
+      const midAlpha = t.isLight ? 0.88 : 0.88;
+      for (const bucket of midBuckets.values()) {
+        const pts = bucket.pts;
+        bctx.fillStyle = rgba(bucket.rgb, midAlpha);
         bctx.beginPath();
         for (let k = 0; k < pts.length; k += 3) {
           const sx = pts[k], sy = pts[k + 1], r = pts[k + 2];
@@ -2207,7 +2425,7 @@
         bctx.fill();
       }
       if (!t.isLight && specCoords.length > 0) {
-        bctx.fillStyle = "rgba(255,252,244,0.48)";
+        bctx.fillStyle = "rgba(255,252,244,0.68)";
         bctx.beginPath();
         for (let k = 0; k < specCoords.length; k += 3) {
           const sx = specCoords[k], sy = specCoords[k + 1], r = specCoords[k + 2];
@@ -2217,19 +2435,29 @@
         bctx.fill();
       }
 
-      // 5. Sparse Hero Shimmer Stars & Pinned 4-Point Celestial Stars with Restrained Sparkle Sprites
-      if (!t.isLight && st.perfTier !== "eco" && heroDraws.length > 0) {
-        bctx.save();
-        bctx.globalAlpha = 0.28;
+      // 5. Top ~5% Hero Beacons & Pinned Celestial Stars with Crisp 4-Point Diffraction Spikes (✦)
+      if (heroDraws.length > 0) {
         for (let k = 0; k < heroDraws.length; k += 5) {
           const sx = heroDraws[k], sy = heroDraws[k + 1], r = heroDraws[k + 2];
-          const sp = getGlowSprite(String(heroDraws[k + 3]), heroDraws[k + 4], false);
-          if (sp) {
-            const hr = r * 2.8;
-            bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
+          const rgbKey = heroDraws[k + 3], rgb = heroDraws[k + 4];
+          if (!t.isLight && st.perfTier !== "eco") {
+            const sp = getGlowSprite(String(rgbKey), rgb, false);
+            if (sp) {
+              const hr = r * 2.5;
+              bctx.save();
+              bctx.globalAlpha = 0.24;
+              bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
+              bctx.restore();
+            }
           }
+          drawFourPointGlint(bctx, sx, sy, r * 1.38);
+          bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [255, 250, 236], 0.35), 0.92);
+          bctx.fill();
+          bctx.beginPath();
+          bctx.arc(sx, sy, r * 0.42, 0, TWO_PI);
+          bctx.fillStyle = t.isLight ? rgba(rgb, 0.98) : "rgba(255,252,244,0.92)";
+          bctx.fill();
         }
-        bctx.restore();
       }
       for (let k = 0; k < pinnedDraws.length; k += 6) {
         const sx = pinnedDraws[k + 1], sy = pinnedDraws[k + 2], r = pinnedDraws[k + 3];
@@ -2483,21 +2711,28 @@
       const sc = st.screenCoords;
       const items = [];
 
-      // Cluster titles — crisp <=12-char Chinese names (zoom-progressive LOD)
+      // Cluster titles — Observatory Cartography anchored on outer shoulder/clear rim (NEVER slabs over galaxy core!)
       if (st.showNebula && zoom < 5.5) {
-        const fade = clamp(1.12 - zoom * 0.17, 0.18, 0.94);
+        const fade = clamp(1.12 - zoom * 0.17, 0.18, 0.96);
+        const pal = st.tokens.clusterPalette || [];
         for (let i = 0; i < clusters.length; i += 1) {
           const cl = clusters[i];
-          const [sx, sy] = worldToScreen(cl.cx, cl.cy, w, h);
-          if (sx < 24 || sx > w - 24 || sy < 56 || sy > h - 56) continue;
+          const isActiveCl =
+            (st.filters.colorBy === "cluster" && (st.filters.legendIsolated === String(cl.id) || st.filters.legendHover === String(cl.id))) ||
+            (st.hovered && st.hovered.kind === "cluster" && st.hovered.id === cl.id);
+          const anchor = computeClusterShoulderAnchor(cl, w, h, worldToScreen);
+          if (anchor.sx < 24 || anchor.sx > w - 24 || anchor.sy < 62 || anchor.sy > h - 62) continue;
+          const clRgb = pal.length ? pal[Math.abs(cl.id) % pal.length] : st.tokens.accent;
           items.push({
             id: "cl:" + cl.id,
             text: truncateAtlasLabel(cl.label, 12),
-            sx,
-            sy: sy - 8,
-            priority: 78 + Math.min(20, cl.count / 12),
+            sx: anchor.sx,
+            sy: anchor.sy,
+            priority: (isActiveCl ? 195 : 78) + Math.min(20, cl.count / 12),
             kind: "cluster",
-            alpha: fade * (1 - st.dimAlpha * 0.72),
+            clusterPromoted: Boolean(isActiveCl),
+            clusterRgb: clRgb,
+            alpha: isActiveCl ? 1.0 : fade * (1 - st.dimAlpha * 0.72),
           });
         }
       }
@@ -2590,11 +2825,12 @@
         }
       }
 
-      // Compute node screen coordinates:
-      // - `memory` nodes render as delicate luminous stardust pinpoints (1.2-2.0px, NO giant purple blobs!)
-      // - Structural hubs (`bot`/`person`/`group`/`window`/`topic`) render as refined celestial cores (~45% smaller than opaque coins)
+      // Compute node screen coordinates with Hero-vs-Nebula Hierarchy:
+      // - `memory` (~90%): delicate ultra-fine nebula star-dust (1.1-1.65px, NEVER chunky polka dots!)
+      // - `person`: warm luminous gold/amber hero stars (3.2-6.2px scaled by weight/degree)
+      // - `topic`: radiant soft-rose/violet constellation hubs (2.6-4.8px)
       const posMap = new Map();
-      const zoomR = clamp(0.72 + Math.log2(1 + zoom) * 0.13, 0.72, 1.38);
+      const zoomR = clamp(0.74 + Math.log2(1 + zoom) * 0.13, 0.74, 1.38);
       for (let i = 0; i < nodes.length; i += 1) {
         const node = nodes[i];
         if (!visIds.has(node.id)) continue;
@@ -2604,15 +2840,16 @@
         const logDeg = Math.log2(1 + Math.max(0, deg));
         let r;
         if (node.node_type === "memory") {
-          r = clamp((1.2 + Math.min(0.65, logDeg * 0.20)) * zoomR, 1.2, 2.0);
+          r = clamp((1.10 + Math.min(0.45, logDeg * 0.14)) * zoomR, 1.1, 1.7);
         } else if (node.node_type === "cue") {
-          r = clamp(1.9 * zoomR, 1.6, 2.8);
+          r = clamp(1.6 * zoomR, 1.4, 2.3);
         } else {
-          let baseR = 2.4 + logDeg * 0.42;
-          if (node.node_type === "bot") baseR = 5.2;
-          else if (node.node_type === "person") baseR = 2.8 + (pw / 100) * 2.2 + logDeg * 0.22;
-          else if (node.node_type === "group" || node.node_type === "window") baseR = 3.3 + logDeg * 0.28;
-          else if (node.node_type === "topic") baseR = 2.3 + logDeg * 0.40;
+          let baseR = 2.6 + logDeg * 0.42;
+          if (node.node_type === "bot") baseR = 5.6;
+          else if (node.node_type === "person") baseR = 3.2 + (pw / 100) * 2.2 + Math.min(1.2, logDeg * 0.25);
+          else if (node.node_type === "topic") baseR = 2.6 + Math.min(2.1, logDeg * 0.46);
+          else if (node.node_type === "group" || node.node_type === "window") baseR = 3.2 + Math.min(1.4, logDeg * 0.30);
+          else if (node.node_type === "fact") baseR = 2.2 + Math.min(1.0, logDeg * 0.28);
           r = clamp(baseR * zoomR, 2.2, 6.4);
         }
         posMap.set(node.id, { sx, sy, r, node });
@@ -2623,18 +2860,17 @@
 
       const isDenseGraph = posMap.size > 500;
 
-      // 2. Delicate Gossamer Constellation Edges (batched background + radiant focus rays)
+      // 2. Delicate Curved Constellation Edges (prioritizing structural person/topic/bot & inter-community arcs!)
       const activeEdgePills = [];
       const focusEdges = [];
-      const edgeZoomFade = clamp(1.15 - Math.log2(1 + zoom) * 0.12, 0.42, 1.0);
-      const bgEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.12 : 0.09) : (t.isLight ? 0.19 : 0.15)) * edgeZoomFade * (1 - st.dimAlpha * 0.86);
-      if (st.edgeDensity !== "focus" && bgEdgeAlpha > 0.015) {
-        ctx.save();
-        ctx.lineWidth = isDenseGraph ? 0.68 : 0.80;
-        ctx.strokeStyle = rgba(t.isLight ? t.text2 : t.accent, bgEdgeAlpha);
-        ctx.beginPath();
-        let bgCount = 0;
-        const maxBgEdges = isDenseGraph ? 2800 : 1400;
+      const edgeZoomFade = clamp(1.15 - Math.log2(1 + zoom) * 0.12, 0.45, 1.0);
+      const hubEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.12 : 0.11) : (t.isLight ? 0.17 : 0.14)) * edgeZoomFade * (1 - st.dimAlpha * 0.86);
+      const dustEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.048 : 0.042) : (t.isLight ? 0.095 : 0.075)) * edgeZoomFade * (1 - st.dimAlpha * 0.88);
+      if (st.edgeDensity !== "focus" && hubEdgeAlpha > 0.012) {
+        const hubArcs = [];
+        const dustArcs = [];
+        const maxHubEdges = isDenseGraph ? 1600 : 1000;
+        const maxDustEdges = st.edgeDensity === "all" ? (isDenseGraph ? 1800 : 900) : (isDenseGraph ? 480 : 360);
         for (let i = 0; i < edges.length; i += 1) {
           const edge = edges[i];
           const a = posMap.get(edge.source);
@@ -2651,15 +2887,43 @@
             focusEdges.push({ edge, a, b, idx: i, isEdgeFocused });
             continue;
           }
-          if (st.edgeDensity === "backbone" && (edge.weight || 1) < 1 && edges.length > 350 && bgCount > 350) continue;
-          if (bgCount >= maxBgEdges) continue;
-          bgCount += 1;
-          const [midX, midY] = drawCurvedArc(ctx, a.sx, a.sy, b.sx, b.sy, i % 2 === 0 ? 1 : -1);
-          edge._mx = midX;
-          edge._my = midY;
+          const aIsDust = a.node.node_type === "memory" || a.node.node_type === "cue";
+          const bIsDust = b.node.node_type === "memory" || b.node.node_type === "cue";
+          const isCrossComm = a.node.community !== b.node.community;
+          if ((!aIsDust && !bIsDust) || isCrossComm) {
+            if (hubArcs.length < maxHubEdges) hubArcs.push([edge, a, b, i]);
+          } else if (dustArcs.length < maxDustEdges) {
+            dustArcs.push([edge, a, b, i]);
+          }
         }
-        ctx.stroke();
-        ctx.restore();
+        if (dustArcs.length > 0 && dustEdgeAlpha > 0.01) {
+          ctx.save();
+          ctx.lineWidth = 0.55;
+          ctx.strokeStyle = rgba(resolveGraphNodeColor("memory", t), dustEdgeAlpha);
+          ctx.beginPath();
+          for (let k = 0; k < dustArcs.length; k += 1) {
+            const [edge, a, b, idx] = dustArcs[k];
+            const [midX, midY] = drawCurvedArc(ctx, a.sx, a.sy, b.sx, b.sy, idx % 2 === 0 ? 1 : -1);
+            edge._mx = midX;
+            edge._my = midY;
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (hubArcs.length > 0) {
+          ctx.save();
+          ctx.lineWidth = isDenseGraph ? 0.72 : 0.82;
+          ctx.strokeStyle = rgba(t.isLight ? t.text2 : mixRgb(t.accent, t.gold, 0.22), hubEdgeAlpha);
+          ctx.beginPath();
+          for (let k = 0; k < hubArcs.length; k += 1) {
+            const [edge, a, b, idx] = hubArcs[k];
+            const [midX, midY] = drawCurvedArc(ctx, a.sx, a.sy, b.sx, b.sy, idx % 2 === 0 ? 1 : -1);
+            edge._mx = midX;
+            edge._my = midY;
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
       } else {
         for (let i = 0; i < edges.length; i += 1) {
           const edge = edges[i];
@@ -2750,10 +3014,12 @@
       }
 
       if (memDustPts.length > 0) {
-        const dustAlpha = (t.isLight ? 0.50 : 0.52) * (1 - st.dimAlpha * 0.85);
-        if (dustAlpha > 0.02) {
+        // Ultra-fine low-alpha indigo/slate nebula dust matching Legend 1:1 (dims cleanly to *0.18 on spotlight!)
+        const baseDustA = isDenseGraph ? (t.isLight ? 0.30 : 0.32) : (t.isLight ? 0.38 : 0.36);
+        const dustAlpha = baseDustA * (1 - st.dimAlpha * 0.82);
+        if (dustAlpha > 0.015) {
           ctx.save();
-          ctx.fillStyle = rgba(t.fact, dustAlpha);
+          ctx.fillStyle = rgba(resolveGraphNodeColor("memory", t), dustAlpha);
           ctx.beginPath();
           for (let k = 0; k < memDustPts.length; k += 3) {
             const sx = memDustPts[k], sy = memDustPts[k + 1], r = memDustPts[k + 2];
@@ -2882,11 +3148,11 @@
         ctx.restore();
       }
 
-      // 5. Museum-Grade Truncated & Zoom-Progressive Node Labels (Strict Zero-Overlap; Top-16 clean focus!)
-      const labelItems = [];
+      // 5. Museum-Grade Deduplicated & Zoom-Progressive Node Labels (ZERO duplicate bare names & generous padding!)
+      const rawLabelItems = [];
       for (const entry of posMap.values()) {
         const { sx, sy, r, node } = entry;
-        if (sx < 18 || sx > w - 18 || sy < 54 || sy > h - 54) continue;
+        if (sx < 18 || sx > w - 18 || sy < 58 || sy > h - 58) continue;
         const isSel = st.selected && st.selected.kind === "node" && st.selected.id === node.id;
         const isHov = st.hovered && st.hovered.kind === "node" && st.hovered.id === node.id;
         const isNbr = Boolean(topFocusNeighbors.size ? topFocusNeighbors.has(node.id) : (neighbors && neighbors.has(node.id)));
@@ -2900,16 +3166,18 @@
           (isSel ? 230 : isHov ? 215 : isNbr ? 168 : meta.priority) +
           (node.person_weight || 0) * 0.35 +
           Math.min(30, (node.degree || 0) * 1.4);
-        labelItems.push({
+        rawLabelItems.push({
           id: "g:" + node.id,
           text: truncateAtlasLabel(node.label || node.id, 12),
           sx,
           sy: sy - r - 6,
           priority: prio,
           kind: isSel || isHov ? "focus" : isNbr ? "neighbor" : "normal",
+          isGraphLabel: true,
           alpha: isSel || isHov || isNbr ? 1.0 : 1.0 - st.dimAlpha * 0.80,
         });
       }
+      const labelItems = (!activeHubId && zoom < 3.5) ? deduplicateAmbientLabels(rawLabelItems) : rawLabelItems;
       drawLabelsWithCollision(ctx, w, h, t, labelItems);
     }
 
@@ -2935,6 +3203,7 @@
         const c = candidates[i];
         if (!c.text || c.alpha < 0.14) continue;
         const isCluster = c.kind === "cluster";
+        const isCartoCluster = isCluster && !c.clusterPromoted;
         const isFocus = c.kind === "focus";
         const isNbr = c.kind === "neighbor";
         ctx.font =
@@ -2942,20 +3211,22 @@
           (isCluster ? "12px " : isFocus ? "11.5px " : "10.5px ") +
           "system-ui, -apple-system, sans-serif";
         const textW = Math.min(148, ctx.measureText(c.text).width);
-        const padX = isCluster || isFocus ? 16 : 12;
+        const padX = isCartoCluster ? 20 : isCluster || isFocus ? 16 : 12;
         const pillW = textW + padX;
         const pillH = isCluster ? 21 : isFocus ? 20 : 18;
         const pillX = c.sx - pillW * 0.5;
         const pillY = c.sy - pillH;
 
-        // Generous collision margin (+10px horizontal, +7px vertical) with STRICT zero-overlap rejection
+        // Generous collision margin (graph labels get extra >=10px X / >=6px Y breathing space so core people never stack!)
+        const colPadX = c.isGraphLabel ? 10 : 5;
+        const colPadY = c.isGraphLabel ? 6 : 3.5;
         const colBox = {
-          x1: pillX - 5,
-          y1: pillY - 3.5,
-          x2: pillX + pillW + 5,
-          y2: pillY + pillH + 3.5,
+          x1: c.isGraphLabel ? pillX - colPadX : pillX - 5,
+          y1: pillY - colPadY,
+          x2: pillX + pillW + colPadX,
+          y2: pillY + pillH + colPadY,
         };
-        if (pillX < 10 || pillX + pillW > w - 10 || pillY < 54 || pillY + pillH > h - 54) continue;
+        if (pillX < 10 || pillX + pillW > w - 10 || pillY < 62 || pillY + pillH > h - 58) continue;
 
         let overlaps = false;
         for (let j = 0; j < placed.length; j += 1) {
@@ -2970,34 +3241,74 @@
         st.lastPlacedLabelBoxes.push({ x1: pillX, y1: pillY, x2: pillX + pillW, y2: pillY + pillH, text: c.text });
         nextVisible.add(c.id);
 
-        // Sleek soft translucent pill backdrop (high legibility without jagged thick text strokes!)
         ctx.save();
         ctx.globalAlpha = clamp(c.alpha, 0, 1);
+        const cyMid = pillY + pillH * 0.5;
+
+        if (isCartoCluster) {
+          // Observatory Cartography: crisp tracked typography + luminous 4px diamond ◆ + whisper radial scrim (NO heavy black sticker box!)
+          const clRgb = c.clusterRgb || t.accent;
+          const scrimGrad = ctx.createRadialGradient(c.sx, cyMid, 2, c.sx, cyMid, pillW * 0.58);
+          if (t.isLight) {
+            scrimGrad.addColorStop(0, "rgba(248,246,241,0.74)");
+            scrimGrad.addColorStop(0.65, "rgba(248,246,241,0.34)");
+            scrimGrad.addColorStop(1, "rgba(248,246,241,0)");
+          } else {
+            scrimGrad.addColorStop(0, "rgba(6,9,18,0.68)");
+            scrimGrad.addColorStop(0.65, "rgba(6,9,18,0.28)");
+            scrimGrad.addColorStop(1, "rgba(6,9,18,0)");
+          }
+          ctx.fillStyle = scrimGrad;
+          ctx.fillRect(pillX - 6, pillY - 3, pillW + 12, pillH + 6);
+
+          // Tiny luminous 4px color-keyed diamond marker ◆
+          const dmX = c.sx - textW * 0.5 - 6;
+          ctx.beginPath();
+          ctx.moveTo(dmX, cyMid - 3.2);
+          ctx.lineTo(dmX + 3.2, cyMid);
+          ctx.lineTo(dmX, cyMid + 3.2);
+          ctx.lineTo(dmX - 3.2, cyMid);
+          ctx.closePath();
+          ctx.fillStyle = rgba(clRgb, 0.94);
+          ctx.fill();
+
+          ctx.shadowColor = t.isLight ? "rgba(250,248,243,0.96)" : "rgba(4,6,14,0.96)";
+          ctx.shadowBlur = 7;
+          ctx.fillStyle = rgba(
+            t.isLight ? mixRgb(clRgb, t.text, 0.58) : mixRgb(clRgb, [246, 249, 255], 0.62),
+            0.96
+          );
+          ctx.fillText(c.text, c.sx + 4, cyMid + 0.5, textW + 2);
+          ctx.restore();
+          continue;
+        }
+
+        // Sleek soft translucent pill backdrop for focused / neighbor / promoted-cluster / graph-hub labels
         drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
         if (t.isLight) {
-          ctx.fillStyle = isFocus ? "rgba(250,248,243,0.94)" : isCluster ? "rgba(250,248,243,0.82)" : "rgba(250,248,243,0.86)";
+          ctx.fillStyle = isFocus ? "rgba(250,248,243,0.94)" : isCluster ? "rgba(250,248,243,0.90)" : "rgba(250,248,243,0.88)";
         } else {
-          ctx.fillStyle = isFocus ? "rgba(7,11,22,0.86)" : isCluster ? "rgba(7,11,22,0.68)" : "rgba(7,11,22,0.74)";
+          ctx.fillStyle = isFocus ? "rgba(7,11,22,0.88)" : isCluster ? "rgba(7,11,22,0.84)" : "rgba(7,11,22,0.78)";
         }
         ctx.fill();
         if (isFocus || isNbr || isCluster) {
           ctx.strokeStyle = isFocus
-            ? rgba(t.isLight ? t.accent : t.gold, t.isLight ? 0.42 : 0.52)
-            : rgba(t.isLight ? t.accent : t.accent, isCluster ? (t.isLight ? 0.22 : 0.24) : (t.isLight ? 0.24 : 0.28));
-          ctx.lineWidth = isFocus ? 0.9 : 0.7;
+            ? rgba(t.isLight ? t.accent : t.gold, t.isLight ? 0.42 : 0.54)
+            : rgba(isCluster && c.clusterRgb ? c.clusterRgb : t.accent, isCluster ? 0.48 : (t.isLight ? 0.24 : 0.28));
+          ctx.lineWidth = isFocus || isCluster ? 0.9 : 0.7;
           ctx.stroke();
         }
 
         if (isFocus) {
           ctx.fillStyle = rgba(t.isLight ? t.text : [255, 249, 228], 1);
         } else if (isCluster) {
-          ctx.fillStyle = rgba(t.isLight ? mixRgb(t.accent, t.text, 0.35) : mixRgb(t.accent, [246, 248, 255], 0.56), 0.96);
+          ctx.fillStyle = rgba(t.isLight ? mixRgb(t.accent, t.text, 0.35) : mixRgb(c.clusterRgb || t.accent, [246, 248, 255], 0.56), 0.98);
         } else if (isNbr) {
           ctx.fillStyle = rgba(t.isLight ? t.text : [228, 238, 254], 0.95);
         } else {
-          ctx.fillStyle = rgba(t.isLight ? t.text2 : [218, 228, 245], 0.90);
+          ctx.fillStyle = rgba(t.isLight ? t.text2 : [222, 232, 248], 0.92);
         }
-        ctx.fillText(c.text, c.sx, pillY + pillH * 0.5 + 0.5, textW + 2);
+        ctx.fillText(c.text, c.sx, cyMid + 0.5, textW + 2);
         ctx.restore();
       }
       st.prevLabelIds = nextVisible;
@@ -4485,7 +4796,9 @@
       return {
         mode: "graph",
         modeBadge: "图谱 · " + tierLabel,
-        compactHtml: "<strong>" + formatAtlasNumber(visN) + "</strong> 节点 · " + formatAtlasNumber(eCount) + " 关系",
+        compactHtml:
+          "<strong>" + formatAtlasNumber(visN) + "</strong> 节点 · " + formatAtlasNumber(eCount) + " 条关系" +
+          (commCnt > 1 ? " · " + formatAtlasNumber(commCnt) + " 社群" : ""),
         fullLine: summaryParts.join(" · "),
         metrics: [
           { label: "当前节点", value: visN < totalN ? formatAtlasNumber(visN) + " / " + formatAtlasNumber(totalN) : formatAtlasNumber(visN) },
@@ -4749,7 +5062,7 @@
             rgb = key.includes("fact") ? t.fact : key.includes("event") ? t.group : t.private;
           } else if (cb === "cluster") {
             const cl = (vs.clusters || []).find((c) => String(c.id) === key);
-            label = cl ? formatAtlasClusterLabel(cl.label, "星团 #" + (Number(key) + 1)) : "星团 #" + (Number(key) + 1);
+            label = cl ? formatAtlasClusterLabel(cl.label, "星团 #" + (Number(key) + 1), vs.person_dict) : "星团 #" + (Number(key) + 1);
             rgb = t.clusterPalette[Math.abs(Number(key)) % t.clusterPalette.length];
           } else if (cb === "emotion") {
             label = EMOTION_LABELS[key] || key;
@@ -4764,7 +5077,13 @@
         }
         for (const [ntype, cnt] of Array.from(counts.entries()).sort((a, b) => b[1] - a[1])) {
           const meta = NODE_TYPE_META[ntype] || NODE_TYPE_META.topic;
-          items.push({ key: ntype, label: meta.label, cnt, cntText: formatAtlasNumber(cnt), color: rgba(t[meta.token] || t.accent, 1) });
+          items.push({
+            key: ntype,
+            label: meta.label,
+            cnt,
+            cntText: formatAtlasNumber(cnt),
+            color: rgba(resolveGraphNodeColor(ntype, t), 1),
+          });
         }
       }
 
@@ -5501,7 +5820,7 @@
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          params.set("v", "2.6.10-atlas8");
+          params.set("v", "2.6.10-atlas9");
           const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
@@ -5673,12 +5992,14 @@
       }
     }
 
-    function applyHydratedVectorSpace(vs, reqKey, cachedIndices) {
+    function applyHydratedVectorSpace(vs, reqKey, cachedIndices, preserveCamera) {
+      const fitKey = "vec:" + reqKey;
+      const shouldFit = !preserveCamera && st.lastFittedViewKey !== fitKey;
       if (vs && Array.isArray(vs.clusters)) {
         for (let i = 0; i < vs.clusters.length; i += 1) {
           const cl = vs.clusters[i];
           if (cl && typeof cl === "object" && cl.label) {
-            cl.label = formatAtlasClusterLabel(cl.label, "星团 #" + (Number(cl.id) + 1));
+            cl.label = formatAtlasClusterLabel(cl.label, "星团 #" + (Number(cl.id) + 1), vs.person_dict);
           }
         }
       }
@@ -5718,6 +6039,10 @@
         }
       }
       applyVectorFilters();
+      if (shouldFit && st.dimMode === "2d" && vs.count >= 2 && !st.selected) {
+        st.lastFittedViewKey = fitKey;
+        fitCameraToSafeViewport(true);
+      }
       if (st.dimMode === "3d") sync3DData();
     }
 
@@ -5746,7 +6071,7 @@
 
       // 0. Same-mount instant hit
       if (!o.force && !o.skipLocal && st.vectorData && st.vectorCacheKey === reqKey) {
-        applyHydratedVectorSpace(st.vectorData, reqKey, { idToIdx: st.vectorIdToIdx, adj: st.vectorAdj });
+        applyHydratedVectorSpace(st.vectorData, reqKey, { idToIdx: st.vectorIdToIdx, adj: st.vectorAdj }, Boolean(o.silent));
         await runPendingVectorFocus();
         return;
       }
@@ -5761,7 +6086,7 @@
         if (sessEntry && sessEntry.data) {
           hydratedFromCache = true;
           knownRev = Number(sessEntry.data.revision || 0);
-          applyHydratedVectorSpace(sessEntry.data, reqKey, sessEntry);
+          applyHydratedVectorSpace(sessEntry.data, reqKey, sessEntry, Boolean(o.silent));
           await runPendingVectorFocus();
         } else {
           // 2. Persistent IndexedDB cache (<150ms even after hard browser reload!)
@@ -5770,7 +6095,7 @@
           if (idbData && idbData.columns && Array.isArray(idbData.columns.id)) {
             hydratedFromCache = true;
             knownRev = Number(idbData.revision || 0);
-            applyHydratedVectorSpace(idbData, reqKey, null);
+            applyHydratedVectorSpace(idbData, reqKey, null, Boolean(o.silent));
             putSessionLru(SESSION_CACHE.vector, reqKey, {
               data: idbData,
               idToIdx: st.vectorIdToIdx,
@@ -5816,7 +6141,7 @@
           return;
         }
 
-        applyHydratedVectorSpace(vs, reqKey, null);
+        applyHydratedVectorSpace(vs, reqKey, null, Boolean(o.silent || hydratedFromCache));
         putSessionLru(SESSION_CACHE.vector, reqKey, {
           data: vs,
           idToIdx: st.vectorIdToIdx,
@@ -5856,7 +6181,9 @@
       }
     }
 
-    function applyHydratedGraph(g, graphKey, targetTier, cachedIndices) {
+    function applyHydratedGraph(g, graphKey, targetTier, cachedIndices, preserveCamera) {
+      const fitKey = "graph:" + graphKey;
+      const shouldFit = !preserveCamera && st.lastFittedViewKey !== fitKey;
       st.graphTier = targetTier;
       st.graphCacheKey = graphKey;
       syncModeButtons();
@@ -5884,6 +6211,10 @@
         }
       }
       applyGraphFilters();
+      if (shouldFit && st.dimMode === "2d" && g.nodes && g.nodes.length >= 2 && !st.selected) {
+        st.lastFittedViewKey = fitKey;
+        fitCameraToSafeViewport(true);
+      }
       if (st.dimMode === "3d") sync3DData();
     }
 
@@ -5921,14 +6252,14 @@
 
       const targetTier = tier === "full" ? "full" : "macro";
       const graphKey = targetTier + "|" + (st.filters.includeCues ? 1 : 0) + "|" + (st.filters.scope || "") + "|" + (st.filters.bot || "");
-      const idbKey = "v1:graph:" + graphKey;
+      const idbKey = "v2:graph:" + graphKey;
 
       if (o.force) {
         SESSION_CACHE.graph.delete(graphKey);
       }
 
       if (!o.force && !o.skipLocal && st.graphData && st.graphCacheKey === graphKey) {
-        applyHydratedGraph(st.graphData, graphKey, targetTier, { nodeMap: st.graphNodeMap, adj: st.graphAdj });
+        applyHydratedGraph(st.graphData, graphKey, targetTier, { nodeMap: st.graphNodeMap, adj: st.graphAdj }, Boolean(o.silent));
         await runPendingGraphFocus();
         return;
       }
@@ -5945,7 +6276,7 @@
         if (sessEntry && sessEntry.data) {
           hydratedFromCache = true;
           knownRev = Number(sessEntry.data.revision || 0);
-          applyHydratedGraph(sessEntry.data, graphKey, targetTier, sessEntry);
+          applyHydratedGraph(sessEntry.data, graphKey, targetTier, sessEntry, Boolean(o.silent));
           await runPendingGraphFocus();
         } else {
           const idbData = await AtlasIdbCache.get(idbKey);
@@ -5953,7 +6284,7 @@
           if (idbData && Array.isArray(idbData.nodes)) {
             hydratedFromCache = true;
             knownRev = Number(idbData.revision || 0);
-            applyHydratedGraph(idbData, graphKey, targetTier, null);
+            applyHydratedGraph(idbData, graphKey, targetTier, null, Boolean(o.silent));
             putSessionLru(SESSION_CACHE.graph, graphKey, {
               data: idbData,
               nodeMap: st.graphNodeMap,
@@ -5993,7 +6324,7 @@
           return;
         }
 
-        applyHydratedGraph(g, graphKey, targetTier, null);
+        applyHydratedGraph(g, graphKey, targetTier, null, Boolean(o.silent || hydratedFromCache));
         putSessionLru(SESSION_CACHE.graph, graphKey, {
           data: g,
           nodeMap: st.graphNodeMap,
@@ -6035,6 +6366,7 @@
         if (st.disposed || gen !== st.generation) return;
 
         st.graphCacheKey = "";
+        st.lastFittedViewKey = "ego";
         indexGraphData(ego);
         showOverlay(null);
         const truncMsg = ego.truncated ? " · 已自动隐藏 " + ego.truncated_edge_count + " 条弱关联" : "";
@@ -7228,8 +7560,13 @@
     stripRedundantFactPrefix,
     buildCleanMicroscopeQuery,
     extractAtlasMemoryMicroContext,
+    NODE_TYPE_META,
+    resolveGraphNodeColor,
     formatAtlasNumber,
     formatAtlasClusterLabel,
+    deduplicateAmbientLabels,
+    computeSafeFitCamera,
+    computeClusterShoulderAnchor,
     fitSingleRowLegendItems,
     openDenseClusterCoords,
     truncateAtlasLabel,
