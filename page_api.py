@@ -21,11 +21,21 @@ from urllib.parse import quote
 from quart import jsonify, request, send_file
 
 try:
+    from quart import Response as QuartResponse
+except Exception:  # pragma: no cover - optional in stubbed quart test environments.
+    QuartResponse = None
+
+try:
     from astrbot.api.web import request as astrbot_web_request
 except Exception:  # pragma: no cover - optional in isolated page tests.
     astrbot_web_request = None
 
 from .core.astrbot_compat import logger
+from .core.brand_icon import (
+    BrandIconStore,
+    BrandIconValidationError,
+    decode_brand_icon_data_url,
+)
 from .core.bridge import serialize_memory
 from .core.capability_probe import CAPABILITY_SNAPSHOT_FIELDS
 from .core.coordination_status import build_coordination_status, project_p6_status
@@ -120,6 +130,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "steps",
         "suggested_actions",
     ),
+    "/brand-icon/meta": ("custom", "updated_at", "mime", "size", "url"),
 }
 COMPANION_PERSONAL_FIELDS = ENDPOINT_FIELD_CONTRACT["/companion/personal-memory"]
 QQ_HISTORY_CAPABILITY_FIELDS = ENDPOINT_FIELD_CONTRACT["/conversation-import/qq/capabilities"]
@@ -312,6 +323,8 @@ UI_ENDPOINT_EXPOSURE = {
     # 不对应任何按钮，因此登记为 internal。
     "/ui/csrf": {"exposure": "internal", "reason": "写操作前由前端取 CSRF 令牌，用户不可见"},
     "/ui/confirm-nonce": {"exposure": "internal", "reason": "危险操作前由前端换取一次性确认 nonce，用户不可见"},
+    "/brand-icon/meta": {"exposure": "internal", "reason": "由独立模块 brand-icon.js 在 legacy.html 与 people.html 中查询自定义左上角图标元数据"},
+    "/brand-icon": {"exposure": "internal", "reason": "由独立模块 brand-icon.js 在 legacy.html 与 people.html 中读取、上传与重置自定义左上角图标"},
 }
 UI_DANGEROUS_ENDPOINTS = frozenset(
     {
@@ -409,6 +422,8 @@ UI_READ_ENDPOINTS = frozenset(
         "/operations/preset",
         "/performance/tuning",
         "/maintenance/sleep",
+        "/brand-icon/meta",
+        "/brand-icon",
     }
 )
 
@@ -447,6 +462,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/operations/preset",
         "/performance/tuning",
         "/maintenance/sleep",
+        "/brand-icon",
     }
 )
 
@@ -618,6 +634,8 @@ class PluginPageApi:
             ("/acl/matrix", self.acl_matrix, ["GET"], "MemoryCompanion Page ACL matrix"),
             ("/ui/csrf", self.ui_csrf, ["GET"], "MemoryCompanion UI CSRF token"),
             ("/ui/confirm-nonce", self.ui_confirm_nonce, ["POST"], "MemoryCompanion one-time confirmation nonce"),
+            ("/brand-icon/meta", self.brand_icon_meta, ["GET"], "MemoryCompanion custom brand icon metadata"),
+            ("/brand-icon", self.brand_icon, ["GET", "POST", "DELETE"], "MemoryCompanion custom brand icon binary and mutation"),
         ]
 
     def register_routes(self) -> None:
@@ -5728,3 +5746,115 @@ class PluginPageApi:
             source = sources.get(clean_text(provider.get("provider_source_id"), 160))
             rows.append({**(source or {}), **provider})
         return rows
+
+    # ---- 自定义面板左上角图标（/brand-icon/meta & /brand-icon） ----------
+    def _brand_icon_store(self) -> BrandIconStore | None:
+        data_dir = self._page_data_dir()
+        if data_dir is None:
+            return None
+        return BrandIconStore(data_dir)
+
+    @staticmethod
+    def _brand_icon_url_base() -> str:
+        return f"/api/plug/{PLUGIN_NAME}/page/brand-icon"
+
+    async def brand_icon_meta(self):
+        store = self._brand_icon_store()
+        if store is None:
+            return self._no_store(
+                self._ok(
+                    {
+                        "custom": False,
+                        "updated_at": "",
+                        "mime": "",
+                        "size": 0,
+                        "url": "",
+                    }
+                )
+            )
+        include_data = self._bool(request.args.get("include_data"), False)
+        meta = await asyncio.to_thread(
+            store.read_meta,
+            self._brand_icon_url_base(),
+            include_data=include_data,
+        )
+        return self._no_store(self._ok(meta))
+
+    async def brand_icon(self):
+        method = str(getattr(request, "method", "GET") or "GET").upper()
+        store = self._brand_icon_store()
+        if store is None:
+            return self._no_store(self._err("brand_icon_storage_unavailable", 503))
+
+        if method == "GET":
+            stored = await asyncio.to_thread(store.read_binary)
+            if stored is None:
+                return self._no_store(self._err("brand_icon_not_set", 404))
+            if_none_match = self._request_header("If-None-Match")
+            if if_none_match and if_none_match == stored.etag and QuartResponse is not None:
+                resp = QuartResponse(b"", status=304)
+            elif QuartResponse is not None:
+                resp = QuartResponse(stored.data, status=200, mimetype=stored.mime)
+            else:
+                resp = await send_file(BytesIO(stored.data), mimetype=stored.mime)
+            headers = getattr(resp, "headers", None)
+            if headers is not None:
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+                headers["ETag"] = stored.etag
+            return resp
+
+        if method == "DELETE":
+            result = await asyncio.to_thread(store.delete)
+            return self._no_store(self._ok(result))
+
+        if method == "POST":
+            payload = await self._json()
+            if clean_text(payload.get("action"), 24).lower() in {"delete", "reset"}:
+                result = await asyncio.to_thread(store.delete)
+                return self._no_store(self._ok(result))
+            raw_bytes: bytes | None = None
+            data_url = payload.get("data_url")
+            if isinstance(data_url, str) and data_url.strip():
+                try:
+                    raw_bytes = decode_brand_icon_data_url(data_url)
+                except BrandIconValidationError as exc:
+                    return self._no_store(
+                        self._err(exc.message, exc.status, {"code": exc.code})
+                    )
+            else:
+                files = getattr(request, "files", None)
+                if files is not None:
+                    try:
+                        uploaded = (await files).get("file") or (await files).get("icon")
+                    except TypeError:
+                        uploaded = files.get("file") or files.get("icon")
+                    if uploaded is not None:
+                        read_fn = getattr(uploaded, "read", None)
+                        if callable(read_fn):
+                            chunk = read_fn()
+                            if inspect.isawaitable(chunk):
+                                chunk = await chunk
+                            if isinstance(chunk, (bytes, bytearray)):
+                                raw_bytes = bytes(chunk)
+            if raw_bytes is None:
+                return self._no_store(
+                    self._err(
+                        "请提供 data_url 或图片文件。",
+                        400,
+                        {"code": "brand_icon_empty"},
+                    )
+                )
+            try:
+                saved = await asyncio.to_thread(
+                    store.save_bytes,
+                    raw_bytes,
+                    icon_url_base=self._brand_icon_url_base(),
+                )
+            except BrandIconValidationError as exc:
+                return self._no_store(
+                    self._err(exc.message, exc.status, {"code": exc.code})
+                )
+            return self._no_store(self._ok(saved))
+
+        return self._no_store(self._err("method_not_allowed", 405))

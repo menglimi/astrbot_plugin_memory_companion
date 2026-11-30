@@ -1,0 +1,661 @@
+/* ============================================================
+   自定义左上角面板图标（Studio Cropper + 双端同步徽章）
+   全程仅使用语义令牌与 color-mix()，原生兼容：
+   - legacy.html 全部 14 套中国传统色板（浅色 + 深色）与 cinema 放映馆模式
+   - people.html 浅色 + 深色主题
+   - 移动端 360px-430px 触控交互与 prefers-reduced-motion
+   ============================================================ */
+
+/* ---------- 可交互左上角图标徽章（legacy.html .brand-mark & people.html .heart） ---------- */
+.mc-brand-trigger {
+  position: relative;
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  transition: transform 0.16s ease, box-shadow 0.18s ease;
+}
+
+.mc-brand-trigger:hover {
+  transform: scale(1.05);
+}
+
+.mc-brand-trigger:focus-visible {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+}
+
+.mc-brand-trigger.has-custom-icon {
+  background: var(--surface-2, var(--bg-soft));
+}
+
+.brand-mark.mc-brand-trigger.has-custom-icon::after {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mc-brand-frame {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.mc-brand-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border-radius: inherit;
+}
+
+.mc-brand-edit-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--surface, var(--card));
+  border: 1px solid var(--border-strong, var(--line-strong));
+  color: var(--text);
+  box-shadow: var(--shadow-sm, var(--card-shadow));
+  opacity: 0;
+  transform: scale(0.84);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+  z-index: 2;
+}
+
+.mc-brand-edit-badge svg {
+  width: 9px;
+  height: 9px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.mc-brand-trigger:hover .mc-brand-edit-badge,
+.mc-brand-trigger:focus-visible .mc-brand-edit-badge {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* ---------- 外观模块内联入口卡片 ---------- */
+.mc-bi-appearance-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--r-sm, 10px);
+  border: 1px solid var(--border, var(--line));
+  background: color-mix(in srgb, var(--surface-2, var(--bg-soft)) 82%, var(--accent) 18%);
+}
+
+.mc-bi-appearance-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.mc-bi-appearance-copy strong {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--text);
+}
+
+.mc-bi-appearance-copy span {
+  font-size: 11.5px;
+  color: var(--text-2, var(--dim));
+  line-height: 1.48;
+}
+
+/* ---------- Studio 弹窗遮罩与语义令牌桥接 ---------- */
+.mc-bi-overlay {
+  --bi-bg: var(--bg);
+  --bi-surface: var(--surface, var(--card));
+  --bi-surface-2: var(--surface-2, var(--bg-soft));
+  --bi-surface-3: var(--surface-3, var(--bar-track, var(--bg-soft)));
+  --bi-border: var(--border, var(--line));
+  --bi-border-strong: var(--border-strong, var(--line-strong));
+  --bi-text: var(--text);
+  --bi-text-2: var(--text-2, var(--dim));
+  --bi-text-3: var(--text-3, var(--dim));
+  --bi-accent: var(--accent);
+  --bi-accent-2: var(--accent-2, var(--accent));
+  --bi-accent-line: var(--accent-line, var(--accent));
+  --bi-accent-ink: var(--accent-ink, var(--bg));
+  --bi-warm: var(--warm, var(--accent));
+  --bi-danger: var(--danger);
+  --bi-radius: var(--r-md, 14px);
+  --bi-radius-sm: var(--r-sm, 10px);
+  --bi-radius-xs: var(--r-xs, 7px);
+
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: color-mix(in srgb, var(--bi-bg) 72%, transparent);
+}
+
+/* 10 套深色浅强调色中国传统色板：确保主按钮文字深色高对比可读 */
+:root[data-palette="huangbaiyou"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="tianpiao"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="haitianxia"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="yingying"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="oubi"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="shanlan"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="qielan"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="tuihong"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="yuebai"]:not([data-theme="light"]) .mc-bi-overlay,
+:root[data-palette="gupiao"]:not([data-theme="light"]) .mc-bi-overlay {
+  --bi-accent-ink: var(--bg);
+}
+
+:root[data-theme="light"] .mc-bi-overlay {
+  --bi-accent-ink: var(--surface, var(--card));
+}
+
+.mc-bi-overlay[hidden] {
+  display: none;
+}
+
+.mc-bi-modal {
+  width: min(640px, 100%);
+  max-height: min(88dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--bi-radius);
+  border: 1px solid var(--bi-border-strong);
+  background: var(--bi-surface);
+  color: var(--bi-text);
+  box-shadow: var(--shadow, var(--drawer-shadow));
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mc-bi-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 13px;
+  border-bottom: 1px solid var(--bi-border);
+}
+
+.mc-bi-head-copy {
+  min-width: 0;
+}
+
+.mc-bi-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--bi-text);
+  line-height: 1.3;
+}
+
+.mc-bi-head p {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--bi-text-3);
+  line-height: 1.45;
+}
+
+.mc-bi-close {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: var(--bi-radius-xs);
+  border: 1px solid var(--bi-border);
+  background: var(--bi-surface-2);
+  color: var(--bi-text-2);
+  font-size: 17px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.mc-bi-close:hover {
+  border-color: var(--bi-accent-line);
+  color: var(--bi-text);
+}
+
+.mc-bi-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(210px, 0.85fr);
+  gap: 18px;
+  align-items: start;
+  min-width: 0;
+}
+
+.mc-bi-stage-col,
+.mc-bi-preview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mc-bi-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 240px;
+  padding: 22px 16px;
+  border-radius: var(--bi-radius-sm);
+  border: 1.5px dashed var(--bi-border-strong);
+  background: var(--bi-surface-2);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.mc-bi-dropzone:hover,
+.mc-bi-dropzone.is-dragover {
+  border-color: var(--bi-accent-line);
+  background: color-mix(in srgb, var(--bi-accent) 10%, var(--bi-surface-2));
+}
+
+.mc-bi-drop-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bi-accent) 14%, var(--bi-surface));
+  border: 1px solid color-mix(in srgb, var(--bi-accent) 28%, transparent);
+  color: var(--bi-accent-2);
+}
+
+.mc-bi-drop-icon svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.mc-bi-dropzone strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--bi-text);
+}
+
+.mc-bi-dropzone span {
+  font-size: 11.5px;
+  color: var(--bi-text-3);
+  line-height: 1.5;
+}
+
+.mc-bi-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.mc-bi-crop-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.mc-bi-crop-wrap[hidden] {
+  display: none;
+}
+
+.mc-bi-canvas-shell {
+  position: relative;
+  width: 240px;
+  height: 240px;
+  max-width: 100%;
+  border-radius: var(--bi-radius-sm);
+  border: 1px solid var(--bi-border-strong);
+  background: var(--bi-surface-2);
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+
+.mc-bi-canvas-shell:active {
+  cursor: grabbing;
+}
+
+.mc-bi-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.mc-bi-circle-guide {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px dashed color-mix(in srgb, var(--bi-text) 42%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bi-bg) 35%, transparent);
+  pointer-events: none;
+}
+
+.mc-bi-crop-tip {
+  font-size: 11px;
+  color: var(--bi-text-3);
+  text-align: center;
+}
+
+.mc-bi-zoom-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mc-bi-zoom-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--bi-accent);
+  cursor: pointer;
+}
+
+.mc-bi-zoom-val {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--bi-text-2);
+  min-width: 40px;
+  text-align: right;
+}
+
+.mc-bi-mini-btn {
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: var(--bi-radius-xs);
+  border: 1px solid var(--bi-border);
+  background: var(--bi-surface-2);
+  color: var(--bi-text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.mc-bi-mini-btn:hover {
+  border-color: var(--bi-accent-line);
+  color: var(--bi-text);
+}
+
+.mc-bi-gif-opt {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: var(--bi-radius-xs);
+  border: 1px solid var(--bi-border);
+  background: var(--bi-surface-2);
+  font-size: 12px;
+  color: var(--bi-text-2);
+  cursor: pointer;
+}
+
+.mc-bi-gif-opt[hidden] {
+  display: none;
+}
+
+.mc-bi-error {
+  padding: 8px 10px;
+  border-radius: var(--bi-radius-xs);
+  border: 1px solid color-mix(in srgb, var(--bi-danger) 42%, transparent);
+  background: color-mix(in srgb, var(--bi-danger) 10%, var(--bi-surface));
+  color: var(--bi-danger);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mc-bi-error[hidden] {
+  display: none;
+}
+
+/* ---------- 右侧双预览卡 ---------- */
+.mc-bi-preview-heading {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--bi-text-3);
+  letter-spacing: 0.03em;
+}
+
+.mc-bi-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 13px;
+  border-radius: var(--bi-radius-sm);
+  border: 1px solid var(--bi-border);
+  background: var(--bi-surface-2);
+}
+
+.mc-bi-preview-label {
+  font-size: 11px;
+  color: var(--bi-text-3);
+}
+
+.mc-bi-mock-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mc-bi-mock-square {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--bi-accent-line);
+  background: color-mix(in srgb, var(--bi-accent) 76%, var(--bi-surface));
+  display: grid;
+  place-items: center;
+}
+
+.mc-bi-mock-orb {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--bi-warm) 50%, var(--bi-border));
+  background: color-mix(in srgb, var(--bi-warm) 80%, var(--bi-surface));
+  display: grid;
+  place-items: center;
+}
+
+.mc-bi-mock-square img,
+.mc-bi-mock-orb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mc-bi-mock-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mc-bi-mock-copy b {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--bi-text);
+  line-height: 1.25;
+}
+
+.mc-bi-mock-copy small {
+  font-size: 11px;
+  color: var(--bi-text-3);
+}
+
+.mc-bi-spec-note {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--bi-text-3);
+  padding: 8px 10px;
+  border-radius: var(--bi-radius-xs);
+  border: 1px dashed var(--bi-border);
+}
+
+/* ---------- 底部动作栏 ---------- */
+.mc-bi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-top: 1px solid var(--bi-border);
+  background: var(--bi-surface-2);
+}
+
+.mc-bi-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.mc-bi-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--bi-radius-xs);
+  border: 1px solid var(--bi-border-strong);
+  background: var(--bi-surface);
+  color: var(--bi-text);
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.mc-bi-btn:hover:not(:disabled) {
+  border-color: var(--bi-accent-line);
+}
+
+.mc-bi-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mc-bi-btn.is-primary {
+  border-color: var(--bi-accent);
+  background: var(--bi-accent);
+  color: var(--bi-accent-ink);
+}
+
+.mc-bi-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bi-accent) 88%, var(--bi-text));
+}
+
+.mc-bi-btn.is-danger {
+  border-color: color-mix(in srgb, var(--bi-danger) 42%, var(--bi-border));
+  color: var(--bi-danger);
+  background: transparent;
+}
+
+.mc-bi-btn.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bi-danger) 10%, var(--bi-surface));
+}
+
+/* ---------- Cinema 放映馆模式适配 ---------- */
+html[data-ui-mode="cinema"] .mc-bi-modal,
+html[data-ui-mode="cinema"] .mc-bi-close,
+html[data-ui-mode="cinema"] .mc-bi-dropzone,
+html[data-ui-mode="cinema"] .mc-bi-drop-icon,
+html[data-ui-mode="cinema"] .mc-bi-canvas-shell,
+html[data-ui-mode="cinema"] .mc-bi-mini-btn,
+html[data-ui-mode="cinema"] .mc-bi-gif-opt,
+html[data-ui-mode="cinema"] .mc-bi-error,
+html[data-ui-mode="cinema"] .mc-bi-preview-card,
+html[data-ui-mode="cinema"] .mc-bi-mock-square,
+html[data-ui-mode="cinema"] .mc-bi-spec-note,
+html[data-ui-mode="cinema"] .mc-bi-btn,
+html[data-ui-mode="cinema"] .mc-bi-appearance-card {
+  border-radius: 0;
+}
+
+/* ---------- 移动端 360px-430px 适配 ---------- */
+@media (max-width: 640px) {
+  .mc-bi-overlay {
+    padding: 10px 10px max(14px, env(safe-area-inset-bottom));
+  }
+  .mc-bi-modal {
+    max-height: min(90dvh, 760px);
+  }
+  .mc-bi-head,
+  .mc-bi-body,
+  .mc-bi-foot {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .mc-bi-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .mc-bi-canvas-shell {
+    width: min(232px, 100%);
+    height: min(232px, 72vw);
+  }
+  .mc-bi-foot {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .mc-bi-foot-right {
+    margin-left: 0;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mc-bi-btn {
+    min-height: 38px;
+    width: 100%;
+  }
+  .mc-bi-mini-btn {
+    min-height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-brand-trigger,
+  .mc-brand-edit-badge,
+  .mc-bi-close,
+  .mc-bi-dropzone,
+  .mc-bi-mini-btn,
+  .mc-bi-btn {
+    transition: none;
+  }
+}
