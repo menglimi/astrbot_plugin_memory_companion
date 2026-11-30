@@ -22,9 +22,13 @@ except ImportError:  # Existing standalone core.* test/import compatibility.
 from .forward_extractor import strip_forward_digest_segments
 from .models import clean_text
 from .profile_quality import RULE_EXTRACTOR, extract_profile_candidates
+from .sensitive_data import redact_sensitive_text
 
 PORTRAIT_TIERS = frozenset({"base", "intelligent"})
 SENSITIVITY_LEVELS = frozenset({"low", "sensitive", "high"})
+MEMORY_SENSITIVITY_LEVELS = frozenset({"internal", "private", "restricted"})
+_PORTRAIT_SENSITIVITY_RANK = {"low": 0, "sensitive": 1, "high": 2}
+_MEMORY_SENSITIVITY_RANK = {"internal": 0, "private": 1, "restricted": 2}
 SUPPRESSION_STATUSES = frozenset({"active", "reconfirmation_pending", "revoked", "superseded", "expired"})
 PURPOSE_RESULT_CODES = {
     "adapt_for_subject": "profile_exact",
@@ -37,6 +41,13 @@ _SENSITIVE_TOKENS = (
     "用药", "吃药", "服药", "医院", "政治", "宗教", "信仰", "性别", "性取向",
     "性生活", "性行为", "性经历", "性病", "性侵", "性骚扰", "住址", "地址", "定位",
     "行程", "财务", "工资", "密码", "账号", "身份证", "创伤", "自杀",
+)
+_HARD_RESTRICTED_TOKENS = (
+    "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
+)
+_HARD_PRIVATE_CROSS_SCENE_DENY = (
+    "住址", "地址", "定位", "工资", "月薪", "房贷", "密码", "身份证",
+    "健康", "病史", "疾病", "过敏", "恋人", "前任", "工作", "上班", "学校",
 )
 _CROSS_SCENE_PREFERENCE_MARKERS = (
     "吃", "喝", "食物", "料理", "烤肉", "火锅", "甜品", "咖啡", "茶",
@@ -94,18 +105,68 @@ def classify_sensitivity(claim: Any) -> str:
     return LOW_SENSITIVITY
 
 
+def normalize_portrait_sensitivity(value: Any) -> str:
+    cleaned = _text(value, 24).lower()
+    return cleaned if cleaned in SENSITIVITY_LEVELS else ""
+
+
+def normalize_memory_sensitivity(value: Any) -> str:
+    cleaned = _text(value, 24).lower()
+    return cleaned if cleaned in MEMORY_SENSITIVITY_LEVELS else ""
+
+
+def escalate_portrait_sensitivity(llm_sensitivity: Any, claim: Any) -> str:
+    """Monotonic fail-closed portrait sensitivity: max(LLM, deterministic)."""
+    det = classify_sensitivity(claim)
+    llm = normalize_portrait_sensitivity(llm_sensitivity) or LOW_SENSITIVITY
+    return llm if _PORTRAIT_SENSITIVITY_RANK[llm] >= _PORTRAIT_SENSITIVITY_RANK[det] else det
+
+
+def deterministic_memory_sensitivity(text: Any, *, scope: str = "") -> str:
+    """Deterministic privacy floor for memories; never downgraded by LLM output."""
+    raw = _text(text, 2000)
+    if not raw:
+        return "internal"
+    lowered = raw.lower()
+    if any(token in lowered for token in _HARD_RESTRICTED_TOKENS):
+        return "restricted"
+    if redact_sensitive_text(raw) != raw:
+        return "private"
+    if _text(scope, 24).lower() == "private" and any(token.lower() in lowered for token in _SENSITIVE_TOKENS):
+        return "private"
+    return "internal"
+
+
+def escalate_memory_sensitivity(
+    llm_sensitivity: Any,
+    text: Any = "",
+    *,
+    scope: str = "",
+    floor: str = "internal",
+) -> str:
+    """Monotonic fail-closed memory sensitivity: max(LLM, deterministic, floor)."""
+    llm = normalize_memory_sensitivity(llm_sensitivity) or "internal"
+    det = deterministic_memory_sensitivity(text, scope=scope)
+    base = normalize_memory_sensitivity(floor) or "internal"
+    return max((llm, det, base), key=lambda level: _MEMORY_SENSITIVITY_RANK[level])
+
+
 def cross_scene_whitelisted_fact(
     *,
     dimension: Any,
     claim_summary: Any,
     sensitivity: Any,
     source_scope: Any,
+    llm_cross_scene_safe: bool | None = None,
 ) -> bool:
     """Return whether a fact may leave its source scope for its own subject.
 
     The first REQ-036 release is deliberately allowlist-only.  Low sensitivity
     alone is insufficient because work, schedule, location, and relationship
     details can be low-labelled yet still violate the frozen cross-scene policy.
+    When ``llm_cross_scene_safe`` is supplied by the summarizer, ``False``
+    always tightens (denies), while ``True`` allows benign preferences/dietary
+    facts only if sensitivity is ``low`` and no hard private-domain markers hit.
     """
     normalized_scope = _text(source_scope, 80)
     if (
@@ -113,9 +174,24 @@ def cross_scene_whitelisted_fact(
         or not (normalized_scope == "private" or normalized_scope.startswith("private@"))
     ):
         return False
+    if llm_cross_scene_safe is False:
+        return False
     normalized_dimension = _text(dimension, 80).lower()
     summary = _text(claim_summary, 180).lower()
-    if not summary or any(marker in summary for marker in _CROSS_SCENE_DENY_MARKERS):
+    if not summary:
+        return False
+    if llm_cross_scene_safe is True:
+        if any(marker in summary for marker in _HARD_PRIVATE_CROSS_SCENE_DENY):
+            return False
+        if normalized_dimension in {
+            "preferred_address",
+            "communication_preference",
+            "preference",
+            "dietary_restriction",
+        }:
+            return True
+        return False
+    if any(marker in summary for marker in _CROSS_SCENE_DENY_MARKERS):
         return False
     if normalized_dimension == "preferred_address":
         return True
@@ -274,6 +350,10 @@ def suppression_key(person_id: Any, dimension: Any, claim_hash: Any, scope: Any)
 
 
 __all__ = [name for name in globals() if name.isupper() or name in {
-    "build_evidence", "classify_sensitivity", "evidence_hash", "extract_explicit_candidates",
-    "cross_scene_whitelisted_fact", "normalized_claim_hash", "portrait_access_decision", "statement_fingerprint", "suppression_key",
+    "build_evidence", "classify_sensitivity", "cross_scene_whitelisted_fact",
+    "deterministic_memory_sensitivity", "escalate_memory_sensitivity",
+    "escalate_portrait_sensitivity", "evidence_hash", "extract_explicit_candidates",
+    "normalize_memory_sensitivity", "normalize_portrait_sensitivity",
+    "normalized_claim_hash", "portrait_access_decision", "statement_fingerprint",
+    "suppression_key",
 }]

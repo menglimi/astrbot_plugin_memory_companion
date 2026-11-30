@@ -17,7 +17,9 @@ from .person_context_contract import build_identity_key, person_id_for_identity
 from .portrait import (
     build_evidence,
     cross_scene_whitelisted_fact,
+    escalate_portrait_sensitivity,
     extract_explicit_candidates,
+    normalized_claim_hash,
     portrait_access_decision,
 )
 from .portrait_namespace import portrait_namespace_decision
@@ -320,6 +322,133 @@ class PortraitService:
                 "person_id": person_ref["person_id"],
             }
         return {"ok": True, "code": "portrait_evidence_recorded", "facts": created, "person_id": person_ref["person_id"]}
+
+    async def record_verified_assertions(
+        self,
+        ctx: SessionContext,
+        assertions: list[dict[str, Any]],
+        *,
+        summary_memory_id: str = "",
+        event: Any = None,
+        req: Any = None,
+    ) -> dict[str, Any]:
+        """Consume verified summarizer assertions into REQ-036 portrait facts.
+
+        Respects the same profile projection, namespace, and portrait-learning
+        gates as ``capture_user_message``, never stores raw chat bodies, and
+        applies monotonic fail-closed sensitivity escalation.
+        """
+        if not assertions:
+            return {"ok": True, "code": "portrait_no_candidate", "facts": 0}
+        scope = self._scope_for_context(ctx)
+        if not scope:
+            return {"ok": False, "code": "bridge_person_mismatch", "facts": 0}
+        synced = await self.sync_profile_context(event=event, req=req, legacy_scope=scope, ctx=ctx)
+        if not synced.get("ok"):
+            return {"ok": False, "code": synced.get("code", "bridge_degraded"), "facts": 0}
+        person_ref = synced["person_ref"]
+        capabilities = synced["dto"].get("capability_summary", {})
+        if not bool(capabilities.get("portrait_learning_enabled")):
+            return {
+                "ok": False,
+                "code": "portrait_learning_disabled",
+                "facts": 0,
+                "person_id": person_ref["person_id"],
+            }
+        source_scope = str(synced.get("source_scope") or "")
+        created = 0
+        for item in assertions:
+            if not isinstance(item, dict):
+                continue
+            assertion = item.get("assertion") if isinstance(item.get("assertion"), dict) else item
+            dimension = clean_text(assertion.get("dimension") or assertion.get("profile_dimension"), 80).lower()
+            value = clean_text(assertion.get("value") or assertion.get("profile_value"), 120)
+            polarity = clean_text(assertion.get("polarity") or assertion.get("profile_polarity"), 40).lower() or "positive"
+            normalized_value = clean_text(assertion.get("normalized_value"), 120) or value.casefold()
+            if not dimension or not value or not normalized_value:
+                continue
+            stance = clean_text(assertion.get("epistemic_stance"), 40).lower()
+            if stance and stance != "direct_fact":
+                continue
+            about_who = clean_text(assertion.get("about_who"), 40).lower()
+            if about_who and about_who != "speaker_self":
+                continue
+            qualifier = clean_text(assertion.get("qualifier"), 120)
+            claim_summary = f"{qualifier}：{value}" if qualifier else value
+            evidence_texts = item.get("evidence") if isinstance(item.get("evidence"), list) else []
+            evidence_body = "\n".join(clean_text(part, 600) for part in evidence_texts if clean_text(part, 600)) or claim_summary
+            refs = [clean_text(ref, 160) for ref in (assertion.get("refs") or []) if clean_text(ref, 160)][:8]
+            message_id = clean_text(refs[0] if refs else summary_memory_id, 120) or f"summary:{summary_memory_id}"
+            evidence = build_evidence(
+                person_ref=person_ref,
+                scope=source_scope,
+                session_id=ctx.session_id,
+                message_id=message_id,
+                source_identity_key=person_ref["resolved_identity_key"],
+                text=evidence_body,
+                context_refs=refs,
+            )
+            evidence_result = await self.store.add_portrait_evidence(evidence)
+            if not evidence_result.get("ok"):
+                continue
+            sensitivity = escalate_portrait_sensitivity(
+                assertion.get("sensitivity"),
+                f"{value} {claim_summary}",
+            )
+            llm_cross_scene = assertion.get("cross_scene_safe")
+            if not isinstance(llm_cross_scene, bool):
+                llm_cross_scene = None
+            usable_scope = (
+                "self_low_global"
+                if cross_scene_whitelisted_fact(
+                    dimension=dimension,
+                    claim_summary=claim_summary,
+                    sensitivity=sensitivity,
+                    source_scope=source_scope,
+                    llm_cross_scene_safe=llm_cross_scene,
+                )
+                else "source_only"
+            )
+            claim_hash = normalized_claim_hash(dimension, f"{polarity}:{normalized_value}")
+            fact = {
+                "dimension": dimension,
+                "profile_dimension": dimension,
+                "profile_value": value,
+                "normalized_value": normalized_value,
+                "profile_polarity": polarity,
+                "normalized_claim_hash": claim_hash,
+                "claim_summary": claim_summary,
+                "sensitivity": sensitivity,
+                "producer_kind": "summary_assertion",
+                "producer_version": "req036.assertion.v1",
+                "extractor": "summary_assertion_v1",
+                "derivation_kind": "verified_assertion",
+                "epistemic_status": "explicit",
+                "person_id": person_ref["person_id"],
+                "portrait_tier": "base",
+                "source_scope": source_scope,
+                "usable_scope": usable_scope,
+                "llm_cross_scene_safe": llm_cross_scene,
+                "confidence": 0.82,
+                "status": "active",
+                "evidence_hashes": [evidence["evidence_hash"]],
+                "context_refs": evidence["context_refs"],
+                "operation_id": f"portrait.assertion:{evidence['evidence_hash'][:24]}",
+            }
+            result = await self.store.upsert_portrait_fact(fact)
+            if result.get("ok"):
+                created += 1
+                await self.store.enqueue_portrait_learning(
+                    person_id=person_ref["person_id"],
+                    fact_id=result["fact_id"],
+                    evidence_hash=evidence["evidence_hash"],
+                )
+        return {
+            "ok": True,
+            "code": "portrait_assertion_recorded" if created else "portrait_no_candidate",
+            "facts": created,
+            "person_id": person_ref["person_id"],
+        }
 
     async def read_summary(self, request: dict[str, Any], *, limit: int = 8) -> dict[str, Any]:
         decision = portrait_access_decision(request)
