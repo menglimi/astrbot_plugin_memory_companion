@@ -240,6 +240,9 @@ class N9InjectionIntegrityTests(unittest.IsolatedAsyncioTestCase):
             "刚才想起当年一起听过的那首歌",
             "刚刚聊着聊着想起当时你说过的话",
             "刚才突然想起来往事，还记得吗",
+            "你记得那个吗",
+            "我说过那个偏好吗",
+            "你忘了那个约定吗",
         )
         for query in recall_queries:
             ctx = self.private_context(message_text=query)
@@ -264,6 +267,28 @@ class N9InjectionIntegrityTests(unittest.IsolatedAsyncioTestCase):
         search_mock.assert_called_once()
         self.assertTrue(req.memory_companion_injection_state["injected"])
         self.assertIn(seeded.id, req.memory_companion_injection_state["injected_memory_ids"])
+
+    def test_group_directed_context_dependent_followup_can_use_memory(self) -> None:
+        service = self.make_service()
+        query = "那她呢？"
+        ctx = self.private_context(message_text=query)
+        ctx.scope = "group"
+        ctx.group_id = "g1"
+        ctx.session_id = "qq:GroupMessage:g1"
+        signal = SimpleNamespace(
+            context_dependent=True, low_information=False, kind="followup", reason="test"
+        )
+
+        undirected = service._memory_route_decision(
+            ctx, signal, parse_time_intent(query), route_text=query
+        )
+        directed = service._memory_route_decision(
+            ctx, signal, parse_time_intent(query), route_text=query, directed_at_bot=True
+        )
+
+        self.assertEqual("short_context_followup", undirected.layer)
+        self.assertTrue(undirected.suppress_long_memory)
+        self.assertFalse(directed.suppress_long_memory)
 
     async def test_pure_recent_context_followups_still_suppress_long_term_retrieval(self) -> None:
         service = self.make_service()
