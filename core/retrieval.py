@@ -3373,6 +3373,8 @@ class RetrievalEngine:
         allow_pairs = acl_state.get("allow", set())
         if pair in allow_pairs:
             return f"acl_allowed:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
+        if default_reason == "other_person":
+            return ""
         policies = acl_state.get("policies", {})
         owner_policy = self._acl_policy_for(policies, owner)
         reader_policy = self._acl_policy_for(policies, reader)

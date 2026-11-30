@@ -247,6 +247,15 @@ class CrossPrivateRecallFixesTests(unittest.IsolatedAsyncioTestCase):
             blocked_res = await service.tool_recall(fake_event, query="测试用户乙推荐了什么咖啡馆", top_k=5)
         self.assertEqual([], blocked_res["memories"])
 
+        for user_id in ("u_alpha", "u_beta"):
+            await service.store.upsert_acl_policy(
+                window_scope="private", window_id=user_id, read_mode="blacklist", share_mode="blacklist",
+            )
+        engine = service._retrieval_validation_engine()
+        allowed, reason = engine._search_visibility_reason(mem_b, ctx_a, await engine._acl_state())
+        self.assertEqual("", allowed)
+        self.assertEqual("other_person", reason)
+
         # 2. With explicit ACL allow rule: same bot & platform memory passes, foreign bot/platform stay blocked
         await service.store.upsert_acl_rule(
             owner_scope="private",
