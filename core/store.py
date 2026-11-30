@@ -2474,6 +2474,8 @@ class MemoryStore(SummaryBatchStore):
             initialize_capture(self._conn)
             from .source_semantic import initialize as initialize_source_semantic
             initialize_source_semantic(self._conn)
+            from .shadow_embedding import initialize_shadow_embedding_tables
+            initialize_shadow_embedding_tables(self._conn)
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory_correction_receipts (
                     scope_ref TEXT NOT NULL, correction_id TEXT NOT NULL,
@@ -5394,6 +5396,8 @@ class MemoryStore(SummaryBatchStore):
             "cross_window_threads",
             "memory_acl_rules",
             "memory_acl_policies",
+            "memory_vectors_shadow",
+            "shadow_rebuild_dirty",
             "memory_embeddings",
             "identities",
             "memories",
@@ -5406,10 +5410,36 @@ class MemoryStore(SummaryBatchStore):
                     try:
                         cur = self._conn.execute(f"DELETE FROM {table}")
                     except sqlite3.Error:
-                        if table == "memory_fts":
+                        if table in {"memory_fts", "memory_vectors_shadow", "shadow_rebuild_dirty"}:
                             continue
                         raise
                     deleted[table] = int(cur.rowcount or 0)
+                try:
+                    self._conn.execute(
+                        """
+                        UPDATE shadow_rebuild_state
+                        SET status = 'idle',
+                            target_fingerprint_json = '',
+                            source_fingerprint_json = '',
+                            cursor_memory_id = '',
+                            total_candidates = 0,
+                            processed_count = 0,
+                            succeeded_count = 0,
+                            failed_count = 0,
+                            dirty_replayed_count = 0,
+                            last_error = '',
+                            abort_reason = '',
+                            started_at = '',
+                            updated_at = '',
+                            completed_at = ''
+                        WHERE singleton = 1
+                        """
+                    )
+                    self._conn.execute(
+                        "DELETE FROM schema_metadata WHERE key = 'active_embedding_fingerprint'"
+                    )
+                except sqlite3.Error:
+                    pass
             # The policy table was just emptied; the projection has to follow,
             # otherwise window switches would keep answering with deleted rows.
             self.clear_acl_projection_sync()

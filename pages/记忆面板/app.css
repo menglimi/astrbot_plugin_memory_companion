@@ -5290,6 +5290,391 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
   }
 }
 
+/* ------------------------------------------------------------
+   影子索引重建与 Embedding 模型指纹卡片
+   ------------------------------------------------------------ */
+.shadow-embed-wrap {
+  margin-bottom: 14px;
+  scroll-margin-top: 72px;
+  border-radius: var(--r-md);
+  transition: box-shadow 0.25s var(--mc-ease-out);
+}
+
+.shadow-embed-wrap.is-search-hit {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft);
+}
+
+.shadow-embed-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.shadow-embed-banner p {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.shadow-embed-banner.is-mismatch {
+  background: color-mix(in srgb, var(--warn) 11%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+}
+
+.shadow-embed-banner.is-danger {
+  background: color-mix(in srgb, var(--danger) 11%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+}
+
+.shadow-embed-banner.is-ok {
+  background: color-mix(in srgb, var(--ok) 11%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--border));
+}
+
+.shadow-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shadow-err-detail {
+  font-size: 11.5px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.shadow-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+
+.shadow-pill.is-running {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-2);
+}
+
+.shadow-pill.is-ok {
+  background: color-mix(in srgb, var(--ok) 14%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ok) 38%, var(--border));
+  color: var(--ok);
+}
+
+.shadow-pill.is-warn {
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
+  color: var(--warn);
+}
+
+.shadow-pill.is-danger {
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  color: var(--danger);
+}
+
+.shadow-fp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.shadow-fp-box {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shadow-fp-box.is-mismatch {
+  border-color: color-mix(in srgb, var(--warn) 44%, var(--border));
+}
+
+.shadow-fp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.shadow-fp-count {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.shadow-fp-empty {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 4px 0;
+}
+
+.shadow-fp-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.shadow-fp-dl > div {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+
+.shadow-fp-dl dt {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.shadow-fp-dl dd {
+  margin: 0;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.shadow-fp-code {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.shadow-progress-box {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-bottom: 10px;
+}
+
+.shadow-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shadow-progress-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shadow-gen-tag {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.shadow-progress-num {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.shadow-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.shadow-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s var(--mc-ease-out);
+}
+
+.shadow-progress-fill.is-accent {
+  background: var(--accent);
+}
+
+.shadow-progress-fill.is-ok {
+  background: var(--ok);
+}
+
+.shadow-progress-fill.is-warn {
+  background: var(--warn);
+}
+
+.shadow-progress-fill.is-danger {
+  background: var(--danger);
+}
+
+.shadow-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.shadow-kpi {
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shadow-kpi-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.shadow-kpi strong {
+  font-size: 13.5px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.shadow-kpi strong.is-danger {
+  color: var(--danger);
+}
+
+.shadow-kpi-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.shadow-cursor-val {
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+}
+
+.shadow-action-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.shadow-rate-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.shadow-rate-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.shadow-rate-field input {
+  width: 92px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.shadow-action-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .shadow-fp-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .shadow-embed-card .card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .shadow-embed-card .card-head-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .shadow-rate-controls {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .shadow-rate-field {
+    justify-content: space-between;
+    width: 100%;
+  }
+  .shadow-rate-field input {
+    width: 120px;
+    min-height: 36px;
+  }
+  .shadow-action-btns {
+    width: 100%;
+  }
+  .shadow-action-btns .btn {
+    width: 100%;
+    white-space: normal;
+    height: auto;
+    min-height: 38px;
+    padding: 8px 12px;
+    line-height: 1.35;
+    text-align: center;
+  }
+}
+
+@media (max-width: 520px) {
+  .shadow-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 340px) {
+  .shadow-kpi-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .content > .is-inplace-refresh {
   animation: none;
 }
@@ -5311,7 +5696,9 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
   .perf-tier-card,
   .perf-param,
   .db-health-wrap,
-  .db-vec-bar i {
+  .db-vec-bar i,
+  .shadow-embed-wrap,
+  .shadow-progress-fill {
     transition: none;
   }
   .cfg-search-dialog,
