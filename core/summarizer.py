@@ -556,7 +556,12 @@ class MemorySummarizer:
             "不得出现对方的名字、住址、联系方式、私密事件细节，不得复述别人的原话，"
             "不得写只有本群或本人才知道的具体内容；没有值得记的就输出空字符串。\n"
             "22. 摘要尽量保留原文已证实且当前可用的具体名词，例如早餐吃了蛋糕或收到一条围巾，"
-            "方便以后按话题查找。此项仍遵循上一条对 self_experience 的脱敏要求。\n\n"
+            "方便以后按话题查找。此项仍遵循上一条对 self_experience 的脱敏要求。\n"
+            "23. emotional_polarity 与 unresolved_hurt 用于精准区分真实情感伤痕与日常打趣：\n"
+            "- emotional_polarity 只能取 positive（整体温暖/开心/亲近/打趣调侃）、neutral（平淡陈述）、"
+            "negative（真实低落/痛苦/冲突/委屈）或 mixed（喜忧参半，例如先有摩擦后已缓和）；\n"
+            "- unresolved_hurt 仅在本段对话存在尚未释怀的真实伤害、严肃冲突、明确越界或持续痛苦时填 true；\n"
+            "- 撒娇打趣、反话调侃（如「气死我了哈哈」「讨厌啦抱抱」）、互相安慰、已经道歉和好或日常吐槽一律填 false。\n\n"
             "输出前先在心里检查所有字段是否闭合、所有字符串是否使用双引号且已转义；"
             "请只输出一个 JSON 对象，不要 Markdown 代码围栏、不要解释、不要前后缀。格式：\n"
             "{\n"
@@ -574,6 +579,8 @@ class MemorySummarizer:
             '  "self_experience": "第一人称、脱敏、40-80 字的自身经历；没有就空字符串",\n'
             f"{participant_rule}\n"
             '  "sentiment": "positive|neutral|negative",\n'
+            '  "emotional_polarity": "positive|neutral|negative|mixed",\n'
+            '  "unresolved_hurt": false,\n'
             '  "importance": 0.7\n'
             "}\n\n"
             f"会话：{session_label}\n"
@@ -628,6 +635,27 @@ class MemorySummarizer:
                 return payload
         return None
 
+    @staticmethod
+    def _normalize_emotional_polarity(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        cleaned = clean_text(value, 24).lower()
+        if cleaned in {"positive", "neutral", "negative", "mixed"}:
+            return cleaned
+        return ""
+
+    @staticmethod
+    def _normalize_optional_bool(value: Any) -> bool | None:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            cleaned = clean_text(value, 16).lower()
+            if cleaned in {"true", "yes", "1"}:
+                return True
+            if cleaned in {"false", "no", "0"}:
+                return False
+        return None
+
     def _normalize_payload(self, payload: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
         payload = dict(payload or {})
         summary, summary_injection_sanitized = self._sanitize_generated_memory_text_with_flag(
@@ -660,8 +688,14 @@ class MemorySummarizer:
         assertions, assertion_warnings = self._normalize_assertions(payload.get("assertions"), rows)
         if not participants:
             participants = self._participants_from_rows(rows)
-        sentiment = clean_text(payload.get("sentiment") or "neutral", 20).lower()
-        if sentiment not in {"positive", "neutral", "negative"}:
+        emotional_polarity = self._normalize_emotional_polarity(payload.get("emotional_polarity"))
+        unresolved_hurt = self._normalize_optional_bool(payload.get("unresolved_hurt"))
+        raw_sentiment = clean_text(payload.get("sentiment"), 20).lower()
+        if raw_sentiment in {"positive", "neutral", "negative"}:
+            sentiment = raw_sentiment
+        elif emotional_polarity in {"positive", "neutral", "negative"}:
+            sentiment = emotional_polarity
+        else:
             sentiment = "neutral"
         try:
             importance = max(0.0, min(1.0, float(payload.get("importance", 0.5))))
@@ -782,6 +816,8 @@ class MemorySummarizer:
                 "assertions": assertions,
                 "participants": participants,
                 "sentiment": sentiment,
+                "emotional_polarity": emotional_polarity,
+                "unresolved_hurt": unresolved_hurt,
                 "importance": importance,
             }
         )
