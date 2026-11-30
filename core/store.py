@@ -61,6 +61,11 @@ from .models import (
     utc_now,
 )
 from .assertions import ASSERTION_MEMORY_TYPE
+from .memory_lifecycle import (
+    REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS,
+    REINFORCEMENT_HEAT_ZERO_EPSILON,
+    compute_decayed_reinforcement,
+)
 from .models import memory_embedding_text_hash
 from .memory_revision import (
     MemoryRevisionError, correction_owner, correction_scope, current_memory, digest, memory_ref, revised_memory,
@@ -3852,6 +3857,10 @@ class MemoryStore(SummaryBatchStore):
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_subject_person "
             "ON memories(subject_person_id, identity_assurance, visibility, lifecycle)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_active_reinforcement "
+            "ON memories(id) WHERE lifecycle != 'archived' AND reinforcement_score > 0"
         )
 
         marker = self._conn.execute(
@@ -17990,31 +17999,91 @@ class MemoryStore(SummaryBatchStore):
             self._conn.commit()
         return len(items)
 
-    async def mark_accessed(self, memory_ids: list[str]) -> None:
-        await asyncio.to_thread(self._mark_accessed_sync, memory_ids)
+    DEFAULT_ACCESS_REINFORCEMENT_STEP = 0.01
+    _COUNTER_BATCH_CHUNK_SIZE = 500
+    _HEAT_DECAY_LAST_AT_KEY = "reinforcement_heat_last_decayed_at"
+    _HEAT_DECAY_CURSOR_KEY = "reinforcement_heat_decay_cursor"
+    _HEAT_DECAY_CYCLE_START_KEY = "reinforcement_heat_decay_cycle_started_at"
 
-    def _mark_accessed_sync(self, memory_ids: list[str]) -> None:
-        ids = [memory_id for memory_id in memory_ids if memory_id]
-        if not ids:
-            return
-        now = utc_now()
-        placeholders = ",".join("?" for _ in ids)
-        with self._lock:
-            self._conn.execute(
-                f"""
-                UPDATE memories
-                SET access_count = access_count + 1,
-                    last_accessed_at = ?,
-                    reinforcement_score = min(1.0, reinforcement_score + 0.01)
-                WHERE id IN ({placeholders})
-                """,
-                [now] + ids,
+    @staticmethod
+    def _parse_utc_timestamp(value: Any) -> datetime | None:
+        text = clean_text(value, 96)
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    async def mark_accessed(
+        self,
+        memory_ids: list[str],
+        when: str = "",
+        *,
+        reinforcement_delta: float = DEFAULT_ACCESS_REINFORCEMENT_STEP,
+    ) -> int:
+        """Record active tool recall / deep read and increment reinforcement cleanly."""
+        return await asyncio.to_thread(
+            self._mark_accessed_sync,
+            memory_ids,
+            when,
+            reinforcement_delta=reinforcement_delta,
+        )
+
+    def _mark_accessed_sync(
+        self,
+        memory_ids: list[str],
+        when: str = "",
+        *,
+        reinforcement_delta: float = DEFAULT_ACCESS_REINFORCEMENT_STEP,
+    ) -> int:
+        ids = list(
+            dict.fromkeys(
+                clean_text(memory_id, 120)
+                for memory_id in (memory_ids or [])
+                if clean_text(memory_id, 120)
             )
-            self._conn.commit()
+        )
+        if not ids:
+            return 0
+        try:
+            delta = float(reinforcement_delta)
+        except (TypeError, ValueError):
+            delta = self.DEFAULT_ACCESS_REINFORCEMENT_STEP
+        if not math.isfinite(delta):
+            delta = self.DEFAULT_ACCESS_REINFORCEMENT_STEP
+        delta = max(0.0, min(1.0, delta))
+        timestamp = clean_text(when, 80) or utc_now()
+        updated = 0
+        with self._lock:
+            with self._transaction_sync():
+                for start in range(0, len(ids), self._COUNTER_BATCH_CHUNK_SIZE):
+                    chunk = ids[start : start + self._COUNTER_BATCH_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE memories
+                        SET access_count = access_count + 1,
+                            last_accessed_at = ?,
+                            reinforcement_score = min(1.0, reinforcement_score + ?)
+                        WHERE id IN ({placeholders})
+                        """,
+                        [timestamp, delta, *chunk],
+                    )
+                    updated += max(0, int(cur.rowcount or 0))
+        return updated
 
     async def mark_injected(self, memory_ids: list[str], when: str = "") -> int:
-        """Record only memories that reached the final injected context."""
+        """Record passive injection telemetry without inflating active recall reinforcement.
 
+        Updates only ``injection_count`` and ``last_injected_at`` for memories
+        that reached the final injected prompt context.  ``access_count``,
+        ``last_accessed_at``, and ``reinforcement_score`` remain reserved for
+        genuine active tool recalls / deep reads (``mark_accessed``).
+        """
         return await asyncio.to_thread(self._mark_injected_sync, memory_ids, when)
 
     def _mark_injected_sync(self, memory_ids: list[str], when: str = "") -> int:
@@ -18028,22 +18097,230 @@ class MemoryStore(SummaryBatchStore):
         if not ids:
             return 0
         timestamp = clean_text(when, 80) or utc_now()
-        placeholders = ",".join("?" for _ in ids)
+        updated = 0
         with self._lock:
-            cur = self._conn.execute(
-                f"""
-                UPDATE memories
-                SET injection_count = injection_count + 1,
-                    last_injected_at = ?,
-                    last_accessed_at = ?,
-                    access_count = access_count + 1,
-                    reinforcement_score = min(1.0, reinforcement_score + 0.025)
-                WHERE id IN ({placeholders})
-                """,
-                [timestamp, timestamp, *ids],
-            )
-            self._conn.commit()
-        return max(0, int(cur.rowcount or 0))
+            with self._transaction_sync():
+                for start in range(0, len(ids), self._COUNTER_BATCH_CHUNK_SIZE):
+                    chunk = ids[start : start + self._COUNTER_BATCH_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE memories
+                        SET injection_count = injection_count + 1,
+                            last_injected_at = ?
+                        WHERE id IN ({placeholders})
+                        """,
+                        [timestamp, *chunk],
+                    )
+                    updated += max(0, int(cur.rowcount or 0))
+        return updated
+
+    async def decay_reinforcement_heat(
+        self,
+        *,
+        half_life_days: float = REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS,
+        min_interval_hours: float = 24.0,
+        floor_zero_epsilon: float = REINFORCEMENT_HEAT_ZERO_EPSILON,
+        max_rows: int = 5000,
+        now: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Apply bounded, timestamp-guarded half-life decay to active reinforcement heat."""
+        return await self._run_recoverable_database_operation(
+            self._decay_reinforcement_heat_sync,
+            half_life_days=half_life_days,
+            min_interval_hours=min_interval_hours,
+            floor_zero_epsilon=floor_zero_epsilon,
+            max_rows=max_rows,
+            now=now,
+            force=force,
+        )
+
+    def _schema_meta_get_sync(self, key: str) -> str:
+        row = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key=?",
+            (key,),
+        ).fetchone()
+        return clean_text(row["value"], 160) if row is not None else ""
+
+    def _schema_meta_set_sync(self, key: str, value: str, now_iso: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO schema_metadata(key, value, updated_at)
+            VALUES(?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            """,
+            (key, value, now_iso),
+        )
+
+    def _decay_reinforcement_heat_sync(
+        self,
+        *,
+        half_life_days: float = REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS,
+        min_interval_hours: float = 24.0,
+        floor_zero_epsilon: float = REINFORCEMENT_HEAT_ZERO_EPSILON,
+        max_rows: int = 5000,
+        now: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            hl_days = float(half_life_days)
+        except (TypeError, ValueError):
+            hl_days = REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS
+        if not math.isfinite(hl_days) or hl_days < 1.0:
+            hl_days = REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS
+
+        try:
+            min_hours = float(min_interval_hours)
+        except (TypeError, ValueError):
+            min_hours = 24.0
+        if not math.isfinite(min_hours) or min_hours < 0.0:
+            min_hours = 24.0
+
+        try:
+            epsilon = float(floor_zero_epsilon)
+        except (TypeError, ValueError):
+            epsilon = REINFORCEMENT_HEAT_ZERO_EPSILON
+        if not math.isfinite(epsilon) or epsilon < 0.0:
+            epsilon = REINFORCEMENT_HEAT_ZERO_EPSILON
+        epsilon = min(0.1, epsilon)
+
+        try:
+            limit_rows = max(1, int(max_rows))
+        except (TypeError, ValueError):
+            limit_rows = 5000
+
+        current_dt = self._parse_utc_timestamp(now) or datetime.now(timezone.utc)
+        now_iso = current_dt.isoformat(timespec="seconds")
+
+        with self._lock:
+            with self._transaction_sync():
+                last_decayed_raw = self._schema_meta_get_sync(self._HEAT_DECAY_LAST_AT_KEY)
+                cursor_id = self._schema_meta_get_sync(self._HEAT_DECAY_CURSOR_KEY)
+                cycle_started_raw = self._schema_meta_get_sync(self._HEAT_DECAY_CYCLE_START_KEY)
+                last_decayed_dt = self._parse_utc_timestamp(last_decayed_raw)
+                cycle_started_dt = self._parse_utc_timestamp(cycle_started_raw)
+
+                if not cursor_id and last_decayed_dt is not None:
+                    elapsed_hours = (current_dt - last_decayed_dt).total_seconds() / 3600.0
+                    if elapsed_hours < 0.0:
+                        return {
+                            "ok": True,
+                            "skipped": "clock_skew",
+                            "scanned": 0,
+                            "updated": 0,
+                            "zeroed": 0,
+                            "truncated": False,
+                            "half_life_days": hl_days,
+                            "min_interval_hours": min_hours,
+                            "last_decayed_at": last_decayed_raw,
+                        }
+                    if not force and elapsed_hours < min_hours:
+                        return {
+                            "ok": True,
+                            "skipped": "interval_not_elapsed",
+                            "scanned": 0,
+                            "updated": 0,
+                            "zeroed": 0,
+                            "truncated": False,
+                            "half_life_days": hl_days,
+                            "min_interval_hours": min_hours,
+                            "last_decayed_at": last_decayed_raw,
+                        }
+
+                cycle_now_dt = cycle_started_dt if (cursor_id and cycle_started_dt is not None) else current_dt
+                cycle_now_iso = cycle_now_dt.isoformat(timespec="seconds")
+                cycle_elapsed_days: float | None = None
+                if last_decayed_dt is not None:
+                    cycle_elapsed_days = max(
+                        0.0,
+                        (cycle_now_dt - last_decayed_dt).total_seconds() / 86400.0,
+                    )
+
+                rows = self._conn.execute(
+                    """
+                    SELECT id, reinforcement_score, last_accessed_at, occurred_at, created_at
+                    FROM memories
+                    WHERE lifecycle != 'archived'
+                      AND reinforcement_score > 0
+                      AND id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (cursor_id, limit_rows + 1),
+                ).fetchall()
+                has_more = len(rows) > limit_rows
+                page = rows[:limit_rows]
+
+                updates: list[tuple[float, str]] = []
+                zeroed = 0
+                for row in page:
+                    row_id = clean_text(row["id"], 120)
+                    if not row_id:
+                        continue
+                    try:
+                        old_score = float(row["reinforcement_score"] or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(old_score) or old_score <= 0.0:
+                        continue
+                    ref_dt = (
+                        self._parse_utc_timestamp(row["last_accessed_at"])
+                        or self._parse_utc_timestamp(row["occurred_at"])
+                        or self._parse_utc_timestamp(row["created_at"])
+                    )
+                    if ref_dt is not None:
+                        idle_days = max(0.0, (cycle_now_dt - ref_dt).total_seconds() / 86400.0)
+                    else:
+                        idle_days = cycle_elapsed_days if cycle_elapsed_days is not None else hl_days
+
+                    # Freshly recalled memories stay warm until at least min_interval_hours idle.
+                    if not force and idle_days * 24.0 < min_hours:
+                        continue
+                    if cycle_elapsed_days is not None:
+                        effective_days = min(cycle_elapsed_days, idle_days)
+                    else:
+                        effective_days = min(hl_days * 2.0, idle_days)
+                    if effective_days <= 0.0:
+                        continue
+                    new_score = compute_decayed_reinforcement(
+                        old_score,
+                        elapsed_days=effective_days,
+                        half_life_days=hl_days,
+                        zero_epsilon=epsilon,
+                    )
+                    if abs(new_score - old_score) >= 1e-7 or (old_score > 0.0 and new_score == 0.0):
+                        updates.append((new_score, row_id))
+                        if new_score == 0.0:
+                            zeroed += 1
+
+                for start in range(0, len(updates), self._COUNTER_BATCH_CHUNK_SIZE):
+                    chunk = updates[start : start + self._COUNTER_BATCH_CHUNK_SIZE]
+                    self._conn.executemany(
+                        "UPDATE memories SET reinforcement_score = ? WHERE id = ?",
+                        chunk,
+                    )
+
+                if has_more and page:
+                    next_cursor = clean_text(page[-1]["id"], 120)
+                    self._schema_meta_set_sync(self._HEAT_DECAY_CURSOR_KEY, next_cursor, now_iso)
+                    self._schema_meta_set_sync(self._HEAT_DECAY_CYCLE_START_KEY, cycle_now_iso, now_iso)
+                else:
+                    self._schema_meta_set_sync(self._HEAT_DECAY_LAST_AT_KEY, cycle_now_iso, now_iso)
+                    self._schema_meta_set_sync(self._HEAT_DECAY_CURSOR_KEY, "", now_iso)
+                    self._schema_meta_set_sync(self._HEAT_DECAY_CYCLE_START_KEY, "", now_iso)
+
+        return {
+            "ok": True,
+            "skipped": "",
+            "scanned": len(page),
+            "updated": len(updates),
+            "zeroed": zeroed,
+            "truncated": has_more,
+            "half_life_days": hl_days,
+            "min_interval_hours": min_hours,
+            "decayed_at": cycle_now_iso,
+        }
 
     async def stats(self) -> dict[str, Any]:
         return await self._run_recoverable_database_operation(self._stats_sync)

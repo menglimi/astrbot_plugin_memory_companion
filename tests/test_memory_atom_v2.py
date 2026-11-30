@@ -620,9 +620,12 @@ class MemoryAtomV2Tests(unittest.TestCase):
             "2026-08-16T01:02:03+00:00",
         )
         self.assertEqual(1, updated)
-        self.assertEqual(1, store._get_memory_sync("current").injection_count)
-        self.assertAlmostEqual(0.025, store._get_memory_sync("current").reinforcement_score)
-        self.assertEqual("2026-08-16T01:02:03+00:00", store._get_memory_sync("current").last_injected_at)
+        current_after = store._get_memory_sync("current")
+        self.assertEqual(1, current_after.injection_count)
+        self.assertEqual("2026-08-16T01:02:03+00:00", current_after.last_injected_at)
+        self.assertEqual(0, current_after.access_count)
+        self.assertEqual("", current_after.last_accessed_at)
+        self.assertAlmostEqual(0.0, current_after.reinforcement_score)
         self.assertEqual(0, store._get_memory_sync("future").injection_count)
 
     def test_atom_backfill_is_not_repeated_after_schema_migration(self) -> None:
