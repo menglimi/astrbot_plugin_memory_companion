@@ -2461,6 +2461,25 @@ class MemoryStore(SummaryBatchStore):
             self._remove_legacy_redaction_tracking_triggers_sync()
             self._ensure_retrieval_revision_sync()
             self._ensure_vector_corpus_delta_sync()
+            try:
+                from .proactive_identity_repair import run_startup_auto_heal_sync
+
+                heal_report = run_startup_auto_heal_sync(self)
+                if not heal_report.get("skipped") and int(heal_report.get("affected_total") or 0) > 0:
+                    logger.info(
+                        "[MemoryCompanion] 启动自动无损修复主动消息身份完成: "
+                        "proactive=%s summaries=%s text_restored=%s kg_nodes=%s timeline=%s",
+                        heal_report.get("proactive_messages_rebound", 0),
+                        heal_report.get("summaries_repaired", 0),
+                        heal_report.get("summaries_text_restored", 0),
+                        heal_report.get("kg_nodes_repaired", 0),
+                        heal_report.get("timeline_presettled", 0),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] 启动自动无损修复主动消息身份失败（不影响正常启动）: %s",
+                    exc,
+                )
             self._ensure_source_query_indexes_sync()
             from .source_watches import initialize as initialize_life_source_watches
             initialize_life_source_watches(self._conn)
@@ -10955,6 +10974,7 @@ class MemoryStore(SummaryBatchStore):
         content: str,
         metadata: dict[str, Any] | None = None,
         occurred_at: str = "",
+        summarized_at: str = "",
     ) -> str:
         return await asyncio.to_thread(
             self._guard_operation_sync,
@@ -10967,6 +10987,7 @@ class MemoryStore(SummaryBatchStore):
             content,
             metadata or {},
             occurred_at,
+            summarized_at,
         )
 
     _TIMELINE_DISPLAY_BACKFILL_KEYS = (
@@ -11077,6 +11098,7 @@ class MemoryStore(SummaryBatchStore):
         content: str,
         metadata: dict[str, Any],
         occurred_at: str,
+        summarized_at: str = "",
     ) -> str:
         now = utc_now()
         content = redact_sensitive_text(clean_text(content, 4000))
@@ -11148,7 +11170,7 @@ class MemoryStore(SummaryBatchStore):
                         occurred_at, created_at, summarized_at,
                         retention_class, import_batch_id, source_sequence, bot_id
                     )
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?, '',?,?,?,?)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         row_id,
@@ -11163,6 +11185,7 @@ class MemoryStore(SummaryBatchStore):
                         dedupe_key,
                         occurred_at or now,
                         now,
+                        clean_text(summarized_at, 160),
                         clean_text(metadata.get("retention_class"), 40) or "normal",
                         clean_text(metadata.get("import_batch_id"), 120),
                         max(0, int(metadata.get("source_sequence") or 0)),
@@ -17916,7 +17939,12 @@ class MemoryStore(SummaryBatchStore):
         return await asyncio.to_thread(read)
 
     async def list_summary_backlog_sessions(self, *, limit: int = 5) -> list[dict[str, Any]]:
-        """Sessions whose raw timeline never became memory, oldest backlog first."""
+        """Sessions whose raw timeline never became memory, oldest backlog first.
+
+        Synthetic companion push/journal channels and non-conversational mirror
+        event types are excluded so the background backlog drain never attempts
+        to summarize standalone proactive/journal artifacts as chat sessions.
+        """
 
         def read():
             with self._read_conn_sync() as conn:
@@ -17929,6 +17957,16 @@ class MemoryStore(SummaryBatchStore):
                            MIN(COALESCE(NULLIF(occurred_at, ''), created_at)) AS oldest
                     FROM timeline
                     WHERE summarized_at=''
+                      AND scope IN ('private', 'group')
+                      AND lower(session_id) NOT LIKE 'private_companion:%'
+                      AND lower(session_id) NOT LIKE 'private_companion_v2:%'
+                      AND lower(session_id) NOT LIKE 'together_companion:%'
+                      AND lower(COALESCE(event_type, '')) NOT IN (
+                          'proactive_message',
+                          'persona_life',
+                          'qzone_action',
+                          'schedule_fragment'
+                      )
                       AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)
                     GROUP BY session_id
                     ORDER BY oldest
@@ -17939,6 +17977,83 @@ class MemoryStore(SummaryBatchStore):
                 return [dict(row) for row in rows]
 
         return await asyncio.to_thread(read)
+
+    async def resolve_identity_display_name(
+        self,
+        entity_kind: str,
+        entity_id: str,
+        *,
+        platform: str = "",
+    ) -> str:
+        """Resolve an unambiguous, non-placeholder display name from ``identities``."""
+        kind = clean_text(entity_kind, 40).lower()
+        eid = clean_text(entity_id, 120)
+        plat = clean_text(platform, 80)
+        if not kind or not eid:
+            return ""
+        invalid_names = {
+            "",
+            "unknown",
+            "none",
+            "null",
+            "n/a",
+            "用户",
+            "某用户",
+            "某人",
+            "未知",
+            "bot",
+            "self",
+        }
+
+        def read() -> str:
+            with self._read_conn_sync() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT display_name, platform, confidence, updated_at
+                    FROM identities
+                    WHERE entity_kind=? AND entity_id=? AND trim(display_name)!=''
+                    ORDER BY (CASE WHEN ? != '' AND lower(platform)=lower(?) THEN 1 ELSE 0 END) DESC,
+                             confidence DESC,
+                             updated_at DESC
+                    LIMIT 8
+                    """,
+                    (kind, eid, plat, plat),
+                ).fetchall()
+                for row in rows:
+                    candidate = clean_text(row["display_name"], 80)
+                    if not candidate or candidate == eid or candidate.casefold() in invalid_names:
+                        continue
+                    if "回应了你的消息" in candidate or "撤回了一条消息" in candidate:
+                        continue
+                    return candidate
+                return ""
+
+        return await asyncio.to_thread(read)
+
+    async def repair_synthetic_proactive_unknown_records(
+        self,
+        *,
+        action: str = "preview",
+        dry_run: bool | None = None,
+    ) -> dict[str, Any]:
+        """Preview, apply, or revert lossless repair of synthetic proactive/unknown memories."""
+        from .proactive_identity_repair import plan_or_apply_repair_sync, revert_repair_sync
+
+        mode = clean_text(action, 32).lower()
+        if not mode:
+            mode = "preview" if (dry_run is True or dry_run is None) else "apply"
+        elif dry_run is not None and mode != "revert":
+            mode = "preview" if dry_run else "apply"
+
+        if mode == "preview":
+            return await asyncio.to_thread(plan_or_apply_repair_sync, self, dry_run=True)
+        if mode == "apply":
+            return await asyncio.to_thread(
+                plan_or_apply_repair_sync, self, dry_run=False, mark_completed=True
+            )
+        if mode == "revert":
+            return await asyncio.to_thread(revert_repair_sync, self)
+        raise ValueError("action must be preview, apply, or revert")
 
     def _prune_retained_rows_sync(
         self,

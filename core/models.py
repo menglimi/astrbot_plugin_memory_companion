@@ -191,11 +191,13 @@ class SessionContext:
     @property
     def label(self) -> str:
         if self.scope == "group":
-            group = self.group_name or self.group_id or "unknown"
-            return f"群聊 {group} / 发言人 {self.user_name or self.user_id or 'unknown'}"
+            group = self.group_name or self.group_id or "当前群聊"
+            speaker = self.user_name or self.user_id
+            return f"群聊 {group} / 发言人 {speaker}" if speaker else f"群聊 {group}"
         if self.scope == "private":
-            return f"私聊 {self.user_name or self.user_id or 'unknown'}"
-        return self.session_id or "unknown"
+            partner = self.user_name or self.user_id
+            return f"私聊 {partner}" if partner else "当前私聊窗口"
+        return self.session_id or "未命名会话"
 
 
 @dataclass(slots=True)

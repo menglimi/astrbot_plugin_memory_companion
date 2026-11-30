@@ -214,6 +214,7 @@ UI_VIEW_ENDPOINTS = {
         "/conversation-import/rebind",
         "/conversation-import/rollback",
         "/maintenance/repair_livingmemory_content",
+        "/maintenance/repair-proactive-identity",
         "/maintenance/clear_all",
         "/import/livingmemory/preview",
         "/import/livingmemory/run",
@@ -261,6 +262,7 @@ UI_ENDPOINT_EXPOSURE = {
     "/maintenance/summary_admission": {"exposure": "advanced", "reason": "管理员通过受保护的维护入口暂停、限量试跑或恢复记忆整理"},
     "/maintenance/db_health": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看数据库体积、向量精度分布与索引体检状态"},
     "/maintenance/db_optimize": {"exposure": "visible", "reason": "管理员在维护与迁移面板执行一键数据库瘦身、旧向量精度转码与回收"},
+    "/maintenance/repair-proactive-identity": {"exposure": "visible", "reason": "管理员在维护与迁移面板预览、无损修复或回滚主动消息身份与 unknown 记忆"},
     "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
@@ -430,6 +432,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance",
         "/maintenance/repair_livingmemory_content",
         "/maintenance/repair_group_names",
+        "/maintenance/repair-proactive-identity",
         "/maintenance/release_summary_batch",
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
@@ -587,6 +590,7 @@ class PluginPageApi:
             ("/maintenance/audit/rollback", self.audit_rollback, ["POST"], "MemoryCompanion memory audit rollback"),
             ("/maintenance/repair_livingmemory_content", self.repair_livingmemory_content, ["POST"], "MemoryCompanion Page repair LivingMemory content"),
             ("/maintenance/repair_group_names", self.repair_group_names, ["POST"], "MemoryCompanion Page repair legacy stringified group names"),
+            ("/maintenance/repair-proactive-identity", self.repair_proactive_identity, ["POST"], "MemoryCompanion lossless proactive identity and unknown memory repair"),
             ("/maintenance/clear_all", self.clear_all, ["POST"], "MemoryCompanion Page clear all memory data"),
             ("/maintenance/clear_scope", self.clear_scope, ["POST"], "MemoryCompanion Page clear scoped memory data"),
             ("/maintenance/release_summary_batch", self.release_summary_batch, ["POST"], "MemoryCompanion Page release quarantined summary batch"),
@@ -4838,6 +4842,27 @@ class PluginPageApi:
         result = await store.repair_dirty_group_names(dry_run=False)
         if backup_file:
             result["backup_file"] = backup_file
+        return self._ok({"data": result})
+
+    async def repair_proactive_identity(self):
+        """Preview, apply, or revert lossless proactive identity & unknown-memory repair."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        raw_action = clean_text(payload.get("action"), 32).lower()
+        if not raw_action:
+            if "dry_run" in payload:
+                raw_action = "preview" if self._bool(payload.get("dry_run"), True) else "apply"
+            else:
+                raw_action = "preview"
+        if raw_action not in {"preview", "apply", "revert"}:
+            return self._err("action 必须为 preview（预览）、apply（无损修复）或 revert（回滚）", 400)
+        try:
+            result = await self.plugin.service.repair_synthetic_proactive_unknown_records(
+                action=raw_action,
+            )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
         return self._ok({"data": result})
 
     async def clear_all(self):

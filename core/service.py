@@ -2773,11 +2773,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     session_id = clean_text(item.get("session_id"), 200)
                     if not session_id:
                         continue
-                    ctx = SessionContext(
+                    ctx = await self._enrich_backlog_summary_context(
                         session_id=session_id,
                         scope=clean_text(item.get("scope"), 40),
                         bot_id=clean_text(item.get("bot_id"), 120),
                     )
+                    if ctx is None:
+                        continue
                     try:
                         memory_id = await self.maybe_summarize_session(ctx, allow_aged_backlog=True)
                         if memory_id:
@@ -2811,6 +2813,135 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             await asyncio.sleep(
                 max(60, self.config.int("memory_summary.auto_drain_interval_minutes", 10) * 60)
             )
+
+    @staticmethod
+    def _is_synthetic_non_chat_session(session_id: str, scope: str = "") -> bool:
+        sid = clean_text(session_id, 200).casefold()
+        sc = clean_text(scope, 40).lower()
+        if sid.startswith(("private_companion:", "private_companion_v2:", "together_companion:")):
+            return True
+        if sc and sc not in {"private", "group"}:
+            return True
+        return False
+
+    async def _enrich_backlog_summary_context(
+        self,
+        *,
+        session_id: str,
+        scope: str = "",
+        bot_id: str = "",
+    ) -> SessionContext | None:
+        """Build a fully populated SessionContext for background backlog summarization."""
+        sid = clean_text(session_id, 200)
+        if not sid or self._is_synthetic_non_chat_session(sid, scope):
+            return None
+        normalized = normalize_session_context_fields(session_id=sid, scope=scope)
+        resolved_scope = clean_text(normalized.get("scope"), 40).lower()
+        if resolved_scope not in {"private", "group"}:
+            return None
+        platform = clean_text(normalized.get("platform"), 80)
+        user_id = clean_text(normalized.get("user_id"), 120)
+        group_id = clean_text(normalized.get("group_id"), 120)
+        resolved_bot_id = clean_text(bot_id, 120)
+        if resolved_bot_id.casefold() in {"self", "bot", "bot_self", "unknown"}:
+            resolved_bot_id = ""
+        persona_id = ""
+        user_name = ""
+        group_name = ""
+
+        placeholders = {"", "self", "bot", "bot_self", "unknown", "none", "null"}
+        try:
+            window = await self.store.unsummarized_timeline_window(
+                session_id=sid,
+                scope=resolved_scope,
+                limit=12,
+                exclude_assigned=True,
+                bot_id=resolved_bot_id,
+            )
+            rows = list((window or {}).get("rows") or [])
+        except Exception:
+            rows = []
+
+        for row in reversed(rows):
+            if not isinstance(row, dict):
+                continue
+            meta = row.get("metadata")
+            if isinstance(meta, str):
+                meta = json_loads(meta, {})
+            if not isinstance(meta, dict):
+                meta = {}
+            if not platform:
+                cand_plat = clean_text(meta.get("platform"), 80)
+                if cand_plat and cand_plat.casefold() not in {"cron", "unknown", "private_companion", "private_companion_v2"}:
+                    platform = cand_plat
+            if not resolved_bot_id:
+                for key in ("bot_id", "owner_bot_id"):
+                    cand_bot = clean_text(meta.get(key), 120)
+                    if cand_bot and cand_bot.casefold() not in placeholders:
+                        resolved_bot_id = cand_bot
+                        break
+                if not resolved_bot_id:
+                    row_bot = clean_text(row.get("bot_id"), 120)
+                    if row_bot and row_bot.casefold() not in placeholders:
+                        resolved_bot_id = row_bot
+            if not persona_id:
+                cand_persona = clean_text(meta.get("persona_id"), 120)
+                if cand_persona and cand_persona.casefold() not in placeholders:
+                    persona_id = cand_persona
+            if resolved_scope == "private":
+                if not user_id:
+                    for cand in (
+                        meta.get("user_id"),
+                        meta.get("participant_user_id"),
+                        row.get("object_id"),
+                        row.get("subject_id"),
+                    ):
+                        cleaned = clean_text(cand, 120)
+                        if cleaned and cleaned.casefold() not in placeholders and cleaned != resolved_bot_id:
+                            user_id = cleaned
+                            break
+                if not user_name:
+                    cand_name = clean_text(meta.get("user_name") or meta.get("sender_name"), 80)
+                    if cand_name and cand_name.casefold() not in placeholders and cand_name != user_id:
+                        user_name = cand_name
+            else:
+                if not group_id:
+                    for cand in (meta.get("group_id"), meta.get("source_group_id")):
+                        cleaned = clean_text(cand, 120)
+                        if cleaned and cleaned.casefold() not in placeholders:
+                            group_id = cleaned
+                            break
+                if not group_name:
+                    cand_gname = clean_text(meta.get("group_name"), 80)
+                    if cand_gname and cand_gname.casefold() not in placeholders:
+                        group_name = cand_gname
+
+        if resolved_scope == "private" and user_id and not user_name:
+            try:
+                user_name = await self.store.resolve_identity_display_name(
+                    "user", user_id, platform=platform
+                )
+            except Exception:
+                user_name = ""
+        elif resolved_scope == "group" and group_id and not group_name:
+            try:
+                group_name = await self.store.resolve_identity_display_name(
+                    "group", group_id, platform=platform
+                )
+            except Exception:
+                group_name = ""
+
+        return SessionContext(
+            session_id=sid,
+            scope=resolved_scope,
+            platform=platform,
+            user_id=user_id,
+            group_id=group_id,
+            user_name=user_name,
+            group_name=group_name,
+            bot_id=resolved_bot_id,
+            persona_id=persona_id,
+        )
 
     async def _portrait_daily_dispatch_loop(self) -> None:
         """Run only in the configured daily window, never on a message path."""
@@ -3802,14 +3933,66 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
             if not timeline_content:
                 timeline_content = self._sanitize_visible_timeline_text(record.content)
+            rec_meta = dict(record.metadata) if isinstance(record.metadata, dict) else {}
+            placeholders = {"", "self", "bot", "bot_self", "unknown", "none", "null"}
+            owner_bot_id = clean_text(
+                record.owner_bot_id
+                or rec_meta.get("owner_bot_id")
+                or rec_meta.get("bot_id"),
+                120,
+            )
+            if owner_bot_id.casefold() in placeholders:
+                owner_bot_id = ""
+            persona_id = clean_text(rec_meta.get("persona_id"), 120)
+            if persona_id.casefold() in placeholders:
+                persona_id = ""
+            target_user_id = clean_text(
+                (record.object.id if record.object.kind == "user" else "")
+                or rec_meta.get("user_id"),
+                120,
+            )
+            if target_user_id.casefold() in placeholders:
+                target_user_id = ""
+            target_user_name = clean_text(
+                (record.object.name if record.object.kind == "user" else "")
+                or rec_meta.get("user_name"),
+                80,
+            )
+            if target_user_name.casefold() in placeholders:
+                target_user_name = ""
+            timeline_meta: dict[str, Any] = {
+                "memory_id": memory_id,
+                "source_plugin": record.source_plugin,
+            }
+            if record.platform:
+                timeline_meta["platform"] = clean_text(record.platform, 80)
+            if owner_bot_id:
+                timeline_meta["bot_id"] = owner_bot_id
+                timeline_meta["owner_bot_id"] = owner_bot_id
+            if persona_id:
+                timeline_meta["persona_id"] = persona_id
+            if target_user_id:
+                timeline_meta["user_id"] = target_user_id
+            if target_user_name:
+                timeline_meta["user_name"] = target_user_name
+            session_lower = clean_text(record.session_id, 200).casefold()
+            is_settled_external_mirror = (
+                clean_text(record.memory_type, 80).lower()
+                in {"proactive_message", "persona_life", "qzone_action", "schedule_fragment"}
+                or session_lower.startswith(
+                    ("private_companion:", "private_companion_v2:", "together_companion:")
+                )
+                or record.scope not in {"private", "group"}
+            )
             await self.store.add_timeline_event(
                 event_type=record.memory_type,
                 session_id=record.session_id,
                 scope=record.scope,
-                subject_id=record.subject.id or "self",
-                object_id=record.object.id,
+                subject_id=owner_bot_id or record.subject.id or "self",
+                object_id=target_user_id or record.object.id,
                 content=timeline_content or record.content,
-                metadata={"memory_id": memory_id, "source_plugin": record.source_plugin},
+                metadata=timeline_meta,
+                summarized_at=f"external:{memory_id}" if is_settled_external_mirror else "",
             )
         return memory_id
 
@@ -18819,3 +19002,32 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return False
         self._ensure_summary_recovery_dispatcher()
         return True
+
+    async def repair_synthetic_proactive_unknown_records(
+        self,
+        *,
+        action: str = "preview",
+        dry_run: bool | None = None,
+    ) -> dict[str, Any]:
+        """Preview, apply, or revert lossless repair of synthetic proactive/unknown memories."""
+        result = await self.store.repair_synthetic_proactive_unknown_records(
+            action=action,
+            dry_run=dry_run,
+        )
+        mode = clean_text(result.get("action") or action, 32).lower()
+        mutated = (
+            (mode == "apply" and int(result.get("repaired_total") or 0) > 0)
+            or (mode == "revert" and int(result.get("reverted_total") or 0) > 0)
+        )
+        if mutated:
+            self._invalidate_core_memory_prefix_cache()
+            inj_cache = getattr(self, "_injection_cache", None)
+            if isinstance(inj_cache, dict):
+                inj_cache.clear()
+            if mode == "apply":
+                repaired_ids = result.get("repaired_memory_ids") or []
+                for mem_id in repaired_ids[:200]:
+                    cleaned_id = clean_text(mem_id, 120)
+                    if cleaned_id:
+                        self._schedule_memory_embedding(cleaned_id, None)
+        return result
