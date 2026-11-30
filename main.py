@@ -15,6 +15,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from .core.bridge import MemoryCompanionBridge
 from .core.commands import MemoryCompanionCommandHandler
 from .core.companion_linkage import CompanionMemoryLinkage
+from .core.external_http_server import ExternalApiHttpServer
 from .core.models import json_dumps
 from .core.event_query import bind_event_tool_schema
 from .core.latency import (
@@ -112,6 +113,7 @@ class MemoryCompanionPlugin(Star):
                 ";".join(str(item) for item in self.bot_personal_capabilities.get("warnings", [])),
             )
         self.commands = MemoryCompanionCommandHandler(self.service, PLUGIN_VERSION)
+        self.external_http_server = ExternalApiHttpServer(self.service, plugin_name=PLUGIN_NAME)
         self.page_api = None
         # 生命周期标记：宿主注册的 web api 无法反注册，terminate 后仍可能路由到
         # 本实例；入口据此直接返回友好错误，而不是打到已关闭的 store 上 500。
@@ -216,6 +218,10 @@ class MemoryCompanionPlugin(Star):
                 logger.debug("[MemoryCompanion] companion linkage start failed: %s", exc)
             self.service.capture.start()
             self.service.schedule_startup_vector_warmup()
+            try:
+                await self.external_http_server.start()
+            except Exception as exc:  # pragma: no cover - 独立回环服务启动异常不阻断主插件
+                logger.warning("[MemoryCompanion] external loopback server start failed: %s", exc)
         except Exception:
             # 初始化失败只降级本插件：宿主 star_manager 外层是 except BaseException，
             # 这里不捕就会让整个插件加载失败，用户其它功能一起陪葬。
@@ -1035,6 +1041,19 @@ class MemoryCompanionPlugin(Star):
                     unregister()
             except Exception as exc:  # pragma: no cover - 宿主差异兜底
                 logger.warning("[MemoryCompanion] page api unregister failed: %s", exc)
+        ext_server = getattr(self, "external_http_server", None)
+        if ext_server is not None:
+            try:
+                await ext_server.stop()
+            except Exception as exc:  # pragma: no cover - 停止异常不阻断主关停
+                logger.warning("[MemoryCompanion] external loopback server stop failed: %s", exc)
+        try:
+            from .core.external_api import get_shared_external_api_store
+
+            ext_store = get_shared_external_api_store(self.service)
+            await ext_store.flush_pending(force=True)
+        except Exception as exc:  # pragma: no cover - 审计刷盘失败不阻断主关停
+            logger.warning("[MemoryCompanion] external api store flush failed: %s", exc)
         global _ACTIVE_BRIDGE
         linkage = getattr(self, "companion_linkage", None)
         if linkage is not None:

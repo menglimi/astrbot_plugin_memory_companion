@@ -6,6 +6,7 @@ import copy
 import json
 import hashlib
 import inspect
+import math
 import mimetypes
 import re
 import sqlite3
@@ -29,6 +30,19 @@ from .core.astrbot_compat import logger
 from .core.bridge import serialize_memory
 from .core.capability_probe import CAPABILITY_SNAPSHOT_FIELDS
 from .core.coordination_status import build_coordination_status, project_p6_status
+from .core.external_api import (
+    DEFAULT_MAX_RESULTS_CAP,
+    DEFAULT_WRITE_LIMIT_RPM,
+    ExternalApiStore,
+    dispatch_external_api_request,
+    format_external_api_base_url,
+    format_external_mcp_url,
+    format_external_openapi_url,
+    get_shared_external_api_store,
+    read_external_api_config,
+    read_plugin_version,
+    run_external_api_self_test,
+)
 from .core.identity import normalize_session_context_fields, parse_scope_from_session
 from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
@@ -223,6 +237,7 @@ UI_VIEW_ENDPOINTS = {
         "/acl/delete",
         "/acl/policy/delete",
         "/acl/batch",
+        "/maintenance/external-api-keys",
     ),
 }
 
@@ -309,6 +324,18 @@ UI_ENDPOINT_EXPOSURE = {
     # 不对应任何按钮，因此登记为 internal。
     "/ui/csrf": {"exposure": "internal", "reason": "写操作前由前端取 CSRF 令牌，用户不可见"},
     "/ui/confirm-nonce": {"exposure": "internal", "reason": "危险操作前由前端换取一次性确认 nonce，用户不可见"},
+    # 外部记忆 HTTP API 与本机 MCP 桥接：默认关闭，仅面向持合法 API Key 的外部客户端。
+    "/external/v1/health": {"exposure": "advanced", "reason": "外部记忆 API 健康与权限自检入口，默认关闭且要求合法 API Key 与回环校验"},
+    "/external/v1/scopes": {"exposure": "advanced", "reason": "外部记忆 API 可用人设、范围、用户与群组发现入口，严格按 API Key 白名单隔离"},
+    "/external/v1/recall": {"exposure": "advanced", "reason": "外部记忆 API 受限召回入口，按 API Key 作用域/人设/用户白名单隔离"},
+    "/external/v1/context": {"exposure": "advanced", "reason": "外部记忆 API 轮次启动上下文包入口，按字符预算汇总核心记忆、人物断言、未闭环与召回记忆"},
+    "/external/v1/timeline": {"exposure": "advanced", "reason": "外部记忆 API 原始对话时间线只读查询入口，强制脱敏与白名单隔离"},
+    "/external/v1/memory/get": {"exposure": "advanced", "reason": "外部记忆 API 单条记忆详情与原文证据入口，越权与不存在统一返回同态 404"},
+    "/external/v1/memory/update": {"exposure": "advanced", "reason": "外部记忆 API 受限记忆更正、未闭环完结与软归档入口，需 write 权限并强制同态 404 隔离"},
+    "/external/v1/people": {"exposure": "advanced", "reason": "外部记忆 API 人物档案与有效断言入口，查询前执行用户与人设白名单隔离"},
+    "/external/v1/core-memory": {"exposure": "advanced", "reason": "外部记忆 API 核心记忆块读取与受限写入入口，写操作需 write 权限并强制脱敏"},
+    "/external/v1/remember": {"exposure": "advanced", "reason": "外部记忆 API 幂等写入入口，需 write 权限、幂等键与敏感信息脱敏"},
+    "/external/v1/openapi.json": {"exposure": "advanced", "reason": "外部记忆 API OpenAPI 3.1 契约描述入口，要求合法 API Key"},
 }
 UI_DANGEROUS_ENDPOINTS = frozenset(
     {
@@ -397,6 +424,14 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/db_health",
         "/import/livingmemory/preview",
         "/persona-state",
+        "/external/v1/health",
+        "/external/v1/scopes",
+        "/external/v1/recall",
+        "/external/v1/context",
+        "/external/v1/timeline",
+        "/external/v1/memory/get",
+        "/external/v1/people",
+        "/external/v1/openapi.json",
         # 双方法路由：GET 只读状态，POST 才落盘，按请求方法分档。
         "/operations/preset",
         "/performance/tuning",
@@ -434,6 +469,10 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
         "/maintenance/db_optimize",
+        "/maintenance/external-api-keys",
+        "/external/v1/core-memory",
+        "/external/v1/remember",
+        "/external/v1/memory/update",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -477,6 +516,25 @@ UI_PROTECTED_CONFIG_KEYS = frozenset(
         "private_companion_bridge.enable_p5_b1_recall_gate",
         "private_companion_bridge.enable_p5_b1_bridge_gate",
         "maintenance.backup_before_import",
+        "external_api.enabled",
+        "external_api.listen_host",
+        "external_api.listen_port",
+        "external_api.allow_remote",
+    }
+)
+UI_EXTERNAL_API_ENDPOINTS = frozenset(
+    {
+        "/external/v1/health",
+        "/external/v1/scopes",
+        "/external/v1/recall",
+        "/external/v1/context",
+        "/external/v1/timeline",
+        "/external/v1/memory/get",
+        "/external/v1/memory/update",
+        "/external/v1/people",
+        "/external/v1/core-memory",
+        "/external/v1/remember",
+        "/external/v1/openapi.json",
     }
 )
 # 整个模块按安全模块处理：只允许改与鉴权无关的键。
@@ -595,6 +653,18 @@ class PluginPageApi:
             ("/maintenance/summary_admission", self.summary_admission, ["POST"], "MemoryCompanion Page control summary admission"),
             ("/maintenance/db_health", self.db_health, ["GET"], "MemoryCompanion Page database health snapshot"),
             ("/maintenance/db_optimize", self.db_optimize, ["POST"], "MemoryCompanion Page database shrink and optimize"),
+            ("/maintenance/external-api-keys", self.external_api_keys_manage, ["POST"], "MemoryCompanion external API keys and audit console"),
+            ("/external/v1/health", self.external_v1_health, ["GET"], "MemoryCompanion scoped external API health"),
+            ("/external/v1/scopes", self.external_v1_scopes, ["GET"], "MemoryCompanion scoped external API discovery"),
+            ("/external/v1/recall", self.external_v1_recall, ["POST"], "MemoryCompanion scoped external API recall"),
+            ("/external/v1/context", self.external_v1_context, ["POST"], "MemoryCompanion scoped external API turn-start context pack"),
+            ("/external/v1/timeline", self.external_v1_timeline, ["POST"], "MemoryCompanion scoped external API timeline"),
+            ("/external/v1/memory/get", self.external_v1_memory_get, ["POST"], "MemoryCompanion scoped external API memory detail"),
+            ("/external/v1/memory/update", self.external_v1_memory_update, ["POST"], "MemoryCompanion scoped external API memory update"),
+            ("/external/v1/people", self.external_v1_people, ["POST"], "MemoryCompanion scoped external API people profiles"),
+            ("/external/v1/core-memory", self.external_v1_core_memory, ["POST"], "MemoryCompanion scoped external API core memory blocks"),
+            ("/external/v1/remember", self.external_v1_remember, ["POST"], "MemoryCompanion scoped external API remember"),
+            ("/external/v1/openapi.json", self.external_v1_openapi, ["GET"], "MemoryCompanion scoped external API OpenAPI 3.1 spec"),
             ("/maintenance/release_summary_batches", self.release_summary_batches, ["POST"], "MemoryCompanion Page bulk release quarantined summary batches"),
             ("/import/livingmemory/preview", self.import_preview, ["GET"], "MemoryCompanion Page import preview"),
             ("/import/livingmemory/run", self.import_run, ["POST"], "MemoryCompanion Page import run"),
@@ -1043,8 +1113,13 @@ class PluginPageApi:
             policy = self._endpoint_policy(route, method)
             payload: dict[str, Any] = {}
             target = ""
-            mutating = method != "GET" and policy["policy"] in {"write", "dangerous"}
-            if mutating or policy["policy"] == "dangerous":
+            is_external_api = route in UI_EXTERNAL_API_ENDPOINTS
+            mutating = (
+                not is_external_api
+                and method != "GET"
+                and policy["policy"] in {"write", "dangerous"}
+            )
+            if mutating or (not is_external_api and policy["policy"] == "dangerous"):
                 try:
                     payload = await self._json()
                 except Exception:
@@ -1066,7 +1141,7 @@ class PluginPageApi:
                         route, method, policy["policy"], "admin_required", target
                     )
                     return rejected
-            if policy["policy"] == "dangerous":
+            if not is_external_api and policy["policy"] == "dangerous":
                 rejected = self._require_confirmation(route, payload)
                 if rejected is not None:
                     self._audit_page_access(
@@ -5080,6 +5155,32 @@ class PluginPageApi:
         response.status_code = status
         return response
 
+    @staticmethod
+    def _ext_err(
+        code: str,
+        message: str,
+        status: int = 500,
+        *,
+        extra: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ):
+        """Structured error envelope for /external/v1/* endpoints with optional HTTP headers."""
+        body: dict[str, Any] = {
+            "ok": False,
+            "success": False,
+            "code": code,
+            "error": {"code": code, "message": message},
+            "message": message,
+        }
+        if extra:
+            body.update(extra)
+        response = jsonify(body)
+        response.status_code = status
+        if headers and hasattr(response, "headers"):
+            for hdr_name, hdr_val in headers.items():
+                response.headers[hdr_name] = hdr_val
+        return response
+
     async def _json(self) -> dict[str, Any]:
         payload = await request.get_json(silent=True)
         return payload if isinstance(payload, dict) else {}
@@ -5514,6 +5615,283 @@ class PluginPageApi:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=local_tz())
         return parsed.timestamp()
+
+    # ---- 外部记忆 HTTP API 与本机 MCP 桥接 -------------------------------
+    def _external_api_store(self) -> ExternalApiStore:
+        store = self.plugin.service.store
+        cached = getattr(self, "_external_api_store_cache", None)
+        if cached is not None and cached[0] is store:
+            return cached[1]
+        manager = get_shared_external_api_store(self.plugin.service)
+        self._external_api_store_cache = (store, manager)
+        return manager
+
+    def _external_listener_snapshot(self, cfg: Any) -> dict[str, Any]:
+        ext_server = getattr(self.plugin, "external_http_server", None)
+        if ext_server is not None and callable(getattr(ext_server, "status_snapshot", None)):
+            try:
+                snap = ext_server.status_snapshot()
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                pass
+        return {
+            "listener_state": "running" if cfg.enabled else "disabled",
+            "listener_host": cfg.listen_host,
+            "listener_port": cfg.listen_port,
+            "listener_url": format_external_api_base_url(cfg.listen_host, cfg.listen_port),
+            "mcp_http_url": format_external_mcp_url(cfg.listen_host, cfg.listen_port),
+            "openapi_url": format_external_openapi_url(cfg.listen_host, cfg.listen_port),
+            "listener_error": "",
+            "enabled": cfg.enabled,
+            "allow_remote": cfg.allow_remote,
+        }
+
+    @staticmethod
+    def _request_remote_addr() -> str:
+        remote = clean_text(getattr(request, "remote_addr", ""), 120)
+        if remote:
+            return remote
+        environ = getattr(request, "environ", None)
+        if isinstance(environ, dict):
+            return clean_text(environ.get("REMOTE_ADDR"), 120)
+        return ""
+
+    def _request_headers_dict(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        raw_headers = getattr(request, "headers", None)
+        for name in (
+            "Authorization",
+            "X-API-Key",
+            "X-Memory-Api-Key",
+            "Idempotency-Key",
+        ):
+            val = self._request_header(name)
+            if val:
+                out[name] = val
+        for proxy_name in ("X-Forwarded-For", "X-Real-IP"):
+            vals: list[str] = []
+            if raw_headers is not None:
+                getlist = getattr(raw_headers, "getlist", None) or getattr(raw_headers, "getall", None)
+                if callable(getlist):
+                    try:
+                        vals = [str(v).strip() for v in getlist(proxy_name) if str(v or "").strip()]
+                    except Exception:
+                        vals = []
+                elif hasattr(raw_headers, "items"):
+                    target = proxy_name.lower()
+                    vals = [
+                        str(v).strip()
+                        for k, v in raw_headers.items()
+                        if str(k).lower() == target and str(v or "").strip()
+                    ]
+            if vals:
+                out[proxy_name] = ", ".join(vals)
+            else:
+                val = self._request_header(proxy_name)
+                if val:
+                    out[proxy_name] = val
+        return out
+
+    async def _dispatch_external(self, endpoint: str, method: str):
+        payload = {} if method.upper() == "GET" else await self._json()
+        res = await dispatch_external_api_request(
+            self.plugin.service,
+            self._external_api_store(),
+            endpoint=endpoint,
+            method=method,
+            payload=payload,
+            headers=self._request_headers_dict(),
+            remote_addr=self._request_remote_addr(),
+            plugin_name=PLUGIN_NAME,
+        )
+        response = jsonify(res.body)
+        response.status_code = res.status_code
+        if res.headers and hasattr(response, "headers"):
+            for hdr_name, hdr_val in res.headers.items():
+                response.headers[hdr_name] = hdr_val
+        return response
+
+    async def external_v1_health(self):
+        return await self._dispatch_external("/external/v1/health", "GET")
+
+    async def external_v1_scopes(self):
+        return await self._dispatch_external("/external/v1/scopes", "GET")
+
+    async def external_v1_recall(self):
+        return await self._dispatch_external("/external/v1/recall", "POST")
+
+    async def external_v1_context(self):
+        return await self._dispatch_external("/external/v1/context", "POST")
+
+    async def external_v1_timeline(self):
+        return await self._dispatch_external("/external/v1/timeline", "POST")
+
+    async def external_v1_memory_get(self):
+        return await self._dispatch_external("/external/v1/memory/get", "POST")
+
+    async def external_v1_memory_update(self):
+        return await self._dispatch_external("/external/v1/memory/update", "POST")
+
+    async def external_v1_people(self):
+        return await self._dispatch_external("/external/v1/people", "POST")
+
+    async def external_v1_core_memory(self):
+        return await self._dispatch_external("/external/v1/core-memory", "POST")
+
+    async def external_v1_remember(self):
+        return await self._dispatch_external("/external/v1/remember", "POST")
+
+    async def external_v1_openapi(self):
+        return await self._dispatch_external("/external/v1/openapi.json", "GET")
+
+    async def _reconcile_external_listener_if_available(self) -> dict[str, Any] | None:
+        ext_server = getattr(self.plugin, "external_http_server", None)
+        reconcile_fn = getattr(ext_server, "reconcile", None) if ext_server is not None else None
+        if callable(reconcile_fn):
+            try:
+                res = await reconcile_fn()
+                if isinstance(res, dict):
+                    return res
+            except Exception as exc:  # pragma: no cover - 同步异常不阻断面板查询
+                logger.warning("[MemoryCompanion] external loopback server reconcile failed: %s", exc)
+        return None
+
+    async def external_api_keys_manage(self):
+        """Admin + CSRF guarded bridge-safe POST endpoint for managing scoped external API keys."""
+        payload = await self._json()
+        action = clean_text(payload.get("action"), 30).lower() or "list"
+        cfg = read_external_api_config(getattr(self.plugin.service, "config", None))
+        api_store = self._external_api_store()
+        reconcile_result: dict[str, Any] | None = None
+        if action in {"reconcile", "list", "status", "self_test"}:
+            reconcile_result = await self._reconcile_external_listener_if_available()
+        listener = self._external_listener_snapshot(cfg)
+        endpoint_path = f"/api/plug/{PLUGIN_NAME}/page/external/v1"
+        endpoint_url = str(listener.get("listener_url") or format_external_api_base_url(cfg.listen_host, cfg.listen_port))
+        mcp_http_url = str(listener.get("mcp_http_url") or format_external_mcp_url(cfg.listen_host, cfg.listen_port))
+        openapi_url = str(listener.get("openapi_url") or format_external_openapi_url(cfg.listen_host, cfg.listen_port))
+        script_path = (Path(__file__).resolve().parent / "scripts" / "memory_mcp_server.py").as_posix()
+        plugin_version = read_plugin_version()
+
+        if action == "reconcile":
+            return self._ok(
+                {
+                    "action": str((reconcile_result or {}).get("action") or "unchanged"),
+                    "enabled": cfg.enabled,
+                    "listen_host": cfg.listen_host,
+                    "listen_port": cfg.listen_port,
+                    "allow_remote": cfg.allow_remote,
+                    "listener_state": listener["listener_state"],
+                    "listener_host": listener["listener_host"],
+                    "listener_port": listener["listener_port"],
+                    "listener_url": endpoint_url,
+                    "mcp_http_url": mcp_http_url,
+                    "openapi_url": openapi_url,
+                    "listener_error": listener["listener_error"],
+                }
+            )
+
+        if action in {"list", "status"}:
+            keys = await api_store.list_keys(include_revoked=True)
+            audit_limit = max(1, min(100, self._int(payload.get("audit_limit"), 30)))
+            audit_logs = await api_store.list_audit_logs(limit=audit_limit)
+            return self._ok(
+                {
+                    "enabled": cfg.enabled,
+                    "listen_host": cfg.listen_host,
+                    "listen_port": cfg.listen_port,
+                    "allow_remote": cfg.allow_remote,
+                    "listener_state": listener["listener_state"],
+                    "listener_host": listener["listener_host"],
+                    "listener_port": listener["listener_port"],
+                    "listener_url": endpoint_url,
+                    "mcp_http_url": mcp_http_url,
+                    "openapi_url": openapi_url,
+                    "listener_error": listener["listener_error"],
+                    "default_rate_limit_rpm": cfg.default_rate_limit_rpm,
+                    "default_write_limit_rpm": cfg.default_write_limit_rpm,
+                    "default_max_results_cap": DEFAULT_MAX_RESULTS_CAP,
+                    "audit_retention_days": cfg.audit_retention_days,
+                    "endpoint_url": endpoint_url,
+                    "endpoint_path": endpoint_path,
+                    "script_path": script_path,
+                    "plugin_version": plugin_version,
+                    "keys": keys,
+                    "audit_logs": audit_logs,
+                }
+            )
+
+        if action == "self_test":
+            report = await run_external_api_self_test(
+                self.plugin.service,
+                api_store,
+                cfg,
+                endpoint_path=endpoint_path,
+                listener_snapshot=listener,
+            )
+            return self._ok(
+                {
+                    **report,
+                    "mcp_http_url": mcp_http_url,
+                    "openapi_url": openapi_url,
+                    "script_path": script_path,
+                }
+            )
+
+        if action == "create":
+            scopes = payload.get("scopes")
+            if scopes is None:
+                scopes = ["read"]
+            rpm = self._int(payload.get("rate_limit_rpm"), cfg.default_rate_limit_rpm)
+            write_rpm = self._int(payload.get("write_limit_rpm"), cfg.default_write_limit_rpm or DEFAULT_WRITE_LIMIT_RPM)
+            cap = self._int(payload.get("max_results_cap"), DEFAULT_MAX_RESULTS_CAP)
+            try:
+                key_obj, plaintext = await api_store.create_key(
+                    name=clean_text(payload.get("name"), 80),
+                    scopes=scopes,
+                    allowed_personas=payload.get("allowed_personas"),
+                    allowed_scopes=payload.get("allowed_scopes"),
+                    allowed_user_ids=payload.get("allowed_user_ids"),
+                    rate_limit_rpm=rpm,
+                    write_limit_rpm=write_rpm,
+                    max_results_cap=cap,
+                    expires_in_days=payload.get("expires_in_days"),
+                )
+            except ValueError as exc:
+                return self._err("invalid_key_params", 400, extra={"message": str(exc)})
+            return self._ok(
+                {
+                    "key": key_obj.to_public_dict(),
+                    "plaintext_key": plaintext,
+                    "endpoint_url": endpoint_url,
+                    "endpoint_path": endpoint_path,
+                    "mcp_http_url": mcp_http_url,
+                    "openapi_url": openapi_url,
+                    "listener_state": listener["listener_state"],
+                    "listener_url": endpoint_url,
+                    "script_path": script_path,
+                    "plugin_version": plugin_version,
+                    "warning": "明文 API Key 仅此一次显示，数据库仅保存 SHA-256 哈希，关闭窗口后无法找回。",
+                }
+            )
+
+        if action == "revoke":
+            key_id = clean_text(payload.get("key_id") or payload.get("id"), 80)
+            if not key_id:
+                return self._err("missing_key_id", 400, extra={"message": "缺少 key_id"})
+            revoked = await api_store.revoke_key(key_id)
+            if not revoked:
+                return self._err("key_not_found", 404, extra={"message": "未找到该有效 API Key 或已被吊销"})
+            return self._ok({"revoked": True, "key_id": key_id})
+
+        if action == "audit":
+            limit = max(1, min(200, self._int(payload.get("limit"), 50)))
+            key_id = clean_text(payload.get("key_id"), 80)
+            items = await api_store.list_audit_logs(limit=limit, key_id=key_id)
+            return self._ok({"items": items, "count": len(items)})
+
+        return self._err("invalid_action", 400, extra={"message": f"不支持的操作: {action}"})
 
     @staticmethod
     def _acl_window_error(scope: str, window_id: str) -> str:
