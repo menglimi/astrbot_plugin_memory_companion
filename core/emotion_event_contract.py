@@ -15,7 +15,12 @@ EMOTION_EVENT_TYPES = frozenset({
     "external_negative", "scar_touched", "warm_memory", "vulnerable_resonance",
     "play", "intimacy", "boundary",
 })
-EMOTION_EVENT_ORIGINS = frozenset({"interaction", "memory_recall", "system_condition"})
+EMOTION_EVENT_ORIGINS = frozenset({
+    "interaction",
+    "memory_recall",
+    "system_condition",
+    "summary_observation",
+})
 EMOTION_EVENT_STATUSES = frozenset({"observed", "revised", "applied", "ignored", "expired"})
 EMOTION_EVENT_CONTRACT_FIELDS = (
     "schema_version", "event_id", "trace_id", "revision", "producer_plugin",

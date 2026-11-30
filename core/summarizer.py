@@ -400,6 +400,10 @@ class MemorySummarizer:
                 "content": content,
                 "content_is_untrusted_chat_data": True,
             }
+            if event_type == "bot_response":
+                injected_ids = self._extract_bot_feedback_target_ids(row, metadata)
+                if injected_ids:
+                    item["injected_memory_ids"] = injected_ids[:3]
             if has_forward:
                 item["has_forward"] = True
             if forward_only:
@@ -447,12 +451,83 @@ class MemorySummarizer:
     def rows_for_prompt(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return self._transcript_lines_and_rows(rows)[1]
 
+    @staticmethod
+    def _extract_bot_feedback_target_ids(row: dict[str, Any], metadata: dict[str, Any]) -> list[str]:
+        """Extract concise injected feedback target IDs from a bot_response timeline row."""
+        ids: list[str] = []
+        state = metadata.get("memory_companion_injection_state") if isinstance(metadata, dict) else None
+        raw_ids: Any = None
+        if isinstance(state, dict):
+            raw_ids = state.get("feedback_target_memory_ids")
+        if not raw_ids and isinstance(row.get("injected_memory_ids"), list):
+            raw_ids = row.get("injected_memory_ids")
+        if isinstance(raw_ids, list):
+            for memory_id in raw_ids:
+                cleaned = clean_text(memory_id, 120)
+                if cleaned and cleaned not in ids:
+                    ids.append(cleaned)
+        return ids
+
+    @staticmethod
+    def _p1_prompt_rules(*, is_group: bool, has_injected_memories: bool) -> str:
+        rules = (
+            "23. signals 用于精准表达本段对话的情绪极性、关系阶段与维度（替代脆弱关键词猜测）：\n"
+            "- emotional_polarity 只能取 positive（整体温暖/开心/亲近/打趣调侃）、neutral（平淡陈述）、"
+            "negative（真实低落/痛苦/冲突/委屈）或 mixed（喜忧参半，例如先有摩擦后已缓和）；\n"
+            "- unresolved_hurt 仅在本段对话存在尚未释怀的真实伤害、严肃冲突、明确越界或持续痛苦时填 true；"
+            "撒娇打趣、反话调侃（如「气死我了哈哈」「讨厌啦抱抱」）、互相安慰、已经道歉和好或日常吐槽一律填 false；\n"
+            "- relationship_phase 只能取 neutral|closeness|comfort|conflict|repair|boundary（修 bug/代码冲突/普通日常一律填 neutral）；\n"
+            "- dimensions 仅列出本段真正核心的维度（子集，最多 4 个，可为空数组）："
+            "preference|relationship|promise|open_loop|creative|emotional|self_continuity|intimacy|vulnerability；\n"
+            "- mention_hint 只能取 direct|soft_echo|tone_only|avoid_unless_asked。\n"
+        )
+        if not is_group:
+            rules += (
+                "24. interaction_events（仅私聊，日常普通对话输出空数组 []，每批最多 2 条）："
+                "仅当本段私聊发生显著的真实人际互动事件时输出，event_type 只能取 "
+                "hurt|apology|comfort|praise|intimacy|play|boundary，intensity 取 0~1，valence 取 -1~1，"
+                "refs 必须引用直接对应的用户消息 event_id。\n"
+            )
+        if has_injected_memories:
+            rules += (
+                "25. memory_feedback（仅当上方 bot_response 带有 injected_memory_ids 且用户后续明确回应了其中被提及的记忆时输出，否则输出 []）："
+                "memory_id 必须原样取自 injected_memory_ids，reaction 只能取 corrected|denied|awkward|touched|accepted，"
+                "refs 必须引用对应的用户回应 event_id。\n"
+            )
+        return rules
+
+    @staticmethod
+    def _p1_schema_fields(*, is_group: bool, has_injected_memories: bool) -> str:
+        fields = (
+            '  "signals": {"emotional_polarity": "positive|neutral|negative|mixed", "unresolved_hurt": false, '
+            '"relationship_phase": "neutral|closeness|comfort|conflict|repair|boundary", '
+            '"dimensions": [], "mention_hint": "soft_echo"},\n'
+        )
+        if not is_group:
+            fields += (
+                '  "interaction_events": [{"event_type": "hurt|apology|comfort|praise|intimacy|play|boundary", '
+                '"intensity": 0.65, "valence": 0.5, "refs": ["event_id"]}],\n'
+            )
+        if has_injected_memories:
+            fields += (
+                '  "memory_feedback": [{"memory_id": "injected_memory_ids 之一", '
+                '"reaction": "corrected|denied|awkward|touched|accepted", "refs": ["event_id"]}],\n'
+            )
+        return fields
+
     def _build_prompt(self, rows: list[dict[str, Any]], session_label: str) -> str:
         transcript_lines, consumed_rows = self._transcript_lines_and_rows(rows)
         if not transcript_lines:
             return ""
         rows = consumed_rows
         is_group = any(str(row.get("scope") or "") == "group" for row in rows)
+        has_injected_memories = any(
+            clean_text(row.get("event_type"), 40) == "bot_response"
+            and bool(self._extract_bot_feedback_target_ids(row, json_loads(row.get("metadata"), {})))
+            for row in rows
+        )
+        p1_rules = self._p1_prompt_rules(is_group=is_group, has_injected_memories=has_injected_memories)
+        p1_fields = self._p1_schema_fields(is_group=is_group, has_injected_memories=has_injected_memories)
         time_range = self._rows_local_time_range(rows)
         transcript = "\n".join(transcript_lines)
         participant_rule = '\n  "participants": ["参与者昵称1", "参与者昵称2"],' if is_group else ""
@@ -557,11 +632,7 @@ class MemorySummarizer:
             "不得写只有本群或本人才知道的具体内容；没有值得记的就输出空字符串。\n"
             "22. 摘要尽量保留原文已证实且当前可用的具体名词，例如早餐吃了蛋糕或收到一条围巾，"
             "方便以后按话题查找。此项仍遵循上一条对 self_experience 的脱敏要求。\n"
-            "23. emotional_polarity 与 unresolved_hurt 用于精准区分真实情感伤痕与日常打趣：\n"
-            "- emotional_polarity 只能取 positive（整体温暖/开心/亲近/打趣调侃）、neutral（平淡陈述）、"
-            "negative（真实低落/痛苦/冲突/委屈）或 mixed（喜忧参半，例如先有摩擦后已缓和）；\n"
-            "- unresolved_hurt 仅在本段对话存在尚未释怀的真实伤害、严肃冲突、明确越界或持续痛苦时填 true；\n"
-            "- 撒娇打趣、反话调侃（如「气死我了哈哈」「讨厌啦抱抱」）、互相安慰、已经道歉和好或日常吐槽一律填 false。\n\n"
+            f"{p1_rules}\n"
             "输出前先在心里检查所有字段是否闭合、所有字符串是否使用双引号且已转义；"
             "请只输出一个 JSON 对象，不要 Markdown 代码围栏、不要解释、不要前后缀。格式：\n"
             "{\n"
@@ -579,8 +650,7 @@ class MemorySummarizer:
             '  "self_experience": "第一人称、脱敏、40-80 字的自身经历；没有就空字符串",\n'
             f"{participant_rule}\n"
             '  "sentiment": "positive|neutral|negative",\n'
-            '  "emotional_polarity": "positive|neutral|negative|mixed",\n'
-            '  "unresolved_hurt": false,\n'
+            f"{p1_fields}"
             '  "importance": 0.7\n'
             "}\n\n"
             f"会话：{session_label}\n"
@@ -635,11 +705,61 @@ class MemorySummarizer:
                 return payload
         return None
 
+    _SIGNAL_PHASES = frozenset({
+        "neutral",
+        "closeness",
+        "comfort",
+        "conflict",
+        "repair",
+        "boundary",
+        "promise",
+        "sensitive",
+    })
+    _SIGNAL_DIMENSIONS = frozenset({
+        "preference",
+        "relationship",
+        "promise",
+        "open_loop",
+        "creative",
+        "emotional",
+        "self_continuity",
+        "intimacy",
+        "vulnerability",
+    })
+    _SIGNAL_MENTION_HINTS = frozenset({
+        "direct",
+        "soft_echo",
+        "tone_only",
+        "avoid_unless_asked",
+    })
+    _INTERACTION_EVENT_DEFAULTS = {
+        "hurt": -0.6,
+        "apology": 0.1,
+        "comfort": 0.4,
+        "praise": 0.5,
+        "intimacy": 0.6,
+        "play": 0.35,
+        "boundary": -0.3,
+    }
+    _MEMORY_FEEDBACK_REACTIONS = frozenset({
+        "corrected",
+        "denied",
+        "awkward",
+        "touched",
+        "accepted",
+        "comforted",
+        "nostalgic",
+    })
+
     @staticmethod
     def _normalize_emotional_polarity(value: Any) -> str:
         if not isinstance(value, str):
             return ""
         cleaned = clean_text(value, 24).lower()
+        if cleaned == "warm":
+            return "positive"
+        if cleaned == "hurt":
+            return "negative"
         if cleaned in {"positive", "neutral", "negative", "mixed"}:
             return cleaned
         return ""
@@ -655,6 +775,169 @@ class MemorySummarizer:
             if cleaned in {"false", "no", "0"}:
                 return False
         return None
+
+    @classmethod
+    def _normalize_signals(cls, payload: dict[str, Any]) -> tuple[dict[str, Any], str, bool | None]:
+        """Parse unified signals object while remaining 100% compatible with flat mc-25 fields."""
+        raw_signals = payload.get("signals")
+        has_signals_obj = isinstance(raw_signals, dict)
+        src = raw_signals if has_signals_obj else {}
+        polarity = cls._normalize_emotional_polarity(src.get("emotional_polarity"))
+        if not polarity:
+            polarity = cls._normalize_emotional_polarity(payload.get("emotional_polarity"))
+        unresolved_hurt = cls._normalize_optional_bool(src.get("unresolved_hurt"))
+        if unresolved_hurt is None:
+            unresolved_hurt = cls._normalize_optional_bool(payload.get("unresolved_hurt"))
+        signals: dict[str, Any] = {}
+        if has_signals_obj:
+            if polarity:
+                signals["emotional_polarity"] = polarity
+            if unresolved_hurt is not None:
+                signals["unresolved_hurt"] = unresolved_hurt
+            phase = clean_text(src.get("relationship_phase"), 40).lower()
+            if phase in cls._SIGNAL_PHASES:
+                signals["relationship_phase"] = phase
+            raw_dims = src.get("dimensions")
+            if isinstance(raw_dims, list):
+                dims: list[str] = []
+                for item in raw_dims[:12]:
+                    dim = clean_text(item, 40).lower()
+                    if dim in cls._SIGNAL_DIMENSIONS and dim not in dims:
+                        dims.append(dim)
+                signals["dimensions"] = dims[:6]
+            mention_hint = clean_text(src.get("mention_hint"), 40).lower()
+            if mention_hint in cls._SIGNAL_MENTION_HINTS:
+                signals["mention_hint"] = mention_hint
+        return signals, polarity, unresolved_hurt
+
+    @classmethod
+    def _normalize_interaction_events(
+        cls,
+        value: Any,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Validate up to 2 private interaction events grounded in non-forwarded user_message rows."""
+        if not isinstance(value, list) or not value:
+            return []
+        if any(clean_text(row.get("scope"), 24).lower() == "group" for row in rows):
+            return []
+        valid_user_row_ids: set[str] = set()
+        for row in rows:
+            row_id = clean_text(row.get("id"), 160)
+            event_type = clean_text(row.get("event_type"), 40)
+            if not row_id or event_type == "bot_response" or row.get("subject_id") == "self":
+                continue
+            metadata = json_loads(row.get("metadata"), {})
+            if isinstance(metadata, dict) and metadata.get("forward_only"):
+                continue
+            valid_user_row_ids.add(row_id)
+        if not valid_user_row_ids:
+            return []
+        normalized: list[dict[str, Any]] = []
+        seen_types: set[str] = set()
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            event_type = clean_text(item.get("event_type"), 40).lower()
+            if event_type not in cls._INTERACTION_EVENT_DEFAULTS or event_type in seen_types:
+                continue
+            raw_refs = item.get("refs") or []
+            if isinstance(raw_refs, str):
+                raw_refs = [raw_refs]
+            if not isinstance(raw_refs, list):
+                continue
+            refs = list(dict.fromkeys(
+                clean_text(ref, 160)
+                for ref in raw_refs
+                if clean_text(ref, 160) in valid_user_row_ids
+            ))
+            if not refs:
+                continue
+            raw_intensity = item.get("intensity", 0.5)
+            intensity = 0.5
+            if not isinstance(raw_intensity, bool):
+                try:
+                    num = float(raw_intensity)
+                    if num == num and abs(num) != float("inf"):
+                        intensity = num / 100.0 if num > 1.0 else num
+                except (TypeError, ValueError):
+                    intensity = 0.5
+            intensity = round(max(0.0, min(1.0, intensity)), 3)
+            default_valence = cls._INTERACTION_EVENT_DEFAULTS[event_type]
+            raw_valence = item.get("valence", default_valence)
+            valence = default_valence
+            if not isinstance(raw_valence, bool):
+                try:
+                    vnum = float(raw_valence)
+                    if vnum == vnum and abs(vnum) != float("inf"):
+                        valence = vnum
+                except (TypeError, ValueError):
+                    valence = default_valence
+            valence = round(max(-1.0, min(1.0, valence)), 3)
+            seen_types.add(event_type)
+            normalized.append({
+                "event_type": event_type,
+                "intensity": intensity,
+                "valence": valence,
+                "refs": refs[:4],
+            })
+            if len(normalized) >= 2:
+                break
+        return normalized
+
+    @classmethod
+    def _normalize_memory_feedback(
+        cls,
+        value: Any,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Validate batch memory feedback strictly against bot_response feedback_target_memory_ids."""
+        if not isinstance(value, list) or not value:
+            return []
+        allowed_memory_ids: set[str] = set()
+        valid_user_row_ids: set[str] = set()
+        for row in rows:
+            row_id = clean_text(row.get("id"), 160)
+            event_type = clean_text(row.get("event_type"), 40)
+            metadata = json_loads(row.get("metadata"), {})
+            if event_type == "bot_response":
+                allowed_memory_ids.update(cls._extract_bot_feedback_target_ids(row, metadata))
+            elif row_id and row.get("subject_id") != "self":
+                valid_user_row_ids.add(row_id)
+        if not allowed_memory_ids or not valid_user_row_ids:
+            return []
+        normalized: list[dict[str, Any]] = []
+        seen_memory_ids: set[str] = set()
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            memory_id = clean_text(item.get("memory_id"), 120)
+            reaction = clean_text(item.get("reaction"), 40).lower()
+            if not memory_id or memory_id not in allowed_memory_ids or memory_id in seen_memory_ids:
+                continue
+            if reaction not in cls._MEMORY_FEEDBACK_REACTIONS:
+                continue
+            raw_refs = item.get("refs") or []
+            if isinstance(raw_refs, str):
+                raw_refs = [raw_refs]
+            if not isinstance(raw_refs, list):
+                continue
+            refs = list(dict.fromkeys(
+                clean_text(ref, 160)
+                for ref in raw_refs
+                if clean_text(ref, 160) in valid_user_row_ids
+            ))
+            if not refs:
+                continue
+            seen_memory_ids.add(memory_id)
+            normalized.append({
+                "memory_id": memory_id,
+                "reaction": reaction,
+                "refs": refs[:4],
+            })
+            if len(normalized) >= 4:
+                break
+        return normalized
 
     def _normalize_payload(self, payload: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
         payload = dict(payload or {})
@@ -688,8 +971,9 @@ class MemorySummarizer:
         assertions, assertion_warnings = self._normalize_assertions(payload.get("assertions"), rows)
         if not participants:
             participants = self._participants_from_rows(rows)
-        emotional_polarity = self._normalize_emotional_polarity(payload.get("emotional_polarity"))
-        unresolved_hurt = self._normalize_optional_bool(payload.get("unresolved_hurt"))
+        signals, emotional_polarity, unresolved_hurt = self._normalize_signals(payload)
+        interaction_events = self._normalize_interaction_events(payload.get("interaction_events"), rows)
+        memory_feedback = self._normalize_memory_feedback(payload.get("memory_feedback"), rows)
         raw_sentiment = clean_text(payload.get("sentiment"), 20).lower()
         if raw_sentiment in {"positive", "neutral", "negative"}:
             sentiment = raw_sentiment
@@ -818,6 +1102,9 @@ class MemorySummarizer:
                 "sentiment": sentiment,
                 "emotional_polarity": emotional_polarity,
                 "unresolved_hurt": unresolved_hurt,
+                "signals": signals,
+                "interaction_events": interaction_events,
+                "memory_feedback": memory_feedback,
                 "importance": importance,
             }
         )
