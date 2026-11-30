@@ -15741,6 +15741,7 @@ class MemoryStore(SummaryBatchStore):
         importance: Any | None = None,
         confidence: Any | None = None,
         visibility: str | None = None,
+        sayability: str | None = None,
         lifecycle: str | None = None,
         review_status: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -15769,6 +15770,7 @@ class MemoryStore(SummaryBatchStore):
             salience,
             durability,
             sensitivity,
+            sayability,
         )
 
     def _update_memory_payload_sync(
@@ -15789,6 +15791,7 @@ class MemoryStore(SummaryBatchStore):
         salience: Any | None,
         durability: str | None,
         sensitivity: str | None,
+        sayability: str | None = None,
     ) -> bool:
         memory_id = clean_text(memory_id, 120)
         with self._lock:
@@ -15806,6 +15809,11 @@ class MemoryStore(SummaryBatchStore):
                     4000,
                 )
                 next_visibility = clean_text(visibility if visibility is not None else row["visibility"], 40) or row["visibility"]
+                raw_sayability = clean_text(
+                    sayability if sayability is not None else row["sayability"],
+                    40,
+                ).lower()
+                next_sayability = raw_sayability if raw_sayability in {"direct", "indirect"} else (clean_text(row["sayability"], 40) or "indirect")
                 next_lifecycle = clean_text(lifecycle if lifecycle is not None else row["lifecycle"], 40) or row["lifecycle"]
                 next_review_status = clean_text(
                     review_status if review_status is not None else row["review_status"],
@@ -15899,6 +15907,7 @@ class MemoryStore(SummaryBatchStore):
                         importance=?,
                         confidence=?,
                         visibility=?,
+                        sayability=?,
                         lifecycle=?,
                         validity_status=?,
                         valid_from=?,
@@ -15920,6 +15929,7 @@ class MemoryStore(SummaryBatchStore):
                         next_importance,
                         next_confidence,
                         next_visibility,
+                        next_sayability,
                         next_lifecycle,
                         next_validity,
                         next_valid_from,

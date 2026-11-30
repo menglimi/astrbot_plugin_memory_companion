@@ -164,6 +164,7 @@ class RerankCircuitBreaker:
 
 class RetrievalEngine:
     DEFAULT_MATERIALIZE_LIMIT = 2000
+    MAX_BLOCKED_INDEX_PER_RULE = 5000
     # Recall sources that were selected because of the query itself. The
     # importance-priority and current-window scans are session state, not query
     # evidence, so they stay out of IDF statistics and route agreement.
@@ -316,6 +317,7 @@ class RetrievalEngine:
         self.bm25_k1 = max(0.0, min(8.0, float(bm25_k1 if bm25_k1 is not None else 1.2)))
         self.bm25_b = max(0.0, min(1.0, float(bm25_b if bm25_b is not None else 0.75)))
         self._rank_path_info: dict[str, Any] = {}
+        self.last_blocked_index: dict[str, list[dict[str, str]]] = {}
         # haystack 缓存：同一 (memory.id, updated_at) 在一次召回内会被
         # _term_document_stats/_score/MMR features 多次重建，按键复用可省去
         # 重复的字段拼接与 lower()。以锁保护以便在线程池中安全访问。
@@ -480,36 +482,34 @@ class RetrievalEngine:
             explicit_person_link = self.policy.explicit_person_link_matches(memory, ctx)
             # One question, one answer: cross-platform candidates survive only
             # when the platform difference is backed by explicit identity
-            # evidence (see VisibilityPolicy.platform_identity_allows). The
-            # removed ``linked_private_user`` clause instead asked is_visible(),
-            # which returns True for every shareable row regardless of platform;
-            # the removed bare ``same_session`` test compared only a string the
-            # host adapter copies, so it could not distinguish a renamed adapter
-            # from a different one. Both let a foreign platform through.
-            if not self.policy.platform_identity_allows(memory, ctx):
-                blocked.append(
-                    {
-                        "id": memory_id,
-                        "reason": "other_platform",
-                        "content": "",
-                        "stage": "visibility",
-                        "rule_code": "other_platform",
-                    }
-                )
-                continue
-            owner_visible, owner_reason = self.policy._bot_owner_visible(memory, ctx)
-            if not owner_visible and not explicit_person_link:
-                reason_text = clean_text(owner_reason or "other_bot_owner", 180)
-                blocked.append(
-                    {
-                        "id": memory_id,
-                        "reason": reason_text,
-                        "content": "",
-                        "stage": "visibility",
-                        "rule_code": self._blocked_rule_code(reason_text),
-                    }
-                )
-                continue
+            # evidence (see VisibilityPolicy.platform_identity_allows). Admin
+            # full-library diagnostics bypass platform and bot-owner gates here
+            # just as VisibilityPolicy.is_visible() does.
+            if not bool(getattr(self.policy, "admin_read_all", False)):
+                if not self.policy.platform_identity_allows(memory, ctx):
+                    blocked.append(
+                        {
+                            "id": memory_id,
+                            "reason": "other_platform",
+                            "content": "",
+                            "stage": "visibility",
+                            "rule_code": "other_platform",
+                        }
+                    )
+                    continue
+                owner_visible, owner_reason = self.policy._bot_owner_visible(memory, ctx)
+                if not owner_visible and not explicit_person_link:
+                    reason_text = clean_text(owner_reason or "other_bot_owner", 180)
+                    blocked.append(
+                        {
+                            "id": memory_id,
+                            "reason": reason_text,
+                            "content": "",
+                            "stage": "visibility",
+                            "rule_code": self._blocked_rule_code(reason_text),
+                        }
+                    )
+                    continue
             visibility_reason, blocked_reason = self._search_visibility_reason(
                 memory, ctx, acl_state, include_core_memory=include_core_memory,
             )
@@ -563,8 +563,10 @@ class RetrievalEngine:
             query, ctx, selected, time_intent=time_intent
         )
         blocked.extend(mutable_blocked)
+        self._append_blocked_index_items(mutable_blocked, default_stage="scoring")
         selected, source_blocked = self._collapse_redundant_source_results(selected)
         blocked.extend(source_blocked)
+        self._append_blocked_index_items(source_blocked, default_stage="scoring")
         return selected, blocked
 
     async def search_by_slots(
@@ -697,8 +699,10 @@ class RetrievalEngine:
             query, ctx, selected, slot_map, time_intent=time_intent
         )
         blocked.extend(mutable_blocked)
+        self._append_blocked_index_items(mutable_blocked, default_stage="scoring")
         selected, source_blocked, slot_map = self._collapse_redundant_source_slots(selected, slot_map)
         blocked.extend(source_blocked)
+        self._append_blocked_index_items(source_blocked, default_stage="scoring")
         selected_ids = {item.memory.id for item in selected}
         slot_capped: list[dict[str, Any]] = []
         for slot in sorted(slot_limits):
@@ -713,18 +717,77 @@ class RetrievalEngine:
                     continue
                 if not selectable_for_slot(candidate, slot):
                     continue
-                slot_capped.append({
-                    "id": candidate.memory.id,
-                    "reason": f"slot_capped:{slot}",
-                    "slot": slot,
-                    "score": round(float(candidate.score), 4),
-                    "content": "",
-                })
+                cap_code = f"slot_capped:{slot}"
+                self._record_blocked_index_entry(
+                    self.last_blocked_index,
+                    cap_code,
+                    candidate.memory.id,
+                    reason=f"slot_capped:{slot};score={round(float(candidate.score), 4)}",
+                    stage="budget",
+                )
+                if omitted < 3:
+                    slot_capped.append({
+                        "id": candidate.memory.id,
+                        "reason": cap_code,
+                        "rule_code": cap_code,
+                        "stage": "budget",
+                        "slot": slot,
+                        "score": round(float(candidate.score), 4),
+                        "content": clean_text(candidate.memory.content, 200),
+                        "scope": clean_text(candidate.memory.scope, 40),
+                        "memory_type": clean_text(candidate.memory.memory_type, 80),
+                        "occurred_at": clean_text(candidate.memory.occurred_at or candidate.memory.created_at, 80),
+                    })
                 omitted += 1
-                if omitted >= 3:
-                    break
         blocked = slot_capped + blocked
         return selected, blocked, {slot: items for slot, items in slot_map.items() if items}
+
+    def _record_blocked_index_entry(
+        self,
+        index: dict[str, list[dict[str, str]]],
+        code: str,
+        memory_id: str,
+        *,
+        reason: str = "",
+        stage: str = "prefilter",
+    ) -> None:
+        rule = clean_text(code, 180)
+        mid = clean_text(memory_id, 120)
+        if not rule or not mid:
+            return
+        bucket = index.setdefault(rule, [])
+        if len(bucket) >= self.MAX_BLOCKED_INDEX_PER_RULE:
+            return
+        bucket.append(
+            {
+                "id": mid,
+                "reason": clean_text(reason or rule, 280),
+                "stage": clean_text(stage, 40) or "prefilter",
+            }
+        )
+
+    def _append_blocked_index_items(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        default_stage: str = "scoring",
+    ) -> None:
+        for item in items or ():
+            if not isinstance(item, dict):
+                continue
+            mid = clean_text(item.get("id"), 120)
+            if not mid:
+                continue
+            reason = clean_text(item.get("reason"), 280)
+            code = clean_text(item.get("rule_code"), 180) or self._blocked_rule_code(reason)
+            stage = clean_text(item.get("stage"), 40) or default_stage
+            self._record_blocked_index_entry(
+                self.last_blocked_index,
+                code,
+                mid,
+                reason=reason or code,
+                stage=stage,
+            )
 
     def start_latency_budget(self) -> None:
         """Begin one recall so optional model calls can be dropped once it is spent."""
@@ -2035,9 +2098,11 @@ class RetrievalEngine:
         )
         searchable: list[tuple[MemoryRecord, str, LifecycleScore]] = []
         prefiltered: dict[str, int] = {}
+        blocked_index: dict[str, list[dict[str, str]]] = {}
         time_filtered = 0
         now_utc = datetime.now(timezone.utc)
         for memory in candidates:
+            memory_id = clean_text(memory.id, 120)
             memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
             visibility_reason, prefilter_reason = self._search_visibility_reason(
                 memory, ctx, acl_state
@@ -2052,10 +2117,24 @@ class RetrievalEngine:
                 if not lifecycle.eligible:
                     key = clean_text(lifecycle.reason or "lifecycle_ineligible", 180)
                     prefiltered[key] = prefiltered.get(key, 0) + 1
+                    self._record_blocked_index_entry(
+                        blocked_index,
+                        key,
+                        memory_id,
+                        reason=key,
+                        stage=self._prefilter_rule_stage(key),
+                    )
                     continue
                 if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
                     reason = "profile_intent_not_requested"
                     prefiltered[reason] = prefiltered.get(reason, 0) + 1
+                    self._record_blocked_index_entry(
+                        blocked_index,
+                        reason,
+                        memory_id,
+                        reason=reason,
+                        stage=self._prefilter_rule_stage(reason),
+                    )
                     continue
                 if (
                     time_intent is not None
@@ -2063,11 +2142,25 @@ class RetrievalEngine:
                     and not self._memory_overlaps_time_window(memory, time_intent)
                 ):
                     time_filtered += 1
+                    self._record_blocked_index_entry(
+                        blocked_index,
+                        "time_window_filtered",
+                        memory_id,
+                        reason=f"time_window_filtered;range={time_intent.display_range if time_intent else ''}",
+                        stage="prefilter",
+                    )
                     continue
                 searchable.append((memory, visibility_reason, lifecycle))
             else:
                 key = clean_text(prefilter_reason or "not_visible", 180)
                 prefiltered[key] = prefiltered.get(key, 0) + 1
+                self._record_blocked_index_entry(
+                    blocked_index,
+                    key,
+                    memory_id,
+                    reason=key,
+                    stage=self._prefilter_rule_stage(key),
+                )
         profile = self._query_profile(query, expanded_terms)
         if emotion_mood:
             # 情绪只影响排序权重，不改变候选集与可见性判定。
@@ -2158,14 +2251,21 @@ class RetrievalEngine:
                 lifecycle=lifecycle,
             )
             if score <= 0:
+                rule_code = self._blocked_rule_code(reason)
+                item_stage = (
+                    "lifecycle"
+                    if rule_code.startswith(("validity=", "sensitivity=", "owner_bot_", "persona_", "lifecycle_"))
+                    else "scoring"
+                )
+                self._record_blocked_index_entry(
+                    blocked_index,
+                    rule_code,
+                    memory_id,
+                    reason=reason,
+                    stage=item_stage,
+                )
                 if len(blocked) < 40:
-                    rule_code = self._blocked_rule_code(reason)
                     kw_hits, kw_total = self._parse_keyword_hit_counts(reason)
-                    item_stage = (
-                        "lifecycle"
-                        if rule_code.startswith(("validity=", "sensitivity=", "owner_bot_", "persona_", "lifecycle_"))
-                        else "scoring"
-                    )
                     entry: dict[str, Any] = {
                         "id": memory.id,
                         "reason": reason,
@@ -2192,6 +2292,7 @@ class RetrievalEngine:
                 )
             )
         results.sort(key=lambda item: item.score, reverse=True)
+        self.last_blocked_index = blocked_index
         return results, blocked, {
             "candidate_count": len(candidates),
             "searchable_count": len(searchable),

@@ -1941,6 +1941,364 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   padding: 6px 8px 2px;
 }
 
+/* ============================================================
+   显微镜：排除桶懒加载下钻 & 一键修复闭环
+   ============================================================ */
+.block-bd-drill {
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  transition: border-color var(--ease), background-color var(--ease);
+}
+
+.block-bd-drill.is-inline-more {
+  margin-top: 8px;
+  background: var(--surface-2);
+}
+
+.block-bd-drill:hover {
+  border-color: var(--border-strong);
+}
+
+.block-bd-drill[open] {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--surface) 92%, var(--accent-soft));
+}
+
+.block-bd-drill-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  user-select: none;
+}
+
+.block-bd-drill-summary::-webkit-details-marker {
+  display: none;
+}
+
+.block-bd-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.block-bd-cue {
+  font-size: 11px;
+  color: var(--accent-2);
+  font-weight: 560;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.block-bd-drill[open] > .block-bd-drill-summary .block-bd-cue {
+  color: var(--text-2);
+}
+
+.block-bd-drill-body {
+  border-top: 1px dashed var(--border);
+  padding: 9px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.block-bd-drill-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.block-bd-drill-hint {
+  font-size: 11px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.micro-drill-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.micro-drill-filter {
+  flex: 1 1 180px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-family: inherit;
+  transition: border-color var(--ease), background-color var(--ease);
+}
+
+.micro-drill-filter:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.micro-drill-counter {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.micro-drill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 440px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.micro-drill-placeholder {
+  font-size: 11.5px;
+  color: var(--text-3);
+  padding: 10px 8px;
+  text-align: center;
+  line-height: 1.55;
+}
+
+.micro-drill-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  transition: border-color var(--ease), background-color var(--ease);
+}
+
+.micro-drill-item:hover {
+  border-color: var(--border-strong);
+}
+
+.micro-drill-item.is-remediated {
+  border-color: color-mix(in srgb, var(--ok) 48%, var(--border));
+  background: color-mix(in srgb, var(--surface-2) 88%, var(--ok));
+}
+
+.micro-drill-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.micro-drill-item-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.52;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.micro-drill-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.micro-drill-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.micro-drill-item-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed color-mix(in srgb, var(--ok) 40%, var(--border));
+}
+
+.micro-rem-done-text {
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--ok);
+}
+
+.micro-drill-footer {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+.block-open-btn.is-compact {
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.micro-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 540;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--ease), background-color var(--ease), color var(--ease);
+}
+
+.micro-act-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
+
+.micro-act-btn.is-primary {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  color: var(--accent-2);
+  font-weight: 600;
+}
+
+.micro-act-btn.is-primary:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--surface);
+}
+
+.micro-act-btn.is-ghost {
+  background: transparent;
+  color: var(--text-2);
+}
+
+.micro-act-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.micro-act-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.micro-focus-banner,
+.micro-rem-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.micro-focus-banner.is-ok,
+.micro-rem-banner {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  background: color-mix(in srgb, var(--surface) 92%, var(--ok));
+}
+
+.micro-focus-banner.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--border));
+  background: color-mix(in srgb, var(--surface) 92%, var(--warn));
+}
+
+.micro-focus-main,
+.micro-rem-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.micro-focus-main strong,
+.micro-rem-banner-main strong {
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--text);
+}
+
+.micro-focus-main span,
+.micro-rem-banner-main span {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.micro-focus-actions,
+.micro-rem-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.micro-drawer-rem-card {
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.micro-drawer-rem-status {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.micro-drawer-rem-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.micro-rem-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border-radius: var(--r-xs);
+  border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border));
+  background: color-mix(in srgb, var(--surface) 90%, var(--ok));
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.micro-rem-feedback-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 html[data-ui-mode="cinema"] .micro-console-card,
 html[data-ui-mode="cinema"] .micro-prompt-box textarea,
 html[data-ui-mode="cinema"] .micro-example-chip,
@@ -1963,8 +2321,24 @@ html[data-ui-mode="cinema"] .block-detail-excerpt,
 html[data-ui-mode="cinema"] .block-detail-hint,
 html[data-ui-mode="cinema"] .block-open-btn,
 html[data-ui-mode="cinema"] .block-bd-chip,
-html[data-ui-mode="cinema"] .block-bd-item {
+html[data-ui-mode="cinema"] .block-bd-item,
+html[data-ui-mode="cinema"] .block-bd-drill,
+html[data-ui-mode="cinema"] .micro-drill-filter,
+html[data-ui-mode="cinema"] .micro-drill-item,
+html[data-ui-mode="cinema"] .micro-act-btn,
+html[data-ui-mode="cinema"] .micro-focus-banner,
+html[data-ui-mode="cinema"] .micro-rem-banner,
+html[data-ui-mode="cinema"] .micro-rem-feedback {
   border-radius: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .block-bd-drill,
+  .micro-drill-filter,
+  .micro-drill-item,
+  .micro-act-btn {
+    transition: none;
+  }
 }
 
 @media (max-width: 640px) {
@@ -2049,6 +2423,23 @@ html[data-ui-mode="cinema"] .block-bd-item {
   .micro-results-card,
   .micro-blocked-card {
     min-height: 240px;
+  }
+  .micro-drill-filter {
+    flex: 1 1 100%;
+    min-height: 36px;
+  }
+  .micro-drill-item-top {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .micro-act-btn,
+  .block-open-btn.is-compact {
+    min-height: 34px;
+    padding: 4px 12px;
+  }
+  .micro-focus-banner,
+  .micro-rem-banner {
+    padding: 10px 12px;
   }
 }
 
