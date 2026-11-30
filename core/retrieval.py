@@ -3340,6 +3340,16 @@ class RetrievalEngine:
             return f"acl_denied:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
         return ""
 
+    @staticmethod
+    def _is_acl_overridable_visibility_reason(memory: MemoryRecord, default_reason: str) -> bool:
+        if default_reason in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+            return True
+        # When both private users carry explicit_linked person bindings pointing
+        # to different people, VisibilityPolicy.is_visible() short-circuits with
+        # "other_person" before reaching "other_private_pair". Explicit ACL
+        # rules between their windows must still apply to private_pair rows.
+        return default_reason == "other_person" and memory.visibility == "private_pair"
+
     def _acl_visibility_reason(
         self,
         memory: MemoryRecord,
@@ -3347,7 +3357,7 @@ class RetrievalEngine:
         default_reason: str,
         acl_state: dict[str, object],
     ) -> str:
-        if default_reason not in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+        if not self._is_acl_overridable_visibility_reason(memory, default_reason):
             return ""
         owner = self._memory_owner(memory)
         reader = self._reader_window(ctx)
@@ -3363,6 +3373,8 @@ class RetrievalEngine:
         allow_pairs = acl_state.get("allow", set())
         if pair in allow_pairs:
             return f"acl_allowed:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
+        if default_reason == "other_person":
+            return ""
         policies = acl_state.get("policies", {})
         owner_policy = self._acl_policy_for(policies, owner)
         reader_policy = self._acl_policy_for(policies, reader)
@@ -3379,7 +3391,7 @@ class RetrievalEngine:
         default_reason: str,
         acl_state: dict[str, object],
     ) -> str:
-        if default_reason not in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+        if not self._is_acl_overridable_visibility_reason(memory, default_reason):
             return ""
         owner = self._memory_owner(memory)
         reader = self._reader_window(ctx)
