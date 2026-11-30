@@ -310,6 +310,64 @@ class ResetCommandFilterAndWindowIsolationTests(unittest.IsolatedAsyncioTestCase
         )
         self.assertFalse(event_looks_like_command(ev_text_wake, "今天天气怎么样"))
 
+    async def test_slash_wake_message_still_reaches_capture(self) -> None:
+        service = self.make_service(with_capture_runtime=True)
+        await service.initialize_database()
+        session_id = "qq:FriendMessage:u100"
+        observer = SimpleNamespace(handler_full_name="memory.observe")
+        command = SimpleNamespace(handler_full_name="astrbot.help")
+        ordinary = _FakeEvent(
+            message_id="wake-question",
+            message_str="今天天气怎么样",
+            raw_components=[Plain("/ 今天天气怎么样")],
+            extras={"activated_handlers": [observer], "handlers_parsed_params": {}},
+        )
+        help_event = _FakeEvent(
+            message_id="actual-command",
+            message_str="help",
+            raw_components=[Plain("/help")],
+            extras={
+                "activated_handlers": [observer, command],
+                "handlers_parsed_params": {"astrbot.help": {}},
+            },
+        )
+
+        self.assertFalse(event_looks_like_command(ordinary, ordinary.message_str))
+        self.assertTrue(event_looks_like_command(help_event, help_event.message_str))
+        await service.handle_group_message(ordinary)
+        await service.handle_group_message(help_event)
+
+        receipt = await service.capture.incoming(ordinary)
+        self.assertEqual("committed", receipt["status"])
+        self.assertIsNone(await service.capture.incoming(help_event))
+        rows = await service.store.recent_timeline(limit=10, scope="private", session_id=session_id)
+        self.assertEqual(["wake-question"], [row["message_id"] for row in rows])
+
+    async def test_same_second_capture_is_ordered_by_observation_time(self) -> None:
+        service = self.make_service(with_capture_runtime=True)
+        await service.initialize_database()
+        session_id = "qq:FriendMessage:u100"
+        second = datetime.now(timezone.utc).replace(microsecond=0)
+        reset_at = second.replace(microsecond=500_000)
+        for message_id, usec in (("before-reset", 200_000), ("after-reset", 800_000)):
+            event = _FakeEvent(
+                message_id=message_id,
+                message_str=f"{message_id} 的消息",
+                raw_components=[Plain(f"{message_id} 的消息")],
+            )
+            event.message_obj.timestamp = second.timestamp()
+            event._memory_companion_capture_observed_at = second.replace(microsecond=usec).isoformat()
+            receipt = await service.capture.incoming(event)
+            self.assertEqual("committed", receipt["status"])
+
+        service.mark_window_reset(session_id, reset_at=reset_at)
+        rows = await service.store.recent_timeline(limit=10, scope="private", session_id=session_id)
+        self.assertEqual(2, len(rows))
+        self.assertEqual(
+            ["after-reset"],
+            [row["message_id"] for row in service._filter_rows_after_window_reset(session_id, rows)],
+        )
+
     async def test_stripped_slash_commands_never_enter_timeline_or_summaries(self) -> None:
         service = self.make_service(with_capture_runtime=True)
         await service.initialize_database()

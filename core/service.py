@@ -23,6 +23,7 @@ from .astrbot_compat import (
     append_temp_text,
     clean_private_companion_history_text,
     detect_private_companion_request,
+    event_capture_observed_at,
     is_static_begin_dialog_context_item,
     logger,
     remove_marked_text,
@@ -1546,6 +1547,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
     async def handle_llm_request(self, event: Any, req: Any) -> None:
+        event_capture_observed_at(event)
         # Clear per-turn retrieval telemetry so skipped or cancelled turns do
         # not inherit the previous turn's _last_retrieval_path_info.
         self._last_retrieval_path_info = None
@@ -1797,6 +1799,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         包含：稳定事实抽取、时间线写入、关系边记录、画像捕获等。
         所有异常在此被捕获并记录日志，不会传播到请求路径。
         """
+        observed_at = event_capture_observed_at(event)
         try:
             # 身份双写（user+group）合并单事务，随采集链一并移入后台，不阻塞请求关键路径。
             await self.note_identity(ctx)
@@ -1888,6 +1891,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         ctx.message_text, reply_chain
                     ),
                     metadata=event_metadata,
+                    occurred_at=observed_at,
                 )
             if not memory_id:
                 return  # The original source was suppressed; no derived capture.
@@ -2068,6 +2072,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         落库前统一用 message_id + 3 秒同文本去重（_timeline_already_has_message），
         因此私聊不会被「观察入口」和 on_llm_request 采集链各写一条。
         """
+        observed_at = event_capture_observed_at(event)
         self._ensure_lifecycle_maintenance_dispatcher()
         self._ensure_wal_checkpoint_loop()
         self._ensure_acl_projection_reconcile_loop()
@@ -2084,10 +2089,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if not self._scope_feature_enabled(ctx, "capture"):
             return
-        parsed_forwards = await self._extract_event_forwards(event)
         own_text = clean_text(ctx.message_text, 2000)
         if event_looks_like_command(event, own_text):
             return
+        parsed_forwards = await self._extract_event_forwards(event)
         if not own_text and parsed_forwards is None:
             return
         if ctx.bot_id and ctx.user_id and ctx.bot_id == ctx.user_id:
@@ -2143,6 +2148,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             object_id=ctx.current_target_id,
             content=self._timeline_content_with_reply_chain(ctx.message_text, reply_chain),
             metadata=event_metadata,
+            occurred_at=observed_at,
         )
         if not captured_id:
             return
@@ -2799,6 +2805,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return {"ok": True, "code": code, "processed": len(results), "results": results}
 
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
+        response_at = datetime.now(timezone.utc).isoformat()
         if getattr(event, "_memory_capture_receipt", None) is not None:
             return  # Outgoing originals are supplied only by the delivery owner.
         if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
@@ -2837,6 +2844,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             subject_id=self._bot_subject_id(ctx),
             object_id=ctx.current_target_id,
             content=text,
+            occurred_at=response_at,
             metadata={
                 "memory_id": memory_id,
                 "message_id": clean_text(ctx.message_id, 120),
@@ -2994,10 +3002,31 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             occurred_at = self._parse_utc_datetime(
                 clean_text(row.get("occurred_at") or row.get("created_at"), 80)
             )
-            if occurred_at is None or occurred_at <= reset_at:
-                continue
-            filtered.append(row)
+            if occurred_at is not None and self._timeline_row_after_reset(row, occurred_at, reset_at):
+                filtered.append(row)
         return filtered
+
+    def _timeline_row_after_reset(
+        self, row: dict[str, Any], occurred_at: datetime, reset_at: datetime
+    ) -> bool:
+        if occurred_at > reset_at:
+            return True
+        reset_second = reset_at.replace(microsecond=0)
+        if occurred_at != reset_second:
+            return False
+        # Adapters can report message time only to the second. For a live
+        # capture in that same second, use the observation taken before I/O.
+        metadata = row.get("metadata")
+        if isinstance(metadata, str):
+            metadata = json_loads(metadata, {})
+        if not isinstance(metadata, dict) or metadata.get("capture_profile") != "memory.source-capture.v1":
+            return False
+        observed_at = self._parse_utc_datetime(metadata.get("observed_at"))
+        return bool(
+            observed_at is not None
+            and observed_at > reset_at
+            and observed_at.replace(microsecond=0) == reset_second
+        )
 
     async def _timeline_already_has_message(
         self,
@@ -14312,10 +14341,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
                 if occurred_at is None or occurred_at < cutoff:
                     continue
-                if current_reset_at is not None and occurred_at <= current_reset_at:
-                    continue
                 source_reset_at = self.get_window_reset_at(clean_text(row.get("session_id"), 200))
-                if source_reset_at is not None and occurred_at <= source_reset_at:
+                reset_at = max(
+                    (boundary for boundary in (current_reset_at, source_reset_at) if boundary is not None),
+                    default=None,
+                )
+                if reset_at is not None and not self._timeline_row_after_reset(row, occurred_at, reset_at):
                     continue
                 visible = self._sanitize_visible_timeline_text(row.get("content"))
                 snippet = self._recent_fact_direct_text(visible)
@@ -14382,7 +14413,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             if occurred_at is None or occurred_at < cutoff:
                 continue
-            if reset_at is not None and occurred_at <= reset_at:
+            if reset_at is not None and not self._timeline_row_after_reset(row, occurred_at, reset_at):
                 continue
             text = self._recent_fact_direct_text(self._sanitize_visible_timeline_text(row.get("content")))
             if not text:

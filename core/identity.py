@@ -403,28 +403,30 @@ def looks_like_command(text: str) -> bool:
     return False
 
 
-def event_indicates_context_reset(event: Any) -> bool:
-    """Return True when the host event carries AstrBot's completed context-reset marker."""
-    if event is None:
-        return False
+def _command_event_extra(event: Any, key: str) -> Any:
     getter = getattr(event, "get_extra", None)
     if callable(getter):
         try:
-            if getter(_HOST_CONTEXT_RESET_EXTRA_KEY, False) is True:
-                return True
+            value = getter(key, None)
         except TypeError:
             try:
-                if getter(_HOST_CONTEXT_RESET_EXTRA_KEY) is True:
-                    return True
+                value = getter(key)
             except Exception:
-                pass
+                value = None
         except Exception:
-            pass
+            value = None
+        if value is not None:
+            return value
     for attr in ("extra", "_extras"):
         mapping = getattr(event, attr, None)
-        if isinstance(mapping, Mapping) and mapping.get(_HOST_CONTEXT_RESET_EXTRA_KEY) is True:
-            return True
-    return False
+        if isinstance(mapping, Mapping) and key in mapping:
+            return mapping[key]
+    return None
+
+
+def event_indicates_context_reset(event: Any) -> bool:
+    """Return True after AstrBot marks a context reset as completed."""
+    return _command_event_extra(event, _HOST_CONTEXT_RESET_EXTRA_KEY) is True
 
 
 def _plain_text_from_components(parts: Any) -> str:
@@ -504,13 +506,17 @@ def extract_raw_event_message_texts(event: Any) -> tuple[str, ...]:
 
 def event_looks_like_command(event: Any, text: str = "") -> bool:
     """Return True if ``text`` or the unstripped raw payload on ``event`` is a command."""
-    if text and looks_like_command(text):
-        return True
-    if event is None:
-        return False
     if event_indicates_context_reset(event):
         return True
-    for candidate in extract_raw_event_message_texts(event):
-        if has_command_prefix(candidate):
+    parsed = _command_event_extra(event, "handlers_parsed_params")
+    handlers = _command_event_extra(event, "activated_handlers")
+    if isinstance(parsed, Mapping) and isinstance(handlers, (list, tuple)):
+        # The waking stage has already matched commands and stripped any wake
+        # prefix. A leading slash in the original text alone is not a command.
+        if any(getattr(handler, "handler_full_name", None) in parsed for handler in handlers):
             return True
-    return False
+        normalized = getattr(event, "message_str", None)
+        return looks_like_command(normalized if isinstance(normalized, str) else text)
+    return looks_like_command(text) or any(
+        has_command_prefix(candidate) for candidate in extract_raw_event_message_texts(event)
+    )

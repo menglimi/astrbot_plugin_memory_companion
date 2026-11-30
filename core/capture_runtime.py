@@ -7,9 +7,9 @@ import json
 import secrets
 import time
 
-from .astrbot_compat import logger
+from .astrbot_compat import event_capture_observed_at, logger
 from .identity import event_looks_like_command
-from .models import SessionContext, utc_now
+from .models import SessionContext
 from .source_capture import SourceCapture, digest
 from .forward_extractor import (
     DEFAULT_CARD_MAX_CHARS,
@@ -89,6 +89,9 @@ class CaptureRuntime:
         old=getattr(event,'_memory_capture_receipt',None)
         if old is not None:
             return old
+        observed_at = event_capture_observed_at(event)
+        if event_looks_like_command(event, getattr(event, "message_str", "") or ""):
+            return None
         s=self.service
         if not await _in_thread(self.source_capture_enabled):
             return None
@@ -108,8 +111,6 @@ class CaptureRuntime:
         parts=getattr(obj,'message',None)
         body=''.join(str(p.text) for p in parts if type(p).__name__=='Plain') if isinstance(parts,list) else str(getattr(event,'message_str','') or '')
         parsed_forwards=await extract_forwards(event)
-        if parsed_forwards is None and event_looks_like_command(event, body):
-            return None
         if not body and parsed_forwards is None:
             return None
         stamp=getattr(obj,'timestamp',None)
@@ -118,12 +119,16 @@ class CaptureRuntime:
         except (TypeError,ValueError,OverflowError,OSError):
             message_at=''
         if parsed_forwards is not None:
-            return await self._incoming_forwards(event,ctx,explicit_id,body,message_at,parsed_forwards)
+            return await self._incoming_forwards(
+                event, ctx, explicit_id, body, message_at, parsed_forwards, observed_at
+            )
         fast_commit=getattr(self.store,'stage_and_commit_incoming',None)
         if callable(fast_commit):
-            return await self._incoming_single_hop(event,identity,body,message_at,fast_commit)
+            return await self._incoming_single_hop(
+                event, identity, body, message_at, observed_at, fast_commit
+            )
         try:
-            prepared=await _in_thread(self.store.prepare,identity,body=body,source_message_at=message_at,observed_at=utc_now())
+            prepared=await _in_thread(self.store.prepare,identity,body=body,source_message_at=message_at,observed_at=observed_at)
             authorize=lambda: self.allowed(identity)
             result=await _in_thread(self.store.stage,prepared,generation=self.generation,authorize=authorize)
             if result['status'] in {'staged','uncertain','retry_due'}:
@@ -217,12 +222,12 @@ class CaptureRuntime:
         return {**self.store.status(),'last_error':self.last_error,
                 'worker_running':bool(self.task and not self.task.done())}
 
-    async def _incoming_single_hop(self,event,identity,body,message_at,fast_commit):
+    async def _incoming_single_hop(self, event, identity, body, message_at, observed_at, fast_commit):
         """Execute incoming capture in one worker-thread hop and one SQLite commit."""
         def run_sync():
             store_dict=getattr(self.store,'__dict__',{})
             if any(name in store_dict for name in ('prepare','stage','commit')):
-                prepared=self.store.prepare(identity,body=body,source_message_at=message_at,observed_at=utc_now())
+                prepared=self.store.prepare(identity,body=body,source_message_at=message_at,observed_at=observed_at)
                 authorize=lambda: self.allowed(identity)
                 result=self.store.stage(prepared,generation=self.generation,authorize=authorize)
                 if result['status'] in {'staged','uncertain','retry_due'}:
@@ -232,7 +237,7 @@ class CaptureRuntime:
                 identity,
                 body=body,
                 source_message_at=message_at,
-                observed_at=utc_now(),
+                observed_at=observed_at,
                 generation=self.generation,
                 authorize=lambda: self.allowed(identity),
             )
@@ -252,7 +257,9 @@ class CaptureRuntime:
         self.wake.set()
         return result
 
-    async def _incoming_forwards(self,event,ctx,explicit_id,plain_body,message_at,parsed_forwards):
+    async def _incoming_forwards(
+        self, event, ctx, explicit_id, plain_body, message_at, parsed_forwards, observed_at
+    ):
         """Capture forward cards (single, mixed, or multi-card aggregated) with dedupe."""
         has_own_text = bool(str(plain_body or "").strip())
         separate_cards, attached_cards = split_distinct_card_entries(
@@ -317,7 +324,9 @@ class CaptureRuntime:
 
         receipts: list[dict] = []
         for unit_identity, unit_body, unit_ts, unit_media in units:
-            receipt = await self._commit_incoming_unit(unit_identity, unit_body, unit_ts, media=unit_media)
+            receipt = await self._commit_incoming_unit(
+                unit_identity, unit_body, unit_ts, observed_at=observed_at, media=unit_media
+            )
             receipts.append(receipt)
 
         primary = next(
@@ -330,7 +339,7 @@ class CaptureRuntime:
             self.wake.set()
         return primary
 
-    async def _commit_incoming_unit(self, identity, body, message_at, *, media=None):
+    async def _commit_incoming_unit(self, identity, body, message_at, *, observed_at, media=None):
         """Commit one incoming unit via single-hop fast path or prepare/stage/commit."""
         media_list = list(media or [])
         fast_commit = getattr(self.store, 'stage_and_commit_incoming', None)
@@ -346,7 +355,7 @@ class CaptureRuntime:
                     identity,
                     body=body,
                     source_message_at=message_at,
-                    observed_at=utc_now(),
+                    observed_at=observed_at,
                     **kwargs,
                 )
                 authorize = lambda: self.allowed(identity)
@@ -358,7 +367,7 @@ class CaptureRuntime:
                 identity,
                 body=body,
                 source_message_at=message_at,
-                observed_at=utc_now(),
+                observed_at=observed_at,
                 generation=self.generation,
                 authorize=lambda: self.allowed(identity),
                 **kwargs,

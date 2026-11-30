@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
 
@@ -369,6 +370,20 @@ def retrieval_history_text(value: Any, *, depth: int = 0) -> str:
         text = "".join(parser.parts)
     cleaned, _changed, drop = clean_private_companion_history_text(text)
     return "" if drop else cleaned
+
+
+def event_capture_observed_at(event: Any) -> str:
+    """Use the first observation time even if an async capture writes later."""
+    attribute = "_memory_companion_capture_observed_at"
+    observed_at = getattr(event, attribute, None)
+    if isinstance(observed_at, str) and observed_at:
+        return observed_at
+    observed_at = datetime.now(timezone.utc).isoformat()
+    try:
+        setattr(event, attribute, observed_at)
+    except (AttributeError, TypeError):
+        pass
+    return observed_at
 
 
 def is_static_begin_dialog_context_item(item: Any) -> bool:
