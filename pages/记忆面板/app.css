@@ -1331,8 +1331,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   background: var(--warn);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
 }
-/* 「没装」或「由新版架构接管」不是「坏了」：描边点 + 柔和降透明度，不跟告警色抢重心。 */
-.link-item.is-off { opacity: 0.82; }
+/* 描边圆点表示未启用或由角色状态接管。 */
 .link-item.is-off .link-dot {
   background: transparent;
   box-shadow: inset 0 0 0 2px var(--text-3);
@@ -1353,14 +1352,8 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   text-align: right;
   min-width: 0;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   margin: 0;
-}
-.link-item.is-off .link-value,
-.link-item.is-off > span:not(.link-dot):not(.link-label) {
-  color: var(--text-3);
 }
 @media (max-width: 520px) {
   .link-item {
@@ -1372,14 +1365,15 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
     grid-column: 2;
     justify-self: start;
     text-align: left;
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
+}
+@media (prefers-reduced-motion: reduce) {
+  .link-item { transition: none; }
 }
 
 .p6-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
   gap: 10px;
 }
 .p6-kpi-tile {
@@ -1402,10 +1396,6 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
-}
-.p6-kpi-sub {
-  font-size: 11px;
-  color: var(--text-3);
 }
 .p6-raw-details {
   margin-top: 12px;

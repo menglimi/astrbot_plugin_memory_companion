@@ -476,6 +476,7 @@ function companionStatus(capsPayload, personalPayload) {
     pluginName: compact(personal.plugin_name) || (installed ? compact(caps.companion_plugin_name) : ""),
     dailyPlanEnabled: installed && linked && personal.daily_plan_enabled === true,
     detailEnabled: installed && linked && personal.detail_enabled === true,
+    roleStateManaged: installed && linked && personal.role_state_managed === true,
     reason: !installed
       ? "未安装陪伴插件 astrbot_plugin_private_companion"
       : compact(personal.reason) || bridgeReasonText(personal.bridge_reason) || (linked ? "" : "陪伴插件已安装，桥接尚未就绪"),
@@ -1647,7 +1648,6 @@ defineView("overview", {
         ? "未安装陪伴插件"
         : bridgeHealth === "ready" ? "已连接" : bridgeReasonText(coordStatus.bridge && coordStatus.bridge.reason_code) || "未连接",
     ]);
-    const overviewV2DetailManaged = isCompanionV2DetailManaged(personalStatus, coordStatus);
     bridges.push([
       !personalStatus.installed ? "is-off" : personalStatus.available ? "is-ok" : "is-warn",
       "Bot 个人记忆",
@@ -1658,7 +1658,7 @@ defineView("overview", {
             " · " +
             (personalStatus.detailEnabled
               ? "细化已启用"
-              : overviewV2DetailManaged
+              : personalStatus.roleStateManaged
                 ? "V2 角色状态接管"
                 : "细化未启用")
           : personalStatus.reason || "不可用",
@@ -2996,24 +2996,16 @@ function renderLinkItem(tone, label, value) {
   );
 }
 
-function isCompanionV2DetailManaged(status, coord) {
-  if (!status || !status.installed || !status.available || status.detailEnabled) return false;
-  if (!status.dailyPlanEnabled) return false;
-  const bridge = coord && coord.bridge && typeof coord.bridge === "object" ? coord.bridge : {};
-  const p6 = coord && coord.p6 && typeof coord.p6 === "object" ? coord.p6 : null;
-  return bridge.health === "ready" || Boolean(p6 && (p6.health === "ready" || compact(p6.schema_version)));
-}
-
 function renderP6StatusCard(p6) {
   if (!p6 || typeof p6 !== "object") return "";
   const counts = p6.counts && typeof p6.counts === "object" ? p6.counts : {};
   const health = compact(p6.health);
   const healthTone = health === "ready" ? "ok" : health === "degraded" ? "warn" : "";
   const tiles = [
-    ["统一档案", fmtInt(counts.profiles || 0), "已同步人物档案"],
-    ["身份映射", fmtInt(counts.identity_links || 0), "跨平台实体关联"],
-    ["审计事件", fmtInt(counts.audit_events || 0), "只读审计投影"],
-    ["运维记录", fmtInt(counts.operations || 0), "近期治理操作"],
+    ["统一档案", counts.profiles],
+    ["身份映射", counts.identity_links],
+    ["审计事件", counts.audit_events],
+    ["运维记录", counts.operations],
   ];
   const kpiGrid =
     '<div class="p6-kpi-grid">' +
@@ -3022,8 +3014,7 @@ function renderP6StatusCard(p6) {
         (tile) =>
           '<div class="p6-kpi-tile">' +
           '<span class="p6-kpi-label">' + esc(tile[0]) + "</span>" +
-          '<span class="p6-kpi-value">' + esc(tile[1]) + "</span>" +
-          '<span class="p6-kpi-sub">' + esc(tile[2]) + "</span>" +
+          '<span class="p6-kpi-value">' + esc(health === "ready" ? fmtInt(tile[1]) : "—") + "</span>" +
           "</div>"
       )
       .join("") +
@@ -3035,7 +3026,7 @@ function renderP6StatusCard(p6) {
     "</details>";
   return card(
     "P6 只读状态",
-    "由陪伴插件产出 · " + esc(compact(p6.schema_version) || "只读契约"),
+    health === "ready" ? "陪伴插件提供的状态" : "暂无法核实陪伴插件状态",
     kpiGrid + rawDetails,
     badge("状态：" + healthText(health), healthTone)
   );
@@ -3063,7 +3054,6 @@ defineView("companion", {
     const status = companionStatus(data.caps, data.personal);
 
     const installed = status.installed;
-    const v2DetailManaged = isCompanionV2DetailManaged(status, coord);
     const offOr = (ok, warn) => (installed ? (ok ? "is-ok" : warn ? "is-warn" : "is-bad") : "is-off");
 
     const items = [];
@@ -3083,13 +3073,13 @@ defineView("companion", {
       installed ? (status.dailyPlanEnabled ? "已启用" : "未启用") : "不可用",
     ]);
     items.push([
-      !installed ? "is-off" : status.detailEnabled ? "is-ok" : v2DetailManaged ? "is-off" : "is-warn",
+      !status.available ? "is-off" : status.detailEnabled ? "is-ok" : status.roleStateManaged ? "is-off" : "is-warn",
       "细化增强",
-      !installed
+      !status.available
         ? "不可用"
         : status.detailEnabled
           ? "已启用"
-          : v2DetailManaged
+          : status.roleStateManaged
             ? "V2 已由角色状态统一接管"
             : "未启用",
     ]);

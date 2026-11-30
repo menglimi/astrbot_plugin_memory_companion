@@ -189,6 +189,7 @@ const out = vm.runInContext(`(() => {
       plugin_name: "astrbot_plugin_private_companion",
       daily_plan_enabled: true,
       detail_enabled: false,
+      role_state_managed: true,
       dates: ["2026-11-30", "2026-11-29"],
       snapshot: { album: [] },
     },
@@ -201,6 +202,7 @@ const out = vm.runInContext(`(() => {
       plugin_name: "astrbot_plugin_private_companion",
       daily_plan_enabled: true,
       detail_enabled: false,
+      role_state_managed: true,
       dates: ["2026-11-30"],
       snapshot: { album: [{ id: "p1" }, { id: "p2" }] },
     },
@@ -222,13 +224,18 @@ const out = vm.runInContext(`(() => {
     buckets: [],
     core: [],
     caps: { companion_installed: true, companion_plugin_name: "astrbot_plugin_private_companion" },
-    personal: { available: true, daily_plan_enabled: true, detail_enabled: false },
+    personal: { available: true, daily_plan_enabled: true, detail_enabled: false, role_state_managed: true },
     coord: baseCoord,
     memories: [],
     injectionLogs: [],
     bots: [],
   });
-  return { v2EmptyAlbum, v2WithAlbum, v1DetailOn, overviewV2 };
+  const v1DetailOff = VIEWS.companion.render({
+    caps: { companion_installed: true },
+    coord: baseCoord,
+    personal: { available: true, daily_plan_enabled: true, detail_enabled: false },
+  });
+  return { v2EmptyAlbum, v2WithAlbum, v1DetailOn, v1DetailOff, overviewV2 };
 })()`, ctx);
 process.stdout.write(JSON.stringify(out));
 """
@@ -270,6 +277,9 @@ process.stdout.write(JSON.stringify(out));
             '<div class="link-item is-ok"><span class="link-dot" aria-hidden="true"></span><span class="link-label">细化增强</span><span class="link-value" title="已启用">已启用</span></div>',
             out["v1DetailOn"],
         )
+
+        self.assertIn('title="未启用">未启用</span>', out["v1DetailOff"])
+        self.assertNotIn("V2 已由角色状态统一接管", out["v1DetailOff"])
 
         # 总览页联动卡使用语义化 .link-item 并展示 V2 接管文案
         self.assertIn('class="link-label">Bot 个人记忆</span>', out["overviewV2"])

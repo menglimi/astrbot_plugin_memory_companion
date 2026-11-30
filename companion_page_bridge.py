@@ -233,6 +233,7 @@ class _GenerationChanged(RuntimeError):
 class CompanionPageSnapshot:
     payload: dict[str, Any]
     mode: str
+    role_state_managed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1026,7 +1027,23 @@ class CompanionPageBridge:
             expected_generation=generation,
             expected_selected_date=selected_date,
         )
-        return CompanionPageSnapshot(payload=payload, mode="formal")
+        return CompanionPageSnapshot(
+            payload=payload, mode="formal", role_state_managed=self._role_state_managed(resolved.api),
+        )
+
+    @staticmethod
+    def _role_state_managed(api: Any) -> bool:
+        try:
+            capabilities = getattr(api, "capabilities", None)
+            if not callable(capabilities) or inspect.iscoroutinefunction(capabilities):
+                return False
+            value = capabilities()
+        except Exception:
+            return False
+        if type(value) is not dict or value.get("product_id") != "private_companion.v2":
+            return False
+        domains = value.get("implemented_domains")
+        return isinstance(domains, (list, tuple)) and "life_journal" in domains
 
     async def _legacy_snapshot_once(
         self,
