@@ -49,9 +49,7 @@ EXPECTED_TOOL_PARAMS = {
     "memory_companion_person_weight": {
         "action", "weight", "label", "address", "note", "rationale",
     },
-    "memory_companion_note_create": {"title", "content"},
-    "memory_companion_note_read": {"query", "limit"},
-    "memory_companion_note_delete": {"memory_id", "title"},
+    "memory_companion_note": {"action", "title", "content", "query", "limit", "memory_id"},
 }
 
 ALLOWED_SCALAR_TYPES = {"string", "number", "object", "array", "boolean"}

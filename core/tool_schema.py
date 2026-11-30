@@ -138,6 +138,45 @@ def project_tool_schema(schema: Any) -> dict[str, Any]:
     return result
 
 
+_COMPACT_STRIP_KEYS = frozenset(
+    {
+        "$schema",
+        "$id",
+        "title",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "additionalProperties",
+        "default",
+    }
+)
+
+
+def _compact_node(node: Any, *, strip_descriptions: bool) -> Any:
+    if isinstance(node, list):
+        return [_compact_node(item, strip_descriptions=strip_descriptions) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in _COMPACT_STRIP_KEYS:
+            continue
+        if strip_descriptions and key == "description":
+            continue
+        out[key] = _compact_node(value, strip_descriptions=strip_descriptions)
+    return out
+
+
+def compact_tool_schema(schema: Any, *, strip_descriptions: bool = True) -> dict[str, Any]:
+    """Return a slim, provider-safe wire schema while runtime validators enforce full bounds."""
+    projected = project_tool_schema(schema)
+    return _compact_node(projected, strip_descriptions=strip_descriptions)
+
+
 # Keep the structure-preserving normalizer for existing contract consumers.
 def _clean(node: Any) -> Any:
     if isinstance(node, list):

@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .source_query import SourceQueryError, _instant, source_partition
 from .query_session import query_context
-from .tool_schema import project_tool_schema
+from .tool_schema import compact_tool_schema, project_tool_schema
 
 
 PROFILE = "memory.local-event-query.v1"
@@ -437,10 +437,10 @@ async def query_events(service: Any, event: Any, plan: Any) -> dict[str, Any]:
 
 
 def bind_event_tool_schema(manager: Any, module_path: str) -> bool:
-    """Use the reviewed nested schema; the docstring parser only sees an object."""
+    """Bind a compact provider-safe nested schema; parse_plan() enforces the full contract."""
     tool = manager.get_func("memory_companion_events")
     if tool is None or tool.handler_module_path != module_path:
         return False
     schema = json.loads((CONTRACT_ROOT / "schemas/request.schema.json").read_text(encoding="utf-8"))
-    tool.parameters = project_tool_schema(schema)
+    tool.parameters = compact_tool_schema(schema, strip_descriptions=True)
     return True
