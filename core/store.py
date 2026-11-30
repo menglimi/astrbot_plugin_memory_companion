@@ -16079,9 +16079,11 @@ class MemoryStore(SummaryBatchStore):
         self, *, user_id: str, platform: str = "", bot_id: str = ""
     ) -> dict[str, Any]:
         """按人擦除（被遗忘权）：记忆、原话、人卡、分量、情绪、画像、注入日志一起清。"""
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             self._erase_person_data_sync, user_id, platform, bot_id
         )
+        self.invalidate_registered_caches(reason="erase_person_data")
+        return result
 
     @staticmethod
     def _timeline_ids_in_metadata(value: Any) -> set[str]:
