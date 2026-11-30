@@ -60,6 +60,8 @@ const state = {
   loading: false,
   theme: resolveInitialTheme(),
   palette: "",
+  density: "comfortable",
+  customCss: "",
   hasHostTheme: Boolean(readUrlTheme()),
   lastHostIsDark: null,
   explicitTheme: "",
@@ -229,12 +231,77 @@ async function bindBridgeContext() {
   }
 }
 
+function sanitizeCustomCss(raw) {
+  if (typeof raw !== "string") return "";
+  let cleaned = raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .slice(0, 16384);
+  for (;;) {
+    const next = cleaned
+      .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "")
+      .replace(/\\([0-9a-fA-F]{1,6})[\t \r\n\f]?/g, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return cp > 0x1f && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/\\([^\n\r\f0-9a-fA-F])/g, "$1")
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "")
+      .replace(/@\s*import\b[^;\n]*;?/gi, "")
+      .replace(/@\s*charset\b[^;\n]*;?/gi, "")
+      .replace(/javascript\s*:/gi, "")
+      .replace(/vbscript\s*:/gi, "")
+      .replace(/data\s*:\s*(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)/gi, "")
+      .replace(/expression\s*\(/gi, "")
+      .replace(/behavior\s*:/gi, "")
+      .replace(/-moz-binding\s*:/gi, "")
+      .replace(/<\/\s*style/gi, "")
+      .replace(/<\s*script/gi, "")
+      .replace(/<\s*iframe/gi, "");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  return cleaned.trim().slice(0, 16384);
+}
+
+function applyDensity(density) {
+  const next = String(density || "").trim().toLowerCase() === "compact" ? "compact" : "comfortable";
+  state.density = next;
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  if (root && root.dataset) root.dataset.density = next;
+  else if (root && typeof root.setAttribute === "function") root.setAttribute("data-density", next);
+  return next;
+}
+
+function applyCustomCss(rawCss) {
+  const safeCss = sanitizeCustomCss(rawCss);
+  state.customCss = safeCss;
+  if (typeof document === "undefined" || !document) return safeCss;
+  let styleEl = typeof document.getElementById === "function" ? document.getElementById("mcCustomUserCss") : null;
+  if (!safeCss) {
+    if (styleEl) styleEl.textContent = "";
+    return "";
+  }
+  if (!styleEl && typeof document.createElement === "function" && document.head && typeof document.head.appendChild === "function") {
+    styleEl = document.createElement("style");
+    styleEl.id = "mcCustomUserCss";
+    document.head.appendChild(styleEl);
+  }
+  if (styleEl) styleEl.textContent = safeCss;
+  return safeCss;
+}
+
 async function loadPreferences() {
   try {
     const prefs = await request("GET", "ui-preferences");
     if (!prefs || typeof prefs !== "object") return;
     if (typeof prefs.palette === "string") {
       applyPalette(prefs.palette);
+    }
+    if (typeof prefs.density === "string") {
+      applyDensity(prefs.density);
+    }
+    if (typeof prefs.custom_css === "string") {
+      applyCustomCss(prefs.custom_css);
     }
     if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
       const want = prefs.dark_mode ? "dark" : "light";
