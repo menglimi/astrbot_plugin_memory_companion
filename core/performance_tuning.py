@@ -14,6 +14,8 @@ from .models import clean_text
 
 VALID_PERFORMANCE_PROFILES = ("auto", "eco", "balanced", "turbo", "compat")
 CONCRETE_PERFORMANCE_TIERS = ("eco", "balanced", "turbo", "compat")
+ATLAS_TIER_SENTINEL = "follow_global"
+VALID_ATLAS_PERF_TIERS = (ATLAS_TIER_SENTINEL, "eco", "balanced", "turbo", "compat")
 
 # Sentinels for the 4 SQLite engine keys inside `performance.*`:
 # when a field equals its sentinel, it dynamically tracks the active tier.
@@ -22,6 +24,53 @@ SQLITE_SENTINELS: dict[str, Any] = {
     "performance.sqlite_mmap_size_mb": -1,
     "performance.sqlite_read_pool_size": 0,
     "performance.sqlite_synchronous": "auto",
+}
+
+# Sentinels for the Memory Atlas tuning keys inside `atlas.*`:
+# `follow_global` / `0` means dynamically tracking the effective Atlas tier default.
+ATLAS_SENTINELS: dict[str, Any] = {
+    "atlas.perf_tier": ATLAS_TIER_SENTINEL,
+    "atlas.max_vector_points": 0,
+    "atlas.max_clusters": 0,
+    "atlas.core_graph_max_nodes": 0,
+    "atlas.full_graph_max_nodes": 0,
+    "atlas.cache_ttl_seconds": 0,
+}
+
+# Single-source per-tier defaults for Memory Atlas budgets (shared with AtlasService).
+ATLAS_TIER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "eco": {
+        "max_vector_points": 4000,
+        "max_clusters": 14,
+        "core_graph_max_nodes": 220,
+        "full_graph_max_nodes": 2000,
+        "cache_ttl_seconds": 1800,
+        "background_prewarm_enabled": False,
+    },
+    "compat": {
+        "max_vector_points": 6000,
+        "max_clusters": 16,
+        "core_graph_max_nodes": 280,
+        "full_graph_max_nodes": 2800,
+        "cache_ttl_seconds": 1200,
+        "background_prewarm_enabled": False,
+    },
+    "balanced": {
+        "max_vector_points": 12000,
+        "max_clusters": 20,
+        "core_graph_max_nodes": 350,
+        "full_graph_max_nodes": 4000,
+        "cache_ttl_seconds": 600,
+        "background_prewarm_enabled": True,
+    },
+    "turbo": {
+        "max_vector_points": 25000,
+        "max_clusters": 20,
+        "core_graph_max_nodes": 420,
+        "full_graph_max_nodes": 6000,
+        "cache_ttl_seconds": 300,
+        "background_prewarm_enabled": True,
+    },
 }
 
 # Anything >= 1 PiB in cgroup memory limit files means "unlimited" on Linux kernels.
@@ -125,6 +174,7 @@ class PerformanceParamSpec:
             "up_effect": self.up_effect,
             "down_effect": self.down_effect,
             "search_aliases": list(self.search_aliases),
+            "zero_means_auto": bool(self.key in ATLAS_SENTINELS and self.value_type == "int"),
         }
 
 
@@ -185,6 +235,7 @@ PERFORMANCE_GROUPS: tuple[dict[str, str], ...] = (
     {"id": "retrieval", "label": "向量与检索", "desc": "控制记忆向量精度、内存快照大小、冷启动预热与后台向量并发"},
     {"id": "latency", "label": "回复等待保护", "desc": "控制单轮聊天的记忆检索等待上限，避免慢盘或慢网时误判超时"},
     {"id": "maintenance", "label": "后台维护与启动", "desc": "控制 WAL 日志清理门槛与插件刚启动时的错峰等待时间"},
+    {"id": "atlas", "label": "记忆星图性能与画质调优", "desc": "独立控制记忆星图的性能档位、星海点数/聚类数上限、关系网节点上限、缓存有效期与后台预热（填 0 即跟随档位默认）"},
 )
 
 PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
@@ -450,6 +501,160 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         down_effect="调小：启动后更快进入后台预热与整理状态，适合高配 SSD 机器。",
         search_aliases=("启动宽限期", "错峰启动", "background_grace_seconds", "开机卡顿"),
     ),
+    # ---- Group 5: atlas ----
+    PerformanceParamSpec(
+        key="atlas.perf_tier",
+        module="atlas",
+        field="perf_tier",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="记忆星图性能档位",
+        value_type="enum",
+        unit="",
+        display_scale=1,
+        min_value=None,
+        max_value=None,
+        step=None,
+        options=(
+            ("follow_global", "跟随全局档位（推荐）"),
+            ("eco", "省资源（低配机 / 容器）"),
+            ("balanced", "均衡推荐（日常主机）"),
+            ("turbo", "高性能（高配机 / 大库）"),
+            ("compat", "慢盘 / 稳妥兼容"),
+        ),
+        hot_reload=True,
+        schema_default="follow_global",
+        summary="默认自动跟随上方全局性能档位；也可单独为记忆星图指定更省电或更高画质的档位，不影响日常聊天检索。",
+        up_effect="切更高档：星海展示更多星点与关系网枢纽、默认画质更细腻、后台预热更积极。",
+        down_effect="切省资源：压低浏览器 WebGL2 与后端投影算力开销，低配设备打开星图更轻快。",
+        search_aliases=("记忆星图性能档位", "星图性能", "星图档位", "星图性能档位", "atlas.perf_tier", "perf_tier"),
+    ),
+    PerformanceParamSpec(
+        key="atlas.max_vector_points",
+        module="atlas",
+        field="max_vector_points",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="星海点数上限",
+        value_type="int",
+        unit="颗",
+        display_scale=1,
+        min_value=500,
+        max_value=50000,
+        step=500,
+        options=(),
+        hot_reload=True,
+        schema_default=0,
+        summary="填 0 表示跟随当前星图档位自动分配；手动填写 500–50000 可指定「星海 · 相似内容」最多投影与渲染的记忆星点数。",
+        up_effect="调大：万条以上大记忆库也能完整铺开整片星海，保留更多长尾记忆星点；计算与显存占用略增。",
+        down_effect="调小：优先精选高权重与近期核心记忆，低配手机或轻薄本缩放旋转更丝滑。",
+        search_aliases=("星海点数上限", "星海最大点数上限", "星海点数", "max_vector_points", "max_stars"),
+    ),
+    PerformanceParamSpec(
+        key="atlas.max_clusters",
+        module="atlas",
+        field="max_clusters",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="星团数量上限",
+        value_type="int",
+        unit="个",
+        display_scale=1,
+        min_value=4,
+        max_value=48,
+        step=2,
+        options=(),
+        hot_reload=True,
+        schema_default=0,
+        summary="填 0 表示跟随当前星图档位默认；手动填写 4–48 可控制星海自动发现与标注的主题星团数量上限。",
+        up_effect="调大：细分出更多垂直小主题星团，适合话题跨度极广的大记忆库。",
+        down_effect="调小：合并细碎星团，俯瞰时主星系分区更干净简洁、标签更不拥挤。",
+        search_aliases=("星团数量上限", "星团最大聚类数", "星团聚类数", "max_clusters"),
+    ),
+    PerformanceParamSpec(
+        key="atlas.core_graph_max_nodes",
+        module="atlas",
+        field="core_graph_max_nodes",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="核心关系网节点上限",
+        value_type="int",
+        unit="个",
+        display_scale=1,
+        min_value=80,
+        max_value=2000,
+        step=20,
+        options=(),
+        hot_reload=True,
+        schema_default=0,
+        summary="填 0 表示跟随当前星图档位默认；手动填写 80–2000 可控制默认「核心关系网」展示的高频人物与主题节点数。",
+        up_effect="调大：一进图谱即可看到更多人物与常聊话题之间的关联脉络。",
+        down_effect="调小：只聚焦最高频核心人物，画面留白更充裕、加载更快。",
+        search_aliases=("核心关系网节点上限", "关系网节点上限", "核心图谱上限", "core_graph_max_nodes"),
+    ),
+    PerformanceParamSpec(
+        key="atlas.full_graph_max_nodes",
+        module="atlas",
+        field="full_graph_max_nodes",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="完整关系网节点上限",
+        value_type="int",
+        unit="个",
+        display_scale=1,
+        min_value=500,
+        max_value=20000,
+        step=200,
+        options=(),
+        hot_reload=True,
+        schema_default=0,
+        summary="填 0 表示跟随当前星图档位默认；手动填写 500–20000 可控制展开「完整关系网」时加载的最大节点总数。",
+        up_effect="调大：展开完整关系网时呈现更全的记忆星尘与跨群桥梁。",
+        down_effect="调小：防止超大关系网拖慢浏览器 2D/3D 帧率或占满内存。",
+        search_aliases=("完整关系网节点上限", "关系网节点上限", "完整图谱上限", "full_graph_max_nodes"),
+    ),
+    PerformanceParamSpec(
+        key="atlas.cache_ttl_seconds",
+        module="atlas",
+        field="cache_ttl_seconds",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="星图缓存有效期",
+        value_type="int",
+        unit="秒",
+        display_scale=1,
+        min_value=30,
+        max_value=86400,
+        step=60,
+        options=(),
+        hot_reload=True,
+        schema_default=0,
+        summary="填 0 表示跟随当前星图档位默认；手动填写 30–86400 秒可控制新记忆产生后，后台静默刷新星图缓存的时间门槛。",
+        up_effect="调大：减少后台重新投影的频率，更省 CPU，切进星图持续秒开。",
+        down_effect="调小：新聊完的记忆更快在星海与关系网里点亮同步。",
+        search_aliases=("星图缓存有效期", "星图缓存", "缓存刷新周期", "cache_ttl_seconds"),
+    ),
+    PerformanceParamSpec(
+        key="atlas.background_prewarm_enabled",
+        module="atlas",
+        field="background_prewarm_enabled",
+        group="atlas",
+        group_label="记忆星图性能与画质调优",
+        label="星图后台自动预热",
+        value_type="bool",
+        unit="",
+        display_scale=1,
+        min_value=None,
+        max_value=None,
+        step=None,
+        options=(),
+        hot_reload=True,
+        schema_default=True,
+        summary="开启后在空闲时段于后台错峰构建独立星图缓存（不写主记忆库），打开记忆星图瞬间秒开；关闭则仅进入星图时现算。",
+        up_effect="开启：日常点开记忆星图几乎零等待，适合 4G+ 常用设备。",
+        down_effect="关闭：彻底免除后台星图投影 CPU 占用，适合 1–2G 低配机或极少看星图的场景。",
+        search_aliases=("星图后台预热", "星图后台自动预热", "background_prewarm_enabled", "prewarm"),
+    ),
 )
 
 PERFORMANCE_PARAM_BY_KEY: dict[str, PerformanceParamSpec] = {
@@ -712,11 +917,35 @@ def normalize_performance_profile(value: Any, *, default: str = "auto") -> str:
     return default
 
 
+def normalize_atlas_perf_tier(value: Any, *, default: str = ATLAS_TIER_SENTINEL) -> str:
+    text = clean_text(value, 32).lower()
+    if text in VALID_ATLAS_PERF_TIERS:
+        return text
+    return default
+
+
+def resolve_atlas_tier_defaults(effective_atlas_tier: str) -> dict[str, Any]:
+    """Return the 6 subordinate Memory Atlas defaults for one concrete performance tier."""
+    tier = effective_atlas_tier if effective_atlas_tier in CONCRETE_PERFORMANCE_TIERS else "balanced"
+    base = ATLAS_TIER_DEFAULTS[tier]
+    return {
+        "atlas.perf_tier": ATLAS_TIER_SENTINEL,
+        "atlas.max_vector_points": int(base["max_vector_points"]),
+        "atlas.max_clusters": int(base["max_clusters"]),
+        "atlas.core_graph_max_nodes": int(base["core_graph_max_nodes"]),
+        "atlas.full_graph_max_nodes": int(base["full_graph_max_nodes"]),
+        "atlas.cache_ttl_seconds": int(base["cache_ttl_seconds"]),
+        "atlas.background_prewarm_enabled": bool(base["background_prewarm_enabled"]),
+    }
+
+
 def resolve_tier_defaults(
     effective_tier: str,
     hardware: HostHardwareInfo,
+    *,
+    atlas_tier: str | None = None,
 ) -> dict[str, Any]:
-    """Return the exact 12-parameter baseline for one concrete performance tier."""
+    """Return the exact baseline for one concrete performance tier (12 core + 7 Atlas params)."""
     tier = effective_tier if effective_tier in CONCRETE_PERFORMANCE_TIERS else "balanced"
     cpus = max(1, int(hardware.cpu_count))
     ram_mb = hardware.effective_memory_mb
@@ -783,6 +1012,12 @@ def resolve_tier_defaults(
             "maintenance.wal_checkpoint_min_bytes": 8 * 1024 * 1024,
             "startup.background_grace_seconds": 60,
         }
+    resolved_atlas_tier = (
+        atlas_tier
+        if atlas_tier in CONCRETE_PERFORMANCE_TIERS
+        else tier
+    )
+    defaults.update(resolve_atlas_tier_defaults(resolved_atlas_tier))
     return defaults
 
 
@@ -827,21 +1062,32 @@ def _coerce_param_value(spec: PerformanceParamSpec, raw_value: Any) -> Any:
 
 
 def _is_sentinel_value(key: str, value: Any) -> bool:
-    if key not in SQLITE_SENTINELS:
-        return False
-    sentinel = SQLITE_SENTINELS[key]
-    if key == "performance.sqlite_synchronous":
-        text = clean_text(value, 32).lower()
-        return text in {"", "auto"}
-    if isinstance(value, bool):
-        return False
-    try:
-        parsed = int(round(float(value)))
-    except (TypeError, ValueError, OverflowError):
-        return True
-    if key == "performance.sqlite_mmap_size_mb":
-        return parsed < 0
-    return parsed <= int(sentinel)
+    if key in SQLITE_SENTINELS:
+        sentinel = SQLITE_SENTINELS[key]
+        if key == "performance.sqlite_synchronous":
+            text = clean_text(value, 32).lower()
+            return text in {"", "auto"}
+        if isinstance(value, bool):
+            return False
+        try:
+            parsed = int(round(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            return True
+        if key == "performance.sqlite_mmap_size_mb":
+            return parsed < 0
+        return parsed <= int(sentinel)
+    if key in ATLAS_SENTINELS:
+        if key == "atlas.perf_tier":
+            text = clean_text(value, 32).lower()
+            return text in {"", ATLAS_TIER_SENTINEL, "auto"}
+        if isinstance(value, bool):
+            return False
+        try:
+            parsed = int(round(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            return True
+        return parsed <= 0
+    return False
 
 
 def _clamp_param_value(
@@ -975,6 +1221,40 @@ class MemoryPerformancePlan:
     def background_grace_seconds(self) -> int:
         return int(self.effective_values["startup.background_grace_seconds"])
 
+    @property
+    def atlas_perf_tier(self) -> str:
+        val = clean_text(self.effective_values.get("atlas.perf_tier"), 32).lower()
+        return val if val in VALID_ATLAS_PERF_TIERS else ATLAS_TIER_SENTINEL
+
+    @property
+    def effective_atlas_tier(self) -> str:
+        tier = self.atlas_perf_tier
+        return tier if tier in CONCRETE_PERFORMANCE_TIERS else self.effective_tier
+
+    @property
+    def atlas_max_vector_points(self) -> int:
+        return int(self.effective_values["atlas.max_vector_points"])
+
+    @property
+    def atlas_max_clusters(self) -> int:
+        return int(self.effective_values["atlas.max_clusters"])
+
+    @property
+    def atlas_core_graph_max_nodes(self) -> int:
+        return int(self.effective_values["atlas.core_graph_max_nodes"])
+
+    @property
+    def atlas_full_graph_max_nodes(self) -> int:
+        return int(self.effective_values["atlas.full_graph_max_nodes"])
+
+    @property
+    def atlas_cache_ttl_seconds(self) -> int:
+        return int(self.effective_values["atlas.cache_ttl_seconds"])
+
+    @property
+    def atlas_background_prewarm_enabled(self) -> bool:
+        return bool(self.effective_values["atlas.background_prewarm_enabled"])
+
     def sqlite_pragmas(self) -> dict[str, Any]:
         return {
             "cache_size": self.sqlite_cache_size_kib,
@@ -992,6 +1272,7 @@ class MemoryPerformancePlan:
         hot_reload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         effective_tier_spec = PERFORMANCE_TIER_BY_ID.get(self.effective_tier)
+        atlas_tier_spec = PERFORMANCE_TIER_BY_ID.get(self.effective_atlas_tier)
         profile_spec = PERFORMANCE_TIER_BY_ID.get(self.requested_profile)
         clamped_by_key = {item["key"]: item for item in self.clamped_fields}
         params_payload: list[dict[str, Any]] = []
@@ -1009,6 +1290,13 @@ class MemoryPerformancePlan:
             "profile_label": profile_spec.label if profile_spec else self.requested_profile,
             "effective_tier": self.effective_tier,
             "effective_tier_label": effective_tier_spec.label if effective_tier_spec else self.effective_tier,
+            "atlas_perf_tier": self.atlas_perf_tier,
+            "atlas_effective_tier": self.effective_atlas_tier,
+            "atlas_effective_tier_label": atlas_tier_spec.label if atlas_tier_spec else self.effective_atlas_tier,
+            "atlas_tier_defaults": {
+                tier_id: resolve_atlas_tier_defaults(tier_id)
+                for tier_id in CONCRETE_PERFORMANCE_TIERS
+            },
             "override_count": len(self.overrides),
             "overrides": dict(self.overrides),
             "tier_defaults": dict(self.tier_defaults),
@@ -1068,13 +1356,27 @@ def resolve_performance_plan(
         default="auto",
     )
     effective_tier = hw.recommended_tier if requested_profile == "auto" else requested_profile
-    tier_defaults = resolve_tier_defaults(effective_tier, hw)
+    raw_atlas_tier_present, raw_atlas_tier = _read_config_explicit(cfg, "atlas.perf_tier")
+    atlas_tier_setting = (
+        normalize_atlas_perf_tier(raw_atlas_tier, default=ATLAS_TIER_SENTINEL)
+        if raw_atlas_tier_present
+        else ATLAS_TIER_SENTINEL
+    )
+    effective_atlas_tier = (
+        atlas_tier_setting if atlas_tier_setting in CONCRETE_PERFORMANCE_TIERS else effective_tier
+    )
+    tier_defaults = resolve_tier_defaults(effective_tier, hw, atlas_tier=effective_atlas_tier)
 
     managed_by_profile = bool(perf_dict.get("managed_by_profile", False))
     applied_tier = clean_text(perf_dict.get("applied_tier", ""), 32).lower()
+    applied_atlas_tier = clean_text(perf_dict.get("applied_atlas_tier", ""), 32).lower()
+    if applied_atlas_tier not in CONCRETE_PERFORMANCE_TIERS:
+        applied_atlas_tier = applied_tier if applied_tier in CONCRETE_PERFORMANCE_TIERS else ""
     applied_tier_defaults = (
-        resolve_tier_defaults(applied_tier, hw)
-        if managed_by_profile and applied_tier in CONCRETE_PERFORMANCE_TIERS and applied_tier != effective_tier
+        resolve_tier_defaults(applied_tier, hw, atlas_tier=applied_atlas_tier or applied_tier)
+        if managed_by_profile
+        and applied_tier in CONCRETE_PERFORMANCE_TIERS
+        and (applied_tier != effective_tier or (applied_atlas_tier and applied_atlas_tier != effective_atlas_tier))
         else None
     )
     stored_overrides = perf_dict.get("overrides") if isinstance(perf_dict.get("overrides"), dict) else {}
@@ -1082,6 +1384,7 @@ def resolve_performance_plan(
     overrides: dict[str, Any] = {}
     effective_values: dict[str, Any] = {}
     clamped_list: list[dict[str, Any]] = []
+    sentinel_keys = set(SQLITE_SENTINELS) | set(ATLAS_SENTINELS)
 
     for spec in PERFORMANCE_PARAMS:
         tier_val = tier_defaults[spec.key]
@@ -1089,7 +1392,7 @@ def resolve_performance_plan(
         chosen: Any = tier_val
         is_override = False
 
-        if spec.key in SQLITE_SENTINELS:
+        if spec.key in sentinel_keys:
             if raw_present and not _is_sentinel_value(spec.key, raw_val):
                 try:
                     coerced = _coerce_param_value(spec, raw_val)
@@ -1190,7 +1493,6 @@ def build_performance_config_updates(
         norm_profile = current_plan.requested_profile
 
     effective_tier = hw.recommended_tier if norm_profile == "auto" else norm_profile
-    tier_defaults = resolve_tier_defaults(effective_tier, hw)
 
     if reset_overrides:
         next_overrides: dict[str, Any] = {}
@@ -1199,6 +1501,7 @@ def build_performance_config_updates(
     else:
         next_overrides = {}
 
+    sentinel_keys = set(SQLITE_SENTINELS) | set(ATLAS_SENTINELS)
     if overrides is not None:
         if not isinstance(overrides, dict):
             raise ValueError("overrides 必须是对象（字典）")
@@ -1207,11 +1510,17 @@ def build_performance_config_updates(
             spec = PERFORMANCE_PARAM_BY_KEY.get(dotted)
             if spec is None:
                 raise ValueError(f"不允许通过性能调优接口修改未知或受保护配置项：{dotted}")
-            if raw_val is None or (dotted in SQLITE_SENTINELS and _is_sentinel_value(dotted, raw_val)):
+            if raw_val is None or (dotted in sentinel_keys and _is_sentinel_value(dotted, raw_val)):
                 next_overrides.pop(dotted, None)
                 continue
             coerced = _coerce_param_value(spec, raw_val)
             next_overrides[dotted] = coerced
+
+    atlas_tier_override = clean_text(next_overrides.get("atlas.perf_tier"), 32).lower()
+    effective_atlas_tier = (
+        atlas_tier_override if atlas_tier_override in CONCRETE_PERFORMANCE_TIERS else effective_tier
+    )
+    tier_defaults = resolve_tier_defaults(effective_tier, hw, atlas_tier=effective_atlas_tier)
 
     updated = copy.deepcopy(dict(raw)) if isinstance(raw, dict) else {}
     perf_section = updated.get("performance")
@@ -1222,6 +1531,7 @@ def build_performance_config_updates(
     perf_section["profile"] = norm_profile
     perf_section["managed_by_profile"] = True
     perf_section["applied_tier"] = effective_tier
+    perf_section["applied_atlas_tier"] = effective_atlas_tier
 
     clamped_list: list[dict[str, Any]] = []
     final_overrides: dict[str, Any] = {}
@@ -1245,6 +1555,12 @@ def build_performance_config_updates(
                 final_overrides[spec.key] = clamped_val
             else:
                 perf_section[spec.field] = SQLITE_SENTINELS[spec.key]
+        elif spec.key in ATLAS_SENTINELS:
+            if still_overridden:
+                _set_nested(updated, spec.key, clamped_val)
+                final_overrides[spec.key] = clamped_val
+            else:
+                _set_nested(updated, spec.key, ATLAS_SENTINELS[spec.key])
         else:
             _set_nested(updated, spec.key, clamped_val)
             if still_overridden:

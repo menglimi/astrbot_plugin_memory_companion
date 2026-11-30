@@ -4552,6 +4552,32 @@ defineView("processed", batchesView("processed", "processed", () => processedOff
 /* ============================================================
    视图：模块配置
    ============================================================ */
+function clearAtlasClientCaches() {
+  try {
+    if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+      window.MemoryAtlasView.clearAllAtlasClientCaches();
+      return;
+    }
+    const idb = (typeof window !== "undefined" && window && window.indexedDB) || (typeof indexedDB !== "undefined" ? indexedDB : null);
+    if (!idb || typeof idb.open !== "function") return;
+    const req = idb.open("mc_atlas_snapshot_v1");
+    req.onsuccess = () => {
+      try {
+        const db = req.result;
+        if (!db) return;
+        if (db.objectStoreNames && db.objectStoreNames.contains("snapshots")) {
+          const tx = db.transaction("snapshots", "readwrite");
+          tx.objectStore("snapshots").clear();
+          tx.oncomplete = () => { try { db.close(); } catch (_) {} };
+          tx.onerror = () => { try { db.close(); } catch (_) {} };
+        } else {
+          db.close();
+        }
+      } catch (_) { /* 忽略 */ }
+    };
+  } catch (_) { /* 忽略 */ }
+}
+
 // 与 search-engine.js 共用单一真相源 PANEL_MODULE_LABELS（people.html 与 legacy.html 零分叉）
 const MODULE_LABELS =
   (typeof window !== "undefined" &&
@@ -4644,9 +4670,17 @@ const CONFIG_COMMON_KEYS = {
     "sqlite_synchronous",
   ],
   identity: ["merge_platform_accounts"],
+  atlas: ["perf_tier", "max_vector_points", "max_clusters", "background_prewarm_enabled"],
 };
 
 const CONFIG_OPTION_LABELS = {
+  "atlas.perf_tier": {
+    follow_global: "跟随全局档位（推荐）",
+    eco: "省资源（低配机 / 容器）",
+    balanced: "均衡推荐（日常主机）",
+    turbo: "高性能（高配机 / 大库）",
+    compat: "慢盘 / 稳妥兼容",
+  },
   "retrieval.mode": {
     auto: "自动（有重排模型时自动启用）",
     basic: "基础检索（语义 + 关键词）",
@@ -5001,6 +5035,12 @@ defineView("config", {
           invalidatePool();
           // 配色改完当场生效，不用刷新页面——不然用户会以为这项又没生效
           if (moduleId === "appearance") syncPalette();
+          if (moduleId === "atlas" || moduleId === "performance") {
+            if (typeof clearAtlasClientCaches === "function") clearAtlasClientCaches();
+            else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+              window.MemoryAtlasView.clearAllAtlasClientCaches();
+            }
+          }
           await go("config");
         });
       });
@@ -5232,7 +5272,7 @@ const ATLAS_SEARCH_ENTRIES = [
       "zstp",
       "xlkj",
     ],
-    priority: 26,
+    priority: 110,
   },
   {
     key: "atlas.vector_space",
@@ -6519,12 +6559,20 @@ function fmtMemMb(mb) {
 
 function fmtPerfValue(param, rawVal) {
   if (param.value_type === "bool") return rawVal ? "已开启" : "已关闭";
-  if (param.value_type === "enum") return compact(rawVal, "-");
+  if (param.value_type === "enum") {
+    const opts = Array.isArray(param.options) ? param.options : [];
+    const hit = opts.find((o) => String(o.value) === String(rawVal));
+    return hit ? compact(hit.label, String(rawVal)) : compact(rawVal, "-");
+  }
   const scale = Number(param.display_scale) || 1;
   const numeric = Number(rawVal);
   if (!Number.isFinite(numeric)) return "-";
   const shown = scale > 1 ? num(numeric / scale, 1) : num(numeric, param.value_type === "float" ? 1 : 0);
   return param.unit ? shown + " " + param.unit : shown;
+}
+
+function isPerfZeroAutoParam(param) {
+  return Boolean(param && param.zero_means_auto && param.value_type === "int");
 }
 
 function toDisplayInputValue(param, rawVal) {
@@ -6684,21 +6732,37 @@ defineView("performance", {
         );
       }
       const scale = Number(param.display_scale) || 1;
-      const minAttr = param.min != null ? ' min="' + esc(scale > 1 ? Math.round(param.min / scale) : param.min) + '"' : "";
+      const zeroAuto = isPerfZeroAutoParam(param);
+      const minVal = zeroAuto ? 0 : (param.min != null ? (scale > 1 ? Math.round(param.min / scale) : param.min) : null);
+      const minAttr = minVal != null ? ' min="' + esc(minVal) + '"' : "";
       const maxAttr = param.max != null ? ' max="' + esc(scale > 1 ? Math.round(param.max / scale) : param.max) + '"' : "";
       const stepAttr = param.step != null ? ' step="' + esc(scale > 1 ? Math.max(1, Math.round(param.step / scale)) : param.step) + '"' : "";
+      const shownInputVal = zeroAuto
+        ? (param.overridden ? toDisplayInputValue(param, val) : "0")
+        : toDisplayInputValue(param, val);
+      const placeholderAttr = zeroAuto ? ' placeholder="0（跟随档位）"' : "";
       return (
-        '<div class="perf-num-wrap">' +
-          '<input type="number" id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '" value="' + esc(toDisplayInputValue(param, val)) + '"' + minAttr + maxAttr + stepAttr + " />" +
-          (param.unit ? '<span class="perf-unit">' + esc(param.unit) + "</span>" : "") +
+        '<div class="perf-num-col">' +
+          '<div class="perf-num-wrap">' +
+            '<input type="number" id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '" value="' + esc(shownInputVal) + '"' + minAttr + maxAttr + stepAttr + placeholderAttr + " />" +
+            (param.unit ? '<span class="perf-unit">' + esc(param.unit) + "</span>" : "") +
+          "</div>" +
+          (zeroAuto
+            ? '<div class="perf-zero-hint">0 = 跟随档位（推荐 <b data-perf-auto-rec="' + esc(param.key) + '">' + esc(fmtPerfValue(param, param.tier_default)) + "</b>）</div>"
+            : "") +
         "</div>"
       );
     };
+
+    const atlasTierLabel = compact(data.atlas_effective_tier_label || effectiveTierLabel, "均衡推荐");
+    const atlasPerfTierSaved = compact(data.atlas_perf_tier, "follow_global");
+    const atlasOverrideCount = params.filter((p) => p.group === "atlas" && p.overridden).length;
 
     const groupsHtml = groups
       .map((grp) => {
         const grpParams = params.filter((p) => p.group === grp.id);
         if (!grpParams.length) return "";
+        const isAtlasGrp = grp.id === "atlas";
         const rows = grpParams
           .map((p) => {
             const overridden = Boolean(p.overridden);
@@ -6720,8 +6784,8 @@ defineView("performance", {
                     '<span><b>▼</b> ' + esc(p.down_effect) + "</span>" +
                   "</div>" +
                   '<div class="perf-param-meta">' +
-                    '<span>当前生效：<b>' + esc(fmtPerfValue(p, p.effective_value)) + "</b></span>" +
-                    '<span>档位默认：' + esc(fmtPerfValue(p, p.tier_default)) + "</span>" +
+                    '<span>当前生效：<b data-perf-eff-val="' + esc(p.key) + '">' + esc(fmtPerfValue(p, p.effective_value)) + "</b></span>" +
+                    '<span>档位默认：<span data-perf-tier-def="' + esc(p.key) + '">' + esc(fmtPerfValue(p, p.tier_default)) + "</span></span>" +
                     '<code class="mono">' + esc(p.key) + "</code>" +
                   "</div>" +
                 "</div>" +
@@ -6733,9 +6797,22 @@ defineView("performance", {
             );
           })
           .join("");
+        const atlasHeaderExtra = isAtlasGrp
+          ? '<div class="perf-group-actions">' +
+              '<span class="perf-atlas-effective-badge" id="perfAtlasEffectiveBadge">' +
+                esc(atlasPerfTierSaved === "follow_global" ? "星图当前跟随：" + atlasTierLabel : "星图独立档位：" + atlasTierLabel) +
+              "</span>" +
+              '<button type="button" class="btn is-sm" id="perfAtlasResetBtn"' + (atlasOverrideCount > 0 ? "" : " disabled") + ">恢复跟随档位默认</button>" +
+            "</div>"
+          : "";
         return (
-          '<section class="perf-group">' +
-            '<div class="perf-group-head"><h4>' + esc(grp.label) + "</h4><span>" + esc(grp.desc) + "</span></div>" +
+          '<section class="perf-group' + (isAtlasGrp ? " is-atlas-group" : "") + '"' +
+          (isAtlasGrp ? ' id="perfAtlasTuningSection"' : "") +
+          ' data-perf-group="' + esc(grp.id) + '">' +
+            '<div class="perf-group-head-row">' +
+              '<div class="perf-group-head"><h4>' + esc(grp.label) + "</h4><span>" + esc(grp.desc) + "</span></div>" +
+              atlasHeaderExtra +
+            "</div>" +
             '<div class="perf-group-list">' + rows + "</div>" +
           "</section>"
         );
@@ -6807,7 +6884,7 @@ defineView("performance", {
       "</div>"
     );
   },
-  mount(node, data) {
+  mount(node, data, opts) {
     const params = Array.isArray(data.params) ? data.params : [];
     const paramMap = {};
     params.forEach((p) => { paramMap[p.key] = p; });
@@ -6818,6 +6895,69 @@ defineView("performance", {
     // Track per-field edits made inside this view before clicking Save.
     const editedOverrides = Object.assign({}, data.overrides || {});
     const dirtyOverrides = {};
+    const atlasTierDefaultsMap = (data && data.atlas_tier_defaults && typeof data.atlas_tier_defaults === "object") ? data.atlas_tier_defaults : {};
+    const tierLabelById = {};
+    (Array.isArray(data.tiers) ? data.tiers : []).forEach((t) => { tierLabelById[t.id] = t.label; });
+    const recommendedGlobalTier = compact((data.hardware && data.hardware.recommended_tier) || data.effective_tier, "balanced");
+
+    const resolveDraftAtlasTier = () => {
+      const explicit = compact(editedOverrides["atlas.perf_tier"], "follow_global").toLowerCase();
+      if (explicit && explicit !== "follow_global" && atlasTierDefaultsMap[explicit]) return explicit;
+      return selectedProfile === "auto" ? recommendedGlobalTier : selectedProfile;
+    };
+
+    const getDynamicTierDefault = (key) => {
+      const param = paramMap[key];
+      if (!param) return null;
+      if (param.group === "atlas" && key !== "atlas.perf_tier") {
+        const tId = resolveDraftAtlasTier();
+        const tbl = atlasTierDefaultsMap[tId];
+        if (tbl && Object.prototype.hasOwnProperty.call(tbl, key)) return tbl[key];
+      }
+      return param.tier_default;
+    };
+
+    const syncAtlasResetButton = () => {
+      const atlasResetBtn = $("#perfAtlasResetBtn", node);
+      if (!atlasResetBtn) return;
+      const anyAtlasOverridden = params.some(
+        (p) => p.group === "atlas" && editedOverrides[p.key] !== null && editedOverrides[p.key] !== undefined
+      );
+      atlasResetBtn.disabled = !anyAtlasOverridden;
+    };
+
+    const syncAtlasLiveHints = () => {
+      const explicit = compact(editedOverrides["atlas.perf_tier"], "follow_global").toLowerCase();
+      const effTier = resolveDraftAtlasTier();
+      const effLabel = tierLabelById[effTier] || effTier;
+      const badge = $("#perfAtlasEffectiveBadge", node);
+      if (badge) {
+        badge.textContent = explicit && explicit !== "follow_global"
+          ? "星图独立档位：" + effLabel
+          : "星图当前跟随：" + effLabel;
+      }
+      params.forEach((p) => {
+        if (p.group !== "atlas" || p.key === "atlas.perf_tier") return;
+        const nextDef = getDynamicTierDefault(p.key);
+        const safeKey = p.key.replace(/["\\]/g, "\\$&");
+        const recEl = $('[data-perf-auto-rec="' + safeKey + '"]', node);
+        if (recEl) recEl.textContent = fmtPerfValue(p, nextDef);
+        const defEl = $('[data-perf-tier-def="' + safeKey + '"]', node);
+        if (defEl) defEl.textContent = fmtPerfValue(p, nextDef);
+        const isOver = editedOverrides[p.key] !== null && editedOverrides[p.key] !== undefined;
+        const effEl = $('[data-perf-eff-val="' + safeKey + '"]', node);
+        if (effEl) effEl.textContent = fmtPerfValue(p, isOver ? editedOverrides[p.key] : nextDef);
+        if (!isOver && p.value_type === "bool") {
+          const inp = $('[data-perf-input="' + safeKey + '"]', node);
+          if (inp) {
+            inp.checked = Boolean(nextDef);
+            const lbl = inp.parentElement && inp.parentElement.querySelector(".perf-switch-text");
+            if (lbl) lbl.textContent = inp.checked ? "已开启" : "已关闭";
+          }
+        }
+      });
+      syncAtlasResetButton();
+    };
 
     const syncTierCards = (nextProfile, shouldFocus) => {
       selectedProfile = nextProfile;
@@ -6834,6 +6974,7 @@ defineView("performance", {
       if (existingBar) {
         existingBar.hidden = !shouldShowSwitchBar;
       }
+      syncAtlasLiveHints();
     };
 
     const tierButtons = $$(".perf-tier-card", node);
@@ -6864,7 +7005,13 @@ defineView("performance", {
     const syncParamRow = (key, rawVal) => {
       const param = paramMap[key];
       if (!param) return;
-      const isDiff = rawVal !== null && !perfValuesEqual(param, rawVal, param.tier_default);
+      const tierDef = getDynamicTierDefault(key);
+      const zeroAuto = isPerfZeroAutoParam(param);
+      const isSentinel =
+        rawVal === null ||
+        (zeroAuto && Number(rawVal) <= 0) ||
+        (key === "atlas.perf_tier" && String(rawVal || "").trim().toLowerCase() === "follow_global");
+      const isDiff = !isSentinel && !perfValuesEqual(param, rawVal, tierDef);
       if (isDiff) {
         editedOverrides[key] = rawVal;
         dirtyOverrides[key] = rawVal;
@@ -6872,20 +7019,26 @@ defineView("performance", {
         editedOverrides[key] = null;
         dirtyOverrides[key] = null;
       }
-      const row = $('[data-perf-param="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      const safeKey = key.replace(/["\\]/g, "\\$&");
+      const row = $('[data-perf-param="' + safeKey + '"]', node);
       if (row) row.classList.toggle("is-overridden", isDiff);
-      const pill = $('[data-perf-override-pill="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      const pill = $('[data-perf-override-pill="' + safeKey + '"]', node);
       if (pill) {
         pill.classList.toggle("is-on", isDiff);
         pill.textContent = isDiff ? "● 已微调" : "跟随档位";
       }
-      const resetBtn = $('[data-perf-reset-key="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      const effEl = $('[data-perf-eff-val="' + safeKey + '"]', node);
+      if (effEl) effEl.textContent = fmtPerfValue(param, isDiff ? rawVal : tierDef);
+      const resetBtn = $('[data-perf-reset-key="' + safeKey + '"]', node);
       if (resetBtn) resetBtn.disabled = !isDiff;
       const anyOverridden = Object.keys(editedOverrides).some((k) => editedOverrides[k] !== null && editedOverrides[k] !== undefined);
       const r1 = $("#perfResetAllBtn", node);
       const r2 = $("#perfResetAllFooterBtn", node);
       if (r1) r1.disabled = !anyOverridden;
       if (r2) r2.disabled = !anyOverridden;
+      if (key === "atlas.perf_tier" || param.group === "atlas") {
+        syncAtlasLiveHints();
+      }
     };
 
     $$("[data-perf-input]", node).forEach((input) => {
@@ -6903,26 +7056,44 @@ defineView("performance", {
       if (input.type === "number") input.addEventListener("input", onChange);
     });
 
-    $$("[data-perf-reset-key]", node).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.perfResetKey;
-        const param = paramMap[key];
-        if (!param) return;
-        const input = $('[data-perf-input="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
-        if (input) {
-          if (param.value_type === "bool") {
-            input.checked = Boolean(param.tier_default);
-            const lbl = input.parentElement && input.parentElement.querySelector(".perf-switch-text");
-            if (lbl) lbl.textContent = input.checked ? "已开启" : "已关闭";
-          } else if (param.value_type === "enum") {
-            input.value = String(param.tier_default);
-          } else {
-            input.value = toDisplayInputValue(param, param.tier_default);
-          }
+    const resetSingleParamUi = (key) => {
+      const param = paramMap[key];
+      if (!param) return;
+      const tierDef = getDynamicTierDefault(key);
+      const safeKey = key.replace(/["\\]/g, "\\$&");
+      const input = $('[data-perf-input="' + safeKey + '"]', node);
+      if (input) {
+        if (param.value_type === "bool") {
+          input.checked = Boolean(tierDef);
+          const lbl = input.parentElement && input.parentElement.querySelector(".perf-switch-text");
+          if (lbl) lbl.textContent = input.checked ? "已开启" : "已关闭";
+        } else if (param.value_type === "enum") {
+          input.value = String(tierDef);
+        } else if (isPerfZeroAutoParam(param)) {
+          input.value = "0";
+        } else {
+          input.value = toDisplayInputValue(param, tierDef);
         }
-        syncParamRow(key, null);
-      });
+      }
+      syncParamRow(key, null);
+    };
+
+    $$("[data-perf-reset-key]", node).forEach((btn) => {
+      btn.addEventListener("click", () => resetSingleParamUi(btn.dataset.perfResetKey));
     });
+
+    const atlasResetBtn = $("#perfAtlasResetBtn", node);
+    if (atlasResetBtn) {
+      atlasResetBtn.addEventListener("click", () => {
+        // Reset atlas.perf_tier first so subordinate defaults resolve against the active global tier.
+        resetSingleParamUi("atlas.perf_tier");
+        params.forEach((p) => {
+          if (p.group === "atlas" && p.key !== "atlas.perf_tier") {
+            resetSingleParamUi(p.key);
+          }
+        });
+      });
+    }
 
     const advDetails = $("#perfAdvancedDetails", node);
     if (advDetails) {
@@ -6956,6 +7127,10 @@ defineView("performance", {
           perfUiState.lastHotReload = tuning.hot_reload || null;
           state.configSchema = null;
           invalidatePool();
+          if (typeof clearAtlasClientCaches === "function") clearAtlasClientCaches();
+          else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+            window.MemoryAtlasView.clearAllAtlasClientCaches();
+          }
           const clampedCount = Array.isArray(tuning.clamped_fields) ? tuning.clamped_fields.length : 0;
           if (clampedCount > 0) {
             toast("性能调优已生效（" + clampedCount + " 项已触发防爆内存限幅）", "ok");
@@ -6984,14 +7159,18 @@ defineView("performance", {
       });
     }
 
-    applyPendingPerformanceFocus(node);
+    applyPendingPerformanceFocus(node, opts);
   },
 });
 
-function applyPendingPerformanceFocus(rootNode) {
-  if (!state.pendingViewFocus || state.pendingViewFocus.viewId !== "performance") return;
-  const target = compact(state.pendingViewFocus.target);
-  state.pendingViewFocus = null;
+function applyPendingPerformanceFocus(rootNode, opts) {
+  const target =
+    (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance"
+      ? compact(state.pendingViewFocus.target)
+      : "") || compact(opts && opts.focusAction);
+  if (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance") {
+    state.pendingViewFocus = null;
+  }
   const scope = rootNode || $("#content");
   if (!scope || !target) return;
 
@@ -7008,6 +7187,28 @@ function applyPendingPerformanceFocus(rootNode) {
         if (typeof cardEl.focus === "function") {
           try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
         }
+      });
+    }
+    return;
+  }
+
+  if (target.startsWith("group:")) {
+    const groupId = target.slice(6);
+    const advDetails = $("#perfAdvancedDetails", scope);
+    if (advDetails) {
+      if (typeof advDetails.__cancelSmoothAnim === "function") advDetails.__cancelSmoothAnim();
+      advDetails.open = true;
+      perfUiState.advancedOpen = true;
+    }
+    const safeGroup = groupId.replace(/["\\]/g, "\\$&");
+    const groupEl = $('[data-perf-group="' + safeGroup + '"]', scope) || advDetails;
+    if (groupEl) {
+      requestAnimationFrame(() => {
+        try { groupEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        groupEl.classList.remove("is-search-hit");
+        void groupEl.offsetWidth;
+        groupEl.classList.add("is-search-hit");
+        window.setTimeout(() => groupEl.classList.remove("is-search-hit"), 2200);
       });
     }
     return;

@@ -4607,11 +4607,68 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
   border: 1px solid var(--border);
 }
 
+.perf-group.is-atlas-group {
+  border-color: var(--accent-line);
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--surface-2));
+}
+
+.perf-group-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
 .perf-group-head {
   display: flex;
   align-items: baseline;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.perf-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+.perf-atlas-effective-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-2);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  white-space: nowrap;
+}
+
+.perf-num-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+
+.perf-zero-hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-zero-hint b {
+  color: var(--text-2);
+  font-weight: 600;
 }
 
 .perf-group-head h4 {
@@ -5142,6 +5199,13 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
     max-width: 100%;
     min-height: 36px;
   }
+  .perf-num-col {
+    width: 100%;
+    align-items: flex-start;
+  }
+  .perf-zero-hint {
+    text-align: left;
+  }
   .perf-num-wrap {
     width: 100%;
   }
@@ -5207,6 +5271,13 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
     height: auto;
     min-height: 38px;
     padding: 8px 12px;
+  }
+  .perf-group-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .perf-atlas-effective-badge {
+    white-space: normal;
   }
 }
 

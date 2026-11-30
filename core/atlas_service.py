@@ -29,6 +29,8 @@ import zlib
 
 from .models import SessionContext, clean_text, json_loads
 from .performance_tuning import (
+    ATLAS_TIER_DEFAULTS,
+    ATLAS_TIER_SENTINEL,
     CONCRETE_PERFORMANCE_TIERS,
     PERFORMANCE_TIER_BY_ID,
     resolve_performance_plan,
@@ -64,24 +66,32 @@ class AtlasTierPolicy:
     graph_macro_edges: int
     graph_full_nodes: int
     graph_full_edges: int
+    max_clusters: int = 20
+    background_prewarm_enabled: bool = True
+    atlas_perf_tier: str = ATLAS_TIER_SENTINEL
+    policy_fingerprint: str = ""
     sqlite_cache_size_kib: int = -32768
     sqlite_mmap_size_bytes: int = 256 * 1024 * 1024
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "profile": self.profile,
+            "atlas_perf_tier": self.atlas_perf_tier,
             "effective_tier": self.effective_tier,
             "label": self.label,
             "max_stars": self.max_stars,
+            "max_clusters": self.max_clusters,
             "max_knn_links": self.max_knn_links,
             "edge_density": self.edge_density,
             "swr_vector_delta": self.swr_vector_delta,
             "swr_graph_delta": self.swr_graph_delta,
             "swr_max_age_seconds": int(self.swr_max_age_seconds),
             "prewarm_policy": self.prewarm_policy,
+            "background_prewarm_enabled": self.background_prewarm_enabled,
             "render_quality": self.render_quality,
             "graph_macro_nodes": self.graph_macro_nodes,
             "graph_full_nodes": self.graph_full_nodes,
+            "policy_fingerprint": self.policy_fingerprint,
         }
 
 
@@ -150,18 +160,20 @@ _ATLAS_TIER_DEFAULTS: dict[str, dict[str, Any]] = {
 
 
 def resolve_atlas_tier_policy(service: Any = None, *, tier_override: str = "") -> AtlasTierPolicy:
-    """Resolve Atlas performance policy purely read-only from the plugin's performance tier."""
+    """Resolve Atlas performance policy purely read-only from global + atlas.* performance settings."""
     profile = "auto"
+    atlas_perf_tier = ATLAS_TIER_SENTINEL
     effective_tier = "balanced"
     cache_kib = -32768
     mmap_bytes = 256 * 1024 * 1024
+    plan = None
 
     forced = clean_text(tier_override, 24).lower()
     if forced in CONCRETE_PERFORMANCE_TIERS:
         profile = forced
+        atlas_perf_tier = forced
         effective_tier = forced
     else:
-        plan = None
         if service is not None:
             plan_fn = getattr(service, "performance_plan", None)
             if callable(plan_fn):
@@ -177,44 +189,85 @@ def resolve_atlas_tier_policy(service: Any = None, *, tier_override: str = "") -
                         plan = resolve_performance_plan(raw_cfg)
                     except Exception:
                         plan = None
+        if plan is None:
+            try:
+                plan = resolve_performance_plan({})
+            except Exception:
+                plan = None
+
         if plan is not None:
             profile = str(getattr(plan, "requested_profile", "auto") or "auto")
-            cand = str(getattr(plan, "effective_tier", "balanced") or "balanced").lower()
+            atlas_perf_tier = str(getattr(plan, "atlas_perf_tier", ATLAS_TIER_SENTINEL) or ATLAS_TIER_SENTINEL).lower()
+            cand = str(
+                getattr(plan, "effective_atlas_tier", None)
+                or getattr(plan, "effective_tier", "balanced")
+                or "balanced"
+            ).lower()
             effective_tier = cand if cand in CONCRETE_PERFORMANCE_TIERS else "balanced"
             try:
                 cache_kib = int(plan.sqlite_cache_size_kib)
                 mmap_bytes = int(plan.sqlite_mmap_size_bytes)
             except Exception:
                 pass
-        else:
-            try:
-                fallback_plan = resolve_performance_plan({})
-                profile = fallback_plan.requested_profile
-                effective_tier = fallback_plan.effective_tier
-                cache_kib = int(fallback_plan.sqlite_cache_size_kib)
-                mmap_bytes = int(fallback_plan.sqlite_mmap_size_bytes)
-            except Exception:
-                effective_tier = "balanced"
 
     base = _ATLAS_TIER_DEFAULTS.get(effective_tier, _ATLAS_TIER_DEFAULTS["balanced"])
+    tier_atlas_defaults = ATLAS_TIER_DEFAULTS.get(effective_tier, ATLAS_TIER_DEFAULTS["balanced"])
+
+    if plan is not None and forced not in CONCRETE_PERFORMANCE_TIERS:
+        max_stars = max(500, min(50000, int(getattr(plan, "atlas_max_vector_points", base["max_stars"]))))
+        max_clusters = max(4, min(48, int(getattr(plan, "atlas_max_clusters", tier_atlas_defaults["max_clusters"]))))
+        graph_macro_nodes = max(80, min(2000, int(getattr(plan, "atlas_core_graph_max_nodes", base["graph_macro_nodes"]))))
+        graph_full_nodes = max(500, min(20000, int(getattr(plan, "atlas_full_graph_max_nodes", base["graph_full_nodes"]))))
+        swr_max_age_seconds = float(max(30, min(86400, int(getattr(plan, "atlas_cache_ttl_seconds", base["swr_max_age_seconds"])))))
+        bg_prewarm_enabled = bool(getattr(plan, "atlas_background_prewarm_enabled", tier_atlas_defaults["background_prewarm_enabled"]))
+    else:
+        max_stars = int(base["max_stars"])
+        max_clusters = int(tier_atlas_defaults["max_clusters"])
+        graph_macro_nodes = int(base["graph_macro_nodes"])
+        graph_full_nodes = int(base["graph_full_nodes"])
+        swr_max_age_seconds = float(base["swr_max_age_seconds"])
+        bg_prewarm_enabled = bool(tier_atlas_defaults["background_prewarm_enabled"])
+
+    base_prewarm = str(base["prewarm_policy"])
+    if not bg_prewarm_enabled:
+        prewarm_policy = "on_demand"
+    else:
+        prewarm_policy = base_prewarm if base_prewarm != "on_demand" else "idle"
+
+    graph_macro_edges = max(
+        200,
+        min(6000, max(int(base["graph_macro_edges"]), int(round(graph_macro_nodes * 2.6)))),
+    )
+    graph_full_edges = max(
+        1500,
+        min(60000, max(int(base["graph_full_edges"]), int(round(graph_full_nodes * 3.0)))),
+    )
+    fingerprint = (
+        f"t={effective_tier}:m={max_stars}:k={max_clusters}:"
+        f"cm={graph_macro_nodes}:fm={graph_full_nodes}:ttl={int(swr_max_age_seconds)}:pw={int(bg_prewarm_enabled)}"
+    )
     spec = PERFORMANCE_TIER_BY_ID.get(effective_tier)
     return AtlasTierPolicy(
         profile=profile,
         effective_tier=effective_tier,
         label=spec.label if spec else effective_tier,
-        max_stars=int(base["max_stars"]),
+        max_stars=max_stars,
         max_knn_links=int(base["max_knn_links"]),
         edge_density=str(base["edge_density"]),
         swr_vector_delta=int(base["swr_vector_delta"]),
         swr_graph_delta=int(base["swr_graph_delta"]),
-        swr_max_age_seconds=float(base["swr_max_age_seconds"]),
-        prewarm_policy=str(base["prewarm_policy"]),
+        swr_max_age_seconds=swr_max_age_seconds,
+        prewarm_policy=prewarm_policy,
         render_quality=str(base["render_quality"]),
         svd_power_iters=int(base["svd_power_iters"]),
-        graph_macro_nodes=int(base["graph_macro_nodes"]),
-        graph_macro_edges=int(base["graph_macro_edges"]),
-        graph_full_nodes=int(base["graph_full_nodes"]),
-        graph_full_edges=int(base["graph_full_edges"]),
+        graph_macro_nodes=graph_macro_nodes,
+        graph_macro_edges=graph_macro_edges,
+        graph_full_nodes=graph_full_nodes,
+        graph_full_edges=graph_full_edges,
+        max_clusters=max_clusters,
+        background_prewarm_enabled=bg_prewarm_enabled,
+        atlas_perf_tier=atlas_perf_tier,
+        policy_fingerprint=fingerprint,
         sqlite_cache_size_kib=cache_kib,
         sqlite_mmap_size_bytes=mmap_bytes,
     )
@@ -1191,6 +1244,13 @@ class AtlasService:
         """Signal any background SWR tasks to stop cleanly without touching main DB."""
         self._cancel_event.set()
 
+    def invalidate_policy_cache(self) -> None:
+        """Flush in-memory Atlas snapshot caches so updated atlas/performance settings take effect immediately."""
+        with self._mem_lock:
+            self._vector_mem.clear()
+            self._graph_mem.clear()
+            self._overview_counts_cache = None
+
     def maybe_schedule_prewarm(self) -> bool:
         """Trigger non-blocking background prewarm when active performance tier allows it."""
         policy = self.tier_policy()
@@ -1202,6 +1262,7 @@ class AtlasService:
             provider_id="",
             include_archived=False,
             max_stars=policy.max_stars,
+            max_clusters=policy.max_clusters,
         )
         if self._building or self._is_revalidating(default_vec_key):
             return False
@@ -1478,6 +1539,7 @@ class AtlasService:
                 provider_id="",
                 include_archived=False,
                 max_stars=policy.max_stars,
+                max_clusters=policy.max_clusters,
             )
             default_graph_key = (
                 f"graph:t=macro:s=*:b=*:d=2:c=0:"
@@ -1562,10 +1624,13 @@ class AtlasService:
         provider_id: str,
         include_archived: bool,
         max_stars: int | None = None,
+        max_clusters: int | None = None,
     ) -> str:
         base = f"vec:s={scope or '*'}:b={bot_id or '*'}:p={provider_id or '*'}:a={int(bool(include_archived))}"
         if max_stars is not None:
-            return f"{base}:m={int(max_stars)}"
+            base = f"{base}:m={int(max_stars)}"
+        if max_clusters is not None and int(max_clusters) != 20:
+            base = f"{base}:k={int(max_clusters)}"
         return base
 
     @staticmethod
@@ -1574,6 +1639,9 @@ class AtlasService:
         if bool(payload.get("truncated")) and count < policy.max_stars:
             return True
         if count > policy.max_stars:
+            return True
+        clusters = payload.get("clusters")
+        if isinstance(clusters, list) and len(clusters) > policy.max_clusters:
             return True
         return False
 
@@ -1730,6 +1798,7 @@ class AtlasService:
         include_archived: bool = False,
         force_rebuild: bool = False,
         known_revision: int | None = None,
+        known_policy: str = "",
         allow_stale: bool = False,
         compact: bool = False,
     ) -> dict[str, Any]:
@@ -1742,6 +1811,7 @@ class AtlasService:
             include_archived=include_archived,
             force_rebuild=force_rebuild,
             known_revision=known_revision,
+            known_policy=known_policy,
             allow_stale=allow_stale,
             compact=compact,
         )
@@ -1756,6 +1826,7 @@ class AtlasService:
         include_archived: bool = False,
         force_rebuild: bool = False,
         known_revision: int | None = None,
+        known_policy: str = "",
         allow_stale: bool = False,
         compact: bool = False,
     ) -> dict[str, Any]:
@@ -1763,13 +1834,16 @@ class AtlasService:
         scope_clean = clean_text(scope, 40).lower()
         bot_clean = clean_text(bot_id, 120)
         provider_clean = clean_text(provider_id, 120)
+        known_policy_clean = clean_text(known_policy, 128)
         policy = self.tier_policy()
+        policy_matches = (not known_policy_clean) or (known_policy_clean == policy.policy_fingerprint)
         cache_key = self._vector_cache_key(
             scope=scope_clean,
             bot_id=bot_clean,
             provider_id=provider_clean,
             include_archived=include_archived,
             max_stars=policy.max_stars,
+            max_clusters=policy.max_clusters,
         )
         legacy_cache_key = self._vector_cache_key(
             scope=scope_clean,
@@ -1796,7 +1870,7 @@ class AtlasService:
                     cached_rev, cached_payload, _basis, cached_updated_at = mem_hit
 
             # Fast not-modified check straight from SQLite metadata (zero blob decompression!)
-            if cached_payload is None and known_revision is not None:
+            if cached_payload is None and known_revision is not None and policy_matches:
                 meta = self._sidecar.peek_vector_meta(cache_key)
                 if meta is not None:
                     disk_rev, disk_updated_at, _disk_prov = meta
@@ -1866,7 +1940,12 @@ class AtlasService:
                             include_archived=include_archived,
                             policy=policy,
                         )
-                    if known_revision is not None and int(known_revision) == int(cached_rev) and not needs_tier_resync:
+                    if (
+                        known_revision is not None
+                        and policy_matches
+                        and int(known_revision) == int(cached_rev)
+                        and not needs_tier_resync
+                    ):
                         return self._not_modified_vector_response(
                             mode=resolved_mode,
                             revision=cached_rev,
@@ -2497,6 +2576,7 @@ class AtlasService:
                 provider_id=chosen_provider,
                 dimension=chosen_dim,
                 reason="no_embeddings" if not ids else "numpy_unavailable",
+                max_clusters=active_policy.max_clusters,
             )
             payload["sampled_total"] = total_eligible
             payload["truncated"] = truncated
@@ -2564,7 +2644,12 @@ class AtlasService:
 
         self._set_progress("refining_manifold", 62, "构建语义近邻图与星系聚簇")
         knn_idx, knn_sim = self._compute_24d_knn(z_proj, k=min(10, max(1, n - 1)))
-        cluster_ids = self._label_propagation_clusters(n, knn_idx, knn_sim)
+        cluster_ids = self._label_propagation_clusters(
+            n,
+            knn_idx,
+            knn_sim,
+            max_clusters=active_policy.max_clusters,
+        )
         manifold_coords = self._layout_galaxy_manifold_3d(
             pca_coords=pca_coords,
             z_proj=z_proj,
@@ -2962,7 +3047,13 @@ class AtlasService:
         return np.clip(coords / max_rad, -1.18, 1.18)
 
     @staticmethod
-    def _label_propagation_clusters(n: int, knn_idx: Any, knn_sim: Any) -> list[int]:
+    def _label_propagation_clusters(
+        n: int,
+        knn_idx: Any,
+        knn_sim: Any,
+        *,
+        max_clusters: int = 20,
+    ) -> list[int]:
         """Deterministic weighted Label Propagation on the 24D kNN graph (zero external deps)."""
         if n == 0:
             return []
@@ -3010,13 +3101,13 @@ class AtlasService:
             if changed <= max(1, n // 400):
                 break
 
-        # Consolidate into at most 20 clean clusters by folding micro-clusters into nearest neighbor
+        # Consolidate into at most `max_clusters` clean clusters by folding micro-clusters into nearest neighbor
         counts = Counter(labels)
         min_size = max(2, n // 90) if n >= 30 else 1
-        max_clusters = 20
+        cluster_cap = max(4, min(48, int(max_clusters or 20)))
         top_labels = {
             lbl
-            for lbl, cnt in counts.most_common(max_clusters)
+            for lbl, cnt in counts.most_common(cluster_cap)
             if cnt >= min_size
         }
         if not top_labels:
@@ -3253,6 +3344,7 @@ class AtlasService:
         provider_id: str,
         dimension: int,
         reason: str,
+        max_clusters: int = 20,
     ) -> tuple[dict[str, Any], bytes, dict[str, Any] | None]:
         """Graceful deterministic layout when embeddings are empty or NumPy is absent."""
         # Group memories by (dominant non-technical topic / tag / memory_type) into clean semantic islands
@@ -3265,7 +3357,8 @@ class AtlasService:
             bucket_of.append(key)
 
         bucket_counts = Counter(bucket_of)
-        top_buckets = [b for b, _ in bucket_counts.most_common(12)]
+        fallback_cap = max(4, min(48, int(max_clusters or 12)))
+        top_buckets = [b for b, _ in bucket_counts.most_common(min(fallback_cap, 24))]
         bucket_to_cid = {b: idx for idx, b in enumerate(top_buckets)}
         other_cid = len(top_buckets)
 
@@ -3533,6 +3626,7 @@ class AtlasService:
         max_edges: int | None = None,
         force_rebuild: bool = False,
         known_revision: int | None = None,
+        known_policy: str = "",
         allow_stale: bool = False,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
@@ -3546,6 +3640,7 @@ class AtlasService:
             max_edges=max_edges,
             force_rebuild=force_rebuild,
             known_revision=known_revision,
+            known_policy=known_policy,
             allow_stale=allow_stale,
         )
 
@@ -3582,20 +3677,23 @@ class AtlasService:
         max_edges: int | None = None,
         force_rebuild: bool = False,
         known_revision: int | None = None,
+        known_policy: str = "",
         allow_stale: bool = False,
     ) -> dict[str, Any]:
         tier_clean = "full" if clean_text(tier, 20).lower() == "full" else "macro"
         scope_clean = clean_text(scope, 40).lower()
         bot_clean = clean_text(bot_id, 120)
         deg_floor = max(0, min(50, int(min_degree)))
+        known_policy_clean = clean_text(known_policy, 128)
         policy = self.tier_policy()
+        policy_matches = (not known_policy_clean) or (known_policy_clean == policy.policy_fingerprint)
 
         if tier_clean == "macro":
-            node_cap = max(20, min(600, int(max_nodes or policy.graph_macro_nodes)))
-            edge_cap = max(40, min(2000, int(max_edges or policy.graph_macro_edges)))
+            node_cap = max(20, min(2000, int(max_nodes or policy.graph_macro_nodes)))
+            edge_cap = max(40, min(6000, int(max_edges or policy.graph_macro_edges)))
         else:
-            node_cap = max(50, min(15000, int(max_nodes or policy.graph_full_nodes)))
-            edge_cap = max(100, min(40000, int(max_edges or policy.graph_full_edges)))
+            node_cap = max(50, min(20000, int(max_nodes or policy.graph_full_nodes)))
+            edge_cap = max(100, min(60000, int(max_edges or policy.graph_full_edges)))
 
         cache_key = (
             f"graph:t={tier_clean}:s={scope_clean or '*'}:b={bot_clean or '*'}:"
@@ -3616,7 +3714,7 @@ class AtlasService:
                         cached_rev, cached_payload, cached_updated_at = mem_entry
 
                 # Zero-decompress not-modified check straight from sidecar metadata
-                if cached_payload is None and known_revision is not None:
+                if cached_payload is None and known_revision is not None and policy_matches:
                     meta = self._sidecar.peek_graph_meta(cache_key)
                     if meta is not None:
                         disk_rev, disk_updated_at = meta
@@ -3675,7 +3773,7 @@ class AtlasService:
                                 node_cap=node_cap,
                                 edge_cap=edge_cap,
                             )
-                        if known_revision is not None and int(known_revision) == int(cached_rev):
+                        if known_revision is not None and policy_matches and int(known_revision) == int(cached_rev):
                             return {
                                 "not_modified": True,
                                 "revision": int(cached_rev),
@@ -5239,6 +5337,7 @@ class AtlasService:
             provider_id="",
             include_archived=False,
             max_stars=policy.max_stars,
+            max_clusters=policy.max_clusters,
         )
 
         q_vec, provider_id, embed_err = await self._embed_query_vector(query_clean)

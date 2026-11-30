@@ -756,8 +756,8 @@ test("Memory Atlas & capabilities are discoverable in global Ctrl+K search on BO
   };
   vm.runInNewContext(peopleSlice + "\nthis.__entries = buildAtlasSearchEntries();", peopleSbClean);
   assert.equal(peopleSbClean.__entries[0].href, "./legacy.html#atlas", "people.html 无查询参数时记忆星图主入口应跳转 ./legacy.html#atlas");
-  assert.ok(registeredFromPeople.length >= 6, "people.js 应向 MemorySearchEngine.registerPanelSearchEntries 注册全部星图入口");
-  assert.equal(peopleSbClean.window.__MC_PANEL_SEARCH_ENTRIES__.length, 6, "people.js 独立队列应包含 6 条无重复星图入口");
+  assert.ok(registeredFromPeople.length >= 7, "people.js 应向 MemorySearchEngine.registerPanelSearchEntries 注册全部星图入口");
+  assert.equal(peopleSbClean.window.__MC_PANEL_SEARCH_ENTRIES__.length, 7, "people.js 独立队列应包含 7 条无重复星图入口");
 
   // Also verify asset_token + theme preservation from people.html
   const peopleSbToken = {
@@ -769,8 +769,10 @@ test("Memory Atlas & capabilities are discoverable in global Ctrl+K search on BO
   vm.runInNewContext(peopleSlice + "\nthis.__entries = buildAtlasSearchEntries();", peopleSbToken);
   const overviewTokenHref = peopleSbToken.__entries.find((e) => e.key === "atlas.overview").href;
   const postcardTokenHref = peopleSbToken.__entries.find((e) => e.key === "atlas.postcard").href;
+  const perfTokenHref = peopleSbToken.__entries.find((e) => e.key === "atlas.perf_tuning").href;
   assert.ok(overviewTokenHref.includes("asset_token=tok_abc") && overviewTokenHref.includes("theme=light") && overviewTokenHref.endsWith("#atlas"), "people.html 星图入口应保留 asset_token 与当前 theme 并以 #atlas 结尾");
   assert.ok(postcardTokenHref.includes("asset_token=tok_abc") && postcardTokenHref.includes("focus=postcard") && postcardTokenHref.endsWith("#atlas"), "people.html 子能力入口应携带 focus 参数与 #atlas");
+  assert.ok(perfTokenHref.includes("asset_token=tok_abc") && perfTokenHref.includes("theme=light") && perfTokenHref.includes("view=performance") && perfTokenHref.includes("focus=group%3Aatlas") && perfTokenHref.endsWith("#performance"), "people.html 星图性能调优入口应保留 asset_token 与 theme 并定位至 group:atlas");
 
   const peopleIndex = searchEngine.prepare(peopleSbClean.window.__MC_PANEL_SEARCH_ENTRIES__, {
     getTitle: (it) => it.title,
@@ -1186,4 +1188,252 @@ test("Porcelain-Ivory & Mineral-Ink Light Mode redesign: luminous palette, edito
     (x, y, ww, hh) => [ww * 0.5 + (x - fit.x) * baseScale, hh * 0.5 + (y - fit.y) * baseScale, baseScale]
   );
   assert.ok(topAnchor.sy >= 82 && topAnchor.sy <= h - 70, `顶部星团肩标必须避让顶/底栏，实测 sy=${topAnchor.sy.toFixed(1)}`);
+});
+
+test("Atlas performance tuning inside Settings -> Performance -> Advanced: UI rendering, live tier hints, reset-to-default, Ctrl+K auto-expand, and CSS hygiene", async () => {
+  const searchEngine = require(SEARCH_ENGINE_PATH);
+  const realSchema = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8"));
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const appCss = fs.readFileSync(path.join(PANEL_DIR, "app.css"), "utf8");
+
+  // 1. Verify Ctrl+K search discovers Atlas perf settings & routes to performance group:atlas
+  const cfgStart = appSource.indexOf("/* ============================================================\r\n   视图：模块配置") >= 0
+    ? appSource.indexOf("/* ============================================================\r\n   视图：模块配置")
+    : appSource.indexOf("/* ============================================================\n   视图：模块配置");
+  const cfgEnd = appSource.indexOf("/* ============================================================\r\n   视图：权限拓扑") >= 0
+    ? appSource.indexOf("/* ============================================================\r\n   视图：权限拓扑")
+    : appSource.indexOf("/* ============================================================\n   视图：权限拓扑");
+  const goCalls = [];
+  const cfgState = { view: "overview", group: "overview", theme: "light", mode: "standard", configSchema: null, configModule: "appearance", pendingViewFocus: null };
+  const cfgBox = {
+    window: { MemorySearchEngine: searchEngine, setTimeout: () => 1, clearTimeout: () => {}, matchMedia: () => ({ matches: false }) },
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: { activeElement: null, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, body: { appendChild: () => {} } },
+    requestAnimationFrame: (fn) => fn(),
+    prefersReducedMotion: () => false,
+    state: cfgState,
+    NAV: [],
+    VIEWS: {},
+    defineView: () => {},
+    $: () => null,
+    $$: () => [],
+    esc: searchEngine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    clip: (v) => String(v ?? ""),
+    fmtInt: (v) => String(v),
+    icon: () => "",
+    card: () => "",
+    emptyState: () => "",
+    apiGet: async () => ({}),
+    apiPost: async () => ({}),
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    syncPalette: () => {},
+    go: async (view, opts) => { goCalls.push({ view, opts }); },
+  };
+  vm.runInNewContext(appSource.slice(cfgStart, cfgEnd) + "\nthis.__exp = { buildConfigSearchCatalog, activateConfigSearchHit };", cfgBox);
+  const { catalog } = cfgBox.__exp.buildConfigSearchCatalog({ schema: realSchema, values: {}, protected_keys: [], protected_modules: [] });
+  const index = searchEngine.prepare(catalog, {
+    getTitle: (it) => it.title,
+    getDesc: (it) => it.desc,
+    getKey: (it) => it.key,
+    getGroup: (it) => it.group,
+    getAliases: (it) => it.aliases,
+    getPriority: (it) => it.priority,
+  });
+
+  for (const query of ["记忆星图性能档位", "星图性能", "星图档位", "星海点数上限", "星团数量上限", "关系网节点上限", "星图后台预热", "atlas.perf_tier", "max_vector_points"]) {
+    const hits = searchEngine.search(index, query, { limit: 6 });
+    assert.ok(hits.some((h) => h.item.key === "atlas.perf_tuning" || String(h.item.key).startsWith("atlas.")), `Ctrl+K 查询「${query}」应命中记忆星图性能调优入口`);
+  }
+  const atlasPerfHit = searchEngine.search(index, "记忆星图性能档位", { limit: 5 }).find((h) => h.item.key === "atlas.perf_tuning");
+  assert.ok(atlasPerfHit, "应命中 atlas.perf_tuning 快捷入口");
+  await cfgBox.__exp.activateConfigSearchHit(atlasPerfHit);
+  assert.equal(goCalls[goCalls.length - 1].view, "performance");
+  assert.equal(cfgState.pendingViewFocus.viewId, "performance");
+  assert.equal(cfgState.pendingViewFocus.target, "group:atlas");
+
+  // 2. Render Performance view with Atlas group, verify 0=auto hints, reset button, and Ctrl+K auto-expand mount
+  const perfStart = appSource.indexOf("/* ============================================================\r\n   视图：性能调优") >= 0
+    ? appSource.indexOf("/* ============================================================\r\n   视图：性能调优")
+    : appSource.indexOf("/* ============================================================\n   视图：性能调优");
+  const perfEnd = appSource.indexOf("/* ============================================================\r\n   启动") >= 0
+    ? appSource.indexOf("/* ============================================================\r\n   启动")
+    : appSource.indexOf("/* ============================================================\n   启动");
+
+  const views = {};
+  const perfState = { view: "performance", pendingViewFocus: { viewId: "performance", target: "group:atlas" }, configSchema: null };
+  let atlasCacheCleared = 0;
+  let lastPostPayload = null;
+  const fakeAdvDetails = { open: false, addEventListener: () => {} };
+  const fakeAtlasSecClasses = new Set();
+  let scrolled = false;
+  const fakeAtlasSec = {
+    scrollIntoView: () => { scrolled = true; },
+    classList: { add: (c) => fakeAtlasSecClasses.add(c), remove: (c) => fakeAtlasSecClasses.delete(c) },
+  };
+  const inputsByKey = {
+    "atlas.perf_tier": { dataset: { perfInput: "atlas.perf_tier" }, value: "turbo", type: "select-one", listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } },
+    "atlas.max_vector_points": { dataset: { perfInput: "atlas.max_vector_points" }, value: "18000", type: "number", listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } },
+    "atlas.background_prewarm_enabled": { dataset: { perfInput: "atlas.background_prewarm_enabled" }, checked: false, type: "checkbox", listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } },
+  };
+  const fakeAtlasResetBtn = { disabled: false, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } };
+  const fakeSaveBtn = { listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } };
+  const fakeBadge = { textContent: "" };
+  const fakeRecEl = { textContent: "" };
+
+  vm.runInNewContext(appSource.slice(perfStart, perfEnd), {
+    window: {
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      MemoryAtlasView: { clearAllAtlasClientCaches: () => { atlasCacheCleared += 1; } },
+    },
+    clearAtlasClientCaches: () => { atlasCacheCleared += 1; },
+    state: perfState,
+    defineView: (id, cfg) => { views[id] = cfg; },
+    $: (sel) => {
+      if (sel === "#perfAdvancedDetails") return fakeAdvDetails;
+      if (sel === '[data-perf-group="atlas"]') return fakeAtlasSec;
+      if (sel === "#perfAtlasResetBtn") return fakeAtlasResetBtn;
+      if (sel === "#perfSaveBtn") return fakeSaveBtn;
+      if (sel === "#perfAtlasEffectiveBadge") return fakeBadge;
+      if (sel === '[data-perf-auto-rec="atlas.max_vector_points"]') return fakeRecEl;
+      const m = sel.match(/^\[data-perf-input="([^"]+)"\]$/);
+      if (m && inputsByKey[m[1]]) return inputsByKey[m[1]];
+      return null;
+    },
+    $$: (sel) => (sel === "[data-perf-input]" ? Object.values(inputsByKey) : []),
+    esc: searchEngine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    num: (v, d) => Number(v).toFixed(d || 0).replace(/\.0+$/, ""),
+    int: (v) => Math.round(Number(v) || 0),
+    fmtInt: (v) => String(Math.round(Number(v) || 0)),
+    fmtBytes: (b) => `${Math.round(Number(b) / 1048576)} MB`,
+    icon: () => "",
+    card: (t, s, b) => `<section><h3>${t}</h3><p>${s}</p>${b}</section>`,
+    apiGet: async () => ({}),
+    apiPost: async (_url, payload) => { lastPostPayload = payload; return { tuning: { clamped_fields: [] } }; },
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    bindSmoothDetails: () => {},
+    prefersReducedMotion: () => false,
+    requestAnimationFrame: (fn) => fn(),
+    go: async () => {},
+  });
+
+  const sampleData = {
+    profile: "balanced",
+    profile_label: "均衡推荐",
+    effective_tier: "balanced",
+    effective_tier_label: "均衡推荐",
+    atlas_perf_tier: "turbo",
+    atlas_effective_tier: "turbo",
+    atlas_effective_tier_label: "高性能",
+    atlas_tier_defaults: {
+      eco: { "atlas.max_vector_points": 4000, "atlas.background_prewarm_enabled": false },
+      balanced: { "atlas.max_vector_points": 12000, "atlas.background_prewarm_enabled": true },
+      turbo: { "atlas.max_vector_points": 25000, "atlas.background_prewarm_enabled": true },
+      compat: { "atlas.max_vector_points": 6000, "atlas.background_prewarm_enabled": false },
+    },
+    override_count: 2,
+    overrides: { "atlas.perf_tier": "turbo", "atlas.max_vector_points": 18000 },
+    clamped_fields: [],
+    hardware: { effective_memory_mb: 8192, cpu_count: 4, memory_source: "windows", is_32bit: false, recommended_tier: "balanced" },
+    tiers: [
+      { id: "balanced", label: "均衡推荐", badge: "", tagline: "", target_scene: "", highlights: [] },
+      { id: "turbo", label: "高性能", badge: "", tagline: "", target_scene: "", highlights: [] },
+    ],
+    groups: [{ id: "atlas", label: "记忆星图性能与画质调优", desc: "独立调整星图档位与上限" }],
+    params: [
+      {
+        key: "atlas.perf_tier", group: "atlas", label: "记忆星图性能档位", value_type: "enum",
+        options: [{ value: "follow_global", label: "跟随全局档位（推荐）" }, { value: "turbo", label: "高性能" }],
+        hot_reload: true, summary: "", up_effect: "", down_effect: "",
+        tier_default: "follow_global", effective_value: "turbo", overridden: true,
+      },
+      {
+        key: "atlas.max_vector_points", group: "atlas", label: "星海点数上限", value_type: "int", unit: "颗",
+        min: 500, max: 50000, step: 500, zero_means_auto: true, hot_reload: true, summary: "", up_effect: "", down_effect: "",
+        tier_default: 25000, effective_value: 18000, overridden: true,
+      },
+      {
+        key: "atlas.background_prewarm_enabled", group: "atlas", label: "星图后台自动预热", value_type: "bool",
+        hot_reload: true, summary: "", up_effect: "", down_effect: "",
+        tier_default: true, effective_value: false, overridden: true,
+      },
+    ],
+    db_summary: {},
+  };
+
+  const html = views.performance.render(sampleData);
+  assert.ok(html.includes('id="perfAtlasTuningSection"') && html.includes("记忆星图性能与画质调优"), "性能调优高级设置应渲染记忆星图调优分组");
+  assert.ok(html.includes('id="perfAtlasResetBtn"') && html.includes("恢复跟随档位默认"), "记忆星图调优分组应提供恢复跟随档位默认按钮");
+  assert.ok(html.includes("0 = 跟随档位（推荐"), "数值覆盖项应展示当前档位推荐默认提示");
+
+  views.performance.mount({}, sampleData);
+  assert.equal(fakeAdvDetails.open, true, "Ctrl+K 跳转 group:atlas 时应自动展开高级设置");
+  assert.equal(scrolled, true, "Ctrl+K 跳转应平滑滚动至星图调优分组");
+  assert.ok(fakeAtlasSecClasses.has("is-search-hit"), "Ctrl+K 跳转应高亮星图调优分组");
+
+  // Click "恢复跟随档位默认" -> resets perf_tier to follow_global, max_vector_points to 0, prewarm to balanced default true
+  fakeAtlasResetBtn.listeners.click();
+  assert.equal(inputsByKey["atlas.perf_tier"].value, "follow_global");
+  assert.equal(inputsByKey["atlas.max_vector_points"].value, "0");
+  assert.equal(inputsByKey["atlas.background_prewarm_enabled"].checked, true);
+  assert.ok(fakeBadge.textContent.includes("均衡推荐"), `重置后生效徽标应同步回全局均衡推荐，实测 ${fakeBadge.textContent}`);
+  assert.ok(fakeRecEl.textContent.includes("12000"), `重置后推荐值提示应同步回 12000 颗，实测 ${fakeRecEl.textContent}`);
+
+  // Save triggers unified /performance/tuning POST + clears Atlas client cache
+  await fakeSaveBtn.listeners.click();
+  assert.ok(lastPostPayload && lastPostPayload.overrides["atlas.perf_tier"] === null);
+  assert.equal(atlasCacheCleared, 1, "保存性能调优后应清空前端星图缓存确保即刻生效");
+
+  // 3. CSS & Asset Hygiene Guards
+  const atlasCssBlock = appCss.slice(appCss.indexOf(".perf-group.is-atlas-group"), appCss.indexOf(".perf-group-head h4"));
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCssBlock) && !/rgba?\(/i.test(atlasCssBlock) && !atlasCssBlock.includes("backdrop-filter:"), "新增 app.css 规则不得包含硬编码 hex、rgb/rgba 或 backdrop-filter");
+  const lastMediaIdx = appCss.lastIndexOf("@media (prefers-reduced-motion: reduce)");
+  assert.ok(lastMediaIdx > appCss.length - 800, "@media (prefers-reduced-motion: reduce) 必须保持位于 app.css 文件末尾");
+  assert.ok(fs.statSync(ATLAS_3D_PATH).size < 46080, "atlas-3d.js 仍须严格 < 45 KiB");
+
+  // 4. Policy-aware known_policy + stale IndexedDB cache invalidation (even before atlas-view.js lazy-loads!)
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  assert.ok(atlasJs.includes('params.set("known_policy", knownPolicy)'), "atlas-view.js 请求 /atlas/vector-space 与 /atlas/graph 时必须携带 known_policy");
+  assert.ok(atlasJs.includes("serverFp !== knownPolicy") && atlasJs.includes("skipLocal: true"), "atlas-view.js 在 not_modified 策略指纹不匹配时必须清缓存并强制重新拉取");
+
+  // Verify app.js clearAtlasClientCaches() directly clears IndexedDB snapshots when window.MemoryAtlasView is not loaded
+  let idbCleared = 0;
+  const clearFnMatch = appSource.match(/function clearAtlasClientCaches\(\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(clearFnMatch, "app.js 必须定义 clearAtlasClientCaches()");
+  const clearBox = {
+    window: {
+      indexedDB: {
+        open(name) {
+          assert.equal(name, "mc_atlas_snapshot_v1");
+          const req = { result: null, onsuccess: null };
+          queueMicrotask(() => {
+            req.result = {
+              objectStoreNames: { contains: (s) => s === "snapshots" },
+              transaction: () => ({
+                objectStore: () => ({ clear: () => { idbCleared += 1; } }),
+              }),
+              close: () => {},
+            };
+            if (typeof req.onsuccess === "function") req.onsuccess();
+          });
+          return req;
+        },
+      },
+    },
+  };
+  vm.runInNewContext(clearFnMatch[0] + "\nclearAtlasClientCaches();", clearBox);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(idbCleared, 1, "未懒加载 MemoryAtlasView 时，保存调优也必须直接清空 IndexedDB snapshots");
+
+  // 5. people.js registers atlas.perf_tuning deep-link preserving asset_token and keeps 0 localStorage
+  const peopleSource = fs.readFileSync(PEOPLE_JS_PATH, "utf8");
+  assert.ok(!peopleSource.includes("localStorage"), "people.js 必须保持 0 localStorage");
+  assert.ok(peopleSource.includes('"atlas.perf_tuning"') && peopleSource.includes('focus: "group:atlas"'), "people.js 应注册记忆星图性能与画质调优直达入口");
+  assert.ok(appSource.includes("compact(opts && opts.focusAction)"), "performance 视图 mount 应支持 URL focusAction 直达展开");
 });

@@ -136,9 +136,17 @@
     vector: new Map(), // reqKey -> { data, idToIdx, adj, savedAt }
     graph: new Map(),  // graphKey -> { data, nodeMap, adj, savedAt }
     perfTier: null,
+    policyFingerprint: "",
     userOverrodeQuality: false,
     userOverrodeEdgeDensity: false,
   };
+
+  function readPolicyFingerprint(payload) {
+    const tier = payload && typeof payload === "object" && payload.perf_tier && typeof payload.perf_tier === "object"
+      ? payload.perf_tier
+      : (payload && typeof payload === "object" && typeof payload.policy_fingerprint === "string" ? payload : null);
+    return tier && typeof tier.policy_fingerprint === "string" ? tier.policy_fingerprint.trim() : "";
+  }
 
   function putSessionLru(map, key, val, cap) {
     const limit = cap || 4;
@@ -284,6 +292,7 @@
 
   function clearAllAtlasClientCaches() {
     SESSION_CACHE.overview = null;
+    SESSION_CACHE.policyFingerprint = "";
     SESSION_CACHE.vector.clear();
     SESSION_CACHE.graph.clear();
     AtlasIdbCache.clear().catch(() => {});
@@ -6106,8 +6115,18 @@
       }, 2400);
     }
 
-    function applyServerPerfTier(perfTier) {
+    function applyServerPerfTier(perfTier, fromLocalCache) {
       if (!perfTier || typeof perfTier !== "object") return;
+      if (!fromLocalCache) {
+        const nextFp = readPolicyFingerprint(perfTier);
+        const prevFp = SESSION_CACHE.policyFingerprint || "";
+        if (nextFp && prevFp && nextFp !== prevFp) {
+          SESSION_CACHE.vector.clear();
+          SESSION_CACHE.graph.clear();
+          AtlasIdbCache.clear().catch(() => {});
+        }
+        if (nextFp) SESSION_CACHE.policyFingerprint = nextFp;
+      }
       SESSION_CACHE.perfTier = perfTier;
       let changed = false;
       if (!SESSION_CACHE.userOverrodeQuality && PERF_TIER_ORDER.includes(perfTier.render_quality)) {
@@ -6139,7 +6158,7 @@
       }
     }
 
-    function applyHydratedVectorSpace(vs, reqKey, cachedIndices, preserveCamera) {
+    function applyHydratedVectorSpace(vs, reqKey, cachedIndices, preserveCamera, fromLocalCache) {
       const fitKey = "vec:" + reqKey;
       const shouldFit = !preserveCamera && st.lastFittedViewKey !== fitKey;
       if (vs && Array.isArray(vs.clusters)) {
@@ -6162,7 +6181,7 @@
         for (let i = 0; i < ids.length; i += 1) st.vectorIdToIdx.set(ids[i], i);
         buildVectorAdjacency(vs);
       }
-      if (vs.perf_tier) applyServerPerfTier(vs.perf_tier);
+      if (vs.perf_tier) applyServerPerfTier(vs.perf_tier, Boolean(fromLocalCache));
       populateFilterOptionsFromVector(vs);
       initTimelineFromVector(vs);
 
@@ -6216,9 +6235,16 @@
         SESSION_CACHE.vector.delete(reqKey);
       }
 
+      const activeServerFp = SESSION_CACHE.policyFingerprint || "";
       // 0. Same-mount instant hit
-      if (!o.force && !o.skipLocal && st.vectorData && st.vectorCacheKey === reqKey) {
-        applyHydratedVectorSpace(st.vectorData, reqKey, { idToIdx: st.vectorIdToIdx, adj: st.vectorAdj }, Boolean(o.silent));
+      if (
+        !o.force &&
+        !o.skipLocal &&
+        st.vectorData &&
+        st.vectorCacheKey === reqKey &&
+        (!activeServerFp || readPolicyFingerprint(st.vectorData) === activeServerFp)
+      ) {
+        applyHydratedVectorSpace(st.vectorData, reqKey, { idToIdx: st.vectorIdToIdx, adj: st.vectorAdj }, Boolean(o.silent), true);
         await runPendingVectorFocus();
         return;
       }
@@ -6226,23 +6252,31 @@
       const gen = ++st.generation;
       let hydratedFromCache = false;
       let knownRev = null;
+      let knownPolicy = "";
 
       // 1. Module-level SESSION_CACHE (0ms sidebar tab re-entry!)
       if (!o.force && !o.skipLocal) {
         const sessEntry = SESSION_CACHE.vector.get(reqKey);
-        if (sessEntry && sessEntry.data) {
+        const sessFp = sessEntry && sessEntry.data ? readPolicyFingerprint(sessEntry.data) : "";
+        const sessMatchesPolicy = !activeServerFp || (sessFp && sessFp === activeServerFp);
+        if (sessEntry && sessEntry.data && sessMatchesPolicy) {
           hydratedFromCache = true;
           knownRev = Number(sessEntry.data.revision || 0);
-          applyHydratedVectorSpace(sessEntry.data, reqKey, sessEntry, Boolean(o.silent));
+          knownPolicy = sessFp;
+          applyHydratedVectorSpace(sessEntry.data, reqKey, sessEntry, Boolean(o.silent), true);
           await runPendingVectorFocus();
         } else {
           // 2. Persistent IndexedDB cache (<150ms even after hard browser reload!)
           const idbData = await AtlasIdbCache.get(idbKey);
           if (st.disposed || gen !== st.generation) return;
-          if (idbData && idbData.columns && Array.isArray(idbData.columns.id)) {
+          const idbFp = idbData ? readPolicyFingerprint(idbData) : "";
+          const latestServerFp = SESSION_CACHE.policyFingerprint || activeServerFp;
+          const idbMatchesPolicy = !latestServerFp || (idbFp && idbFp === latestServerFp);
+          if (idbData && idbData.columns && Array.isArray(idbData.columns.id) && idbMatchesPolicy) {
             hydratedFromCache = true;
             knownRev = Number(idbData.revision || 0);
-            applyHydratedVectorSpace(idbData, reqKey, null, Boolean(o.silent));
+            knownPolicy = idbFp;
+            applyHydratedVectorSpace(idbData, reqKey, null, Boolean(o.silent), true);
             putSessionLru(SESSION_CACHE.vector, reqKey, {
               data: idbData,
               idToIdx: st.vectorIdToIdx,
@@ -6265,8 +6299,9 @@
           allow_stale: o.force ? "0" : "1",
         });
         if (st.filters.includeArchived) params.set("include_archived", "1");
-        if (!o.force && knownRev !== null && knownRev > 0) {
+        if (!o.force && knownRev !== null && knownRev > 0 && knownPolicy) {
           params.set("known_revision", String(knownRev));
+          params.set("known_policy", knownPolicy);
         }
         const vs = await host.apiGet("/atlas/vector-space?" + params.toString());
         if (st.disposed || gen !== st.generation) return;
@@ -6274,6 +6309,11 @@
         if (vs && vs.perf_tier) applyServerPerfTier(vs.perf_tier);
 
         if (vs && vs.not_modified && hydratedFromCache) {
+          const serverFp = readPolicyFingerprint(vs);
+          if (!knownPolicy || (serverFp && serverFp !== knownPolicy)) {
+            clearAllAtlasClientCaches();
+            return loadVectorSpace({ force: false, skipLocal: true, silent: true });
+          }
           setRevalidatingIndicator(Boolean(vs.revalidating));
           if (vs.revalidating && vs.live_revision) {
             scheduleSwrPoll("vector", Number(vs.live_revision));
@@ -6328,7 +6368,7 @@
       }
     }
 
-    function applyHydratedGraph(g, graphKey, targetTier, cachedIndices, preserveCamera) {
+    function applyHydratedGraph(g, graphKey, targetTier, cachedIndices, preserveCamera, fromLocalCache) {
       const fitKey = "graph:" + graphKey;
       const shouldFit = !preserveCamera && st.lastFittedViewKey !== fitKey;
       st.graphTier = targetTier;
@@ -6341,7 +6381,7 @@
       } else {
         indexGraphData(g);
       }
-      if (g.perf_tier) applyServerPerfTier(g.perf_tier);
+      if (g.perf_tier) applyServerPerfTier(g.perf_tier, Boolean(fromLocalCache));
       if (!g.nodes || !g.nodes.length) {
         showOverlay("empty", "暂无人物关系脉络", "随着对话积累，人物、话题与群聊会自动编织成星群图谱。");
         updateBanner("");
@@ -6405,8 +6445,15 @@
         SESSION_CACHE.graph.delete(graphKey);
       }
 
-      if (!o.force && !o.skipLocal && st.graphData && st.graphCacheKey === graphKey) {
-        applyHydratedGraph(st.graphData, graphKey, targetTier, { nodeMap: st.graphNodeMap, adj: st.graphAdj }, Boolean(o.silent));
+      const activeServerFp = SESSION_CACHE.policyFingerprint || "";
+      if (
+        !o.force &&
+        !o.skipLocal &&
+        st.graphData &&
+        st.graphCacheKey === graphKey &&
+        (!activeServerFp || readPolicyFingerprint(st.graphData) === activeServerFp)
+      ) {
+        applyHydratedGraph(st.graphData, graphKey, targetTier, { nodeMap: st.graphNodeMap, adj: st.graphAdj }, Boolean(o.silent), true);
         await runPendingGraphFocus();
         return;
       }
@@ -6417,21 +6464,29 @@
 
       let hydratedFromCache = false;
       let knownRev = null;
+      let knownPolicy = "";
 
       if (!o.force && !o.skipLocal) {
         const sessEntry = SESSION_CACHE.graph.get(graphKey);
-        if (sessEntry && sessEntry.data) {
+        const sessFp = sessEntry && sessEntry.data ? readPolicyFingerprint(sessEntry.data) : "";
+        const sessMatchesPolicy = !activeServerFp || (sessFp && sessFp === activeServerFp);
+        if (sessEntry && sessEntry.data && sessMatchesPolicy) {
           hydratedFromCache = true;
           knownRev = Number(sessEntry.data.revision || 0);
-          applyHydratedGraph(sessEntry.data, graphKey, targetTier, sessEntry, Boolean(o.silent));
+          knownPolicy = sessFp;
+          applyHydratedGraph(sessEntry.data, graphKey, targetTier, sessEntry, Boolean(o.silent), true);
           await runPendingGraphFocus();
         } else {
           const idbData = await AtlasIdbCache.get(idbKey);
           if (st.disposed || gen !== st.generation) return;
-          if (idbData && Array.isArray(idbData.nodes)) {
+          const idbFp = idbData ? readPolicyFingerprint(idbData) : "";
+          const latestServerFp = SESSION_CACHE.policyFingerprint || activeServerFp;
+          const idbMatchesPolicy = !latestServerFp || (idbFp && idbFp === latestServerFp);
+          if (idbData && Array.isArray(idbData.nodes) && idbMatchesPolicy) {
             hydratedFromCache = true;
             knownRev = Number(idbData.revision || 0);
-            applyHydratedGraph(idbData, graphKey, targetTier, null, Boolean(o.silent));
+            knownPolicy = idbFp;
+            applyHydratedGraph(idbData, graphKey, targetTier, null, Boolean(o.silent), true);
             putSessionLru(SESSION_CACHE.graph, graphKey, {
               data: idbData,
               nodeMap: st.graphNodeMap,
@@ -6455,8 +6510,9 @@
         if (st.filters.includeCues) params.set("include_cues", "1");
         if (st.filters.scope) params.set("scope", st.filters.scope);
         if (st.filters.bot) params.set("bot_id", st.filters.bot);
-        if (!o.force && knownRev !== null && knownRev > 0) {
+        if (!o.force && knownRev !== null && knownRev > 0 && knownPolicy) {
           params.set("known_revision", String(knownRev));
+          params.set("known_policy", knownPolicy);
         }
         const g = await host.apiGet("/atlas/graph?" + params.toString());
         if (st.disposed || gen !== st.generation) return;
@@ -6464,6 +6520,11 @@
         if (g && g.perf_tier) applyServerPerfTier(g.perf_tier);
 
         if (g && g.not_modified && hydratedFromCache) {
+          const serverFp = readPolicyFingerprint(g);
+          if (!knownPolicy || (serverFp && serverFp !== knownPolicy)) {
+            clearAllAtlasClientCaches();
+            return loadGraph(targetTier, { force: false, skipLocal: true, silent: true, confirmed: true });
+          }
           setRevalidatingIndicator(Boolean(g.revalidating));
           if (g.revalidating && g.live_revision) {
             scheduleSwrPoll("graph", Number(g.live_revision));

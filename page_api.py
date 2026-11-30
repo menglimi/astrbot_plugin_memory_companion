@@ -1882,6 +1882,7 @@ class PluginPageApi:
                 preserve_overrides=preserve_overrides,
                 reset_overrides=reset_overrides,
             )
+            self._invalidate_atlas_policy_cache()
             return self._ok({"tuning": result})
         except ValueError as exc:
             return self._err(str(exc), 400)
@@ -3145,6 +3146,14 @@ class PluginPageApi:
             logger.warning("[MemoryCompanion] graph 端点异常: %s", exc, exc_info=True)
             return self._err("graph_unavailable", 500)
 
+    def _invalidate_atlas_policy_cache(self) -> None:
+        cached = getattr(self, "_atlas_service_cache", None)
+        if cached is not None and hasattr(cached[1], "invalidate_policy_cache"):
+            try:
+                cached[1].invalidate_policy_cache()
+            except Exception:
+                pass
+
     def _atlas_service(self) -> AtlasService:
         service = self.plugin.service
         store = service.store
@@ -3197,6 +3206,7 @@ class PluginPageApi:
         known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
         if known_revision is not None and known_revision < 0:
             known_revision = None
+        known_policy = clean_text(request.args.get("known_policy", ""), 128)
         try:
             data = await self._atlas_service().get_vector_space(
                 mode=mode,
@@ -3205,6 +3215,7 @@ class PluginPageApi:
                 provider_id=provider_id,
                 include_archived=include_archived,
                 known_revision=known_revision,
+                known_policy=known_policy,
                 allow_stale=allow_stale,
                 compact=compact,
             )
@@ -3228,6 +3239,7 @@ class PluginPageApi:
         known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
         if known_revision is not None and known_revision < 0:
             known_revision = None
+        known_policy = clean_text(request.args.get("known_policy", ""), 128)
         raw_max_nodes = request.args.get("max_nodes")
         raw_max_edges = request.args.get("max_edges")
         max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
@@ -3242,6 +3254,7 @@ class PluginPageApi:
                 max_nodes=max_nodes if (max_nodes and max_nodes > 0) else None,
                 max_edges=max_edges if (max_edges and max_edges > 0) else None,
                 known_revision=known_revision,
+                known_policy=known_policy,
                 allow_stale=allow_stale,
             )
             return self._no_store(self._ok(self._declared_payload(data, ATLAS_GRAPH_FIELDS)))
@@ -3773,19 +3786,50 @@ class PluginPageApi:
                 return self._err(str(exc), 400)
             changed_sections = {
                 sec: updated_full[sec]
-                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup")
+                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas")
+                if sec in updated_full
+            }
+            self._write_plugin_config(changed_sections)
+        elif module == "atlas":
+            from .core.performance_tuning import (
+                PERFORMANCE_PARAM_BY_KEY,
+                build_performance_config_updates,
+            )
+
+            atlas_overrides: dict[str, Any] = {}
+            for key in values:
+                dotted = f"atlas.{key}"
+                if dotted in PERFORMANCE_PARAM_BY_KEY and key in target:
+                    atlas_overrides[dotted] = target.get(key)
+            try:
+                updated_full, _plan = build_performance_config_updates(
+                    raw,
+                    overrides=atlas_overrides,
+                    preserve_overrides=True,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
+            atlas_section = dict(updated_full.get("atlas") or {})
+            for key, val in target.items():
+                if f"atlas.{key}" not in PERFORMANCE_PARAM_BY_KEY:
+                    atlas_section[key] = val
+            updated_full["atlas"] = atlas_section
+            changed_sections = {
+                sec: updated_full[sec]
+                for sec in ("performance", "atlas")
                 if sec in updated_full
             }
             self._write_plugin_config(changed_sections)
         else:
             self._write_plugin_config({module: target})
-        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup"}:
+        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):
                 try:
                     refresher()
                 except Exception:
                     pass
+            self._invalidate_atlas_policy_cache()
         return self._ok(
             {
                 "module": module,

@@ -142,8 +142,9 @@ function atlasPersonHref(userId, botId) {
   return `${base}?view=atlas&tab=graph&focus_person=${encodeURIComponent(String(userId || ""))}`;
 }
 
-function atlasViewHref(extraParams) {
+function legacyViewHref(viewHash, extraParams) {
   const base = "./legacy.html";
+  const hash = viewHash ? `#${String(viewHash).replace(/^#/, "")}` : "";
   const extras = extraParams && typeof extraParams === "object" ? extraParams : null;
   try {
     if (typeof URLSearchParams === "function") {
@@ -157,16 +158,20 @@ function atlasViewHref(extraParams) {
         }
       }
       const serialized = params.toString();
-      return `${base}${serialized ? `?${serialized}` : ""}#atlas`;
+      return `${base}${serialized ? `?${serialized}` : ""}${hash}`;
     }
   } catch (_) {}
   if (extras) {
     const pairs = Object.entries(extras)
       .filter(([, v]) => v !== undefined && v !== null && String(v) !== "")
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
-    if (pairs.length) return `${base}?${pairs.join("&")}#atlas`;
+    if (pairs.length) return `${base}?${pairs.join("&")}${hash}`;
   }
-  return `${base}#atlas`;
+  return `${base}${hash}`;
+}
+
+function atlasViewHref(extraParams) {
+  return legacyViewHref("atlas", extraParams);
 }
 
 function buildAtlasSearchEntries() {
@@ -176,6 +181,7 @@ function buildAtlasSearchEntries() {
   const probeHref = atlasViewHref({ focus: "probe" });
   const timelineHref = atlasViewHref({ focus: "timeline" });
   const postcardHref = atlasViewHref({ focus: "postcard" });
+  const perfTuningHref = legacyViewHref("performance", { view: "performance", focus: "group:atlas" });
   return [
     {
       key: "atlas.overview",
@@ -201,7 +207,7 @@ function buildAtlasSearchEntries() {
         "zstp",
         "xlkj",
       ],
-      priority: 26,
+      priority: 110,
     },
     {
       key: "atlas.vector_space",
@@ -332,6 +338,39 @@ function buildAtlasSearchEntries() {
         "atlas",
       ],
       priority: 18,
+    },
+    {
+      key: "atlas.perf_tuning",
+      kind: "action",
+      view: "performance",
+      viewId: "performance",
+      hash: "#performance",
+      href: perfTuningHref,
+      url: perfTuningHref,
+      focusTarget: "group:atlas",
+      title: "记忆星图 · 性能与画质调优",
+      group: "性能调优 · 高级设置",
+      desc: "独立调整记忆星图性能档位、星海点数上限、星团聚类数、核心/完整关系网节点上限、缓存有效期与后台自动预热。",
+      aliases: [
+        "记忆星图性能档位",
+        "记忆星图性能与画质调优",
+        "星图性能",
+        "星图档位",
+        "星海点数上限",
+        "星团数量上限",
+        "核心关系网节点上限",
+        "完整关系网节点上限",
+        "星图缓存有效期",
+        "星图后台预热",
+        "atlas.perf_tier",
+        "atlas.max_vector_points",
+        "atlas.max_clusters",
+        "atlas.core_graph_max_nodes",
+        "atlas.full_graph_max_nodes",
+        "atlas.cache_ttl_seconds",
+        "atlas.background_prewarm_enabled",
+      ],
+      priority: 22,
     },
   ];
 }

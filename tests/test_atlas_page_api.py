@@ -265,6 +265,202 @@ class AtlasPageApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, allowed.status_code)
         self.assertTrue(allowed.payload["rebuilt"])
 
+    async def test_performance_tuning_updates_atlas_policy_and_invalidates_cache_immediately(self) -> None:
+        from astrbot_plugin_memory_companion.core.performance_tuning import (
+            build_performance_config_updates,
+            detect_host_hardware,
+            resolve_performance_plan,
+        )
+
+        hw = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=False)
+        raw_cfg: dict = {"retrieval": {"embedding_enabled": False}}
+
+        async def _get_snapshot():
+            return resolve_performance_plan(raw_cfg, hardware=hw).to_api_payload()
+
+        async def _apply_tuning(**kwargs):
+            updated, plan = build_performance_config_updates(raw_cfg, hardware=hw, **kwargs)
+            raw_cfg.clear()
+            raw_cfg.update(updated)
+            return plan.to_api_payload(hot_reload={"read_pool_generation": 2})
+
+        self.plugin.service.config.raw = raw_cfg
+        self.plugin.service.performance_plan = lambda: resolve_performance_plan(raw_cfg, hardware=hw)
+        self.plugin.service.get_performance_tuning_snapshot = _get_snapshot
+        self.plugin.service.apply_performance_tuning = _apply_tuning
+
+        # 1. GET /performance/tuning includes the "atlas" group & all 7 atlas.* params
+        get_res = await self._call("/performance/tuning", method="GET")
+        self.assertEqual(200, get_res.status_code)
+        tuning = get_res.payload["tuning"]
+        group_ids = [g["id"] for g in tuning["groups"]]
+        self.assertIn("atlas", group_ids)
+        atlas_keys = {p["key"] for p in tuning["params"] if p["group"] == "atlas"}
+        self.assertEqual(
+            {
+                "atlas.perf_tier",
+                "atlas.max_vector_points",
+                "atlas.max_clusters",
+                "atlas.core_graph_max_nodes",
+                "atlas.full_graph_max_nodes",
+                "atlas.cache_ttl_seconds",
+                "atlas.background_prewarm_enabled",
+            },
+            atlas_keys,
+        )
+
+        # Warm Atlas overview and verify POST /performance/tuning invalidates live Atlas cache immediately
+        ov_before = await self._call("/atlas/overview")
+        self.assertEqual(200, ov_before.status_code)
+        atlas_inst = self.api._atlas_service()
+        atlas_inst._vector_mem["stale_key"] = (1, {}, None, 0.0)
+
+        post_res = await self._call(
+            "/performance/tuning",
+            method="POST",
+            payload={
+                "profile": "balanced",
+                "overrides": {
+                    "atlas.perf_tier": "turbo",
+                    "atlas.max_vector_points": 16500,
+                    "atlas.max_clusters": 12,
+                    "atlas.background_prewarm_enabled": False,
+                },
+            },
+        )
+        self.assertEqual(200, post_res.status_code)
+        self.assertEqual({}, atlas_inst._vector_mem, "POST /performance/tuning must invalidate Atlas in-memory cache")
+
+        ov_after = await self._call("/atlas/overview")
+        self.assertEqual(200, ov_after.status_code)
+        pt = ov_after.payload["perf_tier"]
+        self.assertEqual("turbo", pt["effective_tier"])
+        self.assertEqual("turbo", pt["atlas_perf_tier"])
+        self.assertEqual(16500, pt["max_stars"])
+        self.assertEqual(12, pt["max_clusters"])
+        self.assertEqual("on_demand", pt["prewarm_policy"])
+        self.assertFalse(pt["background_prewarm_enabled"])
+
+    async def test_atlas_module_update_reconciles_overrides_and_known_policy_guards_not_modified(self) -> None:
+        from core.performance_tuning import (
+            build_performance_config_updates,
+            detect_host_hardware,
+            resolve_performance_plan,
+        )
+
+        hw = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=False)
+        raw_cfg, _ = build_performance_config_updates(
+            {"retrieval": {"embedding_enabled": False}},
+            profile="balanced",
+            hardware=hw,
+        )
+        self.plugin.service.config.raw = raw_cfg
+        self.plugin.service.performance_plan = lambda: resolve_performance_plan(raw_cfg, hardware=hw)
+
+        def _write_cfg(sections: dict) -> None:
+            for k, v in sections.items():
+                raw_cfg[k] = v
+
+        self.api._write_plugin_config = _write_cfg  # type: ignore[method-assign]
+
+        # 1. Warm balanced vector & graph endpoints first and capture balanced policy fingerprint
+        vs_bal = await self._call("/atlas/vector-space", args={"mode": "manifold", "compact": "1", "allow_stale": "1"})
+        g_bal = await self._call("/atlas/graph", args={"tier": "macro", "allow_stale": "1"})
+        self.assertEqual(200, vs_bal.status_code)
+        self.assertEqual(200, g_bal.status_code)
+        fp_bal = vs_bal.payload["perf_tier"]["policy_fingerprint"]
+        rev_v = int(vs_bal.payload["revision"])
+        rev_g = int(g_bal.payload["revision"])
+
+        # 2. Switch via POST /config/module/update (module="atlas"): perf_tier="eco" + explicit prewarm=True + out-of-range stars
+        mod_payload = {
+            "module": "atlas",
+            "values": {
+                "perf_tier": "eco",
+                "max_vector_points": 999999,
+                "background_prewarm_enabled": True,
+            },
+        }
+        mod_payload["confirm"] = self.api._expected_confirmation("/config/module/update", mod_payload)[0]
+        mod_res = await self._call(
+            "/config/module/update",
+            method="POST",
+            payload=mod_payload,
+        )
+        self.assertEqual(200, mod_res.status_code)
+
+        # Verify performance.applied_atlas_tier & overrides stay 100% consistent (background_prewarm_enabled NOT trapped to False!)
+        self.assertEqual("eco", raw_cfg["performance"]["applied_atlas_tier"])
+        self.assertIs(True, raw_cfg["performance"]["overrides"].get("atlas.background_prewarm_enabled"))
+        plan_after = resolve_performance_plan(raw_cfg, hardware=hw)
+        self.assertEqual("eco", plan_after.effective_atlas_tier)
+        self.assertIs(True, plan_after.atlas_background_prewarm_enabled)
+        self.assertEqual(50000, plan_after.atlas_max_vector_points)
+        self.assertEqual("eco", plan_after.overrides.get("atlas.perf_tier"))
+        self.assertIs(True, plan_after.overrides.get("atlas.background_prewarm_enabled"))
+
+        ov_after = await self._call("/atlas/overview")
+        self.assertEqual(200, ov_after.status_code)
+        fp_eco = ov_after.payload["perf_tier"]["policy_fingerprint"]
+        self.assertEqual("eco", ov_after.payload["perf_tier"]["effective_tier"])
+        self.assertIs(True, ov_after.payload["perf_tier"]["background_prewarm_enabled"])
+        self.assertEqual(50000, ov_after.payload["perf_tier"]["max_stars"])
+        self.assertNotEqual(fp_bal, fp_eco)
+
+        # 3. Warm new eco snapshots, then simulate stale IndexedDB client sending old balanced known_policy + same revision
+        await self._call("/atlas/vector-space", args={"mode": "manifold", "compact": "1", "allow_stale": "1"})
+        await self._call("/atlas/graph", args={"tier": "macro", "allow_stale": "1"})
+
+        vs_stale_client = await self._call(
+            "/atlas/vector-space",
+            args={
+                "mode": "manifold",
+                "compact": "1",
+                "allow_stale": "1",
+                "known_revision": str(rev_v),
+                "known_policy": fp_bal,
+            },
+        )
+        self.assertEqual(200, vs_stale_client.status_code)
+        self.assertFalse(vs_stale_client.payload["not_modified"])
+        self.assertEqual(fp_eco, vs_stale_client.payload["perf_tier"]["policy_fingerprint"])
+
+        g_stale_client = await self._call(
+            "/atlas/graph",
+            args={
+                "tier": "macro",
+                "allow_stale": "1",
+                "known_revision": str(rev_g),
+                "known_policy": fp_bal,
+            },
+        )
+        self.assertEqual(200, g_stale_client.status_code)
+        self.assertFalse(g_stale_client.payload["not_modified"])
+        self.assertEqual(fp_eco, g_stale_client.payload["perf_tier"]["policy_fingerprint"])
+
+        # Matching known_policy still gets fast not_modified=True
+        vs_fresh_client = await self._call(
+            "/atlas/vector-space",
+            args={
+                "mode": "manifold",
+                "compact": "1",
+                "allow_stale": "1",
+                "known_revision": str(rev_v),
+                "known_policy": fp_eco,
+            },
+        )
+        self.assertTrue(vs_fresh_client.payload["not_modified"])
+        g_fresh_client = await self._call(
+            "/atlas/graph",
+            args={
+                "tier": "macro",
+                "allow_stale": "1",
+                "known_revision": str(rev_g),
+                "known_policy": fp_eco,
+            },
+        )
+        self.assertTrue(g_fresh_client.payload["not_modified"])
+
 
 if __name__ == "__main__":
     unittest.main()

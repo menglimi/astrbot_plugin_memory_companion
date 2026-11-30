@@ -1098,6 +1098,223 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         avg_to_other = sum(math.hypot(n["x"] - mid1[0], n["y"] - mid1[1]) for n in c0_mems) / len(c0_mems)
         self.assertLess(avg_to_own, avg_to_other * 0.6, f"memories must anchor near their connected hubs: own={avg_to_own:.3f} other={avg_to_other:.3f}")
 
+    async def test_atlas_perf_tuning_follow_global_explicit_tier_clamping_and_cache_invalidation(self) -> None:
+        """Atlas perf settings support follow_global, explicit tier overrides, safe clamping, and live cache invalidation."""
+        from astrbot_plugin_memory_companion.core.atlas_service import resolve_atlas_tier_policy
+        from astrbot_plugin_memory_companion.core.performance_tuning import (
+            build_performance_config_updates,
+            detect_host_hardware,
+            resolve_performance_plan,
+        )
+
+        hw_mid = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=False)
+
+        # 1. Default follow_global aligns 1:1 with global performance tier
+        raw_eco, plan_eco = build_performance_config_updates({}, profile="eco", hardware=hw_mid)
+        self.assertEqual("follow_global", plan_eco.atlas_perf_tier)
+        self.assertEqual("eco", plan_eco.effective_atlas_tier)
+        self.assertEqual(4000, plan_eco.atlas_max_vector_points)
+        self.assertEqual(14, plan_eco.atlas_max_clusters)
+        self.assertEqual(220, plan_eco.atlas_core_graph_max_nodes)
+        self.assertEqual(2000, plan_eco.atlas_full_graph_max_nodes)
+        self.assertEqual(1800, plan_eco.atlas_cache_ttl_seconds)
+        self.assertFalse(plan_eco.atlas_background_prewarm_enabled)
+        self.assertEqual({}, plan_eco.overrides)
+
+        # 2. Explicit atlas.perf_tier="turbo" on global eco host switches all 0-sentinels to turbo defaults
+        raw_split, plan_split = build_performance_config_updates(
+            raw_eco,
+            profile="eco",
+            overrides={"atlas.perf_tier": "turbo"},
+            hardware=hw_mid,
+        )
+        self.assertEqual("eco", plan_split.effective_tier)
+        self.assertEqual("turbo", plan_split.atlas_perf_tier)
+        self.assertEqual("turbo", plan_split.effective_atlas_tier)
+        self.assertEqual(25000, plan_split.atlas_max_vector_points)
+        self.assertEqual(20, plan_split.atlas_max_clusters)
+        self.assertEqual(420, plan_split.atlas_core_graph_max_nodes)
+        self.assertEqual(6000, plan_split.atlas_full_graph_max_nodes)
+        self.assertEqual(300, plan_split.atlas_cache_ttl_seconds)
+        self.assertTrue(plan_split.atlas_background_prewarm_enabled)
+        self.assertEqual("turbo", raw_split["atlas"]["perf_tier"])
+        self.assertEqual(0, raw_split["atlas"]["max_vector_points"])
+
+        # 3. Fine-grained numeric + boolean overrides + strict clamping for out-of-range inputs
+        raw_custom, plan_custom = build_performance_config_updates(
+            raw_split,
+            profile="balanced",
+            overrides={
+                "atlas.perf_tier": "follow_global",
+                "atlas.max_vector_points": 999999,
+                "atlas.max_clusters": 2,
+                "atlas.core_graph_max_nodes": 880,
+                "atlas.full_graph_max_nodes": 9500,
+                "atlas.cache_ttl_seconds": 5,
+                "atlas.background_prewarm_enabled": False,
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual("follow_global", plan_custom.atlas_perf_tier)
+        self.assertEqual("balanced", plan_custom.effective_atlas_tier)
+        self.assertEqual(50000, plan_custom.atlas_max_vector_points)
+        self.assertEqual(4, plan_custom.atlas_max_clusters)
+        self.assertEqual(880, plan_custom.atlas_core_graph_max_nodes)
+        self.assertEqual(9500, plan_custom.atlas_full_graph_max_nodes)
+        self.assertEqual(30, plan_custom.atlas_cache_ttl_seconds)
+        self.assertFalse(plan_custom.atlas_background_prewarm_enabled)
+        clamped_keys = {c["key"] for c in plan_custom.clamped_fields}
+        self.assertTrue({"atlas.max_vector_points", "atlas.max_clusters", "atlas.cache_ttl_seconds"} <= clamped_keys)
+
+        # 4. AtlasService policy resolution, cache key fingerprinting, prewarm gate & live invalidation
+        cfg_box = {"raw": raw_custom}
+        fake_svc = SimpleNamespace(
+            config=SimpleNamespace(raw=cfg_box["raw"]),
+            performance_plan=lambda: resolve_performance_plan(cfg_box["raw"], hardware=hw_mid),
+        )
+        pol_custom = resolve_atlas_tier_policy(fake_svc)
+        self.assertEqual(50000, pol_custom.max_stars)
+        self.assertEqual(4, pol_custom.max_clusters)
+        self.assertEqual(880, pol_custom.graph_macro_nodes)
+        self.assertEqual(9500, pol_custom.graph_full_nodes)
+        self.assertEqual(30.0, pol_custom.swr_max_age_seconds)
+        self.assertEqual("on_demand", pol_custom.prewarm_policy)
+        self.assertFalse(pol_custom.background_prewarm_enabled)
+
+        atlas = AtlasService(self.store, service=fake_svc, cache_path=self.cache_path)
+        self.assertFalse(atlas.maybe_schedule_prewarm(), "background_prewarm_enabled=False must disable prewarm")
+        key_custom = atlas._vector_cache_key(
+            scope="", bot_id="", provider_id="", include_archived=False,
+            max_stars=pol_custom.max_stars, max_clusters=pol_custom.max_clusters,
+        )
+        self.assertIn(":m=50000", key_custom)
+        self.assertIn(":k=4", key_custom)
+
+        # Reset overrides back to 0 / follow_global and verify live invalidation takes effect immediately
+        raw_reset, plan_reset = build_performance_config_updates(
+            raw_custom,
+            profile="balanced",
+            overrides={
+                "atlas.max_vector_points": 0,
+                "atlas.max_clusters": 0,
+                "atlas.core_graph_max_nodes": 0,
+                "atlas.full_graph_max_nodes": 0,
+                "atlas.cache_ttl_seconds": 0,
+                "atlas.background_prewarm_enabled": None,
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual({}, plan_reset.overrides)
+        self.assertEqual(0, raw_reset["atlas"]["max_vector_points"])
+        cfg_box["raw"] = raw_reset
+        fake_svc.config.raw = raw_reset
+        atlas._vector_mem["dummy"] = (1, {}, None, 0.0)
+        atlas.invalidate_policy_cache()
+        self.assertEqual({}, atlas._vector_mem)
+        pol_reset = atlas.tier_policy()
+        self.assertEqual(12000, pol_reset.max_stars)
+        self.assertEqual(20, pol_reset.max_clusters)
+        self.assertNotEqual(pol_custom.policy_fingerprint, pol_reset.policy_fingerprint)
+
+    async def test_known_policy_mismatch_prevents_stale_not_modified_for_vector_and_graph(self) -> None:
+        from types import SimpleNamespace
+        from core.atlas_service import AtlasService
+        from core.performance_tuning import (
+            build_performance_config_updates,
+            detect_host_hardware,
+            resolve_performance_plan,
+        )
+
+        hw = detect_host_hardware(host_memory_mb=16384, cpu_count=8, is_32bit=False)
+        raw_turbo, _ = build_performance_config_updates({}, profile="turbo", hardware=hw)
+        raw_eco, _ = build_performance_config_updates(raw_turbo, profile="eco", hardware=hw)
+
+        cfg_box = {"raw": raw_turbo}
+        fake_svc = SimpleNamespace(
+            config=SimpleNamespace(raw=cfg_box["raw"]),
+            performance_plan=lambda: resolve_performance_plan(cfg_box["raw"], hardware=hw),
+        )
+        atlas = AtlasService(self.store, service=fake_svc, cache_path=self.cache_path)
+
+        # 1. Warm turbo snapshots (both vector & graph)
+        vs_turbo = await atlas.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        g_turbo = await atlas.get_graph(tier="macro", allow_stale=True)
+        rev_v = int(vs_turbo["revision"])
+        rev_g = int(g_turbo["revision"])
+        fp_turbo = vs_turbo["perf_tier"]["policy_fingerprint"]
+        self.assertTrue(fp_turbo)
+
+        # 2. Switch to eco policy & warm eco sidecar at the exact same DB revision
+        cfg_box["raw"] = raw_eco
+        fake_svc.config.raw = raw_eco
+        atlas.invalidate_policy_cache()
+        vs_eco = await atlas.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        g_eco = await atlas.get_graph(tier="macro", allow_stale=True)
+        fp_eco = vs_eco["perf_tier"]["policy_fingerprint"]
+        self.assertNotEqual(fp_turbo, fp_eco)
+
+        # 3. Warm RAM: stale client sending turbo policy_fingerprint MUST NOT get not_modified=True
+        vs_ram = await atlas.get_vector_space(
+            mode="manifold",
+            allow_stale=True,
+            compact=True,
+            known_revision=rev_v,
+            known_policy=fp_turbo,
+        )
+        self.assertFalse(vs_ram["not_modified"], "RAM vector check must reject not_modified when policy_fingerprint changed")
+        self.assertEqual(fp_eco, vs_ram["perf_tier"]["policy_fingerprint"])
+        self.assertIn("columns", vs_ram)
+
+        g_ram = await atlas.get_graph(
+            tier="macro",
+            allow_stale=True,
+            known_revision=rev_g,
+            known_policy=fp_turbo,
+        )
+        self.assertFalse(g_ram["not_modified"], "RAM graph check must reject not_modified when policy_fingerprint changed")
+        self.assertEqual(fp_eco, g_ram["perf_tier"]["policy_fingerprint"])
+        self.assertIn("nodes", g_ram)
+
+        # 4. Cold restart (sidecar peek_*_meta fast path): stale turbo policy MUST still return full eco payload
+        atlas_cold = AtlasService(self.store, service=fake_svc, cache_path=self.cache_path)
+        vs_disk = await atlas_cold.get_vector_space(
+            mode="manifold",
+            allow_stale=True,
+            compact=True,
+            known_revision=rev_v,
+            known_policy=fp_turbo,
+        )
+        self.assertFalse(vs_disk["not_modified"], "Sidecar metadata fast-path must reject not_modified when policy_fingerprint changed")
+        self.assertEqual(fp_eco, vs_disk["perf_tier"]["policy_fingerprint"])
+
+        atlas_cold2 = AtlasService(self.store, service=fake_svc, cache_path=self.cache_path)
+        g_disk = await atlas_cold2.get_graph(
+            tier="macro",
+            allow_stale=True,
+            known_revision=rev_g,
+            known_policy=fp_turbo,
+        )
+        self.assertFalse(g_disk["not_modified"], "Sidecar graph metadata fast-path must reject not_modified when policy_fingerprint changed")
+        self.assertEqual(fp_eco, g_disk["perf_tier"]["policy_fingerprint"])
+
+        # 5. Matching policy_fingerprint + revision STILL hits fast not_modified=True
+        atlas_cold3 = AtlasService(self.store, service=fake_svc, cache_path=self.cache_path)
+        vs_ok = await atlas_cold3.get_vector_space(
+            mode="manifold",
+            allow_stale=True,
+            compact=True,
+            known_revision=rev_v,
+            known_policy=fp_eco,
+        )
+        self.assertTrue(vs_ok["not_modified"])
+        g_ok = await atlas_cold3.get_graph(
+            tier="macro",
+            allow_stale=True,
+            known_revision=rev_g,
+            known_policy=fp_eco,
+        )
+        self.assertTrue(g_ok["not_modified"])
+
 
 if __name__ == "__main__":
     unittest.main()
