@@ -1283,8 +1283,55 @@ function memoryDetailHtml(memory) {
     ),
   ].join("");
 
+  const sourceEventCount = int(memory.source_event_count);
+  const resummarizeEligible =
+    typeof memory.resummarize_eligible === "boolean"
+      ? memory.resummarize_eligible
+      : sourceEventCount >= 2;
+  const rawResummarizeHistory =
+    memory.metadata && Array.isArray(memory.metadata.resummarize_history)
+      ? memory.metadata.resummarize_history
+      : [];
+  const resummarizeHistoryCount = Math.max(
+    int(memory.resummarize_history_count),
+    rawResummarizeHistory.length
+  );
+  const canRevertResummarize =
+    Boolean(memory.can_revert_resummarize) || resummarizeHistoryCount > 0;
+
+  const resummarizeCard =
+    resummarizeEligible || canRevertResummarize
+      ? '<div class="resummarize-card" id="memoryResummarizeCard" data-source-count="' +
+        String(sourceEventCount) +
+        '">' +
+        '<div class="resummarize-head">' +
+          '<div class="resummarize-title">' +
+            '<b>用原文重新总结</b>' +
+            (sourceEventCount >= 2
+              ? badge("基于 " + sourceEventCount + " 条原文", "accent")
+              : "") +
+            (canRevertResummarize
+              ? badge("可撤销 · " + resummarizeHistoryCount + " 版", "gold")
+              : "") +
+          "</div>" +
+          '<p class="resummarize-desc">用当前配置的总结模型与提示词重跑原始聊天记录，严格保留归属、时间、可见性与手动权重，并保存可回滚快照。</p>' +
+        "</div>" +
+        '<div class="resummarize-actions">' +
+          (resummarizeEligible
+            ? '<button class="btn is-sm is-primary" type="button" id="resummarizeApplyBtn">用原文重新总结</button>' +
+              '<button class="btn is-sm" type="button" id="resummarizePreviewBtn">预览对比</button>'
+            : "") +
+          (canRevertResummarize
+            ? '<button class="btn is-sm" type="button" id="resummarizeRevertBtn">撤销重总结</button>'
+            : "") +
+        "</div>" +
+        '<div class="resummarize-slot" id="resummarizeSlot" aria-live="polite"></div>' +
+        "</div>"
+      : "";
+
   const actions =
     '<div class="drawer-section"><h4>操作</h4>' +
+    resummarizeCard +
     '<div class="card is-tight" style="background:var(--surface-2)">' +
     '<div class="config-form">' +
     '<button class="btn is-sm assembly-open-btn" type="button" id="openAssemblyViewerBtn">打开三维结构</button>' +
@@ -1306,9 +1353,162 @@ function memoryDetailHtml(memory) {
   return rows + actions;
 }
 
-function bindMemoryActions(memoryId) {
+function renderResummarizePreviewHtml(result) {
+  const beforeText = compact(result && result.before && result.before.content, "（空）");
+  const afterText = compact(result && result.after && result.after.content, "（空）");
+  const afterFacts =
+    result && result.after && Array.isArray(result.after.key_facts)
+      ? result.after.key_facts.filter((item) => compact(item))
+      : [];
+  const providerId = compact(result && (result.provider_id || (result.after && result.after.summary_provider_id)));
+  const count = int(result && result.source_event_count);
+  return (
+    '<div class="resummarize-preview" id="resummarizePreviewBox">' +
+      '<div class="resummarize-preview-head">' +
+        '<span>重总结预览（基于 ' + String(count) + " 条原文" + (providerId ? " · " + esc(providerId) : "") + "）</span>" +
+      "</div>" +
+      '<div class="resummarize-diff">' +
+        '<div class="resummarize-diff-col">' +
+          '<div class="resummarize-diff-label">原内容</div>' +
+          '<div class="resummarize-diff-body">' + esc(beforeText) + "</div>" +
+        "</div>" +
+        '<div class="resummarize-diff-col is-after">' +
+          '<div class="resummarize-diff-label">新总结预览</div>' +
+          '<div class="resummarize-diff-body">' + esc(afterText) + "</div>" +
+          (afterFacts.length
+            ? '<ul class="resummarize-fact-list">' +
+              afterFacts.slice(0, 6).map((fact) => "<li>" + esc(fact) + "</li>").join("") +
+              "</ul>"
+            : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="resummarize-preview-actions">' +
+        '<button class="btn is-sm" type="button" id="resummarizeCancelPreviewBtn">取消</button>' +
+        '<button class="btn is-sm is-primary" type="button" id="resummarizeConfirmApplyBtn">确认应用重总结</button>' +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function bindMemoryActions(memoryId, initialBannerHtml) {
   const viewerBtn = $("#openAssemblyViewerBtn");
   if (viewerBtn) viewerBtn.addEventListener("click", () => openAssemblyViewer(memoryId));
+
+  const resummarizeCard = $("#memoryResummarizeCard");
+  if (resummarizeCard) {
+    let resummarizeBusy = false;
+    const slot = $("#resummarizeSlot");
+    const sourceCount = int(resummarizeCard.dataset ? resummarizeCard.dataset.sourceCount : 0);
+    const setCardBusy = (busy, message) => {
+      resummarizeBusy = busy;
+      ["#resummarizeApplyBtn", "#resummarizePreviewBtn", "#resummarizeRevertBtn", "#resummarizeConfirmApplyBtn", "#resummarizeInlineRevertBtn"].forEach((sel) => {
+        const btn = $(sel);
+        if (btn) btn.disabled = busy;
+      });
+      if (busy && slot) {
+        slot.innerHTML =
+          '<div class="resummarize-loading">' +
+            '<span class="resummarize-spinner" aria-hidden="true"></span>' +
+            "<span>" + esc(message || "正在处理…") + "</span>" +
+          "</div>";
+      }
+    };
+
+    const runResummarize = async (action) => {
+      if (resummarizeBusy) return;
+      if (action === "revert") {
+        const confirmed = await showInlineConfirmation(
+          "撤销重新总结",
+          "将把这条记忆的正文、摘要、关键事实与标签逐字节恢复到本次重总结之前的版本。确定撤销？",
+          "确认撤销"
+        );
+        if (!confirmed) return;
+      }
+      const loadingLabel =
+        action === "preview"
+          ? "正在基于 " + (sourceCount || 2) + " 条原文生成重总结预览…"
+          : action === "revert"
+            ? "正在撤销重总结并恢复原版本…"
+            : "正在基于 " + (sourceCount || 2) + " 条原文重新总结…";
+      setCardBusy(true, loadingLabel);
+      try {
+        const res = await apiPost("/memory/resummarize", { id: memoryId, action });
+        if (action === "preview") {
+          setCardBusy(false);
+          if (slot) {
+            slot.innerHTML = renderResummarizePreviewHtml(res);
+            const cancelBtn = $("#resummarizeCancelPreviewBtn");
+            if (cancelBtn) {
+              cancelBtn.addEventListener("click", () => {
+                slot.innerHTML = "";
+              });
+            }
+            const confirmBtn = $("#resummarizeConfirmApplyBtn");
+            if (confirmBtn) {
+              confirmBtn.addEventListener("click", () => runResummarize("apply"));
+            }
+          }
+          toast("已生成原文重总结预览", "ok");
+          return;
+        }
+
+        invalidatePool();
+        const updatedMemory = res && res.memory && typeof res.memory === "object" ? res.memory : null;
+        if (action === "apply") {
+          const appliedCount = int((res && res.source_event_count) || sourceCount);
+          toast("已基于 " + appliedCount + " 条原文完成重新总结", "ok");
+          const bannerHtml =
+            '<div class="resummarize-banner is-ok">' +
+              '<span>已基于 ' + String(appliedCount) + " 条原文完成重新总结，并已保存回滚快照。</span>" +
+              '<button class="btn is-sm" type="button" id="resummarizeInlineRevertBtn">撤销重总结</button>' +
+            "</div>";
+          if (updatedMemory) {
+            openDrawer(clip(memoryTitle(updatedMemory), 42), "记忆详情", memoryDetailHtml(updatedMemory));
+            bindMemoryActions(memoryId, bannerHtml);
+          } else {
+            setCardBusy(false);
+            if (slot) slot.innerHTML = bannerHtml;
+          }
+        } else {
+          toast("已撤销重总结，记忆已恢复至原版本", "ok");
+          const bannerHtml =
+            '<div class="resummarize-banner is-ok">' +
+              "<span>已撤销重总结，内容与摘要已逐字节恢复。</span>" +
+            "</div>";
+          if (updatedMemory) {
+            openDrawer(clip(memoryTitle(updatedMemory), 42), "记忆详情", memoryDetailHtml(updatedMemory));
+            bindMemoryActions(memoryId, bannerHtml);
+          } else {
+            setCardBusy(false);
+            if (slot) slot.innerHTML = bannerHtml;
+          }
+        }
+        if (typeof refresh === "function") refresh();
+      } catch (error) {
+        setCardBusy(false);
+        const msg = (error && error.message) || "操作失败";
+        if (slot) {
+          slot.innerHTML = '<div class="resummarize-banner is-error"><span>' + esc(msg) + "</span></div>";
+        }
+        toast(msg, "error");
+      }
+    };
+
+    if (initialBannerHtml && slot) {
+      slot.innerHTML = initialBannerHtml;
+      const inlineRevertBtn = $("#resummarizeInlineRevertBtn");
+      if (inlineRevertBtn) {
+        inlineRevertBtn.addEventListener("click", () => runResummarize("revert"));
+      }
+    }
+    const applyBtn = $("#resummarizeApplyBtn");
+    if (applyBtn) applyBtn.addEventListener("click", () => runResummarize("apply"));
+    const previewBtn = $("#resummarizePreviewBtn");
+    if (previewBtn) previewBtn.addEventListener("click", () => runResummarize("preview"));
+    const revertBtn = $("#resummarizeRevertBtn");
+    if (revertBtn) revertBtn.addEventListener("click", () => runResummarize("revert"));
+  }
+
   const saveBtn = $("#saveMemoryBtn");
   if (saveBtn) {
     saveBtn.addEventListener("click", async () => {

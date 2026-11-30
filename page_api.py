@@ -124,6 +124,7 @@ UI_VIEW_ENDPOINTS = {
         "/memories",
         "/memory",
         "/memory/update",
+        "/memory/resummarize",
         "/memory/rebind-owner",
         "/memory/delete",
         "/portrait/profiles",
@@ -135,6 +136,7 @@ UI_VIEW_ENDPOINTS = {
         "/memories",
         "/memory",
         "/memory/update",
+        "/memory/resummarize",
         "/memory/delete",
         "/maintenance/clear_scope",
     ),
@@ -231,6 +233,7 @@ UI_ENDPOINT_EXPOSURE = {
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
     "/memory/lifecycle": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
+    "/memory/resummarize": {"exposure": "visible", "reason": "管理员在记忆详情抽屉基于保留原文一键预览、重新总结或撤销回滚"},
     "/acl": {"exposure": "compat", "reason": "当前权限拓扑使用聚合 matrix 端点"},
     "/acl/policy": {"exposure": "advanced", "reason": "保留给高级策略调用，普通拓扑按规则管理"},
     "/coordination/status": {"exposure": "internal", "reason": "由个人记忆和统计投影聚合展示"},
@@ -370,6 +373,7 @@ UI_WRITE_ENDPOINTS = frozenset(
     {
         "/ui/confirm-nonce",
         "/memory/update",
+        "/memory/resummarize",
         "/memory/rebind-owner",
         "/memory/visibility",
         "/memory/lifecycle",
@@ -482,6 +486,7 @@ class PluginPageApi:
             ("/memories", self.memories, ["GET"], "MemoryCompanion Page memories"),
             ("/memory", self.memory_detail, ["GET"], "MemoryCompanion Page memory detail"),
             ("/memory/update", self.memory_update, ["POST"], "MemoryCompanion Page memory update"),
+            ("/memory/resummarize", self.memory_resummarize, ["POST"], "MemoryCompanion Page one-click resummarize memory from timeline"),
             ("/memory/rebind-owner", self.memory_rebind_owner, ["POST"], "MemoryCompanion Page memory owner rebind"),
             ("/memory/delete", self.memory_delete, ["POST"], "MemoryCompanion Page memory delete"),
             ("/memory/visibility", self.memory_visibility, ["POST"], "MemoryCompanion Page memory visibility"),
@@ -2107,7 +2112,67 @@ class PluginPageApi:
         payload["metadata"] = record.metadata
         payload["merged_count"] = record.merged_count
         payload["content_fingerprint"] = record.content_fingerprint
+        source_meta = None
+        resolver = getattr(self.plugin.service.store, "resolve_memory_source_timeline_rows", None)
+        if callable(resolver):
+            try:
+                source_meta = await resolver(memory_id)
+            except Exception:
+                source_meta = None
+        if isinstance(source_meta, dict):
+            payload["resummarize_eligible"] = bool(source_meta.get("resummarize_eligible"))
+            payload["source_event_count"] = int(source_meta.get("source_event_count") or 0)
+            payload["can_revert_resummarize"] = bool(source_meta.get("can_revert_resummarize"))
+            payload["resummarize_history_count"] = int(source_meta.get("resummarize_history_count") or 0)
+        else:
+            raw_meta = record.metadata if isinstance(record.metadata, dict) else {}
+            raw_hist = raw_meta.get("resummarize_history")
+            hist_cnt = len(raw_hist) if isinstance(raw_hist, list) else 0
+            payload["resummarize_eligible"] = False
+            payload["source_event_count"] = 0
+            payload["can_revert_resummarize"] = hist_cnt > 0
+            payload["resummarize_history_count"] = hist_cnt
         return self._ok({"memory": payload})
+
+    async def memory_resummarize(self):
+        """Preview, apply, or revert one-click re-summarization from preserved timeline rows."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        memory_id = clean_text(payload.get("id") or payload.get("memory_id"), 120)
+        if not memory_id:
+            return self._err("missing id", 400)
+        action = clean_text(payload.get("action"), 24).lower() or "preview"
+        if action not in {"preview", "apply", "revert"}:
+            return self._err("action 必须为 preview（预览）、apply（重新总结）或 revert（撤销回滚）", 400)
+        try:
+            result = await self.plugin.service.resummarize_memory_from_timeline(
+                memory_id,
+                action=action,
+            )
+        except LookupError:
+            return self._err("memory not found", 404)
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        except RuntimeError as exc:
+            return self._err(clean_text(exc, 300), 422)
+        except Exception as exc:
+            logger.exception("基于原文重新总结记忆失败")
+            return self._err(f"重新总结失败：{clean_text(exc, 240)}", 500)
+
+        data = dict(result) if isinstance(result, dict) else {"ok": True}
+        record = data.pop("memory_record", None)
+        if record is not None:
+            mem_payload = serialize_memory(record)
+            mem_payload["metadata"] = record.metadata
+            mem_payload["merged_count"] = record.merged_count
+            mem_payload["content_fingerprint"] = record.content_fingerprint
+            mem_payload["resummarize_eligible"] = bool(data.get("resummarize_eligible", False))
+            mem_payload["source_event_count"] = int(data.get("source_event_count") or 0)
+            mem_payload["can_revert_resummarize"] = bool(data.get("can_revert_resummarize", False))
+            mem_payload["resummarize_history_count"] = int(data.get("history_count") or 0)
+            data["memory"] = mem_payload
+        return self._ok({"data": data})
 
     async def memory_update(self):
         payload = await self._json()

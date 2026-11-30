@@ -12743,6 +12743,455 @@ class MemoryStore(SummaryBatchStore):
                 )
         return {clean_text(row["id"], 160): dict(row) for row in rows}
 
+    _RESUMMARIZE_TRACKED_META_KEYS: tuple[str, ...] = (
+        "canonical_summary",
+        "persona_summary",
+        "summary",
+        "topics",
+        "key_facts",
+        "key_facts_with_refs",
+        "associations",
+        "routine_check_notes",
+        "participants",
+        "sentiment",
+        "summary_refs",
+        "summary_quality",
+        "evidence_gate_passed",
+        "quality_warnings",
+        "style_warnings",
+        "summary_provider_id",
+        "summary_provider_source",
+        "summary_event_count",
+        "source_event_ids",
+        "resummarized_at",
+        "resummarize_count",
+        "previous_id",
+    )
+
+    async def resolve_memory_source_timeline_rows(
+        self,
+        memory_id: str,
+        *,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Resolve preserved verbatim timeline rows backing a memory for re-summarization."""
+        return await self._run_recoverable_database_operation(
+            self._resolve_memory_source_timeline_rows_sync,
+            memory_id,
+            limit,
+        )
+
+    def _resolve_memory_source_timeline_rows_sync(
+        self,
+        memory_id: str,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        mid = clean_text(memory_id, 120)
+        empty = {
+            "found": False,
+            "memory": None,
+            "rows": [],
+            "source_event_ids": [],
+            "source_event_count": 0,
+            "resummarize_eligible": False,
+            "can_revert_resummarize": False,
+            "resummarize_history_count": 0,
+        }
+        if not mid:
+            return empty
+        safe_limit = max(2, min(500, int(limit or 200)))
+        with self._read_conn_sync() as conn:
+            mem_row = conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+            if not mem_row:
+                return empty
+            record = MemoryRecord.from_row(mem_row)
+            meta = record.metadata if isinstance(record.metadata, dict) else {}
+            history = meta.get("resummarize_history")
+            history_count = len(history) if isinstance(history, list) else 0
+            mem_session_id = clean_text(record.session_id, 200)
+            if not mem_session_id:
+                return {
+                    "found": True,
+                    "memory": record,
+                    "rows": [],
+                    "source_event_ids": [],
+                    "source_event_count": 0,
+                    "resummarize_eligible": False,
+                    "can_revert_resummarize": history_count > 0,
+                    "resummarize_history_count": history_count,
+                }
+
+            mem_owner_bot = clean_text(
+                record.owner_bot_id or meta.get("owner_bot_id"), 120
+            )
+            if mem_owner_bot.casefold() in {"self", "bot", "bot_self", "unknown"}:
+                mem_owner_bot = ""
+            by_id: dict[str, dict[str, Any]] = {}
+
+            def _collect(fetched: list[Any]) -> None:
+                for row in fetched:
+                    row_dict = dict(row)
+                    rid = clean_text(row_dict.get("id"), 160)
+                    if not rid or rid in by_id:
+                        continue
+                    row_sess = clean_text(row_dict.get("session_id"), 200)
+                    if row_sess != mem_session_id:
+                        continue
+                    row_bot = clean_text(row_dict.get("bot_id"), 120)
+                    if mem_owner_bot and row_bot and row_bot != mem_owner_bot:
+                        continue
+                    if not clean_text(row_dict.get("content"), 4000):
+                        continue
+                    by_id[rid] = row_dict
+
+            # 1. Explicit source_event_ids recorded in memory metadata.
+            raw_source_ids = meta.get("source_event_ids")
+            if isinstance(raw_source_ids, list):
+                source_ids = list(
+                    dict.fromkeys(
+                        clean_text(eid, 160)
+                        for eid in raw_source_ids
+                        if clean_text(eid, 160)
+                    )
+                )
+                for idx in range(0, len(source_ids), 500):
+                    chunk = source_ids[idx:idx + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    _collect(
+                        conn.execute(
+                            f"SELECT * FROM timeline WHERE id IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                    )
+
+            # 2. Linked summary_batch_events rows (indexed via session_id + batch_id).
+            batch_id = clean_text(meta.get("summary_batch_id"), 160)
+            has_batch_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='summary_batch_events' LIMIT 1"
+            ).fetchone()
+            if has_batch_table:
+                if batch_id:
+                    _collect(
+                        conn.execute(
+                            """
+                            SELECT t.*
+                            FROM timeline t
+                            JOIN summary_batch_events e ON e.event_id=t.id
+                            WHERE e.batch_id=?
+                            """,
+                            (batch_id,),
+                        ).fetchall()
+                    )
+                has_batches_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='summary_batches' LIMIT 1"
+                ).fetchone()
+                if has_batches_table:
+                    _collect(
+                        conn.execute(
+                            """
+                            SELECT t.*
+                            FROM summary_batches b
+                            JOIN summary_batch_events e ON e.batch_id=b.id
+                            JOIN timeline t ON t.id=e.event_id
+                            WHERE b.session_id=? AND b.memory_id=?
+                            """,
+                            (mem_session_id, mid),
+                        ).fetchall()
+                    )
+
+            # 3. Direct summarized_at linkage fallback (indexed via idx_timeline_summary).
+            _collect(
+                conn.execute(
+                    "SELECT * FROM timeline WHERE session_id=? AND summarized_at=?",
+                    (mem_session_id, mid),
+                ).fetchall()
+            )
+
+            ordered_rows = sorted(
+                by_id.values(),
+                key=lambda r: (
+                    clean_text(r.get("occurred_at") or r.get("created_at"), 80),
+                    clean_text(r.get("created_at"), 80),
+                    clean_text(r.get("id"), 160),
+                ),
+            )[:safe_limit]
+
+            is_bot_personal = clean_text(record.source_plugin, 120) == "bot_personal_bridge"
+            source_count = len(ordered_rows)
+            return {
+                "found": True,
+                "memory": record,
+                "rows": ordered_rows,
+                "source_event_ids": [clean_text(r.get("id"), 160) for r in ordered_rows],
+                "source_event_count": source_count,
+                "resummarize_eligible": bool(not is_bot_personal and source_count >= 2),
+                "can_revert_resummarize": history_count > 0,
+                "resummarize_history_count": history_count,
+            }
+
+    async def apply_memory_resummarize(
+        self,
+        memory_id: str,
+        *,
+        content: str,
+        evidence: str,
+        metadata_updates: dict[str, Any],
+        topics: list[str] | None = None,
+        provider_id: str = "",
+        provider_source: str = "",
+        source_event_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update a memory with a re-summarized body while saving a byte-exact rollback snapshot."""
+        return await self._run_recoverable_database_operation(
+            self._apply_memory_resummarize_sync,
+            memory_id,
+            content,
+            evidence,
+            metadata_updates,
+            topics or [],
+            provider_id,
+            provider_source,
+            source_event_ids or [],
+        )
+
+    def _apply_memory_resummarize_sync(
+        self,
+        memory_id: str,
+        content: str,
+        evidence: str,
+        metadata_updates: dict[str, Any],
+        topics: list[str],
+        provider_id: str,
+        provider_source: str,
+        source_event_ids: list[str],
+    ) -> dict[str, Any]:
+        mid = clean_text(memory_id, 120)
+        next_content = clean_text(redact_sensitive_text(content), 4000)
+        if not next_content:
+            raise ValueError("重总结内容为空，已拒绝写入")
+        next_evidence = clean_text(redact_sensitive_text(evidence), 4000)
+        now = utc_now()
+        revision_id = new_id("rsum")
+
+        with self._lock:
+            with self._transaction_sync():
+                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+                if not row:
+                    raise LookupError("memory not found")
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+
+                existing_history = meta.get("resummarize_history")
+                history: list[dict[str, Any]] = (
+                    [dict(item) for item in existing_history if isinstance(item, dict)]
+                    if isinstance(existing_history, list)
+                    else []
+                )
+                prev_lineage_id = (
+                    clean_text(history[-1].get("revision_id"), 120)
+                    if history and clean_text(history[-1].get("revision_id"), 120)
+                    else mid
+                )
+                prev_count = 0
+                try:
+                    prev_count = max(0, int(meta.get("resummarize_count") or 0))
+                except (TypeError, ValueError):
+                    prev_count = len(history)
+
+                snapshot: dict[str, Any] = {
+                    "revision_id": revision_id,
+                    "previous_id": prev_lineage_id,
+                    "saved_at": now,
+                    "provider_id": clean_text(provider_id, 120),
+                    "provider_source": clean_text(provider_source, 40),
+                    "content": str(row["content"] or ""),
+                    "evidence": str(row["evidence"] or ""),
+                    "tags": str(row["tags"] or "[]"),
+                    "review_status": str(row["review_status"] or ""),
+                    "content_fingerprint": str(row["content_fingerprint"] or ""),
+                    "canonical_key": str(row["canonical_key"] or ""),
+                    "updated_at": str(row["updated_at"] or ""),
+                    "meta_prev": {
+                        k: meta[k]
+                        for k in self._RESUMMARIZE_TRACKED_META_KEYS
+                        if k in meta
+                    },
+                    "meta_absent": [
+                        k
+                        for k in self._RESUMMARIZE_TRACKED_META_KEYS
+                        if k not in meta
+                    ],
+                }
+
+                # Preserve existing structural/manual tags while refreshing topic tags.
+                raw_old_tags = json_loads(row["tags"], [])
+                old_tags = [
+                    clean_text(t, 80)
+                    for t in (raw_old_tags if isinstance(raw_old_tags, list) else [])
+                    if clean_text(t, 80)
+                ]
+                old_topics_set = {
+                    clean_text(t, 80)
+                    for t in (meta.get("topics") if isinstance(meta.get("topics"), list) else [])
+                    if clean_text(t, 80)
+                }
+                preserved_tags = [t for t in old_tags if t not in old_topics_set]
+                for topic in topics[:5]:
+                    cleaned_topic = clean_text(topic, 80)
+                    if cleaned_topic and cleaned_topic not in preserved_tags:
+                        preserved_tags.append(cleaned_topic)
+
+                next_meta = dict(meta)
+                safe_updates = redact_sensitive_value(metadata_updates) if isinstance(metadata_updates, dict) else {}
+                for k, v in safe_updates.items():
+                    if k in self._RESUMMARIZE_TRACKED_META_KEYS:
+                        next_meta[k] = v
+                if source_event_ids:
+                    next_meta["source_event_ids"] = [
+                        clean_text(eid, 160) for eid in source_event_ids if clean_text(eid, 160)
+                    ]
+                    next_meta["summary_event_count"] = len(next_meta["source_event_ids"])
+                if provider_id:
+                    next_meta["summary_provider_id"] = clean_text(provider_id, 120)
+                if provider_source:
+                    next_meta["summary_provider_source"] = clean_text(provider_source, 40)
+                next_meta["previous_id"] = prev_lineage_id
+                next_meta["resummarized_at"] = now
+                next_meta["resummarize_count"] = prev_count + 1
+                history.append(snapshot)
+                next_meta["resummarize_history"] = history[-10:]
+
+                next_fp = stable_fingerprint(
+                    row["scope"],
+                    row["session_id"],
+                    row["memory_type"],
+                    next_content,
+                )
+                self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET content=?,
+                        evidence=?,
+                        tags=?,
+                        metadata=?,
+                        content_fingerprint=?,
+                        updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        next_content,
+                        next_evidence or str(row["evidence"] or ""),
+                        json_dumps(preserved_tags),
+                        json_dumps(next_meta),
+                        next_fp,
+                        now,
+                        mid,
+                    ),
+                )
+                self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id=?", (mid,))
+                refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                updated_record = MemoryRecord.from_row(refreshed)
+
+        haystack_cache = getattr(self, "haystack_cache", None)
+        if haystack_cache is not None and hasattr(haystack_cache, "clear"):
+            haystack_cache.clear()
+        self.invalidate_registered_caches(reason="memory_resummarize")
+        return {
+            "ok": True,
+            "action": "apply",
+            "memory_id": mid,
+            "revision_id": revision_id,
+            "previous_id": prev_lineage_id,
+            "resummarize_count": prev_count + 1,
+            "can_revert_resummarize": True,
+            "history_count": len(history[-10:]),
+            "memory_record": updated_record,
+        }
+
+    async def revert_memory_resummarize(self, memory_id: str) -> dict[str, Any]:
+        """Atomically revert the latest re-summarization snapshot byte-for-byte."""
+        return await self._run_recoverable_database_operation(
+            self._revert_memory_resummarize_sync,
+            memory_id,
+        )
+
+    def _revert_memory_resummarize_sync(self, memory_id: str) -> dict[str, Any]:
+        mid = clean_text(memory_id, 120)
+        with self._lock:
+            with self._transaction_sync():
+                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+                if not row:
+                    raise LookupError("memory not found")
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                raw_history = meta.get("resummarize_history")
+                if not isinstance(raw_history, list) or not raw_history:
+                    raise ValueError("该记忆没有可撤销的重总结记录")
+                history = [dict(item) for item in raw_history if isinstance(item, dict)]
+                if not history:
+                    raise ValueError("该记忆没有可撤销的重总结记录")
+
+                snapshot = history.pop()
+                reverted_revision_id = clean_text(snapshot.get("revision_id"), 120)
+                next_meta = dict(meta)
+                for absent_key in snapshot.get("meta_absent") or []:
+                    if isinstance(absent_key, str):
+                        next_meta.pop(absent_key, None)
+                for prev_key, prev_val in (snapshot.get("meta_prev") or {}).items():
+                    if isinstance(prev_key, str):
+                        next_meta[prev_key] = prev_val
+                if history:
+                    next_meta["resummarize_history"] = history
+                else:
+                    next_meta.pop("resummarize_history", None)
+
+                self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET content=?,
+                        evidence=?,
+                        tags=?,
+                        review_status=?,
+                        content_fingerprint=?,
+                        canonical_key=?,
+                        metadata=?,
+                        updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        str(snapshot.get("content", row["content"])),
+                        str(snapshot.get("evidence", row["evidence"])),
+                        str(snapshot.get("tags", row["tags"])),
+                        str(snapshot.get("review_status", row["review_status"])),
+                        str(snapshot.get("content_fingerprint", row["content_fingerprint"])),
+                        str(snapshot.get("canonical_key", row["canonical_key"])),
+                        json_dumps(next_meta),
+                        str(snapshot.get("updated_at", row["updated_at"])),
+                        mid,
+                    ),
+                )
+                self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id=?", (mid,))
+                refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                restored_record = MemoryRecord.from_row(refreshed)
+
+        haystack_cache = getattr(self, "haystack_cache", None)
+        if haystack_cache is not None and hasattr(haystack_cache, "clear"):
+            haystack_cache.clear()
+        self.invalidate_registered_caches(reason="memory_resummarize_revert")
+        return {
+            "ok": True,
+            "action": "revert",
+            "memory_id": mid,
+            "reverted_revision_id": reverted_revision_id,
+            "can_revert_resummarize": len(history) > 0,
+            "history_count": len(history),
+            "memory_record": restored_record,
+        }
+
     async def unsummarized_timeline_window(
         self,
         *,
