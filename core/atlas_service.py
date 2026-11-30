@@ -2606,7 +2606,8 @@ class AtlasService:
             if not math.isfinite(scale) or scale < 1e-6:
                 scale = 1.0
             scales[axis] = scale
-            pca[:, axis] = np.clip(col / scale, -1.25, 1.25)
+            # Smooth monotonic radial compression avoids outlier box-wall piling while preserving core spread
+            pca[:, axis] = 1.22 * np.tanh(col / (scale * 1.15))
 
         # If all vectors were identical (zero variance), spread deterministically on small circle
         if float(np.max(np.abs(pca))) < 1e-6 and n > 1:
@@ -2704,9 +2705,9 @@ class AtlasService:
             c_pca[pos] = pca_coords[arr_idx].mean(axis=0)
             size_ratio = math.sqrt(len(arr_idx) / max(1.0, float(max_cluster_size)))
             if num_c == 1:
-                c_rad[pos] = 0.88
+                c_rad[pos] = 0.94
             else:
-                c_rad[pos] = float(0.14 + 0.21 * size_ratio)
+                c_rad[pos] = float(0.16 + 0.25 * size_ratio)
 
         # Step 1: Compute cleanly separated 3D galaxy centers respecting semantic orientation
         c_centers = np.zeros((num_c, 3), dtype=np.float32)
@@ -2764,7 +2765,7 @@ class AtlasService:
                             forces[b] -= direction * rep
                 # Soft spherical containment
                 radii = np.linalg.norm(c_centers, axis=1, keepdims=True)
-                overflow = np.maximum(0.0, radii - 0.88)
+                overflow = np.maximum(0.0, radii - 0.94)
                 forces -= np.where(radii > 1e-5, (c_centers / np.maximum(radii, 1e-5)) * overflow * 0.85, 0.0)
                 c_centers += np.clip(forces * lr, -0.14, 0.14)
                 c_centers -= c_centers.mean(axis=0, keepdims=True)
@@ -2814,10 +2815,10 @@ class AtlasService:
             arm_phase = np.floor((seeds[:, 0] + 1.0) * 0.5 * arm_count) * (2.0 * math.pi / arm_count)
             blended_angle = base_theta * 0.68 + arm_phase * 0.32 + 1.25 * (ranks ** 0.82) + seeds[:, 1] * 0.42
 
-            # Radial distribution: bright luminous core tapering cleanly into delicate stardust wings
-            radial = g_rad * (0.03 + 0.97 * (ranks ** 0.70)) * (0.86 + 0.24 * np.abs(seeds[:, 2]))
-            # Volumetric galactic disc thickness (thicker at core, tapered at rim)
-            z_thick = g_rad * (0.26 + 0.28 * (1.0 - 0.55 * ranks)) * (local_dir[:, 2] * 0.65 + seeds[:, 2] * 0.35)
+            # Volumetric radial distribution (ranks**0.46 opens dense inner cores ~6x vs 0.70 while keeping centrality order)
+            radial = g_rad * (0.08 + 0.92 * (ranks ** 0.46)) * (0.86 + 0.24 * np.abs(seeds[:, 2]))
+            # Volumetric galactic disc thickness (richer 3D depth prevents core stacking in dense clusters)
+            z_thick = g_rad * (0.36 + 0.26 * (1.0 - 0.45 * ranks)) * (local_dir[:, 2] * 0.65 + seeds[:, 2] * 0.35)
 
             local_xyz = np.stack(
                 [

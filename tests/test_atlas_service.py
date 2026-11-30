@@ -947,6 +947,11 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(warm_vs["cache_hit"], "existing v3 cache must stay warm without forced rebuild")
         self.assertEqual("美食 · 加餐", warm_vs["clusters"][0]["label"])
 
+        # Verify smooth monotonic PCA coordinates stay finite & strictly inside (-1.22, 1.22) without hard box clipping
+        vs_pca = await warm.get_vector_space(mode="pca", allow_stale=True)
+        self.assertTrue(all(abs(v) < 1.221 for v in vs_pca["columns"]["x"]))
+        self.assertTrue(all(abs(v) < 1.221 for v in vs_pca["columns"]["y"]))
+
 
 if __name__ == "__main__":
     unittest.main()

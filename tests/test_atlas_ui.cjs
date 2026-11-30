@@ -405,7 +405,11 @@ test("atlas-3d.js native WebGL2 engine: 3D math, shaders, Blob Worker, and stric
     assert.equal(ctxOpts && ctxOpts.premultipliedAlpha, true, "WebGL2 应使用 premultipliedAlpha:true 配合 blendFuncSeparate 实现精确 Porter-Duff 合成");
     assert.ok(counters.drawArrays >= 2, "应执行线条与点精灵批量绘制");
     assert.ok(overlayLabels.innerHTML.includes("钢琴"), "3D DOM 标签层应渲染集群/重点标签");
-    assert.ok(blendCalls.some(([s, d]) => s === mockGl.SRC_ALPHA && d === mockGl.ONE), "深空星幕点精灵应使用柔和加法星光混合");
+    assert.ok(
+      blendCalls.length > 0 &&
+        blendCalls.every(([sr, dr, sa, da]) => sr === mockGl.SRC_ALPHA && dr === mockGl.ONE_MINUS_SRC_ALPHA && sa === mockGl.ONE && da === mockGl.ONE_MINUS_SRC_ALPHA),
+      "深空星幕点精灵必须使用非过曝 Porter-Duff 混合（杜绝 gl.ONE 加法叠白炸屏）"
+    );
 
     // Verify selecting a star lights up focus + neighbor labels and Light Stage strictly uses exact Porter-Duff alpha
     blendCalls.length = 0;
@@ -552,7 +556,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.10-atlas7") && appJs.includes("2.6.10-atlas7"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.10-atlas8") && appJs.includes("2.6.10-atlas8"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -926,4 +930,112 @@ test("Bottom HUD enforces strict 36px single-row baseline symmetry, tabular numb
   assert.ok(desktopCss.includes(".atlas-legend-grid.is-cols-3") && desktopCss.includes(".atlas-legend-grid.is-cols-2"), "+N 向上浮层应提供均衡 2/3 列网格");
   assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss), "底栏重构后 atlas.css 仍须保持零硬编码 hex");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "底栏重构后 atlas.css 仍须保持零 backdrop-filter");
+});
+
+test("3D & 2D deep-zoom clarity: zero additive white-out, sub-linear point size, orbit recentering, high-contrast label pills, and dense-cluster radial opening", async () => {
+  const mod3d = await import(pathToFileURL(ATLAS_3D_PATH).href);
+  const api3d = mod3d.default || mod3d;
+  const src3d = fs.readFileSync(ATLAS_3D_PATH, "utf8");
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+
+  // 1. atlas-3d.js strict size budget (< 45 KiB = 46,080 B) & non-blowout shaders
+  const size3d = fs.statSync(ATLAS_3D_PATH).size;
+  assert.ok(size3d < 46080, `atlas-3d.js 必须严格小于 45 KiB (46080 B)，实测 ${size3d} B`);
+  assert.ok(!src3d.includes("gl.SRC_ALPHA, gl.ONE)"), "atlas-3d.js 不得对点精灵使用 gl.ONE 加法混合导致高密度星团白糊");
+  assert.ok(api3d.POINT_VERT_SRC.includes("pow(2.6/w,0.28)"), "3D 点精灵尺寸必须采用亚线性透视缩放防止放大同步膨胀");
+  assert.ok(api3d.POINT_VERT_SRC.includes("6.2*uDpr") && api3d.POINT_VERT_SRC.includes("smoothstep(0.03,0.14,clip.w)"), "普通星点最大尺寸应严格钳制并启用近镜平滑淡出");
+
+  // 2. 2D zero additive "lighter" washout & deep maxZoom >= 32x
+  assert.ok(!atlasJs.includes('globalCompositeOperation = "lighter"'), "2D 星海与图谱不得使用 lighter 加法混合导致高密度星团白糊");
+  assert.ok(atlasJs.includes("clamp(st.cam.zoom * factor, 0.32, 40)"), "2D 画布最大缩放倍数应深入至 40x 以分离稠密星团");
+  assert.ok(atlasJs.includes("Math.log2(1 + zoom)"), "2D 星点半径缩放应采用对数亚线性增长");
+
+  // 3. High-contrast opaque pill capsules on 3D floating labels (0 #hex, 0 backdrop-filter)
+  const chipRule = atlasCss.match(/\.atlas-label-chip\s*\{([^}]*)\}/);
+  assert.ok(chipRule && chipRule[1].includes("border-radius: 999px") && chipRule[1].includes("--atlas-stage-solid"), "3D 浮标必须具备高对比度不透明舞台底色胶囊");
+  assert.ok(!chipRule[1].includes("background: transparent"), "3D 浮标不得裸露透明无底色");
+
+  // 4. 3D wheel zoom-toward-cursor, minDistance=0.10, double-click recenter & resetCamera()
+  const listeners = new Map();
+  const gl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4, ARRAY_BUFFER: 5, STATIC_DRAW: 6,
+    FLOAT: 7, BLEND: 8, DEPTH_TEST: 9, LEQUAL: 10, SRC_ALPHA: 11, ONE_MINUS_SRC_ALPHA: 12, ONE: 13,
+    COLOR_BUFFER_BIT: 14, DEPTH_BUFFER_BIT: 15, LINES: 16, POINTS: 17,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {}, getShaderParameter: () => true,
+    deleteShader: () => {}, createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {},
+    getProgramParameter: () => true, deleteProgram: () => {}, getUniformLocation: () => ({}),
+    createVertexArray: () => ({}), bindVertexArray: () => {}, deleteVertexArray: () => {},
+    createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, deleteBuffer: () => {},
+    enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, viewport: () => {},
+    clearColor: () => {}, clear: () => {}, enable: () => {}, depthFunc: () => {}, depthMask: () => {},
+    blendFunc: () => {}, blendFuncSeparate: () => {}, isContextLost: () => false, useProgram: () => {},
+    uniformMatrix4fv: () => {}, uniform3fv: () => {}, uniform1f: () => {}, drawArrays: () => {},
+    getExtension: () => ({ loseContext: () => {} }),
+  };
+  const eng = mod3d.create({
+    canvas: {
+      width: 0, height: 0,
+      getContext: (k) => (k === "webgl2" ? gl : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 640 }),
+      addEventListener: (e, fn) => listeners.set(e, fn),
+      removeEventListener: (e) => listeners.delete(e),
+    },
+    overlayLabels: { innerHTML: "" },
+    width: 1000, height: 640, dpr: 1, reducedMotion: true,
+  });
+  eng.setVectorData(
+    {
+      count: 2,
+      scope_dict: ["private"],
+      emotion_dict: ["none"],
+      clusters: [{ id: 0, label: "美食 · 加餐", cx: 0.6, cy: 0.25, cz: 0.1, count: 2 }],
+      knn_links: [],
+      columns: {
+        id: ["s0", "s1"], x: [0.6, 0.62], y: [0.25, 0.26], z: [0.1, 0.11],
+        s: [0, 0], d: [2, 2], w: [60, 60], c: [0, 0], em: [0, 0], lbl: ["加餐记录一", "加餐记录二"],
+      },
+    },
+    new Uint8Array([1, 1]),
+    "cluster"
+  );
+  eng.render(1000);
+  // Zoom in aggressively toward off-center cursor (x=820, y=220) -> distance reaches <= 0.12 and orbit target shifts off origin!
+  for (let k = 0; k < 28; k += 1) {
+    listeners.get("wheel")({ preventDefault: () => {}, deltaY: -180, clientX: 820, clientY: 220 });
+    eng.render(1020 + k * 20);
+  }
+  const stDeep = eng.getOrbitState();
+  assert.ok(stDeep.distance <= 0.12, `3D 缩放上限应允许深入稠密星团内部 (<=0.12)，实测 ${stDeep.distance}`);
+  const tgtShift = Math.hypot(stDeep.target[0], stDeep.target[1], stDeep.target[2]);
+  assert.ok(tgtShift > 0.05, `滚轮指向偏心星团放大时轨道中心应向指针方向牵引，实测偏移 ${tgtShift}`);
+  eng.resetCamera();
+  const stReset = eng.getOrbitState();
+  assert.deepEqual(stReset.target, [0, 0, 0], "resetCamera() 必须恢复轨道中心至原点 [0,0,0]");
+  eng.dispose();
+
+  // 5. Dense-cluster monotonic volumetric radial opening (pre-existing v3 squashed cache protection)
+  const m = 240;
+  const xs = new Array(m), ys = new Array(m), zs = new Array(m), cs = new Array(m).fill(0);
+  for (let i = 0; i < m; i += 1) {
+    const r = 0.32 * Math.pow(i / (m - 1), 1.6); // severely core-squashed synthetic distribution
+    const ang = i * 2.39996;
+    xs[i] = 0.4 + r * Math.cos(ang);
+    ys[i] = -0.2 + r * Math.sin(ang);
+    zs[i] = 0.05 * Math.sin(i);
+  }
+  const medBefore = Math.hypot(xs[120] - 0.4, ys[120] + 0.2, zs[120]);
+  const synVs = { count: m, clusters: [{ id: 0, cx: 0.4, cy: -0.2, cz: 0, count: m }], columns: { x: xs, y: ys, z: zs, c: cs } };
+  atlasView.openDenseClusterCoords(synVs);
+  const medAfter = Math.hypot(xs[120] - 0.4, ys[120] + 0.2, zs[120]);
+  assert.ok(medAfter > medBefore * 1.25, `稠密星团内核应单调外扩释放空间，before=${medBefore.toFixed(4)} after=${medAfter.toFixed(4)}`);
+  // Coincident duplicate at i=0 should be deterministically separated from exact centroid
+  assert.ok(Math.hypot(xs[0] - 0.4, ys[0] + 0.2, zs[0]) > 0, "重合坐标星点应获得确定性微分离");
+
+  // Strict orthogonal PCA mode must NEVER be radially distorted by manifold centroids
+  const pcaXs = xs.slice(), pcaYs = ys.slice(), pcaZs = zs.slice();
+  const pcaBefore = pcaXs.slice();
+  const pcaVs = { mode: "pca", count: m, clusters: [{ id: 0, cx: 0.4, cy: -0.2, cz: 0, count: m }], columns: { x: pcaXs, y: pcaYs, z: pcaZs, c: cs } };
+  atlasView.openDenseClusterCoords(pcaVs);
+  assert.deepEqual(pcaXs, pcaBefore, "严格语义坐标 pca 模式不得被星系质心二次拉散");
 });

@@ -514,6 +514,71 @@
     return { visible, overflowCount, isolatedInOverflow, allItems: list };
   }
 
+  /**
+   * Monotonic volumetric radial opening for dense clusters (works on both fresh
+   * builds and pre-existing schema_version=3 sidecar/IDB caches without mutating DB).
+   * Preserves centroid, angular direction, rank order, and outer cluster boundary.
+   */
+  function openDenseClusterCoords(vs) {
+    if (!vs || vs._denseOpened || vs.mode === "pca" || !vs.columns || !Array.isArray(vs.clusters)) return vs;
+    const cols = vs.columns;
+    const n = Number(vs.count || (cols.x && cols.x.length) || 0);
+    if (n < 120 || !cols.x || !cols.y || !cols.c) {
+      vs._denseOpened = true;
+      return vs;
+    }
+    const xs = cols.x, ys = cols.y, zs = cols.z || new Float32Array(n), cs = cols.c;
+    const byCid = new Map();
+    for (let i = 0; i < n; i += 1) {
+      const cid = cs[i];
+      let arr = byCid.get(cid);
+      if (!arr) { arr = []; byCid.set(cid, arr); }
+      arr.push(i);
+    }
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    for (let ci = 0; ci < vs.clusters.length; ci += 1) {
+      const cl = vs.clusters[ci];
+      const members = byCid.get(cl.id);
+      if (!members || members.length < 180) continue;
+      const cx = Number(cl.cx || 0), cy = Number(cl.cy || 0), cz = Number(cl.cz || 0);
+      const m = members.length;
+      const dists = new Float32Array(m);
+      for (let k = 0; k < m; k += 1) {
+        const idx = members[k];
+        dists[k] = Math.hypot(xs[idx] - cx, ys[idx] - cy, (zs[idx] || 0) - cz);
+      }
+      const sorted = Array.from(dists).sort((a, b) => a - b);
+      const med = sorted[(m * 0.5) | 0] || 0;
+      const p95 = sorted[Math.min(m - 1, (m * 0.95) | 0)] || 0;
+      // Only open clusters whose inner core is noticeably squashed (median / p95 < 0.56)
+      if (p95 <= 1e-4 || med / p95 >= 0.56) continue;
+      const gamma = 0.72;
+      for (let k = 0; k < m; k += 1) {
+        const idx = members[k];
+        const dx = xs[idx] - cx, dy = ys[idx] - cy, dz = (zs[idx] || 0) - cz;
+        const r = dists[k];
+        if (r < 0.0025) {
+          // Deterministic golden-sphere micro-separation for coincident embeddings
+          const t = (k + 0.5) / m;
+          const phi = Math.acos(1 - 2 * ((k * 0.6180339887) % 1));
+          const th = golden * k;
+          const jr = Math.min(0.018, p95 * 0.06) * Math.sqrt(t);
+          xs[idx] = cx + jr * Math.sin(phi) * Math.cos(th);
+          ys[idx] = cy + jr * Math.sin(phi) * Math.sin(th);
+          if (cols.z) zs[idx] = cz + jr * Math.cos(phi);
+        } else {
+          const normR = r / p95;
+          const scale = normR <= 1 ? Math.pow(normR, gamma) / normR : 1;
+          xs[idx] = cx + dx * scale;
+          ys[idx] = cy + dy * scale;
+          if (cols.z) zs[idx] = cz + dz * scale;
+        }
+      }
+    }
+    vs._denseOpened = true;
+    return vs;
+  }
+
   const PALETTE_ZH = {
     yuebai: "月白",
     tianqing: "天青",
@@ -1659,7 +1724,7 @@
         return;
       }
       const { w, h } = stageSize();
-      const zoom = clamp(targetZoom || st.cam.zoom, 0.35, 16);
+      const zoom = clamp(targetZoom || st.cam.zoom, 0.35, 40);
       const baseScale = Math.min(w, h) * viewportScaleFactor() * zoom;
       let tx = wx;
       let ty = wy;
@@ -2018,23 +2083,25 @@
       bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawCelestialBackdrop(bctx, w, h, t);
 
-      // 1. Soft Translucent Nebula Washes (alpha 0.06-0.10 so dark obsidian / rice-paper negative space breathes)
+      // 1. Soft Translucent Nebula Washes (fades out cleanly on deep zoom so dense cores stay razor sharp)
       if (st.showNebula && clusters.length > 0 && st.perfTier !== "eco") {
-        const nebulaFade = clamp(1.18 - zoom * 0.12, 0.22, 1.0);
-        for (let ci = 0; ci < clusters.length; ci += 1) {
-          const cl = clusters[ci];
-          const cRgb = t.clusterPalette[Math.abs(cl.id) % t.clusterPalette.length];
-          const [cx, cy, scale] = worldToScreen(cl.cx, cl.cy, w, h);
-          const radPx = Math.max(38, (cl.radius || 0.18) * scale * 1.44);
-          if (cx + radPx < -60 || cx - radPx > w + 60 || cy + radPx < -60 || cy - radPx > h + 60) continue;
-          const grad = bctx.createRadialGradient(cx, cy, 2, cx, cy, radPx);
-          grad.addColorStop(0, rgba(cRgb, (t.isLight ? 0.068 : 0.095) * nebulaFade));
-          grad.addColorStop(0.45, rgba(cRgb, (t.isLight ? 0.028 : 0.042) * nebulaFade));
-          grad.addColorStop(1, rgba(cRgb, 0));
-          bctx.fillStyle = grad;
-          bctx.beginPath();
-          bctx.arc(cx, cy, radPx, 0, TWO_PI);
-          bctx.fill();
+        const nebulaFade = clamp(1.12 - zoom * 0.14, 0.0, 1.0);
+        if (nebulaFade > 0.02) {
+          for (let ci = 0; ci < clusters.length; ci += 1) {
+            const cl = clusters[ci];
+            const cRgb = t.clusterPalette[Math.abs(cl.id) % t.clusterPalette.length];
+            const [cx, cy, scale] = worldToScreen(cl.cx, cl.cy, w, h);
+            const radPx = Math.max(38, (cl.radius || 0.18) * scale * 1.44);
+            if (cx + radPx < -60 || cx - radPx > w + 60 || cy + radPx < -60 || cy - radPx > h + 60) continue;
+            const grad = bctx.createRadialGradient(cx, cy, 2, cx, cy, radPx);
+            grad.addColorStop(0, rgba(cRgb, (t.isLight ? 0.068 : 0.095) * nebulaFade));
+            grad.addColorStop(0.45, rgba(cRgb, (t.isLight ? 0.028 : 0.042) * nebulaFade));
+            grad.addColorStop(1, rgba(cRgb, 0));
+            bctx.fillStyle = grad;
+            bctx.beginPath();
+            bctx.arc(cx, cy, radPx, 0, TWO_PI);
+            bctx.fill();
+          }
         }
       }
 
@@ -2049,10 +2116,12 @@
       const cyCam = st.cam.y;
       const halfW = w * 0.5;
       const halfH = h * 0.5;
-      const zoomR = clamp(0.76 + Math.sqrt(zoom) * 0.22, 0.72, 1.42);
+      // Logarithmic sub-linear zoom radius: world gaps grow 40x while dots stay razor-sharp pinpoints!
+      const zoomR = clamp(0.72 + Math.log2(1 + zoom) * 0.13, 0.72, 1.38);
+      const pickFloor = zoom > 6 ? 2.2 : 3.5;
       const pinnedList = [];
 
-      // Group pinpoint stars by discrete palette color for ultra-fast batched path fills (<=16 fills for 10,268 stars!)
+      // Group pinpoint stars by discrete palette color for ultra-fast batched path fills (<=16 fills for 10k+ stars!)
       const buckets = new Map();
       const specCoords = [];
       const heroDraws = [];
@@ -2069,17 +2138,17 @@
         const dur = cols.d[i] || 2;
         const isHero = dur !== 4 && imp >= 0.88 && heroDraws.length < 48 * 5;
         const baseR = dur === 4
-          ? clamp(2.0 + imp * 0.55, 2.0, 2.55)
+          ? clamp(1.95 + imp * 0.52, 1.95, 2.5)
           : isHero
-            ? clamp(1.9 + imp * 0.45, 1.95, 2.4)
-            : clamp(0.85 + imp * 0.62 + (dur === 3 ? 0.14 : 0), 0.85, 1.50);
+            ? clamp(1.8 + imp * 0.42, 1.85, 2.3)
+            : clamp(0.80 + imp * 0.52 + (dur === 3 ? 0.12 : 0), 0.80, 1.38);
         const r = baseR * zoomR;
         sc[i * 3] = sx;
         sc[i * 3 + 1] = sy;
         sc[i * 3 + 2] = r;
         if (sx < -24 || sx > w + 24 || sy < -24 || sy > h + 24) continue;
 
-        st.grid.insert(i, sx, sy, r > 3.5 ? r : 3.5);
+        st.grid.insert(i, sx, sy, r > pickFloor ? r : pickFloor);
         const rgb = vectorPointColor(i);
         const rgbKey = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
         if (dur === 4) {
@@ -2095,7 +2164,7 @@
           if (isHero) {
             heroDraws.push(sx, sy, r, rgbKey, rgb);
           } else if (!t.isLight && r >= 1.25) {
-            specCoords.push(sx, sy, r * 0.42);
+            specCoords.push(sx, sy, r * 0.38);
           }
         }
       }
@@ -2110,7 +2179,7 @@
         bctx.lineWidth = t.isLight ? 0.68 : 0.62;
         bctx.strokeStyle = rgba(
           t.isLight ? t.text2 : mixRgb(t.accent, [225, 238, 255], 0.35),
-          t.isLight ? 0.12 : 0.088
+          t.isLight ? 0.12 : 0.082
         );
         bctx.beginPath();
         for (let i = 0; i < maxDraw; i += 1) {
@@ -2124,9 +2193,8 @@
         bctx.stroke();
       }
 
-      // 4. Batched Pinpoint Star Pass (Luminous additive astrophotography on Dark / crisp mineral ink on Light)
-      const starAlpha = t.isLight ? 0.80 : 0.68;
-      if (!t.isLight) bctx.globalCompositeOperation = "lighter";
+      // 4. Batched Pinpoint Star Pass (strictly non-blowout source-over alpha so 4,500-star cores NEVER white-out!)
+      const starAlpha = t.isLight ? 0.84 : (n > 3000 ? 0.78 : 0.86);
       for (const bucket of buckets.values()) {
         const pts = bucket.pts;
         bctx.fillStyle = rgba(bucket.rgb, starAlpha);
@@ -2139,7 +2207,7 @@
         bctx.fill();
       }
       if (!t.isLight && specCoords.length > 0) {
-        bctx.fillStyle = "rgba(255,252,244,0.52)";
+        bctx.fillStyle = "rgba(255,252,244,0.48)";
         bctx.beginPath();
         for (let k = 0; k < specCoords.length; k += 3) {
           const sx = specCoords[k], sy = specCoords[k + 1], r = specCoords[k + 2];
@@ -2148,18 +2216,16 @@
         }
         bctx.fill();
       }
-      if (!t.isLight) bctx.globalCompositeOperation = "source-over";
 
-      // 5. Sparse Hero Shimmer Stars & Pinned 4-Point Celestial Stars with Pre-Baked Sparkle Sprites
+      // 5. Sparse Hero Shimmer Stars & Pinned 4-Point Celestial Stars with Restrained Sparkle Sprites
       if (!t.isLight && st.perfTier !== "eco" && heroDraws.length > 0) {
         bctx.save();
-        bctx.globalCompositeOperation = "lighter";
-        bctx.globalAlpha = 0.44;
+        bctx.globalAlpha = 0.28;
         for (let k = 0; k < heroDraws.length; k += 5) {
           const sx = heroDraws[k], sy = heroDraws[k + 1], r = heroDraws[k + 2];
           const sp = getGlowSprite(String(heroDraws[k + 3]), heroDraws[k + 4], false);
           if (sp) {
-            const hr = r * 3.4;
+            const hr = r * 2.8;
             bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
           }
         }
@@ -2475,12 +2541,15 @@
         }
       }
 
-      // Skip cluttered background sentences when a star is focused so the selected constellation breathes cleanly
+      // Skip cluttered background sentences when a star is focused so the selected constellation breathes cleanly;
+      // at deep zoom (>4x), inspect every in-viewport star cleanly without stride skipping!
       if (!st.selected && zoom > 1.5) {
         const n = vs.count;
-        const step = n > 2500 ? Math.ceil(n / 1500) : 1;
+        const step = zoom >= 4.0 ? 1 : (n > 2500 ? Math.ceil(n / 1500) : 1);
         for (let i = 0; i < n; i += step) {
           if (sc[i * 3 + 2] < 0) continue;
+          const sx = sc[i * 3], sy = sc[i * 3 + 1];
+          if (sx < 18 || sx > w - 18 || sy < 54 || sy > h - 54) continue;
           const dur = cols.d[i] || 2;
           const imp = cols.w[i] || 0;
           if (zoom <= 2.5 && dur < 4 && imp < 82) continue;
@@ -2525,7 +2594,7 @@
       // - `memory` nodes render as delicate luminous stardust pinpoints (1.2-2.0px, NO giant purple blobs!)
       // - Structural hubs (`bot`/`person`/`group`/`window`/`topic`) render as refined celestial cores (~45% smaller than opaque coins)
       const posMap = new Map();
-      const zoomR = clamp(0.78 + Math.sqrt(zoom) * 0.22, 0.72, 1.42);
+      const zoomR = clamp(0.72 + Math.log2(1 + zoom) * 0.13, 0.72, 1.38);
       for (let i = 0; i < nodes.length; i += 1) {
         const node = nodes[i];
         if (!visIds.has(node.id)) continue;
@@ -2557,7 +2626,8 @@
       // 2. Delicate Gossamer Constellation Edges (batched background + radiant focus rays)
       const activeEdgePills = [];
       const focusEdges = [];
-      const bgEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.13 : 0.10) : (t.isLight ? 0.20 : 0.17)) * (1 - st.dimAlpha * 0.86);
+      const edgeZoomFade = clamp(1.15 - Math.log2(1 + zoom) * 0.12, 0.42, 1.0);
+      const bgEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.12 : 0.09) : (t.isLight ? 0.19 : 0.15)) * edgeZoomFade * (1 - st.dimAlpha * 0.86);
       if (st.edgeDensity !== "focus" && bgEdgeAlpha > 0.015) {
         ctx.save();
         ctx.lineWidth = isDenseGraph ? 0.68 : 0.80;
@@ -2680,10 +2750,9 @@
       }
 
       if (memDustPts.length > 0) {
-        const dustAlpha = (t.isLight ? 0.52 : 0.58) * (1 - st.dimAlpha * 0.85);
+        const dustAlpha = (t.isLight ? 0.50 : 0.52) * (1 - st.dimAlpha * 0.85);
         if (dustAlpha > 0.02) {
           ctx.save();
-          if (!t.isLight) ctx.globalCompositeOperation = "lighter";
           ctx.fillStyle = rgba(t.fact, dustAlpha);
           ctx.beginPath();
           for (let k = 0; k < memDustPts.length; k += 3) {
@@ -5432,7 +5501,7 @@
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          params.set("v", "2.6.10-atlas7");
+          params.set("v", "2.6.10-atlas8");
           const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
@@ -5613,6 +5682,7 @@
           }
         }
       }
+      openDenseClusterCoords(vs);
       st.vectorData = vs;
       st.vectorCacheKey = reqKey;
       if (cachedIndices && cachedIndices.idToIdx && cachedIndices.adj) {
@@ -6318,7 +6388,7 @@
     function zoomAtPoint(sx, sy, factor) {
       const { w, h } = stageSize();
       const [wxBefore, wyBefore] = screenToWorld(sx, sy, w, h);
-      st.cam.zoom = clamp(st.cam.zoom * factor, 0.32, 16);
+      st.cam.zoom = clamp(st.cam.zoom * factor, 0.32, 40);
       const [wxAfter, wyAfter] = screenToWorld(sx, sy, w, h);
       st.cam.x += wxBefore - wxAfter;
       st.cam.y += wyBefore - wyAfter;
@@ -7161,6 +7231,7 @@
     formatAtlasNumber,
     formatAtlasClusterLabel,
     fitSingleRowLegendItems,
+    openDenseClusterCoords,
     truncateAtlasLabel,
     translateMemoryType,
     readThemeTokens,
