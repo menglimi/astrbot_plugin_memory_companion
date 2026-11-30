@@ -462,6 +462,127 @@
       "db_health",
       "db_optimize",
     ],
+    [
+      "滚动备份空间配额",
+      "备份空间配额",
+      "空间配额",
+      "备份配额",
+      "配额",
+      "备份总容量上限",
+      "备份容量上限",
+      "容量上限",
+      "自动备份保存目录",
+      "备份路径",
+      "备份目录",
+      "自定义备份路径",
+      "滚动备份保留天数",
+      "备份保留天数",
+      "每日自动滚动备份",
+      "自动备份",
+      "滚动备份",
+      "滚动备份管理",
+      "backup_max_total_mb",
+      "backup_dir",
+      "backup_retention_days",
+      "daily_backup_enabled",
+    ],
+    [
+      "外部记忆接口",
+      "外部记忆 API",
+      "MCP 桥接",
+      "MCP",
+      "Streamable HTTP",
+      "Claude Code",
+      "Codex",
+      "Cursor",
+      "Antigravity",
+      "DSH",
+      "写入限流",
+      "默认每分钟写入上限",
+      "请求限流",
+      "默认每分钟请求上限",
+      "独立回环监听地址",
+      "独立回环监听端口",
+      "允许非本机地址访问",
+      "API Key",
+      "external_api",
+      "default_write_limit_rpm",
+    ],
+    [
+      "记忆星图",
+      "星图",
+      "星图性能",
+      "星图性能档位",
+      "星图画质",
+      "星图高级",
+      "渲染档位",
+      "星云光晕",
+      "语义星海",
+      "脉络图谱",
+      "记忆明信片",
+      "atlas",
+      "perf_tier",
+    ],
+    [
+      "召回显微镜",
+      "记忆显微镜",
+      "分路瀑布图",
+      "瀑布图",
+      "分数拆解",
+      "召回追踪",
+      "召回分数",
+      "评分拆解",
+      "microscope",
+      "waterfall",
+      "recall_trace",
+    ],
+    [
+      "用原文重新总结",
+      "原文重新总结",
+      "重新总结",
+      "单条重总结",
+      "版本回滚",
+      "resummarize",
+    ],
+    [
+      "重生成对账",
+      "检查点对账",
+      "重新生成",
+      "对话回滚对账",
+      "checkpoint",
+      "reconcile",
+    ],
+    [
+      "提示词模板",
+      "提示词模板管理",
+      "提示词编辑",
+      "记忆批量操作",
+      "批量操作",
+      "批量归档",
+      "批量删除",
+      "外观工坊",
+      "界面密度",
+      "紧凑密度",
+      "舒展密度",
+      "紧凑模式",
+      "自定义 CSS",
+      "主题导入导出",
+      "prompt_overrides",
+      "appearance_studio",
+    ],
+    [
+      "影子索引",
+      "影子索引重建",
+      "影子重建",
+      "模型指纹",
+      "Embedding 模型指纹",
+      "同维换模型",
+      "断点续建",
+      "原子切换",
+      "索引版本",
+      "shadow_embedding",
+      "model_fingerprint_mismatch",
+    ],
   ];
 
   let charPinyinMap = null;
@@ -1613,6 +1734,41 @@
   // 后续扩展视图（如记忆星图等）只需调用 MemorySearchEngine.registerPanelSearchEntries(...)
   // 即可同时在控制台与「她记得的人」首页的 Ctrl+K 中立即可搜。
   // ============================================================
+  const PANEL_MODULE_LABELS = Object.freeze({
+    appearance: "外观",
+    atlas: "记忆星图",
+    memory_capture: "记忆捕获",
+    scope_control: "范围控制",
+    portrait: "统一画像",
+    memory_assertions: "记忆断言",
+    memory_summary: "记忆摘要",
+    historical_chat_import: "历史聊天导入",
+    retrieval: "检索",
+    retrieval_advanced: "检索进阶",
+    source_semantic: "原文语义",
+    memory_injection: "记忆注入",
+    memory_humanization: "拟人化记忆",
+    conversation_memory: "对话记忆",
+    conversation_memory_advanced: "对话记忆进阶",
+    core_memory: "核心记忆",
+    context_orchestration: "上下文编排",
+    context_orchestration_advanced: "上下文编排进阶",
+    persona_memory: "记得这个人",
+    private_companion_bridge: "陪伴桥接",
+    visibility: "可见性",
+    memory_tools: "记忆工具",
+    memory_reconstruction: "记忆重建",
+    knowledge_graph: "知识图谱",
+    livingmemory_migration: "旧版记忆迁移",
+    maintenance: "维护",
+    maintenance_audit: "记忆审计",
+    maintenance_decay: "记忆衰减",
+    startup: "启动",
+    performance: "性能调优",
+    identity: "跨平台身份",
+    external_api: "外部记忆接口",
+  });
+
   const PANEL_PERF_PARAM_ALIASES = Object.freeze({
     "performance.sqlite_cache_size_mb": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"],
     "performance.sqlite_mmap_size_mb": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿"],
@@ -1626,6 +1782,76 @@
     "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
     "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
     "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
+  });
+
+  // 字段级规范别名表（legacy.html 与 people.html 共享，确保 UI 卡片文案、俗称与底层配置键双向命中）
+  const PANEL_FIELD_ALIASES = Object.freeze({
+    "retrieval.mode": ["自动（有重排模型时自动启用）", "基础检索（语义 + 关键词）", "强制重排"],
+    "memory_capture.proposal_mode": ["混合模式（推荐）", "阶段总结优先", "仅显式记住"],
+    "context_orchestration.query_mode": ["按当前消息检索", "带保护的陪伴协同", "陪伴上下文增强"],
+    "livingmemory_migration.default_review_status": ["直接生效（auto）", "进入待复核（pending）"],
+    "retrieval_advanced.vector_precision": [
+      "标准精度（float32 · 推荐）",
+      "半精度省流（float16 · 空间直降 75%）",
+      "标准精度",
+      "半精度省流",
+      "空间直降 75%",
+    ],
+    "performance.profile": [
+      "智能自动（按机器与容器内存自动推荐）",
+      "省资源（1–2G 低配云服 / Docker 容器）",
+      "均衡推荐（4–8G 日常主机）",
+      "高性能（16G+ 桌面机 / 大记忆库）",
+      "慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
+    ],
+    "performance.sqlite_synchronous": ["跟随性能档位（auto）", "常规平衡（NORMAL）", "严格防断电（FULL）"],
+    "maintenance.backup_max_total_mb": [
+      "滚动备份空间配额",
+      "备份空间配额",
+      "空间配额",
+      "备份配额",
+      "配额",
+      "备份总容量上限",
+      "备份容量上限",
+      "备份上限",
+      "滚动备份",
+    ],
+    "maintenance.backup_retention_days": [
+      "滚动备份保留天数",
+      "备份保留天数",
+      "保留天数",
+      "滚动备份",
+    ],
+    "maintenance.daily_backup_enabled": [
+      "每日自动滚动备份",
+      "每日自动备份",
+      "自动备份",
+      "滚动备份开关",
+      "滚动备份",
+    ],
+    "maintenance.backup_dir": [
+      "自动备份保存目录",
+      "备份路径",
+      "备份目录",
+      "自定义备份路径",
+      "备份位置",
+      "滚动备份目录",
+      "backup_dir",
+    ],
+    "external_api.enabled": ["外部记忆接口", "外部记忆 API", "MCP 桥接", "外部开关", "外部接口"],
+    "external_api.listen_host": ["独立回环监听地址", "监听地址", "回环地址", "外部监听"],
+    "external_api.listen_port": ["独立回环监听端口", "监听端口", "外部端口", "MCP 端口"],
+    "external_api.allow_remote": ["允许非本机地址访问", "远程访问", "非本机访问", "局域网访问"],
+    "external_api.default_rate_limit_rpm": ["默认每分钟请求上限", "读取限流", "请求限流", "RPM", "限流"],
+    "external_api.default_write_limit_rpm": ["默认每分钟写入上限", "写入限流", "写限流", "写入速率上限", "write_limit_rpm"],
+    "external_api.audit_retention_days": ["外部接口审计日志保留天数", "审计日志保留天数", "外部审计"],
+    "atlas.perf_tier": ["星图性能", "星图性能档位", "记忆星图性能档位", "星图画质", "星图渲染档位", "渲染档位", "极速档", "均衡档", "高画质"],
+    "atlas.max_vector_points": ["星海最大点数上限", "星海点数", "星图点数上限", "星图高级"],
+    "atlas.max_clusters": ["星团最大聚类数", "星图聚类数", "星团数量"],
+    "atlas.core_graph_max_nodes": ["核心关系网节点上限", "核心图谱节点", "星图核心节点"],
+    "atlas.full_graph_max_nodes": ["完整关系网节点上限", "完整图谱节点", "星图完整节点"],
+    "atlas.cache_ttl_seconds": ["星图缓存有效期", "星图缓存", "星图刷新间隔"],
+    "atlas.background_prewarm_enabled": ["星图后台自动预热", "星图预热", "后台预热"],
   });
 
   const PANEL_NAV_ENTRIES = [
@@ -1659,8 +1885,23 @@
       title: "记忆检视",
       navLabel: "记忆检视",
       group: "面板视图 · 记忆库",
-      desc: "按范围、类型、可见性和生命周期筛选，逐条核对 46 项记忆参数",
-      aliases: ["记忆检视", "记忆库", "记忆列表", "记忆明细", "编辑记忆", "检索记忆", "Library", "Inspect", "inspect"],
+      desc: "按范围、类型、可见性和生命周期筛选，逐条核对 46 项记忆参数、用原文重新总结与批量操作",
+      aliases: [
+        "记忆检视",
+        "记忆库",
+        "记忆列表",
+        "记忆明细",
+        "编辑记忆",
+        "检索记忆",
+        "用原文重新总结",
+        "原文重新总结",
+        "重新总结",
+        "批量操作",
+        "记忆批量操作",
+        "Library",
+        "Inspect",
+        "inspect",
+      ],
       priority: -4,
     },
     {
@@ -2041,8 +2282,22 @@
       focusTarget: "",
       title: "召回显微镜（召回测试）",
       group: "快捷入口 · 洞察",
-      desc: "输入模拟问句，实时查看各通道召回打分、精排结果与最终注入上下文。",
-      aliases: ["召回测试", "召回显微镜", "显微镜", "调试召回", "microscope"],
+      desc: "输入模拟问句，实时查看分路瀑布图、各通道召回分数拆解、精排结果与最终注入上下文。",
+      aliases: [
+        "召回测试",
+        "召回显微镜",
+        "显微镜",
+        "调试召回",
+        "分路瀑布图",
+        "瀑布图",
+        "分数拆解",
+        "召回追踪",
+        "召回分数",
+        "评分拆解",
+        "waterfall",
+        "recall_trace",
+        "microscope",
+      ],
       priority: 10,
     },
     {
@@ -2142,6 +2397,7 @@
     const rawKind = String(raw.kind || "").trim().toLowerCase();
     const viewId = String(raw.viewId || raw.view || raw.view_id || (rawKind === "view" ? raw.id : "") || "").trim();
     const focusTarget = String(raw.focusTarget || raw.focus || raw.focus_target || raw.target || "").trim();
+    const moduleId = String(raw.moduleId || raw.module || "").trim();
     const href = String(raw.href || raw.url || "").trim();
     const kind = rawKind || (href && !viewId ? "page" : focusTarget ? "action" : viewId ? "view" : "action");
     const title = String(raw.title || raw.label || raw.navLabel || raw.name || viewId || raw.key || raw.id || "").trim();
@@ -2160,7 +2416,7 @@
       toStringList(raw.keywords)
         .concat(toStringList(raw.tags))
         .concat(toStringList(raw.pinyin))
-        .concat([navLabel, eyebrow, viewId].filter(Boolean))
+        .concat([navLabel, eyebrow, viewId, moduleId].filter(Boolean))
     );
     const priority = Number.isFinite(Number(raw.priority)) ? Number(raw.priority) : kind === "view" ? -2 : 10;
     const queryParams =
@@ -2173,6 +2429,7 @@
       key,
       kind,
       viewId,
+      moduleId,
       focusTarget,
       href,
       title,
@@ -2190,6 +2447,7 @@
       key: entry.key,
       kind: entry.kind,
       viewId: entry.viewId || "",
+      moduleId: entry.moduleId || "",
       focusTarget: entry.focusTarget || "",
       href: entry.href || "",
       title: entry.title,
@@ -2207,6 +2465,7 @@
       key: incoming.key || existing.key,
       kind: incoming.kind || existing.kind,
       viewId: incoming.viewId || existing.viewId || "",
+      moduleId: incoming.moduleId || existing.moduleId || "",
       focusTarget: incoming.focusTarget !== "" ? incoming.focusTarget : existing.focusTarget || "",
       href: incoming.href || existing.href || "",
       title: incoming.title || existing.title,
@@ -2293,13 +2552,211 @@
     return out;
   }
 
+  function resolvePanelModuleLabel(moduleId, modSchema, overrides) {
+    const id = String(moduleId || "").trim();
+    if (overrides && overrides[id]) return String(overrides[id]).trim();
+    if (PANEL_MODULE_LABELS[id]) return PANEL_MODULE_LABELS[id];
+    const desc = String((modSchema && modSchema.description) || "").trim();
+    return desc || id;
+  }
+
+  function collectSchemaLeafItems(itemsObj, relPrefix, out) {
+    if (!itemsObj || typeof itemsObj !== "object") return;
+    const keys = Object.keys(itemsObj);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const item = itemsObj[key];
+      if (!item || typeof item !== "object") continue;
+      const relKey = relPrefix ? relPrefix + "." + key : key;
+      if (item.type === "object" && item.items && typeof item.items === "object") {
+        collectSchemaLeafItems(item.items, relKey, out);
+      } else {
+        out.push({ fieldKey: relKey, leafName: key, item });
+      }
+    }
+  }
+
+  /**
+   * 统一构建 Ctrl+K 全局搜索目录（legacy.html 与 people.html 共享单一实现）。
+   * 递归遍历 _conf_schema.json 任意层级叶节点，自动合并 PANEL_MODULE_LABELS、
+   * PANEL_FIELD_ALIASES、PANEL_PERF_PARAM_ALIASES 与统一视图/功能注册表。
+   */
+  function buildUnifiedSearchCatalog(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const schema = opts.schema && typeof opts.schema === "object" ? opts.schema : {};
+    const moduleLabels = opts.moduleLabels && typeof opts.moduleLabels === "object" ? opts.moduleLabels : null;
+    const fieldAliasesMap = opts.fieldAliases && typeof opts.fieldAliases === "object" ? opts.fieldAliases : null;
+    const perfAliasesMap =
+      opts.perfParamAliases && typeof opts.perfParamAliases === "object"
+        ? opts.perfParamAliases
+        : PANEL_PERF_PARAM_ALIASES;
+    const optionLabelsMap = opts.optionLabels && typeof opts.optionLabels === "object" ? opts.optionLabels : null;
+    const choiceCardsMap = opts.choiceCards && typeof opts.choiceCards === "object" ? opts.choiceCards : null;
+    const isCommonField = typeof opts.isCommonField === "function" ? opts.isCommonField : null;
+    const isLockedField = typeof opts.isLockedField === "function" ? opts.isLockedField : null;
+    const fieldPriority = typeof opts.fieldPriority === "function" ? opts.fieldPriority : null;
+    const perfFieldGroup = typeof opts.perfFieldGroup === "function" ? opts.perfFieldGroup : null;
+
+    const catalog = [];
+    const moduleIds = Object.keys(schema);
+    let fieldCount = 0;
+
+    for (let m = 0; m < moduleIds.length; m += 1) {
+      const moduleId = moduleIds[m];
+      const modSchema = schema[moduleId] || {};
+      const modLabel = resolvePanelModuleLabel(moduleId, modSchema, moduleLabels);
+      const rawHint = String(modSchema.hint || "").trim();
+      const rawDesc = String(modSchema.description || "").trim();
+      const modSub = rawHint || (rawDesc && rawDesc !== modLabel ? rawDesc : "");
+      const itemsObj = modSchema.items && typeof modSchema.items === "object" ? modSchema.items : {};
+      const leafList = [];
+      collectSchemaLeafItems(itemsObj, "", leafList);
+
+      const modAliases = [moduleId];
+      if (rawDesc && rawDesc !== modLabel) modAliases.push(rawDesc);
+
+      catalog.push({
+        kind: "module",
+        moduleId,
+        moduleLabel: modLabel,
+        fieldKey: "",
+        title: modLabel,
+        group: "模块配置",
+        desc: modSub || "包含 " + leafList.length + " 个配置项",
+        key: moduleId,
+        aliases: modAliases,
+        fieldCount: leafList.length,
+        isAdvanced: false,
+        locked: false,
+        priority: 22,
+      });
+
+      for (let f = 0; f < leafList.length; f += 1) {
+        const leaf = leafList[f];
+        const fieldKey = leaf.fieldKey;
+        const item = leaf.item || {};
+        fieldCount += 1;
+        const fullKey = moduleId + "." + fieldKey;
+        const title = String(item.description || "").trim() || fieldKey;
+        const hint = String(item.hint || "").trim();
+        const isAdvanced = isCommonField ? !isCommonField(moduleId, fieldKey, itemsObj) : false;
+        const locked = isLockedField ? Boolean(isLockedField(moduleId, fieldKey)) : false;
+        const rawOpts = Array.isArray(item.options) ? item.options : Array.isArray(item.enum) ? item.enum : [];
+        const optLabelMap = optionLabelsMap && optionLabelsMap[fullKey] ? optionLabelsMap[fullKey] : null;
+        const choiceMap = choiceCardsMap && choiceCardsMap[fullKey] ? choiceCardsMap[fullKey] : null;
+        const perfAliases = perfAliasesMap && perfAliasesMap[fullKey] ? perfAliasesMap[fullKey] : null;
+        const sharedFieldAliases = PANEL_FIELD_ALIASES[fullKey] || null;
+        const customFieldAliases = fieldAliasesMap && fieldAliasesMap[fullKey] ? fieldAliasesMap[fullKey] : null;
+
+        let aliases = [moduleId, fieldKey, fullKey];
+        if (leaf.leafName && leaf.leafName !== fieldKey) aliases.push(leaf.leafName);
+        for (let o = 0; o < rawOpts.length; o += 1) {
+          const optStr = String(rawOpts[o]);
+          aliases.push(optStr);
+          if (optLabelMap && optLabelMap[optStr]) aliases.push(optLabelMap[optStr]);
+          if (choiceMap && choiceMap[optStr]) {
+            if (choiceMap[optStr].title) aliases.push(choiceMap[optStr].title);
+            if (choiceMap[optStr].tag) aliases.push(choiceMap[optStr].tag);
+            if (choiceMap[optStr].desc) aliases.push(choiceMap[optStr].desc);
+          }
+        }
+        aliases = mergeUniqueStrings(
+          aliases,
+          (perfAliases || []).concat(sharedFieldAliases || []).concat(customFieldAliases || [])
+        );
+
+        const isPerf = Boolean(perfAliases);
+        const computedPriority = fieldPriority
+          ? fieldPriority({ isPerf, isAdvanced, moduleId, fieldKey, fullKey })
+          : isPerf
+          ? 14
+          : isAdvanced
+          ? 0
+          : 12;
+
+        catalog.push({
+          kind: "field",
+          moduleId,
+          moduleLabel: modLabel,
+          fieldKey,
+          perfParamKey: isPerf ? fullKey : "",
+          title,
+          group: isPerf && perfFieldGroup ? perfFieldGroup(modLabel) : modLabel,
+          desc: hint,
+          key: fullKey,
+          aliases,
+          isAdvanced,
+          locked,
+          priority: computedPriority,
+        });
+      }
+    }
+
+    const sharedEntries = Array.isArray(opts.sharedEntries)
+      ? opts.sharedEntries
+      : getPanelSearchEntries();
+    const viewEntryMap = new Map();
+    const extraEntryMap = new Map();
+
+    for (let s = 0; s < sharedEntries.length; s += 1) {
+      const entry = sharedEntries[s];
+      if (!entry || !entry.title) continue;
+      const item = {
+        kind: entry.kind || "action",
+        href: entry.href || "",
+        viewId: entry.viewId || "",
+        focusTarget: entry.focusTarget || "",
+        queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
+        moduleId: entry.moduleId || "",
+        moduleLabel: entry.group,
+        fieldKey: "",
+        title: entry.title,
+        group: entry.group,
+        desc: entry.desc || "",
+        key: entry.key || entry.viewId || entry.title,
+        aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
+        isAdvanced: false,
+        locked: false,
+        priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
+      };
+      if (item.kind === "view" && item.viewId) {
+        viewEntryMap.set(item.viewId, item);
+      } else {
+        extraEntryMap.set(item.kind + ":" + item.key, item);
+      }
+    }
+
+    if (opts.includeSharedInCatalog !== false) {
+      extraEntryMap.forEach((item) => catalog.push(item));
+      viewEntryMap.forEach((item) => catalog.push(item));
+    }
+
+    if (Array.isArray(opts.extraItems) && opts.extraItems.length) {
+      for (let i = 0; i < opts.extraItems.length; i += 1) {
+        if (opts.extraItems[i]) catalog.push(opts.extraItems[i]);
+      }
+    }
+
+    return {
+      catalog,
+      moduleCount: moduleIds.length,
+      fieldCount,
+      viewEntryMap,
+      extraEntryMap,
+    };
+  }
+
   // 若扩展视图脚本在 search-engine.js 之前推入了待注册队列或全局条目表，立即消费
   syncExternalPanelSearchEntries();
 
   return {
     DEFAULT_SYNONYMS,
+    PANEL_MODULE_LABELS,
+    PANEL_FIELD_ALIASES,
     PANEL_NAV_ENTRIES,
     PANEL_PERF_PARAM_ALIASES,
+    resolvePanelModuleLabel,
+    buildUnifiedSearchCatalog,
     registerPanelSearchEntries,
     getPanelSearchEntries,
     getPanelSearchRegistryVersion,

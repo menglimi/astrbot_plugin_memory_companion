@@ -4301,40 +4301,19 @@ defineView("processed", batchesView("processed", "processed", () => processedOff
 /* ============================================================
    视图：模块配置
    ============================================================ */
-const MODULE_LABELS = {
-  appearance: "外观",
-  memory_capture: "记忆捕获",
-  scope_control: "范围控制",
-  portrait: "统一画像",
-  memory_assertions: "记忆断言",
-  memory_summary: "记忆摘要",
-  historical_chat_import: "历史聊天导入",
-  retrieval: "检索",
-  retrieval_advanced: "检索进阶",
-  source_semantic: "原文语义",
-  memory_injection: "记忆注入",
-  memory_humanization: "拟人化记忆",
-  conversation_memory: "对话记忆",
-  conversation_memory_advanced: "对话记忆进阶",
-  core_memory: "核心记忆",
-  context_orchestration: "上下文编排",
-  context_orchestration_advanced: "上下文编排进阶",
-  persona_memory: "记得这个人",
-  private_companion_bridge: "陪伴桥接",
-  visibility: "可见性",
-  memory_tools: "记忆工具",
-  memory_reconstruction: "记忆重建",
-  knowledge_graph: "知识图谱",
-  livingmemory_migration: "旧版记忆迁移",
-  maintenance: "维护",
-  maintenance_audit: "记忆审计",
-  maintenance_decay: "记忆衰减",
-  startup: "启动",
-  performance: "性能调优",
-  identity: "跨平台身份",
-};
+// 与 search-engine.js 共用单一真相源 PANEL_MODULE_LABELS（people.html 与 legacy.html 零分叉）
+const MODULE_LABELS =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_MODULE_LABELS) ||
+  {};
 
 function moduleLabel(id, moduleSchema) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.resolvePanelModuleLabel === "function") {
+    return engine.resolvePanelModuleLabel(id, moduleSchema, MODULE_LABELS);
+  }
   if (MODULE_LABELS[id]) return MODULE_LABELS[id];
   const desc = compact(moduleSchema && moduleSchema.description);
   return desc || compact(id);
@@ -4918,20 +4897,13 @@ const CONFIG_SEARCH_QUICK_CHIPS = [
   "旧版记忆迁移",
 ];
 
-const PERFORMANCE_TUNING_PARAM_ALIASES = {
-  "performance.sqlite_cache_size_mb": ["页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"],
-  "performance.sqlite_mmap_size_mb": ["内存映射", "mmap", "mmap_size", "机械硬盘", "NAS", "卡顿"],
-  "performance.sqlite_read_pool_size": ["连接池", "读连接池", "并发读", "read_pool", "多群卡顿"],
-  "performance.sqlite_synchronous": ["落盘", "同步策略", "synchronous", "机械硬盘", "防断电", "写盘"],
-  "retrieval_advanced.vector_precision": ["向量精度", "半精度", "float16", "float32", "省内存", "瘦身"],
-  "retrieval_advanced.vector_snapshot_cache_mb": ["向量缓存", "快照缓存", "vector_snapshot_cache_mb", "省内存", "大内存"],
-  "retrieval_advanced.startup_vector_warmup_enabled": ["启动预热", "向量预热", "冷启动", "开机卡顿"],
-  "retrieval_advanced.embedding_background_concurrency": ["向量并发", "补索引并发", "限流"],
-  "memory_injection.hook_request_budget_seconds": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆"],
-  "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
-  "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
-  "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
-};
+// 与 search-engine.js 共用单一性能调优参数别名表
+const PERFORMANCE_TUNING_PARAM_ALIASES =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_PERF_PARAM_ALIASES) ||
+  {};
 
 function mergeSearchAliases(base, extra) {
   const out = [];
@@ -5020,116 +4992,89 @@ function stopEventPropagation(event, immediate) {
 function buildConfigSearchCatalog(data) {
   const schema = (data && data.schema) || {};
   const guard = protectedConfigSets(data);
-  const catalog = [];
-  const moduleIds = Object.keys(schema);
-  let fieldCount = 0;
-
-  for (let m = 0; m < moduleIds.length; m += 1) {
-    const moduleId = moduleIds[m];
-    const modSchema = schema[moduleId] || {};
-    const modLabel = moduleLabel(moduleId, modSchema);
-    const modSub = moduleSubtitle(moduleId, modSchema);
-    const items = modSchema.items || {};
-    const fieldKeys = Object.keys(items);
-    const commonSet = new Set(orderedCommonKeys(moduleId, items));
-
-    const modAliases = [moduleId];
-    if (compact(modSchema.description) && compact(modSchema.description) !== modLabel) {
-      modAliases.push(compact(modSchema.description));
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const commonCache = new Map();
+  const isCommonField = (moduleId, fieldKey, itemsObj) => {
+    let set = commonCache.get(moduleId);
+    if (!set) {
+      set = new Set(orderedCommonKeys(moduleId, itemsObj || {}));
+      commonCache.set(moduleId, set);
     }
+    return set.has(fieldKey);
+  };
 
-    catalog.push({
-      kind: "module",
-      moduleId,
-      moduleLabel: modLabel,
-      fieldKey: "",
-      title: modLabel,
-      group: "模块配置",
-      desc: modSub || ("包含 " + fieldKeys.length + " 个配置项"),
-      key: moduleId,
-      aliases: modAliases,
-      fieldCount: fieldKeys.length,
-      isAdvanced: false,
-      locked: false,
-      priority: 22,
+  let catalog;
+  let moduleCount;
+  let fieldCount;
+  let viewEntryMap;
+  let extraEntryMap;
+
+  if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
+    const unified = engine.buildUnifiedSearchCatalog({
+      schema,
+      moduleLabels: MODULE_LABELS,
+      perfParamAliases: PERFORMANCE_TUNING_PARAM_ALIASES,
+      optionLabels: CONFIG_OPTION_LABELS,
+      choiceCards: CONFIG_CHOICE_CARDS,
+      isCommonField,
+      isLockedField: (moduleId, fieldKey) => isProtectedConfigKey(guard, moduleId, fieldKey),
+      sharedEntries: getSharedPanelSearchEntries(),
+      includeSharedInCatalog: false,
     });
-
-    for (let f = 0; f < fieldKeys.length; f += 1) {
-      const fieldKey = fieldKeys[f];
-      const item = items[fieldKey] || {};
-      fieldCount += 1;
-      const title = compact(item.description) || fieldKey;
-      const hint = compact(item.hint);
-      const isAdvanced = !commonSet.has(fieldKey);
-      const locked = isProtectedConfigKey(guard, moduleId, fieldKey);
-      const opts = fieldOptions(item) || [];
-      const optLabelMap = CONFIG_OPTION_LABELS[moduleId + "." + fieldKey] || null;
-      const choiceMap = CONFIG_CHOICE_CARDS[moduleId + "." + fieldKey] || null;
-      const fullKey = moduleId + "." + fieldKey;
-      const perfAliases = PERFORMANCE_TUNING_PARAM_ALIASES[fullKey] || null;
-      const aliases = [moduleId, fieldKey, fullKey];
-      for (let o = 0; o < opts.length; o += 1) {
-        const optStr = String(opts[o]);
-        aliases.push(optStr);
-        if (optLabelMap && optLabelMap[optStr]) aliases.push(optLabelMap[optStr]);
-        if (choiceMap && choiceMap[optStr]) {
-          if (choiceMap[optStr].title) aliases.push(choiceMap[optStr].title);
-          if (choiceMap[optStr].tag) aliases.push(choiceMap[optStr].tag);
-          if (choiceMap[optStr].desc) aliases.push(choiceMap[optStr].desc);
-        }
-      }
-      if (perfAliases) {
-        for (let p = 0; p < perfAliases.length; p += 1) aliases.push(perfAliases[p]);
-      }
-
+    catalog = unified.catalog;
+    moduleCount = unified.moduleCount;
+    fieldCount = unified.fieldCount;
+    viewEntryMap = unified.viewEntryMap;
+    extraEntryMap = unified.extraEntryMap;
+  } else {
+    catalog = [];
+    const moduleIds = Object.keys(schema);
+    moduleCount = moduleIds.length;
+    fieldCount = 0;
+    viewEntryMap = new Map();
+    extraEntryMap = new Map();
+    for (let m = 0; m < moduleIds.length; m += 1) {
+      const moduleId = moduleIds[m];
+      const modSchema = schema[moduleId] || {};
+      const modLabel = moduleLabel(moduleId, modSchema);
+      const items = modSchema.items || {};
+      const fieldKeys = Object.keys(items);
       catalog.push({
-        kind: "field",
+        kind: "module",
         moduleId,
         moduleLabel: modLabel,
-        fieldKey,
-        perfParamKey: perfAliases ? fullKey : "",
-        title,
-        group: modLabel,
-        desc: hint,
-        key: fullKey,
-        aliases,
-        isAdvanced,
-        locked,
-        priority: perfAliases ? 14 : isAdvanced ? 0 : 12,
+        fieldKey: "",
+        title: modLabel,
+        group: "模块配置",
+        desc: moduleSubtitle(moduleId, modSchema) || ("包含 " + fieldKeys.length + " 个配置项"),
+        key: moduleId,
+        aliases: [moduleId],
+        fieldCount: fieldKeys.length,
+        isAdvanced: false,
+        locked: false,
+        priority: 22,
       });
-    }
-  }
-
-  // 1) 读入 search-engine.js 统一维护的面板导航 / 快捷入口 / 动态注册表（与 people.html 共享单一真相源）
-  const sharedEntries = getSharedPanelSearchEntries();
-  const viewEntryMap = new Map();
-  const extraEntryMap = new Map();
-
-  for (let s = 0; s < sharedEntries.length; s += 1) {
-    const entry = sharedEntries[s];
-    if (!entry || !entry.title) continue;
-    const item = {
-      kind: entry.kind || "action",
-      href: entry.href || "",
-      viewId: entry.viewId || "",
-      focusTarget: entry.focusTarget || "",
-      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
-      moduleId: "",
-      moduleLabel: entry.group,
-      fieldKey: "",
-      title: entry.title,
-      group: entry.group,
-      desc: entry.desc || "",
-      key: entry.key || entry.viewId || entry.title,
-      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
-      isAdvanced: false,
-      locked: false,
-      priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
-    };
-    if (item.kind === "view" && item.viewId) {
-      viewEntryMap.set(item.viewId, item);
-    } else {
-      extraEntryMap.set(item.kind + ":" + item.key, item);
+      for (let f = 0; f < fieldKeys.length; f += 1) {
+        const fieldKey = fieldKeys[f];
+        const item = items[fieldKey] || {};
+        fieldCount += 1;
+        const fullKey = moduleId + "." + fieldKey;
+        catalog.push({
+          kind: "field",
+          moduleId,
+          moduleLabel: modLabel,
+          fieldKey,
+          perfParamKey: PERFORMANCE_TUNING_PARAM_ALIASES[fullKey] ? fullKey : "",
+          title: compact(item.description) || fieldKey,
+          group: modLabel,
+          desc: compact(item.hint),
+          key: fullKey,
+          aliases: [moduleId, fieldKey, fullKey],
+          isAdvanced: !isCommonField(moduleId, fieldKey, items),
+          locked: isProtectedConfigKey(guard, moduleId, fieldKey),
+          priority: 12,
+        });
+      }
     }
   }
 
@@ -5262,7 +5207,7 @@ function buildConfigSearchCatalog(data) {
   extraEntryMap.forEach((item) => catalog.push(item));
   viewEntryMap.forEach((item) => catalog.push(item));
 
-  return { catalog, moduleCount: moduleIds.length, fieldCount };
+  return { catalog, moduleCount, fieldCount };
 }
 
 function ensureConfigSearchIndex() {
@@ -5855,6 +5800,9 @@ async function activateConfigSearchHit(hit) {
     return;
   }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    if (item.moduleId) {
+      state.configModule = item.moduleId;
+    }
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
     }
@@ -6520,7 +6468,9 @@ defineView("acl", {
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "acl") {
       const targetId = state.pendingViewFocus.target;
       state.pendingViewFocus = null;
-      const targetEl = targetId ? $("#" + targetId, node) : null;
+      const targetEl = targetId
+        ? $("#" + targetId, node) || (targetId === "aclQuery" ? $("#aclMxSearch", node) : null)
+        : null;
       if (targetEl) {
         requestAnimationFrame(() => {
           const hitBox =
@@ -7295,6 +7245,9 @@ function applyDeepLinkState(deepLink) {
         fieldKey: deepLink.field,
         isAdvanced: false,
       };
+    }
+    if (deepLink.focus) {
+      state.pendingViewFocus = { viewId: "config", target: deepLink.focus };
     }
   } else if (deepLink.focus) {
     state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };

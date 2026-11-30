@@ -963,40 +963,9 @@ search.addEventListener("keydown", (event) => {
 
 /* ============================================================
    全局配置与视图快搜（Ctrl+K / Cmd+K / / 快捷键 + 顶栏入口）
+   与 legacy.html 共用 search-engine.js 单一真相源（PANEL_MODULE_LABELS /
+   PANEL_FIELD_ALIASES / PANEL_NAV_ENTRIES / buildUnifiedSearchCatalog）
    ============================================================ */
-const PEOPLE_MODULE_LABELS = {
-  appearance: "外观",
-  memory_capture: "记忆捕获",
-  scope_control: "范围控制",
-  portrait: "统一画像",
-  memory_assertions: "记忆断言",
-  memory_summary: "记忆摘要",
-  historical_chat_import: "历史聊天导入",
-  retrieval: "检索",
-  retrieval_advanced: "检索进阶",
-  source_semantic: "原文语义",
-  memory_injection: "记忆注入",
-  memory_humanization: "拟人化记忆",
-  conversation_memory: "对话记忆",
-  conversation_memory_advanced: "对话记忆进阶",
-  core_memory: "核心记忆",
-  context_orchestration: "上下文编排",
-  context_orchestration_advanced: "上下文编排进阶",
-  persona_memory: "记得这个人",
-  private_companion_bridge: "陪伴桥接",
-  visibility: "可见性",
-  memory_tools: "记忆工具",
-  memory_reconstruction: "记忆重建",
-  knowledge_graph: "知识图谱",
-  livingmemory_migration: "旧版记忆迁移",
-  maintenance: "维护",
-  maintenance_audit: "记忆审计",
-  maintenance_decay: "记忆衰减",
-  startup: "启动",
-  performance: "性能调优",
-  identity: "跨平台身份",
-};
-
 const PEOPLE_QUICK_CHIPS = [
   "性能调优",
   "一键瘦身",
@@ -1094,98 +1063,26 @@ function prefersReducedMotionPeople() {
 }
 
 function peopleModuleLabel(id, modSchema) {
-  if (PEOPLE_MODULE_LABELS[id]) return PEOPLE_MODULE_LABELS[id];
+  const engine = getSearchEngine();
+  if (engine && typeof engine.resolvePanelModuleLabel === "function") {
+    return engine.resolvePanelModuleLabel(id, modSchema);
+  }
+  const labels = (engine && engine.PANEL_MODULE_LABELS) || {};
+  if (labels[id]) return labels[id];
   const desc = String((modSchema && modSchema.description) || "").trim();
   return desc || String(id || "");
 }
 
 function buildPeopleConfigCatalog(schemaData) {
   const schema = (schemaData && schemaData.schema) || {};
-  const moduleIds = Object.keys(schema);
-  const catalog = [];
-  let fieldCount = 0;
-
-  const perfAliasMap = getPeoplePerfParamAliases();
-  for (let m = 0; m < moduleIds.length; m += 1) {
-    const moduleId = moduleIds[m];
-    const modSchema = schema[moduleId] || {};
-    const modLabel = peopleModuleLabel(moduleId, modSchema);
-    const modSub = String(modSchema.hint || modSchema.description || "").trim();
-    const items = modSchema.items || {};
-    const fieldKeys = Object.keys(items);
-
-    catalog.push({
-      kind: "module",
-      moduleId,
-      moduleLabel: modLabel,
-      fieldKey: "",
-      title: modLabel,
-      group: "模块配置",
-      desc: modSub && modSub !== modLabel ? modSub : `包含 ${fieldKeys.length} 个配置项`,
-      key: moduleId,
-      aliases: [moduleId, modSchema.description || ""].filter(Boolean),
-      fieldCount: fieldKeys.length,
-      priority: 22,
-    });
-
-    for (let f = 0; f < fieldKeys.length; f += 1) {
-      const fieldKey = fieldKeys[f];
-      const item = items[fieldKey] || {};
-      fieldCount += 1;
-      const fullKey = `${moduleId}.${fieldKey}`;
-      const title = String(item.description || "").trim() || fieldKey;
-      const hint = String(item.hint || "").trim();
-      const perfAliases = perfAliasMap[fullKey] || null;
-      const aliases = [moduleId, fieldKey, fullKey];
-      const opts = Array.isArray(item.options) ? item.options : Array.isArray(item.enum) ? item.enum : [];
-      opts.forEach((o) => aliases.push(String(o)));
-      if (perfAliases) perfAliases.forEach((a) => aliases.push(a));
-
-      catalog.push({
-        kind: "field",
-        moduleId,
-        moduleLabel: modLabel,
-        fieldKey,
-        perfParamKey: perfAliases ? fullKey : "",
-        title,
-        group: perfAliases ? "性能调优 · 高级微调" : modLabel,
-        desc: hint,
-        key: fullKey,
-        aliases,
-        priority: perfAliases ? 16 : 6,
-      });
-    }
-  }
-
-  // 与 legacy.html 共用 search-engine.js 单一导航/功能/动态注册表，保证两端可搜项 100% 一致
-  const sharedEntries = getPeopleSharedPanelEntries();
-  for (let s = 0; s < sharedEntries.length; s += 1) {
-    const entry = sharedEntries[s];
-    if (!entry || !entry.title) continue;
-    catalog.push({
-      kind: entry.kind || "action",
-      href: entry.href || "",
-      viewId: entry.viewId || "",
-      focusTarget: entry.focusTarget || "",
-      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
-      moduleId: "",
-      moduleLabel: entry.group,
-      fieldKey: "",
-      title: entry.title,
-      group: entry.group,
-      desc: entry.desc || "",
-      key: entry.key || entry.viewId || entry.title,
-      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
-      priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
-    });
-  }
-
+  const engine = getSearchEngine();
+  const personItems = [];
   if (Array.isArray(state.allItems) && state.allItems.length) {
     state.allItems.forEach((person) => {
       const spansRows =
         (Array.isArray(person.platforms) ? person.platforms.length : 0) > 1 ||
         (Array.isArray(person.bot_ids) ? person.bot_ids.length : 0) > 1;
-      catalog.push({
+      personItems.push({
         kind: "person",
         userId: person.user_id,
         platform: spansRows ? "" : person.platform || "",
@@ -1200,6 +1097,86 @@ function buildPeopleConfigCatalog(schemaData) {
     });
   }
 
+  if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
+    const unified = engine.buildUnifiedSearchCatalog({
+      schema,
+      perfParamAliases: getPeoplePerfParamAliases(),
+      fieldPriority: ({ isPerf }) => (isPerf ? 16 : 6),
+      perfFieldGroup: () => "性能调优 · 高级微调",
+      sharedEntries: getPeopleSharedPanelEntries(),
+      extraItems: personItems,
+    });
+    return {
+      catalog: unified.catalog,
+      moduleCount: unified.moduleCount,
+      fieldCount: unified.fieldCount,
+    };
+  }
+
+  const moduleIds = Object.keys(schema);
+  const catalog = [];
+  let fieldCount = 0;
+  for (let m = 0; m < moduleIds.length; m += 1) {
+    const moduleId = moduleIds[m];
+    const modSchema = schema[moduleId] || {};
+    const modLabel = peopleModuleLabel(moduleId, modSchema);
+    const items = modSchema.items || {};
+    const fieldKeys = Object.keys(items);
+    catalog.push({
+      kind: "module",
+      moduleId,
+      moduleLabel: modLabel,
+      fieldKey: "",
+      title: modLabel,
+      group: "模块配置",
+      desc: `包含 ${fieldKeys.length} 个配置项`,
+      key: moduleId,
+      aliases: [moduleId, modSchema.description || ""].filter(Boolean),
+      fieldCount: fieldKeys.length,
+      priority: 22,
+    });
+    for (let f = 0; f < fieldKeys.length; f += 1) {
+      const fieldKey = fieldKeys[f];
+      const item = items[fieldKey] || {};
+      fieldCount += 1;
+      const fullKey = `${moduleId}.${fieldKey}`;
+      catalog.push({
+        kind: "field",
+        moduleId,
+        moduleLabel: modLabel,
+        fieldKey,
+        perfParamKey: "",
+        title: String(item.description || "").trim() || fieldKey,
+        group: modLabel,
+        desc: String(item.hint || "").trim(),
+        key: fullKey,
+        aliases: [moduleId, fieldKey, fullKey],
+        priority: 6,
+      });
+    }
+  }
+  const sharedEntries = getPeopleSharedPanelEntries();
+  for (let s = 0; s < sharedEntries.length; s += 1) {
+    const entry = sharedEntries[s];
+    if (!entry || !entry.title) continue;
+    catalog.push({
+      kind: entry.kind || "action",
+      href: entry.href || "",
+      viewId: entry.viewId || "",
+      focusTarget: entry.focusTarget || "",
+      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
+      moduleId: entry.moduleId || "",
+      moduleLabel: entry.group,
+      fieldKey: "",
+      title: entry.title,
+      group: entry.group,
+      desc: entry.desc || "",
+      key: entry.key || entry.viewId || entry.title,
+      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
+      priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
+    });
+  }
+  personItems.forEach((it) => catalog.push(it));
   return { catalog, moduleCount: moduleIds.length, fieldCount };
 }
 
@@ -1744,6 +1721,7 @@ function resolvePeopleConfigHitHref(item) {
     if (item.queryParams && typeof item.queryParams === "object") {
       Object.assign(params, item.queryParams);
     }
+    if (item.moduleId && !params.module) params.module = item.moduleId;
     if (item.focusTarget && !params.focus) params.focus = item.focusTarget;
     return consoleTargetHref(params, { hash: item.viewId });
   }

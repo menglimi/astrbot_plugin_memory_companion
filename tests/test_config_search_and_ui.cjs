@@ -2752,3 +2752,299 @@ test("permanent registry gate: registerPanelSearchEntries surfaces new views (�
     engine.clearDynamicPanelSearchEntries();
   }
 });
+
+test("CI Gates 1–4: 100% _conf_schema.json leaf coverage, legacy↔people exact parity, UI heading Top-3 hits, and config+focus deep-link", async () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const peopleSource = fs.readFileSync(path.join(PANEL_DIR, "people.js"), "utf8");
+
+  function collectLeafEntries(obj, prefix = "") {
+    const out = [];
+    for (const [k, v] of Object.entries(obj || {})) {
+      if (!v || typeof v !== "object") continue;
+      const full = prefix ? `${prefix}.${k}` : k;
+      if (v.type === "object" && v.items && typeof v.items === "object") {
+        out.push(...collectLeafEntries(v.items, full));
+      } else {
+        out.push({ key: full, description: String(v.description || "").trim() });
+      }
+    }
+    return out;
+  }
+
+  function loadPeopleRuntime(schemaObj) {
+    const nodes = {};
+    const makeDummy = (id) => ({
+      id,
+      hidden: false,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      addEventListener() {},
+      setAttribute() {},
+      getAttribute: () => "",
+      removeAttribute() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      focus() {},
+      select() {},
+      scrollIntoView() {},
+    });
+    const ctx = vm.createContext({
+      Date,
+      URLSearchParams,
+      location: { search: "?theme=light&asset_token=tok_gate", origin: "null", assign() {} },
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame: (fn) => fn(),
+      navigator: { platform: "Win32", userAgent: "Win64" },
+      document: {
+        documentElement: { dataset: { theme: "light" } },
+        activeElement: null,
+        contains: () => true,
+        getElementById: (id) => nodes[id] || (nodes[id] = makeDummy(id)),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => makeDummy("modal"),
+        body: { appendChild() {} },
+        addEventListener() {},
+      },
+      window: {
+        AstrBotPluginPage: {
+          onContext: () => () => {},
+          apiGet: async (ep) => {
+            if (ep === "page/people") return { success: true, data: { items: [], bots: [], total: 0 } };
+            if (ep === "page/config/schema") return { success: true, data: { schema: schemaObj, values: {} } };
+            return { success: true, data: {} };
+          },
+          apiPost: async () => ({ success: true, data: {} }),
+        },
+        MemorySearchEngine: engine,
+        matchMedia: () => ({ matches: false }),
+        addEventListener() {},
+      },
+    });
+    vm.runInContext(
+      peopleSource + "\nthis.__api = { buildPeopleConfigCatalog, resolvePeopleConfigHitHref, peopleModuleLabel };",
+      ctx
+    );
+    return ctx.__api;
+  }
+
+  const rt = loadAppConfigRuntime();
+  const peopleApi = loadPeopleRuntime(realSchema);
+  const schemaData = { schema: realSchema, values: {}, protected_keys: [], protected_modules: [] };
+
+  const legacyBuilt = rt.exports.buildConfigSearchCatalog(schemaData);
+  const peopleBuilt = peopleApi.buildPeopleConfigCatalog(schemaData);
+
+  const mkIndex = (cat) =>
+    engine.prepare(cat, {
+      getTitle: (it) => it.title,
+      getDesc: (it) => it.desc,
+      getKey: (it) => it.key,
+      getGroup: (it) => it.group,
+      getAliases: (it) => it.aliases,
+      getPriority: (it) => it.priority,
+    });
+  const legacyIdx = mkIndex(legacyBuilt.catalog);
+  const peopleIdx = mkIndex(peopleBuilt.catalog);
+
+  // Gate 1: EVERY _conf_schema.json leaf key exists and self-ranks on BOTH legacy.html and people.html
+  const allLeaves = collectLeafEntries(realSchema);
+  assert.ok(allLeaves.length >= 250, `leaf count unexpected: ${allLeaves.length}`);
+  const legacyFieldSet = new Set(legacyBuilt.catalog.filter((it) => it.kind === "field").map((it) => it.key));
+  const peopleFieldSet = new Set(peopleBuilt.catalog.filter((it) => it.kind === "field").map((it) => it.key));
+
+  for (const leaf of allLeaves) {
+    assert.ok(legacyFieldSet.has(leaf.key), `legacy.html 遗漏配置项: ${leaf.key}`);
+    assert.ok(peopleFieldSet.has(leaf.key), `people.html 遗漏配置项: ${leaf.key}`);
+
+    const lDescHits = engine.search(legacyIdx, leaf.description, { limit: 15 });
+    const pDescHits = engine.search(peopleIdx, leaf.description, { limit: 15 });
+    assert.ok(
+      lDescHits.some((h) => h.item.key === leaf.key),
+      `legacy.html 按中文名「${leaf.description}」未在 Top 15 命中 ${leaf.key}`
+    );
+    assert.ok(
+      pDescHits.some((h) => h.item.key === leaf.key),
+      `people.html 按中文名「${leaf.description}」未在 Top 15 命中 ${leaf.key}`
+    );
+
+    const lKeyHits = engine.search(legacyIdx, leaf.key, { limit: 10 });
+    const pKeyHits = engine.search(peopleIdx, leaf.key, { limit: 10 });
+    assert.ok(
+      lKeyHits.some((h) => h.item.key === leaf.key),
+      `legacy.html 按键名「${leaf.key}」未在 Top 10 命中自身`
+    );
+    assert.ok(
+      pKeyHits.some((h) => h.item.key === leaf.key),
+      `people.html 按键名「${leaf.key}」未在 Top 10 命中自身`
+    );
+  }
+
+  // Gate 1B: 递归支持任意深度嵌套 object schema
+  const nestedSchema = {
+    maintenance: {
+      type: "object",
+      description: "维护",
+      items: {
+        nested_group: {
+          type: "object",
+          description: "嵌套子组",
+          items: {
+            deep_toggle: { type: "bool", description: "深层嵌套开关测试项", hint: "验证多层级递归索引" },
+          },
+        },
+      },
+    },
+  };
+  const nestedUnified = engine.buildUnifiedSearchCatalog({ schema: nestedSchema });
+  assert.ok(
+    nestedUnified.catalog.some((it) => it.kind === "field" && it.key === "maintenance.nested_group.deep_toggle"),
+    "buildUnifiedSearchCatalog 必须递归索引任意深度嵌套叶配置项"
+  );
+
+  // Gate 2: legacy.html 与 people.html 非人物条目（module/field/view/action/page）100% 键集合一致
+  const nonPersonKeys = (cat) =>
+    Array.from(new Set(cat.filter((it) => it.kind !== "person").map((it) => `${it.kind}:${it.key}`))).sort();
+  assert.deepEqual(
+    nonPersonKeys(legacyBuilt.catalog),
+    nonPersonKeys(peopleBuilt.catalog),
+    "legacy.html 与 people.html 的 Ctrl+K 非人物条目集合必须 100% 一致"
+  );
+
+  // Gate 4A: 真实 UI 卡片标题与核心能力在两端均命中 Top 3
+  const coreHeadings = [
+    ["数据库体检与一键瘦身", ["maintenance.db_optimize"]],
+    ["性能调优", ["performance", "performance.tuning"]],
+    ["跨窗口授权矩阵", ["acl.matrix", "acl"]],
+    ["召回显微镜", ["microscope.test", "microscope"]],
+    ["分路瀑布图", ["microscope.test"]],
+    ["召回分数", ["microscope.test"]],
+    ["历史聊天记录导入", ["chatimport.start", "chatimport"]],
+    ["可回滚记忆审计", ["migrate.audit", "maintenance_audit"]],
+    ["核心记忆", ["core", "core.manage", "core_memory"]],
+    ["用原文重新总结", ["inspect"]],
+    ["半精度省流", ["retrieval_advanced.vector_precision"]],
+  ];
+  for (const [query, expectedKeys] of coreHeadings) {
+    const lh = engine.search(legacyIdx, query, { limit: 3 });
+    const ph = engine.search(peopleIdx, query, { limit: 3 });
+    assert.ok(
+      lh.some((h) => expectedKeys.includes(h.item.key)),
+      `legacy.html 搜「${query}」Top-3 未命中 ${expectedKeys.join("|")}，实际: ${lh.map((x) => x.item.key).join(",")}`
+    );
+    assert.ok(
+      ph.some((h) => expectedKeys.includes(h.item.key)),
+      `people.html 搜「${query}」Top-3 未命中 ${expectedKeys.join("|")}，实际: ${ph.map((x) => x.item.key).join(",")}`
+    );
+  }
+
+  // Gate 4A-ext: 若当前仓库 _conf_schema.json 已包含扩展维护/外部接口/星图配置，自动对真实 live 目录强制门禁
+  const liveConditionalChecks = [
+    ["maintenance.backup_max_total_mb", ["滚动备份空间配额", "备份空间配额", "空间配额"]],
+    ["maintenance.backup_dir", ["自动备份保存目录", "备份路径", "备份目录"]],
+    ["external_api.default_write_limit_rpm", ["默认每分钟写入上限", "写入限流"]],
+    ["atlas.perf_tier", ["记忆星图性能档位", "星图性能", "渲染档位"]],
+  ];
+  for (const [liveKey, queries] of liveConditionalChecks) {
+    if (!legacyFieldSet.has(liveKey)) continue;
+    for (const q of queries) {
+      const lh = engine.search(legacyIdx, q, { limit: 3 });
+      const ph = engine.search(peopleIdx, q, { limit: 3 });
+      assert.ok(
+        lh.some((h) => h.item.key === liveKey || (liveKey === "maintenance.backup_max_total_mb" && h.item.key === "maintenance.backup_quota")),
+        `live legacy.html 搜「${q}」Top-3 未命中 ${liveKey}，实际: ${lh.map((x) => x.item.key).join(",")}`
+      );
+      assert.ok(
+        ph.some((h) => h.item.key === liveKey || (liveKey === "maintenance.backup_max_total_mb" && h.item.key === "maintenance.backup_quota")),
+        `live people.html 搜「${q}」Top-3 未命中 ${liveKey}，实际: ${ph.map((x) => x.item.key).join(",")}`
+      );
+    }
+  }
+
+  // Gate 4B: 模拟扩展配置（备份空间配额/自定义备份路径/写入限流/星图性能档位）验证两端均命中 Top 3
+  const extendedSchema = JSON.parse(JSON.stringify(realSchema));
+  extendedSchema.maintenance.items.backup_max_total_mb = {
+    type: "int",
+    description: "备份总容量上限（MB）",
+    hint: "自动滚动清理时保留的备份目录总容量上限。",
+  };
+  extendedSchema.maintenance.items.backup_dir = {
+    type: "string",
+    description: "自动备份保存目录",
+    hint: "留空则保存在默认插件数据目录 backups/ 下。",
+  };
+  extendedSchema.external_api = {
+    type: "object",
+    description: "外部记忆接口",
+    items: {
+      enabled: { type: "bool", description: "启用外部记忆接口", hint: "开启本机外部记忆接口与 MCP 桥接。" },
+      default_write_limit_rpm: { type: "int", description: "默认每分钟写入上限", hint: "每分钟写入令牌桶上限。" },
+    },
+  };
+  extendedSchema.atlas = {
+    type: "object",
+    description: "记忆星图",
+    items: {
+      perf_tier: { type: "string", description: "记忆星图性能档位", hint: "控制星图渲染点数与画质档位。" },
+    },
+  };
+  const wLegacyIdx = mkIndex(rt.exports.buildConfigSearchCatalog({ schema: extendedSchema, values: {} }).catalog);
+  const wPeopleIdx = mkIndex(peopleApi.buildPeopleConfigCatalog({ schema: extendedSchema, values: {} }).catalog);
+
+  for (const [query, expectedKey] of [
+    ["滚动备份空间配额", "maintenance.backup_max_total_mb"],
+    ["备份空间配额", "maintenance.backup_max_total_mb"],
+    ["空间配额", "maintenance.backup_max_total_mb"],
+    ["自动备份保存目录", "maintenance.backup_dir"],
+    ["备份路径", "maintenance.backup_dir"],
+    ["写入限流", "external_api.default_write_limit_rpm"],
+    ["默认每分钟写入上限", "external_api.default_write_limit_rpm"],
+    ["星图性能", "atlas.perf_tier"],
+    ["渲染档位", "atlas.perf_tier"],
+  ]) {
+    const lh = engine.search(wLegacyIdx, query, { limit: 3 });
+    const ph = engine.search(wPeopleIdx, query, { limit: 3 });
+    assert.ok(
+      lh.some((h) => h.item.key === expectedKey),
+      `legacy.html 搜「${query}」Top-3 未命中 ${expectedKey}，实际: ${lh.map((x) => x.item.key).join(",")}`
+    );
+    assert.ok(
+      ph.some((h) => h.item.key === expectedKey),
+      `people.html 搜「${query}」Top-3 未命中 ${expectedKey}，实际: ${ph.map((x) => x.item.key).join(",")}`
+    );
+  }
+
+  // Gate 3B: 校验 people.js 深链携带 moduleId + focusTarget，且 app.js applyDeepLinkState 保留 view=config 的 focus
+  const studioHref = peopleApi.resolvePeopleConfigHitHref({
+    kind: "action",
+    viewId: "config",
+    moduleId: "appearance",
+    focusTarget: "studio",
+  });
+  assert.equal(
+    studioHref,
+    "./legacy.html?theme=light&asset_token=tok_gate&view=config&module=appearance&focus=studio#config"
+  );
+
+  const deepState = { configModule: "", pendingViewFocus: null };
+  const deepSearchState = { pendingTarget: null };
+  const deepFnMatch = appSource.match(/function applyDeepLinkState\([\s\S]*?\n\}/);
+  assert.ok(deepFnMatch, "expected applyDeepLinkState in app.js");
+  const deepCtx = vm.createContext({
+    state: deepState,
+    configSearchState: deepSearchState,
+    VIEWS: { config: { hidden: false }, migrate: { hidden: false } },
+  });
+  vm.runInContext(deepFnMatch[0], deepCtx);
+  const landed = vm.runInContext(
+    'applyDeepLinkState({ view: "config", module: "appearance", field: "", focus: "studio" })',
+    deepCtx
+  );
+  assert.equal(landed, "config");
+  assert.equal(deepState.configModule, "appearance");
+  assert.deepEqual(Object.assign({}, deepState.pendingViewFocus), { viewId: "config", target: "studio" });
+});
