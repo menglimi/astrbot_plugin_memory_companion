@@ -2774,7 +2774,7 @@ function typeLabel(memory) {
    ============================================================ */
 let atlasAssetsPromise = null;
 
-const ATLAS_ASSET_VERSION = "2.6.10-atlas6";
+const ATLAS_ASSET_VERSION = "2.6.10-atlas7";
 
 function buildAtlasAssetUrl(relPath) {
   const search = currentPageSearch();

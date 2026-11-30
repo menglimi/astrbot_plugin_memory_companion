@@ -353,6 +353,244 @@ _FALLBACK_CLUSTER_TITLES = (
     "心事札记",
 )
 
+# Natural Chinese equivalents for common English category/topic tokens so
+# cluster labels never leak raw English words like "food · 加餐".
+_ENGLISH_CLUSTER_TOKEN_ZH: dict[str, str] = {
+    "food": "美食",
+    "foods": "美食",
+    "meal": "餐饮",
+    "meals": "餐饮",
+    "diet": "饮食",
+    "eat": "饮食",
+    "eating": "饮食",
+    "dining": "餐饮",
+    "cuisine": "美食",
+    "cooking": "下厨",
+    "cook": "下厨",
+    "recipe": "食谱",
+    "drink": "饮品",
+    "drinks": "饮品",
+    "coffee": "咖啡",
+    "tea": "茶饮",
+    "snack": "零食",
+    "snacks": "零食",
+    "dessert": "甜品",
+    "desserts": "甜品",
+    "work": "工作",
+    "job": "职场",
+    "career": "职业",
+    "office": "办公",
+    "project": "项目",
+    "projects": "项目",
+    "coding": "编程",
+    "code": "编程",
+    "programming": "编程",
+    "dev": "开发",
+    "tech": "技术",
+    "software": "软件",
+    "hardware": "硬件",
+    "game": "游戏",
+    "games": "游戏",
+    "gaming": "游戏",
+    "esports": "电竞",
+    "music": "音乐",
+    "song": "音乐",
+    "songs": "音乐",
+    "sing": "唱歌",
+    "singing": "唱歌",
+    "band": "乐队",
+    "concert": "演出",
+    "study": "学习",
+    "studying": "学习",
+    "learn": "学习",
+    "learning": "学习",
+    "school": "校园",
+    "college": "校园",
+    "university": "校园",
+    "class": "课程",
+    "course": "课程",
+    "exam": "考试",
+    "exams": "考试",
+    "homework": "作业",
+    "reading": "阅读",
+    "book": "阅读",
+    "books": "阅读",
+    "novel": "小说",
+    "sleep": "睡眠",
+    "sleeping": "睡眠",
+    "rest": "休息",
+    "nap": "午休",
+    "dream": "梦境",
+    "dreams": "梦境",
+    "night": "深夜",
+    "midnight": "深夜",
+    "health": "健康",
+    "medical": "健康",
+    "medicine": "用药",
+    "hospital": "就医",
+    "fitness": "健身",
+    "exercise": "运动",
+    "workout": "运动",
+    "sport": "运动",
+    "sports": "运动",
+    "running": "跑步",
+    "travel": "旅行",
+    "trip": "出游",
+    "trips": "出游",
+    "vacation": "假期",
+    "holiday": "假期",
+    "holidays": "假期",
+    "outing": "出游",
+    "movie": "电影",
+    "movies": "电影",
+    "film": "电影",
+    "films": "电影",
+    "cinema": "观影",
+    "drama": "剧集",
+    "series": "剧集",
+    "video": "视频",
+    "videos": "视频",
+    "show": "节目",
+    "anime": "动漫",
+    "manga": "漫画",
+    "comic": "漫画",
+    "comics": "漫画",
+    "acg": "二次元",
+    "cosplay": "漫展",
+    "daily": "日常",
+    "life": "生活",
+    "lifestyle": "生活",
+    "routine": "日常",
+    "everyday": "日常",
+    "living": "生活",
+    "family": "家庭",
+    "home": "居家",
+    "house": "居家",
+    "friends": "朋友",
+    "social": "社交",
+    "party": "聚会",
+    "pet": "宠物",
+    "pets": "宠物",
+    "cat": "猫咪",
+    "cats": "猫咪",
+    "dog": "小狗",
+    "dogs": "小狗",
+    "shopping": "购物",
+    "shop": "购物",
+    "fashion": "穿搭",
+    "clothes": "穿搭",
+    "clothing": "穿搭",
+    "beauty": "美妆",
+    "makeup": "美妆",
+    "art": "艺术",
+    "draw": "绘画",
+    "drawing": "绘画",
+    "paint": "绘画",
+    "painting": "绘画",
+    "photo": "摄影",
+    "photos": "摄影",
+    "photography": "摄影",
+    "design": "设计",
+    "craft": "手作",
+    "weather": "天气",
+    "season": "季节",
+    "rain": "雨天",
+    "snow": "雪景",
+    "flower": "花卉",
+    "nature": "自然",
+    "hobby": "爱好",
+    "hobbies": "爱好",
+    "interest": "兴趣",
+    "interests": "兴趣",
+    "finance": "理财",
+    "money": "财务",
+    "budget": "预算",
+    "plan": "计划",
+    "plans": "计划",
+    "planning": "计划",
+    "goal": "目标",
+    "goals": "目标",
+    "todo": "待办",
+    "reminder": "提醒",
+    "milestone": "纪念",
+    "birthday": "生日",
+    "festival": "节日",
+    "boundary": "边界",
+    "boundaries": "边界",
+    "privacy": "隐私",
+    "safety": "安全",
+    "trust": "信任",
+    "care": "关心",
+    "comfort": "安慰",
+    "support": "支持",
+    "warmth": "温暖",
+    "conflict": "分歧",
+    "apology": "致歉",
+    "gratitude": "感谢",
+    # Also map legacy cached category words so existing v3 caches localize cleanly
+    "chat": "闲聊",
+    "chats": "闲聊",
+    "emotion": "情绪",
+    "mood": "心情",
+    "feeling": "感受",
+    "relationship": "关系",
+    "commitment": "约定",
+    "commitments": "约定",
+    "preference": "偏好",
+    "preferences": "偏好",
+    "habit": "习惯",
+    "habits": "习惯",
+    "schedule": "日程",
+}
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _translate_cluster_token(term: str) -> str:
+    """Normalize a candidate cluster term, translating English category tokens into natural Chinese."""
+    cleaned = _strip_leading_datetime(term).strip()
+    if not cleaned:
+        return ""
+    if _is_technical_term(cleaned):
+        return ""
+    if cleaned.isascii():
+        mapped = _ENGLISH_CLUSTER_TOKEN_ZH.get(cleaned.lower())
+        if mapped:
+            return mapped
+    return cleaned
+
+
+def _humanize_cluster_label(label: str, fallback: str = "日常交流星团") -> str:
+    """Ensure any cluster label (fresh or v3-cached) renders as harmonious pure Chinese."""
+    raw = clean_text(label, 80).strip()
+    if not raw:
+        return fallback
+    parts = [p.strip() for p in re.split(r"\s*[·•|/]\s*", raw) if p.strip()]
+    if not parts:
+        return fallback
+    out: list[str] = []
+    for part in parts:
+        tok = part
+        if tok.isascii():
+            mapped = _ENGLISH_CLUSTER_TOKEN_ZH.get(tok.lower())
+            if mapped:
+                tok = mapped
+            elif _is_technical_term(tok):
+                continue
+        if any(tok in prev or prev in tok for prev in out):
+            continue
+        out.append(tok)
+    if not out:
+        return fallback
+    # If Chinese parts exist alongside untranslated generic lowercase ASCII tokens, prefer the Chinese parts
+    cjk_parts = [p for p in out if _has_cjk(p)]
+    if cjk_parts:
+        filtered = [p for p in out if _has_cjk(p) or (len(p) >= 2 and any(ch.isupper() for ch in p))]
+        out = filtered or cjk_parts
+    return " · ".join(out[:2])
+
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,6}|[A-Za-z][A-Za-z0-9_-]{2,20}")
 _SNAKE_TECH_RE = re.compile(r"^[a-z0-9]+(?:[_:-][a-z0-9]+)+$")
 _NUMERIC_ID_RE = re.compile(r"^(?:(?:qq|user|group|bot|uid|gid)[:_-]?)?\d{4,}$", re.IGNORECASE)
@@ -1707,6 +1945,26 @@ class AtlasService:
         out["truncated"] = bool(stored.get("truncated", False))
         out["perf_tier"] = resolved_policy.to_dict()
         out["columns"] = active_cols
+        raw_clusters = stored.get("clusters")
+        if isinstance(raw_clusters, list) and raw_clusters:
+            clean_clusters: list[dict[str, Any]] = []
+            changed = False
+            for idx, cl in enumerate(raw_clusters):
+                if not isinstance(cl, dict):
+                    clean_clusters.append(cl)
+                    continue
+                orig_lbl = str(cl.get("label") or "")
+                fb = f"{_FALLBACK_CLUSTER_TITLES[idx % len(_FALLBACK_CLUSTER_TITLES)]}星团"
+                clean_lbl = _humanize_cluster_label(orig_lbl, fallback=fb)
+                if clean_lbl != orig_lbl:
+                    cl_copy = dict(cl)
+                    cl_copy["label"] = clean_lbl
+                    clean_clusters.append(cl_copy)
+                    changed = True
+                else:
+                    clean_clusters.append(cl)
+            if changed:
+                out["clusters"] = clean_clusters
         out["embedding_enabled"] = self._embedding_enabled_flag()
         out["using_cached_embeddings"] = (not out["embedding_enabled"]) and (
             out.get("layout_source") == "embeddings"
@@ -2741,20 +2999,21 @@ class AtlasService:
                 mid = ids[i]
                 info = meta_map.get(mid) or {}
                 for topic in topic_map.get(mid, ()):
-                    t_clean = _strip_leading_datetime(topic)
-                    if not _is_technical_term(t_clean):
+                    t_clean = _translate_cluster_token(topic)
+                    if t_clean:
                         term_scores[t_clean] += 3.6
                 for tag in info.get("tags") or ():
-                    t_clean = _strip_leading_datetime(tag)
-                    if not _is_technical_term(t_clean):
+                    t_clean = _translate_cluster_token(tag)
+                    if t_clean:
                         term_scores[t_clean] += 2.8
                 raw_subj_id = clean_text(info.get("subject_id"), 120)
                 raw_subj_name = clean_text(info.get("subject_name"), 40)
                 subj = self._resolve_person_display_name(
                     raw_subj_id, raw_subj_name, id_names, mask_numeric=False
                 )
-                if subj and not _is_technical_term(subj):
-                    term_scores[subj] += 1.25
+                subj_clean = _translate_cluster_token(subj) if subj else ""
+                if subj_clean:
+                    term_scores[subj_clean] += 1.25
                 if (
                     snippet_stride == 1
                     or (pos_in_c % snippet_stride) == 0
@@ -2762,8 +3021,9 @@ class AtlasService:
                 ):
                     w_tok = float(snippet_stride) if snippet_stride > 1 and (pos_in_c % snippet_stride) == 0 else 1.0
                     for tok in _extract_tokens(info.get("content_snippet") or ""):
-                        if not _is_technical_term(tok):
-                            term_scores[tok] += w_tok
+                        tok_clean = _translate_cluster_token(tok)
+                        if tok_clean:
+                            term_scores[tok_clean] += w_tok
             cluster_terms[cid] = term_scores
             for term in term_scores:
                 df[term] += 1
@@ -2787,17 +3047,21 @@ class AtlasService:
             core_2d = [(p[0], p[1]) for p, d in zip(pts, dists) if d <= cutoff] or [(p[0], p[1]) for p in pts]
             hull = _convex_hull_2d(core_2d)
 
-            # Score terms with IDF weighting and boost natural Chinese words over ASCII fragments
+            # Score terms with IDF weighting and strongly prefer natural Chinese words over ASCII fragments
             scored_terms: list[tuple[float, str]] = []
             for term, tf in cluster_terms[cid].items():
                 if _is_technical_term(term):
                     continue
                 idf = math.log(1.0 + num_clusters / (1.0 + df[term])) + 0.45
-                cjk_bonus = 1.35 if any("\u4e00" <= ch <= "\u9fff" for ch in term) else 0.72
+                cjk_bonus = 1.65 if _has_cjk(term) else 0.42
                 scored_terms.append((tf * idf * cjk_bonus, term))
             scored_terms.sort(key=lambda kv: (-kv[0], kv[1]))
+            # Prefer pure-Chinese terms whenever Chinese keywords exist so cluster pills stay harmonious
+            cjk_ranked = [term for _sc, term in scored_terms if _has_cjk(term)]
+            ascii_ranked = [term for _sc, term in scored_terms if not _has_cjk(term)]
+            ordered_candidates = cjk_ranked + ascii_ranked if cjk_ranked else ascii_ranked
             chosen_terms: list[str] = []
-            for _sc, term in scored_terms:
+            for term in ordered_candidates:
                 if any(term in prev or prev in term for prev in chosen_terms):
                     continue
                 chosen_terms.append(term)
@@ -2809,12 +3073,13 @@ class AtlasService:
             dom_scope = scope_counts.most_common(1)[0][0]
             dom_type = type_counts.most_common(1)[0][0]
 
+            zh_type = MEMORY_TYPE_ZH.get(dom_type)
+            fallback_base = zh_type if zh_type else _FALLBACK_CLUSTER_TITLES[cid % len(_FALLBACK_CLUSTER_TITLES)]
+            fallback_label = f"{fallback_base}星团"
             if chosen_terms:
-                label = " · ".join(chosen_terms[:2])
+                label = _humanize_cluster_label(" · ".join(chosen_terms[:2]), fallback=fallback_label)
             else:
-                zh_type = MEMORY_TYPE_ZH.get(dom_type)
-                fallback_base = zh_type if zh_type else _FALLBACK_CLUSTER_TITLES[cid % len(_FALLBACK_CLUSTER_TITLES)]
-                label = f"{fallback_base}星团"
+                label = fallback_label
 
             clusters.append(
                 {

@@ -357,6 +357,163 @@
     };
   }
 
+  /**
+   * Consistent thousands-grouped integer formatter (paired with tabular-nums in CSS).
+   */
+  function formatAtlasNumber(value) {
+    const num = Math.round(Number(value) || 0);
+    try {
+      return num.toLocaleString("zh-CN");
+    } catch (_) {
+      return String(num).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    }
+  }
+
+  /**
+   * Mirrors core/atlas_service.py English-to-Chinese cluster token mapping so
+   * even cached v3 / IndexedDB snapshots render 100% harmonious Chinese labels.
+   */
+  const ENGLISH_CLUSTER_TOKEN_ZH = {
+    food: "美食", foods: "美食", meal: "餐饮", meals: "餐饮", diet: "饮食",
+    eat: "饮食", eating: "饮食", dining: "餐饮", cuisine: "美食", cooking: "下厨",
+    cook: "下厨", recipe: "食谱", drink: "饮品", drinks: "饮品", coffee: "咖啡",
+    tea: "茶饮", snack: "零食", snacks: "零食", dessert: "甜品", desserts: "甜品",
+    work: "工作", job: "职场", career: "职业", office: "办公", project: "项目",
+    projects: "项目", coding: "编程", code: "编程", programming: "编程", dev: "开发",
+    tech: "技术", software: "软件", hardware: "硬件", game: "游戏", games: "游戏",
+    gaming: "游戏", esports: "电竞", music: "音乐", song: "音乐", songs: "音乐",
+    sing: "唱歌", singing: "唱歌", band: "乐队", concert: "演出", study: "学习",
+    studying: "学习", learn: "学习", learning: "学习", school: "校园", college: "校园",
+    university: "校园", class: "课程", course: "课程", exam: "考试", exams: "考试",
+    homework: "作业", reading: "阅读", book: "阅读", books: "阅读", novel: "小说",
+    sleep: "睡眠", sleeping: "睡眠", rest: "休息", nap: "午休", dream: "梦境",
+    dreams: "梦境", night: "深夜", midnight: "深夜", health: "健康", medical: "健康",
+    medicine: "用药", hospital: "就医", fitness: "健身", exercise: "运动", workout: "运动",
+    sport: "运动", sports: "运动", running: "跑步", travel: "旅行", trip: "出游",
+    trips: "出游", vacation: "假期", holiday: "假期", holidays: "假期", outing: "出游",
+    movie: "电影", movies: "电影", film: "电影", films: "电影", cinema: "观影",
+    drama: "剧集", series: "剧集", video: "视频", videos: "视频", show: "节目",
+    anime: "动漫", manga: "漫画", comic: "漫画", comics: "漫画", acg: "二次元",
+    cosplay: "漫展", daily: "日常", life: "生活", lifestyle: "生活", routine: "日常",
+    everyday: "日常", living: "生活", family: "家庭", home: "居家", house: "居家",
+    friends: "朋友", social: "社交", party: "聚会", pet: "宠物", pets: "宠物",
+    cat: "猫咪", cats: "猫咪", dog: "小狗", dogs: "小狗", shopping: "购物",
+    shop: "购物", fashion: "穿搭", clothes: "穿搭", clothing: "穿搭", beauty: "美妆",
+    makeup: "美妆", art: "艺术", draw: "绘画", drawing: "绘画", paint: "绘画",
+    painting: "绘画", photo: "摄影", photos: "摄影", photography: "摄影", design: "设计",
+    craft: "手作", weather: "天气", season: "季节", rain: "雨天", snow: "雪景",
+    flower: "花卉", nature: "自然", hobby: "爱好", hobbies: "爱好", interest: "兴趣",
+    interests: "兴趣", finance: "理财", money: "财务", budget: "预算", plan: "计划",
+    plans: "计划", planning: "计划", goal: "目标", goals: "目标", todo: "待办",
+    reminder: "提醒", milestone: "纪念", birthday: "生日", festival: "节日",
+    boundary: "边界", boundaries: "边界", privacy: "隐私", safety: "安全", trust: "信任",
+    care: "关心", comfort: "安慰", support: "支持", warmth: "温暖", conflict: "分歧",
+    apology: "致歉", gratitude: "感谢", chat: "闲聊", chats: "闲聊", emotion: "情绪",
+    mood: "心情", feeling: "感受", relationship: "关系", commitment: "约定",
+    commitments: "约定", preference: "偏好", preferences: "偏好", habit: "习惯",
+    habits: "习惯", schedule: "日程",
+  };
+
+  function hasCjkChars(str) {
+    return /[\u4e00-\u9fff]/.test(String(str || ""));
+  }
+
+  function formatAtlasClusterLabel(rawLabel, fallback) {
+    const fb = String(fallback || "日常交流星团");
+    const raw = String(rawLabel || "").trim();
+    if (!raw) return fb;
+    const parts = raw.split(/\s*[·•|/]\s*/).map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return fb;
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      let tok = parts[i];
+      if (/^[A-Za-z0-9_-]+$/.test(tok)) {
+        const mapped = ENGLISH_CLUSTER_TOKEN_ZH[tok.toLowerCase()];
+        if (mapped) tok = mapped;
+      }
+      if (out.some((prev) => prev.includes(tok) || tok.includes(prev))) continue;
+      out.push(tok);
+    }
+    if (!out.length) return fb;
+    const cjkParts = out.filter((p) => hasCjkChars(p));
+    let finalParts = out;
+    if (cjkParts.length) {
+      const filtered = out.filter((p) => hasCjkChars(p) || (p.length >= 2 && /[A-Z]/.test(p)));
+      finalParts = filtered.length ? filtered : cjkParts;
+    }
+    return finalParts.slice(0, 2).join(" · ");
+  }
+
+  function estimateLegendPillWidth(label, countText) {
+    const lbl = String(label || "");
+    let lblPx = 0;
+    for (let i = 0; i < lbl.length; i += 1) {
+      const code = lbl.charCodeAt(i);
+      lblPx += code > 255 ? 11.4 : 6.4;
+    }
+    const cntPx = String(countText || "").length * 6.5;
+    // 16px horizontal padding + 7px dot + 2*5px gaps + 4px safety
+    return Math.ceil(lblPx + cntPx + 37);
+  }
+
+  /**
+   * Pure single-row legend fitter: packs complete pills within availableWidth
+   * without EVER producing a 2-row ragged orphan wrap.
+   */
+  function fitSingleRowLegendItems(items, availableWidth, options) {
+    const list = Array.isArray(items) ? items : [];
+    const o = options || {};
+    const avail = Math.max(0, Number(availableWidth) || 0);
+    const gap = Number.isFinite(o.gap) ? o.gap : 2;
+    const moreBtnW = Number.isFinite(o.moreBtnWidth) ? o.moreBtnWidth : 58;
+    const isolatedKey = String(o.isolatedKey || "");
+    if (!list.length) {
+      return { visible: [], overflowCount: 0, isolatedInOverflow: false, allItems: [] };
+    }
+
+    const widths = list.map((it) =>
+      Number(it.measuredWidth) > 0
+        ? Number(it.measuredWidth)
+        : estimateLegendPillWidth(it.label, it.cntText || formatAtlasNumber(it.cnt))
+    );
+
+    // 1. Check if ALL items fit cleanly on ONE row with zero "+N" button needed
+    const totalAllW = widths.reduce((acc, w, idx) => acc + w + (idx > 0 ? gap : 0), 0);
+    if (totalAllW <= avail) {
+      return { visible: list.slice(), overflowCount: 0, isolatedInOverflow: false, allItems: list };
+    }
+
+    // 2. Reserve space for the sleek "+N ▾" button and greedily pack complete chips
+    const budget = Math.max(0, avail - moreBtnW - gap);
+    const chosenIndices = [];
+    let used = 0;
+
+    // Prioritize an active isolated chip at slot 0 if it would otherwise be hidden
+    const isoIdx = isolatedKey ? list.findIndex((it) => it.key === isolatedKey) : -1;
+    if (isoIdx >= 0 && widths[isoIdx] <= budget) {
+      chosenIndices.push(isoIdx);
+      used = widths[isoIdx];
+    }
+
+    for (let i = 0; i < list.length; i += 1) {
+      if (i === isoIdx && chosenIndices.length > 0 && chosenIndices[0] === isoIdx) continue;
+      const addW = widths[i] + (chosenIndices.length > 0 ? gap : 0);
+      if (used + addW <= budget) {
+        chosenIndices.push(i);
+        used += addW;
+      } else {
+        break;
+      }
+    }
+
+    // Preserve natural descending-count order for non-isolated items (keeping isolated visible)
+    const visible = chosenIndices.map((idx) => list[idx]);
+    const visibleKeys = new Set(visible.map((it) => it.key));
+    const overflowCount = Math.max(0, list.length - visible.length);
+    const isolatedInOverflow = Boolean(isolatedKey && !visibleKeys.has(isolatedKey));
+    return { visible, overflowCount, isolatedInOverflow, allItems: list };
+  }
+
   const PALETTE_ZH = {
     yuebai: "月白",
     tianqing: "天青",
@@ -1009,14 +1166,20 @@
             "</div>" +
           "</div>" +
 
-          '<div class="atlas-bottom-row">' +
-            '<div class="atlas-bottom-left">' +
-              '<button class="atlas-pill-btn atlas-mobile-only" type="button" id="atlasMobileLegendToggle" aria-expanded="false">图例</button>' +
-              '<span class="atlas-stat-capsule" id="atlasStatCapsule"><span class="atlas-stat-dot" id="atlasStatDot"></span><span id="atlasStatText">加载中…</span></span>' +
-              '<span class="atlas-sync-chip" id="atlasSyncChip" hidden aria-live="polite"><span class="atlas-sync-dot" aria-hidden="true"></span><span>后台更新中…</span></span>' +
-              '<div class="atlas-legend" id="atlasLegend" aria-label="交互式图例（点击只看该分类，Shift+点击隐藏）"></div>' +
+          '<div class="atlas-bottom-row" id="atlasBottomRow">' +
+            '<div class="atlas-bottom-left" id="atlasBottomLeft">' +
+              '<button class="atlas-pill-btn atlas-mobile-only" type="button" id="atlasMobileLegendToggle" aria-expanded="false" aria-haspopup="dialog" aria-controls="atlasLegendPopover">图例</button>' +
+              '<div class="atlas-glass-bar atlas-telemetry-bar" id="atlasTelemetryBar">' +
+                '<button class="atlas-stat-capsule" type="button" id="atlasStatCapsule" aria-expanded="false" aria-haspopup="dialog" aria-controls="atlasStatPopover" data-atlas-tip="点击查看完整星图统计与性能档位"><span class="atlas-stat-dot" id="atlasStatDot"></span><span class="atlas-stat-text" id="atlasStatText">加载中…</span></button>' +
+                '<span class="atlas-sync-chip" id="atlasSyncChip" hidden aria-live="polite"><span class="atlas-sync-dot" aria-hidden="true"></span><span>后台更新中…</span></span>' +
+                '<span class="atlas-dock-sep atlas-telemetry-sep" id="atlasTelemetrySep" aria-hidden="true"></span>' +
+                '<div class="atlas-legend" id="atlasLegend" aria-label="交互式图例（点击只看该分类，Shift+点击隐藏）"></div>' +
+                '<button class="atlas-legend-more" type="button" id="atlasLegendMoreBtn" hidden aria-expanded="false" aria-haspopup="dialog" aria-controls="atlasLegendPopover" data-atlas-tip="展开全部星团与分类筛选"></button>' +
+              "</div>" +
+              '<div class="atlas-bottom-popover atlas-stat-popover" id="atlasStatPopover" hidden role="dialog" aria-label="星图完整统计与性能档位"></div>' +
+              '<div class="atlas-bottom-popover atlas-legend-popover" id="atlasLegendPopover" hidden role="dialog" aria-label="全部星团与分类筛选"></div>' +
             "</div>" +
-            '<div class="atlas-glass-bar atlas-dock-bar" aria-label="星图画布控制">' +
+            '<div class="atlas-glass-bar atlas-dock-bar" id="atlasDockBar" aria-label="星图画布控制">' +
               '<button class="atlas-pill-btn atlas-desktop-only" type="button" id="atlasMotionBtn" aria-pressed="false" data-atlas-tip="暂停或恢复星海缓缓漂浮微动 (Space)">⏸ 暂停</button>' +
               '<span class="atlas-dock-sep atlas-desktop-only" aria-hidden="true"></span>' +
               '<button class="atlas-pill-btn" type="button" id="atlasResetCamBtn" data-atlas-tip="一键回到全景默认视角 (R)">↺ 复位</button>' +
@@ -1137,6 +1300,12 @@
       probeClearBtn: q("#atlasProbeClearBtn"),
       probeList: q("#atlasProbeList"),
       probePanelClose: q("#atlasProbePanelClose"),
+      bottomRow: q("#atlasBottomRow"),
+      bottomLeft: q("#atlasBottomLeft"),
+      telemetryBar: q("#atlasTelemetryBar"),
+      telemetrySep: q("#atlasTelemetrySep"),
+      statCapsule: q("#atlasStatCapsule"),
+      statPopover: q("#atlasStatPopover"),
       statDot: q("#atlasStatDot"),
       statText: q("#atlasStatText"),
       banner: q("#atlasBanner"),
@@ -1184,6 +1353,9 @@
       tlStart: q("#atlasTlStart"),
       tlEnd: q("#atlasTlEnd"),
       legend: q("#atlasLegend"),
+      legendMoreBtn: q("#atlasLegendMoreBtn"),
+      legendPopover: q("#atlasLegendPopover"),
+      dockBar: q("#atlasDockBar"),
       camBackBtn: q("#atlasCamBackBtn"),
       camFwdBtn: q("#atlasCamFwdBtn"),
       motionBtn: q("#atlasMotionBtn"),
@@ -1280,6 +1452,9 @@
       probeActiveIdx: -1,
       probeReturnOpen: false,
       highlightMemoryIds: new Set(Array.isArray(opts.highlightIds) ? opts.highlightIds : []),
+
+      // Legend & bottom HUD state
+      legendItems: [],
 
       // Timeline playback
       tlMonths: [],
@@ -1403,6 +1578,9 @@
       }
       if (st.renderer3d && typeof st.renderer3d.resize === "function") {
         st.renderer3d.resize(w, h, dpr);
+      }
+      if (st.legendItems && st.legendItems.length) {
+        fitLegendStrip();
       }
       markDirty();
     }
@@ -4170,9 +4348,27 @@
       markDirty();
     }
 
-    function updateHudStats() {
-      if (!els.statText) return;
+    function closeBottomPopovers() {
+      if (els.statPopover) els.statPopover.hidden = true;
+      if (els.statCapsule) {
+        els.statCapsule.classList.remove("is-active");
+        els.statCapsule.setAttribute("aria-expanded", "false");
+      }
+      if (els.legendPopover) els.legendPopover.hidden = true;
+      if (els.legendMoreBtn) {
+        els.legendMoreBtn.classList.remove("is-open");
+        els.legendMoreBtn.setAttribute("aria-expanded", "false");
+      }
+      if (els.root) els.root.classList.remove("is-mobile-legend-open");
+      if (els.mobileLegendToggle) {
+        els.mobileLegendToggle.classList.remove("is-active");
+        els.mobileLegendToggle.setAttribute("aria-expanded", "false");
+      }
+    }
+
+    function buildTelemetrySnapshot() {
       const ov = st.overview || {};
+      const perfTier = (st.vectorData && st.vectorData.perf_tier) || ov.perf_tier || SESSION_CACHE.perfTier || null;
       if (st.viewMode === "vector") {
         const total = (st.vectorData && st.vectorData.count) || 0;
         const vis = st.vectorVisibleCount;
@@ -4180,100 +4376,114 @@
         const personCnt = Number(ov.person_count || (st.vectorData && st.vectorData.person_dict && st.vectorData.person_dict.length) || 0);
         const topicCnt = Number((ov.node_counts && ov.node_counts.topic) || 0);
         const isFiltered = vis < total;
-        const parts = [
-          (isFiltered ? "已筛选 <strong>" + vis.toLocaleString("zh-CN") + "</strong> / " : "记忆 <strong>") +
-            total.toLocaleString("zh-CN") + (isFiltered ? "" : "</strong>"),
+        const summaryParts = [
+          (isFiltered ? formatAtlasNumber(vis) + " / " : "") + formatAtlasNumber(total) + " 记忆",
         ];
-        if (clusterCnt) parts.push("星团 " + clusterCnt);
-        if (personCnt) parts.push("人物 " + personCnt);
-        if (topicCnt) parts.push("主题 " + topicCnt);
-        els.statText.innerHTML = parts.join(" · ");
-        if (els.statDot) {
-          els.statDot.className = "atlas-stat-dot" + (st.vectorData && st.vectorData.using_cached_embeddings ? " is-warn" : "");
-        }
-        if (els.canvas2d) {
-          els.canvas2d.setAttribute("aria-label", "记忆星图星海视图：当前展示 " + vis + " / " + total + " 颗记忆星，按 I 键打开全量目录");
-        }
-      } else {
-        const g = st.graphData || {};
-        const totalN = (g.nodes || []).length;
-        const visN = st.visibleNodeIds.size;
-        const eCount = (g.edges || []).length;
-        const commCnt = (g.communities && g.communities.length) || 0;
-        const tierLabel = g.tier === "ego" ? "所选周边" : g.tier === "full" ? "完整关系网" : "核心关系网";
-        els.statText.innerHTML =
-          tierLabel + " <strong>" + visN + "</strong>" + (visN < totalN ? "/" + totalN : "") +
-          " 节点 · " + eCount + " 条关系" + (commCnt > 1 ? " · " + commCnt + " 社群" : "");
-        if (els.statDot) els.statDot.className = "atlas-stat-dot is-accent";
-        if (els.canvas2d) {
-          els.canvas2d.setAttribute("aria-label", "记忆星图关系图谱：当前展示 " + visN + " 个节点与 " + eCount + " 条关系");
-        }
+        if (clusterCnt) summaryParts.push(formatAtlasNumber(clusterCnt) + " 星团");
+        if (personCnt) summaryParts.push(formatAtlasNumber(personCnt) + " 人物");
+        if (topicCnt) summaryParts.push(formatAtlasNumber(topicCnt) + " 主题");
+        return {
+          mode: "vector",
+          modeBadge: st.projectionMode === "pca" ? "星海 · 严格坐标" : "星海 · 自然星系",
+          compactHtml: isFiltered
+            ? "<strong>" + formatAtlasNumber(vis) + "</strong> / " + formatAtlasNumber(total) + " 记忆"
+            : "<strong>" + formatAtlasNumber(total) + "</strong> 记忆" + (clusterCnt ? " · " + formatAtlasNumber(clusterCnt) + " 星团" : ""),
+          fullLine: summaryParts.join(" · "),
+          metrics: [
+            { label: isFiltered ? "已筛选记忆" : "记忆星点", value: isFiltered ? formatAtlasNumber(vis) + " / " + formatAtlasNumber(total) : formatAtlasNumber(total) },
+            { label: "语义星团", value: formatAtlasNumber(clusterCnt) },
+            { label: "关联人物", value: formatAtlasNumber(personCnt) },
+            { label: "常聊主题", value: formatAtlasNumber(topicCnt) },
+          ],
+          perfTier,
+          ariaLabel: "记忆星图星海视图：当前展示 " + formatAtlasNumber(vis) + " / " + formatAtlasNumber(total) + " 颗记忆星，按 I 键打开全量目录",
+          dotClass: "atlas-stat-dot" + (st.vectorData && st.vectorData.using_cached_embeddings ? " is-warn" : ""),
+        };
+      }
+      const g = st.graphData || {};
+      const totalN = (g.nodes || []).length;
+      const visN = st.visibleNodeIds.size;
+      const eCount = (g.edges || []).length;
+      const commCnt = (g.communities && g.communities.length) || 0;
+      const personCnt = (g.nodes || []).filter((n) => n.node_type === "person").length;
+      const tierLabel = g.tier === "ego" ? "所选周边" : g.tier === "full" ? "完整关系网" : "核心关系网";
+      const summaryParts = [
+        tierLabel + " " + formatAtlasNumber(visN) + (visN < totalN ? " / " + formatAtlasNumber(totalN) : "") + " 节点",
+        formatAtlasNumber(eCount) + " 条关系",
+      ];
+      if (commCnt > 1) summaryParts.push(formatAtlasNumber(commCnt) + " 社群");
+      if (personCnt) summaryParts.push(formatAtlasNumber(personCnt) + " 人物");
+      return {
+        mode: "graph",
+        modeBadge: "图谱 · " + tierLabel,
+        compactHtml: "<strong>" + formatAtlasNumber(visN) + "</strong> 节点 · " + formatAtlasNumber(eCount) + " 关系",
+        fullLine: summaryParts.join(" · "),
+        metrics: [
+          { label: "当前节点", value: visN < totalN ? formatAtlasNumber(visN) + " / " + formatAtlasNumber(totalN) : formatAtlasNumber(visN) },
+          { label: "关联连线", value: formatAtlasNumber(eCount) },
+          { label: "识别社群", value: formatAtlasNumber(commCnt) },
+          { label: "人物节点", value: formatAtlasNumber(personCnt) },
+        ],
+        perfTier,
+        ariaLabel: "记忆星图关系图谱：当前展示 " + formatAtlasNumber(visN) + " 个节点与 " + formatAtlasNumber(eCount) + " 条关系",
+        dotClass: "atlas-stat-dot is-accent",
+      };
+    }
+
+    function renderStatPopover() {
+      if (!els.statPopover) return;
+      const snap = buildTelemetrySnapshot();
+      const tier = snap.perfTier;
+      const tierText = tier
+        ? (Number(tier.max_stars || 0) > 0
+          ? "跟随性能调优 · " + String(tier.label || tier.effective_tier || "均衡推荐") + "（上限 " + formatAtlasNumber(tier.max_stars) + " 星）"
+          : "跟随性能调优 · " + String(tier.label || tier.effective_tier || "均衡推荐"))
+        : "";
+      els.statPopover.innerHTML =
+        '<div class="atlas-bottom-pop-head">' +
+          '<span class="atlas-bottom-pop-title">星图统计</span>' +
+          '<span class="atlas-bottom-pop-badge">' + esc(snap.modeBadge) + "</span>" +
+        "</div>" +
+        '<div class="atlas-stat-grid">' +
+          snap.metrics
+            .map(
+              (m) =>
+                '<div class="atlas-stat-metric">' +
+                  '<span class="atlas-stat-metric-lbl">' + esc(m.label) + "</span>" +
+                  '<strong class="atlas-stat-metric-val">' + esc(m.value) + "</strong>" +
+                "</div>"
+            )
+            .join("") +
+        "</div>" +
+        (tierText
+          ? '<div class="atlas-stat-pop-foot"><span class="atlas-stat-dot"></span><span>' + esc(tierText) + "</span></div>"
+          : "");
+    }
+
+    function updateHudStats() {
+      if (!els.statText) return;
+      const snap = buildTelemetrySnapshot();
+      els.statText.innerHTML = snap.compactHtml;
+      if (els.statCapsule) {
+        els.statCapsule.dataset.atlasTip = snap.fullLine + " · 点击展开统计详情";
+      }
+      if (els.statDot) {
+        els.statDot.className = snap.dotClass;
+      }
+      if (els.canvas2d) {
+        els.canvas2d.setAttribute("aria-label", snap.ariaLabel);
+      }
+      if (els.statPopover && !els.statPopover.hidden) {
+        renderStatPopover();
+      }
+      if (st.legendItems && st.legendItems.length) {
+        fitLegendStrip();
       }
     }
 
-    function renderInteractiveLegend() {
-      if (!els.legend) return;
-      const items = [];
-      const t = st.tokens;
-      if (st.viewMode === "vector" && st.vectorData) {
-        const vs = st.vectorData;
-        const cols = vs.columns;
-        const cb = st.filters.colorBy;
-        const counts = new Map();
-        for (let i = 0; i < vs.count; i += 1) {
-          let key = "";
-          if (cb === "scope") key = (vs.scope_dict || [])[cols.s[i]] || "unknown";
-          else if (cb === "type") key = (vs.type_dict || [])[cols.t[i]] || "fact";
-          else if (cb === "cluster") key = String(cols.c[i]);
-          else if (cb === "emotion") key = (vs.emotion_dict || [])[cols.em[i]] || "none";
-          else key = (vs.scope_dict || [])[cols.s[i]] || "unknown";
-          counts.set(key, (counts.get(key) || 0) + 1);
-        }
-        const entries = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
-        for (const [key, cnt] of entries) {
-          let label = key;
-          let rgb = t.accent;
-          if (cb === "scope") {
-            label = SCOPE_LABELS[key] || key;
-            rgb = key === "private" ? t.private : key === "group" ? t.group : key === "personal" ? t.personal : t.external;
-          } else if (cb === "type") {
-            label = (host.TYPE_LABEL && host.TYPE_LABEL[key]) || key;
-            rgb = key.includes("fact") ? t.fact : key.includes("event") ? t.group : t.private;
-          } else if (cb === "cluster") {
-            const cl = (vs.clusters || []).find((c) => String(c.id) === key);
-            label = cl ? cl.label : "星团 #" + (Number(key) + 1);
-            rgb = t.clusterPalette[Math.abs(Number(key)) % t.clusterPalette.length];
-          } else if (cb === "emotion") {
-            label = EMOTION_LABELS[key] || key;
-            rgb = key === "warm" ? t.gold : key === "scar" ? t.danger : key === "vulnerable" ? t.external : t.text3;
-          }
-          items.push({ key, label, cnt, color: rgba(rgb, 1) });
-        }
-      } else if (st.viewMode === "graph" && st.graphData) {
-        const counts = new Map();
-        for (const n of st.graphData.nodes || []) {
-          counts.set(n.node_type, (counts.get(n.node_type) || 0) + 1);
-        }
-        for (const [ntype, cnt] of Array.from(counts.entries()).sort((a, b) => b[1] - a[1])) {
-          const meta = NODE_TYPE_META[ntype] || NODE_TYPE_META.topic;
-          items.push({ key: ntype, label: meta.label, cnt, color: rgba(t[meta.token] || t.accent, 1) });
-        }
-      }
-
-      els.legend.innerHTML = items
-        .map((it) => {
-          const isIso = st.filters.legendIsolated === it.key;
-          const isMuted = st.filters.legendMuted.has(it.key);
-          return (
-            '<button class="atlas-legend-pill' + (isIso ? " is-isolated" : "") + (isMuted ? " is-muted" : "") + '" type="button" data-legend-key="' + esc(it.key) + '">' +
-            '<span class="atlas-legend-swatch" style="background:' + esc(it.color) + '"></span>' +
-            "<span>" + esc(it.label) + "</span>" +
-            '<span class="atlas-legend-count">' + it.cnt + "</span></button>"
-          );
-        })
-        .join("");
-
-      els.legend.querySelectorAll("[data-legend-key]").forEach((btn) => {
+    function bindLegendPillEvents(rootEl) {
+      if (!rootEl) return;
+      rootEl.querySelectorAll("[data-legend-key]").forEach((btn) => {
         const key = btn.dataset.legendKey;
         btn.addEventListener("click", (ev) => {
           if (ev.shiftKey) {
@@ -4296,6 +4506,201 @@
           }
         });
       });
+    }
+
+    function legendCategoryTitle() {
+      if (st.viewMode === "graph") return "全部图谱节点";
+      const cb = st.filters.colorBy;
+      if (cb === "cluster") return "全部语义星团";
+      if (cb === "scope") return "全部来源场景";
+      if (cb === "type") return "全部记忆类型";
+      if (cb === "emotion") return "全部情绪印记";
+      return "全部图例分类";
+    }
+
+    function renderLegendPopover() {
+      if (!els.legendPopover) return;
+      const items = st.legendItems || [];
+      const hasLegendFilter = Boolean(st.filters.legendIsolated || st.filters.legendMuted.size);
+      const colClass = items.length >= 9 ? "is-cols-3" : items.length >= 4 ? "is-cols-2" : "is-cols-1";
+      const snap = buildTelemetrySnapshot();
+      els.legendPopover.innerHTML =
+        '<div class="atlas-bottom-pop-head">' +
+          '<div class="atlas-bottom-pop-title-wrap">' +
+            '<span class="atlas-bottom-pop-title">' + esc(legendCategoryTitle()) + "</span>" +
+            '<span class="atlas-bottom-pop-count">' + formatAtlasNumber(items.length) + "</span>" +
+          "</div>" +
+          '<div class="atlas-bottom-pop-actions">' +
+            (hasLegendFilter
+              ? '<button class="atlas-bottom-pop-reset" type="button" id="atlasLegendResetBtn">重置筛选</button>'
+              : '<span class="atlas-bottom-pop-hint">点击只看 · Shift+点隐藏</span>') +
+            '<button class="atlas-search-clear" type="button" id="atlasLegendPopClose" aria-label="收起图例列表">×</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="atlas-legend-pop-mobile-stat">' + esc(snap.fullLine) + "</div>" +
+        '<div class="atlas-legend-grid ' + colClass + '">' +
+          items
+            .map((it) => {
+              const isIso = st.filters.legendIsolated === it.key;
+              const isMuted = st.filters.legendMuted.has(it.key);
+              return (
+                '<button class="atlas-legend-tile' + (isIso ? " is-isolated" : "") + (isMuted ? " is-muted" : "") + '" type="button" data-legend-key="' + esc(it.key) + '" title="' + esc(it.label + " (" + it.cntText + ")") + '">' +
+                  '<span class="atlas-legend-swatch" style="background:' + esc(it.color) + '"></span>' +
+                  '<span class="atlas-legend-tile-label">' + esc(it.label) + "</span>" +
+                  '<span class="atlas-legend-count">' + esc(it.cntText) + "</span>" +
+                "</button>"
+              );
+            })
+            .join("") +
+        "</div>";
+
+      bindLegendPillEvents(els.legendPopover);
+      const closeBtn = els.legendPopover.querySelector("#atlasLegendPopClose");
+      if (closeBtn) closeBtn.addEventListener("click", () => closeBottomPopovers());
+      const resetBtn = els.legendPopover.querySelector("#atlasLegendResetBtn");
+      if (resetBtn) {
+        resetBtn.addEventListener("click", () => {
+          st.filters.legendIsolated = "";
+          st.filters.legendMuted.clear();
+          if (st.viewMode === "vector") applyVectorFilters();
+          else applyGraphFilters();
+        });
+      }
+    }
+
+    function renderLegendPillHtml(it) {
+      const isIso = st.filters.legendIsolated === it.key;
+      const isMuted = st.filters.legendMuted.has(it.key);
+      return (
+        '<button class="atlas-legend-pill' + (isIso ? " is-isolated" : "") + (isMuted ? " is-muted" : "") + '" type="button" data-legend-key="' + esc(it.key) + '">' +
+          '<span class="atlas-legend-swatch" style="background:' + esc(it.color) + '"></span>' +
+          '<span class="atlas-legend-label">' + esc(it.label) + "</span>" +
+          '<span class="atlas-legend-count">' + esc(it.cntText) + "</span>" +
+        "</button>"
+      );
+    }
+
+    function fitLegendStrip() {
+      if (!els.legend) return;
+      const items = st.legendItems || [];
+      if (!items.length) {
+        els.legend.innerHTML = "";
+        if (els.legendMoreBtn) els.legendMoreBtn.hidden = true;
+        if (els.telemetrySep) els.telemetrySep.hidden = true;
+        return;
+      }
+
+      const stageW = stageSize().w;
+      const rowW = (els.bottomRow && els.bottomRow.clientWidth) || Math.max(0, stageW - 28);
+      const dockW = (els.dockBar && els.dockBar.offsetWidth) || 268;
+      const statW = (els.statCapsule && els.statCapsule.offsetWidth) || 176;
+      const syncW = els.syncChip && !els.syncChip.hidden ? ((els.syncChip.offsetWidth || 104) + 6) : 0;
+      // Leave comfortable 14px breathing room between left telemetry bar and right dock
+      const availW = Math.max(0, rowW - dockW - statW - syncW - 34);
+
+      let fit = fitSingleRowLegendItems(items, availW, {
+        isolatedKey: st.filters.legendIsolated,
+        moreBtnWidth: 58,
+        gap: 2,
+      });
+
+      const paintVisible = (visibleList, overflowCnt, isoInOverflow) => {
+        els.legend.innerHTML = visibleList.map(renderLegendPillHtml).join("");
+        if (els.telemetrySep) {
+          els.telemetrySep.hidden = visibleList.length === 0 && overflowCnt === 0;
+        }
+        if (els.legendMoreBtn) {
+          if (overflowCnt > 0) {
+            els.legendMoreBtn.hidden = false;
+            els.legendMoreBtn.textContent =
+              visibleList.length > 0 ? "+" + formatAtlasNumber(overflowCnt) + " ▾" : "全部 " + formatAtlasNumber(items.length) + " ▾";
+            els.legendMoreBtn.classList.toggle("is-active", isoInOverflow);
+            els.legendMoreBtn.classList.toggle("is-open", Boolean(els.legendPopover && !els.legendPopover.hidden));
+            els.legendMoreBtn.dataset.atlasTip =
+              "查看全部 " + formatAtlasNumber(items.length) + " 个" + (st.viewMode === "graph" ? "节点分类" : "语义星团") + "并一键筛选";
+          } else {
+            els.legendMoreBtn.hidden = true;
+            els.legendMoreBtn.classList.remove("is-active", "is-open");
+          }
+        }
+      };
+
+      paintVisible(fit.visible, fit.overflowCount, fit.isolatedInOverflow);
+
+      // Exact DOM guard: if custom fonts render slightly wider than estimate, trim until guaranteed 0px overflow
+      if (els.telemetryBar && els.bottomRow && els.dockBar && rowW > 768) {
+        let vis = fit.visible.slice();
+        while (vis.length > 0) {
+          const leftW = els.telemetryBar.scrollWidth;
+          const maxLeftW = Math.max(120, rowW - dockW - 14);
+          if (leftW <= maxLeftW && els.legend.scrollWidth <= els.legend.clientWidth + 1) {
+            break;
+          }
+          vis.pop();
+          const visKeys = new Set(vis.map((x) => x.key));
+          const ovCnt = Math.max(0, items.length - vis.length);
+          const isoInOv = Boolean(st.filters.legendIsolated && !visKeys.has(st.filters.legendIsolated));
+          paintVisible(vis, ovCnt, isoInOv);
+        }
+      }
+
+      bindLegendPillEvents(els.legend);
+      if (els.legendPopover && !els.legendPopover.hidden) {
+        renderLegendPopover();
+      }
+    }
+
+    function renderInteractiveLegend() {
+      if (!els.legend) return;
+      const items = [];
+      const t = st.tokens;
+      if (st.viewMode === "vector" && st.vectorData) {
+        const vs = st.vectorData;
+        const cols = vs.columns;
+        const cb = st.filters.colorBy;
+        const counts = new Map();
+        for (let i = 0; i < vs.count; i += 1) {
+          let key = "";
+          if (cb === "scope") key = (vs.scope_dict || [])[cols.s[i]] || "unknown";
+          else if (cb === "type") key = (vs.type_dict || [])[cols.t[i]] || "fact";
+          else if (cb === "cluster") key = String(cols.c[i]);
+          else if (cb === "emotion") key = (vs.emotion_dict || [])[cols.em[i]] || "none";
+          else key = (vs.scope_dict || [])[cols.s[i]] || "unknown";
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+        const entries = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+        for (const [key, cnt] of entries) {
+          let label = key;
+          let rgb = t.accent;
+          if (cb === "scope") {
+            label = SCOPE_LABELS[key] || key;
+            rgb = key === "private" ? t.private : key === "group" ? t.group : key === "personal" ? t.personal : t.external;
+          } else if (cb === "type") {
+            label = (host.TYPE_LABEL && host.TYPE_LABEL[key]) || translateMemoryType(key);
+            rgb = key.includes("fact") ? t.fact : key.includes("event") ? t.group : t.private;
+          } else if (cb === "cluster") {
+            const cl = (vs.clusters || []).find((c) => String(c.id) === key);
+            label = cl ? formatAtlasClusterLabel(cl.label, "星团 #" + (Number(key) + 1)) : "星团 #" + (Number(key) + 1);
+            rgb = t.clusterPalette[Math.abs(Number(key)) % t.clusterPalette.length];
+          } else if (cb === "emotion") {
+            label = EMOTION_LABELS[key] || key;
+            rgb = key === "warm" ? t.gold : key === "scar" ? t.danger : key === "vulnerable" ? t.external : t.text3;
+          }
+          items.push({ key, label, cnt, cntText: formatAtlasNumber(cnt), color: rgba(rgb, 1) });
+        }
+      } else if (st.viewMode === "graph" && st.graphData) {
+        const counts = new Map();
+        for (const n of st.graphData.nodes || []) {
+          counts.set(n.node_type, (counts.get(n.node_type) || 0) + 1);
+        }
+        for (const [ntype, cnt] of Array.from(counts.entries()).sort((a, b) => b[1] - a[1])) {
+          const meta = NODE_TYPE_META[ntype] || NODE_TYPE_META.topic;
+          items.push({ key: ntype, label: meta.label, cnt, cntText: formatAtlasNumber(cnt), color: rgba(t[meta.token] || t.accent, 1) });
+        }
+      }
+
+      st.legendItems = items;
+      fitLegendStrip();
     }
 
     /* ---------- Virtualized Full Searchable Index (NO 300-node cap!) ---------- */
@@ -5027,7 +5432,7 @@
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          params.set("v", "2.6.10-atlas6");
+          params.set("v", "2.6.10-atlas7");
           const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
@@ -5102,7 +5507,11 @@
     /* ---------- Data Fetching Pipelines (Session Cache + IndexedDB + SWR + Perf-Tier Sync) ---------- */
     function setRevalidatingIndicator(active) {
       if (!els.syncChip) return;
-      els.syncChip.hidden = !active;
+      const nextHidden = !active;
+      if (els.syncChip.hidden !== nextHidden) {
+        els.syncChip.hidden = nextHidden;
+        if (st.legendItems && st.legendItems.length) fitLegendStrip();
+      }
     }
 
     function stopSwrPoll() {
@@ -5182,9 +5591,12 @@
         const lbl = String(perfTier.label || perfTier.effective_tier || "均衡推荐");
         const cap = Number(perfTier.max_stars || 0);
         els.perfTierBadge.textContent = cap > 0
-          ? "跟随性能调优 · " + lbl + "（上限 " + cap.toLocaleString("zh-CN") + " 星）"
+          ? "跟随性能调优 · " + lbl + "（上限 " + formatAtlasNumber(cap) + " 星）"
           : "跟随性能调优 · " + lbl;
         els.perfTierBadge.hidden = false;
+      }
+      if (els.statPopover && !els.statPopover.hidden) {
+        renderStatPopover();
       }
       if (changed) {
         syncControlButtons();
@@ -5193,6 +5605,14 @@
     }
 
     function applyHydratedVectorSpace(vs, reqKey, cachedIndices) {
+      if (vs && Array.isArray(vs.clusters)) {
+        for (let i = 0; i < vs.clusters.length; i += 1) {
+          const cl = vs.clusters[i];
+          if (cl && typeof cl === "object" && cl.label) {
+            cl.label = formatAtlasClusterLabel(cl.label, "星团 #" + (Number(cl.id) + 1));
+          }
+        }
+      }
       st.vectorData = vs;
       st.vectorCacheKey = reqKey;
       if (cachedIndices && cachedIndices.idToIdx && cachedIndices.adj) {
@@ -5927,6 +6347,7 @@
           st.filters.legendMuted.clear();
           st.selected = null;
           closeViewPopover();
+          closeBottomPopovers();
           syncModeButtons();
           await reloadActiveData();
         });
@@ -5939,6 +6360,7 @@
       // View settings popover / mobile bottom-sheet toggle
       on(els.viewMenuToggle, "click", () => {
         const nextOpen = els.viewPopover.hidden;
+        if (nextOpen) closeBottomPopovers();
         els.viewPopover.hidden = !nextOpen;
         els.viewMenuToggle.classList.toggle("is-active", nextOpen);
         els.viewMenuToggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
@@ -5956,16 +6378,61 @@
         els.mobileSearchToggle.setAttribute("aria-expanded", open ? "true" : "false");
         if (open) {
           closeViewPopover();
+          closeBottomPopovers();
           if (els.probeInput) els.probeInput.focus();
         }
       });
 
-      // Mobile collapsible bottom legend pill
+      // Bottom-left Telemetry Detail Popover (#atlasStatCapsule -> #atlasStatPopover)
+      on(els.statCapsule, "click", () => {
+        if (!els.statPopover) return;
+        const nextOpen = els.statPopover.hidden;
+        closeBottomPopovers();
+        if (nextOpen) {
+          closeViewPopover();
+          renderStatPopover();
+          els.statPopover.hidden = false;
+          els.statCapsule.classList.add("is-active");
+          els.statCapsule.setAttribute("aria-expanded", "true");
+        }
+      });
+
+      // Bottom-left All-Clusters / All-Legend Grid Popover (+N ▾ button)
+      on(els.legendMoreBtn, "click", () => {
+        if (!els.legendPopover) return;
+        const nextOpen = els.legendPopover.hidden;
+        closeBottomPopovers();
+        if (nextOpen) {
+          closeViewPopover();
+          renderLegendPopover();
+          els.legendPopover.hidden = false;
+          els.legendMoreBtn.classList.add("is-open");
+          els.legendMoreBtn.setAttribute("aria-expanded", "true");
+        }
+      });
+
+      // Mobile collapsible bottom legend button -> opens unified upward glass grid sheet
       on(els.mobileLegendToggle, "click", () => {
-        const open = !els.root.classList.contains("is-mobile-legend-open");
-        els.root.classList.toggle("is-mobile-legend-open", open);
-        els.mobileLegendToggle.classList.toggle("is-active", open);
-        els.mobileLegendToggle.setAttribute("aria-expanded", open ? "true" : "false");
+        const nextOpen = !(els.legendPopover && !els.legendPopover.hidden);
+        closeBottomPopovers();
+        if (nextOpen && els.legendPopover) {
+          closeViewPopover();
+          renderLegendPopover();
+          els.legendPopover.hidden = false;
+          els.root.classList.add("is-mobile-legend-open");
+          els.mobileLegendToggle.classList.add("is-active");
+          els.mobileLegendToggle.setAttribute("aria-expanded", "true");
+        }
+      });
+
+      // Dismiss bottom popovers cleanly when clicking anywhere outside .atlas-bottom-left
+      on(document, "pointerdown", (ev) => {
+        if (st.disposed) return;
+        const statOpen = Boolean(els.statPopover && !els.statPopover.hidden);
+        const legOpen = Boolean(els.legendPopover && !els.legendPopover.hidden);
+        if (!statOpen && !legOpen) return;
+        if (els.bottomLeft && ev.target && els.bottomLeft.contains(ev.target)) return;
+        closeBottomPopovers();
       });
 
       // Mobile bottom-sheet quick action buttons
@@ -6303,6 +6770,7 @@
       on(els.immersiveBtn, "click", () => {
         st.immersive = true;
         closeViewPopover();
+        closeBottomPopovers();
         syncControlButtons();
       });
       on(els.immersiveExit, "click", () => {
@@ -6378,6 +6846,12 @@
             ev.preventDefault();
             ev.stopImmediatePropagation();
             closeViewPopover();
+            return;
+          }
+          if ((els.statPopover && !els.statPopover.hidden) || (els.legendPopover && !els.legendPopover.hidden)) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            closeBottomPopovers();
             return;
           }
           if (inInput && ev.target && typeof ev.target.blur === "function") {
@@ -6599,6 +7073,7 @@
           st.overview = ov;
           SESSION_CACHE.overview = ov;
           if (ov.perf_tier) applyServerPerfTier(ov.perf_tier);
+          updateHudStats();
         })
         .catch(() => { /* non-fatal */ });
 
@@ -6683,6 +7158,9 @@
     stripRedundantFactPrefix,
     buildCleanMicroscopeQuery,
     extractAtlasMemoryMicroContext,
+    formatAtlasNumber,
+    formatAtlasClusterLabel,
+    fitSingleRowLegendItems,
     truncateAtlasLabel,
     translateMemoryType,
     readThemeTokens,

@@ -552,7 +552,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.10-atlas6") && appJs.includes("2.6.10-atlas6"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.10-atlas7") && appJs.includes("2.6.10-atlas7"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -847,4 +847,83 @@ test("Instant-load session cache, IndexedDB fallback, perf-tier sync, SWR chip, 
   assert.ok(atlasJs.includes("const overviewTask = host.apiGet(\"/atlas/overview\")"), "boot() 应并行发起 overview 请求，消除首屏串行瀑布");
   assert.ok(atlasJs.includes("host.openMicroscopeWithContext") && atlasJs.includes("MemoryMicroscopeHandoff") && atlasJs.includes("focus_memory_id"), "Atlas -> Microscope 跳转应遵循协同上下文契约并保留独立回退");
   assert.ok(appJs.includes("openMicroscopeWithContext"), "app.js host bridge 应透传 openMicroscopeWithContext");
+});
+
+test("Bottom HUD enforces strict 36px single-row baseline symmetry, tabular numbers, pure-Chinese cluster labels, and zero-orphan +N grid popover", () => {
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  const html = atlasView.render();
+
+  // 1. Consistent thousands-grouped formatting everywhere
+  assert.equal(atlasView.formatAtlasNumber(12345), "12,345");
+  assert.equal(atlasView.formatAtlasNumber(4567), "4,567");
+  assert.equal(atlasView.formatAtlasNumber(9800), "9,800");
+  assert.equal(atlasView.formatAtlasNumber(0), "0");
+
+  // 2. Pure-Chinese cluster label normalization (even for cached v3 / IndexedDB snapshots)
+  assert.equal(atlasView.formatAtlasClusterLabel("food · 加餐"), "美食 · 加餐");
+  assert.equal(atlasView.formatAtlasClusterLabel("food · 美食"), "美食");
+  assert.equal(atlasView.formatAtlasClusterLabel("work · schedule"), "工作 · 日程");
+  assert.equal(atlasView.formatAtlasClusterLabel("anime · 番剧"), "动漫 · 番剧");
+  assert.equal(atlasView.formatAtlasClusterLabel("boundary · trust"), "边界 · 信任");
+  assert.equal(atlasView.formatAtlasClusterLabel("chat · 闲聊"), "闲聊");
+
+  // 3. Adaptive single-row legend fitter: ZERO 5+1 orphan wrap on any viewport width
+  const clusters18 = Array.from({ length: 18 }, (_, i) => ({
+    key: String(i),
+    label: ["美食 · 加餐", "日常 · 陪伴", "游戏 · 联机", "旅行 · 攻略", "音乐 · 歌单", "轻松 · 氛围"][i % 6] + (i >= 6 ? String(i) : ""),
+    cnt: 3500 - i * 160,
+    cntText: atlasView.formatAtlasNumber(3500 - i * 160),
+    color: "rgb(120, 180, 220)",
+  }));
+
+  for (const availW of [760, 540, 320, 180]) {
+    const fit = atlasView.fitSingleRowLegendItems(clusters18, availW, { moreBtnWidth: 58, gap: 2 });
+    assert.equal(fit.visible.length + fit.overflowCount, 18, `宽度 ${availW}px 时可见项+溢出数应守恒为 18`);
+    assert.ok(fit.overflowCount > 0, `18 个星团在 ${availW}px 单行内应优雅折叠至 +N 浮层而非换行`);
+  }
+
+  // Active isolated cluster inside overflow is surfaced cleanly or flagged on +N trigger
+  const isoFit = atlasView.fitSingleRowLegendItems(clusters18, 540, { isolatedKey: "15", moreBtnWidth: 58, gap: 2 });
+  assert.ok(
+    isoFit.visible.some((it) => it.key === "15") || isoFit.isolatedInOverflow,
+    "处于溢出区的已选星团必须被提前置顶展示或在 +N 按钮上高亮标识"
+  );
+
+  // Small 3-item scope legend fits on one row without redundant +N trigger
+  const scopes3 = [
+    { key: "private", label: "私聊", cnt: 6400, cntText: "6,400", color: "rgb(100,150,240)" },
+    { key: "group", label: "群聊", cnt: 3200, cntText: "3,200", color: "rgb(120,200,140)" },
+    { key: "personal", label: "角色个人", cnt: 675, cntText: "675", color: "rgb(220,160,120)" },
+  ];
+  const smallFit = atlasView.fitSingleRowLegendItems(scopes3, 520, { moreBtnWidth: 58, gap: 2 });
+  assert.equal(smallFit.visible.length, 3);
+  assert.equal(smallFit.overflowCount, 0, "少量分类在单行放得下时不得冗余显示 +N 按钮");
+
+  // 4. Unified 36px bottom HUD markup & CSS symmetry invariants
+  assert.ok(
+    html.includes('id="atlasTelemetryBar"') &&
+      html.includes('id="atlasStatPopover"') &&
+      html.includes('id="atlasLegendMoreBtn"') &&
+      html.includes('id="atlasLegendPopover"') &&
+      html.includes('id="atlasDockBar"'),
+    "底栏应提供统一 36px 遥测+图例条、向上展开的统计详情卡、+N 全部星团浮层与右坞"
+  );
+
+  const desktopCss = atlasCss.slice(0, atlasCss.indexOf("@media (max-width: 768px)"));
+  const bottomRowRule = desktopCss.match(/\.atlas-bottom-row\s*\{([^}]*)\}/);
+  assert.ok(bottomRowRule, "缺少 .atlas-bottom-row 样式定义");
+  assert.ok(bottomRowRule[1].includes("flex-wrap: nowrap"), ".atlas-bottom-row 桌面端必须严格单行 flex-wrap: nowrap");
+  assert.ok(bottomRowRule[1].includes("align-items: flex-end"), ".atlas-bottom-row 必须严格底部齐平 align-items: flex-end");
+
+  const telBarRule = desktopCss.match(/\.atlas-telemetry-bar\s*\{([^}]*)\}/);
+  const dockBarRule = desktopCss.match(/\.atlas-dock-bar\s*\{([^}]*)\}/);
+  assert.ok(telBarRule && telBarRule[1].includes("height: 36px"), "左遥测+图例合并条高度必须锁定 36px");
+  assert.ok(dockBarRule && dockBarRule[1].includes("height: 36px"), "右控制坞高度必须锁定 36px，与左侧严格等高");
+
+  const legendRule = desktopCss.match(/\.atlas-legend\s*\{([^}]*)\}/);
+  assert.ok(legendRule && legendRule[1].includes("flex-wrap: nowrap"), ".atlas-legend 必须声明 flex-wrap: nowrap 彻底杜绝 5+1 孤立换行");
+  assert.ok(desktopCss.includes(".atlas-legend-count") && /font-variant-numeric:\s*tabular-nums/.test(desktopCss), "所有计数必须启用 tabular-nums 等宽数字对齐");
+  assert.ok(desktopCss.includes(".atlas-legend-grid.is-cols-3") && desktopCss.includes(".atlas-legend-grid.is-cols-2"), "+N 向上浮层应提供均衡 2/3 列网格");
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss), "底栏重构后 atlas.css 仍须保持零硬编码 hex");
+  assert.ok(!atlasCss.includes("backdrop-filter:"), "底栏重构后 atlas.css 仍须保持零 backdrop-filter");
 });

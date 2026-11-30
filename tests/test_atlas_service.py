@@ -883,6 +883,70 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(16, fresh["count"])
         self.assertFalse(fresh["is_stale"])
 
+    async def test_english_cluster_tokens_translated_to_pure_chinese_and_v3_cache_humanized(self) -> None:
+        """English category tags like food/work/game/travel must translate to pure Chinese cleanly."""
+        self.assertEqual(3, atlas_service.ATLAS_SCHEMA_VERSION)
+        self.assertEqual("美食 · 加餐", atlas_service._humanize_cluster_label("food · 加餐"))
+        self.assertEqual("美食", atlas_service._humanize_cluster_label("food · 美食"))
+        self.assertEqual("工作 · 日程", atlas_service._humanize_cluster_label("work · schedule"))
+        self.assertEqual("动漫 · 番剧", atlas_service._humanize_cluster_label("anime · 番剧"))
+        self.assertEqual("边界 · 信任", atlas_service._humanize_cluster_label("boundary · trust"))
+
+        # Seed 3 distinct clusters carrying common English category tags alongside Chinese terms
+        bases = [
+            ([1.0 if i < 10 else 0.02 for i in range(32)], ["food", "加餐"], "宵夜加餐推荐手抓饼"),
+            ([1.0 if 10 <= i < 21 else 0.02 for i in range(32)], ["work", "加班"], "周会复盘与加班安排"),
+            ([1.0 if i >= 21 else 0.02 for i in range(32)], ["travel", "京都"], "秋季京都旅行攻略计划"),
+        ]
+        with self.store._lock, self.store._conn:
+            for c_idx, (base_v, tags, snippet) in enumerate(bases):
+                for j in range(6):
+                    mid = f"mem_en_zh_{c_idx}_{j}"
+                    vec = [v + 0.02 * math.sin((j + 1) * (k + 1)) for k, v in enumerate(base_v)]
+                    rec = self._make_record(mid, content=f"{snippet} 第{j}条", tags=tags)
+                    self.store._insert_memory_sync(rec, _commit=False)
+                    self.store._conn.execute(
+                        "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (mid, "test_embed", memory_embedding_text_hash(rec), 32, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                    )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        vs = await atlas.get_vector_space(force_rebuild=True)
+        labels = [str(c["label"]) for c in vs["clusters"]]
+        joined = " ".join(labels)
+        for bad in ("food", "work", "travel"):
+            self.assertNotIn(bad, joined.lower(), f"raw English category token leaked: {labels}")
+        self.assertTrue(
+            any(k in joined for k in ("美食", "加餐")),
+            f"expected Chinese food/snack cluster label, got: {labels}",
+        )
+        self.assertTrue(
+            any(k in joined for k in ("工作", "加班")),
+            f"expected Chinese work cluster label, got: {labels}",
+        )
+        self.assertTrue(
+            any(k in joined for k in ("旅行", "京都")),
+            f"expected Chinese travel cluster label, got: {labels}",
+        )
+
+        # Simulate pre-existing schema_version=3 sidecar cache containing legacy "food · 加餐"
+        policy = atlas.tier_policy()
+        cache_key = AtlasService._vector_cache_key(
+            scope="", bot_id="", provider_id="", include_archived=False, max_stars=policy.max_stars
+        )
+        legacy_payload = dict(vs)
+        legacy_payload["clusters"] = [
+            dict(vs["clusters"][0], label="food · 加餐"),
+            *vs["clusters"][1:],
+        ]
+        atlas._sidecar.put_vector(cache_key, int(vs["revision"]), str(vs.get("provider_id") or ""), legacy_payload, b"")
+
+        warm = AtlasService(self.store, cache_path=self.cache_path)
+        warm_vs = await warm.get_vector_space(allow_stale=True)
+        self.assertTrue(warm_vs["cache_hit"], "existing v3 cache must stay warm without forced rebuild")
+        self.assertEqual("美食 · 加餐", warm_vs["clusters"][0]["label"])
+
 
 if __name__ == "__main__":
     unittest.main()
