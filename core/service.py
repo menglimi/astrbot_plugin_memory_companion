@@ -752,6 +752,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.intent_builder = RetrievalIntentBuilder()
         self._query_vector_cache: dict[Any, tuple[float, list[float]]] = {}
         self._last_blocked_index: dict[str, list[dict[str, str]]] = {}
+        self._last_stage_timings_ms: dict[str, float] = {}
+        self._last_intent_profile: dict[str, Any] = {}
         self._rerank_circuit_breaker = RerankCircuitBreaker()
         self._hook_persistence_tasks: set[asyncio.Task[Any]] = set()
         self.classifier = MemoryClassifier(
@@ -5109,6 +5111,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """Clear in-memory retrieval result cache after admin memory remediation."""
         self._retrieval_result_cache.clear()
         self._last_blocked_index = {}
+        self._last_stage_timings_ms = {}
+        self._last_intent_profile = {}
 
     async def _mark_injected_memories(self, memory_ids: list[str]) -> None:
         """Reinforce only records that were present in the final request context."""
@@ -5201,12 +5205,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._last_retrieval_path_info = dict(cached.get("path_info") or {})
             self._last_retrieval_path_info["cache"] = "hit"
             self._last_blocked_index = deepcopy(cached.get("blocked_index") or {})
+            self._last_stage_timings_ms = dict(self._last_retrieval_path_info.get("stage_timings_ms") or {})
+            self._last_intent_profile = dict(self._last_retrieval_path_info.get("intent_profile") or {})
             return results, blocked
         engine = await self._retrieval_engine(ctx, admin_read_all=admin_read_all)
         results, blocked = await engine.search_with_diagnostics(query, ctx, top_k, time_intent=time_intent)
         self._last_retrieval_path_info = dict(engine.last_path_info or {})
         self._last_retrieval_path_info["cache"] = "miss"
         self._last_blocked_index = deepcopy(getattr(engine, "last_blocked_index", None) or {})
+        self._last_stage_timings_ms = dict(getattr(engine, "last_stage_timings_ms", None) or {})
+        self._last_intent_profile = dict(getattr(engine, "last_intent_profile", None) or {})
         self._set_retrieval_cache(
             cache_key,
             {
@@ -5283,6 +5291,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 slot: len(items) for slot, items in slot_map.items()
             }
             self._last_blocked_index = deepcopy(cached.get("blocked_index") or {})
+            self._last_stage_timings_ms = dict(self._last_retrieval_path_info.get("stage_timings_ms") or {})
+            self._last_intent_profile = dict(self._last_retrieval_path_info.get("intent_profile") or {})
             return results, blocked, slot_map
         engine = await self._retrieval_engine(ctx, admin_read_all=admin_read_all)
         if not self.config.bool("context_orchestration.enabled", True):
@@ -5290,6 +5300,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._last_retrieval_path_info = dict(engine.last_path_info or {})
             self._last_retrieval_path_info["cache"] = "miss"
             self._last_blocked_index = deepcopy(getattr(engine, "last_blocked_index", None) or {})
+            self._last_stage_timings_ms = dict(getattr(engine, "last_stage_timings_ms", None) or {})
+            self._last_intent_profile = dict(getattr(engine, "last_intent_profile", None) or {})
             slot_map = {"stable_memory": results}
             self._last_retrieval_path_info.update({
                 "slot_counts": {slot: len(items) for slot, items in slot_map.items()},
@@ -5318,6 +5330,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._last_retrieval_path_info = dict(engine.last_path_info or {})
         self._last_retrieval_path_info["cache"] = "miss"
         self._last_blocked_index = deepcopy(getattr(engine, "last_blocked_index", None) or {})
+        self._last_stage_timings_ms = dict(getattr(engine, "last_stage_timings_ms", None) or {})
+        self._last_intent_profile = dict(getattr(engine, "last_intent_profile", None) or {})
         actual_capped_slots = set(capped_slots)
         actual_capped_slots.update(
             clean_text(item.get("slot"), 60)

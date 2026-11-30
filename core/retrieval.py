@@ -30,6 +30,14 @@ from .models import (
     memory_embedding_text_hash,
 )
 from .profile_quality import PROFILE_MEMORY_TYPES, profile_quality_decision
+from .recall_trace import (
+    QueryIntentProfile,
+    apply_rerank_to_breakdown,
+    build_score_breakdown,
+    build_stage_timings,
+    compute_channel_agreement_bonus,
+    detect_query_intent,
+)
 from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
 
 from .store import MemoryStore
@@ -318,6 +326,9 @@ class RetrievalEngine:
         self.bm25_b = max(0.0, min(1.0, float(bm25_b if bm25_b is not None else 0.75)))
         self._rank_path_info: dict[str, Any] = {}
         self.last_blocked_index: dict[str, list[dict[str, str]]] = {}
+        self._stage_timings_raw: dict[str, float] = {}
+        self.last_stage_timings_ms: dict[str, float] = {}
+        self.last_intent_profile: dict[str, Any] = {}
         # haystack 缓存：同一 (memory.id, updated_at) 在一次召回内会被
         # _term_document_stats/_score/MMR features 多次重建，按键复用可省去
         # 重复的字段拼接与 lower()。以锁保护以便在线程池中安全访问。
@@ -550,9 +561,13 @@ class RetrievalEngine:
         *,
         time_intent: TimeIntent | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
+        total_started = time.perf_counter()
         self.start_latency_budget()
         results, blocked = await self._rank_candidates(query, ctx, time_intent=time_intent)
+        rerank_started = time.perf_counter()
         results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
+        budget_started = time.perf_counter()
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
         # 默认 0.0 关闭，行为与历史版本完全一致；MMR 多样化仍然保留。
         if self.dedupe_content_ratio > 0:
@@ -567,6 +582,12 @@ class RetrievalEngine:
         selected, source_blocked = self._collapse_redundant_source_results(selected)
         blocked.extend(source_blocked)
         self._append_blocked_index_items(source_blocked, default_stage="scoring")
+        budget_ms = (time.perf_counter() - budget_started) * 1000.0
+        self._finalize_stage_timings(
+            rerank_ms=rerank_ms,
+            budget_ms=budget_ms,
+            total_ms=(time.perf_counter() - total_started) * 1000.0,
+        )
         return selected, blocked
 
     async def search_by_slots(
@@ -579,10 +600,14 @@ class RetrievalEngine:
         time_intent: TimeIntent | None = None,
         capped_slots: set[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
+        total_started = time.perf_counter()
         self.start_latency_budget()
         ranked, blocked = await self._rank_candidates(query, ctx, time_intent=time_intent)
         total = max(1, int(total_limit or 1))
+        rerank_started = time.perf_counter()
         ranked = await self._maybe_rerank_results(query, ranked, total)
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
+        budget_started = time.perf_counter()
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
         allow_profile_fallback = self._query_allows_profile_fallback(query)
         block_profile_retrieval = self._query_blocks_profile_retrieval(query)
@@ -740,7 +765,36 @@ class RetrievalEngine:
                     })
                 omitted += 1
         blocked = slot_capped + blocked
+        budget_ms = (time.perf_counter() - budget_started) * 1000.0
+        self._finalize_stage_timings(
+            rerank_ms=rerank_ms,
+            budget_ms=budget_ms,
+            total_ms=(time.perf_counter() - total_started) * 1000.0,
+        )
         return selected, blocked, {slot: items for slot, items in slot_map.items() if items}
+
+    def _finalize_stage_timings(
+        self,
+        *,
+        rerank_ms: float,
+        budget_ms: float,
+        total_ms: float,
+    ) -> None:
+        raw = self._stage_timings_raw if isinstance(self._stage_timings_raw, dict) else {}
+        timings = build_stage_timings(
+            prefilter_ms=raw.get("prefilter_ms", 0.0),
+            fts_ms=raw.get("fts_ms", 0.0),
+            vector_ms=raw.get("vector_ms", 0.0),
+            graph_ms=raw.get("graph_ms", 0.0),
+            rerank_ms=rerank_ms,
+            budget_ms=budget_ms,
+            total_ms=total_ms,
+        )
+        self.last_stage_timings_ms = timings
+        if isinstance(self.last_path_info, dict):
+            self.last_path_info["stage_timings_ms"] = dict(timings)
+            if self.last_intent_profile:
+                self.last_path_info["intent_profile"] = dict(self.last_intent_profile)
 
     def _record_blocked_index_entry(
         self,
@@ -1352,7 +1406,7 @@ class RetrievalEngine:
         # rerank score on top counted semantic relevance twice. Equal weights
         # let the model reorder weak lexical leaders while anchored matches are
         # still protected by the anchor floor.
-        combined_rows: list[tuple[float, int, SearchResult, float]] = []
+        combined_rows: list[tuple[float, int, SearchResult, float, float]] = []
         for rank_index, item, score in scored:
             if max_score > min_score:
                 rerank_norm = (score - min_score) / (max_score - min_score)
@@ -1362,16 +1416,23 @@ class RetrievalEngine:
                 local_norm = (item.score - local_min) / (local_max - local_min)
             else:
                 local_norm = 0.5
-            combined = (0.5 * local_norm) + (0.5 * max(0.0, min(1.0, rerank_norm)))
-            combined_rows.append((combined, rank_index, item, score))
+            rerank_part = 0.5 * max(0.0, min(1.0, rerank_norm))
+            combined = (0.5 * local_norm) + rerank_part
+            combined_rows.append((combined, rank_index, item, score, rerank_part))
         combined_rows.sort(key=lambda row: (-row[0], row[1]))
         return [
             SearchResult(
                 memory=item.memory,
                 score=combined,
                 reason=f"{item.reason};retrieval_path=rerank;rerank_score={raw_score:.4g};combined={combined:.4g}",
+                score_breakdown=apply_rerank_to_breakdown(
+                    item.score_breakdown,
+                    rerank_contribution=rerank_part,
+                    rerank_raw=raw_score,
+                    final_score=combined,
+                ),
             )
-            for combined, _rank_index, item, raw_score in combined_rows
+            for combined, _rank_index, item, raw_score, rerank_part in combined_rows
         ]
 
     def _extract_rerank_items(self, rerank_resp: Any) -> list[Any]:
@@ -1812,7 +1873,9 @@ class RetrievalEngine:
         query = clean_text(query, 1000)
         terms = self._terms(query)
         graph_terms = []
+        graph_ms = 0.0
         if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
+            graph_started = time.perf_counter()
             graph_labels = await self.store.related_knowledge_terms(
                 terms,
                 scope=ctx.scope,
@@ -1825,6 +1888,7 @@ class RetrievalEngine:
                 seed_terms=terms,
                 limit=self.knowledge_graph_expansion_limit,
             )
+            graph_ms = (time.perf_counter() - graph_started) * 1000.0
         expanded_terms = self._merge_terms(terms, graph_terms)
         include_pending = not self.policy.hide_pending_review
         keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
@@ -1840,9 +1904,12 @@ class RetrievalEngine:
         if time_intent is not None and time_intent.active:
             time_window_spec = (time_intent.start_at, time_intent.end_at, 1600)
         bundle_error_type = ""
+        fts_ms = 0.0
+        vector_ms = 0.0
 
         async def load_candidate_bundle() -> dict[str, Any] | None:
-            nonlocal bundle_error_type
+            nonlocal bundle_error_type, fts_ms
+            fts_started = time.perf_counter()
             try:
                 return await self.store.list_retrieval_candidate_bundle(
                     materialize_limit=self.DEFAULT_MATERIALIZE_LIMIT,
@@ -1866,6 +1933,23 @@ class RetrievalEngine:
             except Exception as error:
                 bundle_error_type = type(error).__name__
                 return None
+            finally:
+                fts_ms = (time.perf_counter() - fts_started) * 1000.0
+
+        async def load_vector_candidates():
+            nonlocal vector_ms
+            vec_started = time.perf_counter()
+            try:
+                return await self._embedding_candidate_memories(
+                    query,
+                    ctx,
+                    include_pending=include_pending,
+                    time_intent=time_intent,
+                    acl_state=acl_state,
+                    acl_revision=acl_revision_before,
+                )
+            finally:
+                vector_ms = (time.perf_counter() - vec_started) * 1000.0
 
         acl_revision_before: str | None = None
         if self.policy.enable_acl_rules:
@@ -1884,14 +1968,7 @@ class RetrievalEngine:
         # Keep its one bounded attempt and fall back only the failed source.
         bundle, vector_result = await asyncio.gather(
             load_candidate_bundle(),
-            self._embedding_candidate_memories(
-                query,
-                ctx,
-                include_pending=include_pending,
-                time_intent=time_intent,
-                acl_state=acl_state,
-                acl_revision=acl_revision_before,
-            ),
+            load_vector_candidates(),
         )
         if bundle is not None:
             bundle_timing = bundle.pop("_timing", None) or {}
@@ -1902,6 +1979,7 @@ class RetrievalEngine:
             time_window_candidates = bundle["time_window_candidates"]
             use_keyword_fallback = bool(bundle["keyword_fallback_used"])
         else:
+            fallback_fts_started = time.perf_counter()
             bundle_timing = None
             time_window_task = None
             if time_window_spec is not None:
@@ -1948,7 +2026,10 @@ class RetrievalEngine:
                 if use_keyword_fallback
                 else []
             )
+            fts_ms += (time.perf_counter() - fallback_fts_started) * 1000.0
         vector_candidates, vector_scores, embedding_info = vector_result
+        if not self.embedding_enabled:
+            vector_ms = 0.0
         self._rank_path_info = embedding_info
         self._rank_path_info["candidate_load_ms"] = int((time.perf_counter() - load_started) * 1000)
         self._rank_path_info["candidate_bundle"] = bundle is not None
@@ -2023,6 +2104,12 @@ class RetrievalEngine:
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
         self._rank_path_info["ranking_offloaded"] = True
+        self._stage_timings_raw = {
+            "prefilter_ms": float(ranking_info.get("prefilter_ms", 0.0) or 0.0),
+            "fts_ms": float(fts_ms),
+            "vector_ms": float(vector_ms),
+            "graph_ms": float(graph_ms),
+        }
         return results, blocked
 
     async def _emotion_retrieval_mood(self, ctx: SessionContext) -> dict[str, object] | None:
@@ -2088,6 +2175,7 @@ class RetrievalEngine:
             ("priority", ranked_candidates),
         )
         reciprocal_rank_scores = self._reciprocal_rank_scores(route_lists)
+        prefilter_started = time.perf_counter()
         candidates, candidate_sources = self._merge_candidate_memories(
             ranked_candidates,
             current_window_candidates,
@@ -2161,10 +2249,22 @@ class RetrievalEngine:
                     reason=key,
                     stage=self._prefilter_rule_stage(key),
                 )
+        prefilter_ms = (time.perf_counter() - prefilter_started) * 1000.0
         profile = self._query_profile(query, expanded_terms)
+        intent_profile = detect_query_intent(
+            query,
+            time_intent_active=bool(time_intent is not None and time_intent.active),
+            temporal_aggregate=bool(profile.get("temporal_aggregate")),
+            contextual_recall=bool(profile.get("contextual_recall")),
+        )
+        profile = dict(profile)
+        profile["intent_profile"] = intent_profile
+        self.last_intent_profile = intent_profile.as_dict()
+        graph_term_set = frozenset(
+            clean_text(term, 80).lower() for term in (graph_terms or ()) if clean_text(term, 80)
+        )
         if emotion_mood:
             # 情绪只影响排序权重，不改变候选集与可见性判定。
-            profile = dict(profile)
             profile["emotion_mood"] = emotion_mood
         # IDF must describe query-aware routes, not the unrelated priority scan.
         query_aware_ids = {
@@ -2237,6 +2337,7 @@ class RetrievalEngine:
                 subject_strength = float(
                     person_strengths.get(clean_text(getattr(subject, "id", ""), 120), 0.0)
                 )
+            breakdown: dict[str, Any] = {}
             score, reason = self._score(
                 memory,
                 expanded_terms,
@@ -2249,6 +2350,8 @@ class RetrievalEngine:
                 person_strength=subject_strength,
                 average_doc_len=average_doc_len,
                 lifecycle=lifecycle,
+                graph_terms=graph_term_set,
+                out_breakdown=breakdown,
             )
             if score <= 0:
                 rule_code = self._blocked_rule_code(reason)
@@ -2289,6 +2392,7 @@ class RetrievalEngine:
                     memory=memory,
                     score=score,
                     reason=f"{visibility_reason};{source_reason};{reason}{graph_reason}",
+                    score_breakdown=breakdown or None,
                 )
             )
         results.sort(key=lambda item: item.score, reverse=True)
@@ -2298,6 +2402,7 @@ class RetrievalEngine:
             "searchable_count": len(searchable),
             "prefiltered_count": sum(prefiltered.values()),
             "time_filtered_count": time_filtered,
+            "prefilter_ms": round(prefilter_ms, 2),
         }
 
     async def _embedding_candidate_memories(
@@ -4117,6 +4222,8 @@ class RetrievalEngine:
         person_strength: float = 0.0,
         average_doc_len: float = 0.0,
         lifecycle: LifecycleScore | None = None,
+        graph_terms: frozenset[str] = frozenset(),
+        out_breakdown: dict[str, Any] | None = None,
     ) -> tuple[float, str]:
         haystack = self._haystack(memory)
         compact_haystack = "".join(haystack.split())
@@ -4200,6 +4307,42 @@ class RetrievalEngine:
             else:
                 normalized_vector = vector_score
             vector_bonus = self.embedding_weight * max(0.0, min(1.0, normalized_vector))
+        graph_hits = 0
+        if graph_terms:
+            for g_term in graph_terms:
+                if g_term and self._term_frequency(haystack, g_term) > 0:
+                    graph_hits += 1
+        graph_bonus = min(0.28, graph_hits * 0.11) if graph_hits > 0 else 0.0
+        matched_channels: set[str] = set()
+        if term_hits > 0 or exact_hit or profile_hit:
+            matched_channels.add("bm25")
+        if vector_relevant:
+            matched_channels.add("vector")
+        if graph_hits > 0:
+            matched_channels.add("graph")
+        if "time" in route_families:
+            matched_channels.add("time")
+        agreement_bonus = max(route_bonus, compute_channel_agreement_bonus(matched_channels))
+        raw_intent = profile.get("intent_profile")
+        if isinstance(raw_intent, QueryIntentProfile):
+            intent_profile = raw_intent
+        else:
+            intent_profile = detect_query_intent(
+                str(profile.get("query_text") or ""),
+                temporal_aggregate=bool(profile.get("temporal_aggregate")),
+                contextual_recall=bool(profile.get("contextual_recall")),
+            )
+        weights = intent_profile.weights
+        weighted_lexical = lexical * weights.bm25
+        weighted_vector = vector_bonus * weights.vector
+        weighted_graph = graph_bonus * weights.graph
+        weighted_age = age_bonus * weights.time
+        intent_boost = (
+            (weighted_lexical - lexical)
+            + (weighted_vector - vector_bonus)
+            + (weighted_graph - graph_bonus)
+            + (weighted_age - age_bonus)
+        )
         rrf_bonus = min(0.55, max(0.0, float(reciprocal_rank_score)) * 12.0)
         # 人的分量进打分（H1）：同一个人的事，她记得更牢的人更容易被想起。
         # 权重压到 0.32，避免「重要的人」把所有无关旧事都顶上来。
@@ -4213,7 +4356,23 @@ class RetrievalEngine:
         # the historical weight; weak single-channel candidates are damped.
         strong_query_evidence = exact_hit or profile_hit or (vector_relevant and term_hits >= min_hits)
         importance_weight = 0.55 if strong_query_evidence else 0.28
-        score = lexical + scope_bonus + memory.importance * importance_weight + memory.confidence * 0.25 + age_bonus + vector_bonus + persona_bonus + dynamics_bonus + route_bonus + rrf_bonus + person_bonus
+        base_prior = (
+            scope_bonus
+            + memory.importance * importance_weight
+            + memory.confidence * 0.25
+            + persona_bonus
+            + dynamics_bonus
+            + rrf_bonus
+            + person_bonus
+        )
+        pre_score = (
+            weighted_lexical
+            + weighted_vector
+            + weighted_graph
+            + weighted_age
+            + agreement_bonus
+            + base_prior
+        )
         # R2：删掉 "if not terms: importance * 0.8" 的兜底分支。无词查询只剩
         # 向量/多路召回证据才可能走到这里，importance 只按弱证据权重 0.28 计。
         lifecycle = (
@@ -4225,7 +4384,7 @@ class RetrievalEngine:
                 admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
             )
         )
-        score = apply_lifecycle_score(score, lifecycle)
+        score = apply_lifecycle_score(pre_score, lifecycle)
         source_weight, source_surface = self._source_surface_weight(memory)
         if source_weight < 1.0:
             score = score * source_weight
@@ -4235,15 +4394,34 @@ class RetrievalEngine:
         # relax：proactive_message（主动消息原文）类记忆评分降权（默认 1.0 不降权，行为与历史版本一致）。
         if self.proactive_message_score_penalty < 1.0 and clean_text(memory.memory_type, 120).lower() == "proactive_message":
             score = score * self.proactive_message_score_penalty
+        if out_breakdown is not None:
+            net_scale = (score / pre_score) if pre_score > 0.0 else 0.0
+            out_breakdown.clear()
+            out_breakdown.update(
+                build_score_breakdown(
+                    bm25=weighted_lexical * net_scale,
+                    vector=weighted_vector * net_scale,
+                    graph=weighted_graph * net_scale,
+                    rerank=0.0,
+                    time_decay=weighted_age * net_scale,
+                    agreement_bonus=agreement_bonus * net_scale,
+                    intent_boost=intent_boost * net_scale,
+                    base_prior=base_prior * net_scale,
+                    final_score=score,
+                    channels=matched_channels,
+                    intent=intent_profile.kind,
+                    decay_factor=lifecycle.decay_factor,
+                )
+            )
         return score, (
             f"hits={term_hits};exact={int(exact_hit)};profile={int(profile_hit)};bm25={bm25:.2f};"
-            f"vector={vector_score:.3f};importance={memory.importance:.2f};"
+            f"vector={vector_score:.3f};graph={graph_bonus:.2f};importance={memory.importance:.2f};"
             f"rrf={reciprocal_rank_score:.4f};persona={persona_bonus:.2f};"
             f"dynamics={dynamics_bonus:.2f};recency={age_bonus:.2f};"
             f"decay={lifecycle.decay_factor:.3f};salience={lifecycle.salience:.2f};"
             f"reinforcement={lifecycle.reinforcement:.2f};{lifecycle.reason}"
-            f"routes={'+'.join(sorted(route_families)) or '-'};route_bonus={route_bonus:.2f};"
-            f"person={person_bonus:.2f}"
+            f"routes={'+'.join(sorted(route_families)) or '-'};route_bonus={agreement_bonus:.2f};"
+            f"intent={intent_profile.kind};person={person_bonus:.2f}"
             f"{source_reason}"
         )
 

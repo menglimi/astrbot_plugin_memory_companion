@@ -615,6 +615,7 @@ class SearchResult:
     memory: MemoryRecord
     score: float
     reason: str = ""
+    score_breakdown: dict[str, Any] | None = None
 
 
 def memory_embedding_text(record: MemoryRecord, *, max_chars: int = 1200) -> str:

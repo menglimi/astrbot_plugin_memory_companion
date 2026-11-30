@@ -2648,16 +2648,36 @@ class PluginPageApi:
             if focus_memory_id
             else None
         )
+        path_info = getattr(self.plugin.service, "_last_retrieval_path_info", None)
+        path_info_dict = path_info if isinstance(path_info, dict) else {}
+        raw_timings = (
+            path_info_dict.get("stage_timings_ms")
+            or getattr(self.plugin.service, "_last_stage_timings_ms", None)
+            or {}
+        )
+        stage_timings_ms = dict(raw_timings) if isinstance(raw_timings, dict) else {}
+        raw_intent = (
+            path_info_dict.get("intent_profile")
+            or getattr(self.plugin.service, "_last_intent_profile", None)
+            or {}
+        )
+        intent_profile = dict(raw_intent) if isinstance(raw_intent, dict) else {}
+
+        def _serialize_hit(item: Any) -> dict[str, Any]:
+            row = serialize_memory(item.memory, item.score, item.reason)
+            breakdown = getattr(item, "score_breakdown", None)
+            if isinstance(breakdown, dict) and breakdown:
+                row["score_breakdown"] = dict(breakdown)
+            return row
+
         response_payload: dict[str, Any] = {
             "search_id": search_id,
-            "results": [
-                serialize_memory(item.memory, item.score, item.reason)
-                for item in results
-            ],
+            "results": [_serialize_hit(item) for item in results],
             "blocked": enriched_blocked,
             "blocked_index_counts": {
                 code: len(entries) for code, entries in blocked_index.items() if entries
             },
+            "stage_timings_ms": stage_timings_ms,
             "retrieval": {
                 "top_k": top_k,
                 "orchestration_enabled": orchestration_enabled,
@@ -2668,6 +2688,9 @@ class PluginPageApi:
                 },
                 "slot_limits": slot_limits if orchestration_enabled else {},
                 "capped_slots": sorted(capped_slots) if orchestration_enabled else [],
+                "stage_timings_ms": stage_timings_ms,
+                "intent_profile": intent_profile,
+                "cache": clean_text(path_info_dict.get("cache"), 24),
             },
             "search_context": {
                 "mode": "all" if admin_read_all else "session",

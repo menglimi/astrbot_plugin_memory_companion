@@ -3092,6 +3092,187 @@ const MICRO_REM_CATEGORY_LABELS = {
   ranking: { label: "评分/预算", tone: "fact" },
 };
 
+const MICRO_WATERFALL_STAGES = [
+  { key: "prefilter_ms", label: "前置筛选", cls: "is-prefilter" },
+  { key: "fts_ms", label: "全文检索", cls: "is-fts" },
+  { key: "vector_ms", label: "向量检索", cls: "is-vector" },
+  { key: "graph_ms", label: "图谱扩展", cls: "is-graph" },
+  { key: "rerank_ms", label: "模型重排", cls: "is-rerank" },
+  { key: "budget_ms", label: "槽位编排", cls: "is-budget" },
+];
+
+const MICRO_SCORE_CHANNELS = [
+  { key: "bm25", label: "词面 BM25", cls: "is-bm25" },
+  { key: "vector", label: "向量语义", cls: "is-vector" },
+  { key: "graph", label: "图谱关联", cls: "is-graph" },
+  { key: "rerank", label: "重排", cls: "is-rerank" },
+  { key: "time_decay", label: "时效", cls: "is-time" },
+  { key: "agreement_bonus", label: "多路协同", cls: "is-agree" },
+  { key: "base_prior", label: "基础先验", cls: "is-prior" },
+];
+
+function fmtMicroMs(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "0 ms";
+  if (n === 0) return "0 ms";
+  if (n < 1) return n.toFixed(2) + " ms";
+  if (n < 100) return n.toFixed(1) + " ms";
+  return Math.round(n) + " ms";
+}
+
+function renderMicroScoreBreakdownHtml(memory) {
+  const sb = memory && typeof memory === "object" && memory.score_breakdown && typeof memory.score_breakdown === "object"
+    ? memory.score_breakdown
+    : null;
+  if (!sb) return "";
+
+  const segments = MICRO_SCORE_CHANNELS
+    .map((spec) => ({
+      key: spec.key,
+      label: spec.label,
+      cls: spec.cls,
+      val: Math.max(0, Number(sb[spec.key]) || 0),
+    }))
+    .filter((seg) => seg.val > 0.0005);
+
+  const sum = segments.reduce((acc, seg) => acc + seg.val, 0);
+  const barHtml = sum > 0
+    ? '<span class="hit-sb-bar" role="img" aria-label="' +
+        esc(segments.map((seg) => seg.label + " " + seg.val.toFixed(2)).join("，")) +
+      '">' +
+        segments
+          .map((seg) => {
+            const share = Math.max(2, (seg.val / sum) * 100);
+            return (
+              '<i class="hit-sb-seg ' + seg.cls + '" style="flex-grow:' + share.toFixed(2) +
+              '" title="' + esc(seg.label + "：" + seg.val.toFixed(3) + "（占比 " + Math.round((seg.val / sum) * 100) + "%）") + '"></i>'
+            );
+          })
+          .join("") +
+      "</span>"
+    : "";
+
+  const pills = [];
+  const addPill = (cls, text, title) => {
+    pills.push(
+      '<span class="hit-sb-pill ' + cls + '"' + (title ? ' title="' + esc(title) + '"' : "") + ">" +
+        esc(text) +
+      "</span>"
+    );
+  };
+  const bm25Val = Math.max(0, Number(sb.bm25) || 0);
+  const vecVal = Math.max(0, Number(sb.vector) || 0);
+  const graphVal = Math.max(0, Number(sb.graph) || 0);
+  const rerankVal = Math.max(0, Number(sb.rerank) || 0);
+  const timeVal = Math.max(0, Number(sb.time_decay) || 0);
+  const agreeVal = Math.max(0, Number(sb.agreement_bonus) || 0);
+  const intentBoost = Number(sb.intent_boost) || 0;
+  const decayFactor = Number(sb.decay_factor);
+
+  if (bm25Val > 0.0005) addPill("is-bm25", "词面 BM25 " + bm25Val.toFixed(2), "词面与 BM25 贡献分");
+  if (vecVal > 0.0005) addPill("is-vector", "向量语义 " + vecVal.toFixed(2), "向量语义相似度贡献分");
+  if (graphVal > 0.0005) addPill("is-graph", "图谱关联 " + graphVal.toFixed(2), "知识图谱扩展锚点命中贡献分");
+  if (rerankVal > 0.0005) addPill("is-rerank", "重排 " + rerankVal.toFixed(2), "模型重排融合贡献分");
+  if (timeVal > 0.0005 || (Number.isFinite(decayFactor) && decayFactor > 0 && decayFactor < 0.995)) {
+    const timeText = Number.isFinite(decayFactor) && decayFactor > 0
+      ? "时效 " + (timeVal > 0.0005 ? "+" + timeVal.toFixed(2) + " · " : "") + "×" + decayFactor.toFixed(2)
+      : "时效 +" + timeVal.toFixed(2);
+    addPill("is-time", timeText, "时间新鲜度加分与半衰期衰减系数");
+  }
+  if (agreeVal > 0.0005) {
+    addPill("is-agree", "多路协同 +" + agreeVal.toFixed(2), "多条独立召回通道共同命中同一记忆的共识奖励");
+  }
+  if (Math.abs(intentBoost) >= 0.005) {
+    const sign = intentBoost >= 0 ? "+" : "";
+    addPill("is-intent", "意图加权 " + sign + intentBoost.toFixed(2), "查询意图自适应通道加权净增益");
+  }
+
+  if (!barHtml && !pills.length) return "";
+  return (
+    '<span class="hit-sb-wrap">' +
+      barHtml +
+      (pills.length ? '<span class="hit-sb-pills">' + pills.join("") + "</span>" : "") +
+    "</span>"
+  );
+}
+
+function renderMicroWaterfallHtml(result) {
+  if (!result || typeof result !== "object") return "";
+  const retrieval = result.retrieval && typeof result.retrieval === "object" ? result.retrieval : {};
+  const timings =
+    (result.stage_timings_ms && typeof result.stage_timings_ms === "object" && Object.keys(result.stage_timings_ms).length
+      ? result.stage_timings_ms
+      : retrieval.stage_timings_ms && typeof retrieval.stage_timings_ms === "object"
+        ? retrieval.stage_timings_ms
+        : null);
+  if (!timings || !Object.keys(timings).length) return "";
+
+  const totalMs = Math.max(0, Number(timings.total_ms) || 0);
+  const stageRows = MICRO_WATERFALL_STAGES.map((stage) => ({
+    key: stage.key,
+    label: stage.label,
+    cls: stage.cls,
+    ms: Math.max(0, Number(timings[stage.key]) || 0),
+  }));
+  const scaleMax = Math.max(
+    totalMs,
+    stageRows.reduce((mx, row) => Math.max(mx, row.ms), 0),
+    0.1
+  );
+
+  const intent = retrieval.intent_profile && typeof retrieval.intent_profile === "object"
+    ? retrieval.intent_profile
+    : null;
+  const intentLabel = compact(intent && intent.label);
+  const intentKind = compact(intent && intent.kind);
+  const isCacheHit = compact(retrieval.cache).toLowerCase() === "hit";
+
+  const rowsHtml = stageRows
+    .map((row) => {
+      const pct = row.ms > 0 ? Math.max(2, Math.min(100, (row.ms / scaleMax) * 100)) : 0;
+      const shareText = totalMs > 0 && row.ms > 0
+        ? Math.min(100, Math.round((row.ms / totalMs) * 100)) + "%"
+        : "0%";
+      return (
+        '<div class="micro-wf-row' + (row.ms <= 0 ? " is-idle" : "") + '" data-wf-stage="' + esc(row.key) + '">' +
+          '<span class="micro-wf-label">' + esc(row.label) + "</span>" +
+          '<span class="micro-wf-track">' +
+            '<i class="micro-wf-fill ' + row.cls + '" style="width:' + pct.toFixed(1) + '%"></i>' +
+          "</span>" +
+          '<span class="micro-wf-val">' + esc(fmtMicroMs(row.ms)) + "</span>" +
+          '<span class="micro-wf-share">' + esc(shareText) + "</span>" +
+        "</div>"
+      );
+    })
+    .join("");
+
+  const weights = intent && intent.weights && typeof intent.weights === "object" ? intent.weights : null;
+  const weightNote = weights && intentKind && intentKind !== "balanced"
+    ? " · 意图权重：词面 ×" + Number(weights.bm25 || 1).toFixed(2) +
+      " / 向量 ×" + Number(weights.vector || 1).toFixed(2) +
+      " / 图谱 ×" + Number(weights.graph || 1).toFixed(2) +
+      " / 时效 ×" + Number(weights.time || 1).toFixed(2)
+    : "";
+
+  return (
+    '<details class="micro-waterfall-card" open>' +
+      '<summary class="micro-waterfall-summary">' +
+        '<span class="micro-wf-head-left">' +
+          '<strong class="micro-wf-title">检索耗时瀑布图</strong>' +
+          '<span class="micro-wf-total">总耗时 <b>' + esc(fmtMicroMs(totalMs)) + "</b></span>" +
+          (intentLabel ? badge(intentLabel, intentKind === "balanced" ? "" : "accent") : "") +
+          (isCacheHit ? badge("缓存复用", "ok") : "") +
+        "</span>" +
+        '<span class="micro-wf-cue">展开 / 收起 ▾</span>' +
+      "</summary>" +
+      '<div class="micro-wf-body">' +
+        '<div class="micro-wf-rows">' + rowsHtml + "</div>" +
+        '<div class="micro-wf-note">注：全文检索与向量检索并行执行，总耗时为串行阶段与较慢一路的合集' + esc(weightNote) + "。</div>" +
+      "</div>" +
+    "</details>"
+  );
+}
+
 function explainMicroBlockedRule(rawReason, item) {
   const obj = item && typeof item === "object" ? item : {};
   const raw = compact(rawReason || obj.reason);
@@ -4026,6 +4207,7 @@ defineView("microscope", {
               const scopeText = compact(memory.scope) === "group" ? "群聊" : compact(memory.scope) === "private" ? "私聊" : compact(memory.scope);
               const visLabel = VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-";
               const rawReason = compact(memory.reason);
+              const breakdownHtml = renderMicroScoreBreakdownHtml(memory);
               return (
                 '<button class="hit" type="button" data-memory="' + esc(memory.id) + '" data-rank="' + (index + 1) + '">' +
                   '<span class="hit-rank">' + (index + 1) + "</span>" +
@@ -4037,6 +4219,7 @@ defineView("microscope", {
                         '<span class="hit-meter"><i style="width:' + pct + '%"></i></span>' +
                       "</span>" +
                     "</span>" +
+                    breakdownHtml +
                     '<span class="hit-meta">' +
                       badge(typeLabel(memory), tone || "fact") +
                       (scopeText ? badge(scopeText, compact(memory.scope) === "group" ? "group" : "private") : "") +
@@ -4197,6 +4380,7 @@ defineView("microscope", {
 
     const focusBannerHtml = result ? renderMicroFocusBanner(result) : "";
     const remBannerHtml = renderMicroRemediationBanner();
+    const waterfallHtml = result ? renderMicroWaterfallHtml(result) : "";
 
     return (
       '<div class="micro-lab">' +
@@ -4209,6 +4393,7 @@ defineView("microscope", {
         ) +
         remBannerHtml +
         focusBannerHtml +
+        waterfallHtml +
         '<div class="micro-grid">' +
           card("命中记忆", hitSubtitle, '<div class="micro-pane-body">' + hits + "</div>", "", "micro-results-card") +
           card("过滤原因 · 被拦截诊断", blockedSubtitle, '<div class="micro-pane-body">' + blocked + "</div>", "", "micro-blocked-card") +
