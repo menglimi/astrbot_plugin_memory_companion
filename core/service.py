@@ -206,6 +206,7 @@ from .query_session import (
 from .scoped_store import ScopedStore
 from .summarizer import MemorySummarizer, SummaryFormatError
 from .summary_admission import SummaryAdmission, SummaryAdmissionMethods
+from .summary_batches import SummarySessionRevisionMismatchError
 from .summary_status import SummaryStatusMethods
 from .time_intent import TimeIntent, parse_time_intent
 from .turn_signal import analyze_turn_signal, message_terms
@@ -219,6 +220,153 @@ from .visibility import (
 USER_MEMORY_SUMMARY_VERSION = "memory.user_memory_summary.v1"
 _LARGE_DIGEST_STR_LIMIT = 512
 _LARGE_DIGEST_CACHE_MAX_ENTRIES = 64
+
+
+def _read_event_extra(event: Any, key: str) -> Any:
+    """Safely read an AstrBot event extra field without raising on custom mocks."""
+    if event is None:
+        return None
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            value = getter(key)
+            if value not in (None, ""):
+                return value
+        except TypeError:
+            try:
+                value = getter(key, None)
+                if value not in (None, ""):
+                    return value
+            except Exception:
+                pass
+        except Exception:
+            pass
+    extra = getattr(event, "extra", None)
+    if isinstance(extra, Mapping):
+        value = extra.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def extract_llm_checkpoint_id(event: Any, req: Any = None) -> str:
+    """Extract AstrBot's ``llm_checkpoint_id`` from event extras or request."""
+    for key in ("llm_checkpoint_id", "_llm_checkpoint_id"):
+        raw = _read_event_extra(event, key)
+        if raw not in (None, ""):
+            value = clean_text(raw, 160)
+            if value:
+                return value
+    for container in (event, req):
+        if container is None:
+            continue
+        raw = getattr(container, "llm_checkpoint_id", None)
+        if raw not in (None, ""):
+            value = clean_text(raw, 160)
+            if value:
+                return value
+    return ""
+
+
+def _checkpoint_id_from_content(content: Any) -> str:
+    if isinstance(content, Mapping):
+        return clean_text(content.get("id") or content.get("checkpoint_id") or "", 160)
+    if isinstance(content, str):
+        return clean_text(content, 160)
+    raw = getattr(content, "id", None) or getattr(content, "checkpoint_id", None)
+    return clean_text(raw or "", 160)
+
+
+def _is_static_begin_dialog_context_item(item: Any) -> bool:
+    """Return True when a ``req.contexts`` item is a static persona begin_dialog example."""
+    if isinstance(item, Mapping):
+        return bool(item.get("_no_save") or item.get("_is_begin_dialog"))
+    return bool(getattr(item, "_no_save", False) or getattr(item, "_is_begin_dialog", False))
+
+
+def extract_context_checkpoint_ids(req: Any) -> list[str] | None:
+    """Extract ordered ``_checkpoint`` IDs carried by ``req.contexts``.
+
+    Static persona ``begin_dialogs`` items marked ``_no_save=True`` or
+    ``_is_begin_dialog=True`` are excluded before evaluating whether live
+    conversation history is empty.
+
+    Returns:
+    - ``None`` when ``req`` does not carry a sequence ``contexts`` field OR
+      when live ``req.contexts`` is non-empty yet contains zero ``_checkpoint``
+      markers (e.g. a sliding-window or context plugin stripped them);
+    - ``[]`` ONLY when live ``req.contexts`` (excluding static ``begin_dialogs``)
+      is empty (``len(live_contexts) == 0``), indicating cleared history;
+    - a non-empty list of checkpoint IDs otherwise.
+    """
+    if req is None:
+        return None
+    contexts = getattr(req, "contexts", None)
+    if not isinstance(contexts, (list, tuple)):
+        return None
+    live_contexts = [item for item in contexts if not _is_static_begin_dialog_context_item(item)]
+    if len(live_contexts) == 0:
+        return []
+    found: list[str] = []
+    for item in live_contexts:
+        cp_id = ""
+        if isinstance(item, Mapping):
+            if clean_text(item.get("role"), 32) == "_checkpoint":
+                cp_id = _checkpoint_id_from_content(item.get("content")) or clean_text(
+                    item.get("llm_checkpoint_id") or item.get("id") or "", 160
+                )
+        else:
+            if clean_text(getattr(item, "role", ""), 32) == "_checkpoint":
+                cp_id = _checkpoint_id_from_content(getattr(item, "content", None)) or clean_text(
+                    getattr(item, "llm_checkpoint_id", "") or "", 160
+                )
+            else:
+                after = getattr(item, "_checkpoint_after", None)
+                if after is not None:
+                    cp_id = _checkpoint_id_from_content(after)
+        if cp_id:
+            found.append(cp_id)
+    return found if found else None
+
+
+def extract_explicit_rollback_directive(event: Any) -> dict[str, Any] | None:
+    """Detect optional explicit checkpoint rollback extras on an event."""
+    if event is None:
+        return None
+    for key in ("rollback_checkpoint_id", "llm_rollback_checkpoint_id"):
+        target = clean_text(_read_event_extra(event, key) or "", 160)
+        if target:
+            return {
+                "checkpoint_id": target,
+                "keep_checkpoint_id": "",
+                "inclusive": True,
+                "reason": "event_rollback_hook",
+            }
+    for key in ("keep_checkpoint_id", "rollback_to_checkpoint_id"):
+        keep = clean_text(_read_event_extra(event, key) or "", 160)
+        if keep:
+            return {
+                "checkpoint_id": "",
+                "keep_checkpoint_id": keep,
+                "inclusive": False,
+                "reason": "event_rollback_hook",
+            }
+    flag = _read_event_extra(event, "llm_checkpoint_rollback")
+    if isinstance(flag, bool) and flag:
+        return {
+            "checkpoint_id": "",
+            "keep_checkpoint_id": "",
+            "inclusive": True,
+            "reason": "event_rollback_hook",
+        }
+    if isinstance(flag, str) and flag.strip().lower() in {"1", "true", "yes"}:
+        return {
+            "checkpoint_id": "",
+            "keep_checkpoint_id": "",
+            "inclusive": True,
+            "reason": "event_rollback_hook",
+        }
+    return None
 _LARGE_DIGEST_ENTRY_MAX_BYTES = 8 * 1024 * 1024
 _LARGE_DIGEST_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _LARGE_STR_DIGEST_CACHE: OrderedDict[str, tuple[str, int]] = OrderedDict()
@@ -1602,6 +1750,41 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         except (AttributeError, TypeError):
             pass
         is_command_event = event_looks_like_command(event, ctx.message_text)
+        checkpoint_id = extract_llm_checkpoint_id(event, req)
+        context_checkpoints = extract_context_checkpoint_ids(req)
+        rollback_hint = extract_explicit_rollback_directive(event)
+        reconcile_result: dict[str, Any] | None = None
+        store = getattr(self, "store", None)
+        ctx_cp_checker = getattr(store, "session_has_context_checkpoints", None)
+        has_context_checkpoint_signal = context_checkpoints is not None and (
+            bool(context_checkpoints)
+            or bool(checkpoint_id)
+            or (
+                bool(ctx_cp_checker(ctx.session_id))
+                if callable(ctx_cp_checker)
+                else callable(getattr(store, "reconcile_checkpoint_state", None))
+            )
+        )
+        if (
+            (checkpoint_id or has_context_checkpoint_signal or rollback_hint)
+            and not self._private_companion_internal_generation_event(event)
+            and not is_command_event
+            and self._scope_feature_enabled(ctx, "capture")
+        ):
+            reconcile_result = await await_hook_stage(
+                self._reconcile_turn_checkpoints(
+                    ctx,
+                    event=event,
+                    req=req,
+                    event_type="user_message",
+                    content=ctx.message_text,
+                    checkpoint_id=checkpoint_id,
+                    context_checkpoints=context_checkpoints,
+                    rollback_hint=rollback_hint,
+                ),
+                "checkpoint_reconcile",
+            )
+            stage_timer.mark("checkpoint_reconcile")
         capture_runtime = getattr(self, "capture", None)
         if capture_runtime is not None and not is_command_event:
             source_receipt = await await_hook_stage(
@@ -1613,6 +1796,45 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if isinstance(raw_receipts, list) and raw_receipts
                 else ([source_receipt] if source_receipt else [])
             )
+            prior_event_rollback = getattr(event, "_mc_checkpoint_rollback_result", None)
+            effective_reconcile = (
+                reconcile_result
+                if isinstance(reconcile_result, dict) and reconcile_result.get("rolled_back")
+                else (prior_event_rollback if isinstance(prior_event_rollback, dict) else reconcile_result)
+            )
+            discarded_by_reconcile = set(
+                (effective_reconcile or {}).get("discarded_ids") or ()
+            )
+            if (
+                checkpoint_id
+                and isinstance(effective_reconcile, dict)
+                and effective_reconcile.get("rolled_back")
+                and isinstance(source_receipt, dict)
+                and source_receipt.get("status") == "conflict"
+            ):
+                # Edited/regenerated message kept the same message_id with a changed body:
+                # clear the conflict receipt so _capture_async persists the edited turn under
+                # the new llm_checkpoint_id instead of silently dropping it.
+                try:
+                    setattr(event, "_memory_capture_receipt", None)
+                    if getattr(event, "_memory_capture_receipts", None) is not None:
+                        setattr(event, "_memory_capture_receipts", None)
+                except Exception:
+                    pass
+                receipt_list = []
+            if checkpoint_id:
+                for item in receipt_list:
+                    if not isinstance(item, dict) or item.get("status") != "committed":
+                        continue
+                    tl_id = str(item.get("source_ref") or "").removeprefix("timeline:")
+                    if not tl_id:
+                        continue
+                    if item.get("source_state") == "current" or tl_id in discarded_by_reconcile:
+                        await self.store.attach_timeline_checkpoint(
+                            tl_id,
+                            checkpoint_id,
+                            restore_active=True,
+                        )
             committed_receipts = [
                 item
                 for item in receipt_list
@@ -1891,8 +2113,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
             if capture_receipt is not None and (capture_receipt.get("status") != "committed" or capture_receipt.get("source_state") != "current"):
                 return
+            checkpoint_id = extract_llm_checkpoint_id(event, req)
             memory_id = (capture_receipt.get("source_ref", "").removeprefix("timeline:") if capture_receipt
                          else await self._existing_timeline_message_id(ctx, "user_message", recent_rows=recent_timeline_rows))
+            if memory_id and checkpoint_id and capture_receipt is None:
+                await self.store.attach_timeline_checkpoint(memory_id, checkpoint_id)
             if not memory_id and parsed_forwards is not None:
                 written_ids = await self._write_forward_timeline_entries(
                     ctx,
@@ -1911,6 +2136,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "source": "llm_request",
                     "conversation_memory": ctx.scope == "group",
                 }
+                if checkpoint_id:
+                    event_metadata["llm_checkpoint_id"] = checkpoint_id
                 event_metadata.update(self._cross_window_event_metadata(ctx))
                 event_metadata.update(self._reply_chain_metadata(reply_chain))
                 if ctx.scope == "group":
@@ -2141,6 +2368,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             await self._observe_forward_message(ctx, event, parsed_forwards, own_text=own_text)
             return
         await self.note_identity(ctx)
+        checkpoint_id = extract_llm_checkpoint_id(event)
+        rollback_hint = extract_explicit_rollback_directive(event)
+        if checkpoint_id or rollback_hint:
+            await self._reconcile_turn_checkpoints(
+                ctx,
+                event=event,
+                req=None,
+                event_type="user_message",
+                content=ctx.message_text,
+                checkpoint_id=checkpoint_id,
+                context_checkpoints=None,
+                rollback_hint=rollback_hint,
+            )
         reply_chain = await self._reply_chain_for_event(event)
         record = self.classifier.from_user_message(ctx)
         if not record:
@@ -2163,6 +2403,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     **self._reply_chain_metadata(reply_chain),
                 },
             )
+            if checkpoint_id:
+                await self.store.attach_timeline_checkpoint(existing_id, checkpoint_id)
             return
         event_metadata = await self._conversation_memory_metadata(
             ctx,
@@ -2176,6 +2418,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "message_id": ctx.message_id,
             }
         )
+        if checkpoint_id:
+            event_metadata["llm_checkpoint_id"] = checkpoint_id
         event_metadata.update(self._cross_window_event_metadata(ctx))
         event_metadata.update(self._reply_chain_metadata(reply_chain))
         captured_id = await self.store.add_timeline_event(
@@ -2846,6 +3090,125 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         })
         return {"ok": True, "code": code, "processed": len(results), "results": results}
 
+    async def reconcile_checkpoint_rollback(
+        self,
+        session_id: str,
+        *,
+        checkpoint_id: str = "",
+        keep_checkpoint_id: str = "",
+        inclusive: bool = True,
+        bot_id: str = "",
+        scope: str = "",
+        reason: str = "explicit_rollback",
+    ) -> dict[str, Any]:
+        """Atomically trim unsummarized timeline tail on checkpoint rollback and advance session_revision."""
+        result = await self.store.rollback_session_checkpoint(
+            session_id,
+            checkpoint_id=checkpoint_id,
+            keep_checkpoint_id=keep_checkpoint_id,
+            inclusive=inclusive,
+            bot_id=bot_id,
+            scope=scope,
+            reason=reason,
+        )
+        if result.get("rolled_back"):
+            logger.info(
+                "[MemoryCompanion] 检查点回滚已裁剪未摘要时间线: session=%s discarded=%s rev=%s->%s reason=%s",
+                clean_text(session_id, 200),
+                int(result.get("discarded_count") or 0),
+                int(result.get("previous_revision") or 0),
+                int(result.get("session_revision") or 0),
+                clean_text(result.get("reason"), 80),
+            )
+        return result
+
+    async def _reconcile_turn_checkpoints(
+        self,
+        ctx: SessionContext,
+        *,
+        event: Any,
+        req: Any = None,
+        event_type: str = "user_message",
+        content: str = "",
+        checkpoint_id: str = "",
+        context_checkpoints: list[str] | None = None,
+        rollback_hint: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Reconcile turn checkpoint state only when AstrBot supplies checkpoint signals."""
+        if not checkpoint_id and context_checkpoints is None and not rollback_hint:
+            return None
+        result: dict[str, Any] | None = None
+        rollback_already_applied = bool(getattr(event, "_mc_checkpoint_rollback_applied", False))
+        if rollback_hint and not rollback_already_applied:
+            hint_cp = clean_text(rollback_hint.get("checkpoint_id"), 160)
+            hint_keep = clean_text(rollback_hint.get("keep_checkpoint_id"), 160)
+            # Never let a bot_response hook discard the same turn's freshly captured user_message:
+            # when hint_cp == checkpoint_id on bot_response, Signal A below trims from the prior
+            # bot_response onward while preserving the user_message.
+            skip_self_user_discard = bool(
+                event_type == "bot_response" and hint_cp and checkpoint_id and hint_cp == checkpoint_id
+            )
+            try:
+                setattr(event, "_mc_checkpoint_rollback_applied", True)
+            except Exception:
+                pass
+            if not skip_self_user_discard:
+                result = await self.store.rollback_session_checkpoint(
+                    ctx.session_id,
+                    checkpoint_id=hint_cp,
+                    keep_checkpoint_id=hint_keep,
+                    inclusive=bool(rollback_hint.get("inclusive", True)),
+                    bot_id=ctx.bot_id,
+                    scope=ctx.scope,
+                    reason=clean_text(rollback_hint.get("reason"), 80) or "event_rollback_hook",
+                    exclude_checkpoint_id=(
+                        checkpoint_id
+                        if event_type == "bot_response" or not (hint_cp and hint_cp == checkpoint_id)
+                        else ""
+                    ),
+                )
+                try:
+                    setattr(event, "_mc_checkpoint_rollback_result", result)
+                except Exception:
+                    pass
+                if result.get("rolled_back"):
+                    logger.info(
+                        "[MemoryCompanion] 事件回滚钩子已裁剪时间线: session=%s discarded=%s rev=%s->%s reason=%s",
+                        ctx.session_id,
+                        int(result.get("discarded_count") or 0),
+                        int(result.get("previous_revision") or 0),
+                        int(result.get("session_revision") or 0),
+                        clean_text(result.get("reason"), 80),
+                    )
+        elif rollback_already_applied:
+            cached = getattr(event, "_mc_checkpoint_rollback_result", None)
+            if isinstance(cached, dict):
+                result = cached
+        if checkpoint_id or context_checkpoints is not None:
+            reconciled = await self.store.reconcile_checkpoint_state(
+                ctx.session_id,
+                current_checkpoint_id=checkpoint_id,
+                active_context_checkpoints=context_checkpoints,
+                event_type=event_type,
+                message_id=ctx.message_id,
+                content=content,
+                bot_id=ctx.bot_id,
+                scope=ctx.scope,
+            )
+            if reconciled.get("rolled_back"):
+                logger.info(
+                    "[MemoryCompanion] 检测到检查点重生成/回滚，已裁剪尾部时间线: session=%s discarded=%s rev=%s->%s reason=%s",
+                    ctx.session_id,
+                    int(reconciled.get("discarded_count") or 0),
+                    int(reconciled.get("previous_revision") or 0),
+                    int(reconciled.get("session_revision") or 0),
+                    clean_text(reconciled.get("reason"), 80),
+                )
+                result = reconciled
+            elif result is None:
+                result = reconciled
+        return result
+
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
         response_at = datetime.now(timezone.utc).isoformat()
         if getattr(event, "_memory_capture_receipt", None) is not None:
@@ -2874,11 +3237,34 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not record:
             return
 
+        checkpoint_id = extract_llm_checkpoint_id(event)
+        rollback_hint = extract_explicit_rollback_directive(event)
+        if checkpoint_id or rollback_hint:
+            await self._reconcile_turn_checkpoints(
+                ctx,
+                event=event,
+                req=None,
+                event_type="bot_response",
+                content=text,
+                checkpoint_id=checkpoint_id,
+                context_checkpoints=None,
+                rollback_hint=rollback_hint,
+            )
+
         if await self._timeline_already_has_message(ctx, "bot_response", content=text):
             return
 
         memory_id = ""
         injection_state = self._memory_companion_injection_payload(event)
+        response_metadata = {
+            "memory_id": memory_id,
+            "message_id": clean_text(ctx.message_id, 120),
+            "memory_companion_injection_state": injection_state,
+            **source_surface_metadata(ctx.message_id, ctx.platform, **self._source_surface_rules()),
+            **self._cross_window_event_metadata(ctx),
+        }
+        if checkpoint_id:
+            response_metadata["llm_checkpoint_id"] = checkpoint_id
         captured_id = await self.store.add_timeline_event(
             event_type="bot_response",
             session_id=ctx.session_id,
@@ -2887,13 +3273,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             object_id=ctx.current_target_id,
             content=text,
             occurred_at=response_at,
-            metadata={
-                "memory_id": memory_id,
-                "message_id": clean_text(ctx.message_id, 120),
-                "memory_companion_injection_state": injection_state,
-                **source_surface_metadata(ctx.message_id, ctx.platform, **self._source_surface_rules()),
-                **self._cross_window_event_metadata(ctx),
-            },
+            metadata=response_metadata,
         )
         if captured_id:
             self._schedule_source_semantic_maintenance(ctx, captured_id)
@@ -3324,6 +3704,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 }
             )
             event_metadata.update(self._cross_window_event_metadata(ctx))
+            forward_checkpoint_id = extract_llm_checkpoint_id(event)
+            if forward_checkpoint_id:
+                event_metadata["llm_checkpoint_id"] = forward_checkpoint_id
             if include_reply and reply_chain:
                 event_metadata.update(self._reply_chain_metadata(reply_chain))
             event_metadata.update(forward_meta)
@@ -8390,6 +8773,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return ""
             batch_id = batch["id"]
             self._summary_prefer_old[ctx.session_id] = not bool(recovery_id or batch is old_batch)
+            expected_session_revision = await self.store.get_session_revision(ctx.session_id)
             rows = await self.store.summary_batch_rows(batch_id)
             total = len(rows)
             if not rows:
@@ -8429,7 +8813,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             and (payload or best_valid_payload)
                             and self.summarizer.compose_memory_content(payload or best_valid_payload or {})
                         ),
+                        expected_session_revision=expected_session_revision,
                     ):
+                        current_session_revision = await self.store.get_session_revision(ctx.session_id)
+                        if current_session_revision != expected_session_revision:
+                            logger.info(
+                                "[MemoryCompanion] 会话检查点已回滚，取消过期的阶段总结预留: session=%s batch=%s expected_rev=%s current_rev=%s",
+                                ctx.session_id,
+                                batch_id,
+                                expected_session_revision,
+                                current_session_revision,
+                            )
+                            return ""
                         if best_valid_payload is not None:
                             payload = best_valid_payload
                             used_summary = best_valid_attempt
@@ -8496,6 +8891,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         previous_response = exc.response
                     except Exception as exc:
                         # A failed request has no model output to repair.
+                        if await self.store.get_session_revision(ctx.session_id) != expected_session_revision:
+                            break
                         request_error = self._describe_exception(exc)
                         has_usable_body = bool(payload and self.summarizer.compose_memory_content(payload))
                         if self._summary_exception_is_transient(exc, request_error):
@@ -8568,6 +8965,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             break
                         attempt_index += 1
                         continue
+                    if await self.store.get_session_revision(ctx.session_id) != expected_session_revision:
+                        break
                     current = await self.store.get_summary_batch(batch_id)
                     exhausted = not force and current["automatic_calls"] >= max_calls
                     if provider_failed:
@@ -8607,6 +9006,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             finally:
                 if not force:
                     self._summary_call_semaphore.release()
+            current_session_revision = await self.store.get_session_revision(ctx.session_id)
+            if current_session_revision != expected_session_revision:
+                await self.store.abort_stale_summary_batch(
+                    batch_id,
+                    expected_session_revision=expected_session_revision,
+                    lease_token=lease_token if not force else "",
+                )
+                logger.info(
+                    "[MemoryCompanion] 会话检查点已回滚，放弃过期阶段总结草稿: session=%s batch=%s expected_rev=%s current_rev=%s",
+                    ctx.session_id,
+                    batch_id,
+                    expected_session_revision,
+                    current_session_revision,
+                )
+                return ""
             if not payload or self.summarizer.validation_errors(payload):
                 current = await self.store.get_summary_batch(batch_id)
                 state = str((current or {}).get("state") or "")
@@ -8636,6 +9050,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             and int((current or {}).get("automatic_calls") or 0) >= max_calls
                         ),
                         lease_token=lease_token if not force else "",
+                        expected_session_revision=expected_session_revision,
                     )
                 spent = not force and int((current or {}).get("automatic_calls") or 0) >= max_calls
                 if spent:
@@ -8669,11 +9084,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return ""
 
             if self.summarizer.summary_quality(payload) == "no_memory":
-                await self.store.finish_summary_batch(
-                    batch_id, [str(row["id"]) for row in rows], no_memory=True,
-                    reason=payload.get("no_memory_reason", ""),
-                    lease_token=lease_token if not force else "",
-                )
+                try:
+                    await self.store.finish_summary_batch(
+                        batch_id, [str(row["id"]) for row in rows], no_memory=True,
+                        reason=payload.get("no_memory_reason", ""),
+                        lease_token=lease_token if not force else "",
+                        expected_session_revision=expected_session_revision,
+                    )
+                except SummarySessionRevisionMismatchError as exc:
+                    logger.info(
+                        "[MemoryCompanion] 会话检查点已回滚，放弃过期无记忆批次提交: session=%s batch=%s expected_rev=%s current_rev=%s",
+                        ctx.session_id,
+                        batch_id,
+                        exc.expected_revision,
+                        exc.current_revision,
+                    )
+                    return ""
                 logger.info("[MemoryCompanion] 批次已处理，无新增记忆，原文保留: batch=%s", batch_id)
                 return ""
 
@@ -8767,12 +9193,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 },
             )
             self.importance.calibrate(record, source="conversation_summary")
-            memory_id = await self.store.finish_summary_batch(
-                batch_id,
-                [str(row["id"]) for row in rows],
-                record=record,
-                lease_token=lease_token if not force else "",
-            )
+            try:
+                memory_id = await self.store.finish_summary_batch(
+                    batch_id,
+                    [str(row["id"]) for row in rows],
+                    record=record,
+                    lease_token=lease_token if not force else "",
+                    expected_session_revision=expected_session_revision,
+                )
+            except SummarySessionRevisionMismatchError as exc:
+                logger.info(
+                    "[MemoryCompanion] 会话检查点已回滚，中止过期阶段性总结落库: session=%s batch=%s expected_rev=%s current_rev=%s",
+                    ctx.session_id,
+                    batch_id,
+                    exc.expected_revision,
+                    exc.current_revision,
+                )
+                return ""
             self._schedule_memory_embedding(memory_id, record)
             await self._persist_assertions(ctx, payload or {}, memory_id, rows)
             await self._record_verified_group_bot_self_facts(ctx, rows, payload or {}, memory_id)
@@ -8798,6 +9235,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         mark_timeline_summarized: bool = True,
         lease_token: str = "",
+        expected_session_revision: int | None = None,
     ) -> str:
         """Keep a batch whose summary could not be validated instead of freezing it.
 
@@ -8872,13 +9310,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 ],
             },
         )
-        memory_id = await self.store.finish_summary_batch(
-            batch_id,
-            [str(row["id"]) for row in rows],
-            record=record,
-            mark_timeline=mark_timeline_summarized,
-            lease_token=lease_token,
-        )
+        try:
+            memory_id = await self.store.finish_summary_batch(
+                batch_id,
+                [str(row["id"]) for row in rows],
+                record=record,
+                mark_timeline=mark_timeline_summarized,
+                lease_token=lease_token,
+                expected_session_revision=expected_session_revision,
+            )
+        except SummarySessionRevisionMismatchError as exc:
+            logger.info(
+                "[MemoryCompanion] 会话检查点已回滚，放弃过期候选总结提交: session=%s batch=%s expected_rev=%s current_rev=%s",
+                ctx.session_id,
+                batch_id,
+                exc.expected_revision,
+                exc.current_revision,
+            )
+            return ""
         await self._persist_assertions(ctx, payload or {}, memory_id, rows)
         logger.warning(
             "[MemoryCompanion] 阶段总结已降级为待复核候选: session=%s batch=%s memory=%s",
