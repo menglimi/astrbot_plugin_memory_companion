@@ -126,7 +126,7 @@ class ConfigSchemaCoverageTests(unittest.TestCase):
 
         hook_budget = schema["memory_injection"]["items"]["hook_request_budget_seconds"]
         self.assertEqual("float", hook_budget["type"])
-        self.assertEqual(1.0, hook_budget["default"])
+        self.assertEqual(2.0, hook_budget["default"])
         self.assertEqual(2000, schema["retrieval_advanced"]["items"]["embedding_timeout_ms"]["default"])
         self.assertEqual(2000, schema["retrieval_advanced"]["items"]["rerank_timeout_ms"]["default"])
 

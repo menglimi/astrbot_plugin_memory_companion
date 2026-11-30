@@ -213,6 +213,25 @@ class ImportanceGatingTests(unittest.TestCase):
         self.assertGreater(score, 0.0)
         self.assertNotIn("keyword_hit_too_weak", reason)
 
+    def test_vector_relevance_boundary_recovers_weak_lexical_candidate(self) -> None:
+        engine = RetrievalEngine(None, None)
+        engine.embedding_enabled = True
+        engine.embedding_score_threshold = 0.30
+        memory = _memory("vector-only", "一条不含查询词的长期事实", importance=0.8)
+        profile = _profile(min_hits=2)
+
+        rejected, rejected_reason = engine._score(
+            memory, self.terms, self.ctx, profile, {}, vector_score=0.299
+        )
+        accepted, accepted_reason = engine._score(
+            memory, self.terms, self.ctx, profile, {}, vector_score=0.30
+        )
+
+        self.assertEqual(0.0, rejected)
+        self.assertIn("keyword_hit_too_weak", rejected_reason)
+        self.assertGreater(accepted, 0.0)
+        self.assertNotIn("keyword_hit_too_weak", accepted_reason)
+
 
 class RouteBonusInScoreTests(unittest.TestCase):
     def test_multi_route_bonus_adds_to_score_and_reason(self) -> None:

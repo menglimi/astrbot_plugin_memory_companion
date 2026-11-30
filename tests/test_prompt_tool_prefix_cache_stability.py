@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 try:
     from .package_bootstrap import bootstrap_package
@@ -237,7 +237,9 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_prefix_and_tool_hashes_stay_identical_across_all_turn_types_and_timeouts(self) -> None:
         import astrbot_plugin_memory_companion.main as plugin_main
 
-        service = self.make_service()
+        service = self.make_service({
+            "memory_injection": {"hook_request_budget_seconds": 3.0}
+        })
         plugin = object.__new__(plugin_main.MemoryCompanionPlugin)
         plugin.service = service
         plugin._terminated = False
@@ -431,6 +433,123 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
         service.ensure_request_prefix_contracts_on_fallback(internal_event, internal_req)
         self.assertEqual(before_prompt, internal_req.system_prompt)
         self.assertEqual(before_hash, _tools_schema_hash(internal_req.func_tool))
+
+    def test_timeout_fallback_uses_fresh_persona_cache_without_database_or_retrieval(self) -> None:
+        service = self.make_service()
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u200",
+            scope="private",
+            platform="qq",
+            user_id="u200",
+            bot_id="b1",
+            persona_id="persona-1",
+        )
+        cache_key = service._person_card_cache_key(ctx)
+        service._person_card_cache = {cache_key: (100.0, "缓存人物卡：称呼小王", "")}
+        req = self.make_request()
+        req.prompt = "现有提示"
+        req._memory_companion_static_prefix_applied = True
+
+        with (
+            patch.object(service, "_fallback_session_context_sync", return_value=ctx),
+            patch.object(service, "_private_companion_internal_generation_event", return_value=False),
+            patch.object(service, "_scope_feature_enabled", return_value=True),
+            patch.object(service.store, "person_snapshot") as person_snapshot,
+            patch.object(service, "search_context_slots", new=AsyncMock()) as retrieval,
+            patch("astrbot_plugin_memory_companion.core.service.time.time", return_value=110.0),
+        ):
+            service.ensure_request_prefix_contracts_on_fallback(SimpleNamespace(), req)
+
+        rendered = req.prompt + "\n" + "\n".join(
+            str(getattr(part, "text", "") or "")
+            for part in req.extra_user_content_parts
+        )
+        self.assertIn("缓存人物卡：称呼小王", rendered)
+        self.assertIn("<MemoryCompanion-Context>", rendered)
+        self.assertIn("</MemoryCompanion-Context>", rendered)
+        person_snapshot.assert_not_called()
+        retrieval.assert_not_called()
+
+        other_persona = SessionContext(
+            session_id=ctx.session_id, scope=ctx.scope, platform=ctx.platform,
+            user_id=ctx.user_id, bot_id=ctx.bot_id, persona_id="persona-2",
+        )
+        no_persona = SessionContext(
+            session_id=ctx.session_id, scope=ctx.scope, platform=ctx.platform,
+            user_id=ctx.user_id, bot_id=ctx.bot_id, persona_id="",
+        )
+        self.assertNotEqual(cache_key, service._person_card_cache_key(other_persona))
+        self.assertEqual("", service._cached_person_card_for_fallback(other_persona))
+        self.assertEqual("", service._cached_person_card_for_fallback(no_persona))
+
+    def test_invalidation_discards_cached_person_card(self) -> None:
+        service = self.make_service()
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u200", scope="private", platform="qq",
+            user_id="u200", bot_id="b1", persona_id="persona-1",
+        )
+        key = service._person_card_cache_key(ctx)
+        service._person_card_cache[key] = (100.0, "旧人物卡", "")
+        in_flight = service._person_card_cache
+        with patch("astrbot_plugin_memory_companion.core.service.time.time", return_value=110.0):
+            self.assertEqual("旧人物卡", service._cached_person_card_for_fallback(ctx))
+            service.store.invalidate_registered_caches(reason="test")
+            in_flight[key] = (110.0, "并发旧人物卡", "")
+            self.assertEqual("", service._cached_person_card_for_fallback(ctx))
+
+    async def test_timeout_fallback_reuses_persona_already_resolved_for_this_request(self) -> None:
+        service = self.make_service()
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u200", scope="private", platform="qq",
+            user_id="u200", bot_id="b1", persona_id="persona-1", message_text="你好",
+        )
+        event = SimpleNamespace()
+        req = self.make_request()
+        service._person_card_cache = {service._person_card_cache_key(ctx): (100.0, "人物卡", "")}
+        with (
+            patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx)),
+            patch.object(service, "_scope_feature_enabled", return_value=True),
+            patch.object(service, "_reply_chain_for_event", new=AsyncMock(side_effect=asyncio.CancelledError)),
+            patch.object(service, "_fallback_session_context_sync") as sync_context,
+            patch("astrbot_plugin_memory_companion.core.service.time.time", return_value=110.0),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await service.handle_llm_request(event, req)
+            service.ensure_request_prefix_contracts_on_fallback(event, req)
+            sync_context.assert_not_called()
+
+        self.assertTrue(any("人物卡" in part.text for part in req.extra_user_content_parts))
+
+    def test_timeout_fallback_respects_memory_injection_and_recall_gate(self) -> None:
+        service = self.make_service()
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u200", scope="private", platform="qq",
+            user_id="u200", bot_id="b1", persona_id="persona-1",
+        )
+        for injection_enabled, gate_enabled, message in (
+            (False, False, "你好"),
+            (True, True, "你好"),
+            (True, False, "/help"),
+        ):
+            with self.subTest(injection_enabled=injection_enabled, gate_enabled=gate_enabled, message=message):
+                req = self.make_request()
+                req._memory_companion_static_prefix_applied = True
+                config_bool = service.config.bool
+                with (
+                    patch.object(service, "_fallback_session_context_sync", return_value=ctx),
+                    patch.object(service, "_scope_feature_enabled", return_value=True),
+                    patch.object(service, "_p5_gate_enabled", return_value=gate_enabled),
+                    patch.object(service, "_append_cached_person_card_on_fallback") as append_cached_card,
+                    patch.object(
+                        service.config, "bool",
+                        side_effect=lambda key, *args: (
+                            injection_enabled if key == "memory_injection.enabled"
+                            else config_bool(key, *args)
+                        ),
+                    ),
+                ):
+                    service.ensure_request_prefix_contracts_on_fallback(SimpleNamespace(message_str=message), req)
+                append_cached_card.assert_not_called()
 
     async def test_fallback_prefix_budget_key_matches_resolved_context_and_allows_query_status(self) -> None:
         import astrbot_plugin_memory_companion.main as plugin_main
