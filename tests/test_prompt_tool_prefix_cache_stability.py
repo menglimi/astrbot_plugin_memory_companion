@@ -511,8 +511,12 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
             session_id="qq:FriendMessage:u200", scope="private", platform="qq",
             user_id="u200", bot_id="b1", persona_id="persona-1",
         )
-        for injection_enabled, gate_enabled in ((False, False), (True, True)):
-            with self.subTest(injection_enabled=injection_enabled, gate_enabled=gate_enabled):
+        for injection_enabled, gate_enabled, message in (
+            (False, False, "你好"),
+            (True, True, "你好"),
+            (True, False, "/help"),
+        ):
+            with self.subTest(injection_enabled=injection_enabled, gate_enabled=gate_enabled, message=message):
                 req = self.make_request()
                 req._memory_companion_static_prefix_applied = True
                 config_bool = service.config.bool
@@ -529,7 +533,7 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
                         ),
                     ),
                 ):
-                    service.ensure_request_prefix_contracts_on_fallback(SimpleNamespace(), req)
+                    service.ensure_request_prefix_contracts_on_fallback(SimpleNamespace(message_str=message), req)
                 append_cached_card.assert_not_called()
 
     async def test_fallback_prefix_budget_key_matches_resolved_context_and_allows_query_status(self) -> None:

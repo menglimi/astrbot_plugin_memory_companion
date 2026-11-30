@@ -23,6 +23,8 @@ from .astrbot_compat import (
     append_temp_text,
     clean_private_companion_history_text,
     detect_private_companion_request,
+    event_capture_observed_at,
+    is_static_begin_dialog_context_item,
     logger,
     remove_marked_text,
     remove_temp_text,
@@ -85,7 +87,16 @@ from .forward_extractor import (
     split_distinct_card_entries,
     strip_forward_digest_segments,
 )
-from .identity import IdentityResolver, canonical_user_id, looks_like_command, maybe_await, normalize_session_context_fields, session_target_id
+from .identity import (
+    IdentityResolver,
+    canonical_user_id,
+    event_indicates_context_reset,
+    event_looks_like_command,
+    looks_like_command,
+    maybe_await,
+    normalize_session_context_fields,
+    session_target_id,
+)
 from .importance import ImportanceEvaluator
 from .injection import (
     DEFAULT_CORE_MEMORY_CHARS,
@@ -887,6 +898,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._EMOTIONAL_EVENT_MAX_PER_SESSION = 10
         self._EMOTIONAL_EVENT_TTL = 3600.0
         self._emotional_event_last_cleanup: float = 0.0
+        # Bounded per-session window-reset boundaries observed from host /reset (/new).
+        # Maps normalized session_id -> (reset_at_utc, reset_wall_ts, reset_monotonic_ts).
+        self._window_reset_boundaries: OrderedDict[str, tuple[datetime, float, float]] = OrderedDict()
+        self._WINDOW_RESET_BOUNDARY_MAX = 2048
+        self._WINDOW_RESET_BOUNDARY_TTL = 24 * 3600.0
         self._relationship_phase_state: dict[str, dict[str, Any]] = {}
         self._RELATIONSHIP_PHASE_FILE = self.data_dir / "memory_companion_relationship_phase.json"
         self._RELATIONSHIP_PHASE_STATE_TTL = 180 * 86400.0
@@ -1525,6 +1541,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
     async def handle_llm_request(self, event: Any, req: Any) -> None:
+        event_capture_observed_at(event)
         # Clear per-turn retrieval telemetry so skipped or cancelled turns do
         # not inherit the previous turn's _last_retrieval_path_info.
         self._last_retrieval_path_info = None
@@ -1568,8 +1585,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             req._memory_companion_fallback_context = (id(event), ctx)
         except (AttributeError, TypeError):
             pass
+        is_command_event = event_looks_like_command(event, ctx.message_text)
         capture_runtime = getattr(self, "capture", None)
-        if capture_runtime is not None:
+        if capture_runtime is not None and not is_command_event:
             source_receipt = await await_hook_stage(
                 capture_runtime.incoming(event, ctx), "capture_incoming"
             )
@@ -1626,7 +1644,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._apply_core_memory_tool_contract(req)
         self._apply_static_recall_contract(req, ctx, event=event)
         self._mark_request_static_prefix_applied(req, True)
-        if looks_like_command(ctx.message_text):
+        if is_command_event or event_looks_like_command(event, ctx.message_text):
             remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
             remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
@@ -1807,12 +1825,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         包含：稳定事实抽取、时间线写入、关系边记录、画像捕获等。
         所有异常在此被捕获并记录日志，不会传播到请求路径。
         """
+        observed_at = event_capture_observed_at(event)
         try:
             # 身份双写（user+group）合并单事务，随采集链一并移入后台，不阻塞请求关键路径。
             await self.note_identity(ctx)
             if not self.config.bool("memory_capture.enabled", True):
                 return
             if not self.config.bool("memory_capture.capture_user_messages", True):
+                return
+            if event_looks_like_command(event, ctx.message_text):
                 return
             record = self.classifier.from_user_message(ctx)
             parsed_forwards = await self._extract_event_forwards(event)
@@ -1896,6 +1917,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         ctx.message_text, reply_chain
                     ),
                     metadata=event_metadata,
+                    occurred_at=observed_at,
                 )
             if not memory_id:
                 return  # The original source was suppressed; no derived capture.
@@ -2076,6 +2098,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         落库前统一用 message_id + 3 秒同文本去重（_timeline_already_has_message），
         因此私聊不会被「观察入口」和 on_llm_request 采集链各写一条。
         """
+        observed_at = event_capture_observed_at(event)
         self._ensure_lifecycle_maintenance_dispatcher()
         self._ensure_wal_checkpoint_loop()
         self._ensure_acl_projection_reconcile_loop()
@@ -2092,10 +2115,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if not self._scope_feature_enabled(ctx, "capture"):
             return
-        parsed_forwards = await self._extract_event_forwards(event)
         own_text = clean_text(ctx.message_text, 2000)
-        if own_text and looks_like_command(own_text):
+        if event_looks_like_command(event, own_text):
             return
+        parsed_forwards = await self._extract_event_forwards(event)
         if not own_text and parsed_forwards is None:
             return
         if ctx.bot_id and ctx.user_id and ctx.bot_id == ctx.user_id:
@@ -2151,6 +2174,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             object_id=ctx.current_target_id,
             content=self._timeline_content_with_reply_chain(ctx.message_text, reply_chain),
             metadata=event_metadata,
+            occurred_at=observed_at,
         )
         if not captured_id:
             return
@@ -2807,6 +2831,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return {"ok": True, "code": code, "processed": len(results), "results": results}
 
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
+        response_at = datetime.now(timezone.utc).isoformat()
         if getattr(event, "_memory_capture_receipt", None) is not None:
             return  # Outgoing originals are supplied only by the delivery owner.
         if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
@@ -2827,7 +2852,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ctx = await self.identity.resolve_event_context(event)
         if not self._scope_feature_enabled(ctx, "capture"):
             return
-        if looks_like_command(ctx.message_text):
+        if event_looks_like_command(event, ctx.message_text):
             return
         record = self.classifier.from_bot_response(ctx, text)
         if not record:
@@ -2845,6 +2870,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             subject_id=self._bot_subject_id(ctx),
             object_id=ctx.current_target_id,
             content=text,
+            occurred_at=response_at,
             metadata={
                 "memory_id": memory_id,
                 "message_id": clean_text(ctx.message_id, 120),
@@ -2856,6 +2882,177 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if captured_id:
             self._schedule_source_semantic_maintenance(ctx, captured_id)
             self._schedule_session_summary(ctx, reason="after_bot_response")
+
+    async def handle_decorating_result(self, event: Any) -> bool:
+        """Observe AstrBot's ``_clean_group_context_session`` marker and record a window reset boundary."""
+        if not event_indicates_context_reset(event):
+            return False
+        session_id = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
+        if not session_id:
+            try:
+                ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
+                session_id = clean_text(ctx.session_id, 200)
+            except Exception:
+                session_id = ""
+        if not session_id:
+            return False
+        reset_at = self.mark_window_reset(session_id)
+        if reset_at is None:
+            return False
+        logger.info(
+            "[MemoryCompanion] 观察到宿主上下文重置，已建立短时窗口边界: session=%s reset_at=%s",
+            session_id,
+            reset_at.isoformat(timespec="seconds"),
+        )
+        return True
+
+    def _evict_expired_window_reset_boundaries(self, now_monotonic: float) -> None:
+        ttl = float(getattr(self, "_WINDOW_RESET_BOUNDARY_TTL", 24 * 3600.0))
+        if ttl <= 0:
+            return
+        expired = [
+            sid
+            for sid, (_dt, _wall, mono) in self._window_reset_boundaries.items()
+            if (now_monotonic - mono) > ttl
+        ]
+        for sid in expired:
+            self._window_reset_boundaries.pop(sid, None)
+
+    def mark_window_reset(
+        self,
+        session_id: str,
+        *,
+        reset_at: datetime | str | None = None,
+        now_monotonic: float | None = None,
+    ) -> datetime | None:
+        """Record a per-session short-term window reset boundary without deleting long-term memory."""
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return None
+        if isinstance(reset_at, datetime):
+            reset_dt = (
+                reset_at.replace(tzinfo=timezone.utc)
+                if reset_at.tzinfo is None
+                else reset_at.astimezone(timezone.utc)
+            )
+        elif isinstance(reset_at, str) and reset_at.strip():
+            reset_dt = self._parse_utc_datetime(reset_at) or datetime.now(timezone.utc)
+        else:
+            reset_dt = datetime.now(timezone.utc)
+        mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        self._evict_expired_window_reset_boundaries(mono)
+        existing = self._window_reset_boundaries.get(normalized_session)
+        if existing is not None and existing[0] > reset_dt:
+            reset_dt = existing[0]
+        wall_ts = reset_dt.timestamp()
+        self._window_reset_boundaries[normalized_session] = (reset_dt, wall_ts, mono)
+        self._window_reset_boundaries.move_to_end(normalized_session)
+        max_entries = max(1, int(getattr(self, "_WINDOW_RESET_BOUNDARY_MAX", 2048)))
+        while len(self._window_reset_boundaries) > max_entries:
+            self._window_reset_boundaries.popitem(last=False)
+
+        # Purge pre-reset in-memory emotional cues for this session.
+        queue = self._emotional_event_queue.get(normalized_session)
+        if isinstance(queue, list):
+            kept: list[dict[str, Any]] = []
+            for item in queue:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    item_ts = float(item.get("ts") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if item_ts > wall_ts:
+                    kept.append(item)
+            if kept:
+                self._emotional_event_queue[normalized_session] = kept
+            else:
+                self._emotional_event_queue.pop(normalized_session, None)
+
+        # Drop short-lived injection/retrieval caches so pre-reset packets cannot be replayed.
+        self._injection_cache.clear()
+        self._retrieval_result_cache.clear()
+        return reset_dt
+
+    def _window_reset_entry(
+        self,
+        session_id: str,
+        *,
+        now_monotonic: float | None = None,
+    ) -> tuple[datetime, float, float] | None:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return None
+        entry = self._window_reset_boundaries.get(normalized_session)
+        if entry is None:
+            return None
+        mono = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        ttl = float(getattr(self, "_WINDOW_RESET_BOUNDARY_TTL", 24 * 3600.0))
+        if ttl > 0 and (mono - entry[2]) > ttl:
+            self._window_reset_boundaries.pop(normalized_session, None)
+            return None
+        self._window_reset_boundaries.move_to_end(normalized_session)
+        return entry
+
+    def get_window_reset_at(
+        self,
+        session_id: str,
+        *,
+        now_monotonic: float | None = None,
+    ) -> datetime | None:
+        entry = self._window_reset_entry(session_id, now_monotonic=now_monotonic)
+        return entry[0] if entry is not None else None
+
+    def _window_reset_wall_ts(
+        self,
+        session_id: str,
+        *,
+        now_monotonic: float | None = None,
+    ) -> float | None:
+        entry = self._window_reset_entry(session_id, now_monotonic=now_monotonic)
+        return entry[1] if entry is not None else None
+
+    def _filter_rows_after_window_reset(
+        self,
+        session_id: str,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Exclude short-term timeline rows at or before ``session_id``'s last window reset."""
+        if not rows:
+            return rows
+        reset_at = self.get_window_reset_at(session_id)
+        if reset_at is None:
+            return rows
+        filtered: list[dict[str, Any]] = []
+        for row in rows:
+            occurred_at = self._parse_utc_datetime(
+                clean_text(row.get("occurred_at") or row.get("created_at"), 80)
+            )
+            if occurred_at is not None and self._timeline_row_after_reset(row, occurred_at, reset_at):
+                filtered.append(row)
+        return filtered
+
+    def _timeline_row_after_reset(
+        self, row: dict[str, Any], occurred_at: datetime, reset_at: datetime
+    ) -> bool:
+        if occurred_at > reset_at:
+            return True
+        reset_second = reset_at.replace(microsecond=0)
+        if occurred_at != reset_second:
+            return False
+        # Adapters can report message time only to the second. For a live
+        # capture in that same second, use the observation taken before I/O.
+        metadata = row.get("metadata")
+        if isinstance(metadata, str):
+            metadata = json_loads(metadata, {})
+        if not isinstance(metadata, dict) or metadata.get("capture_profile") != "memory.source-capture.v1":
+            return False
+        observed_at = self._parse_utc_datetime(metadata.get("observed_at"))
+        return bool(
+            observed_at is not None
+            and observed_at > reset_at
+            and observed_at.replace(microsecond=0) == reset_second
+        )
 
     async def _timeline_already_has_message(
         self,
@@ -4588,15 +4785,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         except (TypeError, ValueError):
             bounded_limit = 5
         now = time.time()
+        reset_wall_ts = self._window_reset_wall_ts(safe_session)
         queue = self._emotional_event_queue.get(safe_session, [])
         fresh: list[dict[str, Any]] = []
         for item in queue:
             if not isinstance(item, dict):
                 continue
             try:
-                age = now - float(item.get("ts") or 0.0)
+                item_ts = float(item.get("ts") or 0.0)
             except (TypeError, ValueError):
                 continue
+            if reset_wall_ts is not None and item_ts <= reset_wall_ts:
+                continue
+            age = now - item_ts
             if 0.0 <= age < self._EMOTIONAL_EVENT_TTL:
                 fresh.append(item)
         self._emotional_event_queue[safe_session] = fresh
@@ -4896,15 +5097,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
         # Collect recent events from OTHER sessions (within last 30 minutes)
         recent_window = 1800.0  # 30 minutes
+        current_reset_ts = self._window_reset_wall_ts(current_session)
         other_events: list[dict[str, Any]] = []
         for session_id, queue in self._emotional_event_queue.items():
             if session_id == current_session:
                 continue
+            other_reset_ts = self._window_reset_wall_ts(session_id)
+            reset_floor = max(current_reset_ts or 0.0, other_reset_ts or 0.0)
             for event in queue:
                 try:
-                    age = now - float(event.get("ts") or 0.0)
+                    event_ts = float(event.get("ts") or 0.0)
                 except (TypeError, ValueError):
                     continue
+                if reset_floor > 0.0 and event_ts <= reset_floor:
+                    continue
+                age = now - event_ts
                 if (
                     0.0 <= age < recent_window
                     and self._same_private_emotion_domain(event, ctx)
@@ -10043,6 +10250,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (
             not self.config.bool("memory_injection.enabled", True)
             or self._p5_gate_enabled("memory_recall")
+            or ctx.platform == "cron"
+            or event_looks_like_command(event, ctx.message_text)
             or not self._scope_feature_enabled(ctx, "recall")
         ):
             return
@@ -11647,6 +11856,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # deferred write queued earlier could land after the caller saw success.
         await self._relationship_phase_writer.flush_async()
         self._emotional_event_queue.clear()
+        self._window_reset_boundaries.clear()
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
@@ -11730,6 +11940,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self._emotional_event_queue.pop(session_id, None)
             elif target_type == "group_member" and scope == "group" and normalized["group_id"] == group_id:
                 self._emotional_event_queue.pop(session_id, None)
+        for session_id in list(self._window_reset_boundaries):
+            normalized = normalize_session_context_fields(session_id=session_id, scope="unknown")
+            scope = normalized["scope"]
+            if target_type == "group" and scope == "group" and normalized["group_id"] == group_id:
+                self._window_reset_boundaries.pop(session_id, None)
+            elif target_type == "private" and scope == "private" and normalized["user_id"] == user_id:
+                self._window_reset_boundaries.pop(session_id, None)
+            elif target_type == "group_member" and scope == "group" and normalized["group_id"] == group_id:
+                self._window_reset_boundaries.pop(session_id, None)
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
 
@@ -13369,6 +13588,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 session_id=ctx.session_id,
                 entity_id=ctx.current_target_id,
             )
+            recent_rows = self._filter_rows_after_window_reset(ctx.session_id, recent_rows)
             if not self._message_requests_personalized_context(ctx.message_text):
                 topic_shift_reason = self._topic_shift_guard_reason(turn_signal, recent_rows)
             isolate_topic_shift = bool(topic_shift_reason)
@@ -14033,6 +14253,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             session_id=ctx.session_id,
             entity_id=ctx.current_target_id,
         )
+        rows = self._filter_rows_after_window_reset(ctx.session_id, rows)
         if not rows:
             return None
         timestamp = str(rows[0].get("occurred_at") or rows[0].get("created_at") or "")
@@ -14209,6 +14430,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ttl_minutes = max(1, min(24 * 60, self._context_int(ctx, "cross_window_recent_minutes", 30)))
         event_limit = max(1, min(12, self._context_int(ctx, "cross_window_recent_event_limit", 6)))
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=ttl_minutes)
+        current_reset_at = self.get_window_reset_at(current_session_id)
 
         for source_scope, direction, include_bot_responses in routes:
             rows = await self.store.recent_cross_window_timeline(
@@ -14274,6 +14496,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
                 if occurred_at is None or occurred_at < cutoff:
                     continue
+                source_reset_at = self.get_window_reset_at(clean_text(row.get("session_id"), 200))
+                reset_at = max(
+                    (boundary for boundary in (current_reset_at, source_reset_at) if boundary is not None),
+                    default=None,
+                )
+                if reset_at is not None and not self._timeline_row_after_reset(row, occurred_at, reset_at):
+                    continue
                 visible = self._sanitize_visible_timeline_text(row.get("content"))
                 snippet = self._recent_fact_direct_text(visible)
                 snippet = self.injection._redact_sensitive_text(snippet)
@@ -14324,6 +14553,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=ttl_hours)
+        reset_at = self.get_window_reset_at(ctx.session_id)
         events: list[dict[str, Any]] = []
         for row in reversed(rows):
             event_type = clean_text(row.get("event_type"), 40)
@@ -14337,6 +14567,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 clean_text(row.get("occurred_at") or row.get("created_at"), 80)
             )
             if occurred_at is None or occurred_at < cutoff:
+                continue
+            if reset_at is not None and not self._timeline_row_after_reset(row, occurred_at, reset_at):
                 continue
             text = self._recent_fact_direct_text(self._sanitize_visible_timeline_text(row.get("content")))
             if not text:
@@ -14619,8 +14851,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "conversation_memory.recent_events_for_followup",
             self.config.int("context_orchestration.contextual_query_recent_events", 12),
         )
+        live_contexts = [
+            item
+            for item in (getattr(req, "contexts", None) or [])
+            if not is_static_begin_dialog_context_item(item)
+        ]
         rows = []
-        for item in reversed((getattr(req, "contexts", None) or [])[-max(1, limit):]):
+        for item in reversed(live_contexts[-max(1, limit):]):
             role = item.get("role") if isinstance(item, dict) else getattr(item, "role", "")
             content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
             if role not in {"user", "assistant"}:
@@ -14633,6 +14870,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 limit=limit, scope=ctx.scope, session_id=ctx.session_id, entity_id=ctx.current_target_id,
                 bot_id=ctx.bot_id,
             )
+            rows = self._filter_rows_after_window_reset(ctx.session_id, rows)
             rows = [
                 {**row, "content": text}
                 for row in rows
@@ -16032,6 +16270,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             session_id=ctx.session_id,
             entity_id=ctx.current_target_id,
         )
+        rows = self._filter_rows_after_window_reset(ctx.session_id, rows)
         target_ids: list[str] = []
         source_timeline_id = ""
         for row in rows:
