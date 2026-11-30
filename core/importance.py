@@ -248,6 +248,24 @@ class ImportanceEvaluator:
         unresolved_hurt = self._normalize_optional_bool(metadata.get("unresolved_hurt"))
         if sentiment in {"positive", "negative"} or emotional_polarity in {"positive", "negative", "mixed"}:
             emotional = max(emotional, 0.46)
+        open_loops_structured = metadata.get("open_loops_structured") is True
+        resolved_status = clean_text(
+            metadata.get("open_loop_status") or metadata.get("status"), 40
+        ).lower()
+        open_loop_already_closed = bool(
+            clean_text(metadata.get("resolved_at"), 80)
+            or resolved_status in {"resolved", "closed", "completed", "cancelled"}
+        )
+        if open_loops_structured or open_loop_already_closed:
+            # When the summarizer explicitly evaluated open_loops (including [])
+            # or the loop is already closed, trust the structured decision rather
+            # than noisy lexical substring matches on summary prose.
+            open_loop = self._neutral_score
+            if open_loops_structured and not (
+                isinstance(metadata.get("open_loops"), list) and metadata.get("open_loops")
+            ):
+                promise = min(promise, self._neutral_score)
+        structured_emotional_debt = False
         for key, target in (
             ("open_loops", "open_loop"),
             ("relationship_notes", "relationship"),
@@ -258,7 +276,18 @@ class ImportanceEvaluator:
             value = metadata.get(key)
             if isinstance(value, list) and value:
                 if target == "open_loop":
-                    open_loop = max(open_loop, 0.62 if key == "routine_check_notes" else 0.70)
+                    if open_loop_already_closed and key == "open_loops":
+                        continue
+                    open_loop = max(open_loop, 0.62 if key == "routine_check_notes" else 0.74)
+                    if key == "open_loops":
+                        for item in value:
+                            if not isinstance(item, dict):
+                                continue
+                            kind = clean_text(item.get("kind"), 32).lower()
+                            if kind == "promise":
+                                promise = max(promise, 0.72)
+                            elif kind == "emotional_debt":
+                                structured_emotional_debt = True
                     if key == "routine_check_notes":
                         self_continuity = max(self_continuity, 0.42)
                 elif target == "relationship":
@@ -311,6 +340,8 @@ class ImportanceEvaluator:
             unresolved_hurt=unresolved_hurt,
         )
         emotional_debt = self._emotional_debt_weight(compact, emotional, relationship, open_loop, promise, phase)
+        if structured_emotional_debt and not is_group_summary and not open_loop_already_closed:
+            emotional_debt = max(emotional_debt, 0.65)
         freshness = self._freshness_weight(occurred_at, emotional, relationship, open_loop, promise)
         decay_weights = dict(weights)
         decay_weights["emotional_weight"] = emotional

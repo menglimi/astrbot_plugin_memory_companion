@@ -62,15 +62,19 @@ from .models import (
 )
 from .assertions import ASSERTION_MEMORY_TYPE
 from .memory_lifecycle import (
+    OPEN_LOOP_CLOSED_STATUSES,
     REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS,
     REINFORCEMENT_HEAT_ZERO_EPSILON,
     compute_decayed_reinforcement,
+    is_open_loop_candidate,
+    is_open_loop_resolved,
+    open_loop_expired,
 )
 from .models import memory_embedding_text_hash
 from .memory_revision import (
     MemoryRevisionError, correction_owner, correction_scope, current_memory, digest, memory_ref, revised_memory,
 )
-from .portrait import cross_scene_whitelisted_fact
+from .portrait import cross_scene_whitelisted_fact, escalate_memory_sensitivity
 from .profile_quality import normalize_profile_value, profile_quality_decision
 from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
@@ -6150,16 +6154,39 @@ class MemoryStore(SummaryBatchStore):
             if clean_text(item, 160)
         ][:16]
         cardinality = clean_text(metadata.get("profile_cardinality"), 20).lower() or "multi"
+        incoming_qualifier = clean_text(
+            metadata.get("assertion_qualifier") or metadata.get("qualifier"), 120
+        )
+        incoming_qualifier_norm = normalize_profile_value(incoming_qualifier)
+        if incoming_qualifier:
+            metadata["assertion_qualifier"] = incoming_qualifier
+        raw_supersedes_ids = metadata.pop("assertion_supersedes_ids", None)
+        explicit_supersedes_ids: list[str] = (
+            list(
+                dict.fromkeys(
+                    clean_text(item, 120)
+                    for item in raw_supersedes_ids
+                    if clean_text(item, 120)
+                )
+            )[:4]
+            if isinstance(raw_supersedes_ids, list)
+            else []
+        )
+        explicit_merges_with_id = clean_text(
+            metadata.pop("assertion_merges_with_id", ""), 120
+        )
         with self._lock:
             with self._transaction_sync():
                 domain_rows = self._assertion_domain_rows_sync(record)
                 exact: list[MemoryRecord] = []
                 same_dimension: list[MemoryRecord] = []
                 corrected: list[MemoryRecord] = []
+                active_domain_by_id: dict[str, MemoryRecord] = {}
                 for row in domain_rows:
                     candidate = MemoryRecord.from_row(row)
                     if candidate.lifecycle == "archived" or candidate.validity_status != "active":
                         continue
+                    active_domain_by_id[candidate.id] = candidate
                     candidate_metadata = (
                         candidate.metadata if isinstance(candidate.metadata, dict) else {}
                     )
@@ -6168,26 +6195,78 @@ class MemoryStore(SummaryBatchStore):
                     ).lower()
                     if candidate_dimension != dimension:
                         continue
+                    candidate_qualifier = clean_text(
+                        candidate_metadata.get("assertion_qualifier")
+                        or candidate_metadata.get("qualifier"),
+                        120,
+                    )
+                    candidate_qualifier_norm = normalize_profile_value(candidate_qualifier)
+                    qualifiers_distinct = incoming_qualifier_norm != candidate_qualifier_norm
                     if clean_text(candidate_metadata.get("profile_polarity"), 40).lower() != polarity:
                         # Same dimension, same value, opposite polarity: the
                         # claim was corrected rather than duplicated.
+                        if (
+                            not qualifiers_distinct
+                            and normalize_profile_value(
+                                candidate_metadata.get("normalized_value")
+                            )
+                            == normalized
+                        ):
+                            corrected.append(candidate)
+                        continue
+                    if not qualifiers_distinct:
+                        same_dimension.append(candidate)
                         if normalize_profile_value(
                             candidate_metadata.get("normalized_value")
                         ) == normalized:
-                            corrected.append(candidate)
-                        continue
-                    same_dimension.append(candidate)
-                    if normalize_profile_value(
-                        candidate_metadata.get("normalized_value")
-                    ) == normalized:
-                        exact.append(candidate)
+                            exact.append(candidate)
+
+                incoming_stable = record.lifecycle == "stable_memory" and record.review_status != "pending"
+                semantic_merged = False
+                if not exact and incoming_stable and explicit_merges_with_id:
+                    merge_target = active_domain_by_id.get(explicit_merges_with_id)
+                    if merge_target is not None:
+                        target_meta = (
+                            merge_target.metadata if isinstance(merge_target.metadata, dict) else {}
+                        )
+                        target_dim = clean_text(target_meta.get("profile_dimension"), 80).lower()
+                        target_pol = clean_text(target_meta.get("profile_polarity"), 40).lower() or "positive"
+                        target_qual_norm = normalize_profile_value(
+                            target_meta.get("assertion_qualifier") or target_meta.get("qualifier")
+                        )
+                        if (
+                            target_dim == dimension
+                            and target_pol == polarity
+                            and (
+                                not incoming_qualifier_norm
+                                or not target_qual_norm
+                                or incoming_qualifier_norm == target_qual_norm
+                            )
+                        ):
+                            exact = [merge_target]
+                            semantic_merged = True
 
                 canonical = exact[0] if exact else record
-                incoming_stable = record.lifecycle == "stable_memory" and record.review_status != "pending"
+                previous_value_before_merge = ""
                 if exact and incoming_stable:
+                    preserved_qualifier = ""
+                    if semantic_merged:
+                        prev_meta = canonical.metadata if isinstance(canonical.metadata, dict) else {}
+                        previous_value_before_merge = clean_text(
+                            prev_meta.get("profile_value") or canonical.content, 240
+                        )
+                        if not incoming_qualifier:
+                            preserved_qualifier = clean_text(
+                                prev_meta.get("assertion_qualifier") or prev_meta.get("qualifier"),
+                                120,
+                            )
                     canonical.lifecycle = record.lifecycle
                     canonical.review_status = record.review_status
-                    canonical.content = record.content
+                    canonical.content = (
+                        f"{preserved_qualifier}：{profile_value}"
+                        if preserved_qualifier
+                        else record.content
+                    )
                     canonical.sayability = record.sayability
                     canonical.durability = record.durability
                     canonical.valid_to = ""
@@ -6211,6 +6290,15 @@ class MemoryStore(SummaryBatchStore):
                         "profile_state", "assertion_durability", "extraction_quality_score",
                     }}
                 merged_metadata.update(metadata)
+                if previous_value_before_merge and previous_value_before_merge != profile_value:
+                    aliases = list(
+                        merged_metadata.get("assertion_merged_aliases")
+                        if isinstance(merged_metadata.get("assertion_merged_aliases"), list)
+                        else []
+                    )
+                    if previous_value_before_merge not in aliases:
+                        aliases.append(previous_value_before_merge)
+                    merged_metadata["assertion_merged_aliases"] = aliases[-8:]
                 merged_metadata["assertion_evidence_refs"] = merged_refs
                 merged_metadata["assertion_evidence_count"] = len(merged_refs)
                 merged_metadata["profile_dimension"] = dimension
@@ -6230,6 +6318,11 @@ class MemoryStore(SummaryBatchStore):
                     ) or now
                     merged_metadata["assertion_last_seen_at"] = now
                 canonical.metadata = merged_metadata
+                if exact:
+                    canonical.sensitivity = escalate_memory_sensitivity(
+                        canonical.sensitivity,
+                        floor=record.sensitivity or "internal",
+                    )
                 canonical.confidence = max(
                     float(canonical.confidence or 0.0), float(record.confidence or 0.0)
                 )
@@ -6245,7 +6338,17 @@ class MemoryStore(SummaryBatchStore):
                 superseded: list[str] = []
                 if incoming_stable:
                     replaced = same_dimension if cardinality == "single" else []
-                    for other in [*replaced, *corrected]:
+                    explicit_replaced: list[MemoryRecord] = []
+                    seen_replace_ids = {canonical.id, *(item.id for item in replaced), *(item.id for item in corrected)}
+                    for sid in explicit_supersedes_ids:
+                        if sid in seen_replace_ids:
+                            continue
+                        target = active_domain_by_id.get(sid)
+                        if target is not None:
+                            explicit_replaced.append(target)
+                            seen_replace_ids.add(target.id)
+                    explicit_replace_ids = {item.id for item in explicit_replaced}
+                    for other in [*replaced, *corrected, *explicit_replaced]:
                         if other.id == canonical.id:
                             continue
                         other_metadata = (
@@ -6254,6 +6357,8 @@ class MemoryStore(SummaryBatchStore):
                         other_metadata["profile_state"] = "superseded"
                         other_metadata["assertion_superseded_by"] = canonical.id
                         other_metadata["assertion_superseded_at"] = now
+                        if other.id in explicit_replace_ids:
+                            other_metadata["assertion_superseded_reason"] = "llm_explicit_supersedes"
                         other.metadata = other_metadata
                         other.lifecycle = "archived"
                         other.validity_status = "superseded"
@@ -6277,6 +6382,7 @@ class MemoryStore(SummaryBatchStore):
             "created": not exact,
             "merged_sources": len(merged_refs),
             "superseded": superseded,
+            "semantic_merged": semantic_merged,
         }
 
     def _assertion_domain_rows_sync(self, record: MemoryRecord) -> list[sqlite3.Row]:
@@ -6298,6 +6404,306 @@ class MemoryStore(SummaryBatchStore):
             """,
             (ASSERTION_MEMORY_TYPE, *domain),
         ).fetchall()
+
+    async def list_active_open_loops(
+        self,
+        *,
+        session_id: str,
+        owner_bot_id: str = "",
+        scope: str = "private",
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """List active unresolved open-loop memories for summary prompt injection."""
+        return await self._run_recoverable_database_operation(
+            self._list_active_open_loops_sync,
+            session_id=session_id,
+            owner_bot_id=owner_bot_id,
+            scope=scope,
+            limit=limit,
+        )
+
+    def _list_active_open_loops_sync(
+        self,
+        *,
+        session_id: str,
+        owner_bot_id: str = "",
+        scope: str = "private",
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        session_id = clean_text(session_id, 200)
+        owner_bot_id = clean_text(owner_bot_id, 120)
+        scope = clean_text(scope, 40) or "private"
+        bounded_limit = max(1, min(int(limit or 8), 8))
+        if not session_id:
+            return []
+        params: list[Any] = [session_id, scope]
+        owner_clause = ""
+        if owner_bot_id:
+            owner_clause = "AND owner_bot_id=?"
+            params.append(owner_bot_id)
+        scan_limit = max(bounded_limit * 10, 60)
+        params.append(scan_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM memories
+                WHERE session_id=?
+                  AND scope=?
+                  {owner_clause}
+                  AND lifecycle!='archived'
+                  AND validity_status='active'
+                  AND review_status!='pending'
+                  AND sensitivity!='restricted'
+                  AND COALESCE(visibility, '') != 'internal'
+                ORDER BY COALESCE(NULLIF(occurred_at, ''), updated_at, created_at) DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            record = MemoryRecord.from_row(row)
+            if is_open_loop_resolved(record) or open_loop_expired(record):
+                continue
+            if not is_open_loop_candidate(record):
+                continue
+            metadata = record.metadata if isinstance(record.metadata, dict) else {}
+            structured = metadata.get("open_loops")
+            topics: list[str] = []
+            if isinstance(structured, list):
+                for item in structured:
+                    if isinstance(item, dict):
+                        topic = clean_text(item.get("topic") or item.get("summary"), 100)
+                    else:
+                        topic = clean_text(item, 100)
+                    if topic and topic not in topics:
+                        topics.append(topic)
+            topic_summary = clean_text("；".join(topics), 140) if topics else clean_text(record.content, 140)
+            if not topic_summary:
+                continue
+            results.append(
+                {
+                    "memory_id": record.id,
+                    "topic": topic_summary,
+                    "occurred_at": clean_text(record.occurred_at or record.created_at, 40),
+                    "open_loop_weight": float(metadata.get("open_loop_weight") or 0.0),
+                    "promise_weight": float(metadata.get("promise_weight") or 0.0),
+                    "emotional_debt_weight": float(metadata.get("emotional_debt_weight") or 0.0),
+                    "memory_reason": clean_text(metadata.get("memory_reason"), 200),
+                    "content": clean_text(record.content, 300),
+                    "session_id": record.session_id,
+                }
+            )
+            if len(results) >= bounded_limit:
+                break
+        return results
+
+    async def resolve_open_loops(
+        self,
+        resolutions: list[dict[str, Any]],
+        *,
+        session_id: str,
+        owner_bot_id: str,
+        batch_id: str = "",
+        summary_memory_id: str = "",
+    ) -> list[str]:
+        """Soft-close open-loop memories strictly within (session_id, owner_bot_id)."""
+        return await self._run_recoverable_database_operation(
+            self._resolve_open_loops_sync,
+            deepcopy(resolutions),
+            session_id=session_id,
+            owner_bot_id=owner_bot_id,
+            batch_id=batch_id,
+            summary_memory_id=summary_memory_id,
+        )
+
+    def _resolve_open_loops_sync(
+        self,
+        resolutions: list[dict[str, Any]],
+        *,
+        session_id: str,
+        owner_bot_id: str,
+        batch_id: str = "",
+        summary_memory_id: str = "",
+    ) -> list[str]:
+        session_id = clean_text(session_id, 200)
+        owner_bot_id = clean_text(owner_bot_id, 120)
+        batch_id = clean_text(batch_id, 120)
+        summary_memory_id = clean_text(summary_memory_id, 120)
+        if not session_id or not owner_bot_id or not isinstance(resolutions, list) or not resolutions:
+            return []
+        now = utc_now()
+        resolved_ids: list[str] = []
+        seen: set[str] = set()
+        with self._lock:
+            with self._transaction_sync():
+                for item in resolutions[:8]:
+                    if not isinstance(item, dict):
+                        continue
+                    memory_id = clean_text(item.get("memory_id") or item.get("id"), 120)
+                    if not memory_id or memory_id in seen:
+                        continue
+                    raw_refs = item.get("refs")
+                    if isinstance(raw_refs, str):
+                        raw_refs = [raw_refs]
+                    refs = (
+                        list(
+                            dict.fromkeys(
+                                clean_text(ref, 160)
+                                for ref in raw_refs
+                                if clean_text(ref, 160)
+                            )
+                        )[:6]
+                        if isinstance(raw_refs, list)
+                        else []
+                    )
+                    if not refs:
+                        continue
+                    status = clean_text(item.get("status"), 24).lower()
+                    if status not in {"resolved", "cancelled"}:
+                        status = "resolved"
+                    row = self._conn.execute(
+                        """
+                        SELECT * FROM memories
+                        WHERE id=? AND session_id=? AND owner_bot_id=?
+                          AND lifecycle!='archived' AND validity_status='active'
+                        """,
+                        (memory_id, session_id, owner_bot_id),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    record = MemoryRecord.from_row(row)
+                    if is_open_loop_resolved(record) or not is_open_loop_candidate(record):
+                        continue
+                    metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
+                    metadata["resolved_at"] = now
+                    metadata["open_loop_status"] = status
+                    if batch_id:
+                        metadata["resolved_by_batch_id"] = batch_id
+                    if summary_memory_id:
+                        metadata["resolved_by_memory_id"] = summary_memory_id
+                    metadata["resolved_refs"] = refs
+                    self._conn.execute(
+                        "UPDATE memories SET metadata=?, updated_at=? WHERE id=?",
+                        (json_dumps(metadata), now, memory_id),
+                    )
+                    seen.add(memory_id)
+                    resolved_ids.append(memory_id)
+        if resolved_ids:
+            light_lock = getattr(self, "_record_light_cache_lock", None)
+            light_cache = self.__dict__.get("_record_light_cache")
+            if light_cache is not None and light_lock is not None:
+                with light_lock:
+                    for mid in resolved_ids:
+                        light_cache.pop(mid, None)
+            self._embedding_candidate_cache.clear()
+            self._embedding_candidate_cache_revision = ""
+        return resolved_ids
+
+    async def list_active_assertions_for_summary(
+        self,
+        *,
+        platform: str,
+        scope: str,
+        group_id: str = "",
+        visibility: str = "",
+        owner_bot_id: str = "",
+        subject_ids: list[str] | None = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        """List active assertions in the exact speaker/scope domain for summary deduplication."""
+        return await self._run_recoverable_database_operation(
+            self._list_active_assertions_for_summary_sync,
+            platform=platform,
+            scope=scope,
+            group_id=group_id,
+            visibility=visibility,
+            owner_bot_id=owner_bot_id,
+            subject_ids=list(subject_ids or []),
+            limit=limit,
+        )
+
+    def _list_active_assertions_for_summary_sync(
+        self,
+        *,
+        platform: str,
+        scope: str,
+        group_id: str = "",
+        visibility: str = "",
+        owner_bot_id: str = "",
+        subject_ids: list[str] | None = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        platform_clean = clean_text(platform, 80).lower()
+        scope_clean = clean_text(scope, 40).lower() or "private"
+        group_clean = clean_text(group_id, 120)
+        vis_clean = clean_text(visibility, 40).lower() or (
+            "group_public" if scope_clean == "group" else "private_pair"
+        )
+        owner_clean = clean_text(owner_bot_id, 120)
+        clean_subjects = list(
+            dict.fromkeys(
+                clean_text(sid, 120)
+                for sid in (subject_ids or [])
+                if clean_text(sid, 120) and clean_text(sid, 120).lower() != "self"
+            )
+        )[:20]
+        if not clean_subjects or not owner_clean:
+            return []
+        bounded_limit = max(1, min(int(limit or 15), 15))
+        placeholders = ",".join("?" for _ in clean_subjects)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT id, subject_id, content, metadata
+                FROM memories
+                WHERE memory_type=?
+                  AND lower(platform)=?
+                  AND subject_kind='user'
+                  AND subject_id IN ({placeholders})
+                  AND lower(scope)=?
+                  AND group_id=?
+                  AND lower(visibility)=?
+                  AND owner_bot_id=?
+                  AND lifecycle!='archived'
+                  AND validity_status='active'
+                  AND review_status!='pending'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (
+                    ASSERTION_MEMORY_TYPE,
+                    platform_clean,
+                    *clean_subjects,
+                    scope_clean,
+                    group_clean,
+                    vis_clean,
+                    owner_clean,
+                    bounded_limit,
+                ),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            meta = json_loads(row["metadata"], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            dim = clean_text(meta.get("profile_dimension"), 80).lower()
+            pol = clean_text(meta.get("profile_polarity"), 40).lower() or "positive"
+            qual = clean_text(meta.get("assertion_qualifier") or meta.get("qualifier"), 80)
+            val = clean_text(meta.get("profile_value") or row["content"], 140)
+            if not dim or not val:
+                continue
+            out.append(
+                {
+                    "memory_id": clean_text(row["id"], 120),
+                    "subject_id": clean_text(row["subject_id"], 120),
+                    "dimension": dim,
+                    "polarity": pol,
+                    "qualifier": qual,
+                    "value": val,
+                }
+            )
+        return out
 
     async def upsert_profile_candidate(self, record: MemoryRecord) -> dict[str, Any]:
         return await self._run_recoverable_database_operation(

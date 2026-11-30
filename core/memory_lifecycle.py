@@ -28,6 +28,7 @@ HALF_LIFE_DAYS = {
 OPEN_LOOP_DEFAULT_TTL = timedelta(days=30)
 OPEN_LOOP_MEMORY_TYPES = frozenset({"open_loop", "promise", "todo_memory", "emotional_debt"})
 OPEN_LOOP_TAGS = frozenset({"open_loop", "promise", "todo", "unfinished", "emotional_debt"})
+OPEN_LOOP_CLOSED_STATUSES = frozenset({"resolved", "closed", "completed", "cancelled"})
 REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS = 30.0
 REINFORCEMENT_HEAT_ZERO_EPSILON = 0.001
 
@@ -90,10 +91,24 @@ def _field(memory: MemoryRecord, name: str, default: Any = "") -> Any:
     return _metadata(memory).get(name, default)
 
 
+def is_open_loop_resolved(memory: MemoryRecord) -> bool:
+    """Return True when an open loop has been softly resolved or cancelled."""
+    metadata = _metadata(memory)
+    if clean_text(metadata.get("resolved_at"), 80):
+        return True
+    status = clean_text(
+        metadata.get("open_loop_status") or metadata.get("status"), 40
+    ).lower()
+    return status in OPEN_LOOP_CLOSED_STATUSES
+
+
 def is_open_loop_candidate(memory: MemoryRecord) -> bool:
     if clean_text(getattr(memory, "memory_type", ""), 80).lower() in OPEN_LOOP_MEMORY_TYPES:
         return True
     metadata = _metadata(memory)
+    structured_loops = metadata.get("open_loops")
+    if isinstance(structured_loops, list) and any(structured_loops):
+        return True
     tags = {clean_text(tag, 64).lower() for tag in (getattr(memory, "tags", None) or [])}
     if tags & OPEN_LOOP_TAGS:
         return True
@@ -262,6 +277,7 @@ __all__ = [
     "HALF_LIFE_DAYS",
     "LifecycleScore",
     "NON_RETRIEVABLE_STATUSES",
+    "OPEN_LOOP_CLOSED_STATUSES",
     "OPEN_LOOP_DEFAULT_TTL",
     "REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS",
     "REINFORCEMENT_HEAT_ZERO_EPSILON",
@@ -269,5 +285,6 @@ __all__ = [
     "compute_decayed_reinforcement",
     "evaluate_memory_lifecycle",
     "is_open_loop_candidate",
+    "is_open_loop_resolved",
     "open_loop_expired",
 ]

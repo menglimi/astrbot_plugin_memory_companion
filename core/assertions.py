@@ -378,6 +378,21 @@ def normalize_assertion(raw: Any) -> dict[str, Any]:
     about_who = normalize_about_who(raw.get("about_who"))
     sensitivity = normalize_assertion_sensitivity(raw.get("sensitivity"))
     cross_scene_safe = _normalize_optional_bool(raw.get("cross_scene_safe"))
+    raw_supersedes = raw.get("supersedes_ids")
+    if isinstance(raw_supersedes, str):
+        raw_supersedes = [raw_supersedes]
+    supersedes_ids = (
+        list(
+            dict.fromkeys(
+                clean_text(item, 120)
+                for item in raw_supersedes
+                if clean_text(item, 120)
+            )
+        )[:4]
+        if isinstance(raw_supersedes, list)
+        else []
+    )
+    merges_with_id = clean_text(raw.get("merges_with_id"), 120)
     normalized_item: dict[str, Any] = {
         "subject": subject,
         "dimension": predicate,
@@ -396,6 +411,10 @@ def normalize_assertion(raw: Any) -> dict[str, Any]:
         normalized_item["sensitivity"] = sensitivity
     if cross_scene_safe is not None:
         normalized_item["cross_scene_safe"] = cross_scene_safe
+    if supersedes_ids:
+        normalized_item["supersedes_ids"] = supersedes_ids
+    if merges_with_id:
+        normalized_item["merges_with_id"] = merges_with_id
     return normalized_item
 
 
