@@ -1610,6 +1610,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self._private_companion_internal_generation_event(event):
             self._emit_hook_stage_timing(stage_timer, ctx, note="internal_generation_skip")
             return
+        # AstrBot runs scheduled jobs with a synthetic platform and bot identity.
+        if await self._event_platform_name(event) == "cron":
+            self._emit_hook_stage_timing(stage_timer, ctx, note="cron_skip")
+            return
         # Apply invariant static tool contracts and compact query-tool schema
         # projection BEFORE command short-circuiting and async retrieval I/O so
         # system_prompt and func_tool prefixes never drift on bare-mention,
@@ -2075,7 +2079,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if not self.config.bool("conversation_memory.enabled", True):
             return
-        if self._private_companion_internal_generation_event(event):
+        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
         # 宿主人格回退可能读取整段会话，等消息通过采集门槛再解析。
         ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
@@ -2801,7 +2805,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
         if getattr(event, "_memory_capture_receipt", None) is not None:
             return  # Outgoing originals are supplied only by the delivery owner.
-        if self._private_companion_internal_generation_event(event):
+        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
         if not self.config.bool("memory_capture.enabled", True):
             return
@@ -7281,6 +7285,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             1, min(32, self.config.int("memory_summary.recovery_sessions_per_round", 1))
         )
         self._summary_recovery_status.update(state="running", last_error="")
+        unassigned_retry_at: dict[tuple[str, str], float] = {}
         try:
             if startup_delay:
                 await asyncio.sleep(startup_delay)
@@ -7296,6 +7301,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         session_id
                         for session_id, worker in self._summary_workers.items()
                         if worker is not None and not worker.done()
+                    }
+                    now = time.monotonic()
+                    unassigned_retry_at = {
+                        key: deadline for key, deadline in unassigned_retry_at.items() if deadline > now
                     }
                     sessions = await self.store.summary_recovery_sessions(
                         limit=session_limit,
@@ -7313,25 +7322,50 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             skipped += 1
                             continue
                         batch = await self.store.next_summary_batch(session_id)
-                        window = await self.store.unsummarized_timeline_window(
-                            session_id=session_id, scope=session["scope"],
-                            limit=self.config.int("memory_summary.max_events_per_summary", 40),
-                            exclude_assigned=True,
-                        )
-                        new_ready = self._summary_window_ready(window, force=False)
+                        scope = session["scope"]
+                        window_key = (session_id, scope)
+                        window = {}
+                        if window_key not in unassigned_retry_at:
+                            window = await self.store.unsummarized_timeline_window(
+                                session_id=session_id, scope=scope,
+                                limit=self.config.int("memory_summary.max_events_per_summary", 40),
+                                exclude_assigned=True,
+                            )
+                        new_ready = bool(window) and self._summary_window_ready(window, force=False)
                         if batch is not None and (not new_ready or self._summary_prefer_old.get(session_id, True)):
                             batch_id = batch["id"]
                             context, reason = await self._summary_recovery_context(batch)
                         elif new_ready:
                             batch_id = ""
                             context, reason = self._summary_context_from_sources(
-                                session_id, session["scope"], {}, list(window.get("rows") or [])
+                                session_id, scope, {}, list(window.get("rows") or [])
                             )
                         else:
                             skipped += 1
                             continue
                         if context is None:
                             skipped += 1
+                            delayed_ms = self._summary_identity_retry_delay_ms(poll_interval)
+                            cron_like = await self._summary_recovery_sources_look_like_cron(
+                                batch, list(window.get("rows") or []) if not batch_id else None
+                            )
+                            if cron_like and reason.endswith("_missing"):
+                                if batch_id:
+                                    await self.store.defer_summary_batch(
+                                        batch_id, f"recovery_identity_skipped:{reason}",
+                                        delay=delayed_ms, only_if_due=True,
+                                    )
+                                else:
+                                    unassigned_retry_at[window_key] = time.monotonic() + delayed_ms
+                                self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
+                                logger.info(
+                                    "[MemoryCompanion] 摘要恢复身份信息暂缺，等待来源补全后重试: session=%s batch=%s reason=%s delay=%ss",
+                                    session_id,
+                                    batch_id,
+                                    reason,
+                                    delayed_ms,
+                                )
+                                continue
                             if batch_id:
                                 await self.store.defer_summary_batch(
                                     batch_id, f"recovery_identity_quarantined:{reason}",
@@ -7339,7 +7373,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                 )
                             self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
                             logger.warning(
-                                "[MemoryCompanion] 摘要恢复因身份信息不完整或冲突已隔离批次: session=%s batch=%s reason=%s",
+                                "[MemoryCompanion] 摘要恢复因身份冲突已隔离批次: session=%s batch=%s reason=%s",
                                 session_id,
                                 batch_id,
                                 reason,
@@ -7421,6 +7455,59 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         batch_metadata = persisted.get("batch_metadata")
         return self._summary_context_from_sources(batch_session, batch_scope, batch_metadata, events)
 
+    def _summary_identity_retry_delay_ms(self, poll_interval: int) -> int:
+        return max(
+            poll_interval,
+            min(
+                7 * 86400,
+                self.config.int("memory_summary.recovery_identity_retry_seconds", 3600),
+            ),
+        )
+
+    @staticmethod
+    def _summary_sources_look_like_cron(sources: list[Any]) -> bool:
+        """True when a source still carries AstrBot's synthetic scheduler identity."""
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            platform = clean_text(source.get("platform"), 160)
+            owners = {clean_text(source.get(key), 160) for key in ("bot_id", "owner_bot_id")}
+            if owners - {""} == {"astrbot"}:
+                return True
+            if platform == "cron" and not (owners - {"astrbot"} - {""}):
+                return True
+        return False
+
+    @staticmethod
+    def _summary_events_metadata(events: list[Any]) -> list[dict[str, Any]]:
+        sources: list[dict[str, Any]] = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            metadata = event.get("metadata")
+            if isinstance(metadata, str):
+                metadata = json_loads(metadata, {})
+            merged = dict(metadata) if isinstance(metadata, dict) else {}
+            merged.setdefault("bot_id", event.get("bot_id"))
+            sources.append(merged)
+        return sources
+
+    async def _summary_recovery_sources_look_like_cron(
+        self, batch: dict[str, Any], window_rows: list[Any] | None = None
+    ) -> bool:
+        """Decide whether incomplete identity may still be verifiable from cron sources."""
+        sources: list[Any] = []
+        if window_rows is not None:
+            sources = self._summary_events_metadata(window_rows)
+        else:
+            batch_id = clean_text(batch.get("id"), 160)
+            persisted = await self.store.summary_batch_context(batch_id) if batch_id else None
+            if not persisted:
+                return False
+            sources = [persisted.get("batch_metadata")]
+            sources.extend(self._summary_events_metadata(list(persisted.get("events") or [])))
+        return self._summary_sources_look_like_cron(sources)
+
     def _summary_context_from_sources(
         self, batch_session: str, batch_scope: str, batch_metadata: dict[str, Any], events: list[dict[str, Any]]
     ) -> tuple[SessionContext | None, str]:
@@ -7442,7 +7529,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 metadata = json_loads(metadata, {})
             event_metadata.append(metadata if isinstance(metadata, dict) else {})
 
-        metadata_sources = [batch_metadata, *event_metadata]
+        # Older AstrBot cron events carried the scheduler's transport identity.
+        # Keep the rest of each source available for persona and target checks.
+        transport_keys = {"platform", "bot_id", "owner_bot_id"}
+
+        def without_cron_transport(source: dict[str, Any]) -> dict[str, Any]:
+            if clean_text(source.get("platform"), 160) == "cron":
+                owners = {clean_text(source.get(key), 160) for key in ("bot_id", "owner_bot_id")}
+                if owners - {""} == {"astrbot"}:
+                    return {key: value for key, value in source.items() if key not in transport_keys}
+            return source
+
+        sources = [batch_metadata, *event_metadata]
+        metadata_sources = [without_cron_transport(source) for source in sources]
 
         def identity_value(keys: tuple[str, ...], *, required: bool = True) -> tuple[str, str]:
             values = [
