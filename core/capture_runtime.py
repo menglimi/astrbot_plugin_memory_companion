@@ -8,6 +8,7 @@ import secrets
 import time
 
 from .astrbot_compat import logger
+from .identity import event_looks_like_command
 from .models import SessionContext, utc_now
 from .source_capture import SourceCapture, digest
 from .forward_extractor import (
@@ -107,6 +108,8 @@ class CaptureRuntime:
         parts=getattr(obj,'message',None)
         body=''.join(str(p.text) for p in parts if type(p).__name__=='Plain') if isinstance(parts,list) else str(getattr(event,'message_str','') or '')
         parsed_forwards=await extract_forwards(event)
+        if parsed_forwards is None and event_looks_like_command(event, body):
+            return None
         if not body and parsed_forwards is None:
             return None
         stamp=getattr(obj,'timestamp',None)

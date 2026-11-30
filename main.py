@@ -76,6 +76,14 @@ def _normalize_query_parameters(raw: Any) -> dict[str, Any] | None:
     return None
 
 
+def _on_decorating_result(*args: Any, **kwargs: Any):
+    """Compat wrapper for ``@filter.on_decorating_result`` on minimal test stubs."""
+    decorator = getattr(filter, "on_decorating_result", None)
+    if callable(decorator):
+        return decorator(*args, **kwargs)
+    return lambda fn: fn
+
+
 @register(
     "MemoryCompanion",
     "menglimi",
@@ -367,6 +375,13 @@ class MemoryCompanionPlugin(Star):
         if not await self.service.initialize_database():
             return
         await self.service.handle_llm_response(event, resp)
+
+    @_on_decorating_result(priority=100000)
+    async def on_decorating_result(self, event: AstrMessageEvent):
+        """观察宿主上下文重置信号（/reset、/new 等），为当前会话建立短时窗口边界。"""
+        if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return
+        await self.service.handle_decorating_result(event)
 
     @filter.llm_tool(name="memory_companion_recall")
     async def memory_companion_recall_tool(self, event: AstrMessageEvent, **kwargs: Any) -> str:

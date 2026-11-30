@@ -5,6 +5,7 @@ import os
 
 import inspect
 import re
+from collections.abc import Mapping
 from typing import Any, Callable
 
 try:
@@ -358,29 +359,158 @@ def entity_for_current_target(ctx: SessionContext) -> EntityRef:
     return EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="current_private_user")
 
 
+_COMMAND_PREFIXES = ("/", "／", "!", "！", "#", "＃", "﹟")
+_HOST_CONTEXT_RESET_EXTRA_KEY = "_clean_group_context_session"
+
+
+def _strip_leading_message_decorations(value: str) -> str:
+    current = (value or "").strip()
+    for _ in range(8):
+        previous = current
+        current = re.sub(r"^(?:\[CQ:at,[^\]]+\]|\[At:[^\]]+\]|\[at:[^\]]+\])\s*", "", current, flags=re.I)
+        current = re.sub(
+            r"^(?:\[CQ:reply,[^\]]+\]|\[Reply:[^\]]+\]|\[reply:[^\]]+\]|\[引用消息[^\]]*\])\s*",
+            "",
+            current,
+            flags=re.I,
+        )
+        current = re.sub(r"^(?:<at\b[^>]*>|<reply\b[^>]*>)\s*", "", current, flags=re.I)
+        current = re.sub(r"^@\S{1,64}\s+", "", current)
+        if current == previous:
+            break
+    return current.strip()
+
+
+def has_command_prefix(text: str) -> bool:
+    """Return True when ``text`` starts with a slash/command prefix after @/reply decorations."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    candidates = (stripped, _strip_leading_message_decorations(stripped))
+    return any(candidate.startswith(_COMMAND_PREFIXES) for candidate in candidates)
+
+
 def looks_like_command(text: str) -> bool:
     stripped = (text or "").strip()
     if not stripped:
         # Empty/whitespace-only text (e.g. bare @-mentions or media/quoted-only
         # turns after segment stripping) is not a slash command.
         return False
-
-    def _strip_leading_message_decorations(value: str) -> str:
-        current = value.strip()
-        for _ in range(8):
-            previous = current
-            current = re.sub(r"^(?:\[CQ:at,[^\]]+\]|\[At:[^\]]+\]|\[at:[^\]]+\])\s*", "", current, flags=re.I)
-            current = re.sub(r"^(?:\[Reply:[^\]]+\]|\[reply:[^\]]+\]|\[引用消息[^\]]*\])\s*", "", current, flags=re.I)
-            current = re.sub(r"^(?:<at\b[^>]*>|<reply\b[^>]*>)\s*", "", current, flags=re.I)
-            current = re.sub(r"^@\S{1,64}\s+", "", current)
-            if current == previous:
-                break
-        return current.strip()
-
-    command_prefixes = ("/", "／", "!", "！", "#", "＃", "﹟")
-    candidates = (stripped, _strip_leading_message_decorations(stripped))
-    if any(candidate.startswith(command_prefixes) for candidate in candidates):
+    if has_command_prefix(stripped):
         return True
     if re.fullmatch(r"[\W_]+", stripped):
         return True
+    return False
+
+
+def event_indicates_context_reset(event: Any) -> bool:
+    """Return True when the host event carries AstrBot's completed context-reset marker."""
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            if getter(_HOST_CONTEXT_RESET_EXTRA_KEY, False) is True:
+                return True
+        except TypeError:
+            try:
+                if getter(_HOST_CONTEXT_RESET_EXTRA_KEY) is True:
+                    return True
+            except Exception:
+                pass
+        except Exception:
+            pass
+    for attr in ("extra", "_extras"):
+        mapping = getattr(event, attr, None)
+        if isinstance(mapping, Mapping) and mapping.get(_HOST_CONTEXT_RESET_EXTRA_KEY) is True:
+            return True
+    return False
+
+
+def _plain_text_from_components(parts: Any) -> str:
+    if not isinstance(parts, (list, tuple)):
+        return ""
+    chunks: list[str] = []
+    for part in parts:
+        if type(part).__name__ == "Plain":
+            text = getattr(part, "text", None)
+            if isinstance(text, str):
+                chunks.append(text)
+            continue
+        if isinstance(part, Mapping):
+            kind = str(part.get("type") or "").strip().lower()
+            if kind in {"plain", "text"}:
+                text = part.get("text")
+                if isinstance(text, str):
+                    chunks.append(text)
+                else:
+                    data = part.get("data")
+                    if isinstance(data, Mapping) and isinstance(data.get("text"), str):
+                        chunks.append(data["text"])
+    return "".join(chunks)
+
+
+def extract_raw_event_message_texts(event: Any) -> tuple[str, ...]:
+    """Collect unstripped raw text candidates preserved on ``event`` before wake-prefix stripping.
+
+    AstrBot's waking stage strips the leading ``wake_prefix`` (such as ``/``) from
+    ``event.message_str`` before plugin message hooks run, turning ``/reset`` into
+    ``reset``. Inspecting ``message_obj.message`` plain components,
+    ``message_obj.message_str``, and ``message_obj.raw_message`` recovers the
+    original slash prefix without misclassifying natural prose containing words
+    like ``reset``.
+    """
+    if event is None:
+        return ()
+    candidates: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped and stripped not in candidates:
+                candidates.append(stripped)
+
+    message_obj = getattr(event, "message_obj", None)
+    if message_obj is not None:
+        parts = getattr(message_obj, "message", None)
+        _add(_plain_text_from_components(parts))
+        _add(getattr(message_obj, "message_str", None))
+        raw_message = getattr(message_obj, "raw_message", None)
+        if isinstance(raw_message, str):
+            _add(raw_message)
+        elif isinstance(raw_message, Mapping):
+            for key in ("raw_message", "message_str", "text", "content", "message"):
+                val = raw_message.get(key)
+                if isinstance(val, str):
+                    _add(val)
+                elif key == "message" and isinstance(val, (list, tuple)):
+                    _add(_plain_text_from_components(val))
+        elif raw_message is not None:
+            for attr in ("raw_message", "message_str", "text", "content"):
+                val = getattr(raw_message, attr, None)
+                if isinstance(val, str):
+                    _add(val)
+
+    get_messages = getattr(event, "get_messages", None)
+    if callable(get_messages):
+        try:
+            _add(_plain_text_from_components(get_messages()))
+        except Exception:
+            pass
+
+    _add(getattr(event, "message_str", None))
+    return tuple(candidates)
+
+
+def event_looks_like_command(event: Any, text: str = "") -> bool:
+    """Return True if ``text`` or the unstripped raw payload on ``event`` is a command."""
+    if text and looks_like_command(text):
+        return True
+    if event is None:
+        return False
+    if event_indicates_context_reset(event):
+        return True
+    for candidate in extract_raw_event_message_texts(event):
+        if has_command_prefix(candidate):
+            return True
     return False
