@@ -71,6 +71,134 @@ def _blend_rgba_on_rgb(
     )
 
 
+def _extract_js_balanced_block(text: str, open_pos: int, open_ch: str, close_ch: str) -> str:
+    """从 JS 源码的 open_pos 位置提取配对的 (...) / [...] / {...} 片段（忽略字符串与注释内括号）。"""
+    if open_pos < 0 or open_pos >= len(text) or text[open_pos] != open_ch:
+        return ""
+    depth = 0
+    in_str: str | None = None
+    in_line_comment = False
+    in_block_comment = False
+    i = open_pos
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[open_pos : i + 1]
+        i += 1
+    return ""
+
+
+def _collect_dynamic_registered_views(js_text: str) -> set[str]:
+    """从调用 registerPanelSearchEntries(...) 或写入 __MC_PANEL_SEARCH_ENTRIES__/__MC_PANEL_SEARCH_QUEUE__ 的 JS 文件中，
+    精确追踪内联对象、变量数组、包装注册函数及 builder 函数中声明的 viewId / view。"""
+    if not re.search(
+        r"registerPanelSearchEntries\s*\(|__MC_PANEL_SEARCH_(?:ENTRIES|QUEUE)__",
+        js_text,
+    ):
+        return set()
+
+    views: set[str] = set()
+    view_pat = re.compile(r'(?:viewId|view)\s*:\s*["\']([a-z0-9_-]+)["\']')
+
+    def scan_block(block: str) -> None:
+        if block:
+            views.update(view_pat.findall(block))
+
+    # 收集所有包装注册函数（函数体内调用了 registerPanelSearchEntries 或写入 __MC_PANEL_SEARCH_ENTRIES__）
+    wrapper_names: set[str] = set()
+    reg_func_bodies: list[str] = []
+    for fn_m in re.finditer(r"function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{", js_text):
+        body = _extract_js_balanced_block(js_text, fn_m.end() - 1, "{", "}")
+        if not body:
+            continue
+        if re.search(r"registerPanelSearchEntries\s*\(|__MC_PANEL_SEARCH_(?:ENTRIES|QUEUE)__", body):
+            wrapper_names.add(fn_m.group(1))
+            reg_func_bodies.append(body)
+
+    # 解析所有直接调用与包装函数调用的实参符号及内联字面量
+    candidate_symbols: set[str] = set()
+    call_targets = ["registerPanelSearchEntries"] + sorted(wrapper_names)
+    for target in call_targets:
+        for call_m in re.finditer(rf"\b{re.escape(target)}\s*\(", js_text):
+            arg_block = _extract_js_balanced_block(js_text, call_m.end() - 1, "(", ")")
+            scan_block(arg_block)
+            inner = arg_block[1:-1].strip()
+            for ident in re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", inner):
+                if ident not in ("window", "MemorySearchEngine", "true", "false", "null", "undefined"):
+                    candidate_symbols.add(ident)
+
+    # 在注册函数体内，追踪 `const entries = buildXxx();` 或 `const entries = [...];`
+    for body in reg_func_bodies:
+        scan_block(body)
+        for assign_m in re.finditer(
+            r"(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(",
+            body,
+        ):
+            if assign_m.group(1) in candidate_symbols or assign_m.group(1) in ("entries", "items", "list"):
+                candidate_symbols.add(assign_m.group(2))
+
+    # 解析候选符号对应的 const/let/var 数组定义或 function builder 定义
+    resolved: set[str] = set()
+    queue = list(candidate_symbols)
+    while queue:
+        sym = queue.pop()
+        if sym in resolved:
+            continue
+        resolved.add(sym)
+
+        # 1) const/let/var SYM = [...]
+        for arr_m in re.finditer(rf"(?:const|let|var)\s+{re.escape(sym)}\s*=\s*\[", js_text):
+            scan_block(_extract_js_balanced_block(js_text, arr_m.end() - 1, "[", "]"))
+
+        # 2) function SYM(...) { ... }
+        for fn_m in re.finditer(rf"function\s+{re.escape(sym)}\s*\([^)]*\)\s*\{{", js_text):
+            body = _extract_js_balanced_block(js_text, fn_m.end() - 1, "{", "}")
+            scan_block(body)
+            for ref_m in re.finditer(r"return\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", body):
+                if ref_m.group(1) not in resolved:
+                    queue.append(ref_m.group(1))
+
+    return views
+
+
 class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -256,6 +384,81 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
         self.assertLess(
             people_html.index(f'./search-engine.js?v={version}'),
             people_html.index(f'./people.js?v={version}'),
+        )
+
+    def test_all_sidebar_views_covered_by_shared_search_registry(self) -> None:
+        """永久防回归守卫：legacy.html / app.js 中所有侧栏视图必须接入统一搜索注册表并在 people.html 共用。"""
+        # 1) search-engine.js 导出统一注册表与动态注册 API
+        for symbol in (
+            "PANEL_NAV_ENTRIES",
+            "registerPanelSearchEntries",
+            "getPanelSearchEntries",
+            "getPanelSearchRegistryVersion",
+        ):
+            self.assertIn(symbol, self.search_js, f"search-engine.js 缺少统一注册表导出: {symbol}")
+
+        # 2) app.js 与 people.js 均消费统一注册表，people.js 不再维护重复的硬编码视图清单
+        people_js = PEOPLE_JS.read_text(encoding="utf-8")
+        self.assertIn("getPanelSearchEntries", self.app_js)
+        self.assertIn("getPanelSearchEntries", people_js)
+        self.assertNotIn("const PEOPLE_CONSOLE_VIEWS", people_js)
+        self.assertNotIn("const PEOPLE_STATIC_SHORTCUTS", people_js)
+        self.assertNotIn('viewId === "config"', self.app_js, "app.js 不应排除模块配置视图 config")
+        self.assertIn("currentPageHash", self.app_js, "app.js 应支持 #view hash 深链")
+
+        # 3) 提取 app.js NAV 全部侧栏视图 ID 以及 legacy.html 中的静态 data-v / data-view
+        nav_block = re.search(r"const NAV = \[([\s\S]*?)\];", self.app_js)
+        self.assertIsNotNone(nav_block, "app.js 缺少 NAV 定义")
+        nav_views: set[str] = set()
+        for views_list in re.findall(r"views\s*:\s*\[([^\]]*)\]", nav_block.group(1)):
+            nav_views.update(re.findall(r'"([a-z0-9_-]+)"', views_list))
+        for dom_view in re.findall(r'\bdata-(?:view|v)="([a-z0-9_-]+)"', self.legacy_html):
+            nav_views.add(dom_view)
+        self.assertGreaterEqual(len(nav_views), 17, f"NAV 视图数量异常: {sorted(nav_views)}")
+
+        # 4) 提取 PANEL_NAV_ENTRIES 中声明的视图 + 面板 JS 中动态注册（内联/变量数组/包装函数/builder）的视图
+        reg_block = re.search(r"const PANEL_NAV_ENTRIES = \[([\s\S]*?)\];", self.search_js)
+        self.assertIsNotNone(reg_block, "search-engine.js 缺少 PANEL_NAV_ENTRIES")
+        canonical_views: set[str] = set(re.findall(r'viewId\s*:\s*"([a-z0-9_-]+)"', reg_block.group(1)))
+
+        legacy_registered = set(canonical_views)
+        for js_file in PANEL.glob("*.js"):
+            if js_file.name == "search-engine.js":
+                continue
+            legacy_registered.update(_collect_dynamic_registered_views(js_file.read_text(encoding="utf-8")))
+
+        people_registered = set(canonical_views) | _collect_dynamic_registered_views(people_js)
+
+        missing_legacy = sorted(nav_views - legacy_registered)
+        self.assertEqual(
+            [],
+            missing_legacy,
+            f"以下侧栏视图未纳入 PANEL_NAV_ENTRIES 或动态注册，将导致 legacy.html Ctrl+K 搜不到: {missing_legacy}",
+        )
+        missing_people = sorted(nav_views - people_registered)
+        self.assertEqual(
+            [],
+            missing_people,
+            f"以下侧栏视图未纳入 PANEL_NAV_ENTRIES 或在 people.js 动态注册，将导致 people.html Ctrl+K 搜不到: {missing_people}",
+        )
+
+        # 5) 校验动态注册解析器能精准追踪内联/变量数组/包装函数/builder，同时绝不误算未注册死数组
+        sample_js = """
+        const REAL_LIST = [{ key: "ext.a", view: "ext_a" }];
+        const UNUSED_DEAD = [{ key: "ghost.x", viewId: "ghost_x" }];
+        function buildMore() { return [{ key: "ext.b", viewId: "ext_b" }]; }
+        function registerWrapper(items) { window.MemorySearchEngine.registerPanelSearchEntries(items); }
+        function registerFromBuilder() {
+          const entries = buildMore();
+          window.MemorySearchEngine.registerPanelSearchEntries(entries);
+        }
+        registerWrapper(REAL_LIST);
+        registerFromBuilder();
+        window.MemorySearchEngine.registerPanelSearchEntries([{ viewId: "ext_inline" }]);
+        """
+        self.assertEqual(
+            {"ext_a", "ext_b", "ext_inline"},
+            _collect_dynamic_registered_views(sample_js),
         )
 
     @unittest.skipIf(shutil.which("node") is None, "当前环境无 node，跳过 JS 语法与单测")

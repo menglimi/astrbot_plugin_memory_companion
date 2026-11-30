@@ -2325,3 +2325,430 @@ test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link
   assert.equal(terminalFocusCount, 1);
   assert.equal(prevColClicked, 1);
 });
+
+test("permanent coverage gate: 100% of sidebar NAV views & major sections are searchable by Chinese title and pinyin initials in BOTH legacy.html and people.html", async () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const peopleSource = fs.readFileSync(path.join(PANEL_DIR, "people.js"), "utf8");
+  const legacyHtml = fs.readFileSync(LEGACY_HTML_PATH, "utf8");
+
+  function makeDummyNode(id) {
+    return {
+      id,
+      hidden: id === "drawer" || id === "scrim",
+      open: false,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
+      getAttribute() { return ""; },
+      removeAttribute() {},
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      focus() {},
+      select() {},
+      insertBefore() {},
+      appendChild() {},
+    };
+  }
+
+  // 1) 启动完整 app.js 上下文（legacy.html）
+  const appCtx = vm.createContext({
+    Date,
+    URLSearchParams,
+    CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
+    location: { search: "", hash: "" },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: { dataset: { theme: "dark" } },
+      readyState: "loading",
+      activeElement: null,
+      contains: () => true,
+      body: { appendChild: () => {} },
+      createElement: () => makeDummyNode("created"),
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    window: {
+      MemorySearchEngine: engine,
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+      setTimeout,
+      clearTimeout,
+      matchMedia: () => ({ matches: false }),
+    },
+  });
+  vm.runInContext(appSource, appCtx);
+
+  // 2) 启动完整 people.js 上下文（people.html，挂接即时 mock bridge 避免轮询等待）
+  const peopleNodes = {};
+  const mockBridge = {
+    onContext: () => () => {},
+    apiGet: async (endpoint) => {
+      if (endpoint === "page/people") return { success: true, data: { items: [], bots: [], total: 0 } };
+      if (endpoint === "page/config/schema") return { success: true, data: { schema: realSchema, values: {} } };
+      if (endpoint === "page/ui-preferences") return { success: true, data: { palette: "yuebai", dark_mode: true, dark_mode_saved: true } };
+      if (endpoint === "page/maintenance/summary_status") return { success: true, data: { status: null } };
+      return { success: true, data: {} };
+    },
+    apiPost: async () => ({ success: true, data: {} }),
+  };
+  const peopleCtx = vm.createContext({
+    Date,
+    URLSearchParams,
+    location: { search: "?theme=dark&asset_token=tok_gate", origin: "null", assign: () => {} },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: { dataset: { theme: "dark" } },
+      activeElement: null,
+      contains: () => true,
+      getElementById: (id) => peopleNodes[id] || (peopleNodes[id] = makeDummyNode(id)),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => makeDummyNode("modal"),
+      body: { appendChild: () => {} },
+      addEventListener: () => {},
+    },
+    window: {
+      AstrBotPluginPage: mockBridge,
+      MemorySearchEngine: engine,
+      matchMedia: () => ({ matches: false }),
+      addEventListener: () => {},
+    },
+  });
+  vm.runInContext(
+    peopleSource + "\nthis.__gate = { runPeopleConfigSearch, configSearch, resolvePeopleConfigHitHref };",
+    peopleCtx
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 3) 动态提取 legacy.html 与 app.js 中全部非隐藏侧栏视图（NAV + defineView + 静态 data-v/data-view）
+  const navViews = vm.runInContext(
+    "NAV.flatMap(g => (g.views || []).map(v => ({ id: v, title: (VIEWS[v] && (VIEWS[v].title || VIEWS[v].navLabel)) || v, hidden: Boolean(VIEWS[v] && VIEWS[v].hidden) })))",
+    appCtx
+  );
+  const domNavIds = Array.from(
+    legacyHtml.matchAll(/\bdata-(?:view|v)="([a-z0-9_-]+)"/gi),
+    (m) => m[1]
+  );
+  const allViewMap = new Map();
+  for (const v of navViews) {
+    if (!v.hidden) allViewMap.set(v.id, v.title);
+  }
+  for (const id of domNavIds) {
+    if (!allViewMap.has(id)) {
+      const vw = vm.runInContext(`VIEWS[${JSON.stringify(id)}]`, appCtx);
+      if (!vw || !vw.hidden) allViewMap.set(id, (vw && (vw.title || vw.navLabel)) || id);
+    }
+  }
+  assert.ok(allViewMap.size >= 17, `应至少提取到 17 个侧栏视图，实际: ${allViewMap.size}`);
+  assert.ok(allViewMap.has("config"), "模块配置视图 config 必须纳入全量视图覆盖守卫");
+
+  // 4) 在「schema 未载入（静态模式）」与「完整 schema 载入」两种状态下，校验 100% 侧栏视图在两端均可用中文名与拼音首字母搜到
+  const phases = [
+    { label: "static-only", schemaData: null },
+    { label: "full-schema", schemaData: { schema: realSchema, values: {}, protected_keys: [], protected_modules: [] } },
+  ];
+
+  for (const phase of phases) {
+    vm.runInContext("state.configSchema = __s;", Object.assign(appCtx, { __s: phase.schemaData }));
+    peopleCtx.__gate.configSearch.schema = phase.schemaData;
+
+    for (const [viewId, title] of allViewMap.entries()) {
+      const appTitleHits = vm.runInContext(`runConfigSearchQuery(${JSON.stringify(title)})`, appCtx);
+      const pplTitleHits = peopleCtx.__gate.runPeopleConfigSearch(title);
+      assert.ok(
+        appTitleHits.slice(0, 3).some((h) => h.item.viewId === viewId),
+        `[${phase.label}] legacy.html 搜索视图中文名「${title}」Top-3 必须命中 ${viewId}`
+      );
+      assert.ok(
+        pplTitleHits.slice(0, 3).some((h) => h.item.viewId === viewId),
+        `[${phase.label}] people.html 搜索视图中文名「${title}」Top-3 必须命中 ${viewId}`
+      );
+
+      // 提取中文片段计算拼音首字母（如「Bot 日程与相册」->「日程与相册」-> rcyxc）
+      const cjkOnly = String(title).replace(/[^\u4e00-\u9fff]/g, "");
+      if (cjkOnly.length >= 2) {
+        const py = engine.toPinyin(cjkOnly);
+        const initials = (py.initialsList && py.initialsList[0]) || py.initials;
+        assert.ok(initials.length >= 2, `视图「${title}」应可生成有效拼音首字母`);
+        const appPyHits = vm.runInContext(`runConfigSearchQuery(${JSON.stringify(initials)})`, appCtx);
+        const pplPyHits = peopleCtx.__gate.runPeopleConfigSearch(initials);
+        assert.ok(
+          appPyHits.slice(0, 5).some((h) => h.item.viewId === viewId),
+          `[${phase.label}] legacy.html 搜索拼音首字母「${initials}」(视图 ${title}) Top-5 必须命中 ${viewId}`
+        );
+        assert.ok(
+          pplPyHits.slice(0, 5).some((h) => h.item.viewId === viewId),
+          `[${phase.label}] people.html 搜索拼音首字母「${initials}」(视图 ${title}) Top-5 必须命中 ${viewId}`
+        );
+      }
+
+      // 校验 people.html 深链跳转 URL 同时携带 view=<id> 与 #<id> 且保留 theme/asset_token
+      const viewHref = peopleCtx.__gate.resolvePeopleConfigHitHref({ kind: "view", viewId });
+      assert.equal(
+        viewHref,
+        `./legacy.html?theme=dark&asset_token=tok_gate&view=${encodeURIComponent(viewId)}#${encodeURIComponent(viewId)}`,
+        `people.html 跳转到视图 ${viewId} 的深链格式应规范`
+      );
+    }
+  }
+
+  // 5) 核心功能区与高频简称/拼音覆盖守卫（两端 Top-3 必须命中）
+  const sectionCases = [
+    ["总览", /^(overview)$/],
+    ["zl", /^(overview)$/],
+    ["记忆库", /^(navigate|inspect|core)$/],
+    ["jyk", /^(navigate|inspect|core)$/],
+    ["记忆显微镜", /^(microscope)$/],
+    ["jyxwj", /^(microscope)$/],
+    ["互动协同", /^(synergy)$/],
+    ["hdxt", /^(synergy)$/],
+    ["联动状态", /^(companion)$/],
+    ["ldzt", /^(companion)$/],
+    ["导入", /^(chatimport|migrate)$/],
+    ["模块配置", /^(config)$/],
+    ["mkpz", /^(config)$/],
+    ["性能调优", /^(performance)$/],
+    ["xnty", /^(performance)$/],
+    ["权限拓扑", /^(acl)$/],
+    ["qxtp", /^(acl)$/],
+    ["她记得的人", /^(people\.panel|persona_memory)$/],
+    ["tjddr", /^(people\.panel|persona_memory)$/],
+    ["一键瘦身", /^(migrate|maintenance\.db_optimize)$/],
+    ["yjss", /^(migrate|maintenance\.db_optimize)$/],
+    ["核心记忆", /^(core|core_memory)$/],
+    ["hxjy", /^(core|core_memory)$/],
+    ["排队处理", /^(queue)$/],
+    ["总结队列", /^(queue)$/],
+    ["zjdl", /^(queue)$/],
+  ];
+  for (const [query, re] of sectionCases) {
+    const aHits = vm.runInContext(`runConfigSearchQuery(${JSON.stringify(query)})`, appCtx);
+    const pHits = peopleCtx.__gate.runPeopleConfigSearch(query);
+    assert.ok(
+      aHits.slice(0, 3).some((h) => re.test(h.item.viewId || h.item.key)),
+      `legacy.html 搜索「${query}」Top-3 应匹配 ${re}`
+    );
+    assert.ok(
+      pHits.slice(0, 3).some((h) => re.test(h.item.viewId || h.item.key)),
+      `people.html 搜索「${query}」Top-3 应匹配 ${re}`
+    );
+  }
+});
+
+test("permanent registry gate: registerPanelSearchEntries surfaces new views (记忆星图/atlas) in BOTH pages, app.js auto-harvests unregistered NAV views, and hash+query deep-links work", async () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const peopleSource = fs.readFileSync(path.join(PANEL_DIR, "people.js"), "utf8");
+  const engineSource = fs.readFileSync(ENGINE_PATH, "utf8");
+
+  function makeDummyNode(id) {
+    return {
+      id,
+      hidden: id === "drawer" || id === "scrim",
+      open: false,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
+      getAttribute() { return ""; },
+      removeAttribute() {},
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      focus() {},
+      select() {},
+      insertBefore() {},
+      appendChild() {},
+    };
+  }
+
+  const appLoc = { search: "", hash: "#atlas" };
+  const appCtx = vm.createContext({
+    Date,
+    URLSearchParams,
+    CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
+    location: appLoc,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: { dataset: { theme: "dark" } },
+      readyState: "loading",
+      activeElement: null,
+      contains: () => true,
+      body: { appendChild: () => {} },
+      createElement: () => makeDummyNode("created"),
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    window: {
+      MemorySearchEngine: engine,
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+      setTimeout,
+      clearTimeout,
+      matchMedia: () => ({ matches: false }),
+    },
+  });
+  vm.runInContext(appSource, appCtx);
+
+  const peopleNodes = {};
+  const mockBridge = {
+    onContext: () => () => {},
+    apiGet: async (endpoint) => {
+      if (endpoint === "page/people") return { success: true, data: { items: [], bots: [], total: 0 } };
+      if (endpoint === "page/config/schema") return { success: true, data: { schema: realSchema, values: {} } };
+      return { success: true, data: {} };
+    },
+    apiPost: async () => ({ success: true, data: {} }),
+  };
+  const peopleCtx = vm.createContext({
+    Date,
+    URLSearchParams,
+    location: { search: "?theme=light&asset_token=tok_atlas", origin: "null", assign: () => {} },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: { dataset: { theme: "light" } },
+      activeElement: null,
+      contains: () => true,
+      getElementById: (id) => peopleNodes[id] || (peopleNodes[id] = makeDummyNode(id)),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => makeDummyNode("modal"),
+      body: { appendChild: () => {} },
+      addEventListener: () => {},
+    },
+    window: {
+      AstrBotPluginPage: mockBridge,
+      MemorySearchEngine: engine,
+      matchMedia: () => ({ matches: false }),
+      addEventListener: () => {},
+    },
+  });
+  vm.runInContext(
+    peopleSource + "\nthis.__gate = { runPeopleConfigSearch, configSearch, resolvePeopleConfigHitHref };",
+    peopleCtx
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 先预热两端索引缓存，验证动态注册后的自动失效机制
+  vm.runInContext('runConfigSearchQuery("总览")', appCtx);
+  peopleCtx.__gate.runPeopleConfigSearch("总览");
+
+  try {
+    const atlasEntries = [
+      {
+        key: "atlas",
+        kind: "view",
+        view: "atlas",
+        title: "记忆星图",
+        group: "面板视图 · 洞察",
+        desc: "在真实向量语义星海与人物话题脉络中漫游记忆",
+        aliases: ["记忆星图", "星图", "语义星海", "脉络图谱", "立体 3D", "语义探针", "时光轴", "记忆明信片", "知识图谱", "向量空间", "atlas", "memory atlas"],
+        priority: 6,
+      },
+      {
+        key: "atlas.postcard",
+        kind: "action",
+        viewId: "atlas",
+        focusTarget: "postcard",
+        title: "记忆明信片导出",
+        group: "快捷入口 · 记忆星图",
+        desc: "一键生成当前记忆星图明信片",
+        aliases: ["记忆明信片", "明信片", "mxp", "postcard"],
+        priority: 8,
+      },
+    ];
+    engine.registerPanelSearchEntries(atlasEntries);
+    // 重复注册必须幂等去重
+    engine.registerPanelSearchEntries(atlasEntries[0]);
+
+    for (const q of ["记忆星图", "jyxt", "语义星海", "yyxh", "脉络图谱", "mltp", "语义探针", "yytz", "时光轴", "sgz", "记忆明信片", "明信片", "mxp", "atlas"]) {
+      const appHits = vm.runInContext(`runConfigSearchQuery(${JSON.stringify(q)})`, appCtx);
+      const pplHits = peopleCtx.__gate.runPeopleConfigSearch(q);
+      assert.ok(appHits.length > 0 && appHits.slice(0, 3).some((h) => h.item.viewId === "atlas"), `legacy.html 动态注册后搜「${q}」Top-3 应命中 atlas`);
+      assert.ok(pplHits.length > 0 && pplHits.slice(0, 3).some((h) => h.item.viewId === "atlas"), `people.html 动态注册后搜「${q}」Top-3 应命中 atlas`);
+    }
+
+    // 校验重复注册未产生两条重复 view:atlas
+    const exactAtlasApp = vm.runInContext('runConfigSearchQuery("记忆星图")', appCtx).filter((h) => h.item.kind === "view" && h.item.viewId === "atlas");
+    const exactAtlasPpl = peopleCtx.__gate.runPeopleConfigSearch("记忆星图").filter((h) => h.item.kind === "view" && h.item.viewId === "atlas");
+    assert.equal(exactAtlasApp.length, 1, "legacy.html 重复注册 view:atlas 必须去重为 1 条");
+    assert.equal(exactAtlasPpl.length, 1, "people.html 重复注册 view:atlas 必须去重为 1 条");
+
+    // 校验 people.html -> legacy.html 跳转深链（含自定义子视图参数如 tab=vector&dim=3d 保留当前 theme/asset_token）
+    assert.equal(
+      peopleCtx.__gate.resolvePeopleConfigHitHref(exactAtlasPpl[0].item),
+      "./legacy.html?theme=light&asset_token=tok_atlas&view=atlas#atlas"
+    );
+    assert.equal(
+      peopleCtx.__gate.resolvePeopleConfigHitHref({
+        kind: "action",
+        viewId: "atlas",
+        focusTarget: "dim:3d",
+        href: "./legacy.html?theme=dark&tab=vector&dim=3d#atlas",
+      }),
+      "./legacy.html?theme=light&asset_token=tok_atlas&view=atlas&tab=vector&dim=3d&focus=dim%3A3d#atlas",
+      "people.html 跳转应保留子功能 URL 参数并用当前页面 theme 与 asset_token 刷新"
+    );
+
+    // 校验 app.js parseDeepLinkParams 同时支持纯 #atlas、#/atlas?focus=postcard、?view=atlas 以及 hashchange 优先 hash
+    assert.equal(vm.runInContext("parseDeepLinkParams().view", appCtx), "atlas");
+    appLoc.hash = "#/atlas?focus=postcard";
+    const hashWithFocus = vm.runInContext("parseDeepLinkParams()", appCtx);
+    assert.equal(hashWithFocus.view, "atlas");
+    assert.equal(hashWithFocus.focus, "postcard");
+    appLoc.search = "?view=performance&focus=tier%3Aeco";
+    appLoc.hash = "#atlas";
+    assert.equal(vm.runInContext("parseDeepLinkParams().view", appCtx), "performance", "初始加载时显式 query view 优先");
+    const hashPreferred = vm.runInContext("parseDeepLinkParams({ preferHash: true })", appCtx);
+    assert.equal(hashPreferred.view, "atlas", "hashchange 时新 hash 必须覆盖旧 query view");
+    assert.equal(hashPreferred.focus, "");
+
+    // 校验 app.js 零配置自动收割：新增 NAV + defineView（含 aliases 字段）即使不调用 registerPanelSearchEntries 也可被 legacy.html 立刻搜到
+    vm.runInContext(
+      `NAV[2].views.push("quantum_lab");
+       defineView("quantum_lab", { title: "量子实验室", navLabel: "量子实验室", eyebrow: "Insight · Lab", hint: "自动收割测试视图", aliases: ["粒子回廊"] });`,
+      appCtx
+    );
+    const autoZh = vm.runInContext('runConfigSearchQuery("量子实验室")', appCtx);
+    const autoPy = vm.runInContext('runConfigSearchQuery("lzsys")', appCtx);
+    const autoAlias = vm.runInContext('runConfigSearchQuery("粒子回廊")', appCtx);
+    assert.ok(autoZh.length > 0 && autoZh[0].item.viewId === "quantum_lab", "app.js 应自动收割未手写注册的新 NAV 视图（中文名）");
+    assert.ok(autoPy.length > 0 && autoPy[0].item.viewId === "quantum_lab", "app.js 应自动收割未手写注册的新 NAV 视图（拼音首字母）");
+    assert.ok(autoAlias.length > 0 && autoAlias[0].item.viewId === "quantum_lab", "app.js 应自动收割 defineView.aliases");
+
+    // 校验 __MC_PANEL_SEARCH_QUEUE__ 与 __MC_PANEL_SEARCH_ENTRIES__（跨 PR 兼容全局数组）均自动消费
+    const queueCtx = vm.createContext({
+      __MC_PANEL_SEARCH_QUEUE__: [{ view: "preloaded_view", title: "预加载扩展视图", aliases: ["预加载扩展"] }],
+      __MC_PANEL_SEARCH_ENTRIES__: [{ key: "ext.bridge_entry", kind: "action", view: "atlas", title: "外部桥接星图入口", aliases: ["桥接星图"] }],
+    });
+    vm.runInContext(engineSource, queueCtx);
+    const queuedEntries = queueCtx.MemorySearchEngine.getPanelSearchEntries();
+    assert.ok(
+      queuedEntries.some((e) => e.viewId === "preloaded_view" && e.title === "预加载扩展视图"),
+      "search-engine.js 启动时应自动消费 __MC_PANEL_SEARCH_QUEUE__"
+    );
+    assert.ok(
+      queuedEntries.some((e) => e.key === "ext.bridge_entry" && e.title === "外部桥接星图入口"),
+      "search-engine.js 应自动兼容并读取 __MC_PANEL_SEARCH_ENTRIES__"
+    );
+  } finally {
+    engine.clearDynamicPanelSearchEntries();
+  }
+});
