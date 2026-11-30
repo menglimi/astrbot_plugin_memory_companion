@@ -1,20 +1,11 @@
-## 2.6.11 - 2026-11-30
+## 未发布
 
-### 使用反馈整改：回退兜底、向量召回与槽位平衡
-
-- 请求钩子默认等待预算从 1 秒调整为 2 秒，硬上限从 8 秒收紧为 3 秒；性能预设、配置页和已保存的覆盖值一并按新上限校准。等待时间仍不含向量/重排 Provider 的模型调用。超时后只复用 30 秒内、Bot/人格/用户/场景完全一致的人物卡热缓存，不查数据库、不重试检索；同一会话的重复超时警告按 60 秒汇总，失败或取消时记录阶段耗时。
-- 向量相似度默认门槛从 0.34 调整为 0.30。使用记录显示词面门槛挡掉了大量已有向量的候选，降低默认值让语义相关但词面弱的记忆有机会进入排序；这不绕过向量阈值，也不代表所有零注入场景都已消除。
-- 明确询问“记得 / 我说过 / 你忘了”的历史线索时，不再被短追问或最近上下文抑制条件误挡；群聊中明确 @Bot 或按名字指向 Bot 的消息，也不再仅因被判定为上下文承接而屏蔽长期记忆。普通近轮追问仍保持抑制。
-- 每个检索槽位的运行时配额都不超过 top_k 的一半，Bot 自我时间线默认从 4 条降为 2 条；即使显式关注某类记忆，单一槽位也不能占满结果。高级槽位参数只在已登记的 `context_orchestration_advanced` 配置组调整。
-- 合并 2.6.10 的定时任务采集与恢复修复后，摘要恢复不再一律隔离身份不全的批次：来源可能属于定时任务、且只缺平台等可核实字段时，按 `memory_summary.recovery_identity_retry_seconds`（默认 3600 秒，范围 60–604800）延后复核；真实平台、Bot 或目标互相冲突的批次仍然隔离并保留原始事件。该键在旧配置里缺失时由默认值生效，不做自动迁移。
-- 对向量候选的分批大小不做未经测量的下调：它不是全库候选上限，向量检索仍会分块扫描全部符合范围的候选；当前没有低成本、可复用的全库数量来源，故不在每轮请求中增加 COUNT(*)。
-- 人格恢复继续沿用严格身份校验、人格元数据持久化和冲突批次隔离；本版不放宽历史人格隔离，也不执行数据库迁移。
-
-娜莉灵本地修改与实际体验贡献：针对换号后的短时漏注入、向量候选被词面门槛过度过滤、短回忆追问误抑制和时间线槽挤占结果等实际使用问题，补上有边界的缓存回退、召回校准与槽位配额；冷缓存不会触发额外数据库工作，主请求超时仍可正常回复。
+- 记忆注入的默认本地等待预算从 1 秒调整为 2 秒，仍可按需设为 0.1–8 秒。同一会话的重复超时日志按 60 秒汇总。启用记忆注入且允许召回时，超时兜底可复用 30 秒内 Bot、人格、用户和场景一致的人物卡。开启 P5 召回校验时沿用静态工具说明兜底。
+- 默认向量相似度阈值由 0.34 调为 0.30，明确的历史回忆请求可进入长期召回。Bot 自我时间线槽默认从 4 条降为 2 条，显式查询仍可按相关性使用剩余名额。
+- 身份信息暂缺且可核实的定时任务摘要按配置延后复核。真实身份冲突的批次进入隔离，保留原始事件。
+- 感谢娜莉灵提供实际使用记录、用例和修复。
 
 ## 2.6.10 - 2026-11-30
-
-### 定时任务采集与摘要恢复
 
 - AstrBot 定时任务执行事件跳过普通聊天采集。恢复旧摘要时，只有同一窗口有一致的真实平台和机器人归属，才将旧定时任务记录纳入；无法核实且还没创建批次的窗口进入退避（陪伴插件 #942）。
 - 摘要保留饮食、活动和礼物等已证实的具体名词，方便后续按原有话题召回。
@@ -22,13 +13,6 @@
 - QQ 合并转发补齐来源归属并保留外层消息时间；召回支持来源面配置、授权查询和诊断（#101、#104、#106、#107、#108）。
 - 改进 SQLite 读取、向量精度和性能分档，数据库整理增加磁盘空间检查（#102、#109、#110）。
 - 面板新增全局设置搜索、本地化文案，改进主题、导航、移动端滚动和人物页的原位刷新（#99、#103）。
-
-### 人格身份与摘要恢复（人格分辨区分：一个人格一份记忆）11-28-后合并补上的
-
-- 新建摘要批次一并保存当前 persona_id。Bot QQ 号更换、后台恢复或旧批次重试时，批次可从自身身份元数据与事件来源交叉校验；避免采集层已经识别人格、批次层却丢失人格而被跳过。
-- 摘要恢复遇到身份字段缺失或互相冲突时，隔离批次并保留原始事件，不再每小时重复尝试和刷警告；隔离批次可在面板查看与控制释放，冲突未解除前重新排队仍会被拦截。不猜测人格、不把不同人格合并。
-- 使用场景说明：更换 Bot QQ 号后，新建摘要批次会记录当前人格，避免恢复因缺少 persona_id 被跳过；缺少人格或身份冲突的旧批次只会被隔离并保留原文。本版不会自动找回旧 Bot 号下约 8,934 条历史记忆，也不会改写历史记忆归属或跨 Bot 号合并；普通用户不要直接修改数据库或执行 SQL。
-- 娜莉灵本地修改与实际体验贡献：基于换 Bot QQ 号后旧记忆不可见、摘要恢复持续报告身份缺失的真实使用场景，补全批次人格落库并停止结构性失败的无效循环。
 
 ## 2.6.9 - 2026-11-24
 
@@ -141,7 +125,6 @@
 ### 注入
 - `suppress_memory_on_low_information`、`suppress_memory_on_topic_shift` 默认改为关闭抑制：真实聊天里短句占多数，抑制会让记忆长期不出现。
 - `relax_keyword_min_hits` 默认开启：查询词命中 1 个也进入候选。
-
 - `memory_injection.top_k` 默认 4 → 8。
 
 ### 修复：待修复批次「全部放弃」不生效
@@ -622,3 +605,335 @@
 ### 原文查询与渐进式 v2 适配
 
 - 接入原文搜索、时间范围、前后文和长消息补读，查询进度记录实际来源片段与有效续页；可选便笺仅保留本轮已读来源的简短理解，不写长期事实。
+- 新增默认关闭的 `source-query v2 / range_batch`：按消息观察时间正序批读，实际 UTF-8 JSON 体积、消息数和片段数共同约束输出，长正文使用独立 `srcb_` 游标从真实 offset 连续读取。
+- 分别返回遍历、正文展示、事件理解和版本依赖；末行到 EOF 但正文未发完时保留展示缺口，最小片段放不下时明确拒绝，避免漏读与空游标循环。
+- 语义片段/相邻窗口维护和后台原文建库支持 dirty 依赖、模型代次、授权复核与暂停恢复；新增来源候选发现及 query-session v3 能力绑定。语义路径默认关闭，需明确配置 embedding Provider、模型修订和维度。
+- 保持旧四种原文查询动作和全局版本校验兼容，新能力只有当前原生 handler 与作用域已绑定时提供；关闭查询进度仍保留批读导航预算计量。
+- 整合 2.2.3 的断言、异步启动、摘要证据和面板配置改动，统一检查已有静态资源清理及版本标识；CI 补齐真实 AstrBot API 与异步测试依赖。
+- 修复 Issue #43 的启发式误判：普通单字不再误触敏感分类或历史开场切分，肯定回应不再被识别为纠正，纯第二人称表达不会保存为用户偏好；历史导入超时默认与配置统一为 300 秒。
+
+### 当前交付边界
+
+- 本版完成 C3 的范围批读基础；共同资源 lease、同轮结果回放、分区 revision 与所有消费者接线仍待后续切片。
+- 局部测试证明接口与边界行为，不代表完整 v2 框架、真实语义收益、生产宿主或整周问答质量已经验收。
+
+## 2.2.3 - 2026-10-08
+
+整合 PR #35、#36、#39，并修复 Issues #32、#34、#37、#38、#40、#41、#42。
+
+- 数据库启动和热重载初始化移到工作线程；脱敏与记忆原子回填使用版本标记，维护指纹按批提交，避免重复整表工作压住消息处理。
+- 时间证据使用消息时间戳，极性按相关短语判断；引用不存在的消息仍会拒绝，缺乏证据的事实会剔除并保留原因，减少正确总结被隔离的情况。
+- 群聊断言归属引用消息的真实发言者，并隔离 Bot 命名空间；待确认候选不会覆盖已接受事实，后续确认可提升候选并连接修订关系。
+- 深夜和低能量伤痕闸门接入两条注入路径；动态重建信息放入临时用户上下文，避免逐轮改动系统提示词前缀。
+- 混合时区的记忆筛选、排序和分页游标按实际时间比较；情绪目标识别对齐 `self` 归属语义。
+- 补齐实际消费的配置项、清理无效控制项，修复带 BOM 的 Provider 配置读取及来源配置合并；尚不存在的协调契约继续如实显示不可用。
+
+## 2.2.2 - 2026-10-05
+
+这一版是「面板与配置的全项体检」，不碰记忆算法。起因是四条反馈：
+**联动装了也说不认、皮肤配色配了不生效、开场动画闪一下、面板整体太大。**
+其中第一条是 2.2.1 挖出的坑——那一版只修好了一个方向。
+
+---
+
+### 一、联动识别：装与不装都认不出来
+
+**2.2.1 的修法本身有问题。** 那一版用
+`importlib.import_module("data.plugins.astrbot_plugin_private_companion.main")`
+去找陪伴插件。而 **AstrBot 并不保证插件模块以这个别名留在 `sys.modules` 里**，
+所以真装了也 import 不到。于是同一个字段，两个方向的错法：
+
+| 版本 | 判定依据 | 真实含义 | 后果 |
+| --- | --- | --- | --- |
+| 2.2.1 之前 | `caps.available` | 记忆侧 contract 自检通过（恒 true） | 没装却说装了 |
+| 2.2.1 | `importlib.import_module(...)` | —— | **装了也认不出** |
+
+**正确做法是问宿主要当前活着的实例。** 陪伴插件识别记忆插件用的正是这个
+（查注册表：`context.get_all_stars()` / `context.get_registered_star()`），
+所以直接对齐它的写法：
+
+- 匹配 `metadata` 的 `name` / `display_name` / `root_dir_name` / `module_path`；
+- 要求 `metadata.activated` 为真；
+- API 优先从模块级 `get_private_companion_api()` 取（那是陪伴插件对外的正式入口，
+  它自己就做完了活性检查，判定标准不会在我们这边走样），
+  其次从 `star_cls.extension_api` 取，并按对方同样的口径自己校验
+  `bridge_lifecycle_status().active is True`。
+
+**最关键的一条设计，必须一起抄**：
+
+> 注册表可用却没找到，就是真的没有，**到此为止**——不再去翻 `sys.modules`。
+
+理由很实在：插件重载后旧模块会留在 `sys.modules` 里冒充还在；
+而 `import_module` 更糟——根本没装时它会**凭空造一个空模块**出来，
+于是又变回「没装却说装了」。只有宿主压根没有注册表 API（老版本 AstrBot、单测环境）
+才退回模块别名，而且只查 `sys.modules.get(...)`，不主动 import。
+
+**另外一个自己踩的坑**：第一版把 context 写成
+`getattr(self._plugin, "context", None)`，结果打碎了 `probe_capability_snapshot`
+的一条硬约束——**这个探测不许碰 `self._plugin` 任何属性**
+（`tests/test_c1_bridge_probe.py` 用一个「摸一下就 AssertionError」的假插件守着）。
+改成由调用方传进去：`probe_capability_snapshot(context=None)`。
+
+**还有一处会让人以为没修好**：面板读的是 `__init__` 时拍的那张快照。
+用户装完或启用陪伴插件后，要等重启 AstrBot 面板才会变。
+改成 `bot_personal_capability_status()` 每次现探，探测失败才退回启动快照。
+
+---
+
+### 二、皮肤配色：14 个选项以前全是空壳
+
+`appearance.theme` 列了 14 个中国传统色，后端 `page_api.THEME_NAME_TO_KEY`
+也把色名映射成了 key，但——
+
+> **前端从来没有消费过那个 key，项目里甚至不存在任何一份配色定义。**
+
+所以配置里能选，选了不生效。这不是「回退到默认」，是根本没有这条链路。
+接线分三步：
+
+1. `/ui-preferences` 端点返回 `palette` / `theme` / `available_palettes`。
+2. `index.html` 在**跳转之前**就调这个端点，拿到 `palette` 先打到 `<html>` 的
+   `data-palette` 上。放在跳转前是关键：否则新页面第一帧还是默认色，
+   用户会看到一次「颜色跳一下」。
+3. `app.css` 新增 14 套 `[data-palette]` 规则，深浅两套共 **28 组**。
+4. 面板里改完配色当场调 `syncPalette()`，不用刷新页面——不然用户会以为这项又没生效。
+
+**取色与取值口径**（值得记一笔）：来自《中国传统色：故宫里的色彩美学》的 384 色体系。
+两点如实说明——常见的那几个转载站**不是三个独立考据**，是同一套书被抄了三遍；
+**墨黪 / 青冥 / 紫蒲** 在深色背景上原本只有 2~4:1，直接当强调色不可用，
+已由生成脚本按色相提亮。**28 组配色全部过了 WCAG 4.5:1 的计算校验**，
+不是靠眼睛看。
+
+---
+
+### 三、开场动画不再闪
+
+幕布原来是 `0% → 9%` 淡入的。于是面板先完整露一脸，再被幕布盖住，
+用户看到的就是「突然闪一下」。改法：
+
+- 幕布**从第一帧就是不透明的**（`0% { opacity: 1 }`），只让里面的字动，幕布本身不动；
+- 幕布退场从 90% 收到 68%→92%，缩短「看不见却能点到」的窗口；
+- 面板本体在幕布抬起时柔和现身（`body.intro-played` 触发的 `shell-reveal`）。
+  **这个 class 只在真的开播时加**——跳过开场的两种情况（减少动效、本会话已播过）
+  面板必须立刻可用，不能白等 1.3 秒。
+
+---
+
+### 四、面板整体精简
+
+简洁管理界面整体偏松：22/30px 的内容边距、16px 的卡片间距、236px 的侧栏，
+一屏能放的信息太少。这一版整体收紧约 25%——**只动留白与字号，不动配色、不动信息层级**。
+
+**刻意用 `html:not([data-ui-mode="cinema"])` 圈起来。** 放映馆/终端模式有自己那套
+空间语言（`app.css` 里 70 处 `data-ui-mode="cinema"` 规则），
+压它会毁掉三维终端那套效果，所以这一段对那个模式**完全不生效**——
+三维终端按用户要求原样保留。
+
+---
+
+### 五、配置全项体检
+
+按「每一个开关都要有用、他用不用得上」把叶子项逐个核了一遍。
+**先纠正一个统计口径：叶子项实际是 201 个，不是之前以为的 188 个。**
+
+判定时的三个陷阱（不避开就会得出「零死开关」的错误结论）：
+
+1. `page_api._schema_config_values()` 遍历 `_conf_schema.json` 本身回显当前值——
+   grep 全部 schema 键会在那里 201 项全中。那是**显示**，不是行为控制。
+2. `core/config.py` 的 `ConfigView.ALIASES`（48 条旧→新映射）让 34 个 `*_advanced` 键
+   在代码里以**旧名**出现。只 grep schema 键会把这 34 项全判成 DEAD。
+   而且别名是**单向的、没有反向**——删掉 ALIASES 会让这 34 项同时变 DEAD，
+   静态分析完全看不出区别。这是这套配置最大的结构性风险点。
+3. `core/operations.py` 的 `PRESETS` 是默认值表，算「被读到」。
+
+| 类别 | 数量 | 处理 |
+| --- | --- | --- |
+| 确认在生效 | 194 | — |
+| 声明了但零引用（假开关） | 4 | 移除 |
+| 只有面板在读 | 3 | 1 项修好（配色）、1 项本就是面板开关、1 项假开关已移除 |
+| 读出来但没生效 | 0 | — |
+
+**（1）移除 4 个零引用的假开关**（`portrait` 组）：`context_char_limit`、
+`context_message_limit`、`token_budget_per_person_day`、`token_budget_global_day`。
+四个在 `.py` / `.js` 里一次都没出现过，面板上却各摆着一个滑块。
+后两个的 hint 自己写着「**预留**」「**当前不调用画像 LLM**」——功能没做，控件先摆上了。
+接线就得凭空发明一套取用规则，所以选择删掉，而不是留一个调了没用的开关。
+
+**（2）移除 1 个描述与实现分裂的开关**：
+`private_companion_bridge.preserve_external_prompt_context`。
+它只出现在 `page_api` 的配置回显里，控不住任何行为；
+而它 hint 描述的那套清理，实际由 `clean_proactive_history` 实现
+（`astrbot_compat.sanitize_request_history` 只有这一个门）。
+已删除，并把它的说明并进后者，信息没丢。
+
+**（3）6 个默认值与代码 fallback 不一致**（真 bug）：schema 声明的是 2.2.0
+**有意调高**的新值，代码里的 fallback 还是旧数。代码 fallback 只在配置项缺失时生效，
+所以**从旧版升级上来、老配置里没这个键的用户会吃到另一套参数**——
+同一份逻辑两种行为。已把 25 处 fallback 对齐：
+
+| 键 | 旧 fallback | 现 fallback |
+| --- | --- | --- |
+| `memory_injection.top_k` | 6 | 10 |
+| `memory_injection.max_chars` | 1800 | 4000 |
+| `memory_injection.max_item_chars` | 220 | 400 |
+| `memory_summary.min_events` | 8 | 20 |
+| `memory_summary.trigger_event_count` | 12 | 20 |
+| `maintenance.retention_raw_event_days` | 7 | 30 |
+
+`core/operations.py` 的三个预设（轻量/标准/陪伴）里仍是旧数字。
+**预设是相对档位、刻意不等于默认值**，是有效配置而不是死开关，所以这次没动。
+
+**（4）p5 闸门读错了键名**：`_P5_B_FLAGS` 只写裸名 `enable_p5_b1_recall_gate`，
+而 schema 里的真实键是 `private_companion_bridge.enable_p5_b1_recall_gate`，
+于是五个闸门永远读到 False，面板的「attestation_read」恒显 `default_off`
+——**哪怕用户真把闸门打开了**。已改成全限定名。
+另外三个（tool_recall / b2_archive_read / b2_cross_user_read）从来没进过配置，
+属于没实现的占位，一并去掉，`total_count` 从 5 变成 2 是如实反映。
+
+**（5）补声明 9 个「代码在读、schema 没写」的键**：它们此前只能手改 `config.json`，
+面板里根本看不到。已按代码里的 fallback 补齐声明、类型与默认值：
+`retrieval.embedding_index_pending`、`visibility.hide_pending_review`、
+`context_orchestration.contextual_query_{expansion_enabled,recent_events,anchor_limit}`、
+`maintenance.memory_decay_{scan_limit,include_bot_self}`、
+`memory_injection.injection_cache_ttl_seconds`、`memory_injection.hook_request_budget_seconds`。
+
+**（6）修掉一处 JSON 重复键**：`memory_summary.candidate_valid_days` 在 schema 里
+出现了两次（逐字相同）。JSON 允许重复键、后者覆盖前者，所以一直没人发现；
+而任何按行 diff 的人工审计都会把它当成两项。已合并（合并前逐字比对确认两份完全相同，
+所以不改变任何语义）。
+
+---
+
+### 防复发：两条会一直红的守卫
+
+配置体检这种东西只做一次没意义，下次加配置的人照样会忘。所以立了两条检查：
+
+- **`tests/test_config_no_dead_keys.py`**（新增 2 项）：任何 schema 叶子项若在
+  全仓库（非测试的 `.py` / `.js` / `.html` / `.css`）找不到字面量引用就报错。
+  f-string 拼出来的键由 `DYNAMIC_FAMILIES` 显式展开清单兜底，
+  清单里每一条都写了推导依据（在哪一行、展开成哪几个），
+  **不靠猜**——这份清单错一条，整条检查就失去意义。
+- **`tests/test_config_appearance_wired.py`**（新增 10 项）：凡是 schema 里声明成
+  `options` 列表的键，必须同时满足三条：后端有 name→key 映射、
+  `app.css` 里有对应的 `[data-palette=...]` 规则、前端会把 key 打到 DOM 上。少一条就红。
+  另含 JSON 重复键、缺 `type`、缺 `default`、默认值不在 `options` 里等形状检查。
+
+**两条守卫都验证过「真的会报警」**：往 schema 里注入一个纯装饰的
+`visibility.totally_fake_switch`，`test_config_no_dead_keys` 如期报出它；
+移除 28 组 CSS 之前，`test_config_appearance_wired` 的三条 CSS 相关用例也是红的。
+不验证的守卫可能只是在空转。
+
+---
+
+### 怎么测的
+
+| 手段 | 覆盖什么 | 结果 |
+| --- | --- | --- |
+| 既有全量测试 | 回归 | 全绿 |
+| **探测逻辑逐情形手测**（8 种） | 见下 | 全对 |
+| `tests/test_config_no_dead_keys.py`（新增 2 项） | 零引用守卫 + 清单自检 | — |
+| `tests/test_config_appearance_wired.py`（新增 10 项） | 配色链路三段 + schema 形状 | — |
+| `tests/test_c4_capability_probe.py`（重写，9 项） | 注册表探测的 8 种情形 | — |
+| `tests/test_panel_intro_animation.py`（+1 项） | 幕布不透明 + `intro-played` 只在开播时加 | — |
+| **配色对比度计算校验** | 28 组 × 深浅，按 WCAG 算相对亮度与比值 | 全部 ≥ 4.5:1 |
+| **从解压的 zip 里重跑全量测试** | 发出去的那一份本身自洽 | 760 项通过 |
+
+合计 **760 项通过**（2.2.1 的 749 + 新增守卫），另含 145 项 subtest。
+
+**探测逻辑的 8 种输入**逐条跑过：注册表 `get_all_stars` 命中、
+只靠 `get_registered_star` 命中、按 `root_dir_name` 命中、
+只有 `get_all_stars` 可用、走模块级正式入口、桥接 `active` 为 false、
+插件 `activated` 为 false、注册表里只有记忆插件自己。
+外加两条兼容性情形：**陈旧 `sys.modules` 别名不得翻盘**、
+无注册表 API 时才允许退回模块别名。
+
+**配色生成器自己也踩了两个坑，都记在脚本里**：
+一是把饱和度百分比（18）直接当 0~1 传给 `colorsys`，结果每个 surface 都变成刺眼的原色；
+二是「提高对比度」的步进方向搞反了——深色系（墨黪）在深色背景上要**提亮**，
+浅色系（黄白游）要**压暗**，固定朝一个方向走会让墨黪一路走到纯黑然后除零。
+正确写法是永远朝「远离背景亮度」的方向走。
+
+---
+
+### 边界与如实说明
+
+- `core/p5c_guard.py` 与 `core/p5d_security_events.py` **在仓库里根本不存在**，
+  所以协调契约里的 `sink_boundary` / `security_recovery` 两组会一直显示
+  `contract_not_available`。面板说的是「拿不到」而不是「正常」，**没有虚标**；
+  补齐需要新增两个模块，超出这次范围。
+- `core/service.py` 的 `_summary_window_after_failure` 是死代码（定义后无人调用），
+  但它影响的配置项在别处仍有活跃读取点，所以没有配置项因此变成空转。
+  一并留着没动。
+- **一行 diff 噪音需要如实说明**：这一版我用脚本改 `core/service.py`、
+  `page_api.py`、`core/coordination_status.py`、`core/bridge.py`、`main.py` 时，
+  走了 `pathlib.read_text()` / `write_text()`，而 `read_text()` 会把 `
+
+` 归一成 `
+`。
+  结果这几个文件的换行符被整体转成了 LF，功能上没有任何影响（Python 两种都认），
+  但提交里 `core/service.py` 显示成 `+11684 / -11684` 的整文件重写，
+  实际改动只有 25 处 fallback 的数值。**看 diff 时需要留意这一点。**
+- 审计报告里列的「11 个未声明键」有 2 个经我核实不成立：
+  `startup.background_grace_seconds` 只在开发脚本里出现、
+  `livingmemory_migration.default_review_status` 是往 dict 写入而不是从配置读。
+  只补了核实过的 9 个。
+- 叶子项从 201 变成 205（删 5 增 9）。
+
+
+## 2.2.1 - 2026-10-05
+
+这一版只动面板与联动状态的**诚实性**，不碰记忆算法。起因是一条反馈：**没装陪伴插件，
+面板顶部却显示「已连接」。** 查下来的结论是：问题不在前端取错了字段，而在后端把两个
+完全不同的概念塞进了同一个字段。
+
+---
+
+### 一、联动面板把「我方就绪」当成了「对方已安装」
+
+**根因链条**（从后端一路走到前端）：
+
+1. `core/bridge.py` 的 `probe_capability_snapshot()` 调
+   `bot_personal_contract.capability_descriptor(available=True, read_only=False)`——
+   **`available` 这个参数是写死的**。
+2. 它随后只跑 `bot_personal_contract.contract_self_check()`，校验的是
+   **记忆侧自己那份** `bot_personal_contract.py` 的自洽性（指纹、窗口覆盖、别名指向）。
+   全程**没有任何一行代码检查 `astrbot_plugin_private_companion` 是否加载**。
+3. 而在 C4 契约设计里，`available` 的原意是
+   **「记忆侧就绪、可以开始和陪伴侧对话」**，它本来就该恒为 true。
+4. 前端 `app.js` 的 `companionStatus()` 写的是
+   `available: caps.available === true || personal.available === true`
+   ——把「我准备好了」读成了「对面装好了」。**这是语义串线，不是显示 bug。**
+
+所以面板从来没骗人，它只是忠实地显示了一个被赋错义的字段。
+
+**为什么没有直接改 `available` 的含义**：`available` 是跨插件契约的一部分，
+C1/C4 的启动自检、`test_c6_dual_plugin_boundary` 等一批用例都依赖它。
+改语义会波及整条契约链。正确做法是**让「装没装」有独立的取值来源**：
+
+- `core/capability_probe.py` 新增 `detect_companion_plugin()`，并新增两个快照字段
+  `companion_installed` / `companion_plugin_name`。
+- `build_capability_snapshot()` **保持纯函数**——它不 import 任何插件模块
+  （该模块的文档字符串明确写了这条边界），新字段默认 `False`，
+  由允许碰运行时的 `bridge` 在调用点填入。
+- 判定用陪伴插件的 `get_private_companion_api()` 是否返回非 `None`。
+  选它是因为它答的是「**现在真的能用**」，而不是「磁盘上有这个目录」：
+  模块能 import 但插件未激活、桥接未就绪时它同样返回 `None`。
+
+**一个必须注意的坑**：新字段必须同时加进 `CAPABILITY_SNAPSHOT_FIELDS`
+（= `_SNAPSHOT_KEYS`）。`tests/test_v3_regression_contracts.py` 会扫 `app.js` 里
+所有 `caps.<字段>` 引用，逐个核对它是否在 `page_api.ENDPOINT_FIELD_CONTRACT`
+声明的范围内。不声明就直接以「面板读取了后端未声明的字段」把测试打红。
+
+**改动清单**：
+
+| 文件 | 改法 |
+| --- | --- |
+| `core/capability_probe.py` | 新增 `detect_companion_plugin()` + 两个快照字段；`CAPABILITY_STATES`/`_SNAPSHOT_KEYS` 扩容 |
+| `core/bridge.py` | `probe_capability_snapshot()` 里探测一次并回填两个字段，`available` 语义一个字未动 |
+| `page_api.py` | 新增 `_compatibility_level()`，替掉写死的 `{"compatibility_level": "full"}` |
+| `pages/记忆面板/app.js` | 重写 `companionStatus()`；新增 `REASON_TEXT` 对照表与 `healthText`/`bridgeHealthText`/`runtimeHealthText`；概览页与联动页改三态 |
+| `pages/记忆面板/app.css` | 新增 `.link-item.is-off` 中性态 |
+| `pages/记忆面板/legacy.html` | 新增开场遮罩与收尾脚本 |
+
+---
+
+### 二、「协调契约 · 兼容等级」恒显「契约完全兼容」

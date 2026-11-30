@@ -27,7 +27,7 @@ from .core.query_session import bind_query_tool_schema, bind_query_tool_v3_schem
 from .core.service import MemoryCompanionService
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
-PLUGIN_VERSION = "2.6.11"
+PLUGIN_VERSION = "2.6.10"
 
 _ACTIVE_BRIDGE: MemoryCompanionBridge | None = None
 
@@ -297,7 +297,7 @@ class MemoryCompanionPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         """LLM 请求前钩子：注入记忆上下文，支持可配置的熔断预算。
 
-        预算只覆盖插件自身工作（默认 2 秒，上限 3 秒），不含记忆 Provider 的
+        预算只覆盖插件自身工作（默认 2 秒，上限 8 秒），不含记忆 Provider 的
         模型调用等待。
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
@@ -330,6 +330,9 @@ class MemoryCompanionPlugin(Star):
                 "[MemoryCompanion] on_llm_request 钩子异常，本轮放行"
             )
             self.service.ensure_request_prefix_contracts_on_fallback(event, req)
+        finally:
+            if hasattr(req, "_memory_companion_fallback_context"):
+                del req._memory_companion_fallback_context
 
     def _log_hook_budget_timeout(
         self, event: Any, stage: str, budget: float, *, elapsed_seconds: float

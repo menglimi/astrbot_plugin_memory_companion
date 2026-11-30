@@ -603,7 +603,8 @@ class RetrievalEngine:
                 selected.append(item)
                 selected_ids.add(item.memory.id)
 
-        # Every slot remains inside its diversity budget during ranked fallback.
+        # After giving every eligible slot room, fill any remaining places by
+        # relevance. Keep explicitly bounded slots inside their configured budget.
         if len(selected) < total:
             for item in ranked:
                 if len(selected) >= total:
@@ -616,7 +617,7 @@ class RetrievalEngine:
                 slot_limit = max(0, int(slot_limits.get(slot, 0) or 0))
                 if slot_limit <= 0:
                     continue
-                if len(slot_map.get(slot, [])) >= slot_limit:
+                if slot in enforced_caps and len(slot_map.get(slot, [])) >= slot_limit:
                     continue
                 if not secondary_allowed(slot):
                     continue

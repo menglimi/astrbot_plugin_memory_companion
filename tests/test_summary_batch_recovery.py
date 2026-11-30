@@ -228,11 +228,29 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(quarantined['last_error'].startswith('recovery_identity_quarantined:'))
         self.assertIn('conflict', quarantined['last_error'])
 
+    def test_cron_recovery_requires_platform_and_bot_from_same_source(self):
+        session_id = "qq:FriendMessage:u1"
+        scope = "private"
+        event = {
+            "session_id": session_id, "scope": scope, "event_type": "user_message",
+            "subject_id": "u1", "object_id": "u1",
+        }
+        batch_metadata = {"platform": "cron", "bot_id": "astrbot", "persona_id": "p1", "user_id": "u1"}
+        events = [
+            {**event, "metadata": {"platform": "qq"}},
+            {**event, "metadata": {"bot_id": "b1"}},
+        ]
+        context, reason = self.service._summary_context_from_sources(
+            session_id, scope, batch_metadata, events,
+        )
+        self.assertIsNone(context)
+        self.assertEqual("cron_target_identity_missing", reason)
+
     def test_identity_retry_delay_and_cron_detection_are_bounded(self):
         self.config['memory_summary']['recovery_identity_retry_seconds'] = 30
-        self.assertEqual(60, self.service._summary_identity_retry_delay_ms(60))
+        self.assertEqual(60, self.service._summary_identity_retry_delay_seconds(60))
         self.config['memory_summary']['recovery_identity_retry_seconds'] = 10 ** 9
-        self.assertEqual(7 * 86400, self.service._summary_identity_retry_delay_ms(5))
+        self.assertEqual(7 * 86400, self.service._summary_identity_retry_delay_seconds(5))
         self.assertTrue(self.service._summary_sources_look_like_cron([
             {'platform': 'cron', 'bot_id': 'astrbot', 'owner_bot_id': 'astrbot'},
         ]))

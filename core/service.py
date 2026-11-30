@@ -1564,6 +1564,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self.identity.resolve_event_context(event), "identity"
         )
         stage_timer.mark("identity")
+        try:
+            req._memory_companion_fallback_context = (id(event), ctx)
+        except (AttributeError, TypeError):
+            pass
         capture_runtime = getattr(self, "capture", None)
         if capture_runtime is not None:
             source_receipt = await await_hook_stage(
@@ -7345,7 +7349,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             continue
                         if context is None:
                             skipped += 1
-                            delayed_ms = self._summary_identity_retry_delay_ms(poll_interval)
+                            retry_delay = self._summary_identity_retry_delay_seconds(poll_interval)
                             cron_like = await self._summary_recovery_sources_look_like_cron(
                                 batch, list(window.get("rows") or []) if not batch_id else None
                             )
@@ -7353,17 +7357,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                 if batch_id:
                                     await self.store.defer_summary_batch(
                                         batch_id, f"recovery_identity_skipped:{reason}",
-                                        delay=delayed_ms, only_if_due=True,
+                                        delay=retry_delay, only_if_due=True,
                                     )
                                 else:
-                                    unassigned_retry_at[window_key] = time.monotonic() + delayed_ms
+                                    unassigned_retry_at[window_key] = time.monotonic() + retry_delay
                                 self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
                                 logger.info(
                                     "[MemoryCompanion] 摘要恢复身份信息暂缺，等待来源补全后重试: session=%s batch=%s reason=%s delay=%ss",
                                     session_id,
                                     batch_id,
                                     reason,
-                                    delayed_ms,
+                                    retry_delay,
                                 )
                                 continue
                             if batch_id:
@@ -7371,9 +7375,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                     batch_id, f"recovery_identity_quarantined:{reason}",
                                     quarantine=True, delay=0, only_if_due=True,
                                 )
+                            else:
+                                unassigned_retry_at[window_key] = time.monotonic() + retry_delay
                             self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
                             logger.warning(
-                                "[MemoryCompanion] 摘要恢复因身份冲突已隔离批次: session=%s batch=%s reason=%s",
+                                "[MemoryCompanion] 摘要恢复因身份校验失败而跳过: session=%s batch=%s reason=%s",
                                 session_id,
                                 batch_id,
                                 reason,
@@ -7455,7 +7461,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         batch_metadata = persisted.get("batch_metadata")
         return self._summary_context_from_sources(batch_session, batch_scope, batch_metadata, events)
 
-    def _summary_identity_retry_delay_ms(self, poll_interval: int) -> int:
+    def _summary_identity_retry_delay_seconds(self, poll_interval: int) -> int:
         return max(
             poll_interval,
             min(
@@ -7562,6 +7568,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         bot_id, error = identity_value(("bot_id", "owner_bot_id"))
         if error or bot_id.casefold() in {"self", "bot", "bot_self", "unknown"}:
             return None, f"bot_{error or 'unstable'}"
+        if any(cleaned is not source for cleaned, source in zip(metadata_sources, sources)) and not any(
+            clean_text(source.get("platform"), 160) == platform
+            and bot_id in {clean_text(source.get(key), 160) for key in ("bot_id", "owner_bot_id")}
+            for source in metadata_sources
+        ):
+            return None, "cron_target_identity_missing"
         persona_id, error = identity_value(("persona_id",))
         if error:
             return None, f"persona_{error}"
@@ -10008,11 +10020,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if self._private_companion_internal_generation_event(event):
             return
-        try:
-            ctx = self._fallback_session_context_sync(event)
-        except Exception:
-            logger.debug("[MemoryCompanion] fallback context unavailable", exc_info=True)
-            return
+        resolved = getattr(req, "_memory_companion_fallback_context", None)
+        if resolved is not None and resolved[0] == id(event):
+            ctx = resolved[1]
+        else:
+            try:
+                ctx = self._fallback_session_context_sync(event)
+            except Exception:
+                logger.debug("[MemoryCompanion] fallback context unavailable", exc_info=True)
+                return
         if not getattr(req, "_memory_companion_static_prefix_applied", False):
             try:
                 self._apply_remember_tool_contract(req)
@@ -10024,7 +10040,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "[MemoryCompanion] fallback static prefix projection skipped due to error",
                     exc_info=True,
                 )
-        if not self._scope_feature_enabled(ctx, "recall"):
+        if (
+            not self.config.bool("memory_injection.enabled", True)
+            or self._p5_gate_enabled("memory_recall")
+            or not self._scope_feature_enabled(ctx, "recall")
+        ):
             return
         try:
             self._append_cached_person_card_on_fallback(ctx, req)
@@ -16611,22 +16631,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (time_intent is not None and time_intent.active) or self._message_requests_temporal_aggregate(query):
             conversation_limit = max(conversation_limit, min(total, 8))
             open_loop_limit = max(open_loop_limit, min(total, 2))
-        per_slot_cap = max(1, total // 2)
         return {
-            "open_loop": min(per_slot_cap, open_loop_limit),
-            "self_timeline": min(
-                per_slot_cap, self.config.int("context_orchestration.self_timeline_limit", 2)
-            ),
-            "user_profile": min(
-                per_slot_cap, self.config.int("context_orchestration.user_profile_limit", 2)
-            ),
-            "current_window": min(
-                per_slot_cap, self.config.int("context_orchestration.current_window_limit", 3)
-            ),
-            "conversation_summary": min(per_slot_cap, conversation_limit),
-            "stable_memory": min(
-                per_slot_cap, self.config.int("context_orchestration.stable_memory_limit", 4)
-            ),
+            "open_loop": min(total, open_loop_limit),
+            "self_timeline": min(total, self.config.int("context_orchestration.self_timeline_limit", 2)),
+            "user_profile": min(total, self.config.int("context_orchestration.user_profile_limit", 2)),
+            "current_window": min(total, self.config.int("context_orchestration.current_window_limit", 3)),
+            "conversation_summary": min(total, conversation_limit),
+            "stable_memory": min(total, self.config.int("context_orchestration.stable_memory_limit", 4)),
         }
 
     def _slot_capped_slots(
@@ -16637,7 +16648,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         bot_id: str = "",
     ) -> set[str]:
         # Keep unbounded timelines and commitments inside diversity budgets.
-        # Focus changes ranking, but the per-slot hard cap still applies.
         capped = {"self_timeline", "open_loop"}
         if self._query_focuses_self_timeline(query, time_intent=time_intent, bot_id=bot_id):
             capped.discard("self_timeline")

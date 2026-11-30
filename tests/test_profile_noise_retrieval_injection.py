@@ -352,7 +352,7 @@ class ProfileRetrievalGuardTests(unittest.IsolatedAsyncioTestCase):
         )
 
         results, blocked, slots = await engine.search_by_slots(
-            "你好", context("你好"), slot_limits={"user_profile": 1}, total_limit=3
+            "你好", context("你好"), slot_limits={"user_profile": 1}, total_limit=3, capped_slots={"user_profile"},
         )
 
         self.assertEqual(1, len(results))
