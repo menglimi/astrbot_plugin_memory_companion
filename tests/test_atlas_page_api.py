@@ -177,22 +177,42 @@ class AtlasPageApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, data["embedding_count"])
         self.assertTrue(data["using_cached_embeddings"])
 
-        # 2. Vector space + scope/bot isolation
-        vs_all = await self._call("/atlas/vector-space", args={"mode": "manifold"})
+        # 2. Vector space + scope/bot isolation + compact & known_revision 304 short-circuit
+        vs_all = await self._call("/atlas/vector-space", args={"mode": "manifold", "compact": "1"})
         self.assertEqual(200, vs_all.status_code)
         self.assertEqual(3, vs_all.payload["count"])
+        self.assertNotIn("px", vs_all.payload["columns"])
+        self.assertIn("perf_tier", vs_all.payload)
+        vs_data = {k: v for k, v in vs_all.payload.items() if k != "success"}
+        self.assertTrue(set(vs_data.keys()).issubset(set(page_api_module.ATLAS_VECTOR_SPACE_FIELDS)))
+
+        vs_304 = await self._call(
+            "/atlas/vector-space",
+            args={"mode": "manifold", "compact": "1", "known_revision": str(vs_all.payload["revision"])},
+        )
+        self.assertEqual(200, vs_304.status_code)
+        self.assertTrue(vs_304.payload["not_modified"])
+        self.assertNotIn("columns", vs_304.payload)
 
         vs_priv = await self._call("/atlas/vector-space", args={"scope": "private", "bot_id": "bot1"})
         self.assertEqual(200, vs_priv.status_code)
         self.assertEqual(2, vs_priv.payload["count"])
         self.assertNotIn("m_2", vs_priv.payload["columns"]["id"])
 
-        # 3. Graph macro + cue filtering toggle
+        # 3. Graph macro + known_revision 304 + cue filtering toggle
         g_default = await self._call("/atlas/graph", args={"tier": "macro"})
         self.assertEqual(200, g_default.status_code)
         g_data = {k: v for k, v in g_default.payload.items() if k != "success"}
         self.assertTrue(set(g_data.keys()).issubset(set(page_api_module.ATLAS_GRAPH_FIELDS)))
         self.assertNotIn("ncue", {n["id"] for n in g_data["nodes"]})
+
+        g_304 = await self._call(
+            "/atlas/graph",
+            args={"tier": "macro", "known_revision": str(g_data["revision"])},
+        )
+        self.assertEqual(200, g_304.status_code)
+        self.assertTrue(g_304.payload["not_modified"])
+        self.assertNotIn("nodes", g_304.payload)
 
         g_full_cues = await self._call(
             "/atlas/graph", args={"tier": "full", "min_degree": "0", "include_cues": "1"}

@@ -2774,7 +2774,7 @@ function typeLabel(memory) {
    ============================================================ */
 let atlasAssetsPromise = null;
 
-const ATLAS_ASSET_VERSION = "2.6.10-atlas5";
+const ATLAS_ASSET_VERSION = "2.6.10-atlas6";
 
 function buildAtlasAssetUrl(relPath) {
   const search = currentPageSearch();
@@ -2789,6 +2789,10 @@ function buildAtlasAssetUrl(relPath) {
 
 function ensureAtlasHostBridge() {
   if (typeof window === "undefined") return;
+  const microHandoff =
+    typeof window.MemoryMicroscopeHandoff === "function"
+      ? window.MemoryMicroscopeHandoff
+      : null;
   window.__MC_ATLAS_HOST__ = {
     apiGet,
     apiPost,
@@ -2815,6 +2819,7 @@ function ensureAtlasHostBridge() {
     currentPageSearch,
     peopleHref,
     microState,
+    openMicroscopeWithContext: microHandoff,
   };
 }
 

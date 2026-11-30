@@ -677,6 +677,212 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(h["memory_id"].startswith("mem_piano_") for h in res["hits"]))
         self.assertEqual([("test_embed", "atlas_probe")], calls)
 
+    async def test_performance_tier_policy_alignment_and_budget_capping(self) -> None:
+        """Atlas runtime policy aligns natively with eco/compat/balanced/turbo without mutating config."""
+        self._seed_clustered_vectors(dim=32, per_cluster=8)  # 24 memories total (3 pinned)
+
+        eco_policy = atlas_service.resolve_atlas_tier_policy(tier_override="eco")
+        compat_policy = atlas_service.resolve_atlas_tier_policy(tier_override="compat")
+        bal_policy = atlas_service.resolve_atlas_tier_policy(tier_override="balanced")
+        turbo_policy = atlas_service.resolve_atlas_tier_policy(tier_override="turbo")
+
+        self.assertLess(eco_policy.max_stars, compat_policy.max_stars)
+        self.assertLess(compat_policy.max_stars, bal_policy.max_stars)
+        self.assertLess(bal_policy.max_stars, turbo_policy.max_stars)
+        self.assertEqual("on_demand", eco_policy.prewarm_policy)
+        self.assertEqual("on_demand", compat_policy.prewarm_policy)
+        self.assertEqual("idle", bal_policy.prewarm_policy)
+        self.assertEqual("eager", turbo_policy.prewarm_policy)
+        self.assertEqual("eco", eco_policy.render_quality)
+        self.assertEqual("high", turbo_policy.render_quality)
+        self.assertEqual("focus", eco_policy.edge_density)
+        self.assertGreater(eco_policy.swr_vector_delta, turbo_policy.swr_vector_delta)
+
+        # Verify reading service.config never mutates it
+        raw_cfg = {"performance": {"profile": "eco"}}
+        stub_svc = SimpleNamespace(config=SimpleNamespace(raw=raw_cfg))
+        resolved = atlas_service.resolve_atlas_tier_policy(stub_svc)
+        self.assertEqual("eco", resolved.effective_tier)
+        self.assertEqual({"performance": {"profile": "eco"}}, raw_cfg)
+
+        # Verify deterministic priority capping retains pinned stars when budget < corpus size
+        tight_eco = atlas_service.AtlasTierPolicy(
+            **{**eco_policy.__dict__, "max_stars": 10, "max_knn_links": 50}
+        )
+        atlas = AtlasService(self.store, cache_path=self.cache_path, tier_override="eco")
+        with patch.object(atlas, "tier_policy", return_value=tight_eco):
+            capped = await atlas.get_vector_space(mode="manifold", compact=True)
+        self.assertEqual(10, capped["count"])
+        self.assertEqual(24, capped["sampled_total"])
+        self.assertTrue(capped["truncated"])
+        # All 3 pinned piano memories (mem_piano_00..02) MUST survive priority capping
+        kept_ids = set(capped["columns"]["id"])
+        for pin_id in ("mem_piano_00", "mem_piano_01", "mem_piano_02"):
+            self.assertIn(pin_id, kept_ids)
+        # Compact wire mode omits inactive px/py/pz while sidecar retains them for PCA toggle
+        self.assertNotIn("px", capped["columns"])
+        with patch.object(atlas, "tier_policy", return_value=tight_eco):
+            pca_view = await atlas.get_vector_space(mode="pca", compact=True)
+        self.assertTrue(pca_view["cache_hit"])
+        self.assertEqual("pca", pca_view["mode"])
+        self.assertNotIn("px", pca_view["columns"])
+        self.assertEqual(10, len(pca_view["columns"]["x"]))
+
+        # Regression 1B: sync upgrade (allow_stale=False) from eco(10) -> turbo(25000) at SAME revision MUST rebuild all 24 stars
+        eco_rev = int(capped["revision"])
+        with patch.object(atlas, "tier_policy", return_value=turbo_policy):
+            upgraded_sync = await atlas.get_vector_space(mode="manifold", allow_stale=False, compact=True)
+        self.assertEqual(24, upgraded_sync["count"])
+        self.assertFalse(upgraded_sync["truncated"])
+        self.assertFalse(upgraded_sync["is_stale"])
+
+        # Regression 1C: cold-restart with known_revision=eco_rev after tier switch (eco -> turbo) MUST NOT false-304!
+        eco_only_cache = Path(self.tmp.name) / "eco_switch_cache.db"
+        eco_svc = AtlasService(self.store, cache_path=eco_only_cache, tier_override="eco")
+        self.addCleanup(eco_svc.shutdown)
+        with patch.object(eco_svc, "tier_policy", return_value=tight_eco):
+            eco_persisted = await eco_svc.get_vector_space(mode="manifold", compact=True)
+        self.assertEqual(10, eco_persisted["count"])
+        persisted_rev = int(eco_persisted["revision"])
+
+        turbo_restarted = AtlasService(self.store, cache_path=eco_only_cache, tier_override="turbo")
+        self.addCleanup(turbo_restarted.shutdown)
+        after_restart_upgrade = await turbo_restarted.get_vector_space(
+            mode="manifold", allow_stale=True, compact=True, known_revision=persisted_rev
+        )
+        self.assertFalse(after_restart_upgrade["not_modified"], "tier switch must NOT return false 304 from old tier cache")
+        self.assertEqual(24, after_restart_upgrade["count"])
+        self.assertFalse(after_restart_upgrade["truncated"])
+
+        # Regression 1A: turbo(24) -> eco(10) downgrade at SAME revision converges cleanly without infinite rebuild loop!
+        import asyncio as _asyncio
+
+        with patch.object(turbo_restarted, "tier_policy", return_value=tight_eco):
+            downgraded = await turbo_restarted.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+            for _ in range(40):
+                if not turbo_restarted._is_revalidating():
+                    break
+                await _asyncio.sleep(0.05)
+            downgraded_final = await turbo_restarted.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        self.assertEqual(10, downgraded_final["count"])
+        self.assertTrue(downgraded_final["truncated"])
+        self.assertFalse(downgraded_final["is_stale"])
+        self.assertFalse(downgraded_final["revalidating"])
+
+        # Regression 2: overview revalidating reflects active graph (not only default vector key)
+        turbo_restarted._bg_rebuilding.add("graph:t=macro:s=*:b=*:d=2:c=0:n=420:e=1100")
+        try:
+            ov_graph_reval = await turbo_restarted.get_overview()
+            self.assertTrue(ov_graph_reval["revalidating"])
+            self.assertEqual("building", ov_graph_reval["cache_state"])
+        finally:
+            turbo_restarted._bg_rebuilding.discard("graph:t=macro:s=*:b=*:d=2:c=0:n=420:e=1100")
+
+    async def test_swr_hysteresis_not_modified_and_single_flight_refresh(self) -> None:
+        """Verify SWR serves cached snapshots immediately on +1 rev, 304 short-circuits, and refreshes above threshold."""
+        self._seed_clustered_vectors(dim=32, per_cluster=5)  # 15 memories
+        self._seed_knowledge_graph()
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path, tier_override="balanced")
+        self.addCleanup(atlas.shutdown)
+
+        # 1. Cold build populates sidecar disk cache
+        first = await atlas.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        self.assertFalse(first["cache_hit"])
+        self.assertFalse(first["not_modified"])
+        self.assertFalse(first["is_stale"])
+        rev0 = int(first["revision"])
+
+        # 2. Exact known_revision short-circuits with tiny not_modified payload (RAM & cold-restart disk peek!)
+        nm_ram = await atlas.get_vector_space(
+            mode="manifold", allow_stale=True, compact=True, known_revision=rev0
+        )
+        self.assertTrue(nm_ram["not_modified"])
+        self.assertTrue(nm_ram["cache_hit"])
+        self.assertFalse(nm_ram["is_stale"])
+        self.assertNotIn("columns", nm_ram)
+
+        restarted = AtlasService(self.store, cache_path=self.cache_path, tier_override="balanced")
+        self.addCleanup(restarted.shutdown)
+        with patch.object(
+            restarted._sidecar,
+            "get_latest_vector_entry",
+            side_effect=AssertionError("304 disk peek must NOT decompress full snapshot blob"),
+        ):
+            nm_disk = await restarted.get_vector_space(
+                mode="manifold", allow_stale=True, compact=True, known_revision=rev0
+            )
+        self.assertTrue(nm_disk["not_modified"])
+        self.assertEqual(rev0, nm_disk["revision"])
+
+        # 3. Overview reports cache_revision & perf_tier without decompressing payload blobs
+        with patch.object(
+            restarted._sidecar,
+            "get_latest_vector_entry",
+            side_effect=AssertionError("overview must use peek_vector_meta, not blob decompress"),
+        ):
+            ov = await restarted.get_overview()
+        self.assertEqual("ready", ov["cache_state"])
+        self.assertEqual(rev0, ov["cache_revision"])
+        self.assertEqual("balanced", ov["perf_tier"]["effective_tier"])
+
+        # 4. Adding 1 new memory (+1 rev < swr_vector_delta=36) serves cached snapshot IMMEDIATELY without blocking rebuild!
+        extra_vec = [1.0 if i < 10 else 0.02 for i in range(32)]
+        extra_rec = self._make_record("mem_swr_new_1", content="钢琴新曲目记录", tags=["钢琴"])
+        with self.store._lock, self.store._conn:
+            self.store._insert_memory_sync(extra_rec, _commit=False)
+            self.store._conn.execute(
+                "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("mem_swr_new_1", "test_embed", memory_embedding_text_hash(extra_rec), 32, _pack_embedding_vector(extra_vec), extra_rec.created_at, extra_rec.created_at),
+            )
+
+        swr_hit = await restarted.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        self.assertTrue(swr_hit["cache_hit"])
+        self.assertTrue(swr_hit["is_stale"])
+        self.assertGreaterEqual(swr_hit["stale_delta"], 1)
+        self.assertGreater(swr_hit["live_revision"], rev0)
+        self.assertFalse(swr_hit["revalidating"], "delta=1 below hysteresis threshold must NOT trigger rebuild")
+        self.assertEqual(15, swr_hit["count"])
+
+        # 5. Graph SWR + known_revision 304 short-circuit
+        g0 = await restarted.get_graph(tier="macro", allow_stale=True)
+        self.assertFalse(g0["cache_hit"])
+        g_rev0 = int(g0["revision"])
+        g_nm = await restarted.get_graph(tier="macro", allow_stale=True, known_revision=g_rev0)
+        self.assertTrue(g_nm["not_modified"])
+        self.assertNotIn("nodes", g_nm)
+
+        # Bump knowledge_revision by +1 -> SWR serves macro graph immediately
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute(
+                "UPDATE knowledge_revision SET revision = revision + 1 WHERE singleton = 1"
+            )
+        g_swr = await restarted.get_graph(tier="macro", allow_stale=True)
+        self.assertTrue(g_swr["cache_hit"])
+        self.assertTrue(g_swr["is_stale"])
+        self.assertEqual(1, g_swr["stale_delta"])
+        self.assertFalse(g_swr["revalidating"])
+
+        # 6. Exceeding hysteresis threshold triggers single-flight background rebuild cleanly
+        import asyncio as _asyncio
+
+        eager_delta_policy = atlas_service.AtlasTierPolicy(
+            **{**restarted.tier_policy().__dict__, "swr_vector_delta": 1}
+        )
+        with patch.object(restarted, "tier_policy", return_value=eager_delta_policy):
+            swr_reval = await restarted.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        self.assertTrue(swr_reval["cache_hit"])
+        self.assertTrue(swr_reval["revalidating"])
+        # Wait briefly for background daemon refresh to finish updating cache to count=16
+        for _ in range(40):
+            if not restarted._is_revalidating():
+                break
+            await _asyncio.sleep(0.05)
+        fresh = await restarted.get_vector_space(mode="manifold", allow_stale=True, compact=True)
+        self.assertEqual(16, fresh["count"])
+        self.assertFalse(fresh["is_stale"])
+
 
 if __name__ == "__main__":
     unittest.main()

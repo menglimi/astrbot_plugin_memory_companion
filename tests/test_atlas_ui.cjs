@@ -552,7 +552,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.10-atlas5") && appJs.includes("2.6.10-atlas5"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.10-atlas6") && appJs.includes("2.6.10-atlas6"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -786,4 +786,65 @@ test("Memory Atlas & capabilities are discoverable in global Ctrl+K search on BO
       `people.html Ctrl+K 查询「${query}」Top-3 应命中 /${expected}/ 且指向 #atlas，实际为: ${hits.slice(0, 3).map((h) => h.item.key).join(", ")}`
     );
   }
+});
+
+test("Instant-load session cache, IndexedDB fallback, perf-tier sync, SWR chip, and clean Atlas -> Microscope handoff", async () => {
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  const appJs = fs.readFileSync(APP_JS_PATH, "utf8");
+  const html = atlasView.render();
+
+  // 1. Natural-boundary Microscope query cleaning (NEVER chops mid-word like "...讨论。B")
+  const sample = "2025-05-12晚间21:10，Bot与私聊对象就跨端渲染架构与离线索引方案进行了长达二十分钟的深夜技术讨论与分享。Bot随后补充了更多下周迭代细节与联调安排";
+  const cleaned = atlasView.buildCleanMicroscopeQuery(sample, 42);
+  assert.ok(cleaned.endsWith("。"), `应在自然句末裁剪，避免半词截断，实际: ${cleaned}`);
+  assert.ok(!cleaned.endsWith("B"), `不得残留半个英文词尾部，实际: ${cleaned}`);
+
+  const asciiSample = "关于 Python AsyncIO PerformanceOptimizationFramework 的深度剖析笔记";
+  const asciiCleaned = atlasView.buildCleanMicroscopeQuery(asciiSample, 34);
+  assert.ok(!/PerformanceOpt$/.test(asciiCleaned), `不得截断在英文单词中间，实际: ${asciiCleaned}`);
+
+  // 1b. AstrBot session key extraction avoids bot IDs in user_id and parses FriendMessage / GroupMessage
+  const ctxPrivBotSubject = atlasView.extractAtlasMemoryMicroContext({
+    id: "m_p1",
+    scope: "private",
+    session_id: "qq:FriendMessage:10001",
+    subject: { kind: "bot", id: "bot_self_1" },
+    owner_bot_id: "bot_self_1",
+    persona_id: "persona_a",
+    content: "关于周末演出的计划讨论。",
+  });
+  assert.equal(ctxPrivBotSubject.scope, "private");
+  assert.equal(ctxPrivBotSubject.user_id, "10001", "subject.kind=bot 时不得把 bot ID 误作 user_id，应回退解析 FriendMessage 会话");
+  assert.equal(ctxPrivBotSubject.bot_id, "bot_self_1");
+  assert.equal(ctxPrivBotSubject.persona_id, "persona_a");
+  assert.equal(ctxPrivBotSubject.focus_memory_id, "m_p1");
+
+  const ctxGrp = atlasView.extractAtlasMemoryMicroContext({
+    id: "m_g1",
+    scope: "group",
+    session_id: "aiocqhttp:GroupMessage:20002",
+    group_id: "",
+    owner_bot_id: "bot_2",
+    content: "群聊摄影器材交流记录。",
+  });
+  assert.equal(ctxGrp.scope, "group");
+  assert.equal(ctxGrp.group_id, "20002", "group_id 为空时应从 aiocqhttp:GroupMessage:* 解析群 ID");
+  assert.equal(ctxGrp.user_id, "");
+
+  // 2. Session cache & IndexedDB graceful fallback in Node (no indexedDB global)
+  atlasView.clearAllAtlasClientCaches();
+  assert.equal(atlasView.SESSION_CACHE.vector.size, 0);
+  const miss = await atlasView.AtlasIdbCache.get("v1:vec:manifold|0");
+  assert.equal(miss, null, "无 indexedDB 环境时应优雅返回 null 而不抛异常");
+
+  // 3. Markup, CSS tokens, SWR wiring, parallel boot, and Microscope handoff contract
+  assert.ok(html.includes('id="atlasSyncChip"') && html.includes("后台更新中"), "HUD 应包含非阻塞后台更新微胶囊");
+  assert.ok(html.includes('id="atlasPerfTierBadge"'), "视图浮层应展示性能调优档位同步标识");
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss), "新增样式后 atlas.css 仍须保持零硬编码 hex");
+  assert.ok(!atlasCss.includes("backdrop-filter:"), "新增样式后 atlas.css 仍须保持零 backdrop-filter");
+  assert.ok(atlasJs.includes("known_revision") && atlasJs.includes("compact: \"1\"") && atlasJs.includes("allow_stale:"), "前端请求应启用 compact + allow_stale + known_revision 304 协商");
+  assert.ok(atlasJs.includes("const overviewTask = host.apiGet(\"/atlas/overview\")"), "boot() 应并行发起 overview 请求，消除首屏串行瀑布");
+  assert.ok(atlasJs.includes("host.openMicroscopeWithContext") && atlasJs.includes("MemoryMicroscopeHandoff") && atlasJs.includes("focus_memory_id"), "Atlas -> Microscope 跳转应遵循协同上下文契约并保留独立回退");
+  assert.ok(appJs.includes("openMicroscopeWithContext"), "app.js host bridge 应透传 openMicroscopeWithContext");
 });

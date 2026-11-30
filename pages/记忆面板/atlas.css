@@ -2815,8 +2815,51 @@ body:has(.atlas-root) .toast,
   }
 }
 
+/* ---------- 非阻塞后台更新微胶囊 & 性能档位同步说明 ---------- */
+.atlas-sync-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 12px;
+  border: 1px solid var(--atlas-rim-accent);
+  background: var(--atlas-glass);
+  color: var(--atlas-ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: auto;
+  box-shadow: var(--atlas-shadow-sm);
+}
+
+.atlas-sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: atlasSyncPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes atlasSyncPulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+.atlas-tier-note {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--atlas-divider);
+  background: var(--atlas-glass-soft);
+  color: var(--atlas-ink-2);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .atlas-orbit-spinner {
+  .atlas-orbit-spinner,
+  .atlas-sync-dot {
     animation: none;
   }
   .atlas-hud-top,

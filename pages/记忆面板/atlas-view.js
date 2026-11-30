@@ -105,6 +105,258 @@
     eco: "省电模式",
   };
 
+  /* ------------------------------------------------------------
+     Instant-Load Session Cache (0ms Tab Re-Entry) & Persistent IndexedDB Cache
+     ------------------------------------------------------------ */
+  const ATLAS_IDB_NAME = "mc_atlas_snapshot_v1";
+  const ATLAS_IDB_STORE = "snapshots";
+  const ATLAS_IDB_SCHEMA_VER = 1;
+  const ATLAS_IDB_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+
+  const SESSION_CACHE = {
+    overview: null,
+    vector: new Map(), // reqKey -> { data, idToIdx, adj, savedAt }
+    graph: new Map(),  // graphKey -> { data, nodeMap, adj, savedAt }
+    perfTier: null,
+    userOverrodeQuality: false,
+    userOverrodeEdgeDensity: false,
+  };
+
+  function putSessionLru(map, key, val, cap) {
+    const limit = cap || 4;
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > limit) {
+      const oldestKey = map.keys().next().value;
+      map.delete(oldestKey);
+    }
+  }
+
+  const AtlasIdbCache = (() => {
+    let dbPromise = null;
+
+    function getIdb() {
+      try {
+        if (typeof root !== "undefined" && root && root.indexedDB) return root.indexedDB;
+        if (typeof indexedDB !== "undefined" && indexedDB) return indexedDB;
+      } catch (_) { /* ignore */ }
+      return null;
+    }
+
+    function openDb() {
+      const idb = getIdb();
+      if (!idb || typeof idb.open !== "function") return Promise.resolve(null);
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve) => {
+        let settled = false;
+        const finish = (db) => {
+          if (settled) return;
+          settled = true;
+          resolve(db);
+        };
+        const timer = setTimeout(() => finish(null), 900);
+        try {
+          const req = idb.open(ATLAS_IDB_NAME, ATLAS_IDB_SCHEMA_VER);
+          req.onupgradeneeded = () => {
+            try {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(ATLAS_IDB_STORE)) {
+                db.createObjectStore(ATLAS_IDB_STORE, { keyPath: "key" });
+              }
+            } catch (_) { /* ignore */ }
+          };
+          req.onsuccess = () => {
+            clearTimeout(timer);
+            finish(req.result || null);
+          };
+          req.onerror = () => {
+            clearTimeout(timer);
+            dbPromise = null;
+            finish(null);
+          };
+          req.onblocked = () => {
+            clearTimeout(timer);
+            finish(null);
+          };
+        } catch (_) {
+          clearTimeout(timer);
+          dbPromise = null;
+          finish(null);
+        }
+      });
+      return dbPromise;
+    }
+
+    async function get(key) {
+      const db = await openDb();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        const timer = setTimeout(() => finish(null), 900);
+        try {
+          const tx = db.transaction(ATLAS_IDB_STORE, "readonly");
+          const req = tx.objectStore(ATLAS_IDB_STORE).get(key);
+          req.onsuccess = () => {
+            clearTimeout(timer);
+            const rec = req.result;
+            if (
+              !rec ||
+              rec.schemaVer !== ATLAS_IDB_SCHEMA_VER ||
+              !rec.data ||
+              (Date.now() - Number(rec.savedAt || 0)) > ATLAS_IDB_MAX_AGE_MS
+            ) {
+              finish(null);
+              return;
+            }
+            finish(rec.data);
+          };
+          req.onerror = () => {
+            clearTimeout(timer);
+            finish(null);
+          };
+        } catch (_) {
+          clearTimeout(timer);
+          finish(null);
+        }
+      });
+    }
+
+    async function put(key, data) {
+      const db = await openDb();
+      if (!db || !data) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(ATLAS_IDB_STORE, "readwrite");
+          tx.objectStore(ATLAS_IDB_STORE).put({
+            key,
+            schemaVer: ATLAS_IDB_SCHEMA_VER,
+            savedAt: Date.now(),
+            data,
+          });
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    async function clear() {
+      const db = await openDb();
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(ATLAS_IDB_STORE, "readwrite");
+          tx.objectStore(ATLAS_IDB_STORE).clear();
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    return { get, put, clear };
+  })();
+
+  function clearAllAtlasClientCaches() {
+    SESSION_CACHE.overview = null;
+    SESSION_CACHE.vector.clear();
+    SESSION_CACHE.graph.clear();
+    AtlasIdbCache.clear().catch(() => {});
+  }
+
+  /**
+   * Build a clean, natural-boundary seed query for Microscope (never chops mid-word like "...讨论。B").
+   */
+  function buildCleanMicroscopeQuery(rawText, maxChars) {
+    const cap = Math.max(24, Number(maxChars) || 72);
+    const cleaned = stripRedundantFactPrefix(rawText || "").replace(/\s+/g, " ").trim();
+    if (!cleaned) return "";
+    if (cleaned.length <= cap) return cleaned;
+
+    const slice = cleaned.slice(0, cap);
+    // 1. Prefer a complete first sentence ending on Chinese/English sentence punctuation
+    let bestSentenceEnd = -1;
+    for (let i = slice.length - 1; i >= 14; i -= 1) {
+      if ("。！？!?；;".includes(slice[i])) {
+        bestSentenceEnd = i + 1;
+        break;
+      }
+    }
+    if (bestSentenceEnd >= 14) {
+      return slice.slice(0, bestSentenceEnd).trim();
+    }
+
+    // 2. Next prefer a clean clause or whitespace boundary
+    for (let i = slice.length - 1; i >= 18; i -= 1) {
+      if ("，、, \t".includes(slice[i])) {
+        return slice.slice(0, i).trim();
+      }
+    }
+
+    // 3. Avoid slicing in the middle of an ASCII word/identifier (e.g. "...B" from "Bot")
+    let end = slice.length;
+    if (/[A-Za-z0-9_]/.test(slice[end - 1]) && end < cleaned.length && /[A-Za-z0-9_]/.test(cleaned[end])) {
+      while (end > 12 && /[A-Za-z0-9_]/.test(slice[end - 1])) {
+        end -= 1;
+      }
+    }
+    return slice.slice(0, end).replace(/[\s，、,;；:：\-—]+$/, "").trim() || slice.trim();
+  }
+
+  /**
+   * Extract clean Microscope handoff context from a memory record, aligned with
+   * AstrBot session keys (FriendMessage / PrivateMessage / GroupMessage) and avoiding bot IDs in user_id.
+   */
+  function extractAtlasMemoryMicroContext(mem) {
+    const m = mem && typeof mem === "object" ? mem : {};
+    const rawScope = String(m.scope || "").trim().toLowerCase();
+    const sessionId = String(m.session_id || "").trim();
+    const privMatch = sessionId.match(/(?:friendmessage|privatemessage|private|friend)[:_!/-]([^:_!/-]+)$/i);
+    const grpMatch = sessionId.match(/(?:groupmessage|group)[:_!/-]([^:_!/-]+)$/i);
+
+    let scope = rawScope === "private" || rawScope === "group" ? rawScope : "";
+    if (!scope) {
+      if (grpMatch) scope = "group";
+      else if (privMatch) scope = "private";
+      else scope = "all";
+    }
+
+    let userId = "";
+    if (scope === "private") {
+      const explicitUid = String(m.user_id || "").trim();
+      const subjKind = String((m.subject && m.subject.kind) || m.subject_kind || "").trim().toLowerCase();
+      const subjId = String((m.subject && m.subject.id) || m.subject_id || "").trim();
+      if (explicitUid) userId = explicitUid;
+      else if (subjId && (!subjKind || subjKind === "user" || subjKind === "person")) userId = subjId;
+      else if (privMatch && privMatch[1]) userId = String(privMatch[1]).trim();
+    }
+
+    let groupId = "";
+    if (scope === "group") {
+      const explicitGid = String(m.group_id || "").trim();
+      if (explicitGid) groupId = explicitGid;
+      else if (grpMatch && grpMatch[1]) groupId = String(grpMatch[1]).trim();
+    }
+
+    return {
+      query: buildCleanMicroscopeQuery(m.canonical_summary || m.content || "", 72),
+      scope,
+      user_id: userId,
+      group_id: groupId,
+      bot_id: String(m.owner_bot_id || m.bot_id || "").trim(),
+      persona_id: String(m.persona_id || "").trim(),
+      focus_memory_id: String(m.id || "").trim(),
+      auto_run: true,
+    };
+  }
+
   const PALETTE_ZH = {
     yuebai: "月白",
     tianqing: "天青",
@@ -623,6 +875,7 @@
               '<button class="atlas-pill-btn" type="button" id="atlasPerfBtn">高清画质</button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasIndexToggle" aria-expanded="false">全量目录 (I)</button>' +
             "</div>" +
+            '<div class="atlas-tier-note" id="atlasPerfTierBadge" hidden></div>' +
           "</div>" +
 
           '<div class="atlas-pop-section">' +
@@ -760,6 +1013,7 @@
             '<div class="atlas-bottom-left">' +
               '<button class="atlas-pill-btn atlas-mobile-only" type="button" id="atlasMobileLegendToggle" aria-expanded="false">图例</button>' +
               '<span class="atlas-stat-capsule" id="atlasStatCapsule"><span class="atlas-stat-dot" id="atlasStatDot"></span><span id="atlasStatText">加载中…</span></span>' +
+              '<span class="atlas-sync-chip" id="atlasSyncChip" hidden aria-live="polite"><span class="atlas-sync-dot" aria-hidden="true"></span><span>后台更新中…</span></span>' +
               '<div class="atlas-legend" id="atlasLegend" aria-label="交互式图例（点击只看该分类，Shift+点击隐藏）"></div>' +
             "</div>" +
             '<div class="atlas-glass-bar atlas-dock-bar" aria-label="星图画布控制">' +
@@ -936,6 +1190,8 @@
       edgesBtn: q("#atlasEdgesBtn"),
       nebulaBtn: q("#atlasNebulaBtn"),
       perfBtn: q("#atlasPerfBtn"),
+      perfTierBadge: q("#atlasPerfTierBadge"),
+      syncChip: q("#atlasSyncChip"),
       resetCamBtn: q("#atlasResetCamBtn"),
       stageThemeBtn: q("#atlasStageThemeBtn"),
       immersiveBtn: q("#atlasImmersiveBtn"),
@@ -1083,6 +1339,8 @@
       renderer3d: null,
       vectorCacheKey: "",
       graphCacheKey: "",
+      swrPollTimer: 0,
+      swrPollAttempts: 0,
       pendingFocus: {
         personId: opts.focusPerson || "",
         memoryId: opts.focusMemory || "",
@@ -3393,12 +3651,48 @@
       if (microBtn) {
         microBtn.addEventListener("click", async () => {
           if (!(await confirmDiscardDirty())) return;
-          const seedQuery = stripRedundantFactPrefix(mem.canonical_summary || mem.content || "").slice(0, 48);
-          if (host.microState) host.microState.query = seedQuery;
-          await closePeekDrawer(false);
-          if (typeof host.go === "function") host.go("microscope");
+          await openInMicroscope(extractAtlasMemoryMicroContext(mem));
         });
       }
+    }
+
+    async function openInMicroscope(handoff) {
+      const h = handoff && typeof handoff === "object" ? handoff : {};
+      const cleanScope = h.scope === "private" || h.scope === "group" ? h.scope : "all";
+      const payload = {
+        query: String(h.query || "").trim(),
+        scope: cleanScope,
+        user_id: String(h.user_id || h.userId || "").trim(),
+        userId: String(h.user_id || h.userId || "").trim(),
+        group_id: String(h.group_id || h.groupId || "").trim(),
+        groupId: String(h.group_id || h.groupId || "").trim(),
+        bot_id: String(h.bot_id || h.owner_bot_id || h.botId || "").trim(),
+        owner_bot_id: String(h.bot_id || h.owner_bot_id || h.botId || "").trim(),
+        botId: String(h.bot_id || h.owner_bot_id || h.botId || "").trim(),
+        persona_id: String(h.persona_id || h.personaId || "").trim(),
+        personaId: String(h.persona_id || h.personaId || "").trim(),
+        focus_memory_id: String(h.focus_memory_id || h.focusMemoryId || "").trim(),
+        auto_run: h.auto_run !== false,
+      };
+      await closePeekDrawer(false);
+      if (typeof host.openMicroscopeWithContext === "function") {
+        await host.openMicroscopeWithContext(payload);
+        return;
+      }
+      if (typeof root !== "undefined" && root && typeof root.MemoryMicroscopeHandoff === "function") {
+        await root.MemoryMicroscopeHandoff(payload);
+        return;
+      }
+      if (host.microState) {
+        host.microState.query = payload.query;
+        host.microState.scope = payload.scope;
+        host.microState.userId = payload.user_id;
+        host.microState.groupId = payload.group_id;
+        if (payload.bot_id) host.microState.botId = payload.bot_id;
+        if (payload.persona_id) host.microState.personaId = payload.persona_id;
+        if (payload.focus_memory_id) host.microState.focusMemoryId = payload.focus_memory_id;
+      }
+      if (typeof host.go === "function") host.go("microscope", { handoff: payload });
     }
 
     async function hydrateMiniEgoPreview(queryStr) {
@@ -4733,7 +5027,7 @@
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          params.set("v", "2.6.10-atlas5");
+          params.set("v", "2.6.10-atlas6");
           const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
@@ -4805,76 +5099,256 @@
       sync3DSelection();
     }
 
-    /* ---------- Data Fetching Pipelines (In-Memory Caching Across Mode Switches) ---------- */
-    async function loadVectorSpace(options) {
-      const o = options || {};
-      const reqKey = st.projectionMode + "|" + (st.filters.includeArchived ? 1 : 0);
-      if (!o.force && st.vectorData && st.vectorCacheKey === reqKey) {
-        const vs = st.vectorData;
-        if (!vs.count) {
-          showOverlay("empty", "记忆星海还是空的", "等她和你多聊几句，记忆就会在这里点亮成一片璀璨星海。");
-          updateBanner("");
-        } else {
-          showOverlay(null);
-          if (vs.layout_source === "metadata_fallback") {
-            updateBanner("当前为轻量主题布局 · 开启向量检索后可解锁高精度语义星海");
-          } else if (vs.using_cached_embeddings) {
-            updateBanner("已点亮 " + vs.count.toLocaleString("zh-CN") + " 颗历史语义星点（当前未开启新向量生成）");
-          } else {
-            updateBanner("");
-          }
-        }
-        applyVectorFilters();
-        if (st.dimMode === "3d") sync3DData();
+    /* ---------- Data Fetching Pipelines (Session Cache + IndexedDB + SWR + Perf-Tier Sync) ---------- */
+    function setRevalidatingIndicator(active) {
+      if (!els.syncChip) return;
+      els.syncChip.hidden = !active;
+    }
+
+    function stopSwrPoll() {
+      if (st.swrPollTimer) {
+        clearTimeout(st.swrPollTimer);
+        st.swrPollTimer = 0;
+      }
+      st.swrPollAttempts = 0;
+    }
+
+    function scheduleSwrPoll(kind, targetLiveRev) {
+      if (st.disposed || !targetLiveRev) return;
+      if (st.swrPollTimer) return;
+      if (st.swrPollAttempts >= 12) {
+        setRevalidatingIndicator(false);
         return;
       }
-      const gen = ++st.generation;
-      if (!o.silent) showOverlay("loading", "正在点亮记忆星海…", "读取高维语义向量 → 聚合成自然星系 → 标注星团主题");
-      try {
-        const params = new URLSearchParams({ mode: st.projectionMode });
-        if (st.filters.includeArchived) params.set("include_archived", "1");
-        const vs = await host.apiGet("/atlas/vector-space?" + params.toString());
-        if (st.disposed || gen !== st.generation) return;
+      st.swrPollAttempts += 1;
+      st.swrPollTimer = setTimeout(async () => {
+        st.swrPollTimer = 0;
+        if (st.disposed) return;
+        try {
+          const ov = await host.apiGet("/atlas/overview");
+          if (st.disposed || !ov) return;
+          st.overview = ov;
+          SESSION_CACHE.overview = ov;
+          applyServerPerfTier(ov.perf_tier);
+          const readyRev = kind === "graph" ? Number(ov.graph_cache_revision || 0) : Number(ov.cache_revision || 0);
+          if (!ov.revalidating || readyRev >= targetLiveRev) {
+            setRevalidatingIndicator(false);
+            st.swrPollAttempts = 0;
+            if (kind === "vector" && st.viewMode === "vector") {
+              const needsVectorSwap =
+                !st.vectorData ||
+                Boolean(st.vectorData.is_stale) ||
+                Boolean(st.vectorData.revalidating) ||
+                Number(st.vectorData.revision || 0) < readyRev;
+              if (needsVectorSwap) {
+                await loadVectorSpace({ silent: true, skipLocal: true });
+              }
+            } else if (kind === "graph" && st.viewMode === "graph") {
+              const needsGraphSwap =
+                !st.graphData ||
+                Boolean(st.graphData.is_stale) ||
+                Boolean(st.graphData.revalidating) ||
+                Number(st.graphData.revision || 0) < readyRev;
+              if (needsGraphSwap) {
+                await loadGraph(st.graphTier === "full" ? "full" : "macro", { silent: true, confirmed: true, skipLocal: true });
+              }
+            }
+          } else {
+            scheduleSwrPoll(kind, targetLiveRev);
+          }
+        } catch (_) {
+          setRevalidatingIndicator(false);
+        }
+      }, 2400);
+    }
 
-        st.vectorData = vs;
-        st.vectorCacheKey = reqKey;
+    function applyServerPerfTier(perfTier) {
+      if (!perfTier || typeof perfTier !== "object") return;
+      SESSION_CACHE.perfTier = perfTier;
+      let changed = false;
+      if (!SESSION_CACHE.userOverrodeQuality && PERF_TIER_ORDER.includes(perfTier.render_quality)) {
+        if (st.perfTier !== perfTier.render_quality) {
+          st.perfTier = perfTier.render_quality;
+          changed = true;
+        }
+      }
+      if (!SESSION_CACHE.userOverrodeEdgeDensity && EDGE_DENSITY_ORDER.includes(perfTier.edge_density)) {
+        if (st.edgeDensity !== perfTier.edge_density) {
+          st.edgeDensity = perfTier.edge_density;
+          changed = true;
+        }
+      }
+      if (els.perfTierBadge) {
+        const lbl = String(perfTier.label || perfTier.effective_tier || "均衡推荐");
+        const cap = Number(perfTier.max_stars || 0);
+        els.perfTierBadge.textContent = cap > 0
+          ? "跟随性能调优 · " + lbl + "（上限 " + cap.toLocaleString("zh-CN") + " 星）"
+          : "跟随性能调优 · " + lbl;
+        els.perfTierBadge.hidden = false;
+      }
+      if (changed) {
+        syncControlButtons();
+        resizeCanvases();
+      }
+    }
+
+    function applyHydratedVectorSpace(vs, reqKey, cachedIndices) {
+      st.vectorData = vs;
+      st.vectorCacheKey = reqKey;
+      if (cachedIndices && cachedIndices.idToIdx && cachedIndices.adj) {
+        st.vectorIdToIdx = cachedIndices.idToIdx;
+        st.vectorAdj = cachedIndices.adj;
+      } else {
         st.vectorIdToIdx = new Map();
         const ids = (vs.columns && vs.columns.id) || [];
         for (let i = 0; i < ids.length; i += 1) st.vectorIdToIdx.set(ids[i], i);
         buildVectorAdjacency(vs);
-        populateFilterOptionsFromVector(vs);
-        initTimelineFromVector(vs);
+      }
+      if (vs.perf_tier) applyServerPerfTier(vs.perf_tier);
+      populateFilterOptionsFromVector(vs);
+      initTimelineFromVector(vs);
 
-        if (!vs.count) {
-          showOverlay("empty", "记忆星海还是空的", "等她和你多聊几句，记忆就会在这里点亮成一片璀璨星海。");
-          updateBanner("");
+      if (!vs.count) {
+        showOverlay("empty", "记忆星海还是空的", "等她和你多聊几句，记忆就会在这里点亮成一片璀璨星海。");
+        updateBanner("");
+      } else {
+        showOverlay(null);
+        if (vs.layout_source === "metadata_fallback") {
+          updateBanner("当前为轻量主题布局 · 开启向量检索后可解锁高精度语义星海");
+        } else if (vs.truncated && Number(vs.sampled_total || 0) > Number(vs.count || 0)) {
+          const tierLabel = (vs.perf_tier && vs.perf_tier.label) || "省资源";
+          updateBanner(
+            "当前为「" + tierLabel + "」档位，已精选 " + Number(vs.count).toLocaleString("zh-CN") +
+            " / " + Number(vs.sampled_total).toLocaleString("zh-CN") + " 颗核心星点"
+          );
+        } else if (vs.using_cached_embeddings) {
+          updateBanner("已点亮 " + vs.count.toLocaleString("zh-CN") + " 颗历史语义星点（当前未开启新向量生成）");
         } else {
-          showOverlay(null);
-          if (vs.layout_source === "metadata_fallback") {
-            updateBanner("当前为轻量主题布局 · 开启向量检索后可解锁高精度语义星海");
-          } else if (vs.using_cached_embeddings) {
-            updateBanner("已点亮 " + vs.count.toLocaleString("zh-CN") + " 颗历史语义星点（当前未开启新向量生成）");
-          } else {
-            updateBanner("");
+          updateBanner("");
+        }
+      }
+      applyVectorFilters();
+      if (st.dimMode === "3d") sync3DData();
+    }
+
+    async function runPendingVectorFocus() {
+      if (st.pendingFocus.memoryId) {
+        const targetId = st.pendingFocus.memoryId;
+        st.pendingFocus.memoryId = "";
+        const idx = st.vectorIdToIdx.get(targetId);
+        if (idx !== undefined) await selectMemoryByIdx(idx);
+      }
+      if (st.pendingFocus.query) {
+        const qText = st.pendingFocus.query;
+        st.pendingFocus.query = "";
+        await runSemanticProbe(qText);
+      }
+    }
+
+    async function loadVectorSpace(options) {
+      const o = options || {};
+      const reqKey = st.projectionMode + "|" + (st.filters.includeArchived ? 1 : 0);
+      const idbKey = "v1:vec:" + reqKey;
+
+      if (o.force) {
+        SESSION_CACHE.vector.delete(reqKey);
+      }
+
+      // 0. Same-mount instant hit
+      if (!o.force && !o.skipLocal && st.vectorData && st.vectorCacheKey === reqKey) {
+        applyHydratedVectorSpace(st.vectorData, reqKey, { idToIdx: st.vectorIdToIdx, adj: st.vectorAdj });
+        await runPendingVectorFocus();
+        return;
+      }
+
+      const gen = ++st.generation;
+      let hydratedFromCache = false;
+      let knownRev = null;
+
+      // 1. Module-level SESSION_CACHE (0ms sidebar tab re-entry!)
+      if (!o.force && !o.skipLocal) {
+        const sessEntry = SESSION_CACHE.vector.get(reqKey);
+        if (sessEntry && sessEntry.data) {
+          hydratedFromCache = true;
+          knownRev = Number(sessEntry.data.revision || 0);
+          applyHydratedVectorSpace(sessEntry.data, reqKey, sessEntry);
+          await runPendingVectorFocus();
+        } else {
+          // 2. Persistent IndexedDB cache (<150ms even after hard browser reload!)
+          const idbData = await AtlasIdbCache.get(idbKey);
+          if (st.disposed || gen !== st.generation) return;
+          if (idbData && idbData.columns && Array.isArray(idbData.columns.id)) {
+            hydratedFromCache = true;
+            knownRev = Number(idbData.revision || 0);
+            applyHydratedVectorSpace(idbData, reqKey, null);
+            putSessionLru(SESSION_CACHE.vector, reqKey, {
+              data: idbData,
+              idToIdx: st.vectorIdToIdx,
+              adj: st.vectorAdj,
+              savedAt: Date.now(),
+            });
+            await runPendingVectorFocus();
           }
         }
-        applyVectorFilters();
-        if (st.dimMode === "3d") sync3DData();
+      }
 
-        if (st.pendingFocus.memoryId) {
-          const targetId = st.pendingFocus.memoryId;
-          st.pendingFocus.memoryId = "";
-          const idx = st.vectorIdToIdx.get(targetId);
-          if (idx !== undefined) await selectMemoryByIdx(idx);
+      if (!hydratedFromCache && !o.silent) {
+        showOverlay("loading", "正在点亮记忆星海…", "读取高维语义向量 → 聚合成自然星系 → 标注星团主题");
+      }
+
+      try {
+        const params = new URLSearchParams({
+          mode: st.projectionMode,
+          compact: "1",
+          allow_stale: o.force ? "0" : "1",
+        });
+        if (st.filters.includeArchived) params.set("include_archived", "1");
+        if (!o.force && knownRev !== null && knownRev > 0) {
+          params.set("known_revision", String(knownRev));
         }
-        if (st.pendingFocus.query) {
-          const qText = st.pendingFocus.query;
-          st.pendingFocus.query = "";
-          await runSemanticProbe(qText);
+        const vs = await host.apiGet("/atlas/vector-space?" + params.toString());
+        if (st.disposed || gen !== st.generation) return;
+
+        if (vs && vs.perf_tier) applyServerPerfTier(vs.perf_tier);
+
+        if (vs && vs.not_modified && hydratedFromCache) {
+          setRevalidatingIndicator(Boolean(vs.revalidating));
+          if (vs.revalidating && vs.live_revision) {
+            scheduleSwrPoll("vector", Number(vs.live_revision));
+          }
+          return;
+        }
+
+        if (!vs || !vs.columns) {
+          if (!hydratedFromCache) {
+            showOverlay("error", "记忆星海数据格式异常", "请稍后重试", "重试", () => loadVectorSpace({ force: true }));
+          }
+          return;
+        }
+
+        applyHydratedVectorSpace(vs, reqKey, null);
+        putSessionLru(SESSION_CACHE.vector, reqKey, {
+          data: vs,
+          idToIdx: st.vectorIdToIdx,
+          adj: st.vectorAdj,
+          savedAt: Date.now(),
+        });
+        AtlasIdbCache.put(idbKey, vs).catch(() => {});
+
+        const isReval = Boolean(vs.revalidating);
+        setRevalidatingIndicator(isReval);
+        if (isReval && vs.live_revision) {
+          scheduleSwrPoll("vector", Number(vs.live_revision));
+        }
+        if (!hydratedFromCache) {
+          await runPendingVectorFocus();
         }
       } catch (err) {
         if (st.disposed || gen !== st.generation) return;
-        showOverlay("error", "记忆星海加载失败", err.message || "无法连接记忆星图服务", "重试", () => loadVectorSpace());
+        setRevalidatingIndicator(false);
+        if (!hydratedFromCache) {
+          showOverlay("error", "记忆星海加载失败", err.message || "无法连接记忆星图服务", "重试", () => loadVectorSpace({ force: true }));
+        }
       }
     }
 
@@ -4889,6 +5363,55 @@
       for (const e of g.edges || []) {
         if (st.graphAdj.has(e.source)) st.graphAdj.get(e.source).add(e.target);
         if (st.graphAdj.has(e.target)) st.graphAdj.get(e.target).add(e.source);
+      }
+    }
+
+    function applyHydratedGraph(g, graphKey, targetTier, cachedIndices) {
+      st.graphTier = targetTier;
+      st.graphCacheKey = graphKey;
+      syncModeButtons();
+      if (cachedIndices && cachedIndices.nodeMap && cachedIndices.adj) {
+        st.graphData = g;
+        st.graphNodeMap = cachedIndices.nodeMap;
+        st.graphAdj = cachedIndices.adj;
+      } else {
+        indexGraphData(g);
+      }
+      if (g.perf_tier) applyServerPerfTier(g.perf_tier);
+      if (!g.nodes || !g.nodes.length) {
+        showOverlay("empty", "暂无人物关系脉络", "随着对话积累，人物、话题与群聊会自动编织成星群图谱。");
+        updateBanner("");
+      } else {
+        showOverlay(null);
+        if (g.truncated && st.graphTier === "macro") {
+          updateBanner(
+            "当前呈现核心关系网（" + g.nodes.length + " 个高频枢纽）",
+            "展开完整关系网",
+            () => loadGraph("full")
+          );
+        } else {
+          updateBanner("");
+        }
+      }
+      applyGraphFilters();
+      if (st.dimMode === "3d") sync3DData();
+    }
+
+    async function runPendingGraphFocus() {
+      if (st.pendingFocus.personId) {
+        const pid = st.pendingFocus.personId;
+        st.pendingFocus.personId = "";
+        await openEgoSubgraph({ person_id: pid, hops: 2, label: pid });
+      } else if (st.pendingFocus.memoryId) {
+        const mid = st.pendingFocus.memoryId;
+        st.pendingFocus.memoryId = "";
+        await openEgoSubgraph({ memory_id: mid, hops: 1, label: mid });
+      } else if (st.pendingFocus.nodeId) {
+        const nid = st.pendingFocus.nodeId;
+        st.pendingFocus.nodeId = "";
+        const found = st.graphNodeMap.get(nid);
+        if (found) await selectGraphNode(found);
+        else await openEgoSubgraph({ node_id: nid, hops: 1, label: nid });
       }
     }
 
@@ -4908,80 +5431,101 @@
 
       const targetTier = tier === "full" ? "full" : "macro";
       const graphKey = targetTier + "|" + (st.filters.includeCues ? 1 : 0) + "|" + (st.filters.scope || "") + "|" + (st.filters.bot || "");
-      if (!o.force && st.graphData && st.graphCacheKey === graphKey) {
-        st.graphTier = targetTier;
-        syncModeButtons();
-        const g = st.graphData;
-        if (!g.nodes || !g.nodes.length) {
-          showOverlay("empty", "暂无人物关系脉络", "随着对话积累，人物、话题与群聊会自动编织成星群图谱。");
-          updateBanner("");
-        } else {
-          showOverlay(null);
-          if (g.truncated && st.graphTier === "macro") {
-            updateBanner(
-              "当前呈现核心关系网（" + g.nodes.length + " 个高频枢纽）",
-              "展开完整关系网",
-              () => loadGraph("full")
-            );
-          } else {
-            updateBanner("");
-          }
-        }
-        applyGraphFilters();
-        if (st.dimMode === "3d") sync3DData();
+      const idbKey = "v1:graph:" + graphKey;
+
+      if (o.force) {
+        SESSION_CACHE.graph.delete(graphKey);
+      }
+
+      if (!o.force && !o.skipLocal && st.graphData && st.graphCacheKey === graphKey) {
+        applyHydratedGraph(st.graphData, graphKey, targetTier, { nodeMap: st.graphNodeMap, adj: st.graphAdj });
+        await runPendingGraphFocus();
         return;
       }
 
       const gen = ++st.generation;
       st.graphTier = targetTier;
       syncModeButtons();
-      if (!o.silent) showOverlay("loading", "正在编织人物关系图谱…", "聚合核心人物、群聊空间与常聊主题星群");
+
+      let hydratedFromCache = false;
+      let knownRev = null;
+
+      if (!o.force && !o.skipLocal) {
+        const sessEntry = SESSION_CACHE.graph.get(graphKey);
+        if (sessEntry && sessEntry.data) {
+          hydratedFromCache = true;
+          knownRev = Number(sessEntry.data.revision || 0);
+          applyHydratedGraph(sessEntry.data, graphKey, targetTier, sessEntry);
+          await runPendingGraphFocus();
+        } else {
+          const idbData = await AtlasIdbCache.get(idbKey);
+          if (st.disposed || gen !== st.generation) return;
+          if (idbData && Array.isArray(idbData.nodes)) {
+            hydratedFromCache = true;
+            knownRev = Number(idbData.revision || 0);
+            applyHydratedGraph(idbData, graphKey, targetTier, null);
+            putSessionLru(SESSION_CACHE.graph, graphKey, {
+              data: idbData,
+              nodeMap: st.graphNodeMap,
+              adj: st.graphAdj,
+              savedAt: Date.now(),
+            });
+            await runPendingGraphFocus();
+          }
+        }
+      }
+
+      if (!hydratedFromCache && !o.silent) {
+        showOverlay("loading", "正在编织人物关系图谱…", "聚合核心人物、群聊空间与常聊主题星群");
+      }
+
       try {
-        const params = new URLSearchParams({ tier: st.graphTier });
+        const params = new URLSearchParams({
+          tier: st.graphTier,
+          allow_stale: o.force ? "0" : "1",
+        });
         if (st.filters.includeCues) params.set("include_cues", "1");
         if (st.filters.scope) params.set("scope", st.filters.scope);
         if (st.filters.bot) params.set("bot_id", st.filters.bot);
+        if (!o.force && knownRev !== null && knownRev > 0) {
+          params.set("known_revision", String(knownRev));
+        }
         const g = await host.apiGet("/atlas/graph?" + params.toString());
         if (st.disposed || gen !== st.generation) return;
 
-        st.graphCacheKey = graphKey;
-        indexGraphData(g);
-        if (!g.nodes || !g.nodes.length) {
-          showOverlay("empty", "暂无人物关系脉络", "随着对话积累，人物、话题与群聊会自动编织成星群图谱。");
-          updateBanner("");
-        } else {
-          showOverlay(null);
-          if (g.truncated && st.graphTier === "macro") {
-            updateBanner(
-              "当前呈现核心关系网（" + g.nodes.length + " 个高频枢纽）",
-              "展开完整关系网",
-              () => loadGraph("full")
-            );
-          } else {
-            updateBanner("");
-          }
-        }
-        applyGraphFilters();
-        if (st.dimMode === "3d") sync3DData();
+        if (g && g.perf_tier) applyServerPerfTier(g.perf_tier);
 
-        if (st.pendingFocus.personId) {
-          const pid = st.pendingFocus.personId;
-          st.pendingFocus.personId = "";
-          await openEgoSubgraph({ person_id: pid, hops: 2, label: pid });
-        } else if (st.pendingFocus.memoryId) {
-          const mid = st.pendingFocus.memoryId;
-          st.pendingFocus.memoryId = "";
-          await openEgoSubgraph({ memory_id: mid, hops: 1, label: mid });
-        } else if (st.pendingFocus.nodeId) {
-          const nid = st.pendingFocus.nodeId;
-          st.pendingFocus.nodeId = "";
-          const found = st.graphNodeMap.get(nid);
-          if (found) await selectGraphNode(found);
-          else await openEgoSubgraph({ node_id: nid, hops: 1, label: nid });
+        if (g && g.not_modified && hydratedFromCache) {
+          setRevalidatingIndicator(Boolean(g.revalidating));
+          if (g.revalidating && g.live_revision) {
+            scheduleSwrPoll("graph", Number(g.live_revision));
+          }
+          return;
+        }
+
+        applyHydratedGraph(g, graphKey, targetTier, null);
+        putSessionLru(SESSION_CACHE.graph, graphKey, {
+          data: g,
+          nodeMap: st.graphNodeMap,
+          adj: st.graphAdj,
+          savedAt: Date.now(),
+        });
+        AtlasIdbCache.put(idbKey, g).catch(() => {});
+
+        const isReval = Boolean(g && g.revalidating);
+        setRevalidatingIndicator(isReval);
+        if (isReval && g.live_revision) {
+          scheduleSwrPoll("graph", Number(g.live_revision));
+        }
+        if (!hydratedFromCache) {
+          await runPendingGraphFocus();
         }
       } catch (err) {
         if (st.disposed || gen !== st.generation) return;
-        showOverlay("error", "人物关系图谱加载失败", err.message || "无法连接星图接口", "重试", () => loadGraph(st.graphTier));
+        setRevalidatingIndicator(false);
+        if (!hydratedFromCache) {
+          showOverlay("error", "人物关系图谱加载失败", err.message || "无法连接星图接口", "重试", () => loadGraph(st.graphTier, { force: true, confirmed: true }));
+        }
       }
     }
 
@@ -5023,6 +5567,7 @@
     }
 
     async function reloadActiveData(options) {
+      if (options && options.force) clearAllAtlasClientCaches();
       if (st.viewMode === "vector") await loadVectorSpace(options);
       else await loadGraph(st.graphTier === "full" ? "full" : "macro", Object.assign({ confirmed: true }, options));
     }
@@ -5491,10 +6036,13 @@
       on(els.probeToMicroBtn, "click", async () => {
         if (!st.probeResult) return;
         if (!(await confirmDiscardDirty())) return;
-        if (host.microState) host.microState.query = st.probeResult.query || "";
         st.probeReturnOpen = false;
-        await closePeekDrawer(false);
-        if (typeof host.go === "function") host.go("microscope");
+        await openInMicroscope({
+          query: buildCleanMicroscopeQuery(st.probeResult.query || "", 96),
+          scope: st.filters.scope === "private" || st.filters.scope === "group" ? st.filters.scope : "all",
+          bot_id: st.filters.bot || "",
+          auto_run: true,
+        });
       });
       on(els.probeList, "pointerleave", () => {
         if (st.probeHoverId) setProbeHover("", -1);
@@ -5574,10 +6122,13 @@
       on(els.rebuildBtn, "click", async () => {
         try {
           closeViewPopover();
+          stopSwrPoll();
+          setRevalidatingIndicator(false);
+          clearAllAtlasClientCaches();
           showOverlay("loading", "正在重新校准记忆星图…", "清空独立缓存并重新构建高维星系与关系网络");
           await host.apiPost("/atlas/rebuild", { clear_cache: true });
           host.toast("星图缓存已重新校准", "ok");
-          await reloadActiveData();
+          await reloadActiveData({ force: true });
         } catch (err) {
           showOverlay(null);
           host.toast("校准失败：" + err.message, "error");
@@ -5729,6 +6280,7 @@
       on(els.edgesBtn, "click", () => {
         const idx = (EDGE_DENSITY_ORDER.indexOf(st.edgeDensity) + 1) % EDGE_DENSITY_ORDER.length;
         st.edgeDensity = EDGE_DENSITY_ORDER[idx];
+        SESSION_CACHE.userOverrodeEdgeDensity = true;
         syncControlButtons();
         if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setEdgeDensity === "function") {
           st.renderer3d.setEdgeDensity(st.edgeDensity);
@@ -5743,6 +6295,7 @@
       on(els.perfBtn, "click", () => {
         const idx = (PERF_TIER_ORDER.indexOf(st.perfTier) + 1) % PERF_TIER_ORDER.length;
         st.perfTier = PERF_TIER_ORDER[idx];
+        SESSION_CACHE.userOverrodeQuality = true;
         syncControlButtons();
         resizeCanvases();
       });
@@ -6012,10 +6565,16 @@
       markDirty();
     }
 
-    /* ---------- Lifecycle: Boot & Strict Dispose ---------- */
+    /* ---------- Lifecycle: Parallel Instant Boot & Strict Dispose ---------- */
     async function boot() {
       if (typeof document !== "undefined" && document.body) {
         document.body.classList.add("is-atlas-active");
+      }
+      if (SESSION_CACHE.perfTier) {
+        applyServerPerfTier(SESSION_CACHE.perfTier);
+      }
+      if (SESSION_CACHE.overview) {
+        st.overview = SESSION_CACHE.overview;
       }
       syncModeButtons();
       syncControlButtons();
@@ -6033,11 +6592,15 @@
       bindControls();
       resizeCanvases();
 
-      try {
-        st.overview = await host.apiGet("/atlas/overview");
-      } catch (_) {
-        st.overview = null;
-      }
+      // Launch overview in parallel so it NEVER blocks initial starfield hydration
+      const overviewTask = host.apiGet("/atlas/overview")
+        .then((ov) => {
+          if (st.disposed || !ov) return;
+          st.overview = ov;
+          SESSION_CACHE.overview = ov;
+          if (ov.perf_tier) applyServerPerfTier(ov.perf_tier);
+        })
+        .catch(() => { /* non-fatal */ });
 
       if (st.viewMode === "graph") {
         await loadGraph("macro");
@@ -6055,11 +6618,13 @@
       } else if (focusAction === "postcard") {
         openPostcardStudio();
       }
+      await overviewTask;
     }
 
     function dispose() {
       st.disposed = true;
       st.generation += 1;
+      stopSwrPoll();
       if (st.rafId) {
         cancelAnimationFrame(st.rafId);
         st.rafId = 0;
@@ -6116,9 +6681,14 @@
     computeVisibleMask,
     buildExportSubgraph,
     stripRedundantFactPrefix,
+    buildCleanMicroscopeQuery,
+    extractAtlasMemoryMicroContext,
     truncateAtlasLabel,
     translateMemoryType,
     readThemeTokens,
+    AtlasIdbCache,
+    SESSION_CACHE,
+    clearAllAtlasClientCaches,
   };
 
   root.MemoryAtlasView = MemoryAtlasView;

@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -26,6 +28,11 @@ from typing import Any, Awaitable, Callable
 import zlib
 
 from .models import SessionContext, clean_text, json_loads
+from .performance_tuning import (
+    CONCRETE_PERFORMANCE_TIERS,
+    PERFORMANCE_TIER_BY_ID,
+    resolve_performance_plan,
+)
 from .store import _normalize_embedding_vector_values, _unpack_embedding_vector
 from .vector_search import (
     get_shared_query_embedding,
@@ -35,6 +42,182 @@ from .vector_search import (
 
 ATLAS_CACHE_FILENAME = "atlas_cache.db"
 ATLAS_SCHEMA_VERSION = 3
+
+
+@dataclass(frozen=True)
+class AtlasTierPolicy:
+    """Memory Atlas runtime policy aligned natively with plugin performance tiers."""
+
+    profile: str
+    effective_tier: str
+    label: str
+    max_stars: int
+    max_knn_links: int
+    edge_density: str
+    swr_vector_delta: int
+    swr_graph_delta: int
+    swr_max_age_seconds: float
+    prewarm_policy: str
+    render_quality: str
+    svd_power_iters: int
+    graph_macro_nodes: int
+    graph_macro_edges: int
+    graph_full_nodes: int
+    graph_full_edges: int
+    sqlite_cache_size_kib: int = -32768
+    sqlite_mmap_size_bytes: int = 256 * 1024 * 1024
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile": self.profile,
+            "effective_tier": self.effective_tier,
+            "label": self.label,
+            "max_stars": self.max_stars,
+            "max_knn_links": self.max_knn_links,
+            "edge_density": self.edge_density,
+            "swr_vector_delta": self.swr_vector_delta,
+            "swr_graph_delta": self.swr_graph_delta,
+            "swr_max_age_seconds": int(self.swr_max_age_seconds),
+            "prewarm_policy": self.prewarm_policy,
+            "render_quality": self.render_quality,
+            "graph_macro_nodes": self.graph_macro_nodes,
+            "graph_full_nodes": self.graph_full_nodes,
+        }
+
+
+_ATLAS_TIER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "eco": {
+        "max_stars": 4000,
+        "max_knn_links": 2500,
+        "edge_density": "focus",
+        "swr_vector_delta": 120,
+        "swr_graph_delta": 240,
+        "swr_max_age_seconds": 1800.0,
+        "prewarm_policy": "on_demand",
+        "render_quality": "eco",
+        "svd_power_iters": 0,
+        "graph_macro_nodes": 220,
+        "graph_macro_edges": 600,
+        "graph_full_nodes": 2000,
+        "graph_full_edges": 6000,
+    },
+    "compat": {
+        "max_stars": 6000,
+        "max_knn_links": 4000,
+        "edge_density": "backbone",
+        "swr_vector_delta": 90,
+        "swr_graph_delta": 180,
+        "swr_max_age_seconds": 1200.0,
+        "prewarm_policy": "on_demand",
+        "render_quality": "balanced",
+        "svd_power_iters": 0,
+        "graph_macro_nodes": 280,
+        "graph_macro_edges": 750,
+        "graph_full_nodes": 2800,
+        "graph_full_edges": 8500,
+    },
+    "balanced": {
+        "max_stars": 12000,
+        "max_knn_links": 6000,
+        "edge_density": "backbone",
+        "swr_vector_delta": 36,
+        "swr_graph_delta": 80,
+        "swr_max_age_seconds": 600.0,
+        "prewarm_policy": "idle",
+        "render_quality": "balanced",
+        "svd_power_iters": 1,
+        "graph_macro_nodes": 350,
+        "graph_macro_edges": 900,
+        "graph_full_nodes": 4000,
+        "graph_full_edges": 12000,
+    },
+    "turbo": {
+        "max_stars": 25000,
+        "max_knn_links": 7500,
+        "edge_density": "backbone",
+        "swr_vector_delta": 16,
+        "swr_graph_delta": 40,
+        "swr_max_age_seconds": 300.0,
+        "prewarm_policy": "eager",
+        "render_quality": "high",
+        "svd_power_iters": 1,
+        "graph_macro_nodes": 420,
+        "graph_macro_edges": 1100,
+        "graph_full_nodes": 6000,
+        "graph_full_edges": 18000,
+    },
+}
+
+
+def resolve_atlas_tier_policy(service: Any = None, *, tier_override: str = "") -> AtlasTierPolicy:
+    """Resolve Atlas performance policy purely read-only from the plugin's performance tier."""
+    profile = "auto"
+    effective_tier = "balanced"
+    cache_kib = -32768
+    mmap_bytes = 256 * 1024 * 1024
+
+    forced = clean_text(tier_override, 24).lower()
+    if forced in CONCRETE_PERFORMANCE_TIERS:
+        profile = forced
+        effective_tier = forced
+    else:
+        plan = None
+        if service is not None:
+            plan_fn = getattr(service, "performance_plan", None)
+            if callable(plan_fn):
+                try:
+                    plan = plan_fn()
+                except Exception:
+                    plan = None
+            if plan is None:
+                cfg = getattr(service, "config", None)
+                raw_cfg = getattr(cfg, "raw", None) if cfg is not None else None
+                if isinstance(raw_cfg, dict):
+                    try:
+                        plan = resolve_performance_plan(raw_cfg)
+                    except Exception:
+                        plan = None
+        if plan is not None:
+            profile = str(getattr(plan, "requested_profile", "auto") or "auto")
+            cand = str(getattr(plan, "effective_tier", "balanced") or "balanced").lower()
+            effective_tier = cand if cand in CONCRETE_PERFORMANCE_TIERS else "balanced"
+            try:
+                cache_kib = int(plan.sqlite_cache_size_kib)
+                mmap_bytes = int(plan.sqlite_mmap_size_bytes)
+            except Exception:
+                pass
+        else:
+            try:
+                fallback_plan = resolve_performance_plan({})
+                profile = fallback_plan.requested_profile
+                effective_tier = fallback_plan.effective_tier
+                cache_kib = int(fallback_plan.sqlite_cache_size_kib)
+                mmap_bytes = int(fallback_plan.sqlite_mmap_size_bytes)
+            except Exception:
+                effective_tier = "balanced"
+
+    base = _ATLAS_TIER_DEFAULTS.get(effective_tier, _ATLAS_TIER_DEFAULTS["balanced"])
+    spec = PERFORMANCE_TIER_BY_ID.get(effective_tier)
+    return AtlasTierPolicy(
+        profile=profile,
+        effective_tier=effective_tier,
+        label=spec.label if spec else effective_tier,
+        max_stars=int(base["max_stars"]),
+        max_knn_links=int(base["max_knn_links"]),
+        edge_density=str(base["edge_density"]),
+        swr_vector_delta=int(base["swr_vector_delta"]),
+        swr_graph_delta=int(base["swr_graph_delta"]),
+        swr_max_age_seconds=float(base["swr_max_age_seconds"]),
+        prewarm_policy=str(base["prewarm_policy"]),
+        render_quality=str(base["render_quality"]),
+        svd_power_iters=int(base["svd_power_iters"]),
+        graph_macro_nodes=int(base["graph_macro_nodes"]),
+        graph_macro_edges=int(base["graph_macro_edges"]),
+        graph_full_nodes=int(base["graph_full_nodes"]),
+        graph_full_edges=int(base["graph_full_edges"]),
+        sqlite_cache_size_kib=cache_kib,
+        sqlite_mmap_size_bytes=mmap_bytes,
+    )
 
 DURABILITY_ORDER = ("ephemeral", "short", "normal", "durable", "pinned")
 DURABILITY_INDEX = {name: idx for idx, name in enumerate(DURABILITY_ORDER)}
@@ -483,7 +666,8 @@ class _AtlasSidecarCache:
                 self._reset_corrupt_file()
                 return None
 
-    def get_latest_vector_any_revision(self, cache_key: str) -> tuple[int, dict[str, Any], bytes] | None:
+    def peek_vector_meta(self, cache_key: str) -> tuple[int, float, str] | None:
+        """Read vector cache revision/timestamp without decompressing payload blobs (<0.5ms)."""
         with self._lock:
             if not self.cache_path.exists():
                 return None
@@ -492,18 +676,46 @@ class _AtlasSidecarCache:
                 try:
                     self._ensure_schema(conn)
                     row = conn.execute(
-                        "SELECT vector_revision, payload_zlib, basis_blob FROM vector_projections WHERE cache_key=?",
+                        "SELECT vector_revision, updated_at, provider_id FROM vector_projections WHERE cache_key=?",
+                        (cache_key,),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    return int(row[0] or 0), float(row[1] or 0.0), str(row[2] or "")
+                finally:
+                    conn.close()
+            except (sqlite3.DatabaseError, ValueError):
+                return None
+
+    def get_latest_vector_entry(
+        self, cache_key: str
+    ) -> tuple[int, dict[str, Any], bytes, float] | None:
+        with self._lock:
+            if not self.cache_path.exists():
+                return None
+            try:
+                conn = self._connect()
+                try:
+                    self._ensure_schema(conn)
+                    row = conn.execute(
+                        "SELECT vector_revision, payload_zlib, basis_blob, updated_at FROM vector_projections WHERE cache_key=?",
                         (cache_key,),
                     ).fetchone()
                     if row is None:
                         return None
                     payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    return int(row[0]), payload, bytes(row[2] or b"")
+                    return int(row[0]), payload, bytes(row[2] or b""), float(row[3] or 0.0)
                 finally:
                     conn.close()
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
+
+    def get_latest_vector_any_revision(self, cache_key: str) -> tuple[int, dict[str, Any], bytes] | None:
+        entry = self.get_latest_vector_entry(cache_key)
+        if entry is None:
+            return None
+        return entry[0], entry[1], entry[2]
 
     def put_vector(
         self,
@@ -536,7 +748,8 @@ class _AtlasSidecarCache:
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
-    def get_graph(self, cache_key: str, expected_revision: int) -> dict[str, Any] | None:
+    def peek_graph_meta(self, cache_key: str) -> tuple[int, float] | None:
+        """Read graph cache revision/timestamp without decompressing payload blobs (<0.5ms)."""
         with self._lock:
             if not self.cache_path.exists():
                 return None
@@ -545,17 +758,44 @@ class _AtlasSidecarCache:
                 try:
                     self._ensure_schema(conn)
                     row = conn.execute(
-                        "SELECT knowledge_revision, payload_zlib FROM graph_snapshots WHERE cache_key=?",
+                        "SELECT knowledge_revision, updated_at FROM graph_snapshots WHERE cache_key=?",
                         (cache_key,),
                     ).fetchone()
-                    if row is None or int(row[0]) != int(expected_revision):
+                    if row is None:
                         return None
-                    return json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                    return int(row[0] or 0), float(row[1] or 0.0)
+                finally:
+                    conn.close()
+            except (sqlite3.DatabaseError, ValueError):
+                return None
+
+    def get_latest_graph_entry(self, cache_key: str) -> tuple[int, dict[str, Any], float] | None:
+        with self._lock:
+            if not self.cache_path.exists():
+                return None
+            try:
+                conn = self._connect()
+                try:
+                    self._ensure_schema(conn)
+                    row = conn.execute(
+                        "SELECT knowledge_revision, payload_zlib, updated_at FROM graph_snapshots WHERE cache_key=?",
+                        (cache_key,),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                    return int(row[0]), payload, float(row[2] or 0.0)
                 finally:
                     conn.close()
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
+
+    def get_graph(self, cache_key: str, expected_revision: int) -> dict[str, Any] | None:
+        entry = self.get_latest_graph_entry(cache_key)
+        if entry is None or int(entry[0]) != int(expected_revision):
+            return None
+        return entry[1]
 
     def put_graph(self, cache_key: str, knowledge_revision: int, payload: dict[str, Any]) -> None:
         raw_zlib = zlib.compress(
@@ -608,10 +848,12 @@ class AtlasService:
         service: Any = None,
         cache_path: Path | str | None = None,
         embed_query_fn: Callable[[str], Awaitable[list[float]]] | None = None,
+        tier_override: str = "",
     ) -> None:
         self.store = store
         self.service = service
         self._embed_query_fn = embed_query_fn
+        self._tier_override = clean_text(tier_override, 24).lower()
 
         if cache_path is not None:
             resolved_cache = Path(cache_path)
@@ -625,18 +867,82 @@ class AtlasService:
         self.cache_path = resolved_cache
         self._sidecar = _AtlasSidecarCache(resolved_cache)
 
-        # Hot in-memory caches keyed by cache_key -> (revision, payload, basis_dict)
+        # Hot in-memory caches keyed by cache_key -> (revision, payload, basis_dict, updated_at)
         self._mem_lock = threading.RLock()
-        self._vector_mem: dict[str, tuple[int, dict[str, Any], dict[str, Any] | None]] = {}
-        self._graph_mem: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._vector_mem: dict[str, tuple[int, dict[str, Any], dict[str, Any] | None, float]] = {}
+        self._graph_mem: dict[str, tuple[int, dict[str, Any], float]] = {}
+        self._overview_counts_cache: tuple[int, int, dict[str, Any]] | None = None
 
-        # Single-flight build coordination and progress telemetry
+        # Single-flight build & background SWR coordination
         self._build_lock = threading.Lock()
+        self._bg_lock = threading.Lock()
+        self._bg_rebuilding: set[str] = set()
         self._building = False
         self._build_stage = "idle"
         self._build_percent = 0
         self._build_message = ""
         self._cancel_event = threading.Event()
+
+    def shutdown(self) -> None:
+        """Signal any background SWR tasks to stop cleanly without touching main DB."""
+        self._cancel_event.set()
+
+    def maybe_schedule_prewarm(self) -> bool:
+        """Trigger non-blocking background prewarm when active performance tier allows it."""
+        policy = self.tier_policy()
+        if policy.prewarm_policy == "on_demand" or self._cancel_event.is_set():
+            return False
+        default_vec_key = self._vector_cache_key(
+            scope="",
+            bot_id="",
+            provider_id="",
+            include_archived=False,
+            max_stars=policy.max_stars,
+        )
+        if self._building or self._is_revalidating(default_vec_key):
+            return False
+        conn, close_after = self._open_ro_conn()
+        try:
+            vec_rev, _kg_rev = self._read_revisions_sync(conn)
+        finally:
+            if close_after:
+                conn.close()
+        meta = self._sidecar.peek_vector_meta(default_vec_key)
+        if meta is None:
+            if policy.prewarm_policy != "eager":
+                return False
+            return self._schedule_bg_vector_rebuild(
+                cache_key=default_vec_key,
+                scope="",
+                bot_id="",
+                provider_id="",
+                include_archived=False,
+                policy=policy,
+            )
+        cached_rev, updated_at, _prov = meta
+        delta = abs(vec_rev - cached_rev)
+        if delta >= policy.swr_vector_delta or (
+            delta > 0 and (time.time() - updated_at) >= policy.swr_max_age_seconds
+        ):
+            return self._schedule_bg_vector_rebuild(
+                cache_key=default_vec_key,
+                scope="",
+                bot_id="",
+                provider_id="",
+                include_archived=False,
+                policy=policy,
+            )
+        return False
+
+    def tier_policy(self) -> AtlasTierPolicy:
+        """Resolve active Atlas runtime policy from the plugin's performance tier (read-only)."""
+        return resolve_atlas_tier_policy(self.service, tier_override=self._tier_override)
+
+    def _is_revalidating(self, cache_key: str = "") -> bool:
+        with self._bg_lock:
+            if cache_key:
+                return cache_key in self._bg_rebuilding
+            return bool(self._bg_rebuilding)
 
     # ------------------------------------------------------------------
     # Read-only DB access helpers (NEVER write to memory_companion.db)
@@ -655,9 +961,14 @@ class AtlasService:
                     uri=True,
                 )
                 conn.row_factory = sqlite3.Row
+                policy = self.tier_policy()
                 try:
                     conn.execute("PRAGMA query_only=ON")
                     conn.execute("PRAGMA busy_timeout=2000")
+                    conn.execute("PRAGMA temp_store=MEMORY")
+                    conn.execute(f"PRAGMA cache_size={int(policy.sqlite_cache_size_kib)}")
+                    if os.name != "nt":
+                        conn.execute(f"PRAGMA mmap_size={max(0, int(policy.sqlite_mmap_size_bytes))}")
                 except sqlite3.OperationalError:
                     pass
                 return conn, True
@@ -731,101 +1042,166 @@ class AtlasService:
         conn, close_after = self._open_ro_conn()
         try:
             vec_rev, kg_rev = self._read_revisions_sync(conn)
-            recallable_table = (
-                "recallable_memories" if self._table_exists(conn, "recallable_memories") else "memories"
-            )
-            recallable_count = int(
-                (conn.execute(f"SELECT COUNT(*) FROM {recallable_table}").fetchone() or [0])[0] or 0
-            )
-            total_memories = int(
-                (
-                    conn.execute(
-                        "SELECT COUNT(*) FROM memories WHERE validity_status NOT IN ('deleted','quarantined')"
-                    ).fetchone()
-                    or [0]
-                )[0]
-                or 0
-            )
-            embedding_count = 0
-            provider_counts: dict[str, int] = {}
-            dim_counts: dict[str, int] = {}
-            active_dim = 0
-            if self._table_exists(conn, "memory_embeddings"):
-                for row in conn.execute(
-                    "SELECT provider_id, COUNT(*) AS cnt FROM memory_embeddings GROUP BY provider_id"
-                ):
-                    cnt = int(row[1] or 0)
-                    embedding_count += cnt
-                    provider_counts[str(row[0] or "")] = cnt
-                best_dim_cnt = -1
-                for row in conn.execute(
-                    "SELECT dimension, COUNT(*) AS cnt FROM memory_embeddings WHERE dimension > 0 GROUP BY dimension ORDER BY cnt DESC"
-                ):
-                    d_val = int(row[0] or 0)
-                    cnt = int(row[1] or 0)
-                    if d_val > 0 and cnt > 0:
-                        dim_counts[str(d_val)] = cnt
-                        if cnt > best_dim_cnt:
-                            best_dim_cnt = cnt
-                            active_dim = d_val
+            cached_counts: dict[str, Any] | None = None
+            with self._mem_lock:
+                ov_cache = self._overview_counts_cache
+                if ov_cache is not None and ov_cache[0] == vec_rev and ov_cache[1] == kg_rev:
+                    cached_counts = ov_cache[2]
 
-            node_counts: dict[str, int] = {}
-            cue_node_count = 0
-            if self._table_exists(conn, "knowledge_nodes"):
-                for row in conn.execute(
-                    "SELECT node_type, COUNT(*) AS cnt FROM knowledge_nodes GROUP BY node_type"
-                ):
-                    ntype = clean_text(row[0], 40) or "other"
-                    cnt = int(row[1] or 0)
-                    node_counts[ntype] = cnt
-                    if ntype == "cue":
-                        cue_node_count = cnt
-
-            edge_counts: dict[str, int] = {}
-            route_edge_count = 0
-            if self._table_exists(conn, "knowledge_edges"):
-                for row in conn.execute(
-                    "SELECT relation_type, COUNT(*) AS cnt FROM knowledge_edges GROUP BY relation_type"
-                ):
-                    rtype = clean_text(row[0], 80) or "related_to"
-                    cnt = int(row[1] or 0)
-                    if rtype.startswith("routes_to_"):
-                        route_edge_count += cnt
-                    else:
-                        edge_counts[rtype] = cnt
-
-            rel_edge_count = 0
-            if self._table_exists(conn, "relationship_edges"):
-                rel_edge_count = int(
-                    (conn.execute("SELECT COUNT(*) FROM relationship_edges").fetchone() or [0])[0] or 0
+            if cached_counts is not None:
+                recallable_count = cached_counts["recallable_count"]
+                total_memories = cached_counts["total_memories"]
+                embedding_count = cached_counts["embedding_count"]
+                provider_counts = dict(cached_counts["provider_counts"])
+                dim_counts = dict(cached_counts["dim_counts"])
+                active_dim = cached_counts["active_dim"]
+                node_counts = dict(cached_counts["node_counts"])
+                cue_node_count = cached_counts["cue_node_count"]
+                edge_counts = dict(cached_counts["edge_counts"])
+                route_edge_count = cached_counts["route_edge_count"]
+                rel_edge_count = cached_counts["rel_edge_count"]
+                person_count = cached_counts["person_count"]
+                emotion_event_count = cached_counts["emotion_event_count"]
+            else:
+                recallable_table = (
+                    "recallable_memories" if self._table_exists(conn, "recallable_memories") else "memories"
                 )
-
-            person_count = 0
-            if self._table_exists(conn, "person_weights"):
-                person_count = int(
-                    (conn.execute("SELECT COUNT(DISTINCT user_id) FROM person_weights").fetchone() or [0])[0]
+                recallable_count = int(
+                    (conn.execute(f"SELECT COUNT(*) FROM {recallable_table}").fetchone() or [0])[0] or 0
+                )
+                total_memories = int(
+                    (
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memories WHERE validity_status NOT IN ('deleted','quarantined')"
+                        ).fetchone()
+                        or [0]
+                    )[0]
                     or 0
                 )
+                embedding_count = 0
+                provider_counts = {}
+                dim_counts = {}
+                active_dim = 0
+                if self._table_exists(conn, "memory_embeddings"):
+                    for row in conn.execute(
+                        "SELECT provider_id, COUNT(*) AS cnt FROM memory_embeddings GROUP BY provider_id"
+                    ):
+                        cnt = int(row[1] or 0)
+                        embedding_count += cnt
+                        provider_counts[str(row[0] or "")] = cnt
+                    best_dim_cnt = -1
+                    for row in conn.execute(
+                        "SELECT dimension, COUNT(*) AS cnt FROM memory_embeddings WHERE dimension > 0 GROUP BY dimension ORDER BY cnt DESC"
+                    ):
+                        d_val = int(row[0] or 0)
+                        cnt = int(row[1] or 0)
+                        if d_val > 0 and cnt > 0:
+                            dim_counts[str(d_val)] = cnt
+                            if cnt > best_dim_cnt:
+                                best_dim_cnt = cnt
+                                active_dim = d_val
 
-            emotion_event_count = 0
-            if self._table_exists(conn, "emotion_events"):
-                emotion_event_count = int(
-                    (conn.execute("SELECT COUNT(*) FROM emotion_events").fetchone() or [0])[0] or 0
-                )
+                node_counts = {}
+                cue_node_count = 0
+                if self._table_exists(conn, "knowledge_nodes"):
+                    for row in conn.execute(
+                        "SELECT node_type, COUNT(*) AS cnt FROM knowledge_nodes GROUP BY node_type"
+                    ):
+                        ntype = clean_text(row[0], 40) or "other"
+                        cnt = int(row[1] or 0)
+                        node_counts[ntype] = cnt
+                        if ntype == "cue":
+                            cue_node_count = cnt
+
+                edge_counts = {}
+                route_edge_count = 0
+                if self._table_exists(conn, "knowledge_edges"):
+                    for row in conn.execute(
+                        "SELECT relation_type, COUNT(*) AS cnt FROM knowledge_edges GROUP BY relation_type"
+                    ):
+                        rtype = clean_text(row[0], 80) or "related_to"
+                        cnt = int(row[1] or 0)
+                        if rtype.startswith("routes_to_"):
+                            route_edge_count += cnt
+                        else:
+                            edge_counts[rtype] = cnt
+
+                rel_edge_count = 0
+                if self._table_exists(conn, "relationship_edges"):
+                    rel_edge_count = int(
+                        (conn.execute("SELECT COUNT(*) FROM relationship_edges").fetchone() or [0])[0] or 0
+                    )
+
+                person_count = 0
+                if self._table_exists(conn, "person_weights"):
+                    person_count = int(
+                        (conn.execute("SELECT COUNT(DISTINCT user_id) FROM person_weights").fetchone() or [0])[0]
+                        or 0
+                    )
+
+                emotion_event_count = 0
+                if self._table_exists(conn, "emotion_events"):
+                    emotion_event_count = int(
+                        (conn.execute("SELECT COUNT(*) FROM emotion_events").fetchone() or [0])[0] or 0
+                    )
+
+                with self._mem_lock:
+                    self._overview_counts_cache = (
+                        vec_rev,
+                        kg_rev,
+                        {
+                            "recallable_count": recallable_count,
+                            "total_memories": total_memories,
+                            "embedding_count": embedding_count,
+                            "provider_counts": dict(provider_counts),
+                            "dim_counts": dict(dim_counts),
+                            "active_dim": active_dim,
+                            "node_counts": dict(node_counts),
+                            "cue_node_count": cue_node_count,
+                            "edge_counts": dict(edge_counts),
+                            "route_edge_count": route_edge_count,
+                            "rel_edge_count": rel_edge_count,
+                            "person_count": person_count,
+                            "emotion_event_count": emotion_event_count,
+                        },
+                    )
 
             embedding_enabled = self._embedding_enabled_flag()
+            policy = self.tier_policy()
             default_vec_key = self._vector_cache_key(
-                scope="", bot_id="", provider_id="", include_archived=False
+                scope="",
+                bot_id="",
+                provider_id="",
+                include_archived=False,
+                max_stars=policy.max_stars,
             )
+            default_graph_key = (
+                f"graph:t=macro:s=*:b=*:d=2:c=0:"
+                f"n={policy.graph_macro_nodes}:e={policy.graph_macro_edges}"
+            )
+            cache_rev = 0
             with self._mem_lock:
-                mem_hit = (
-                    default_vec_key in self._vector_mem
-                    and self._vector_mem[default_vec_key][0] == vec_rev
-                )
-            if self._building:
+                mem_vec = self._vector_mem.get(default_vec_key)
+                if mem_vec is not None:
+                    cache_rev = int(mem_vec[0])
+                mem_graph = self._graph_mem.get(default_graph_key)
+                graph_cache_rev = int(mem_graph[0]) if mem_graph is not None else 0
+            if cache_rev <= 0:
+                vec_meta = self._sidecar.peek_vector_meta(default_vec_key)
+                if vec_meta is not None:
+                    cache_rev = int(vec_meta[0])
+            if graph_cache_rev <= 0:
+                graph_meta = self._sidecar.peek_graph_meta(default_graph_key)
+                if graph_meta is not None:
+                    graph_cache_rev = int(graph_meta[0])
+
+            revalidating = self._is_revalidating()
+            if self._building or revalidating:
                 cache_state = "building"
-            elif mem_hit or self._sidecar.get_vector(default_vec_key, vec_rev) is not None:
+            elif cache_rev > 0 and cache_rev == vec_rev:
                 cache_state = "ready"
+            elif cache_rev > 0:
+                cache_state = "stale"
             else:
                 cache_state = "cold"
 
@@ -835,6 +1211,10 @@ class AtlasService:
             return {
                 "vector_corpus_revision": vec_rev,
                 "knowledge_revision": kg_rev,
+                "cache_revision": cache_rev,
+                "graph_cache_revision": graph_cache_rev,
+                "revalidating": revalidating,
+                "perf_tier": policy.to_dict(),
                 "total_memories": total_memories,
                 "recallable_count": recallable_count,
                 "embedding_count": embedding_count,
@@ -859,7 +1239,7 @@ class AtlasService:
                 "emotion_event_count": emotion_event_count,
                 "cache_state": cache_state,
                 "build_progress": {
-                    "building": self._building,
+                    "building": self._building or revalidating,
                     "stage": self._build_stage,
                     "percent": self._build_percent,
                     "message": self._build_message,
@@ -871,8 +1251,170 @@ class AtlasService:
                 conn.close()
 
     @staticmethod
-    def _vector_cache_key(*, scope: str, bot_id: str, provider_id: str, include_archived: bool) -> str:
-        return f"vec:s={scope or '*'}:b={bot_id or '*'}:p={provider_id or '*'}:a={int(bool(include_archived))}"
+    def _vector_cache_key(
+        *,
+        scope: str,
+        bot_id: str,
+        provider_id: str,
+        include_archived: bool,
+        max_stars: int | None = None,
+    ) -> str:
+        base = f"vec:s={scope or '*'}:b={bot_id or '*'}:p={provider_id or '*'}:a={int(bool(include_archived))}"
+        if max_stars is not None:
+            return f"{base}:m={int(max_stars)}"
+        return base
+
+    @staticmethod
+    def _vector_entry_needs_tier_resync(payload: dict[str, Any], policy: AtlasTierPolicy) -> bool:
+        count = int(payload.get("count") or 0)
+        if bool(payload.get("truncated")) and count < policy.max_stars:
+            return True
+        if count > policy.max_stars:
+            return True
+        return False
+
+    def _schedule_bg_vector_rebuild(
+        self,
+        *,
+        cache_key: str,
+        scope: str,
+        bot_id: str,
+        provider_id: str,
+        include_archived: bool,
+        policy: AtlasTierPolicy,
+    ) -> bool:
+        """Launch a single-flight daemon thread to refresh a stale vector snapshot without blocking UI."""
+        if self._cancel_event.is_set():
+            return False
+        with self._bg_lock:
+            if cache_key in self._bg_rebuilding:
+                return True
+            self._bg_rebuilding.add(cache_key)
+
+        def _worker() -> None:
+            try:
+                if self._cancel_event.is_set():
+                    return
+                with self._build_lock:
+                    if self._cancel_event.is_set():
+                        return
+                    conn, close_after = self._open_ro_conn()
+                    try:
+                        live_rev, _kg = self._read_revisions_sync(conn)
+                    finally:
+                        if close_after:
+                            conn.close()
+                    with self._mem_lock:
+                        cur = self._vector_mem.get(cache_key)
+                        if (
+                            cur is not None
+                            and cur[0] == live_rev
+                            and not self._vector_entry_needs_tier_resync(cur[1], policy)
+                        ):
+                            return
+                    self._building = True
+                    started = time.monotonic()
+                    try:
+                        payload, basis_blob, basis_dict = self._build_vector_space_sync(
+                            vec_rev=live_rev,
+                            scope=scope,
+                            bot_id=bot_id,
+                            provider_id=provider_id,
+                            include_archived=include_archived,
+                            cache_key=cache_key,
+                            force_rebuild=False,
+                            policy=policy,
+                        )
+                        payload["build_ms"] = round((time.monotonic() - started) * 1000.0, 2)
+                        self._sidecar.put_vector(
+                            cache_key,
+                            live_rev,
+                            str(payload.get("provider_id") or ""),
+                            payload,
+                            basis_blob,
+                        )
+                        with self._mem_lock:
+                            self._vector_mem[cache_key] = (live_rev, payload, basis_dict, time.time())
+                        self._set_progress("ready", 100, "记忆星图后台更新完成")
+                    finally:
+                        self._building = False
+            except Exception:
+                pass
+            finally:
+                with self._bg_lock:
+                    self._bg_rebuilding.discard(cache_key)
+
+        t = threading.Thread(target=_worker, name=f"atlas-swr-{cache_key[:24]}", daemon=True)
+        t.start()
+        return True
+
+    def _schedule_bg_graph_rebuild(
+        self,
+        *,
+        cache_key: str,
+        tier: str,
+        scope: str,
+        bot_id: str,
+        min_degree: int,
+        include_cues: bool,
+        node_cap: int,
+        edge_cap: int,
+    ) -> bool:
+        """Single-flight background graph snapshot refresh for non-blocking SWR."""
+        if self._cancel_event.is_set():
+            return False
+        with self._bg_lock:
+            if cache_key in self._bg_rebuilding:
+                return True
+            self._bg_rebuilding.add(cache_key)
+
+        def _worker() -> None:
+            try:
+                if self._cancel_event.is_set():
+                    return
+                conn, close_after = self._open_ro_conn()
+                try:
+                    _vec_rev, live_kg_rev = self._read_revisions_sync(conn)
+                    with self._mem_lock:
+                        cur = self._graph_mem.get(cache_key)
+                        if cur is not None and cur[0] == live_kg_rev:
+                            return
+                    if tier == "macro":
+                        payload = self._build_graph_macro_sync(
+                            conn,
+                            kg_rev=live_kg_rev,
+                            scope=scope,
+                            bot_id=bot_id,
+                            include_cues=include_cues,
+                            max_nodes=node_cap,
+                            max_edges=edge_cap,
+                        )
+                    else:
+                        payload = self._build_graph_full_sync(
+                            conn,
+                            kg_rev=live_kg_rev,
+                            scope=scope,
+                            bot_id=bot_id,
+                            min_degree=min_degree,
+                            include_cues=include_cues,
+                            max_nodes=node_cap,
+                            max_edges=edge_cap,
+                        )
+                finally:
+                    if close_after:
+                        conn.close()
+                self._sidecar.put_graph(cache_key, live_kg_rev, payload)
+                with self._mem_lock:
+                    self._graph_mem[cache_key] = (live_kg_rev, payload, time.time())
+            except Exception:
+                pass
+            finally:
+                with self._bg_lock:
+                    self._bg_rebuilding.discard(cache_key)
+
+        t = threading.Thread(target=_worker, name=f"atlas-gswr-{cache_key[:24]}", daemon=True)
+        t.start()
+        return True
 
     async def get_vector_space(
         self,
@@ -883,6 +1425,9 @@ class AtlasService:
         provider_id: str = "",
         include_archived: bool = False,
         force_rebuild: bool = False,
+        known_revision: int | None = None,
+        allow_stale: bool = False,
+        compact: bool = False,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self._get_vector_space_sync,
@@ -892,6 +1437,9 @@ class AtlasService:
             provider_id=provider_id,
             include_archived=include_archived,
             force_rebuild=force_rebuild,
+            known_revision=known_revision,
+            allow_stale=allow_stale,
+            compact=compact,
         )
 
     def _get_vector_space_sync(
@@ -903,12 +1451,23 @@ class AtlasService:
         provider_id: str = "",
         include_archived: bool = False,
         force_rebuild: bool = False,
+        known_revision: int | None = None,
+        allow_stale: bool = False,
+        compact: bool = False,
     ) -> dict[str, Any]:
         resolved_mode = "pca" if clean_text(mode, 20).lower() == "pca" else "manifold"
         scope_clean = clean_text(scope, 40).lower()
         bot_clean = clean_text(bot_id, 120)
         provider_clean = clean_text(provider_id, 120)
+        policy = self.tier_policy()
         cache_key = self._vector_cache_key(
+            scope=scope_clean,
+            bot_id=bot_clean,
+            provider_id=provider_clean,
+            include_archived=include_archived,
+            max_stars=policy.max_stars,
+        )
+        legacy_cache_key = self._vector_cache_key(
             scope=scope_clean,
             bot_id=bot_clean,
             provider_id=provider_clean,
@@ -923,25 +1482,129 @@ class AtlasService:
                 conn.close()
 
         if not force_rebuild:
+            cached_rev: int | None = None
+            cached_payload: dict[str, Any] | None = None
+            cached_updated_at = 0.0
+
             with self._mem_lock:
-                cached = self._vector_mem.get(cache_key)
-                if cached is not None and cached[0] == vec_rev:
-                    return self._format_vector_response(cached[1], mode=resolved_mode, cache_hit=True)
-            disk = self._sidecar.get_vector(cache_key, vec_rev)
-            if disk is not None:
-                payload, basis_blob = disk
-                basis = _unpack_basis_blob(basis_blob)
-                with self._mem_lock:
-                    self._vector_mem[cache_key] = (vec_rev, payload, basis)
-                return self._format_vector_response(payload, mode=resolved_mode, cache_hit=True)
+                mem_hit = self._vector_mem.get(cache_key)
+                if mem_hit is not None:
+                    cached_rev, cached_payload, _basis, cached_updated_at = mem_hit
+
+            # Fast not-modified check straight from SQLite metadata (zero blob decompression!)
+            if cached_payload is None and known_revision is not None:
+                meta = self._sidecar.peek_vector_meta(cache_key)
+                if meta is not None:
+                    disk_rev, disk_updated_at, _disk_prov = meta
+                    delta = abs(vec_rev - disk_rev)
+                    if int(known_revision) == int(disk_rev) and (delta == 0 or allow_stale):
+                        revalidating = self._is_revalidating(cache_key)
+                        if delta > 0 and (
+                            delta >= policy.swr_vector_delta
+                            or (time.time() - disk_updated_at) >= policy.swr_max_age_seconds
+                        ):
+                            revalidating = self._schedule_bg_vector_rebuild(
+                                cache_key=cache_key,
+                                scope=scope_clean,
+                                bot_id=bot_clean,
+                                provider_id=provider_clean,
+                                include_archived=include_archived,
+                                policy=policy,
+                            )
+                        return self._not_modified_vector_response(
+                            mode=resolved_mode,
+                            revision=disk_rev,
+                            live_revision=vec_rev,
+                            stale=delta > 0,
+                            stale_delta=delta,
+                            revalidating=revalidating,
+                            policy=policy,
+                        )
+
+            if cached_payload is None:
+                disk = self._sidecar.get_latest_vector_entry(cache_key)
+                if disk is not None:
+                    d_rev, d_payload, d_basis_blob, d_updated_at = disk
+                    d_basis = _unpack_basis_blob(d_basis_blob)
+                    with self._mem_lock:
+                        self._vector_mem[cache_key] = (d_rev, d_payload, d_basis, d_updated_at)
+                    cached_rev, cached_payload, cached_updated_at = d_rev, d_payload, d_updated_at
+                elif allow_stale and known_revision is None:
+                    # Seamless first-boot adoption of pre-tier-scoped legacy sidecar snapshots
+                    legacy_disk = self._sidecar.get_latest_vector_entry(legacy_cache_key)
+                    if legacy_disk is not None:
+                        l_rev, l_payload, l_basis_blob, l_updated_at = legacy_disk
+                        if not self._vector_entry_needs_tier_resync(l_payload, policy):
+                            l_basis = _unpack_basis_blob(l_basis_blob)
+                            with self._mem_lock:
+                                self._vector_mem[cache_key] = (l_rev, l_payload, l_basis, l_updated_at)
+                            cached_rev, cached_payload, cached_updated_at = l_rev, l_payload, l_updated_at
+
+            if cached_payload is not None and cached_rev is not None:
+                delta = abs(vec_rev - cached_rev)
+                needs_tier_resync = self._vector_entry_needs_tier_resync(cached_payload, policy)
+
+                if (delta == 0 and not needs_tier_resync) or allow_stale:
+                    revalidating = self._is_revalidating(cache_key)
+                    should_bg_refresh = needs_tier_resync or (
+                        delta > 0
+                        and (
+                            delta >= policy.swr_vector_delta
+                            or (time.time() - cached_updated_at) >= policy.swr_max_age_seconds
+                        )
+                    )
+                    if should_bg_refresh:
+                        revalidating = self._schedule_bg_vector_rebuild(
+                            cache_key=cache_key,
+                            scope=scope_clean,
+                            bot_id=bot_clean,
+                            provider_id=provider_clean,
+                            include_archived=include_archived,
+                            policy=policy,
+                        )
+                    if known_revision is not None and int(known_revision) == int(cached_rev) and not needs_tier_resync:
+                        return self._not_modified_vector_response(
+                            mode=resolved_mode,
+                            revision=cached_rev,
+                            live_revision=vec_rev,
+                            stale=delta > 0,
+                            stale_delta=delta,
+                            revalidating=revalidating,
+                            policy=policy,
+                        )
+                    return self._format_vector_response(
+                        cached_payload,
+                        mode=resolved_mode,
+                        cache_hit=True,
+                        compact=compact,
+                        stale=(delta > 0 or needs_tier_resync),
+                        stale_delta=delta,
+                        live_revision=vec_rev,
+                        revalidating=revalidating,
+                        policy=policy,
+                    )
 
         with self._build_lock:
-            # Double-check after acquiring single-flight lock
+            # Double-check after acquiring single-flight lock (must also verify tier budget fit)
             if not force_rebuild:
                 with self._mem_lock:
                     cached = self._vector_mem.get(cache_key)
-                    if cached is not None and cached[0] == vec_rev:
-                        return self._format_vector_response(cached[1], mode=resolved_mode, cache_hit=True)
+                    if (
+                        cached is not None
+                        and cached[0] == vec_rev
+                        and not self._vector_entry_needs_tier_resync(cached[1], policy)
+                    ):
+                        return self._format_vector_response(
+                            cached[1],
+                            mode=resolved_mode,
+                            cache_hit=True,
+                            compact=compact,
+                            stale=False,
+                            stale_delta=0,
+                            live_revision=vec_rev,
+                            revalidating=False,
+                            policy=policy,
+                        )
             self._cancel_event.clear()
             self._building = True
             started = time.monotonic()
@@ -954,6 +1617,7 @@ class AtlasService:
                     include_archived=include_archived,
                     cache_key=cache_key,
                     force_rebuild=force_rebuild,
+                    policy=policy,
                 )
                 payload["build_ms"] = round((time.monotonic() - started) * 1000.0, 2)
                 self._set_progress("saving_cache", 94, "写入独立星图缓存")
@@ -965,11 +1629,44 @@ class AtlasService:
                     basis_blob,
                 )
                 with self._mem_lock:
-                    self._vector_mem[cache_key] = (vec_rev, payload, basis_dict)
+                    self._vector_mem[cache_key] = (vec_rev, payload, basis_dict, time.time())
                 self._set_progress("ready", 100, "记忆星图构建完成")
-                return self._format_vector_response(payload, mode=resolved_mode, cache_hit=False)
+                return self._format_vector_response(
+                    payload,
+                    mode=resolved_mode,
+                    cache_hit=False,
+                    compact=compact,
+                    stale=False,
+                    stale_delta=0,
+                    live_revision=vec_rev,
+                    revalidating=False,
+                    policy=policy,
+                )
             finally:
                 self._building = False
+
+    def _not_modified_vector_response(
+        self,
+        *,
+        mode: str,
+        revision: int,
+        live_revision: int,
+        stale: bool,
+        stale_delta: int,
+        revalidating: bool,
+        policy: AtlasTierPolicy,
+    ) -> dict[str, Any]:
+        return {
+            "not_modified": True,
+            "revision": int(revision),
+            "live_revision": int(live_revision),
+            "mode": mode,
+            "cache_hit": True,
+            "is_stale": bool(stale),
+            "stale_delta": int(stale_delta),
+            "revalidating": bool(revalidating),
+            "perf_tier": policy.to_dict(),
+        }
 
     def _format_vector_response(
         self,
@@ -977,20 +1674,38 @@ class AtlasService:
         *,
         mode: str,
         cache_hit: bool,
+        compact: bool = False,
+        stale: bool = False,
+        stale_delta: int = 0,
+        live_revision: int | None = None,
+        revalidating: bool = False,
+        policy: AtlasTierPolicy | None = None,
     ) -> dict[str, Any]:
         # Produce a clean shallow view choosing either manifold or PCA coords as primary x/y/z
         cols = stored.get("columns") or {}
+        active_cols = dict(cols)
         if mode == "pca" and "px" in cols:
-            active_cols = dict(cols)
             active_cols["x"] = cols["px"]
             active_cols["y"] = cols["py"]
             active_cols["z"] = cols["pz"]
-        else:
-            active_cols = dict(cols)
+        if compact:
+            # Strip inactive alternate coordinate arrays on the wire (~228 KB saved on 10k stars)
+            active_cols.pop("px", None)
+            active_cols.pop("py", None)
+            active_cols.pop("pz", None)
 
+        resolved_policy = policy if policy is not None else self.tier_policy()
         out = dict(stored)
+        out["not_modified"] = False
         out["mode"] = mode
         out["cache_hit"] = bool(cache_hit)
+        out["is_stale"] = bool(stale)
+        out["stale_delta"] = int(stale_delta)
+        out["live_revision"] = int(live_revision if live_revision is not None else (stored.get("revision") or 0))
+        out["revalidating"] = bool(revalidating)
+        out["sampled_total"] = int(stored.get("sampled_total") or stored.get("count") or 0)
+        out["truncated"] = bool(stored.get("truncated", False))
+        out["perf_tier"] = resolved_policy.to_dict()
         out["columns"] = active_cols
         out["embedding_enabled"] = self._embedding_enabled_flag()
         out["using_cached_embeddings"] = (not out["embedding_enabled"]) and (
@@ -1129,7 +1844,6 @@ class AtlasService:
             return [], None, chosen_provider, 0
 
         ids: list[str] = []
-        rows_list: list[Any] = []
         cursor = conn.execute(
             """
             SELECT memory_id, dimension, vector
@@ -1139,48 +1853,82 @@ class AtlasService:
             """,
             (chosen_provider, chosen_dim),
         )
-        for row in cursor:
-            mid = str(row[0] or "")
-            if mid not in allowed_ids:
-                continue
-            raw_vec = row[2]
-            if np is not None and isinstance(raw_vec, (bytes, bytearray, memoryview)):
-                b_len = len(raw_vec)
-                if b_len == chosen_dim * 4:
-                    vec = np.frombuffer(raw_vec, dtype="<f4").astype(np.float32, copy=True)
-                elif b_len == chosen_dim * 8:
-                    vec = np.frombuffer(raw_vec, dtype="<f8").astype(np.float32, copy=True)
-                elif b_len == chosen_dim * 2:
-                    vec = np.frombuffer(raw_vec, dtype="<f2").astype(np.float32, copy=True)
+        if np is not None:
+            # Pre-allocate chunked contiguous float32 slabs to avoid 10k tiny allocs + full vstack copies
+            slab_size = min(2048, max(64, len(allowed_ids)))
+            slabs: list[Any] = []
+            cur_slab = np.empty((slab_size, chosen_dim), dtype=np.float32)
+            cur_pos = 0
+            f4_bytes = chosen_dim * 4
+            f8_bytes = chosen_dim * 8
+            f2_bytes = chosen_dim * 2
+
+            for row in cursor:
+                mid = str(row[0] or "")
+                if mid not in allowed_ids:
+                    continue
+                raw_vec = row[2]
+                if isinstance(raw_vec, (bytes, bytearray, memoryview)):
+                    b_len = len(raw_vec)
+                    if b_len == f4_bytes:
+                        vec_view = np.frombuffer(raw_vec, dtype="<f4")
+                    elif b_len == f2_bytes:
+                        vec_view = np.frombuffer(raw_vec, dtype="<f2")
+                    elif b_len == f8_bytes:
+                        vec_view = np.frombuffer(raw_vec, dtype="<f8")
+                    else:
+                        unpacked = _unpack_embedding_vector(raw_vec, dimension=chosen_dim)
+                        if len(unpacked) != chosen_dim:
+                            continue
+                        vec_view = np.asarray(unpacked, dtype=np.float32)
                 else:
                     unpacked = _unpack_embedding_vector(raw_vec, dimension=chosen_dim)
                     if len(unpacked) != chosen_dim:
                         continue
-                    vec = np.asarray(unpacked, dtype=np.float32)
-                if vec.shape != (chosen_dim,) or not np.isfinite(vec).all():
-                    continue
-                norm = float(np.linalg.norm(vec))
-                if not math.isfinite(norm) or norm <= 0.0:
-                    continue
-                vec /= norm
+                    vec_view = np.asarray(unpacked, dtype=np.float32)
+
+                if cur_pos >= slab_size:
+                    slabs.append(cur_slab)
+                    cur_slab = np.empty((slab_size, chosen_dim), dtype=np.float32)
+                    cur_pos = 0
+                cur_slab[cur_pos] = vec_view
+                cur_pos += 1
                 ids.append(mid)
-                rows_list.append(vec)
-            else:
-                unpacked = _unpack_embedding_vector(raw_vec, dimension=chosen_dim)
-                if len(unpacked) != chosen_dim:
-                    continue
-                normalized = _normalize_embedding_vector_values(unpacked)
-                if not normalized:
-                    continue
-                ids.append(mid)
-                rows_list.append(
-                    np.asarray(normalized, dtype=np.float32) if np is not None else normalized
-                )
+
+            if not ids:
+                return [], None, chosen_provider, chosen_dim
+            if cur_pos > 0:
+                slabs.append(cur_slab[:cur_pos])
+            matrix = slabs[0] if len(slabs) == 1 else np.concatenate(slabs, axis=0)
+            # Single vectorized SIMD norm + finiteness check (NaN/Inf propagates cleanly into norm)
+            norms = np.linalg.norm(matrix, axis=1)
+            valid_mask = np.isfinite(norms) & (norms > 0.0)
+            if not bool(valid_mask.all()):
+                valid_idx = np.flatnonzero(valid_mask)
+                if valid_idx.size == 0:
+                    return [], None, chosen_provider, chosen_dim
+                ids = [ids[int(i)] for i in valid_idx]
+                matrix = np.ascontiguousarray(matrix[valid_idx], dtype=np.float32)
+                norms = norms[valid_idx]
+            matrix /= norms[:, None]
+            return ids, matrix, chosen_provider, chosen_dim
+
+        rows_list: list[Any] = []
+        for row in cursor:
+            mid = str(row[0] or "")
+            if mid not in allowed_ids:
+                continue
+            unpacked = _unpack_embedding_vector(row[2], dimension=chosen_dim)
+            if len(unpacked) != chosen_dim:
+                continue
+            normalized = _normalize_embedding_vector_values(unpacked)
+            if not normalized:
+                continue
+            ids.append(mid)
+            rows_list.append(normalized)
 
         if not ids:
             return [], None, chosen_provider, chosen_dim
-        if np is not None:
-            return ids, np.vstack(rows_list).astype(np.float32, copy=False), chosen_provider, chosen_dim
         return ids, rows_list, chosen_provider, chosen_dim
 
     def _recallable_memory_sql(self, conn: sqlite3.Connection | None = None, alias: str = "") -> str:
@@ -1239,8 +1987,12 @@ class AtlasService:
         meta_map: dict[str, dict[str, Any]] = {}
         for row in conn.execute(sql, params):
             mid = str(row["id"])
-            raw_tags = json_loads(row["tags"], [])
-            tags = [clean_text(t, 40) for t in raw_tags if clean_text(t, 40)] if isinstance(raw_tags, list) else []
+            raw_tags_str = row["tags"]
+            if not raw_tags_str or raw_tags_str == "[]":
+                tags = []
+            else:
+                raw_tags = json_loads(raw_tags_str, [])
+                tags = [clean_text(t, 40) for t in raw_tags if clean_text(t, 40)] if isinstance(raw_tags, list) else []
             ts = parse_iso_timestamp(row["occurred_at"]) or parse_iso_timestamp(row["created_at"]) or 0.0
             meta_map[mid] = {
                 "id": mid,
@@ -1331,9 +2083,12 @@ class AtlasService:
         include_archived: bool,
         cache_key: str,
         force_rebuild: bool,
+        policy: AtlasTierPolicy | None = None,
     ) -> tuple[dict[str, Any], bytes, dict[str, Any] | None]:
+        active_policy = policy if policy is not None else self.tier_policy()
         self._set_progress("reading_vectors", 12, "读取记忆与向量快照")
         conn, close_after = self._open_ro_conn()
+        owned_matrix = False
         try:
             _person_weights, identity_names = self._load_person_enrichment(conn, bot_id=bot_id)
             meta_map, topic_map, emotion_flags = self._load_memory_metadata_sync(
@@ -1342,22 +2097,44 @@ class AtlasService:
                 bot_id=bot_id,
                 include_archived=include_archived,
             )
-            allowed_ids = set(meta_map.keys())
-            if not allowed_ids:
+            total_eligible = len(meta_map)
+            if total_eligible == 0:
                 return self._empty_vector_payload(vec_rev), b"", None
+
+            truncated = False
+            if total_eligible > active_policy.max_stars:
+                # Tier budget capping (e.g. eco/compat): prioritize pinned, durable, high-importance & recent stars
+                truncated = True
+                ranked_ids = sorted(
+                    meta_map.keys(),
+                    key=lambda mid: (
+                        -DURABILITY_INDEX.get(meta_map[mid].get("durability") or "normal", 2),
+                        -float(meta_map[mid].get("importance") or 0.0),
+                        -float(meta_map[mid].get("salience") or 0.0),
+                        -int(meta_map[mid].get("ts") or 0),
+                        mid,
+                    ),
+                )[: active_policy.max_stars]
+                allowed_ids = set(ranked_ids)
+            else:
+                allowed_ids = set(meta_map.keys())
 
             borrowed = None
             if not scope and not bot_id and not include_archived:
                 borrowed = self._try_borrow_vector_corpus(vec_rev, provider_id)
             if borrowed is not None:
                 b_ids, b_mat, chosen_provider, chosen_dim = borrowed
-                # Filter borrowed rows to allowed_ids cleanly
+                # Filter borrowed rows to allowed_ids cleanly without mutating parent read-only matrix
                 keep_idx = [i for i, mid in enumerate(b_ids) if mid in allowed_ids]
                 if keep_idx:
                     ids = [b_ids[i] for i in keep_idx]
                     np = _numpy()
-                    matrix = b_mat[keep_idx] if len(keep_idx) != len(b_ids) else b_mat
-                    # Ensure rows are float32 unit normalized without mutating parent read-only matrix
+                    if len(keep_idx) != len(b_ids):
+                        matrix = b_mat[keep_idx]
+                        owned_matrix = True
+                    else:
+                        matrix = b_mat
+                        owned_matrix = False
                     if np is not None:
                         matrix = np.asarray(matrix, dtype=np.float32)
                 else:
@@ -1368,6 +2145,7 @@ class AtlasService:
                     allowed_ids=allowed_ids,
                     provider_id=provider_id,
                 )
+                owned_matrix = True
         finally:
             if close_after:
                 conn.close()
@@ -1376,8 +2154,8 @@ class AtlasService:
         # Fallback when there are zero embeddings or NumPy is unavailable
         if not ids or matrix is None or np is None:
             self._set_progress("computing_svd", 55, "生成轻量主题语义布局")
-            layout_ids = ids if ids else sorted(meta_map.keys())
-            return self._build_metadata_fallback_vector_space(
+            layout_ids = ids if ids else sorted(allowed_ids)
+            payload, b_blob, b_dict = self._build_metadata_fallback_vector_space(
                 vec_rev=vec_rev,
                 ids=layout_ids,
                 meta_map=meta_map,
@@ -1388,6 +2166,9 @@ class AtlasService:
                 dimension=chosen_dim,
                 reason="no_embeddings" if not ids else "numpy_unavailable",
             )
+            payload["sampled_total"] = total_eligible
+            payload["truncated"] = truncated
+            return payload, b_blob, b_dict
 
         # Check whether incremental basis projection can reuse prior SVD basis
         prev_disk = None if force_rebuild else self._sidecar.get_latest_vector_any_revision(cache_key)
@@ -1413,7 +2194,11 @@ class AtlasService:
                     mean = prev_basis["mean"]
                     v_basis = prev_basis["v_basis"]
                     pca_scale = prev_basis["pca_scale"]
-                    z_proj = (matrix - mean) @ v_basis
+                    if owned_matrix and getattr(matrix, "flags", None) and matrix.flags.writeable:
+                        matrix -= mean
+                        z_proj = matrix @ v_basis
+                    else:
+                        z_proj = (matrix - mean) @ v_basis
                     pca_coords = np.zeros((n, 3), dtype=np.float32)
                     k3 = min(3, z_proj.shape[1])
                     for c_idx in range(k3):
@@ -1424,7 +2209,11 @@ class AtlasService:
                     reused_basis = True
 
         if not reused_basis:
-            pca_coords, z_proj, mean, v_basis, pca_scale = self._randomized_svd_projection(matrix)
+            pca_coords, z_proj, mean, v_basis, pca_scale = self._randomized_svd_projection(
+                matrix,
+                power_iters=active_policy.svd_power_iters,
+                in_place_ok=bool(owned_matrix and getattr(matrix, "flags", None) and matrix.flags.writeable),
+            )
             basis_blob = _pack_basis_blob(
                 mean=mean,
                 v_basis=v_basis,
@@ -1442,7 +2231,7 @@ class AtlasService:
             }
 
         self._set_progress("refining_manifold", 62, "构建语义近邻图与星系聚簇")
-        knn_idx, knn_sim = self._compute_24d_knn(z_proj, k=min(15, max(1, n - 1)))
+        knn_idx, knn_sim = self._compute_24d_knn(z_proj, k=min(10, max(1, n - 1)))
         cluster_ids = self._label_propagation_clusters(n, knn_idx, knn_sim)
         manifold_coords = self._layout_galaxy_manifold_3d(
             pca_coords=pca_coords,
@@ -1464,6 +2253,7 @@ class AtlasService:
             meta_map=meta_map,
             topic_map=topic_map,
             identity_names=identity_names,
+            max_links=active_policy.max_knn_links,
         )
 
         payload = self._assemble_vector_payload(
@@ -1481,12 +2271,17 @@ class AtlasService:
             dimension=chosen_dim,
             layout_source="embeddings",
             incremental_basis=reused_basis,
+            sampled_total=total_eligible,
+            truncated=truncated,
         )
         return payload, basis_blob, basis_dict
 
     @staticmethod
     def _randomized_svd_projection(
         matrix: Any,
+        *,
+        power_iters: int = 1,
+        in_place_ok: bool = False,
     ) -> tuple[Any, Any, Any, Any, tuple[float, float, float]]:
         """Pure-NumPy deterministic Randomized SVD (Halko-Martinsson-Tropp)."""
         np = _numpy()
@@ -1499,7 +2294,11 @@ class AtlasService:
             z_proj = np.zeros((n, v_basis.shape[1]), dtype=np.float32)
             return pca, z_proj, mean, v_basis, (1.0, 1.0, 1.0)
 
-        xc = matrix - mean
+        if in_place_ok and getattr(matrix, "flags", None) and matrix.flags.writeable:
+            matrix -= mean
+            xc = matrix
+        else:
+            xc = matrix - mean
         rank = min(24, n - 1, d)
         if rank <= 0:
             pca = np.zeros((n, 3), dtype=np.float32)
@@ -1518,11 +2317,11 @@ class AtlasService:
             omega = rng.standard_normal((d, proj_k), dtype=np.float32)
             y = xc @ omega
             q_mat, _ = np.linalg.qr(y, mode="reduced")
-            # Power iteration q = 1 for crisp spectrum separation
-            z_mat = xc.T @ q_mat
-            qz, _ = np.linalg.qr(z_mat, mode="reduced")
-            y = xc @ qz
-            q_mat, _ = np.linalg.qr(y, mode="reduced")
+            for _ in range(max(0, int(power_iters))):
+                z_mat = xc.T @ q_mat
+                qz, _ = np.linalg.qr(z_mat, mode="reduced")
+                y = xc @ qz
+                q_mat, _ = np.linalg.qr(y, mode="reduced")
             b_mat = q_mat.T @ xc
             ub, s, vt = np.linalg.svd(b_mat, full_matrices=False)
             u_k = q_mat @ ub[:, :rank]
@@ -1572,27 +2371,28 @@ class AtlasService:
         norms = np.linalg.norm(z_proj, axis=1, keepdims=True)
         norms = np.where(norms > 1e-6, norms, 1.0)
         z_norm = np.ascontiguousarray(z_proj / norms, dtype=np.float32)
+        neg_zt = np.ascontiguousarray(-z_norm.T, dtype=np.float32)
 
         nbr_idx = np.empty((n, k_eff), dtype=np.int32)
         nbr_sim = np.empty((n, k_eff), dtype=np.float32)
 
-        chunk = 1024
+        # L3-cache-friendly chunk size with negated matmul avoiding full-chunk negation copies
+        chunk = 512
         for start in range(0, n, chunk):
             end = min(n, start + chunk)
-            sims = z_norm[start:end] @ z_norm.T  # (b, n)
-            # Exclude self
+            neg_sims = z_norm[start:end] @ neg_zt  # (b, n), smallest values = highest cosine similarity
             rows = np.arange(end - start)
-            sims[rows, start + rows] = -2.0
+            neg_sims[rows, start + rows] = 2.0  # Exclude self
             if k_eff < n - 1:
-                top_part = np.argpartition(-sims, k_eff, axis=1)[:, :k_eff]
-                top_vals = np.take_along_axis(sims, top_part, axis=1)
-                order = np.argsort(-top_vals, axis=1)
+                top_part = np.argpartition(neg_sims, k_eff, axis=1)[:, :k_eff]
+                top_neg = np.take_along_axis(neg_sims, top_part, axis=1)
+                order = np.argsort(top_neg, axis=1)
                 nbr_idx[start:end] = np.take_along_axis(top_part, order, axis=1)
-                nbr_sim[start:end] = np.take_along_axis(top_vals, order, axis=1)
+                nbr_sim[start:end] = -np.take_along_axis(top_neg, order, axis=1)
             else:
-                order = np.argsort(-sims, axis=1)[:, :k_eff]
+                order = np.argsort(neg_sims, axis=1)[:, :k_eff]
                 nbr_idx[start:end] = order
-                nbr_sim[start:end] = np.take_along_axis(sims, order, axis=1)
+                nbr_sim[start:end] = -np.take_along_axis(neg_sims, order, axis=1)
 
         return nbr_idx, nbr_sim
 
@@ -1855,20 +2655,26 @@ class AtlasService:
         order = sorted(range(n), key=lambda i: (-degrees[i], i))
         labels = list(range(n))
 
-        for _ in range(16):
+        for _ in range(10):
             changed = 0
             for i in order:
-                if not adj[i]:
+                nbr_edges = adj[i]
+                if not nbr_edges:
                     continue
                 scores: dict[int, float] = {}
-                for j, w in adj[i]:
+                best_lbl = labels[i]
+                best_score = -1.0
+                for j, w in nbr_edges:
                     lbl = labels[j]
-                    scores[lbl] = scores.get(lbl, 0.0) + w
-                best_lbl = max(scores.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+                    sc = scores.get(lbl, 0.0) + w
+                    scores[lbl] = sc
+                    if sc > best_score or (sc == best_score and lbl < best_lbl):
+                        best_score = sc
+                        best_lbl = lbl
                 if best_lbl != labels[i]:
                     labels[i] = best_lbl
                     changed += 1
-            if changed <= max(1, n // 500):
+            if changed <= max(1, n // 400):
                 break
 
         # Consolidate into at most 20 clean clusters by folding micro-clusters into nearest neighbor
@@ -1913,6 +2719,7 @@ class AtlasService:
         meta_map: dict[str, dict[str, Any]],
         topic_map: dict[str, list[str]],
         identity_names: dict[str, str] | None = None,
+        max_links: int = 7500,
     ) -> tuple[list[dict[str, Any]], list[list[Any]]]:
         """Compute clean Chinese cluster titles, centroids, hulls, and constellation links."""
         n = len(ids)
@@ -1926,7 +2733,11 @@ class AtlasService:
         df: Counter[str] = Counter()
         for cid, indices in members_by_cluster.items():
             term_scores: Counter[str] = Counter()
-            for i in indices:
+            m_len = len(indices)
+            # For large clusters, stride-sample up to 250 members for regex snippet tokenization
+            # while still counting 100% of structured topics, tags, and subjects across every member.
+            snippet_stride = max(1, m_len // 250)
+            for pos_in_c, i in enumerate(indices):
                 mid = ids[i]
                 info = meta_map.get(mid) or {}
                 for topic in topic_map.get(mid, ()):
@@ -1944,9 +2755,15 @@ class AtlasService:
                 )
                 if subj and not _is_technical_term(subj):
                     term_scores[subj] += 1.25
-                for tok in _extract_tokens(info.get("content_snippet") or ""):
-                    if not _is_technical_term(tok):
-                        term_scores[tok] += 1.0
+                if (
+                    snippet_stride == 1
+                    or (pos_in_c % snippet_stride) == 0
+                    or float(info.get("importance") or 0.0) >= 0.85
+                ):
+                    w_tok = float(snippet_stride) if snippet_stride > 1 and (pos_in_c % snippet_stride) == 0 else 1.0
+                    for tok in _extract_tokens(info.get("content_snippet") or ""):
+                        if not _is_technical_term(tok):
+                            term_scores[tok] += w_tok
             cluster_terms[cid] = term_scores
             for term in term_scores:
                 df[term] += 1
@@ -2018,7 +2835,7 @@ class AtlasService:
         # Compact sparse constellation filaments: top-3 strong kNN neighbors + inter-cluster semantic bridges
         knn_links: list[list[Any]] = []
         if knn_idx is not None and hasattr(knn_idx, "shape") and knn_idx.shape[1] > 0:
-            max_links = min(7500, n * 3)
+            link_cap = min(max(200, int(max_links)), n * 3)
             seen_pairs: set[tuple[int, int]] = set()
             k_scan = min(3, int(knn_idx.shape[1]))
             idx_k = knn_idx[:, :k_scan].tolist()
@@ -2032,10 +2849,10 @@ class AtlasService:
                     if pair in seen_pairs:
                         continue
                     seen_pairs.add(pair)
-                    knn_links.append([pair[0], pair[1], round(float(s), 3)])
-                    if len(knn_links) >= max_links:
+                    knn_links.append([pair[0], pair[1], round(float(s), 2)])
+                    if len(knn_links) >= link_cap:
                         break
-                if len(knn_links) >= max_links:
+                if len(knn_links) >= link_cap:
                     break
 
             # Guarantee clean semantic bridges between neighboring clusters when links exist
@@ -2059,7 +2876,7 @@ class AtlasService:
             for s, u, v in sorted(bridge_best.values(), key=lambda x: -x[0])[:36]:
                 if (u, v) not in seen_pairs:
                     seen_pairs.add((u, v))
-                    knn_links.append([u, v, round(s, 3)])
+                    knn_links.append([u, v, round(s, 2)])
 
         return clusters, knn_links
 
@@ -2160,6 +2977,8 @@ class AtlasService:
         layout_source: str,
         fallback_reason: str = "",
         incremental_basis: bool = False,
+        sampled_total: int | None = None,
+        truncated: bool = False,
     ) -> dict[str, Any]:
         type_dict: list[str] = []
         type_idx_map: dict[str, int] = {}
@@ -2209,12 +3028,12 @@ class AtlasService:
             info = meta_map.get(mid) or {}
             mc = manifold_coords[i]
             pc = pca_coords[i]
-            col_x.append(round(float(mc[0]), 4))
-            col_y.append(round(float(mc[1]), 4))
-            col_z.append(round(float(mc[2]), 4))
-            col_px.append(round(float(pc[0]), 4))
-            col_py.append(round(float(pc[1]), 4))
-            col_pz.append(round(float(pc[2]), 4))
+            col_x.append(round(float(mc[0]), 3))
+            col_y.append(round(float(mc[1]), 3))
+            col_z.append(round(float(mc[2]), 3))
+            col_px.append(round(float(pc[0]), 3))
+            col_py.append(round(float(pc[1]), 3))
+            col_pz.append(round(float(pc[2]), 3))
 
             col_t.append(intern_str(info.get("memory_type") or "fact", type_dict, type_idx_map))
             col_s.append(intern_str(info.get("scope") or "unknown", scope_dict, scope_idx_map))
@@ -2266,6 +3085,8 @@ class AtlasService:
         return {
             "revision": vec_rev,
             "count": len(ids),
+            "sampled_total": int(sampled_total if sampled_total is not None else len(ids)),
+            "truncated": bool(truncated),
             "provider_id": provider_id,
             "dimension": dimension,
             "layout_source": layout_source,
@@ -2350,6 +3171,8 @@ class AtlasService:
         max_nodes: int | None = None,
         max_edges: int | None = None,
         force_rebuild: bool = False,
+        known_revision: int | None = None,
+        allow_stale: bool = False,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self._get_graph_sync,
@@ -2361,7 +3184,30 @@ class AtlasService:
             max_nodes=max_nodes,
             max_edges=max_edges,
             force_rebuild=force_rebuild,
+            known_revision=known_revision,
+            allow_stale=allow_stale,
         )
+
+    def _format_graph_response(
+        self,
+        stored: dict[str, Any],
+        *,
+        cache_hit: bool,
+        stale: bool,
+        stale_delta: int,
+        live_revision: int,
+        revalidating: bool,
+        policy: AtlasTierPolicy,
+    ) -> dict[str, Any]:
+        out = dict(stored)
+        out["not_modified"] = False
+        out["cache_hit"] = bool(cache_hit)
+        out["is_stale"] = bool(stale)
+        out["stale_delta"] = int(stale_delta)
+        out["live_revision"] = int(live_revision)
+        out["revalidating"] = bool(revalidating)
+        out["perf_tier"] = policy.to_dict()
+        return out
 
     def _get_graph_sync(
         self,
@@ -2374,18 +3220,21 @@ class AtlasService:
         max_nodes: int | None = None,
         max_edges: int | None = None,
         force_rebuild: bool = False,
+        known_revision: int | None = None,
+        allow_stale: bool = False,
     ) -> dict[str, Any]:
         tier_clean = "full" if clean_text(tier, 20).lower() == "full" else "macro"
         scope_clean = clean_text(scope, 40).lower()
         bot_clean = clean_text(bot_id, 120)
         deg_floor = max(0, min(50, int(min_degree)))
+        policy = self.tier_policy()
 
         if tier_clean == "macro":
-            node_cap = max(20, min(600, int(max_nodes or 350)))
-            edge_cap = max(40, min(2000, int(max_edges or 900)))
+            node_cap = max(20, min(600, int(max_nodes or policy.graph_macro_nodes)))
+            edge_cap = max(40, min(2000, int(max_edges or policy.graph_macro_edges)))
         else:
-            node_cap = max(50, min(15000, int(max_nodes or 4000)))
-            edge_cap = max(100, min(40000, int(max_edges or 12000)))
+            node_cap = max(50, min(15000, int(max_nodes or policy.graph_full_nodes)))
+            edge_cap = max(100, min(40000, int(max_edges or policy.graph_full_edges)))
 
         cache_key = (
             f"graph:t={tier_clean}:s={scope_clean or '*'}:b={bot_clean or '*'}:"
@@ -2396,19 +3245,96 @@ class AtlasService:
         try:
             _vec_rev, kg_rev = self._read_revisions_sync(conn)
             if not force_rebuild:
+                cached_rev: int | None = None
+                cached_payload: dict[str, Any] | None = None
+                cached_updated_at = 0.0
+
                 with self._mem_lock:
                     mem_entry = self._graph_mem.get(cache_key)
-                    if mem_entry is not None and mem_entry[0] == kg_rev:
-                        out = dict(mem_entry[1])
-                        out["cache_hit"] = True
-                        return out
-                disk_entry = self._sidecar.get_graph(cache_key, kg_rev)
-                if disk_entry is not None:
-                    with self._mem_lock:
-                        self._graph_mem[cache_key] = (kg_rev, disk_entry)
-                    out = dict(disk_entry)
-                    out["cache_hit"] = True
-                    return out
+                    if mem_entry is not None:
+                        cached_rev, cached_payload, cached_updated_at = mem_entry
+
+                # Zero-decompress not-modified check straight from sidecar metadata
+                if cached_payload is None and known_revision is not None:
+                    meta = self._sidecar.peek_graph_meta(cache_key)
+                    if meta is not None:
+                        disk_rev, disk_updated_at = meta
+                        delta = abs(kg_rev - disk_rev)
+                        if int(known_revision) == int(disk_rev) and (delta == 0 or allow_stale):
+                            revalidating = self._is_revalidating(cache_key)
+                            if delta > 0 and (
+                                delta >= policy.swr_graph_delta
+                                or (time.time() - disk_updated_at) >= policy.swr_max_age_seconds
+                            ):
+                                revalidating = self._schedule_bg_graph_rebuild(
+                                    cache_key=cache_key,
+                                    tier=tier_clean,
+                                    scope=scope_clean,
+                                    bot_id=bot_clean,
+                                    min_degree=deg_floor,
+                                    include_cues=include_cues,
+                                    node_cap=node_cap,
+                                    edge_cap=edge_cap,
+                                )
+                            return {
+                                "not_modified": True,
+                                "revision": int(disk_rev),
+                                "live_revision": int(kg_rev),
+                                "tier": tier_clean,
+                                "cache_hit": True,
+                                "is_stale": delta > 0,
+                                "stale_delta": delta,
+                                "revalidating": revalidating,
+                                "perf_tier": policy.to_dict(),
+                            }
+
+                if cached_payload is None:
+                    disk_entry = self._sidecar.get_latest_graph_entry(cache_key)
+                    if disk_entry is not None:
+                        d_rev, d_payload, d_updated_at = disk_entry
+                        with self._mem_lock:
+                            self._graph_mem[cache_key] = (d_rev, d_payload, d_updated_at)
+                        cached_rev, cached_payload, cached_updated_at = d_rev, d_payload, d_updated_at
+
+                if cached_payload is not None and cached_rev is not None:
+                    delta = abs(kg_rev - cached_rev)
+                    if delta == 0 or allow_stale:
+                        revalidating = self._is_revalidating(cache_key)
+                        if delta > 0 and (
+                            delta >= policy.swr_graph_delta
+                            or (time.time() - cached_updated_at) >= policy.swr_max_age_seconds
+                        ):
+                            revalidating = self._schedule_bg_graph_rebuild(
+                                cache_key=cache_key,
+                                tier=tier_clean,
+                                scope=scope_clean,
+                                bot_id=bot_clean,
+                                min_degree=deg_floor,
+                                include_cues=include_cues,
+                                node_cap=node_cap,
+                                edge_cap=edge_cap,
+                            )
+                        if known_revision is not None and int(known_revision) == int(cached_rev):
+                            return {
+                                "not_modified": True,
+                                "revision": int(cached_rev),
+                                "live_revision": int(kg_rev),
+                                "tier": tier_clean,
+                                "cache_hit": True,
+                                "is_stale": delta > 0,
+                                "stale_delta": delta,
+                                "revalidating": revalidating,
+                                "perf_tier": policy.to_dict(),
+                            }
+                        return self._format_graph_response(
+                            cached_payload,
+                            cache_hit=True,
+                            stale=delta > 0,
+                            stale_delta=delta,
+                            live_revision=kg_rev,
+                            revalidating=revalidating,
+                            policy=policy,
+                        )
 
             if tier_clean == "macro":
                 payload = self._build_graph_macro_sync(
@@ -2437,10 +3363,16 @@ class AtlasService:
 
         self._sidecar.put_graph(cache_key, kg_rev, payload)
         with self._mem_lock:
-            self._graph_mem[cache_key] = (kg_rev, payload)
-        out = dict(payload)
-        out["cache_hit"] = False
-        return out
+            self._graph_mem[cache_key] = (kg_rev, payload, time.time())
+        return self._format_graph_response(
+            payload,
+            cache_hit=False,
+            stale=False,
+            stale_delta=0,
+            live_revision=kg_rev,
+            revalidating=False,
+            policy=policy,
+        )
 
     @staticmethod
     def _resolve_person_display_name(
@@ -3807,14 +4739,20 @@ class AtlasService:
                 "total_searched": 0,
             }
 
-        # Ensure vector space snapshot is available so coordinates match 1:1
+        # Ensure vector space snapshot is available so coordinates match 1:1 (SWR avoids blocking probe)
+        policy = self.tier_policy()
         vs_payload = await self.get_vector_space(
             mode=mode_clean,
             scope=scope_clean,
             bot_id=bot_clean,
+            allow_stale=True,
         )
         cache_key = self._vector_cache_key(
-            scope=scope_clean, bot_id=bot_clean, provider_id="", include_archived=False
+            scope=scope_clean,
+            bot_id=bot_clean,
+            provider_id="",
+            include_archived=False,
+            max_stars=policy.max_stars,
         )
 
         q_vec, provider_id, embed_err = await self._embed_query_vector(query_clean)
@@ -4171,6 +5109,7 @@ class AtlasService:
             with self._mem_lock:
                 self._vector_mem.clear()
                 self._graph_mem.clear()
+                self._overview_counts_cache = None
             await asyncio.to_thread(self._sidecar.clear)
         vs = await self.get_vector_space(force_rebuild=True)
         graph = await self.get_graph(tier="macro", force_rebuild=True)

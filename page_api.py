@@ -124,6 +124,10 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
     "/atlas/overview": (
         "vector_corpus_revision",
         "knowledge_revision",
+        "cache_revision",
+        "graph_cache_revision",
+        "revalidating",
+        "perf_tier",
         "total_memories",
         "recallable_count",
         "embedding_count",
@@ -148,10 +152,18 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "numpy_available",
     ),
     "/atlas/vector-space": (
+        "not_modified",
         "revision",
+        "live_revision",
         "mode",
         "cache_hit",
+        "is_stale",
+        "stale_delta",
+        "revalidating",
         "count",
+        "sampled_total",
+        "truncated",
+        "perf_tier",
         "provider_id",
         "dimension",
         "layout_source",
@@ -173,9 +185,15 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "columns",
     ),
     "/atlas/graph": (
+        "not_modified",
         "revision",
+        "live_revision",
         "tier",
         "cache_hit",
+        "is_stale",
+        "stale_delta",
+        "revalidating",
+        "perf_tier",
         "min_degree",
         "include_cues",
         "truncated",
@@ -3133,6 +3151,11 @@ class PluginPageApi:
         cached = getattr(self, "_atlas_service_cache", None)
         if cached is not None and cached[0] == id(store):
             return cached[1]
+        if cached is not None and hasattr(cached[1], "shutdown"):
+            try:
+                cached[1].shutdown()
+            except Exception:
+                pass
         data_dir = self._page_data_dir()
         cache_path = (data_dir / "atlas_cache.db") if data_dir is not None else None
         instance = AtlasService(store, service=service, cache_path=cache_path)
@@ -3168,6 +3191,12 @@ class PluginPageApi:
         bot_id = clean_text(request.args.get("bot_id", ""), 120)
         provider_id = clean_text(request.args.get("provider_id", ""), 120)
         include_archived = self._query_bool("include_archived", False)
+        allow_stale = self._query_bool("allow_stale", True)
+        compact = self._query_bool("compact", False)
+        raw_known_rev = request.args.get("known_revision")
+        known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
+        if known_revision is not None and known_revision < 0:
+            known_revision = None
         try:
             data = await self._atlas_service().get_vector_space(
                 mode=mode,
@@ -3175,6 +3204,9 @@ class PluginPageApi:
                 bot_id=bot_id,
                 provider_id=provider_id,
                 include_archived=include_archived,
+                known_revision=known_revision,
+                allow_stale=allow_stale,
+                compact=compact,
             )
             return self._no_store(self._ok(self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)))
         except MemoryStoreUnavailableError:
@@ -3191,6 +3223,11 @@ class PluginPageApi:
         bot_id = clean_text(request.args.get("bot_id", ""), 120)
         min_degree = max(0, min(50, self._query_int("min_degree", 2)))
         include_cues = self._query_bool("include_cues", False)
+        allow_stale = self._query_bool("allow_stale", True)
+        raw_known_rev = request.args.get("known_revision")
+        known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
+        if known_revision is not None and known_revision < 0:
+            known_revision = None
         raw_max_nodes = request.args.get("max_nodes")
         raw_max_edges = request.args.get("max_edges")
         max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
@@ -3204,6 +3241,8 @@ class PluginPageApi:
                 include_cues=include_cues,
                 max_nodes=max_nodes if (max_nodes and max_nodes > 0) else None,
                 max_edges=max_edges if (max_edges and max_edges > 0) else None,
+                known_revision=known_revision,
+                allow_stale=allow_stale,
             )
             return self._no_store(self._ok(self._declared_payload(data, ATLAS_GRAPH_FIELDS)))
         except MemoryStoreUnavailableError:
