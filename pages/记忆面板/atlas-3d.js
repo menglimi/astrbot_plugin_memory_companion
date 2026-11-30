@@ -44,8 +44,8 @@ void main(){
   float a=0.0,L=uIsLight;
   if(vKind>2.5){
     if(L>0.5){
-      float f=1.0-smoothstep(0.42,0.66,d),rm=(1.0-smoothstep(0.64,0.76,d))*smoothstep(0.44,0.58,d);
-      col=mix(vColor,uAccent,rm*0.35);a=max(f*0.94,rm*0.55);
+      float f=1.0-smoothstep(0.32,0.72,d),rm=(1.0-smoothstep(0.68,0.82,d))*smoothstep(0.50,0.64,d);
+      col=mix(vColor,uSurface,clamp((1.0-smoothstep(0.0,0.34,d))*0.28,0.0,1.0));a=max(f*0.78,rm*0.36);
     }else{
       float c=1.0-smoothstep(0.24,0.54,d),h=exp(-d*d*9.5)*0.24;
       float g=(exp(-abs(uv.x)*14.0-abs(uv.y)*3.4)+exp(-abs(uv.y)*14.0-abs(uv.x)*3.4))*0.34;
@@ -53,20 +53,25 @@ void main(){
       a=max(c*0.96,h+g*(1.0-smoothstep(0.18,0.92,d)));
     }
   }else if(vKind>1.5){
-    float c=1.0-smoothstep(0.24,0.44,d),h=L>0.5?0.0:exp(-d*d*8.0)*0.22;
-    float r1=(1.0-smoothstep(0.60,0.68,d))*smoothstep(0.50,0.57,d);
-    float r2=(1.0-smoothstep(0.88,0.96,d))*smoothstep(0.78,0.85,d);
-    col=mix(vColor,L>0.5?uAccent:warm,clamp(c*0.52+r1*0.35,0.0,1.0));
-    a=max(c,max(r1*0.92,r2*0.62))+h;
+    if(L>0.5){
+      float c=1.0-smoothstep(0.38,0.56,d),w1=(1.0-smoothstep(0.52,0.62,d))*smoothstep(0.36,0.46,d),r2=(1.0-smoothstep(0.84,0.96,d))*smoothstep(0.70,0.80,d);
+      col=mix(mix(vColor,uAccent,r2*0.18),uSurface,clamp(w1*0.92,0.0,1.0));a=max(c*0.96,max(w1*0.94,r2*0.44));
+    }else{
+      float c=1.0-smoothstep(0.24,0.44,d),h=exp(-d*d*8.0)*0.22;
+      float r1=(1.0-smoothstep(0.60,0.68,d))*smoothstep(0.50,0.57,d);
+      float r2=(1.0-smoothstep(0.88,0.96,d))*smoothstep(0.78,0.85,d);
+      col=mix(vColor,warm,clamp(c*0.52+r1*0.35,0.0,1.0));
+      a=max(c,max(r1*0.92,r2*0.62))+h;
+    }
   }else if(vKind>0.5){
-    float nd=exp(-min(abs(uv.x),abs(uv.y))*16.0-d*2.8),c=1.0-smoothstep(0.18,0.44,d),h=L>0.5?0.0:exp(-d*d*9.5)*0.22;
+    float nd=exp(-min(abs(uv.x),abs(uv.y))*16.0-d*2.8),c=1.0-smoothstep(0.18,0.44,d),h=L>0.5?exp(-d*d*5.5)*0.12:exp(-d*d*9.5)*0.22;
     a=clamp(max(c,nd*0.85)+h,0.0,1.0);
     if(a<0.025)discard;
-    col=mix(vColor,L>0.5?uAccent:warm,clamp(c*0.56,0.0,1.0));
+    col=mix(vColor,L>0.5?uSurface:warm,clamp(c*(L>0.5?0.62:0.56),0.0,1.0));
   }else{
     if(L>0.5){
-      float f=1.0-smoothstep(0.42,0.66,d),rm=(1.0-smoothstep(0.64,0.76,d))*smoothstep(0.46,0.58,d);
-      col=mix(vColor,uSurface,rm*0.28);a=max(f*0.92,rm*0.42);
+      float f=1.0-smoothstep(0.32,0.72,d),sp=(1.0-smoothstep(0.0,0.34,d))*0.38;
+      col=mix(vColor,uSurface,sp);a=f*0.86;
     }else{
       float c=1.0-smoothstep(0.24,0.56,d),h=exp(-d*d*11.5)*0.22;
       col=mix(vColor,warm,clamp(c*0.42,0.0,1.0));
@@ -175,7 +180,7 @@ function compileProgram(gl, vSrc, fSrc) {
 const rgb01 = (a) => (Array.isArray(a) && a.length >= 3 ? [a[0] / 255, a[1] / 255, a[2] / 255] : [0.78, 0.86, 0.96]);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const easeOutQuint = (t) => { const i = 1 - clamp(t, 0, 1); return 1 - i * i * i * i * i; };
-const stripLeadingDate = (s) => String(s || "").replace(/^(?:[\[\(【]?\s*(?:在\s*)?(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?|\d{1,2}[-/.月]\d{1,2}[日号]?)(?:\s*(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜|半夜|夜间|晚间))?(?:\s*\d{1,2}(?::\d{2}(?::\d{2})?|[点时](?:\d{1,2}分?|半|多|左右)?))?\s*[\]\)】]?[\s,，:：、\-—·]+)+/u, "").trim() || String(s || "").trim();
+const cleanDisplayLabel = (s) => { const b = String(s || "").replace(/^(?:[\[\(【]?\s*(?:在\s*)?(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?|\d{1,2}[-/.月]\d{1,2}[日号]?)(?:\s*(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜|半夜|夜间|晚间))?(?:\s*\d{1,2}(?::\d{2}(?::\d{2})?|[点时](?:\d{1,2}分?|半|多|左右)?))?\s*[\]\)】]?[\s,，:：、\-—·]+)+/u, "").trim(); return b.replace(/\s*[\(（]\s*\d{5,}(?:[….·]*|\s*)\s*[\)）]\s*/g, " ").replace(/\s{2,}/g, " ").trim() || b || String(s || "").trim(); };
 
 function appendArc(oP, oC, ax, ay, az, bx, by, bz, cA, cB, segs, bowF) {
   const n = Math.max(2, segs || 5), mx = (ax + bx) * 0.5, my = (ay + by) * 0.5, mz = (az + bz) * 0.5;
@@ -308,7 +313,7 @@ export function create(options) {
   }
 
   function addRings(oP, oC) {
-    const rc = rgb01(S.tokens.accent), a = S.tokens.isLight ? 0.13 : 0.08, n = 64, r = 1.2;
+    const isL = Boolean(S.tokens.isLight), rc = isL ? [0.28, 0.37, 0.54] : rgb01(S.tokens.accent), a = isL ? 0.085 : 0.08, n = 64, r = 1.2;
     for (let i = 0; i < n; i += 1) {
       const a0 = (Math.PI * 2 * i) / n, a1 = (Math.PI * 2 * (i + 1)) / n;
       const c0 = Math.cos(a0) * r, s0 = Math.sin(a0) * r, c1 = Math.cos(a1) * r, s1 = Math.sin(a1) * r;
@@ -350,15 +355,15 @@ export function create(options) {
     const nbrs = selI >= 0 ? resolveNbrs(vs, selI, S.selection.neighbors).slice(0, 6) : [], nbrSet = new Set(nbrs);
     const pSet = S.probeResult ? S.probeResult.hitSet : null, dim = Boolean(selI >= 0 || (pSet && pSet.size));
     const gold = rgb01(S.tokens.gold), isL = Boolean(S.tokens.isLight), pHov = S.probeHoverId;
-    const baseA = n > 3000 ? (isL ? 0.78 : 0.68) : (isL ? 0.86 : 0.80), heroes = [];
+    const baseA = n > 3000 ? (isL ? 0.52 : 0.68) : (isL ? 0.62 : 0.80), heroes = [];
     const emit = (i, isPin, isSel, isNbr, isPH, isPHov, isMagHero) => {
       const mid = c.id[i], rgb = ptColor(vs, i), imp = (c.w[i] || 30) / 100, cl = isSel || isPHov ? gold : rgb;
       const isMid = !isPin && !isMagHero && (c.d[i] === 3 || imp >= 0.62);
       pos.push(c.x[i], c.y[i], c.z[i] || 0); col.push(cl[0], cl[1], cl[2]);
       sz.push(isSel || isPHov ? 11.5 : isPH ? 8.8 : isNbr ? 6.6 : isPin ? 6.8 : isMagHero ? 5.6 : isMid ? 3.8 : 2.2 + imp * 0.9);
-      al.push(isSel || isPHov || isPH ? 1.0 : isNbr ? 0.96 : isPin || isMagHero ? 0.94 : dim ? (isL ? 0.18 : 0.15) : isMid ? 0.88 : baseA);
+      al.push(isSel || isPHov || isPH ? 1.0 : isNbr ? 0.96 : isPin || isMagHero ? (isL ? 0.92 : 0.94) : dim ? (isL ? 0.16 : 0.15) : isMid ? (isL ? 0.78 : 0.88) : baseA);
       kd.push(isSel || isPHov ? 2.0 : isPin || isMagHero ? 1.0 : 0.0);
-      meta.push({ kind: "memory", id: mid, index: i, label: stripLeadingDate((c.lbl && c.lbl[i]) || mid), role: isSel || isPHov || isPH ? "focus" : isNbr ? "neighbor" : "normal", priority: isSel ? 240 : isPHov ? 235 : isPH ? 210 : isNbr ? 170 : (isPin ? 86 : 28) + (c.w[i] || 0) * 0.4 });
+      meta.push({ kind: "memory", id: mid, index: i, label: cleanDisplayLabel((c.lbl && c.lbl[i]) || mid), role: isSel || isPHov || isPH ? "focus" : isNbr ? "neighbor" : "normal", priority: isSel ? 240 : isPHov ? 235 : isPH ? 210 : isNbr ? 170 : (isPin ? 86 : 28) + (c.w[i] || 0) * 0.4 });
     };
     const heroCap = Math.min(140, Math.max(12, Math.round(n * 0.05)));
     let magHeroes = 0;
@@ -375,12 +380,12 @@ export function create(options) {
     const lP = [], lC = [], links = vs.knn_links || [], acc = rgb01(S.tokens.accent);
     addRings(lP, lC);
     if (S.edgeDensity !== "focus" && links.length) {
-      const lim = Math.min(links.length, S.edgeDensity === "all" ? 2600 : 700), la = (isL ? 0.13 : 0.09) * (dim ? 0.24 : 1);
+      const lim = Math.min(links.length, S.edgeDensity === "all" ? 2600 : 700), la = (isL ? 0.11 : 0.09) * (dim ? 0.24 : 1), lc = isL ? [0.29, 0.38, 0.56] : acc;
       for (let i = 0; i < lim; i += 1) {
         const a = links[i][0], b = links[i][1];
         if (mask && (!mask[a] || !mask[b])) continue;
         lP.push(c.x[a], c.y[a], c.z[a] || 0, c.x[b], c.y[b], c.z[b] || 0);
-        lC.push(acc[0], acc[1], acc[2], la, acc[0], acc[1], acc[2], la);
+        lC.push(lc[0], lc[1], lc[2], la, lc[0], lc[1], lc[2], la);
       }
     }
     if (selI >= 0 && nbrs.length) {
@@ -396,23 +401,23 @@ export function create(options) {
     if (!g || !Array.isArray(g.nodes) || !g.nodes.length) { S.ptCount = 0; S.lnCount = 0; return; }
     const vis = S.visibleNodeIds, t = S.tokens, nc = t.nodeColors || {}, selId = S.selection && S.selection.kind === "node" ? S.selection.id : "", sNbr = new Set();
     if (selId) for (const e of g.edges || []) { if (e.source === selId) sNbr.add(e.target); else if (e.target === selId) sNbr.add(e.source); }
-    const pos = [], col = [], sz = [], al = [], kd = [], meta = [], nPos = new Map(), nMap = new Map(), fNodes = [], denseG = g.nodes.length > 500;
+    const pos = [], col = [], sz = [], al = [], kd = [], meta = [], nPos = new Map(), nMap = new Map(), fNodes = [], denseG = g.nodes.length > 500, isL = Boolean(t.isLight);
     const nodeCol = (tp) => rgb01(nc[tp] || (tp === "person" ? t.gold : tp === "topic" ? t.relation : tp === "group" ? t.group : tp === "memory" ? t.private : t.accent));
     const emit = (n, isSel, isNbr) => {
       const ld = Math.log2(1 + Math.max(0, Number(n.degree || 0))), tp = n.node_type || "topic";
       const rgb = nodeCol(tp), isDust = tp === "memory" || tp === "cue";
       let k = 0.0, s = 3.8 + ld * 0.7;
-      if (tp === "bot") { k = 2.0; s = 10.8; }
-      else if (tp === "person") { k = (n.person_weight || 0) >= 35 ? 2.0 : 0.0; s = 5.8 + ((n.person_weight || 0) / 100) * 3.8 + ld * 0.45; }
-      else if (tp === "topic") { k = 3.0; s = 4.6 + ld * 0.9; }
+      if (tp === "bot") { k = 2.0; s = isL ? 11.4 : 10.8; }
+      else if (tp === "person") { k = isL || (n.person_weight || 0) >= 35 ? 2.0 : 0.0; s = (isL ? 6.8 : 5.8) + ((n.person_weight || 0) / 100) * 3.8 + ld * 0.45; }
+      else if (tp === "topic") { k = 3.0; s = isL ? 3.2 + ld * 0.48 : 4.6 + ld * 0.9; }
       else if (tp === "group" || tp === "window") { k = 2.0; s = 7.2 + ld * 0.45; }
-      else if (isDust) { s = 2.0 + Math.min(0.8, ld * 0.2); }
-      const baseA = isDust ? (denseG ? 0.34 : 0.46) : 0.94;
+      else if (isDust) { s = (isL ? 1.7 : 2.0) + Math.min(0.7, ld * 0.18); }
+      const baseA = isDust ? (isL ? (denseG ? 0.28 : 0.36) : (denseG ? 0.34 : 0.46)) : (isL && tp === "topic" ? 0.64 : 0.94);
       pos.push(n.x || 0, n.y || 0, n.z || 0); col.push(rgb[0], rgb[1], rgb[2]);
       sz.push(isSel ? Math.max(s * 1.32, 11.2) : isNbr ? s * 1.15 : s);
       al.push(selId ? (isSel ? 1.0 : isNbr ? 0.96 : isDust ? 0.09 : 0.18) : baseA);
       kd.push(isSel ? 2.0 : k);
-      meta.push({ kind: "node", id: n.id, data: n, label: stripLeadingDate(n.label || n.id), role: isSel ? "focus" : isNbr ? "neighbor" : "normal", priority: (isSel ? 240 : isNbr ? 172 : isDust ? 18 : 62) + (n.person_weight || 0) * 0.4 + (n.degree || 0) });
+      meta.push({ kind: "node", id: n.id, data: n, label: cleanDisplayLabel(n.label || n.id), role: isSel ? "focus" : isNbr ? "neighbor" : "normal", priority: (isSel ? 240 : isNbr ? 172 : isDust ? 18 : 62) + (n.person_weight || 0) * 0.4 + (n.degree || 0) });
     };
     for (const n of g.nodes) {
       if (vis && !vis.has(n.id)) continue;
@@ -425,7 +430,7 @@ export function create(options) {
     upPts(pos, col, sz, al, kd, meta);
     const lP = [], lC = [], edges = g.edges || [], denseE = edges.length > 350;
     addRings(lP, lC);
-    const gold = rgb01(t.gold), acc = rgb01(t.accent), muted = rgb01(t.isLight ? t.text2 : t.accent), dustC = nodeCol("memory");
+    const gold = rgb01(t.gold), acc = rgb01(t.accent), muted = isL ? [0.29, 0.38, 0.56] : rgb01(t.accent), dustC = nodeCol("memory");
     let fRay = 0, dustE = 0;
     for (const e of edges) {
       const a = nPos.get(e.source), b = nPos.get(e.target);
@@ -444,7 +449,7 @@ export function create(options) {
           const la = 0.045 * (selId ? 0.20 : 1);
           appendArc(lP, lC, a[0], a[1], a[2], b[0], b[1], b[2], [dustC[0], dustC[1], dustC[2], la], [dustC[0], dustC[1], dustC[2], la], 2, 0.08);
         } else {
-          const la = (denseE ? (t.isLight ? 0.11 : 0.095) : (t.isLight ? 0.16 : 0.12)) * (selId ? 0.22 : 1);
+          const la = (denseE ? (isL ? 0.16 : 0.095) : (isL ? 0.21 : 0.12)) * (selId ? 0.22 : 1);
           appendArc(lP, lC, a[0], a[1], a[2], b[0], b[1], b[2], [muted[0], muted[1], muted[2], la], [muted[0], muted[1], muted[2], la], 3, 0.10);
         }
       }
@@ -467,7 +472,7 @@ export function create(options) {
     if (S.mode === "vector" && S.vectorData && Array.isArray(S.vectorData.clusters) && !deep) {
       for (const cl of S.vectorData.clusters) {
         const p = projectPoint3D(cl.cx, cl.cy, cl.cz || 0, S.mvp, S.w, S.h);
-        if (p) cands.push({ text: cl.label, sx: p.sx, sy: p.sy - 9, priority: (hasFocus ? 58 : 125) + Math.min(25, cl.count / 12), cls: "is-cluster", op: hasFocus ? 0.34 : 0.96 });
+        if (p) cands.push({ text: cleanDisplayLabel(cl.label), sx: p.sx, sy: p.sy - 9, priority: (hasFocus ? 58 : 125) + Math.min(25, cl.count / 12), cls: "is-cluster", op: hasFocus ? 0.34 : 0.96 });
       }
     }
     const stride = deep ? 1 : (S.ptCount > 480 ? Math.ceil(S.ptCount / 360) : 1), maxCh = S.mode === "graph" ? 12 : 13;
@@ -726,6 +731,6 @@ export function create(options) {
   };
 }
 
-const MemoryAtlas3D = { create, perspectiveMatrix, lookAtMatrix, mulMat4, projectPoint3D, POINT_VERT_SRC, POINT_FRAG_SRC, LINE_VERT_SRC, LINE_FRAG_SRC };
+const MemoryAtlas3D = { create, perspectiveMatrix, lookAtMatrix, mulMat4, projectPoint3D, cleanDisplayLabel, POINT_VERT_SRC, POINT_FRAG_SRC, LINE_VERT_SRC, LINE_FRAG_SRC };
 if (typeof window !== "undefined") window.MemoryAtlas3D = MemoryAtlas3D;
 export default MemoryAtlas3D;

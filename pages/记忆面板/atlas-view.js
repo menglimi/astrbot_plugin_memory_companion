@@ -27,7 +27,7 @@
     if (key === "person") {
       const base = nc.person || t.gold || [252, 198, 108];
       const w = Number(personWeight || 0);
-      if (w >= 65) return mixRgb(base, t.isLight ? [120, 74, 14] : [255, 240, 192], 0.28);
+      if (w >= 65) return mixRgb(base, t.isLight ? [194, 114, 18] : [255, 240, 192], t.isLight ? 0.22 : 0.28);
       return base;
     }
     if (nc[key]) return nc[key];
@@ -512,15 +512,15 @@
   }
 
   /**
-   * Compute initial safe-zone camera fit keeping all clusters / constellations cleanly
-   * framed inside HUD margins (top 68px, bottom 62px, side 24px).
+   * Compute initial safe-zone camera fit keeping ALL rendered points & clusters cleanly
+   * framed inside HUD margins (desktop: top >=78px, bottom >=64px, sides >=28px) with zero clipping.
    */
   function computeSafeFitCamera(xs, ys, w, h, viewMode) {
     const width = Math.max(240, Number(w) || 1280);
     const height = Math.max(200, Number(h) || 720);
-    const topPad = width < 768 ? 56 : 68;
-    const bottomPad = width < 768 ? 54 : 62;
-    const sidePad = width < 768 ? 18 : 26;
+    const topPad = width < 768 ? 64 : 80;
+    const bottomPad = width < 768 ? 58 : 66;
+    const sidePad = width < 768 ? 22 : 30;
     const safeW = Math.max(120, width - sidePad * 2);
     const safeH = Math.max(120, height - topPad - bottomPad);
     const vFactor = viewMode === "graph" ? 0.44 : 0.40;
@@ -528,21 +528,29 @@
     if (!xs || !ys || !xs.length || baseUnit <= 0) {
       return { x: 0, y: 0, zoom: 1.0 };
     }
-    const sx = Array.from(xs).filter(Number.isFinite).sort((a, b) => a - b);
-    const sy = Array.from(ys).filter(Number.isFinite).sort((a, b) => a - b);
-    if (sx.length < 2 || sy.length < 2) return { x: 0, y: 0, zoom: 1.0 };
-    const loIdx = Math.floor(sx.length * 0.015);
-    const hiIdx = Math.min(sx.length - 1, Math.ceil(sx.length * 0.985) - 1);
-    const minX = sx[loIdx], maxX = sx[hiIdx];
-    const minY = sy[loIdx], maxY = sy[hiIdx];
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, valid = 0;
+    const n = Math.min(xs.length, ys.length);
+    for (let i = 0; i < n; i += 1) {
+      const vx = xs[i], vy = ys[i];
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
+      if (Math.abs(vx) > 12 || Math.abs(vy) > 12) continue;
+      if (vx < minX) minX = vx;
+      if (vx > maxX) maxX = vx;
+      if (vy < minY) minY = vy;
+      if (vy > maxY) maxY = vy;
+      valid += 1;
+    }
+    if (valid < 2 || !Number.isFinite(minX) || !Number.isFinite(minY)) {
+      return { x: 0, y: 0, zoom: 1.0 };
+    }
     const spanX = Math.max(0.24, maxX - minX);
     const spanY = Math.max(0.24, maxY - minY);
     const midX = (minX + maxX) * 0.5;
     const midY = (minY + maxY) * 0.5;
-    const zoomX = (safeW * 0.92) / (spanX * baseUnit);
-    const zoomY = (safeH * 0.90) / (spanY * baseUnit);
-    const zoom = clamp(Math.min(zoomX, zoomY), 0.58, 1.32);
-    // Shift camera slightly so world midY lands at vertical midpoint of [topPad .. height-bottomPad]
+    const zoomX = (safeW * 0.94) / (spanX * baseUnit);
+    const zoomY = (safeH * 0.94) / (spanY * baseUnit);
+    const zoom = clamp(Math.min(zoomX, zoomY), 0.45, 1.32);
+    // Center bounding box vertically inside [topPad .. height - bottomPad] so top/bottom clusters NEVER clip!
     const targetScreenY = topPad + safeH * 0.5;
     const dyPx = targetScreenY - height * 0.5;
     const camY = midY - dyPx / (baseUnit * zoom);
@@ -551,11 +559,13 @@
 
   /**
    * Place observatory cartography cluster labels on the clear outer shoulder of each
-   * galaxy rather than covering its luminous core.
+   * galaxy rather than covering its luminous core, respecting top/bottom HUD clearance.
    */
   function computeClusterShoulderAnchor(cl, w, h, worldToScreenFn) {
     const [cx, cy, scale] = worldToScreenFn(cl.cx, cl.cy, w, h);
     const radPx = clamp((cl.radius || 0.22) * scale * 0.72, 20, 74);
+    const topSafe = w < 768 ? 68 : 84;
+    const bottomSafe = w < 768 ? 60 : 72;
     const dx = cx - w * 0.5;
     const dy = cy - h * 0.5;
     const d = Math.hypot(dx, dy);
@@ -565,9 +575,13 @@
       ox = ux * radPx * 0.62;
       oy = uy * radPx * 0.68 - 10;
     }
+    // If cluster sits near top HUD bar, drop label gracefully below its lower shoulder instead of colliding with search bar
+    if (cy + oy < topSafe + 6 && cy < topSafe + 56) {
+      oy = Math.max(24, Math.min(radPx * 0.65, 48));
+    }
     return {
       sx: clamp(cx + ox, 66, Math.max(66, w - 66)),
-      sy: clamp(cy + oy, 82, Math.max(82, h - 72)),
+      sy: clamp(cy + oy, topSafe, Math.max(topSafe, h - bottomSafe)),
     };
   }
 
@@ -758,8 +772,18 @@
     return s.trim() || String(text || "").trim();
   }
 
+  function cleanDisplayLabel(text) {
+    const base = stripRedundantFactPrefix(text);
+    // Strip raw parenthesized numeric ID suffixes like "(123456789)" or "(9876543…)" from ambient display labels
+    const stripped = base
+      .replace(/\s*[\(（]\s*\d{5,}(?:[….·]*|\s*)\s*[\)）]\s*/g, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    return stripped || base;
+  }
+
   function truncateAtlasLabel(text, maxChars) {
-    const clean = stripRedundantFactPrefix(text);
+    const clean = cleanDisplayLabel(text);
     const lim = maxChars || 12;
     if (!clean) return "";
     const chars = Array.from(clean);
@@ -843,28 +867,27 @@
     const rawAccent2 = parseCssColorToRgb(prop("--accent-2", ""), isLight ? [28, 74, 102] : [208, 232, 250]);
 
     // Stage-isolated palette: Dark Stage is ALWAYS deep celestial obsidian tinted by --accent;
-    // Light Stage is ALWAYS warm rice-paper tinted by --accent (independent of outer panel Light/Dark theme).
-    const samePolarity = isLight === hostIsLight;
+    // Light Stage is ALWAYS clean luminous pearl-porcelain glazed gently by --accent (zero murky gray-yellow!).
     const bgRgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--bg", ""), [246, 245, 240]) : mixRgb([246, 245, 240], rawAccent, 0.04)
+      ? mixRgb([250, 252, 255], rawAccent, 0.02)
       : mixRgb([5, 8, 16], rawAccent, 0.06);
     const space1Rgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--space-1", ""), [241, 239, 234]) : mixRgb([241, 239, 234], rawAccent, 0.05)
+      ? mixRgb([247, 250, 253], rawAccent, 0.03)
       : mixRgb([7, 10, 20], rawAccent, 0.08);
     const space2Rgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--space-2", ""), [233, 231, 225]) : mixRgb([233, 231, 225], rawAccent, 0.06)
+      ? mixRgb([238, 243, 248], rawAccent, 0.04)
       : mixRgb([13, 18, 34], rawAccent, 0.12);
     const surfaceRgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--surface", ""), [253, 252, 249]) : [253, 252, 249]
+      ? mixRgb([252, 253, 255], rawAccent, 0.015)
       : mixRgb([15, 21, 36], rawAccent, 0.08);
     const textRgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--text", ""), [22, 31, 40]) : [22, 31, 40]
+      ? [22, 33, 50]
       : [240, 245, 252];
     const text2Rgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--text-2", ""), [66, 82, 96]) : [66, 82, 96]
+      ? [68, 84, 108]
       : [180, 194, 214];
     const text3Rgb = isLight
-      ? samePolarity ? parseCssColorToRgb(prop("--text-3", ""), [110, 126, 140]) : [110, 126, 140]
+      ? [116, 132, 156]
       : [126, 142, 168];
 
     // Luminous star accent on dark stage; deep mineral accent on light stage
@@ -891,18 +914,19 @@
     const cWarn = parseCssColorToRgb(prop("--warn", ""), [252, 204, 104]);
     const cDanger = parseCssColorToRgb(prop("--danger", ""), [248, 132, 132]);
 
-    // Light stage: rich mineral ink pigments (黛蓝 / 松烟墨 / 绛紫 / 赭石) for zero washout
+    // Light stage: luminous mineral-ink watercolor pigments (clean saturation, never muddy gray-brown!)
     // Dark stage: refined astronomical starlight lifted gently toward champagne/pearl clarity
     const adapt = (rgb) => {
       if (isLight) {
-        return mixRgb(rgb, [24, 34, 48], 0.34);
+        return mixRgb(rgb, [32, 46, 72], 0.18);
       }
       const luma = rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114;
       const lifted = luma < 140 ? mixRgb(rgb, [245, 248, 255], 0.34) : mixRgb(rgb, [255, 250, 236], 0.12);
       return mixRgb(lifted, accentRgb, 0.08);
     };
 
-    // Curated Hubble / Observatory astronomical cluster palette (cohesive in BOTH Dark Obsidian & Light Rice-Paper)
+    // Curated Hubble / Observatory astronomical cluster palette
+    // Dark Obsidian (UNCHANGED) & Light Porcelain Mineral-Ink Watercolor Cartography
     const astroDark = [
       [246, 212, 126], // Celestial Gold
       [118, 178, 250], // Sapphire Starlight
@@ -916,31 +940,31 @@
       mixRgb(accentRgb, [238, 244, 255], 0.25),
     ];
     const astroLight = [
-      [166, 112, 28],  // Ochre Gold
-      [42, 98, 162],   // Mineral Sapphire
-      [28, 128, 114],  // Mineral Jade-Teal
-      [164, 68, 118],  // Deep Rose Ink
-      [104, 72, 166],  // Amethyst Ink
-      [172, 94, 38],   // Burnt Amber
-      [64, 110, 148],  // Slate Sky
-      [42, 132, 88],   // Pine Green
-      [170, 74, 74],   // Vermilion Blush
-      mixRgb(accentRgb, [28, 42, 62], 0.24),
+      [42, 92, 178],   // 石青 Celestial Lapis / Mineral Cobalt (Cluster #0 flagship!)
+      [46, 138, 126],  // 松烟青 Pine-Mist Jade
+      [126, 102, 188], // 丁香紫 Soft Wisteria
+      [216, 146, 36],  // 清透琥珀 Clear Honey-Amber (luminous, never muddy brown!)
+      [206, 92, 86],   // 淡朱砂 Muted Cinnabar-Coral
+      [56, 144, 198],  // 天青 Cerulean Mist
+      [196, 106, 142], // 海棠粉 Rose Quartz
+      [40, 126, 148],  // 青黛 Teal Verdigris
+      [88, 112, 186],  // 花青 Periwinkle Slate
+      [222, 158, 62],  // 杏金 Warm Apricot-Gold
     ];
     const clusterPalette = (isLight ? astroLight : astroDark).map((rgb) =>
-      mixRgb(rgb, accentRgb, isLight ? 0.08 : 0.10)
+      mixRgb(rgb, accentRgb, isLight ? 0.05 : 0.10)
     );
 
     // Unified single-source NODE_TYPE_PALETTE shared by 2D Canvas, 3D WebGL2, and Legend Pills
     const nodeColors = isLight
       ? {
-          bot: [132, 88, 22],       // Ivory-gold royal anchor
-          person: [176, 110, 26],   // Warm amber/gold person heroes
-          topic: [158, 66, 122],    // Soft-rose / violet constellation hubs
-          group: [30, 130, 112],    // Aurora emerald-teal
-          window: [34, 118, 150],   // Cyan-teal session beacon
-          fact: [42, 134, 88],      // Emerald glint
-          memory: [84, 102, 152],   // Muted mineral slate-indigo dust
+          bot: [42, 92, 178],       // Celestial Lapis Sapphire emblem anchor
+          person: [208, 138, 34],   // Luminous mineral-amber editorial hero stars
+          topic: [138, 124, 194],   // Airy soft-wisteria / slate-lavender satellite beads
+          group: [42, 138, 126],    // Pine-mist jade
+          window: [56, 144, 198],   // Cerulean mist session beacon
+          fact: [62, 148, 118],     // Celadon jade glint
+          memory: [96, 132, 176],   // Whisper-soft celadon-blue ink mist
           cue: text3Rgb,
         }
       : {
@@ -2222,9 +2246,9 @@
 
       // Whisper-quiet astrolabe calibration rings anchored to world origin
       const [ox, oy, scale] = worldToScreen(0, 0, w, h);
-      const ringAlpha = t.isLight ? 0.055 : 0.035;
-      ctx.strokeStyle = rgba(t.isLight ? t.text : t.accent, ringAlpha);
-      ctx.lineWidth = 0.8;
+      const ringAlpha = t.isLight ? 0.08 : 0.035;
+      ctx.strokeStyle = rgba(t.isLight ? [72, 94, 138] : t.accent, ringAlpha);
+      ctx.lineWidth = t.isLight ? 0.85 : 0.8;
       const radii = [0.36, 0.72, 1.08];
       for (let i = 0; i < radii.length; i += 1) {
         const r = radii[i] * scale;
@@ -2274,7 +2298,7 @@
       bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawCelestialBackdrop(bctx, w, h, t);
 
-      // 1. Soft Translucent Nebula Washes (fades out cleanly on deep zoom so dense cores stay razor sharp)
+      // 1. Soft Translucent Nebula Washes (airy watercolor silk-ink wash in Light mode; fades cleanly on deep zoom)
       if (st.showNebula && clusters.length > 0 && st.perfTier !== "eco") {
         const nebulaFade = clamp(1.12 - zoom * 0.14, 0.0, 1.0);
         if (nebulaFade > 0.02) {
@@ -2282,11 +2306,11 @@
             const cl = clusters[ci];
             const cRgb = t.clusterPalette[Math.abs(cl.id) % t.clusterPalette.length];
             const [cx, cy, scale] = worldToScreen(cl.cx, cl.cy, w, h);
-            const radPx = Math.max(38, (cl.radius || 0.18) * scale * 1.44);
+            const radPx = Math.max(42, (cl.radius || 0.18) * scale * (t.isLight ? 1.56 : 1.44));
             if (cx + radPx < -60 || cx - radPx > w + 60 || cy + radPx < -60 || cy - radPx > h + 60) continue;
             const grad = bctx.createRadialGradient(cx, cy, 2, cx, cy, radPx);
-            grad.addColorStop(0, rgba(cRgb, (t.isLight ? 0.068 : 0.095) * nebulaFade));
-            grad.addColorStop(0.45, rgba(cRgb, (t.isLight ? 0.028 : 0.042) * nebulaFade));
+            grad.addColorStop(0, rgba(cRgb, (t.isLight ? 0.082 : 0.095) * nebulaFade));
+            grad.addColorStop(0.48, rgba(cRgb, (t.isLight ? 0.036 : 0.042) * nebulaFade));
             grad.addColorStop(1, rgba(cRgb, 0));
             bctx.fillStyle = grad;
             bctx.beginPath();
@@ -2367,23 +2391,23 @@
             mapRef.set(rgbKey, b);
           }
           b.pts.push(sx, sy, r);
-          if (isMidJewel && !t.isLight) {
-            specCoords.push(sx, sy, r * 0.42);
+          if (isMidJewel) {
+            specCoords.push(sx, sy, r * (t.isLight ? 0.36 : 0.42));
           }
         }
       }
       st.pinnedIndices = pinnedList;
 
-      // 3. Whisper-Delicate Curved Quadratic Bezier Starlight Arcs (alpha 0.048 ambient, glowing on hover/select!)
+      // 3. Whisper-Delicate Curved Quadratic Bezier Starlight Arcs (alpha 0.048 dark / 0.10 cool slate-indigo light)
       const links = vs.knn_links || [];
       if (links.length > 0 && st.edgeDensity !== "focus") {
         const showAll = st.edgeDensity === "all";
         const simFloor = showAll ? 0.40 : 0.66;
         const maxDraw = showAll ? Math.min(links.length, 2600) : Math.min(links.length, 620);
-        bctx.lineWidth = t.isLight ? 0.62 : 0.56;
+        bctx.lineWidth = t.isLight ? 0.64 : 0.56;
         bctx.strokeStyle = rgba(
-          t.isLight ? t.text2 : mixRgb(t.accent, [225, 238, 255], 0.35),
-          t.isLight ? 0.085 : 0.052
+          t.isLight ? [74, 96, 142] : mixRgb(t.accent, [225, 238, 255], 0.35),
+          t.isLight ? 0.10 : 0.052
         );
         bctx.beginPath();
         for (let i = 0; i < maxDraw; i += 1) {
@@ -2397,8 +2421,8 @@
         bctx.stroke();
       }
 
-      // 4A. Batched Fine Field Stars (~75% — crisp low-glare backdrop, zero white-out!)
-      const fineAlpha = t.isLight ? 0.72 : (n > 3000 ? 0.64 : 0.74);
+      // 4A. Batched Fine Field Stars (~75% — airy layered mineral stippling in Light mode; crisp starfield in Dark)
+      const fineAlpha = t.isLight ? (n > 3000 ? 0.48 : 0.56) : (n > 3000 ? 0.64 : 0.74);
       for (const bucket of fineBuckets.values()) {
         const pts = bucket.pts;
         bctx.fillStyle = rgba(bucket.rgb, fineAlpha);
@@ -2411,8 +2435,8 @@
         bctx.fill();
       }
 
-      // 4B. Batched Mid-Tier Luminous Jewels (~20% — richer presence + warm pearl cores!)
-      const midAlpha = t.isLight ? 0.88 : 0.88;
+      // 4B. Batched Mid-Tier Luminous Jewels (~20% — luminous mineral jewels + bright pinpoint centers!)
+      const midAlpha = t.isLight ? 0.72 : 0.88;
       for (const bucket of midBuckets.values()) {
         const pts = bucket.pts;
         bctx.fillStyle = rgba(bucket.rgb, midAlpha);
@@ -2424,8 +2448,8 @@
         }
         bctx.fill();
       }
-      if (!t.isLight && specCoords.length > 0) {
-        bctx.fillStyle = "rgba(255,252,244,0.68)";
+      if (specCoords.length > 0) {
+        bctx.fillStyle = t.isLight ? "rgba(255,255,255,0.82)" : "rgba(255,252,244,0.68)";
         bctx.beginPath();
         for (let k = 0; k < specCoords.length; k += 3) {
           const sx = specCoords[k], sy = specCoords[k + 1], r = specCoords[k + 2];
@@ -2449,13 +2473,18 @@
               bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
               bctx.restore();
             }
+          } else if (t.isLight) {
+            bctx.beginPath();
+            bctx.arc(sx, sy, r * 2.1, 0, TWO_PI);
+            bctx.fillStyle = rgba(rgb, 0.12);
+            bctx.fill();
           }
           drawFourPointGlint(bctx, sx, sy, r * 1.38);
-          bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [255, 250, 236], 0.35), 0.92);
+          bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [255, 250, 236], 0.35), t.isLight ? 0.90 : 0.92);
           bctx.fill();
           bctx.beginPath();
-          bctx.arc(sx, sy, r * 0.42, 0, TWO_PI);
-          bctx.fillStyle = t.isLight ? rgba(rgb, 0.98) : "rgba(255,252,244,0.92)";
+          bctx.arc(sx, sy, r * (t.isLight ? 0.36 : 0.42), 0, TWO_PI);
+          bctx.fillStyle = t.isLight ? "rgba(255,255,255,0.92)" : "rgba(255,252,244,0.92)";
           bctx.fill();
         }
       }
@@ -2468,10 +2497,21 @@
             const hr = r * 3.2;
             bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
           }
+        } else if (t.isLight) {
+          bctx.beginPath();
+          bctx.arc(sx, sy, r * 2.3, 0, TWO_PI);
+          bctx.fillStyle = rgba(rgb, 0.14);
+          bctx.fill();
         }
         drawFourPointGlint(bctx, sx, sy, r * 1.48);
-        bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [255, 250, 232], 0.45), 0.96);
+        bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [255, 250, 232], 0.45), t.isLight ? 0.94 : 0.96);
         bctx.fill();
+        if (t.isLight) {
+          bctx.beginPath();
+          bctx.arc(sx, sy, r * 0.34, 0, TWO_PI);
+          bctx.fillStyle = "rgba(255,255,255,0.94)";
+          bctx.fill();
+        }
       }
 
       bctx.restore();
@@ -2840,17 +2880,28 @@
         const logDeg = Math.log2(1 + Math.max(0, deg));
         let r;
         if (node.node_type === "memory") {
-          r = clamp((1.10 + Math.min(0.45, logDeg * 0.14)) * zoomR, 1.1, 1.7);
+          r = t.isLight
+            ? clamp((1.00 + Math.min(0.42, logDeg * 0.12)) * zoomR, 1.0, 1.5)
+            : clamp((1.10 + Math.min(0.45, logDeg * 0.14)) * zoomR, 1.1, 1.7);
         } else if (node.node_type === "cue") {
           r = clamp(1.6 * zoomR, 1.4, 2.3);
         } else {
           let baseR = 2.6 + logDeg * 0.42;
-          if (node.node_type === "bot") baseR = 5.6;
-          else if (node.node_type === "person") baseR = 3.2 + (pw / 100) * 2.2 + Math.min(1.2, logDeg * 0.25);
-          else if (node.node_type === "topic") baseR = 2.6 + Math.min(2.1, logDeg * 0.46);
-          else if (node.node_type === "group" || node.node_type === "window") baseR = 3.2 + Math.min(1.4, logDeg * 0.30);
-          else if (node.node_type === "fact") baseR = 2.2 + Math.min(1.0, logDeg * 0.28);
-          r = clamp(baseR * zoomR, 2.2, 6.4);
+          if (node.node_type === "bot") baseR = t.isLight ? 6.2 : 5.6;
+          else if (node.node_type === "person") {
+            baseR = t.isLight
+              ? 3.8 + (pw / 100) * 2.4 + Math.min(1.2, logDeg * 0.24)
+              : 3.2 + (pw / 100) * 2.2 + Math.min(1.2, logDeg * 0.25);
+          } else if (node.node_type === "topic") {
+            baseR = t.isLight
+              ? 2.0 + Math.min(1.25, logDeg * 0.28)
+              : 2.6 + Math.min(2.1, logDeg * 0.46);
+          } else if (node.node_type === "group" || node.node_type === "window") {
+            baseR = 3.2 + Math.min(1.4, logDeg * 0.30);
+          } else if (node.node_type === "fact") {
+            baseR = 2.2 + Math.min(1.0, logDeg * 0.28);
+          }
+          r = clamp(baseR * zoomR, t.isLight ? 1.9 : 2.2, t.isLight ? 7.2 : 6.4);
         }
         posMap.set(node.id, { sx, sy, r, node });
         if (sx >= -30 && sx <= w + 30 && sy >= -30 && sy <= h + 30) {
@@ -2864,8 +2915,8 @@
       const activeEdgePills = [];
       const focusEdges = [];
       const edgeZoomFade = clamp(1.15 - Math.log2(1 + zoom) * 0.12, 0.45, 1.0);
-      const hubEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.12 : 0.11) : (t.isLight ? 0.17 : 0.14)) * edgeZoomFade * (1 - st.dimAlpha * 0.86);
-      const dustEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.048 : 0.042) : (t.isLight ? 0.095 : 0.075)) * edgeZoomFade * (1 - st.dimAlpha * 0.88);
+      const hubEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.16 : 0.11) : (t.isLight ? 0.22 : 0.14)) * edgeZoomFade * (1 - st.dimAlpha * 0.86);
+      const dustEdgeAlpha = (isDenseGraph ? (t.isLight ? 0.055 : 0.042) : (t.isLight ? 0.095 : 0.075)) * edgeZoomFade * (1 - st.dimAlpha * 0.88);
       if (st.edgeDensity !== "focus" && hubEdgeAlpha > 0.012) {
         const hubArcs = [];
         const dustArcs = [];
@@ -2912,8 +2963,8 @@
         }
         if (hubArcs.length > 0) {
           ctx.save();
-          ctx.lineWidth = isDenseGraph ? 0.72 : 0.82;
-          ctx.strokeStyle = rgba(t.isLight ? t.text2 : mixRgb(t.accent, t.gold, 0.22), hubEdgeAlpha);
+          ctx.lineWidth = isDenseGraph ? (t.isLight ? 0.78 : 0.72) : (t.isLight ? 0.90 : 0.82);
+          ctx.strokeStyle = rgba(t.isLight ? [74, 96, 142] : mixRgb(t.accent, t.gold, 0.22), hubEdgeAlpha);
           ctx.beginPath();
           for (let k = 0; k < hubArcs.length; k += 1) {
             const [edge, a, b, idx] = hubArcs[k];
@@ -3014,8 +3065,8 @@
       }
 
       if (memDustPts.length > 0) {
-        // Ultra-fine low-alpha indigo/slate nebula dust matching Legend 1:1 (dims cleanly to *0.18 on spotlight!)
-        const baseDustA = isDenseGraph ? (t.isLight ? 0.30 : 0.32) : (t.isLight ? 0.38 : 0.36);
+        // Ultra-fine low-alpha indigo/celadon nebula dust matching Legend 1:1 (dims cleanly to *0.18 on spotlight!)
+        const baseDustA = isDenseGraph ? (t.isLight ? 0.28 : 0.32) : (t.isLight ? 0.36 : 0.36);
         const dustAlpha = baseDustA * (1 - st.dimAlpha * 0.82);
         if (dustAlpha > 0.015) {
           ctx.save();
@@ -3065,20 +3116,81 @@
           ctx.lineWidth = 0.95;
           ctx.stroke();
           ctx.restore();
-        } else {
-          // Luminous refined celestial body
+        } else if (t.isLight) {
+          // Porcelain-Ivory Mineral-Ink Graph Hierarchy:
+          // - Person: unmistakably crisp editorial medallion (mineral-amber + porcelain-white inner ring + outer halo)
+          // - Topic: airy translucent wisteria satellite bead (NEVER opaque magenta polka dots!)
+          // - Bot: luminous sapphire & porcelain-gold emblem star with double concentric rings
+          const isTopic = node.node_type === "topic";
+          const fillAlpha = isTopic
+            ? alpha * (highlighted ? 0.90 : 0.62)
+            : node.node_type === "person" || node.node_type === "bot"
+              ? alpha * 0.94
+              : alpha * 0.84;
+
           ctx.beginPath();
           ctx.arc(sx, sy, r, 0, TWO_PI);
-          ctx.fillStyle = rgba(rgb, alpha * (t.isLight ? 0.88 : 0.84));
+          ctx.fillStyle = rgba(rgb, fillAlpha);
+          ctx.fill();
+
+          if (node.node_type === "bot") {
+            // Porcelain-white inner jewel ring + fine double concentric gold/sapphire emblem rings
+            ctx.beginPath();
+            ctx.arc(sx, sy, r * 0.62, 0, TWO_PI);
+            ctx.strokeStyle = rgba([255, 255, 255], 0.94 * alpha);
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 2.4, 0, TWO_PI);
+            ctx.strokeStyle = rgba([214, 150, 42], 0.78 * alpha);
+            ctx.lineWidth = 1.05;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 5.2, 0, TWO_PI);
+            ctx.strokeStyle = rgba(rgb, 0.36 * alpha);
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+          } else if (node.node_type === "person") {
+            // Crisp porcelain-white inner ring + subtle colored outer halo ring so every person pops immediately
+            ctx.beginPath();
+            ctx.arc(sx, sy, Math.max(1.4, r * 0.66), 0, TWO_PI);
+            ctx.strokeStyle = rgba([255, 255, 255], 0.92 * alpha);
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 2.1, 0, TWO_PI);
+            ctx.strokeStyle = rgba(rgb, ((node.person_weight || 0) >= 35 || highlighted ? 0.50 : 0.30) * alpha);
+            ctx.lineWidth = 0.9;
+            ctx.stroke();
+          } else if (isTopic) {
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 0.9, 0, TWO_PI);
+            ctx.strokeStyle = rgba(rgb, (highlighted ? 0.56 : 0.28) * alpha);
+            ctx.lineWidth = 0.65;
+            ctx.stroke();
+          } else if (node.node_type === "group" || node.node_type === "window") {
+            ctx.beginPath();
+            ctx.arc(sx, sy, r * 0.42, 0, TWO_PI);
+            ctx.fillStyle = rgba([255, 255, 255], 0.84 * alpha);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 1.8, 0, TWO_PI);
+            ctx.strokeStyle = rgba(rgb, 0.44 * alpha);
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
+          }
+        } else {
+          // Dark Obsidian Stage (100% UNCHANGED)
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, TWO_PI);
+          ctx.fillStyle = rgba(rgb, alpha * 0.84);
           ctx.fill();
 
           // Warm pearl pinpoint core on dark stage
-          if (!t.isLight) {
-            ctx.beginPath();
-            ctx.arc(sx, sy, r * 0.44, 0, TWO_PI);
-            ctx.fillStyle = rgba([255, 252, 245], alpha * (highlighted ? 0.96 : 0.72));
-            ctx.fill();
-          }
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * 0.44, 0, TWO_PI);
+          ctx.fillStyle = rgba([255, 252, 245], alpha * (highlighted ? 0.96 : 0.72));
+          ctx.fill();
 
           // Crisp thin semantic rings ONLY on top hubs
           if (node.node_type === "bot") {
@@ -3137,7 +3249,7 @@
           const pw = Math.min(120, ctx.measureText(label).width + 12);
           const ph = 18;
           drawPillRect(ctx, item.x - pw * 0.5, item.y - ph * 0.5, pw, ph, ph * 0.5);
-          ctx.fillStyle = t.isLight ? "rgba(250,248,243,0.88)" : "rgba(8,12,24,0.80)";
+          ctx.fillStyle = t.isLight ? "rgba(255,255,255,0.94)" : "rgba(8,12,24,0.80)";
           ctx.fill();
           ctx.strokeStyle = rgba(item.focused ? t.gold : t.accent, t.isLight ? 0.30 : 0.36);
           ctx.lineWidth = 0.8;
@@ -3246,23 +3358,46 @@
         const cyMid = pillY + pillH * 0.5;
 
         if (isCartoCluster) {
-          // Observatory Cartography: crisp tracked typography + luminous 4px diamond ◆ + whisper radial scrim (NO heavy black sticker box!)
           const clRgb = c.clusterRgb || t.accent;
-          const scrimGrad = ctx.createRadialGradient(c.sx, cyMid, 2, c.sx, cyMid, pillW * 0.58);
+          const dmX = c.sx - textW * 0.5 - 6;
           if (t.isLight) {
-            scrimGrad.addColorStop(0, "rgba(248,246,241,0.74)");
-            scrimGrad.addColorStop(0.65, "rgba(248,246,241,0.34)");
-            scrimGrad.addColorStop(1, "rgba(248,246,241,0)");
-          } else {
-            scrimGrad.addColorStop(0, "rgba(6,9,18,0.68)");
-            scrimGrad.addColorStop(0.65, "rgba(6,9,18,0.28)");
-            scrimGrad.addColorStop(1, "rgba(6,9,18,0)");
+            // Swiss/Museum Editorial Light-Mode Cluster Label: whisper-clean luminous porcelain halo pill + crisp mineral gem ◆
+            ctx.save();
+            ctx.shadowColor = "rgba(24,42,72,0.08)";
+            ctx.shadowBlur = 7;
+            ctx.shadowOffsetY = 1;
+            drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
+            ctx.fillStyle = "rgba(255,255,255,0.90)";
+            ctx.fill();
+            ctx.restore();
+            drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
+            ctx.strokeStyle = "rgba(74,96,134,0.18)";
+            ctx.lineWidth = 1.0;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(dmX, cyMid - 3.2);
+            ctx.lineTo(dmX + 3.2, cyMid);
+            ctx.lineTo(dmX, cyMid + 3.2);
+            ctx.lineTo(dmX - 3.2, cyMid);
+            ctx.closePath();
+            ctx.fillStyle = rgba(clRgb, 0.96);
+            ctx.fill();
+
+            ctx.fillStyle = "rgba(24,36,56,0.96)";
+            ctx.fillText(c.text, c.sx + 4, cyMid + 0.5, textW + 2);
+            ctx.restore();
+            continue;
           }
+
+          // Dark Obsidian Observatory Cartography (100% UNCHANGED)
+          const scrimGrad = ctx.createRadialGradient(c.sx, cyMid, 2, c.sx, cyMid, pillW * 0.58);
+          scrimGrad.addColorStop(0, "rgba(6,9,18,0.68)");
+          scrimGrad.addColorStop(0.65, "rgba(6,9,18,0.28)");
+          scrimGrad.addColorStop(1, "rgba(6,9,18,0)");
           ctx.fillStyle = scrimGrad;
           ctx.fillRect(pillX - 6, pillY - 3, pillW + 12, pillH + 6);
 
-          // Tiny luminous 4px color-keyed diamond marker ◆
-          const dmX = c.sx - textW * 0.5 - 6;
           ctx.beginPath();
           ctx.moveTo(dmX, cyMid - 3.2);
           ctx.lineTo(dmX + 3.2, cyMid);
@@ -3272,41 +3407,53 @@
           ctx.fillStyle = rgba(clRgb, 0.94);
           ctx.fill();
 
-          ctx.shadowColor = t.isLight ? "rgba(250,248,243,0.96)" : "rgba(4,6,14,0.96)";
+          ctx.shadowColor = "rgba(4,6,14,0.96)";
           ctx.shadowBlur = 7;
-          ctx.fillStyle = rgba(
-            t.isLight ? mixRgb(clRgb, t.text, 0.58) : mixRgb(clRgb, [246, 249, 255], 0.62),
-            0.96
-          );
+          ctx.fillStyle = rgba(mixRgb(clRgb, [246, 249, 255], 0.62), 0.96);
           ctx.fillText(c.text, c.sx + 4, cyMid + 0.5, textW + 2);
           ctx.restore();
           continue;
         }
 
         // Sleek soft translucent pill backdrop for focused / neighbor / promoted-cluster / graph-hub labels
-        drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
         if (t.isLight) {
-          ctx.fillStyle = isFocus ? "rgba(250,248,243,0.94)" : isCluster ? "rgba(250,248,243,0.90)" : "rgba(250,248,243,0.88)";
-        } else {
-          ctx.fillStyle = isFocus ? "rgba(7,11,22,0.88)" : isCluster ? "rgba(7,11,22,0.84)" : "rgba(7,11,22,0.78)";
-        }
-        ctx.fill();
-        if (isFocus || isNbr || isCluster) {
+          ctx.save();
+          ctx.shadowColor = "rgba(24,42,72,0.07)";
+          ctx.shadowBlur = 6;
+          ctx.shadowOffsetY = 1;
+          drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
+          ctx.fillStyle = isFocus ? "rgba(255,255,255,0.97)" : isCluster ? "rgba(255,255,255,0.94)" : "rgba(255,255,255,0.92)";
+          ctx.fill();
+          ctx.restore();
+          drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
           ctx.strokeStyle = isFocus
-            ? rgba(t.isLight ? t.accent : t.gold, t.isLight ? 0.42 : 0.54)
-            : rgba(isCluster && c.clusterRgb ? c.clusterRgb : t.accent, isCluster ? 0.48 : (t.isLight ? 0.24 : 0.28));
-          ctx.lineWidth = isFocus || isCluster ? 0.9 : 0.7;
+            ? rgba(t.accent, 0.42)
+            : isCluster && c.clusterRgb
+              ? rgba(c.clusterRgb, 0.42)
+              : "rgba(68,90,126,0.16)";
+          ctx.lineWidth = isFocus || isCluster ? 0.95 : 0.75;
           ctx.stroke();
+        } else {
+          drawPillRect(ctx, pillX, pillY, pillW, pillH, pillH * 0.5);
+          ctx.fillStyle = isFocus ? "rgba(7,11,22,0.88)" : isCluster ? "rgba(7,11,22,0.84)" : "rgba(7,11,22,0.78)";
+          ctx.fill();
+          if (isFocus || isNbr || isCluster) {
+            ctx.strokeStyle = isFocus
+              ? rgba(t.gold, 0.54)
+              : rgba(isCluster && c.clusterRgb ? c.clusterRgb : t.accent, isCluster ? 0.48 : 0.28);
+            ctx.lineWidth = isFocus || isCluster ? 0.9 : 0.7;
+            ctx.stroke();
+          }
         }
 
         if (isFocus) {
-          ctx.fillStyle = rgba(t.isLight ? t.text : [255, 249, 228], 1);
+          ctx.fillStyle = rgba(t.isLight ? [20, 32, 50] : [255, 249, 228], 1);
         } else if (isCluster) {
-          ctx.fillStyle = rgba(t.isLight ? mixRgb(t.accent, t.text, 0.35) : mixRgb(c.clusterRgb || t.accent, [246, 248, 255], 0.56), 0.98);
+          ctx.fillStyle = rgba(t.isLight ? mixRgb(t.accent, [24, 36, 56], 0.42) : mixRgb(c.clusterRgb || t.accent, [246, 248, 255], 0.56), 0.98);
         } else if (isNbr) {
-          ctx.fillStyle = rgba(t.isLight ? t.text : [228, 238, 254], 0.95);
+          ctx.fillStyle = rgba(t.isLight ? [26, 38, 56] : [228, 238, 254], 0.95);
         } else {
-          ctx.fillStyle = rgba(t.isLight ? t.text2 : [222, 232, 248], 0.92);
+          ctx.fillStyle = rgba(t.isLight ? [42, 56, 78] : [222, 232, 248], 0.94);
         }
         ctx.fillText(c.text, c.sx, cyMid + 0.5, textW + 2);
         ctx.restore();
@@ -5820,7 +5967,7 @@
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          params.set("v", "2.6.10-atlas9");
+          params.set("v", "2.6.10-atlas10");
           const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
@@ -7558,6 +7705,7 @@
     computeVisibleMask,
     buildExportSubgraph,
     stripRedundantFactPrefix,
+    cleanDisplayLabel,
     buildCleanMicroscopeQuery,
     extractAtlasMemoryMicroContext,
     NODE_TYPE_META,

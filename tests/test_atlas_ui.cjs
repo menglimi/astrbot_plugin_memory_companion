@@ -556,7 +556,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.10-atlas9") && appJs.includes("2.6.10-atlas9"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.10-atlas10") && appJs.includes("2.6.10-atlas10"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");
@@ -1107,4 +1107,83 @@ test("Starfield observatory cartography & Full Graph constellation redesign: uni
   assert.ok(atlasJs.includes("colPadX = c.isGraphLabel ? 10 : 5") && src3d.includes("seenTxt") && src3d.includes("padX = isG ? 10 : 6"), "2D/3D 图谱均应具备同名去重与宽松防叠碰撞留白");
   assert.ok(fs.statSync(ATLAS_3D_PATH).size < 46080, `atlas-3d.js 必须严格小于 45 KiB，实测 ${fs.statSync(ATLAS_3D_PATH).size} B`);
   assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss) && !atlasCss.includes("backdrop-filter:"), "atlas.css 仍须保持零硬编码 hex 与零 backdrop-filter");
+});
+
+test("Porcelain-Ivory & Mineral-Ink Light Mode redesign: luminous palette, editorial graph hierarchy, clean IDs, and zero top-cluster clipping", async () => {
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  const src3d = fs.readFileSync(ATLAS_3D_PATH, "utf8");
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  const mod3d = await import(pathToFileURL(ATLAS_3D_PATH).href);
+  const api3d = mod3d.default || mod3d;
+
+  // 1. Clean pearl-porcelain Light stage & soft porcelain 3D chips (0 #hex, 0 backdrop-filter)
+  assert.ok(atlasCss.includes("--atlas-stage-solid: rgb(250, 252, 255)"), "浅色舞台底色应为通透珠光白瓷而非灰黄泥底");
+  assert.ok(atlasCss.includes("rgb(238, 243, 248)"), "浅色舞台四角晕染应采用清透青白瓷冷调过渡");
+  assert.ok(atlasCss.includes("background: rgba(255, 255, 255, 0.93)"), "3D 浅色悬浮标签应为通透瓷白高雅胶囊");
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss) && !atlasCss.includes("backdrop-filter:"), "atlas.css 必须保持零硬编码 hex 与零 backdrop-filter");
+
+  // 2. Curated Mineral-Ink Light cluster palette (Cluster #0 = Celestial Lapis 石青, NEVER muddy coffee brown!) & Dark untouched
+  const lightTok = atlasView.readThemeTokens(null, "light");
+  const darkTok = atlasView.readThemeTokens(null, "dark");
+  assert.ok(lightTok.surface[0] >= 248 && lightTok.surface[2] >= 250, `浅色画布中心应为明净瓷白，实测 ${lightTok.surface}`);
+  const cl0Light = lightTok.clusterPalette[0];
+  assert.ok(cl0Light[2] > cl0Light[0] + 65, `浅色星团 #0 应为石青靛蓝而非泥土棕，实测 ${cl0Light}`);
+  const cl3Light = lightTok.clusterPalette[3];
+  assert.ok(cl3Light[0] > 185 && cl3Light[1] > 125, `浅色琥珀星团应保持清透明亮，实测 ${cl3Light}`);
+  // Dark Obsidian Cluster #0 stays unchanged Celestial Gold
+  assert.ok(darkTok.clusterPalette[0][0] > 220 && darkTok.clusterPalette[0][1] > 190, "深色曜石星海调色板必须保持不变");
+
+  // 3. Light-mode graph hierarchy: Mineral-amber Person heroes vs Airy Wisteria Topic beads vs Celadon Memory dust
+  assert.ok(lightTok.nodeColors.person[0] > 190 && lightTok.nodeColors.person[1] > 120, "浅色图谱人物应为明亮矿物琥珀英雄星");
+  assert.ok(lightTok.nodeColors.topic[2] > lightTok.nodeColors.topic[0] && lightTok.nodeColors.topic[2] > lightTok.nodeColors.topic[1], "浅色图谱主题应为轻盈丁香淡紫卫星珠而非刺眼洋红圆点");
+  assert.ok(lightTok.nodeColors.memory[2] > lightTok.nodeColors.memory[0] + 40, "浅色完整关系网记忆尘应为柔清青瓷蓝墨雾");
+  assert.ok(lightTok.nodeColors.bot[2] > lightTok.nodeColors.bot[0] + 80, "浅色助手星核应为宝石青花蓝徽章");
+  assert.ok(atlasJs.includes("rgba(255,255,255,0.90)") && atlasJs.includes("rgba(74,96,134,0.18)"), "2D 浅色星团肩标应具备通透白瓷光晕胶囊与冷灰蓝细边");
+  assert.ok(src3d.includes("isL && tp === \"topic\" ? 0.64") && src3d.includes("isL ? 3.2 + ld * 0.48"), "3D 浅色图谱主题节点应缩小且通透以凸显人物英雄层级");
+
+  // 4. Raw parenthesized numeric ID stripping in BOTH 2D & 3D display labels (synthetic IDs only!)
+  for (const cleanFn of [atlasView.cleanDisplayLabel, api3d.cleanDisplayLabel]) {
+    assert.equal(cleanFn("星澜若 (123456789)"), "星澜若");
+    assert.equal(cleanFn("慕青岚（9876543…）"), "慕青岚");
+    assert.equal(cleanFn("[2026-06-15] 陆知遥 (202601234)"), "陆知遥");
+    assert.equal(cleanFn("交响乐 (第三乐章)"), "交响乐 (第三乐章)");
+  }
+
+  // 5. Top-edge small satellite cluster MUST NEVER clip under top search bar (even when only 1% of stars!)
+  const w = 1440, h = 820;
+  const xs = [], ys = [];
+  for (let i = 0; i < 1980; i += 1) {
+    xs.push(((i * 37) % 200) / 100 - 1.0);
+    ys.push(((i * 53) % 140) / 100 - 0.55);
+  }
+  // Inject a 20-star (1%) satellite cluster near the very top edge (y = -1.14) and bottom edge (y = +1.06)
+  for (let i = 0; i < 20; i += 1) {
+    xs.push(-0.08 + (i % 5) * 0.04);
+    ys.push(-1.14 + Math.floor(i / 5) * 0.02);
+  }
+  xs.push(0.12);
+  ys.push(1.06);
+  const fit = atlasView.computeSafeFitCamera(xs, ys, w, h, "vector");
+  const baseScale = Math.min(w, h) * 0.40 * fit.zoom;
+  let minSy = Infinity, maxSy = -Infinity, minSx = Infinity, maxSx = -Infinity;
+  for (let i = 0; i < xs.length; i += 1) {
+    const sx = w * 0.5 + (xs[i] - fit.x) * baseScale;
+    const sy = h * 0.5 + (ys[i] - fit.y) * baseScale;
+    if (sx < minSx) minSx = sx;
+    if (sx > maxSx) maxSx = sx;
+    if (sy < minSy) minSy = sy;
+    if (sy > maxSy) maxSy = sy;
+  }
+  assert.ok(minSy >= 78, `顶部小星团绝不得被顶栏搜索框裁切（要求 >=78px），实测 minSy=${minSy.toFixed(1)}`);
+  assert.ok(maxSy <= h - 64, `底部星点绝不得撞底栏（要求 <=${h - 64}px），实测 maxSy=${maxSy.toFixed(1)}`);
+  assert.ok(minSx >= 28 && maxSx <= w - 28, `左右星点应保持 >=28px 安全留白，实测 [${minSx.toFixed(1)}, ${maxSx.toFixed(1)}]`);
+
+  // Top cluster's outer-shoulder label drops cleanly below search bar instead of colliding upward
+  const topAnchor = atlasView.computeClusterShoulderAnchor(
+    { id: 4, cx: 0.0, cy: -1.14, radius: 0.14 },
+    w,
+    h,
+    (x, y, ww, hh) => [ww * 0.5 + (x - fit.x) * baseScale, hh * 0.5 + (y - fit.y) * baseScale, baseScale]
+  );
+  assert.ok(topAnchor.sy >= 82 && topAnchor.sy <= h - 70, `顶部星团肩标必须避让顶/底栏，实测 sy=${topAnchor.sy.toFixed(1)}`);
 });

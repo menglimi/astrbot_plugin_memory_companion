@@ -56,31 +56,31 @@
   display: none !important;
 }
 
-/* 宣纸浅幕 (Rice-Paper Mineral Ink Stage — 无论外层处于深色或浅色主题均呈通透宣纸底色 + 高对比墨字) */
+/* 青花宣纸 · 矿物水墨天文星图 (Porcelain-Ivory & Mineral-Ink Celestial Cartography Stage) */
 .atlas-root[data-atlas-stage="light"],
 [data-theme="light"] .atlas-root[data-atlas-stage="light"],
 [data-theme="dark"] .atlas-root[data-atlas-stage="light"] {
-  --atlas-stage-solid: rgb(246, 245, 240);
+  --atlas-stage-solid: rgb(250, 252, 255);
   --atlas-stage-bg: radial-gradient(
-    ellipse at 50% 38%,
-    color-mix(in srgb, rgb(253, 252, 249) 95%, var(--accent) 5%) 0%,
-    color-mix(in srgb, rgb(244, 242, 237) 93%, var(--accent) 7%) 60%,
-    color-mix(in srgb, rgb(235, 233, 227) 94%, var(--accent) 6%) 100%
+    ellipse at 50% 40%,
+    color-mix(in srgb, rgb(252, 253, 255) 97%, var(--accent) 3%) 0%,
+    color-mix(in srgb, rgb(247, 250, 253) 96%, var(--accent) 4%) 58%,
+    color-mix(in srgb, rgb(238, 243, 248) 95%, var(--accent) 5%) 100%
   );
-  --atlas-glass: color-mix(in srgb, rgba(255, 255, 255, 0.92) 94%, var(--accent) 6%);
-  --atlas-glass-strong: color-mix(in srgb, rgba(255, 255, 255, 0.97) 96%, var(--accent) 4%);
-  --atlas-glass-soft: color-mix(in srgb, rgba(242, 244, 247, 0.90) 95%, var(--accent) 5%);
-  --atlas-ink: rgb(22, 31, 40);
-  --atlas-ink-2: rgb(66, 82, 96);
-  --atlas-ink-3: rgb(110, 126, 140);
-  --atlas-rim: color-mix(in srgb, rgba(24, 34, 46, 0.16) 82%, var(--accent) 18%);
-  --atlas-rim-accent: color-mix(in srgb, var(--accent) 54%, rgba(24, 34, 46, 0.20));
-  --atlas-glow: color-mix(in srgb, var(--accent) 22%, transparent);
-  --atlas-active-bg: color-mix(in srgb, var(--accent) 18%, rgb(255, 255, 255));
-  --atlas-hover-bg: color-mix(in srgb, var(--accent) 9%, rgb(244, 246, 248));
-  --atlas-divider: rgba(24, 34, 46, 0.11);
-  --atlas-shadow: 0 8px 24px rgba(15, 23, 35, 0.10), 0 1px 0 rgba(255, 255, 255, 0.78) inset;
-  --atlas-shadow-lg: 0 18px 44px rgba(15, 23, 35, 0.18), 0 1px 0 rgba(255, 255, 255, 0.88) inset;
+  --atlas-glass: color-mix(in srgb, rgba(255, 255, 255, 0.96) 97%, var(--accent) 3%);
+  --atlas-glass-strong: color-mix(in srgb, rgba(255, 255, 255, 0.98) 98%, var(--accent) 2%);
+  --atlas-glass-soft: color-mix(in srgb, rgba(244, 247, 252, 0.94) 96%, var(--accent) 4%);
+  --atlas-ink: rgb(22, 33, 50);
+  --atlas-ink-2: rgb(68, 84, 108);
+  --atlas-ink-3: rgb(116, 132, 156);
+  --atlas-rim: color-mix(in srgb, rgba(52, 74, 108, 0.14) 84%, var(--accent) 16%);
+  --atlas-rim-accent: color-mix(in srgb, var(--accent) 48%, rgba(42, 68, 108, 0.18));
+  --atlas-glow: color-mix(in srgb, var(--accent) 18%, transparent);
+  --atlas-active-bg: color-mix(in srgb, var(--accent) 14%, rgb(255, 255, 255));
+  --atlas-hover-bg: color-mix(in srgb, var(--accent) 7%, rgb(245, 248, 253));
+  --atlas-divider: rgba(46, 68, 104, 0.10);
+  --atlas-shadow: 0 6px 20px rgba(24, 42, 72, 0.07), 0 1px 2px rgba(24, 42, 72, 0.04), 0 1px 0 rgba(255, 255, 255, 0.94) inset;
+  --atlas-shadow-lg: 0 16px 38px rgba(24, 42, 72, 0.12), 0 2px 6px rgba(24, 42, 72, 0.05), 0 1px 0 rgba(255, 255, 255, 0.96) inset;
 }
 
 /* 外层主题同步：浅色主界面下外框更柔润，且深空/浅幕背景由舞台自身锁定 */
@@ -188,20 +188,25 @@ body:has(.atlas-root) .toast,
 }
 
 .atlas-root[data-atlas-stage="light"] .atlas-label-chip {
-  color: var(--atlas-ink);
-  background: color-mix(in srgb, var(--atlas-stage-solid) 94%, transparent);
-  border-color: var(--atlas-rim);
+  color: rgb(26, 38, 56);
+  background: rgba(255, 255, 255, 0.93);
+  border-color: rgba(68, 90, 126, 0.16);
+  box-shadow: 0 2px 10px rgba(24, 42, 72, 0.08), 0 1px 2px rgba(24, 42, 72, 0.04);
+  letter-spacing: 0.015em;
 }
 
 .atlas-root[data-atlas-stage="light"] .atlas-label-chip.is-cluster {
-  color: color-mix(in srgb, var(--accent) 68%, var(--atlas-ink));
-  border-color: var(--atlas-rim-accent);
+  color: color-mix(in srgb, var(--accent) 44%, rgb(24, 38, 60));
+  background: rgba(255, 255, 255, 0.94);
+  border-color: color-mix(in srgb, var(--accent) 28%, rgba(68, 90, 126, 0.18));
+  box-shadow: 0 3px 12px rgba(24, 42, 72, 0.09), 0 1px 2px rgba(24, 42, 72, 0.04);
 }
 
 .atlas-root[data-atlas-stage="light"] .atlas-label-chip.is-focus {
-  color: var(--atlas-ink);
-  background: var(--atlas-glass-strong);
-  border-color: var(--atlas-rim-accent);
+  color: rgb(20, 32, 50);
+  background: rgba(255, 255, 255, 0.98);
+  border-color: color-mix(in srgb, var(--accent) 46%, rgba(68, 90, 126, 0.22));
+  box-shadow: 0 4px 14px rgba(24, 42, 72, 0.12), 0 1px 2px rgba(24, 42, 72, 0.05);
 }
 
 /* ---------- 顶部单行极简磨砂浮窗栏（严格四边 14px 光学对齐框） ---------- */
@@ -1988,7 +1993,7 @@ body:has(.atlas-root) .toast,
 }
 
 .atlas-root[data-atlas-stage="light"] .atlas-overlay-state {
-  background: rgba(246, 245, 240, 0.64);
+  background: rgba(248, 250, 254, 0.72);
 }
 
 .atlas-state-card {
@@ -2127,22 +2132,22 @@ body:has(.atlas-root) .toast,
 }
 
 .drawer.is-atlas-inspector[data-atlas-stage="light"] {
-  --ins-bg: rgb(249, 247, 242);
-  --ins-card: rgb(242, 239, 231);
-  --ins-card-soft: rgba(235, 231, 222, 0.76);
-  --ins-card-hover: rgba(226, 221, 210, 0.86);
-  --ins-border: rgba(24, 34, 46, 0.12);
-  --ins-border-accent: color-mix(in srgb, var(--accent) 44%, rgba(24, 34, 46, 0.16));
-  --ins-ink: rgb(22, 31, 40);
-  --ins-ink-2: rgba(38, 52, 66, 0.82);
-  --ins-ink-3: rgba(84, 98, 114, 0.82);
-  --ins-gold: color-mix(in srgb, var(--c-gold) 74%, rgb(22, 31, 40));
-  --ins-track: rgba(24, 34, 46, 0.13);
-  --ins-input-bg: rgb(255, 254, 250);
+  --ins-bg: rgb(252, 253, 255);
+  --ins-card: rgb(245, 248, 252);
+  --ins-card-soft: rgba(238, 243, 250, 0.78);
+  --ins-card-hover: rgba(229, 236, 246, 0.88);
+  --ins-border: rgba(46, 68, 104, 0.11);
+  --ins-border-accent: color-mix(in srgb, var(--accent) 42%, rgba(46, 68, 104, 0.16));
+  --ins-ink: rgb(22, 33, 50);
+  --ins-ink-2: rgba(46, 64, 88, 0.84);
+  --ins-ink-3: rgba(94, 112, 136, 0.84);
+  --ins-gold: color-mix(in srgb, rgb(208, 138, 34) 84%, rgb(22, 33, 50));
+  --ins-track: rgba(46, 68, 104, 0.12);
+  --ins-input-bg: rgb(255, 255, 255);
   background: var(--ins-bg);
   color: var(--ins-ink);
   border-left: 1px solid var(--ins-border);
-  box-shadow: -12px 0 36px rgba(18, 28, 40, 0.14);
+  box-shadow: -12px 0 36px rgba(24, 42, 72, 0.10);
 }
 
 .drawer.is-atlas-inspector .drawer-head {
