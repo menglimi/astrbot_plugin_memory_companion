@@ -14,6 +14,7 @@ except ImportError:
 
 ROOT = bootstrap_package()
 
+from astrbot_plugin_memory_companion.companion_page_bridge import CompanionPageBridge
 from astrbot_plugin_memory_companion.core.bridge import MemoryCompanionBridge
 from astrbot_plugin_memory_companion.core.coordination_status import build_coordination_status, project_p6_status, project_runtime_health
 from astrbot_plugin_memory_companion.core.p6_four_package_manifest import (
@@ -55,6 +56,17 @@ def _p6_raw(**changes):
 
 
 class OpsParityP6RelationshipTests(unittest.TestCase):
+    def test_role_state_status_requires_a_companion_v2_capability(self):
+        def provider(product_id, domains):
+            return types.SimpleNamespace(capabilities=lambda: {
+                "product_id": product_id, "implemented_domains": domains,
+            })
+
+        self.assertTrue(CompanionPageBridge._role_state_managed(provider("private_companion.v2", ["life_journal"])))
+        self.assertFalse(CompanionPageBridge._role_state_managed(provider("private_companion.v2", [])))
+        self.assertFalse(CompanionPageBridge._role_state_managed(provider("private_companion.v1", ["life_journal"])))
+        self.assertFalse(CompanionPageBridge._role_state_managed(types.SimpleNamespace()))
+
     class _HashCollisionKey:
         def __init__(self, field: str) -> None:
             self._field = field

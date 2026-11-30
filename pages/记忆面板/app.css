@@ -1298,28 +1298,132 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
 .acl-node i { width: 6px; height: 6px; border-radius: 99px; flex: none; }
 
 .link-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: 8px minmax(72px, auto) minmax(0, 1fr);
   align-items: center;
-  gap: 10px;
+  column-gap: 10px;
   padding: 10px 12px;
   border-radius: var(--r-sm);
+  border: 1px solid var(--border);
   background: var(--surface-2);
   font-size: 12.5px;
+  line-height: 1.4;
+  transition: border-color 0.16s var(--ease), background-color 0.16s var(--ease);
 }
+.link-item:hover { border-color: var(--border-strong); }
 .link-item .link-dot {
-  width: 7px; height: 7px;
+  width: 8px;
+  height: 8px;
+  margin: 0;
   border-radius: 99px;
-  flex: none;
+  justify-self: center;
   background: var(--text-3);
 }
-.link-item.is-ok .link-dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.14); }
-.link-item.is-bad .link-dot { background: var(--danger); box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.14); }
-.link-item.is-warn .link-dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14); }
-/* 「没装」不是「坏了」：描边点 + 轻微降透明度，不跟红色抢。 */
-.link-item.is-off { opacity: 0.75; }
-.link-item.is-off .link-dot { background: transparent; box-shadow: inset 0 0 0 2px var(--text-3); }
-.link-item b { font-weight: 560; }
-.link-item span { color: var(--text-3); font-size: 11.5px; margin-left: auto; flex: none; }
+.link-item.is-ok .link-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent);
+}
+.link-item.is-bad .link-dot {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.link-item.is-warn .link-dot {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+/* 描边圆点表示未启用或由角色状态接管。 */
+.link-item.is-off .link-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--text-3);
+}
+.link-item .link-label,
+.link-item b {
+  font-weight: 560;
+  color: var(--text);
+  white-space: nowrap;
+  margin: 0;
+}
+.link-item .link-value,
+.link-item > span:not(.link-dot):not(.link-label) {
+  color: var(--text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  justify-self: end;
+  text-align: right;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+@media (max-width: 520px) {
+  .link-item {
+    grid-template-columns: 8px minmax(0, 1fr);
+    row-gap: 3px;
+  }
+  .link-item .link-value,
+  .link-item > span:not(.link-dot):not(.link-label) {
+    grid-column: 2;
+    justify-self: start;
+    text-align: left;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .link-item { transition: none; }
+}
+
+.p6-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  gap: 10px;
+}
+.p6-kpi-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.p6-kpi-label {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.p6-kpi-value {
+  font-size: 20px;
+  font-weight: 620;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.p6-raw-details {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.p6-raw-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--text-2);
+  user-select: none;
+}
+.p6-raw-pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 260px;
+  overflow: auto;
+}
 
 /* ============================================================
    视图：设置 / 配置
@@ -2208,7 +2312,7 @@ html:not([data-ui-mode="cinema"]) .card { padding: 12px 14px; }
 html:not([data-ui-mode="cinema"]) .card-head { margin-bottom: 9px; gap: 10px; }
 html:not([data-ui-mode="cinema"]) .row-list { gap: 6px; }
 html:not([data-ui-mode="cinema"]) .row { padding: 7px 11px; gap: 10px; }
-html:not([data-ui-mode="cinema"]) .link-item { padding: 8px 10px; gap: 9px; }
+html:not([data-ui-mode="cinema"]) .link-item { padding: 8px 10px; column-gap: 9px; }
 html:not([data-ui-mode="cinema"]) .kpi-row { gap: 9px; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
 html:not([data-ui-mode="cinema"]) .kpi { padding: 10px 12px 11px; }
 html:not([data-ui-mode="cinema"]) .badge { height: 18px; padding: 0 7px; }

@@ -476,6 +476,7 @@ function companionStatus(capsPayload, personalPayload) {
     pluginName: compact(personal.plugin_name) || (installed ? compact(caps.companion_plugin_name) : ""),
     dailyPlanEnabled: installed && linked && personal.daily_plan_enabled === true,
     detailEnabled: installed && linked && personal.detail_enabled === true,
+    roleStateManaged: installed && linked && personal.role_state_managed === true,
     reason: !installed
       ? "未安装陪伴插件 astrbot_plugin_private_companion"
       : compact(personal.reason) || bridgeReasonText(personal.bridge_reason) || (linked ? "" : "陪伴插件已安装，桥接尚未就绪"),
@@ -1653,7 +1654,13 @@ defineView("overview", {
       !personalStatus.installed
         ? "装上陪伴插件后可用"
         : personalStatus.available
-          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") + " · " + (personalStatus.detailEnabled ? "细化已启用" : "细化未启用")
+          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") +
+            " · " +
+            (personalStatus.detailEnabled
+              ? "细化已启用"
+              : personalStatus.roleStateManaged
+                ? "V2 角色状态接管"
+                : "细化未启用")
           : personalStatus.reason || "不可用",
     ]);
     const injectionLogCount = Number(stats.injection_logs) || 0;
@@ -1801,7 +1808,7 @@ defineView("overview", {
             "联动状态",
             "陪伴插件与外部接口",
             '<div class="row-list" style="gap:6px">' +
-              bridges.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+              bridges.map((item) => renderLinkItem(item[0], item[1], item[2])).join("") +
               "</div>" + linkageNote
           ) +
         "</div>" +
@@ -2967,7 +2974,7 @@ defineView("synergy", {
         card("表达权威", "谁决定怎么说话", authority) +
         '<div style="display:grid;gap:16px">' +
           card("记忆触动趋势", trends.length + " 个窗口", '<div class="row-list">' + trendRows + "</div>") +
-          card("联动状态", "", '<div class="row-list"><div class="link-item ' + links[0] + '"><span class="link-dot"></span><b>' + esc(links[1]) + "</b><span>" + esc(links[2]) + "</span></div></div>") +
+          card("联动状态", "", '<div class="row-list">' + renderLinkItem(links[0], links[1], links[2]) + "</div>") +
         "</div>" +
       "</div>" +
       '<div class="kpi-row">' + crossCards + "</div>" +
@@ -2976,6 +2983,54 @@ defineView("synergy", {
     );
   },
 });
+
+function renderLinkItem(tone, label, value) {
+  const safeTone = compact(tone) || "is-off";
+  const text = compact(value) || "-";
+  return (
+    '<div class="link-item ' + esc(safeTone) + '">' +
+    '<span class="link-dot" aria-hidden="true"></span>' +
+    '<span class="link-label">' + esc(label) + "</span>" +
+    '<span class="link-value" title="' + esc(text) + '">' + esc(text) + "</span>" +
+    "</div>"
+  );
+}
+
+function renderP6StatusCard(p6) {
+  if (!p6 || typeof p6 !== "object") return "";
+  const counts = p6.counts && typeof p6.counts === "object" ? p6.counts : {};
+  const health = compact(p6.health);
+  const healthTone = health === "ready" ? "ok" : health === "degraded" ? "warn" : "";
+  const tiles = [
+    ["统一档案", counts.profiles],
+    ["身份映射", counts.identity_links],
+    ["审计事件", counts.audit_events],
+    ["运维记录", counts.operations],
+  ];
+  const kpiGrid =
+    '<div class="p6-kpi-grid">' +
+    tiles
+      .map(
+        (tile) =>
+          '<div class="p6-kpi-tile">' +
+          '<span class="p6-kpi-label">' + esc(tile[0]) + "</span>" +
+          '<span class="p6-kpi-value">' + esc(health === "ready" ? fmtInt(tile[1]) : "—") + "</span>" +
+          "</div>"
+      )
+      .join("") +
+    "</div>";
+  const rawDetails =
+    '<details class="p6-raw-details">' +
+    "<summary>查看原始契约 JSON</summary>" +
+    '<pre class="p6-raw-pre">' + esc(jsonPreview(p6)) + "</pre>" +
+    "</details>";
+  return card(
+    "P6 只读状态",
+    health === "ready" ? "陪伴插件提供的状态" : "暂无法核实陪伴插件状态",
+    kpiGrid + rawDetails,
+    badge("状态：" + healthText(health), healthTone)
+  );
+}
 
 /* ============================================================
    视图：陪伴插件联动
@@ -3018,13 +3073,29 @@ defineView("companion", {
       installed ? (status.dailyPlanEnabled ? "已启用" : "未启用") : "不可用",
     ]);
     items.push([
-      offOr(status.detailEnabled, true),
+      !status.available ? "is-off" : status.detailEnabled ? "is-ok" : status.roleStateManaged ? "is-off" : "is-warn",
       "细化增强",
-      installed ? (status.detailEnabled ? "已启用" : "未启用") : "不可用",
+      !status.available
+        ? "不可用"
+        : status.detailEnabled
+          ? "已启用"
+          : status.roleStateManaged
+            ? "V2 已由角色状态统一接管"
+            : "未启用",
     ]);
     if (installed && data.personal && data.personal.available) {
-      items.push(["is-ok", "可选日期", (data.personal.dates || []).length + " 天有记录"]);
-      items.push(["is-ok", "相册", ((data.personal.snapshot || {}).album || []).length + " 张"]);
+      const dateCount = (data.personal.dates || []).length;
+      const albumCount = ((data.personal.snapshot || {}).album || []).length;
+      items.push([
+        dateCount > 0 ? "is-ok" : "is-off",
+        "可选日期",
+        dateCount > 0 ? fmtInt(dateCount) + " 天有记录" : "暂无记录",
+      ]);
+      items.push([
+        albumCount > 0 ? "is-ok" : "is-off",
+        "相册",
+        albumCount > 0 ? fmtInt(albumCount) + " 张" : "0 张（当前日期暂无导出）",
+      ]);
     }
 
     const bridgeReason = compact(bridge.reason_code);
@@ -3039,7 +3110,7 @@ defineView("companion", {
           "联动状态",
           !installed ? "未安装陪伴插件" : status.available ? "已连接" : "已安装但未连通",
           '<div class="row-list" style="gap:6px">' +
-            items.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+            items.map((item) => renderLinkItem(item[0], item[1], item[2])).join("") +
             "</div>" +
             (bridgeReason && installed
               ? '<p class="section-note"' + (REASON_TEXT[bridgeReason] ? ' title="' + esc(bridgeReason) + '"' : "") + ">"
@@ -3061,13 +3132,11 @@ defineView("companion", {
               ? "<dt>表达权威</dt><dd>private_companion</dd>"
               : "<dt>表达权威</dt><dd>无（未安装陪伴插件）</dd>") +
             "<dt>记忆角色</dt><dd>召回可见性与提及上限</dd>" +
-            (p6 ? "<dt>P6 状态</dt><dd>" + esc(compact(p6.health) || compact(p6.state) || "-") + "</dd>" : "") +
+            (p6 ? "<dt>P6 状态</dt><dd>" + esc(healthText(compact(p6.health) || compact(p6.state))) + "</dd>" : "") +
             "</dl>"
         ) +
       "</div>" +
-      (p6
-        ? card("P6 只读状态", "由陪伴插件产出", '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(p6)) + "</pre>")
-        : "") +
+      renderP6StatusCard(p6) +
       "</div>"
     );
   },
