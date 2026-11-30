@@ -463,6 +463,57 @@ def get_active_embedding_fingerprint_sync(store: Any) -> EmbeddingFingerprint | 
     return EmbeddingFingerprint.from_json(row["value"] if isinstance(row, sqlite3.Row) else row[0])
 
 
+def inspect_active_embedding_state_sync(
+    store: Any,
+) -> tuple[EmbeddingFingerprint | None, int, tuple[str, ...], tuple[int, ...]]:
+    """Inspect persisted active fingerprint alongside live ``memory_embeddings`` rows.
+
+    Used by live write paths (``_embed_memory_record``) so upgraded legacy DBs
+    that hold existing vectors without a stored ``active_embedding_fingerprint``
+    still detect ``legacy_provider_changed`` / ``legacy_dimension_changed``
+    before mutating ``memory_embeddings``.
+    """
+    with store._read_conn_sync() as conn:
+        try:
+            fp_row = conn.execute(
+                "SELECT value FROM schema_metadata WHERE key = ?",
+                (ACTIVE_FINGERPRINT_METADATA_KEY,),
+            ).fetchone()
+        except sqlite3.Error:
+            fp_row = None
+        try:
+            active_rows = conn.execute(
+                "SELECT provider_id, dimension, COUNT(*) AS cnt "
+                "FROM memory_embeddings GROUP BY provider_id, dimension"
+            ).fetchall()
+        except sqlite3.Error:
+            active_rows = []
+    stored_fp = (
+        EmbeddingFingerprint.from_json(
+            fp_row["value"] if isinstance(fp_row, sqlite3.Row) else fp_row[0]
+        )
+        if fp_row is not None
+        else None
+    )
+    active_total = 0
+    observed_providers: set[str] = set()
+    observed_dims: set[int] = set()
+    for row in active_rows:
+        active_total += int(row["cnt"] or 0)
+        pid = clean_text(row["provider_id"], 160)
+        if pid:
+            observed_providers.add(pid)
+        dim = int(row["dimension"] or 0)
+        if dim > 0:
+            observed_dims.add(dim)
+    return (
+        stored_fp,
+        active_total,
+        tuple(sorted(observed_providers)),
+        tuple(sorted(observed_dims)),
+    )
+
+
 def set_active_embedding_fingerprint_sync(
     store: Any,
     fingerprint: EmbeddingFingerprint,
@@ -509,7 +560,7 @@ def _pack_vector_for_store(store: Any, values: list[float]) -> bytes:
     return _pack_embedding_vector(values, precision=precision)
 
 
-def _clear_store_vector_caches(store: Any) -> None:
+def _clear_store_vector_caches(store: Any, service: Any = None) -> None:
     cancel_warmup = getattr(store, "_cancel_vector_warmup_tasks", None)
     if callable(cancel_warmup):
         try:
@@ -525,6 +576,14 @@ def _clear_store_vector_caches(store: Any) -> None:
                     cache.clear()
             if hasattr(store, "_vector_cache_sync_sig"):
                 store._vector_cache_sync_sig = None
+    if service is not None:
+        for attr in ("_query_vector_cache", "_retrieval_result_cache", "_injection_cache"):
+            cache = getattr(service, attr, None)
+            if hasattr(cache, "clear"):
+                try:
+                    cache.clear()
+                except Exception:
+                    pass
     try:
         from .vector_search import clear_shared_query_vector_cache
 
@@ -579,6 +638,14 @@ class ShadowEmbeddingRebuilder:
             return bool(cfg.bool("retrieval.embedding_index_pending", False))
         return False
 
+    def _eligible_memory_where_sql(self, alias: str, include_pending: bool) -> str:
+        """Canonical SQL eligibility predicate shared across scan, replay, and cutover."""
+        prefix = f"{alias}." if alias else ""
+        where = f"{prefix}lifecycle != 'archived' AND {self.store._recallable_memory_sql(alias)}"
+        if not include_pending:
+            where += f" AND {prefix}review_status != 'pending'"
+        return where
+
     async def _resolve_live_provider_and_fingerprint(self) -> tuple[Any, EmbeddingFingerprint | None]:
         resolver = getattr(self.service, "_resolve_embedding_provider", None)
         if not callable(resolver):
@@ -607,9 +674,7 @@ class ShadowEmbeddingRebuilder:
                 (generation,),
             ).fetchone()
             include_pending = self._include_pending()
-            where = f"m.lifecycle != 'archived' AND {self.store._recallable_memory_sql('m')}"
-            if not include_pending:
-                where += " AND m.review_status != 'pending'"
+            where = self._eligible_memory_where_sql("m", include_pending)
             eligible_row = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM memories m WHERE {where}"
             ).fetchone()
@@ -859,9 +924,7 @@ class ShadowEmbeddingRebuilder:
     ) -> int:
         now = utc_now()
         source_fp = get_active_embedding_fingerprint_sync(self.store)
-        where = f"m.lifecycle != 'archived' AND {self.store._recallable_memory_sql('m')}"
-        if not include_pending:
-            where += " AND m.review_status != 'pending'"
+        where = self._eligible_memory_where_sql("m", include_pending)
         with self.store._lock:
             with self.store._transaction_sync():
                 row = self.store._conn.execute(
@@ -989,10 +1052,15 @@ class ShadowEmbeddingRebuilder:
                     ),
                 }
 
-        bsize = clamp_batch_size(batch_size, int(state.get("batch_size") or DEFAULT_BATCH_SIZE))
+        raw_saved_batch_size = state.get("batch_size")
+        raw_saved_delay_ms = state.get("batch_delay_ms")
+        bsize = clamp_batch_size(
+            batch_size,
+            int(raw_saved_batch_size) if raw_saved_batch_size is not None else DEFAULT_BATCH_SIZE,
+        )
         bdelay = clamp_batch_delay_ms(
             batch_delay_ms,
-            int(state.get("batch_delay_ms") or DEFAULT_BATCH_DELAY_MS),
+            int(raw_saved_delay_ms) if raw_saved_delay_ms is not None else DEFAULT_BATCH_DELAY_MS,
         )
         await asyncio.to_thread(self._prepare_resume_sync, bsize, bdelay)
         self._pause_requested = False
@@ -1059,6 +1127,16 @@ class ShadowEmbeddingRebuilder:
                     """,
                     (now, now),
                 )
+
+    async def cancel_for_clear(self) -> None:
+        """Cancel and await any active worker before ``clear_all_memory_data`` runs."""
+        task = self._task
+        self._cancel_requested = True
+        self._signal_wake()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._task = None
 
     def shutdown(self) -> None:
         """Stop any running worker cleanly on service shutdown, keeping checkpoint resumable."""
@@ -1203,7 +1281,7 @@ class ShadowEmbeddingRebuilder:
                     )
 
                 next_status = "paused" if self._pause_requested else "running"
-                await asyncio.to_thread(
+                saved = await asyncio.to_thread(
                     self._save_checkpoint_sync,
                     generation=generation,
                     status=next_status,
@@ -1216,7 +1294,7 @@ class ShadowEmbeddingRebuilder:
                     dirty_replayed_count=dirty_replayed_count,
                     last_error=last_error,
                 )
-                if self._pause_requested:
+                if not saved or self._pause_requested:
                     return
                 if batch_delay_ms > 0:
                     await self._sleep_interruptible(batch_delay_ms)
@@ -1245,7 +1323,7 @@ class ShadowEmbeddingRebuilder:
             replay_batches_run = 0
 
             for _cutover_attempt in range(3):
-                await asyncio.to_thread(
+                saved = await asyncio.to_thread(
                     self._save_checkpoint_sync,
                     generation=generation,
                     status="replaying",
@@ -1258,6 +1336,8 @@ class ShadowEmbeddingRebuilder:
                     dirty_replayed_count=dirty_replayed_count,
                     last_error=last_error,
                 )
+                if not saved:
+                    return
 
                 while replay_batches_run < max_replay_batches:
                     if self._cancel_requested:
@@ -1298,12 +1378,12 @@ class ShadowEmbeddingRebuilder:
                         if self._pause_requested:
                             break
 
-                        record = await self.store.get_memory(memory_id)
-                        if (
-                            record is None
-                            or record.lifecycle == "archived"
-                            or (not include_pending and record.review_status == "pending")
-                        ):
+                        record = await asyncio.to_thread(
+                            self._fetch_eligible_memory_sync,
+                            memory_id,
+                            include_pending,
+                        )
+                        if record is None:
                             shadow_deletes.append(memory_id)
                             acked_dirty.append((memory_id, rev))
                             dirty_replayed_count += 1
@@ -1359,7 +1439,7 @@ class ShadowEmbeddingRebuilder:
                         shadow_deletes,
                         acked_dirty,
                     )
-                    await asyncio.to_thread(
+                    saved = await asyncio.to_thread(
                         self._save_checkpoint_sync,
                         generation=generation,
                         status="paused" if self._pause_requested else "replaying",
@@ -1372,7 +1452,7 @@ class ShadowEmbeddingRebuilder:
                         dirty_replayed_count=dirty_replayed_count,
                         last_error=last_error,
                     )
-                    if self._pause_requested:
+                    if not saved or self._pause_requested:
                         return
                     if batch_delay_ms > 0:
                         await self._sleep_interruptible(batch_delay_ms)
@@ -1408,12 +1488,13 @@ class ShadowEmbeddingRebuilder:
                     self._atomic_cutover_sync,
                     generation,
                     target_fp,
+                    include_pending=include_pending,
                     allow_retry=_cutover_attempt < 2,
                 )
                 if cutover_result == "retry_replay":
                     continue
                 if cutover_result == "swapped":
-                    _clear_store_vector_caches(self.store)
+                    _clear_store_vector_caches(self.store, self.service)
                     logger.info(
                         "[MemoryCompanion] 影子索引重建已原子切换生效: generation=%s provider=%s model=%s dim=%s succeeded=%s failed=%s dirty_replayed=%s",
                         generation,
@@ -1477,9 +1558,7 @@ class ShadowEmbeddingRebuilder:
         batch_size: int,
         include_pending: bool,
     ) -> list[MemoryRecord]:
-        where = f"m.id > ? AND m.lifecycle != 'archived' AND {self.store._recallable_memory_sql('m')}"
-        if not include_pending:
-            where += " AND m.review_status != 'pending'"
+        where = f"m.id > ? AND {self._eligible_memory_where_sql('m', include_pending)}"
         with self.store._read_conn_sync() as conn:
             rows = conn.execute(
                 f"""
@@ -1492,6 +1571,19 @@ class ShadowEmbeddingRebuilder:
                 (cursor_memory_id, max(1, int(batch_size))),
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
+
+    def _fetch_eligible_memory_sync(
+        self,
+        memory_id: str,
+        include_pending: bool,
+    ) -> MemoryRecord | None:
+        where = self._eligible_memory_where_sql("m", include_pending)
+        with self.store._read_conn_sync() as conn:
+            row = conn.execute(
+                f"SELECT m.* FROM memories m WHERE m.id = ? AND {where}",
+                (memory_id,),
+            ).fetchone()
+        return MemoryRecord.from_row(row) if row is not None else None
 
     def _fetch_shadow_hashes_sync(
         self,
@@ -1630,10 +1722,10 @@ class ShadowEmbeddingRebuilder:
         failed_count: int,
         dirty_replayed_count: int,
         last_error: str,
-    ) -> None:
+    ) -> bool:
         now = utc_now()
         with self.store._lock:
-            self.store._conn.execute(
+            cur = self.store._conn.execute(
                 """
                 UPDATE shadow_rebuild_state
                 SET status = ?,
@@ -1646,7 +1738,9 @@ class ShadowEmbeddingRebuilder:
                     dirty_replayed_count = ?,
                     last_error = ?,
                     updated_at = ?
-                WHERE singleton = 1 AND generation = ?
+                WHERE singleton = 1
+                  AND generation = ?
+                  AND status IN ('running', 'replaying')
                 """,
                 (
                     status,
@@ -1663,6 +1757,7 @@ class ShadowEmbeddingRebuilder:
                 ),
             )
             self.store._conn.commit()
+            return bool(cur.rowcount)
 
     def _abort_generation_sync(
         self,
@@ -1686,7 +1781,9 @@ class ShadowEmbeddingRebuilder:
                         last_error = ?,
                         updated_at = ?,
                         completed_at = ?
-                    WHERE singleton = 1 AND generation = ?
+                    WHERE singleton = 1
+                      AND generation = ?
+                      AND status IN ('running', 'replaying')
                     """,
                     (
                         clean_text(abort_reason, 200),
@@ -1702,10 +1799,12 @@ class ShadowEmbeddingRebuilder:
         generation: int,
         target_fp: EmbeddingFingerprint,
         *,
+        include_pending: bool = False,
         allow_retry: bool = True,
     ) -> str:
         """Atomically swap shadow generation into live ``memory_embeddings``."""
         now = utc_now()
+        eligible_where = self._eligible_memory_where_sql("m", include_pending)
         with self.store._lock:
             with self.store._transaction_sync():
                 row = self.store._conn.execute(
@@ -1725,15 +1824,15 @@ class ShadowEmbeddingRebuilder:
                     if pending_dirty is not None and int(pending_dirty["cnt"] or 0) > 0:
                         return "retry_replay"
 
-                # Remove any shadow rows whose backing memory was archived/deleted right before cutover.
+                # Remove any shadow rows whose backing memory is no longer eligible right before cutover.
                 self.store._conn.execute(
-                    """
+                    f"""
                     DELETE FROM memory_vectors_shadow
                     WHERE generation = ?
                       AND NOT EXISTS (
                           SELECT 1 FROM memories m
                           WHERE m.id = memory_vectors_shadow.memory_id
-                            AND m.lifecycle != 'archived'
+                            AND {eligible_where}
                       )
                     """,
                     (generation,),
@@ -1742,7 +1841,7 @@ class ShadowEmbeddingRebuilder:
                 # Atomic swap: clear old active index and promote the verified shadow generation.
                 self.store._conn.execute("DELETE FROM memory_embeddings")
                 self.store._conn.execute(
-                    """
+                    f"""
                     INSERT INTO memory_embeddings(
                         memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at
                     )
@@ -1752,7 +1851,7 @@ class ShadowEmbeddingRebuilder:
                     FROM memory_vectors_shadow s
                     JOIN memories m ON m.id = s.memory_id
                     WHERE s.generation = ?
-                      AND m.lifecycle != 'archived'
+                      AND {eligible_where}
                     """,
                     (generation,),
                 )

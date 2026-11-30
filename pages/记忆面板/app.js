@@ -3992,7 +3992,7 @@ function renderShadowEmbeddingCard(shadowRes, draftInputs) {
       '<div class="shadow-embed-banner is-mismatch">' +
         '<div class="shadow-banner-head">' +
           '<span class="shadow-pill is-warn">检测到断点检查点</span>' +
-          "<b>第 " + esc(fmtInt(generation)) + " 代构建因进程重启暂停</b>" +
+          "<b>第 " + esc(fmtInt(generation)) + " 版索引重建因进程重启暂停</b>" +
         "</div>" +
         "<p>已保存进度与已生成影子向量完好保留，点击「继续重建」即可从检查点续跑，无需从头消耗额度。</p>" +
       "</div>";
@@ -4001,7 +4001,7 @@ function renderShadowEmbeddingCard(shadowRes, draftInputs) {
       '<div class="shadow-embed-banner is-ok">' +
         '<div class="shadow-banner-head">' +
           '<span class="shadow-pill is-ok">指纹一致</span>' +
-          "<b>第 " + esc(fmtInt(generation)) + " 代影子索引已原子切换生效</b>" +
+          "<b>第 " + esc(fmtInt(generation)) + " 版影子索引已原子切换生效</b>" +
         "</div>" +
         "<p>" + esc(compact(st.mismatch_detail) || "活跃向量索引已与当前模型指纹完全同步。") + "</p>" +
       "</div>";
@@ -4042,12 +4042,17 @@ function renderShadowEmbeddingCard(shadowRes, draftInputs) {
       ? "is-warn"
       : "is-accent";
 
+  const genVersionLabel =
+    generation > 0 ? "索引版本 · 第 " + fmtInt(generation) + " 版" : "索引版本 · 初始版";
+  const genVersionTooltip =
+    "当前使用初始向量索引；每次完成影子重建并切换新模型后版本号 +1，切库失败则自动保持原版";
+
   const progressBox =
     '<div class="shadow-progress-box">' +
       '<div class="shadow-progress-head">' +
         '<div class="shadow-progress-title">' +
           '<span class="shadow-pill is-' + esc(meta.tone) + '">' + esc(meta.label) + "</span>" +
-          '<span class="shadow-gen-tag">世代 G' + esc(fmtInt(generation)) + "</span>" +
+          '<span class="shadow-gen-tag" title="' + esc(genVersionTooltip) + '">' + esc(genVersionLabel) + "</span>" +
         "</div>" +
         '<span class="shadow-progress-num">' +
           esc(fmtInt(st.processed_count || 0)) + " / " + esc(fmtInt(st.total_candidates || 0)) +

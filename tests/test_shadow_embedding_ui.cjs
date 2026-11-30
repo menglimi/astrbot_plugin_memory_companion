@@ -98,6 +98,9 @@ test("renderShadowEmbeddingCard highlights same-dim model mismatch and controls"
   });
 
   assert.match(html, /id="shadowEmbeddingCard"/);
+  assert.match(html, /索引版本 · 初始版/);
+  assert.match(html, /title="当前使用初始向量索引；每次完成影子重建并切换新模型后版本号 \+1，切库失败则自动保持原版"/);
+  assert.doesNotMatch(html, /世代 G/);
   assert.match(html, /模型指纹不一致/);
   assert.match(html, /同维度模型切换/);
   assert.match(html, /emb-1::model-a::4096/);
@@ -133,6 +136,8 @@ test("renderShadowEmbeddingCard renders running progress, interrupted resume, ab
     },
   });
   assert.match(runningHtml, /影子构建中/);
+  assert.match(runningHtml, /索引版本 · 第 3 版/);
+  assert.doesNotMatch(runningHtml, /世代 G/);
   assert.match(runningHtml, /aria-valuenow="45"/);
   assert.match(runningHtml, /3 待重放/);
   assert.match(runningHtml, /mem_045/);

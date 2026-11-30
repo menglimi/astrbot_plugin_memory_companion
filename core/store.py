@@ -5406,19 +5406,14 @@ class MemoryStore(SummaryBatchStore):
         deleted: dict[str, int] = {}
         with self._lock:
             with self._transaction_sync():
-                for table in tables:
-                    try:
-                        cur = self._conn.execute(f"DELETE FROM {table}")
-                    except sqlite3.Error:
-                        if table in {"memory_fts", "memory_vectors_shadow", "shadow_rebuild_dirty"}:
-                            continue
-                        raise
-                    deleted[table] = int(cur.rowcount or 0)
+                # Reset shadow rebuild state FIRST so trg_shadow_dirty_mem_delete does
+                # not re-populate shadow_rebuild_dirty while memories are being deleted.
                 try:
                     self._conn.execute(
                         """
                         UPDATE shadow_rebuild_state
-                        SET status = 'idle',
+                        SET generation = generation + 1,
+                            status = 'idle',
                             target_fingerprint_json = '',
                             source_fingerprint_json = '',
                             cursor_memory_id = '',
@@ -5440,6 +5435,14 @@ class MemoryStore(SummaryBatchStore):
                     )
                 except sqlite3.Error:
                     pass
+                for table in tables:
+                    try:
+                        cur = self._conn.execute(f"DELETE FROM {table}")
+                    except sqlite3.Error:
+                        if table in {"memory_fts", "memory_vectors_shadow", "shadow_rebuild_dirty"}:
+                            continue
+                        raise
+                    deleted[table] = int(cur.rowcount or 0)
             # The policy table was just emptied; the projection has to follow,
             # otherwise window switches would keep answering with deleted rows.
             self.clear_acl_projection_sync()

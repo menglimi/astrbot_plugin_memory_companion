@@ -881,6 +881,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.store.register_invalidation("injection", self._injection_cache.clear)
         self._person_card_cache: dict[tuple[str, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
+        self.store.register_invalidation("query_vector", self._query_vector_cache.clear)
+        self.store.register_invalidation("retrieval_result", self._retrieval_result_cache.clear)
         self._reconstruction_states: dict[str, dict[str, Any]] = {}
         self._query_generation = secrets.token_hex(8)
         self._reconstruction_lock = asyncio.Lock()
@@ -7216,25 +7218,40 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     build_embedding_fingerprint,
                     compare_embedding_fingerprints,
                     extract_provider_model_name,
-                    get_active_embedding_fingerprint_sync,
+                    inspect_active_embedding_state_sync,
                     set_active_embedding_fingerprint_sync,
                 )
                 model_name = extract_provider_model_name(provider)
                 live_fp = build_embedding_fingerprint(provider_id, model_name, len(vector))
-                stored_fp = await asyncio.to_thread(get_active_embedding_fingerprint_sync, self.store)
-                if stored_fp is not None:
-                    fp_cmp = compare_embedding_fingerprints(stored_fp, live_fp)
-                    if fp_cmp.get("mismatch"):
-                        warn_key = f"fp_mismatch:{stored_fp.normalized_key}->{live_fp.normalized_key}"
-                        if warn_key not in self._embedding_provider_warned:
-                            self._embedding_provider_warned.add(warn_key)
-                            logger.warning(
-                                "[MemoryCompanion] 检测到 Embedding 模型指纹不一致（%s），已跳过实时写入以免污染活跃向量；请在维护面板执行影子索引重建: stored=%s live=%s",
-                                fp_cmp.get("reason", "mismatch"),
-                                stored_fp.normalized_key,
-                                live_fp.normalized_key,
-                            )
-                        return False
+                (
+                    stored_fp,
+                    active_vector_count,
+                    observed_provider_ids,
+                    observed_dims,
+                ) = await asyncio.to_thread(inspect_active_embedding_state_sync, self.store)
+                fp_cmp = compare_embedding_fingerprints(
+                    stored_fp,
+                    live_fp,
+                    active_vector_count=active_vector_count,
+                    observed_provider_ids=observed_provider_ids,
+                    observed_dims=observed_dims,
+                )
+                if fp_cmp.get("mismatch"):
+                    stored_desc = (
+                        stored_fp.normalized_key
+                        if stored_fp is not None
+                        else f"legacy({','.join(observed_provider_ids)}|{','.join(str(d) for d in observed_dims)})"
+                    )
+                    warn_key = f"fp_mismatch:{stored_desc}->{live_fp.normalized_key}"
+                    if warn_key not in self._embedding_provider_warned:
+                        self._embedding_provider_warned.add(warn_key)
+                        logger.warning(
+                            "[MemoryCompanion] 检测到 Embedding 模型指纹不一致（%s），已跳过实时写入以免污染活跃向量；请在维护面板执行影子索引重建: stored=%s live=%s",
+                            fp_cmp.get("reason", "mismatch"),
+                            stored_desc,
+                            live_fp.normalized_key,
+                        )
+                    return False
                 current = await self.store.get_memory(record.id)
                 if current is None or self._memory_embedding_text_hash(current) != text_hash:
                     return False
@@ -12178,6 +12195,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         await self._relationship_phase_writer.flush_async()
         self._emotional_event_queue.clear()
         self._window_reset_boundaries.clear()
+        self._query_vector_cache.clear()
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
@@ -12219,6 +12237,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        rebuilder = self.__dict__.get("_shadow_embedding_rebuilder_instance")
+        if rebuilder is not None:
+            await rebuilder.cancel_for_clear()
         self._embedding_backfill_inflight.clear()
         self._embedding_memory_inflight.clear()
         self._embedding_backfill_last_run.clear()

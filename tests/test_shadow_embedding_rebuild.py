@@ -635,6 +635,287 @@ class ShadowEmbeddingRebuildTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 service.close()
 
+    async def test_legacy_db_without_stored_fingerprint_blocks_mismatched_live_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vec_a = [1.0, 0.0, 0.0, 0.0]
+            vec_b = [0.0, 1.0, 0.0, 0.0]
+            prov_b = _FakeEmbeddingProvider(
+                provider_id="prov-b",
+                model_name="new-model",
+                vector=vec_b,
+            )
+            store, service, _ctx = self._build_runtime(tmpdir, prov_b, configured_provider_id="prov-b")
+            try:
+                rec1 = _make_memory("m01", "旧版数据库已有向量的记忆")
+                rec2 = _make_memory("m02", "升级后新产生的记忆不应污染旧向量")
+                await store.insert_memory(rec1)
+                await store.insert_memory(rec2)
+                # Simulate legacy v2.6.10 DB: memory_embeddings populated by prov-a,
+                # with NO active_embedding_fingerprint row in schema_metadata.
+                await store.upsert_memory_embedding(
+                    memory_id="m01",
+                    provider_id="prov-a",
+                    text_hash=service._memory_embedding_text_hash(rec1),
+                    vector=vec_a,
+                )
+                self.assertIsNone(get_active_embedding_fingerprint_sync(store))
+
+                st_before = await service.shadow_embedding_status()
+                self.assertTrue(st_before["model_fingerprint_mismatch"])
+                self.assertEqual("legacy_provider_changed", st_before["mismatch_reason"])
+
+                wrote = await service._embed_memory_record(prov_b, "prov-b", rec2)
+                self.assertFalse(wrote)
+
+                rows = store._conn.execute(
+                    "SELECT memory_id, provider_id FROM memory_embeddings ORDER BY memory_id"
+                ).fetchall()
+                self.assertEqual([("m01", "prov-a")], [(r["memory_id"], r["provider_id"]) for r in rows])
+                self.assertIsNone(get_active_embedding_fingerprint_sync(store))
+
+                st_after = await service.shadow_embedding_status()
+                self.assertTrue(st_after["model_fingerprint_mismatch"])
+                self.assertEqual("legacy_provider_changed", st_after["mismatch_reason"])
+
+                # Same provider_id but legacy dimension mismatch (4D -> 8D) must also be blocked
+                prov_a_8d = _FakeEmbeddingProvider(
+                    provider_id="prov-a",
+                    model_name="model-8d",
+                    vector=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                )
+                wrote_dim = await service._embed_memory_record(prov_a_8d, "prov-a", rec2)
+                self.assertFalse(wrote_dim)
+                rows_after_dim = store._conn.execute(
+                    "SELECT memory_id, provider_id FROM memory_embeddings ORDER BY memory_id"
+                ).fetchall()
+                self.assertEqual(
+                    [("m01", "prov-a")],
+                    [(r["memory_id"], r["provider_id"]) for r in rows_after_dim],
+                )
+            finally:
+                service.close()
+
+    async def test_atomic_cutover_clears_service_query_vector_and_retrieval_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vec_a = [1.0, 0.0, 0.0, 0.0]
+            vec_b = [0.0, 1.0, 0.0, 0.0]
+            prov_a = _FakeEmbeddingProvider(
+                provider_id="emb-shared",
+                model_name="model-a",
+                vector=vec_a,
+            )
+            store, service, ctx = self._build_runtime(tmpdir, prov_a, configured_provider_id="emb-shared")
+            try:
+                rec1 = _make_memory("m01", "喜欢喝冰美式")
+                await store.insert_memory(rec1)
+                self.assertTrue(await service._embed_memory_record(prov_a, "emb-shared", rec1))
+
+                # Seed service-level query vector and retrieval caches with old model-a entries
+                service._query_vector_cache[("emb-shared", "favorite drink")] = (time.monotonic(), vec_a)
+                service._retrieval_result_cache["sess:1"] = {"cached": True}
+
+                ctx.provider = _FakeEmbeddingProvider(
+                    provider_id="emb-shared",
+                    model_name="model-b",
+                    vector=vec_b,
+                )
+                done = await service.control_shadow_embedding(
+                    "start",
+                    batch_size=4,
+                    batch_delay_ms=0,
+                    wait_for_completion=True,
+                )
+                self.assertEqual("completed", done["status"])
+                self.assertEqual({}, service._query_vector_cache)
+                self.assertEqual({}, service._retrieval_result_cache)
+            finally:
+                service.close()
+
+    async def test_clear_all_memory_data_mid_build_stops_worker_and_stays_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vec_b = [0.0, 1.0, 0.0, 0.0]
+            entered_second = asyncio.Event()
+            gate = asyncio.Event()
+
+            async def gated_embed(_text: str, call_num: int) -> None:
+                if call_num == 2:
+                    entered_second.set()
+                    await gate.wait()
+
+            prov_b = _FakeEmbeddingProvider(
+                provider_id="prov-clear",
+                model_name="model-clear",
+                vector=vec_b,
+                on_embed=gated_embed,
+            )
+            store, service, _ctx = self._build_runtime(tmpdir, prov_b)
+            try:
+                for idx in range(1, 6):
+                    await store.insert_memory(_make_memory(f"m0{idx}", f"清库并发测试记忆 {idx}"))
+
+                await service.control_shadow_embedding("start", batch_size=2, batch_delay_ms=0)
+                await asyncio.wait_for(entered_second.wait(), timeout=5.0)
+                gen_before_clear = store._conn.execute(
+                    "SELECT generation FROM shadow_rebuild_state WHERE singleton = 1"
+                ).fetchone()["generation"]
+
+                # Call clear_all_memory_data while shadow rebuild is actively blocked mid-build
+                await service.clear_all_memory_data()
+                gate.set()
+                await asyncio.sleep(0.05)
+
+                st = await service.shadow_embedding_status()
+                self.assertEqual("idle", st["status"])
+                self.assertFalse(st["worker_active"])
+                self.assertGreater(st["generation"], gen_before_clear)
+                self.assertIsNone(st["active_fingerprint"])
+                self.assertEqual(0, st["active_vector_count"])
+                self.assertEqual(0, st["shadow_vector_count"])
+                self.assertEqual(0, st["dirty_pending_count"])
+
+                # Stale checkpoint write from old generation must be rejected (returns False)
+                stale_ok = service.shadow_embedding_rebuilder._save_checkpoint_sync(
+                    generation=gen_before_clear,
+                    status="running",
+                    target_fp=build_embedding_fingerprint("prov-clear", "model-clear", 4),
+                    cursor_memory_id="m02",
+                    total_candidates=5,
+                    processed_count=2,
+                    succeeded_count=2,
+                    failed_count=0,
+                    dirty_replayed_count=0,
+                    last_error="",
+                )
+                self.assertFalse(stale_ok)
+                self.assertEqual(
+                    "idle",
+                    store._conn.execute(
+                        "SELECT status FROM shadow_rebuild_state WHERE singleton = 1"
+                    ).fetchone()["status"],
+                )
+            finally:
+                service.close()
+
+    async def test_dirty_replay_and_cutover_enforce_recallable_and_include_pending_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vec_b = [0.0, 1.0, 0.0, 0.0]
+            batch1_done = asyncio.Event()
+            release_batch2 = asyncio.Event()
+
+            async def on_embed(_text: str, call_num: int) -> None:
+                if call_num == 2:
+                    batch1_done.set()
+                if call_num == 3:
+                    await release_batch2.wait()
+
+            prov_b = _FakeEmbeddingProvider(
+                provider_id="prov-filter",
+                model_name="filter-v2",
+                vector=vec_b,
+                on_embed=on_embed,
+            )
+            store, service, _ctx = self._build_runtime(tmpdir, prov_b)
+            try:
+                for idx in range(1, 5):
+                    await store.insert_memory(_make_memory(f"m0{idx}", f"正常可召回记忆 {idx}"))
+
+                await service.control_shadow_embedding("start", batch_size=2, batch_delay_ms=0)
+                await asyncio.wait_for(batch1_done.wait(), timeout=5.0)
+                await asyncio.sleep(0.05)
+
+                # Mid-build: insert non-recallable bot_personal_bridge row, pending review row,
+                # valid new row, and demote already-indexed m01 to review_status='pending'.
+                bridge_rec = MemoryRecord(
+                    id="m00_bridge",
+                    memory_type="stable_fact",
+                    subject=EntityRef(kind="user", id="u1", name="用户A"),
+                    object=EntityRef(kind="bot", id="bot1", name="伙伴"),
+                    platform="qq",
+                    scope="private",
+                    session_id="private:u1",
+                    visibility="private_pair",
+                    lifecycle="stable_memory",
+                    owner_bot_id="bot1",
+                    content="Bot personal archive reference [2026-11-30]",
+                    source_plugin="bot_personal_bridge",
+                    review_status="approved",
+                )
+                pending_rec = MemoryRecord(
+                    id="m00_pending",
+                    memory_type="stable_fact",
+                    subject=EntityRef(kind="user", id="u1", name="用户A"),
+                    object=EntityRef(kind="bot", id="bot1", name="伙伴"),
+                    platform="qq",
+                    scope="private",
+                    session_id="private:u1",
+                    visibility="private_pair",
+                    lifecycle="stable_memory",
+                    owner_bot_id="bot1",
+                    content="待审核状态的记忆不应进入向量库",
+                    review_status="pending",
+                )
+                good_rec = _make_memory("m00_good", "构建期间合法新增记忆")
+                await store.insert_memory(bridge_rec)
+                await store.insert_memory(pending_rec)
+                await store.insert_memory(good_rec)
+                await store.update_memory_payload("m01", review_status="pending")
+
+                release_batch2.set()
+                task = service.shadow_embedding_rebuilder._task
+                self.assertIsNotNone(task)
+                await asyncio.wait_for(task, timeout=10.0)
+
+                done = await service.shadow_embedding_status()
+                self.assertEqual("completed", done["status"])
+                active_ids = [
+                    r["memory_id"]
+                    for r in store._conn.execute(
+                        "SELECT memory_id FROM memory_embeddings ORDER BY memory_id"
+                    ).fetchall()
+                ]
+                self.assertEqual(["m00_good", "m02", "m03", "m04"], active_ids)
+                self.assertNotIn("m00_bridge", active_ids)
+                self.assertNotIn("m00_pending", active_ids)
+                self.assertNotIn("m01", active_ids)
+            finally:
+                service.close()
+
+    async def test_resume_preserves_explicit_zero_batch_delay_ms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vec_b = [0.0, 1.0, 0.0, 0.0]
+            entered_second = asyncio.Event()
+            gate = asyncio.Event()
+
+            async def gated_embed(_text: str, call_num: int) -> None:
+                if call_num == 2:
+                    entered_second.set()
+                    await gate.wait()
+
+            prov_b = _FakeEmbeddingProvider(
+                provider_id="prov-zero-delay",
+                model_name="zero-delay-v2",
+                vector=vec_b,
+                on_embed=gated_embed,
+            )
+            store, service, _ctx = self._build_runtime(tmpdir, prov_b)
+            try:
+                for idx in range(1, 7):
+                    await store.insert_memory(_make_memory(f"m0{idx}", f"零间隔续建测试记忆 {idx}"))
+
+                await service.control_shadow_embedding("start", batch_size=2, batch_delay_ms=0)
+                await asyncio.wait_for(entered_second.wait(), timeout=5.0)
+                gate.set()
+                paused = await service.control_shadow_embedding("pause")
+                self.assertEqual("paused", paused["status"])
+                self.assertEqual(0, paused["batch_delay_ms"])
+
+                # Resume WITHOUT passing batch_delay_ms: 0 must NOT revert to DEFAULT_BATCH_DELAY_MS (250)
+                resumed = await service.control_shadow_embedding("resume", wait_for_completion=True)
+                self.assertEqual("completed", resumed["status"])
+                self.assertEqual(0, resumed["batch_delay_ms"])
+            finally:
+                service.close()
+
 
 if __name__ == "__main__":
     unittest.main()
