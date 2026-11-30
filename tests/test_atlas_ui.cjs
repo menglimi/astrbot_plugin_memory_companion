@@ -1187,3 +1187,231 @@ test("Porcelain-Ivory & Mineral-Ink Light Mode redesign: luminous palette, edito
   );
   assert.ok(topAnchor.sy >= 82 && topAnchor.sy <= h - 70, `顶部星团肩标必须避让顶/底栏，实测 sy=${topAnchor.sy.toFixed(1)}`);
 });
+
+test("3D WebGL2 volumetric nebula billboard pass, elevated 2D nebula glow, cluster title decoupling, and crisp toggle a11y", async () => {
+  const mod3d = await import(pathToFileURL(ATLAS_3D_PATH).href);
+  const api3d = mod3d.default || mod3d;
+  const src3d = fs.readFileSync(ATLAS_3D_PATH, "utf8");
+  const atlasJs = fs.readFileSync(ATLAS_JS_PATH, "utf8");
+  const atlasCss = fs.readFileSync(ATLAS_CSS_PATH, "utf8");
+  const html = atlasView.render();
+
+  // 1. GLSL 300 es nebula shaders & strict < 45 KiB size gate
+  assert.ok(fs.statSync(ATLAS_3D_PATH).size < 46080, `atlas-3d.js 必须严格小于 45 KiB (46080 B)，实测 ${fs.statSync(ATLAS_3D_PATH).size} B`);
+  assert.ok(api3d.NEBULA_VERT_SRC.startsWith("#version 300 es\n"), "3D 星云顶点着色器必须以 #version 300 es 起首");
+  assert.ok(api3d.NEBULA_FRAG_SRC.startsWith("#version 300 es\n"), "3D 星云片元着色器必须以 #version 300 es 起首");
+  assert.ok(api3d.NEBULA_VERT_SRC.includes("uProj") && api3d.NEBULA_VERT_SRC.includes("uView") && api3d.NEBULA_VERT_SRC.includes("uCamDist"), "3D 星云顶点着色器应使用相机视角公告板与视距淡出");
+  assert.ok(api3d.NEBULA_FRAG_SRC.includes("uIsLight") && api3d.NEBULA_FRAG_SRC.includes("uNebulaAlpha"), "3D 星云片元着色器应支持深/浅双舞台与平滑显隐统一变量");
+  for (const shSrc of [api3d.NEBULA_VERT_SRC, api3d.NEBULA_FRAG_SRC]) {
+    for (const m of shSrc.matchAll(/smoothstep\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,/g)) {
+      assert.ok(Number(m[1]) < Number(m[2]), `星云着色器 smoothstep 违反 GLSL ES 3.00 规范：${m[0]}`);
+    }
+  }
+
+  // 2. Live mock WebGL2 pass verification: draw order (TRIANGLES before LINES & POINTS), mask filtering, eco 1-puff, fade animation & zero idle GPU burn, dispose()
+  const stats = { createdBuf: 0, deletedBuf: 0, createdVao: 0, deletedVao: 0, createdProg: 0, deletedProg: 0 };
+  const draws = [];
+  const uniforms = {};
+  const blends = [];
+  const mockGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4, ARRAY_BUFFER: 5, STATIC_DRAW: 6,
+    FLOAT: 7, BLEND: 8, DEPTH_TEST: 9, LEQUAL: 10, SRC_ALPHA: 11, ONE_MINUS_SRC_ALPHA: 12, ONE: 13,
+    COLOR_BUFFER_BIT: 14, DEPTH_BUFFER_BIT: 15, POINTS: 0, LINES: 1, TRIANGLES: 4,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {}, getShaderParameter: () => true, deleteShader: () => {},
+    createProgram: () => { stats.createdProg += 1; return { id: stats.createdProg }; },
+    attachShader: () => {}, linkProgram: () => {}, getProgramParameter: () => true,
+    deleteProgram: () => { stats.deletedProg += 1; },
+    getUniformLocation: (prog, name) => ({ prog: prog.id, name }),
+    createVertexArray: () => { stats.createdVao += 1; return {}; },
+    bindVertexArray: () => {},
+    deleteVertexArray: () => { stats.deletedVao += 1; },
+    createBuffer: () => { stats.createdBuf += 1; return {}; },
+    bindBuffer: () => {}, bufferData: () => {},
+    deleteBuffer: () => { stats.deletedBuf += 1; },
+    enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, viewport: () => {},
+    clearColor: () => {}, clear: () => {}, enable: () => {}, depthFunc: () => {}, depthMask: () => {},
+    blendFunc: (s, d) => blends.push([s, d, s, d]),
+    blendFuncSeparate: (sr, dr, sa, da) => blends.push([sr, dr, sa, da]),
+    isContextLost: () => false, useProgram: () => {},
+    uniformMatrix4fv: () => {}, uniform3fv: () => {},
+    uniform1f: (loc, v) => { if (loc && loc.name) uniforms[loc.name] = v; },
+    drawArrays: (mode, first, count) => { draws.push({ mode, count }); },
+    getExtension: () => ({ loseContext: () => {} }),
+  };
+  const makeCanvas = () => ({
+    width: 0, height: 0,
+    getContext: (k) => (k === "webgl2" ? mockGl : null),
+    addEventListener: () => {}, removeEventListener: () => {},
+  });
+
+  const eng = mod3d.create({
+    canvas: makeCanvas(),
+    overlayLabels: { innerHTML: "" },
+    width: 1000, height: 640, dpr: 1,
+    reducedMotion: false, motionEnabled: false, showNebula: true, perfTier: "balanced",
+  });
+  const vecFixture = {
+    count: 4,
+    scope_dict: ["private"],
+    emotion_dict: ["none"],
+    clusters: [
+      { id: 0, label: "美食 · 加餐", cx: -0.4, cy: 0.1, cz: 0.0, radius: 0.24, count: 2 },
+      { id: 1, label: "钢琴 · 练习", cx: 0.4, cy: -0.1, cz: 0.1, radius: 0.22, count: 2 },
+    ],
+    knn_links: [[0, 1, 0.9], [2, 3, 0.85]],
+    columns: {
+      id: ["a0", "a1", "b0", "b1"],
+      x: [-0.42, -0.38, 0.38, 0.42], y: [0.1, 0.12, -0.1, -0.08], z: [0, 0.02, 0.1, 0.12],
+      s: [0, 0, 0, 0], d: [2, 2, 2, 2], w: [60, 55, 65, 50], c: [0, 0, 1, 1], em: [0, 0, 0, 0],
+      lbl: ["甲", "乙", "丙", "丁"],
+    },
+  };
+  eng.setVectorData(vecFixture, new Uint8Array([1, 1, 1, 1]), "cluster");
+  eng.render(1000);
+  assert.equal(draws.length, 3, "开启星云光晕后应依次执行星云 TRIANGLES、连线 LINES、星点 POINTS 三通道绘制");
+  assert.equal(draws[0].mode, mockGl.TRIANGLES, "3D 星云公告板必须在连线与星点之前绘制");
+  assert.equal(draws[0].count, 36, "2 个星团 × 3 体积云团 × 6 顶点 = 36 个三角形顶点");
+  assert.equal(draws[1].mode, mockGl.LINES);
+  assert.equal(draws[2].mode, mockGl.POINTS);
+  assert.equal(uniforms.uNebulaAlpha, 1, "默认开启态星云不透明度应为 1");
+  assert.equal(uniforms.uIsLight, 0, "深空星幕应传递 uIsLight=0");
+  assert.equal(eng.needsFrame(), 0, "静止稳态下 needsFrame() 必须返回 0 实现零 GPU 空转");
+
+  // Mask out cluster 1 completely -> zero ghost cloud for filtered-out cluster
+  draws.length = 0;
+  eng.updateFilterMask(new Uint8Array([1, 1, 0, 0]), "cluster");
+  eng.render(1040);
+  assert.equal(draws[0].count, 18, "筛选隐藏某星团后不得残留幽灵星云（1 星团 × 3 团 × 6 顶点 = 18）");
+
+  // Eco tier still renders lightweight 1-puff nebula (never silently blank!)
+  draws.length = 0;
+  eng.setPerfTier("eco");
+  eng.render(1080);
+  assert.equal(draws[0].count, 6, "eco 省资源档仍应渲染轻量单层星云（1 星团 × 1 团 × 6 顶点 = 6）");
+
+  // Smooth toggle OFF fade (~260ms) -> wakes loop during fade, skips TRIANGLES pass & hits 0 idle frames once settled
+  eng.setShowNebula(false);
+  assert.equal(eng.needsFrame(), 1, "切换星云开关时 needsFrame() 必须返回 1 驱动平滑过渡");
+  let prevA = 1;
+  for (let t = 1100; t <= 1600; t += 20) {
+    eng.render(t);
+    const curA = eng.getOrbitState().nebulaAlpha;
+    assert.ok(curA <= prevA + 1e-6, "关闭过渡期间 nebulaAlpha 应单调平滑下降");
+    prevA = curA;
+  }
+  assert.equal(eng.getOrbitState().nebulaAlpha, 0, "关闭过渡完成后 nebulaAlpha 必须精确收敛至 0");
+  assert.equal(eng.needsFrame(), 0, "关闭过渡完成后 needsFrame() 必须回归 0 实现零 GPU 空转");
+  draws.length = 0;
+  eng.render(1650);
+  assert.ok(draws.every((d) => d.mode !== mockGl.TRIANGLES), "星云关闭稳态应完全跳过 TRIANGLES 绘制调用");
+
+  // Smooth toggle ON + Light stage switch + Graph community nebula pass
+  eng.setPerfTier("balanced");
+  eng.setTokens({ isLight: true, accent: [60, 124, 161], gold: [180, 130, 40], surface: [250, 252, 255], clusterPalette: [[46, 114, 182], [212, 146, 54]] }, "light");
+  eng.setShowNebula(true);
+  assert.equal(eng.needsFrame(), 1);
+  for (let t = 1670; t <= 2200; t += 20) eng.render(t);
+  assert.equal(eng.getOrbitState().nebulaAlpha, 1);
+  assert.equal(eng.needsFrame(), 0);
+  assert.equal(uniforms.uIsLight, 1, "浅色宣纸舞台应向星云着色器传递 uIsLight=1");
+  assert.ok(blends.every(([sr, dr, sa, da]) => sr === mockGl.SRC_ALPHA && dr === mockGl.ONE_MINUS_SRC_ALPHA && sa === mockGl.ONE && da === mockGl.ONE_MINUS_SRC_ALPHA), "星云通道必须严格保持非白糊 Porter-Duff 混合");
+
+  draws.length = 0;
+  const graphFixture = {
+    nodes: [
+      { id: "n1", node_type: "person", label: "星澜", x: -0.3, y: 0.1, z: 0, community: 0, degree: 2 },
+      { id: "n2", node_type: "topic", label: "咖啡", x: -0.2, y: 0.2, z: 0.1, community: 0, degree: 2 },
+      { id: "n3", node_type: "person", label: "孤点", x: 0.5, y: 0, z: 0, community: 1, degree: 1 },
+      { id: "b0", node_type: "bot", label: "助手", x: 0, y: 0, z: 0, degree: 1 },
+    ],
+    edges: [{ source: "n1", target: "n2" }],
+    communities: [
+      { id: 0, label: "星澜 · 咖啡", count: 2, cx: -0.25, cy: 0.15, cz: 0.05 },
+      { id: 1, label: "孤点", count: 1, cx: 0.5, cy: 0, cz: 0 },
+    ],
+  };
+  eng.setGraphData(graphFixture, new Set(["n1", "n2", "n3", "b0"]));
+  eng.render(2250);
+  assert.equal(draws[0].mode, mockGl.TRIANGLES, "3D 图谱模式同样应渲染社区星云光晕");
+  assert.equal(draws[0].count, 18, "仅对 count>=2 的有效社区渲染 3 体积星云（18 顶点）");
+
+  // Empty visible set or isolating a node without .community must emit ZERO ghost community nebulae
+  draws.length = 0;
+  eng.setGraphData(graphFixture, new Set());
+  eng.render(2290);
+  assert.ok(draws.every((d) => d.mode !== mockGl.TRIANGLES), "图谱全部节点被筛选隐藏时不得残留幽灵社区星云");
+  draws.length = 0;
+  eng.setGraphData(graphFixture, new Set(["b0"]));
+  eng.render(2330);
+  assert.ok(draws.every((d) => d.mode !== mockGl.TRIANGLES), "仅保留无 community 属性的孤立节点时不得回退绘制幽灵社区星云");
+
+  assert.ok(api3d.NEBULA_FRAG_SRC.includes("r*(1.22+"), "3D 星云片元着色器应对半径乘以 1.22 安全边际，确保任意角度在 r=1.0 前完全羽化归零无硬圆边");
+
+  eng.dispose();
+  assert.equal(stats.deletedBuf, stats.createdBuf, "dispose() 必须销毁含星云 VBO 在内的全部 WebGL Buffer");
+  assert.equal(stats.deletedVao, stats.createdVao, "dispose() 必须销毁含星云 VAO 在内的全部 VAO");
+  assert.equal(stats.deletedProg, stats.createdProg, "dispose() 必须销毁含星云着色器在内的全部 Program");
+
+  // Reduced-motion snaps nebula alpha instantaneously with 0 animation frames
+  const rmEng = mod3d.create({ canvas: makeCanvas(), overlayLabels: { innerHTML: "" }, width: 800, height: 500, dpr: 1, reducedMotion: true, motionEnabled: false });
+  rmEng.setShowNebula(false);
+  assert.equal(rmEng.getOrbitState().nebulaAlpha, 0, "prefers-reduced-motion 下关闭星云应瞬时生效");
+  assert.equal(rmEng.needsFrame(), 0);
+  rmEng.setShowNebula(true);
+  assert.equal(rmEng.getOrbitState().nebulaAlpha, 1, "prefers-reduced-motion 下开启星云应瞬时生效");
+  rmEng.dispose();
+
+  // 3. Elevated 2D Nebula Wash behavioral checks (Dark, Light, Eco, zero-alpha)
+  const makeMock2D = () => {
+    const grads = [];
+    const arcs = [];
+    return {
+      grads, arcs,
+      createRadialGradient(x0, y0, r0, x1, y1, r1) {
+        const g = { x0, y0, r0, x1, y1, r1, stops: [] };
+        g.addColorStop = (off, color) => g.stops.push({ off, color });
+        grads.push(g);
+        return g;
+      },
+      beginPath() {},
+      arc(x, y, r) { arcs.push({ x, y, r }); },
+      fill() {},
+    };
+  };
+  const extractAlpha = (rgbaStr) => Number((String(rgbaStr).match(/,\s*([0-9.]+)\)\s*$/) || [])[1] || 0);
+
+  const ctxDark = makeMock2D();
+  atlasView.drawNebulaWash2D(ctxDark, 400, 300, 120, [118, 188, 255], 1.0, 2, false, false);
+  assert.equal(ctxDark.grads.length, 2, "2D 标准/高清模式应绘制外层柔晕 + 偏移内核双层有机星云");
+  assert.ok(extractAlpha(ctxDark.grads[0].stops[0].color) >= 0.24, "2D 深空星云主晕中心不透明度应显著提升 (>=0.24) 确保清晰可见");
+  assert.ok(Math.hypot(ctxDark.grads[1].x0 - 400, ctxDark.grads[1].y0 - 300) > 6, "2D 内核云团应按黄金角错位，避免生硬同心圆");
+
+  const ctxLight = makeMock2D();
+  atlasView.drawNebulaWash2D(ctxLight, 400, 300, 120, [46, 114, 182], 1.0, 0, true, false);
+  assert.equal(ctxLight.grads.length, 2, "2D 浅色宣纸模式应绘制双层矿物水彩星云晕染");
+  const lightPeak = extractAlpha(ctxLight.grads[0].stops[0].color);
+  assert.ok(lightPeak >= 0.18 && lightPeak <= 0.24, `2D 浅色星云中心不透明度应柔和而清晰 (0.18-0.24)，实测 ${lightPeak}`);
+
+  const ctxEco = makeMock2D();
+  atlasView.drawNebulaWash2D(ctxEco, 400, 300, 120, [254, 222, 134], 1.0, 1, false, true);
+  assert.equal(ctxEco.grads.length, 1, "2D eco 档应渲染单层轻量星云而非静默失效");
+  assert.ok(extractAlpha(ctxEco.grads[0].stops[0].color) >= 0.25, "2D eco 单层星云仍应清晰可见");
+
+  // 4. 2D/3D seamless wiring, cluster title decoupling & button a11y + zero-hex/rgb CSS
+  assert.ok(html.includes('id="atlasNebulaBtn" aria-pressed="true"') && html.includes("atlas-toggle-dot"), "星云光晕按钮应带 aria-pressed 语义与状态指示圆点");
+  assert.ok(atlasJs.includes("st.renderer3d.setShowNebula(st.showNebula)"), "点击 #atlasNebulaBtn 与 sync3DData() 必须将星云状态同步至 3D 引擎");
+  assert.ok(atlasJs.includes("showNebula: st.showNebula") && atlasJs.includes("perfTier: st.perfTier"), "切入 3D 挂载引擎时应透传当前星云与性能档位状态");
+  assert.ok(!atlasJs.includes("if (st.showNebula && zoom < 5.5)"), "2D 星团标题必须与 st.showNebula 解耦，关闭星云光晕不得令星团标题消失");
+  assert.ok(!atlasJs.includes('if (st.viewMode !== "vector" || !st.showNebula || !st.vectorData)'), "2D 星团质心命中测试必须与 st.showNebula 解耦");
+  assert.ok(!atlasJs.includes('if (st.showNebula && clusters.length > 0 && st.perfTier !== "eco")'), "2D 星海星云不得在 eco 档静默忽略用户开关");
+  assert.ok(!atlasJs.includes('if (st.showNebula && Array.isArray(g.communities) && st.perfTier !== "eco")'), "2D 图谱星云不得在 eco 档静默忽略用户开关");
+  assert.ok(atlasJs.includes('els.nebulaBtn.setAttribute("aria-pressed"'), "syncControlButtons() 必须同步 #atlasNebulaBtn 的 aria-pressed 状态");
+
+  // CSS tokens & prefers-reduced-motion at very end of atlas.css
+  assert.ok(atlasCss.includes(".atlas-pill-btn:focus:not(:focus-visible)") && atlasCss.includes(".atlas-pill-btn:focus-visible"), "atlas.css 应区分鼠标点击失焦与键盘 focus-visible，避免焦点框冒充激活态");
+  assert.ok(atlasCss.includes(".atlas-toggle-dot") && atlasCss.includes(".atlas-pill-btn.is-active .atlas-toggle-dot"), "atlas.css 应提供清晰的状态圆点区分开关状态");
+  const toggleSection = atlasCss.slice(atlasCss.indexOf(".atlas-pill-btn:focus:not(:focus-visible)"), atlasCss.indexOf("/* 自定义磨砂悬停说明气泡"));
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(toggleSection) && !/\brgba?\s*\(/.test(toggleSection) && !toggleSection.includes("backdrop-filter:"), "新增 CSS 必须严格零 #hex、零 rgb/rgba()、零 backdrop-filter:");
+  const rmIdx = atlasCss.lastIndexOf("@media (prefers-reduced-motion: reduce)");
+  assert.ok(rmIdx > 0 && atlasCss.slice(rmIdx).includes(".atlas-toggle-dot") && atlasCss.trimEnd().endsWith("}"), "@media (prefers-reduced-motion: reduce) 必须保留在 atlas.css 最末尾并覆盖 .atlas-toggle-dot");
+});

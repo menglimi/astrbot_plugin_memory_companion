@@ -850,6 +850,36 @@
     ];
   }
 
+  function drawNebulaWash2D(ctx, cx, cy, radPx, cRgb, alphaScale, seedId, isLight, isEco) {
+    if (!ctx || alphaScale <= 0.004 || radPx <= 4) return;
+    const TWO_PI = Math.PI * 2;
+    const ecoBoost = isEco ? 1.15 : 1.0;
+    const outer = ctx.createRadialGradient(cx, cy, 2, cx, cy, radPx);
+    outer.addColorStop(0, rgba(cRgb, (isLight ? 0.19 : 0.25) * alphaScale * ecoBoost));
+    outer.addColorStop(0.38, rgba(cRgb, (isLight ? 0.105 : 0.145) * alphaScale * ecoBoost));
+    outer.addColorStop(0.72, rgba(cRgb, (isLight ? 0.032 : 0.045) * alphaScale * ecoBoost));
+    outer.addColorStop(1, rgba(cRgb, 0));
+    ctx.fillStyle = outer;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radPx, 0, TWO_PI);
+    ctx.fill();
+
+    if (isEco) return;
+    const ang = (Math.abs(seedId || 0) * 2.399963) % TWO_PI;
+    const ix = cx + Math.cos(ang) * radPx * 0.14;
+    const iy = cy + Math.sin(ang) * radPx * 0.12;
+    const iRad = radPx * 0.62;
+    const coreRgb = isLight ? cRgb : mixRgb(cRgb, [255, 250, 238], 0.16);
+    const inner = ctx.createRadialGradient(ix, iy, 1, ix, iy, iRad);
+    inner.addColorStop(0, rgba(coreRgb, (isLight ? 0.115 : 0.155) * alphaScale));
+    inner.addColorStop(0.52, rgba(coreRgb, (isLight ? 0.04 : 0.056) * alphaScale));
+    inner.addColorStop(1, rgba(coreRgb, 0));
+    ctx.fillStyle = inner;
+    ctx.beginPath();
+    ctx.arc(ix, iy, iRad, 0, TWO_PI);
+    ctx.fill();
+  }
+
   function readThemeTokens(doc, stageOverride) {
     const d = doc || (typeof document !== "undefined" ? document : null);
     const el = d && d.documentElement ? d.documentElement : null;
@@ -1284,7 +1314,7 @@
             '<div class="atlas-pop-title">画面与连线</div>' +
             '<div class="atlas-pop-grid">' +
               '<button class="atlas-pill-btn" type="button" id="atlasEdgesBtn">核心连线</button>' +
-              '<button class="atlas-pill-btn is-active" type="button" id="atlasNebulaBtn">星云光晕</button>' +
+              '<button class="atlas-pill-btn is-active" type="button" id="atlasNebulaBtn" aria-pressed="true"><span class="atlas-toggle-dot" aria-hidden="true"></span><span>星云光晕</span></button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasPerfBtn">高清画质</button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasIndexToggle" aria-expanded="false">全量目录 (I)</button>' +
             "</div>" +
@@ -2298,24 +2328,34 @@
       bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawCelestialBackdrop(bctx, w, h, t);
 
-      // 1. Soft Translucent Nebula Washes (airy watercolor silk-ink wash in Light mode; fades cleanly on deep zoom)
-      if (st.showNebula && clusters.length > 0 && st.perfTier !== "eco") {
-        const nebulaFade = clamp(1.12 - zoom * 0.14, 0.0, 1.0);
+      // 1. Two-Layer Astronomical Nebula Washes (luminous cosmic clouds in Dark / mineral watercolor silk wash in Light)
+      if (st.showNebula && clusters.length > 0) {
+        const nebulaFade = clamp(1.18 - zoom * 0.13, 0.0, 1.0);
         if (nebulaFade > 0.02) {
+          let clVis = null;
+          if (mask && cols && cols.c) {
+            clVis = new Map();
+            for (let i = 0; i < n; i += 1) {
+              if (!mask[i]) continue;
+              const cid = cols.c[i];
+              clVis.set(cid, (clVis.get(cid) || 0) + 1);
+            }
+          }
+          const isEco = st.perfTier === "eco";
+          const colorMul = st.filters.colorBy === "cluster" ? 1.0 : 0.86;
           for (let ci = 0; ci < clusters.length; ci += 1) {
             const cl = clusters[ci];
+            let visMul = 1.0;
+            if (clVis) {
+              const vc = clVis.get(cl.id) || 0;
+              if (vc <= 0) continue;
+              visMul = 0.55 + 0.45 * clamp(vc / Math.max(1, cl.count || 1), 0, 1);
+            }
             const cRgb = t.clusterPalette[Math.abs(cl.id) % t.clusterPalette.length];
             const [cx, cy, scale] = worldToScreen(cl.cx, cl.cy, w, h);
-            const radPx = Math.max(42, (cl.radius || 0.18) * scale * (t.isLight ? 1.56 : 1.44));
-            if (cx + radPx < -60 || cx - radPx > w + 60 || cy + radPx < -60 || cy - radPx > h + 60) continue;
-            const grad = bctx.createRadialGradient(cx, cy, 2, cx, cy, radPx);
-            grad.addColorStop(0, rgba(cRgb, (t.isLight ? 0.082 : 0.095) * nebulaFade));
-            grad.addColorStop(0.48, rgba(cRgb, (t.isLight ? 0.036 : 0.042) * nebulaFade));
-            grad.addColorStop(1, rgba(cRgb, 0));
-            bctx.fillStyle = grad;
-            bctx.beginPath();
-            bctx.arc(cx, cy, radPx, 0, TWO_PI);
-            bctx.fill();
+            const radPx = Math.max(54, (cl.radius || 0.18) * scale * (t.isLight ? 1.82 : 1.78));
+            if (cx + radPx < -80 || cx - radPx > w + 80 || cy + radPx < -80 || cy - radPx > h + 80) continue;
+            drawNebulaWash2D(bctx, cx, cy, radPx, cRgb, nebulaFade * visMul * colorMul, cl.id, t.isLight, isEco);
           }
         }
       }
@@ -2751,8 +2791,8 @@
       const sc = st.screenCoords;
       const items = [];
 
-      // Cluster titles — Observatory Cartography anchored on outer shoulder/clear rim (NEVER slabs over galaxy core!)
-      if (st.showNebula && zoom < 5.5) {
+      // Cluster titles — Observatory Cartography anchored on outer shoulder/clear rim (decoupled from nebula glow!)
+      if (zoom < 5.5) {
         const fade = clamp(1.12 - zoom * 0.17, 0.18, 0.96);
         const pal = st.tokens.clusterPalette || [];
         for (let i = 0; i < clusters.length; i += 1) {
@@ -2845,23 +2885,37 @@
       const zoom = st.cam.zoom;
       const TWO_PI = Math.PI * 2;
 
-      // 1. Soft atmospheric community nebula washes (alpha 0.06-0.09)
-      if (st.showNebula && Array.isArray(g.communities) && st.perfTier !== "eco") {
-        const commFade = 1 - st.dimAlpha * 0.58;
+      // 1. Two-Layer Astronomical Community Nebula Washes (mask-aware, works cleanly across all perf tiers)
+      if (st.showNebula && Array.isArray(g.communities) && g.communities.length > 0 && visIds.size > 0) {
+        const commFade = 1 - st.dimAlpha * 0.62;
+        const commVis = new Map();
+        let hasNodeComm = false;
+        for (let i = 0; i < nodes.length; i += 1) {
+          const nd = nodes[i];
+          if (nd.community !== undefined) hasNodeComm = true;
+          if (!visIds.has(nd.id) || nd.community === undefined) continue;
+          let entry = commVis.get(nd.community);
+          if (!entry) {
+            entry = { cnt: 0, sx: 0, sy: 0 };
+            commVis.set(nd.community, entry);
+          }
+          entry.cnt += 1;
+          entry.sx += nd.x || 0;
+          entry.sy += nd.y || 0;
+        }
+        const isEco = st.perfTier === "eco";
         for (let i = 0; i < g.communities.length; i += 1) {
           const cm = g.communities[i];
-          if ((cm.count || 0) < 2) continue;
-          const [cx, cy] = worldToScreen(cm.cx, cm.cy, w, h);
-          const rad = clamp(Math.sqrt(cm.count) * 18 * Math.sqrt(zoom), 40, 185);
+          const live = commVis.get(cm.id);
+          const cnt = hasNodeComm ? (live ? live.cnt : 0) : (cm.count || 0);
+          if (cnt < 2) continue;
+          const wx = live ? live.sx / live.cnt : (cm.cx || 0);
+          const wy = live ? live.sy / live.cnt : (cm.cy || 0);
+          const [cx, cy] = worldToScreen(wx, wy, w, h);
+          const rad = clamp(Math.sqrt(cnt) * 21 * Math.sqrt(zoom), 54, 230);
+          if (cx + rad < -80 || cx - rad > w + 80 || cy + rad < -80 || cy - rad > h + 80) continue;
           const rgb = t.clusterPalette[Math.abs(cm.id) % t.clusterPalette.length];
-          const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, rad);
-          grad.addColorStop(0, rgba(rgb, (t.isLight ? 0.06 : 0.09) * commFade));
-          grad.addColorStop(0.5, rgba(rgb, (t.isLight ? 0.024 : 0.038) * commFade));
-          grad.addColorStop(1, rgba(rgb, 0));
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.arc(cx, cy, rad, 0, TWO_PI);
-          ctx.fill();
+          drawNebulaWash2D(ctx, cx, cy, rad, rgb, commFade * 0.92, cm.id, t.isLight, isEco);
         }
       }
 
@@ -3737,7 +3791,7 @@
     }
 
     function pickClusterCentroid(sx, sy) {
-      if (st.viewMode !== "vector" || !st.showNebula || !st.vectorData) return null;
+      if (st.viewMode !== "vector" || !st.vectorData) return null;
       const { w, h } = stageSize();
       const clusters = st.vectorData.clusters || [];
       for (let i = 0; i < clusters.length; i += 1) {
@@ -5988,6 +6042,8 @@
           height: h,
           reducedMotion,
           motionEnabled: st.motionEnabled,
+          showNebula: st.showNebula,
+          perfTier: st.perfTier,
           onNeedFrame: markDirty,
           onSelect: (hit) => {
             if (!hit) closePeekDrawer(true);
@@ -6025,6 +6081,15 @@
 
     function sync3DData() {
       if (!st.renderer3d) return;
+      if (typeof st.renderer3d.setPerfTier === "function") {
+        st.renderer3d.setPerfTier(st.perfTier);
+      }
+      if (typeof st.renderer3d.setEdgeDensity === "function") {
+        st.renderer3d.setEdgeDensity(st.edgeDensity);
+      }
+      if (typeof st.renderer3d.setShowNebula === "function") {
+        st.renderer3d.setShowNebula(st.showNebula);
+      }
       if (typeof st.renderer3d.setTokens === "function") {
         st.renderer3d.setTokens(st.tokens, st.stageTheme);
       }
@@ -6135,6 +6200,10 @@
       }
       if (changed) {
         syncControlButtons();
+        if (st.renderer3d) {
+          if (typeof st.renderer3d.setPerfTier === "function") st.renderer3d.setPerfTier(st.perfTier);
+          if (typeof st.renderer3d.setEdgeDensity === "function") st.renderer3d.setEdgeDensity(st.edgeDensity);
+        }
         resizeCanvases();
       }
     }
@@ -6582,6 +6651,7 @@
         const paused = !st.motionEnabled;
         els.mobMotionBtn.textContent = paused ? "▶ 恢复微动" : "⏸ 暂停微动";
         els.mobMotionBtn.classList.toggle("is-active", paused);
+        els.mobMotionBtn.setAttribute("aria-pressed", paused ? "true" : "false");
       }
       if (st.renderer3d && typeof st.renderer3d.setMotionEnabled === "function") {
         st.renderer3d.setMotionEnabled(st.motionEnabled);
@@ -6601,7 +6671,13 @@
         els.immersiveBtn.classList.toggle("is-active", st.immersive);
       }
       if (els.edgesBtn) els.edgesBtn.textContent = EDGE_DENSITY_LABELS[st.edgeDensity];
-      if (els.nebulaBtn) els.nebulaBtn.classList.toggle("is-active", st.showNebula);
+      if (els.nebulaBtn) {
+        els.nebulaBtn.classList.toggle("is-active", st.showNebula);
+        els.nebulaBtn.setAttribute("aria-pressed", st.showNebula ? "true" : "false");
+        const nTip = st.showNebula ? "当前：星云光晕已开启 · 点击关闭" : "当前：星云光晕已关闭 · 点击开启";
+        els.nebulaBtn.setAttribute("aria-label", nTip);
+        els.nebulaBtn.dataset.atlasTip = nTip;
+      }
       if (els.perfBtn) els.perfBtn.textContent = PERF_TIER_LABELS[st.perfTier];
       if (els.root) els.root.classList.toggle("is-immersive", st.immersive);
       if (els.immersiveExit) els.immersiveExit.hidden = !st.immersive;
@@ -7306,6 +7382,9 @@
       on(els.nebulaBtn, "click", () => {
         st.showNebula = !st.showNebula;
         syncControlButtons();
+        if (st.renderer3d && typeof st.renderer3d.setShowNebula === "function") {
+          st.renderer3d.setShowNebula(st.showNebula);
+        }
         markDirty();
       });
       on(els.perfBtn, "click", () => {
@@ -7313,6 +7392,9 @@
         st.perfTier = PERF_TIER_ORDER[idx];
         SESSION_CACHE.userOverrodeQuality = true;
         syncControlButtons();
+        if (st.renderer3d && typeof st.renderer3d.setPerfTier === "function") {
+          st.renderer3d.setPerfTier(st.perfTier);
+        }
         resizeCanvases();
       });
       on(els.resetCamBtn, "click", () => resetCamera());
@@ -7717,6 +7799,7 @@
     computeClusterShoulderAnchor,
     fitSingleRowLegendItems,
     openDenseClusterCoords,
+    drawNebulaWash2D,
     truncateAtlasLabel,
     translateMemoryType,
     readThemeTokens,
