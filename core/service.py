@@ -879,6 +879,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # 注入缓存是派生投影：数据 revision 变化后必须整体失效。注册到 store
         # 的失效广播里，而不是让每个缓存各自记得去比对 revision。
         self.store.register_invalidation("injection", self._injection_cache.clear)
+        self._person_card_cache: dict[tuple[str, ...], tuple[float, str, str]] = {}
+        self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
         self._reconstruction_states: dict[str, dict[str, Any]] = {}
         self._query_generation = secrets.token_hex(8)
         self._reconstruction_lock = asyncio.Lock()
@@ -2971,6 +2973,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         # Drop short-lived injection/retrieval caches so pre-reset packets cannot be replayed.
         self._injection_cache.clear()
+        self._invalidate_person_card_cache()
         self._retrieval_result_cache.clear()
         return reset_dt
 
@@ -11903,6 +11906,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._embedding_backfill_last_run.clear()
 
     def _clear_scoped_runtime_state(self, *, target_type: str, group_id: str, user_id: str) -> None:
+        self._invalidate_person_card_cache()
         target_type = clean_text(target_type, 40).lower()
         group_id = clean_text(group_id, 120)
         user_id = clean_text(user_id, 120)
@@ -13040,6 +13044,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not body:
             return card
         return f"{card}\n{body}"
+
+    def _invalidate_person_card_cache(self) -> None:
+        # Replace the dictionary so a render already awaiting its snapshot cannot
+        # put an outdated card back into the active cache.
+        self._person_card_cache = {}
 
     @staticmethod
     def _person_card_cache_key(ctx: SessionContext) -> tuple[str, ...]:

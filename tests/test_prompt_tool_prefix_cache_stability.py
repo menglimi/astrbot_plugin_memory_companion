@@ -482,6 +482,21 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("", service._cached_person_card_for_fallback(other_persona))
         self.assertEqual("", service._cached_person_card_for_fallback(no_persona))
 
+    def test_invalidation_discards_cached_person_card(self) -> None:
+        service = self.make_service()
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u200", scope="private", platform="qq",
+            user_id="u200", bot_id="b1", persona_id="persona-1",
+        )
+        key = service._person_card_cache_key(ctx)
+        service._person_card_cache[key] = (100.0, "旧人物卡", "")
+        in_flight = service._person_card_cache
+        with patch("astrbot_plugin_memory_companion.core.service.time.time", return_value=110.0):
+            self.assertEqual("旧人物卡", service._cached_person_card_for_fallback(ctx))
+            service.store.invalidate_registered_caches(reason="test")
+            in_flight[key] = (110.0, "并发旧人物卡", "")
+            self.assertEqual("", service._cached_person_card_for_fallback(ctx))
+
     async def test_timeout_fallback_reuses_persona_already_resolved_for_this_request(self) -> None:
         service = self.make_service()
         ctx = SessionContext(
