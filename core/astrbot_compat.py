@@ -73,6 +73,70 @@ PRIVATE_COMPANION_MARKERS = (
     "<!-- private_companion_capability_boundary_v1 -->",
 )
 
+PRIVATE_COMPANION_V2_MARKERS = (
+    "<companion_v2_context>",
+    "【外部记忆参考】",
+    "【当前会话关系与状态】",
+    "【最近其他窗口对话】",
+    "【长期用户画像】",
+)
+
+_COMPANION_V2_STATE_SECTIONS = frozenset({
+    "state",
+    "daily_state",
+    "role_state",
+    "relationship",
+    "relationship_profile",
+    "companion_state",
+    "persona_state",
+    "mood",
+    "schedule",
+    "local_calendar_context",
+    "sent_messages",
+    "private_context",
+    "status",
+})
+_COMPANION_V2_SELF_TIMELINE_SECTIONS = frozenset({
+    "self_timeline",
+    "role_state",
+    "sent_messages",
+    "local_calendar_context",
+    "schedule",
+    "daily_schedule",
+    "bot_state",
+    "persona_life",
+    "life_timeline",
+})
+_COMPANION_V2_USER_PROFILE_SECTIONS = frozenset({
+    "user_profile",
+    "person_card",
+    "profile",
+    "portrait",
+    "user_portrait",
+})
+_COMPANION_V2_CROSS_WINDOW_SECTIONS = frozenset({
+    "recent_cross_window",
+    "recent_cross_window_context",
+    "cross_window",
+    "cross_window_context",
+    "other_window",
+})
+_COMPANION_V2_ADDRESS_SECTIONS = frozenset({
+    "address_hint",
+    "preferred_address",
+    "address",
+    "nickname",
+    "relationship",
+    "relationship_profile",
+})
+_COMPANION_V2_GROUP_CONTEXT_SECTIONS = frozenset({
+    "group_context",
+})
+_COMPANION_V2_EXTERNAL_MEMORY_SECTIONS = frozenset({
+    "external_memory",
+    "memory_companion",
+})
+
 _PRIVATE_COMPANION_BLOCK_RE = re.compile(
     r"\n*\s*<!--\s*private_companion_[a-z0-9_]+_v1\s*-->.*?"
     r"(?=\n\s*<!--\s*private_companion_[a-z0-9_]+_v1\s*-->|\Z)",
@@ -606,11 +670,60 @@ def detect_private_companion_request(req: Any) -> dict[str, Any]:
 
     surface = "\n".join(text for text in texts if text)
     markers = [marker for marker in PRIVATE_COMPANION_MARKERS if marker in surface]
+    v2_markers = [marker for marker in PRIVATE_COMPANION_V2_MARKERS if marker in surface]
+    if v2_markers:
+        markers.extend(v2_markers)
+
+    raw_v2_sections = getattr(req, "_companion_v2_injected_sections", None)
+    v2_sections: set[str] = set()
+    if isinstance(raw_v2_sections, str):
+        v2_sections.update(
+            part.strip().lower()
+            for part in raw_v2_sections.split(",")
+            if isinstance(part, str) and part.strip()
+        )
+    elif isinstance(raw_v2_sections, (list, tuple, set, frozenset)):
+        v2_sections.update(
+            part.strip().lower()
+            for part in raw_v2_sections
+            if isinstance(part, str) and part.strip()
+        )
+
+    v2_block_present = "<companion_v2_context>" in surface
+    if v2_block_present:
+        if any(token in surface for token in ("self_timeline", "当前日程", "今日日程", "今日状态", "情绪底色")):
+            v2_sections.add("self_timeline")
+        if any(token in surface for token in ("user_profile", "用户画像", "【长期用户画像】")):
+            v2_sections.add("user_profile")
+        if any(token in surface for token in ("recent_cross_window", "cross_window", "【最近其他窗口对话】", "其他窗口")):
+            v2_sections.add("recent_cross_window")
+        if any(token in surface for token in ("preferred_address", "address_hint", "称呼")):
+            v2_sections.add("address_hint")
+        if "【当前会话关系与状态】" in surface or "relationship" in surface:
+            v2_sections.add("state")
+    if "【外部记忆参考】" in surface:
+        v2_sections.add("external_memory")
+
+    has_v2 = bool(v2_block_present or v2_sections or v2_markers)
+    has_v2_state = bool(v2_sections & _COMPANION_V2_STATE_SECTIONS) or (v2_block_present and not v2_sections)
+    has_v2_self_timeline = bool(v2_sections & _COMPANION_V2_SELF_TIMELINE_SECTIONS)
+    has_v2_user_profile = bool(v2_sections & _COMPANION_V2_USER_PROFILE_SECTIONS)
+    has_v2_cross_window = bool(v2_sections & _COMPANION_V2_CROSS_WINDOW_SECTIONS)
+    has_v2_address_hint = bool(v2_sections & _COMPANION_V2_ADDRESS_SECTIONS)
+    has_v2_group_context = bool(v2_sections & _COMPANION_V2_GROUP_CONTEXT_SECTIONS)
+    has_v2_external_memory = bool(v2_sections & _COMPANION_V2_EXTERNAL_MEMORY_SECTIONS)
+
     return {
-        "has_any": bool("private_companion_" in surface or markers or fragments),
-        "has_state": "<!-- private_companion_state_v1 -->" in surface,
-        "has_group_context": "<!-- private_companion_group_context_v1 -->" in surface,
-        "has_self_timeline": "<!-- private_companion_self_timeline_v1 -->" in surface,
+        "has_any": bool("private_companion_" in surface or markers or fragments or has_v2),
+        "has_v2": has_v2,
+        "v2_sections": sorted(v2_sections),
+        "has_state": "<!-- private_companion_state_v1 -->" in surface or has_v2_state,
+        "has_group_context": "<!-- private_companion_group_context_v1 -->" in surface or has_v2_group_context,
+        "has_self_timeline": "<!-- private_companion_self_timeline_v1 -->" in surface or has_v2_self_timeline,
+        "has_user_profile": has_v2_user_profile,
+        "has_cross_window": has_v2_cross_window,
+        "has_address_hint": has_v2_address_hint,
+        "has_external_memory": has_v2_external_memory,
         "has_recall_query": "<!-- private_companion_recall_query_v1 -->" in surface,
         "has_turn_fragments": "<!-- private_companion_turn_fragments_start -->" in surface or isinstance(fragments, list),
         "markers": markers,

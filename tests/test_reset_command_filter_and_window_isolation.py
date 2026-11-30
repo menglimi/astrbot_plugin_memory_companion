@@ -811,7 +811,7 @@ class ResetCommandFilterAndWindowIsolationTests(unittest.IsolatedAsyncioTestCase
         await service.inject_memories(ctx, req, event=turn_ev)
 
         injected_parts = [getattr(part, "text", "") for part in req.extra_user_content_parts]
-        injected_surface = "\n".join([req.prompt, *injected_parts])
+        injected_surface = "\n".join([getattr(req, "system_prompt", "") or "", req.prompt, *injected_parts])
         # Durable stable_memory & core_memory MUST still be recalled and injected!
         self.assertIn("花生", injected_surface)
         self.assertIn("自然温暖", injected_surface)

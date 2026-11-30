@@ -373,6 +373,7 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((0, ""), (batch["automatic_calls"], batch["lease_token"]))
 
     async def test_transient_style_repair_retains_valid_summary_and_refunds_batch_counter(self) -> None:
+        self.service.config.raw.setdefault("memory_summary", {})["enable_style_repair"] = True
         event_id = await self.seed_event()
         provider = _NamedProvider("primary", [self.payload(event_id), TimeoutError("provider timed out")])
         self.service._summary_provider_attempts = AsyncMock(return_value=[

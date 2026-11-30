@@ -469,9 +469,14 @@ async def discover_sources(
     provider_id = str(service.config.get("source_semantic.provider_id", "") or "").strip()
     configuration = service._source_semantic_build_configuration(ctx, provider_id)
     if configuration is None:
-        return {**_empty("unavailable", "source_semantic_configuration_incomplete"), "usage": {
-            "step": budget["step"], "remaining_steps": budget["remaining_steps"],
-        }}
+        return {
+            **_empty("unavailable", "index_warming"),
+            "code": "index_warming",
+            "usage": {
+                "step": budget["step"],
+                "remaining_steps": budget["remaining_steps"],
+            },
+        }
     config_hash = service._source_semantic_config_hash(configuration)
     generation_row = await service._source_semantic_database(
         lambda conn: find_active_generation(conn, config_hash)
@@ -480,10 +485,13 @@ async def discover_sources(
     query_embedding_attempted = False
     query_vector: list[float] | None = None
     semantic_error = ""
+    index_warming = False
     if provider is None or generation_row is None:
         semantic_error = "semantic_provider_or_index_unavailable"
+        index_warming = provider is not None and generation_row is None
     elif generation_row.get("state") not in {"building", "ready"}:
         semantic_error = "semantic_generation_unavailable"
+        index_warming = True
     else:
         query_embedding_attempted = True
         service._source_semantic_query_waiters += 1
@@ -730,11 +738,14 @@ async def discover_sources(
         "returned_sources": len(sources), "model_calls": int(query_embedding_attempted),
         "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
     }
-    return {
+    payload = {
         **_empty(status), "ok": status in {"candidates", "partial", "empty"},
         "error": semantic_error if status == "unavailable" else "",
         "matches": matches, "sources": sources, "coverage": coverage, "usage": usage,
     }
+    if status == "unavailable" and index_warming:
+        payload["code"] = "index_warming"
+    return payload
 
 
 def _normalize_vector(values: Any) -> list[float]:
