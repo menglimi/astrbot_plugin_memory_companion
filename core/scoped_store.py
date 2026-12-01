@@ -27,7 +27,25 @@ from .scoped_domain_contract import (
 
 
 MAX_RECORD_BYTES = 262144
+DEFAULT_SQLITE_ANALYSIS_LIMIT = 400
 _ERASED_PAYLOAD_JSON = "{}"
+
+
+def _run_bounded_pragma_optimize(
+    conn: sqlite3.Connection,
+    *,
+    analysis_limit: int = DEFAULT_SQLITE_ANALYSIS_LIMIT,
+) -> None:
+    """Run ``PRAGMA optimize`` under an explicit ``analysis_limit`` bound."""
+    limit = max(100, int(analysis_limit))
+    try:
+        conn.execute(f"PRAGMA analysis_limit={limit}")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("PRAGMA optimize")
+    except sqlite3.OperationalError:
+        pass
 _ERASED_PAYLOAD_HASH = hashlib.sha256(_ERASED_PAYLOAD_JSON.encode("utf-8")).hexdigest()
 RECORD_KINDS = frozenset({"profile_fact", "memory", "rule", "evidence", "summary"})
 _PURPOSE_BY_KIND = {
@@ -123,6 +141,10 @@ class ScopedStore:
         conn.execute(f"PRAGMA synchronous={self._synchronous}")
         conn.execute("PRAGMA wal_autocheckpoint=500")
         conn.execute("PRAGMA secure_delete=ON")
+        try:
+            conn.execute(f"PRAGMA analysis_limit={DEFAULT_SQLITE_ANALYSIS_LIMIT}")
+        except sqlite3.OperationalError:
+            pass
         try:
             from .store import _sqlite_hardware_tier
             tier = _sqlite_hardware_tier()
@@ -309,10 +331,7 @@ class ScopedStore:
                 self._active_epoch = state["migration_epoch"]
                 self._active_policy_version = state["policy_version"]
                 self._epoch_revision = int(state["revision"])
-            try:
-                conn.execute("PRAGMA optimize")
-            except sqlite3.OperationalError:
-                pass
+            _run_bounded_pragma_optimize(conn)
 
     def _authorize(self, context: NamespaceContext | None, record_kind: str, *, write: bool) -> None:
         if record_kind not in RECORD_KINDS:
@@ -1089,10 +1108,7 @@ class ScopedStore:
                         vacuum_mode = "incremental_vacuum"
                     except sqlite3.OperationalError:
                         pass
-                try:
-                    conn.execute("PRAGMA optimize")
-                except sqlite3.OperationalError:
-                    pass
+                _run_bounded_pragma_optimize(conn)
                 try:
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:

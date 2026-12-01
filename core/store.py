@@ -76,6 +76,29 @@ from .performance_tuning import MemoryPerformancePlan
 _ACL_UNSET = object()
 _RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 _PERSON_RELATION_FIELDS = ("relation_address", "relation_label", "relation_note")
+DEFAULT_SQLITE_ANALYSIS_LIMIT = 400
+
+
+def _run_bounded_pragma_optimize(
+    conn: sqlite3.Connection,
+    *,
+    analysis_limit: int = DEFAULT_SQLITE_ANALYSIS_LIMIT,
+) -> None:
+    """Run ``PRAGMA optimize`` under an explicit ``analysis_limit`` bound.
+
+    Without ``PRAGMA analysis_limit``, SQLite's ``PRAGMA optimize`` may trigger
+    an unbounded full-table ``ANALYZE`` on large tables while holding the write
+    lock. Bounding to 400 rows per index matches SQLite's official guidance.
+    """
+    limit = max(100, int(analysis_limit))
+    try:
+        conn.execute(f"PRAGMA analysis_limit={limit}")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("PRAGMA optimize")
+    except sqlite3.OperationalError:
+        pass
 
 
 def _text_fingerprint(value: Any) -> tuple[int, bytes]:
@@ -931,6 +954,10 @@ class MemoryStore(SummaryBatchStore):
         connection.execute("PRAGMA busy_timeout=3000")
         if not self._read_only:
             connection.execute("PRAGMA wal_autocheckpoint=500")
+            try:
+                connection.execute(f"PRAGMA analysis_limit={DEFAULT_SQLITE_ANALYSIS_LIMIT}")
+            except sqlite3.OperationalError:
+                pass
         self._apply_memory_pragmas(connection, role="main")
         return connection
 
@@ -2650,10 +2677,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_memory_timeline_ref_column_sync()
             self._refresh_memories_stats_if_needed_sync(pre_memory_indexes)
             self._refresh_timeline_stats_if_needed_sync(pre_timeline_indexes)
-            try:
-                self._conn.execute("PRAGMA optimize")
-            except sqlite3.OperationalError:
-                pass
+            _run_bounded_pragma_optimize(self._conn)
             self._redact_existing_sensitive_rows_sync()
             self._cleanup_placeholder_memory_indexes_sync()
             self._conn.execute(
@@ -2715,6 +2739,10 @@ class MemoryStore(SummaryBatchStore):
                 needs_analyze = True
         if not needs_analyze:
             return
+        try:
+            self._conn.execute(f"PRAGMA analysis_limit={DEFAULT_SQLITE_ANALYSIS_LIMIT}")
+        except sqlite3.OperationalError:
+            pass
         try:
             self._conn.execute(f"ANALYZE {table_name}")
         except sqlite3.OperationalError:
@@ -18560,10 +18588,7 @@ class MemoryStore(SummaryBatchStore):
         fts_rebuilt: list[str] = []
         blocked_after_transcode: dict[str, Any] | None = None
         with self._lock:
-            try:
-                self._conn.execute("PRAGMA optimize")
-            except sqlite3.OperationalError:
-                pass
+            _run_bounded_pragma_optimize(self._conn)
             try:
                 auto_vacuum = int(self._conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
             except sqlite3.OperationalError:
