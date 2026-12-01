@@ -2,6 +2,7 @@
 """Durable, reference-only watches issued from an actual authorized interaction."""
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from uuid import uuid4
 import json
@@ -23,6 +24,31 @@ def initialize(connection):
             UPDATE life_source_watches SET state='revoked',context='{}' WHERE memory_id=OLD.id;
         END;
     """)
+
+
+def _bind_memory_refs_sync(service, ctx, memory_refs, binding, context):
+    store = service.store
+    bound_items = []
+    with store._lock, store._transaction_sync():
+        for ref in memory_refs:
+            row = store._conn.execute('SELECT * FROM memories WHERE id=?', (ref['id'],)).fetchone()
+            if not row:
+                return None
+            record = MemoryRecord.from_row(row)
+            visible = deepcopy(record)
+            visible.lifecycle = 'stable_memory'
+            if (not service._scope_feature_enabled(ctx, 'recall')
+                    or record.metadata.get('persona_id') not in {None, '', 'legacy', ctx.persona_id}
+                    or not service.visibility_policy().is_visible(visible, ctx)[0]):
+                return None
+            store._conn.execute('INSERT OR IGNORE INTO life_source_watches(ticket,binding,memory_id,version,context) VALUES (?,?,?,?,?)',
+                                (uuid4().hex, binding, ref['id'], ref['version'], json_dumps(context)))
+            watch = store._conn.execute('SELECT ticket,state FROM life_source_watches WHERE binding=? AND memory_id=? AND version=?',
+                                        (binding, ref['id'], ref['version'])).fetchone()
+            if watch['state'] == 'revoked':
+                return None
+            bound_items.append({'kind': 'memory', **ref, 'binding': binding, 'ticket': watch['ticket']})
+    return bound_items
 
 
 async def bind(service, event, refs, binding):
@@ -56,26 +82,13 @@ async def bind(service, event, refs, binding):
         if reply.get('status') != 'current':
             return reply
         items.extend(reply['items'])
-    store = service.store
-    with store._lock, store._transaction_sync():
-        for ref in memory_refs:
-            row = store._conn.execute('SELECT * FROM memories WHERE id=?', (ref['id'],)).fetchone()
-            if not row:
-                return {'status': 'unavailable', 'items': []}
-            record = MemoryRecord.from_row(row)
-            visible = deepcopy(record)
-            visible.lifecycle = 'stable_memory'
-            if (not service._scope_feature_enabled(ctx, 'recall')
-                    or record.metadata.get('persona_id') not in {None, '', 'legacy', ctx.persona_id}
-                    or not service.visibility_policy().is_visible(visible, ctx)[0]):
-                return {'status': 'unavailable', 'items': []}
-            store._conn.execute('INSERT OR IGNORE INTO life_source_watches(ticket,binding,memory_id,version,context) VALUES (?,?,?,?,?)',
-                                (uuid4().hex, binding, ref['id'], ref['version'], json_dumps(context)))
-            watch = store._conn.execute('SELECT ticket,state FROM life_source_watches WHERE binding=? AND memory_id=? AND version=?',
-                                        (binding, ref['id'], ref['version'])).fetchone()
-            if watch['state'] == 'revoked':
-                return {'status': 'unavailable', 'items': []}
-            items.append({'kind': 'memory', **ref, 'binding': binding, 'ticket': watch['ticket']})
+    if memory_refs:
+        bound_memory_items = await asyncio.to_thread(
+            _bind_memory_refs_sync, service, ctx, memory_refs, binding, context
+        )
+        if bound_memory_items is None:
+            return {'status': 'unavailable', 'items': []}
+        items.extend(bound_memory_items)
     return {'status': 'current', 'items': items}
 
 

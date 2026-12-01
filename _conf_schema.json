@@ -348,8 +348,8 @@
         }
       },
       "recovery_identity_retry_seconds": {
-        "description": "身份校验失败重试秒数",
-        "hint": "批次身份信息缺失或互相冲突时，等待多久再检查。插件不会猜测身份或把批次内容交给模型。运行时最长为 7 天。",
+        "description": "身份待核实重试秒数",
+        "hint": "摘要恢复遇到身份字段暂缺、且来源仍可能是可核实的定时任务时，等待多久再检查；确认冲突的批次仍直接隔离。运行时最长为 7 天。",
         "type": "int",
         "default": 3600,
         "min": 60,
@@ -1082,7 +1082,7 @@
         "description": "向量相似度阈值",
         "hint": "低于该相似度的向量结果不会进入候选池。建议 0.30-0.42；过高会漏召回，过低会带来无关记忆。",
         "type": "float",
-        "default": 0.34,
+        "default": 0.30,
         "min": 0.0,
         "max": 1.0,
         "slider": {
@@ -1565,9 +1565,9 @@
       },
       "hook_request_budget_seconds": {
         "description": "注入钩子超时预算（秒）",
-        "hint": "只计插件本地工作（身份解析、检索编排、注入拼装等），不含插件发起的模型调用等待：嵌入和重排各自最多等待 2 秒，那段时间不计入本预算。默认 1 秒，可设 0.1–8.0 秒；填 0、负数或非法值按默认 1 秒处理，低于 0.1 秒按 0.1 秒下限处理，超过 8 秒按 8 秒上限处理。机械硬盘或弱网环境可结合「性能调优」适当调大；预算耗尽时本轮请求照常放行，只是不再注入记忆，属于兜底安全网。",
+        "hint": "只计插件本地工作，不含插件发起的模型调用等待。默认 2 秒，上限 8 秒；填 0、负数或非法值按默认值处理，低于 0.1 秒按 0.1 秒下限处理。预算耗尽时照常放行主回复，并且只尝试复用 30 秒内、Bot/人格/用户/场景完全一致的人物卡缓存；冷缓存不会查数据库或重试检索。",
         "type": "float",
-        "default": 1.0,
+        "default": 2.0,
         "min": 0.0,
         "max": 8.0,
         "slider": {
@@ -2061,7 +2061,7 @@
   },
   "context_orchestration_advanced": {
     "description": "编排高级参数",
-    "hint": "各分槽条数上限和意图摘要字数等高级调优参数。日常使用可保持默认。",
+    "hint": "仅在此高级配置组调整分槽条数上限和意图摘要字数；未登记在此处的 context_orchestration.* 自定义键可能被宿主过滤。日常使用可保持默认。",
     "type": "object",
     "items": {
       "intent_max_chars": {
@@ -2081,7 +2081,7 @@
         "description": "Bot 自我时间线槽",
         "hint": "每轮最多放入多少条 Bot 自己的日程、主动行为和陪伴笔记。",
         "type": "int",
-        "default": 4,
+        "default": 2,
         "min": 1,
         "max": 20,
         "slider": {
@@ -2670,6 +2670,38 @@
           "max": 50,
           "step": 1
         }
+      },
+      "retention_summary_batch_days": {
+        "description": "已完成摘要批次保留天数",
+        "hint": "超过该天数的已完成或无记忆摘要批次及其事件映射会在维护时安全清理（未完成、重试中或隔离批次永不删除）。0 表示不自动清理。",
+        "type": "int",
+        "default": 90,
+        "min": 0,
+        "max": 365,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 5
+        }
+      },
+      "retention_tombstone_days": {
+        "description": "过期消息墓碑保留天数",
+        "hint": "维护仅清理因自动保留期限而产生、且没有来源监听或撤回回执的墓碑。0 表示不自动清理。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 365,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 5
+        }
+      },
+      "prune_archived_knowledge_edges_enabled": {
+        "description": "自动清理已归档记忆的冷图谱边",
+        "hint": "开启后，维护任务和一键瘦身会分批清理指向已归档或已删除记忆的知识图谱冷边及其孤立节点，避免知识图谱长期膨胀。",
+        "type": "bool",
+        "default": false
       },
       "retention_cleanup_limit": {
         "description": "保留清理单次上限",

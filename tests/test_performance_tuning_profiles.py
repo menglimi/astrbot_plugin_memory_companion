@@ -301,7 +301,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
 
     def test_hook_budget_ceiling_8s_and_plugin_profile_fallback(self) -> None:
         self.assertEqual(8.0, MAX_MEMORY_HOOK_BUDGET_SECONDS)
-        self.assertEqual(1.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertEqual(2.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
         self.assertEqual(5.0, bounded_memory_hook_budget_seconds(5.0))
         self.assertEqual(8.0, bounded_memory_hook_budget_seconds(8.0))
         self.assertEqual(8.0, bounded_memory_hook_budget_seconds(15.0))
@@ -314,7 +314,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         shell_compat.service = SimpleNamespace(config=ConfigView({"performance": {"profile": "compat"}}))
         self.assertEqual(5.0, shell_compat._hook_request_budget_seconds())
 
-        # Schema-materialized default 1.0 alongside performance section must align with performance plan
+        # Schema-materialized default 2.0 alongside performance section must align with performance plan
         hw_mid = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=False)
         with patch.object(perf_mod, "detect_host_hardware", return_value=hw_mid):
             for profile_name, expected_budget in (
@@ -328,7 +328,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
                     config=ConfigView(
                         {
                             "performance": {"profile": profile_name},
-                            "memory_injection": {"hook_request_budget_seconds": 1.0},
+                            "memory_injection": {"hook_request_budget_seconds": 2.0},
                         }
                     )
                 )

@@ -197,7 +197,7 @@ class RetrievalEngine:
         embedding_enabled: bool = False,
         embedding_candidate_limit: int = 1200,
         embedding_top_k: int = 32,
-        embedding_score_threshold: float = 0.34,
+        embedding_score_threshold: float = 0.30,
         embedding_weight: float = 0.55,
         embedding_timeout_ms: int = MAX_MODEL_CALL_TIMEOUT_MS,
         embedding_max_text_chars: int = 1200,
@@ -696,9 +696,8 @@ class RetrievalEngine:
                 selected.append(item)
                 selected_ids.add(item.memory.id)
 
-        # Slot limits are diversity budgets rather than global hard limits.
-        # Only explicitly capped slots stay inside their budget during ranked
-        # fallback; other highly relevant memory types may still fill top_k.
+        # After giving every eligible slot room, fill any remaining places by
+        # relevance. Keep explicitly bounded slots inside their configured budget.
         if len(selected) < total:
             for item in ranked:
                 if len(selected) >= total:
@@ -765,6 +764,17 @@ class RetrievalEngine:
                     })
                 omitted += 1
         blocked = slot_capped + blocked
+        reasons = [str(item.get("reason", "")) for item in blocked if isinstance(item, dict)]
+        path_info = getattr(self, "last_path_info", None)
+        if not isinstance(path_info, dict):
+            path_info = {}
+            self.last_path_info = path_info
+        path_info["filtered_candidate_count"] = sum(
+            1 for reason in reasons if not reason.startswith("slot_capped:")
+        )
+        path_info["keyword_hit_too_weak_count"] = sum(
+            1 for reason in reasons if "keyword_hit_too_weak" in reason
+        )
         budget_ms = (time.perf_counter() - budget_started) * 1000.0
         self._finalize_stage_timings(
             rerank_ms=rerank_ms,
@@ -3654,6 +3664,16 @@ class RetrievalEngine:
             return f"acl_denied:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
         return ""
 
+    @staticmethod
+    def _is_acl_overridable_visibility_reason(memory: MemoryRecord, default_reason: str) -> bool:
+        if default_reason in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+            return True
+        # When both private users carry explicit_linked person bindings pointing
+        # to different people, VisibilityPolicy.is_visible() short-circuits with
+        # "other_person" before reaching "other_private_pair". Explicit ACL
+        # rules between their windows must still apply to private_pair rows.
+        return default_reason == "other_person" and memory.visibility == "private_pair"
+
     def _acl_visibility_reason(
         self,
         memory: MemoryRecord,
@@ -3661,7 +3681,7 @@ class RetrievalEngine:
         default_reason: str,
         acl_state: dict[str, object],
     ) -> str:
-        if default_reason not in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+        if not self._is_acl_overridable_visibility_reason(memory, default_reason):
             return ""
         owner = self._memory_owner(memory)
         reader = self._reader_window(ctx)
@@ -3677,6 +3697,8 @@ class RetrievalEngine:
         allow_pairs = acl_state.get("allow", set())
         if pair in allow_pairs:
             return f"acl_allowed:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
+        if default_reason == "other_person":
+            return ""
         policies = acl_state.get("policies", {})
         owner_policy = self._acl_policy_for(policies, owner)
         reader_policy = self._acl_policy_for(policies, reader)
@@ -3693,7 +3715,7 @@ class RetrievalEngine:
         default_reason: str,
         acl_state: dict[str, object],
     ) -> str:
-        if default_reason not in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+        if not self._is_acl_overridable_visibility_reason(memory, default_reason):
             return ""
         owner = self._memory_owner(memory)
         reader = self._reader_window(ctx)

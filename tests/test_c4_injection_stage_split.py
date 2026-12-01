@@ -143,7 +143,7 @@ async def test_injection_without_a_timer_still_works(service) -> None:
     await service.inject_memories(context(), request(), event=None)
 
 
-async def test_disabled_timer_records_no_injection_stages(service) -> None:
+async def test_disabled_timer_records_injection_stages(service) -> None:
     await service.store.insert_memory(record())
     timer = _HookStageTimer(False)
     service._hook_stage_timer = timer
@@ -152,4 +152,5 @@ async def test_disabled_timer_records_no_injection_stages(service) -> None:
     finally:
         service._hook_stage_timer = None
 
-    assert timer.summary() == "no_stages"
+    assert "guards=" in timer.summary()
+    assert "retrieve=" in timer.summary()

@@ -128,6 +128,163 @@ class CompanionLinkageHonestyTests(unittest.TestCase):
         self.assertEqual("降级", health["degraded"])
         self.assertEqual("未知", health["unknown"])
 
+    def test_link_item_css_uses_three_column_grid_without_dot_margin_collision(self) -> None:
+        css = (ROOT / "pages" / "记忆面板" / "app.css").read_text(encoding="utf-8")
+        self.assertNotIn(
+            ".link-item span { color: var(--text-3); font-size: 11.5px; margin-left: auto;",
+            css,
+            "旧规则把 margin-left:auto 误伤到 .link-dot 上，导致联动行整体偏移",
+        )
+        start = css.index(".link-item {")
+        end = css.index("/* ============================================================\n   视图：设置 / 配置", start)
+        section = css[start:end]
+        self.assertIn("display: grid;", section)
+        self.assertIn("grid-template-columns: 8px minmax(72px, auto) minmax(0, 1fr);", section)
+        self.assertIn(".link-item .link-dot {", section)
+        self.assertIn("margin: 0;", section)
+        self.assertIn("color-mix(in srgb, var(--ok)", section)
+        self.assertIn(".p6-kpi-grid {", section)
+        self.assertIn(".p6-raw-details {", section)
+        # 新增的联动与 P6 样式不得写死十六进制或 rgb/rgba 颜色，确保 14 色板深浅全兼容
+        self.assertNotRegex(section, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertNotRegex(section, r"rgba?\(")
+
+    @unittest.skipIf(shutil.which("node") is None, "容器/CI 没有 node，跳过行为断言")
+    def test_companion_view_renders_v2_honest_states_and_p6_kpi_card(self) -> None:
+        code = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const ctx = vm.createContext({
+  location: { search: "" },
+  URLSearchParams,
+  CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
+  document: {
+    documentElement: { dataset: { theme: "dark" } },
+    readyState: "loading",
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  },
+  window: { addEventListener() {}, dispatchEvent() {} },
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+const out = vm.runInContext(`(() => {
+  const baseCoord = {
+    schema_version: "ops.memory.coordination_status.v1",
+    contract_fingerprint: "fp123",
+    runtime: { health: "ready", reason_code: "runtime_compatible" },
+    bridge: { health: "ready", reason_code: "companion_bridge_available" },
+    p6: {
+      schema_version: "ops.p6.readonly.v1",
+      health: "ready",
+      reason_code: "",
+      counts: { profiles: 12, identity_links: 34, audit_events: 56, operations: 7 },
+    },
+  };
+  const v2EmptyAlbum = VIEWS.companion.render({
+    caps: { companion_installed: true, companion_plugin_name: "astrbot_plugin_private_companion" },
+    coord: baseCoord,
+    personal: {
+      available: true,
+      plugin_name: "astrbot_plugin_private_companion",
+      daily_plan_enabled: true,
+      detail_enabled: false,
+      role_state_managed: true,
+      dates: ["2026-11-30", "2026-11-29"],
+      snapshot: { album: [] },
+    },
+  });
+  const v2WithAlbum = VIEWS.companion.render({
+    caps: { companion_installed: true, companion_plugin_name: "astrbot_plugin_private_companion" },
+    coord: baseCoord,
+    personal: {
+      available: true,
+      plugin_name: "astrbot_plugin_private_companion",
+      daily_plan_enabled: true,
+      detail_enabled: false,
+      role_state_managed: true,
+      dates: ["2026-11-30"],
+      snapshot: { album: [{ id: "p1" }, { id: "p2" }] },
+    },
+  });
+  const v1DetailOn = VIEWS.companion.render({
+    caps: { companion_installed: true, companion_plugin_name: "astrbot_plugin_private_companion" },
+    coord: { bridge: { health: "ready", reason_code: "companion_bridge_available" } },
+    personal: {
+      available: true,
+      plugin_name: "astrbot_plugin_private_companion",
+      daily_plan_enabled: true,
+      detail_enabled: true,
+      dates: ["2026-11-30"],
+      snapshot: { album: [] },
+    },
+  });
+  const overviewV2 = VIEWS.overview.render({
+    stats: { injection_logs: 3 },
+    buckets: [],
+    core: [],
+    caps: { companion_installed: true, companion_plugin_name: "astrbot_plugin_private_companion" },
+    personal: { available: true, daily_plan_enabled: true, detail_enabled: false, role_state_managed: true },
+    coord: baseCoord,
+    memories: [],
+    injectionLogs: [],
+    bots: [],
+  });
+  const v1DetailOff = VIEWS.companion.render({
+    caps: { companion_installed: true },
+    coord: baseCoord,
+    personal: { available: true, daily_plan_enabled: true, detail_enabled: false },
+  });
+  return { v2EmptyAlbum, v2WithAlbum, v1DetailOn, v1DetailOff, overviewV2 };
+})()`, ctx);
+process.stdout.write(JSON.stringify(out));
+"""
+        proc = subprocess.run(
+            ["node", "-e", code, str(PANEL_SCRIPT)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+            timeout=60,
+        )
+        out = json.loads(proc.stdout)
+
+        # V2 + 空相册：细化增强为中性 is-off 接管文案，相册为中性 0 张，P6 为 4 格 KPI + 折叠 JSON
+        v2 = out["v2EmptyAlbum"]
+        self.assertIn(
+            '<div class="link-item is-off"><span class="link-dot" aria-hidden="true"></span><span class="link-label">细化增强</span><span class="link-value" title="V2 已由角色状态统一接管">V2 已由角色状态统一接管</span></div>',
+            v2,
+        )
+        self.assertIn(
+            '<div class="link-item is-off"><span class="link-dot" aria-hidden="true"></span><span class="link-label">相册</span><span class="link-value" title="0 张（当前日期暂无导出）">0 张（当前日期暂无导出）</span></div>',
+            v2,
+        )
+        self.assertIn('class="p6-kpi-grid"', v2)
+        self.assertIn("统一档案", v2)
+        self.assertIn("身份映射", v2)
+        self.assertIn("审计事件", v2)
+        self.assertIn("运维记录", v2)
+        self.assertIn('<details class="p6-raw-details"><summary>查看原始契约 JSON</summary>', v2)
+
+        # V2 + 有照片导出：相册切换为 is-ok 并显示真实张数
+        self.assertIn(
+            '<div class="link-item is-ok"><span class="link-dot" aria-hidden="true"></span><span class="link-label">相册</span><span class="link-value" title="2 张">2 张</span></div>',
+            out["v2WithAlbum"],
+        )
+
+        # V1 开启细化增强：保持 is-ok「已启用」
+        self.assertIn(
+            '<div class="link-item is-ok"><span class="link-dot" aria-hidden="true"></span><span class="link-label">细化增强</span><span class="link-value" title="已启用">已启用</span></div>',
+            out["v1DetailOn"],
+        )
+
+        self.assertIn('title="未启用">未启用</span>', out["v1DetailOff"])
+        self.assertNotIn("V2 已由角色状态统一接管", out["v1DetailOff"])
+
+        # 总览页联动卡使用语义化 .link-item 并展示 V2 接管文案
+        self.assertIn('class="link-label">Bot 个人记忆</span>', out["overviewV2"])
+        self.assertIn("日程已启用 · V2 角色状态接管", out["overviewV2"])
+
 
 if __name__ == "__main__":
     unittest.main()
