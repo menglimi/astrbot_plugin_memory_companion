@@ -25,6 +25,7 @@ class PanelRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.script = read_panel("app.js")
+        cls.search_engine = read_panel("search-engine.js")
         cls.styles = read_panel("app.css")
         cls.page = read_panel("legacy.html")
         cls.entry = read_panel("index.html")
@@ -41,7 +42,8 @@ class PanelRegressionTests(unittest.TestCase):
             self.assertEqual("select_provider", summary_items[key]["_special"])
         # 面板不再为模型选择写死控件，改为按 /config/schema 的 options 渲染下拉框；
         # 摘要模块必须在模块表里有入口，否则这些键没有可编辑的界面。
-        self.assertIn('memory_summary: "记忆摘要"', self.script)
+        self.assertIn("window.MemorySearchEngine.PANEL_MODULE_LABELS", self.script)
+        self.assertIn('memory_summary: "记忆摘要"', self.search_engine)
         self.assertIn("if (Array.isArray(item.options) && item.options.length) {", self.script)
         self.assertIn("'<select id=\"cfg_' + esc(key) + '\">' +", self.script)
 
@@ -89,7 +91,8 @@ class PanelRegressionTests(unittest.TestCase):
     def test_retrieval_config_save_requires_backend_confirmation(self) -> None:
         # 旧实现用专用端点与专用确认字段；2.1.0 起检索配置并入 /config/schema
         # 的通用保存路径，因此断言改为校验「保存必须 await 且后端失败必须上抛」。
-        self.assertIn('retrieval: "检索"', self.script)
+        self.assertIn("window.MemorySearchEngine.PANEL_MODULE_LABELS", self.script)
+        self.assertIn('retrieval: "检索"', self.search_engine)
         start = self.script.index('const saveBtn = $("#configSaveBtn", node);')
         end = self.script.index('$$(".switch input", node).forEach((input) => {', start)
         block = self.script[start:end]

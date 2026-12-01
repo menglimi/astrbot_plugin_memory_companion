@@ -727,11 +727,12 @@ function peopleHref() {
   try {
     if (typeof URLSearchParams === "function") {
       const params = new URLSearchParams(search);
+      ["view", "module", "field", "focus"].forEach((k) => params.delete(k));
       if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
         params.set("theme", state.theme);
-        const serialized = params.toString();
-        return "./people.html" + (serialized ? "?" + serialized : "");
       }
+      const serialized = params.toString();
+      return "./people.html" + (serialized ? "?" + serialized : "");
     }
   } catch (error) { /* 忽略非法查询串 */ }
   return "./people.html" + search;
@@ -4369,40 +4370,19 @@ defineView("processed", batchesView("processed", "processed", () => processedOff
 /* ============================================================
    视图：模块配置
    ============================================================ */
-const MODULE_LABELS = {
-  appearance: "外观",
-  memory_capture: "记忆捕获",
-  scope_control: "范围控制",
-  portrait: "统一画像",
-  memory_assertions: "记忆断言",
-  memory_summary: "记忆摘要",
-  historical_chat_import: "历史聊天导入",
-  retrieval: "检索",
-  retrieval_advanced: "检索进阶",
-  source_semantic: "原文语义",
-  memory_injection: "记忆注入",
-  memory_humanization: "拟人化记忆",
-  conversation_memory: "对话记忆",
-  conversation_memory_advanced: "对话记忆进阶",
-  core_memory: "核心记忆",
-  context_orchestration: "上下文编排",
-  context_orchestration_advanced: "上下文编排进阶",
-  persona_memory: "记得这个人",
-  private_companion_bridge: "陪伴桥接",
-  visibility: "可见性",
-  memory_tools: "记忆工具",
-  memory_reconstruction: "记忆重建",
-  knowledge_graph: "知识图谱",
-  livingmemory_migration: "旧版记忆迁移",
-  maintenance: "维护",
-  maintenance_audit: "记忆审计",
-  maintenance_decay: "记忆衰减",
-  startup: "启动",
-  performance: "性能调优",
-  identity: "跨平台身份",
-};
+// 与 search-engine.js 共用单一真相源 PANEL_MODULE_LABELS（people.html 与 legacy.html 零分叉）
+const MODULE_LABELS =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_MODULE_LABELS) ||
+  {};
 
 function moduleLabel(id, moduleSchema) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.resolvePanelModuleLabel === "function") {
+    return engine.resolvePanelModuleLabel(id, moduleSchema, MODULE_LABELS);
+  }
   if (MODULE_LABELS[id]) return MODULE_LABELS[id];
   const desc = compact(moduleSchema && moduleSchema.description);
   return desc || compact(id);
@@ -4951,6 +4931,8 @@ const configSearchState = {
   loading: false,
   error: "",
   schemaRef: null,
+  registryVersion: -1,
+  viewSignature: "",
   moduleCount: 0,
   fieldCount: 0,
   catalog: [],
@@ -4984,117 +4966,66 @@ const CONFIG_SEARCH_QUICK_CHIPS = [
   "旧版记忆迁移",
 ];
 
-const CONFIG_SEARCH_SHORTCUTS = [
-  {
-    key: "performance.tuning",
-    viewId: "performance",
-    focusTarget: "",
-    title: "性能调优（5 档一键配置）",
-    group: "快捷入口 · 设置",
-    desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
-    aliases: [
-      "性能调优",
-      "性能档位",
-      "省资源",
-      "均衡推荐",
-      "高性能",
-      "慢盘兼容",
-      "稳妥兼容",
-      "智能自动",
-      "低配机",
-      "机械硬盘",
-      "NAS",
-      "卡顿",
-      "OOM",
-      "防爆内存",
-      "performance",
-      "eco",
-      "balanced",
-      "turbo",
-      "compat",
-      "auto",
-    ],
-    priority: 24,
-  },
-  {
-    key: "performance.tier.auto",
-    viewId: "performance",
-    focusTarget: "tier:auto",
-    title: "性能档位 · 智能自动（默认推荐）",
-    group: "性能调优",
-    desc: "自动探测物理内存与容器 cgroup 内存上限，自动选择最稳妥档位并开启防爆限幅。",
-    aliases: ["智能自动", "自动档", "自动识别", "容器内存", "cgroup", "auto"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.eco",
-    viewId: "performance",
-    focusTarget: "tier:eco",
-    title: "性能档位 · 省资源（1–2G 低配云服 / 容器）",
-    group: "性能调优",
-    desc: "向量半精度省 75% 空间、关闭 mmap 与启动预热、缩小页缓存与并发读连接池，防止低配机器 OOM。",
-    aliases: ["省资源", "低配机", "低内存", "省内存", "1G", "2G", "容器", "Docker", "eco", "OOM"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.balanced",
-    viewId: "performance",
-    focusTarget: "tier:balanced",
-    title: "性能档位 · 均衡推荐（4–8G 日常主机）",
-    group: "性能调优",
-    desc: "标准精度无损召回，32MB 页缓存 + 256MB mmap + 3–6 路并发读池，速度与内存兼顾。",
-    aliases: ["均衡推荐", "均衡", "常规", "4G", "8G", "balanced"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.turbo",
-    viewId: "performance",
-    focusTarget: "tier:turbo",
-    title: "性能档位 · 高性能（16G+ 桌面机 / 大记忆库）",
-    group: "性能调优",
-    desc: "64MB 页缓存 + 最高 1GB 内存映射 + 6–12 路并行读连接池，海量记忆与多群高并发依然丝滑。",
-    aliases: ["高性能", "狂暴", "大内存", "16G", "32G", "大库", "多群", "turbo"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.compat",
-    viewId: "performance",
-    focusTarget: "tier:compat",
-    title: "性能档位 · 慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
-    group: "性能调优",
-    desc: "关闭 mmap、开启 FULL 严格落盘保护，并将回复前记忆等待上限放宽至 5 秒减少偶发超时。",
-    aliases: ["慢盘", "慢盘兼容", "稳妥兼容", "机械硬盘", "HDD", "NAS", "弱网", "防断电", "卡顿", "compat"],
-    priority: 10,
-  },
-  {
-    key: "maintenance.db_optimize",
-    viewId: "migrate",
-    focusTarget: "dbHealthCard",
-    title: "数据库体检与一键瘦身",
-    group: "快捷入口 · 维护与迁移",
-    desc: "查看主库 / WAL / 副库体积、可回收空闲页与向量精度分布；支持一键常规无损瘦身与深度整理压缩（全量 VACUUM）。",
-    aliases: [
-      "数据库体检",
-      "一键瘦身",
-      "数据库瘦身",
-      "瘦身",
-      "体检",
-      "压缩",
-      "深度压缩",
-      "深度整理压缩",
-      "释放空间",
-      "空闲页",
-      "VACUUM",
-      "vacuum",
-      "freelist",
-      "db_health",
-      "db_optimize",
-      "省空间",
-      "转码",
-    ],
-    priority: 24,
-  },
-];
+// 与 search-engine.js 共用单一性能调优参数别名表
+const PERFORMANCE_TUNING_PARAM_ALIASES =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_PERF_PARAM_ALIASES) ||
+  {};
+
+function mergeSearchAliases(base, extra) {
+  const out = [];
+  const seen = new Set();
+  const sources = [base, extra];
+  for (let s = 0; s < sources.length; s += 1) {
+    const arr = sources[s];
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 1) {
+      const val = compact(arr[i]);
+      if (!val) continue;
+      const low = val.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function getSharedPanelSearchEntries() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchEntries === "function") {
+    return engine.getPanelSearchEntries();
+  }
+  if (engine && Array.isArray(engine.PANEL_NAV_ENTRIES)) {
+    return engine.PANEL_NAV_ENTRIES.slice();
+  }
+  return [];
+}
+
+function getSharedSearchRegistryVersion() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchRegistryVersion === "function") {
+    return engine.getPanelSearchRegistryVersion();
+  }
+  return 0;
+}
+
+function collectLiveNavViewSignature() {
+  const navPart = Array.isArray(NAV)
+    ? NAV.map((g) => (g && g.id ? g.id : "") + ":" + (Array.isArray(g && g.views) ? g.views.join(",") : "")).join(";")
+    : "";
+  const viewPart = VIEWS && typeof VIEWS === "object"
+    ? Object.keys(VIEWS)
+        .map((id) => {
+          const vw = VIEWS[id];
+          return id + (vw && vw.hidden ? "!" : "") + ":" + compact(vw && (vw.title || vw.navLabel));
+        })
+        .join("|")
+    : "";
+  return navPart + "##" + viewPart;
+}
 
 function isMacPlatform() {
   try {
@@ -5130,138 +5061,242 @@ function stopEventPropagation(event, immediate) {
 function buildConfigSearchCatalog(data) {
   const schema = (data && data.schema) || {};
   const guard = protectedConfigSets(data);
-  const catalog = [];
-  const moduleIds = Object.keys(schema);
-  let fieldCount = 0;
-
-  for (let m = 0; m < moduleIds.length; m += 1) {
-    const moduleId = moduleIds[m];
-    const modSchema = schema[moduleId] || {};
-    const modLabel = moduleLabel(moduleId, modSchema);
-    const modSub = moduleSubtitle(moduleId, modSchema);
-    const items = modSchema.items || {};
-    const fieldKeys = Object.keys(items);
-    const commonSet = new Set(orderedCommonKeys(moduleId, items));
-
-    const modAliases = [moduleId];
-    if (compact(modSchema.description) && compact(modSchema.description) !== modLabel) {
-      modAliases.push(compact(modSchema.description));
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const commonCache = new Map();
+  const isCommonField = (moduleId, fieldKey, itemsObj) => {
+    let set = commonCache.get(moduleId);
+    if (!set) {
+      set = new Set(orderedCommonKeys(moduleId, itemsObj || {}));
+      commonCache.set(moduleId, set);
     }
+    return set.has(fieldKey);
+  };
 
-    catalog.push({
-      kind: "module",
-      moduleId,
-      moduleLabel: modLabel,
-      fieldKey: "",
-      title: modLabel,
-      group: "模块配置",
-      desc: modSub || ("包含 " + fieldKeys.length + " 个配置项"),
-      key: moduleId,
-      aliases: modAliases,
-      fieldCount: fieldKeys.length,
-      isAdvanced: false,
-      locked: false,
-      priority: 22,
+  let catalog;
+  let moduleCount;
+  let fieldCount;
+  let viewEntryMap;
+  let extraEntryMap;
+
+  if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
+    const unified = engine.buildUnifiedSearchCatalog({
+      schema,
+      moduleLabels: MODULE_LABELS,
+      perfParamAliases: PERFORMANCE_TUNING_PARAM_ALIASES,
+      optionLabels: CONFIG_OPTION_LABELS,
+      choiceCards: CONFIG_CHOICE_CARDS,
+      isCommonField,
+      isLockedField: (moduleId, fieldKey) => isProtectedConfigKey(guard, moduleId, fieldKey),
+      sharedEntries: getSharedPanelSearchEntries(),
+      includeSharedInCatalog: false,
     });
-
-    for (let f = 0; f < fieldKeys.length; f += 1) {
-      const fieldKey = fieldKeys[f];
-      const item = items[fieldKey] || {};
-      fieldCount += 1;
-      const title = compact(item.description) || fieldKey;
-      const hint = compact(item.hint);
-      const isAdvanced = !commonSet.has(fieldKey);
-      const locked = isProtectedConfigKey(guard, moduleId, fieldKey);
-      const opts = fieldOptions(item) || [];
-      const optLabelMap = CONFIG_OPTION_LABELS[moduleId + "." + fieldKey] || null;
-      const choiceMap = CONFIG_CHOICE_CARDS[moduleId + "." + fieldKey] || null;
-      const aliases = [moduleId, fieldKey, moduleId + "." + fieldKey];
-      for (let o = 0; o < opts.length; o += 1) {
-        const optStr = String(opts[o]);
-        aliases.push(optStr);
-        if (optLabelMap && optLabelMap[optStr]) aliases.push(optLabelMap[optStr]);
-        if (choiceMap && choiceMap[optStr]) {
-          if (choiceMap[optStr].title) aliases.push(choiceMap[optStr].title);
-          if (choiceMap[optStr].tag) aliases.push(choiceMap[optStr].tag);
-          if (choiceMap[optStr].desc) aliases.push(choiceMap[optStr].desc);
-        }
-      }
-
+    catalog = unified.catalog;
+    moduleCount = unified.moduleCount;
+    fieldCount = unified.fieldCount;
+    viewEntryMap = unified.viewEntryMap;
+    extraEntryMap = unified.extraEntryMap;
+  } else {
+    catalog = [];
+    const moduleIds = Object.keys(schema);
+    moduleCount = moduleIds.length;
+    fieldCount = 0;
+    viewEntryMap = new Map();
+    extraEntryMap = new Map();
+    for (let m = 0; m < moduleIds.length; m += 1) {
+      const moduleId = moduleIds[m];
+      const modSchema = schema[moduleId] || {};
+      const modLabel = moduleLabel(moduleId, modSchema);
+      const items = modSchema.items || {};
+      const fieldKeys = Object.keys(items);
       catalog.push({
-        kind: "field",
+        kind: "module",
         moduleId,
         moduleLabel: modLabel,
-        fieldKey,
-        title,
-        group: modLabel,
-        desc: hint,
-        key: moduleId + "." + fieldKey,
-        aliases,
-        isAdvanced,
-        locked,
-        priority: isAdvanced ? 0 : 12,
+        fieldKey: "",
+        title: modLabel,
+        group: "模块配置",
+        desc: moduleSubtitle(moduleId, modSchema) || ("包含 " + fieldKeys.length + " 个配置项"),
+        key: moduleId,
+        aliases: [moduleId],
+        fieldCount: fieldKeys.length,
+        isAdvanced: false,
+        locked: false,
+        priority: 22,
       });
+      for (let f = 0; f < fieldKeys.length; f += 1) {
+        const fieldKey = fieldKeys[f];
+        const item = items[fieldKey] || {};
+        fieldCount += 1;
+        const fullKey = moduleId + "." + fieldKey;
+        catalog.push({
+          kind: "field",
+          moduleId,
+          moduleLabel: modLabel,
+          fieldKey,
+          perfParamKey: PERFORMANCE_TUNING_PARAM_ALIASES[fullKey] ? fullKey : "",
+          title: compact(item.description) || fieldKey,
+          group: modLabel,
+          desc: compact(item.hint),
+          key: fullKey,
+          aliases: [moduleId, fieldKey, fullKey],
+          isAdvanced: !isCommonField(moduleId, fieldKey, items),
+          locked: isProtectedConfigKey(guard, moduleId, fieldKey),
+          priority: 12,
+        });
+      }
     }
   }
 
-  // 附带高价值快捷操作入口（性能调优 5 档与数据库体检一键瘦身）
-  for (let s = 0; s < CONFIG_SEARCH_SHORTCUTS.length; s += 1) {
-    const sc = CONFIG_SEARCH_SHORTCUTS[s];
-    catalog.push({
-      kind: "action",
-      viewId: sc.viewId,
-      focusTarget: sc.focusTarget || "",
-      moduleId: "",
-      moduleLabel: sc.group,
-      fieldKey: "",
-      title: sc.title,
-      group: sc.group,
-      desc: sc.desc,
-      key: sc.key,
-      aliases: sc.aliases || [],
-      isAdvanced: false,
-      locked: false,
-      priority: sc.priority || 10,
-    });
-  }
+  // 2) 自动收割全部已注册的侧栏 NAV、defineView(VIEWS) 以及侧栏 DOM 视图（含 config 及任意新增扩展视图）
+  //    确保即便未来新功能未手工写进注册表，在控制台 Ctrl+K 中也 100% 立即可搜。
+  function upsertLiveViewEntry(viewId, groupLabel, viewObj, domLabel) {
+    const vid = compact(viewId);
+    if (!vid) return;
+    if (viewObj && viewObj.hidden) {
+      viewEntryMap.delete(vid);
+      return;
+    }
+    const liveTitle = compact(viewObj && (viewObj.title || viewObj.navLabel)) || compact(domLabel);
+    const liveDesc = compact(viewObj && viewObj.hint);
+    const liveGroup = groupLabel ? "面板视图 · " + groupLabel : "";
+    const liveAliases = mergeSearchAliases(
+      [
+        groupLabel || "",
+        compact(viewObj && viewObj.navLabel),
+        compact(viewObj && viewObj.title),
+        compact(viewObj && viewObj.eyebrow),
+        compact(domLabel),
+        vid,
+      ],
+      (Array.isArray(viewObj && viewObj.aliases) ? viewObj.aliases : []).concat(
+        Array.isArray(viewObj && viewObj.searchAliases) ? viewObj.searchAliases : []
+      )
+    );
 
-  // 附带控制台功能视图入口，便于一键切换页面
-  for (let g = 0; g < NAV.length; g += 1) {
-    const group = NAV[g];
-    for (let v = 0; v < group.views.length; v += 1) {
-      const viewId = group.views[v];
-      const view = VIEWS[viewId];
-      if (!view || view.hidden || viewId === "config") continue;
-      catalog.push({
+    if (viewEntryMap.has(vid)) {
+      const existing = viewEntryMap.get(vid);
+      if (liveTitle) existing.title = liveTitle;
+      if (liveDesc) existing.desc = liveDesc;
+      if (liveGroup) {
+        existing.group = liveGroup;
+        existing.moduleLabel = groupLabel;
+      }
+      existing.aliases = mergeSearchAliases(existing.aliases, liveAliases);
+    } else {
+      viewEntryMap.set(vid, {
         kind: "view",
-        viewId,
+        href: "",
+        viewId: vid,
+        focusTarget: "",
+        queryParams: null,
         moduleId: "",
-        moduleLabel: group.label,
+        moduleLabel: groupLabel || "面板视图",
         fieldKey: "",
-        title: view.title || view.navLabel || viewId,
-        group: "面板视图 · " + group.label,
-        desc: compact(view.hint),
-        key: viewId,
-        aliases: [group.label, view.navLabel || "", view.eyebrow || ""].filter(Boolean),
+        title: liveTitle || vid,
+        group: liveGroup || "面板视图",
+        desc: liveDesc,
+        key: vid,
+        aliases: liveAliases,
         isAdvanced: false,
         locked: false,
         priority: -4,
       });
     }
+
+    if (viewObj && Array.isArray(viewObj.searchEntries)) {
+      for (let e = 0; e < viewObj.searchEntries.length; e += 1) {
+        const sub = viewObj.searchEntries[e];
+        if (!sub || !sub.title) continue;
+        const subKind = sub.kind || "action";
+        const subKey = compact(sub.key) || vid + "." + e;
+        extraEntryMap.set(subKind + ":" + subKey, {
+          kind: subKind,
+          href: sub.href || "",
+          viewId: compact(sub.viewId || sub.view) || vid,
+          focusTarget: compact(sub.focusTarget || sub.focus),
+          queryParams: sub.queryParams && typeof sub.queryParams === "object" ? Object.assign({}, sub.queryParams) : null,
+          moduleId: "",
+          moduleLabel: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          fieldKey: "",
+          title: sub.title,
+          group: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          desc: compact(sub.desc || sub.hint),
+          key: subKey,
+          aliases: mergeSearchAliases(Array.isArray(sub.aliases) ? sub.aliases : [], [vid]),
+          isAdvanced: false,
+          locked: false,
+          priority: sub.priority != null ? sub.priority : 10,
+        });
+      }
+    }
   }
 
-  return { catalog, moduleCount: moduleIds.length, fieldCount };
+  const navGroupByView = new Map();
+  if (Array.isArray(NAV)) {
+    for (let g = 0; g < NAV.length; g += 1) {
+      const group = NAV[g];
+      if (!group || !Array.isArray(group.views)) continue;
+      for (let v = 0; v < group.views.length; v += 1) {
+        const viewId = group.views[v];
+        navGroupByView.set(viewId, group.label || "");
+        upsertLiveViewEntry(viewId, group.label || "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (VIEWS && typeof VIEWS === "object") {
+    const definedIds = Object.keys(VIEWS);
+    for (let i = 0; i < definedIds.length; i += 1) {
+      const viewId = definedIds[i];
+      if (!navGroupByView.has(viewId)) {
+        upsertLiveViewEntry(viewId, "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+    try {
+      const domNavItems = document.querySelectorAll("#railNav [data-view], #railNav [data-v], .nav-item[data-v], .nav-sub[data-v]");
+      for (let i = 0; i < domNavItems.length; i += 1) {
+        const node = domNavItems[i];
+        if (!node) continue;
+        const vid = compact(
+          (node.dataset && (node.dataset.view || node.dataset.v)) ||
+            (typeof node.getAttribute === "function" && (node.getAttribute("data-view") || node.getAttribute("data-v")))
+        );
+        if (!vid || viewEntryMap.has(vid)) continue;
+        const label = compact(
+          node.textContent || (typeof node.getAttribute === "function" && node.getAttribute("title"))
+        );
+        upsertLiveViewEntry(vid, navGroupByView.get(vid) || "", VIEWS[vid], label);
+      }
+    } catch (error) { /* 忽略精简 DOM 环境 */ }
+  }
+
+  extraEntryMap.forEach((item) => catalog.push(item));
+  viewEntryMap.forEach((item) => catalog.push(item));
+
+  return { catalog, moduleCount, fieldCount };
 }
 
 function ensureConfigSearchIndex() {
   const data = state.configSchema;
   const hasSchema = Boolean(data && data.schema);
   const schemaMarker = hasSchema ? data : "__static_only__";
-  if (configSearchState.schemaRef === schemaMarker && configSearchState.index) {
+  const regVersion = getSharedSearchRegistryVersion();
+  const viewSig = collectLiveNavViewSignature();
+  if (
+    configSearchState.schemaRef === schemaMarker &&
+    configSearchState.registryVersion === regVersion &&
+    configSearchState.viewSignature === viewSig &&
+    configSearchState.index
+  ) {
     return configSearchState.index;
   }
   const built = buildConfigSearchCatalog(hasSchema ? data : { schema: {} });
   configSearchState.schemaRef = schemaMarker;
+  configSearchState.registryVersion = regVersion;
+  configSearchState.viewSignature = viewSig;
   configSearchState.catalog = built.catalog;
   configSearchState.moduleCount = built.moduleCount;
   configSearchState.fieldCount = built.fieldCount;
@@ -5691,12 +5726,15 @@ function renderConfigSearchResults() {
         }
         if (it.kind === "module") {
           tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
+        } else if (it.kind === "page") {
+          tags.push('<span class="cfg-search-tag is-mod">页面</span>');
         } else if (it.kind === "action") {
           tags.push('<span class="cfg-search-tag is-mod">直达</span>');
         } else if (it.kind === "view") {
           tags.push('<span class="cfg-search-tag is-mod">视图</span>');
         } else {
-          if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
+          if (it.perfParamKey) tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+          else if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
           if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
         }
 
@@ -5813,11 +5851,32 @@ async function activateConfigSearchHit(hit) {
   if (!item) return;
   configSearchState.jumpToken += 1;
   closeConfigSearch({ restoreFocus: false });
+  if (item.kind === "page" && item.href) {
+    const dest = item.href === "./people.html" && typeof peopleHref === "function" ? peopleHref() : item.href;
+    if (typeof location !== "undefined" && location) {
+      if (typeof location.assign === "function") location.assign(dest);
+      else location.href = dest;
+    }
+    return;
+  }
+  if (item.perfParamKey) {
+    state.pendingViewFocus = { viewId: "performance", target: "param:" + item.perfParamKey };
+    if (state.view === "performance" && $("#perfAdvancedDetails") && typeof applyPendingPerformanceFocus === "function") {
+      applyPendingPerformanceFocus($("#content"));
+      return;
+    }
+    await go("performance");
+    return;
+  }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    if (item.moduleId) {
+      state.configModule = item.moduleId;
+    }
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
     }
-    await go(item.viewId);
+    const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : undefined;
+    await go(item.viewId, goOpts);
     return;
   }
   if (item.moduleId) {
@@ -6474,6 +6533,28 @@ defineView("acl", {
         });
       });
     }
+
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "acl") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const targetEl = targetId
+        ? $("#" + targetId, node) || (targetId === "aclQuery" ? $("#aclMxSearch", node) : null)
+        : null;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          const hitBox =
+            typeof targetEl.closest === "function" && targetEl.closest(".card")
+              ? targetEl.closest(".card")
+              : targetEl;
+          try {
+            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          } catch (err) { /* 忽略 */ }
+          if (typeof targetEl.focus === "function") {
+            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
+        });
+      }
+    }
   },
 });
 
@@ -6961,23 +7042,63 @@ defineView("performance", {
       });
     }
 
-    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance") {
-      const target = compact(state.pendingViewFocus.target);
-      state.pendingViewFocus = null;
-      if (target.startsWith("tier:")) {
-        const tierId = target.slice(5);
-        const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', node);
-        if (cardEl) {
-          requestAnimationFrame(() => {
-            try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-            cardEl.classList.add("is-search-hit");
-            window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
-          });
-        }
-      }
-    }
+    applyPendingPerformanceFocus(node);
   },
 });
+
+function applyPendingPerformanceFocus(rootNode) {
+  if (!state.pendingViewFocus || state.pendingViewFocus.viewId !== "performance") return;
+  const target = compact(state.pendingViewFocus.target);
+  state.pendingViewFocus = null;
+  const scope = rootNode || $("#content");
+  if (!scope || !target) return;
+
+  if (target.startsWith("tier:")) {
+    const tierId = target.slice(5);
+    const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', scope);
+    if (cardEl) {
+      requestAnimationFrame(() => {
+        try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        cardEl.classList.remove("is-search-hit");
+        void cardEl.offsetWidth;
+        cardEl.classList.add("is-search-hit");
+        window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
+        if (typeof cardEl.focus === "function") {
+          try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+    return;
+  }
+
+  if (target.startsWith("param:")) {
+    const paramKey = target.slice(6);
+    const advDetails = $("#perfAdvancedDetails", scope);
+    if (advDetails) {
+      if (typeof advDetails.__cancelSmoothAnim === "function") advDetails.__cancelSmoothAnim();
+      advDetails.open = true;
+      perfUiState.advancedOpen = true;
+    }
+    const safeKey = paramKey.replace(/["\\]/g, "\\$&");
+    const paramEl = $('[data-perf-param="' + safeKey + '"]', scope);
+    if (paramEl) {
+      requestAnimationFrame(() => {
+        try { paramEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        $$(".perf-param.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
+        void paramEl.offsetWidth;
+        paramEl.classList.add("is-search-hit");
+        window.setTimeout(() => paramEl.classList.remove("is-search-hit"), 2200);
+        const focusable =
+          typeof paramEl.querySelector === "function"
+            ? paramEl.querySelector("[data-perf-input]:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled])")
+            : null;
+        if (focusable && typeof focusable.focus === "function") {
+          try { focusable.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+  }
+}
 
 /* ============================================================
    启动
@@ -7128,6 +7249,81 @@ function bindShell() {
   });
 }
 
+function currentPageHash() {
+  if (typeof location !== "undefined" && location && typeof location.hash === "string") {
+    return location.hash;
+  }
+  if (typeof window !== "undefined" && window && window.location && typeof window.location.hash === "string") {
+    return window.location.hash;
+  }
+  return "";
+}
+
+function parseDeepLinkParams(options) {
+  const preferHash = Boolean(options && options.preferHash);
+  const out = { view: "", module: "", field: "", focus: "" };
+  try {
+    const search = currentPageSearch();
+    if (search && typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(search);
+      out.view = compact(params.get("view"));
+      out.module = compact(params.get("module"));
+      out.field = compact(params.get("field"));
+      out.focus = compact(params.get("focus"));
+    }
+  } catch (error) { /* 忽略非法查询串 */ }
+  try {
+    const rawHash = compact(currentPageHash()).replace(/^#\/?/, "");
+    if (rawHash) {
+      const qIdx = rawHash.indexOf("?");
+      const head = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+      const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx + 1) : "";
+      if (head.includes("=") && typeof URLSearchParams === "function") {
+        const hp = new URLSearchParams(head);
+        if (preferHash || !out.view) out.view = compact(hp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(hp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(hp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(hp.get("focus")) || out.focus;
+      } else if (/^[a-z0-9_-]+$/i.test(head) && (preferHash || !out.view)) {
+        out.view = head;
+        if (preferHash) {
+          out.module = "";
+          out.field = "";
+          out.focus = "";
+        }
+      }
+      if (hashQuery && typeof URLSearchParams === "function") {
+        const qp = new URLSearchParams(hashQuery);
+        if (preferHash || !out.view) out.view = compact(qp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(qp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(qp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(qp.get("focus")) || out.focus;
+      }
+    }
+  } catch (error) { /* 忽略非法 hash */ }
+  return out;
+}
+
+function applyDeepLinkState(deepLink) {
+  if (!deepLink || !deepLink.view || !VIEWS[deepLink.view] || VIEWS[deepLink.view].hidden) return "";
+  if (deepLink.view === "config") {
+    if (deepLink.module) state.configModule = deepLink.module;
+    if (deepLink.module && deepLink.field) {
+      configSearchState.pendingTarget = {
+        moduleId: deepLink.module,
+        fieldKey: deepLink.field,
+        isAdvanced: false,
+      };
+    }
+    if (deepLink.focus) {
+      state.pendingViewFocus = { viewId: "config", target: deepLink.focus };
+    }
+  } else if (deepLink.focus) {
+    state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };
+  }
+  return deepLink.view;
+}
+
 async function boot() {
   bindShell();
   applyTheme(state.theme, { persist: false });
@@ -7136,8 +7332,24 @@ async function boot() {
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
 
+  const deepLink = parseDeepLinkParams();
   const initial = document.documentElement.dataset.initialNav;
-  const target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  const deepTarget = applyDeepLinkState(deepLink);
+  if (deepTarget) {
+    target = deepTarget;
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("hashchange", () => {
+      if (!state.ready) return;
+      const nextDeep = parseDeepLinkParams({ preferHash: true });
+      const nextView = applyDeepLinkState(nextDeep);
+      if (nextView && (nextView !== state.view || nextDeep.focus || nextDeep.field)) {
+        go(nextView);
+      }
+    });
+  }
 
   let prefsLoaded = false;
   try {
