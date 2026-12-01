@@ -310,7 +310,8 @@ class MemoryCompanionPlugin(Star):
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
-        if await self.service._event_platform_name(event) == "cron":
+        platform_getter = getattr(self.service, "_event_platform_name", None)
+        if callable(platform_getter) and await platform_getter(event) == "cron":
             return
         budget = bounded_memory_hook_budget_seconds(self._hook_request_budget_seconds())
         stage = "database_init"
