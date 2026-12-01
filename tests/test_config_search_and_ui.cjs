@@ -16,6 +16,11 @@ const LEGACY_HTML_PATH = path.join(PANEL_DIR, "legacy.html");
 const engine = require(ENGINE_PATH);
 const realSchema = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8"));
 
+function cpuMillisecondsSince(start) {
+  const { user, system } = process.cpuUsage(start);
+  return (user + system) / 1000;
+}
+
 function cloneSchemaWithVectorPrecision(optionsKey = "options") {
   const schema = JSON.parse(JSON.stringify(realSchema));
   const fieldDef = {
@@ -153,7 +158,7 @@ test("search-engine: 5-layer fuzzy search covers exact, synonym, pinyin, bigram,
   assert.ok(moduleCount >= 29);
   assert.ok(fieldCount >= 280);
 
-  const t0 = performance.now();
+  const t0 = process.cpuUsage();
   const index = engine.prepare(catalog, {
     getTitle: (it) => it.title,
     getDesc: (it) => it.desc,
@@ -162,8 +167,9 @@ test("search-engine: 5-layer fuzzy search covers exact, synonym, pinyin, bigram,
     getAliases: (it) => it.aliases,
     getPriority: (it) => it.priority,
   });
-  const prepMs = performance.now() - t0;
-  assert.ok(prepMs < 200, `索引构建耗时过长: ${prepMs.toFixed(1)}ms`);
+  const prepMs = cpuMillisecondsSince(t0);
+  // Shared runners vary in CPU speed and can deschedule this process mid-test.
+  assert.ok(prepMs < 350, `索引构建 CPU 开销过高: ${prepMs.toFixed(1)}ms`);
 
   const cases = [
     ["向量精度", "retrieval_advanced.vector_precision"],
@@ -196,11 +202,11 @@ test("search-engine: 5-layer fuzzy search covers exact, synonym, pinyin, bigram,
   ];
 
   for (const [query, expectedPattern] of cases) {
-    const s0 = performance.now();
+    const s0 = process.cpuUsage();
     const hits = engine.search(index, query, { limit: 5 });
-    const elapsed = performance.now() - s0;
+    const elapsed = cpuMillisecondsSince(s0);
     assert.ok(hits.length > 0, `查询「${query}」应有命中结果`);
-    assert.ok(elapsed < 40, `查询「${query}」耗时过长: ${elapsed.toFixed(2)}ms`);
+    assert.ok(elapsed < 80, `查询「${query}」CPU 开销过高: ${elapsed.toFixed(2)}ms`);
     const re = new RegExp(expectedPattern, "i");
     const top3Keys = hits.slice(0, 3).map((h) => h.item.key);
     assert.ok(

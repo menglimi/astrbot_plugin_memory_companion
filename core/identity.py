@@ -111,7 +111,7 @@ async def maybe_await(value: Any) -> Any:
 
 
 _GROUP_REPR_TAIL_RE = re.compile(
-    r"\s+(?:Avatar|Owner\s*ID|Admin\s*IDs?|Member\s*Count|Max\s*Member\s*Count|Description|Uin|Group\s*Memo)\s*[:：].*$",
+    r"\s+(?:Avatar|Owner\s*ID|Admin(?:\s*IDs?)?|Member\s*Count|Max\s*Member\s*Count|Description|Uin|Group\s*Memo)\s*[:：].*$",
     re.IGNORECASE,
 )
 _GROUP_REPR_PREFIX_RE = re.compile(
@@ -119,30 +119,47 @@ _GROUP_REPR_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _GROUP_ID_NAME_RE = re.compile(
-    r"^(?:Group\s*ID\s*[:：]\s*)?(?:\d{4,}|[A-Za-z0-9_.:-]{4,})\s+(?:Group\s*)?Name\s*[:：]\s*",
+    r"^(?:Group\s*ID\s*[:：]\s*\S+|\d{4,})\s+(?:Group\s*)?Name\s*[:：]\s*",
     re.IGNORECASE,
 )
+_GROUP_DUMP_RE = re.compile(
+    r"^(?:Group\s*ID\s*[:：]|Group\s*\(|<[\w.]+\s+object\s+at\s+0x[0-9a-f]+>)",
+    re.IGNORECASE,
+)
+_GROUP_REPR_NAME_RE = re.compile(r"\b(?:group_name|groupname|name)\s*=\s*(['\"])(.*?)\1", re.IGNORECASE)
+_EMPTY_GROUP_NAME_TOKENS = frozenset({"", "n/a", "none", "null", "unknown", "nil"})
+
+
+def is_bloated_group_name_dump(value: Any) -> bool:
+    """Identify a serialized Group representation in historical display fields."""
+    if not isinstance(value, str):
+        return False
+    text = clean_text(value)
+    return bool(_GROUP_DUMP_RE.match(text) or _GROUP_ID_NAME_RE.match(text))
 
 
 def clean_group_display_name(value: Any) -> str:
     """Clean raw group display names and recover titles from stringified Group objects."""
-    text = clean_text(value, 160)
+    text = clean_text(value)
     if not text:
         return ""
-    had_group_id_prefix = bool(re.match(r"^Group\s*ID\s*[:：]\s*", text, re.IGNORECASE))
-    text = _GROUP_REPR_TAIL_RE.sub("", text).strip()
-    if had_group_id_prefix or re.match(r"^\d{4,}\s+(?:Group\s*)?Name\s*[:：]\s*", text, re.IGNORECASE):
-        text = _GROUP_ID_NAME_RE.sub("", text).strip()
-    text = _GROUP_REPR_PREFIX_RE.sub("", text).strip()
+    if _GROUP_ID_NAME_RE.match(text):
+        text = _GROUP_ID_NAME_RE.sub("", text)
+        text = _GROUP_REPR_TAIL_RE.sub("", text)
+    elif _GROUP_DUMP_RE.match(text):
+        match = _GROUP_REPR_NAME_RE.search(text)
+        text = match.group(2) if match else ""
+    else:
+        text = _GROUP_REPR_PREFIX_RE.sub("", text)
     cleaned = clean_text(text, 80)
-    if cleaned.casefold() in {"n/a", "none", "null", "unknown"}:
+    if cleaned.casefold() in _EMPTY_GROUP_NAME_TOKENS:
         return ""
     return cleaned
 
 
-def _extract_group_name_value(value: Any) -> str:
+def sanitize_group_name(value: Any) -> str:
     """Extract a human-readable group name from a string, dict, or adapter Group object."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return ""
     if isinstance(value, str):
         return clean_group_display_name(value)
@@ -261,7 +278,7 @@ class IdentityResolver:
             scope = "group"
         elif scope == "group" and parsed_target:
             group_id = parsed_target
-        group_name = _extract_group_name_value(await self._call_value(event, "get_group_name"))
+        group_name = sanitize_group_name(await self._call_value(event, "get_group_name"))
         if not group_name:
             message_obj = getattr(event, "message_obj", None)
             for source in (event, message_obj):
@@ -270,14 +287,14 @@ class IdentityResolver:
                 for attr in ("group_name", "groupname", "group"):
                     value = getattr(source, attr, "")
                     if value:
-                        group_name = _extract_group_name_value(value)
+                        group_name = sanitize_group_name(value)
                         if group_name:
                             break
                 if group_name:
                     break
             raw = getattr(message_obj, "raw_message", None)
             if not group_name and isinstance(raw, dict):
-                group_name = _extract_group_name_value(raw.get("group_name") or raw.get("group") or "")
+                group_name = sanitize_group_name(raw.get("group_name") or raw.get("group") or "")
 
         user_id = await self._call(event, "get_sender_id")
         if not user_id and scope == "private" and parsed_target:
