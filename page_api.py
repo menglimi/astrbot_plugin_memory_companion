@@ -267,6 +267,10 @@ UI_ENDPOINT_EXPOSURE = {
     "/memory/lifecycle": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
     "/acl": {"exposure": "compat", "reason": "当前权限拓扑使用聚合 matrix 端点"},
     "/acl/policy": {"exposure": "advanced", "reason": "保留给高级策略调用，普通拓扑按规则管理"},
+    "/maintenance/repair_group_names": {
+        "exposure": "advanced",
+        "reason": "管理员按需回填清洗历史 Group 对象字符串落盘的脏群名，默认 dry_run 预览并在执行前自动备份",
+    },
     "/coordination/status": {"exposure": "internal", "reason": "由个人记忆和统计投影聚合展示"},
     "/profiles": {"exposure": "compat", "reason": "旧 Bot profile 查询兼容入口"},
     "/user-memory-summary": {"exposure": "compat", "reason": "旧用户摘要工作区兼容入口"},
@@ -425,6 +429,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/portrait/migration",
         "/maintenance",
         "/maintenance/repair_livingmemory_content",
+        "/maintenance/repair_group_names",
         "/maintenance/release_summary_batch",
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
@@ -581,6 +586,7 @@ class PluginPageApi:
             ("/maintenance/audit/apply", self.audit_apply, ["POST"], "MemoryCompanion memory audit apply"),
             ("/maintenance/audit/rollback", self.audit_rollback, ["POST"], "MemoryCompanion memory audit rollback"),
             ("/maintenance/repair_livingmemory_content", self.repair_livingmemory_content, ["POST"], "MemoryCompanion Page repair LivingMemory content"),
+            ("/maintenance/repair_group_names", self.repair_group_names, ["POST"], "MemoryCompanion Page repair legacy stringified group names"),
             ("/maintenance/clear_all", self.clear_all, ["POST"], "MemoryCompanion Page clear all memory data"),
             ("/maintenance/clear_scope", self.clear_scope, ["POST"], "MemoryCompanion Page clear scoped memory data"),
             ("/maintenance/release_summary_batch", self.release_summary_batch, ["POST"], "MemoryCompanion Page release quarantined summary batch"),
@@ -4800,6 +4806,38 @@ class PluginPageApi:
         result = await self.plugin.service.migrator.repair_imported_content(
             configured_path=str(resolved) if resolved else ""
         )
+        return self._ok({"data": result})
+
+    async def repair_group_names(self):
+        """Preview (dry_run=true) or safely backfill legacy stringified Group display names."""
+        payload = await self._json()
+        dry_run = self._bool(payload.get("dry_run"), True)
+        store = self.plugin.service.store
+        if dry_run:
+            result = await store.repair_dirty_group_names(dry_run=True)
+            return self._ok({"data": result})
+        preview = await store.repair_dirty_group_names(dry_run=True)
+        if int(preview.get("total_candidates") or 0) <= 0:
+            return self._ok(
+                {
+                    "data": {
+                        **preview,
+                        "dry_run": False,
+                        "applied": False,
+                        "updated_total": 0,
+                    }
+                }
+            )
+        backup_file = ""
+        if self._bool(payload.get("backup"), True):
+            backup_fn = getattr(store, "backup_async", None)
+            if callable(backup_fn):
+                raw_backup = str(await backup_fn() or "").strip()
+                if raw_backup:
+                    backup_file = Path(raw_backup).name
+        result = await store.repair_dirty_group_names(dry_run=False)
+        if backup_file:
+            result["backup_file"] = backup_file
         return self._ok({"data": result})
 
     async def clear_all(self):
