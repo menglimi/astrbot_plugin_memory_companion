@@ -1528,6 +1528,7 @@ function bindSummaryRecoveryCard(node, onReload) {
   const host = $("[data-recovery-blocked]", node);
   if (!host) return;
   const previewBox = $("[data-orphan-preview]", host);
+  const scopeLabel = (scope) => (scope === "private" ? "私聊窗口" : scope === "group" ? "群聊窗口" : "历史窗口");
   $$("[data-orphan-action]", host).forEach((button) => {
     button.addEventListener("click", async () => {
       const action = button.dataset.orphanAction;
@@ -1539,10 +1540,20 @@ function bindSummaryRecoveryCard(node, onReload) {
           const windows = Array.isArray(preview.windows) ? preview.windows : [];
           if (previewBox) {
             previewBox.hidden = false;
+            const previewRows = windows.map((item) =>
+              '<div class="recovery-blocked-item">' +
+                '<span class="recovery-blocked-scope">' + esc(scopeLabel(item.scope)) + " · " + fmtInt(item.event_count) + " 条</span>" +
+                '<span class="recovery-blocked-reason">' + esc(item.detail_label || "来源身份缺失或冲突") +
+                  (item.reconcilable && item.ready ? " · 可修复" : "") +
+                  (!item.ready ? " · 尚未达到归档条件" : "") + "</span>" +
+                '<span class="recovery-blocked-meta">' + esc(summaryWaitDuration(item.age_seconds)) + "</span>" +
+              "</div>"
+            ).join("");
             previewBox.innerHTML = windows.length
               ? '<p class="section-note">干跑核对结果：共 <b>' + fmtInt(preview.total_windows) +
                 "</b> 个身份受阻窗口（共 " + fmtInt(preview.total_events) + " 条未分批原文；其中可自动修正 " +
-                fmtInt(preview.reconcilable_windows) + " 个，可直接归档跳过 " + fmtInt(preview.archivable_windows) + " 个）。</p>"
+                fmtInt(preview.reconcilable_windows) + " 个，可直接归档跳过 " + fmtInt(preview.archivable_windows) + " 个）。</p>" +
+                '<div class="recovery-blocked-list">' + previewRows + "</div>"
               : '<p class="section-note">当前没有发现来源身份受阻的未分批历史窗口。</p>';
           }
           toast("已核对受阻窗口：" + fmtInt(preview.total_windows) + " 个", "ok");

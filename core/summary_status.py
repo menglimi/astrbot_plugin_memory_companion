@@ -352,7 +352,7 @@ class SummaryStatusMethods:
                 'detail_code': detail_code,
                 'detail_label': BLOCK_REASON_LABELS.get(detail_code, WAIT_LABELS['identity']),
                 'reconcilable': reconcilable,
-                'archivable': True,
+                'archivable': bool(ready),
             })
         windows.sort(key=lambda item: (-int(item['ready']), -item['age_seconds'], item['window_token']))
         return {
@@ -360,8 +360,10 @@ class SummaryStatusMethods:
             'total_windows': len(windows),
             'ready_windows': sum(1 for item in windows if item['ready']),
             'total_events': total_events,
-            'reconcilable_windows': reconcilable_count,
-            'archivable_windows': len(windows),
+            'reconcilable_windows': sum(
+                1 for item in windows if item['ready'] and item['reconcilable']
+            ),
+            'archivable_windows': sum(1 for item in windows if item['archivable']),
             'windows': windows[:100],
         }
 
@@ -393,6 +395,8 @@ class SummaryStatusMethods:
         archive_targets: list[dict[str, Any]] = []
         reconcile_plans: list[dict[str, Any]] = []
         skipped_not_reconcilable = 0
+        skipped_not_ready = 0
+        allow_aged = self.config.bool('memory_summary.auto_drain_enabled', True)
 
         for (session, scope), window in snapshot['originals'].items():
             rows = window.get('rows') or []
@@ -403,6 +407,14 @@ class SummaryStatusMethods:
                 continue
             token = _window_token(session, scope)
             if not all_windows and token not in selected_tokens:
+                continue
+            ready = self._summary_window_ready(
+                window,
+                force=False,
+                allow_aged_backlog=allow_aged,
+            )
+            if not ready:
+                skipped_not_ready += 1
                 continue
             detail_code = clean_text(context_reason, 64) or 'source_identity_invalid'
             if normalized_action == 'reconcile':
@@ -447,6 +459,7 @@ class SummaryStatusMethods:
                 'matched_windows': len(matched_windows),
                 'matched_events': sum(item['event_count'] for item in matched_windows),
                 'skipped_not_reconcilable': skipped_not_reconcilable,
+                'skipped_not_ready': skipped_not_ready,
                 'windows': matched_windows,
             }
 
@@ -472,5 +485,6 @@ class SummaryStatusMethods:
             'resolved_windows': resolved_windows,
             'affected_events': affected_events,
             'skipped_not_reconcilable': skipped_not_reconcilable,
+            'skipped_not_ready': skipped_not_ready,
             'windows': matched_windows,
         }

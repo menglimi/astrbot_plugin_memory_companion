@@ -549,6 +549,36 @@ class SummaryOrphanWaitAgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(row)
         self.assertEqual("", row["summarized_at"])
 
+    async def test_orphan_resolution_leaves_new_incomplete_windows_unmodified(self):
+        session = "webchat:FriendMessage:webchat!New!2222"
+        row_id = await self.service.store.add_timeline_event(
+            event_type="user_message",
+            session_id=session,
+            scope="private",
+            subject_id="New",
+            object_id="New",
+            content="recent message",
+            metadata={"platform": "webchat", "bot_id": "self", "user_id": "New"},
+        )
+
+        preview = await self.service.preview_summary_orphan_windows()
+        self.assertEqual(0, preview["archivable_windows"])
+        self.assertEqual(0, preview["reconcilable_windows"])
+        self.assertFalse(preview["windows"][0]["ready"])
+
+        result = await self.service.resolve_summary_orphan_windows(
+            action="archive",
+            all_windows=True,
+        )
+        self.assertEqual(1, result["skipped_not_ready"])
+        with self.service.store._lock:
+            row = self.service.store._conn.execute(
+                "SELECT summarized_at FROM timeline WHERE id=?",
+                (row_id,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual("", row["summarized_at"])
+
     async def test_panel_renders_blocked_callout_separately_from_zero_wait(self):
         node = shutil.which("node")
         if node is None:

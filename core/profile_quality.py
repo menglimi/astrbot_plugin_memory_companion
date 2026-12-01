@@ -154,10 +154,14 @@ _OCCUPATION_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
         r"^(?:我|咱|俺)(?:的)?职业(?:是|为|：|:)\s*(?P<value>.+)$",
-        r"^(?:我|咱|俺)(?:从事|担任|当)(?:一名|一个)?\s*(?P<value>.+)$",
+        r"^(?:我|咱|俺)(?:从事|担任)(?:一名|一个)?\s*(?P<value>.+)$",
+        r"^(?:我|咱|俺)当(?!时|然|作|成|初|天|年|晚|早|即|下|面|众|真|心|中|前|今|局|事|场|地|家|口|头|选|着|过|完|掉|好|回|做)(?:一名|一个)?\s*(?P<value>.+)$",
         r"^(?:我|咱|俺)是(?:做|干)(?P<value>.+)$",
         r"^(?:我|咱|俺)是(?:一名|一个)\s*(?P<value>.+)$",
     )
+)
+_OCCUPATION_CLAUSE_NOISE_RE = re.compile(
+    r"(?:以为|觉得|感觉|记得|发现|听说|看到|知道|时候|本来|居然|竟然|其实|结果|后来|以前|当时|好像|应该|可能|已经|还是|就是|不是|因为|所以|如果|虽然|但是)"
 )
 # Education used to be "everything after 我是/我在学", so "我是学生"
 # produced education="生".  Degree words are now matched as whole words and the
@@ -731,7 +735,11 @@ def _non_address_candidates(clause: str) -> list[dict[str, Any]]:
 
     for pattern in _OCCUPATION_PATTERNS:
         value = _match_value(pattern, clause, strip_terminal_de=True)
-        if _valid_general_value(value) and not _TEMPORARY_RE.search(clause):
+        if (
+            _valid_general_value(value, maximum=20)
+            and not _TEMPORARY_RE.search(clause)
+            and not _OCCUPATION_CLAUSE_NOISE_RE.search(value)
+        ):
             results.append(
                 _candidate(
                     dimension="occupation",
