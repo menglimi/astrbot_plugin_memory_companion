@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 try:
     from .package_bootstrap import bootstrap_package
@@ -38,35 +36,25 @@ class CronHookGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("host cron prompt", request.system_prompt)
 
     async def test_service_hook_skips_capture_and_relationship_mutation_for_cron(self) -> None:
-        temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(temp_dir.cleanup)
-        service = MemoryCompanionService(
-            context=None,
-            config={},
-            plugin_root=ROOT,
-            data_dir=Path(temp_dir.name),
-        )
-        self.addCleanup(service.close)
+        service = object.__new__(MemoryCompanionService)
         service._event_platform_name = AsyncMock(return_value="cron")
         service._last_retrieval_path_info = {"previous": "turn"}
+        service.identity = SimpleNamespace(resolve_event_context=AsyncMock())
+        service.capture = SimpleNamespace(incoming=AsyncMock())
+        service._apply_companion_relationship_projection = Mock()
+        service._apply_companion_expression_decision = Mock()
+        service._absorb_relation_hints = AsyncMock()
         event = SimpleNamespace(get_platform_name=lambda: "cron")
         request = SimpleNamespace(system_prompt="scheduled task prompt")
 
-        with (
-            patch.object(service.identity, "resolve_event_context", new_callable=AsyncMock) as resolve_ctx,
-            patch.object(service.capture, "incoming", new_callable=AsyncMock) as capture_incoming,
-            patch.object(service, "_apply_companion_relationship_projection") as apply_relation,
-            patch.object(service, "_apply_companion_expression_decision") as apply_expression,
-            patch.object(service, "_absorb_relation_hints", new_callable=AsyncMock) as absorb_hints,
-            patch("astrbot_plugin_memory_companion.core.service.event_capture_observed_at") as capture_time,
-        ):
+        with patch("astrbot_plugin_memory_companion.core.service.event_capture_observed_at") as capture_time:
             await service.handle_llm_request(event, request)
 
-        resolve_ctx.assert_not_awaited()
-        capture_incoming.assert_not_awaited()
-        apply_relation.assert_not_called()
-        apply_expression.assert_not_called()
-        absorb_hints.assert_not_awaited()
+        service.identity.resolve_event_context.assert_not_awaited()
+        service.capture.incoming.assert_not_awaited()
+        service._apply_companion_relationship_projection.assert_not_called()
+        service._apply_companion_expression_decision.assert_not_called()
+        service._absorb_relation_hints.assert_not_awaited()
         capture_time.assert_not_called()
         self.assertEqual("scheduled task prompt", request.system_prompt)
         self.assertEqual({"previous": "turn"}, service._last_retrieval_path_info)
