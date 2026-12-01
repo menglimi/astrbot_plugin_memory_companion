@@ -89,7 +89,7 @@ class _MarkOnlyStore:
 
 
 class _RankedEngine(RetrievalEngine):
-    def __init__(self, ranked: list[SearchResult]):
+    def __init__(self, ranked: list[SearchResult], blocked: list[dict] | None = None):
         super().__init__(
             _MarkOnlyStore(),
             VisibilityPolicy(enable_acl_rules=False),
@@ -97,9 +97,10 @@ class _RankedEngine(RetrievalEngine):
             knowledge_graph_enabled=False,
         )
         self.ranked = ranked
+        self.blocked = blocked or []
 
     async def _rank_candidates(self, _query, _ctx, *, time_intent=None):
-        return list(self.ranked), []
+        return list(self.ranked), list(self.blocked)
 
 
 class ProfileRetrievalGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -284,6 +285,81 @@ class ProfileRetrievalGuardTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(["manual"], [item.memory.id for item in results])
+
+    async def test_hard_slot_caps_preserve_eligible_category_diversity(self) -> None:
+        timeline = [
+            SearchResult(
+                memory=MemoryRecord(
+                    id=f"timeline-{index}", memory_type="self_action",
+                    subject=EntityRef.bot_self("b1"),
+                    object=EntityRef(kind="user", id="u1"),
+                    scope="private", session_id=context().session_id, platform="qq",
+                    visibility="bot_self", reality_level="bot_action",
+                    lifecycle="stable_memory", content=f"安排记录 {index}",
+                    metadata={"owner_bot_id": "b1"},
+                ),
+                score=1.0 - index * 0.01, reason="hits=1;exact=1",
+            )
+            for index in range(5)
+        ]
+        profile = SearchResult(
+            memory=rule_profile("profile"), score=0.95,
+            reason="hits=1;exact=1;profile=1;vector=0.900",
+        )
+        summary = SearchResult(
+            memory=MemoryRecord(
+                id="summary", memory_type="conversation_summary",
+                subject=EntityRef(kind="user", id="u1"),
+                object=EntityRef.bot_self("b1"), scope="private",
+                session_id=context().session_id, platform="qq",
+                visibility="private_pair", lifecycle="stable_memory",
+                content="近期偏好讨论摘要", metadata={"owner_bot_id": "b1"},
+            ),
+            score=0.90, reason="hits=1;exact=1",
+        )
+        engine = _RankedEngine([*timeline, profile, summary])
+
+        results, _blocked, slots = await engine.search_by_slots(
+            "你还记得我的称呼吗？", context("你还记得我的称呼吗？"),
+            slot_limits={"self_timeline": 2, "user_profile": 2, "conversation_summary": 2},
+            total_limit=4,
+        )
+
+        self.assertEqual(4, len(results))
+        self.assertEqual(2, len(slots["self_timeline"]))
+        self.assertEqual(["profile"], [item.memory.id for item in slots["user_profile"]])
+        self.assertEqual(["summary"], [item.memory.id for item in slots["conversation_summary"]])
+
+    async def test_ranked_fallback_obeys_slot_cap_and_reports_filtered_counts(self) -> None:
+        ranked = [
+            SearchResult(
+                memory=MemoryRecord(
+                    id=f"manual-{index}", memory_type="manual_memory",
+                    lifecycle="stable_memory", visibility="shareable",
+                    content=f"人工确认的长期事实 {index}",
+                ),
+                score=1.0 - index * 0.1, reason="hits=0;exact=0",
+            )
+            for index in range(3)
+        ]
+        engine = _RankedEngine(
+            ranked,
+            blocked=[{
+                "id": "weak-lexical",
+                "reason": "keyword_hit_too_weak hits=0/2",
+                "slot": "user_profile",
+            }],
+        )
+
+        results, blocked, slots = await engine.search_by_slots(
+            "你好", context("你好"), slot_limits={"user_profile": 1}, total_limit=3, capped_slots={"user_profile"},
+        )
+
+        self.assertEqual(1, len(results))
+        self.assertEqual(1, len(slots["user_profile"]))
+        self.assertTrue(any(item["reason"] == "slot_capped:user_profile" for item in blocked))
+        self.assertEqual(1, engine.last_path_info["filtered_candidate_count"])
+        self.assertEqual(1, engine.last_path_info["keyword_hit_too_weak_count"])
 
 
 class ProfileInjectionGuardTests(unittest.TestCase):

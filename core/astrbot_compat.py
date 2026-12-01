@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
 
@@ -368,6 +370,49 @@ def retrieval_history_text(value: Any, *, depth: int = 0) -> str:
         text = "".join(parser.parts)
     cleaned, _changed, drop = clean_private_companion_history_text(text)
     return "" if drop else cleaned
+
+
+def event_capture_observed_at(event: Any) -> str:
+    """Use the first observation time even if an async capture writes later."""
+    attribute = "_memory_companion_capture_observed_at"
+    observed_at = getattr(event, attribute, None)
+    if isinstance(observed_at, str) and observed_at:
+        return observed_at
+    observed_at = datetime.now(timezone.utc).isoformat()
+    try:
+        setattr(event, attribute, observed_at)
+    except (AttributeError, TypeError):
+        pass
+    return observed_at
+
+
+def is_static_begin_dialog_context_item(item: Any) -> bool:
+    """Return True for static host-injected persona ``begin_dialogs`` context entries.
+
+    AstrBot prepends persona few-shot example dialogues to ``req.contexts`` marked
+    with ``_no_save=True`` (and/or ``_is_begin_dialog=True``). Memory retrieval and
+    context-scanning helpers must ignore these static examples so they never leak
+    into contextual query expansion or mask an otherwise empty conversation window.
+    """
+    if isinstance(item, Mapping):
+        if bool(item.get("_no_save") or item.get("_is_begin_dialog")):
+            return True
+        for key in ("extra", "metadata"):
+            nested = item.get(key)
+            if isinstance(nested, Mapping) and bool(
+                nested.get("_no_save") or nested.get("_is_begin_dialog")
+            ):
+                return True
+        return False
+    if bool(getattr(item, "_no_save", False) or getattr(item, "_is_begin_dialog", False)):
+        return True
+    for attr in ("extra", "metadata"):
+        nested = getattr(item, attr, None)
+        if isinstance(nested, Mapping) and bool(
+            nested.get("_no_save") or nested.get("_is_begin_dialog")
+        ):
+            return True
+    return False
 
 
 def _is_temp_or_plugin_context(item: Any) -> bool:

@@ -6,6 +6,7 @@ returned. Watches and withdrawal receipts never contain message text.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from copy import deepcopy
 from uuid import uuid4
@@ -49,9 +50,13 @@ def initialize(db):
             persona_id TEXT NOT NULL, deleted_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS message_source_suppression ON message_source_tombstones(
             session_id,event_type,subject_id,message_id);
+        CREATE INDEX IF NOT EXISTS idx_message_source_tombstones_deleted_at ON message_source_tombstones(deleted_at);
+        CREATE TABLE IF NOT EXISTS message_retention_tombstones (
+            source_id TEXT PRIMARY KEY REFERENCES message_source_tombstones(source_id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS life_message_withdrawals (
             scope_key TEXT NOT NULL, operation_id TEXT NOT NULL, source_id TEXT NOT NULL,
             version TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(scope_key,operation_id));
+        CREATE INDEX IF NOT EXISTS idx_life_message_withdrawals_source ON life_message_withdrawals(source_id);
         CREATE TRIGGER IF NOT EXISTS life_message_source_deleted AFTER DELETE ON timeline
         WHEN OLD.event_type IN ('user_message','bot_response') BEGIN
             INSERT OR IGNORE INTO message_source_tombstones VALUES (
@@ -108,17 +113,9 @@ async def authorized_context(service, event):
     return ctx
 
 
-async def bind(service, event, binding):
+def _bind_sync(store, ctx, refs, binding):
     empty = {'status': 'unavailable', 'items': []}
-    if not isinstance(binding, str) or not binding.startswith('user:') or len(binding) > 240:
-        return empty
-    ctx = await authorized_context(service, event)
-    if ctx is None:
-        return empty
-    refs = observed(event, ctx)
-    if not refs:
-        return empty
-    store, items = service.store, []
+    items = []
     with store._lock, store._transaction_sync():
         for ref in refs:
             row = store._conn.execute('SELECT * FROM timeline WHERE id=?', (ref['id'],)).fetchone()
@@ -133,6 +130,19 @@ async def bind(service, event, binding):
                 WHERE binding=? AND source_id=? AND version=?''', (binding, ref['id'], ref['version'])).fetchone()
             items.append({'kind': 'message', **ref, 'binding': binding, 'ticket': watch['ticket']})
     return {'status': 'current', 'items': items}
+
+
+async def bind(service, event, binding):
+    empty = {'status': 'unavailable', 'items': []}
+    if not isinstance(binding, str) or not binding.startswith('user:') or len(binding) > 240:
+        return empty
+    ctx = await authorized_context(service, event)
+    if ctx is None:
+        return empty
+    refs = observed(event, ctx)
+    if not refs:
+        return empty
+    return await asyncio.to_thread(_bind_sync, service.store, ctx, refs, binding)
 
 
 def reply_projection(service, ctx, row):
@@ -153,19 +163,9 @@ def reply_projection(service, ctx, row):
     return record if policy.is_visible(record, ctx)[0] else None
 
 
-async def bind_reply(service, event, refs, binding):
-    """Issue ordinary message watches from exact, actually published projections."""
+def _bind_reply_sync(service, ctx, refs, seen, binding):
     def unavailable(reason):
         return {'status': 'unavailable', 'reason_code': reason, 'items': []}
-    ctx = await authorized_context(service, event)
-    reads = getattr(event, 'memory_companion_reply_sources', {})
-    if ctx is None:
-        return unavailable('reply_source_context_unavailable')
-    if not isinstance(reads, dict) or reads.get('context') != read_context_key(ctx):
-        return unavailable('reply_source_context_changed')
-    seen = {(item['id'], item['version']): item for item in reads.get('refs', [])}
-    if any((ref['id'], ref['version']) not in seen for ref in refs):
-        return unavailable('reply_source_receipt_missing')
     store, items = service.store, []
     with store._lock, store._transaction_sync():
         for ref in refs:
@@ -188,6 +188,22 @@ async def bind_reply(service, event, refs, binding):
             items.append({'kind': 'message', 'id': source_id, 'version': version,
                           'binding': binding, 'ticket': watch['ticket']})
     return {'status': 'current', 'items': items}
+
+
+async def bind_reply(service, event, refs, binding):
+    """Issue ordinary message watches from exact, actually published projections."""
+    def unavailable(reason):
+        return {'status': 'unavailable', 'reason_code': reason, 'items': []}
+    ctx = await authorized_context(service, event)
+    reads = getattr(event, 'memory_companion_reply_sources', {})
+    if ctx is None:
+        return unavailable('reply_source_context_unavailable')
+    if not isinstance(reads, dict) or reads.get('context') != read_context_key(ctx):
+        return unavailable('reply_source_context_changed')
+    seen = {(item['id'], item['version']): item for item in reads.get('refs', [])}
+    if any((ref['id'], ref['version']) not in seen for ref in refs):
+        return unavailable('reply_source_receipt_missing')
+    return await asyncio.to_thread(_bind_reply_sync, service, ctx, refs, seen, binding)
 
 
 def check(service, binding, tickets):
@@ -218,22 +234,11 @@ def check(service, binding, tickets):
     return {'status': 'current' if all(i['state'] == 'current' for i in items) else 'needs_revalidation', 'items': items}
 
 
-async def manage(service, event, *, action, operation_id, source_ref='', expected_version='', authorize=lambda: True):
-    """Private owner port, intentionally not registered as a model query tool.
-
-    A host/platform withdrawal adapter must supply its own trusted event. This
-    local port does not interpret platform notices or prove delivery/capture.
-    """
+def _manage_sync(store, ctx, scope_key, observed_refs, *, action, operation_id, source_ref, expected_version, authorize):
     denied = {'status': 'unavailable', 'ok': False}
-    if (action not in {'withdraw', 'lookup'} or not isinstance(operation_id, str)
-            or not operation_id.strip() or len(operation_id) > 160 or '\x00' in operation_id):
-        return {'status': 'rejected', 'ok': False, 'error': 'invalid_operation'}
-    ctx = await authorized_context(service, event)
-    if ctx is None or not authorize():
-        return denied
-    scope_key = read_context_key(ctx)
-    store = service.store
     with store._lock, store._transaction_sync():
+        if not authorize():
+            return denied
         old = store._conn.execute('SELECT * FROM life_message_withdrawals WHERE scope_key=? AND operation_id=?',
                                  (scope_key, operation_id)).fetchone()
         if action == 'lookup':
@@ -245,7 +250,7 @@ async def manage(service, event, *, action, operation_id, source_ref='', expecte
             if old['source_id'] != source_id or old['version'] != expected_version:
                 return {'status': 'conflict', 'ok': False, 'error': 'operation_conflict'}
             return json.loads(old['receipt'])
-        if {'id': source_id, 'version': expected_version} not in observed(event, ctx):
+        if {'id': source_id, 'version': expected_version} not in observed_refs:
             return denied
         row = store._conn.execute('SELECT * FROM timeline WHERE id=?', (source_id,)).fetchone()
         if not row or not visible(ctx, row):
@@ -260,3 +265,32 @@ async def manage(service, event, *, action, operation_id, source_ref='', expecte
         store._conn.execute('INSERT INTO life_message_withdrawals VALUES (?,?,?,?,?)',
                             (scope_key, operation_id, source_id, expected_version, json_dumps(receipt)))
     return receipt
+
+
+async def manage(service, event, *, action, operation_id, source_ref='', expected_version='', authorize=lambda: True):
+    """Private owner port, intentionally not registered as a model query tool.
+
+    A host/platform withdrawal adapter must supply its own trusted event. This
+    local port does not interpret platform notices or prove delivery/capture.
+    """
+    denied = {'status': 'unavailable', 'ok': False}
+    if (action not in {'withdraw', 'lookup'} or not isinstance(operation_id, str)
+            or not operation_id.strip() or len(operation_id) > 160 or '\x00' in operation_id):
+        return {'status': 'rejected', 'ok': False, 'error': 'invalid_operation'}
+    ctx = await authorized_context(service, event)
+    if ctx is None or not authorize():
+        return denied
+    scope_key = read_context_key(ctx)
+    observed_refs = deepcopy(observed(event, ctx))
+    return await asyncio.to_thread(
+        _manage_sync,
+        service.store,
+        ctx,
+        scope_key,
+        observed_refs,
+        action=action,
+        operation_id=operation_id,
+        source_ref=source_ref,
+        expected_version=expected_version,
+        authorize=authorize,
+    )

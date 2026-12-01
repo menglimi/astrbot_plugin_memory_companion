@@ -476,6 +476,7 @@ function companionStatus(capsPayload, personalPayload) {
     pluginName: compact(personal.plugin_name) || (installed ? compact(caps.companion_plugin_name) : ""),
     dailyPlanEnabled: installed && linked && personal.daily_plan_enabled === true,
     detailEnabled: installed && linked && personal.detail_enabled === true,
+    roleStateManaged: installed && linked && personal.role_state_managed === true,
     reason: !installed
       ? "未安装陪伴插件 astrbot_plugin_private_companion"
       : compact(personal.reason) || bridgeReasonText(personal.bridge_reason) || (linked ? "" : "陪伴插件已安装，桥接尚未就绪"),
@@ -632,8 +633,11 @@ function showInlineConfirmation(title, message, confirmLabel) {
       esc(confirmLabel || "继续") + "</button></div></section>";
     let settled = false;
     const onKeyDown = (event) => {
+      if (event && (event.isComposing || event.keyCode === 229)) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
         finish(false);
       }
     };
@@ -723,11 +727,12 @@ function peopleHref() {
   try {
     if (typeof URLSearchParams === "function") {
       const params = new URLSearchParams(search);
+      ["view", "module", "field", "focus"].forEach((k) => params.delete(k));
       if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
         params.set("theme", state.theme);
-        const serialized = params.toString();
-        return "./people.html" + (serialized ? "?" + serialized : "");
       }
+      const serialized = params.toString();
+      return "./people.html" + (serialized ? "?" + serialized : "");
     }
   } catch (error) { /* 忽略非法查询串 */ }
   return "./people.html" + search;
@@ -1653,7 +1658,13 @@ defineView("overview", {
       !personalStatus.installed
         ? "装上陪伴插件后可用"
         : personalStatus.available
-          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") + " · " + (personalStatus.detailEnabled ? "细化已启用" : "细化未启用")
+          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") +
+            " · " +
+            (personalStatus.detailEnabled
+              ? "细化已启用"
+              : personalStatus.roleStateManaged
+                ? "V2 角色状态接管"
+                : "细化未启用")
           : personalStatus.reason || "不可用",
     ]);
     const injectionLogCount = Number(stats.injection_logs) || 0;
@@ -1801,7 +1812,7 @@ defineView("overview", {
             "联动状态",
             "陪伴插件与外部接口",
             '<div class="row-list" style="gap:6px">' +
-              bridges.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+              bridges.map((item) => renderLinkItem(item[0], item[1], item[2])).join("") +
               "</div>" + linkageNote
           ) +
         "</div>" +
@@ -1868,7 +1879,16 @@ defineView("overview", {
       });
       if (resultCount) resultCount.textContent = visible + " RECORDS";
     };
-    search?.addEventListener("input", applySearch);
+    let terminalSearchComposing = false;
+    search?.addEventListener("compositionstart", () => { terminalSearchComposing = true; });
+    search?.addEventListener("compositionend", () => {
+      terminalSearchComposing = false;
+      applySearch();
+    });
+    search?.addEventListener("input", (event) => {
+      if (terminalSearchComposing || (event && event.isComposing)) return;
+      applySearch();
+    });
     records.forEach((record, index) => record.addEventListener("click", () => {
       select(index);
       if (record.dataset.memory) openMemory(record.dataset.memory);
@@ -2162,9 +2182,16 @@ defineView("inspect", {
         state.filters.q = $("#inspectQuery", node).value.trim();
         go("inspect");
       });
-      $("#inspectQuery", node).addEventListener("keydown", (event) => {
-        if (event.key === "Enter") applyBtn.click();
-      });
+      const inspectInput = $("#inspectQuery", node);
+      if (inspectInput) {
+        let inspectComposing = false;
+        inspectInput.addEventListener("compositionstart", () => { inspectComposing = true; });
+        inspectInput.addEventListener("compositionend", () => { inspectComposing = false; });
+        inspectInput.addEventListener("keydown", (event) => {
+          if (inspectComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+          if (event.key === "Enter") applyBtn.click();
+        });
+      }
     }
     const clearBtn = $("#clearFiltersBtn", node);
     if (clearBtn) {
@@ -2967,7 +2994,7 @@ defineView("synergy", {
         card("表达权威", "谁决定怎么说话", authority) +
         '<div style="display:grid;gap:16px">' +
           card("记忆触动趋势", trends.length + " 个窗口", '<div class="row-list">' + trendRows + "</div>") +
-          card("联动状态", "", '<div class="row-list"><div class="link-item ' + links[0] + '"><span class="link-dot"></span><b>' + esc(links[1]) + "</b><span>" + esc(links[2]) + "</span></div></div>") +
+          card("联动状态", "", '<div class="row-list">' + renderLinkItem(links[0], links[1], links[2]) + "</div>") +
         "</div>" +
       "</div>" +
       '<div class="kpi-row">' + crossCards + "</div>" +
@@ -2976,6 +3003,54 @@ defineView("synergy", {
     );
   },
 });
+
+function renderLinkItem(tone, label, value) {
+  const safeTone = compact(tone) || "is-off";
+  const text = compact(value) || "-";
+  return (
+    '<div class="link-item ' + esc(safeTone) + '">' +
+    '<span class="link-dot" aria-hidden="true"></span>' +
+    '<span class="link-label">' + esc(label) + "</span>" +
+    '<span class="link-value" title="' + esc(text) + '">' + esc(text) + "</span>" +
+    "</div>"
+  );
+}
+
+function renderP6StatusCard(p6) {
+  if (!p6 || typeof p6 !== "object") return "";
+  const counts = p6.counts && typeof p6.counts === "object" ? p6.counts : {};
+  const health = compact(p6.health);
+  const healthTone = health === "ready" ? "ok" : health === "degraded" ? "warn" : "";
+  const tiles = [
+    ["统一档案", counts.profiles],
+    ["身份映射", counts.identity_links],
+    ["审计事件", counts.audit_events],
+    ["运维记录", counts.operations],
+  ];
+  const kpiGrid =
+    '<div class="p6-kpi-grid">' +
+    tiles
+      .map(
+        (tile) =>
+          '<div class="p6-kpi-tile">' +
+          '<span class="p6-kpi-label">' + esc(tile[0]) + "</span>" +
+          '<span class="p6-kpi-value">' + esc(health === "ready" ? fmtInt(tile[1]) : "—") + "</span>" +
+          "</div>"
+      )
+      .join("") +
+    "</div>";
+  const rawDetails =
+    '<details class="p6-raw-details">' +
+    "<summary>查看原始契约 JSON</summary>" +
+    '<pre class="p6-raw-pre">' + esc(jsonPreview(p6)) + "</pre>" +
+    "</details>";
+  return card(
+    "P6 只读状态",
+    health === "ready" ? "陪伴插件提供的状态" : "暂无法核实陪伴插件状态",
+    kpiGrid + rawDetails,
+    badge("状态：" + healthText(health), healthTone)
+  );
+}
 
 /* ============================================================
    视图：陪伴插件联动
@@ -3018,13 +3093,29 @@ defineView("companion", {
       installed ? (status.dailyPlanEnabled ? "已启用" : "未启用") : "不可用",
     ]);
     items.push([
-      offOr(status.detailEnabled, true),
+      !status.available ? "is-off" : status.detailEnabled ? "is-ok" : status.roleStateManaged ? "is-off" : "is-warn",
       "细化增强",
-      installed ? (status.detailEnabled ? "已启用" : "未启用") : "不可用",
+      !status.available
+        ? "不可用"
+        : status.detailEnabled
+          ? "已启用"
+          : status.roleStateManaged
+            ? "V2 已由角色状态统一接管"
+            : "未启用",
     ]);
     if (installed && data.personal && data.personal.available) {
-      items.push(["is-ok", "可选日期", (data.personal.dates || []).length + " 天有记录"]);
-      items.push(["is-ok", "相册", ((data.personal.snapshot || {}).album || []).length + " 张"]);
+      const dateCount = (data.personal.dates || []).length;
+      const albumCount = ((data.personal.snapshot || {}).album || []).length;
+      items.push([
+        dateCount > 0 ? "is-ok" : "is-off",
+        "可选日期",
+        dateCount > 0 ? fmtInt(dateCount) + " 天有记录" : "暂无记录",
+      ]);
+      items.push([
+        albumCount > 0 ? "is-ok" : "is-off",
+        "相册",
+        albumCount > 0 ? fmtInt(albumCount) + " 张" : "0 张（当前日期暂无导出）",
+      ]);
     }
 
     const bridgeReason = compact(bridge.reason_code);
@@ -3039,7 +3130,7 @@ defineView("companion", {
           "联动状态",
           !installed ? "未安装陪伴插件" : status.available ? "已连接" : "已安装但未连通",
           '<div class="row-list" style="gap:6px">' +
-            items.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+            items.map((item) => renderLinkItem(item[0], item[1], item[2])).join("") +
             "</div>" +
             (bridgeReason && installed
               ? '<p class="section-note"' + (REASON_TEXT[bridgeReason] ? ' title="' + esc(bridgeReason) + '"' : "") + ">"
@@ -3061,13 +3152,11 @@ defineView("companion", {
               ? "<dt>表达权威</dt><dd>private_companion</dd>"
               : "<dt>表达权威</dt><dd>无（未安装陪伴插件）</dd>") +
             "<dt>记忆角色</dt><dd>召回可见性与提及上限</dd>" +
-            (p6 ? "<dt>P6 状态</dt><dd>" + esc(compact(p6.health) || compact(p6.state) || "-") + "</dd>" : "") +
+            (p6 ? "<dt>P6 状态</dt><dd>" + esc(healthText(compact(p6.health) || compact(p6.state))) + "</dd>" : "") +
             "</dl>"
         ) +
       "</div>" +
-      (p6
-        ? card("P6 只读状态", "由陪伴插件产出", '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(p6)) + "</pre>")
-        : "") +
+      renderP6StatusCard(p6) +
       "</div>"
     );
   },
@@ -3984,9 +4073,23 @@ defineView("migrate", {
       const targetEl = targetId ? $("#" + targetId, node) : null;
       if (targetEl) {
         requestAnimationFrame(() => {
-          try { targetEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" }); } catch (err) { /* 忽略 */ }
-          targetEl.classList.add("is-search-hit");
-          window.setTimeout(() => targetEl.classList.remove("is-search-hit"), 2200);
+          const hitBox =
+            typeof targetEl.closest === "function" && targetEl.closest(".tool-block")
+              ? targetEl.closest(".tool-block")
+              : targetEl;
+          try {
+            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          } catch (err) { /* 忽略 */ }
+          hitBox.classList.remove("is-search-hit");
+          void hitBox.offsetWidth;
+          hitBox.classList.add("is-search-hit");
+          window.setTimeout(() => hitBox.classList.remove("is-search-hit"), 2200);
+          if (typeof targetEl.focus === "function") {
+            if (typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex") && !/^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(String(targetEl.tagName || ""))) {
+              targetEl.setAttribute("tabindex", "-1");
+            }
+            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
         });
       }
     }
@@ -4267,40 +4370,19 @@ defineView("processed", batchesView("processed", "processed", () => processedOff
 /* ============================================================
    视图：模块配置
    ============================================================ */
-const MODULE_LABELS = {
-  appearance: "外观",
-  memory_capture: "记忆捕获",
-  scope_control: "范围控制",
-  portrait: "统一画像",
-  memory_assertions: "记忆断言",
-  memory_summary: "记忆摘要",
-  historical_chat_import: "历史聊天导入",
-  retrieval: "检索",
-  retrieval_advanced: "检索进阶",
-  source_semantic: "原文语义",
-  memory_injection: "记忆注入",
-  memory_humanization: "拟人化记忆",
-  conversation_memory: "对话记忆",
-  conversation_memory_advanced: "对话记忆进阶",
-  core_memory: "核心记忆",
-  context_orchestration: "上下文编排",
-  context_orchestration_advanced: "上下文编排进阶",
-  persona_memory: "记得这个人",
-  private_companion_bridge: "陪伴桥接",
-  visibility: "可见性",
-  memory_tools: "记忆工具",
-  memory_reconstruction: "记忆重建",
-  knowledge_graph: "知识图谱",
-  livingmemory_migration: "旧版记忆迁移",
-  maintenance: "维护",
-  maintenance_audit: "记忆审计",
-  maintenance_decay: "记忆衰减",
-  startup: "启动",
-  performance: "性能调优",
-  identity: "跨平台身份",
-};
+// 与 search-engine.js 共用单一真相源 PANEL_MODULE_LABELS（people.html 与 legacy.html 零分叉）
+const MODULE_LABELS =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_MODULE_LABELS) ||
+  {};
 
 function moduleLabel(id, moduleSchema) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.resolvePanelModuleLabel === "function") {
+    return engine.resolvePanelModuleLabel(id, moduleSchema, MODULE_LABELS);
+  }
   if (MODULE_LABELS[id]) return MODULE_LABELS[id];
   const desc = compact(moduleSchema && moduleSchema.description);
   return desc || compact(id);
@@ -4342,7 +4424,6 @@ const CONFIG_COMMON_KEYS = {
   retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
   retrieval_advanced: [
     "vector_precision",
-    "vector_storage_precision",
     "embedding_top_k",
     "embedding_weight",
     "embedding_score_threshold",
@@ -4404,10 +4485,6 @@ const CONFIG_OPTION_LABELS = {
     pending: "进入待复核（pending）",
   },
   "retrieval_advanced.vector_precision": {
-    float32: "标准精度（float32 · 推荐）",
-    float16: "半精度省流（float16 · 空间直降 75%）",
-  },
-  "retrieval_advanced.vector_storage_precision": {
     float32: "标准精度（float32 · 推荐）",
     float16: "半精度省流（float16 · 空间直降 75%）",
   },
@@ -4475,7 +4552,6 @@ const VECTOR_PRECISION_CHOICES = {
 
 const CONFIG_CHOICE_CARDS = {
   "retrieval_advanced.vector_precision": VECTOR_PRECISION_CHOICES,
-  "retrieval_advanced.vector_storage_precision": VECTOR_PRECISION_CHOICES,
   "performance.profile": PERFORMANCE_PROFILE_CHOICES,
 };
 
@@ -4855,6 +4931,8 @@ const configSearchState = {
   loading: false,
   error: "",
   schemaRef: null,
+  registryVersion: -1,
+  viewSignature: "",
   moduleCount: 0,
   fieldCount: 0,
   catalog: [],
@@ -4863,6 +4941,13 @@ const configSearchState = {
   pendingTarget: null,
   hitTimer: 0,
   closeTimer: 0,
+  debounceTimer: 0,
+  renderPending: false,
+  composing: false,
+  lastPointerX: null,
+  lastPointerY: null,
+  lastKeyboardNavAt: 0,
+  jumpToken: 0,
   lastFocus: null,
   fetchPromise: null,
   initialized: false,
@@ -4881,117 +4966,66 @@ const CONFIG_SEARCH_QUICK_CHIPS = [
   "旧版记忆迁移",
 ];
 
-const CONFIG_SEARCH_SHORTCUTS = [
-  {
-    key: "performance.tuning",
-    viewId: "performance",
-    focusTarget: "",
-    title: "性能调优（5 档一键配置）",
-    group: "快捷入口 · 设置",
-    desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
-    aliases: [
-      "性能调优",
-      "性能档位",
-      "省资源",
-      "均衡推荐",
-      "高性能",
-      "慢盘兼容",
-      "稳妥兼容",
-      "智能自动",
-      "低配机",
-      "机械硬盘",
-      "NAS",
-      "卡顿",
-      "OOM",
-      "防爆内存",
-      "performance",
-      "eco",
-      "balanced",
-      "turbo",
-      "compat",
-      "auto",
-    ],
-    priority: 24,
-  },
-  {
-    key: "performance.tier.auto",
-    viewId: "performance",
-    focusTarget: "tier:auto",
-    title: "性能档位 · 智能自动（默认推荐）",
-    group: "性能调优",
-    desc: "自动探测物理内存与容器 cgroup 内存上限，自动选择最稳妥档位并开启防爆限幅。",
-    aliases: ["智能自动", "自动档", "自动识别", "容器内存", "cgroup", "auto"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.eco",
-    viewId: "performance",
-    focusTarget: "tier:eco",
-    title: "性能档位 · 省资源（1–2G 低配云服 / 容器）",
-    group: "性能调优",
-    desc: "向量半精度省 75% 空间、关闭 mmap 与启动预热、缩小页缓存与并发读连接池，防止低配机器 OOM。",
-    aliases: ["省资源", "低配机", "低内存", "省内存", "1G", "2G", "容器", "Docker", "eco", "OOM"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.balanced",
-    viewId: "performance",
-    focusTarget: "tier:balanced",
-    title: "性能档位 · 均衡推荐（4–8G 日常主机）",
-    group: "性能调优",
-    desc: "标准精度无损召回，32MB 页缓存 + 256MB mmap + 3–6 路并发读池，速度与内存兼顾。",
-    aliases: ["均衡推荐", "均衡", "常规", "4G", "8G", "balanced"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.turbo",
-    viewId: "performance",
-    focusTarget: "tier:turbo",
-    title: "性能档位 · 高性能（16G+ 桌面机 / 大记忆库）",
-    group: "性能调优",
-    desc: "64MB 页缓存 + 最高 1GB 内存映射 + 6–12 路并行读连接池，海量记忆与多群高并发依然丝滑。",
-    aliases: ["高性能", "狂暴", "大内存", "16G", "32G", "大库", "多群", "turbo"],
-    priority: 10,
-  },
-  {
-    key: "performance.tier.compat",
-    viewId: "performance",
-    focusTarget: "tier:compat",
-    title: "性能档位 · 慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
-    group: "性能调优",
-    desc: "关闭 mmap、开启 FULL 严格落盘保护，并将回复前记忆等待上限放宽至 5 秒减少偶发超时。",
-    aliases: ["慢盘", "慢盘兼容", "稳妥兼容", "机械硬盘", "HDD", "NAS", "弱网", "防断电", "卡顿", "compat"],
-    priority: 10,
-  },
-  {
-    key: "maintenance.db_optimize",
-    viewId: "migrate",
-    focusTarget: "dbHealthCard",
-    title: "数据库体检与一键瘦身",
-    group: "快捷入口 · 维护与迁移",
-    desc: "查看主库 / WAL / 副库体积、可回收空闲页与向量精度分布；支持一键常规无损瘦身与深度整理压缩（全量 VACUUM）。",
-    aliases: [
-      "数据库体检",
-      "一键瘦身",
-      "数据库瘦身",
-      "瘦身",
-      "体检",
-      "压缩",
-      "深度压缩",
-      "深度整理压缩",
-      "释放空间",
-      "空闲页",
-      "VACUUM",
-      "vacuum",
-      "freelist",
-      "db_health",
-      "db_optimize",
-      "省空间",
-      "转码",
-    ],
-    priority: 24,
-  },
-];
+// 与 search-engine.js 共用单一性能调优参数别名表
+const PERFORMANCE_TUNING_PARAM_ALIASES =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_PERF_PARAM_ALIASES) ||
+  {};
+
+function mergeSearchAliases(base, extra) {
+  const out = [];
+  const seen = new Set();
+  const sources = [base, extra];
+  for (let s = 0; s < sources.length; s += 1) {
+    const arr = sources[s];
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 1) {
+      const val = compact(arr[i]);
+      if (!val) continue;
+      const low = val.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function getSharedPanelSearchEntries() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchEntries === "function") {
+    return engine.getPanelSearchEntries();
+  }
+  if (engine && Array.isArray(engine.PANEL_NAV_ENTRIES)) {
+    return engine.PANEL_NAV_ENTRIES.slice();
+  }
+  return [];
+}
+
+function getSharedSearchRegistryVersion() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchRegistryVersion === "function") {
+    return engine.getPanelSearchRegistryVersion();
+  }
+  return 0;
+}
+
+function collectLiveNavViewSignature() {
+  const navPart = Array.isArray(NAV)
+    ? NAV.map((g) => (g && g.id ? g.id : "") + ":" + (Array.isArray(g && g.views) ? g.views.join(",") : "")).join(";")
+    : "";
+  const viewPart = VIEWS && typeof VIEWS === "object"
+    ? Object.keys(VIEWS)
+        .map((id) => {
+          const vw = VIEWS[id];
+          return id + (vw && vw.hidden ? "!" : "") + ":" + compact(vw && (vw.title || vw.navLabel));
+        })
+        .join("|")
+    : "";
+  return navPart + "##" + viewPart;
+}
 
 function isMacPlatform() {
   try {
@@ -5014,140 +5048,255 @@ function isEditableElement(target) {
   return false;
 }
 
+function isImeComposing(event, composingFlag) {
+  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+}
+
+function stopEventPropagation(event, immediate) {
+  if (!event) return;
+  if (typeof event.stopPropagation === "function") event.stopPropagation();
+  if (immediate && typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+}
+
 function buildConfigSearchCatalog(data) {
   const schema = (data && data.schema) || {};
   const guard = protectedConfigSets(data);
-  const catalog = [];
-  const moduleIds = Object.keys(schema);
-  let fieldCount = 0;
-
-  for (let m = 0; m < moduleIds.length; m += 1) {
-    const moduleId = moduleIds[m];
-    const modSchema = schema[moduleId] || {};
-    const modLabel = moduleLabel(moduleId, modSchema);
-    const modSub = moduleSubtitle(moduleId, modSchema);
-    const items = modSchema.items || {};
-    const fieldKeys = Object.keys(items);
-    const commonSet = new Set(orderedCommonKeys(moduleId, items));
-
-    const modAliases = [moduleId];
-    if (compact(modSchema.description) && compact(modSchema.description) !== modLabel) {
-      modAliases.push(compact(modSchema.description));
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const commonCache = new Map();
+  const isCommonField = (moduleId, fieldKey, itemsObj) => {
+    let set = commonCache.get(moduleId);
+    if (!set) {
+      set = new Set(orderedCommonKeys(moduleId, itemsObj || {}));
+      commonCache.set(moduleId, set);
     }
+    return set.has(fieldKey);
+  };
 
-    catalog.push({
-      kind: "module",
-      moduleId,
-      moduleLabel: modLabel,
-      fieldKey: "",
-      title: modLabel,
-      group: "模块配置",
-      desc: modSub || ("包含 " + fieldKeys.length + " 个配置项"),
-      key: moduleId,
-      aliases: modAliases,
-      fieldCount: fieldKeys.length,
-      isAdvanced: false,
-      locked: false,
-      priority: 22,
+  let catalog;
+  let moduleCount;
+  let fieldCount;
+  let viewEntryMap;
+  let extraEntryMap;
+
+  if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
+    const unified = engine.buildUnifiedSearchCatalog({
+      schema,
+      moduleLabels: MODULE_LABELS,
+      perfParamAliases: PERFORMANCE_TUNING_PARAM_ALIASES,
+      optionLabels: CONFIG_OPTION_LABELS,
+      choiceCards: CONFIG_CHOICE_CARDS,
+      isCommonField,
+      isLockedField: (moduleId, fieldKey) => isProtectedConfigKey(guard, moduleId, fieldKey),
+      sharedEntries: getSharedPanelSearchEntries(),
+      includeSharedInCatalog: false,
     });
-
-    for (let f = 0; f < fieldKeys.length; f += 1) {
-      const fieldKey = fieldKeys[f];
-      const item = items[fieldKey] || {};
-      fieldCount += 1;
-      const title = compact(item.description) || fieldKey;
-      const hint = compact(item.hint);
-      const isAdvanced = !commonSet.has(fieldKey);
-      const locked = isProtectedConfigKey(guard, moduleId, fieldKey);
-      const opts = fieldOptions(item) || [];
-      const optLabelMap = CONFIG_OPTION_LABELS[moduleId + "." + fieldKey] || null;
-      const choiceMap = CONFIG_CHOICE_CARDS[moduleId + "." + fieldKey] || null;
-      const aliases = [moduleId, fieldKey, moduleId + "." + fieldKey];
-      for (let o = 0; o < opts.length; o += 1) {
-        const optStr = String(opts[o]);
-        aliases.push(optStr);
-        if (optLabelMap && optLabelMap[optStr]) aliases.push(optLabelMap[optStr]);
-        if (choiceMap && choiceMap[optStr]) {
-          if (choiceMap[optStr].title) aliases.push(choiceMap[optStr].title);
-          if (choiceMap[optStr].tag) aliases.push(choiceMap[optStr].tag);
-          if (choiceMap[optStr].desc) aliases.push(choiceMap[optStr].desc);
-        }
-      }
-
+    catalog = unified.catalog;
+    moduleCount = unified.moduleCount;
+    fieldCount = unified.fieldCount;
+    viewEntryMap = unified.viewEntryMap;
+    extraEntryMap = unified.extraEntryMap;
+  } else {
+    catalog = [];
+    const moduleIds = Object.keys(schema);
+    moduleCount = moduleIds.length;
+    fieldCount = 0;
+    viewEntryMap = new Map();
+    extraEntryMap = new Map();
+    for (let m = 0; m < moduleIds.length; m += 1) {
+      const moduleId = moduleIds[m];
+      const modSchema = schema[moduleId] || {};
+      const modLabel = moduleLabel(moduleId, modSchema);
+      const items = modSchema.items || {};
+      const fieldKeys = Object.keys(items);
       catalog.push({
-        kind: "field",
+        kind: "module",
         moduleId,
         moduleLabel: modLabel,
-        fieldKey,
-        title,
-        group: modLabel,
-        desc: hint,
-        key: moduleId + "." + fieldKey,
-        aliases,
-        isAdvanced,
-        locked,
-        priority: isAdvanced ? 0 : 12,
+        fieldKey: "",
+        title: modLabel,
+        group: "模块配置",
+        desc: moduleSubtitle(moduleId, modSchema) || ("包含 " + fieldKeys.length + " 个配置项"),
+        key: moduleId,
+        aliases: [moduleId],
+        fieldCount: fieldKeys.length,
+        isAdvanced: false,
+        locked: false,
+        priority: 22,
       });
+      for (let f = 0; f < fieldKeys.length; f += 1) {
+        const fieldKey = fieldKeys[f];
+        const item = items[fieldKey] || {};
+        fieldCount += 1;
+        const fullKey = moduleId + "." + fieldKey;
+        catalog.push({
+          kind: "field",
+          moduleId,
+          moduleLabel: modLabel,
+          fieldKey,
+          perfParamKey: PERFORMANCE_TUNING_PARAM_ALIASES[fullKey] ? fullKey : "",
+          title: compact(item.description) || fieldKey,
+          group: modLabel,
+          desc: compact(item.hint),
+          key: fullKey,
+          aliases: [moduleId, fieldKey, fullKey],
+          isAdvanced: !isCommonField(moduleId, fieldKey, items),
+          locked: isProtectedConfigKey(guard, moduleId, fieldKey),
+          priority: 12,
+        });
+      }
     }
   }
 
-  // 附带高价值快捷操作入口（性能调优 5 档与数据库体检一键瘦身）
-  for (let s = 0; s < CONFIG_SEARCH_SHORTCUTS.length; s += 1) {
-    const sc = CONFIG_SEARCH_SHORTCUTS[s];
-    catalog.push({
-      kind: "action",
-      viewId: sc.viewId,
-      focusTarget: sc.focusTarget || "",
-      moduleId: "",
-      moduleLabel: sc.group,
-      fieldKey: "",
-      title: sc.title,
-      group: sc.group,
-      desc: sc.desc,
-      key: sc.key,
-      aliases: sc.aliases || [],
-      isAdvanced: false,
-      locked: false,
-      priority: sc.priority || 10,
-    });
-  }
+  // 2) 自动收割全部已注册的侧栏 NAV、defineView(VIEWS) 以及侧栏 DOM 视图（含 config 及任意新增扩展视图）
+  //    确保即便未来新功能未手工写进注册表，在控制台 Ctrl+K 中也 100% 立即可搜。
+  function upsertLiveViewEntry(viewId, groupLabel, viewObj, domLabel) {
+    const vid = compact(viewId);
+    if (!vid) return;
+    if (viewObj && viewObj.hidden) {
+      viewEntryMap.delete(vid);
+      return;
+    }
+    const liveTitle = compact(viewObj && (viewObj.title || viewObj.navLabel)) || compact(domLabel);
+    const liveDesc = compact(viewObj && viewObj.hint);
+    const liveGroup = groupLabel ? "面板视图 · " + groupLabel : "";
+    const liveAliases = mergeSearchAliases(
+      [
+        groupLabel || "",
+        compact(viewObj && viewObj.navLabel),
+        compact(viewObj && viewObj.title),
+        compact(viewObj && viewObj.eyebrow),
+        compact(domLabel),
+        vid,
+      ],
+      (Array.isArray(viewObj && viewObj.aliases) ? viewObj.aliases : []).concat(
+        Array.isArray(viewObj && viewObj.searchAliases) ? viewObj.searchAliases : []
+      )
+    );
 
-  // 附带控制台功能视图入口，便于一键切换页面
-  for (let g = 0; g < NAV.length; g += 1) {
-    const group = NAV[g];
-    for (let v = 0; v < group.views.length; v += 1) {
-      const viewId = group.views[v];
-      const view = VIEWS[viewId];
-      if (!view || view.hidden || viewId === "config") continue;
-      catalog.push({
+    if (viewEntryMap.has(vid)) {
+      const existing = viewEntryMap.get(vid);
+      if (liveTitle) existing.title = liveTitle;
+      if (liveDesc) existing.desc = liveDesc;
+      if (liveGroup) {
+        existing.group = liveGroup;
+        existing.moduleLabel = groupLabel;
+      }
+      existing.aliases = mergeSearchAliases(existing.aliases, liveAliases);
+    } else {
+      viewEntryMap.set(vid, {
         kind: "view",
-        viewId,
+        href: "",
+        viewId: vid,
+        focusTarget: "",
+        queryParams: null,
         moduleId: "",
-        moduleLabel: group.label,
+        moduleLabel: groupLabel || "面板视图",
         fieldKey: "",
-        title: view.title || view.navLabel || viewId,
-        group: "面板视图 · " + group.label,
-        desc: compact(view.hint),
-        key: viewId,
-        aliases: [group.label, view.navLabel || "", view.eyebrow || ""].filter(Boolean),
+        title: liveTitle || vid,
+        group: liveGroup || "面板视图",
+        desc: liveDesc,
+        key: vid,
+        aliases: liveAliases,
         isAdvanced: false,
         locked: false,
         priority: -4,
       });
     }
+
+    if (viewObj && Array.isArray(viewObj.searchEntries)) {
+      for (let e = 0; e < viewObj.searchEntries.length; e += 1) {
+        const sub = viewObj.searchEntries[e];
+        if (!sub || !sub.title) continue;
+        const subKind = sub.kind || "action";
+        const subKey = compact(sub.key) || vid + "." + e;
+        extraEntryMap.set(subKind + ":" + subKey, {
+          kind: subKind,
+          href: sub.href || "",
+          viewId: compact(sub.viewId || sub.view) || vid,
+          focusTarget: compact(sub.focusTarget || sub.focus),
+          queryParams: sub.queryParams && typeof sub.queryParams === "object" ? Object.assign({}, sub.queryParams) : null,
+          moduleId: "",
+          moduleLabel: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          fieldKey: "",
+          title: sub.title,
+          group: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          desc: compact(sub.desc || sub.hint),
+          key: subKey,
+          aliases: mergeSearchAliases(Array.isArray(sub.aliases) ? sub.aliases : [], [vid]),
+          isAdvanced: false,
+          locked: false,
+          priority: sub.priority != null ? sub.priority : 10,
+        });
+      }
+    }
   }
 
-  return { catalog, moduleCount: moduleIds.length, fieldCount };
+  const navGroupByView = new Map();
+  if (Array.isArray(NAV)) {
+    for (let g = 0; g < NAV.length; g += 1) {
+      const group = NAV[g];
+      if (!group || !Array.isArray(group.views)) continue;
+      for (let v = 0; v < group.views.length; v += 1) {
+        const viewId = group.views[v];
+        navGroupByView.set(viewId, group.label || "");
+        upsertLiveViewEntry(viewId, group.label || "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (VIEWS && typeof VIEWS === "object") {
+    const definedIds = Object.keys(VIEWS);
+    for (let i = 0; i < definedIds.length; i += 1) {
+      const viewId = definedIds[i];
+      if (!navGroupByView.has(viewId)) {
+        upsertLiveViewEntry(viewId, "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+    try {
+      const domNavItems = document.querySelectorAll("#railNav [data-view], #railNav [data-v], .nav-item[data-v], .nav-sub[data-v]");
+      for (let i = 0; i < domNavItems.length; i += 1) {
+        const node = domNavItems[i];
+        if (!node) continue;
+        const vid = compact(
+          (node.dataset && (node.dataset.view || node.dataset.v)) ||
+            (typeof node.getAttribute === "function" && (node.getAttribute("data-view") || node.getAttribute("data-v")))
+        );
+        if (!vid || viewEntryMap.has(vid)) continue;
+        const label = compact(
+          node.textContent || (typeof node.getAttribute === "function" && node.getAttribute("title"))
+        );
+        upsertLiveViewEntry(vid, navGroupByView.get(vid) || "", VIEWS[vid], label);
+      }
+    } catch (error) { /* 忽略精简 DOM 环境 */ }
+  }
+
+  extraEntryMap.forEach((item) => catalog.push(item));
+  viewEntryMap.forEach((item) => catalog.push(item));
+
+  return { catalog, moduleCount, fieldCount };
 }
 
 function ensureConfigSearchIndex() {
   const data = state.configSchema;
-  if (!data || !data.schema) return null;
-  if (configSearchState.schemaRef === data && configSearchState.index) {
+  const hasSchema = Boolean(data && data.schema);
+  const schemaMarker = hasSchema ? data : "__static_only__";
+  const regVersion = getSharedSearchRegistryVersion();
+  const viewSig = collectLiveNavViewSignature();
+  if (
+    configSearchState.schemaRef === schemaMarker &&
+    configSearchState.registryVersion === regVersion &&
+    configSearchState.viewSignature === viewSig &&
+    configSearchState.index
+  ) {
     return configSearchState.index;
   }
-  const built = buildConfigSearchCatalog(data);
-  configSearchState.schemaRef = data;
+  const built = buildConfigSearchCatalog(hasSchema ? data : { schema: {} });
+  configSearchState.schemaRef = schemaMarker;
+  configSearchState.registryVersion = regVersion;
+  configSearchState.viewSignature = viewSig;
   configSearchState.catalog = built.catalog;
   configSearchState.moduleCount = built.moduleCount;
   configSearchState.fieldCount = built.fieldCount;
@@ -5218,6 +5367,31 @@ async function ensureConfigSchemaLoaded() {
   return configSearchState.fetchPromise;
 }
 
+function scheduleConfigSearchRender(delayMs) {
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = true;
+  const ms = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 90;
+  if (ms === 0) {
+    configSearchState.renderPending = false;
+    renderConfigSearchResults();
+    return;
+  }
+  configSearchState.debounceTimer = window.setTimeout(() => {
+    configSearchState.debounceTimer = 0;
+    configSearchState.renderPending = false;
+    if (configSearchState.open) renderConfigSearchResults();
+  }, ms);
+}
+
+function flushConfigSearchRender() {
+  if (!configSearchState.renderPending && !configSearchState.debounceTimer) return;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  renderConfigSearchResults();
+}
+
 function ensureConfigSearchModal() {
   let modal = $("#configSearchModal");
   if (modal) return modal;
@@ -5233,7 +5407,7 @@ function ensureConfigSearchModal() {
             '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
           "</svg>" +
         "</span>" +
-        '<input id="configSearchInput" class="cfg-search-input" type="search" placeholder="搜索全部配置项：中文、简称、拼音、英文键或别名（如 向量精度 / xljd / float16 / 跨群）" autocomplete="off" spellcheck="false" aria-label="全局配置搜索" />' +
+        '<input id="configSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="configSearchBody" placeholder="搜索全部配置项：中文、简称、拼音、英文键或别名（如 向量精度 / xljd / float16 / 跨群）" autocomplete="off" spellcheck="false" aria-label="全局配置搜索" />' +
         '<button type="button" class="cfg-search-clear" id="configSearchClear" aria-label="清空搜索" hidden>×</button>' +
         '<span class="cfg-search-count" id="configSearchCount"></span>' +
         '<button type="button" class="cfg-search-esc" id="configSearchClose" aria-label="关闭配置搜索">Esc</button>' +
@@ -5260,7 +5434,7 @@ function ensureConfigSearchModal() {
         input.value = chip.dataset.searchChip || "";
         configSearchState.query = input.value;
         configSearchState.selectedIndex = 0;
-        renderConfigSearchResults();
+        scheduleConfigSearchRender(0);
         input.focus();
       }
       return;
@@ -5285,6 +5459,21 @@ function ensureConfigSearchModal() {
   });
 
   modal.addEventListener("mousemove", (event) => {
+    const cx = Number(event.clientX);
+    const cy = Number(event.clientY);
+    if (
+      Number.isFinite(cx) &&
+      Number.isFinite(cy) &&
+      cx === configSearchState.lastPointerX &&
+      cy === configSearchState.lastPointerY
+    ) {
+      return;
+    }
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      configSearchState.lastPointerX = cx;
+      configSearchState.lastPointerY = cy;
+    }
+    if (Date.now() - configSearchState.lastKeyboardNavAt < 180) return;
     const row = event.target.closest("[data-search-hit]");
     if (!row) return;
     const idx = Number(row.dataset.searchHit);
@@ -5298,53 +5487,111 @@ function ensureConfigSearchModal() {
   const clearBtn = $("#configSearchClear", modal);
   const closeBtn = $("#configSearchClose", modal);
 
-  input.addEventListener("input", () => {
-    configSearchState.query = input.value;
-    configSearchState.selectedIndex = 0;
-    renderConfigSearchResults();
-  });
+  if (input) {
+    input.addEventListener("compositionstart", () => {
+      configSearchState.composing = true;
+      window.clearTimeout(configSearchState.debounceTimer);
+      configSearchState.debounceTimer = 0;
+    });
 
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowDown") {
-      if (!configSearchState.hits.length) return;
-      event.preventDefault();
-      configSearchState.selectedIndex = (configSearchState.selectedIndex + 1) % configSearchState.hits.length;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "ArrowUp") {
-      if (!configSearchState.hits.length) return;
-      event.preventDefault();
-      configSearchState.selectedIndex =
-        (configSearchState.selectedIndex - 1 + configSearchState.hits.length) % configSearchState.hits.length;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "Home" && configSearchState.hits.length) {
-      event.preventDefault();
+    input.addEventListener("compositionend", () => {
+      configSearchState.composing = false;
+      configSearchState.query = input.value;
       configSearchState.selectedIndex = 0;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "End" && configSearchState.hits.length) {
-      event.preventDefault();
-      configSearchState.selectedIndex = configSearchState.hits.length - 1;
-      syncConfigSearchSelection(modal, true);
-    } else if (event.key === "Enter") {
-      const hit = configSearchState.hits[configSearchState.selectedIndex];
-      if (hit) {
+      scheduleConfigSearchRender(0);
+    });
+
+    input.addEventListener("input", (event) => {
+      configSearchState.query = input.value;
+      configSearchState.selectedIndex = 0;
+      if (clearBtn) clearBtn.hidden = !input.value;
+      if (isImeComposing(event, configSearchState.composing)) return;
+      scheduleConfigSearchRender(90);
+    });
+
+    input.addEventListener("keydown", (event) => {
+      if (isImeComposing(event, configSearchState.composing)) return;
+      const key = String(event.key || "");
+      if (key === "ArrowDown") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
         event.preventDefault();
-        activateConfigSearchHit(hit);
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = (configSearchState.selectedIndex + 1) % configSearchState.hits.length;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "ArrowUp") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex =
+          (configSearchState.selectedIndex - 1 + configSearchState.hits.length) % configSearchState.hits.length;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "PageDown") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = Math.min(configSearchState.hits.length - 1, configSearchState.selectedIndex + 5);
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "PageUp") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = Math.max(0, configSearchState.selectedIndex - 5);
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "Home" && (event.ctrlKey || event.metaKey || !input.value)) {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = 0;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "End" && (event.ctrlKey || event.metaKey || !input.value)) {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = configSearchState.hits.length - 1;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "Enter") {
+        flushConfigSearchRender();
+        const hit = configSearchState.hits[configSearchState.selectedIndex];
+        if (hit) {
+          event.preventDefault();
+          stopEventPropagation(event, false);
+          activateConfigSearchHit(hit);
+        }
+      } else if (key === "Escape") {
+        event.preventDefault();
+        stopEventPropagation(event, true);
+        closeConfigSearch();
+      } else if (key === "ArrowLeft" || key === "ArrowRight" || key === "/") {
+        stopEventPropagation(event, false);
       }
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      closeConfigSearch();
-    }
-  });
+    });
+  }
 
-  clearBtn.addEventListener("click", () => {
-    input.value = "";
-    configSearchState.query = "";
-    configSearchState.selectedIndex = 0;
-    renderConfigSearchResults();
-    input.focus();
-  });
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      if (input) input.value = "";
+      configSearchState.query = "";
+      configSearchState.selectedIndex = 0;
+      scheduleConfigSearchRender(0);
+      if (input) input.focus();
+    });
+  }
 
-  closeBtn.addEventListener("click", () => closeConfigSearch());
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => closeConfigSearch());
+  }
 
   document.body.appendChild(modal);
   return modal;
@@ -5352,14 +5599,23 @@ function ensureConfigSearchModal() {
 
 function syncConfigSearchSelection(modal, shouldScroll) {
   const rows = $$("[data-search-hit]", modal);
+  const input = $("#configSearchInput", modal);
+  let activeId = "";
   rows.forEach((row, idx) => {
     const active = idx === configSearchState.selectedIndex;
     row.classList.toggle("is-selected", active);
     row.setAttribute("aria-selected", active ? "true" : "false");
-    if (active && shouldScroll && typeof row.scrollIntoView === "function") {
-      try { row.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+    if (active) {
+      activeId = row.id || ("cfgSearchOpt-" + idx);
+      if (shouldScroll && typeof row.scrollIntoView === "function") {
+        try { row.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+      }
     }
   });
+  if (input && typeof input.setAttribute === "function") {
+    if (activeId) input.setAttribute("aria-activedescendant", activeId);
+    else if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+  }
 }
 
 function renderConfigSearchResults() {
@@ -5368,31 +5624,32 @@ function renderConfigSearchResults() {
   const body = $("#configSearchBody", modal);
   const countEl = $("#configSearchCount", modal);
   const clearBtn = $("#configSearchClear", modal);
+  const input = $("#configSearchInput", modal);
   const query = compact(configSearchState.query);
   if (clearBtn) clearBtn.hidden = !configSearchState.query;
 
-  if (configSearchState.loading && !state.configSchema) {
-    configSearchState.hits = [];
-    if (countEl) countEl.textContent = "索引中…";
-    body.innerHTML = '<div class="cfg-search-empty"><b>正在载入全部配置项索引…</b><span>涵盖全部模块与折叠高级项</span></div>';
-    return;
-  }
-
-  if (configSearchState.error && !state.configSchema) {
-    configSearchState.hits = [];
-    if (countEl) countEl.textContent = "加载失败";
-    body.innerHTML =
-      '<div class="cfg-search-empty"><b>配置索引未能加载</b><span>' + esc(configSearchState.error) + "</span>" +
-      '<button type="button" class="btn is-sm" data-search-retry style="margin-top:10px">重试加载</button></div>';
-    return;
-  }
-
   ensureConfigSearchIndex();
+  const hasSchema = Boolean(state.configSchema && state.configSchema.schema);
+  const statusBanner =
+    !hasSchema && configSearchState.loading
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在后台载入模块配置项… 快捷入口与面板视图已可直接搜索</span></div>'
+      : !hasSchema && configSearchState.error
+      ? '<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（' + esc(configSearchState.error) + '），仍可搜索快捷入口与面板视图</span><button type="button" class="btn is-sm" data-search-retry>重试加载</button></div>'
+      : "";
 
   if (!query) {
     configSearchState.hits = [];
+    if (input && typeof input.removeAttribute === "function") {
+      input.removeAttribute("aria-activedescendant");
+    }
     if (countEl) {
-      countEl.textContent = configSearchState.moduleCount + " 模块 · " + configSearchState.fieldCount + " 项";
+      if (hasSchema) {
+        countEl.textContent = configSearchState.moduleCount + " 模块 · " + configSearchState.fieldCount + " 项";
+      } else if (configSearchState.loading) {
+        countEl.textContent = "快捷入口可用 · 索引中…";
+      } else {
+        countEl.textContent = "快捷入口 · " + configSearchState.catalog.length + " 项";
+      }
     }
     const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS
       .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
@@ -5422,6 +5679,7 @@ function renderConfigSearchResults() {
       })
       .join("");
     body.innerHTML =
+      statusBanner +
       '<div class="cfg-search-welcome">' +
         '<div class="cfg-search-sec-label">快捷直达</div>' +
         '<div class="cfg-search-chips">' + chipsHtml + "</div>" +
@@ -5436,10 +5694,14 @@ function renderConfigSearchResults() {
   if (countEl) countEl.textContent = "命中 " + hits.length + " 项";
 
   if (!hits.length) {
+    if (input && typeof input.removeAttribute === "function") {
+      input.removeAttribute("aria-activedescendant");
+    }
     const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS.slice(0, 5)
       .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
       .join("");
     body.innerHTML =
+      statusBanner +
       '<div class="cfg-search-empty">' +
         '<b>未找到与「' + esc(query) + '」匹配的配置</b>' +
         "<span>可以尝试简称、同义词（如 省内存 / 小黑屋 / 跨群）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
@@ -5448,58 +5710,74 @@ function renderConfigSearchResults() {
     return;
   }
 
-  body.innerHTML = hits
-    .map((hit, idx) => {
-      const it = hit.item;
-      const selected = idx === configSearchState.selectedIndex;
-      const tags = [];
-      if (hit.matchKind === "alias" && hit.reason) {
-        tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
-      } else if (hit.matchKind === "pinyin") {
-        tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
-      } else if (hit.matchKind === "fuzzy") {
-        tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
-      }
-      if (it.kind === "module") {
-        tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
-      } else if (it.kind === "action") {
-        tags.push('<span class="cfg-search-tag is-mod">直达</span>');
-      } else if (it.kind === "view") {
-        tags.push('<span class="cfg-search-tag is-mod">视图</span>');
-      } else {
-        if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
-        if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
-      }
+  body.innerHTML =
+    statusBanner +
+    hits
+      .map((hit, idx) => {
+        const it = hit.item;
+        const selected = idx === configSearchState.selectedIndex;
+        const tags = [];
+        if (hit.matchKind === "alias" && hit.reason) {
+          tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
+        } else if (hit.matchKind === "pinyin") {
+          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+        } else if (hit.matchKind === "fuzzy") {
+          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+        }
+        if (it.kind === "module") {
+          tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
+        } else if (it.kind === "page") {
+          tags.push('<span class="cfg-search-tag is-mod">页面</span>');
+        } else if (it.kind === "action") {
+          tags.push('<span class="cfg-search-tag is-mod">直达</span>');
+        } else if (it.kind === "view") {
+          tags.push('<span class="cfg-search-tag is-mod">视图</span>');
+        } else {
+          if (it.perfParamKey) tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+          else if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
+          if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
+        }
 
-      const crumb =
-        it.kind === "field"
-          ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
-            '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-            '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
-          : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
-            '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-            '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
+        const crumb =
+          it.kind === "field"
+            ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
+              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
+            : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
+              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
 
-      return (
-        '<button type="button" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
-        ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
-        ' data-search-hit="' + idx + '">' +
-        '<div class="cfg-search-row-top">' +
-          '<div class="cfg-search-crumb">' + crumb + "</div>" +
-          (tags.length ? '<div class="cfg-search-tags">' + tags.join("") + "</div>" : "") +
-        "</div>" +
-        (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
-        '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
-        "</button>"
-      );
-    })
-    .join("");
+        return (
+          '<button type="button" id="cfgSearchOpt-' + idx + '" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
+          ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
+          ' data-search-hit="' + idx + '">' +
+          '<div class="cfg-search-row-top">' +
+            '<div class="cfg-search-crumb">' + crumb + "</div>" +
+            (tags.length ? '<div class="cfg-search-tags">' + tags.join("") + "</div>" : "") +
+          "</div>" +
+          (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
+          '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
+          "</button>"
+        );
+      })
+      .join("");
+
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-activedescendant", "cfgSearchOpt-" + configSearchState.selectedIndex);
+  }
 }
 
 function openConfigSearch(initialQuery) {
   const modal = ensureConfigSearchModal();
   window.clearTimeout(configSearchState.closeTimer);
   configSearchState.closeTimer = 0;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  configSearchState.composing = false;
+  configSearchState.lastPointerX = null;
+  configSearchState.lastPointerY = null;
+  configSearchState.lastKeyboardNavAt = 0;
   if (!configSearchState.open) {
     configSearchState.lastFocus = document.activeElement;
   }
@@ -5520,6 +5798,9 @@ function openConfigSearch(initialQuery) {
   } else if (input) {
     input.value = configSearchState.query;
   }
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-expanded", "true");
+  }
   configSearchState.selectedIndex = 0;
   renderConfigSearchResults();
   if (!state.configSchema || !state.configSchema.schema) {
@@ -5535,9 +5816,17 @@ function closeConfigSearch(options) {
   const modal = $("#configSearchModal");
   if (!modal || !configSearchState.open) return;
   configSearchState.open = false;
+  configSearchState.composing = false;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
   window.clearTimeout(configSearchState.closeTimer);
   configSearchState.closeTimer = 0;
   modal.classList.remove("is-open");
+  const input = $("#configSearchInput", modal);
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-expanded", "false");
+  }
   if (prefersReducedMotion() || (options && options.immediate)) {
     modal.hidden = true;
   } else {
@@ -5560,15 +5849,41 @@ function closeConfigSearch(options) {
 async function activateConfigSearchHit(hit) {
   const item = hit && hit.item;
   if (!item) return;
+  configSearchState.jumpToken += 1;
   closeConfigSearch({ restoreFocus: false });
+  if (item.kind === "page" && item.href) {
+    const dest = item.href === "./people.html" && typeof peopleHref === "function" ? peopleHref() : item.href;
+    if (typeof location !== "undefined" && location) {
+      if (typeof location.assign === "function") location.assign(dest);
+      else location.href = dest;
+    }
+    return;
+  }
+  if (item.perfParamKey) {
+    state.pendingViewFocus = { viewId: "performance", target: "param:" + item.perfParamKey };
+    if (state.view === "performance" && $("#perfAdvancedDetails") && typeof applyPendingPerformanceFocus === "function") {
+      applyPendingPerformanceFocus($("#content"));
+      return;
+    }
+    await go("performance");
+    return;
+  }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    if (item.moduleId) {
+      state.configModule = item.moduleId;
+    }
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
     }
-    await go(item.viewId);
+    const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : undefined;
+    await go(item.viewId, goOpts);
     return;
   }
   if (item.moduleId) {
+    const sameModuleMounted =
+      state.view === "config" &&
+      state.configModule === item.moduleId &&
+      Boolean($("#content #configForm") || $("#configForm"));
     state.configModule = item.moduleId;
     if (item.kind === "field" && item.fieldKey) {
       configSearchState.pendingTarget = {
@@ -5578,6 +5893,10 @@ async function activateConfigSearchHit(hit) {
       };
     } else {
       configSearchState.pendingTarget = null;
+    }
+    if (sameModuleMounted) {
+      applyPendingConfigFocus($("#content"));
+      return;
     }
     await go("config", { useCachedSchema: Boolean(state.configSchema && state.configSchema.schema) });
   }
@@ -5594,10 +5913,14 @@ function applyPendingConfigFocus(rootNode) {
   const fieldEl = scope.querySelector('[data-config-field="' + safeKey + '"]');
   if (!fieldEl) return;
 
-  const details = fieldEl.closest("details.config-advanced");
-  if (details) {
+  let details = fieldEl.closest("details.config-advanced") || fieldEl.closest("details");
+  while (details) {
     if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
     if (!details.open) details.open = true;
+    details =
+      details.parentElement && typeof details.parentElement.closest === "function"
+        ? details.parentElement.closest("details")
+        : null;
   }
 
   let reducedMotion = false;
@@ -5631,21 +5954,39 @@ function applyPendingConfigFocus(rootNode) {
 }
 
 function mountConfigSearchTrigger() {
-  if ($("#configSearchBtn")) return;
   const foot = $(".rail-foot");
-  if (!foot) return;
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.id = "configSearchBtn";
-  btn.className = "rail-search-btn";
-  btn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
-  btn.setAttribute("aria-label", "搜索配置");
-  btn.innerHTML =
-    icon("search", "rail-search-icon") +
-    '<span class="rail-search-label">搜索配置</span>' +
-    '<kbd class="rail-search-kbd">' + esc(shortcutBadgeText()) + "</kbd>";
-  btn.addEventListener("click", () => openConfigSearch());
-  foot.insertBefore(btn, foot.firstChild);
+  if (foot && !$("#configSearchBtn")) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "configSearchBtn";
+    btn.className = "rail-search-btn";
+    btn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
+    btn.setAttribute("aria-label", "搜索配置");
+    btn.innerHTML =
+      icon("search", "rail-search-icon") +
+      '<span class="rail-search-label">搜索配置</span>' +
+      '<kbd class="rail-search-kbd">' + esc(shortcutBadgeText()) + "</kbd>";
+    btn.addEventListener("click", () => openConfigSearch());
+    foot.insertBefore(btn, foot.firstChild);
+  }
+
+  const tools = $(".topbar-tools");
+  if (tools && !$("#topbarConfigSearchBtn")) {
+    const topBtn = document.createElement("button");
+    topBtn.type = "button";
+    topBtn.id = "topbarConfigSearchBtn";
+    topBtn.className = "tool-btn topbar-config-search-btn";
+    topBtn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
+    topBtn.setAttribute("aria-label", "搜索配置");
+    topBtn.innerHTML = icon("search", "topbar-search-icon") + "<span>配置</span>";
+    topBtn.addEventListener("click", () => openConfigSearch());
+    const refreshBtn = $("#refreshBtn", tools);
+    if (refreshBtn && refreshBtn.parentNode === tools) {
+      tools.insertBefore(topBtn, refreshBtn);
+    } else {
+      tools.appendChild(topBtn);
+    }
+  }
 }
 
 function initConfigSearch() {
@@ -5657,6 +5998,7 @@ function initConfigSearch() {
     const key = String(event.key || "");
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key.toLowerCase() === "k") {
       event.preventDefault();
+      stopEventPropagation(event, true);
       if (configSearchState.open) {
         const input = $("#configSearchInput");
         if (input) {
@@ -5670,13 +6012,16 @@ function initConfigSearch() {
     }
 
     if (key === "Escape" && configSearchState.open) {
+      if (isImeComposing(event, configSearchState.composing)) return;
       event.preventDefault();
+      stopEventPropagation(event, true);
       closeConfigSearch();
       return;
     }
 
     if (
       key === "/" &&
+      !isImeComposing(event, false) &&
       !event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
@@ -5685,6 +6030,7 @@ function initConfigSearch() {
       !(state.mode === "cinema" && state.view === "overview")
     ) {
       event.preventDefault();
+      stopEventPropagation(event, false);
       openConfigSearch();
     }
   });
@@ -5786,6 +6132,20 @@ defineView("acl", {
     const aclMod = window.MemoryAclView;
     if (!aclMod || typeof aclMod.mount !== "function") return;
     aclMod.mount(node, data, createAclViewHost({ current: node }));
+    if (state.pendingViewFocus?.viewId === "acl") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const target = targetId === "aclQuery" || targetId === "aclPickerSearch"
+        ? $("#aclPickerSearch", node) || $("#aclMxSearch", node)
+        : targetId === "aclScopeSave" ? $("#aclScopeSave", node) : null;
+      if (target) {
+        requestAnimationFrame(() => {
+          if (!target.isConnected) return;
+          target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          target.focus({ preventScroll: true });
+        });
+      }
+    }
   },
 });
 
@@ -6273,23 +6633,63 @@ defineView("performance", {
       });
     }
 
-    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance") {
-      const target = compact(state.pendingViewFocus.target);
-      state.pendingViewFocus = null;
-      if (target.startsWith("tier:")) {
-        const tierId = target.slice(5);
-        const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', node);
-        if (cardEl) {
-          requestAnimationFrame(() => {
-            try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-            cardEl.classList.add("is-search-hit");
-            window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
-          });
-        }
-      }
-    }
+    applyPendingPerformanceFocus(node);
   },
 });
+
+function applyPendingPerformanceFocus(rootNode) {
+  if (!state.pendingViewFocus || state.pendingViewFocus.viewId !== "performance") return;
+  const target = compact(state.pendingViewFocus.target);
+  state.pendingViewFocus = null;
+  const scope = rootNode || $("#content");
+  if (!scope || !target) return;
+
+  if (target.startsWith("tier:")) {
+    const tierId = target.slice(5);
+    const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', scope);
+    if (cardEl) {
+      requestAnimationFrame(() => {
+        try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        cardEl.classList.remove("is-search-hit");
+        void cardEl.offsetWidth;
+        cardEl.classList.add("is-search-hit");
+        window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
+        if (typeof cardEl.focus === "function") {
+          try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+    return;
+  }
+
+  if (target.startsWith("param:")) {
+    const paramKey = target.slice(6);
+    const advDetails = $("#perfAdvancedDetails", scope);
+    if (advDetails) {
+      if (typeof advDetails.__cancelSmoothAnim === "function") advDetails.__cancelSmoothAnim();
+      advDetails.open = true;
+      perfUiState.advancedOpen = true;
+    }
+    const safeKey = paramKey.replace(/["\\]/g, "\\$&");
+    const paramEl = $('[data-perf-param="' + safeKey + '"]', scope);
+    if (paramEl) {
+      requestAnimationFrame(() => {
+        try { paramEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        $$(".perf-param.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
+        void paramEl.offsetWidth;
+        paramEl.classList.add("is-search-hit");
+        window.setTimeout(() => paramEl.classList.remove("is-search-hit"), 2200);
+        const focusable =
+          typeof paramEl.querySelector === "function"
+            ? paramEl.querySelector("[data-perf-input]:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled])")
+            : null;
+        if (focusable && typeof focusable.focus === "function") {
+          try { focusable.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+  }
+}
 
 /* ============================================================
    启动
@@ -6329,11 +6729,19 @@ function bindShell() {
   }
 
   const search = $("#globalSearch");
+  let globalSearchComposing = false;
+  search.addEventListener("compositionstart", () => { globalSearchComposing = true; });
+  search.addEventListener("compositionend", () => { globalSearchComposing = false; });
   search.addEventListener("keydown", (event) => {
+    if (globalSearchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
     if (event.key !== "Enter") return;
     const value = search.value.trim();
     if (!value) return;
-    state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    if (state.view === "inspect") {
+      state.filters.q = value;
+    } else {
+      state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    }
     go("inspect");
   });
 
@@ -6380,12 +6788,14 @@ function bindShell() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
+    if (configSearchState.open) return;
     if (event.key === "Escape" && !$("#assemblyViewer")?.hidden) {
       event.preventDefault();
       closeAssemblyViewer();
       return;
     }
-    if (state.mode === "cinema" && state.view === "overview") {
+    if (state.mode === "cinema" && state.view === "overview" && !isEditableElement(event.target)) {
       const searchBox = $("#terminalSearch");
       if (event.key === "/" && document.activeElement !== searchBox) {
         event.preventDefault();
@@ -6396,7 +6806,6 @@ function bindShell() {
       const nextColumn = $("[data-terminal-column-next]");
       const prevRecord = $("[data-terminal-prev]");
       const nextRecord = $("[data-terminal-next]");
-      const records = $$("#terminalFeed .terminal-record:not([hidden])");
       if (event.key === "ArrowLeft" && prevColumn) {
         event.preventDefault();
         prevColumn.click();
@@ -6423,12 +6832,87 @@ function bindShell() {
         return;
       }
     }
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.defaultPrevented) {
       closeDrawer();
       const box = $(".lightbox");
       if (box) closeLightbox(box);
     }
   });
+}
+
+function currentPageHash() {
+  if (typeof location !== "undefined" && location && typeof location.hash === "string") {
+    return location.hash;
+  }
+  if (typeof window !== "undefined" && window && window.location && typeof window.location.hash === "string") {
+    return window.location.hash;
+  }
+  return "";
+}
+
+function parseDeepLinkParams(options) {
+  const preferHash = Boolean(options && options.preferHash);
+  const out = { view: "", module: "", field: "", focus: "" };
+  try {
+    const search = currentPageSearch();
+    if (search && typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(search);
+      out.view = compact(params.get("view"));
+      out.module = compact(params.get("module"));
+      out.field = compact(params.get("field"));
+      out.focus = compact(params.get("focus"));
+    }
+  } catch (error) { /* 忽略非法查询串 */ }
+  try {
+    const rawHash = compact(currentPageHash()).replace(/^#\/?/, "");
+    if (rawHash) {
+      const qIdx = rawHash.indexOf("?");
+      const head = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+      const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx + 1) : "";
+      if (head.includes("=") && typeof URLSearchParams === "function") {
+        const hp = new URLSearchParams(head);
+        if (preferHash || !out.view) out.view = compact(hp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(hp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(hp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(hp.get("focus")) || out.focus;
+      } else if (/^[a-z0-9_-]+$/i.test(head) && (preferHash || !out.view)) {
+        out.view = head;
+        if (preferHash) {
+          out.module = "";
+          out.field = "";
+          out.focus = "";
+        }
+      }
+      if (hashQuery && typeof URLSearchParams === "function") {
+        const qp = new URLSearchParams(hashQuery);
+        if (preferHash || !out.view) out.view = compact(qp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(qp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(qp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(qp.get("focus")) || out.focus;
+      }
+    }
+  } catch (error) { /* 忽略非法 hash */ }
+  return out;
+}
+
+function applyDeepLinkState(deepLink) {
+  if (!deepLink || !deepLink.view || !VIEWS[deepLink.view] || VIEWS[deepLink.view].hidden) return "";
+  if (deepLink.view === "config") {
+    if (deepLink.module) state.configModule = deepLink.module;
+    if (deepLink.module && deepLink.field) {
+      configSearchState.pendingTarget = {
+        moduleId: deepLink.module,
+        fieldKey: deepLink.field,
+        isAdvanced: false,
+      };
+    }
+    if (deepLink.focus) {
+      state.pendingViewFocus = { viewId: "config", target: deepLink.focus };
+    }
+  } else if (deepLink.focus) {
+    state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };
+  }
+  return deepLink.view;
 }
 
 async function boot() {
@@ -6439,8 +6923,24 @@ async function boot() {
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
 
+  const deepLink = parseDeepLinkParams();
   const initial = document.documentElement.dataset.initialNav;
-  const target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  const deepTarget = applyDeepLinkState(deepLink);
+  if (deepTarget) {
+    target = deepTarget;
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("hashchange", () => {
+      if (!state.ready) return;
+      const nextDeep = parseDeepLinkParams({ preferHash: true });
+      const nextView = applyDeepLinkState(nextDeep);
+      if (nextView && (nextView !== state.view || nextDeep.focus || nextDeep.field)) {
+        go(nextView);
+      }
+    });
+  }
 
   let prefsLoaded = false;
   try {
