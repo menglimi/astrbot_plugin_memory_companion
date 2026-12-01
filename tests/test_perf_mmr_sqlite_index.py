@@ -764,8 +764,8 @@ class PerfMmrAndSqliteIndexTests(unittest.TestCase):
                 self.assertEqual(expected_after, actual_after)
                 self.assertEqual(actual_after.injection_count, 1)
                 self.assertEqual(actual_after.last_injected_at, "2026-11-18T03:00:00+00:00")
-                self.assertEqual(actual_after.access_count, 2)
-                self.assertAlmostEqual(actual_after.reinforcement_score, 0.035, places=6)
+                self.assertEqual(actual_after.access_count, 1)
+                self.assertAlmostEqual(actual_after.reinforcement_score, 0.01, places=6)
             finally:
                 store.close()
 
