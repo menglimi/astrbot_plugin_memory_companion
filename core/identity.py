@@ -128,6 +128,9 @@ _GROUP_DUMP_RE = re.compile(
 )
 _GROUP_REPR_NAME_RE = re.compile(r"\b(?:group_name|groupname|name)\s*=\s*(['\"])(.*?)\1", re.IGNORECASE)
 _EMPTY_GROUP_NAME_TOKENS = frozenset({"", "n/a", "none", "null", "unknown", "nil"})
+_DISPLAY_NAME_REACTION_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:回应了你的消息\s*[:：].*|撤回了一条消息.*|(?:拍了拍|戳了戳)你.*|已将你(?:移出|禁言).*))+$"
+)
 
 
 def is_bloated_group_name_dump(value: Any) -> bool:
@@ -145,12 +148,11 @@ def clean_group_display_name(value: Any) -> str:
         return ""
     if _GROUP_ID_NAME_RE.match(text):
         text = _GROUP_ID_NAME_RE.sub("", text)
-        text = _GROUP_REPR_TAIL_RE.sub("", text)
     elif _GROUP_DUMP_RE.match(text):
         match = _GROUP_REPR_NAME_RE.search(text)
         text = match.group(2) if match else ""
-    else:
-        text = _GROUP_REPR_PREFIX_RE.sub("", text)
+    text = _GROUP_REPR_TAIL_RE.sub("", text)
+    text = _GROUP_REPR_PREFIX_RE.sub("", text)
     cleaned = clean_text(text, 80)
     if cleaned.casefold() in _EMPTY_GROUP_NAME_TOKENS:
         return ""
@@ -178,6 +180,30 @@ def sanitize_group_name(value: Any) -> str:
             if cleaned:
                 return cleaned
     return clean_group_display_name(value)
+
+
+def is_noisy_display_name(value: Any) -> bool:
+    """Return True when a display name contains adapter dumps or fake reaction suffixes."""
+    text = clean_text(value, 160)
+    return bool(
+        text
+        and (
+            _DISPLAY_NAME_REACTION_SUFFIX_RE.search(text)
+            or is_bloated_group_name_dump(text)
+            or _GROUP_REPR_TAIL_RE.search(text)
+        )
+    )
+
+
+def sanitize_display_name(value: Any, limit: int = 80) -> str:
+    """Strip adapter object details and message-reaction suffixes from a display name."""
+    text = clean_text(value, max(160, limit))
+    if not text:
+        return ""
+    if is_bloated_group_name_dump(text) or _GROUP_REPR_TAIL_RE.search(text):
+        text = sanitize_group_name(text)
+    text = _DISPLAY_NAME_REACTION_SUFFIX_RE.sub("", text).strip()
+    return clean_text(text.rstrip(" :：-—·"), limit)
 
 
 _SYNTHETIC_SESSION_PLATFORMS = frozenset(
@@ -312,7 +338,7 @@ class IdentityResolver:
         if not user_id and scope == "private" and parsed_target:
             user_id = parsed_target
 
-        user_name = await self._call(event, "get_sender_name")
+        user_name = sanitize_display_name(await self._call(event, "get_sender_name"))
         bot_id = await self._call(event, "get_self_id")
         if not bot_id and callable(self.bot_id_fallback):
             try:

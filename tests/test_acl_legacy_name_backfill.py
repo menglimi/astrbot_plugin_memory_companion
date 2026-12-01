@@ -61,8 +61,15 @@ class LegacyDirtyGroupNameBackfillTests(unittest.IsolatedAsyncioTestCase):
 
         await store.upsert_identity(
             platform="onebot_qq",
-            entity=EntityRef(kind="group", id="200001", name=dirty),
+            entity=EntityRef(kind="group", id="200001", name="测试主群"),
         )
+        # Backfill must be exercised against a legacy dirty row because current writes
+        # sanitize new group names before storing them.
+        with store._lock, store._transaction_sync():
+            store._conn.execute(
+                "UPDATE identities SET display_name=? WHERE entity_id='200001'",
+                (dirty,),
+            )
         await store.upsert_identity(
             platform="onebot_qq",
             entity=EntityRef(kind="group", id="200002", name=clean_other),

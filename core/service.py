@@ -3925,16 +3925,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._schedule_memory_embedding(memory_id, record)
         if record.reality_level == "bot_action":
             timeline_content = ""
-            if isinstance(record.metadata, dict):
+            rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+            if rec_meta:
                 timeline_content = self._sanitize_visible_timeline_text(
-                    record.metadata.get("clean_visible_text")
-                    or record.metadata.get("visible_text")
-                    or record.metadata.get("response_text")
+                    rec_meta.get("clean_visible_text")
+                    or rec_meta.get("visible_text")
+                    or rec_meta.get("response_text")
                 )
             if not timeline_content:
                 timeline_content = self._sanitize_visible_timeline_text(record.content)
             rec_meta = dict(record.metadata) if isinstance(record.metadata, dict) else {}
             placeholders = {"", "self", "bot", "bot_self", "unknown", "none", "null"}
+            platform_val = clean_text(record.platform or rec_meta.get("platform"), 80)
             owner_bot_id = clean_text(
                 record.owner_bot_id
                 or rec_meta.get("owner_bot_id")
@@ -3964,8 +3966,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memory_id": memory_id,
                 "source_plugin": record.source_plugin,
             }
-            if record.platform:
-                timeline_meta["platform"] = clean_text(record.platform, 80)
+            if platform_val:
+                timeline_meta["platform"] = platform_val
             if owner_bot_id:
                 timeline_meta["bot_id"] = owner_bot_id
                 timeline_meta["owner_bot_id"] = owner_bot_id
@@ -3975,6 +3977,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 timeline_meta["user_id"] = target_user_id
             if target_user_name:
                 timeline_meta["user_name"] = target_user_name
+            for key in ("user_id", "participant_user_id", "group_id", "source_group_id"):
+                if key in timeline_meta:
+                    continue
+                val = clean_text(rec_meta.get(key), 120)
+                if val:
+                    timeline_meta[key] = val
             session_lower = clean_text(record.session_id, 200).casefold()
             is_settled_external_mirror = (
                 clean_text(record.memory_type, 80).lower()
@@ -3984,6 +3992,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
                 or record.scope not in {"private", "group"}
             )
+            has_valid_summary_identity = bool(
+                platform_val
+                and platform_val != "cron"
+                and owner_bot_id
+                and persona_id
+                and not is_settled_external_mirror
+            )
+            timeline_summarized = "" if has_valid_summary_identity else f"external:{memory_id}"
             await self.store.add_timeline_event(
                 event_type=record.memory_type,
                 session_id=record.session_id,
@@ -3992,7 +4008,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 object_id=target_user_id or record.object.id,
                 content=timeline_content or record.content,
                 metadata=timeline_meta,
-                summarized_at=f"external:{memory_id}" if is_settled_external_mirror else "",
+                summarized_at=timeline_summarized,
             )
         return memory_id
 

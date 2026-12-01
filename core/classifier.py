@@ -278,10 +278,16 @@ class MemoryClassifier:
         for candidate in extract_profile_candidates(text):
             label = clean_text(candidate.get("label"), 40)
             value = clean_text(candidate.get("profile_value"), 80)
+            claim_summary = clean_text(candidate.get("claim_summary"), 120)
+            content = (
+                f"{name}：{claim_summary}"
+                if claim_summary
+                else f"{name}的{label}：{value}"
+            )
             facts.append(
                 {
                     **candidate,
-                    "content": f"{name}明确表达过：{label} {value}",
+                    "content": content,
                     "tags": [
                         "stable_fact",
                         str(candidate["memory_type"]),
@@ -303,31 +309,36 @@ class MemoryClassifier:
                 r"^(?:请)?(?:记住|别忘了?|你要记得|务必记得|一定记得)(.{2,80})$",
                 "explicit_memory",
                 "明确要求",
+                "{name}要求记住：{value}",
             ),
             # 承诺/约定
             (
                 r"^(?:我|咱|俺)(?:保证|发誓|答应你|跟你约定|说好了)(.{2,60})$",
                 "explicit_memory",
                 "承诺/约定",
+                "{name}承诺约定：{value}",
             ),
             (
                 r"^(?:下次|以后|明天|回头|之后)(?:一定|肯定会|一定会|保证)(.{2,40})$",
                 "explicit_memory",
                 "承诺",
+                "{name}承诺：{value}",
             ),
             # 关系表达
             (
                 r"^(?:你|你呀)(?:是我|是咱)(?:最|特别|很)?(.{2,20})(?:朋友|伙伴|重要的人|信任的人)$",
                 "relationship_claim",
                 "关系定位",
+                "{name}表示关系定位：{value}",
             ),
             (
                 r"^(?:我|咱|俺)(?:很|特别|真的|最)?(?:信任|依赖|在意|在乎|珍惜)(.{2,30})$",
                 "relationship_claim",
                 "关系表达",
+                "{name}表达过：{value}",
             ),
         ]
-        for pattern, memory_type, label in patterns:
+        for pattern, memory_type, label, template in patterns:
             match = re.fullmatch(pattern, text)
             if not match:
                 continue
@@ -336,7 +347,7 @@ class MemoryClassifier:
                 continue
             return {
                 "memory_type": memory_type,
-                "content": f"{name}明确表达过：{label} {value}",
+                "content": template.format(name=name, value=value),
                 "tags": ["stable_fact", memory_type, label],
             }
         return None
