@@ -56,7 +56,11 @@ def session_service_config(monkeypatch):
     async def get_async(*, scope, scope_id, key, default=None):
         return state["config"] if key == "session_service_config" else default
 
+    async def session_get(*args, **kwargs):
+        return {}
+
     monkeypatch.setattr(astrbot.api.sp, "get_async", get_async)
+    monkeypatch.setattr(astrbot.api.sp, "session_get", session_get, raising=False)
     return state
 
 
@@ -124,7 +128,7 @@ def test_fallback_does_not_disturb_other_identity_fields():
     assert ctx.platform == "aiocqhttp"
 
 
-def host_persona_manager(default_personality, personas=None):
+def host_persona_manager(default_personality, personas=None, session_persona_id=None):
     """Return the real AstrBot persona manager the plugin resolves against.
 
     Args:
@@ -147,16 +151,28 @@ def host_persona_manager(default_personality, personas=None):
                 if default_personality is None
                 else {"default_personality": default_personality}
             )
+            configured_persona_id = default_personality or "[%None]"
             self.default_conf = {
                 "provider_settings": settings,
                 "agent_runner": {
                     "runner_type": "local",
-                    "config": {"persona": {"persona_id": default_personality or "[%None]"}},
+                    "config": {"persona": {"persona_id": configured_persona_id}},
+                },
+                "agent": {
+                    "runtime": "astrbot",
+                    "config": {"persona": {"persona_id": configured_persona_id}},
                 },
             }
 
         def get_conf(self, umo=None):
-            return self.default_conf
+            if session_persona_id is None:
+                return self.default_conf
+            config = dict(self.default_conf)
+            config["agent"] = {
+                "runtime": "astrbot",
+                "config": {"persona": {"persona_id": session_persona_id}},
+            }
+            return config
 
     manager = PersonaManager(db_helper=None, acm=ConfigManager())
     manager.personas_v3 = list(
@@ -220,14 +236,16 @@ def test_service_resolves_the_persona_astrbot_applies(default_personality):
 def test_service_follows_the_session_persona(session_service_config):
     session_service_config["config"] = {"persona_id": "kazusa"}
 
-    ctx = resolve_through_service(host_persona_manager("default"), plain_event())
+    ctx = resolve_through_service(
+        host_persona_manager("default", session_persona_id="kazusa"), plain_event()
+    )
 
     assert ctx.persona_id == "kazusa"
 
 
 def test_service_follows_the_conversation_persona():
     ctx = resolve_through_service(
-        host_persona_manager("default"),
+        host_persona_manager("default", session_persona_id="kazusa"),
         plain_event(),
         conversation_persona_id="kazusa",
     )
