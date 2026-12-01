@@ -3798,12 +3798,14 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   background: var(--surface-2);
   color: var(--text-2);
 }
-.cfg-search-tag.is-alias {
+.cfg-search-tag.is-alias,
+.cfg-search-tag.is-perf {
   background: var(--accent-soft);
   border-color: var(--accent-line);
   color: var(--accent-2);
 }
-[data-theme="light"]:not([data-palette]) .cfg-search-tag.is-alias {
+[data-theme="light"]:not([data-palette]) .cfg-search-tag.is-alias,
+[data-theme="light"]:not([data-palette]) .cfg-search-tag.is-perf {
   color: var(--accent);
 }
 .cfg-search-tag.is-pinyin {
@@ -4071,7 +4073,8 @@ html[data-ui-mode="cinema"] .cfg-search-tag {
   border-color: rgba(73, 77, 61, 0.28);
   color: #39402d;
 }
-html[data-ui-mode="cinema"] .cfg-search-tag.is-alias {
+html[data-ui-mode="cinema"] .cfg-search-tag.is-alias,
+html[data-ui-mode="cinema"] .cfg-search-tag.is-perf {
   background: rgba(89, 96, 75, 0.15);
   border-color: rgba(89, 96, 75, 0.38);
   color: #39402d;
