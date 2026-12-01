@@ -261,7 +261,7 @@ class IdentityResolver:
             scope = "group"
         elif scope == "group" and parsed_target:
             group_id = parsed_target
-        group_name = _extract_group_name_value(await self._call(event, "get_group_name"))
+        group_name = _extract_group_name_value(await self._call_value(event, "get_group_name"))
         if not group_name:
             message_obj = getattr(event, "message_obj", None)
             for source in (event, message_obj):
@@ -344,14 +344,17 @@ class IdentityResolver:
             return ""
 
     async def _call(self, event: Any, name: str) -> str:
+        value = await self._call_value(event, name)
+        return "" if value is None else str(value)
+
+    async def _call_value(self, event: Any, name: str) -> Any:
         func = getattr(event, name, None)
         if not callable(func):
-            return ""
+            return None
         try:
-            value = await maybe_await(func())
+            return await maybe_await(func())
         except Exception:
-            return ""
-        return "" if value is None else str(value)
+            return None
 
     async def _message_text(self, event: Any) -> str:
         getter = getattr(event, "get_message_str", None)

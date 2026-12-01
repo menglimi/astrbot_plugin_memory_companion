@@ -108,6 +108,10 @@ class AclWindowHygieneTests(unittest.IsolatedAsyncioTestCase):
         ctx = await resolver.resolve_event_context(event, resolve_persona=False)
         self.assertEqual("测试主群", ctx.group_name)
 
+        event.get_group_name = lambda: {"group_name": "渠道群聊"}
+        ctx_from_getter = await resolver.resolve_event_context(event, resolve_persona=False)
+        self.assertEqual("渠道群聊", ctx_from_getter.group_name)
+
         event_str_only = SimpleNamespace(
             unified_msg_origin="onebot_qq:GroupMessage:200001",
             get_platform_name=lambda: "onebot_qq",
