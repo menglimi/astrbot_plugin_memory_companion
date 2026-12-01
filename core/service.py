@@ -1543,6 +1543,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
     async def handle_llm_request(self, event: Any, req: Any) -> None:
+        if await self._event_platform_name(event) == "cron":
+            return
         event_capture_observed_at(event)
         # Clear per-turn retrieval telemetry so skipped or cancelled turns do
         # not inherit the previous turn's _last_retrieval_path_info.
@@ -1633,10 +1635,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._apply_private_companion_preferred_address(ctx, req=req, event=event)
         if self._private_companion_internal_generation_event(event):
             self._emit_hook_stage_timing(stage_timer, ctx, note="internal_generation_skip")
-            return
-        # AstrBot runs scheduled jobs with a synthetic platform and bot identity.
-        if await self._event_platform_name(event) == "cron":
-            self._emit_hook_stage_timing(stage_timer, ctx, note="cron_skip")
             return
         # Apply invariant static tool contracts and compact query-tool schema
         # projection BEFORE command short-circuiting and async retrieval I/O so

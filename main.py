@@ -310,6 +310,8 @@ class MemoryCompanionPlugin(Star):
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
+        if await self.service._event_platform_name(event) == "cron":
+            return
         budget = bounded_memory_hook_budget_seconds(self._hook_request_budget_seconds())
         stage = "database_init"
         loop = asyncio.get_running_loop()
