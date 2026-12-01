@@ -5345,7 +5345,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._retrieval_result_cache_stats["evictions"] = self._retrieval_result_cache_stats.get("evictions", 0) + remove_count
 
     async def _mark_injected_memories(self, memory_ids: list[str]) -> None:
-        """Reinforce only records that were present in the final request context."""
+        """Record passive injection telemetry for records present in the final request context.
+
+        Passive injection tracks ``injection_count`` and ``last_injected_at``
+        only; it deliberately does not increment ``access_count`` or inflate
+        ``reinforcement_score``.
+        """
         unique_ids: list[str] = []
         for value in memory_ids or []:
             memory_id = clean_text(value, 120)
@@ -10943,6 +10948,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         snapshot = p5_gate.get("snapshot")
         if snapshot is not None:
             await self._p5_record_observed([item.memory.id for item in results], snapshot)
+        if results:
+            access_marker = getattr(self.store, "mark_accessed", None)
+            if callable(access_marker):
+                try:
+                    await access_marker([item.memory.id for item in results])
+                except Exception:
+                    pass
         from .memory_revision import memory_ref
         self._remember_observed_refs(event, [memory_ref(item.memory) for item in results])
         payload: dict[str, Any] = {
@@ -12198,6 +12210,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         raw_retention = await self._run_raw_event_retention()
         knowledge_graph = await self._backfill_knowledge_graph()
+        reinforcement_heat_decay = await self._run_reinforcement_heat_decay()
         decay = await self._run_memory_decay()
         try:
             embedding_transcode = await self.store.transcode_memory_embeddings(
@@ -12260,6 +12273,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "repair": repair,
             "raw_retention": raw_retention,
             "knowledge_graph": knowledge_graph,
+            "reinforcement_heat_decay": reinforcement_heat_decay,
             "decay": decay,
             "embedding_transcode": embedding_transcode,
             "scoped_pruned": scoped_pruned,
@@ -12517,6 +12531,50 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "injection_logs_deleted": pruned.get("injection_logs", 0),
             "unsummarized_backlog": await self.store.unsummarized_timeline_backlog(),
         }
+
+    async def _run_reinforcement_heat_decay(
+        self,
+        *,
+        now: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Periodically cool active recall reinforcement heat via smooth half-life decay."""
+        if not self.config.bool("maintenance.reinforcement_heat_decay_enabled", True):
+            return {"ok": True, "enabled": False, "skipped": "disabled", "updated": 0}
+        decay_fn = getattr(self.store, "decay_reinforcement_heat", None)
+        if not callable(decay_fn):
+            return {"ok": True, "enabled": True, "skipped": "unsupported_store", "updated": 0}
+        half_life_days = max(
+            1,
+            self.config.int("maintenance.reinforcement_heat_half_life_days", 30),
+        )
+        min_interval_hours = max(
+            0,
+            self.config.int("maintenance.reinforcement_heat_min_interval_hours", 24),
+        )
+        max_rows = max(
+            1,
+            self.config.int("maintenance.reinforcement_heat_max_rows", 5000),
+        )
+        try:
+            result = await decay_fn(
+                half_life_days=float(half_life_days),
+                min_interval_hours=float(min_interval_hours),
+                max_rows=max_rows,
+                now=now,
+                force=force,
+            )
+            if isinstance(result, dict):
+                return {"enabled": True, **result}
+            return {"ok": True, "enabled": True, "updated": 0}
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 强化热度衰减失败（下次维护再试）: %s", exc)
+            return {
+                "ok": False,
+                "enabled": True,
+                "error": self._describe_exception(exc),
+                "updated": 0,
+            }
 
     async def _run_memory_decay(self) -> dict[str, Any]:
         if not self.config.bool("maintenance.memory_decay_enabled", True):
@@ -12788,8 +12846,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return None
         now = datetime.now(timezone.utc)
         anchor = self._parse_iso(record.occurred_at or record.created_at)
-        last_injected_at = clean_text(getattr(record, "last_injected_at", ""), 96)
-        accessed = self._parse_iso(last_injected_at or record.last_accessed_at) or anchor
+        # Idle age follows genuine active recall (`last_accessed_at`), never
+        # passive `last_injected_at`, so routinely injected stale memories still
+        # become eligible for natural forgetting.
+        accessed = self._parse_iso(record.last_accessed_at) or anchor
         if anchor is None:
             return None
         age_days = max(0.0, (now - anchor).total_seconds() / 86400)

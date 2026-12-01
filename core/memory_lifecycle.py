@@ -28,6 +28,44 @@ HALF_LIFE_DAYS = {
 OPEN_LOOP_DEFAULT_TTL = timedelta(days=30)
 OPEN_LOOP_MEMORY_TYPES = frozenset({"open_loop", "promise", "todo_memory", "emotional_debt"})
 OPEN_LOOP_TAGS = frozenset({"open_loop", "promise", "todo", "unfinished", "emotional_debt"})
+REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS = 30.0
+REINFORCEMENT_HEAT_ZERO_EPSILON = 0.001
+
+
+def compute_decayed_reinforcement(
+    score: Any,
+    *,
+    elapsed_days: float,
+    half_life_days: float = REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS,
+    zero_epsilon: float = REINFORCEMENT_HEAT_ZERO_EPSILON,
+) -> float:
+    """Apply smooth exponential half-life decay to a reinforcement score.
+
+    Pure helper shared by maintenance heat-decay cycles so repeated daily runs
+    and coarser periodic runs converge to the same half-life (``× 0.5`` per
+    ``half_life_days``).
+    """
+    try:
+        raw_base = float(score)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(raw_base) or raw_base <= 0.0:
+        return 0.0
+    base = min(1.0, raw_base)
+    try:
+        elapsed = float(elapsed_days)
+        half_life = float(half_life_days)
+        epsilon = max(0.0, float(zero_epsilon))
+    except (TypeError, ValueError):
+        return round(base, 6)
+    if not math.isfinite(elapsed) or elapsed <= 0.0:
+        return 0.0 if base < epsilon else round(base, 6)
+    if not math.isfinite(half_life) or half_life <= 0.0:
+        return 0.0 if base < epsilon else round(base, 6)
+    decayed = base * (0.5 ** (elapsed / half_life))
+    if not math.isfinite(decayed) or decayed < epsilon:
+        return 0.0
+    return round(min(1.0, max(0.0, decayed)), 6)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +263,10 @@ __all__ = [
     "LifecycleScore",
     "NON_RETRIEVABLE_STATUSES",
     "OPEN_LOOP_DEFAULT_TTL",
+    "REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS",
+    "REINFORCEMENT_HEAT_ZERO_EPSILON",
     "apply_lifecycle_score",
+    "compute_decayed_reinforcement",
     "evaluate_memory_lifecycle",
     "is_open_loop_candidate",
     "open_loop_expired",
