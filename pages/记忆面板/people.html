@@ -26,13 +26,18 @@
       }
       if (theme !== "light" && theme !== "dark") theme = "dark";
       root.dataset.theme = theme;
+      root.dataset.mcBrandIcon = "loading";
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#0f1218");
     })();
   </script>
+  <script src="./brand-icon-boot.js?v=2.6.15"></script>
   <style>
     html { background: #0f1218; color: #e8edf5; }
     html[data-theme="light"] { background: #f6f7fa; color: #1b2430; }
+    html[data-mc-brand-icon="loading"] header.top .brand .heart,
+    html[data-mc-brand-icon="custom"] header.top .brand .heart { position: relative; background: var(--bg-soft, #161b24); box-shadow: none; }
+    html[data-mc-brand-icon="custom"] header.top .brand .heart { background-image: var(--mc-brand-icon-boot-img, none); background-size: cover; background-position: center; background-repeat: no-repeat; }
   </style>
   <link rel="stylesheet" href="./people.css?v=2.6.15" />
   <link rel="stylesheet" href="./brand-icon.css?v=2.6.15" />
@@ -46,6 +51,7 @@
         <p id="subtitle">正在想…</p>
       </div>
     </div>
+    <script>window.__mcBrandIconBootHydrate&&window.__mcBrandIconBootHydrate();</script>
     <div class="tools">
       <input id="search" type="search" placeholder="找一个人：名字、称呼、拼音或备注" autocomplete="off" />
       <select id="botFilter" title="按 bot 筛选" hidden></select>
