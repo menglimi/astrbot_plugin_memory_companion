@@ -257,9 +257,12 @@ class PerfMmrAndSqliteIndexTests(unittest.TestCase):
                         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='memories'"
                     ).fetchall()
                 }
-                self.assertIn("idx_memories_session_id", indexes)
-                self.assertIn("idx_memories_time_order", indexes)
-                self.assertIn("idx_memories_time_order_nullif", indexes)
+                self.assertNotIn("idx_memories_session_id", indexes)
+                self.assertNotIn("idx_memories_time_order", indexes)
+                self.assertNotIn("idx_memories_time_order_nullif", indexes)
+                self.assertIn("idx_memories_session_order", indexes)
+                self.assertIn("idx_memories_list_order", indexes)
+                self.assertIn("idx_memories_validity_list_order", indexes)
                 self.assertIn("idx_memories_time_order_updated_nullif", indexes)
                 self.assertIn("idx_memories_archive_time_order_nullif", indexes)
                 self.assertIn("idx_memories_archive_importance_time_nullif", indexes)
@@ -270,8 +273,9 @@ class PerfMmrAndSqliteIndexTests(unittest.TestCase):
                         "SELECT idx FROM sqlite_stat1 WHERE tbl='memories'"
                     ).fetchall()
                 }
-                self.assertIn("idx_memories_session_id", stat_indexes)
-                self.assertIn("idx_memories_time_order_nullif", stat_indexes)
+                self.assertIn("idx_memories_session_order", stat_indexes)
+                self.assertIn("idx_memories_list_order", stat_indexes)
+                self.assertIn("idx_memories_validity_list_order", stat_indexes)
 
                 session_plan = _explain_details(
                     store,

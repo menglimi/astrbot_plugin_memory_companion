@@ -77,6 +77,14 @@ _ACL_UNSET = object()
 _RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 _PERSON_RELATION_FIELDS = ("relation_address", "relation_label", "relation_note")
 DEFAULT_SQLITE_ANALYSIS_LIMIT = 400
+SQLITE_IN_CHUNK_SIZE = 450
+
+
+def _chunk_sequence(items: list[Any] | tuple[Any, ...], chunk_size: int = SQLITE_IN_CHUNK_SIZE) -> list[list[Any]]:
+    """Split a sequence into bounded chunks so SQLite IN (...) stays safely below parameter limits."""
+    size = max(1, min(500, int(chunk_size)))
+    seq = list(items)
+    return [seq[idx:idx + size] for idx in range(0, len(seq), size)]
 
 
 def _run_bounded_pragma_optimize(
@@ -2372,6 +2380,7 @@ class MemoryStore(SummaryBatchStore):
             self._repair_internal_control_tables_sync()
             pre_memory_indexes = self._table_index_names_sync("memories")
             pre_timeline_indexes = self._table_index_names_sync("timeline")
+            pre_knowledge_indexes = self._table_index_names_sync("knowledge_nodes")
             self._ensure_memory_columns_sync()
             try:
                 # 旧库第一次启动时补一次"轻重"；失败也只警告，不能挡住她开机。
@@ -2455,6 +2464,10 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_updated "
                 "ON knowledge_nodes(updated_at DESC, id, label, scope, session_id, group_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_scope_session_updated "
+                "ON knowledge_nodes(scope, session_id, updated_at DESC, id DESC, label)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_retention ON timeline(occurred_at, created_at) WHERE summarized_at!=''"
@@ -2558,6 +2571,16 @@ class MemoryStore(SummaryBatchStore):
             )
             event_time_sql = _timeline_time_sql()
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_unsummarized_event_time "
+                f"ON timeline(session_id, scope, {event_time_sql} ASC, created_at ASC, id ASC) "
+                "WHERE summarized_at=''"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_unsummarized_session_time "
+                f"ON timeline(session_id, {event_time_sql} ASC, created_at ASC, id ASC) "
+                "WHERE summarized_at=''"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_session_event_time "
                 f"ON timeline(session_id, scope, {event_time_sql}, created_at, id)"
             )
@@ -2597,28 +2620,22 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_memories_jd_updated "
                 "ON memories(julianday(updated_at))"
             )
-            # ORDER BY 用的是 COALESCE(julianday(occurred_at), julianday(updated_at),
-            # julianday(created_at), 0)，保留原索引以兼容老查询；同时补充与
-            # _memory_time_sql(include_updated=False/True) 的 NULLIF 写法逐字一致的
-            # 表达式索引，以及 session_id / current-window 分支排序索引。
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_time_order "
-                "ON memories(COALESCE(julianday(occurred_at), julianday(updated_at), "
-                "julianday(created_at), 0))"
-            )
+            # 清理 3 个已实证严格冗余或已废弃的 memories 索引，降低写放大：
+            # - idx_memories_session_id：被 idx_memories_session_order 严格左前缀覆盖；
+            # - idx_memories_time_order_nullif：被 idx_memories_list_order 严格左前缀覆盖；
+            # - idx_memories_time_order：旧的无 NULLIF 表达式僵尸索引，已无任何查询使用。
+            self._conn.execute("DROP INDEX IF EXISTS idx_memories_session_id")
+            self._conn.execute("DROP INDEX IF EXISTS idx_memories_time_order_nullif")
+            self._conn.execute("DROP INDEX IF EXISTS idx_memories_time_order")
             time_no_updated_sql = _memory_time_sql(include_updated=False)
             time_with_updated_sql = _memory_time_sql(include_updated=True)
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_session_id "
-                "ON memories(session_id)"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_time_order_nullif "
-                f"ON memories({time_no_updated_sql})"
-            )
-            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_list_order "
                 f"ON memories({time_no_updated_sql} DESC, created_at DESC, id DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_validity_list_order "
+                f"ON memories(validity_status, {time_no_updated_sql} DESC, created_at DESC, id DESC)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_scope_list_order "
@@ -2677,6 +2694,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_memory_timeline_ref_column_sync()
             self._refresh_memories_stats_if_needed_sync(pre_memory_indexes)
             self._refresh_timeline_stats_if_needed_sync(pre_timeline_indexes)
+            self._refresh_knowledge_nodes_stats_if_needed_sync(pre_knowledge_indexes)
             _run_bounded_pragma_optimize(self._conn)
             self._redact_existing_sensitive_rows_sync()
             self._cleanup_placeholder_memory_indexes_sync()
@@ -2710,7 +2728,7 @@ class MemoryStore(SummaryBatchStore):
         required_stats: set[str],
     ) -> None:
         """Run ANALYZE on a table only when indexes were newly added or stats are missing."""
-        if table_name not in {"memories", "timeline"}:
+        if table_name not in {"memories", "timeline", "knowledge_nodes"}:
             raise ValueError(f"Unsupported stats refresh table: {table_name}")
         post_indexes = self._table_index_names_sync(table_name)
         needs_analyze = bool(post_indexes - pre_indexes)
@@ -2755,11 +2773,22 @@ class MemoryStore(SummaryBatchStore):
             "memories",
             pre_memory_indexes,
             {
-                "idx_memories_session_id",
-                "idx_memories_time_order_nullif",
+                "idx_memories_session_order",
+                "idx_memories_list_order",
+                "idx_memories_validity_list_order",
                 "idx_memories_time_order_updated_nullif",
                 "idx_memories_archive_time_order_nullif",
                 "idx_memories_archive_importance_time_nullif",
+            },
+        )
+
+    def _refresh_knowledge_nodes_stats_if_needed_sync(self, pre_knowledge_indexes: set[str]) -> None:
+        """Run ANALYZE knowledge_nodes only when indexes were newly added or stats are missing."""
+        self._refresh_table_stats_if_needed_sync(
+            "knowledge_nodes",
+            pre_knowledge_indexes,
+            {
+                "idx_knowledge_nodes_scope_session_updated",
             },
         )
 
@@ -3159,30 +3188,32 @@ class MemoryStore(SummaryBatchStore):
             if redact_sensitive_text(row["label"]) != row["label"]:
                 secret_node_ids.append(row["id"])
         if secret_node_ids:
-            placeholders = ",".join("?" for _ in secret_node_ids)
-            self._conn.execute(
-                f"DELETE FROM knowledge_edges WHERE source_node_id IN ({placeholders}) OR target_node_id IN ({placeholders})",
-                [*secret_node_ids, *secret_node_ids],
-            )
-            self._conn.execute(
-                f"DELETE FROM knowledge_nodes WHERE id IN ({placeholders})",
-                secret_node_ids,
-            )
+            for chunk in _chunk_sequence(secret_node_ids, SQLITE_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM knowledge_edges WHERE source_node_id IN ({placeholders}) OR target_node_id IN ({placeholders})",
+                    [*chunk, *chunk],
+                )
+                self._conn.execute(
+                    f"DELETE FROM knowledge_nodes WHERE id IN ({placeholders})",
+                    chunk,
+                )
 
         secret_fact_ids: list[str] = []
         for row in self._conn.execute("SELECT id,claim_summary FROM portrait_facts").fetchall():
             if redact_sensitive_text(row["claim_summary"]) != row["claim_summary"]:
                 secret_fact_ids.append(row["id"])
         if secret_fact_ids:
-            placeholders = ",".join("?" for _ in secret_fact_ids)
-            self._conn.execute(
-                f"DELETE FROM portrait_learning_queue WHERE fact_id IN ({placeholders})",
-                secret_fact_ids,
-            )
-            self._conn.execute(
-                f"DELETE FROM portrait_facts WHERE id IN ({placeholders})",
-                secret_fact_ids,
-            )
+            for chunk in _chunk_sequence(secret_fact_ids, SQLITE_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM portrait_learning_queue WHERE fact_id IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM portrait_facts WHERE id IN ({placeholders})",
+                    chunk,
+                )
 
         table_columns = {
             "identities": ((), ("profile",)),
@@ -11497,11 +11528,15 @@ class MemoryStore(SummaryBatchStore):
                     counts["memories"] += 1
 
                 if memory_ids:
-                    placeholders = ",".join("?" for _ in memory_ids)
-                    relationship_rows = self._conn.execute(
-                        f"SELECT * FROM relationship_edges WHERE source_memory_id IN ({placeholders})",
-                        memory_ids,
-                    ).fetchall()
+                    relationship_rows: list[Any] = []
+                    for chunk in _chunk_sequence(memory_ids, SQLITE_IN_CHUNK_SIZE):
+                        placeholders = ",".join("?" for _ in chunk)
+                        relationship_rows.extend(
+                            self._conn.execute(
+                                f"SELECT * FROM relationship_edges WHERE source_memory_id IN ({placeholders})",
+                                chunk,
+                            ).fetchall()
+                        )
                     for row in relationship_rows:
                         subject = rebound_entity(row, "subject")
                         object_ref = rebound_entity(row, "object")
@@ -11541,42 +11576,32 @@ class MemoryStore(SummaryBatchStore):
                         )
                         counts["relationships"] += 1
 
-                    knowledge_rows = self._conn.execute(
-                        f"""
-                        SELECT id, source_node_id, target_node_id
-                        FROM knowledge_edges
-                        WHERE source_memory_id IN ({placeholders})
-                        """,
-                        memory_ids,
-                    ).fetchall()
-                    node_ids = {
-                        clean_text(node_id, 120)
-                        for row in knowledge_rows
-                        for node_id in (row["source_node_id"], row["target_node_id"])
-                        if clean_text(node_id, 120)
-                    }
-                    counts["knowledge_edges_removed"] = int(
-                        self._conn.execute(
-                            f"DELETE FROM knowledge_edges WHERE source_memory_id IN ({placeholders})",
-                            memory_ids,
-                        ).rowcount or 0
-                    )
-                    for node_id in node_ids:
-                        used = self._conn.execute(
-                            """
-                            SELECT 1 FROM knowledge_edges
-                            WHERE source_node_id=? OR target_node_id=?
-                            LIMIT 1
+                    node_ids: set[str] = set()
+                    edges_removed = 0
+                    for chunk in _chunk_sequence(memory_ids, SQLITE_IN_CHUNK_SIZE):
+                        placeholders = ",".join("?" for _ in chunk)
+                        knowledge_rows = self._conn.execute(
+                            f"""
+                            SELECT id, source_node_id, target_node_id
+                            FROM knowledge_edges
+                            WHERE source_memory_id IN ({placeholders})
                             """,
-                            (node_id, node_id),
-                        ).fetchone()
-                        if used is None:
-                            counts["knowledge_nodes_removed"] += int(
-                                self._conn.execute(
-                                    "DELETE FROM knowledge_nodes WHERE id=?",
-                                    (node_id,),
-                                ).rowcount or 0
-                            )
+                            chunk,
+                        ).fetchall()
+                        for row in knowledge_rows:
+                            for node_id in (row["source_node_id"], row["target_node_id"]):
+                                cleaned = clean_text(node_id, 120)
+                                if cleaned:
+                                    node_ids.add(cleaned)
+                        edges_removed += int(
+                            self._conn.execute(
+                                f"DELETE FROM knowledge_edges WHERE source_memory_id IN ({placeholders})",
+                                chunk,
+                            ).rowcount or 0
+                        )
+                    counts["knowledge_edges_removed"] = edges_removed
+                    if node_ids:
+                        counts["knowledge_nodes_removed"] += self._delete_orphan_knowledge_nodes_sync(node_ids)
 
                 for row in timeline_rows:
                     subject_id = clean_text(row["subject_id"], 120)
@@ -12874,16 +12899,20 @@ class MemoryStore(SummaryBatchStore):
         ids = [clean_text(event_id, 120) for event_id in event_ids if clean_text(event_id, 120)]
         if not ids:
             return 0
-        placeholders = ",".join("?" for _ in ids)
+        now = utc_now()
+        updated = 0
         with self._lock:
-            cur = self._conn.execute(
-                f"UPDATE timeline SET summarized_at=? WHERE id IN ({placeholders})",
-                [utc_now()] + ids,
-            )
+            for chunk in _chunk_sequence(ids, SQLITE_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE timeline SET summarized_at=? WHERE id IN ({placeholders})",
+                    [now] + chunk,
+                )
+                updated += int(cur.rowcount or 0)
             # _commit=False 用于批量导入：由外层事务统一提交，避免逐次 fsync。
             if _commit:
                 self._conn.commit()
-        return int(cur.rowcount or 0)
+        return updated
 
     async def get_summary_failure(self, session_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
@@ -16317,6 +16346,45 @@ class MemoryStore(SummaryBatchStore):
         ).fetchone()
         return row is not None
 
+    def _delete_orphan_knowledge_nodes_sync(
+        self,
+        candidate_node_ids: list[str] | set[str] | tuple[str, ...],
+    ) -> int:
+        """Delete candidate knowledge_nodes with zero remaining incident edges in bounded batches."""
+        unique_ids = list(
+            dict.fromkeys(
+                clean_text(node_id, 120)
+                for node_id in candidate_node_ids
+                if clean_text(node_id, 120)
+            )
+        )
+        if not unique_ids:
+            return 0
+        removed = 0
+        for chunk in _chunk_sequence(unique_ids, SQLITE_IN_CHUNK_SIZE):
+            placeholders = ",".join("?" for _ in chunk)
+            used_ids = {
+                str(row[0])
+                for row in self._conn.execute(
+                    f"""
+                    SELECT source_node_id AS node_id FROM knowledge_edges WHERE source_node_id IN ({placeholders})
+                    UNION
+                    SELECT target_node_id AS node_id FROM knowledge_edges WHERE target_node_id IN ({placeholders})
+                    """,
+                    [*chunk, *chunk],
+                ).fetchall()
+            }
+            orphan_ids = [node_id for node_id in chunk if node_id not in used_ids]
+            if orphan_ids:
+                del_placeholders = ",".join("?" for _ in orphan_ids)
+                removed += int(
+                    self._conn.execute(
+                        f"DELETE FROM knowledge_nodes WHERE id IN ({del_placeholders})",
+                        orphan_ids,
+                    ).rowcount or 0
+                )
+        return removed
+
     def _scrub_knowledge_nodes_for_memories_sync(self, memory_ids: list[str]) -> dict[str, int]:
         """P0-2：记忆删掉后，它在知识图谱里投影出的节点/边不能留下。
 
@@ -16328,10 +16396,10 @@ class MemoryStore(SummaryBatchStore):
         counts = {"knowledge_edges": 0, "knowledge_nodes": 0}
         if not ids:
             return counts
+        id_set = set(ids)
         candidates: set[str] = set()
         owned_nodes: set[str] = set()
-        for chunk_start in range(0, len(ids), 400):
-            chunk = ids[chunk_start:chunk_start + 400]
+        for chunk in _chunk_sequence(ids, 400):
             placeholders = ",".join("?" for _ in chunk)
             for row in self._conn.execute(
                 f"SELECT source_node_id, target_node_id FROM knowledge_edges "
@@ -16356,7 +16424,7 @@ class MemoryStore(SummaryBatchStore):
                 node_id = clean_text(row["id"], 120)
                 if not node_id:
                     continue
-                if clean_text(row["memory_id"], 120) in ids:
+                if clean_text(row["memory_id"], 120) in id_set:
                     owned_nodes.add(node_id)
                 else:
                     candidates.add(node_id)
@@ -16366,26 +16434,24 @@ class MemoryStore(SummaryBatchStore):
                     chunk,
                 ).rowcount or 0
             )
-        for node_id in owned_nodes:
-            counts["knowledge_edges"] += int(
-                self._conn.execute(
-                    "DELETE FROM knowledge_edges WHERE source_node_id=? OR target_node_id=?",
-                    (node_id, node_id),
-                ).rowcount or 0
-            )
-            counts["knowledge_nodes"] += int(
-                self._conn.execute("DELETE FROM knowledge_nodes WHERE id=?", (node_id,)).rowcount or 0
-            )
-        for node_id in candidates - owned_nodes:
-            used = self._conn.execute(
-                "SELECT 1 FROM knowledge_edges WHERE source_node_id=? OR target_node_id=? LIMIT 1",
-                (node_id, node_id),
-            ).fetchone()
-            if used is not None:
-                continue
-            counts["knowledge_nodes"] += int(
-                self._conn.execute("DELETE FROM knowledge_nodes WHERE id=?", (node_id,)).rowcount or 0
-            )
+        if owned_nodes:
+            for chunk in _chunk_sequence(sorted(owned_nodes), SQLITE_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in chunk)
+                counts["knowledge_edges"] += int(
+                    self._conn.execute(
+                        f"DELETE FROM knowledge_edges WHERE source_node_id IN ({placeholders}) OR target_node_id IN ({placeholders})",
+                        [*chunk, *chunk],
+                    ).rowcount or 0
+                )
+                counts["knowledge_nodes"] += int(
+                    self._conn.execute(
+                        f"DELETE FROM knowledge_nodes WHERE id IN ({placeholders})",
+                        chunk,
+                    ).rowcount or 0
+                )
+        remaining_candidates = candidates - owned_nodes
+        if remaining_candidates:
+            counts["knowledge_nodes"] += self._delete_orphan_knowledge_nodes_sync(remaining_candidates)
         return counts
 
     def _scrub_person_knowledge_nodes_sync(self, user_id: str, platform: str = "") -> dict[str, int]:
