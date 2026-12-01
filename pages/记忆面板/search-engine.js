@@ -2255,7 +2255,7 @@
       key: "acl.matrix",
       kind: "action",
       viewId: "acl",
-      focusTarget: "aclQuery",
+      focusTarget: "aclPickerSearch",
       title: "跨窗口授权矩阵与单窗口策略",
       group: "快捷入口 · 权限拓扑",
       desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",

@@ -1805,12 +1805,18 @@ class MemoryStore(SummaryBatchStore):
             self._acl_projection_pending.pop(key, None)
         self._acl_feature_override_cache[key] = values
 
+    def _drop_acl_projection_sync(self, key: tuple[str, str]) -> None:
+        """Remove a deleted policy's override from the in-process projection."""
+        with self._acl_projection_lock:
+            self._acl_projection_pending.pop(key, None)
+        self._acl_feature_override_cache.pop(key, None)
+
     def _stage_acl_projection_sync(
         self,
         key: tuple[str, str],
-        values: tuple[bool | None, bool | None],
+        values: tuple[bool | None, bool | None] | None,
     ) -> None:
-        """Hold an override until the transaction that wrote it commits."""
+        """Hold an override (or ``None`` for deletion) until the transaction commits."""
         with self._acl_projection_lock:
             self._acl_projection_pending[key] = values
 
@@ -1821,7 +1827,10 @@ class MemoryStore(SummaryBatchStore):
             pending = self._acl_projection_pending
             self._acl_projection_pending = {}
         for key, values in pending.items():
-            self._acl_feature_override_cache[key] = values
+            if values is None:
+                self._acl_feature_override_cache.pop(key, None)
+            else:
+                self._acl_feature_override_cache[key] = values
 
     def _discard_acl_projection_pending_sync(self) -> None:
         with self._acl_projection_lock:
@@ -15724,6 +15733,89 @@ class MemoryStore(SummaryBatchStore):
     def _clean_window_display_name(value: Any) -> str:
         return clean_group_display_name(value)
 
+    @staticmethod
+    def _looks_like_dirty_group_repr(value: Any) -> bool:
+        text = clean_text(value, 200)
+        if not text:
+            return False
+        if re.match(r"^Group\s*ID\s*[:：]", text, re.IGNORECASE):
+            return True
+        if re.match(r"^\d{4,}\s+(?:Group\s*)?Name\s*[:：]", text, re.IGNORECASE):
+            return True
+        return bool(
+            re.search(
+                r"\s+(?:Avatar|Owner\s*ID|Admin\s*IDs?|Member\s*Count|Max\s*Member\s*Count)\s*[:：]",
+                text,
+                re.IGNORECASE,
+            )
+        )
+
+    async def repair_dirty_group_names(self, *, dry_run: bool = True) -> dict[str, Any]:
+        """Preview or atomically clean legacy stringified Group reprs across storage tables."""
+        return await asyncio.to_thread(self._repair_dirty_group_names_sync, dry_run)
+
+    def _repair_dirty_group_names_sync(self, dry_run: bool = True) -> dict[str, Any]:
+        like_clause = "(%s LIKE 'Group ID:%%' OR %s LIKE '%%Name:%%' OR %s LIKE '%%Avatar:%%')"
+        samples: list[dict[str, str]] = []
+        seen_samples: set[tuple[str, str]] = set()
+        table_specs = (
+            ("identities", "id", "display_name", "entity_kind='group'"),
+            ("memories", "id", "object_name", "object_kind='group'"),
+            ("relationship_edges", "id", "object_name", "object_kind='group'"),
+        )
+        plans: dict[str, list[tuple[str, str]]] = {t: [] for t, _, _, _ in table_specs}
+        with self._lock:
+            for table, pk_col, name_col, kind_filter in table_specs:
+                cond = like_clause % (name_col, name_col, name_col)
+                rows = self._conn.execute(
+                    f"SELECT {pk_col} AS pk, {name_col} AS raw_name FROM {table} "
+                    f"WHERE {kind_filter} AND {name_col}!='' AND {cond}"
+                ).fetchall()
+                for row in rows:
+                    raw_name = str(row["raw_name"] or "")
+                    if not self._looks_like_dirty_group_repr(raw_name):
+                        continue
+                    cleaned = self._clean_window_display_name(raw_name)
+                    if not cleaned or cleaned == raw_name:
+                        continue
+                    plans[table].append((cleaned, str(row["pk"])))
+                    pair_key = (raw_name, cleaned)
+                    if pair_key not in seen_samples and len(samples) < 20:
+                        seen_samples.add(pair_key)
+                        samples.append({"before": raw_name, "after": cleaned, "table": table})
+
+            counts = {table: len(items) for table, items in plans.items()}
+            total = sum(counts.values())
+            if dry_run or total == 0:
+                return {
+                    "dry_run": bool(dry_run),
+                    "applied": False,
+                    "total_candidates": total,
+                    "by_table": counts,
+                    "samples": samples,
+                }
+
+            now = utc_now()
+            with self._transaction_sync():
+                for table, pk_col, name_col, _ in table_specs:
+                    updates = plans[table]
+                    if not updates:
+                        continue
+                    self._conn.executemany(
+                        f"UPDATE {table} SET {name_col}=?, updated_at=? WHERE {pk_col}=?",
+                        [(cleaned, now, pk) for cleaned, pk in updates],
+                    )
+            with self._buckets_cache_lock:
+                self._buckets_cache.clear()
+        return {
+            "dry_run": False,
+            "applied": True,
+            "total_candidates": total,
+            "updated_total": total,
+            "by_table": counts,
+            "samples": samples,
+        }
+
     async def list_acl_rules(
         self,
         *,
@@ -15995,6 +16087,108 @@ class MemoryStore(SummaryBatchStore):
                     (next_capture, next_recall),
                 )
         return self._acl_policy_from_row(row) if row else data
+
+    async def delete_acl_policy(self, window_scope: str, window_id: str) -> bool:
+        return await asyncio.to_thread(self._delete_acl_policy_sync, window_scope, window_id)
+
+    def _delete_acl_policy_sync(
+        self,
+        window_scope: str,
+        window_id: str,
+        *,
+        _commit: bool = True,
+    ) -> bool:
+        window_scope = clean_text(window_scope, 40)
+        window_id = clean_text(window_id, 160)
+        if not window_scope or not window_id:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM memory_acl_policies WHERE window_scope=? AND window_id=?",
+                (window_scope, window_id),
+            )
+            deleted = cur.rowcount > 0
+            if _commit:
+                self._conn.commit()
+                self._drop_acl_projection_sync((window_scope, window_id))
+            else:
+                self._stage_acl_projection_sync((window_scope, window_id), None)
+        return deleted
+
+    async def apply_acl_batch(
+        self,
+        *,
+        upsert_rules: list[dict[str, Any]] | None = None,
+        delete_rule_ids: list[str] | None = None,
+        upsert_policies: list[dict[str, Any]] | None = None,
+        delete_policies: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically apply a batch of ACL rule/policy mutations in one transaction."""
+        return await asyncio.to_thread(
+            self._apply_acl_batch_sync,
+            upsert_rules or [],
+            delete_rule_ids or [],
+            upsert_policies or [],
+            delete_policies or [],
+        )
+
+    def _apply_acl_batch_sync(
+        self,
+        upsert_rules: list[dict[str, Any]],
+        delete_rule_ids: list[str],
+        upsert_policies: list[dict[str, Any]],
+        delete_policies: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        upserted_rules: list[dict[str, Any]] = []
+        deleted_rule_count = 0
+        upserted_policies: list[dict[str, Any]] = []
+        deleted_policy_count = 0
+        with self._lock:
+            with self._transaction_sync():
+                for rid in delete_rule_ids:
+                    clean_id = clean_text(rid, 120)
+                    if not clean_id:
+                        continue
+                    cur = self._conn.execute("DELETE FROM memory_acl_rules WHERE id=?", (clean_id,))
+                    deleted_rule_count += int(cur.rowcount or 0)
+                for item in upsert_rules:
+                    rule = self._upsert_acl_rule_sync(
+                        clean_text(item.get("owner_scope"), 40),
+                        clean_text(item.get("owner_id"), 160),
+                        clean_text(item.get("reader_scope"), 40),
+                        clean_text(item.get("reader_id"), 160),
+                        clean_text(item.get("effect"), 20) or "allow",
+                        bool(item.get("enabled", True)),
+                        clean_text(item.get("note"), 300),
+                        _commit=False,
+                    )
+                    upserted_rules.append(rule)
+                for item in delete_policies:
+                    ws = clean_text(item.get("window_scope") or item.get("scope"), 40)
+                    wid = clean_text(item.get("window_id") or item.get("id"), 160)
+                    if self._delete_acl_policy_sync(ws, wid, _commit=False):
+                        deleted_policy_count += 1
+                for item in upsert_policies:
+                    ws = clean_text(item.get("window_scope") or item.get("scope"), 40)
+                    wid = clean_text(item.get("window_id") or item.get("id"), 160)
+                    cap = item["capture_enabled"] if "capture_enabled" in item else _ACL_UNSET
+                    rec = item["recall_enabled"] if "recall_enabled" in item else _ACL_UNSET
+                    pol = self._upsert_acl_policy_sync(
+                        ws,
+                        wid,
+                        clean_text(item.get("read_mode"), 20),
+                        clean_text(item.get("share_mode"), 20),
+                        capture_enabled=cap,
+                        recall_enabled=rec,
+                        _commit=False,
+                    )
+                    upserted_policies.append(pol)
+        return {
+            "upserted_rules": upserted_rules,
+            "deleted_rule_count": deleted_rule_count,
+            "upserted_policies": upserted_policies,
+            "deleted_policy_count": deleted_policy_count,
+        }
 
     @staticmethod
     def _default_acl_policy(window_scope: str, window_id: str) -> dict[str, Any]:
