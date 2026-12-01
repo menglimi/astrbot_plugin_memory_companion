@@ -354,6 +354,39 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("completed", batch["state"])
         self.assertEqual(2, batch["automatic_calls"])
 
+    async def test_transient_fallback_still_counts_toward_hourly_budget(self) -> None:
+        event_id = await self.seed_event()
+        self.config["memory_summary"]["max_calls_per_session_hour"] = 1
+        primary = _NamedProvider("primary", [RuntimeError("HTTP 503 Service Unavailable")])
+        fallback = _NamedProvider("fallback", [self.payload(event_id)])
+        self.service._summary_provider_attempts = AsyncMock(return_value=[
+            {"source": "current_session", "provider_id": "primary", "provider": primary},
+            {"source": "host_fallback", "provider_id": "fallback", "provider": fallback},
+        ])
+
+        self.assertEqual("", await self.service.maybe_summarize_session(self.ctx))
+
+        self.assertEqual(1, len(primary.calls))
+        self.assertEqual(0, len(fallback.calls))
+        batch = self.batches()[0]
+        self.assertEqual(("retry_pending", "budget"), (batch["state"], batch["retry_reason"]))
+        self.assertEqual((0, ""), (batch["automatic_calls"], batch["lease_token"]))
+
+    async def test_transient_style_repair_retains_valid_summary_and_refunds_batch_counter(self) -> None:
+        event_id = await self.seed_event()
+        provider = _NamedProvider("primary", [self.payload(event_id), TimeoutError("provider timed out")])
+        self.service._summary_provider_attempts = AsyncMock(return_value=[
+            {"source": "current_session", "provider_id": "primary", "provider": provider},
+        ])
+        self.service.summarizer.repairable_style_warnings = lambda _payload: ["补齐场景细节"]
+
+        self.assertTrue(await self.service.maybe_summarize_session(self.ctx))
+
+        self.assertEqual(2, len(provider.calls))
+        batch = self.batches()[0]
+        self.assertEqual(("completed", 1), (batch["state"], batch["automatic_calls"]))
+        self.assertFalse(await self.service.store.summary_budget_available(self.ctx.session_id, 2))
+
 
 class SourceQueryValidationHintTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -420,7 +453,7 @@ class SourceQueryValidationHintTests(unittest.IsolatedAsyncioTestCase):
             ({"action": "range", "start_at": "2026-11-25 10:00:00"}, "时区"),
             ({"action": "context"}, "source_ref"),
             ({"cursor": "src_abc", "terms": ["拿铁"]}, "cursor"),
-            ({"action": "search", "terms": ["拿铁"], "bogus": 1}, "bogus"),
+            ({"action": "search", "terms": ["拿铁"], "bogus": 1}, "未定义"),
         ]
         for params, expected_token in schema_rejected_cases:
             with self.subTest(params=params):
@@ -448,6 +481,26 @@ class SourceQueryValidationHintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("time_range_reversed_or_empty", owner_result["error"])
         self.assertIn("start_at", owner_result["detail"])
         self.assertIn("start_at", owner_result["hint"])
+
+    async def test_argument_feedback_does_not_echo_raw_input(self) -> None:
+        marker = "private-input-marker"
+        cases = [
+            (marker, {}),
+            ("recall", {"query": marker, "top_k": 100}),
+            ("sources", {"action": marker}),
+            ("sources", {"action": [marker]}),
+            ("sources", {"action": "search", "terms": ["关键词"], marker: True}),
+        ]
+        for call, validator in (
+            (self.service.tool_query, QUERY_V1_RESULT_VALIDATOR),
+            (self.service.tool_query_v3, QUERY_V3_RESULT_VALIDATOR),
+        ):
+            for operation, params in cases:
+                with self.subTest(call=call.__name__, operation=operation, params=params):
+                    result = await call(SimpleNamespace(), operation, params)
+                    validator.validate(result)
+                    self.assertEqual("invalid_query_arguments", result["error"])
+                    self.assertNotIn(marker, result["detail"] + result["hint"])
 
     async def test_range_batch_direct_rejection_includes_hint_and_passes_v2_schema(self) -> None:
         event = SimpleNamespace()

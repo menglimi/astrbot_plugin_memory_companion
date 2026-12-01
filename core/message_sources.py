@@ -230,9 +230,11 @@ def check(service, binding, tickets):
     return {'status': 'current' if all(i['state'] == 'current' for i in items) else 'needs_revalidation', 'items': items}
 
 
-def _manage_sync(store, ctx, scope_key, observed_refs, *, action, operation_id, source_ref, expected_version):
+def _manage_sync(store, ctx, scope_key, observed_refs, *, action, operation_id, source_ref, expected_version, authorize):
     denied = {'status': 'unavailable', 'ok': False}
     with store._lock, store._transaction_sync():
+        if not authorize():
+            return denied
         old = store._conn.execute('SELECT * FROM life_message_withdrawals WHERE scope_key=? AND operation_id=?',
                                  (scope_key, operation_id)).fetchone()
         if action == 'lookup':
@@ -275,7 +277,7 @@ async def manage(service, event, *, action, operation_id, source_ref='', expecte
     if ctx is None or not authorize():
         return denied
     scope_key = read_context_key(ctx)
-    observed_refs = observed(event, ctx)
+    observed_refs = deepcopy(observed(event, ctx))
     return await asyncio.to_thread(
         _manage_sync,
         service.store,
@@ -286,4 +288,5 @@ async def manage(service, event, *, action, operation_id, source_ref='', expecte
         operation_id=operation_id,
         source_ref=source_ref,
         expected_version=expected_version,
+        authorize=authorize,
     )

@@ -45,7 +45,9 @@ def explain_source_query_error(
 ) -> tuple[str, str]:
     """Return concise self-correcting (detail, hint) for source query rejections."""
     params = parameters if isinstance(parameters, dict) else {}
-    action = str(params.get("action") or "search").strip() or "search"
+    action = params.get("action", "search")
+    if action not in ("search", "range", "range_batch", "context", "read"):
+        action = "search"
     code = str(error_code or "").strip()
 
     if code == "range_requires_start_end_without_terms":
@@ -110,7 +112,7 @@ def explain_source_query_error(
         )
     if code == "unsupported_action":
         return (
-            f"不支持的 action='{action}'",
+            "不支持的 action 参数值",
             "action 仅支持 'search'、'range'、'range_batch'、'context' 或 'read'。",
         )
     if code == "unsupported_direction":
@@ -119,10 +121,8 @@ def explain_source_query_error(
             "direction 仅支持 'around'、'before' 或 'after'。",
         )
     if code == "unknown_parameter":
-        unknown = sorted(k for k in params if k not in _ALLOWED_QUERY_FIELDS)
-        extra = f"（{', '.join(unknown[:4])}）" if unknown else ""
         return (
-            f"包含未定义的参数字段{extra}",
+            "包含未定义的参数字段",
             "仅支持 action、terms、start_at、end_at、source_ref、direction、cursor、limit、excerpt_offset。",
         )
     if code == "invalid_limit":
@@ -155,9 +155,8 @@ def diagnose_source_query_parameters(parameters: Any) -> tuple[str, str]:
             "sources 参数必须是 JSON 对象",
             "请传入对象参数，例如 {'action': 'search', 'terms': ['关键词']} 或 {'action': 'range', 'start_at': '2026-11-25T00:00:00+08:00'}。",
         )
-    unknown = sorted(k for k in parameters if k not in _ALLOWED_QUERY_FIELDS)
-    if unknown:
-        return explain_source_query_error("unknown_parameter", parameters)
+    if any(key not in _ALLOWED_QUERY_FIELDS for key in parameters):
+        return explain_source_query_error("unknown_parameter")
     cursor = parameters.get("cursor")
     if isinstance(cursor, str) and cursor.strip():
         has_extra = (
@@ -244,7 +243,7 @@ def normalize_source_query_parameters(parameters: dict[str, Any]) -> dict[str, A
     if isinstance(cursor, str) and cursor.strip():
         return parameters
     action = parameters.get("action")
-    if action not in {"range", "range_batch"}:
+    if action not in ("range", "range_batch"):
         return parameters
     normalized = dict(parameters)
     start_at = normalized.get("start_at")

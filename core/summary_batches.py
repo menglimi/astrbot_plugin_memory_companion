@@ -711,8 +711,8 @@ class SummaryBatchStore:
         that report conditional on the batch still being dispatchable at the
         moment of the update.  When ``refund_automatic_call`` is True (for
         transient infrastructure errors), the call reserved for this attempt is
-        returned to ``automatic_calls`` atomically so upstream outages never
-        exhaust the content-quarantine counter.
+        removed from the batch's quarantine counter while the caller holds its
+        lease. The reservation still counts toward the hourly provider budget.
         """
         owner_token = clean_text(lease_token, 160)
         normalized_reason = "" if quarantine else clean_text(retry_reason, 80)
@@ -746,7 +746,10 @@ class SummaryBatchStore:
                         and current_owner == owner_token
                         and not quarantine
                     )
-                refund_sql = "automatic_calls=MAX(0,automatic_calls-1)," if refund_automatic_call and not quarantine else ""
+                refund_sql = (
+                    "automatic_calls=MAX(0,automatic_calls-1),"
+                    if refund_automatic_call and owner_token and not quarantine else ""
+                )
                 cursor = self._conn.execute(
                     f"UPDATE summary_batches SET {refund_sql}state=?,last_error=?,next_retry_at=?,retry_reason=?,lease_token=?,lease_expires_at=?,updated_at=? WHERE {where}",
                     ('quarantined' if quarantine else 'retry_pending', clean_text(redact_sensitive_text(error), 1800),

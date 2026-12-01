@@ -8226,10 +8226,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     ) -> None:
         """Report every summary freeze with the same fields.
 
-        A transient provider failure that exhausts the call budget quarantines
-        the batch from inside the retry loop, so it returned before the shared
-        warning below ever ran and left no trace in the logs. Both freeze paths
-        now emit this single message.
+        A batch can exhaust its quarantine counter during the retry loop or
+        after the final response is validated. Both paths use the same log fields.
         """
         logger.warning(
             "[MemoryCompanion] 阶段总结批次已隔离，本批原始事件冻结等待复核释放: "
@@ -8443,46 +8441,36 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         feedback = self._describe_exception(exc)
                         previous_response = exc.response
                     except Exception as exc:
-                        if best_valid_payload is not None:
-                            payload = best_valid_payload
-                            used_summary = best_valid_attempt
-                            content = self.summarizer.compose_memory_content(payload)
-                            break
                         # A failed request has no model output to repair.
-                        # Transient infrastructure faults (429/5xx/timeout/network)
-                        # never consume quarantine attempts: immediately failover to
-                        # the next provider in this round, or cool down with
-                        # exponential backoff based on transient_retry_cooldown_minutes.
                         request_error = self._describe_exception(exc)
-                        is_transient = self._summary_exception_is_transient(exc, request_error)
-                        current = await self.store.get_summary_batch(batch_id)
                         has_usable_body = bool(payload and self.summarizer.compose_memory_content(payload))
-                        if is_transient:
-                            can_continue_with_fallback = attempt_index + 1 < len(summary_attempts)
+                        if self._summary_exception_is_transient(exc, request_error):
+                            can_continue_with_fallback = best_valid_payload is None and attempt_index + 1 < len(summary_attempts)
+                            transient_delay = 0
+                            retry_reason = ""
+                            if not can_continue_with_fallback:
+                                transient_failures += 1
+                                transient_delay = self._summary_transient_backoff_seconds(transient_failures)
+                                retry_reason = f"{self.store.TRANSIENT_RETRY_REASON}:{transient_failures}"
+                            if not await self.store.defer_summary_batch(
+                                batch_id, request_error,
+                                delay=transient_delay,
+                                only_if_due=force,
+                                lease_token=lease_token if not force else "",
+                                preserve_lease=has_usable_body or can_continue_with_fallback,
+                                retry_reason=retry_reason,
+                                refund_automatic_call=not force,
+                            ):
+                                return ""
+                            if best_valid_payload is not None:
+                                payload = best_valid_payload
+                                used_summary = best_valid_attempt
+                                content = self.summarizer.compose_memory_content(payload)
+                                break
                             if can_continue_with_fallback:
-                                await self.store.defer_summary_batch(
-                                    batch_id, request_error,
-                                    quarantine=False,
-                                    delay=0,
-                                    lease_token=lease_token if not force else "",
-                                    preserve_lease=True,
-                                    retry_reason="",
-                                    refund_automatic_call=not force,
-                                )
                                 round_calls = max(0, round_calls - 1)
                                 attempt_index += 1
                                 continue
-                            transient_failures += 1
-                            transient_delay = self._summary_transient_backoff_seconds(transient_failures)
-                            await self.store.defer_summary_batch(
-                                batch_id, request_error,
-                                quarantine=False,
-                                delay=transient_delay,
-                                lease_token=lease_token if not force else "",
-                                preserve_lease=has_usable_body,
-                                retry_reason=f"{self.store.TRANSIENT_RETRY_REASON}:{transient_failures}",
-                                refund_automatic_call=not force,
-                            )
                             logger.warning(
                                 "[MemoryCompanion] 阶段总结遇瞬时模型/网络故障，未计入隔离次数，"
                                 "已按退避冷却延后重试: session=%s batch=%s transient_attempt=%s delay_s=%s reason=%s",
@@ -8495,6 +8483,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             if has_usable_body:
                                 break
                             return ""
+                        if best_valid_payload is not None:
+                            payload = best_valid_payload
+                            used_summary = best_valid_attempt
+                            content = self.summarizer.compose_memory_content(payload)
+                            break
+                        current = await self.store.get_summary_batch(batch_id)
                         exhausted = not force and current["automatic_calls"] >= max_calls
                         can_continue_with_fallback = (
                             attempt_index + 1 < len(summary_attempts)
