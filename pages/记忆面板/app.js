@@ -238,6 +238,7 @@ const CONFIRMATION_ROUTES = new Set([
   "/maintenance/clear_scope",
   "/import/livingmemory/run",
   "/config/module/update",
+  "/maintenance/summary_orphans/resolve",
 ]);
 
 function canonicalConfirmation(route, payload) {
@@ -1462,6 +1463,42 @@ function summaryRecoveryCard(status) {
   ).join("");
   const originalWaits = Object.keys(labels).filter((key) => int((originals.waits || {})[key]) > 0)
     .map((key) => labels[key] + " " + fmtInt(originals.waits[key]) + " 个窗口").join(" · ");
+  const blockedWindows = Array.isArray(status.blocked_windows) ? status.blocked_windows : [];
+  const blockedAge = int(status.oldest_blocked_seconds);
+  const identityBlockedWindows = Math.max(blockedWindows.length, int((originals.waits || {}).identity));
+  const reconcilableCount = blockedWindows.filter((item) => item && item.reconcilable).length;
+  const scopeLabel = (scope) => (scope === "private" ? "私聊窗口" : scope === "group" ? "群聊窗口" : "历史窗口");
+  const blockedCallout = identityBlockedWindows > 0 || blockedAge > 0
+    ? '<div class="recovery-blocked-callout" data-recovery-blocked>' +
+        '<div class="recovery-blocked-head">' +
+          '<div class="recovery-blocked-title">' +
+            badge("历史受阻 " + fmtInt(identityBlockedWindows) + " 个窗口", "warn") +
+            (blockedAge > 0 ? '<span class="recovery-blocked-age">最久滞留 ' + esc(summaryWaitDuration(blockedAge)) + "</span>" : "") +
+          "</div>" +
+          '<div class="recovery-blocked-actions">' +
+            '<button class="btn is-sm" type="button" data-orphan-action="preview">预览并核对</button>' +
+            (reconcilableCount > 0
+              ? '<button class="btn is-sm" type="button" data-orphan-action="reconcile">尝试修复可合并窗口 (' + fmtInt(reconcilableCount) + ")</button>"
+              : "") +
+            '<button class="btn is-sm" type="button" data-orphan-action="archive">归档跳过受阻历史</button>' +
+          "</div>" +
+        "</div>" +
+        '<p class="section-note">这些历史未分批原文因旧版或跨插件来源身份缺失/冲突，不会进入常规排队，也不会影响当前正常聊天的记忆整理。归档跳过仅标记退出积压统计，不删除原始记录。</p>' +
+        (blockedWindows.length
+          ? '<details class="recovery-blocked-details"><summary>查看受阻窗口摘要（' + fmtInt(blockedWindows.length) + ' 个，已脱敏）</summary><div class="recovery-blocked-list">' +
+              blockedWindows.map((item) =>
+                '<div class="recovery-blocked-item">' +
+                  '<span class="recovery-blocked-scope">' + esc(scopeLabel(item.scope)) + " · " + fmtInt(item.event_count) + " 条</span>" +
+                  '<span class="recovery-blocked-reason">' + esc(item.detail_label || labels.identity || "来源身份缺失或冲突") +
+                    (item.reconcilable ? " · 可自动修正" : "") + "</span>" +
+                  '<span class="recovery-blocked-meta">' + esc(summaryWaitDuration(item.age_seconds)) + "</span>" +
+                "</div>"
+              ).join("") +
+            "</div></details>"
+          : "") +
+        '<div class="recovery-orphan-preview" data-orphan-preview hidden></div>' +
+      "</div>"
+    : "";
   const mode = !status.summary_enabled ? "自动总结已关闭"
     : status.admission !== "normal" ? "已暂停常规整理"
     : !status.recovery_enabled ? "后台恢复已关闭，聊天仍可触发整理"
@@ -1474,6 +1511,7 @@ function summaryRecoveryCard(status) {
       badge("每会话每小时 " + ((status.limits || {}).calls_per_session_hour === 0 ? "不限" : fmtInt((status.limits || {}).calls_per_session_hour) + " 次")) +
       badge("全局并发 " + fmtInt((status.limits || {}).global_concurrency)) +
     '</div><div class="row-list">' + (rows || emptyState("没有有效待处理批次", "空白历史行不计入积压。")) + '</div>' +
+    blockedCallout +
     '<p class="section-note">未分批原文 ' + fmtInt(originals.events) + " 条；下一轮达到条件且身份有效 " +
       fmtInt(originals.eligible_events) + " 条（" + fmtInt(originals.eligible_windows) + " 个窗口）。这些原文尚未计入批次。" +
       (originalWaits ? " 当前：" + esc(originalWaits) + "。" : "") + '</p>' +
@@ -1483,6 +1521,74 @@ function summaryRecoveryCard(status) {
       fmtInt(progress.quarantined_batches) + ' 批。</p>' +
     '<p class="section-note">可以尝试整理表示队列条件已满足；模型是否可用会在实际整理时检查。查看状态不会发起模型调用或通过候选。</p>',
     "", "recovery-card");
+}
+
+function bindSummaryRecoveryCard(node, onReload) {
+  if (!node) return;
+  const host = $("[data-recovery-blocked]", node);
+  if (!host) return;
+  const previewBox = $("[data-orphan-preview]", host);
+  const scopeLabel = (scope) => (scope === "private" ? "私聊窗口" : scope === "group" ? "群聊窗口" : "历史窗口");
+  $$("[data-orphan-action]", host).forEach((button) => {
+    button.addEventListener("click", async () => {
+      const action = button.dataset.orphanAction;
+      if (action === "preview") {
+        button.disabled = true;
+        try {
+          const result = await apiGet("/maintenance/summary_orphans/preview");
+          const preview = result && result.preview ? result.preview : result || {};
+          const windows = Array.isArray(preview.windows) ? preview.windows : [];
+          if (previewBox) {
+            previewBox.hidden = false;
+            const previewRows = windows.map((item) =>
+              '<div class="recovery-blocked-item">' +
+                '<span class="recovery-blocked-scope">' + esc(scopeLabel(item.scope)) + " · " + fmtInt(item.event_count) + " 条</span>" +
+                '<span class="recovery-blocked-reason">' + esc(item.detail_label || "来源身份缺失或冲突") +
+                  (item.reconcilable && item.ready ? " · 可修复" : "") +
+                  (!item.ready ? " · 尚未达到归档条件" : "") + "</span>" +
+                '<span class="recovery-blocked-meta">' + esc(summaryWaitDuration(item.age_seconds)) + "</span>" +
+              "</div>"
+            ).join("");
+            previewBox.innerHTML = windows.length
+              ? '<p class="section-note">干跑核对结果：共 <b>' + fmtInt(preview.total_windows) +
+                "</b> 个身份受阻窗口（共 " + fmtInt(preview.total_events) + " 条未分批原文；其中可自动修正 " +
+                fmtInt(preview.reconcilable_windows) + " 个，可直接归档跳过 " + fmtInt(preview.archivable_windows) + " 个）。</p>" +
+                '<div class="recovery-blocked-list">' + previewRows + "</div>"
+              : '<p class="section-note">当前没有发现来源身份受阻的未分批历史窗口。</p>';
+          }
+          toast("已核对受阻窗口：" + fmtInt(preview.total_windows) + " 个", "ok");
+        } catch (error) {
+          toast("核对受阻窗口失败：" + (error && error.message ? error.message : String(error)), "error");
+        } finally {
+          button.disabled = false;
+        }
+        return;
+      }
+      if (action === "reconcile" || action === "archive") {
+        const isReconcile = action === "reconcile";
+        const title = isReconcile ? "修复可合并的身份受阻窗口" : "归档跳过全部身份受阻窗口";
+        const detail = isReconcile
+          ? "仅对窗口内部已存在唯一有效平台与机器人身份的历史记录补齐冲突标记，修正后将交回常规总结流程；无法判定的窗口保持不动。确定继续？"
+          : "将为所有因来源身份缺失或冲突而永久受阻的历史未分批窗口写入归档跳过标记，使其退出积压与滞留统计，但不会删除任何原始聊天记录。确定继续？";
+        const confirmed = await showInlineConfirmation(title, detail, isReconcile ? "确认修复" : "确认归档跳过");
+        if (!confirmed) return;
+        await withBusy(title + "…", async () => {
+          try {
+            const result = await apiPost("/maintenance/summary_orphans/resolve", { action, all: true });
+            const payload = result && result.data ? result.data : result || {};
+            toast(
+              (isReconcile ? "已修正窗口 " : "已归档跳过窗口 ") +
+              fmtInt(payload.resolved_windows) + " 个（" + fmtInt(payload.affected_events) + " 条原文）",
+              "ok"
+            );
+            if (typeof onReload === "function") onReload();
+          } catch (error) {
+            toast(title + "失败：" + (error && error.message ? error.message : String(error)), "error");
+          }
+        }, 400);
+      }
+    });
+  });
 }
 
 function renderCinemaOverview(data) {
@@ -1832,6 +1938,7 @@ defineView("overview", {
   },
   mount(node) {
     $("[data-refresh-injection]", node)?.addEventListener("click", () => refresh());
+    bindSummaryRecoveryCard(node, () => refresh());
     const sceneRoot = $("#cinemaScene", node);
     if (sceneRoot) {
       const mountScene = () => window.MemoryCinema3D && window.MemoryCinema3D.mountArchiveScene(sceneRoot);
@@ -4329,6 +4436,7 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
         if (button) button.addEventListener("click", () => run(label, fn, minMs));
       };
       bind("#qRefreshBtn", () => Promise.resolve({}), "刷新");
+      if (fixedTab === "pending") bindSummaryRecoveryCard(node, () => go(viewId));
       if (isRepair) {
         bind("#qRetryAllBtn", async () => {
           const confirmed = await showInlineConfirmation("全部重新排队", "把全部待修复批次的事件交还，交给后续会话重新总结。确定继续？", "重新排队");

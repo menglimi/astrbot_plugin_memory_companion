@@ -1182,7 +1182,12 @@ class SummaryBatchStore:
                         'no_memory_batches': counts.get('no_memory', 0)}
         return await asyncio.to_thread(read)
 
-    async def summary_status_snapshot(self, *, max_events: int) -> dict[str, Any]:
+    async def summary_status_snapshot(
+        self,
+        *,
+        max_events: int,
+        include_all_unbatched_rows: bool = False,
+    ) -> dict[str, Any]:
         """Internal read-only snapshot; source identity never crosses the page API.
 
         Read the queue, ownership and call ledger under one consistent read
@@ -1243,7 +1248,7 @@ class SummaryBatchStore:
                     key = (row['session_id'], row['scope'])
                     window = originals.setdefault(key, {'total': 0, 'first_occurred_at': row['occurred_at'] or row['created_at'], 'rows': []})
                     window['total'] += 1
-                    if len(window['rows']) < max(1, max_events):
+                    if include_all_unbatched_rows or len(window['rows']) < max(1, max_events):
                         window['rows'].append(dict(row))
                 counts = dict(conn.execute(f"""
                     SELECT b.state,COUNT(*) FROM summary_batches b
@@ -1259,3 +1264,135 @@ class SummaryBatchStore:
                         'originals': originals, 'counts': counts, 'memories': memories,
                         'raw_events': int(raw_events)}
         return await asyncio.to_thread(read)
+
+    async def archive_unbatched_orphan_windows(
+        self,
+        targets: list[dict[str, Any]],
+        *,
+        marker: str,
+    ) -> dict[str, int]:
+        """Mark unbatched orphan timeline rows as skipped without deleting chat logs."""
+        clean_marker = clean_text(marker, 80) or f"skipped:orphan_identity:{utc_now()}"
+        clean_targets = []
+        for target in targets or []:
+            if not isinstance(target, dict):
+                continue
+            session_id = clean_text(target.get('session_id'), 200)
+            scope = clean_text(target.get('scope'), 40)
+            token = clean_text(target.get('window_token'), 32)
+            row_guards = []
+            for row in target.get('rows') or []:
+                if not isinstance(row, dict):
+                    continue
+                row_id = clean_text(row.get('id'), 160)
+                if not row_id:
+                    continue
+                expected_metadata = row.get('metadata')
+                row_guards.append((
+                    row_id,
+                    clean_text(row.get('object_id'), 120),
+                    clean_text(row.get('bot_id'), 120),
+                    '' if expected_metadata is None else str(expected_metadata),
+                ))
+            if session_id and scope and token and row_guards:
+                clean_targets.append((token, session_id, scope, row_guards))
+        if not clean_targets:
+            return {}
+
+        def write() -> dict[str, int]:
+            affected_by_window: dict[str, int] = {}
+            with self._lock, self._transaction_sync():
+                for token, session_id, scope, row_guards in clean_targets:
+                    affected = 0
+                    for offset in range(0, len(row_guards), 500):
+                        chunk = row_guards[offset : offset + 500]
+                        cur = self._conn.executemany(
+                            """
+                            UPDATE timeline
+                            SET summarized_at=?
+                            WHERE session_id=? AND scope=? AND summarized_at=''
+                              AND id=? AND COALESCE(object_id,'')=?
+                              AND COALESCE(bot_id,'')=? AND COALESCE(metadata,'')=?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id
+                              )
+                            """,
+                            [
+                                (
+                                    clean_marker,
+                                    session_id,
+                                    scope,
+                                    row_id,
+                                    object_id,
+                                    bot_id,
+                                    metadata,
+                                )
+                                for row_id, object_id, bot_id, metadata in chunk
+                            ],
+                        )
+                        affected += max(0, int(cur.rowcount or 0))
+                    if affected:
+                        affected_by_window[token] = affected
+            return affected_by_window
+
+        return await asyncio.to_thread(write)
+
+    async def reconcile_unbatched_orphan_rows(
+        self,
+        plans: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        """Normalize conflicting legacy bot/platform metadata on verified unbatched windows."""
+        if not plans:
+            return {}
+
+        def write() -> dict[str, int]:
+            affected_by_window: dict[str, int] = {}
+            with self._lock, self._transaction_sync():
+                for plan in plans:
+                    token = clean_text(plan.get('window_token'), 32)
+                    session_id = clean_text(plan.get('session_id'), 200)
+                    scope = clean_text(plan.get('scope'), 40)
+                    object_id = clean_text(plan.get('object_id'), 120)
+                    affected = 0
+                    for row_id, expected_bot_id, expected_metadata, bot_id, metadata in plan.get('updates') or ():
+                        clean_id = clean_text(row_id, 160)
+                        expected_bot = clean_text(expected_bot_id, 120)
+                        expected_meta = '' if expected_metadata is None else str(expected_metadata)
+                        clean_bot = clean_text(bot_id, 120)
+                        if not token or not session_id or not scope or not clean_id or not clean_bot:
+                            continue
+                        safe_meta = json_dumps(redact_sensitive_value(metadata))
+                        if scope == 'group' and object_id:
+                            cur = self._conn.execute(
+                                """
+                                UPDATE timeline
+                                SET bot_id=?, object_id=?, metadata=?
+                                WHERE id=? AND session_id=? AND scope=? AND summarized_at=''
+                                  AND COALESCE(bot_id,'')=? AND COALESCE(metadata,'')=?
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id
+                                  )
+                                """,
+                                (clean_bot, object_id, safe_meta, clean_id, session_id, scope,
+                                 expected_bot, expected_meta),
+                            )
+                        else:
+                            cur = self._conn.execute(
+                                """
+                                UPDATE timeline
+                                SET bot_id=?, metadata=?
+                                WHERE id=? AND session_id=? AND scope=? AND summarized_at=''
+                                  AND COALESCE(bot_id,'')=? AND COALESCE(metadata,'')=?
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id
+                                  )
+                                """,
+                                (clean_bot, safe_meta, clean_id, session_id, scope,
+                                 expected_bot, expected_meta),
+                            )
+                        affected += max(0, int(cur.rowcount or 0))
+                    if affected:
+                        affected_by_window[token] = affected
+            return affected_by_window
+
+        return await asyncio.to_thread(write)
