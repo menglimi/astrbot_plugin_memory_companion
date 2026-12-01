@@ -83,6 +83,7 @@ _RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 _PERSON_RELATION_FIELDS = ("relation_address", "relation_label", "relation_note")
 DEFAULT_SQLITE_ANALYSIS_LIMIT = 400
 SQLITE_IN_CHUNK_SIZE = 450
+_CANONICAL_ROUTES_TO = frozenset({"routes_to_fact", "routes_to_topic", "routes_to_memory"})
 _DYNAMIC_ROUTES_TO_RE = re.compile(
     r"^(routes_to_(?:fact|topic|memory))_([0-9a-f]{6,16})$",
     re.IGNORECASE,
@@ -104,6 +105,19 @@ def normalize_knowledge_relation_type(relation_type: Any) -> str:
     if match:
         return match.group(1).lower()
     return cleaned
+
+
+def _merge_association_tags(primary: dict[str, Any], previous: dict[str, Any]) -> None:
+    tags = [primary.get("associative_tag"), previous.get("associative_tag")]
+    for metadata in (primary, previous):
+        extras = metadata.get("extra_associative_tags")
+        if isinstance(extras, list):
+            tags.extend(extras)
+    distinct = list(dict.fromkeys(clean_text(tag, 80) for tag in tags if isinstance(tag, str) and tag.strip()))
+    if distinct:
+        primary["associative_tag"] = distinct[0]
+    if len(distinct) > 1:
+        primary["extra_associative_tags"] = distinct[1:9]
 
 
 def _chunk_sequence(items: list[Any] | tuple[Any, ...], chunk_size: int = SQLITE_IN_CHUNK_SIZE) -> list[list[Any]]:
@@ -10283,7 +10297,18 @@ class MemoryStore(SummaryBatchStore):
             return ""
         edge_id = "kg_edge_" + stable_fingerprint(source_node_id, target_node_id, relation_type, source_memory_id)[:16]
         now = utc_now()
-        with self._lock:
+        with self._lock, self._transaction_sync():
+            if relation_type in _CANONICAL_ROUTES_TO:
+                previous = self._conn.execute(
+                    "SELECT id, metadata FROM knowledge_edges WHERE source_node_id=? AND target_node_id=? "
+                    "AND relation_type=? AND source_memory_id=?",
+                    (source_node_id, target_node_id, relation_type, source_memory_id),
+                ).fetchone()
+                if previous:
+                    edge_id = previous["id"]
+                    previous_metadata = json_loads(previous["metadata"], {})
+                    if isinstance(previous_metadata, dict):
+                        _merge_association_tags(metadata, previous_metadata)
             self._conn.execute(
                 """
                 INSERT INTO knowledge_edges(
@@ -10316,13 +10341,7 @@ class MemoryStore(SummaryBatchStore):
                     now,
                 ),
             )
-            saved = self._conn.execute(
-                "SELECT id FROM knowledge_edges WHERE source_node_id=? AND target_node_id=? "
-                "AND relation_type=? AND source_memory_id=?",
-                (source_node_id, target_node_id, relation_type, source_memory_id),
-            ).fetchone()
-            self._conn.commit()
-        return saved[0] if saved is not None else edge_id
+        return edge_id
 
     async def list_knowledge_edges(
         self,
@@ -10682,15 +10701,7 @@ class MemoryStore(SummaryBatchStore):
                             old_meta = json_loads(row["metadata"], {})
                             if not isinstance(old_meta, dict):
                                 old_meta = {}
-                            old_tag = clean_text(old_meta.get("associative_tag"), 80)
-                            keep_tag = clean_text(keep_meta.get("associative_tag"), 80)
-                            if old_tag and not keep_tag:
-                                keep_meta["associative_tag"] = old_tag
-                            elif old_tag and keep_tag and old_tag != keep_tag:
-                                extra_tags = list(keep_meta.get("extra_associative_tags") or [])
-                                if old_tag not in extra_tags:
-                                    extra_tags.append(old_tag)
-                                keep_meta["extra_associative_tags"] = extra_tags[:8]
+                            _merge_association_tags(keep_meta, old_meta)
                             merged_conf = max(
                                 float(existing["confidence"] or 0.0),
                                 float(row["confidence"] or 0.0),
@@ -17761,7 +17772,7 @@ class MemoryStore(SummaryBatchStore):
             deleted["tombstones"] = 0
         with self._lock:
             with self._transaction_sync():
-                retained_ids: list[str] = []
+                expired_timeline_ids: list[str] = []
                 if summarized_timeline_cutoff:
                     rows = self._conn.execute(
                         """
@@ -17781,7 +17792,7 @@ class MemoryStore(SummaryBatchStore):
                         result: dict[str, int] = {}
                         self._delete_many_by_ids("timeline", "id", ids, result)
                         deleted["timeline"] = result.get("timeline", 0)
-                        retained_ids.extend(ids)
+                        expired_timeline_ids.extend(ids)
                 if unsummarized_timeline_cutoff:
                     rows = self._conn.execute(
                         """
@@ -17801,8 +17812,8 @@ class MemoryStore(SummaryBatchStore):
                         result: dict[str, int] = {}
                         self._delete_many_by_ids("timeline", "id", ids, result)
                         deleted["timeline"] = deleted.get("timeline", 0) + result.get("timeline", 0)
-                        retained_ids.extend(ids)
-                for chunk in _chunk_sequence(retained_ids, SQLITE_IN_CHUNK_SIZE):
+                        expired_timeline_ids.extend(ids)
+                for chunk in _chunk_sequence(expired_timeline_ids, SQLITE_IN_CHUNK_SIZE):
                     placeholders = ",".join("?" for _ in chunk)
                     self._conn.execute(
                         "INSERT OR IGNORE INTO message_retention_tombstones(source_id) "
@@ -17890,19 +17901,6 @@ class MemoryStore(SummaryBatchStore):
                         )
                         """
                     )
-                except sqlite3.OperationalError:
-                    pass
-                try:
-                    if self._table_exists_sync("capture_changes"):
-                        self._conn.execute(
-                            """
-                            DELETE FROM capture_changes
-                            WHERE sequence <= (
-                                SELECT COALESCE(MAX(sequence), 0) - 8192
-                                FROM capture_changes
-                            )
-                            """
-                        )
                 except sqlite3.OperationalError:
                     pass
         return deleted

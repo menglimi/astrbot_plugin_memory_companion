@@ -164,8 +164,12 @@ class DbGraphRelationsAndTtlTests(unittest.IsolatedAsyncioTestCase):
             saved_id = await service.store.upsert_knowledge_edge(
                 source_node_id=n_cue, target_node_id=n_mem, relation_type="routes_to_memory",
                 scope="private", session_id=ctx.session_id, source_memory_id=rec.id,
+                metadata={"associative_tag": "新标签"},
             )
             self.assertEqual("leg-e1", saved_id)
+            for tag in ("标签甲", "标签乙", "新标签"):
+                tagged = await service.store.query_knowledge_paths([], tag=tag, limit=10)
+                self.assertEqual([saved_id], [item["edge_id"] for item in tagged])
 
             # Idempotent second pass
             mig2 = await service.store.normalize_dynamic_knowledge_relations(batch_size=10, max_rows=100)

@@ -12380,7 +12380,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception as exc:
                 knowledge_relation_norm = {"error": self._describe_exception(exc)}
             archived_edge_prune: dict[str, Any] = {"skipped": True, "deleted_edges": 0, "deleted_nodes": 0}
-            if self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", True):
+            if self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", False):
                 try:
                     archived_edge_prune = await self.store.prune_archived_knowledge_edges(
                         max_edges=5000,
@@ -12539,7 +12539,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         injection_log_days = self.config.int("maintenance.retention_injection_log_days", 14)
         summary_batch_days = self.config.int("maintenance.retention_summary_batch_days", 90)
         tombstone_days = self.config.int("maintenance.retention_tombstone_days", 0)
-        prune_archived_edges = self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", True)
+        prune_archived_edges = self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", False)
         pending_days = self.config.int("maintenance.pending_review_max_age_days", 30)
         cleanup_limit = self.config.int("maintenance.retention_cleanup_limit", 2000)
         archived = 0
