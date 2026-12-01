@@ -110,6 +110,59 @@ async def maybe_await(value: Any) -> Any:
     return value
 
 
+_GROUP_REPR_TAIL_RE = re.compile(
+    r"\s+(?:Avatar|Owner\s*ID|Admin\s*IDs?|Member\s*Count|Max\s*Member\s*Count|Description|Uin|Group\s*Memo)\s*[:：].*$",
+    re.IGNORECASE,
+)
+_GROUP_REPR_PREFIX_RE = re.compile(
+    r"^(?:Group\s*ID|Group\s*Name|Name|User\s*ID|User\s*Name|Nick(?:name)?|QQ)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_GROUP_ID_NAME_RE = re.compile(
+    r"^(?:Group\s*ID\s*[:：]\s*)?(?:\d{4,}|[A-Za-z0-9_.:-]{4,})\s+(?:Group\s*)?Name\s*[:：]\s*",
+    re.IGNORECASE,
+)
+
+
+def clean_group_display_name(value: Any) -> str:
+    """Clean raw group display names and recover titles from stringified Group objects."""
+    text = clean_text(value, 160)
+    if not text:
+        return ""
+    had_group_id_prefix = bool(re.match(r"^Group\s*ID\s*[:：]\s*", text, re.IGNORECASE))
+    text = _GROUP_REPR_TAIL_RE.sub("", text).strip()
+    if had_group_id_prefix or re.match(r"^\d{4,}\s+(?:Group\s*)?Name\s*[:：]\s*", text, re.IGNORECASE):
+        text = _GROUP_ID_NAME_RE.sub("", text).strip()
+    text = _GROUP_REPR_PREFIX_RE.sub("", text).strip()
+    cleaned = clean_text(text, 80)
+    if cleaned.casefold() in {"n/a", "none", "null", "unknown"}:
+        return ""
+    return cleaned
+
+
+def _extract_group_name_value(value: Any) -> str:
+    """Extract a human-readable group name from a string, dict, or adapter Group object."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return clean_group_display_name(value)
+    if isinstance(value, dict):
+        for key in ("group_name", "groupname", "name", "title"):
+            nested = value.get(key)
+            if isinstance(nested, str) and nested.strip():
+                cleaned = clean_group_display_name(nested)
+                if cleaned:
+                    return cleaned
+        return ""
+    for attr in ("group_name", "groupname", "name", "title"):
+        nested = getattr(value, attr, None)
+        if isinstance(nested, str) and nested.strip():
+            cleaned = clean_group_display_name(nested)
+            if cleaned:
+                return cleaned
+    return clean_group_display_name(value)
+
+
 def parse_scope_from_session(session_id: str) -> tuple[str, str]:
     normalized = session_id.lower()
     if ":groupmessage:" in normalized:
@@ -208,7 +261,7 @@ class IdentityResolver:
             scope = "group"
         elif scope == "group" and parsed_target:
             group_id = parsed_target
-        group_name = await self._call(event, "get_group_name")
+        group_name = _extract_group_name_value(await self._call(event, "get_group_name"))
         if not group_name:
             message_obj = getattr(event, "message_obj", None)
             for source in (event, message_obj):
@@ -217,13 +270,14 @@ class IdentityResolver:
                 for attr in ("group_name", "groupname", "group"):
                     value = getattr(source, attr, "")
                     if value:
-                        group_name = clean_text(value, 80)
-                        break
+                        group_name = _extract_group_name_value(value)
+                        if group_name:
+                            break
                 if group_name:
                     break
             raw = getattr(message_obj, "raw_message", None)
             if not group_name and isinstance(raw, dict):
-                group_name = clean_text(raw.get("group_name") or raw.get("group") or "", 80)
+                group_name = _extract_group_name_value(raw.get("group_name") or raw.get("group") or "")
 
         user_id = await self._call(event, "get_sender_id")
         if not user_id and scope == "private" and parsed_target:
