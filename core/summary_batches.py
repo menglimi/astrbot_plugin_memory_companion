@@ -90,6 +90,8 @@ class SummaryBatchStore:
                 ON summary_batches(session_id, state, next_retry_at);
             CREATE INDEX IF NOT EXISTS idx_summary_batches_global_queue
                 ON summary_batches(state, next_retry_at, created_at, id, session_id);
+            CREATE INDEX IF NOT EXISTS idx_summary_batches_state_updated
+                ON summary_batches(state, updated_at);
             CREATE TABLE IF NOT EXISTS summary_batch_events (
                 event_id TEXT PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
                 batch_id TEXT NOT NULL REFERENCES summary_batches(id) ON DELETE CASCADE
@@ -112,6 +114,10 @@ class SummaryBatchStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_summary_batches_global_queue "
             "ON summary_batches(state, next_retry_at, created_at, id, session_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_summary_batches_state_updated "
+            "ON summary_batches(state, updated_at)"
         )
 
     def _migrate_summary_batch_retry_state_sync(self) -> None:

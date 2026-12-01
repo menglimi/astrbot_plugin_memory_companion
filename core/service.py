@@ -9410,7 +9410,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             edge_count += await self._kg_edge(
                 cue_node,
                 target_node,
-                f"{relation}_{stable_fingerprint(tag, content, layer)[:8]}",
+                relation,
                 ctx,
                 memory_id,
                 content,
@@ -9419,6 +9419,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "source": "summary_association_v1",
                     "associative_tag": tag,
                     "content_layer": layer,
+                    "association_fingerprint": stable_fingerprint(tag, content, layer)[:8],
                 },
             )
         return edge_count
@@ -12371,6 +12372,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
             except Exception as exc:
                 timeline_metadata_scrub = {"error": self._describe_exception(exc)}
+            try:
+                knowledge_relation_norm = await self.store.normalize_dynamic_knowledge_relations(
+                    batch_size=500,
+                    max_rows=10000,
+                )
+            except Exception as exc:
+                knowledge_relation_norm = {"error": self._describe_exception(exc)}
+            archived_edge_prune: dict[str, Any] = {"skipped": True, "deleted_edges": 0, "deleted_nodes": 0}
+            if self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", False):
+                try:
+                    archived_edge_prune = await self.store.prune_archived_knowledge_edges(
+                        max_edges=5000,
+                        prune_orphan_nodes=True,
+                    )
+                except Exception as exc:
+                    archived_edge_prune = {"error": self._describe_exception(exc)}
             primary_result = await self.store.optimize_and_shrink(
                 target_precision=precision,
                 transcode_limit=max(0, int(transcode_limit)),
@@ -12445,6 +12462,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "precision_override_temporary": override_temporary,
                 "notice": notice,
                 "timeline_metadata_scrub": timeline_metadata_scrub,
+                "knowledge_relation_normalize": knowledge_relation_norm,
+                "archived_knowledge_edges_prune": archived_edge_prune,
                 "primary": primary_result,
                 "scoped_prune": scoped_prune,
                 "capture_prune": capture_prune,
@@ -12518,7 +12537,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # in, because this deletes raw conversation.
         unsummarized_days = self.config.int("maintenance.retention_unsummarized_timeline_days", 0)
         injection_log_days = self.config.int("maintenance.retention_injection_log_days", 14)
+        summary_batch_days = self.config.int("maintenance.retention_summary_batch_days", 90)
+        tombstone_days = self.config.int("maintenance.retention_tombstone_days", 0)
+        prune_archived_edges = self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", False)
         pending_days = self.config.int("maintenance.pending_review_max_age_days", 30)
+        cleanup_limit = self.config.int("maintenance.retention_cleanup_limit", 2000)
         archived = 0
         if raw_days > 0:
             archived = await self.store.archive_raw_events_older_than(
@@ -12532,7 +12555,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if pending_days > 0:
             pending_archived = await self.store.archive_stale_pending_memories(
                 (now - timedelta(days=pending_days)).isoformat(timespec="seconds"),
-                limit=self.config.int("maintenance.retention_cleanup_limit", 2000),
+                limit=cleanup_limit,
             )
         pruned = await self.store.prune_retained_rows(
             summarized_timeline_cutoff=(
@@ -12550,9 +12573,42 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if injection_log_days > 0
                 else ""
             ),
-            limit=self.config.int("maintenance.retention_cleanup_limit", 2000),
+            summary_batch_cutoff=(
+                (now - timedelta(days=summary_batch_days)).isoformat(timespec="seconds")
+                if summary_batch_days > 0
+                else ""
+            ),
+            tombstone_cutoff=(
+                (now - timedelta(days=tombstone_days)).isoformat(timespec="seconds")
+                if tombstone_days > 0
+                else ""
+            ),
+            limit=cleanup_limit,
         )
-        enabled = any(days > 0 for days in (raw_days, timeline_days, unsummarized_days, injection_log_days, pending_days))
+        relation_norm = await self.store.normalize_dynamic_knowledge_relations(
+            batch_size=500,
+            max_rows=5000,
+        )
+        cold_edges = (
+            await self.store.prune_archived_knowledge_edges(
+                max_edges=cleanup_limit,
+                prune_orphan_nodes=True,
+            )
+            if prune_archived_edges
+            else {"deleted_edges": 0, "deleted_nodes": 0}
+        )
+        enabled = any(
+            days > 0
+            for days in (
+                raw_days,
+                timeline_days,
+                unsummarized_days,
+                injection_log_days,
+                summary_batch_days,
+                tombstone_days,
+                pending_days,
+            )
+        ) or prune_archived_edges
         return {
             "enabled": enabled,
             "raw_event_days": raw_days,
@@ -12565,6 +12621,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "timeline_deleted": pruned.get("timeline", 0),
             "injection_log_days": injection_log_days,
             "injection_logs_deleted": pruned.get("injection_logs", 0),
+            "summary_batch_days": summary_batch_days,
+            "summary_batches_deleted": pruned.get("summary_batches", 0),
+            "summary_batch_events_deleted": pruned.get("summary_batch_events", 0),
+            "tombstone_days": tombstone_days,
+            "tombstones_deleted": pruned.get("tombstones", 0),
+            "knowledge_relations_normalized": relation_norm.get("normalized", 0) + relation_norm.get("merged", 0),
+            "archived_knowledge_edges_deleted": cold_edges.get("deleted_edges", 0),
+            "archived_knowledge_nodes_deleted": cold_edges.get("deleted_nodes", 0),
             "unsummarized_backlog": await self.store.unsummarized_timeline_backlog(),
         }
 

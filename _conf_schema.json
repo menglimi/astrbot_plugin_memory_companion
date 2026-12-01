@@ -2671,6 +2671,38 @@
           "step": 1
         }
       },
+      "retention_summary_batch_days": {
+        "description": "已完成摘要批次保留天数",
+        "hint": "超过该天数的已完成或无记忆摘要批次及其事件映射会在维护时安全清理（未完成、重试中或隔离批次永不删除）。0 表示不自动清理。",
+        "type": "int",
+        "default": 90,
+        "min": 0,
+        "max": 365,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 5
+        }
+      },
+      "retention_tombstone_days": {
+        "description": "过期消息墓碑保留天数",
+        "hint": "维护仅清理因自动保留期限而产生、且没有来源监听或撤回回执的墓碑。0 表示不自动清理。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 365,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 5
+        }
+      },
+      "prune_archived_knowledge_edges_enabled": {
+        "description": "自动清理已归档记忆的冷图谱边",
+        "hint": "开启后，维护任务和一键瘦身会分批清理指向已归档或已删除记忆的知识图谱冷边及其孤立节点，避免知识图谱长期膨胀。",
+        "type": "bool",
+        "default": false
+      },
       "retention_cleanup_limit": {
         "description": "保留清理单次上限",
         "hint": "每次维护分别最多删除多少条已总结时间线和注入日志，避免长事务。",
