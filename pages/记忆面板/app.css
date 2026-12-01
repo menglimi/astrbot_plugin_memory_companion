@@ -3395,6 +3395,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
 /* ---------- 3. 搜索命中定位 2.2s 呼吸脉冲高亮 ---------- */
 .config-field {
   border-radius: var(--r-sm);
+  scroll-margin-top: 76px;
   transition: background-color 0.25s var(--ease), box-shadow 0.25s var(--ease);
 }
 .config-field.is-search-hit {
@@ -3859,6 +3860,43 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   color: var(--accent);
 }
 
+.cfg-search-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.cfg-search-status-banner.is-error {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.topbar-config-search-btn {
+  display: none;
+}
+.topbar-config-search-btn .topbar-search-icon {
+  width: 13px;
+  height: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.topbar-config-search-btn .topbar-search-icon svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
 .cfg-search-empty {
   padding: 36px 20px;
   text-align: center;
@@ -4048,6 +4086,12 @@ html[data-ui-mode="cinema"] .cfg-search-tag.is-fuzzy {
   border-color: rgba(180, 83, 9, 0.34);
   color: #92400e;
 }
+html[data-ui-mode="cinema"] .cfg-search-status-banner {
+  border-radius: 0;
+  background: #eae6dc;
+  border-color: rgba(73, 77, 61, 0.26);
+  color: #24251f;
+}
 
 @media (max-width: 900px) {
   .rail-search-label,
@@ -4061,8 +4105,18 @@ html[data-ui-mode="cinema"] .cfg-search-tag.is-fuzzy {
 }
 
 @media (max-width: 640px) {
+  .topbar-config-search-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0 10px;
+  }
   .rail-search-btn {
     width: auto;
+    min-width: 34px;
+    min-height: 34px;
     padding: 6px 9px;
     gap: 0;
   }
@@ -4085,7 +4139,9 @@ html[data-ui-mode="cinema"] .cfg-search-tag.is-fuzzy {
     padding: 9px 14px;
     gap: 10px;
   }
-  .cfg-search-count,
+  .cfg-search-count {
+    font-size: 10.5px;
+  }
   .cfg-search-foot-right {
     display: none;
   }
@@ -4409,7 +4465,8 @@ html[data-ui-mode="cinema"] .cfg-search-tag.is-fuzzy {
 }
 
 .perf-tier-card.is-search-hit {
-  box-shadow: 0 0 0 2px var(--accent);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  animation: cfg-search-pulse 2.2s var(--ease) both;
 }
 
 .perf-tier-head {
@@ -4794,14 +4851,29 @@ html[data-ui-mode="cinema"] .cfg-search-tag.is-fuzzy {
 }
 
 /* 数据库体检与一键瘦身卡片（导入 -> 维护与迁移） */
+.perf-tier-card,
+.perf-param,
+.db-health-wrap,
+.tool-block {
+  scroll-margin-top: 76px;
+}
+
+.perf-param.is-search-hit,
+.db-health-wrap.is-search-hit,
+.tool-block.is-search-hit {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  animation: cfg-search-pulse 2.2s var(--ease) both;
+}
+
+.db-health-wrap:focus {
+  outline: none;
+}
+
 .db-health-wrap {
   margin-bottom: 14px;
   border-radius: var(--r-md);
   transition: box-shadow 0.22s var(--mc-ease-out);
-}
-
-.db-health-wrap.is-search-hit {
-  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .db-kpi-grid {
@@ -5185,5 +5257,12 @@ html[data-ui-mode="cinema"] .cfg-search-tag.is-fuzzy {
   }
   .config-card {
     animation: none;
+  }
+  .perf-tier-card.is-search-hit,
+  .perf-param.is-search-hit,
+  .db-health-wrap.is-search-hit,
+  .tool-block.is-search-hit {
+    animation: none;
+    box-shadow: 0 0 0 2px var(--accent);
   }
 }

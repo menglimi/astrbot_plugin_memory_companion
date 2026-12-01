@@ -7,6 +7,7 @@ versions remain opaque; they are never converted into invented revision numbers.
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -129,6 +130,9 @@ class RoleSourceSession:
     def _revisions(self):
         return tuple(int(v) for v in self.store._query_progress_revisions_sync())
 
+    async def _revisions_async(self):
+        return await asyncio.to_thread(self._revisions)
+
     def _active(self):
         return (not self.closed and not getattr(self.service, '_closing', False)
                 and not getattr(self.service, '_closed', False)
@@ -143,11 +147,13 @@ class RoleSourceSession:
                         if actual_scope is not None else None)
         return ctx, actual_scope
 
-    def _save_context(self, ctx, scope):
+    def _save_context(self, ctx, scope, context_key):
         """Retain only the actual authorized scope, never message text/event IDs."""
         with self.store._lock, self.store._transaction_sync():
+            if not self._active():
+                raise ValueError('memory_role_authority_unavailable')
             self.store._conn.execute('INSERT OR REPLACE INTO role_input_contexts VALUES (?,?,?)',
-                (digest([scope, self.identity]), self.context_key, json.dumps(read_context(ctx), ensure_ascii=False)))
+                (digest([scope, self.identity]), context_key, json.dumps(read_context(ctx), ensure_ascii=False)))
 
     async def prepare(self):
         self.prepared = False
@@ -162,16 +168,19 @@ class RoleSourceSession:
                 or scope['bot_id'] not in {ctx.bot_id, f'{ctx.platform}:{ctx.bot_id}'}
                 or (self.ctx is not None and read_context_key(ctx) != read_context_key(self.ctx))):
             raise ValueError('memory_role_identity_changed')
-        revision, config = self._revisions(), self._config()
+        revision, config = await self._revisions_async(), self._config()
         engine = self.service._retrieval_validation_engine()
         acl = await engine._acl_state() if engine.policy.enable_acl_rules else engine._empty_acl_state()
         core = {record.id for record in await self.service.core_memories_for_context(ctx)}
-        if revision != self._revisions() or config != self._config() or not self._active():
+        if revision != await self._revisions_async() or config != self._config() or not self._active():
             raise ValueError('memory_role_policy_changed')
+        context_key = digest([read_context(ctx), scope, self.identity])
+        await asyncio.to_thread(self._save_context, ctx, scope, context_key)
+        if not self._active():
+            raise ValueError('memory_role_authority_unavailable')
         self.ctx, self.engine, self.acl, self.core = ctx, engine, acl, core
         self.revision, self.config = revision, config
-        self.context_key = digest([read_context(ctx), scope, self.identity])
-        self._save_context(ctx, scope)
+        self.context_key = context_key
         self.until, self.prepared = time.monotonic() + 10, True
 
     @property
@@ -271,6 +280,23 @@ class RoleSourceSession:
             (reference, self.context_key, kind, source_id, version, mode, json.dumps(dep, ensure_ascii=False), 'current'))
         return dep
 
+    def _current_message_sync(self, ctx, operation, text):
+        with self.guard(self.context, self.identity), self.store._transaction_sync():
+            capture = self.service.capture
+            actual = capture.store.lookup(operation)
+            if actual.get('status') != 'committed' or actual.get('source_state') != 'current':
+                return None
+            original = self.store._conn.execute('SELECT * FROM capture_sources WHERE source_key=?', (actual['source_key'],)).fetchone()
+            if not original or json.loads(original['identity']) != capture.identity(ctx, direction='incoming', message=ctx.message_id):
+                return None
+            row = self.store._conn.execute('SELECT * FROM timeline WHERE id=?', (original['timeline_id'],)).fetchone()
+            # Exact submitted observation only. Redacted/rewritten text cannot
+            # attest the unredacted prompt, and a copied receipt cannot move turns.
+            if row is None or row['content'] != text:
+                return None
+            dep = self._capture('timeline', row['id'], actual['source_version'], mode='current_message')
+        return {'sha256': digest(text), 'dependency': dep}
+
     async def current_message(self, *, event=None):
         """Attest one actual captured event in this session's stable identity.
 
@@ -290,24 +316,11 @@ class RoleSourceSession:
                     or scope != self.context.scope.to_dict()):
                 raise ValueError('memory_role_identity_changed')
         receipt = getattr(event, '_memory_capture_receipt', None)
-        if not isinstance(receipt, dict) or not receipt.get('operation'):
+        operation = receipt.get('operation') if isinstance(receipt, dict) else None
+        text = getattr(event, 'message_str', '')
+        if not isinstance(operation, str) or not operation or not isinstance(text, str):
             return None
-        with self.guard(self.context, self.identity), self.store._transaction_sync():
-            capture = self.service.capture
-            actual = capture.store.lookup(receipt['operation'])
-            if actual.get('status') != 'committed' or actual.get('source_state') != 'current':
-                return None
-            original = self.store._conn.execute('SELECT * FROM capture_sources WHERE source_key=?', (actual['source_key'],)).fetchone()
-            if not original or json.loads(original['identity']) != capture.identity(ctx, direction='incoming', message=ctx.message_id):
-                return None
-            row = self.store._conn.execute('SELECT * FROM timeline WHERE id=?', (original['timeline_id'],)).fetchone()
-            # Exact submitted observation only. Redacted/rewritten text cannot
-            # attest the unredacted prompt, and a copied receipt cannot move turns.
-            text = getattr(event, 'message_str', '')
-            if not isinstance(text, str) or row is None or row['content'] != text:
-                return None
-            dep = self._capture('timeline', row['id'], actual['source_version'], mode='current_message')
-        return {'sha256': digest(text), 'dependency': dep}
+        return await asyncio.to_thread(self._current_message_sync, ctx, operation, text)
 
     def _published(self, ctx, req, text, refs, timeline_reads, before, after, *, complete=False):
         if self.ctx is None or read_context_key(ctx) != read_context_key(self.ctx):
@@ -360,14 +373,7 @@ class RoleSourceSession:
             state['availability'] = 'available'
         return state
 
-    async def register(self, context, identity, registration):
-        if getattr(self._local, 'depth', 0):
-            raise ValueError('memory_role_ack_requires_own_commit')
-        await self.prepare()
-        if registration['target']['owner_ref'] != self.identity['owner_ref']:
-            raise ValueError('memory_role_target_owner_changed')
-        dependency = registration['dependency']
-        key, sha = registration['registration_id'], digest(registration)
+    def _register_sync(self, context, identity, registration, dependency, key, sha):
         with self.guard(context, identity):
             if self.inspect(dependency)['availability'] != 'available':
                 return None
@@ -380,6 +386,17 @@ class RoleSourceSession:
                         (key, sha, digest(dependency), json.dumps(registration['target'], ensure_ascii=False), sum(self.revision)))
                 revision = old['governance_revision'] if old else sum(self.revision)
         return {'registration_id': key, 'dependency_sha256': digest(dependency), 'governance_revision': revision}
+
+    async def register(self, context, identity, registration):
+        if getattr(self._local, 'depth', 0):
+            raise ValueError('memory_role_ack_requires_own_commit')
+        await self.prepare()
+        identity, registration = deepcopy(identity), deepcopy(registration)
+        if registration['target']['owner_ref'] != self.identity['owner_ref']:
+            raise ValueError('memory_role_target_owner_changed')
+        dependency = registration['dependency']
+        key, sha = registration['registration_id'], digest(registration)
+        return await asyncio.to_thread(self._register_sync, context, identity, registration, dependency, key, sha)
 
     def close(self):
         self.closed = True
@@ -397,6 +414,13 @@ class RoleTaskSourceSession(RoleSourceSession):
         super().__init__(owner, bridge, None, capability, context, identity)
         self.manager, self.ticket = manager, ticket
 
+    def _load_context_row_sync(self, context_digest):
+        with self.store._lock:
+            return self.store._conn.execute(
+                'SELECT context_key,context FROM role_input_contexts WHERE key=?',
+                (context_digest,),
+            ).fetchone()
+
     async def _resolve_context(self):
         grant = self.manager.prepare_memory(self.ticket)
         scope = self.context.scope.to_dict()
@@ -405,9 +429,7 @@ class RoleTaskSourceSession(RoleSourceSession):
         pin = grant['memory_context']
         if not isinstance(pin, dict) or pin.get('owner_ref') != self.owner_ref:
             raise ValueError('memory_role_task_owner_changed')
-        with self.store._lock:
-            row = self.store._conn.execute('SELECT context_key,context FROM role_input_contexts WHERE key=?',
-                                           (digest([scope, self.identity]),)).fetchone()
+        row = await asyncio.to_thread(self._load_context_row_sync, digest([scope, self.identity]))
         if row is None or row['context_key'] != pin.get('context_key'):
             raise ValueError('memory_role_task_original_context_missing')
         ctx = self.service._normalized_session_context(SessionContext(**json.loads(row['context'])))
@@ -421,7 +443,7 @@ class RoleTaskSourceSession(RoleSourceSession):
         self.manager.context(self.ticket)
         return ctx, scope
 
-    def _save_context(self, ctx, scope):
+    def _save_context(self, ctx, scope, context_key):
         pass  # A task can never create or overwrite its own original identity.
 
     def _task_guard(self, context, identity):

@@ -666,6 +666,7 @@ function renderDrawer(data) {
   el("resetWeightBtn").addEventListener("click", resetWeight);
   el("erasePersonBtn").addEventListener("click", erasePerson);
   el("eraseConfirmInput").addEventListener("keydown", (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
     if (event.key === "Enter") erasePerson();
   });
   drawerBody.querySelectorAll("[data-forget]").forEach((button) => {
@@ -798,10 +799,31 @@ async function forgetMemory(memoryId) {
 }
 
 let searchTimer = null;
-search.addEventListener("input", () => {
+let searchComposing = false;
+function schedulePeopleSearch() {
   state.query = search.value.trim();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(load, 260);
+}
+search.addEventListener("compositionstart", () => {
+  searchComposing = true;
+  clearTimeout(searchTimer);
+});
+search.addEventListener("compositionend", () => {
+  searchComposing = false;
+  schedulePeopleSearch();
+});
+search.addEventListener("input", (event) => {
+  if (searchComposing || (event && event.isComposing)) return;
+  schedulePeopleSearch();
+});
+search.addEventListener("keydown", (event) => {
+  if (searchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+  if (event && event.key === "Enter") {
+    clearTimeout(searchTimer);
+    state.query = search.value.trim();
+    load();
+  }
 });
 sortSelect.addEventListener("change", () => { state.sort = sortSelect.value; load(); });
 botFilter.addEventListener("change", () => { state.botId = botFilter.value; load(); });

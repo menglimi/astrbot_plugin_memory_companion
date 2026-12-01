@@ -161,6 +161,18 @@ async def test_owner_fence_and_expected_revision_are_checked_before_delete(servi
     assert service.store._conn.execute('SELECT count(*) FROM timeline').fetchone()[0] == 1
 
 
+async def test_withdrawal_rechecks_authority_inside_the_transaction(service, ctx):
+    event, source = await read(service, ctx)
+    authorize = Mock(side_effect=lambda: not service.store._conn.in_transaction)
+    result = await manage(service, event, action='withdraw', operation_id='revoked-in-queue',
+                          source_ref=source['source_ref'], expected_version=source['source_version'],
+                          authorize=authorize)
+    assert result == {'status': 'unavailable', 'ok': False}
+    assert authorize.call_count == 2
+    assert (await manage(service, event, action='lookup', operation_id='revoked-in-queue'))['status'] == 'missing'
+    assert service.store._conn.execute('SELECT count(*) FROM timeline').fetchone()[0] == 1
+
+
 @pytest.mark.parametrize('port', ['private_clear', 'all_clear', 'prune', 'import_rollback'])
 async def test_existing_owner_delete_ports_revoke_watches_and_suppress_history_replay(service, ctx, port):
     event, source = await read(service, ctx, metadata={'import_batch_id': 'test-batch'})
