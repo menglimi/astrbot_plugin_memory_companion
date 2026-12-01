@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from .config import ConfigView
+from .latency import (
+    DEFAULT_MEMORY_HOOK_BUDGET_SECONDS,
+    MAX_MEMORY_HOOK_BUDGET_SECONDS,
+    MIN_MEMORY_HOOK_BUDGET_SECONDS,
+    TIER_MEMORY_HOOK_BUDGET_SECONDS,
+)
 from .models import clean_text
 
 
@@ -16,6 +22,14 @@ VALID_PERFORMANCE_PROFILES = ("auto", "eco", "balanced", "turbo", "compat")
 CONCRETE_PERFORMANCE_TIERS = ("eco", "balanced", "turbo", "compat")
 ATLAS_TIER_SENTINEL = "follow_global"
 VALID_ATLAS_PERF_TIERS = (ATLAS_TIER_SENTINEL, "eco", "balanced", "turbo", "compat")
+
+# Single source of truth for per-tier recall latency budgets (ms).
+TIER_RECALL_LATENCY_BUDGET_MS: dict[str, int] = {
+    "eco": 1200,
+    "balanced": 1800,
+    "turbo": 2200,
+    "compat": 3000,
+}
 
 # Sentinels for the 4 SQLite engine keys inside `performance.*`:
 # when a field equals its sentinel, it dynamically tracks the active tier.
@@ -71,6 +85,16 @@ ATLAS_TIER_DEFAULTS: dict[str, dict[str, Any]] = {
         "cache_ttl_seconds": 300,
         "background_prewarm_enabled": True,
     },
+}
+
+# Cross-module numeric keys where <= 0 (or blank / non-finite) means
+# "follow the active performance tier default" rather than an explicit override
+# that would otherwise be clamped to min_value (e.g. 0 -> 0.1s or 0 -> 500ms).
+CROSS_MODULE_ZERO_SENTINELS: dict[str, Any] = {
+    "memory_injection.hook_request_budget_seconds": 0.0,
+    "retrieval_advanced.recall_latency_budget_ms": 0,
+    "retrieval_advanced.embedding_background_concurrency": 0,
+    "maintenance.wal_checkpoint_min_bytes": 0,
 }
 
 # Anything >= 1 PiB in cgroup memory limit files means "unlimited" on Linux kernels.
@@ -152,6 +176,8 @@ class PerformanceParamSpec:
     up_effect: str
     down_effect: str
     search_aliases: tuple[str, ...]
+    zero_means_auto: bool = False
+    legacy_schema_defaults: tuple[Any, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -169,6 +195,7 @@ class PerformanceParamSpec:
             "step": self.step,
             "options": [{"value": v, "label": lbl} for v, lbl in self.options],
             "hot_reload": self.hot_reload,
+            "zero_means_auto": self.zero_means_auto,
             "effect_scope": "保存后立即生效" if self.hot_reload else "下次重启生效",
             "summary": self.summary,
             "up_effect": self.up_effect,
@@ -260,6 +287,7 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         up_effect="调大：翻历史记忆、频繁切换人物与群聊更少读硬盘，速度更快；但常驻内存会略增。",
         down_effect="调小：更省内存，适合 1–2G 小机器；但大记忆库连续查询时读盘会变多。",
         search_aliases=("页缓存", "cache_size", "sqlite缓存", "省内存", "低配机", "数据库缓存"),
+        zero_means_auto=True,
     ),
     PerformanceParamSpec(
         key="performance.sqlite_mmap_size_mb",
@@ -302,6 +330,7 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         up_effect="调大：多群同时触发回忆或打开记忆面板时不排队、不互相卡住；每个连接会多占少量缓存内存。",
         down_effect="调小：降低并发连接与内存占用；群很多时同时查询可能需要短暂排队。",
         search_aliases=("连接池", "读连接池", "并发读", "read_pool", "多群卡顿"),
+        zero_means_auto=True,
     ),
     PerformanceParamSpec(
         key="performance.sqlite_synchronous",
@@ -414,6 +443,7 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         up_effect="调大：导入大量聊天或换向量模型后，补索引进度明显加快；但可能触发部分中转 API 限流。",
         down_effect="调小：更温和，不易触发接口 429 限速，也不和日常聊天抢网络带宽。",
         search_aliases=("向量并发", "补索引并发", "embedding_background_concurrency", "限流"),
+        zero_means_auto=True,
     ),
     # ---- Group 3: latency ----
     PerformanceParamSpec(
@@ -426,16 +456,18 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         value_type="float",
         unit="秒",
         display_scale=1,
-        min_value=0.1,
-        max_value=8.0,
+        min_value=MIN_MEMORY_HOOK_BUDGET_SECONDS,
+        max_value=MAX_MEMORY_HOOK_BUDGET_SECONDS,
         step=0.1,
         options=(),
         hot_reload=True,
-        schema_default=2.0,
-        summary="每轮发消息前最多等插件本地检索多久（不含外部向量/重排 API 等待）；超时后仅尝试复用同一身份的热缓存人物卡。",
+        schema_default=0.0,
+        summary="每轮发消息前最多等插件本地检索多久（不含外部向量/重排 API 等待）；填 0 自动跟随当前性能档位，超时仍会直接放行回复。",
         up_effect="调大（最高 8 秒）：冷启动或本地负载较高时有更多机会完成检索；超时仍会直接放行回复。",
         down_effect="调小：保证机器人永远秒回不卡顿；但磁盘很忙时更容易跳过本轮记忆注入。",
         search_aliases=("钩子预算", "超时预算", "等待上限", "hook_request_budget_seconds", "卡顿", "漏记忆"),
+        zero_means_auto=True,
+        legacy_schema_defaults=(1.0, 2.0),
     ),
     PerformanceParamSpec(
         key="retrieval_advanced.recall_latency_budget_ms",
@@ -452,11 +484,13 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         step=100,
         options=(),
         hot_reload=True,
-        schema_default=1800,
-        summary="单轮记忆检索的内部耗时预算，超出后会跳过耗时的精排模型直接用本地排序返回。",
+        schema_default=0,
+        summary="单轮记忆检索的内部耗时预算（填 0 自动跟随当前性能档位），超出后会跳过耗时的精排模型直接用本地排序返回。",
         up_effect="调大：精排模型有更充裕的时间完成排序，复杂长问题的回忆准确度更稳；网络慢时会略增加回复延迟。",
         down_effect="调小：回复更快、更果断地降级到本地排序，不因精排慢而拖延聊天。",
         search_aliases=("召回预算", "精排预算", "recall_latency_budget_ms", "延迟", "卡顿"),
+        zero_means_auto=True,
+        legacy_schema_defaults=(1800,),
     ),
     # ---- Group 4: maintenance ----
     PerformanceParamSpec(
@@ -479,6 +513,7 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         up_effect="调大：减少后台合并磁盘的频率，高并发写入更顺；但 -wal 临时文件占用会稍大。",
         down_effect="调小：更勤快地回收 -wal 体积，硬盘更清爽；低配小盘更安心。",
         search_aliases=("WAL", "wal截断", "日志阈值", "wal_checkpoint_min_bytes", "释放空间"),
+        zero_means_auto=True,
     ),
     PerformanceParamSpec(
         key="startup.background_grace_seconds",
@@ -960,8 +995,8 @@ def resolve_tier_defaults(
             "retrieval_advanced.vector_snapshot_cache_mb": 64,
             "retrieval_advanced.startup_vector_warmup_enabled": False,
             "retrieval_advanced.embedding_background_concurrency": 1,
-            "memory_injection.hook_request_budget_seconds": 2.0,
-            "retrieval_advanced.recall_latency_budget_ms": 1200,
+            "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["eco"],
+            "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["eco"],
             "maintenance.wal_checkpoint_min_bytes": 4 * 1024 * 1024,
             "startup.background_grace_seconds": 90,
         }
@@ -976,8 +1011,8 @@ def resolve_tier_defaults(
             "retrieval_advanced.vector_snapshot_cache_mb": 512,
             "retrieval_advanced.startup_vector_warmup_enabled": True,
             "retrieval_advanced.embedding_background_concurrency": 4,
-            "memory_injection.hook_request_budget_seconds": 3.0,
-            "retrieval_advanced.recall_latency_budget_ms": 2200,
+            "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["turbo"],
+            "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["turbo"],
             "maintenance.wal_checkpoint_min_bytes": 16 * 1024 * 1024,
             "startup.background_grace_seconds": 30,
         }
@@ -991,8 +1026,8 @@ def resolve_tier_defaults(
             "retrieval_advanced.vector_snapshot_cache_mb": 128,
             "retrieval_advanced.startup_vector_warmup_enabled": False,
             "retrieval_advanced.embedding_background_concurrency": 1,
-            "memory_injection.hook_request_budget_seconds": 5.0,
-            "retrieval_advanced.recall_latency_budget_ms": 3000,
+            "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["compat"],
+            "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["compat"],
             "maintenance.wal_checkpoint_min_bytes": 4 * 1024 * 1024,
             "startup.background_grace_seconds": 120,
         }
@@ -1007,8 +1042,8 @@ def resolve_tier_defaults(
             "retrieval_advanced.vector_snapshot_cache_mb": 256,
             "retrieval_advanced.startup_vector_warmup_enabled": True,
             "retrieval_advanced.embedding_background_concurrency": 2,
-            "memory_injection.hook_request_budget_seconds": 3.0,
-            "retrieval_advanced.recall_latency_budget_ms": 1800,
+            "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"],
+            "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["balanced"],
             "maintenance.wal_checkpoint_min_bytes": 8 * 1024 * 1024,
             "startup.background_grace_seconds": 60,
         }
@@ -1087,6 +1122,20 @@ def _is_sentinel_value(key: str, value: Any) -> bool:
         except (TypeError, ValueError, OverflowError):
             return True
         return parsed <= 0
+    if key in CROSS_MODULE_ZERO_SENTINELS:
+        if value is None:
+            return True
+        if isinstance(value, str) and not value.strip():
+            return True
+        if isinstance(value, bool):
+            return False
+        try:
+            parsed_float = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return True
+        if not math.isfinite(parsed_float):
+            return True
+        return parsed_float <= float(CROSS_MODULE_ZERO_SENTINELS[key])
     return False
 
 
@@ -1098,31 +1147,35 @@ def _clamp_param_value(
     """Apply hard-range and RAM-relative Anti-OOM clamping; return (effective, clamp_notice)."""
     effective = requested
     reasons: list[str] = []
+    ram_clamped = False
 
     if spec.value_type in {"int", "float"}:
         if spec.min_value is not None and effective < spec.min_value:
             effective = int(spec.min_value) if spec.value_type == "int" else float(spec.min_value)
-            reasons.append(f"低于安全下限，已调整至最小值")
+            reasons.append("低于安全下限，已调整至最小值")
         if spec.max_value is not None and effective > spec.max_value:
             effective = int(spec.max_value) if spec.value_type == "int" else float(spec.max_value)
-            reasons.append(f"超过安全上限，已调整至最大值")
+            reasons.append("超过安全上限，已调整至最大值")
 
         ram_mb = hardware.effective_memory_mb
         if spec.key == "performance.sqlite_cache_size_mb" and ram_mb is not None:
             ram_cap = max(4, min(256, int(ram_mb * 0.10)))
             if effective > ram_cap:
                 effective = ram_cap
+                ram_clamped = True
                 reasons.append(
                     f"防爆内存保护：不能超过本机可用内存（{_format_mem_gb(ram_mb)}）的 10%，已限幅至 {ram_cap} MB"
                 )
         elif spec.key == "performance.sqlite_mmap_size_mb":
             if hardware.is_32bit and effective > 0:
                 effective = 0
+                ram_clamped = True
                 reasons.append("32 位运行环境虚拟地址空间受限，已自动关闭内存映射（mmap=0）")
             elif ram_mb is not None:
                 ram_cap = min(2048, max(0, int(ram_mb * 0.25)))
                 if effective > ram_cap:
                     effective = ram_cap
+                    ram_clamped = True
                     reasons.append(
                         f"防爆内存保护：不能超过本机可用内存（{_format_mem_gb(ram_mb)}）的 25%，已限幅至 {ram_cap} MB"
                     )
@@ -1130,6 +1183,7 @@ def _clamp_param_value(
             ram_cap = max(64, min(2048, int(ram_mb * 0.30)))
             if effective > ram_cap:
                 effective = ram_cap
+                ram_clamped = True
                 reasons.append(
                     f"防爆内存保护：不能超过本机可用内存（{_format_mem_gb(ram_mb)}）的 30%，已限幅至 {ram_cap} MB"
                 )
@@ -1143,6 +1197,7 @@ def _clamp_param_value(
         return effective, {
             "key": spec.key,
             "label": spec.label,
+            "kind": "ram_oom" if ram_clamped else "range_bound",
             "requested": requested,
             "effective": effective,
             "reason": f"「{spec.label}」已从 {_fmt_val(requested)} 自动限幅为 {_fmt_val(effective)}（{'；'.join(reasons)}）",
@@ -1402,30 +1457,48 @@ def resolve_performance_plan(
                     chosen = tier_val
         else:
             # Cross-module parameter reconciliation:
+            # 0) If a zero-follow-tier sentinel key is explicitly set to <= 0 / blank /
+            #    non-finite, treat it as "follow active performance tier" and NEVER clamp
+            #    it down to min_value (e.g. 0 -> 0.1s or 0 -> 500ms).
             # 1) Explicit sparse override recorded by /performance/tuning (unless edited later in module config).
-            # 2) Unmanaged / upgraded config: honor values customized away from _conf_schema default.
+            # 2) Unmanaged / upgraded config: honor values customized away from _conf_schema default
+            #    (and legacy schema defaults from earlier releases).
             # 3) Managed config where profile was switched externally (e.g. AstrBot config file):
             #    compare against the previous applied_tier baseline so old tier defaults switch cleanly.
             # 4) Managed config on the same tier: honor values edited away from tier baseline in module config.
-            if spec.key in stored_overrides:
+            if (
+                spec.key in CROSS_MODULE_ZERO_SENTINELS
+                and raw_present
+                and _is_sentinel_value(spec.key, raw_val)
+            ):
+                chosen = tier_val
+                is_override = False
+            elif spec.key in stored_overrides:
                 source_val = raw_val if raw_present else stored_overrides[spec.key]
-                try:
-                    coerced = _coerce_param_value(spec, source_val)
-                    if not _values_equal(spec, coerced, tier_val):
-                        chosen = coerced
-                        is_override = True
-                except ValueError:
+                if spec.key in CROSS_MODULE_ZERO_SENTINELS and _is_sentinel_value(spec.key, source_val):
                     chosen = tier_val
+                    is_override = False
+                else:
+                    try:
+                        coerced = _coerce_param_value(spec, source_val)
+                        if not _values_equal(spec, coerced, tier_val):
+                            chosen = coerced
+                            is_override = True
+                    except ValueError:
+                        chosen = tier_val
             elif raw_present:
                 try:
                     coerced = _coerce_param_value(spec, raw_val)
                     if applied_tier_defaults is not None:
-                        baseline_compare = applied_tier_defaults[spec.key]
+                        is_baseline = _values_equal(spec, coerced, applied_tier_defaults[spec.key])
                     elif managed_by_profile:
-                        baseline_compare = tier_val
+                        is_baseline = _values_equal(spec, coerced, tier_val)
                     else:
-                        baseline_compare = spec.schema_default
-                    if not _values_equal(spec, coerced, baseline_compare):
+                        is_baseline = _values_equal(spec, coerced, spec.schema_default) or any(
+                            _values_equal(spec, coerced, legacy_default)
+                            for legacy_default in spec.legacy_schema_defaults
+                        )
+                    if not is_baseline:
                         chosen = coerced
                         is_override = not _values_equal(spec, coerced, tier_val)
                 except ValueError:
@@ -1501,7 +1574,7 @@ def build_performance_config_updates(
     else:
         next_overrides = {}
 
-    sentinel_keys = set(SQLITE_SENTINELS) | set(ATLAS_SENTINELS)
+    sentinel_keys = set(SQLITE_SENTINELS) | set(ATLAS_SENTINELS) | set(CROSS_MODULE_ZERO_SENTINELS)
     if overrides is not None:
         if not isinstance(overrides, dict):
             raise ValueError("overrides 必须是对象（字典）")

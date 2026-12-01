@@ -10,7 +10,15 @@ from typing import Any
 
 MIN_MEMORY_HOOK_BUDGET_SECONDS = 0.1
 MAX_MEMORY_HOOK_BUDGET_SECONDS = 8.0
-DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = 2.0
+# Single source of truth for per-tier hook budgets (shared with performance_tuning.py
+# and _conf_schema.json so unmanaged fallback and performance tiers never drift).
+TIER_MEMORY_HOOK_BUDGET_SECONDS: dict[str, float] = {
+    "eco": 2.0,
+    "balanced": 3.0,
+    "turbo": 3.0,
+    "compat": 5.0,
+}
+DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"]
 MAX_MODEL_CALL_TIMEOUT_MS = 2000
 
 
