@@ -991,16 +991,28 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         resolver = getattr(persona_manager, "resolve_selected_persona", None)
         if callable(resolver) and umo:
             try:
-                selected = await maybe_await(
-                    resolver(
-                        umo=umo,
-                        conversation_persona_id=await self._conversation_persona_id(
-                            event, umo
-                        ),
-                        platform_name=await self._event_platform_name(event),
-                        provider_settings=provider_settings,
-                    )
+                resolver_parameters = inspect.signature(resolver).parameters
+                accepts_extra_keywords = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in resolver_parameters.values()
                 )
+
+                def supports_parameter(name: str) -> bool:
+                    return accepts_extra_keywords or name in resolver_parameters
+
+                resolver_kwargs: dict[str, Any] = {"umo": umo}
+                if supports_parameter("conversation_persona_id"):
+                    resolver_kwargs["conversation_persona_id"] = (
+                        await self._conversation_persona_id(event, umo)
+                    )
+                if supports_parameter("platform_name"):
+                    resolver_kwargs["platform_name"] = await self._event_platform_name(
+                        event
+                    )
+                if supports_parameter("provider_settings"):
+                    resolver_kwargs["provider_settings"] = provider_settings
+
+                selected = await maybe_await(resolver(**resolver_kwargs))
             except Exception:
                 return ""
             persona_id = selected[0] if isinstance(selected, tuple) else selected
