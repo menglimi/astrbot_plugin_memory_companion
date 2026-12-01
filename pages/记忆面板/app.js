@@ -143,6 +143,7 @@ const ICON_PATHS = {
   tag: '<path d="M8.6 2.6H13v4.4l-6 6-4.4-4.4z"/><circle cx="10.4" cy="5.2" r="0.9"/>',
   db: '<ellipse cx="8" cy="4.2" rx="5" ry="2"/><path d="M3 4.2v7.6c0 1.1 2.2 2 5 2s5-.9 5-2V4.2"/><path d="M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
   search: '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>',
+  more: '<rect x="2.6" y="2.6" width="4.4" height="4.4" rx="1.1"/><rect x="9" y="2.6" width="4.4" height="4.4" rx="1.1"/><rect x="2.6" y="9" width="4.4" height="4.4" rx="1.1"/><rect x="9" y="9" width="4.4" height="4.4" rx="1.1"/>',
 };
 
 function icon(name, cls) {
@@ -752,6 +753,11 @@ function applyTheme(theme, options = {}) {
   document.documentElement.dataset.theme = state.theme;
   const label = $("#themeToggleLabel");
   if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
+  const topbarThemeBtn = $("#topbarThemeBtn");
+  if (topbarThemeBtn && typeof topbarThemeBtn.setAttribute === "function") {
+    topbarThemeBtn.setAttribute("aria-pressed", state.theme === "dark" ? "true" : "false");
+    topbarThemeBtn.setAttribute("title", state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题");
+  }
   const meta = typeof document.querySelector === "function" ? $('meta[name="theme-color"]') : null;
   if (meta && typeof meta.setAttribute === "function") {
     meta.setAttribute("content", state.theme === "light" ? "#f6f7fa" : "#0b0d12");
@@ -851,8 +857,139 @@ function findGroupOf(viewId) {
 }
 
 /* ------------------------------------------------------------
-   侧栏渲染
+   侧栏与移动端导航渲染
    ------------------------------------------------------------ */
+const MOBILE_MORE_GROUPS = new Set(["import", "bridge"]);
+let mobileMoreOpen = false;
+
+function renderMobileSubnav() {
+  const host = $("#mobileSubnav");
+  if (!host) return;
+  const groupObj = NAV.find((item) => item.id === state.group) || null;
+  const visibleViews = groupObj
+    ? groupObj.views.filter((viewId) => {
+        const view = VIEWS[viewId];
+        return Boolean(view && !view.hidden);
+      })
+    : [];
+  if (visibleViews.length <= 1) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+  host.hidden = false;
+  host.innerHTML = visibleViews
+    .map((viewId) => {
+      const view = VIEWS[viewId];
+      const active = state.view === viewId;
+      return (
+        '<button class="mobile-subnav-pill' + (active ? " is-active" : "") + '" type="button" data-view="' +
+        esc(viewId) + '"' + (active ? ' aria-current="page"' : "") + ">" +
+        esc(view.navLabel || view.title) +
+        "</button>"
+      );
+    })
+    .join("");
+  const activePill = $(".mobile-subnav-pill.is-active", host);
+  if (activePill && typeof activePill.scrollIntoView === "function") {
+    try {
+      activePill.scrollIntoView({ block: "nearest", inline: "center", behavior: "auto" });
+    } catch (_) {
+      /* 忽略旧 WebView */
+    }
+  }
+}
+
+function renderMobileMoreSheet() {
+  const sheet = $("#mobileMoreSheet");
+  if (!sheet) return;
+  const groupsHtml = ["import", "bridge"]
+    .map((groupId) => {
+      const groupObj = NAV.find((item) => item.id === groupId);
+      if (!groupObj) return "";
+      const items = groupObj.views
+        .map((viewId) => {
+          const view = VIEWS[viewId];
+          if (!view || view.hidden) return "";
+          const active = state.view === viewId ? " is-active" : "";
+          return (
+            '<button class="mobile-more-item' + active + '" type="button" data-more-view="' + esc(viewId) + '">' +
+            '<span>' + esc(view.navLabel || view.title) + "</span>" +
+            "<small>" + esc(clip(view.hint || view.title, 24)) + "</small>" +
+            "</button>"
+          );
+        })
+        .join("");
+      if (!items) return "";
+      return (
+        '<div class="mobile-more-sec">' +
+        '<div class="mobile-more-sec-title">' + icon(groupObj.icon, "mobile-more-sec-icon") + "<span>" + esc(groupObj.label) + "</span></div>" +
+        '<div class="mobile-more-grid">' + items + "</div>" +
+        "</div>"
+      );
+    })
+    .join("");
+  sheet.innerHTML =
+    '<div class="mobile-more-head">' +
+      '<div><p class="eyebrow">Navigation</p><h3>更多工作区</h3></div>' +
+      '<button class="icon-btn mobile-more-close" type="button" id="mobileMoreClose" aria-label="关闭更多菜单">' +
+        '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>' +
+      "</button>" +
+    "</div>" +
+    '<div class="mobile-more-body">' +
+      groupsHtml +
+      '<div class="mobile-more-sec">' +
+        '<div class="mobile-more-sec-title">' + icon("search", "mobile-more-sec-icon") + "<span>快捷工具</span></div>" +
+        '<div class="mobile-more-actions">' +
+          '<button class="mobile-more-action" type="button" data-more-action="config-search">' + icon("search", "mobile-more-sec-icon") + "<span>搜索全部配置项</span></button>" +
+          '<a class="mobile-more-action" data-people-link href="' + esc(peopleHref()) + '">' + icon("heart", "mobile-more-sec-icon") + "<span>前往「她记得的人」</span></a>" +
+        "</div>" +
+      "</div>" +
+    "</div>";
+}
+
+function setMobileMoreOpen(open) {
+  const sheet = $("#mobileMoreSheet");
+  const scrim = $("#mobileMoreScrim");
+  const btn = $("#mobileMoreBtn");
+  mobileMoreOpen = Boolean(open);
+  if (!sheet || !scrim) return;
+  if (mobileMoreOpen) {
+    renderMobileMoreSheet();
+    scrim.hidden = false;
+    sheet.hidden = false;
+    void sheet.offsetWidth;
+    scrim.classList.add("is-open");
+    sheet.classList.add("is-open");
+    if (btn) btn.setAttribute("aria-expanded", "true");
+  } else {
+    scrim.classList.remove("is-open");
+    sheet.classList.remove("is-open");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+    const hide = () => {
+      if (mobileMoreOpen) return;
+      scrim.hidden = true;
+      sheet.hidden = true;
+    };
+    if (prefersReducedMotion()) {
+      hide();
+    } else {
+      window.setTimeout(hide, 220);
+    }
+  }
+}
+
+function wrapResponsiveTables(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  $$("table.table", root).forEach((tbl) => {
+    if (!tbl.parentElement || tbl.parentElement.classList.contains("table-scroll")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "table-scroll";
+    tbl.parentElement.insertBefore(wrap, tbl);
+    wrap.appendChild(tbl);
+  });
+}
+
 function renderRail() {
   const host = $("#railNav");
   if (!host) return;
@@ -863,6 +1000,13 @@ function renderRail() {
     '<span class="nav-label">她记得的人</span>' +
     '<span class="nav-ext" aria-hidden="true">↗</span>' +
     "</a></div>";
+  const moreActive = mobileMoreOpen || MOBILE_MORE_GROUPS.has(state.group);
+  const moreBtn =
+    '<button class="nav-item mobile-more-btn' + (moreActive ? " is-active" : "") + '" id="mobileMoreBtn" type="button" ' +
+    'aria-haspopup="dialog" aria-expanded="' + (mobileMoreOpen ? "true" : "false") + '" aria-label="更多功能">' +
+    icon("more") +
+    '<span class="nav-label">更多</span>' +
+    "</button>";
   host.innerHTML = peopleEntry + NAV.map((group) => {
     const isOpen = group.id === state.group;
     const groupIcon = icon(group.icon);
@@ -894,7 +1038,9 @@ function renderRail() {
       (hasSubs ? '<div class="nav-subs"><div class="nav-subs-inner">' + subs + "</div></div>" : "") +
       "</div>"
     );
-  }).join("");
+  }).join("") + moreBtn;
+  renderMobileSubnav();
+  if (mobileMoreOpen) renderMobileMoreSheet();
 }
 
 function setRailStatus(kind, text) {
@@ -909,6 +1055,19 @@ function setRailStatus(kind, text) {
    路由
    ------------------------------------------------------------ */
 let renderToken = 0;
+let activeViewCleanups = [];
+
+function registerViewCleanup(fn) {
+  if (typeof fn === "function") activeViewCleanups.push(fn);
+}
+
+function runActiveViewCleanups() {
+  const fns = activeViewCleanups;
+  activeViewCleanups = [];
+  for (const fn of fns) {
+    try { fn(); } catch (_) {}
+  }
+}
 
 async function go(viewId, options) {
   const view = VIEWS[viewId];
@@ -944,18 +1103,21 @@ async function go(viewId, options) {
   const token = renderToken + 1;
   renderToken = token;
   if (!canInPlace) {
+    runActiveViewCleanups();
     host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:13px"></div>';
   }
 
   try {
     const payload = await view.load(opts);
     if (token !== renderToken) return;
+    runActiveViewCleanups();
     host.innerHTML = "";
     const node = document.createElement("div");
     if (canInPlace && node.classList && typeof node.classList.add === "function") {
       node.classList.add("is-inplace-refresh");
     }
     node.innerHTML = view.render(payload, opts);
+    if (typeof wrapResponsiveTables === "function") wrapResponsiveTables(node);
     host.appendChild(node);
     if (typeof view.mount === "function") view.mount(node, payload, opts);
     if (canInPlace) {
@@ -2161,6 +2323,41 @@ defineView("navigate", {
 /* ============================================================
    视图：记忆检视
    ============================================================ */
+const INSPECT_PAGE_SIZE = 60;
+const PROFILE_SCOPE_TYPES = new Set([
+  "profile", "user_profile", "user_habit",
+  "preference", "user_preference",
+  "relationship", "relationship_claim", "relationship_phase_summary",
+]);
+
+function buildInspectParams(filters, offset, limit) {
+  const f = filters || {};
+  const pageLimit = Math.max(1, int(limit) || INSPECT_PAGE_SIZE);
+  const pageOffset = Math.max(0, int(offset));
+  const params = ["limit=" + pageLimit, "offset=" + pageOffset];
+  if (f.scope) params.push("scope=" + encodeURIComponent(f.scope));
+  if (f.visibility) params.push("visibility=" + encodeURIComponent(f.visibility));
+  if (f.lifecycle) params.push("lifecycle=" + encodeURIComponent(f.lifecycle));
+  if (f.memoryType) params.push("memory_type=" + encodeURIComponent(f.memoryType));
+  if (f.q) params.push("q=" + encodeURIComponent(f.q));
+  if (f.ownerBot) params.push("owner_bot=" + encodeURIComponent(f.ownerBot));
+  if (f.target) {
+    if (f.scope === "group") params.push("group_id=" + encodeURIComponent(f.target));
+    else params.push("entity_id=" + encodeURIComponent(f.target));
+  }
+  // 没有指定范围时用显式 scope=all，而不是让后端默认放开全量。
+  if (!f.scope && !f.target) params.push("scope=all");
+  return params.join("&");
+}
+
+function filterInspectMemories(list, filters) {
+  const items = Array.isArray(list) ? list : [];
+  if (filters && filters.scope === "profile") {
+    return items.filter((m) => PROFILE_SCOPE_TYPES.has(compact(m.memory_type)));
+  }
+  return items;
+}
+
 defineView("inspect", {
   title: "记忆检视",
   navLabel: "记忆检视",
@@ -2170,31 +2367,28 @@ defineView("inspect", {
     const opts = options || {};
     if (opts.scope) state.filters.scope = opts.scope;
     if (opts.target) state.filters.target = opts.target;
-    const filters = state.filters;
-    const params = ["limit=120"];
-    if (filters.scope) params.push("scope=" + encodeURIComponent(filters.scope));
-    if (filters.visibility) params.push("visibility=" + encodeURIComponent(filters.visibility));
-    if (filters.lifecycle) params.push("lifecycle=" + encodeURIComponent(filters.lifecycle));
-    if (filters.memoryType) params.push("memory_type=" + encodeURIComponent(filters.memoryType));
-    if (filters.q) params.push("q=" + encodeURIComponent(filters.q));
-    if (filters.ownerBot) params.push("owner_bot=" + encodeURIComponent(filters.ownerBot));
-    if (filters.target) {
-      if (filters.scope === "group") params.push("group_id=" + encodeURIComponent(filters.target));
-      else params.push("entity_id=" + encodeURIComponent(filters.target));
-    }
-    // 没有指定范围时用显式 scope=all，而不是让后端默认放开全量。
-    if (!filters.scope && !filters.target) params.push("scope=all");
-    const botsPayload = await apiTry(() => apiGet("/bots"), { bots: [], persona: "" });
-    const result = await apiGet("/memories?" + params.join("&"));
-    let memories = Array.isArray(result.memories) ? result.memories : [];
-    if (filters.scope === "profile") {
-      memories = memories.filter((m) => [
-        "profile", "user_profile", "user_habit",
-        "preference", "user_preference",
-        "relationship", "relationship_claim", "relationship_phase_summary",
-      ].includes(compact(m.memory_type)));
-    }
-    return { memories, filters, bots: Array.isArray(botsPayload.bots) ? botsPayload.bots : [], persona: botsPayload.persona || "" };
+    const filters = Object.assign({}, state.filters);
+    const [botsPayload, result] = await Promise.all([
+      apiTry(() => apiGet("/bots"), { bots: [], persona: "" }),
+      apiGet("/memories?" + buildInspectParams(filters, 0, INSPECT_PAGE_SIZE)),
+    ]);
+    const rawList = Array.isArray(result.memories) ? result.memories : [];
+    const memories = filterInspectMemories(rawList, filters);
+    const hasMore = typeof result.has_more === "boolean"
+      ? result.has_more
+      : rawList.length >= INSPECT_PAGE_SIZE;
+    const nextOffset =
+      result.next_offset != null && Number.isFinite(Number(result.next_offset))
+        ? Math.max(0, Number(result.next_offset))
+        : rawList.length;
+    return {
+      memories,
+      filters,
+      hasMore,
+      nextOffset,
+      bots: Array.isArray(botsPayload.bots) ? botsPayload.bots : [],
+      persona: botsPayload.persona || "",
+    };
   },
   render(data) {
     const filters = data.filters || {};
@@ -2243,6 +2437,7 @@ defineView("inspect", {
     if (filters.q) activeChips.push("关键词：" + filters.q);
     if (filters.target) activeChips.push("目标：" + filters.target);
     if (filters.ownerBot) activeChips.push("Bot：" + (filters.ownerBot === "__empty__" ? "未标记归属" : filters.ownerBot));
+    const countLabel = (data.hasMore ? "已加载 " : "共 ") + fmtInt(memories.length) + " 条" + (data.hasMore ? "+" : "") + (activeChips.length ? " · " + activeChips.join(" · ") : "");
 
     const rows = memories.length
       ? memories.map((memory, index) => memoryRow(memory, index)).join("")
@@ -2262,18 +2457,49 @@ defineView("inspect", {
           '<div class="pill-row">' + visPills + "</div>" +
           '<div class="pill-row">' + lifePills + "</div>" +
         "</div>" +
-        '<div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">' +
-          '<input id="inspectQuery" type="search" placeholder="按内容或证据过滤" value="' + esc(filters.q || "") + '" style="flex:1;min-width:200px;height:32px;padding:0 12px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2);color:var(--text);font-size:12.5px;outline:none" />' +
+        '<div class="inspect-search-bar">' +
+          '<input id="inspectQuery" class="inspect-query-input" type="search" placeholder="按内容或证据过滤" value="' + esc(filters.q || "") + '" />' +
           '<button class="btn is-sm" type="button" id="applyQueryBtn">应用</button>' +
           '<button class="btn is-sm is-ghost" type="button" id="clearFiltersBtn">清空筛选</button>' +
-          '<span style="margin-left:auto;font-size:11.5px;color:var(--text-3)">' + fmtInt(memories.length) + " 条" + (activeChips.length ? " · " + esc(activeChips.join(" · ")) : "") + "</span>" +
+          '<span id="inspectCount" class="inspect-count">' + esc(countLabel) + "</span>" +
         "</div>" +
       "</section>" +
       '<div class="row-list" id="inspectList">' + rows + "</div>" +
+      '<div id="inspectAutoScroll"></div>' +
       "</div>"
     );
   },
-  mount(node) {
+  mount(node, data) {
+    const initial = data || {};
+    const filters = Object.assign({}, initial.filters || state.filters);
+    const activeChips = [];
+    if (filters.q) activeChips.push("关键词：" + filters.q);
+    if (filters.target) activeChips.push("目标：" + filters.target);
+    if (filters.ownerBot) activeChips.push("Bot：" + (filters.ownerBot === "__empty__" ? "未标记归属" : filters.ownerBot));
+    const chipSuffix = activeChips.length ? " · " + activeChips.join(" · ") : "";
+
+    const listEl = $("#inspectList", node);
+    const countEl = $("#inspectCount", node);
+    const asHost = $("#inspectAutoScroll", node);
+
+    const seenIds = new Set();
+    let loadedCount = 0;
+    for (const item of (Array.isArray(initial.memories) ? initial.memories : [])) {
+      const id = compact(item && item.id);
+      if (id) seenIds.add(id);
+      loadedCount += 1;
+    }
+    let nextOffset = Number.isFinite(Number(initial.nextOffset)) ? Number(initial.nextOffset) : loadedCount;
+    let hasMore = Boolean(initial.hasMore);
+    let loadingMore = false;
+    let loadError = "";
+    let disposed = false;
+
+    const updateCount = () => {
+      if (!countEl) return;
+      countEl.textContent = (hasMore ? "已加载 " : "共 ") + fmtInt(loadedCount) + " 条" + (hasMore ? "+" : "") + chipSuffix;
+    };
+
     $$("[data-filter-key]", node).forEach((button) => {
       button.addEventListener("click", () => {
         const key = button.dataset.filterKey;
@@ -2303,12 +2529,85 @@ defineView("inspect", {
     const clearBtn = $("#clearFiltersBtn", node);
     if (clearBtn) {
       clearBtn.addEventListener("click", () => {
-        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "" };
         go("inspect");
       });
     }
-    $$("[data-memory]", node).forEach((row) => {
-      row.addEventListener("click", () => openMemory(row.dataset.memory));
+    if (listEl) {
+      listEl.addEventListener("click", (event) => {
+        const row = event && event.target && typeof event.target.closest === "function"
+          ? event.target.closest("[data-memory]")
+          : null;
+        if (row && row.dataset && row.dataset.memory) openMemory(row.dataset.memory);
+      });
+    }
+
+    const loadNextPage = async () => {
+      if (disposed || loadingMore || !hasMore) return;
+      const reqOffset = nextOffset;
+      loadingMore = true;
+      loadError = "";
+      try {
+        const result = await apiGet("/memories?" + buildInspectParams(filters, reqOffset, INSPECT_PAGE_SIZE));
+        if (disposed) return;
+        const rawList = Array.isArray(result.memories) ? result.memories : [];
+        const filtered = filterInspectMemories(rawList, filters);
+        const fresh = [];
+        for (const item of filtered) {
+          const id = compact(item && item.id);
+          if (id && seenIds.has(id)) continue;
+          if (id) seenIds.add(id);
+          fresh.push(item);
+        }
+        if (fresh.length && listEl) {
+          const startIndex = loadedCount;
+          const html = fresh.map((memory, idx) => memoryRow(memory, startIndex + idx)).join("");
+          if (typeof listEl.insertAdjacentHTML === "function") {
+            listEl.insertAdjacentHTML("beforeend", html);
+          } else {
+            listEl.innerHTML += html;
+          }
+          loadedCount += fresh.length;
+        }
+        const apiHasMore = typeof result.has_more === "boolean"
+          ? result.has_more
+          : rawList.length >= INSPECT_PAGE_SIZE;
+        nextOffset =
+          result.next_offset != null && Number.isFinite(Number(result.next_offset))
+            ? Math.max(reqOffset + rawList.length, Number(result.next_offset))
+            : reqOffset + rawList.length;
+        hasMore = apiHasMore && rawList.length > 0;
+        updateCount();
+      } catch (err) {
+        if (disposed) return;
+        loadError = err && err.message ? err.message : String(err || "请求失败");
+        toast("加载更多记忆失败：" + loadError, "error");
+        throw err;
+      } finally {
+        loadingMore = false;
+      }
+    };
+
+    let autoCtrl = null;
+    if (asHost && typeof window !== "undefined" && window.MemoryAutoScroll && typeof window.MemoryAutoScroll.mount === "function") {
+      autoCtrl = window.MemoryAutoScroll.mount({
+        host: asHost,
+        scrollRoot: () => $("#content"),
+        itemLabel: "条",
+        getCursor: () => nextOffset,
+        hasMore: () => hasMore,
+        isLoading: () => loadingMore,
+        hasError: () => Boolean(loadError),
+        getErrorMessage: () => loadError,
+        getCount: () => loadedCount,
+        getTotal: () => null,
+        onLoadMore: loadNextPage,
+      });
+    }
+
+    registerViewCleanup(() => {
+      disposed = true;
+      if (autoCtrl && typeof autoCtrl.destroy === "function") autoCtrl.destroy();
     });
   },
 });
@@ -2761,8 +3060,18 @@ function closeLightbox(box) {
 function openLightbox(src, caption) {
   const box = document.createElement("div");
   box.className = "lightbox";
-  box.innerHTML = '<img src="' + esc(src) + '" alt="" /><div class="lightbox-cap">' + esc(caption || "") + "</div>";
-  box.addEventListener("click", () => closeLightbox(box));
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-modal", "true");
+  box.setAttribute("aria-label", caption || "查看图片");
+  box.innerHTML =
+    '<button class="lightbox-close" type="button" aria-label="关闭大图">×</button>' +
+    '<img src="' + esc(src) + '" alt="" />' +
+    '<div class="lightbox-cap">' + esc(caption || "") + "</div>";
+  box.addEventListener("click", (event) => {
+    if (event.target.closest(".lightbox-close") || event.target === box) {
+      closeLightbox(box);
+    }
+  });
   document.body.appendChild(box);
   if (prefersReducedMotion()) {
     box.classList.add("is-open");
@@ -3380,13 +3689,13 @@ function speakerConfirmHtml(result) {
       const role = compact(suggestion && suggestion.role) || (matches[speaker] ? "bot" : "user");
       const entity = compact(suggestion && suggestion.entity_id) || compact(matches[speaker] && (matches[speaker].entity_id || matches[speaker].id)) || "";
       return (
-        '<div class="acl-row" style="grid-template-columns:minmax(0,1fr) 110px minmax(0,1fr)">' +
+        '<div class="acl-row speaker-map-row">' +
         '<div class="acl-node"><b>' + esc(speaker) + "</b></div>" +
-        '<select data-speaker="' + esc(speaker) + '" class="speaker-role" style="height:30px;padding:0 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px">' +
+        '<select data-speaker="' + esc(speaker) + '" class="speaker-role">' +
           '<option value="user"' + (role === "bot" ? "" : " selected") + ">用户</option>" +
           '<option value="bot"' + (role === "bot" ? " selected" : "") + ">Bot</option>" +
         "</select>" +
-        '<input data-speaker-id="' + esc(speaker) + '" class="speaker-entity" type="text" value="' + esc(entity) + '" placeholder="实体 ID（可留空）" style="height:30px;padding:0 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />' +
+        '<input data-speaker-id="' + esc(speaker) + '" class="speaker-entity" type="text" value="' + esc(entity) + '" placeholder="实体 ID（可留空）" />' +
         "</div>"
       );
     })
@@ -4016,12 +4325,12 @@ defineView("migrate", {
     ]
       .map((tool) => {
         const input = tool.input
-          ? '<input id="' + tool.input + '" type="text" placeholder="' + esc(tool.placeholder || "") + '" style="height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />'
+          ? '<input id="' + tool.input + '" class="migrate-inline-input" type="text" placeholder="' + esc(tool.placeholder || "") + '" />'
           : "";
         const audits = tool.audits
-          ? '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-            '<input id="auditLimit" type="number" min="0" max="100" value="0" style="width:92px;height:30px;padding:0 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />' +
-            '<input id="auditBatch" type="text" placeholder="audit_..." style="flex:1;min-width:150px;height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px" />' +
+          ? '<div class="audit-input-row">' +
+            '<input id="auditLimit" class="audit-limit-input" type="number" min="0" max="100" value="0" />' +
+            '<input id="auditBatch" class="audit-batch-input" type="text" placeholder="audit_..." />' +
             "</div>"
           : "";
         return (
@@ -4269,10 +4578,6 @@ defineView("migrate", {
    视图：待修复批次
    ============================================================ */
 const QUARANTINE_PAGE_SIZE = 50;
-let quarantineOffset = 0;
-let queueOffset = 0;
-let processedOffset = 0;
-let quarantineTab = "quarantined";
 
 const BATCH_TAB_META = {
   quarantined: {
@@ -4292,7 +4597,31 @@ const BATCH_TAB_META = {
   },
 };
 
-const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
+function renderBatchRowHtml(item, fixedTab, isRepair) {
+  return (
+    '<div class="row">' +
+    '<div class="row-main">' +
+    '<div class="row-title">' + esc(compact(item.session_id)) + "</div>" +
+    '<div class="row-sub">' + esc(compact(item.last_error) || "（无错误摘要）") + "</div>" +
+    '<div class="row-sub" style="font-family:var(--font-mono)">' + esc(item.id) + "</div>" +
+    '<div class="row-meta">' +
+    badge("事件 " + fmtInt(item.event_count), "group") +
+    badge(compact(item.scope), "fact") +
+    (fixedTab === "processed"
+      ? badge(item.state === "no_memory" ? "无新增记忆" : "已总结", item.state === "no_memory" ? "gold" : "accent")
+      : "") +
+    badge(String(item.updated_at || "").slice(0, 16), "private") +
+    "</div></div>" +
+    (isRepair
+      ? '<div class="tool-actions" style="margin-top:0">' +
+        '<button class="btn is-sm" type="button" data-q-action="retry" data-q-batch="' + esc(item.id) + '">重新排队</button>' +
+        '<button class="btn is-sm is-danger" type="button" data-q-action="discard" data-q-batch="' + esc(item.id) + '">放弃</button>' +
+        "</div>"
+      : "") + "</div>"
+  );
+}
+
+const batchesView = (fixedTab, viewId) => {
   const meta = BATCH_TAB_META[fixedTab];
   const isRepair = fixedTab === "quarantined";
   return {
@@ -4302,7 +4631,10 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
     hint: meta.hint,
     async load() {
       const [batches, recovery] = await Promise.all([
-        apiTry(() => apiGet("/maintenance/summary_batches?state=" + fixedTab + "&limit=" + QUARANTINE_PAGE_SIZE + "&offset=" + getOffset()), { total: 0, legacy_failures: 0, batches: [] }),
+        apiTry(
+          () => apiGet("/maintenance/summary_batches?state=" + fixedTab + "&limit=" + QUARANTINE_PAGE_SIZE + "&offset=0"),
+          { total: 0, legacy_failures: 0, batches: [] }
+        ),
         fixedTab === "pending" ? apiTry(() => apiGet("/maintenance/summary_status"), null) : null,
       ]);
       return { ...batches, recovery: recovery && recovery.status };
@@ -4311,14 +4643,13 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
       const total = int(data.total);
       const legacy = int(data.legacy_failures);
       const batches = Array.isArray(data.batches) ? data.batches : [];
-      const offset = getOffset();
-      const pageTo = offset + batches.length;
 
       const tone = isRepair ? "gold" : fixedTab === "pending" ? "accent" : "private";
       const summary =
-        '<div class="pill-row" style="gap:8px;margin-bottom:12px">' +
-        badge(meta.title + " " + fmtInt(total), tone) +
+        '<div class="pill-row" style="gap:8px;margin-bottom:12px;align-items:center">' +
+        '<span id="batchTotalBadge">' + badge(meta.title + " " + fmtInt(total), tone) + "</span>" +
         (isRepair ? badge("旧版失败记录 " + fmtInt(legacy), "fact") : "") +
+        (batches.length ? '<span class="kpi-foot" id="batchLoadedCount" style="margin-left:auto">已加载 ' + fmtInt(batches.length) + " / " + fmtInt(total) + " 批</span>" : "") +
         "</div>";
 
       const bulk = isRepair
@@ -4342,39 +4673,11 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
             : '<button class="btn is-sm" type="button" data-goto="queue">看排队处理</button>') +
           "</div>";
 
-      const pager =
-        '<div class="pill-row" style="justify-content:space-between;align-items:center;margin-top:12px">' +
-        '<button class="btn is-sm" type="button" id="qPrevBtn"' + (offset <= 0 ? " disabled" : "") + ">上一页</button>" +
-        '<span class="kpi-foot">' + (batches.length ? offset + 1 + "–" + pageTo + " / " + fmtInt(total) : "无记录") + "</span>" +
-        '<button class="btn is-sm" type="button" id="qNextBtn"' + (pageTo >= total ? " disabled" : "") + ">下一页</button>" +
-        "</div>";
-
       const rows = batches.length
-        ? '<div class="row-list">' +
-          batches
-            .map((item) =>
-              '<div class="row">' +
-              '<div class="row-main">' +
-              '<div class="row-title">' + esc(compact(item.session_id)) + "</div>" +
-              '<div class="row-sub">' + esc(compact(item.last_error) || "（无错误摘要）") + "</div>" +
-              '<div class="row-sub" style="font-family:var(--font-mono)">' + esc(item.id) + "</div>" +
-              '<div class="row-meta">' +
-              badge("事件 " + fmtInt(item.event_count), "group") +
-              badge(compact(item.scope), "fact") +
-              (fixedTab === "processed"
-                ? badge(item.state === "no_memory" ? "无新增记忆" : "已总结", item.state === "no_memory" ? "gold" : "accent")
-                : "") +
-              badge(String(item.updated_at || "").slice(0, 16), "private") +
-              "</div></div>" +
-              (isRepair
-                ? '<div class="tool-actions" style="margin-top:0">' +
-                  '<button class="btn is-sm" type="button" data-q-action="retry" data-q-batch="' + esc(item.id) + '">重新排队</button>' +
-                  '<button class="btn is-sm is-danger" type="button" data-q-action="discard" data-q-batch="' + esc(item.id) + '">放弃</button>' +
-                  "</div>"
-                : "") + "</div>"
-            )
-            .join("") +
-          "</div>"
+        ? '<div class="row-list" id="batchRowsList">' +
+          batches.map((item) => renderBatchRowHtml(item, fixedTab, isRepair)).join("") +
+          "</div>" +
+          '<div id="batchAutoScroll"></div>'
         : isRepair
           ? emptyState("没有待修复批次", "被隔离的总结批次会出现在这里，可逐条或整批重新排队 / 放弃。")
           : fixedTab === "pending"
@@ -4391,12 +4694,39 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
             : fixedTab === "pending"
               ? "排队等待整理的批次，只读；具体等待原因见上方整理进度，总结失败的会进入「待修复」"
               : "已完成的总结批次，仅供查阅",
-          summary + bulk + rows + pager
+          summary + bulk + rows
         ) +
         "</div>"
       );
     },
-    mount(node) {
+    mount(node, data) {
+      const initial = data || {};
+      const initialBatches = Array.isArray(initial.batches) ? initial.batches : [];
+      const seenBatchIds = new Set();
+      let loadedCount = 0;
+      for (const item of initialBatches) {
+        const id = compact(item && item.id);
+        if (id) seenBatchIds.add(id);
+        loadedCount += 1;
+      }
+      let total = Math.max(loadedCount, int(initial.total));
+      let nextOffset = initialBatches.length;
+      let hasMore = nextOffset < total && initialBatches.length > 0;
+      let loadingMore = false;
+      let loadError = "";
+      let disposed = false;
+
+      const listEl = $("#batchRowsList", node);
+      const countEl = $("#batchLoadedCount", node);
+      const totalBadgeEl = $("#batchTotalBadge", node);
+      const asHost = $("#batchAutoScroll", node);
+      const tone = isRepair ? "gold" : fixedTab === "pending" ? "accent" : "private";
+
+      const syncCounters = () => {
+        if (totalBadgeEl) totalBadgeEl.innerHTML = badge(meta.title + " " + fmtInt(total), tone);
+        if (countEl) countEl.textContent = "已加载 " + fmtInt(loadedCount) + " / " + fmtInt(total) + " 批";
+      };
+
       const run = async (label, fn, minMs) => {
         await withBusy(label + "…", async () => {
           try {
@@ -4414,12 +4744,12 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
       };
       const bulkRelease = async (mode, label) => {
         const info = await apiTry(() => apiGet("/maintenance/summary_batches?state=quarantined&limit=1&offset=0"), { total: 0 });
-        const total = int(info.total);
+        const totalToRelease = int(info.total);
         let done = 0;
         let guard = 0;
         while (guard < 500) {
           guard += 1;
-          setBusyText(label + " " + done + " / " + total);
+          setBusyText(label + " " + done + " / " + totalToRelease);
           const result = await apiPost("/maintenance/release_summary_batches", { all: true, mode, limit: 10 });
           const payload = result && typeof result === "object"
             ? (result.data && typeof result.data === "object" ? result.data : result)
@@ -4428,8 +4758,8 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
           if (released <= 0) break;
           done += released;
         }
-        setBusyText(label + " " + done + " / " + total + " · 完成");
-        return { data: { released: done, total } };
+        setBusyText(label + " " + done + " / " + totalToRelease + " · 完成");
+        return { data: { released: done, total: totalToRelease } };
       };
       const bind = (id, fn, label, minMs) => {
         const button = $(id, node);
@@ -4449,12 +4779,12 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
           return bulkRelease("discard", "已放弃");
         }, "全部放弃", 800);
       }
-      const prev = $("#qPrevBtn", node);
-      if (prev) prev.addEventListener("click", () => { setOffset(Math.max(0, getOffset() - QUARANTINE_PAGE_SIZE)); go(viewId); });
-      const next = $("#qNextBtn", node);
-      if (next) next.addEventListener("click", () => { setOffset(getOffset() + QUARANTINE_PAGE_SIZE); go(viewId); });
-      $$("[data-q-action]", node).forEach((button) => {
-        button.addEventListener("click", () => {
+      if (listEl && isRepair) {
+        listEl.addEventListener("click", (event) => {
+          const button = event && event.target && typeof event.target.closest === "function"
+            ? event.target.closest("[data-q-action]")
+            : null;
+          if (!button) return;
           const batchId = button.dataset.qBatch;
           if (button.dataset.qAction === "discard") {
             run("放弃批次", async () => {
@@ -4466,14 +4796,79 @@ const batchesView = (fixedTab, viewId, getOffset, setOffset) => {
             run("重新排队", () => apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "retry" }));
           }
         });
+      }
+
+      const loadNextPage = async () => {
+        if (disposed || loadingMore || !hasMore) return;
+        const reqOffset = nextOffset;
+        loadingMore = true;
+        loadError = "";
+        try {
+          const result = await apiGet(
+            "/maintenance/summary_batches?state=" + fixedTab + "&limit=" + QUARANTINE_PAGE_SIZE + "&offset=" + reqOffset
+          );
+          if (disposed) return;
+          const rawList = Array.isArray(result.batches) ? result.batches : [];
+          const fresh = [];
+          for (const item of rawList) {
+            const id = compact(item && item.id);
+            if (id && seenBatchIds.has(id)) continue;
+            if (id) seenBatchIds.add(id);
+            fresh.push(item);
+          }
+          if (fresh.length && listEl) {
+            const html = fresh.map((item) => renderBatchRowHtml(item, fixedTab, isRepair)).join("");
+            if (typeof listEl.insertAdjacentHTML === "function") {
+              listEl.insertAdjacentHTML("beforeend", html);
+            } else {
+              listEl.innerHTML += html;
+            }
+            loadedCount += fresh.length;
+          }
+          if (result.total != null && Number.isFinite(Number(result.total))) {
+            total = Math.max(loadedCount, int(result.total));
+          }
+          nextOffset = reqOffset + rawList.length;
+          hasMore = nextOffset < total && rawList.length > 0;
+          syncCounters();
+        } catch (err) {
+          if (disposed) return;
+          loadError = err && err.message ? err.message : String(err || "请求失败");
+          toast("加载更多批次失败：" + loadError, "error");
+          throw err;
+        } finally {
+          loadingMore = false;
+        }
+      };
+
+      let autoCtrl = null;
+      if (asHost && typeof window !== "undefined" && window.MemoryAutoScroll && typeof window.MemoryAutoScroll.mount === "function") {
+        autoCtrl = window.MemoryAutoScroll.mount({
+          host: asHost,
+          scrollRoot: () => $("#content"),
+          itemLabel: "批",
+          getCursor: () => nextOffset,
+          hasMore: () => hasMore,
+          isLoading: () => loadingMore,
+          hasError: () => Boolean(loadError),
+          getErrorMessage: () => loadError,
+          getCount: () => loadedCount,
+          getTotal: () => total,
+          onLoadMore: loadNextPage,
+        });
+      }
+
+      registerViewCleanup(() => {
+        disposed = true;
+        if (autoCtrl && typeof autoCtrl.destroy === "function") autoCtrl.destroy();
       });
     },
   };
 };
 
-defineView("quarantine", batchesView("quarantined", "quarantine", () => quarantineOffset, (value) => { quarantineOffset = value; }));
-defineView("queue", batchesView("pending", "queue", () => queueOffset, (value) => { queueOffset = value; }));
-defineView("processed", batchesView("processed", "processed", () => processedOffset, (value) => { processedOffset = value; }));
+defineView("quarantine", batchesView("quarantined", "quarantine"));
+defineView("queue", batchesView("pending", "queue"));
+defineView("processed", batchesView("processed", "processed"));
 
 /* ============================================================
    视图：模块配置
@@ -6803,9 +7198,11 @@ function applyPendingPerformanceFocus(rootNode) {
    启动
    ============================================================ */
 function bindShell() {
-  $("#themeToggle").addEventListener("click", () => {
+  const toggleTheme = () => {
     applyTheme(state.theme === "dark" ? "light" : "dark");
-  });
+  };
+  $("#themeToggle").addEventListener("click", toggleTheme);
+  $("#topbarThemeBtn")?.addEventListener("click", toggleTheme);
 
   const drawerNode = $("#drawer");
   if (drawerNode && !drawerNode.classList.contains("is-open")) drawerNode.inert = true;
@@ -6854,9 +7251,41 @@ function bindShell() {
   });
 
   $("#railNav").addEventListener("click", (event) => {
+    if (event.target.closest("#mobileMoreBtn")) {
+      setMobileMoreOpen(!mobileMoreOpen);
+      return;
+    }
     const item = event.target.closest("[data-view]");
     if (!item) return;
+    if (mobileMoreOpen) setMobileMoreOpen(false);
     go(item.dataset.view);
+  });
+
+  $("#mobileSubnav")?.addEventListener("click", (event) => {
+    const pill = event.target.closest("[data-view]");
+    if (!pill) return;
+    go(pill.dataset.view);
+  });
+
+  $("#mobileMoreScrim")?.addEventListener("click", () => setMobileMoreOpen(false));
+  $("#mobileMoreSheet")?.addEventListener("click", (event) => {
+    if (event.target.closest("#mobileMoreClose")) {
+      setMobileMoreOpen(false);
+      return;
+    }
+    const viewBtn = event.target.closest("[data-more-view]");
+    if (viewBtn) {
+      const targetView = viewBtn.dataset.moreView;
+      setMobileMoreOpen(false);
+      go(targetView);
+      return;
+    }
+    const actionBtn = event.target.closest("[data-more-action]");
+    if (actionBtn) {
+      const action = actionBtn.dataset.moreAction;
+      setMobileMoreOpen(false);
+      if (action === "config-search") openConfigSearch();
+    }
   });
 
   document.addEventListener("click", (event) => {
@@ -6888,8 +7317,8 @@ function bindShell() {
       } else if (filter.indexOf("external:") === 0) {
         state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
       } else if (filter.indexOf("tab:") === 0) {
-        quarantineTab = filter.slice(4) === "pending" ? "pending" : "quarantined";
-        quarantineOffset = 0;
+        go(filter.slice(4) === "pending" ? "queue" : "quarantine", options);
+        return;
       }
     }
     go(view, options);
@@ -6941,6 +7370,7 @@ function bindShell() {
       }
     }
     if (event.key === "Escape" && !event.defaultPrevented) {
+      if (mobileMoreOpen) setMobileMoreOpen(false);
       closeDrawer();
       const box = $(".lightbox");
       if (box) closeLightbox(box);
