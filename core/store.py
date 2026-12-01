@@ -10955,6 +10955,7 @@ class MemoryStore(SummaryBatchStore):
         content: str,
         metadata: dict[str, Any] | None = None,
         occurred_at: str = "",
+        summarized_at: str = "",
     ) -> str:
         return await asyncio.to_thread(
             self._guard_operation_sync,
@@ -10967,6 +10968,7 @@ class MemoryStore(SummaryBatchStore):
             content,
             metadata or {},
             occurred_at,
+            summarized_at,
         )
 
     _TIMELINE_DISPLAY_BACKFILL_KEYS = (
@@ -11077,6 +11079,7 @@ class MemoryStore(SummaryBatchStore):
         content: str,
         metadata: dict[str, Any],
         occurred_at: str,
+        summarized_at: str = "",
     ) -> str:
         now = utc_now()
         content = redact_sensitive_text(clean_text(content, 4000))
@@ -11148,7 +11151,7 @@ class MemoryStore(SummaryBatchStore):
                         occurred_at, created_at, summarized_at,
                         retention_class, import_batch_id, source_sequence, bot_id
                     )
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?, '',?,?,?,?)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         row_id,
@@ -11163,6 +11166,7 @@ class MemoryStore(SummaryBatchStore):
                         dedupe_key,
                         occurred_at or now,
                         now,
+                        clean_text(summarized_at, 80),
                         clean_text(metadata.get("retention_class"), 40) or "normal",
                         clean_text(metadata.get("import_batch_id"), 120),
                         max(0, int(metadata.get("source_sequence") or 0)),
