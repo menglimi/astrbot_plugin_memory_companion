@@ -12220,10 +12220,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         except Exception as exc:
             embedding_transcode = {"error": self._describe_exception(exc)}
         try:
+            timeline_metadata_scrub = await self.store.scrub_bloated_timeline_metadata(
+                batch_size=500,
+                max_rows=5000,
+            )
+        except Exception as exc:
+            timeline_metadata_scrub = {"error": self._describe_exception(exc)}
+        try:
             scoped_pruned = await asyncio.to_thread(
                 self.scoped_store.prune_expired_operations,
                 older_than_seconds=14 * 86400.0,
                 limit=5000,
+                vacuum_pages=4096,
+                auto_compact_severe_waste=True,
             )
         except Exception as exc:
             scoped_pruned = {"error": self._describe_exception(exc)}
@@ -12276,6 +12285,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "reinforcement_heat_decay": reinforcement_heat_decay,
             "decay": decay,
             "embedding_transcode": embedding_transcode,
+            "timeline_metadata_scrub": timeline_metadata_scrub,
             "scoped_pruned": scoped_pruned,
             "capture_pruned": capture_pruned,
             "db_optimize": db_optimize,
@@ -12308,6 +12318,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 token_file_bytes = int(self.token_usage_path.stat().st_size)
         except OSError:
             token_file_bytes = 0
+        if (
+            isinstance(primary, dict)
+            and isinstance(scoped, dict)
+            and bool(scoped.get("needs_compaction"))
+        ):
+            recs = list(primary.get("recommendations") or [])
+            wasted_mb = round(int(scoped.get("wasted_bytes", 0) or 0) / (1024 * 1024), 1)
+            waste_pct = round(float(scoped.get("waste_ratio", 0.0) or 0.0) * 100.0, 1)
+            recs.append(
+                f"隔离副库 req041_scoped.db 存在约 {wasted_mb} MiB 空闲/尾部碎片（占比 {waste_pct}%），执行一键瘦身可自动回收。"
+            )
+            primary["recommendations"] = recs
         return {
             "ok": True,
             "configured_vector_precision": precision,
@@ -12327,7 +12349,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         transcode_limit: int = 20000,
         run_full_vacuum: bool = False,
     ) -> dict[str, Any]:
-        """One-click database slimming: precision transcode, orphan cleanup, vacuum, PRAGMA optimize."""
+        """One-click database slimming: metadata scrub, precision transcode, orphan cleanup, primary+scoped vacuum, PRAGMA optimize."""
         lock = getattr(self, "_db_optimize_lock", None)
         if lock is None:
             lock = asyncio.Lock()
@@ -12342,6 +12364,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             configured_precision = self._sync_store_vector_precision()
             precision = normalize_vector_precision(target_precision or configured_precision)
             override_temporary = precision != configured_precision
+            try:
+                timeline_metadata_scrub = await self.store.scrub_bloated_timeline_metadata(
+                    batch_size=500,
+                    max_rows=10000,
+                )
+            except Exception as exc:
+                timeline_metadata_scrub = {"error": self._describe_exception(exc)}
             primary_result = await self.store.optimize_and_shrink(
                 target_precision=precision,
                 transcode_limit=max(0, int(transcode_limit)),
@@ -12357,6 +12386,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "target_precision": precision,
                     "configured_vector_precision": configured_precision,
                     "precision_override_temporary": override_temporary,
+                    "timeline_metadata_scrub": timeline_metadata_scrub,
                     "primary": primary_result,
                     "health": health,
                 }
@@ -12365,7 +12395,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     self.scoped_store.prune_expired_operations,
                     older_than_seconds=14 * 86400.0,
                     limit=20000,
+                    vacuum_pages=4096,
                     run_full_vacuum=bool(run_full_vacuum),
+                    auto_compact_severe_waste=True,
                 )
             except Exception as exc:
                 scoped_prune = {"error": self._describe_exception(exc)}
@@ -12404,16 +12436,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if override_temporary
                 else ""
             )
+            primary_reclaimed = int(primary_result.get("bytes_reclaimed", 0) or 0) if isinstance(primary_result, dict) else 0
+            scoped_reclaimed = int(scoped_prune.get("bytes_reclaimed", 0) or 0) if isinstance(scoped_prune, dict) else 0
             return {
                 "ok": True,
                 "target_precision": precision,
                 "configured_vector_precision": configured_precision,
                 "precision_override_temporary": override_temporary,
                 "notice": notice,
+                "timeline_metadata_scrub": timeline_metadata_scrub,
                 "primary": primary_result,
                 "scoped_prune": scoped_prune,
                 "capture_prune": capture_prune,
                 "token_usage_hours_pruned": token_pruned,
+                "total_bytes_reclaimed": primary_reclaimed + scoped_reclaimed,
                 "health": health,
             }
 

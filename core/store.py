@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .absorb import RELATION_SOURCE_USER
-from .identity import clean_group_display_name, parse_scope_from_session
+from .identity import clean_group_display_name, is_bloated_group_name_dump, parse_scope_from_session, sanitize_group_name
 from .astrbot_compat import logger
 from .memory_tier import (
     apply_tier_to_record,
@@ -515,11 +515,12 @@ def _pack_embedding_vector(values: list[float], *, precision: str = DEFAULT_VECT
     norm_precision = normalize_vector_precision(precision, allow_float64=True)
     fmt_char, _ = _VECTOR_PRECISION_SPEC[norm_precision]
     if norm_precision == "float16":
-        # Cosine similarity is scale-invariant: if finite components exceed float16
-        # dynamic range (~65504), rescale by max abs so we never overflow finite vectors to inf.
+        # Cosine similarity is scale-invariant: rescale finite non-zero vectors whose
+        # dynamic range would overflow float16 (>60000) or underflow into low-precision
+        # float16 subnormals (<1e-2) so float16 conversion preserves recall fidelity.
         if all(math.isfinite(v) for v in floats):
             max_abs = max((abs(v) for v in floats), default=0.0)
-            if max_abs > 60000.0:
+            if max_abs > 60000.0 or (0.0 < max_abs < 1e-2):
                 floats = [v / max_abs for v in floats]
         try:
             return struct.pack(f"<{len(floats)}e", *floats)
@@ -10718,6 +10719,31 @@ class MemoryStore(SummaryBatchStore):
         "reply_chain",
     )
 
+    @staticmethod
+    def _sanitize_timeline_metadata_dict(metadata: Any) -> dict[str, Any]:
+        """Sanitize bloated Group object dumps in timeline metadata without touching ownership fields."""
+        if not isinstance(metadata, dict):
+            return {}
+        cleaned = dict(metadata)
+        for key in ("source_group_name", "group_name"):
+            if key not in cleaned:
+                continue
+            val = cleaned.get(key)
+            if isinstance(val, str):
+                if is_bloated_group_name_dump(val):
+                    fixed = sanitize_group_name(val)
+                    if fixed:
+                        cleaned[key] = fixed
+                    else:
+                        cleaned.pop(key, None)
+            elif val is not None and not isinstance(val, (int, float, bool)):
+                fixed = sanitize_group_name(val)
+                if fixed:
+                    cleaned[key] = fixed
+                else:
+                    cleaned.pop(key, None)
+        return cleaned
+
     def _backfill_timeline_display_metadata_in_tx(
         self,
         row_id: str,
@@ -10727,6 +10753,7 @@ class MemoryStore(SummaryBatchStore):
         """Fill missing display metadata on a deduplicated timeline row without touching capture fields."""
         if not row_id or not isinstance(incoming_metadata, dict):
             return False
+        incoming_clean = self._sanitize_timeline_metadata_dict(incoming_metadata)
         existing_meta = (
             dict(raw_existing_meta)
             if isinstance(raw_existing_meta, dict)
@@ -10736,7 +10763,7 @@ class MemoryStore(SummaryBatchStore):
             existing_meta = {}
         changed = False
         for key in self._TIMELINE_DISPLAY_BACKFILL_KEYS:
-            incoming_val = incoming_metadata.get(key)
+            incoming_val = incoming_clean.get(key)
             if incoming_val in ("", None, [], {}):
                 continue
             if existing_meta.get(key) in ("", None, [], {}):
@@ -10794,7 +10821,7 @@ class MemoryStore(SummaryBatchStore):
     ) -> str:
         now = utc_now()
         content = redact_sensitive_text(clean_text(content, 4000))
-        metadata = redact_sensitive_value(metadata)
+        metadata = redact_sensitive_value(self._sanitize_timeline_metadata_dict(metadata))
         # 归属从 metadata 推导：service 写事件时统一塞了 owner_bot_id，
         # 这里落成独立列，供查询按 bot 过滤（缺省 '' 表示旧数据/公共）。
         owner_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
@@ -10926,7 +10953,11 @@ class MemoryStore(SummaryBatchStore):
                         continue
                     dedupe_key = stable_fingerprint("timeline", event_type, session_id, subject_id, message_id)
                     row_id = clean_text(raw.get("id"), 120) or new_id("tl")
-                    metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+                    metadata = (
+                        self._sanitize_timeline_metadata_dict(raw.get("metadata"))
+                        if isinstance(raw.get("metadata"), dict)
+                        else {}
+                    )
                     owner_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
                     from .message_sources import suppressed
                     if suppressed(self._conn, source_id=row_id, event_type=event_type,
@@ -18754,6 +18785,147 @@ class MemoryStore(SummaryBatchStore):
     async def database_health_snapshot(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._database_health_snapshot_sync)
 
+    async def scrub_bloated_timeline_metadata(
+        self,
+        *,
+        batch_size: int = 500,
+        max_rows: int | None = 10000,
+    ) -> dict[str, Any]:
+        """Safely scrub legacy stringified Group dumps from ``timeline.metadata`` in bounded batches.
+
+        Preserve timeline metadata referenced by capture receipts, active source
+        watches or current role inputs.
+        """
+        return await asyncio.to_thread(
+            self._scrub_bloated_timeline_metadata_sync,
+            batch_size,
+            max_rows,
+        )
+
+    def _scrub_bloated_timeline_metadata_sync(
+        self,
+        batch_size: int = 500,
+        max_rows: int | None = 10000,
+    ) -> dict[str, Any]:
+        safe_batch = max(16, min(2000, int(batch_size or 500)))
+        if max_rows is None:
+            unlimited = True
+            limit_rows = 0
+        else:
+            parsed = int(max_rows)
+            unlimited = parsed < 0
+            limit_rows = max(0, parsed)
+        if self._read_only or (not unlimited and limit_rows == 0):
+            return {
+                "skipped": True,
+                "scanned": 0,
+                "scrubbed": 0,
+                "skipped_watched": 0,
+                "bytes_before": 0,
+                "bytes_after": 0,
+                "bytes_saved": 0,
+            }
+        scanned = 0
+        scrubbed = 0
+        skipped_watched = 0
+        bytes_before = 0
+        bytes_after = 0
+        last_rowid = 0
+        protection_queries = (
+            ("life_message_source_watches", "source_id", "state='active'"),
+            ("role_input_versions", "source_id", "source_kind='timeline' AND state='current'"),
+            ("capture_sources", "timeline_id", "state='current'"),
+        )
+        while unlimited or scanned < limit_rows:
+            take = safe_batch if unlimited else min(safe_batch, limit_rows - scanned)
+            if take <= 0:
+                break
+            with self._read_conn_sync() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT rowid AS _rid, id, metadata
+                    FROM timeline
+                    WHERE rowid > ?
+                      AND (
+                          metadata LIKE '%Group ID:%'
+                          OR metadata LIKE '%Group ID：%'
+                          OR metadata LIKE '%GroupID:%'
+                          OR metadata LIKE '%Group(%'
+                          OR metadata LIKE '%Group (%'
+                          OR metadata LIKE '% Name:%'
+                          OR metadata LIKE '% Name：%'
+                          OR metadata LIKE '%object at 0x%'
+                      )
+                    ORDER BY rowid ASC
+                    LIMIT ?
+                    """,
+                    (last_rowid, take),
+                ).fetchall()
+            if not rows:
+                break
+            last_rowid = int(rows[-1]["_rid"])
+            scanned += len(rows)
+            updates: list[tuple[str, str, str]] = []
+            for row in rows:
+                rid = clean_text(row["id"], 160)
+                if not rid:
+                    continue
+                raw_meta = str(row["metadata"] or "")
+                parsed_meta = json_loads(raw_meta, None)
+                if not isinstance(parsed_meta, dict):
+                    continue
+                cleaned_meta = self._sanitize_timeline_metadata_dict(parsed_meta)
+                if cleaned_meta == parsed_meta:
+                    continue
+                encoded = json_dumps(cleaned_meta)
+                if encoded == raw_meta:
+                    continue
+                updates.append((rid, raw_meta, encoded))
+            if updates:
+                with self._lock, self._transaction_sync():
+                    protected_ids: set[str] = set()
+                    active_queries = tuple(
+                        query for query in protection_queries if self._table_exists_sync(query[0])
+                    )
+                    for chunk in _chunk_sequence([rid for rid, _, _ in updates], SQLITE_IN_CHUNK_SIZE):
+                        placeholders = ",".join("?" for _ in chunk)
+                        for table, column, active_condition in active_queries:
+                            protected_ids.update(
+                                row[0] for row in self._conn.execute(
+                                    f"SELECT {column} FROM {table} WHERE {active_condition} AND {column} IN ({placeholders})",
+                                    chunk,
+                                )
+                            )
+                    for rid, raw_meta, encoded in updates:
+                        if rid in protected_ids:
+                            skipped_watched += 1
+                            continue
+                        try:
+                            cur = self._conn.execute(
+                                "UPDATE timeline SET metadata=? WHERE id=? AND metadata=?",
+                                (encoded, rid, raw_meta),
+                            )
+                        except sqlite3.IntegrityError:
+                            # Revoked timeline row guarded by life_message_source_no_rebind: skip safely.
+                            skipped_watched += 1
+                            continue
+                        if cur.rowcount:
+                            scrubbed += 1
+                            bytes_before += len(raw_meta.encode("utf-8"))
+                            bytes_after += len(encoded.encode("utf-8"))
+            if len(rows) < take:
+                break
+            time.sleep(0)
+        return {
+            "skipped": False,
+            "scanned": scanned,
+            "scrubbed": scrubbed,
+            "skipped_watched": skipped_watched,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "bytes_saved": max(0, bytes_before - bytes_after),
+        }
+
     def _database_health_snapshot_sync(self) -> dict[str, Any]:
         target_precision = normalize_vector_precision(
             getattr(self, "vector_storage_precision", DEFAULT_VECTOR_PRECISION)
@@ -18776,7 +18948,8 @@ class MemoryStore(SummaryBatchStore):
                     COALESCE(SUM(CASE WHEN typeof(vector)='blob' AND dimension>0 AND length(vector)=dimension*2 THEN 1 ELSE 0 END), 0) AS float16_rows,
                     COALESCE(SUM(CASE WHEN typeof(vector)!='blob' THEN 1 ELSE 0 END), 0) AS json_rows,
                     COALESCE(SUM(CASE WHEN typeof(vector)='blob' THEN length(vector) ELSE length(CAST(vector AS BLOB)) END), 0) AS vector_bytes,
-                    COALESCE(SUM(CASE WHEN dimension>0 THEN dimension * ? ELSE 0 END), 0) AS target_vector_bytes
+                    COALESCE(SUM(CASE WHEN dimension>0 THEN dimension * ? ELSE 0 END), 0) AS target_vector_bytes,
+                    COALESCE(SUM(CASE WHEN dimension>0 THEN dimension * 2 ELSE 0 END), 0) AS float16_vector_bytes
                 FROM memory_embeddings
                 """,
                 (target_elem_bytes,),
@@ -18802,12 +18975,26 @@ class MemoryStore(SummaryBatchStore):
             )
         vector_bytes = int(emb_row["vector_bytes"] or 0) if emb_row else 0
         target_vector_bytes = int(emb_row["target_vector_bytes"] or 0) if emb_row else 0
+        float16_vector_bytes = int(emb_row["float16_vector_bytes"] or 0) if emb_row else 0
         estimated_transcode_savings = max(0, vector_bytes - target_vector_bytes)
+        estimated_float16_savings = max(0, vector_bytes - float16_vector_bytes)
+        float64_rows = int(emb_row["float64_rows"] or 0) if emb_row else 0
+        float32_rows = int(emb_row["float32_rows"] or 0) if emb_row else 0
+        json_rows = int(emb_row["json_rows"] or 0) if emb_row else 0
         freelist_bytes = freelist_count * page_size
         recommendations: list[str] = []
-        if emb_row and int(emb_row["float64_rows"] or 0) > 0:
+        if float64_rows > 0:
             recommendations.append(
-                f"检测到 {int(emb_row['float64_rows'])} 条旧版 float64 向量，执行一键瘦身可转为 {target_precision} 并预计节省约 {round(estimated_transcode_savings / (1024 * 1024), 1)} MiB。"
+                f"检测到 {float64_rows} 条旧版 float64 向量，执行一键瘦身可转为 {target_precision} 并预计节省约 {round(estimated_transcode_savings / (1024 * 1024), 1)} MiB。"
+            )
+        if target_precision == "float16" and (float32_rows > 0 or json_rows > 0):
+            mismatched = float32_rows + json_rows
+            recommendations.append(
+                f"检测到 {mismatched} 条非 float16 向量与当前精度配置不一致，执行一键瘦身或等待维护任务可平滑转为 float16，预计节省约 {round(estimated_transcode_savings / (1024 * 1024), 1)} MiB。"
+            )
+        elif target_precision == "float32" and float32_rows > 0 and estimated_float16_savings >= 16 * 1024 * 1024:
+            recommendations.append(
+                f"当前 {float32_rows} 条 float32 向量约占 {round(vector_bytes / (1024 * 1024), 1)} MiB，可在「检索进阶 → 向量存储精度」启用 float16 或执行半精度瘦身，预计节省约 {round(estimated_float16_savings / (1024 * 1024), 1)} MiB 且召回质量几乎无损。"
             )
         if archived_orphan_embeddings > 0:
             recommendations.append(f"检测到 {archived_orphan_embeddings} 条已归档/孤儿记忆向量可安全清理。")
@@ -18828,13 +19015,14 @@ class MemoryStore(SummaryBatchStore):
             "vector_precision": target_precision,
             "embeddings": {
                 "total_rows": int(emb_row["total_rows"] or 0) if emb_row else 0,
-                "float64_rows": int(emb_row["float64_rows"] or 0) if emb_row else 0,
-                "float32_rows": int(emb_row["float32_rows"] or 0) if emb_row else 0,
+                "float64_rows": float64_rows,
+                "float32_rows": float32_rows,
                 "float16_rows": int(emb_row["float16_rows"] or 0) if emb_row else 0,
-                "json_rows": int(emb_row["json_rows"] or 0) if emb_row else 0,
+                "json_rows": json_rows,
                 "archived_orphan_rows": archived_orphan_embeddings,
                 "vector_bytes": vector_bytes,
                 "estimated_transcode_savings_bytes": estimated_transcode_savings,
+                "estimated_float16_savings_bytes": estimated_float16_savings,
             },
             "fts_schema_version": clean_text(fts_meta["value"], 64) if fts_meta else "legacy",
             "fts_uses_rowid": bool(self._fts_uses_rowid),
@@ -18986,7 +19174,20 @@ class MemoryStore(SummaryBatchStore):
                                 pass
             elif auto_vacuum == 2 and vacuum_pages > 0:
                 try:
-                    self._conn.execute(f"PRAGMA incremental_vacuum({max(1, int(vacuum_pages))})")
+                    step = max(1, min(2048, int(vacuum_pages)))
+                    budget = max(int(vacuum_pages), 16384)
+                    reclaimed_pages = 0
+                    while reclaimed_pages < budget:
+                        before_free = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                        if before_free <= 0:
+                            break
+                        take = min(step, budget - reclaimed_pages, before_free)
+                        self._conn.execute(f"PRAGMA incremental_vacuum({take})")
+                        after_free = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                        freed_now = max(0, before_free - after_free)
+                        if freed_now <= 0:
+                            break
+                        reclaimed_pages += freed_now
                     vacuum_mode = "incremental_vacuum"
                 except sqlite3.OperationalError as exc:
                     vacuum_mode = f"incremental_vacuum_skipped:{clean_text(exc, 80)}"
