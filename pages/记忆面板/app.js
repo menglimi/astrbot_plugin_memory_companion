@@ -15,6 +15,8 @@ const THEME_KEY = "memory_companion_theme";
 const NAV_KEY = "memory_companion_nav";
 const MODE_KEY = "memory_companion_mode";
 const PALETTE_KEY = "memory_companion_palette";
+const DENSITY_KEY = "memory_companion_density";
+const CUSTOM_CSS_KEY = "memory_companion_custom_css";
 
 /* ------------------------------------------------------------
    基础工具
@@ -227,6 +229,7 @@ async function apiRequest(path, options) {
 // 其余危险路由 CONFIRM:<route>。只有危险路由才注入，普通写入不受影响。
 const CONFIRMATION_ROUTES = new Set([
   "/memory/delete",
+  "/memories/batch",
   "/core-memory/delete",
   "/person/erase",
   "/person/weight",
@@ -493,10 +496,16 @@ const state = {
   group: "overview",
   theme: document.documentElement.dataset.theme || "dark",
   mode: document.documentElement.dataset.initialMode === "cinema" ? "cinema" : "standard",
+  density: document.documentElement.dataset.density === "compact" ? "compact" : "comfortable",
+  customCss: "",
   ready: false,
   stats: null,
   buckets: [],
   filters: { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", ownerBot: "" },
+  inspectSelected: new Set(),
+  inspectLastIndex: -1,
+  inspectItems: [],
+  promptGroupFilter: "",
   selected: null,
   configSchema: null,
   configModule: "appearance",
@@ -692,10 +701,119 @@ function showInlineConfirmation(title, message, confirmLabel) {
 /* appearance.theme 过去是纯死配置：后端把 14 个中国传统色名映射成 key 传给前端，
    前端谁都没读，配了也不变色。这里把 key 打到 <html> 上，由 app.css 的
    [data-palette="…"] 规则接管。index.html 在跳转前也会打一次，避免首帧闪色。 */
-const PALETTE_KEYS = new Set([
-  "huangbaiyou", "tianpiao", "haitianxia", "yingying", "oubi", "qingming",
-  "zipu", "shanlan", "qielan", "tuihong", "congqing", "yuebai", "mocan", "gupiao",
-]);
+const PALETTE_ENTRIES = [
+  { name: "月白", key: "yuebai" },
+  { name: "天缥", key: "tianpiao" },
+  { name: "青冥", key: "qingming" },
+  { name: "窃蓝", key: "qielan" },
+  { name: "欧碧", key: "oubi" },
+  { name: "葱倩", key: "congqing" },
+  { name: "山岚", key: "shanlan" },
+  { name: "海天霞", key: "haitianxia" },
+  { name: "盈盈", key: "yingying" },
+  { name: "退红", key: "tuihong" },
+  { name: "紫蒲", key: "zipu" },
+  { name: "黄白游", key: "huangbaiyou" },
+  { name: "骨缥", key: "gupiao" },
+  { name: "墨黪", key: "mocan" },
+];
+const PALETTE_KEYS = new Set(PALETTE_ENTRIES.map((item) => item.key));
+const PALETTE_NAME_TO_KEY = Object.fromEntries(PALETTE_ENTRIES.map((item) => [item.name, item.key]));
+const PALETTE_KEY_TO_NAME = Object.fromEntries(PALETTE_ENTRIES.map((item) => [item.key, item.name]));
+
+function sanitizeCustomCss(raw) {
+  if (typeof raw !== "string") return "";
+  let cleaned = raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .slice(0, 16384);
+  for (;;) {
+    const next = cleaned
+      .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "")
+      .replace(/\\([0-9a-fA-F]{1,6})[\t \r\n\f]?/g, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return cp > 0x1f && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/\\([^\n\r\f0-9a-fA-F])/g, "$1")
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "")
+      .replace(/@\s*import\b[^;\n]*;?/gi, "")
+      .replace(/@\s*charset\b[^;\n]*;?/gi, "")
+      .replace(/javascript\s*:/gi, "")
+      .replace(/vbscript\s*:/gi, "")
+      .replace(/data\s*:\s*(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)/gi, "")
+      .replace(/expression\s*\(/gi, "")
+      .replace(/behavior\s*:/gi, "")
+      .replace(/-moz-binding\s*:/gi, "")
+      .replace(/<\/\s*style/gi, "")
+      .replace(/<\s*script/gi, "")
+      .replace(/<\s*iframe/gi, "");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  return cleaned.trim().slice(0, 16384);
+}
+
+function applyDensity(density, options = {}) {
+  const next = compact(density).toLowerCase() === "compact" ? "compact" : "comfortable";
+  state.density = next;
+  document.documentElement.dataset.density = next;
+  try { window.localStorage.setItem(DENSITY_KEY, next); } catch (error) { /* 忽略存储禁用 */ }
+  window.dispatchEvent(new CustomEvent("mc:density", { detail: next }));
+  if (options.persist === true) {
+    return apiPost("/ui-preferences/save", { density: next });
+  }
+  return next;
+}
+
+function applyCustomCss(rawCss, options = {}) {
+  const safeCss = sanitizeCustomCss(rawCss);
+  state.customCss = safeCss;
+  let styleEl = document.getElementById("mcCustomUserCss");
+  if (!safeCss) {
+    if (styleEl) styleEl.textContent = "";
+  } else {
+    if (!styleEl && document.head) {
+      styleEl = document.createElement("style");
+      styleEl.id = "mcCustomUserCss";
+      document.head.appendChild(styleEl);
+    }
+    if (styleEl) styleEl.textContent = safeCss;
+  }
+  try {
+    if (safeCss) window.localStorage.setItem(CUSTOM_CSS_KEY, safeCss);
+    else window.localStorage.removeItem(CUSTOM_CSS_KEY);
+  } catch (error) { /* 忽略存储禁用 */ }
+  if (options.persist === true) {
+    return apiPost("/ui-preferences/save", { custom_css: safeCss });
+  }
+  return safeCss;
+}
+
+function downloadTextFile(filename, content, mime) {
+  const text = String(content ?? "");
+  try {
+    if (typeof Blob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename || "export.txt";
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      return true;
+    }
+  } catch (error) { /* 回退剪贴板 */ }
+  try {
+    if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text);
+      return false;
+    }
+  } catch (error) { /* 忽略 */ }
+  return false;
+}
 
 function applyPalette(key) {
   const value = compact(key).toLowerCase();
@@ -854,7 +972,7 @@ const NAV = [
     id: "settings",
     label: "设置",
     icon: "sliders",
-    views: ["config", "performance", "acl"],
+    views: ["config", "prompts", "performance", "acl"],
   },
 ];
 
@@ -1084,9 +1202,18 @@ function runActiveViewCleanups() {
   }
 }
 
+function removeFloatingBatchBar() {
+  if (typeof document === "undefined" || !document.body) return;
+  const existing = document.body.querySelector(":scope > #inspectBatchBar") || document.getElementById("inspectBatchBar");
+  if (existing && existing.parentNode === document.body) {
+    document.body.removeChild(existing);
+  }
+}
+
 async function go(viewId, options) {
   const view = VIEWS[viewId];
   if (!view || view.hidden) return;
+  if (viewId !== "inspect" && typeof removeFloatingBatchBar === "function") removeFloatingBatchBar();
   const opts = options || {};
   const host = $("#content");
   const prevView = VIEWS[state.view];
@@ -1138,7 +1265,10 @@ async function go(viewId, options) {
     node.innerHTML = view.render(payload, opts);
     if (typeof wrapResponsiveTables === "function") wrapResponsiveTables(node);
     host.appendChild(node);
-    if (typeof view.mount === "function") view.mount(node, payload, opts);
+    if (typeof view.mount === "function") {
+      const cleanup = view.mount(node, payload, opts);
+      registerViewCleanup(cleanup);
+    }
     if (canInPlace) {
       host.scrollTop = prevScrollTop;
       if (prevWinScrollY && typeof window !== "undefined" && typeof window.scrollTo === "function") {
@@ -1471,6 +1601,51 @@ function memoryDetailHtml(memory) {
   ].join("");
 
   const remStrip = buildDrawerRemediationHtml(memory);
+  const sourceEventCount = int(memory.source_event_count);
+  const resummarizeEligible =
+    typeof memory.resummarize_eligible === "boolean"
+      ? memory.resummarize_eligible
+      : sourceEventCount >= 2;
+  const rawResummarizeHistory =
+    memory.metadata && Array.isArray(memory.metadata.resummarize_history)
+      ? memory.metadata.resummarize_history
+      : [];
+  const resummarizeHistoryCount = Math.max(
+    int(memory.resummarize_history_count),
+    rawResummarizeHistory.length
+  );
+  const canRevertResummarize =
+    Boolean(memory.can_revert_resummarize) || resummarizeHistoryCount > 0;
+
+  const resummarizeCard =
+    resummarizeEligible || canRevertResummarize
+      ? '<div class="resummarize-card" id="memoryResummarizeCard" data-source-count="' +
+        String(sourceEventCount) +
+        '">' +
+        '<div class="resummarize-head">' +
+          '<div class="resummarize-title">' +
+            '<b>用原文重新总结</b>' +
+            (sourceEventCount >= 2
+              ? badge("基于 " + sourceEventCount + " 条原文", "accent")
+              : "") +
+            (canRevertResummarize
+              ? badge("可撤销 · " + resummarizeHistoryCount + " 版", "gold")
+              : "") +
+          "</div>" +
+          '<p class="resummarize-desc">用当前配置的总结模型与提示词重跑原始聊天记录，严格保留归属、时间、可见性与手动权重，并保存可回滚快照。</p>' +
+        "</div>" +
+        '<div class="resummarize-actions">' +
+          (resummarizeEligible
+            ? '<button class="btn is-sm is-primary" type="button" id="resummarizeApplyBtn">用原文重新总结</button>' +
+              '<button class="btn is-sm" type="button" id="resummarizePreviewBtn">预览对比</button>'
+            : "") +
+          (canRevertResummarize
+            ? '<button class="btn is-sm" type="button" id="resummarizeRevertBtn">撤销重总结</button>'
+            : "") +
+        "</div>" +
+        '<div class="resummarize-slot" id="resummarizeSlot" aria-live="polite"></div>' +
+        "</div>"
+      : "";
 
   const actions =
     remStrip +
@@ -1483,6 +1658,7 @@ function memoryDetailHtml(memory) {
       '<div id="memoryMiniAtlasWrap" class="section-note">正在读取关联星图预览…</div>' +
     "</div></div>" +
     '<div class="drawer-section"><h4>操作</h4>' +
+    resummarizeCard +
     '<div class="card is-tight" style="background:var(--surface-2)">' +
     '<div class="config-form">' +
     '<button class="btn is-sm assembly-open-btn" type="button" id="openAssemblyViewerBtn">打开三维结构</button>' +
@@ -1502,6 +1678,43 @@ function memoryDetailHtml(memory) {
     "</div></div></div></div>";
 
   return rows + actions;
+}
+
+function renderResummarizePreviewHtml(result) {
+  const beforeText = compact(result && result.before && result.before.content, "（空）");
+  const afterText = compact(result && result.after && result.after.content, "（空）");
+  const afterFacts =
+    result && result.after && Array.isArray(result.after.key_facts)
+      ? result.after.key_facts.filter((item) => compact(item))
+      : [];
+  const providerId = compact(result && (result.provider_id || (result.after && result.after.summary_provider_id)));
+  const count = int(result && result.source_event_count);
+  return (
+    '<div class="resummarize-preview" id="resummarizePreviewBox">' +
+      '<div class="resummarize-preview-head">' +
+        '<span>重总结预览（基于 ' + String(count) + " 条原文" + (providerId ? " · " + esc(providerId) : "") + "）</span>" +
+      "</div>" +
+      '<div class="resummarize-diff">' +
+        '<div class="resummarize-diff-col">' +
+          '<div class="resummarize-diff-label">原内容</div>' +
+          '<div class="resummarize-diff-body">' + esc(beforeText) + "</div>" +
+        "</div>" +
+        '<div class="resummarize-diff-col is-after">' +
+          '<div class="resummarize-diff-label">新总结预览</div>' +
+          '<div class="resummarize-diff-body">' + esc(afterText) + "</div>" +
+          (afterFacts.length
+            ? '<ul class="resummarize-fact-list">' +
+              afterFacts.slice(0, 6).map((fact) => "<li>" + esc(fact) + "</li>").join("") +
+              "</ul>"
+            : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="resummarize-preview-actions">' +
+        '<button class="btn is-sm" type="button" id="resummarizeCancelPreviewBtn">取消</button>' +
+        '<button class="btn is-sm is-primary" type="button" id="resummarizeConfirmApplyBtn">确认应用重总结</button>' +
+      "</div>" +
+    "</div>"
+  );
 }
 
 function buildDrawerRemediationHtml(memory) {
@@ -1614,7 +1827,7 @@ function buildDrawerRemediationHtml(memory) {
 
 let currentDrawerMemory = null;
 
-function bindMemoryActions(memoryId) {
+function bindMemoryActions(memoryId, initialBannerHtml) {
   const memory = currentDrawerMemory && compact(currentDrawerMemory.id) === compact(memoryId) ? currentDrawerMemory : null;
   const vecBtn = $("#locateInAtlasVectorBtn");
   if (vecBtn) {
@@ -1753,6 +1966,121 @@ function bindMemoryActions(memoryId) {
         auto_run: true,
       });
     });
+  }
+
+  const resummarizeCard = $("#memoryResummarizeCard");
+  if (resummarizeCard) {
+    let resummarizeBusy = false;
+    const slot = $("#resummarizeSlot");
+    const sourceCount = int(resummarizeCard.dataset ? resummarizeCard.dataset.sourceCount : 0);
+    const setCardBusy = (busy, message) => {
+      resummarizeBusy = busy;
+      ["#resummarizeApplyBtn", "#resummarizePreviewBtn", "#resummarizeRevertBtn", "#resummarizeConfirmApplyBtn", "#resummarizeInlineRevertBtn"].forEach((sel) => {
+        const btn = $(sel);
+        if (btn) btn.disabled = busy;
+      });
+      if (busy && slot) {
+        slot.innerHTML =
+          '<div class="resummarize-loading">' +
+            '<span class="resummarize-spinner" aria-hidden="true"></span>' +
+            "<span>" + esc(message || "正在处理…") + "</span>" +
+          "</div>";
+      }
+    };
+
+    const runResummarize = async (action) => {
+      if (resummarizeBusy) return;
+      if (action === "revert") {
+        const confirmed = await showInlineConfirmation(
+          "撤销重新总结",
+          "将把这条记忆的正文、摘要、关键事实与标签逐字节恢复到本次重总结之前的版本。确定撤销？",
+          "确认撤销"
+        );
+        if (!confirmed) return;
+      }
+      const loadingLabel =
+        action === "preview"
+          ? "正在基于 " + (sourceCount || 2) + " 条原文生成重总结预览…"
+          : action === "revert"
+            ? "正在撤销重总结并恢复原版本…"
+            : "正在基于 " + (sourceCount || 2) + " 条原文重新总结…";
+      setCardBusy(true, loadingLabel);
+      try {
+        const res = await apiPost("/memory/resummarize", { id: memoryId, action });
+        if (action === "preview") {
+          setCardBusy(false);
+          if (slot) {
+            slot.innerHTML = renderResummarizePreviewHtml(res);
+            const cancelBtn = $("#resummarizeCancelPreviewBtn");
+            if (cancelBtn) {
+              cancelBtn.addEventListener("click", () => {
+                slot.innerHTML = "";
+              });
+            }
+            const confirmBtn = $("#resummarizeConfirmApplyBtn");
+            if (confirmBtn) {
+              confirmBtn.addEventListener("click", () => runResummarize("apply"));
+            }
+          }
+          toast("已生成原文重总结预览", "ok");
+          return;
+        }
+
+        invalidatePool();
+        const updatedMemory = res && res.memory && typeof res.memory === "object" ? res.memory : null;
+        if (action === "apply") {
+          const appliedCount = int((res && res.source_event_count) || sourceCount);
+          toast("已基于 " + appliedCount + " 条原文完成重新总结", "ok");
+          const bannerHtml =
+            '<div class="resummarize-banner is-ok">' +
+              '<span>已基于 ' + String(appliedCount) + " 条原文完成重新总结，并已保存回滚快照。</span>" +
+              '<button class="btn is-sm" type="button" id="resummarizeInlineRevertBtn">撤销重总结</button>' +
+            "</div>";
+          if (updatedMemory) {
+            openDrawer(clip(memoryTitle(updatedMemory), 42), "记忆详情", memoryDetailHtml(updatedMemory));
+            bindMemoryActions(memoryId, bannerHtml);
+          } else {
+            setCardBusy(false);
+            if (slot) slot.innerHTML = bannerHtml;
+          }
+        } else {
+          toast("已撤销重总结，记忆已恢复至原版本", "ok");
+          const bannerHtml =
+            '<div class="resummarize-banner is-ok">' +
+              "<span>已撤销重总结，内容与摘要已逐字节恢复。</span>" +
+            "</div>";
+          if (updatedMemory) {
+            openDrawer(clip(memoryTitle(updatedMemory), 42), "记忆详情", memoryDetailHtml(updatedMemory));
+            bindMemoryActions(memoryId, bannerHtml);
+          } else {
+            setCardBusy(false);
+            if (slot) slot.innerHTML = bannerHtml;
+          }
+        }
+        if (typeof refresh === "function") refresh();
+      } catch (error) {
+        setCardBusy(false);
+        const msg = (error && error.message) || "操作失败";
+        if (slot) {
+          slot.innerHTML = '<div class="resummarize-banner is-error"><span>' + esc(msg) + "</span></div>";
+        }
+        toast(msg, "error");
+      }
+    };
+
+    if (initialBannerHtml && slot) {
+      slot.innerHTML = initialBannerHtml;
+      const inlineRevertBtn = $("#resummarizeInlineRevertBtn");
+      if (inlineRevertBtn) {
+        inlineRevertBtn.addEventListener("click", () => runResummarize("revert"));
+      }
+    }
+    const applyBtn = $("#resummarizeApplyBtn");
+    if (applyBtn) applyBtn.addEventListener("click", () => runResummarize("apply"));
+    const previewBtn = $("#resummarizePreviewBtn");
+    if (previewBtn) previewBtn.addEventListener("click", () => runResummarize("preview"));
+    const revertBtn = $("#resummarizeRevertBtn");
+    if (revertBtn) revertBtn.addEventListener("click", () => runResummarize("revert"));
   }
 
   const saveBtn = $("#saveMemoryBtn");
@@ -2161,11 +2489,14 @@ defineView("overview", {
       ["inspect", "记忆检视", "逐条查看并修正记忆参数", "db"],
       ["microscope", "记忆显微镜", "模拟一次真实召回", "scope"],
       ["botlife", "Bot 日程与相册", "Bot 自身的生活记录", "camera"],
+      ["migrate", "自动备份与维护", "版本快照、每日滚动备份与数据库体检", "shield", "backupManagerCard"],
       ["config", "模块配置", "按模块调整检索与注入策略", "sliders"],
     ]
       .map(
         (item) =>
-          '<button class="row" type="button" data-goto="' + item[0] + '">' +
+          '<button class="row" type="button" data-goto="' + item[0] + '"' +
+          (item[4] ? ' data-focus-target="' + esc(item[4]) + '"' : "") +
+          ">" +
           icon(item[3], "scope-icon") +
           '<div class="row-main"><div class="row-title">' + esc(item[1]) + "</div>" +
           '<div class="row-sub">' + esc(item[2]) + "</div></div>" +
@@ -2355,7 +2686,7 @@ defineView("overview", {
       '<div class="grid" style="gap:16px">' +
       '<div class="kpi-row">' + kpis + "</div>" +
       '<div class="grid split-2">' +
-        card("功能入口", "六个常用工作区", '<div class="row-list">' + entries + "</div>") +
+        card("功能入口", "七个常用工作区", '<div class="row-list">' + entries + "</div>") +
         '<div style="display:grid;gap:16px">' +
           card("最近活跃范围", (data.buckets || []).length + " 个窗口", '<div class="row-list">' + (recent || emptyState("暂无范围", "还没有可展示的记忆窗口。")) + "</div>") +
           card(
@@ -2640,6 +2971,19 @@ function filterInspectMemories(list, filters) {
   return items;
 }
 
+function inspectSelectableRow(memory, index) {
+  const mid = compact(memory.id);
+  const checked = state.inspectSelected.has(mid);
+  return (
+    '<div class="inspect-row-wrap' + (checked ? " is-selected" : "") + '" data-row-wrap="' + esc(mid) + '">' +
+      '<label class="inspect-check-label" title="勾选以进行批量操作">' +
+        '<input type="checkbox" class="inspect-check" data-select-memory="' + esc(mid) + '" data-select-index="' + index + '"' + (checked ? " checked" : "") + ' aria-label="勾选此条记忆" />' +
+      "</label>" +
+      memoryRow(memory, index) +
+    "</div>"
+  );
+}
+
 defineView("inspect", {
   title: "记忆检视",
   navLabel: "记忆检视",
@@ -2656,6 +3000,11 @@ defineView("inspect", {
     ]);
     const rawList = Array.isArray(result.memories) ? result.memories : [];
     const memories = filterInspectMemories(rawList, filters);
+    const visibleIds = new Set(memories.map((m) => compact(m.id)));
+    for (const id of state.inspectSelected) {
+      if (!visibleIds.has(id)) state.inspectSelected.delete(id);
+    }
+    state.inspectLastIndex = -1;
     const hasMore = typeof result.has_more === "boolean"
       ? result.has_more
       : rawList.length >= INSPECT_PAGE_SIZE;
@@ -2721,9 +3070,61 @@ defineView("inspect", {
     if (filters.ownerBot) activeChips.push("Bot：" + (filters.ownerBot === "__empty__" ? "未标记归属" : filters.ownerBot));
     const countLabel = (data.hasMore ? "已加载 " : "共 ") + fmtInt(memories.length) + " 条" + (data.hasMore ? "+" : "") + (activeChips.length ? " · " + activeChips.join(" · ") : "");
 
+    const selectedCount = state.inspectSelected.size;
+    const allSelected = memories.length > 0 && selectedCount === memories.length;
     const rows = memories.length
-      ? memories.map((memory, index) => memoryRow(memory, index)).join("")
+      ? memories
+          .map(inspectSelectableRow)
+          .join("")
       : emptyState("没有匹配的记忆", "试着放宽筛选条件，或清空关键词后重新加载。");
+
+    const bulkStrip = memories.length
+      ? '<div class="inspect-bulk-strip" id="inspectBulkStrip">' +
+          '<label class="inspect-select-all">' +
+            '<input type="checkbox" class="inspect-check" id="inspectSelectAll"' + (allSelected ? " checked" : "") + ' />' +
+            "<span>全选当前页</span>" +
+          "</label>" +
+          '<span class="inspect-bulk-stat" id="inspectBulkStat">已选 <b>' + fmtInt(selectedCount) + "</b> / " + fmtInt(memories.length) + " 条</span>" +
+          '<button class="btn is-sm is-ghost" type="button" id="inspectClearSelectBtn"' + (selectedCount ? "" : " hidden") + ">清空勾选</button>" +
+          '<span class="inspect-bulk-tip">勾选记忆可在底部批量归档、调重要度、导出或删除（支持 Shift 连选）</span>' +
+        "</div>"
+      : "";
+
+    const batchBar =
+      '<div class="batch-bar' + (selectedCount ? " is-open" : "") + '" id="inspectBatchBar" role="region" aria-label="记忆批量操作工具栏">' +
+        '<div class="batch-bar-main">' +
+          '<span class="batch-bar-summary">已选 <b id="batchSelectedCount">' + fmtInt(selectedCount) + "</b> 条</span>" +
+          '<button class="btn is-sm is-ghost" type="button" data-batch-action="clear">取消</button>' +
+          '<div class="batch-bar-actions">' +
+            '<button class="btn is-sm" type="button" data-batch-action="archive">批量归档</button>' +
+            '<button class="btn is-sm" type="button" data-batch-action="toggle-tune">调整重要度 / 层级</button>' +
+            '<button class="btn is-sm" type="button" data-batch-action="export-json">导出 JSON</button>' +
+            '<button class="btn is-sm" type="button" data-batch-action="export-md">导出 Markdown</button>' +
+            '<button class="btn is-sm is-danger" type="button" data-batch-action="delete">批量删除</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="batch-tune-panel" id="batchTunePanel" hidden>' +
+          '<div class="batch-tune-group">' +
+            '<span class="batch-tune-label">重要度：</span>' +
+            '<button class="pill" type="button" data-batch-imp-preset="0.95">0.95 核心</button>' +
+            '<button class="pill" type="button" data-batch-imp-preset="0.80">0.80 重要</button>' +
+            '<button class="pill" type="button" data-batch-imp-preset="0.55">0.55 常规</button>' +
+            '<button class="pill" type="button" data-batch-imp-preset="0.25">0.25 次要</button>' +
+            '<input id="batchImpInput" class="batch-tune-input" type="number" min="0" max="1" step="0.05" placeholder="不修改" aria-label="目标重要度（0到1）" />' +
+          "</div>" +
+          '<div class="batch-tune-group">' +
+            '<span class="batch-tune-label">生命周期层级：</span>' +
+            '<select id="batchLifecycleSelect" class="batch-tune-select" aria-label="目标生命周期">' +
+              '<option value="">保持不变</option>' +
+              '<option value="stable_memory">稳定记忆（stable_memory）</option>' +
+              '<option value="active">活跃（active）</option>' +
+              '<option value="recent">近期（recent）</option>' +
+              '<option value="archived">已归档（archived）</option>' +
+            "</select>" +
+          "</div>" +
+          '<button class="btn is-sm is-primary" type="button" data-batch-action="apply-tune">应用批量调整</button>' +
+        "</div>" +
+      "</div>";
 
     return (
       '<div class="grid" style="gap:14px">' +
@@ -2746,7 +3147,9 @@ defineView("inspect", {
           '<span id="inspectCount" class="inspect-count">' + esc(countLabel) + "</span>" +
         "</div>" +
       "</section>" +
-      '<div class="row-list" id="inspectList">' + rows + "</div>" +
+      bulkStrip +
+      '<div class="row-list' + (selectedCount ? " inspect-list-has-bar" : "") + '" id="inspectList">' + rows + "</div>" +
+      batchBar +
       '<div id="inspectAutoScroll"></div>' +
       "</div>"
     );
@@ -2780,6 +3183,48 @@ defineView("inspect", {
     const updateCount = () => {
       if (!countEl) return;
       countEl.textContent = (hasMore ? "已加载 " : "共 ") + fmtInt(loadedCount) + " 条" + (hasMore ? "+" : "") + chipSuffix;
+    };
+
+    const memories = (data && data.memories) || [];
+    const visibleIds = memories.map((m) => compact(m.id)).filter(Boolean);
+
+    // 将底部浮动批量操作栏挂载到 document.body，彻底规避任何祖先 transform 形成 containing block 导致 fixed 失效
+    removeFloatingBatchBar();
+    const batchBarEl = $("#inspectBatchBar", node);
+    if (batchBarEl && typeof document !== "undefined" && document.body && typeof document.body.appendChild === "function") {
+      document.body.appendChild(batchBarEl);
+    }
+    const barScope = batchBarEl || node;
+
+    const syncBatchUi = () => {
+      const count = state.inspectSelected.size;
+      const total = visibleIds.length;
+      const selectAll = $("#inspectSelectAll", node);
+      if (selectAll) {
+        selectAll.checked = total > 0 && count === total;
+        selectAll.indeterminate = count > 0 && count < total;
+      }
+      const stat = $("#inspectBulkStat", node);
+      if (stat) stat.innerHTML = "已选 <b>" + fmtInt(count) + "</b> / " + fmtInt(total) + " 条";
+      const clearSelectBtn = $("#inspectClearSelectBtn", node);
+      if (clearSelectBtn) clearSelectBtn.hidden = count === 0;
+      const bar = batchBarEl || $("#inspectBatchBar", node);
+      const countNode = $("#batchSelectedCount", barScope);
+      if (countNode) countNode.textContent = fmtInt(count);
+      if (bar) bar.classList.toggle("is-open", count > 0);
+      const listEl = $("#inspectList", node);
+      if (listEl) listEl.classList.toggle("inspect-list-has-bar", count > 0);
+      if (count === 0) {
+        const tune = $("#batchTunePanel", barScope);
+        if (tune) tune.hidden = true;
+      }
+      $$("[data-select-memory]", node).forEach((box) => {
+        const mid = compact(box.dataset.selectMemory);
+        const on = state.inspectSelected.has(mid);
+        if (box.checked !== on) box.checked = on;
+        const wrap = box.closest("[data-row-wrap]");
+        if (wrap) wrap.classList.toggle("is-selected", on);
+      });
     };
 
     $$("[data-filter-key]", node).forEach((button) => {
@@ -2843,13 +3288,15 @@ defineView("inspect", {
         }
         if (fresh.length && listEl) {
           const startIndex = loadedCount;
-          const html = fresh.map((memory, idx) => memoryRow(memory, startIndex + idx)).join("");
+          const html = fresh.map((memory, idx) => inspectSelectableRow(memory, startIndex + idx)).join("");
           if (typeof listEl.insertAdjacentHTML === "function") {
             listEl.insertAdjacentHTML("beforeend", html);
           } else {
             listEl.innerHTML += html;
           }
           loadedCount += fresh.length;
+          visibleIds.push(...fresh.map((item) => compact(item.id)).filter(Boolean));
+          syncBatchUi();
         }
         const apiHasMore = typeof result.has_more === "boolean"
           ? result.has_more
@@ -2891,6 +3338,439 @@ defineView("inspect", {
       disposed = true;
       if (autoCtrl && typeof autoCtrl.destroy === "function") autoCtrl.destroy();
     });
+
+    const selectAllBox = $("#inspectSelectAll", node);
+    if (selectAllBox) {
+      selectAllBox.addEventListener("change", () => {
+        if (selectAllBox.checked) {
+          visibleIds.forEach((id) => state.inspectSelected.add(id));
+        } else {
+          state.inspectSelected.clear();
+        }
+        state.inspectLastIndex = -1;
+        syncBatchUi();
+      });
+    }
+    const clearSelectBtn = $("#inspectClearSelectBtn", node);
+    if (clearSelectBtn) {
+      clearSelectBtn.addEventListener("click", () => {
+        state.inspectSelected.clear();
+        state.inspectLastIndex = -1;
+        syncBatchUi();
+      });
+    }
+
+    if (listEl) listEl.addEventListener("click", (event) => {
+      const box = event.target && typeof event.target.closest === "function"
+        ? event.target.closest("[data-select-memory]")
+        : null;
+      if (!box) return;
+      event.stopPropagation();
+      const mid = compact(box.dataset.selectMemory);
+      const idx = Number(box.dataset.selectIndex);
+      const want = Boolean(box.checked);
+      if (event.shiftKey && state.inspectLastIndex >= 0 && Number.isInteger(idx)) {
+        const lo = Math.min(state.inspectLastIndex, idx);
+        const hi = Math.max(state.inspectLastIndex, idx);
+        for (let i = lo; i <= hi; i += 1) {
+          const rangeId = visibleIds[i];
+          if (!rangeId) continue;
+          if (want) state.inspectSelected.add(rangeId);
+          else state.inspectSelected.delete(rangeId);
+        }
+      } else if (mid) {
+        if (want) state.inspectSelected.add(mid);
+        else state.inspectSelected.delete(mid);
+      }
+      if (Number.isInteger(idx)) state.inspectLastIndex = idx;
+      syncBatchUi();
+    });
+
+    $$("[data-batch-imp-preset]", barScope).forEach((pill) => {
+      pill.addEventListener("click", () => {
+        const input = $("#batchImpInput", barScope);
+        if (input) input.value = pill.dataset.batchImpPreset || "";
+      });
+    });
+
+    $$("[data-batch-action]", barScope).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const action = compact(btn.dataset.batchAction);
+        const ids = Array.from(state.inspectSelected);
+        if (action === "clear") {
+          state.inspectSelected.clear();
+          syncBatchUi();
+          return;
+        }
+        if (action === "toggle-tune") {
+          const tune = $("#batchTunePanel", barScope);
+          if (tune) tune.hidden = !tune.hidden;
+          return;
+        }
+        if (!ids.length) {
+          toast("请先勾选至少一条记忆", "warn");
+          return;
+        }
+        if (action === "archive") {
+          await withBusy("正在批量归档…", async () => {
+            const res = await apiPost("/memories/batch", { action: "archive", ids });
+            toast("已归档 " + fmtInt(res.succeeded) + " 条记忆" + (res.failed ? "（" + fmtInt(res.failed) + " 条未找到）" : ""), "ok");
+            state.inspectSelected.clear();
+            invalidatePool();
+            await go("inspect");
+          });
+          return;
+        }
+        if (action === "apply-tune") {
+          const rawImp = compact($("#batchImpInput", barScope)?.value);
+          const lifecycle = compact($("#batchLifecycleSelect", barScope)?.value);
+          const body = { action: "set_importance", ids };
+          if (rawImp !== "") {
+            const val = Number(rawImp);
+            if (!Number.isFinite(val) || val < 0 || val > 1) {
+              toast("重要度需在 0.00 到 1.00 之间", "bad");
+              return;
+            }
+            body.importance = val;
+          }
+          if (lifecycle) body.lifecycle = lifecycle;
+          if (body.importance === undefined && !body.lifecycle) {
+            toast("请填写目标重要度或选择目标生命周期", "warn");
+            return;
+          }
+          await withBusy("正在批量调整…", async () => {
+            const res = await apiPost("/memories/batch", { ...body });
+            toast("已调整 " + fmtInt(res.succeeded) + " 条记忆", "ok");
+            state.inspectSelected.clear();
+            invalidatePool();
+            await go("inspect");
+          });
+          return;
+        }
+        if (action === "export-json" || action === "export-md") {
+          const fmt = action === "export-md" ? "markdown" : "json";
+          await withBusy("正在导出勾选记忆…", async () => {
+            const res = await apiPost("/memories/batch", { action: "export", ids, format: fmt });
+            const downloaded = downloadTextFile(res.filename || ("memories." + (fmt === "markdown" ? "md" : "json")), res.content || "", res.mime);
+            toast(
+              downloaded
+                ? "已导出 " + fmtInt(res.count) + " 条记忆（" + (fmt === "markdown" ? "Markdown" : "JSON") + "）"
+                : "导出内容已复制到剪贴板（" + fmtInt(res.count) + " 条）",
+              "ok"
+            );
+          });
+          return;
+        }
+        if (action === "delete") {
+          const confirmed = await confirmAction(
+            "确认批量删除 " + fmtInt(ids.length) + " 条记忆？",
+            "此操作将永久删除当前勾选的 " + fmtInt(ids.length) + " 条长期记忆及其索引记录，不可撤销。建议先点击「导出 JSON」留档。",
+            "确认永久删除",
+            true
+          );
+          if (!confirmed) return;
+          await withBusy("正在批量删除…", async () => {
+            const res = await apiPost("/memories/batch", {
+              action: "delete",
+              ids,
+              confirm_delete: true,
+              confirm_count: ids.length,
+            });
+            toast("已删除 " + fmtInt(res.succeeded) + " 条记忆", "ok");
+            state.inspectSelected.clear();
+            invalidatePool();
+            await go("inspect");
+          });
+        }
+      });
+    });
+
+
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "inspect") {
+      const target = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      if (target === "batch") {
+        const strip = $("#inspectBulkStrip", node);
+        if (strip && typeof strip.scrollIntoView === "function") {
+          strip.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+        }
+      }
+    }
+    syncBatchUi();
+  },
+});
+
+/* ============================================================
+   视图：提示词模板管理（总结与提取）
+   ============================================================ */
+function validatePromptDraftClient(text, template) {
+  const raw = String(text || "").replace(/\r\n?/g, "\n").trim();
+  const maxChars = int(template.max_chars) || 8000;
+  const allowed = Array.isArray(template.allowed_placeholders) ? template.allowed_placeholders : [];
+  if (!raw) return { ok: false, error: "提示词内容不能为空；如需还原请点击「恢复默认」。", warnings: [] };
+  if (raw.length > maxChars) {
+    return { ok: false, error: "内容超出上限（" + fmtInt(raw.length) + " / " + fmtInt(maxChars) + " 字）。", warnings: [] };
+  }
+  if (allowed.length) {
+    const allowedNames = new Set(allowed.map((ph) => String(ph).replace(/^\{|\}$/g, "")));
+    let idx = 0;
+    while (idx < raw.length) {
+      const ch = raw[idx];
+      if (ch === "{") {
+        if (raw[idx + 1] === "{") { idx += 2; continue; }
+        const end = raw.indexOf("}", idx + 1);
+        if (end < 0) return { ok: false, error: "大括号语法不平衡：存在未闭合的 {（字面大括号请写为 {{ 与 }}）。", warnings: [] };
+        const inner = raw.slice(idx + 1, end).trim();
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(inner)) {
+          return { ok: false, error: "包含非法占位符：{" + inner + "}（字面大括号请写为 {{ 与 }}）。", warnings: [] };
+        }
+        if (!allowedNames.has(inner)) {
+          return {
+            ok: false,
+            error: "未支持的占位符 {" + inner + "}；当前模板仅支持 " + allowed.join("、") + "。",
+            warnings: [],
+          };
+        }
+        idx = end + 1;
+        continue;
+      }
+      if (ch === "}") {
+        if (raw[idx + 1] === "}") { idx += 2; continue; }
+        return { ok: false, error: "大括号语法不平衡：存在多余的 }（字面大括号请写为 {{ 与 }}）。", warnings: [] };
+      }
+      idx += 1;
+    }
+  }
+  const warnings = [];
+  if (template.requires_json) {
+    if (/(?:不要|禁止|无需|不用)\s*json/i.test(raw)) {
+      return { ok: false, error: "该模板要求严格 JSON 输出，不能包含「不要 JSON / 禁止 JSON」等冲突指令。", warnings: [] };
+    }
+    if (template.id === "summary_system" && !/\bjson\b/i.test(raw)) {
+      warnings.push("建议保留明确的 JSON 输出约束，防止模型输出 Markdown 或解释文本导致解析失败。");
+    }
+  }
+  if (raw.length < 20) warnings.push("提示词较短，可能削弱长期记忆提取质量。");
+  return { ok: true, error: "", warnings };
+}
+
+defineView("prompts", {
+  title: "提示词模板",
+  navLabel: "提示词模板",
+  eyebrow: "Settings · Prompts",
+  hint: "可视化微调总结与提取提示词，覆盖内容独立保存在插件数据目录，升级插件不丢失",
+  async load() {
+    const result = await apiPost("/maintenance/prompt-templates", { action: "list" });
+    return {
+      templates: Array.isArray(result.templates) ? result.templates : [],
+      overriddenCount: int(result.overridden_count),
+      storageFile: compact(result.storage_file) || "prompt_overrides.json",
+    };
+  },
+  render(data) {
+    const allTemplates = data.templates || [];
+    const groups = Array.from(new Set(allTemplates.map((t) => compact(t.group)).filter(Boolean)));
+    const activeGroup = state.promptGroupFilter && groups.includes(state.promptGroupFilter) ? state.promptGroupFilter : "";
+    const templates = activeGroup ? allTemplates.filter((t) => compact(t.group) === activeGroup) : allTemplates;
+
+    const groupPills =
+      '<div class="pill-row">' +
+      '<button class="pill' + (!activeGroup ? " is-active" : "") + '" type="button" data-prompt-group="">全部模板（' + fmtInt(allTemplates.length) + "）</button>" +
+      groups
+        .map((g) => {
+          const cnt = allTemplates.filter((t) => compact(t.group) === g).length;
+          return '<button class="pill' + (activeGroup === g ? " is-active" : "") + '" type="button" data-prompt-group="' + esc(g) + '">' + esc(g) + " · " + fmtInt(cnt) + "</button>";
+        })
+        .join("") +
+      "</div>";
+
+    const cards = templates.length
+      ? templates
+          .map((tpl) => {
+            const phChips = Array.isArray(tpl.allowed_placeholders) && tpl.allowed_placeholders.length
+              ? '<div class="prompt-placeholders"><span>可用占位符（点击插入）：</span>' +
+                tpl.allowed_placeholders
+                  .map((ph) => '<button type="button" class="prompt-ph-chip" data-insert-ph="' + esc(ph) + '" data-for-tpl="' + esc(tpl.id) + '">' + esc(ph) + "</button>")
+                  .join("") +
+                "</div>"
+              : "";
+            return (
+              '<article class="prompt-card' + (tpl.overridden ? " is-overridden" : "") + '" data-prompt-card="' + esc(tpl.id) + '">' +
+                '<div class="prompt-card-head">' +
+                  '<div class="prompt-card-title-wrap">' +
+                    '<h3 class="prompt-card-title">' + esc(tpl.title) + '<span class="mono" style="font-size:11.5px;color:var(--text-3);font-weight:400">' + esc(tpl.id) + "</span></h3>" +
+                    '<p class="prompt-card-desc">' + esc(tpl.description) + "</p>" +
+                  "</div>" +
+                  '<div class="prompt-card-badges">' +
+                    (tpl.requires_json
+                      ? '<span class="prompt-json-badge" title="该模板须遵守 JSON 输出契约">要求 JSON 输出</span>'
+                      : '<span class="prompt-text-badge">自然语言输出</span>') +
+                    (tpl.overridden ? badge("已自定义", "accent") : badge("默认模板", "fact")) +
+                  "</div>" +
+                "</div>" +
+                '<div class="prompt-contract-note">' + esc(tpl.json_contract_note) + "</div>" +
+                phChips +
+                '<textarea class="prompt-editor" data-prompt-editor="' + esc(tpl.id) + '" rows="6" spellcheck="false" aria-label="' + esc(tpl.title) + '">' + esc(tpl.content) + "</textarea>" +
+                '<div class="prompt-guard-msg" data-prompt-guard="' + esc(tpl.id) + '" hidden></div>' +
+                '<div class="prompt-card-foot">' +
+                  '<div class="prompt-char-meta">' +
+                    '<span data-prompt-count="' + esc(tpl.id) + '">字数 ' + fmtInt(tpl.char_count) + " / " + fmtInt(tpl.max_chars) + "</span>" +
+                    (tpl.updated_at ? "<span>最近修改 " + esc(fmtTime(tpl.updated_at)) + "</span>" : "") +
+                  "</div>" +
+                  '<div class="prompt-card-actions">' +
+                    '<button class="btn is-sm is-ghost" type="button" data-prompt-reset="' + esc(tpl.id) + '"' + (tpl.overridden ? "" : " disabled") + ">恢复默认</button>" +
+                    '<button class="btn is-sm is-primary" type="button" data-prompt-save="' + esc(tpl.id) + '">保存覆盖</button>' +
+                  "</div>" +
+                "</div>" +
+                '<details class="prompt-default-ref"><summary>查看内置默认模板（' + fmtInt(tpl.default_char_count) + ' 字）</summary><pre class="prompt-default-pre">' + esc(tpl.default_content) + "</pre></details>" +
+              "</article>"
+            );
+          })
+          .join("")
+      : emptyState("暂无匹配的提示词模板", "切换到「全部模板」即可查看所有可编辑项。");
+
+    return (
+      '<div class="grid" style="gap:14px">' +
+        '<section class="card is-tight">' +
+          '<div class="prompt-hero">' +
+            '<div class="prompt-hero-meta">' +
+              groupPills +
+              '<span class="prompt-storage-pill mono">数据目录 / ' + esc(data.storageFile) + " · 升级不覆盖</span>" +
+              badge("已自定义 " + fmtInt(data.overriddenCount) + " 项", data.overriddenCount ? "accent" : "fact") +
+            "</div>" +
+            (data.overriddenCount
+              ? '<button class="btn is-sm is-ghost" type="button" id="promptResetAllBtn">全部恢复默认</button>'
+              : "") +
+          "</div>" +
+        "</section>" +
+        '<div class="prompt-list">' + cards + "</div>" +
+      "</div>"
+    );
+  },
+  mount(node, data) {
+    const byId = Object.fromEntries((data.templates || []).map((t) => [t.id, t]));
+
+    $$("[data-prompt-group]", node).forEach((pill) => {
+      pill.addEventListener("click", () => {
+        state.promptGroupFilter = compact(pill.dataset.promptGroup);
+        go("prompts");
+      });
+    });
+
+    const updateGuard = (tplId) => {
+      const tpl = byId[tplId];
+      const editor = $('[data-prompt-editor="' + tplId + '"]', node);
+      const countEl = $('[data-prompt-count="' + tplId + '"]', node);
+      const guardEl = $('[data-prompt-guard="' + tplId + '"]', node);
+      const saveBtn = $('[data-prompt-save="' + tplId + '"]', node);
+      if (!tpl || !editor) return { ok: false };
+      const text = editor.value || "";
+      const check = validatePromptDraftClient(text, tpl);
+      if (countEl) {
+        const over = text.trim().length > (int(tpl.max_chars) || 8000);
+        countEl.innerHTML = '字数 <span class="' + (over ? "is-over" : "") + '">' + fmtInt(text.trim().length) + "</span> / " + fmtInt(tpl.max_chars);
+      }
+      editor.classList.toggle("has-error", !check.ok);
+      if (saveBtn) saveBtn.disabled = !check.ok;
+      if (guardEl) {
+        if (!check.ok) {
+          guardEl.hidden = false;
+          guardEl.className = "prompt-guard-msg is-error";
+          guardEl.textContent = check.error;
+        } else if (check.warnings && check.warnings.length) {
+          guardEl.hidden = false;
+          guardEl.className = "prompt-guard-msg is-warn";
+          guardEl.textContent = check.warnings.join(" ");
+        } else {
+          guardEl.hidden = true;
+          guardEl.textContent = "";
+        }
+      }
+      return check;
+    };
+
+    $$("[data-prompt-editor]", node).forEach((editor) => {
+      const tplId = compact(editor.dataset.promptEditor);
+      editor.addEventListener("input", () => updateGuard(tplId));
+      updateGuard(tplId);
+    });
+
+    $$("[data-insert-ph]", node).forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const tplId = compact(chip.dataset.forTpl);
+        const ph = chip.dataset.insertPh || "";
+        const editor = $('[data-prompt-editor="' + tplId + '"]', node);
+        if (!editor || !ph) return;
+        const start = typeof editor.selectionStart === "number" ? editor.selectionStart : editor.value.length;
+        const end = typeof editor.selectionEnd === "number" ? editor.selectionEnd : editor.value.length;
+        editor.value = editor.value.slice(0, start) + ph + editor.value.slice(end);
+        editor.focus();
+        if (typeof editor.setSelectionRange === "function") {
+          editor.setSelectionRange(start + ph.length, start + ph.length);
+        }
+        updateGuard(tplId);
+      });
+    });
+
+    $$("[data-prompt-save]", node).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tplId = compact(btn.dataset.promptSave);
+        const editor = $('[data-prompt-editor="' + tplId + '"]', node);
+        if (!editor) return;
+        const check = updateGuard(tplId);
+        if (!check.ok) {
+          toast(check.error || "提示词校验未通过", "bad");
+          return;
+        }
+        await withBusy("正在保存提示词模板…", async () => {
+          const res = await apiPost("/maintenance/prompt-templates", {
+            action: "save",
+            template_id: tplId,
+            content: editor.value,
+          });
+          const warnCount = Array.isArray(res.warnings) ? res.warnings.length : 0;
+          toast(warnCount ? "提示词已保存（含 " + warnCount + " 条契约提醒）" : "提示词模板已保存并生效", "ok");
+          await go("prompts");
+        });
+      });
+    });
+
+    $$("[data-prompt-reset]", node).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tplId = compact(btn.dataset.promptReset);
+        const tpl = byId[tplId];
+        const ok = await confirmAction(
+          "恢复默认提示词？",
+          "将清除「" + (tpl ? tpl.title : tplId) + "」的自定义覆盖并恢复插件内置默认模板。",
+          "恢复默认",
+          false
+        );
+        if (!ok) return;
+        await withBusy("正在恢复默认…", async () => {
+          await apiPost("/maintenance/prompt-templates", { action: "reset", template_id: tplId });
+          toast("已恢复默认提示词模板", "ok");
+          await go("prompts");
+        });
+      });
+    });
+
+    const resetAllBtn = $("#promptResetAllBtn", node);
+    if (resetAllBtn) {
+      resetAllBtn.addEventListener("click", async () => {
+        const ok = await confirmAction(
+          "全部提示词恢复默认？",
+          "将清除 prompt_overrides.json 中的全部自定义覆盖内容。",
+          "全部恢复默认",
+          true
+        );
+        if (!ok) return;
+        await withBusy("正在重置全部模板…", async () => {
+          await apiPost("/maintenance/prompt-templates", { action: "reset", reset_all: true });
+          toast("已恢复全部默认提示词模板", "ok");
+          await go("prompts");
+        });
+      });
+    }
   },
 });
 
@@ -5814,15 +6694,925 @@ defineView("companion", {
 });
 
 /* ============================================================
-   视图：外部接口记忆
+   视图：外部接口记忆 & 外部记忆 API / MCP 桥接控制台
    ============================================================ */
+const EXTERNAL_API_KEY_PRESETS = {
+  readonly: {
+    id: "readonly",
+    label: "外部只读助手（推荐）",
+    hint: "适合 Antigravity / Claude Code / Codex / Cursor / OpenClaw 只读查记忆与人物画像",
+    scopes: ["read"],
+    rate_limit_rpm: 60,
+    write_limit_rpm: 20,
+    max_results_cap: 20,
+  },
+  full: {
+    id: "full",
+    label: "全功能读写 Harness",
+    hint: "允许读取并幂等写入/更新记忆、结案未闭环与维护核心记忆块（独立写限流 + 强制脱敏）",
+    scopes: ["read", "write"],
+    rate_limit_rpm: 120,
+    write_limit_rpm: 30,
+    max_results_cap: 30,
+  },
+  custom: {
+    id: "custom",
+    label: "自定义",
+    hint: "自由调整读写权限、人设/用户白名单、读写独立限流与单次返回上限",
+    scopes: ["read"],
+    rate_limit_rpm: 60,
+    write_limit_rpm: 20,
+    max_results_cap: 20,
+  },
+};
+
+const EXTERNAL_API_CONFIG_TABS = [
+  { id: "mcp_http", label: "Streamable HTTP MCP（零脚本直连 · 推荐）" },
+  { id: "mcp_json", label: "Stdio MCP（本地脚本）" },
+  { id: "codex_toml", label: "Codex（config.toml）" },
+  { id: "http_curl", label: "HTTP / OpenAPI（DSH / cURL）" },
+  { id: "agents_md", label: "Harness 记忆协作规则（AGENTS.md / CLAUDE.md）" },
+];
+
+const externalApiState = {
+  createOpen: false,
+  preset: "readonly",
+  configTab: "mcp_http",
+  selfTest: null,
+  selfTestBusy: false,
+  reconcileBusy: false,
+  data: null,
+  error: "",
+};
+
+const DEFAULT_EXTERNAL_LOOPBACK_URL = "http://127.0.0.1:18765/external/v1";
+const DEFAULT_EXTERNAL_MCP_URL = "http://127.0.0.1:18765/mcp";
+const DEFAULT_EXTERNAL_OPENAPI_URL = "http://127.0.0.1:18765/external/v1/openapi.json";
+
+function externalApiEndpointUrl(infoOrUrl) {
+  if (infoOrUrl && typeof infoOrUrl === "object") {
+    const direct = compact(infoOrUrl.listener_url || infoOrUrl.endpoint_url);
+    if (direct && /^https?:\/\//i.test(direct)) {
+      return direct.replace(/\/+$/, "");
+    }
+    const rawHost = compact(infoOrUrl.listener_host || infoOrUrl.listen_host) || "127.0.0.1";
+    const host = rawHost === "0.0.0.0" || rawHost === "*" ? "127.0.0.1" : rawHost === "::" ? "::1" : rawHost;
+    const fmtHost = host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+    const port = int(infoOrUrl.listener_port || infoOrUrl.listen_port) || 18765;
+    return "http://" + fmtHost + ":" + port + "/external/v1";
+  }
+  const raw = compact(infoOrUrl);
+  if (!raw) {
+    return DEFAULT_EXTERNAL_LOOPBACK_URL;
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, "");
+  }
+  let origin = "http://127.0.0.1:6185";
+  try {
+    if (window.location && ["http:", "https:"].includes(window.location.protocol) && window.location.origin) {
+      origin = window.location.origin;
+    }
+  } catch (error) { /* 使用默认回环地址 */ }
+  return origin.replace(/\/+$/, "") + raw;
+}
+
+function externalApiMcpUrl(infoOrUrl) {
+  if (infoOrUrl && typeof infoOrUrl === "object") {
+    const direct = compact(infoOrUrl.mcp_http_url);
+    if (direct && /^https?:\/\//i.test(direct)) {
+      return direct.replace(/\/+$/, "");
+    }
+  }
+  const endpoint = externalApiEndpointUrl(infoOrUrl);
+  if (!endpoint) return DEFAULT_EXTERNAL_MCP_URL;
+  return endpoint.replace(/\/external\/v1\/?$/i, "") + "/mcp";
+}
+
+function externalApiOpenApiUrl(infoOrUrl) {
+  if (infoOrUrl && typeof infoOrUrl === "object") {
+    const direct = compact(infoOrUrl.openapi_url);
+    if (direct && /^https?:\/\//i.test(direct)) {
+      return direct.replace(/\/+$/, "");
+    }
+  }
+  const endpoint = externalApiEndpointUrl(infoOrUrl);
+  if (!endpoint) return DEFAULT_EXTERNAL_OPENAPI_URL;
+  return endpoint.replace(/\/+$/, "") + "/openapi.json";
+}
+
+function externalApiScriptPath(rawPath) {
+  const cleaned = compact(rawPath).replace(/\\/g, "/");
+  return cleaned || "<ASTRBOT_PLUGIN_DIR>/astrbot_plugin_memory_companion/scripts/memory_mcp_server.py";
+}
+
+function escapeTomlString(value) {
+  return String(value == null ? "" : value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function buildStreamableHttpMcpSnippet(mcpHttpUrl, apiKey) {
+  const url = compact(mcpHttpUrl) || DEFAULT_EXTERNAL_MCP_URL;
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "memory-companion": {
+          type: "http",
+          url,
+          headers: {
+            Authorization: "Bearer " + key,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+function buildMcpClientSnippet(endpointUrl, apiKey, scriptPath, opts) {
+  const url = compact(endpointUrl) || externalApiEndpointUrl("");
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  const script = externalApiScriptPath(scriptPath);
+  const args = [script];
+  if (opts && opts.readOnly) {
+    args.push("--read-only");
+  }
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "memory-companion": {
+          command: "python",
+          args,
+          env: {
+            MEMORY_COMPANION_API_URL: url,
+            MEMORY_COMPANION_API_KEY: key,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+function buildCodexConfigSnippet(endpointUrl, apiKey, scriptPath, opts) {
+  const url = compact(endpointUrl) || externalApiEndpointUrl("");
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  const script = externalApiScriptPath(scriptPath);
+  const argsList = [script];
+  if (opts && opts.readOnly) {
+    argsList.push("--read-only");
+  }
+  const argsToml = argsList.map((item) => '"' + escapeTomlString(item) + '"').join(", ");
+  return [
+    "# 粘贴到 ~/.codex/config.toml",
+    "[mcp_servers.memory_companion]",
+    'command = "python"',
+    "args = [" + argsToml + "]",
+    "",
+    "[mcp_servers.memory_companion.env]",
+    'MEMORY_COMPANION_API_URL = "' + escapeTomlString(url) + '"',
+    'MEMORY_COMPANION_API_KEY = "' + escapeTomlString(key) + '"',
+  ].join("\n");
+}
+
+function buildHttpCurlSnippet(endpointUrl, apiKey, openapiUrl) {
+  const base = (compact(endpointUrl) || externalApiEndpointUrl("")).replace(/\/+$/, "");
+  const specUrl = compact(openapiUrl) || (base + "/openapi.json");
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  const safeKey = key.replace(/'/g, "'\\''");
+  const safeBase = base.replace(/'/g, "'\\''");
+  const safeSpec = specUrl.replace(/'/g, "'\\''");
+  return [
+    "# 1) 健康检查与权限自检（GET /health）",
+    "curl -sS '" + safeBase + "/health' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "'",
+    "",
+    "# 2) 轮次启动上下文包（POST /context，单次获取核心记忆 + 人物 + 未闭环 + 召回）",
+    "curl -sS -X POST '" + safeBase + "/context' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "' \\",
+    "  -H 'Content-Type: application/json' \\",
+    "  -d '{\"query\":\"最近聊了什么\",\"max_chars\":4000,\"format\":\"both\"}'",
+    "",
+    "# 3) 精准记忆召回（POST /recall）",
+    "curl -sS -X POST '" + safeBase + "/recall' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "' \\",
+    "  -H 'Content-Type: application/json' \\",
+    "  -d '{\"query\":\"咖啡偏好\",\"top_k\":5,\"format\":\"both\"}'",
+    "",
+    "# 4) OpenAPI 3.1 规范导入（Dify / n8n / DSH / OpenAI Agents）",
+    "curl -sS '" + safeSpec + "' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "'",
+  ].join("\n");
+}
+
+function buildHarnessAgentsRuleSnippet(opts) {
+  const isReadOnly = Boolean(opts && opts.readOnly);
+  const writeRule = isReadOnly
+    ? "- 当前密钥为**只读模式**，仅检索与参考长期记忆，不调用写入工具。"
+    : "- **沉淀与维护**：仅当用户给出长期稳定偏好、明确纠错或完成约定事项时，调用 `memory_remember`（必填 `idempotency_key` 防重）、`memory_update`（修正内容、传 `resolve_open_loop: true` 结案未闭环或 `archive: true` 软归档）或 `memory_core_blocks`；绝不写入密钥、Token 或临时寒暄。";
+  return [
+    "## 长期记忆协作规范（MemoryCompanion MCP）",
+    "",
+    "- **首次会话探测**：不确定可用人设/作用域时，先调用 `memory_scopes` 获取当前密钥允许的 `personas`、`scopes`、`users` 与 `groups`，不要猜测 ID。",
+    "- **轮次启动加载**：每轮新话题开始时优先调用一次 `memory_context`（带 `query` 与预算 `max_chars`），单次获取核心记忆块、人物档案、未闭环约定与高相关召回。",
+    "- **按需深查与核实原文**：需要追查细节、近期连续对话或核对原话证据时，按需调用 `memory_recall`、`memory_timeline`、`memory_get` 或 `memory_people`，不要编造未检索到的经历。",
+    writeRule,
+    "- **隐私边界**：严格遵守返回结果的私聊/群聊作用域与人设边界，不跨用户或跨群转述私密记忆。",
+  ].join("\n");
+}
+
+function buildHarnessConfigByTab(tabId, endpointUrl, apiKey, scriptPath, opts) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  if (tabId === "mcp_http") {
+    const mcpUrl = compact(options.mcpHttpUrl) || externalApiMcpUrl(endpointUrl);
+    return buildStreamableHttpMcpSnippet(mcpUrl, apiKey);
+  }
+  if (tabId === "codex_toml") {
+    return buildCodexConfigSnippet(endpointUrl, apiKey, scriptPath, options);
+  }
+  if (tabId === "http_curl") {
+    const specUrl = compact(options.openapiUrl) || externalApiOpenApiUrl(endpointUrl);
+    return buildHttpCurlSnippet(endpointUrl, apiKey, specUrl);
+  }
+  if (tabId === "agents_md") {
+    return buildHarnessAgentsRuleSnippet(options);
+  }
+  return buildMcpClientSnippet(endpointUrl, apiKey, scriptPath, options);
+}
+
+function renderHarnessTabsHtml(activeTabId, scopeAttr) {
+  return (
+    '<div class="ext-api-tabs" role="tablist">' +
+    EXTERNAL_API_CONFIG_TABS.map((tab) => {
+      const active = tab.id === activeTabId;
+      return (
+        '<button type="button" role="tab" class="ext-api-tab' +
+        (active ? " is-active" : "") +
+        '" aria-selected="' +
+        (active ? "true" : "false") +
+        '" ' +
+        scopeAttr +
+        '="' +
+        esc(tab.id) +
+        '">' +
+        esc(tab.label) +
+        "</button>"
+      );
+    }).join("") +
+    "</div>"
+  );
+}
+
+function openExternalKeyRevealModal(created, endpointUrl, scriptPath, extraUrls) {
+  const keyObj = (created && created.key) || {};
+  const plaintext = compact(created && created.plaintext_key);
+  const warning =
+    compact(created && created.warning) ||
+    "明文 API Key 仅此一次显示，数据库仅保存 SHA-256 哈希，关闭后无法找回。";
+  const resolvedScript = externalApiScriptPath((created && created.script_path) || scriptPath);
+  const resolvedMcpUrl = externalApiMcpUrl(
+    (created && created.mcp_http_url) || (extraUrls && extraUrls.mcpHttpUrl) || endpointUrl
+  );
+  const resolvedOpenApiUrl = externalApiOpenApiUrl(
+    (created && created.openapi_url) || (extraUrls && extraUrls.openapiUrl) || endpointUrl
+  );
+  const scopes = Array.isArray(keyObj.scopes) ? keyObj.scopes : ["read"];
+  const tabOpts = {
+    readOnly: !scopes.includes("write"),
+    mcpHttpUrl: resolvedMcpUrl,
+    openapiUrl: resolvedOpenApiUrl,
+  };
+  let activeModalTab = externalApiState.configTab || "mcp_http";
+  const currentSnippet = () =>
+    buildHarnessConfigByTab(activeModalTab, endpointUrl, plaintext, resolvedScript, tabOpts);
+  const prevFocus = document.activeElement;
+
+  const overlay = document.createElement("div");
+  overlay.className = "inline-confirm-overlay ext-api-modal-overlay";
+  overlay.innerHTML =
+    '<section class="inline-confirm ext-api-reveal-modal" role="dialog" aria-modal="true" aria-labelledby="extKeyRevealTitle">' +
+    '<h2 id="extKeyRevealTitle">API Key 已创建 · 请立即妥善保存</h2>' +
+    '<div class="ext-api-warning-banner" role="alert">' + esc(warning) + "</div>" +
+    '<div class="ext-api-reveal-meta">' +
+      "<span>名称：<b>" + esc(compact(keyObj.name) || "-") + "</b></span>" +
+      "<span>权限：<b>" + esc(scopes.join(" / ") || "read") + "</b></span>" +
+      "<span>限流：<b>读 " + esc(String(keyObj.rate_limit_rpm || 60)) + "/分 · 写 " + esc(String(keyObj.write_limit_rpm || 20)) + "/分</b></span>" +
+      "<span>单次上限：<b>" + esc(String(keyObj.max_results_cap || 20)) + " 条</b></span>" +
+    "</div>" +
+    '<label class="ext-api-field-label">一次性明文密钥</label>' +
+    '<div class="ext-api-secret-box">' +
+      '<code class="mono ext-api-secret-code" data-ext-secret-text>' + esc(plaintext) + "</code>" +
+      '<button type="button" class="btn is-sm is-primary" data-ext-copy-secret>复制密钥</button>' +
+    "</div>" +
+    '<label class="ext-api-field-label" style="margin-top:12px">即用客户端配置（已自动填入本次密钥与本机路径）</label>' +
+    renderHarnessTabsHtml(activeModalTab, "data-ext-modal-tab") +
+    '<pre class="ext-api-code-block mono' + (activeModalTab === "agents_md" ? " is-prose" : "") + '" data-ext-modal-mcp>' + esc(currentSnippet()) + "</pre>" +
+    '<div class="inline-confirm-actions ext-api-modal-actions">' +
+      '<button type="button" class="btn is-sm" data-ext-copy-modal-mcp>复制当前标签配置</button>' +
+      '<button type="button" class="btn is-sm is-primary" data-ext-close-reveal>我已安全保存，关闭</button>' +
+    "</div></section>";
+
+  const closeModal = () => {
+    document.removeEventListener("keydown", onKeyDown);
+    const codeEl = $("[data-ext-secret-text]", overlay);
+    if (codeEl) codeEl.textContent = "";
+    const mcpEl = $("[data-ext-modal-mcp]", overlay);
+    if (mcpEl) mcpEl.textContent = "";
+    overlay.classList.remove("is-open");
+    if (prefersReducedMotion()) {
+      overlay.remove();
+    } else {
+      window.setTimeout(() => overlay.remove(), 180);
+    }
+    if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
+      try { prevFocus.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+    }
+  };
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeModal();
+    }
+  };
+
+  $$("[data-ext-modal-tab]", overlay).forEach((tabBtn) => {
+    tabBtn.addEventListener("click", () => {
+      activeModalTab = tabBtn.dataset.extModalTab || "mcp_http";
+      $$("[data-ext-modal-tab]", overlay).forEach((el) => {
+        const isOn = (el.dataset.extModalTab || "") === activeModalTab;
+        el.classList.toggle("is-active", isOn);
+        el.setAttribute("aria-selected", isOn ? "true" : "false");
+      });
+      const mcpEl = $("[data-ext-modal-mcp]", overlay);
+      if (mcpEl) {
+        mcpEl.classList.toggle("is-prose", activeModalTab === "agents_md");
+        mcpEl.textContent = currentSnippet();
+      }
+    });
+  });
+
+  $("[data-ext-copy-secret]", overlay).addEventListener("click", async () => {
+    const ok = await copyTextValue(plaintext);
+    toast(ok ? "已复制一次性明文 API Key" : "复制失败，请手动选中复制");
+  });
+  $("[data-ext-copy-modal-mcp]", overlay).addEventListener("click", async () => {
+    const ok = await copyTextValue(currentSnippet());
+    toast(ok ? "已复制含本次密钥的客户端配置" : "复制失败，请手动选中复制");
+  });
+  $("[data-ext-close-reveal]", overlay).addEventListener("click", closeModal);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeModal();
+  });
+
+  document.addEventListener("keydown", onKeyDown);
+  document.body.appendChild(overlay);
+  if (prefersReducedMotion()) {
+    overlay.classList.add("is-open");
+  } else {
+    void overlay.offsetWidth;
+    requestAnimationFrame(() => overlay.classList.add("is-open"));
+  }
+  const copyBtn = $("[data-ext-copy-secret]", overlay);
+  if (copyBtn) copyBtn.focus();
+}
+
+function renderExternalApiKeyRow(item) {
+  const status = compact(item.status) || "revoked";
+  const statusLabel = status === "active" ? "有效" : status === "expired" ? "已过期" : "已吊销";
+  const statusCls = status === "active" ? "is-ok" : status === "expired" ? "is-warn" : "is-off";
+  const scopes = Array.isArray(item.scopes) && item.scopes.length ? item.scopes : ["read"];
+  const aclBadges = [];
+  if (Array.isArray(item.allowed_scopes) && item.allowed_scopes.length) {
+    aclBadges.push("范围:" + item.allowed_scopes.join("/"));
+  }
+  if (Array.isArray(item.allowed_personas) && item.allowed_personas.length) {
+    aclBadges.push("人设:" + item.allowed_personas.join(","));
+  }
+  if (Array.isArray(item.allowed_user_ids) && item.allowed_user_ids.length) {
+    aclBadges.push("用户:" + item.allowed_user_ids.join(","));
+  }
+  if (!aclBadges.length) {
+    aclBadges.push("未限定人设/用户");
+  }
+  return (
+    '<div class="ext-api-key-row" data-ext-key-id="' + esc(item.id) + '">' +
+      '<div class="ext-api-key-main">' +
+        '<div class="ext-api-key-title-row">' +
+          '<b class="ext-api-key-name">' + esc(item.name || item.id) + "</b>" +
+          '<span class="ext-api-badge ' + statusCls + '">' + esc(statusLabel) + "</span>" +
+          scopes.map((sc) => '<span class="ext-api-pill mono">' + esc(sc) + "</span>").join("") +
+        "</div>" +
+        '<div class="ext-api-key-meta">' +
+          '<span class="mono">' + esc(item.key_prefix || "mc_sk_…") + "…</span>" +
+          "<span>读 " + esc(String(item.rate_limit_rpm || 60)) + "/分 · 写 " + esc(String(item.write_limit_rpm || 20)) + "/分</span>" +
+          "<span>单次上限 " + esc(String(item.max_results_cap || 20)) + " 条</span>" +
+          "<span>" + esc(aclBadges.join(" · ")) + "</span>" +
+          "<span>最近使用：" + esc(item.last_used_at ? fmtDate(item.last_used_at) : "未使用") + "</span>" +
+          (item.expires_at ? "<span>到期：" + esc(fmtDate(item.expires_at)) + "</span>" : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="ext-api-key-actions">' +
+        (status === "active"
+          ? '<button type="button" class="btn is-sm is-danger" data-ext-revoke="' + esc(item.id) + '" data-ext-revoke-name="' + esc(item.name || item.key_prefix) + '">吊销</button>'
+          : '<span class="ext-api-muted">' + esc(item.revoked_at ? fmtDate(item.revoked_at) : statusLabel) + "</span>") +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function renderExternalApiAuditRow(log) {
+  const code = int(log.status_code || 0);
+  const tone = code >= 200 && code < 300 ? "is-ok" : code === 429 ? "is-warn" : "is-bad";
+  return (
+    '<div class="ext-api-audit-row">' +
+      '<span class="ext-api-badge mono ' + tone + '">' + esc(String(code || "-")) + "</span>" +
+      '<span class="mono ext-api-audit-ep">' + esc((log.method || "POST") + " " + (log.endpoint || "")) + "</span>" +
+      '<span class="mono ext-api-audit-key">' + esc(log.key_prefix || "anonymous") + "</span>" +
+      '<span class="ext-api-audit-outcome">' + esc(log.outcome || "-") + "</span>" +
+      '<span class="mono ext-api-audit-ms">' + esc(String(Math.round(Number(log.latency_ms) || 0))) + "ms</span>" +
+      '<span class="ext-api-audit-ts">' + esc(fmtDate(log.created_at)) + "</span>" +
+    "</div>"
+  );
+}
+
+function renderExternalApiSelfTest(report) {
+  if (!report || typeof report !== "object") return "";
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const overallCls = report.ready ? "is-ok" : "is-warn";
+  const overallLabel = report.ready ? "本机连通就绪" : "连通正常 · 需完成配置";
+  return (
+    '<div class="ext-api-selftest" data-ext-selftest-panel>' +
+      '<div class="ext-api-selftest-head">' +
+        '<span class="ext-api-badge ' + overallCls + '">' + esc(overallLabel) + "</span>" +
+        '<span class="ext-api-selftest-summary">' + esc(compact(report.summary) || "") + "</span>" +
+        '<span class="mono ext-api-muted">' + esc(String(report.latency_ms != null ? report.latency_ms : 0)) + "ms</span>" +
+      "</div>" +
+      (checks.length
+        ? '<div class="ext-api-selftest-checks">' +
+          checks.map((item) => {
+            const st = compact(item.status) || "warn";
+            const cls = st === "ok" ? "is-ok" : st === "error" ? "is-bad" : "is-warn";
+            const badge = st === "ok" ? "正常" : st === "error" ? "异常" : "提示";
+            return (
+              '<div class="ext-api-selftest-row">' +
+                '<span class="ext-api-badge ' + cls + '">' + esc(badge) + "</span>" +
+                '<b class="ext-api-selftest-label">' + esc(item.label || item.id) + "</b>" +
+                '<span class="ext-api-selftest-detail">' + esc(item.detail || "") + "</span>" +
+              "</div>"
+            );
+          }).join("") +
+          "</div>"
+        : "") +
+    "</div>"
+  );
+}
+
+function renderExternalApiConsole(apiData, apiError) {
+  const info = apiData && typeof apiData === "object" ? apiData : null;
+  const enabled = Boolean(info && info.enabled);
+  const allowRemote = Boolean(info && info.allow_remote);
+  const defaultRpm = (info && info.default_rate_limit_rpm) || 60;
+  const defaultWriteRpm = (info && info.default_write_limit_rpm) || 20;
+  const defaultCap = (info && info.default_max_results_cap) || 20;
+  const endpointUrl = externalApiEndpointUrl(info);
+  const mcpHttpUrl = externalApiMcpUrl(info);
+  const openapiUrl = externalApiOpenApiUrl(info);
+  const listenerState = compact(info && info.listener_state) || (enabled ? "running" : "disabled");
+  const listenerHost = compact(info && (info.listener_host || info.listen_host)) || "127.0.0.1";
+  const listenerPort = int(info && (info.listener_port || info.listen_port)) || 18765;
+  const listenerError = compact(info && info.listener_error);
+  const scriptPath = externalApiScriptPath(info && info.script_path);
+  const keys = (info && Array.isArray(info.keys)) ? info.keys : [];
+  const auditLogs = (info && Array.isArray(info.audit_logs)) ? info.audit_logs : [];
+  const activeTab = externalApiState.configTab || "mcp_http";
+  const activePreset = EXTERNAL_API_KEY_PRESETS[externalApiState.preset] || EXTERNAL_API_KEY_PRESETS.readonly;
+  const activeSnippet = buildHarnessConfigByTab(
+    activeTab,
+    endpointUrl,
+    "<YOUR_MEMORY_API_KEY>",
+    scriptPath,
+    { readOnly: false, mcpHttpUrl, openapiUrl }
+  );
+
+  const statusTone =
+    listenerState === "error"
+      ? "is-bad"
+      : enabled
+        ? (allowRemote ? "is-warn" : "is-ok")
+        : "is-off";
+  const statusText =
+    listenerState === "error"
+      ? "端口冲突 / 启动失败"
+      : enabled
+        ? (allowRemote
+          ? "监听中 " + listenerHost + ":" + listenerPort + " · 允许远程访问"
+          : "监听中 " + listenerHost + ":" + listenerPort + " · 仅本机回环")
+        : "已关闭 · 默认安全模式（未监听端口）";
+
+  const actions =
+    '<button class="btn is-sm is-primary" type="button" data-ext-toggle-create>' +
+      (externalApiState.createOpen ? "收起表单" : "+ 创建 API Key") +
+    "</button>" +
+    '<button class="btn is-sm" type="button" data-ext-reconcile' +
+      (externalApiState.reconcileBusy ? " disabled" : "") + ">" +
+      (externalApiState.reconcileBusy ? "同步中…" : "同步监听状态") +
+    "</button>" +
+    '<button class="btn is-sm" type="button" data-ext-self-test' +
+      (externalApiState.selfTestBusy ? " disabled" : "") + ">" +
+      (externalApiState.selfTestBusy ? "检测中…" : "测试本机连通性") +
+    "</button>" +
+    '<button class="btn is-sm" type="button" data-ext-open-config>接口开关配置</button>' +
+    '<button class="btn is-sm" type="button" data-ext-refresh>刷新</button>';
+
+  const presetRpm = activePreset.id === "custom" ? defaultRpm : activePreset.rate_limit_rpm;
+  const presetWriteRpm = activePreset.id === "custom" ? defaultWriteRpm : (activePreset.write_limit_rpm || defaultWriteRpm);
+  const presetCap = activePreset.id === "custom" ? defaultCap : activePreset.max_results_cap;
+  const presetReadChecked = activePreset.scopes.includes("read");
+  const presetWriteChecked = activePreset.scopes.includes("write");
+
+  const createFormHtml =
+    '<form class="ext-api-create-form' + (externalApiState.createOpen ? " is-open" : "") + '" id="extApiCreateForm"' +
+      (externalApiState.createOpen ? "" : " hidden") + ">" +
+      '<div class="ext-api-preset-bar">' +
+        '<span class="ext-api-preset-title">角色预设</span>' +
+        '<div class="ext-api-preset-group" role="group" aria-label="API Key 角色预设">' +
+          Object.keys(EXTERNAL_API_KEY_PRESETS).map((pid) => {
+            const p = EXTERNAL_API_KEY_PRESETS[pid];
+            const isOn = activePreset.id === pid;
+            return (
+              '<button type="button" class="ext-api-preset-btn' + (isOn ? " is-active" : "") +
+              '" aria-pressed="' + (isOn ? "true" : "false") +
+              '" data-ext-preset="' + esc(pid) + '">' + esc(p.label) + "</button>"
+            );
+          }).join("") +
+        "</div>" +
+        '<p class="ext-api-preset-hint" data-ext-preset-hint>' + esc(activePreset.hint) + "</p>" +
+      "</div>" +
+      '<div class="ext-api-form-grid">' +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyName">Key 名称</label>' +
+          '<input id="extKeyName" name="name" type="text" maxlength="80" placeholder="例如：Antigravity / Claude Code 只读助手" required />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          "<label>权限范围</label>" +
+          '<div class="ext-api-check-row">' +
+            '<label class="ext-api-check"><input type="checkbox" name="scope_read" value="read"' + (presetReadChecked ? " checked" : "") + " /> 只读 (read)</label>" +
+            '<label class="ext-api-check"><input type="checkbox" name="scope_write" value="write"' + (presetWriteChecked ? " checked" : "") + " /> 可写 (write)</label>" +
+          "</div>" +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          "<label>允许记忆范围（全不选 = 不限）</label>" +
+          '<div class="ext-api-check-row">' +
+            '<label class="ext-api-check"><input type="checkbox" name="mem_private" value="private" /> 私聊 (private)</label>' +
+            '<label class="ext-api-check"><input type="checkbox" name="mem_group" value="group" /> 群聊 (group)</label>' +
+          "</div>" +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyPersonas">限定人设 ID（逗号分隔，留空不限）</label>' +
+          '<input id="extKeyPersonas" name="allowed_personas" type="text" placeholder="例如：default, assistant_a" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyUsers">限定用户 ID（逗号分隔，留空不限）</label>' +
+          '<input id="extKeyUsers" name="allowed_user_ids" type="text" placeholder="例如：10001, 10002" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyRpm">读取/总限流（次/分）</label>' +
+          '<input id="extKeyRpm" name="rate_limit_rpm" type="number" min="1" max="600" value="' + esc(String(presetRpm)) + '" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyWriteRpm">写入限流（次/分）</label>' +
+          '<input id="extKeyWriteRpm" name="write_limit_rpm" type="number" min="1" max="600" value="' + esc(String(presetWriteRpm)) + '" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyMaxResults">单次最多返回条数 (1–50)</label>' +
+          '<input id="extKeyMaxResults" name="max_results_cap" type="number" min="1" max="50" value="' + esc(String(presetCap)) + '" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyExpires">有效期天数（留空 = 永不过期）</label>' +
+          '<input id="extKeyExpires" name="expires_in_days" type="number" min="1" max="3650" placeholder="例如：90" />' +
+        "</div>" +
+      "</div>" +
+      '<div class="ext-api-form-foot">' +
+        '<span class="ext-api-muted">创建后明文密钥仅显示一次，数据库仅保存 SHA-256 哈希，读写采用独立限流桶互不阻塞。</span>' +
+        '<button type="submit" class="btn is-sm is-primary">生成并显示一次性密钥</button>' +
+      "</div>" +
+    "</form>";
+
+  const body =
+    '<div class="ext-api-status-bar">' +
+      '<div class="ext-api-status-main">' +
+        '<span class="ext-api-badge ' + statusTone + '">' + esc(statusText) + "</span>" +
+      "</div>" +
+      '<div class="ext-api-endpoints">' +
+        '<span class="ext-api-endpoint-item"><span class="ext-api-pill mono">MCP</span><code class="ext-api-endpoint mono" data-ext-mcp-url>' + esc(mcpHttpUrl) + "</code></span>" +
+        '<span class="ext-api-endpoint-item"><span class="ext-api-pill mono">REST</span><code class="ext-api-endpoint mono" data-ext-rest-url>' + esc(endpointUrl) + "</code></span>" +
+        '<span class="ext-api-endpoint-item"><span class="ext-api-pill mono">OpenAPI</span><code class="ext-api-endpoint mono" data-ext-openapi-url>' + esc(openapiUrl) + "</code></span>" +
+      "</div>" +
+      (!enabled
+        ? '<p class="ext-api-hint">出于默认安全策略，外部记忆 API 初始处于关闭状态（不监听任何端口）。你可以在此处预先创建/管理限定权限的 API Key，并在 AstrBot 插件配置中将 <code class="mono">external_api.enabled</code> 设为开启后点击「同步监听状态」即可免重启启用独立本机回环服务。</p>'
+        : "") +
+      (listenerError
+        ? '<p class="ext-api-hint ext-api-err" data-ext-listener-error>' + esc(listenerError) + "</p>"
+        : "") +
+      (apiError
+        ? '<p class="ext-api-hint ext-api-err">' + esc(apiError) + "</p>"
+        : "") +
+      renderExternalApiSelfTest(externalApiState.selfTest) +
+    "</div>" +
+    createFormHtml +
+    '<div class="ext-api-section">' +
+      '<div class="ext-api-section-head"><h4>API Key 列表</h4><span class="ext-api-muted">' +
+        esc(String(keys.filter((k) => k.status === "active").length)) + " 个有效 · 共 " + esc(String(keys.length)) + " 个" +
+      "</span></div>" +
+      (keys.length
+        ? '<div class="ext-api-key-list">' + keys.map(renderExternalApiKeyRow).join("") + "</div>"
+        : '<div class="ext-api-empty">尚未创建外部 API Key。点击右上角「+ 创建 API Key」即可生成限定范围与独立读写限流的本机访问密钥。</div>') +
+    "</div>" +
+    '<div class="ext-api-section">' +
+      '<div class="ext-api-section-head">' +
+        "<h4>一键接入配置（Streamable HTTP / Stdio MCP · 11 端点 REST / OpenAPI · Harness 协作规则）</h4>" +
+        '<button type="button" class="btn is-sm" data-ext-copy-mcp>一键复制当前配置</button>' +
+      "</div>" +
+      renderHarnessTabsHtml(activeTab, "data-ext-config-tab") +
+      '<pre class="ext-api-code-block mono' + (activeTab === "agents_md" ? " is-prose" : "") + '" data-ext-mcp-snippet>' + esc(activeSnippet) + "</pre>" +
+    "</div>" +
+    '<div class="ext-api-section">' +
+      '<div class="ext-api-section-head"><h4>最近调用审计</h4><span class="ext-api-muted">仅记录前缀、路径、状态码与耗时，异步批量落盘不阻塞读请求</span></div>' +
+      (auditLogs.length
+        ? '<div class="ext-api-audit-list">' + auditLogs.map(renderExternalApiAuditRow).join("") + "</div>"
+        : '<div class="ext-api-empty">暂无外部 API 调用记录。</div>') +
+    "</div>";
+
+  return (
+    '<div id="externalApiCard" class="ext-api-wrap">' +
+    card(
+      "外部记忆 API 与 MCP 桥接",
+      "默认关闭 · 仅回环 + DNS Origin 防护 · 原生 Streamable HTTP /mcp + 11 端点 OpenAPI · 读写独立限流与审计",
+      body,
+      actions,
+      "ext-api-card"
+    ) +
+    "</div>"
+  );
+}
+
+function mountExternalApiConsole(node, data) {
+  const slot = $("#externalApiSlot", node);
+  if (!slot) return;
+
+  const rerender = () => {
+    slot.innerHTML = renderExternalApiConsole(externalApiState.data, externalApiState.error);
+    bind();
+  };
+
+  const refreshFromServer = async () => {
+    try {
+      externalApiState.data = await apiPost("/maintenance/external-api-keys", { action: "list", audit_limit: 25 });
+      externalApiState.error = "";
+    } catch (error) {
+      externalApiState.error = (error && error.message) || "外部 API 控制台加载失败";
+    }
+    rerender();
+  };
+
+  const runSelfTest = async () => {
+    externalApiState.selfTestBusy = true;
+    rerender();
+    try {
+      const report = await apiPost("/maintenance/external-api-keys", { action: "self_test" });
+      externalApiState.selfTest = report;
+      toast(report && report.ready ? "本机外部记忆接口连通就绪" : "连通自检完成，请查看诊断提示");
+    } catch (error) {
+      externalApiState.selfTest = {
+        ready: false,
+        latency_ms: 0,
+        summary: (error && error.message) || "连通性测试请求失败",
+        checks: [],
+      };
+      toast("本机连通性测试失败");
+    } finally {
+      externalApiState.selfTestBusy = false;
+      rerender();
+    }
+  };
+
+  const runReconcile = async () => {
+    externalApiState.reconcileBusy = true;
+    rerender();
+    try {
+      const res = await apiPost("/maintenance/external-api-keys", { action: "reconcile" });
+      const act = compact(res && res.action);
+      const msg =
+        act === "started"
+          ? "已启动独立本机回环监听"
+          : act === "restarted"
+            ? "已按最新配置热重启本机监听"
+            : act === "stopped"
+              ? "已按最新配置停止本机监听"
+              : act === "error"
+                ? compact(res && res.listener_error) || "同步监听状态失败"
+                : "监听状态已与当前配置一致";
+      toast(msg);
+      await refreshFromServer();
+    } catch (error) {
+      toast((error && error.message) || "同步监听状态失败");
+    } finally {
+      externalApiState.reconcileBusy = false;
+      rerender();
+    }
+  };
+
+  const bind = () => {
+    const toggleBtn = $("[data-ext-toggle-create]", slot);
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        externalApiState.createOpen = !externalApiState.createOpen;
+        rerender();
+        if (externalApiState.createOpen) {
+          const input = $("#extKeyName", slot);
+          if (input) input.focus();
+        }
+      });
+    }
+
+    const reconcileBtn = $("[data-ext-reconcile]", slot);
+    if (reconcileBtn) {
+      reconcileBtn.addEventListener("click", runReconcile);
+    }
+
+    const selfTestBtn = $("[data-ext-self-test]", slot);
+    if (selfTestBtn) {
+      selfTestBtn.addEventListener("click", runSelfTest);
+    }
+
+    const cfgBtn = $("[data-ext-open-config]", slot);
+    if (cfgBtn) {
+      cfgBtn.addEventListener("click", () => {
+        state.configModule = "external_api";
+        go("config");
+      });
+    }
+
+    const refreshBtn = $("[data-ext-refresh]", slot);
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => withBusy("刷新外部 API 状态…", refreshFromServer));
+    }
+
+    $$("[data-ext-config-tab]", slot).forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        externalApiState.configTab = tabBtn.dataset.extConfigTab || "mcp_http";
+        rerender();
+      });
+    });
+
+    const copyMcpBtn = $("[data-ext-copy-mcp]", slot);
+    if (copyMcpBtn) {
+      copyMcpBtn.addEventListener("click", async () => {
+        const snippetEl = $("[data-ext-mcp-snippet]", slot);
+        const text = snippetEl ? snippetEl.textContent || "" : "";
+        const ok = await copyTextValue(text);
+        toast(ok ? "已复制当前接入配置" : "复制失败，请手动选中复制");
+      });
+    }
+
+    const form = $("#extApiCreateForm", slot);
+    if (form) {
+      const applyPresetToForm = (presetId) => {
+        const p = EXTERNAL_API_KEY_PRESETS[presetId] || EXTERNAL_API_KEY_PRESETS.readonly;
+        externalApiState.preset = p.id;
+        $$("[data-ext-preset]", form).forEach((btn) => {
+          const isOn = (btn.dataset.extPreset || "") === p.id;
+          btn.classList.toggle("is-active", isOn);
+          btn.setAttribute("aria-pressed", isOn ? "true" : "false");
+        });
+        const hintEl = $("[data-ext-preset-hint]", form);
+        if (hintEl) hintEl.textContent = p.hint;
+        if (p.id !== "custom") {
+          const readEl = $('input[name="scope_read"]', form);
+          const writeEl = $('input[name="scope_write"]', form);
+          const rpmEl = $("#extKeyRpm", form);
+          const writeRpmEl = $("#extKeyWriteRpm", form);
+          const capEl = $("#extKeyMaxResults", form);
+          if (readEl) readEl.checked = p.scopes.includes("read");
+          if (writeEl) writeEl.checked = p.scopes.includes("write");
+          if (rpmEl) rpmEl.value = String(p.rate_limit_rpm);
+          if (writeRpmEl) writeRpmEl.value = String(p.write_limit_rpm || 20);
+          if (capEl) capEl.value = String(p.max_results_cap);
+        }
+      };
+
+      $$("[data-ext-preset]", form).forEach((btn) => {
+        btn.addEventListener("click", () => applyPresetToForm(btn.dataset.extPreset || "readonly"));
+      });
+
+      const markCustom = () => {
+        if (externalApiState.preset !== "custom") {
+          applyPresetToForm("custom");
+        }
+      };
+      ['input[name="scope_read"]', 'input[name="scope_write"]', "#extKeyRpm", "#extKeyWriteRpm", "#extKeyMaxResults"].forEach((sel) => {
+        const el = $(sel, form);
+        if (el) el.addEventListener("change", markCustom);
+      });
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const name = compact($("#extKeyName", form) && $("#extKeyName", form).value);
+        if (!name) {
+          toast("请先填写 API Key 名称");
+          return;
+        }
+        const scopes = [];
+        if ($('input[name="scope_read"]', form) && $('input[name="scope_read"]', form).checked) scopes.push("read");
+        if ($('input[name="scope_write"]', form) && $('input[name="scope_write"]', form).checked) scopes.push("write");
+        if (!scopes.length) {
+          toast("请至少勾选 read 或 write 权限");
+          return;
+        }
+        const allowedScopes = [];
+        if ($('input[name="mem_private"]', form) && $('input[name="mem_private"]', form).checked) allowedScopes.push("private");
+        if ($('input[name="mem_group"]', form) && $('input[name="mem_group"]', form).checked) allowedScopes.push("group");
+        const allowedPersonas = compact($("#extKeyPersonas", form) && $("#extKeyPersonas", form).value);
+        const allowedUsers = compact($("#extKeyUsers", form) && $("#extKeyUsers", form).value);
+        const rpm = int($("#extKeyRpm", form) && $("#extKeyRpm", form).value) || 60;
+        const writeRpm = int($("#extKeyWriteRpm", form) && $("#extKeyWriteRpm", form).value) || 20;
+        const maxResultsCap = int($("#extKeyMaxResults", form) && $("#extKeyMaxResults", form).value) || 20;
+        const expiresRaw = compact($("#extKeyExpires", form) && $("#extKeyExpires", form).value);
+        const payload = {
+          action: "create",
+          name,
+          scopes,
+          allowed_scopes: allowedScopes,
+          allowed_personas: allowedPersonas,
+          allowed_user_ids: allowedUsers,
+          rate_limit_rpm: rpm,
+          write_limit_rpm: writeRpm,
+          max_results_cap: maxResultsCap,
+        };
+        if (expiresRaw) payload.expires_in_days = int(expiresRaw);
+
+        await withBusy("创建 API Key…", async () => {
+          const created = await apiPost("/maintenance/external-api-keys", payload);
+          externalApiState.createOpen = false;
+          await refreshFromServer();
+          openExternalKeyRevealModal(
+            created,
+            externalApiEndpointUrl(created || externalApiState.data),
+            (created && created.script_path) || (externalApiState.data && externalApiState.data.script_path),
+            {
+              mcpHttpUrl: externalApiMcpUrl(created || externalApiState.data),
+              openapiUrl: externalApiOpenApiUrl(created || externalApiState.data),
+            }
+          );
+        });
+      });
+    }
+
+    $$("[data-ext-revoke]", slot).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const keyId = btn.dataset.extRevoke || "";
+        const keyName = btn.dataset.extRevokeName || keyId;
+        const confirmed = await showInlineConfirmation(
+          "吊销 API Key",
+          "确定吊销密钥「" + keyName + "」？吊销后立即失效且不可恢复。",
+          "确认吊销"
+        );
+        if (!confirmed) return;
+        await withBusy("吊销 API Key…", async () => {
+          await apiPost("/maintenance/external-api-keys", { action: "revoke", key_id: keyId });
+          toast("已吊销密钥 " + keyName);
+          await refreshFromServer();
+        });
+      });
+    });
+  };
+
+  externalApiState.data = data.externalApi || null;
+  externalApiState.error = data.externalApiError || "";
+  bind();
+}
+
 defineView("external", {
-  title: "外部接口记忆",
+  title: "外部接口与 MCP 桥接",
   navLabel: "外部接口",
-  eyebrow: "Bridge · External",
-  hint: "由其他插件经 bridge 写入的记忆，按来源插件归类并可单独检索",
+  eyebrow: "Bridge · External & MCP",
+  hint: "管理本机受限外部记忆 API Key / MCP 桥接，并按来源查看外部写入的记忆",
   async load() {
-    const pool = await loadPool();
+    let externalApi = null;
+    let externalApiError = "";
+    const [pool] = await Promise.all([
+      loadPool(),
+      apiPost("/maintenance/external-api-keys", { action: "list", audit_limit: 25 })
+        .then((res) => {
+          externalApi = res;
+        })
+        .catch((err) => {
+          externalApiError = (err && err.message) || "外部 API 控制台暂不可用";
+        }),
+    ]);
     const external = pool.filter((memory) => {
       const source = compact(memory.source_plugin);
       return source && source !== "self" && source !== "astrbot_plugin_memory_companion";
@@ -5837,7 +7627,14 @@ defineView("external", {
       const ts = compact(memory.created_at);
       if (ts > bySource[source].latest) bySource[source].latest = ts;
     });
-    return { external, bySource, poolSize: pool.length, capped: external.length >= pool.length && pool.length >= 800 };
+    return {
+      external,
+      bySource,
+      poolSize: pool.length,
+      capped: external.length >= pool.length && pool.length >= 800,
+      externalApi,
+      externalApiError,
+    };
   },
   render(data) {
     const external = data.external || [];
@@ -5863,7 +7660,7 @@ defineView("external", {
             );
           })
           .join("")
-      : emptyState("没有外部写入的记忆", "其他插件通过 bridge 写入记忆后，会按来源插件归类显示在这里。");
+      : emptyState("没有外部写入的记忆", "其他插件或外部 MCP 客户端写入记忆后，会按来源归类显示在这里。");
 
     const rows = external.length
       ? external
@@ -5874,19 +7671,31 @@ defineView("external", {
 
     return (
       '<div class="grid" style="gap:16px">' +
+      '<div id="externalApiSlot">' + renderExternalApiConsole(data.externalApi, data.externalApiError) + "</div>" +
       (data.capped
         ? card("抽样提示", "", '<p style="font-size:12px;color:var(--text-2)">当前统计基于最近 ' + fmtInt(data.poolSize) + " 条记忆抽样，实际数量可能更多。</p>")
         : "") +
-      '<div class="section-label"><h2>来源插件</h2><span class="section-note">' + sources.length + " 个来源 · 共 " + fmtInt(external.length) + " 条</span></div>" +
+      '<div class="section-label"><h2>来源插件与外部写入</h2><span class="section-note">' + sources.length + " 个来源 · 共 " + fmtInt(external.length) + " 条</span></div>" +
       '<div class="grid g3">' + sourceCards + "</div>" +
       (rows ? card("最近写入", "最多显示 60 条", '<div class="row-list">' + rows + "</div>") : "") +
       "</div>"
     );
   },
-  mount(node) {
+  mount(node, data) {
+    mountExternalApiConsole(node, data);
     $$("[data-memory]", node).forEach((row) => {
       row.addEventListener("click", () => openMemory(row.dataset.memory));
     });
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "external") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const el = targetId ? $("#" + targetId, node) : null;
+      if (el && typeof el.scrollIntoView === "function") {
+        try {
+          el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+        } catch (error) { /* 忽略 */ }
+      }
+    }
   },
 });
 
@@ -6397,6 +8206,530 @@ function fetchDbHealthSnapshot() {
     .catch((err) => ({ ok: false, error: (err && err.message) || "数据库体检读取失败" }));
 }
 
+const BACKUP_QUOTA_MIN_MB = 64;
+const BACKUP_QUOTA_MAX_MB = 51200;
+const BACKUP_RETENTION_MIN_DAYS = 1;
+const BACKUP_RETENTION_MAX_DAYS = 365;
+
+const BACKUP_TRIGGER_META = {
+  version_upgrade: { label: "版本升级", tone: "accent" },
+  pre_migration: { label: "迁移前快照", tone: "warn" },
+  daily_auto: { label: "每日滚动", tone: "ok" },
+  manual: { label: "手动快照", tone: "" },
+};
+
+const BACKUP_INTEGRITY_META = {
+  ok: { label: "校验通过", tone: "ok" },
+  corrupted: { label: "校验失败", tone: "danger" },
+  unchecked: { label: "未校验", tone: "" },
+};
+
+function formatBackupMbLabel(mb) {
+  const value = Math.max(0, Math.round(Number(mb) || 0));
+  if (value >= 1024) {
+    if (value % 1024 === 0) return (value / 1024) + " GB";
+    return (value / 1024).toFixed(1) + " GB";
+  }
+  return value + " MB";
+}
+
+function computeBackupQuotaPresets(referenceBytes, currentMaxMb) {
+  const refBytes = Math.max(0, Number(referenceBytes) || 0);
+  const refMb = refBytes > 0 ? Math.ceil(refBytes / (1024 * 1024)) : 0;
+  let recommendedMb = 0;
+  if (refMb > 0) {
+    const raw3x = refMb * 3;
+    recommendedMb =
+      raw3x >= 1024
+        ? Math.min(BACKUP_QUOTA_MAX_MB, Math.ceil(raw3x / 1024) * 1024)
+        : Math.max(512, Math.ceil(raw3x / 256) * 256);
+  }
+  const values = [1024, 2048, 4096, 8192];
+  if (recommendedMb > 0 && values.indexOf(recommendedMb) === -1) {
+    values.push(recommendedMb);
+    values.sort((a, b) => a - b);
+  }
+  return values.map((mb) => ({
+    mb,
+    label: formatBackupMbLabel(mb),
+    recommended: refMb > 0 && mb === recommendedMb,
+    active: mb === currentMaxMb,
+  }));
+}
+
+function fetchBackupsSnapshot() {
+  return apiPost("/maintenance/backups", { action: "list" })
+    .then((res) => ({ ok: true, data: (res && res.data) || res || { backups: [], summary: {} } }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "备份列表读取失败" }));
+}
+
+function renderBackupManagerCard(backupsRes) {
+  const actions =
+    '<button class="btn is-sm" type="button" id="backupRefreshBtn">刷新列表</button>' +
+    '<button class="btn is-sm is-primary" type="button" id="backupCreateBtn">立即备份</button>';
+
+  if (!backupsRes || !backupsRes.ok) {
+    const errText = compact(backupsRes && backupsRes.error) || "无法读取备份快照列表";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到备份列表") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看版本快照、执行手动备份或校验。" : errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="backupManagerCard" class="backup-panel-wrap">' +
+      card("自动版本与每日滚动备份", "版本升级与迁移前强制快照，日常按容量与天数自动滚动留存", body, actions, "backup-manager-card") +
+      "</div>"
+    );
+  }
+
+  const payload = backupsRes.data || {};
+  const list = Array.isArray(payload.backups) ? payload.backups : [];
+  const summary = payload.summary || {};
+  const totalBytes = Math.max(0, int(summary.total_bytes));
+  const maxMb = Math.max(0, int(summary.max_total_mb || 512));
+  const maxMbMin = Math.max(1, int(summary.max_total_mb_min || BACKUP_QUOTA_MIN_MB));
+  const maxMbLimit = Math.max(maxMbMin, int(summary.max_total_mb_limit || BACKUP_QUOTA_MAX_MB));
+  const maxBytes = Math.max(0, int(summary.max_total_bytes || maxMb * 1024 * 1024));
+  const retentionDays = Math.max(1, int(summary.retention_days || 7));
+  const retentionMin = Math.max(1, int(summary.retention_days_min || BACKUP_RETENTION_MIN_DAYS));
+  const retentionLimit = Math.max(retentionMin, int(summary.retention_days_limit || BACKUP_RETENTION_MAX_DAYS));
+  const dailyEnabled = summary.daily_enabled !== false;
+  const protectedVer = compact(summary.plugin_version || summary.last_backup_plugin_version, "-");
+  const usingCustomDir = Boolean(summary.using_custom_dir);
+  const configuredBackupDir = compact(summary.configured_backup_dir);
+  const diskFreeBytes = Math.max(0, int(summary.disk_free_bytes));
+  const usagePct = maxBytes > 0 ? Math.min(100, Math.round((totalBytes / maxBytes) * 1000) / 10) : 0;
+  const isOverQuota = maxBytes > 0 && totalBytes > maxBytes;
+  const latestSnapBytes =
+    (list[0] && int(list[0].size_bytes) > 0 ? int(list[0].size_bytes) : 0) ||
+    int(summary.db_size_bytes) ||
+    totalBytes;
+  const fillTone = isOverQuota || usagePct >= 95 ? " is-danger" : usagePct >= 80 ? " is-warn" : "";
+  const maxDisplayLabel = maxMb > 0 ? (maxMb >= 1024 ? formatBackupMbLabel(maxMb) + "（" + maxMb + " MB）" : maxMb + " MB") : "不限";
+
+  const kpis =
+    '<div class="db-kpi-grid">' +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">受控快照数</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtInt(list.length)) + " 份</strong>" +
+        '<span class="db-kpi-sub">' + esc(summary.last_backup_at ? "最新：" + fmtTime(summary.last_backup_at) : "暂无快照记录") + "</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">备份总占用</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtBytes(totalBytes)) + "</strong>" +
+        '<span class="db-kpi-sub">上限 ' + esc(maxMb > 0 ? formatBackupMbLabel(maxMb) : "不限") + "</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">每日滚动策略</span>' +
+        '<strong class="db-kpi-val' + (dailyEnabled ? " is-highlight" : "") + '">' + esc(dailyEnabled ? "已开启" : "已关闭") + "</strong>" +
+        '<span class="db-kpi-sub">保留 ' + esc(fmtInt(retentionDays)) + " 天 · 自动清理旧快照</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">已保护版本</span>' +
+        '<strong class="db-kpi-val">' + esc(protectedVer === "-" ? "-" : "v" + protectedVer) + "</strong>" +
+        '<span class="db-kpi-sub">升级 / 迁移前强制一致性备份</span>' +
+      "</div>" +
+    "</div>";
+
+  const overQuotaNotice = isOverQuota
+    ? '<div class="backup-over-quota-note" role="status">' +
+        "<b>当前已超出滚动备份空间配额</b>" +
+        "<span>当前单份快照约 " + esc(fmtBytes(latestSnapBytes)) + "，超出配额时仍会安全保留最新 1 份；如需保留多天历史快照，请直接在下方调高「滚动备份空间配额」并保存。</span>" +
+      "</div>"
+    : "";
+
+  const capBox =
+    '<div class="backup-cap-box">' +
+      '<div class="backup-cap-head">' +
+        '<span class="backup-cap-title">滚动备份空间配额</span>' +
+        '<span class="backup-cap-meta">' + esc(fmtBytes(totalBytes)) + " / " + esc(maxDisplayLabel) + "（" + esc(usagePct) + "%）</span>" +
+      "</div>" +
+      '<div class="backup-cap-bar" aria-label="备份空间占用比例"><i class="backup-cap-fill' + fillTone + '" style="width:' + usagePct + '%"></i></div>' +
+      overQuotaNotice +
+      '<div class="backup-cap-note">所有快照统一通过 SQLite 在线备份 API 与 PRAGMA integrity_check 校验后落盘至' + (usingCustomDir ? "自定义备份目录" : " backups/ 目录") + "；超出配额或保留期时自动清理最旧非置顶快照，并始终保留最新一份校验通过的备份。</div>" +
+    "</div>";
+
+  const presets = computeBackupQuotaPresets(latestSnapBytes, maxMb);
+  const presetChipsHtml = presets
+    .map(
+      (preset) =>
+        '<button type="button" class="backup-preset-chip' +
+        (preset.active ? " is-active" : "") +
+        (preset.recommended ? " is-recommended" : "") +
+        '" data-backup-quota-preset="' + esc(preset.mb) + '">' +
+        esc(preset.label) +
+        (preset.recommended ? "<em>推荐</em>" : "") +
+        "</button>"
+    )
+    .join("");
+
+  const policyBar =
+    '<div class="backup-policy-bar" id="backupPolicyForm">' +
+      '<div class="backup-policy-head">' +
+        '<div class="backup-policy-title-group">' +
+          '<span class="backup-policy-title">滚动备份策略</span>' +
+          '<span class="backup-policy-sub">修改后立即生效，无需离开当前页面</span>' +
+        "</div>" +
+        '<label class="switch backup-policy-toggle" for="backupDailyEnabledInput">' +
+          '<input type="checkbox" id="backupDailyEnabledInput"' + (dailyEnabled ? " checked" : "") + " />" +
+          '<span class="switch-track"></span>' +
+          '<span class="backup-policy-toggle-text">每日自动滚动备份</span>' +
+        "</label>" +
+      "</div>" +
+      '<div class="backup-policy-grid">' +
+        '<label class="backup-policy-field" for="backupRetentionDaysInput">' +
+          '<span class="backup-policy-label">保留天数（天）</span>' +
+          '<input type="number" id="backupRetentionDaysInput" min="' + esc(retentionMin) + '" max="' + esc(retentionLimit) + '" step="1" value="' + esc(retentionDays) + '" />' +
+          '<span class="backup-policy-hint">' + esc(retentionMin) + "–" + esc(retentionLimit) + " 天 · 超期自动清理最旧非置顶快照</span>" +
+        "</label>" +
+        '<label class="backup-policy-field" for="backupMaxTotalMbInput">' +
+          '<span class="backup-policy-label">滚动备份空间配额（MB）</span>' +
+          '<input type="number" id="backupMaxTotalMbInput" min="' + esc(maxMbMin) + '" max="' + esc(maxMbLimit) + '" step="64" value="' + esc(maxMb || 512) + '" />' +
+          '<span class="backup-policy-hint">' + esc(maxMbMin) + "–" + esc(maxMbLimit) + " MB（最大 50 GB）" + (latestSnapBytes > 0 ? " · 建议 ≥ 3× 单库体积" : "") + "</span>" +
+        "</label>" +
+      "</div>" +
+      '<div class="backup-dir-field">' +
+        '<div class="backup-dir-head">' +
+          '<label class="backup-policy-label" for="backupDirInput">自动备份保存目录</label>' +
+          '<div class="backup-dir-meta">' +
+            '<span class="backup-pill' + (usingCustomDir ? " is-accent" : "") + '">' + esc(usingCustomDir ? "自定义目录" : "默认目录") + "</span>" +
+            (diskFreeBytes > 0 ? '<span class="backup-pill">磁盘可用 ' + esc(fmtBytes(diskFreeBytes)) + "</span>" : "") +
+          "</div>" +
+        "</div>" +
+        '<div class="backup-dir-input-row">' +
+          '<input type="text" id="backupDirInput" value="' + esc(configuredBackupDir) + '" placeholder="留空使用默认 backups/ 目录，可填绝对路径如 D:\\Backups\\memory_companion" autocomplete="off" spellcheck="false" />' +
+          (usingCustomDir ? '<button class="btn is-sm" type="button" id="backupDirResetBtn">恢复默认目录</button>' : "") +
+        "</div>" +
+        '<span class="backup-policy-hint">支持将快照保存到其他本地磁盘以节省系统盘空间；切换后立即生效，原目录中的历史快照会被完整保留、不会被删除。</span>' +
+      "</div>" +
+      '<div class="backup-policy-foot">' +
+        '<div class="backup-preset-chips" aria-label="快捷空间配额预设">' +
+          '<span class="backup-preset-label">快捷配额</span>' +
+          presetChipsHtml +
+        "</div>" +
+        '<button class="btn is-sm is-primary" type="button" id="backupPolicySaveBtn">保存备份策略</button>' +
+      "</div>" +
+    "</div>";
+
+  const rowsHtml = list.length
+    ? '<div class="backup-list">' +
+      list
+        .map((item) => {
+          const triggerMeta = BACKUP_TRIGGER_META[item.trigger] || BACKUP_TRIGGER_META.manual;
+          const integrityMeta = BACKUP_INTEGRITY_META[item.integrity_status] || BACKUP_INTEGRITY_META.unchecked;
+          const versionText = compact(item.plugin_version) ? "v" + compact(item.plugin_version) : "";
+          const noteText = compact(item.note);
+          const idAttr = esc(item.id || item.filename || "");
+          return (
+            '<div class="backup-row" data-backup-id="' + idAttr + '">' +
+              '<div class="backup-row-main">' +
+                '<div class="backup-row-head">' +
+                  '<span class="backup-row-time">' + esc(fmtTime(item.created_at)) + "</span>" +
+                  '<span class="backup-pill' + (triggerMeta.tone ? " is-" + triggerMeta.tone : "") + '">' + esc(triggerMeta.label) + "</span>" +
+                  (versionText ? '<span class="backup-pill">' + esc(versionText) + "</span>" : "") +
+                  '<span class="backup-pill' + (integrityMeta.tone ? " is-" + integrityMeta.tone : "") + '">' + esc(integrityMeta.label) + "</span>" +
+                  (item.pinned ? '<span class="backup-pill is-accent">已置顶</span>' : "") +
+                "</div>" +
+                '<div class="backup-row-sub">' +
+                  "<span>" + esc(fmtBytes(item.size_bytes || 0)) + "</span>" +
+                  '<span>·</span>' +
+                  '<code class="backup-row-file">' + esc(item.filename || item.id || "") + "</code>" +
+                  (noteText ? "<span>· " + esc(noteText) + "</span>" : "") +
+                "</div>" +
+              "</div>" +
+              '<div class="backup-row-actions">' +
+                '<button class="btn is-sm" type="button" data-backup-verify="' + idAttr + '">校验</button>' +
+                '<button class="btn is-sm is-danger" type="button" data-backup-delete="' + idAttr + '">删除</button>' +
+              "</div>" +
+            "</div>"
+          );
+        })
+        .join("") +
+      "</div>"
+    : emptyState("暂无受控备份快照", "点击右上角「立即备份」生成首份经过完整性校验的 SQLite 快照。");
+
+  return (
+    '<div id="backupManagerCard" class="backup-panel-wrap">' +
+    card(
+      "自动版本与每日滚动备份",
+      "按时间倒序查看全部一致性快照，支持在线调优配额与保留策略、一键备份、完整性校验与安全删除",
+      kpis + capBox + policyBar + rowsHtml,
+      actions,
+      "backup-manager-card"
+    ) +
+    "</div>"
+  );
+}
+
+const SHADOW_STATUS_META = {
+  idle: { label: "空闲待命", tone: "idle" },
+  running: { label: "影子构建中", tone: "running" },
+  replaying: { label: "重放增量中", tone: "running" },
+  paused: { label: "已暂停", tone: "warn" },
+  interrupted: { label: "中断待续", tone: "warn" },
+  completed: { label: "已完成切换", tone: "ok" },
+  aborted: { label: "已中止（原库完好）", tone: "danger" },
+  cancelled: { label: "已取消（原库完好）", tone: "idle" },
+};
+
+function describeShadowMismatchReason(reason) {
+  const code = compact(reason);
+  if (code === "model_changed_same_dim") return "同维度模型切换（必须影子重建）";
+  if (code === "provider_changed_same_dim") return "同维度 Provider 切换（必须影子重建）";
+  if (code === "provider_and_model_changed") return "Provider 与模型均已变更";
+  if (code === "provider_changed") return "Embedding Provider 已变更";
+  if (code === "model_changed") return "Embedding 模型已变更";
+  if (code === "model_and_dimension_changed") return "模型与向量维度均已变更";
+  if (code === "dimension_changed") return "向量维度已变更";
+  if (code === "legacy_provider_changed") return "历史向量来源 Provider 不一致";
+  if (code === "legacy_dimension_changed") return "历史向量维度不一致";
+  if (code === "mixed_active_dimensions") return "活跃索引存在多维度混存";
+  if (code === "matched") return "模型指纹一致";
+  if (code === "empty_index") return "活跃索引为空";
+  if (code === "uninitialized") return "待登记完整指纹";
+  if (code === "provider_unavailable") return "无可用 Embedding Provider";
+  return code || "状态未知";
+}
+
+function describeShadowAbortReason(reason) {
+  const text = compact(reason);
+  if (!text) return "";
+  if (text.indexOf("failure_rate_exceeded:") === 0) {
+    return "嵌入失败率超过 2% 安全门槛（" + text.slice("failure_rate_exceeded:".length) + "），已自动中止并完整保留原有活跃向量。";
+  }
+  if (text === "cancelled_by_operator") return "已由管理员手动取消，原有活跃向量保持 100% 完好。";
+  if (text === "embedding_provider_unavailable") return "Embedding Provider 不可用，重建已安全中止。";
+  return "重建中止原因：" + text;
+}
+
+function formatFingerprintMeta(fp, emptyText) {
+  if (!fp || (!compact(fp.provider_id) && !compact(fp.model_name) && !int(fp.dim))) {
+    return '<div class="shadow-fp-empty">' + esc(emptyText || "尚未记录") + "</div>";
+  }
+  const provider = compact(fp.provider_id) || "-";
+  const model = compact(fp.model_name) || "（Provider 未声明模型名）";
+  const dim = int(fp.dim) > 0 ? int(fp.dim) + "D" : "待探测";
+  const key = compact(fp.normalized_key) || "-";
+  return (
+    '<dl class="shadow-fp-dl">' +
+      '<div><dt>Provider</dt><dd>' + esc(provider) + "</dd></div>" +
+      '<div><dt>模型名</dt><dd>' + esc(model) + "</dd></div>" +
+      '<div><dt>维度</dt><dd>' + esc(dim) + "</dd></div>" +
+      '<div><dt>指纹键</dt><dd><code class="shadow-fp-code">' + esc(key) + "</code></dd></div>" +
+    "</dl>"
+  );
+}
+
+function renderShadowEmbeddingCard(shadowRes, draftInputs) {
+  const actions =
+    '<button class="btn is-sm" type="button" id="shadowEmbedRefreshBtn">刷新状态</button>';
+
+  if (!shadowRes || !shadowRes.ok) {
+    const errText = compact(shadowRes && shadowRes.error) || "无法读取影子索引重建状态";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到影子重建状态") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看 Embedding 模型指纹与控制影子索引重建。" : errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="shadowEmbeddingCard" class="shadow-embed-wrap">' +
+      card(
+        "影子索引重建与 Embedding 模型指纹",
+        "同维度换模型零污染检测、断点续建、增量重放与 ≤ 2% 失败率原子切换",
+        body,
+        actions,
+        "shadow-embed-card"
+      ) +
+      "</div>"
+    );
+  }
+
+  const st = shadowRes.data || {};
+  const statusCode = compact(st.status) || "idle";
+  const meta = SHADOW_STATUS_META[statusCode] || { label: statusCode, tone: "idle" };
+  const mismatch = Boolean(st.model_fingerprint_mismatch);
+  const progressPct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
+  const failurePct = (Number(st.failure_rate || 0) * 100).toFixed(2);
+  const maxFailurePct = (Number(st.max_failure_rate || 0.02) * 100).toFixed(0);
+  const generation = Math.max(0, int(st.generation));
+  const batchSizeVal =
+    draftInputs && draftInputs.batchSize !== "" && draftInputs.batchSize != null
+      ? draftInputs.batchSize
+      : Math.max(1, int(st.batch_size || 16));
+  const batchDelayVal =
+    draftInputs && draftInputs.batchDelayMs !== "" && draftInputs.batchDelayMs != null
+      ? draftInputs.batchDelayMs
+      : Math.max(0, int(st.batch_delay_ms != null ? st.batch_delay_ms : 250));
+
+  let bannerHtml = "";
+  if (mismatch) {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-mismatch" role="alert">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-warn">模型指纹不一致</span>' +
+          "<b>" + esc(describeShadowMismatchReason(st.mismatch_reason)) + "</b>" +
+        "</div>" +
+        "<p>" + esc(compact(st.mismatch_detail) || "当前活跃向量与实时配置模型指纹不匹配，请启动影子索引重建。") + "</p>" +
+      "</div>";
+  } else if (statusCode === "aborted") {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-danger" role="alert">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-danger">切换已安全中止</span>' +
+          "<b>原活跃向量已 100% 完整保留</b>" +
+        "</div>" +
+        "<p>" + esc(describeShadowAbortReason(st.abort_reason) || "本次影子构建未满足切换门槛，活跃索引未受任何影响。") + "</p>" +
+        (compact(st.last_error) ? '<p class="shadow-err-detail">最近错误：' + esc(st.last_error) + "</p>" : "") +
+      "</div>";
+  } else if (statusCode === "interrupted") {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-mismatch">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-warn">检测到断点检查点</span>' +
+          "<b>第 " + esc(fmtInt(generation)) + " 版索引重建因进程重启暂停</b>" +
+        "</div>" +
+        "<p>已保存进度与已生成影子向量完好保留，点击「继续重建」即可从检查点续跑，无需从头消耗额度。</p>" +
+      "</div>";
+  } else if (statusCode === "completed") {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-ok">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-ok">指纹一致</span>' +
+          "<b>第 " + esc(fmtInt(generation)) + " 版影子索引已原子切换生效</b>" +
+        "</div>" +
+        "<p>" + esc(compact(st.mismatch_detail) || "活跃向量索引已与当前模型指纹完全同步。") + "</p>" +
+      "</div>";
+  } else {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-neutral">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-' + esc(meta.tone) + '">' + esc(describeShadowMismatchReason(st.mismatch_reason)) + "</span>" +
+          "<b>" + esc(compact(st.mismatch_detail) || "活跃向量索引状态正常。") + "</b>" +
+        "</div>" +
+      "</div>";
+  }
+
+  const fpGrid =
+    '<div class="shadow-fp-grid">' +
+      '<div class="shadow-fp-box">' +
+        '<div class="shadow-fp-head">' +
+          "<b>当前活跃索引指纹</b>" +
+          '<span class="shadow-fp-count">活跃向量 ' + esc(fmtInt(st.active_vector_count || 0)) + " 条</span>" +
+        "</div>" +
+        formatFingerprintMeta(st.active_fingerprint, "尚未登记活跃模型指纹") +
+      "</div>" +
+      '<div class="shadow-fp-box' + (mismatch ? " is-mismatch" : "") + '">' +
+        '<div class="shadow-fp-head">' +
+          "<b>实时配置 Provider 指纹</b>" +
+          '<span class="shadow-fp-count">候选记忆 ' + esc(fmtInt(st.eligible_memory_count || 0)) + " 条</span>" +
+        "</div>" +
+        formatFingerprintMeta(st.live_fingerprint, "未检测到可用 Embedding Provider") +
+      "</div>" +
+    "</div>";
+
+  const progressTone =
+    statusCode === "aborted"
+      ? "is-danger"
+      : statusCode === "completed"
+      ? "is-ok"
+      : statusCode === "paused" || statusCode === "interrupted"
+      ? "is-warn"
+      : "is-accent";
+
+  const genVersionLabel =
+    generation > 0 ? "索引版本 · 第 " + fmtInt(generation) + " 版" : "索引版本 · 初始版";
+  const genVersionTooltip =
+    "当前使用初始向量索引；每次完成影子重建并切换新模型后版本号 +1，切库失败则自动保持原版";
+
+  const progressBox =
+    '<div class="shadow-progress-box">' +
+      '<div class="shadow-progress-head">' +
+        '<div class="shadow-progress-title">' +
+          '<span class="shadow-pill is-' + esc(meta.tone) + '">' + esc(meta.label) + "</span>" +
+          '<span class="shadow-gen-tag" title="' + esc(genVersionTooltip) + '">' + esc(genVersionLabel) + "</span>" +
+        "</div>" +
+        '<span class="shadow-progress-num">' +
+          esc(fmtInt(st.processed_count || 0)) + " / " + esc(fmtInt(st.total_candidates || 0)) +
+          "（" + esc(progressPct.toFixed(1)) + "%）" +
+        "</span>" +
+      "</div>" +
+      '<div class="shadow-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + esc(String(Math.round(progressPct))) + '">' +
+        '<div class="shadow-progress-fill ' + progressTone + '" style="width:' + esc(String(progressPct)) + '%"></div>' +
+      "</div>" +
+      '<div class="shadow-kpi-row">' +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">已写入影子</span>' +
+          '<strong>' + esc(fmtInt(st.succeeded_count || 0)) + "</strong>" +
+          '<span class="shadow-kpi-sub">暂存 ' + esc(fmtInt(st.shadow_vector_count || 0)) + " 条</span>" +
+        "</div>" +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">失败 / 失败率</span>' +
+          '<strong' + (Number(st.failure_rate || 0) > Number(st.max_failure_rate || 0.02) ? ' class="is-danger"' : "") + ">" +
+            esc(fmtInt(st.failed_count || 0)) + "（" + esc(failurePct) + "%）" +
+          "</strong>" +
+          '<span class="shadow-kpi-sub">切库门槛 ≤ ' + esc(maxFailurePct) + "%</span>" +
+        "</div>" +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">增量重放队列</span>' +
+          "<strong>" + esc(fmtInt(st.dirty_pending_count || 0)) + " 待重放</strong>" +
+          '<span class="shadow-kpi-sub">已重放 ' + esc(fmtInt(st.dirty_replayed_count || 0)) + " 条</span>" +
+        "</div>" +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">检查点游标</span>' +
+          '<strong class="shadow-cursor-val">' + esc(compact(st.cursor_memory_id) || "—") + "</strong>" +
+          '<span class="shadow-kpi-sub">重启后支持断点续建</span>' +
+        "</div>" +
+      "</div>" +
+    "</div>";
+
+  const canStart = Boolean(st.can_start);
+  const canPause = Boolean(st.can_pause);
+  const canResume = Boolean(st.can_resume);
+  const canCancel = Boolean(st.can_cancel);
+
+  const actionBar =
+    '<div class="shadow-action-bar">' +
+      '<div class="shadow-rate-controls">' +
+        '<label class="shadow-rate-field" for="shadowBatchSize">' +
+          "<span>每批条数</span>" +
+          '<input id="shadowBatchSize" type="number" min="1" max="200" value="' + esc(String(batchSizeVal)) + '" />' +
+        "</label>" +
+        '<label class="shadow-rate-field" for="shadowBatchDelayMs">' +
+          "<span>批次间隔 (ms)</span>" +
+          '<input id="shadowBatchDelayMs" type="number" min="0" max="30000" step="50" value="' + esc(String(batchDelayVal)) + '" />' +
+        "</label>" +
+      "</div>" +
+      '<div class="shadow-action-btns">' +
+        (canResume
+          ? '<button class="btn is-primary" type="button" id="shadowEmbedResumeBtn">继续重建</button>'
+          : '<button class="btn is-primary" type="button" id="shadowEmbedStartBtn"' + (canStart ? "" : " disabled") + ">启动影子重建</button>") +
+        '<button class="btn" type="button" id="shadowEmbedPauseBtn"' + (canPause ? "" : " disabled") + ">暂停</button>" +
+        '<button class="btn is-warn-outline" type="button" id="shadowEmbedCancelBtn"' + (canCancel ? "" : " disabled") + ">取消重建</button>" +
+      "</div>" +
+      '<div class="db-action-hint">影子重建在独立表分批限速生成新向量，期间日常聊天、记忆写入与旧向量召回零中断；主扫描完成后自动重放期间新增/编辑/删除记录，仅当失败率 ≤ 2% 时单事务原子切换并刷新缓存，超阈值或取消时原有活跃向量 100% 完好保留。</div>' +
+    "</div>";
+
+  return (
+    '<div id="shadowEmbeddingCard" class="shadow-embed-wrap">' +
+    card(
+      "影子索引重建与 Embedding 模型指纹",
+      "检测同维度换模型等指纹变更，在独立影子表限速分批重建并在 ≤ 2% 失败率门槛内原子切库",
+      bannerHtml + fpGrid + progressBox + actionBar,
+      actions,
+      "shadow-embed-card"
+    ) +
+    "</div>"
+  );
+}
+
+function fetchShadowEmbeddingSnapshot() {
+  return apiPost("/maintenance/shadow-embedding", { action: "status" })
+    .then((res) => ({ ok: true, data: (res && res.data) || res || {} }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "影子索引状态读取失败" }));
+}
+
 function renderMigrateOutputContent(output) {
   return output
     ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
@@ -6451,15 +8784,19 @@ defineView("migrate", {
   title: "维护与迁移",
   navLabel: "维护与迁移",
   eyebrow: "Import · Maintenance",
-  hint: "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
+  hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const [preset, dbHealth] = await Promise.all([
+    const [preset, dbHealth, backups, shadowEmbed] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
       fetchDbHealthSnapshot(),
+      fetchBackupsSnapshot(),
+      fetchShadowEmbeddingSnapshot(),
     ]);
     return {
       preset: preset.preset || {},
       dbHealth,
+      backups,
+      shadowEmbed,
       dbShrinkReport: migrateDbShrinkReport,
       allowedRoots: preset.allowed_import_roots || {},
       output: migrateOutput,
@@ -6471,6 +8808,8 @@ defineView("migrate", {
     const current = compact(preset.preset) || compact(preset.current) || "-";
 
     const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
+    const backupCard = renderBackupManagerCard(data.backups);
+    const shadowEmbedCard = renderShadowEmbeddingCard(data.shadowEmbed, null);
 
     const presets =
       '<div class="tool-block"><b>1. 功能预设（轻量 / 标准 / 陪伴）</b>' +
@@ -6592,6 +8931,8 @@ defineView("migrate", {
 
     return (
       '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
+      '<div id="backupManagerSlot">' + backupCard + "</div>" +
+      '<div id="shadowEmbeddingSlot">' + shadowEmbedCard + "</div>" +
       '<div class="grid split-2">' +
       card("维护工具", "按顺序执行更稳妥", presets + tools) +
       card(
@@ -6602,11 +8943,378 @@ defineView("migrate", {
       "</div>"
     );
   },
-  mount(node) {
+  mount(node, data) {
     let dbHealthRefreshBusy = false;
+    let backupBusy = false;
+    let shadowRefreshBusy = false;
+    let shadowPollTimer = 0;
+    const shadowDraft = { batchSize: "", batchDelayMs: "" };
+
+    const stopShadowPoll = () => {
+      if (shadowPollTimer) {
+        window.clearTimeout(shadowPollTimer);
+        shadowPollTimer = 0;
+      }
+    };
+
+    const scheduleShadowPollIfActive = (shadowRes) => {
+      stopShadowPoll();
+      const st = shadowRes && shadowRes.ok && shadowRes.data ? shadowRes.data : null;
+      const statusCode = st ? compact(st.status) : "";
+      if (statusCode === "running" || statusCode === "replaying") {
+        shadowPollTimer = window.setTimeout(() => {
+          shadowPollTimer = 0;
+          if (node.isConnected === false || state.view !== "migrate") return;
+          refreshShadowEmbedInPlace({ showToast: false, silent: true });
+        }, 1200);
+      }
+    };
+
+    const readShadowDraftInputs = () => {
+      const slot = $("#shadowEmbeddingSlot", node) || node;
+      const bsInput = $("#shadowBatchSize", slot);
+      const bdInput = $("#shadowBatchDelayMs", slot);
+      if (bsInput) shadowDraft.batchSize = bsInput.value;
+      if (bdInput) shadowDraft.batchDelayMs = bdInput.value;
+    };
+
+    const controlShadowEmbed = async (action, label) => {
+      readShadowDraftInputs();
+      if (action === "cancel") {
+        const confirmed = await showInlineConfirmation(
+          "确认取消影子索引重建",
+          "将停止本次影子构建并清理暂存的影子向量；原有活跃向量与模型指纹将保持 100% 完好不受任何影响。确定取消？",
+          "确认取消"
+        );
+        if (!confirmed) return;
+      }
+      const payload = { action };
+      if (action === "start" || action === "resume") {
+        const parsedBatch = parseInt(shadowDraft.batchSize, 10);
+        const parsedDelay = parseInt(shadowDraft.batchDelayMs, 10);
+        if (Number.isFinite(parsedBatch) && parsedBatch > 0) payload.batch_size = parsedBatch;
+        if (Number.isFinite(parsedDelay) && parsedDelay >= 0) payload.batch_delay_ms = parsedDelay;
+      }
+      await withBusy(label + "中…", async () => {
+        try {
+          const res = await apiPost("/maintenance/shadow-embedding", payload);
+          const dataObj = (res && res.data) || res || {};
+          migrateOutput = dataObj;
+          toast(label + "成功", "ok");
+          const nextRes = { ok: true, data: dataObj };
+          const slot = $("#shadowEmbeddingSlot", node);
+          if (slot && node.isConnected !== false && state.view === "migrate") {
+            slot.innerHTML = renderShadowEmbeddingCard(nextRes, shadowDraft);
+            bindShadowEmbedControls();
+            scheduleShadowPollIfActive(nextRes);
+          }
+          if (dataObj.status === "completed") {
+            invalidatePool();
+            await refreshDbHealthInPlace({ showToast: false });
+          }
+        } catch (error) {
+          migrateOutput = { error: error.message };
+          toast(label + "失败：" + error.message, "error");
+          await refreshShadowEmbedInPlace({ showToast: false, silent: true });
+        }
+        syncMigrateOutputSlot();
+      });
+    };
+
+    const bindShadowEmbedControls = () => {
+      const slot = $("#shadowEmbeddingSlot", node) || node;
+      const bsInput = $("#shadowBatchSize", slot);
+      const bdInput = $("#shadowBatchDelayMs", slot);
+      if (bsInput) bsInput.addEventListener("input", () => { shadowDraft.batchSize = bsInput.value; });
+      if (bdInput) bdInput.addEventListener("input", () => { shadowDraft.batchDelayMs = bdInput.value; });
+      const refreshBtn = $("#shadowEmbedRefreshBtn", slot);
+      if (refreshBtn) refreshBtn.addEventListener("click", () => refreshShadowEmbedInPlace({ showToast: true }));
+      const startBtn = $("#shadowEmbedStartBtn", slot);
+      if (startBtn) startBtn.addEventListener("click", () => controlShadowEmbed("start", "启动影子重建"));
+      const resumeBtn = $("#shadowEmbedResumeBtn", slot);
+      if (resumeBtn) resumeBtn.addEventListener("click", () => controlShadowEmbed("resume", "继续影子重建"));
+      const pauseBtn = $("#shadowEmbedPauseBtn", slot);
+      if (pauseBtn) pauseBtn.addEventListener("click", () => controlShadowEmbed("pause", "暂停影子重建"));
+      const cancelBtn = $("#shadowEmbedCancelBtn", slot);
+      if (cancelBtn) cancelBtn.addEventListener("click", () => controlShadowEmbed("cancel", "取消影子重建"));
+    };
+
+    const refreshShadowEmbedInPlace = async (opts) => {
+      if (shadowRefreshBusy) return;
+      shadowRefreshBusy = true;
+      readShadowDraftInputs();
+      const slot = $("#shadowEmbeddingSlot", node);
+      const refreshBtn = $("#shadowEmbedRefreshBtn", slot || node);
+      const prevBtnText = refreshBtn ? refreshBtn.textContent : "";
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const focusedId =
+        activeEl && activeEl.id && slot && typeof slot.contains === "function" && slot.contains(activeEl)
+          ? activeEl.id
+          : "";
+      if (refreshBtn && !(opts && opts.silent)) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "刷新中…";
+      }
+      try {
+        const nextShadow = await fetchShadowEmbeddingSnapshot();
+        if (node.isConnected === false || state.view !== "migrate") return;
+        if (slot) {
+          slot.innerHTML = renderShadowEmbeddingCard(nextShadow, shadowDraft);
+          bindShadowEmbedControls();
+          scheduleShadowPollIfActive(nextShadow);
+          if (focusedId) {
+            const nextFocused = $("#" + focusedId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), slot);
+            if (nextFocused && !nextFocused.disabled && typeof nextFocused.focus === "function") {
+              try { nextFocused.focus({ preventScroll: true }); } catch (err) { nextFocused.focus(); }
+            }
+          }
+        }
+        if (nextShadow.ok && nextShadow.data && nextShadow.data.status === "completed" && opts && opts.silent) {
+          invalidatePool();
+          refreshDbHealthInPlace({ showToast: false });
+        }
+        if (opts && opts.showToast) {
+          toast(
+            nextShadow.ok ? "影子索引状态已刷新" : ("状态刷新失败：" + (nextShadow.error || "未知错误")),
+            nextShadow.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        shadowRefreshBusy = false;
+        const currentBtn = $("#shadowEmbedRefreshBtn", slot || node);
+        if (currentBtn && currentBtn === refreshBtn) {
+          currentBtn.disabled = false;
+          currentBtn.textContent = prevBtnText || "刷新状态";
+        }
+      }
+    };
+
     const syncMigrateOutputSlot = () => {
       const outputSlot = $("#migrateOutputSlot", node);
       if (outputSlot) outputSlot.innerHTML = renderMigrateOutputContent(migrateOutput);
+    };
+
+    const renderBackupsSlot = (nextRes) => {
+      const slot = $("#backupManagerSlot", node);
+      if (!slot || node.isConnected === false || state.view !== "migrate") return;
+      slot.innerHTML = renderBackupManagerCard(nextRes);
+      bindBackupControls();
+    };
+
+    const refreshBackupsInPlace = async (opts) => {
+      if (backupBusy) return;
+      backupBusy = true;
+      const slot = $("#backupManagerSlot", node);
+      const refreshBtn = $("#backupRefreshBtn", slot || node);
+      if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "刷新中…";
+      }
+      try {
+        const nextRes = await fetchBackupsSnapshot();
+        renderBackupsSlot(nextRes);
+        if (opts && opts.showToast) {
+          toast(
+            nextRes.ok ? "备份列表已刷新" : ("备份列表刷新失败：" + (nextRes.error || "未知错误")),
+            nextRes.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        backupBusy = false;
+      }
+    };
+
+    const bindBackupControls = () => {
+      const slot = $("#backupManagerSlot", node) || node;
+      const refreshBtn = $("#backupRefreshBtn", slot);
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => refreshBackupsInPlace({ showToast: true }));
+      }
+      const createBtn = $("#backupCreateBtn", slot);
+      if (createBtn) {
+        createBtn.addEventListener("click", async () => {
+          if (backupBusy) return;
+          backupBusy = true;
+          try {
+            await withBusy("正在生成并校验数据库快照…", async () => {
+              try {
+                const res = await apiPost("/maintenance/backups", { action: "create", note: "面板手动快照" });
+                const payload = (res && res.data) || res || {};
+                migrateOutput = payload.created || payload;
+                renderBackupsSlot({ ok: true, data: payload });
+                toast("已创建并校验备份快照", "ok");
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("立即备份失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            backupBusy = false;
+          }
+        });
+      }
+      const quotaInput = $("#backupMaxTotalMbInput", slot);
+      const retentionInput = $("#backupRetentionDaysInput", slot);
+      const dailyInput = $("#backupDailyEnabledInput", slot);
+      const dirInput = $("#backupDirInput", slot);
+      const dirResetBtn = $("#backupDirResetBtn", slot);
+      const presetBtns = $$("[data-backup-quota-preset]", slot);
+      const syncPresetChips = () => {
+        const currentVal = quotaInput ? Math.round(Number(quotaInput.value)) : 0;
+        presetBtns.forEach((chip) => {
+          chip.classList.toggle("is-active", Math.round(Number(chip.dataset.backupQuotaPreset)) === currentVal);
+        });
+      };
+      presetBtns.forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const val = Math.round(Number(chip.dataset.backupQuotaPreset));
+          if (!Number.isFinite(val) || !quotaInput) return;
+          quotaInput.value = String(val);
+          syncPresetChips();
+          if (typeof quotaInput.focus === "function") {
+            try { quotaInput.focus({ preventScroll: true }); } catch (err) { quotaInput.focus(); }
+          }
+        });
+      });
+      if (quotaInput) {
+        quotaInput.addEventListener("input", syncPresetChips);
+      }
+      const saveBackupPolicy = async (opts) => {
+        if (backupBusy) return;
+        const nextDaily = dailyInput ? Boolean(dailyInput.checked) : true;
+        const rawDays = retentionInput ? Number(retentionInput.value) : 7;
+        const rawMb = quotaInput ? Number(quotaInput.value) : 512;
+        if (!Number.isFinite(rawDays) || rawDays < BACKUP_RETENTION_MIN_DAYS || rawDays > BACKUP_RETENTION_MAX_DAYS) {
+          toast("保留天数需在 " + BACKUP_RETENTION_MIN_DAYS + "–" + BACKUP_RETENTION_MAX_DAYS + " 天之间", "error");
+          if (retentionInput && typeof retentionInput.focus === "function") retentionInput.focus();
+          return;
+        }
+        if (!Number.isFinite(rawMb) || rawMb < BACKUP_QUOTA_MIN_MB || rawMb > BACKUP_QUOTA_MAX_MB) {
+          toast("滚动备份空间配额需在 " + BACKUP_QUOTA_MIN_MB + "–" + BACKUP_QUOTA_MAX_MB + " MB（最大 50 GB）之间", "error");
+          if (quotaInput && typeof quotaInput.focus === "function") quotaInput.focus();
+          return;
+        }
+        const nextDays = Math.round(rawDays);
+        const nextMb = Math.round(rawMb);
+        const hasDirOverride = opts && Object.prototype.hasOwnProperty.call(opts, "backupDir");
+        const nextBackupDir = hasDirOverride
+          ? String(opts.backupDir || "").trim()
+          : dirInput
+            ? String(dirInput.value || "").trim()
+            : "";
+        const values = {
+          daily_backup_enabled: nextDaily,
+          backup_retention_days: nextDays,
+          backup_max_total_mb: nextMb,
+          backup_dir: nextBackupDir,
+        };
+        backupBusy = true;
+        try {
+          await withBusy(opts && opts.resetDir ? "正在恢复默认备份目录…" : "正在保存滚动备份策略…", async () => {
+            try {
+              const saved = await apiPost("/config/module/update", { module: "maintenance", values });
+              if (state.configSchema && state.configSchema.values) {
+                state.configSchema.values.maintenance =
+                  saved && saved.values && typeof saved.values === "object"
+                    ? saved.values
+                    : Object.assign({}, state.configSchema.values.maintenance || {}, values);
+              }
+              invalidatePool();
+              const nextRes = await fetchBackupsSnapshot();
+              if (nextRes && nextRes.ok) {
+                renderBackupsSlot(nextRes);
+              }
+              toast(
+                opts && opts.resetDir
+                  ? "已恢复默认备份目录（原自定义目录中的历史快照保留不变）"
+                  : "已保存滚动备份策略（配额 " +
+                      formatBackupMbLabel(nextMb) +
+                      " · 保留 " +
+                      nextDays +
+                      " 天" +
+                      (nextBackupDir ? " · 自定义目录" : "") +
+                      "）",
+                "ok"
+              );
+            } catch (error) {
+              migrateOutput = { error: error.message };
+              toast("保存备份策略失败：" + error.message, "error");
+              if (dirInput && /目录|路径|盘符|符号链接/.test(String(error.message || "")) && typeof dirInput.focus === "function") {
+                dirInput.focus();
+              }
+              syncMigrateOutputSlot();
+            }
+          });
+        } finally {
+          backupBusy = false;
+        }
+      };
+      const policySaveBtn = $("#backupPolicySaveBtn", slot);
+      if (policySaveBtn) {
+        policySaveBtn.addEventListener("click", () => saveBackupPolicy());
+      }
+      if (dirResetBtn) {
+        dirResetBtn.addEventListener("click", () => saveBackupPolicy({ backupDir: "", resetDir: true }));
+      }
+      $$("[data-backup-verify]", slot).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const backupId = compact(btn.dataset.backupVerify);
+          if (!backupId || backupBusy) return;
+          backupBusy = true;
+          try {
+            await withBusy("正在校验备份完整性…", async () => {
+              try {
+                const res = await apiPost("/maintenance/backups", { action: "verify", backup_id: backupId });
+                const payload = (res && res.data) || res || {};
+                const verification = payload.verification || {};
+                migrateOutput = verification;
+                renderBackupsSlot({ ok: true, data: payload });
+                toast(
+                  verification.ok ? "快照完整性校验通过" : ("快照校验异常：" + (verification.integrity_detail || "已损坏")),
+                  verification.ok ? "ok" : "error"
+                );
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("校验失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            backupBusy = false;
+          }
+        });
+      });
+      $$("[data-backup-delete]", slot).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const backupId = compact(btn.dataset.backupDelete);
+          if (!backupId || backupBusy) return;
+          const confirmed = await showInlineConfirmation(
+            "删除该备份快照",
+            "将从 backups/ 目录永久移除快照文件「" + backupId + "」（不影响当前运行中的记忆数据库）。确定继续？",
+            "确认删除"
+          );
+          if (!confirmed) return;
+          backupBusy = true;
+          try {
+            await withBusy("正在删除备份快照…", async () => {
+              try {
+                const res = await apiPost("/maintenance/backups", { action: "delete", backup_id: backupId });
+                const payload = (res && res.data) || res || {};
+                migrateOutput = payload.deleted || payload;
+                renderBackupsSlot({ ok: true, data: payload });
+                toast("备份快照已删除", "ok");
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("删除失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            backupBusy = false;
+          }
+        });
+      });
     };
 
     const runDbShrink = async (fullVacuum) => {
@@ -6722,11 +9430,16 @@ defineView("migrate", {
         }
         if (/导入|迁移|修复|维护|清空/.test(label)) {
           await refreshDbHealthInPlace({ showToast: false });
+          await refreshBackupsInPlace({ showToast: false });
+          await refreshShadowEmbedInPlace({ showToast: false, silent: true });
         }
       });
     };
 
     bindDbHealthControls();
+    bindBackupControls();
+    bindShadowEmbedControls();
+    scheduleShadowPollIfActive(data && data.shadowEmbed);
 
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
       const targetId = state.pendingViewFocus.target;
@@ -6734,22 +9447,37 @@ defineView("migrate", {
       const targetEl = targetId ? $("#" + targetId, node) : null;
       if (targetEl) {
         requestAnimationFrame(() => {
-          const hitBox =
-            typeof targetEl.closest === "function" && targetEl.closest(".tool-block")
-              ? targetEl.closest(".tool-block")
+          const scrollTarget =
+            typeof targetEl.closest === "function"
+              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
               : targetEl;
+          const highlightEl =
+            typeof targetEl.closest === "function"
+              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              : targetEl;
+          const isBackupTarget =
+            typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
           try {
-            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+            scrollTarget.scrollIntoView({
+              behavior: prefersReducedMotion() ? "auto" : "smooth",
+              block: isBackupTarget ? "start" : "center",
+            });
           } catch (err) { /* 忽略 */ }
-          hitBox.classList.remove("is-search-hit");
-          void hitBox.offsetWidth;
-          hitBox.classList.add("is-search-hit");
-          window.setTimeout(() => hitBox.classList.remove("is-search-hit"), 2200);
+          highlightEl.classList.remove("is-search-hit");
+          void highlightEl.offsetWidth;
+          highlightEl.classList.add("is-search-hit");
+          window.setTimeout(() => highlightEl.classList.remove("is-search-hit"), 2200);
           if (typeof targetEl.focus === "function") {
-            if (typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex") && !/^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(String(targetEl.tagName || ""))) {
+            const isFormControl = /^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/i.test(String(targetEl.tagName || ""));
+            if (!isFormControl && typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex")) {
               targetEl.setAttribute("tabindex", "-1");
             }
-            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+            try { targetEl.focus({ preventScroll: true }); } catch (err) {
+              try { targetEl.focus(); } catch (_err) { /* 忽略 */ }
+            }
+            if (isFormControl && typeof targetEl.select === "function") {
+              try { targetEl.select(); } catch (err) { /* 忽略 */ }
+            }
           }
         });
       }
@@ -6869,6 +9597,10 @@ defineView("migrate", {
       if (!confirmed) throw new Error("已取消");
       return apiPost("/maintenance/clear_all", { confirm: "清空" });
     }, "清空记忆");
+
+    return () => {
+      stopShadowPoll();
+    };
   },
 });
 
@@ -7277,7 +10009,16 @@ const CONFIG_COMMON_KEYS = {
   memory_reconstruction: ["enabled", "max_steps", "per_step_limit"],
   knowledge_graph: ["enabled", "retrieval_expansion_enabled"],
   livingmemory_migration: ["import_limit", "livingmemory_db_path"],
-  maintenance: ["memory_decay_enabled", "auto_schedule_enabled", "retention_raw_event_days", "backup_before_import"],
+  maintenance: [
+    "memory_decay_enabled",
+    "auto_schedule_enabled",
+    "retention_raw_event_days",
+    "backup_before_import",
+    "daily_backup_enabled",
+    "backup_max_total_mb",
+    "backup_retention_days",
+    "backup_dir",
+  ],
   maintenance_audit: ["enabled", "max_candidates"],
   maintenance_decay: ["memory_decay_after_days", "memory_decay_idle_days", "memory_decay_gradual_enabled"],
   startup: ["background_grace_seconds"],
@@ -7290,6 +10031,7 @@ const CONFIG_COMMON_KEYS = {
   ],
   identity: ["merge_platform_accounts"],
   atlas: ["perf_tier", "max_vector_points", "max_clusters", "background_prewarm_enabled"],
+  external_api: ["enabled", "listen_host", "listen_port", "allow_remote", "default_rate_limit_rpm", "default_write_limit_rpm", "audit_retention_days"],
 };
 
 const CONFIG_OPTION_LABELS = {
@@ -7560,6 +10302,8 @@ defineView("config", {
         .join("");
     const fields = renderFields(commonKeys);
     const advancedFields = renderFields(advancedKeys);
+    const appearanceStudioHtml =
+      moduleId === "appearance" ? renderAppearanceStudioSection(moduleValues, items) : "";
 
     const brandIconEntry = moduleId === "appearance"
       ? '<div class="mc-bi-appearance-card">' +
@@ -7588,6 +10332,7 @@ defineView("config", {
           '<button class="btn is-primary is-sm" type="button" id="configSaveBtn">保存本模块</button>',
           "config-card"
         ) +
+        appearanceStudioHtml +
       "</div>" +
       "</div>"
     );
@@ -7699,6 +10444,9 @@ defineView("config", {
     });
 
     bindSmoothDetails(node);
+    if (state.configModule === "appearance") {
+      mountAppearanceStudioSection(node, data);
+    }
 
     const activeNav = $(".config-nav button.is-active", node);
     if (activeNav && typeof activeNav.scrollIntoView === "function") {
@@ -7707,6 +10455,398 @@ defineView("config", {
     applyPendingConfigFocus(node);
   },
 });
+
+const STUDIO_PALETTE_LIST = [
+  { name: "月白", key: "yuebai" },
+  { name: "天缥", key: "tianpiao" },
+  { name: "青冥", key: "qingming" },
+  { name: "窃蓝", key: "qielan" },
+  { name: "欧碧", key: "oubi" },
+  { name: "葱倩", key: "congqing" },
+  { name: "山岚", key: "shanlan" },
+  { name: "海天霞", key: "haitianxia" },
+  { name: "盈盈", key: "yingying" },
+  { name: "退红", key: "tuihong" },
+  { name: "紫蒲", key: "zipu" },
+  { name: "黄白游", key: "huangbaiyou" },
+  { name: "骨缥", key: "gupiao" },
+  { name: "墨黪", key: "mocan" },
+];
+
+function studioSanitizeCss(raw) {
+  return typeof sanitizeCustomCss === "function" ? sanitizeCustomCss(raw) : "";
+}
+
+function renderAppearanceStudioSection(moduleValues, items) {
+  const activeThemeName = compact((moduleValues && moduleValues.theme) || (items && items.theme && items.theme.default) || "月白");
+  const activeDensity = state.density === "compact" ? "compact" : "comfortable";
+  const currentCss = typeof state.customCss === "string" ? state.customCss : "";
+  const paletteChips = STUDIO_PALETTE_LIST
+    .map((p) => {
+      const isAct = activeThemeName === p.name;
+      return (
+        '<button type="button" class="studio-palette-chip' + (isAct ? " is-active" : "") + '"' +
+        ' data-studio-palette="' + esc(p.key) + '" data-studio-palette-name="' + esc(p.name) + '"' +
+        ' aria-pressed="' + (isAct ? "true" : "false") + '">' + esc(p.name) + "</button>"
+      );
+    })
+    .join("");
+
+  return (
+    '<section class="studio-card" id="appearanceStudioCard" data-studio-section="studio">' +
+      '<div class="studio-head">' +
+        '<div><h3>外观工坊 · Appearance Studio Pro</h3><p>完整保留 14 套中国传统色深浅色板，支持舒展 / 紧凑密度切换、主题配置导入导出与安全自定义 CSS 实时微调。</p></div>' +
+        '<span class="pill is-active" style="pointer-events:none">同步生效 · 控制台 + 人物页</span>' +
+      "</div>" +
+      '<div class="studio-section" data-studio-section="palettes">' +
+        '<div class="studio-section-head">' +
+          '<span class="studio-section-title">14 套中国传统色即时预览</span>' +
+          '<span class="studio-section-sub">点击色名立刻预览配色并同步到上方「界面主题配色」，点击「保存本模块」后永久生效。</span>' +
+        "</div>" +
+        '<div class="studio-palette-grid">' + paletteChips + "</div>" +
+      "</div>" +
+      '<div class="studio-section" data-studio-section="density">' +
+        '<div class="studio-section-head">' +
+          '<span class="studio-section-title">界面密度切换</span>' +
+          '<span class="studio-section-sub">即时切换并同时持久化到本地与面板偏好，控制台与「她记得的人」人物页同步生效。</span>' +
+        "</div>" +
+        '<div class="studio-seg-group" role="radiogroup" aria-label="界面密度">' +
+          '<button type="button" class="studio-seg-btn' + (activeDensity === "comfortable" ? " is-active" : "") + '" data-studio-density="comfortable" role="radio" aria-checked="' + (activeDensity === "comfortable" ? "true" : "false") + '">' +
+            '<b>舒展（默认）</b><span>留白舒适、层次清晰，适合日常浏览与长文记忆阅读。</span>' +
+          "</button>" +
+          '<button type="button" class="studio-seg-btn' + (activeDensity === "compact" ? " is-active" : "") + '" data-studio-density="compact" role="radio" aria-checked="' + (activeDensity === "compact" ? "true" : "false") + '">' +
+            '<b>紧凑</b><span>收紧卡片留白与列表行高，同屏可浏览更多记忆与配置项。</span>' +
+          "</button>" +
+        "</div>" +
+      "</div>" +
+      '<div class="studio-section" data-studio-section="transfer">' +
+        '<div class="studio-section-head">' +
+          '<span class="studio-section-title">主题配置导入 / 导出</span>' +
+          '<span class="studio-section-sub">一键备份或分享深浅模式、14 色板、界面密度与自定义 CSS（JSON 格式）。</span>' +
+        "</div>" +
+        '<div class="studio-transfer-row">' +
+          '<button type="button" class="btn is-sm" id="studioExportBtn">导出主题配置 JSON</button>' +
+          '<button type="button" class="btn is-sm" id="studioImportFileBtn">选择 JSON 文件导入</button>' +
+          '<button type="button" class="btn is-sm is-ghost" id="studioTogglePasteBtn">粘贴 JSON 导入</button>' +
+          '<input type="file" id="studioImportFileInput" accept=".json,application/json" hidden />' +
+        "</div>" +
+        '<div class="studio-import-box" id="studioImportBox" hidden>' +
+          '<textarea id="studioImportTextarea" class="studio-css-editor" rows="4" spellcheck="false" placeholder=\'粘贴主题配置 JSON，例如 {"theme":"dark","palette":"yuebai","density":"compact","custom_css":""}\'></textarea>' +
+          '<div class="studio-transfer-row">' +
+            '<button type="button" class="btn is-sm is-primary" id="studioApplyImportBtn">解析并应用配置</button>' +
+            '<button type="button" class="btn is-sm is-ghost" id="studioCancelImportBtn">收起</button>' +
+          "</div>" +
+        "</div>" +
+      "</div>" +
+      '<div class="studio-section" data-studio-section="custom_css">' +
+        '<div class="studio-section-head">' +
+          '<span class="studio-section-title">进阶自定义 CSS 微调框</span>' +
+          '<span class="studio-section-sub">通过受控 &lt;style id="mcCustomUserCss"&gt; 实时注入，自动拦截 @import / javascript: / expression() 等不安全语法。</span>' +
+        "</div>" +
+        '<textarea id="studioCustomCssInput" class="studio-css-editor" rows="5" spellcheck="false" placeholder="/* 示例：微调记忆标题字号或圆角 */&#10;.row-title { font-size: 14px; }">' + esc(currentCss) + "</textarea>" +
+        '<div class="studio-css-foot">' +
+          '<span class="studio-css-hint" id="studioCssStat">字数 ' + fmtInt(currentCss.length) + " / 16,384 · 实时预览生效</span>" +
+          '<div class="studio-transfer-row">' +
+            '<button type="button" class="btn is-sm is-ghost" id="studioClearCssBtn">一键清空</button>' +
+            '<button type="button" class="btn is-sm is-primary" id="studioSaveCssBtn">保存自定义 CSS</button>' +
+          "</div>" +
+        "</div>" +
+      "</div>" +
+    "</section>"
+  );
+}
+
+function buildAppearanceExportBundle(node) {
+  const themeSelect = $("#cfg_theme", node);
+  const currentPaletteName = compact(themeSelect ? themeSelect.value : "") || "月白";
+  const matched = STUDIO_PALETTE_LIST.find((p) => p.name === currentPaletteName);
+  const paletteKey = (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.palette)
+    || (matched ? matched.key : "yuebai");
+  const paletteName = (STUDIO_PALETTE_LIST.find((p) => p.key === paletteKey) || {}).name || currentPaletteName;
+  const cssInput = $("#studioCustomCssInput", node);
+  const rawCss = cssInput ? cssInput.value : (state.customCss || "");
+  return {
+    schema: "memory_companion.appearance.v1",
+    exported_at: new Date().toISOString(),
+    theme: state.theme === "light" ? "light" : "dark",
+    palette: paletteKey,
+    palette_name: paletteName,
+    density: state.density === "compact" ? "compact" : "comfortable",
+    custom_css: studioSanitizeCss(rawCss),
+  };
+}
+
+function mountAppearanceStudioSection(node, data) {
+  const studio = $("#appearanceStudioCard", node);
+  if (!studio) return;
+
+  // 14 色板快选与上方下拉框双向同步
+  const themeSelect = $("#cfg_theme", node);
+  const paletteButtons = $$("[data-studio-palette]", studio);
+  const syncPaletteChips = (activeName) => {
+    paletteButtons.forEach((btn) => {
+      const on = btn.dataset.studioPaletteName === activeName;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  };
+  paletteButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = compact(btn.dataset.studioPalette);
+      const name = compact(btn.dataset.studioPaletteName);
+      if (typeof applyPalette === "function") applyPalette(key);
+      if (themeSelect && name) themeSelect.value = name;
+      syncPaletteChips(name);
+      toast("已预览配色「" + name + "」，点击「保存本模块」即可永久生效", "ok");
+    });
+  });
+  if (themeSelect) {
+    themeSelect.addEventListener("change", () => {
+      const name = compact(themeSelect.value);
+      const found = STUDIO_PALETTE_LIST.find((p) => p.name === name);
+      if (found && typeof applyPalette === "function") applyPalette(found.key);
+      syncPaletteChips(name);
+    });
+  }
+
+  // 密度切换（等待后端持久化成功后再报绿，失败自动回滚并报错）
+  const densityBtns = $$("[data-studio-density]", studio);
+  const syncDensityBtns = (active) => {
+    densityBtns.forEach((item) => {
+      const on = item.dataset.studioDensity === active;
+      item.classList.toggle("is-active", on);
+      item.setAttribute("aria-checked", on ? "true" : "false");
+    });
+  };
+  densityBtns.forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const prevDensity = state.density === "compact" ? "compact" : "comfortable";
+      const targetDensity = btn.dataset.studioDensity === "compact" ? "compact" : "comfortable";
+      syncDensityBtns(targetDensity);
+      try {
+        await withBusy("正在保存界面密度…", async () => {
+          if (typeof applyDensity === "function") {
+            await applyDensity(targetDensity, { persist: true });
+          } else {
+            state.density = targetDensity;
+            await apiPost("/ui-preferences/save", { density: targetDensity });
+          }
+        });
+        toast("界面密度已切换为「" + (targetDensity === "compact" ? "紧凑" : "舒展") + "」", "ok");
+      } catch (error) {
+        if (typeof applyDensity === "function") applyDensity(prevDensity, { persist: false });
+        else state.density = prevDensity;
+        syncDensityBtns(prevDensity);
+        toast("保存界面密度失败：" + ((error && error.message) || "请稍后重试"), "bad");
+      }
+    });
+  });
+
+  // 自定义 CSS 实时预览 / 保存 / 清空
+  const cssInput = $("#studioCustomCssInput", studio);
+  const cssStat = $("#studioCssStat", studio);
+  const updateCssStat = (raw) => {
+    if (!cssStat) return;
+    const cleaned = studioSanitizeCss(raw);
+    const trimmed = String(raw || "").trim();
+    const stripped = trimmed && cleaned !== trimmed;
+    cssStat.textContent =
+      "字数 " + fmtInt(cleaned.length) + " / 16,384" + (stripped ? " · 已自动过滤受限语法（如 @import / javascript: / expression()）" : " · 实时预览生效");
+  };
+  if (cssInput) {
+    cssInput.addEventListener("input", () => {
+      const raw = cssInput.value || "";
+      if (typeof applyCustomCss === "function") applyCustomCss(raw, { persist: false });
+      else state.customCss = studioSanitizeCss(raw);
+      updateCssStat(raw);
+    });
+  }
+  const saveCssBtn = $("#studioSaveCssBtn", studio);
+  if (saveCssBtn) {
+    saveCssBtn.addEventListener("click", async () => {
+      const raw = cssInput ? cssInput.value : "";
+      const cleaned = studioSanitizeCss(raw);
+      if (cssInput && cleaned !== raw.trim()) cssInput.value = cleaned;
+      updateCssStat(cleaned);
+      try {
+        await withBusy("正在保存自定义 CSS…", async () => {
+          if (typeof applyCustomCss === "function") {
+            await applyCustomCss(cleaned, { persist: true });
+          } else {
+            state.customCss = cleaned;
+            await apiPost("/ui-preferences/save", { custom_css: cleaned });
+          }
+        });
+        toast(cleaned ? "自定义 CSS 已保存并同步至全部面板" : "自定义 CSS 已清空并保存", "ok");
+      } catch (error) {
+        toast("保存自定义 CSS 失败：" + ((error && error.message) || "请稍后重试"), "bad");
+      }
+    });
+  }
+  const clearCssBtn = $("#studioClearCssBtn", studio);
+  if (clearCssBtn) {
+    clearCssBtn.addEventListener("click", async () => {
+      const prevCss = state.customCss || "";
+      try {
+        await withBusy("正在清空自定义 CSS…", async () => {
+          if (typeof applyCustomCss === "function") {
+            await applyCustomCss("", { persist: true });
+          } else {
+            state.customCss = "";
+            await apiPost("/ui-preferences/save", { custom_css: "" });
+          }
+        });
+        if (cssInput) cssInput.value = "";
+        updateCssStat("");
+        toast("已清空自定义 CSS", "ok");
+      } catch (error) {
+        if (typeof applyCustomCss === "function") applyCustomCss(prevCss, { persist: false });
+        else state.customCss = prevCss;
+        toast("清空自定义 CSS 失败：" + ((error && error.message) || "请稍后重试"), "bad");
+      }
+    });
+  }
+
+  // 主题配置导出 / 导入
+  const exportBtn = $("#studioExportBtn", studio);
+  if (exportBtn) {
+    exportBtn.addEventListener("click", () => {
+      const bundle = buildAppearanceExportBundle(node);
+      const serialized = JSON.stringify(bundle, null, 2) + "\n";
+      const ok = typeof downloadTextFile === "function"
+        ? downloadTextFile("memory-companion-appearance.json", serialized, "application/json;charset=utf-8")
+        : false;
+      toast(ok ? "已导出主题配置文件（JSON）" : "主题配置 JSON 已复制到剪贴板", "ok");
+    });
+  }
+
+  const applyImportedJson = async (rawText) => {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(rawText || ""));
+    } catch (error) {
+      toast("主题配置 JSON 格式无效，请检查后重试", "bad");
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      toast("主题配置必须是 JSON 对象", "bad");
+      return;
+    }
+    const nextTheme = parsed.theme === "light" ? "light" : parsed.theme === "dark" ? "dark" : "";
+    const nextDensity = parsed.density === "compact" ? "compact" : parsed.density === "comfortable" ? "comfortable" : "";
+    const hasCss = typeof parsed.custom_css === "string";
+    const safeCss = hasCss ? studioSanitizeCss(parsed.custom_css) : null;
+    const rawPalette = compact(parsed.palette).toLowerCase();
+    const rawPaletteName = compact(parsed.palette_name);
+    const paletteEntry = STUDIO_PALETTE_LIST.find((p) => p.key === rawPalette || p.name === rawPaletteName) || null;
+    if (!nextTheme && !nextDensity && !hasCss && !paletteEntry) {
+      toast("未检测到可导入的主题、配色、密度或自定义 CSS 字段", "warn");
+      return;
+    }
+    try {
+      await withBusy("正在导入并应用主题配置…", async () => {
+        const prefPayload = {};
+        if (nextTheme) prefPayload.dark_mode = nextTheme === "dark";
+        if (nextDensity) prefPayload.density = nextDensity;
+        if (safeCss !== null) prefPayload.custom_css = safeCss;
+        if (Object.keys(prefPayload).length) {
+          await apiPost("/ui-preferences/save", prefPayload);
+        }
+        if (paletteEntry) {
+          await apiPost("/config/module/update", { module: "appearance", values: { theme: paletteEntry.name } });
+        }
+        if (nextTheme) {
+          if (typeof applyTheme === "function") applyTheme(nextTheme, { persist: false });
+          else state.theme = nextTheme;
+        }
+        if (nextDensity) {
+          if (typeof applyDensity === "function") applyDensity(nextDensity, { persist: false });
+          else state.density = nextDensity;
+          syncDensityBtns(nextDensity);
+        }
+        if (safeCss !== null) {
+          if (typeof applyCustomCss === "function") applyCustomCss(safeCss, { persist: false });
+          else state.customCss = safeCss;
+          if (cssInput) cssInput.value = safeCss;
+          updateCssStat(safeCss);
+        }
+        if (paletteEntry) {
+          if (typeof applyPalette === "function") applyPalette(paletteEntry.key);
+          if (themeSelect) themeSelect.value = paletteEntry.name;
+          syncPaletteChips(paletteEntry.name);
+        }
+      });
+      toast("主题配置已导入并生效", "ok");
+    } catch (error) {
+      toast("导入主题配置失败：" + ((error && error.message) || "请检查权限或网络连接"), "bad");
+    }
+  };
+
+  const fileInput = $("#studioImportFileInput", studio);
+  const fileBtn = $("#studioImportFileBtn", studio);
+  if (fileBtn && fileInput) {
+    fileBtn.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      if (file.size > 65536) {
+        toast("主题配置文件过大（上限 64 KB）", "bad");
+        fileInput.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        void applyImportedJson(reader.result);
+        fileInput.value = "";
+      };
+      reader.onerror = () => {
+        toast("读取文件失败", "bad");
+        fileInput.value = "";
+      };
+      reader.readAsText(file, "utf-8");
+    });
+  }
+
+  const pasteBox = $("#studioImportBox", studio);
+  const togglePasteBtn = $("#studioTogglePasteBtn", studio);
+  const cancelPasteBtn = $("#studioCancelImportBtn", studio);
+  const applyPasteBtn = $("#studioApplyImportBtn", studio);
+  const pasteArea = $("#studioImportTextarea", studio);
+  if (togglePasteBtn && pasteBox) {
+    togglePasteBtn.addEventListener("click", () => {
+      pasteBox.hidden = !pasteBox.hidden;
+      if (!pasteBox.hidden && pasteArea && typeof pasteArea.focus === "function") pasteArea.focus();
+    });
+  }
+  if (cancelPasteBtn && pasteBox) {
+    cancelPasteBtn.addEventListener("click", () => { pasteBox.hidden = true; });
+  }
+  if (applyPasteBtn && pasteArea) {
+    applyPasteBtn.addEventListener("click", async () => {
+      await applyImportedJson(pasteArea.value);
+      if (pasteBox) pasteBox.hidden = true;
+    });
+  }
+
+  // 处理 Ctrl+K 直达外观工坊子区的滚动与呼吸高亮
+  const pendingFocus = state.pendingViewFocus;
+  if (pendingFocus && compact(pendingFocus.viewId) === "config") {
+    const focusTarget = compact(pendingFocus.target);
+    state.pendingViewFocus = null;
+    const section = focusTarget
+      ? studio.querySelector('[data-studio-section="' + focusTarget.replace(/["\\]/g, "") + '"]') || studio
+      : studio;
+    if (section && typeof section.scrollIntoView === "function") {
+      try {
+        section.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+      } catch (error) { /* 忽略 */ }
+    }
+    if (section && section.classList) {
+      section.classList.add("is-search-hit");
+      window.setTimeout(() => section.classList.remove("is-search-hit"), 2200);
+    }
+  }
+}
 
 function bindSmoothDetails(rootNode) {
   $$("details.config-advanced", rootNode).forEach((details) => {
@@ -7824,6 +10964,9 @@ const CONFIG_SEARCH_QUICK_CHIPS = [
   "记忆星图",
   "性能调优",
   "一键瘦身",
+  "提示词模板管理",
+  "批量操作",
+  "外观工坊",
   "向量存储精度",
   "跨群衔接",
   "拟人化记忆",
@@ -8915,8 +12058,12 @@ async function activateConfigSearchHit(hit) {
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
     }
-    const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : undefined;
-    await go(item.viewId, goOpts);
+    const targetView = compact(item.viewId);
+    const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : {};
+    if (targetView === "config" && state.configSchema && state.configSchema.schema) {
+      goOpts.useCachedSchema = true;
+    }
+    await go(targetView, Object.keys(goOpts).length ? goOpts : undefined);
     return;
   }
   if (item.moduleId) {
@@ -10019,6 +13166,10 @@ function bindShell() {
         return;
       }
     }
+    const focusTarget = compact(target.dataset.focusTarget);
+    if (focusTarget) {
+      state.pendingViewFocus = { viewId: view, target: focusTarget };
+    }
     go(view, options);
   });
 
@@ -10179,6 +13330,14 @@ async function boot() {
   bindShell();
   applyTheme(state.theme, { persist: false });
   applyMode(state.mode);
+  try {
+    const cachedDensity = window.localStorage.getItem(DENSITY_KEY);
+    if (cachedDensity) applyDensity(cachedDensity, { persist: false });
+  } catch (error) { /* 忽略存储禁用 */ }
+  try {
+    const cachedCss = window.localStorage.getItem(CUSTOM_CSS_KEY);
+    if (cachedCss) applyCustomCss(cachedCss, { persist: false });
+  } catch (error) { /* 忽略存储禁用 */ }
   renderRail();
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
@@ -10211,11 +13370,13 @@ async function boot() {
   try {
     await apiGet("/stats");
     setRailStatus("ok", "已连接");
-    // 2.6.6：浏览器存储被清过也能恢复上次的深色/浅色选择
+    // 2.6.6：浏览器存储被清过也能恢复上次的深色/浅色、密度与自定义 CSS
     const prefs = await apiGet("/ui-preferences").catch(() => null);
     if (prefs) {
       prefsLoaded = true;
       if (typeof prefs.palette === "string") applyPalette(prefs.palette);
+      if (typeof prefs.density === "string") applyDensity(prefs.density, { persist: false });
+      if (typeof prefs.custom_css === "string") applyCustomCss(prefs.custom_css, { persist: false });
       if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
         const want = prefs.dark_mode ? "dark" : "light";
         state.explicitTheme = want;

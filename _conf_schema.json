@@ -2593,6 +2593,44 @@
         "type": "bool",
         "default": false
       },
+      "daily_backup_enabled": {
+        "description": "启用每日自动滚动备份",
+        "hint": "开启后后台维护循环每天最多生成一份经过完整性校验的 SQLite 快照，并按滚动备份空间配额与保留天数自动清理旧备份（版本升级与表结构迁移前始终强制备份）。",
+        "type": "bool",
+        "default": true
+      },
+      "backup_max_total_mb": {
+        "description": "滚动备份空间配额（MB）",
+        "hint": "自动滚动清理时保留的备份目录空间配额上限（64–51200 MB，最大 50 GB，默认 512 MB）。若单份数据库较大，建议调高至单库体积的 3 倍以上以便保留多天历史快照；超出配额时仍会安全保留最新一份校验通过的备份。",
+        "type": "int",
+        "default": 512,
+        "min": 64,
+        "max": 51200,
+        "slider": {
+          "min": 64,
+          "max": 51200,
+          "step": 64
+        }
+      },
+      "backup_retention_days": {
+        "description": "滚动备份保留天数",
+        "hint": "超过该天数的非置顶备份会在滚动清理时自动删除（1–365 天，默认保留 7 天；始终保留最新一份校验通过的快照）。",
+        "type": "int",
+        "default": 7,
+        "min": 1,
+        "max": 365,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        }
+      },
+      "backup_dir": {
+        "description": "自动备份保存目录",
+        "hint": "留空则保存在默认插件数据目录 backups/ 下；可填写其他本地磁盘的绝对路径（如 D:\\AstrBotBackups\\memory_companion）以释放系统盘空间。切换后立即生效，原目录中的历史快照不会被删除。",
+        "type": "string",
+        "default": ""
+      },
       "retention_raw_event_days": {
         "description": "原始事件保留天数",
         "hint": "原始流水事件超过该天数后可进入清理。0 表示暂不自动清理。",
@@ -3184,6 +3222,78 @@
         "description": "把同一人在不同平台的账号算作同一个人",
         "default": false,
         "hint": "开启后读取 plugin_data/<插件名>/identity_alias.json，形如 {\"ou_xxx\": \"302578963\"}。默认关闭，单平台用户不需要开"
+      }
+    }
+  },
+  "external_api": {
+    "type": "object",
+    "description": "外部记忆接口",
+    "hint": "默认关闭以保安全。开启后允许本机回环或显式授权的外部客户端（如 MCP 桥接、本地代码助手）凭限定权限的 API Key 读写指定范围的长期记忆。",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用外部记忆接口",
+        "default": false,
+        "hint": "总开关，默认关闭（不监听任何端口）。开启后启动独立本机回环 HTTP 服务并放行持合法 API Key 的 /external/v1/* 请求。"
+      },
+      "listen_host": {
+        "type": "string",
+        "description": "独立回环监听地址",
+        "default": "127.0.0.1",
+        "hint": "外部记忆独立 HTTP 服务绑定的地址，默认 127.0.0.1。allow_remote 为关闭时若填非回环地址将拒绝绑定以防暴露。"
+      },
+      "listen_port": {
+        "type": "int",
+        "description": "独立回环监听端口",
+        "default": 18765,
+        "min": 1024,
+        "max": 65535,
+        "hint": "外部记忆独立 HTTP 服务监听端口（1024–65535，默认 18765），供 MCP 桥接与本地 Harness 直连（无需 Dashboard JWT）。"
+      },
+      "allow_remote": {
+        "type": "bool",
+        "description": "允许非本机地址访问",
+        "default": false,
+        "hint": "默认关闭，严格仅放行本机回环地址（127.0.0.1 / ::1）。如需局域网或反向代理访问请先确保传输加密并显式开启。"
+      },
+      "default_rate_limit_rpm": {
+        "type": "int",
+        "description": "默认每分钟请求上限",
+        "default": 60,
+        "min": 1,
+        "max": 600,
+        "hint": "新建 API Key 未单独指定限流时采用的每分钟令牌桶上限（1–600 次/分钟）。",
+        "slider": {
+          "min": 1,
+          "max": 600,
+          "step": 10
+        }
+      },
+      "default_write_limit_rpm": {
+        "type": "int",
+        "description": "默认每分钟写入上限",
+        "default": 20,
+        "min": 1,
+        "max": 600,
+        "hint": "新建具备 write 权限的 API Key 未单独指定写入限流时采用的每分钟写入令牌桶上限（1–600 次/分钟），与读取限流独立计算，防止高频写入污染记忆库。",
+        "slider": {
+          "min": 1,
+          "max": 600,
+          "step": 5
+        }
+      },
+      "audit_retention_days": {
+        "type": "int",
+        "description": "审计日志保留天数",
+        "default": 30,
+        "min": 1,
+        "max": 365,
+        "hint": "外部接口调用审计记录在本地数据库中的保留天数（1–365 天），超期自动清理。",
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 5
+        }
       }
     }
   },

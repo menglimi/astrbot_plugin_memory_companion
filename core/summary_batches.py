@@ -12,6 +12,27 @@ from .models import clean_text, json_dumps, json_loads, utc_now
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
 
 
+class SummarySessionRevisionMismatchError(RuntimeError):
+    """Raised when a session rolled back while a summary batch was in flight."""
+
+    def __init__(
+        self,
+        message: str = "summary batch aborted because session checkpoint rolled back",
+        *,
+        batch_id: str = "",
+        session_id: str = "",
+        expected_revision: int = 0,
+        current_revision: int = 0,
+        reason: str = "session_revision_mismatch",
+    ) -> None:
+        super().__init__(message)
+        self.batch_id = clean_text(batch_id, 160)
+        self.session_id = clean_text(session_id, 200)
+        self.expected_revision = int(expected_revision)
+        self.current_revision = int(current_revision)
+        self.reason = clean_text(reason, 80) or "session_revision_mismatch"
+
+
 class SummaryBatchStore:
     """Batch queue state; the store owns the transaction and the clock."""
 
@@ -31,7 +52,11 @@ class SummaryBatchStore:
 
     @staticmethod
     def _summary_content_clause(*, unsummarized: bool = False, all_timeline_nonempty: bool = False) -> str:
-        pending = "AND t.summarized_at=''" if unsummarized else ""
+        pending = (
+            "AND t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')=''"
+            if unsummarized
+            else "AND COALESCE(t.checkpoint_discarded_at,'')=''"
+        )
         if all_timeline_nonempty:
             return f"""EXISTS(SELECT 1 FROM summary_batch_events e JOIN timeline t ON t.id=e.event_id
                 WHERE e.batch_id=b.id {pending})"""
@@ -83,6 +108,7 @@ class SummaryBatchStore:
                 repair_used INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT DEFAULT NULL,
                 retry_reason TEXT NOT NULL DEFAULT '',
                 lease_token TEXT NOT NULL DEFAULT '', lease_expires_at TEXT DEFAULT NULL,
+                leased_session_revision INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}',
                 memory_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             );
@@ -166,6 +192,10 @@ class SummaryBatchStore:
             self._conn.execute(
                 "ALTER TABLE summary_batches ADD COLUMN lease_expires_at TEXT DEFAULT NULL"
             )
+        if "leased_session_revision" not in existing_names:
+            self._conn.execute(
+                "ALTER TABLE summary_batches ADD COLUMN leased_session_revision INTEGER NOT NULL DEFAULT 0"
+            )
         if self._conn.execute(
             "SELECT COUNT(*) FROM summary_batches WHERE next_retry_at=''"
         ).fetchone()[0]:
@@ -195,7 +225,7 @@ class SummaryBatchStore:
         ]
         if any(clean_text(row["name"], 40) == "retry_reason" for row in columns):
             copy_columns.append("retry_reason")
-        for optional_column in ("lease_token", "lease_expires_at"):
+        for optional_column in ("lease_token", "lease_expires_at", "leased_session_revision"):
             if any(clean_text(row["name"], 40) == optional_column for row in columns):
                 copy_columns.append(optional_column)
         target_columns = ", ".join(
@@ -212,6 +242,7 @@ class SummaryBatchStore:
                         repair_used INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT DEFAULT NULL,
                         retry_reason TEXT NOT NULL DEFAULT '',
                         lease_token TEXT NOT NULL DEFAULT '', lease_expires_at TEXT DEFAULT NULL,
+                        leased_session_revision INTEGER NOT NULL DEFAULT 0,
                         last_error TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}',
                         memory_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                     )
@@ -239,9 +270,10 @@ class SummaryBatchStore:
         ids = [str(row['id']) for row in rows]
         batch_id = 'sb_' + hashlib.sha256(json_dumps([session_id, ids]).encode('utf-8')).hexdigest()[:32]
         now = utc_now()
+        current_rev = self._session_revision_for_summary_in_tx(session_id)
         self._conn.execute(
-            'INSERT OR IGNORE INTO summary_batches(id,session_id,scope,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?)',
-            (batch_id, session_id, scope, json_dumps(redact_sensitive_value(metadata or {})), now, now),
+            'INSERT OR IGNORE INTO summary_batches(id,session_id,scope,leased_session_revision,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+            (batch_id, session_id, scope, current_rev, json_dumps(redact_sensitive_value(metadata or {})), now, now),
         )
         for event_id in ids:
             self._conn.execute(
@@ -254,8 +286,18 @@ class SummaryBatchStore:
         def create():
             with self._lock, self._transaction_sync():
                 for row in rows:
-                    source = self._conn.execute('SELECT session_id,scope,summarized_at FROM timeline WHERE id=?', (row['id'],)).fetchone()
-                    if not source or source['session_id'] != session_id or source['scope'] != scope or source['summarized_at']:
+                    source = self._conn.execute(
+                        "SELECT session_id,scope,summarized_at,COALESCE(checkpoint_discarded_at,'') AS checkpoint_discarded_at "
+                        "FROM timeline WHERE id=?",
+                        (row['id'],),
+                    ).fetchone()
+                    if (
+                        not source
+                        or source['session_id'] != session_id
+                        or source['scope'] != scope
+                        or source['summarized_at']
+                        or source['checkpoint_discarded_at']
+                    ):
                         raise ValueError('summary event is outside the pending session')
                 return self._create_summary_batch_sync(session_id, scope, rows, metadata=metadata)
         return await asyncio.to_thread(create)
@@ -274,6 +316,7 @@ class SummaryBatchStore:
                 if all(bounds):
                     bounds.sort(key=lambda bound: (float(bound['event_time']), bound['created_at'], bound['id']))
                     rows = self._conn.execute('''SELECT * FROM timeline t WHERE session_id=? AND scope=? AND summarized_at=''
+                        AND COALESCE(t.checkpoint_discarded_at,'')=''
                         AND (COALESCE(julianday(NULLIF(t.occurred_at,'')),julianday(NULLIF(t.created_at,'')),0),t.created_at,t.id) >= (?,?,?)
                         AND (COALESCE(julianday(NULLIF(t.occurred_at,'')),julianday(NULLIF(t.created_at,'')),0),t.created_at,t.id) <= (?,?,?)
                         AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=t.id)
@@ -471,7 +514,7 @@ class SummaryBatchStore:
                           AND {self._due_clause('b')}
                         UNION ALL
                         SELECT t.session_id,t.scope,t.created_at FROM timeline t
-                        WHERE t.summarized_at='' AND t.scope IN ('private','group')
+                        WHERE t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')='' AND t.scope IN ('private','group')
                           AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=t.id)
                     ) {exclusion} GROUP BY session_id,scope
                     ORDER BY CASE WHEN session_id>? THEN 0 ELSE 1 END,session_id,created_at LIMIT ?""",
@@ -572,10 +615,117 @@ class SummaryBatchStore:
         def read():
             with self._lock:
                 return [dict(r) for r in self._conn.execute('''SELECT t.* FROM timeline t
-                    JOIN summary_batch_events e ON t.id=e.event_id WHERE e.batch_id=? AND t.summarized_at=''
+                    JOIN summary_batch_events e ON t.id=e.event_id
+                    WHERE e.batch_id=? AND t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')=''
                     ORDER BY COALESCE(julianday(NULLIF(t.occurred_at,'')),julianday(NULLIF(t.created_at,'')),0),
                              t.created_at,t.id''', (batch_id,)).fetchall()]
         return await asyncio.to_thread(read)
+
+    def _session_revision_for_summary_in_tx(self, session_id: str) -> int:
+        reader = getattr(self, "_get_session_revision_in_tx", None)
+        if callable(reader):
+            return int(reader(session_id) or 0)
+        normalized = clean_text(session_id, 200)
+        if not normalized:
+            return 0
+        try:
+            row = self._conn.execute(
+                "SELECT revision FROM session_revisions WHERE session_id=?",
+                (normalized,),
+            ).fetchone()
+        except Exception:
+            return 0
+        return max(0, int(row["revision"] or 0)) if row else 0
+
+    def _reconcile_aborted_summary_batch_in_tx(
+        self,
+        batch_id: str,
+        *,
+        current_revision: int,
+        refund_call: bool = False,
+    ) -> None:
+        """Detach checkpoint-discarded events and release lease after a revision mismatch."""
+        now = utc_now()
+        self._conn.execute(
+            """
+            DELETE FROM summary_batch_events
+            WHERE batch_id=?
+              AND EXISTS (
+                  SELECT 1 FROM timeline t
+                  WHERE t.id=summary_batch_events.event_id
+                    AND COALESCE(t.checkpoint_discarded_at,'')!=''
+              )
+            """,
+            (batch_id,),
+        )
+        remaining = int(
+            self._conn.execute(
+                """
+                SELECT COUNT(*) FROM summary_batch_events e
+                JOIN timeline t ON t.id=e.event_id
+                WHERE e.batch_id=? AND t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')=''
+                """,
+                (batch_id,),
+            ).fetchone()[0]
+            or 0
+        )
+        if remaining <= 0:
+            self._conn.execute(
+                """
+                UPDATE summary_batches
+                SET state='completed', memory_id='', last_error='discarded_by_checkpoint_rollback',
+                    next_retry_at=NULL, retry_reason='', lease_token='', lease_expires_at=NULL,
+                    leased_session_revision=?, updated_at=?
+                WHERE id=? AND state IN ('pending', 'retry_pending')
+                """,
+                (int(current_revision), now, batch_id),
+            )
+            return
+        self._conn.execute(
+            """
+            UPDATE summary_batches
+            SET state='retry_pending',
+                automatic_calls=MAX(0, automatic_calls - ?),
+                next_retry_at=NULL, retry_reason='', last_error='reconciled_after_checkpoint_rollback',
+                lease_token='', lease_expires_at=NULL, leased_session_revision=?, updated_at=?
+            WHERE id=? AND state IN ('pending', 'retry_pending')
+            """,
+            (1 if refund_call else 0, int(current_revision), now, batch_id),
+        )
+
+    async def abort_stale_summary_batch(
+        self,
+        batch_id: str,
+        *,
+        expected_session_revision: int,
+        lease_token: str = "",
+    ) -> bool:
+        """Reconcile a leased/pending batch if session_revision moved during LLM execution."""
+        normalized_id = clean_text(batch_id, 160)
+        if not normalized_id:
+            return False
+
+        def abort() -> bool:
+            with self._lock, self._transaction_sync():
+                row = self._conn.execute(
+                    "SELECT session_id, state, lease_token FROM summary_batches WHERE id=?",
+                    (normalized_id,),
+                ).fetchone()
+                if not row or row["state"] not in {"pending", "retry_pending"}:
+                    return False
+                if lease_token and clean_text(row["lease_token"], 160) not in {"", clean_text(lease_token, 160)}:
+                    return False
+                live_rev = self._session_revision_for_summary_in_tx(row["session_id"])
+                if live_rev == int(expected_session_revision):
+                    return False
+                self._reconcile_aborted_summary_batch_in_tx(
+                    normalized_id,
+                    current_revision=live_rev,
+                    refund_call=bool(lease_token and clean_text(row["lease_token"], 160) == clean_text(lease_token, 160)),
+                )
+                return True
+
+        return await asyncio.to_thread(abort)
 
     @staticmethod
     def _budget_release_at(oldest_attempt: Any, now: datetime) -> str:
@@ -610,6 +760,7 @@ class SummaryBatchStore:
         lease_seconds=240,
         lease_token="",
         preserve_lease=False,
+        expected_session_revision=None,
     ):
         """Commit the reservation before the request, including repairs and fallbacks.
 
@@ -645,6 +796,14 @@ class SummaryBatchStore:
                 active_owner = bool(row_owner and row_lease_expires and row_lease_expires > now_text)
                 same_owner = bool(owner_token and active_owner and owner_token == row_owner)
                 if active_owner and not same_owner:
+                    return False
+                current_session_rev = self._session_revision_for_summary_in_tx(row['session_id'])
+                if expected_session_revision is not None and current_session_rev != int(expected_session_revision):
+                    self._reconcile_aborted_summary_batch_in_tx(
+                        batch_id,
+                        current_revision=current_session_rev,
+                        refund_call=False,
+                    )
                     return False
                 if not force:
                     if row['state'] not in {'pending', 'retry_pending'}:
@@ -684,11 +843,21 @@ class SummaryBatchStore:
                                 (self._budget_release_at(window[1], now), self.BUDGET_RETRY_REASON, utc_now(), batch_id),
                             )
                         return False
+                recorded_session_rev = (
+                    int(row['leased_session_revision'] or 0)
+                    if same_owner
+                    else (
+                        int(expected_session_revision)
+                        if expected_session_revision is not None
+                        else current_session_rev
+                    )
+                )
                 self._conn.execute('''UPDATE summary_batches SET automatic_calls=automatic_calls+?,repair_used=MAX(repair_used,?),
-                    state='retry_pending',next_retry_at=?,retry_reason='',lease_token=?,lease_expires_at=?,updated_at=? WHERE id=?''',
+                    state='retry_pending',next_retry_at=?,retry_reason='',lease_token=?,lease_expires_at=?,
+                    leased_session_revision=?,updated_at=? WHERE id=?''',
                     (int(not force), int(repair and not force), lease_deadline if not force else None,
                      owner_token if not force else '', lease_deadline if not force else None,
-                     utc_now(), batch_id))
+                     recorded_session_rev, utc_now(), batch_id))
                 self._conn.execute('INSERT INTO summary_batch_calls(batch_id,session_id,attempted_at,automatic) VALUES(?,?,?,?)',
                                    (batch_id, row['session_id'], utc_now(), int(not force)))
                 # The hourly budget needs only recent reservations; lifetime counts live on the batch.
@@ -1124,39 +1293,84 @@ class SummaryBatchStore:
         record=None,
         mark_timeline=True,
         lease_token='',
+        expected_session_revision=None,
     ):
         def finish():
             result_memory_id = memory_id
-            with self._lock, self._transaction_sync():
-                if lease_token:
-                    row = self._conn.execute(
-                        "SELECT state,lease_token,lease_expires_at FROM summary_batches WHERE id=?",
+            mismatch_error: SummarySessionRevisionMismatchError | None = None
+            with self._lock:
+                with self._transaction_sync():
+                    batch_row = self._conn.execute(
+                        "SELECT session_id,state,lease_token,lease_expires_at,leased_session_revision "
+                        "FROM summary_batches WHERE id=?",
                         (batch_id,),
                     ).fetchone()
-                    if (
-                        not row
-                        or row["state"] not in {"pending", "retry_pending"}
-                        or clean_text(row["lease_token"], 160) != clean_text(lease_token, 160)
-                        or not clean_text(row["lease_expires_at"], 40)
-                        or clean_text(row["lease_expires_at"], 40) <= utc_now()
-                    ):
-                        raise RuntimeError("summary batch lease ownership changed before completion")
-                owned = {r[0] for r in self._conn.execute('SELECT event_id FROM summary_batch_events WHERE batch_id=?', (batch_id,))}
-                consumed = set(event_ids)
-                if not consumed or not consumed <= owned:
-                    raise ValueError('summary completion has invalid event ownership')
-                # A reduced prompt budget must release the unconsumed tail for later work.
-                for event_id in owned - consumed:
-                    self._conn.execute('DELETE FROM summary_batch_events WHERE event_id=?', (event_id,))
-                if record is not None:
-                    result_memory_id = self._insert_memory_sync(record, _commit=False)
-                if not no_memory and mark_timeline:
-                    self._mark_timeline_summarized_sync(list(consumed), _commit=False)
-                self._conn.execute(
-                    "UPDATE summary_batches SET state=?,memory_id=?,last_error=?,next_retry_at=NULL,retry_reason='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
-                    ('no_memory' if no_memory else 'completed', result_memory_id, clean_text(redact_sensitive_text(reason), 500), utc_now(), batch_id),
-                )
-                return result_memory_id
+                    if lease_token:
+                        if (
+                            not batch_row
+                            or batch_row["state"] not in {"pending", "retry_pending"}
+                            or clean_text(batch_row["lease_token"], 160) != clean_text(lease_token, 160)
+                            or not clean_text(batch_row["lease_expires_at"], 40)
+                            or clean_text(batch_row["lease_expires_at"], 40) <= utc_now()
+                        ):
+                            raise RuntimeError("summary batch lease ownership changed before completion")
+                    consumed_list = [clean_text(eid, 160) for eid in (event_ids or []) if clean_text(eid, 160)]
+                    if batch_row is not None:
+                        batch_session_id = clean_text(batch_row["session_id"], 200)
+                        live_rev = self._session_revision_for_summary_in_tx(batch_session_id)
+                        expected_rev = (
+                            int(expected_session_revision)
+                            if expected_session_revision is not None
+                            else int(batch_row["leased_session_revision"] or 0)
+                        )
+                        has_discarded_event = False
+                        if consumed_list:
+                            placeholders = ",".join("?" for _ in consumed_list)
+                            discarded_row = self._conn.execute(
+                                f"SELECT 1 FROM timeline WHERE id IN ({placeholders}) "
+                                "AND COALESCE(checkpoint_discarded_at,'')!='' LIMIT 1",
+                                consumed_list,
+                            ).fetchone()
+                            has_discarded_event = discarded_row is not None
+                        if live_rev != expected_rev or has_discarded_event:
+                            self._reconcile_aborted_summary_batch_in_tx(
+                                batch_id,
+                                current_revision=live_rev,
+                                refund_call=bool(lease_token),
+                            )
+                            mismatch_reason = (
+                                "timeline_discarded_by_checkpoint_rollback"
+                                if has_discarded_event and live_rev == expected_rev
+                                else "session_revision_mismatch"
+                            )
+                            mismatch_error = SummarySessionRevisionMismatchError(
+                                f"summary batch {batch_id} aborted: session {batch_session_id} rolled back "
+                                f"(expected_revision={expected_rev}, current_revision={live_rev})",
+                                batch_id=batch_id,
+                                session_id=batch_session_id,
+                                expected_revision=expected_rev,
+                                current_revision=live_rev,
+                                reason=mismatch_reason,
+                            )
+                    if mismatch_error is None:
+                        owned = {r[0] for r in self._conn.execute('SELECT event_id FROM summary_batch_events WHERE batch_id=?', (batch_id,))}
+                        consumed = set(event_ids)
+                        if not consumed or not consumed <= owned:
+                            raise ValueError('summary completion has invalid event ownership')
+                        # A reduced prompt budget must release the unconsumed tail for later work.
+                        for event_id in owned - consumed:
+                            self._conn.execute('DELETE FROM summary_batch_events WHERE event_id=?', (event_id,))
+                        if record is not None:
+                            result_memory_id = self._insert_memory_sync(record, _commit=False)
+                        if not no_memory and mark_timeline:
+                            self._mark_timeline_summarized_sync(list(consumed), _commit=False)
+                        self._conn.execute(
+                            "UPDATE summary_batches SET state=?,memory_id=?,last_error=?,next_retry_at=NULL,retry_reason='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
+                            ('no_memory' if no_memory else 'completed', result_memory_id, clean_text(redact_sensitive_text(reason), 500), utc_now(), batch_id),
+                        )
+            if mismatch_error is not None:
+                raise mismatch_error
+            return result_memory_id
         return await asyncio.to_thread(finish)
 
     async def summary_progress(self) -> dict[str, Any]:
@@ -1166,14 +1380,30 @@ class SummaryBatchStore:
                 pending = conn.execute('''SELECT COUNT(*) FROM summary_batches b
                     WHERE b.state IN ('pending','retry_pending')
                     AND EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.batch_id=b.id)''').fetchone()[0]
-                timeline = conn.execute('SELECT COUNT(*),MAX(created_at) FROM timeline').fetchone()
+                discarded_events = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM timeline WHERE checkpoint_discarded_at!=''"
+                    ).fetchone()[0]
+                    or 0
+                )
+                if discarded_events == 0:
+                    timeline = conn.execute('SELECT COUNT(*),MAX(created_at) FROM timeline').fetchone()
+                    raw_events = int(timeline[0] or 0)
+                    last_recorded_at = timeline[1] or ''
+                else:
+                    total_timeline = int(conn.execute('SELECT COUNT(*) FROM timeline').fetchone()[0] or 0)
+                    raw_events = max(0, total_timeline - discarded_events)
+                    last_row = conn.execute(
+                        "SELECT MAX(created_at) FROM timeline WHERE COALESCE(checkpoint_discarded_at,'')=''"
+                    ).fetchone()
+                    last_recorded_at = (last_row[0] if last_row else '') or ''
                 memories = conn.execute("SELECT COUNT(*),MAX(created_at) FROM memories WHERE memory_type='conversation_summary' AND review_status!='pending'").fetchone()
                 legacy = conn.execute('SELECT COUNT(*) FROM summary_failures').fetchone()[0]
                 # Quarantined batches own their events permanently, so report
                 # how many raw events are frozen behind human review.
                 frozen = conn.execute('''SELECT COUNT(*) FROM summary_batch_events e
                     JOIN summary_batches b ON b.id=e.batch_id WHERE b.state='quarantined' ''').fetchone()[0]
-                return {'raw_events': timeline[0], 'last_recorded_at': timeline[1] or '',
+                return {'raw_events': raw_events, 'last_recorded_at': last_recorded_at,
                         'conversation_memories': memories[0], 'last_summary_at': memories[1] or '',
                         'pending_batches': int(pending or 0),
                         'quarantined_batches': int(counts.get('quarantined', 0) or 0),
@@ -1207,7 +1437,25 @@ class SummaryBatchStore:
                     ).fetchone()[0]
                     or 0
                 )
-                all_nonempty = empty_events == 0
+                discarded_events = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM timeline WHERE checkpoint_discarded_at!=''"
+                    ).fetchone()[0]
+                    or 0
+                )
+                discarded_empty = (
+                    int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM timeline "
+                            "WHERE checkpoint_discarded_at!='' "
+                            "AND trim(COALESCE(content,''),char(9)||char(10)||char(13)||' ')=''"
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if empty_events > 0 and discarded_events > 0
+                    else 0
+                )
+                all_nonempty = (empty_events - discarded_empty) <= 0
                 active = (
                     "b.state IN ('pending','retry_pending') AND "
                     f"{self._summary_content_clause(unsummarized=True, all_timeline_nonempty=all_nonempty)}"
@@ -1240,7 +1488,7 @@ class SummaryBatchStore:
                 for row in conn.execute(f"""
                     SELECT t.id,t.event_type,t.session_id,t.scope,t.subject_id,t.object_id,
                            t.bot_id,t.metadata,t.occurred_at,t.created_at
-                    FROM timeline t WHERE t.summarized_at='' {originals_content_clause}
+                    FROM timeline t WHERE t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')='' {originals_content_clause}
                       AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=t.id)
                     ORDER BY COALESCE(julianday(NULLIF(t.occurred_at,'')),
                         julianday(NULLIF(t.created_at,'')),0),t.created_at,t.id
@@ -1259,7 +1507,7 @@ class SummaryBatchStore:
                     WHERE memory_type='conversation_summary' AND lifecycle!='archived'
                     GROUP BY status""").fetchall())
                 total_events = int(conn.execute("SELECT COUNT(*) FROM timeline").fetchone()[0] or 0)
-                raw_events = max(0, total_events - empty_events)
+                raw_events = max(0, total_events - discarded_events - max(0, empty_events - discarded_empty))
                 return {'batches': batches, 'sources': by_batch, 'budgets': budgets,
                         'originals': originals, 'counts': counts, 'memories': memories,
                         'raw_events': int(raw_events)}
