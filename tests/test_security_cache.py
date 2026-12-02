@@ -603,9 +603,9 @@ class SecurityAndCacheTests(unittest.IsolatedAsyncioTestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         schema = (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
 
-        self.assertIn('@filter.llm_tool(name="memory_companion_note_delete")', main)
+        self.assertIn('@filter.llm_tool(name="memory_companion_note")', main)
         self.assertIn("memory_tools.enable_note_tools", main)
-        self.assertIn("memory_companion_note_delete", readme)
+        self.assertIn("memory_companion_note", readme)
         self.assertIn("创建、读取和删除当前 Bot", schema)
 
     def test_photo_path_is_confined_and_local_path_is_not_exposed(self) -> None:
