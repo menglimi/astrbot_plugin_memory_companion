@@ -433,7 +433,7 @@ class MemorySummarizer:
             elif routine_marker:
                 item["turn_hint"] = "routine_check_marker"
                 item["summary_hint"] = "这是例行检查/查岗开始信号；它本身是习惯线索，后续几轮更重要。"
-                routine_check_window = 6
+                routine_check_window = 3
             elif routine_check_window > 0 and own_content.strip() and self._has_routine_check_detail_value(own_content):
                 item["turn_hint"] = "routine_check_detail"
                 item["summary_hint"] = "这是例行检查后的具体内容；需要保留检查对象、检查结果、异常、已处理事项或待办。"
@@ -2076,17 +2076,16 @@ class MemorySummarizer:
         compact = re.sub(r"\s+", "", clean_text(text, 800)).lower()
         if not compact:
             return False
+        # 仅保留高确定性显式纠正短语；移除「不是/不对/错了/应该是/其实是」及「是开头3~14字」，
+        # 避免给「是的我刚吃完饭」「是不是要下雨了」「不是吧这么巧」误加 user_correction 提示偏置。
         markers = (
-            "不是",
-            "不对",
-            "错了",
-            "记错",
-            "不是这样",
-            "应该是",
-            "其实是",
-            "我说的是",
+            "你记错了",
+            "记错了",
             "你搞错了",
             "你理解错",
+            "不是这样",
+            "不是这个意思",
+            "我说的是",
             "弄错了",
             "搞混了",
             "说反了",
@@ -2094,9 +2093,7 @@ class MemorySummarizer:
             "没有这回事",
             "我没说过",
         )
-        if any(marker in compact for marker in markers):
-            return True
-        return compact.startswith("是") and 3 <= len(compact) <= 14
+        return any(marker in compact for marker in markers)
 
     @staticmethod
     def _looks_like_routine_check_text(text: str) -> bool:
@@ -2133,7 +2130,6 @@ class MemorySummarizer:
             "检查",
             "查了",
             "确认",
-            "看了",
             "测了",
             "记录",
             "状态",
@@ -2145,18 +2141,9 @@ class MemorySummarizer:
             "不正常",
             "完成",
             "处理",
-            "修",
-            "改",
-            "补",
-            "还没",
             "待办",
-            "明天",
-            "下次",
-            "需要",
-            "今天",
-            "今晚",
         )
-        return len(compact) >= 18 or any(marker in compact for marker in detail_markers)
+        return any(marker in compact for marker in detail_markers)
 
     def _sanitize_generated_memory_text_with_flag(
         self, text: str, limit: int
