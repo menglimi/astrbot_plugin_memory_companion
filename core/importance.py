@@ -244,7 +244,9 @@ class ImportanceEvaluator:
             relationship = max(relationship, 0.20)
 
         sentiment = clean_text(metadata.get("sentiment"), 40).lower()
-        if sentiment in {"positive", "negative"}:
+        emotional_polarity = self._normalize_emotional_polarity(metadata.get("emotional_polarity"))
+        unresolved_hurt = self._normalize_optional_bool(metadata.get("unresolved_hurt"))
+        if sentiment in {"positive", "negative"} or emotional_polarity in {"positive", "negative", "mixed"}:
             emotional = max(emotional, 0.46)
         for key, target in (
             ("open_loops", "open_loop"),
@@ -305,6 +307,8 @@ class ImportanceEvaluator:
             creative,
             phase,
             sentiment=sentiment,
+            emotional_polarity=emotional_polarity,
+            unresolved_hurt=unresolved_hurt,
         )
         emotional_debt = self._emotional_debt_weight(compact, emotional, relationship, open_loop, promise, phase)
         freshness = self._freshness_weight(occurred_at, emotional, relationship, open_loop, promise)
@@ -454,6 +458,27 @@ class ImportanceEvaluator:
     # 纯粹的修复/安慰词本身代表关系缓和，不是伤痕或冲突信号。
     _NON_SCAR_REPAIR_MARKERS = frozenset({"和好", "道歉", "安慰"})
 
+    @staticmethod
+    def _normalize_emotional_polarity(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        cleaned = clean_text(value, 24).lower()
+        if cleaned in {"positive", "neutral", "negative", "mixed"}:
+            return cleaned
+        return ""
+
+    @staticmethod
+    def _normalize_optional_bool(value: Any) -> bool | None:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            cleaned = clean_text(value, 16).lower()
+            if cleaned in {"true", "yes", "1"}:
+                return True
+            if cleaned in {"false", "no", "0"}:
+                return False
+        return None
+
     def _scar_weight(
         self,
         compact: str,
@@ -464,8 +489,13 @@ class ImportanceEvaluator:
         creative: float,
         phase: str,
         sentiment: str = "",
+        emotional_polarity: str = "",
+        unresolved_hurt: bool | None = None,
     ) -> float:
         sentiment_lower = clean_text(sentiment, 40).lower()
+        polarity = self._normalize_emotional_polarity(emotional_polarity)
+        hurt_flag = self._normalize_optional_bool(unresolved_hurt)
+
         raw_scar_markers = [
             marker
             for marker in self._guard_markers("scar_markers")
@@ -478,10 +508,35 @@ class ImportanceEvaluator:
         pain_hits = sum(1 for marker in pain_markers if marker in compact)
 
         is_conflict_phase = phase == "conflict"
-        is_negative_sentiment = sentiment_lower == "negative"
-        is_positive_sentiment = sentiment_lower == "positive"
+        is_positive_sentiment = sentiment_lower == "positive" or polarity == "positive"
+        is_negative_sentiment = sentiment_lower == "negative" or polarity == "negative"
 
-        # 必须存在真实的冲突、受伤、边界痛点或负向情绪证据才计伤痕权；
+        # 优先采信总结 LLM 产出的结构化语义判断（零额外调用）；
+        # 缺失或格式不合法时回退到下方确定性兜底规则，兼容旧记忆与弱模型。
+        if hurt_flag is False:
+            if polarity == "positive" or sentiment_lower == "positive":
+                return 0.0
+            if polarity == "mixed":
+                return min(0.22, emotional * 0.18 + relationship * 0.08)
+            if polarity == "negative":
+                return min(0.28, 0.10 + emotional * 0.20)
+            return 0.0
+
+        if polarity == "positive":
+            if hurt_flag is True:
+                # 极性与 unresolved_hurt 互相矛盾时保守封顶，避免误打高伤痕标。
+                return min(0.35, 0.18 + emotional * 0.20)
+            return 0.0
+
+        if hurt_flag is True:
+            base = 0.46 if (polarity == "negative" or sentiment_lower == "negative") else 0.38
+            marker_bonus = min(0.24, 0.12 + (pain_hits - 1) * 0.06) if pain_hits > 0 else 0.0
+            if is_conflict_phase:
+                marker_bonus += 0.08
+            blended = emotional * 0.28 + relationship * 0.14
+            return max(0.0, min(0.95, base + marker_bonus + blended))
+
+        # 确定性兜底路径：必须存在真实的冲突、受伤、边界痛点或负向情绪证据才计伤痕权；
         # 正向亲密、承诺、待办、创作或单纯修复/安慰记忆不能因无符号 emotional/promise 被标成伤痕。
         if pain_hits == 0 and not is_conflict_phase and not is_negative_sentiment:
             if phase in {"repair", "comfort"} and not is_positive_sentiment:
@@ -679,7 +734,10 @@ class ImportanceEvaluator:
         topics = metadata.get("topics")
         if isinstance(topics, list) and topics:
             bonus += min(0.05, 0.015 * len(topics))
-        if clean_text(metadata.get("sentiment"), 40) in {"positive", "negative"}:
+        if (
+            clean_text(metadata.get("sentiment"), 40).lower() in {"positive", "negative"}
+            or clean_text(metadata.get("emotional_polarity"), 40).lower() in {"positive", "negative", "mixed"}
+        ):
             bonus += 0.03
         source_count = metadata.get("source_memory_count") or metadata.get("summary_event_count")
         try:

@@ -4995,9 +4995,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         metadata: dict[str, Any],
         scar_w: float,
     ) -> bool:
-        """Guard against legacy positive/non-conflict rows carrying stale scar_weight."""
+        """Guard against playful/positive/reconciled rows carrying stale or noisy scar_weight."""
         if scar_w < 0.55:
             return False
+        unresolved_hurt = metadata.get("unresolved_hurt")
+        if unresolved_hurt is False:
+            return False
+        emotional_polarity = clean_text(metadata.get("emotional_polarity"), 40).lower()
+        if emotional_polarity == "positive":
+            return False
+        if unresolved_hurt is True:
+            return True
         sentiment = clean_text(metadata.get("sentiment"), 40).lower()
         if sentiment == "positive":
             return False
@@ -8833,6 +8841,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "bot_self_fact_count": len((payload or {}).get("bot_self_facts", []) or []),
                     "participants": (payload or {}).get("participants", []),
                     "sentiment": clean_text((payload or {}).get("sentiment"), 20),
+                    **self._extract_summary_emotion_metadata(payload),
                     "summary_provider_id": clean_text(used_summary.get("provider_id"), 120),
                     "summary_provider_source": clean_text(used_summary.get("source"), 40),
                     "summary_boundary": clean_text(rows[-1].get("id") if rows else "", 160),
@@ -8865,6 +8874,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 marked,
             )
             return memory_id
+
+    @staticmethod
+    def _extract_summary_emotion_metadata(payload: dict[str, Any] | None) -> dict[str, Any]:
+        """Persist optional LLM semantic polarity/hurt flags only when validly present."""
+        if not isinstance(payload, dict):
+            return {}
+        extra: dict[str, Any] = {}
+        polarity = clean_text(payload.get("emotional_polarity"), 24).lower()
+        if polarity in {"positive", "neutral", "negative", "mixed"}:
+            extra["emotional_polarity"] = polarity
+        raw_hurt = payload.get("unresolved_hurt")
+        if isinstance(raw_hurt, bool):
+            extra["unresolved_hurt"] = raw_hurt
+        elif isinstance(raw_hurt, str):
+            cleaned_hurt = clean_text(raw_hurt, 16).lower()
+            if cleaned_hurt in {"true", "yes", "1"}:
+                extra["unresolved_hurt"] = True
+            elif cleaned_hurt in {"false", "no", "0"}:
+                extra["unresolved_hurt"] = False
+        return extra
 
     async def _store_summary_evidence_candidate(
         self,
@@ -8940,6 +8969,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "summary_refs": (payload or {}).get("summary_refs", []),
                 "key_facts_with_refs": (payload or {}).get("key_facts_with_refs", []),
                 "topics": (payload or {}).get("topics", []),
+                **self._extract_summary_emotion_metadata(payload),
                 "raw_timeline_preserved": True,
                 "owner_bot_id": self._bot_subject_id(ctx),
                 "policy_version": "memory_capture_v1",
