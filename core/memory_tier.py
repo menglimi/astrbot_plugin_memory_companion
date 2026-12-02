@@ -102,6 +102,11 @@ def marker_hits(text: str, markers: Iterable[str]) -> int:
     return hits
 
 
+def normalize_llm_tier(value: Any) -> str:
+    cleaned = str(value or "").strip().lower()
+    return cleaned if cleaned in TIER_CHOICES else ""
+
+
 def classify_tier(
     content: Any,
     *,
@@ -110,12 +115,16 @@ def classify_tier(
     importance: float = 0.0,
     tags: Iterable[Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
+    scope: str = "",
+    confidence: float | None = None,
+    summary_quality: str = "",
 ) -> str:
     """定这条记忆的档位。已经被人为标高的不往回降。"""
     declared = str(durability or "").strip().lower()
     meta = metadata if isinstance(metadata, Mapping) else {}
     recorded = str(meta.get("memory_tier") or "").strip().lower()
     memory_type_key = str(memory_type or "").strip().lower()
+    scope_key = str(scope or meta.get("scope") or "").strip().lower()
     # 只有「人手动定的档」才不可推翻（S10）。自动算出来的档位每次都重算，
     # 这样规则改严以后，以前的误判能被改回来，而不是永久钉死。
     # 人工痕迹：管理端钉的核心记忆、显式加的保护标签、或此前被标记 manual。
@@ -135,6 +144,36 @@ def classify_tier(
     if tag_set & PROTECTED_TAGS:
         return TIER_IMPRINT
 
+    # 降级为候选的单轮正则抽取不得被 strong_type 抬档。
+    if meta.get("hybrid_regex_demoted"):
+        return TIER_NORMAL
+
+    # 优先采信总结 LLM 顺路给出的语义档位，并叠加确定性护栏：
+    #   * 未通过证据门禁或已降级的候选摘要（含 degraded_summary）一律封死在 normal；
+    #   * 群聊摘要最高封顶 important（绝不自动 imprint/pinned）；
+    #   * 自动 imprint 必须满足 summary_quality == "normal" 且 confidence >= 0.7。
+    llm_tier = normalize_llm_tier(meta.get("llm_memory_tier"))
+    if llm_tier:
+        effective_quality = str(summary_quality or meta.get("summary_quality") or "").strip().lower()
+        evidence_ok = (
+            meta.get("evidence_gate_passed") is not False
+            and not bool(meta.get("degraded_summary"))
+            and (not effective_quality or effective_quality == "normal")
+        )
+        if not evidence_ok:
+            return TIER_NORMAL
+        conf_ok = True
+        if confidence is not None:
+            try:
+                conf_ok = float(confidence) >= 0.7
+            except (TypeError, ValueError):
+                conf_ok = False
+        if scope_key == "group" and llm_tier == TIER_IMPRINT:
+            llm_tier = TIER_IMPORTANT
+        if llm_tier == TIER_IMPRINT and not conf_ok:
+            llm_tier = TIER_IMPORTANT
+        return llm_tier
+
     text = compact(content)
     if not text:
         return TIER_NORMAL
@@ -149,8 +188,9 @@ def classify_tier(
     # 单命中就钉住会把八成摘要变成永不松动的石头（实测 imprint 曾冲到 1269 条、
     # 占可检索行的 18%）。所以亲密/承诺都要攒够分量，且多数档位要求
     # 这条记忆本身是她「决定要记住的」类型（strong_type）。
+    inferred_tier = TIER_NORMAL
     if intimate >= 2:
-        return TIER_IMPRINT
+        inferred_tier = TIER_IMPRINT
     # S9：一个亲密词 + 「她自己决定要记住的类型」不再直接钉成刻骨。
     # 那条短路径等于让一条消息就能把记忆推到 imprint → pinned → 永不归档，
     # 判错一次就再也改不回来。现在要求两个互相独立的信号：
@@ -158,30 +198,32 @@ def classify_tier(
     #   * 她自己决定要记住的类型 + 亲密 + 冲突（吵过又和好的那种）。
     # 冲突词（生气/难过/哭）在摘要里太常见，所以单独配亲密词不够，
     # 必须再加 strong_type，否则日常摘要会被误判成刻骨。
-    if intimate >= 1 and (commitment >= 1 or milestone >= 1):
-        return TIER_IMPRINT
-    if strong_type and intimate >= 1 and conflict >= 1:
-        return TIER_IMPRINT
-    if commitment >= 3:
-        return TIER_IMPRINT
-    if milestone and commitment >= 2:
-        return TIER_IMPRINT
-    if milestone and strong_type:
-        return TIER_IMPRINT
-    if conflict >= 2 and strong_type:
-        return TIER_IMPRINT
-
+    elif intimate >= 1 and (commitment >= 1 or milestone >= 1):
+        inferred_tier = TIER_IMPRINT
+    elif strong_type and intimate >= 1 and conflict >= 1:
+        inferred_tier = TIER_IMPRINT
+    elif commitment >= 3:
+        inferred_tier = TIER_IMPRINT
+    elif milestone and commitment >= 2:
+        inferred_tier = TIER_IMPRINT
+    elif milestone and strong_type:
+        inferred_tier = TIER_IMPRINT
+    elif conflict >= 2 and strong_type:
+        inferred_tier = TIER_IMPRINT
     # importance 不再用来抬档：真实库里 68% 的行拥挤在 0.8-0.9（天花板饱和），
     # 拿它当「重要」判据等于所有记忆一样重要，也就等于没有轻重。
-    if strong_type:
+    elif strong_type:
+        inferred_tier = TIER_IMPORTANT
+    elif commitment >= 2:
+        inferred_tier = TIER_IMPORTANT
+    elif milestone >= 2:
+        inferred_tier = TIER_IMPORTANT
+    elif milestone and conflict:
+        inferred_tier = TIER_IMPORTANT
+
+    if scope_key == "group" and memory_type_key == "conversation_summary" and inferred_tier == TIER_IMPRINT:
         return TIER_IMPORTANT
-    if commitment >= 2:
-        return TIER_IMPORTANT
-    if milestone >= 2:
-        return TIER_IMPORTANT
-    if milestone and conflict:
-        return TIER_IMPORTANT
-    return TIER_NORMAL
+    return inferred_tier
 
 
 def durability_for_tier(tier: str) -> str:
@@ -235,6 +277,13 @@ def is_protected_from_retention(
 
 def apply_tier_to_record(record: Any) -> str:
     """在写入漏斗里给记录定档：只升不降，并记下档位。"""
+    raw_meta = getattr(record, "metadata", None)
+    meta_map = raw_meta if isinstance(raw_meta, Mapping) else {}
+    raw_conf = getattr(record, "confidence", None)
+    try:
+        conf_value: float | None = float(raw_conf) if raw_conf is not None else None
+    except (TypeError, ValueError):
+        conf_value = None
     try:
         tier = classify_tier(
             getattr(record, "content", ""),
@@ -242,7 +291,10 @@ def apply_tier_to_record(record: Any) -> str:
             durability=str(getattr(record, "durability", "normal") or "normal"),
             importance=float(getattr(record, "importance", 0.0) or 0.0),
             tags=getattr(record, "tags", None),
-            metadata=getattr(record, "metadata", None),
+            metadata=meta_map,
+            scope=str(getattr(record, "scope", "") or ""),
+            confidence=conf_value,
+            summary_quality=str(meta_map.get("summary_quality") or ""),
         )
     except Exception:
         return TIER_NORMAL
@@ -266,6 +318,21 @@ def apply_tier_to_record(record: Any) -> str:
         protected = True
 
     current = str(getattr(record, "durability", "normal") or "normal").strip().lower()
+    if (
+        not protected
+        and current in {"short", "ephemeral"}
+        and (
+            metadata.get("hybrid_regex_demoted")
+            or (
+                tier == TIER_NORMAL
+                and (
+                    bool(metadata.get("degraded_summary"))
+                    or metadata.get("evidence_gate_passed") is False
+                )
+            )
+        )
+    ):
+        return tier
     wanted = durability_for_tier(tier)
     rank = {"ephemeral": 0, "short": 1, "normal": 2, "durable": 3, "pinned": 4}
     # 升档永远允许；降档只允许「自动算的档位」——手动钉住的不动（S10）。

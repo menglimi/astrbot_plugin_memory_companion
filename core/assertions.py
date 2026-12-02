@@ -50,33 +50,107 @@ INTENT_MARKERS: tuple[str, ...] = (
 #: Prefixes that mark the claim as belonging to somebody other than the subject.
 _SUBJECT_LEAD = ("他", "她", "他们", "她们", "别人", "大家")
 
+EPISTEMIC_STANCES: frozenset[str] = frozenset({
+    "direct_fact",
+    "joke_or_sarcasm",
+    "roleplay",
+    "hypothetical",
+    "third_party_report",
+    "fleeting_mood",
+})
+
+ASSERTION_ABOUT_WHO: frozenset[str] = frozenset({
+    "speaker_self",
+    "bot_self",
+    "third_party",
+    "group_shared",
+})
+
+ASSERTION_SENSITIVITIES: frozenset[str] = frozenset({
+    "low",
+    "sensitive",
+    "high",
+})
+
+_HARD_ROLE_PLAY_PREFIX_RE = re.compile(
+    r"^(?:[（(\[【]\s*(?:角色扮演|rp)\s*[）)\]】]|(?:角色扮演|rp)\s*[：:\s])",
+    re.IGNORECASE,
+)
+
+
+def normalize_epistemic_stance(raw: Any) -> str:
+    text = clean_text(raw, 40).lower().replace("-", "_").replace(" ", "_")
+    return text if text in EPISTEMIC_STANCES else ""
+
+
+def normalize_about_who(raw: Any) -> str:
+    text = clean_text(raw, 40).lower().replace("-", "_").replace(" ", "_")
+    return text if text in ASSERTION_ABOUT_WHO else ""
+
+
+def normalize_assertion_sensitivity(raw: Any) -> str:
+    text = clean_text(raw, 24).lower()
+    return text if text in ASSERTION_SENSITIVITIES else ""
+
+
+def _normalize_optional_bool(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        cleaned = clean_text(raw, 16).lower()
+        if cleaned in {"true", "yes", "1"}:
+            return True
+        if cleaned in {"false", "no", "0"}:
+            return False
+    return None
+
 
 def claim_is_personal_fact(
     subject: str,
     value: str,
     evidence: list[str] | None = None,
+    *,
+    epistemic_stance: str = "",
+    about_who: str = "",
+    has_forward: bool = False,
 ) -> tuple[bool, str]:
     """Decide whether a claim may be stored as a long-term fact about ``subject``.
 
     Returns ``(ok, reason)``.  ``reason`` is ``""`` when the claim is a personal
     fact, otherwise one of ``reported_speech`` / ``role_play`` /
-    ``temporary_state`` / ``intent`` / ``subject_mismatch``.
+    ``temporary_state`` / ``intent`` / ``subject_mismatch`` /
+    ``forwarded_content`` / ``third_party_about`` / non-fact epistemic stance.
 
-    The decision is made against the *cited messages*, not the claim text.
-    A model that rewrites "他说他最讨厌香菜" as "naliling 最讨厌香菜" strips the
-    reporting frame and leaves nothing to refuse, while the original message
-    still says it plainly.  Judging the claim alone therefore passed exactly the
-    cases this gate exists to catch.
+    When ``epistemic_stance`` is supplied by the summarizer LLM:
+      * Any non-``direct_fact`` stance (joke/sarcasm, roleplay, hypothetical,
+        third-party report, fleeting mood) is deterministically refused;
+      * ``direct_fact`` still enforces hard structural guardrails (forwarded
+        chat segments, third-party ``about_who``, explicit ``角色扮演:/RP:``
+        framing, reported-speech framing, third-person subject lead) while
+        avoiding false-positive kills on real nouns like ``剧本``/``人设``/``计划``.
+    When ``epistemic_stance`` is absent (legacy/weak models), the full
+    deterministic marker fallback remains active.
     """
     text = clean_text(value, 200)
     if not text or not subject:
         return False, "subject_mismatch"
+    if has_forward:
+        return False, "forwarded_content"
+    normalized_about = normalize_about_who(about_who)
+    if normalized_about and normalized_about != "speaker_self":
+        return False, "third_party_about"
+    normalized_stance = normalize_epistemic_stance(epistemic_stance)
+    if normalized_stance and normalized_stance != "direct_fact":
+        return False, normalized_stance
+
     sources = [clean_text(item, 2000) for item in (evidence or []) if clean_text(item, 2000)]
     if not sources:
         sources = [text]
     claim_compact = re.sub(r"\s+", "", text)
     evidence_compact = []
+    source_compacts = []
     for item in sources:
+        source_compacts.append(re.sub(r"\s+", "", item))
         clauses = [part for part in re.split(r"[。．.!！?？;；,，\n]+|\s+(?=[\u4e00-\u9fff])", item) if part.strip()]
         compact_clauses = [re.sub(r"\s+", "", part) for part in clauses]
         if not compact_clauses:
@@ -94,17 +168,29 @@ def claim_is_personal_fact(
         evidence_compact.append(relevant)
     combined = [claim_compact, *evidence_compact]
 
-    for compact in combined:
-        if any(marker in compact for marker in ROLE_PLAY_MARKERS if marker != "rp") or re.search(r"(?<![a-z])rp(?![a-z])", compact.lower()):
-            return False, "role_play"
-        if reported_speech_prefix(compact) or any(
-            marker in compact for marker in REPORTED_SPEECH_MARKERS
-        ):
-            return False, "reported_speech"
-        if any(marker in compact for marker in TEMPORAL_STATE_MARKERS):
-            return False, "temporary_state"
-        if any(marker in compact for marker in INTENT_MARKERS):
-            return False, "intent"
+    if normalized_stance == "direct_fact":
+        # Hard structural framing still overrides LLM judgement, without
+        # killing legitimate domain words (e.g. 写游戏剧本 / 画人设 / 做计划).
+        for compact in [*combined, *source_compacts]:
+            if _HARD_ROLE_PLAY_PREFIX_RE.search(compact):
+                return False, "role_play"
+        for compact in combined:
+            if reported_speech_prefix(compact) or any(
+                marker in compact for marker in REPORTED_SPEECH_MARKERS
+            ):
+                return False, "reported_speech"
+    else:
+        for compact in combined:
+            if any(marker in compact for marker in ROLE_PLAY_MARKERS if marker != "rp") or re.search(r"(?<![a-z])rp(?![a-z])", compact.lower()):
+                return False, "role_play"
+            if reported_speech_prefix(compact) or any(
+                marker in compact for marker in REPORTED_SPEECH_MARKERS
+            ):
+                return False, "reported_speech"
+            if any(marker in compact for marker in TEMPORAL_STATE_MARKERS):
+                return False, "temporary_state"
+            if any(marker in compact for marker in INTENT_MARKERS):
+                return False, "intent"
 
     # Who the claim is about is read from the claim, never from the cited
     # message: people talk about themselves in the third person all the time,
@@ -288,7 +374,26 @@ def normalize_assertion(raw: Any) -> dict[str, Any]:
         clean_text(item, 160) for item in refs if clean_text(item, 160)
     ))[:4]
     qualifier = clean_text(raw.get("qualifier"), 120)
-    return {
+    epistemic_stance = normalize_epistemic_stance(raw.get("epistemic_stance"))
+    about_who = normalize_about_who(raw.get("about_who"))
+    sensitivity = normalize_assertion_sensitivity(raw.get("sensitivity"))
+    cross_scene_safe = _normalize_optional_bool(raw.get("cross_scene_safe"))
+    raw_supersedes = raw.get("supersedes_ids")
+    if isinstance(raw_supersedes, str):
+        raw_supersedes = [raw_supersedes]
+    supersedes_ids = (
+        list(
+            dict.fromkeys(
+                clean_text(item, 120)
+                for item in raw_supersedes
+                if clean_text(item, 120)
+            )
+        )[:4]
+        if isinstance(raw_supersedes, list)
+        else []
+    )
+    merges_with_id = clean_text(raw.get("merges_with_id"), 120)
+    normalized_item: dict[str, Any] = {
         "subject": subject,
         "dimension": predicate,
         "value": value,
@@ -298,17 +403,33 @@ def normalize_assertion(raw: Any) -> dict[str, Any]:
         "refs": refs,
         "normalized_value": normalize_profile_value(value),
     }
+    if epistemic_stance:
+        normalized_item["epistemic_stance"] = epistemic_stance
+    if about_who:
+        normalized_item["about_who"] = about_who
+    if sensitivity:
+        normalized_item["sensitivity"] = sensitivity
+    if cross_scene_safe is not None:
+        normalized_item["cross_scene_safe"] = cross_scene_safe
+    if supersedes_ids:
+        normalized_item["supersedes_ids"] = supersedes_ids
+    if merges_with_id:
+        normalized_item["merges_with_id"] = merges_with_id
+    return normalized_item
 
 
 def assertion_is_promotable(
     assertion: dict[str, Any],
     evidence: list[str] | None = None,
+    *,
+    has_forward: bool = False,
 ) -> bool:
     """Only a durable, sourced, self-contained personal fact becomes memory.
 
     Everything else stays a candidate in the same batch, so widening the
     extractor can no longer inject an unsourced claim, a claim about somebody
-    else, a temporary state, or an intention the user never carried out.
+    else, a temporary state, a joke/roleplay/hypothetical utterance, or an
+    intention the user never carried out.
     """
     if not assertion:
         return False
@@ -319,13 +440,20 @@ def assertion_is_promotable(
     if len(assertion.get("value", "")) < 4:
         return False
     return claim_is_personal_fact(
-        assertion.get("subject", ""), assertion.get("value", ""), evidence
+        assertion.get("subject", ""),
+        assertion.get("value", ""),
+        evidence,
+        epistemic_stance=clean_text(assertion.get("epistemic_stance"), 40),
+        about_who=clean_text(assertion.get("about_who"), 40),
+        has_forward=has_forward,
     )[0]
 
 
 def assertion_is_short_term_visible(
     assertion: dict[str, Any],
     evidence: list[str] | None = None,
+    *,
+    has_forward: bool = False,
 ) -> bool:
     """Allow grounded near-term situational claims (e.g. today's schedule) to be
     immediately recallable with a short TTL instead of burying them in pending.
@@ -346,7 +474,12 @@ def assertion_is_short_term_visible(
     if not dimension or dimension not in ASSERTION_DIMENSIONS or dimension in SINGLE_VALUE_DIMENSIONS:
         return False
     ok, reason = claim_is_personal_fact(
-        assertion.get("subject", ""), assertion.get("value", ""), evidence
+        assertion.get("subject", ""),
+        assertion.get("value", ""),
+        evidence,
+        epistemic_stance=clean_text(assertion.get("epistemic_stance"), 40),
+        about_who=clean_text(assertion.get("about_who"), 40),
+        has_forward=has_forward,
     )
     if ok:
         return True
@@ -355,9 +488,12 @@ def assertion_is_short_term_visible(
 
 
 __all__ = [
+    "ASSERTION_ABOUT_WHO",
     "ASSERTION_DIMENSIONS",
     "ASSERTION_MEMORY_TYPE",
+    "ASSERTION_SENSITIVITIES",
     "CROSS_SCENE_DIMENSIONS",
+    "EPISTEMIC_STANCES",
     "MAX_ASSERTIONS_PER_BATCH",
     "MULTI_VALUE_DIMENSIONS",
     "SINGLE_VALUE_DIMENSIONS",
@@ -367,7 +503,10 @@ __all__ = [
     "cardinality_for",
     "claim_is_personal_fact",
     "clean_assertion_value",
+    "normalize_about_who",
     "normalize_assertion",
+    "normalize_assertion_sensitivity",
+    "normalize_epistemic_stance",
     "normalize_polarity",
     "normalize_predicate",
 ]
