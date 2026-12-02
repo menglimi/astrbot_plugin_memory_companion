@@ -576,7 +576,7 @@ class SummaryBatchStore:
                 event_rows = self._conn.execute(
                     """
                     SELECT t.id, t.event_type, t.session_id, t.scope, t.subject_id, t.object_id,
-                           t.bot_id, t.metadata
+                           t.bot_id, t.metadata, t.summarized_at
                     FROM summary_batch_events e
                     JOIN timeline t ON t.id=e.event_id
                     WHERE e.batch_id=?
@@ -599,6 +599,7 @@ class SummaryBatchStore:
                             "bot_id": clean_text(row["bot_id"], 120),
                             "subject_id": clean_text(row["subject_id"], 120),
                             "object_id": clean_text(row["object_id"], 120),
+                            "summarized_at": row["summarized_at"],
                             "metadata": (
                                 json_loads(row["metadata"], {})
                                 if isinstance(json_loads(row["metadata"], {}), dict)
@@ -620,6 +621,28 @@ class SummaryBatchStore:
                     ORDER BY COALESCE(julianday(NULLIF(t.occurred_at,'')),julianday(NULLIF(t.created_at,'')),0),
                              t.created_at,t.id''', (batch_id,)).fetchall()]
         return await asyncio.to_thread(read)
+
+    async def finish_already_summarized_batch(self, batch_id: str) -> bool:
+        """Retire a due, unleased batch whose original events already have receipts."""
+        def finish():
+            with self._lock, self._transaction_sync():
+                cursor = self._conn.execute(
+                    f"""UPDATE summary_batches AS b
+                        SET state='completed', next_retry_at=NULL, retry_reason='',
+                            last_error='', lease_token='', lease_expires_at=NULL, updated_at=?
+                        WHERE b.id=? AND b.state IN ('pending','retry_pending')
+                          AND {self._due_clause('b')}
+                          AND EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.batch_id=b.id)
+                          AND NOT EXISTS(
+                              SELECT 1 FROM summary_batch_events e
+                              LEFT JOIN timeline t ON t.id=e.event_id
+                              WHERE e.batch_id=b.id AND (t.id IS NULL OR t.session_id<>b.session_id
+                                  OR t.scope<>b.scope OR COALESCE(t.summarized_at,'')='')
+                          )""",
+                    (utc_now(), batch_id, *self._due_params()),
+                )
+                return cursor.rowcount == 1
+        return await asyncio.to_thread(finish)
 
     def _session_revision_for_summary_in_tx(self, session_id: str) -> int:
         reader = getattr(self, "_get_session_revision_in_tx", None)

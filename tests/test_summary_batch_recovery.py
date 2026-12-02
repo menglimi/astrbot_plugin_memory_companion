@@ -720,6 +720,38 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.service.maybe_summarize_session(self.ctx))
         self.assertEqual([1, 1], [b['automatic_calls'] for b in self.batches()])
 
+    async def test_recovery_context_accepts_napcat_alias_and_still_rejects_another_platform(self):
+        identity = {'platform': 'napcat', 'owner_bot_id': 'b1', 'persona_id': 'persona-1',
+                    'participant_user_id': 'u1'}
+        batch = await self.persisted_batch(
+            scope='private', session_id='napcat:FriendMessage:u1', batch_metadata=identity,
+            events=[{'subject_id': 'u1', 'object_id': 'u1',
+                     'metadata': {**identity, 'platform': 'aiocqhttp'}}],
+        )
+        context, reason = await self.service._summary_recovery_context(batch)
+        self.assertEqual(reason, '')
+        self.assertEqual(context.platform, 'aiocqhttp')
+        self.assertEqual(context.session_id, 'napcat:FriendMessage:u1')
+        persisted = await self.service.store.summary_batch_context(batch['id'])
+        persisted['events'][0]['metadata']['platform'] = 'telegram'
+        context, reason = self.service._summary_context_from_sources(
+            batch['session_id'], 'private', identity, persisted['events'],
+        )
+        self.assertIsNone(context)
+        self.assertEqual(reason, 'platform_conflict')
+
+    async def test_already_summarized_due_batch_can_finish_without_acquiring_a_lease(self):
+        batch = await self.persisted_batch(
+            scope='private', session_id=self.ctx.session_id, batch_metadata={},
+            events=[{'subject_id': 'u1', 'object_id': 'u1'}],
+        )
+        store = self.service.store
+        self.assertFalse(await store.finish_already_summarized_batch(batch['id']))
+        store._conn.execute("UPDATE timeline SET summarized_at='2026-12-01T00:00:00+00:00'")
+        store._conn.commit()
+        self.assertTrue(await store.finish_already_summarized_batch(batch['id']))
+        self.assertEqual((await store.get_summary_batch(batch['id']))['state'], 'completed')
+
     async def test_recovery_context_checks_every_private_event_target(self):
         identity = {
             'platform': 'qq',
