@@ -529,9 +529,10 @@ def detect_embedding_blob_precision(byte_length: int, dimension: int) -> str:
 # 也保证三年前的旧事不会无限期压着一个人现在的分量。
 PERSON_WEIGHT_EVIDENCE_LIMIT = 400
 PERSON_WEIGHT_EVIDENCE_WINDOW_DAYS = 180.0
-# 负面情绪事件：这些事件出现说明关系里有过裂缝（道歉与和好属于修复，不算负面）。
+# 负面情绪事件：这些事件出现说明关系里有过真实裂缝（道歉与和好属于修复，不算负面；
+# 被动回忆触发的 scar_touched 只是旧记忆浮现，不代表当下关系恶化）。
 PERSON_WEIGHT_NEGATIVE_EVENTS = frozenset(
-    {"hurt", "boundary", "external_negative", "scar_touched"}
+    {"hurt", "boundary", "external_negative"}
 )
 # 正面情绪事件：修复、亲近、被需要，都会让分量回升。
 PERSON_WEIGHT_POSITIVE_EVENTS = frozenset(
@@ -9256,7 +9257,7 @@ class MemoryStore(SummaryBatchStore):
             if self._table_exists_sync("emotion_events"):
                 events = self._conn.execute(
                     """
-                    SELECT event_type, intensity, confidence, valence_hint,
+                    SELECT event_type, origin_kind, intensity, confidence, valence_hint,
                            occurred_at, created_at
                     FROM emotion_events
                     WHERE (json_valid(actor_ref) AND json_extract(actor_ref, '$.id') = ?)
@@ -9304,16 +9305,29 @@ class MemoryStore(SummaryBatchStore):
                 continue
             recency = 0.05 if days is None else max(0.05, min(1.0, 0.5 ** (days / 120.0)))
             try:
-                intensity = abs(float(event.get("intensity") or 0.0))
+                raw_intensity = abs(float(event.get("intensity") or 0.0))
             except (TypeError, ValueError):
-                intensity = 0.0
+                raw_intensity = 0.0
+            # emotion_events.intensity 契约范围是 0..100（部分旧/测试写入为 0..1），统一归一到 0..1。
+            norm_intensity = raw_intensity / 100.0 if raw_intensity > 1.0 else raw_intensity
+            norm_intensity = max(0.0, min(1.0, norm_intensity))
             try:
                 valence = float(event.get("valence_hint") or 0.0)
             except (TypeError, ValueError):
                 valence = 0.0
-            weight = recency * (0.4 + 0.6 * min(1.0, intensity))
+            weight = recency * (0.4 + 0.6 * norm_intensity)
             event_type = clean_text(event.get("event_type"), 48).lower()
-            if event_type in PERSON_WEIGHT_NEGATIVE_EVENTS or valence <= -0.2:
+            origin_kind = clean_text(event.get("origin_kind"), 48).lower()
+            # 被动记忆召回产生的伤痕/负向波动不代表当下冲突，不能反过来压低人物分量。
+            if origin_kind == "memory_recall" and (
+                event_type == "scar_touched"
+                or event_type in PERSON_WEIGHT_NEGATIVE_EVENTS
+                or valence <= -0.2
+            ):
+                continue
+            if event_type in PERSON_WEIGHT_NEGATIVE_EVENTS or (
+                valence <= -0.2 and event_type != "scar_touched"
+            ):
                 negative_events += weight
                 negative_count += 1
             elif event_type in PERSON_WEIGHT_POSITIVE_EVENTS or valence >= 0.2:

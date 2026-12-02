@@ -243,7 +243,7 @@ class ImportanceEvaluator:
         if memory_type in {"conversation_summary"}:
             relationship = max(relationship, 0.20)
 
-        sentiment = clean_text(metadata.get("sentiment"), 40)
+        sentiment = clean_text(metadata.get("sentiment"), 40).lower()
         if sentiment in {"positive", "negative"}:
             emotional = max(emotional, 0.46)
         for key, target in (
@@ -296,7 +296,16 @@ class ImportanceEvaluator:
         if intimacy >= 0.45 and vulnerability >= 0.35:
             persona_importance = max(persona_importance, min(0.95, (intimacy + vulnerability) / 2 + 0.10))
         phase = self._relationship_phase(compact, relationship, emotional, promise)
-        scar = self._scar_weight(compact, relationship, emotional, promise, open_loop, creative, phase)
+        scar = self._scar_weight(
+            compact,
+            relationship,
+            emotional,
+            promise,
+            open_loop,
+            creative,
+            phase,
+            sentiment=sentiment,
+        )
         emotional_debt = self._emotional_debt_weight(compact, emotional, relationship, open_loop, promise, phase)
         freshness = self._freshness_weight(occurred_at, emotional, relationship, open_loop, promise)
         decay_weights = dict(weights)
@@ -442,6 +451,9 @@ class ImportanceEvaluator:
         sensitivity = max(emotional, relationship * 0.82, open_loop * 0.9, promise * 0.88, 0.18)
         return sensitivity * self._exp_decay(days, 10.0)
 
+    # 纯粹的修复/安慰词本身代表关系缓和，不是伤痕或冲突信号。
+    _NON_SCAR_REPAIR_MARKERS = frozenset({"和好", "道歉", "安慰"})
+
     def _scar_weight(
         self,
         compact: str,
@@ -451,13 +463,43 @@ class ImportanceEvaluator:
         open_loop: float,
         creative: float,
         phase: str,
+        sentiment: str = "",
     ) -> float:
-        scar_markers = self._guard_markers("scar_markers")
-        marker_score = 0.22 if any(marker in compact for marker in scar_markers) else 0.0
-        if phase in {"conflict", "repair", "comfort"}:
+        sentiment_lower = clean_text(sentiment, 40).lower()
+        raw_scar_markers = [
+            marker
+            for marker in self._guard_markers("scar_markers")
+            if marker and marker not in self._NON_SCAR_REPAIR_MARKERS
+        ]
+        conflict_markers = [
+            marker for marker in self._guard_markers("phase_conflict") if marker
+        ]
+        pain_markers = tuple(dict.fromkeys((*raw_scar_markers, *conflict_markers)))
+        pain_hits = sum(1 for marker in pain_markers if marker in compact)
+
+        is_conflict_phase = phase == "conflict"
+        is_negative_sentiment = sentiment_lower == "negative"
+        is_positive_sentiment = sentiment_lower == "positive"
+
+        # 必须存在真实的冲突、受伤、边界痛点或负向情绪证据才计伤痕权；
+        # 正向亲密、承诺、待办、创作或单纯修复/安慰记忆不能因无符号 emotional/promise 被标成伤痕。
+        if pain_hits == 0 and not is_conflict_phase and not is_negative_sentiment:
+            if phase in {"repair", "comfort"} and not is_positive_sentiment:
+                return min(0.24, 0.10 + emotional * 0.14)
+            return 0.0
+
+        marker_score = min(0.42, 0.24 + (pain_hits - 1) * 0.08) if pain_hits > 0 else 0.0
+        if is_conflict_phase:
             marker_score += 0.18
-        blended = max(emotional * 0.58 + relationship * 0.30, promise * 0.45 + open_loop * 0.35, creative * 0.25)
-        return min(0.95, marker_score + blended)
+        if is_negative_sentiment:
+            marker_score += 0.14
+
+        blended = emotional * 0.38 + relationship * 0.18
+        score = min(0.95, marker_score + blended)
+        if is_positive_sentiment:
+            # 明确标注为正向情绪的记忆（例如已释怀/开心回看），不得越过伤痕高亮或触发阈值。
+            score = min(0.42, score * 0.55)
+        return max(0.0, score)
 
     def _emotional_debt_weight(
         self,
