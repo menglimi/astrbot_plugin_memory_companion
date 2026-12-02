@@ -1,0 +1,786 @@
+"""Optional Laya / JEV / Gemini Decision micro-gates for MemoryCompanion.
+
+Provides three fast, fail-open, zero-paid-LLM semantic micro-checks powered by
+AstrBot's fast Decision providers (``SystemOneDecisionProvider`` / Laya JEV and
+``gemini-decision-1`` via ``context.decision.ask``):
+  1. Write-time salience gating (``judge_write_salience``) for ``_p5_gate`` /
+     derived write screening & ``profile_quality`` integration.
+  2. Memory confirmation / correction / emotional reaction classification
+     (``classify_memory_reaction``) refining ``_classify_memory_reaction``.
+  3. Scar / trauma scene sensitivity gating (``judge_scar_scene_sensitivity``)
+     monotonically tightening ``_apply_scar_scene_gate`` when warranted.
+
+When ``write_gate_engine == "rules_only"``, when no fast decision provider is
+configured, or when only a paid ``OpenAIDecisionProvider`` is present, every
+gate returns in 0ms and falls back silently to existing deterministic logic.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import logging
+import math
+import time
+from typing import Any
+
+from .models import clean_text
+
+
+logger = logging.getLogger("astrbot")
+
+WRITE_GATE_ENGINES = frozenset({"auto_jev", "rules_only"})
+DEFAULT_WRITE_GATE_ENGINE = "auto_jev"
+
+MEMORY_REACTION_CHOICES: tuple[str, ...] = (
+    "none",
+    "corrected",
+    "denied",
+    "awkward",
+    "touched",
+    "comforted",
+    "nostalgic",
+    "accepted",
+)
+
+SCAR_SCENE_POLICY_CHOICES: tuple[str, ...] = (
+    "allow",
+    "tone_only",
+    "avoid_unless_asked",
+)
+
+_SCAR_POLICY_RANK: dict[str, int] = {
+    "": 0,
+    "allow": 0,
+    "direct": 0,
+    "soft_echo": 1,
+    "tone_only": 2,
+    "avoid_unless_asked": 3,
+}
+
+_FLOAT32_TOL = 1e-3
+DEFAULT_WRITE_GATE_TIMEOUT_SECONDS = 0.35
+
+
+def normalize_write_gate_engine(value: Any) -> str:
+    raw = clean_text(value, 32).lower()
+    if raw in WRITE_GATE_ENGINES:
+        return raw
+    return DEFAULT_WRITE_GATE_ENGINE
+
+
+@dataclass(slots=True)
+class WriteSalienceDecision:
+    allow: bool
+    score: float | None
+    engine: str
+    source: str  # "jev" | "rules_only" | "fallback"
+    reason: str
+    provider_id: str = ""
+    elapsed_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allow": self.allow,
+            "score": self.score,
+            "engine": self.engine,
+            "source": self.source,
+            "reason": self.reason,
+            "provider_id": self.provider_id,
+            "elapsed_ms": self.elapsed_ms,
+        }
+
+
+@dataclass(slots=True)
+class ReactionGateDecision:
+    reaction: str
+    confidence: float | None
+    engine: str
+    source: str  # "jev" | "rules_only" | "fallback"
+    reason: str
+    provider_id: str = ""
+    elapsed_ms: int = 0
+
+
+@dataclass(slots=True)
+class ScarGateDecision:
+    policy: str
+    tightened: bool
+    confidence: float | None
+    engine: str
+    source: str  # "jev" | "rules_only" | "fallback"
+    reason: str
+    provider_id: str = ""
+    elapsed_ms: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _CompatDecisionScoreQuestion:
+    instructions: str
+    min_value: float = 0.0
+    max_value: float = 1.0
+    criteria: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CompatDecisionChoiceQuestion:
+    instructions: str
+    choices: tuple[str, ...]
+    criteria: Mapping[str, str] | None = None
+
+
+def _build_score_question(
+    instructions: str,
+    *,
+    criteria: Mapping[str, str] | None = None,
+) -> Any:
+    try:
+        from astrbot.core.provider.entities import DecisionScoreQuestion
+
+        try:
+            return DecisionScoreQuestion(instructions=instructions, criteria=criteria)
+        except TypeError:
+            return DecisionScoreQuestion(instructions=instructions)
+    except Exception:
+        return _CompatDecisionScoreQuestion(instructions=instructions, criteria=criteria)
+
+
+def _build_choice_question(
+    instructions: str,
+    choices: Sequence[str],
+    *,
+    criteria: Mapping[str, str] | None = None,
+) -> Any:
+    choice_list = list(choices)
+    try:
+        from astrbot.core.provider.entities import DecisionChoiceQuestion
+
+        try:
+            return DecisionChoiceQuestion(
+                instructions=instructions,
+                choices=choice_list,
+                criteria=criteria,
+            )
+        except TypeError:
+            return DecisionChoiceQuestion(instructions=instructions, choices=choice_list)
+    except Exception:
+        return _CompatDecisionChoiceQuestion(
+            instructions=instructions,
+            choices=tuple(choice_list),
+            criteria=criteria,
+        )
+
+
+def _provider_identity_tokens(obj: Any) -> str:
+    if obj is None:
+        return ""
+    cls = type(obj)
+    parts = [f"{cls.__module__}.{cls.__qualname__}"]
+    meta_fn = getattr(obj, "meta", None)
+    if callable(meta_fn):
+        try:
+            meta = meta_fn()
+            parts.append(str(getattr(meta, "type", "") or ""))
+            parts.append(str(getattr(meta, "id", "") or ""))
+        except Exception:
+            pass
+    cfg = getattr(obj, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        for k in ("type", "provider", "id", "model"):
+            if cfg.get(k):
+                parts.append(str(cfg.get(k)))
+    for attr in ("provider_type", "model_name", "model", "id"):
+        val = getattr(obj, attr, None)
+        if val:
+            parts.append(str(val))
+    return " ".join(parts).lower()
+
+
+def _provider_id_label(obj: Any) -> str:
+    if obj is None:
+        return ""
+    meta_fn = getattr(obj, "meta", None)
+    if callable(meta_fn):
+        try:
+            pid = clean_text(getattr(meta_fn(), "id", ""), 120)
+            if pid:
+                return pid
+        except Exception:
+            pass
+    cfg = getattr(obj, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        pid = clean_text(cfg.get("id"), 120)
+        if pid:
+            return pid
+    for attr in ("id", "provider_id"):
+        pid = clean_text(getattr(obj, attr, ""), 120)
+        if pid:
+            return pid
+    return type(obj).__name__
+
+
+def _is_paid_openai_decision_provider(obj: Any) -> bool:
+    if obj is None:
+        return False
+    tokens = _provider_identity_tokens(obj)
+    return "openai_decision" in tokens or "openaidecision" in tokens
+
+
+def _is_fast_decision_provider(obj: Any) -> bool:
+    """Allow SystemOne / Laya JEV and Gemini Decision (gemini-decision-1) ONLY."""
+    if obj is None or _is_paid_openai_decision_provider(obj):
+        return False
+    if not callable(getattr(obj, "ask", None)):
+        return False
+    tokens = _provider_identity_tokens(obj)
+    return any(
+        marker in tokens
+        for marker in (
+            "system_one",
+            "systemone",
+            "laya",
+            "jev",
+            "gemini_decision",
+            "geminidecision",
+            "gemini-decision",
+        )
+    )
+
+
+def _coerce_float32_unit(value: Any) -> float | None:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if -_FLOAT32_TOL <= num <= 1.0 + _FLOAT32_TOL:
+        return max(0.0, min(1.0, num))
+    if 1.0 < num <= 100.0:
+        # Handle 0..100 score scales smoothly.
+        return max(0.0, min(1.0, num / 100.0))
+    return None
+
+
+def _unwrap_head_answer(raw: Any, head: str) -> Any:
+    if raw is None:
+        return None
+    answers = getattr(raw, "answers", None)
+    if isinstance(answers, Mapping) and head in answers:
+        return answers[head]
+    if isinstance(raw, Mapping):
+        if head in raw:
+            return raw[head]
+        sub = raw.get("answers")
+        if isinstance(sub, Mapping) and head in sub:
+            return sub[head]
+    return raw
+
+
+def _extract_score_value(raw: Any, head: str) -> float | None:
+    ans = _unwrap_head_answer(raw, head)
+    if ans is None:
+        return None
+    if isinstance(ans, Mapping):
+        for key in ("score", "value", "probability", "prob", "noul"):
+            if key in ans:
+                return _coerce_float32_unit(ans[key])
+        return None
+    for attr in ("score", "value", "probability", "prob"):
+        val = getattr(ans, attr, None)
+        if val is not None:
+            parsed = _coerce_float32_unit(val)
+            if parsed is not None:
+                return parsed
+    return _coerce_float32_unit(ans)
+
+
+def _extract_choice_value(
+    raw: Any,
+    head: str,
+    allowed: Sequence[str],
+) -> tuple[str, float] | None:
+    ans = _unwrap_head_answer(raw, head)
+    if ans is None:
+        return None
+    allowed_set = set(allowed)
+
+    # 1) Probability map across choices (with float32 sum tolerance).
+    probs_map: Mapping[str, Any] | None = None
+    if isinstance(ans, Mapping):
+        for key in ("probabilities", "probs", "scores", "distribution"):
+            if isinstance(ans.get(key), Mapping):
+                probs_map = ans[key]
+                break
+        if probs_map is None and any(k in allowed_set for k in ans):
+            probs_map = ans
+    else:
+        for attr in ("probabilities", "probs", "scores", "distribution"):
+            cand = getattr(ans, attr, None)
+            if isinstance(cand, Mapping):
+                probs_map = cand
+                break
+
+    if probs_map is not None:
+        best_label = ""
+        best_prob = -1.0
+        total_prob = 0.0
+        valid_count = 0
+        for label, raw_p in probs_map.items():
+            key = str(label or "").strip()
+            if key not in allowed_set:
+                continue
+            p = _coerce_float32_unit(raw_p)
+            if p is None:
+                continue
+            valid_count += 1
+            total_prob += p
+            if p > best_prob:
+                best_prob = p
+                best_label = key
+        if valid_count > 0 and best_label:
+            if total_prob > 1.0 + _FLOAT32_TOL:
+                best_prob = min(1.0, best_prob / total_prob)
+            return best_label, max(0.0, min(1.0, best_prob))
+
+    # 2) Direct selected label + optional confidence.
+    label_val = ""
+    conf_val = 1.0
+    if isinstance(ans, Mapping):
+        for key in ("choice", "label", "value", "selected", "answer"):
+            if key in ans and isinstance(ans[key], str):
+                label_val = ans[key].strip()
+                break
+        for ckey in ("confidence", "probability", "prob", "score"):
+            if ckey in ans:
+                parsed_c = _coerce_float32_unit(ans[ckey])
+                if parsed_c is not None:
+                    conf_val = parsed_c
+                    break
+    elif isinstance(ans, str):
+        label_val = ans.strip()
+    else:
+        for attr in ("choice", "label", "value", "selected", "answer"):
+            val = getattr(ans, attr, None)
+            if isinstance(val, str) and val.strip():
+                label_val = val.strip()
+                break
+        for attr in ("confidence", "probability", "prob", "score"):
+            val = getattr(ans, attr, None)
+            if val is not None:
+                parsed_c = _coerce_float32_unit(val)
+                if parsed_c is not None:
+                    conf_val = parsed_c
+                    break
+
+    if label_val in allowed_set:
+        return label_val, conf_val
+    return None
+
+
+class MemoryWriteGates:
+    """Fast optional Laya / JEV / Gemini Decision micro-gates with 0ms fallback."""
+
+    async def has_fast_decision_provider(self, context: Any) -> bool:
+        return (await self._resolve_target(context)) is not None
+
+    async def _resolve_target(self, context: Any) -> tuple[Any, str] | None:
+        if context is None:
+            return None
+
+        decision_service = getattr(context, "decision", None)
+        provider_manager = getattr(context, "provider_manager", None) or getattr(
+            decision_service, "provider_manager", None
+        )
+        if provider_manager is not None:
+            candidates: list[Any] = []
+            curr = getattr(provider_manager, "curr_decision_provider_inst", None)
+            if curr is not None:
+                candidates.append(curr)
+            insts = getattr(provider_manager, "decision_provider_insts", None)
+            if isinstance(insts, Sequence):
+                candidates.extend(insts)
+            if not candidates:
+                provider_type: Any = "decision"
+                try:
+                    from astrbot.core.provider.entities import ProviderType
+
+                    provider_type = ProviderType.DECISION
+                except Exception:
+                    provider_type = "decision"
+                get_async = getattr(provider_manager, "get_using_provider_async", None)
+                get_sync = getattr(provider_manager, "get_using_provider", None)
+                if callable(get_async):
+                    try:
+                        resolved = await get_async(provider_type)
+                        if resolved is not None:
+                            candidates.append(resolved)
+                    except Exception:
+                        pass
+                elif callable(get_sync):
+                    try:
+                        resolved = get_sync(provider_type)
+                        if resolved is not None:
+                            candidates.append(resolved)
+                    except Exception:
+                        pass
+            for provider in candidates:
+                if _is_fast_decision_provider(provider):
+                    return provider, _provider_id_label(provider)
+            # ProviderManager exists with no fast Decision provider:
+            # NEVER silently fall back to paid OpenAIDecisionProvider.
+            return None
+
+        # Direct context.decision.ask facade (e.g. lightweight host or test double).
+        if (
+            decision_service is not None
+            and not _is_paid_openai_decision_provider(decision_service)
+            and callable(getattr(decision_service, "ask", None))
+        ):
+            return decision_service, _provider_id_label(decision_service)
+
+        for getter_name in ("get_decision_provider", "get_using_decision_provider"):
+            getter = getattr(context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                provider = getter()
+                if asyncio.iscoroutine(provider):
+                    provider = await provider
+            except Exception:
+                continue
+            if _is_fast_decision_provider(provider):
+                return provider, _provider_id_label(provider)
+        return None
+
+    async def judge_write_salience(
+        self,
+        *,
+        context: Any,
+        engine: str,
+        content: str,
+        memory_type: str = "",
+        sink: str = "memory_write",
+        subject_id: str = "",
+        scope: str = "private",
+        timeout_seconds: float = DEFAULT_WRITE_GATE_TIMEOUT_SECONDS,
+        low_salience_threshold: float = 0.30,
+    ) -> WriteSalienceDecision:
+        """Score whether a candidate memory write carries genuine long-term salience."""
+        eff_engine = normalize_write_gate_engine(engine)
+        text = clean_text(content, 600)
+        if not text:
+            return WriteSalienceDecision(
+                allow=True,
+                score=None,
+                engine=eff_engine,
+                source="rules_only",
+                reason="empty_content_passthrough",
+            )
+        if eff_engine == "rules_only":
+            return WriteSalienceDecision(
+                allow=True,
+                score=None,
+                engine=eff_engine,
+                source="rules_only",
+                reason="rules_only_mode",
+            )
+        resolved = await self._resolve_target(context)
+        if resolved is None:
+            return WriteSalienceDecision(
+                allow=True,
+                score=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_provider_unavailable",
+            )
+        target, provider_id = resolved
+        started = time.monotonic()
+        question = _build_score_question(
+            "评估这条待写入记忆的长期留存显著性（0=纯水话/玩笑/临时噪音，1=重要事实/稳定偏好/明确承诺/关键关系事件）。",
+            criteria={
+                "high": "明确的个人偏好、身份/生活事实、重要约定、健康/边界、显著情感或关系里程碑",
+                "low": "无意义寒暄、纯粹玩梗反讽、临时一次性随口吐槽、缺少真实信息量的噪音",
+            },
+        )
+        state = {
+            "sink": clean_text(sink, 60),
+            "scope": clean_text(scope, 24),
+            "memory_type": clean_text(memory_type, 48),
+            "subject_id": clean_text(subject_id, 80),
+            "content": text,
+        }
+        try:
+            raw = await asyncio.wait_for(
+                target.ask({"write_salience": question}, state),
+                timeout=max(0.05, float(timeout_seconds)),
+            )
+            score = _extract_score_value(raw, "write_salience")
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] 写入显著性快速决策回退本地逻辑: %s", exc)
+            return WriteSalienceDecision(
+                allow=True,
+                score=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_call_failed",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        if score is None:
+            return WriteSalienceDecision(
+                allow=True,
+                score=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_score_unparseable",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        allow = score >= float(low_salience_threshold)
+        return WriteSalienceDecision(
+            allow=allow,
+            score=round(score, 4),
+            engine=eff_engine,
+            source="jev",
+            reason="salience_passed" if allow else "low_write_salience",
+            provider_id=provider_id,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+
+    async def classify_memory_reaction(
+        self,
+        *,
+        context: Any,
+        engine: str,
+        text: str,
+        local_reaction: str = "",
+        recalled_snippets: Sequence[str] = (),
+        timeout_seconds: float = DEFAULT_WRITE_GATE_TIMEOUT_SECONDS,
+        min_confidence: float = 0.62,
+    ) -> ReactionGateDecision:
+        """Refine user memory confirmation/correction/emotion reaction via fast Decision."""
+        eff_engine = normalize_write_gate_engine(engine)
+        cleaned_text = clean_text(text, 600)
+        if not cleaned_text or eff_engine == "rules_only":
+            return ReactionGateDecision(
+                reaction=local_reaction,
+                confidence=None,
+                engine=eff_engine,
+                source="rules_only",
+                reason="rules_only_mode" if eff_engine == "rules_only" else "empty_text",
+            )
+        resolved = await self._resolve_target(context)
+        if resolved is None:
+            return ReactionGateDecision(
+                reaction=local_reaction,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_provider_unavailable",
+            )
+        target, provider_id = resolved
+        started = time.monotonic()
+        question = _build_choice_question(
+            "判断用户这句话对上一轮 Bot 提及的历史记忆的态度反馈类别；若并非回应旧记忆或只是无关闲聊则选 none。",
+            MEMORY_REACTION_CHOICES,
+            criteria={
+                "corrected": "明确纠正 Bot 记错的细节或事实",
+                "denied": "明确否认该事发生过或自己说过",
+                "awkward": "表示尴尬、不想提或要求别翻旧账",
+                "touched": "因对方还记得而感动、惊喜或温暖（含「不是吧你居然还记得」这类反问惊喜）",
+                "comforted": "感到被安慰、安心或被理解",
+                "nostalgic": "表达怀念旧时光",
+                "accepted": "简短确认/认同 Bot 记得没错",
+                "none": "与旧记忆无关、普通新话题或无法确定",
+            },
+        )
+        state = {
+            "user_message": cleaned_text,
+            "local_hint": clean_text(local_reaction, 32),
+            "recalled_memories": [clean_text(s, 180) for s in recalled_snippets[:3] if clean_text(s, 180)],
+        }
+        try:
+            raw = await asyncio.wait_for(
+                target.ask({"memory_reaction": question}, state),
+                timeout=max(0.05, float(timeout_seconds)),
+            )
+            picked = _extract_choice_value(raw, "memory_reaction", MEMORY_REACTION_CHOICES)
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] 记忆反应分类快速决策回退本地逻辑: %s", exc)
+            return ReactionGateDecision(
+                reaction=local_reaction,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_call_failed",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        if picked is None:
+            return ReactionGateDecision(
+                reaction=local_reaction,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_choice_unparseable",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        label, conf = picked
+        if conf < float(min_confidence):
+            return ReactionGateDecision(
+                reaction=local_reaction,
+                confidence=round(conf, 4),
+                engine=eff_engine,
+                source="fallback",
+                reason="below_confidence_threshold",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        resolved_reaction = "" if label == "none" else label
+        return ReactionGateDecision(
+            reaction=resolved_reaction,
+            confidence=round(conf, 4),
+            engine=eff_engine,
+            source="jev",
+            reason=f"jev_classified:{label}",
+            provider_id=provider_id,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+
+    async def judge_scar_scene_sensitivity(
+        self,
+        *,
+        context: Any,
+        engine: str,
+        memory_content: str,
+        user_message: str,
+        scar_weight: float,
+        time_of_day: str = "",
+        bot_energy: float = 0.0,
+        current_policy: str = "",
+        timeout_seconds: float = DEFAULT_WRITE_GATE_TIMEOUT_SECONDS,
+        min_confidence: float = 0.60,
+    ) -> ScarGateDecision:
+        """Monotonically evaluate scar/trauma mention sensitivity for the current scene."""
+        eff_engine = normalize_write_gate_engine(engine)
+        cur_policy = clean_text(current_policy, 40).lower()
+        if cur_policy == "avoid_unless_asked" or eff_engine == "rules_only":
+            return ScarGateDecision(
+                policy=cur_policy,
+                tightened=False,
+                confidence=None,
+                engine=eff_engine,
+                source="rules_only",
+                reason="already_strictest" if cur_policy == "avoid_unless_asked" else "rules_only_mode",
+            )
+        resolved = await self._resolve_target(context)
+        if resolved is None:
+            return ScarGateDecision(
+                policy=cur_policy,
+                tightened=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_provider_unavailable",
+            )
+        target, provider_id = resolved
+        started = time.monotonic()
+        question = _build_choice_question(
+            "判断在当前对话场景下提及这段敏感/伤痕记忆是否妥当，选择最稳妥的提及策略。",
+            SCAR_SCENE_POLICY_CHOICES,
+            criteria={
+                "allow": "用户正在主动讨论该话题或当下氛围平和，可按既有策略自然回应",
+                "tone_only": "当前时机或情绪较脆弱，仅可保留温柔同理语气，不要主动复述伤痛细节",
+                "avoid_unless_asked": "当前为轻松话题、低能量或创伤高度敏感，除非用户明确追问否则避免提及",
+            },
+        )
+        state = {
+            "user_message": clean_text(user_message, 400),
+            "scar_memory": clean_text(memory_content, 400),
+            "scar_weight": round(float(scar_weight or 0.0), 3),
+            "time_of_day": clean_text(time_of_day, 32),
+            "bot_energy": round(float(bot_energy or 0.0), 1),
+            "current_policy": cur_policy or "soft_echo",
+        }
+        try:
+            raw = await asyncio.wait_for(
+                target.ask({"scar_scene_policy": question}, state),
+                timeout=max(0.05, float(timeout_seconds)),
+            )
+            picked = _extract_choice_value(raw, "scar_scene_policy", SCAR_SCENE_POLICY_CHOICES)
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] 伤痕场景门控快速决策回退本地逻辑: %s", exc)
+            return ScarGateDecision(
+                policy=cur_policy,
+                tightened=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_call_failed",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        if picked is None:
+            return ScarGateDecision(
+                policy=cur_policy,
+                tightened=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_choice_unparseable",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        chosen, conf = picked
+        if conf < float(min_confidence):
+            return ScarGateDecision(
+                policy=cur_policy,
+                tightened=False,
+                confidence=round(conf, 4),
+                engine=eff_engine,
+                source="fallback",
+                reason="below_confidence_threshold",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        # Monotonic tightening only: never weaken an existing stricter mention_policy.
+        cur_rank = _SCAR_POLICY_RANK.get(cur_policy, 0)
+        chosen_rank = _SCAR_POLICY_RANK.get(chosen, 0)
+        if chosen in {"tone_only", "avoid_unless_asked"} and chosen_rank > cur_rank:
+            return ScarGateDecision(
+                policy=chosen,
+                tightened=True,
+                confidence=round(conf, 4),
+                engine=eff_engine,
+                source="jev",
+                reason=f"jev_tightened:{chosen}",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        return ScarGateDecision(
+            policy=cur_policy,
+            tightened=False,
+            confidence=round(conf, 4),
+            engine=eff_engine,
+            source="jev",
+            reason=f"jev_kept:{chosen}",
+            provider_id=provider_id,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+
+
+__all__ = [
+    "DEFAULT_WRITE_GATE_ENGINE",
+    "DEFAULT_WRITE_GATE_TIMEOUT_SECONDS",
+    "MEMORY_REACTION_CHOICES",
+    "MemoryWriteGates",
+    "ReactionGateDecision",
+    "SCAR_SCENE_POLICY_CHOICES",
+    "WRITE_GATE_ENGINES",
+    "ScarGateDecision",
+    "WriteSalienceDecision",
+    "normalize_write_gate_engine",
+]
