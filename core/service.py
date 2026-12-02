@@ -73,7 +73,7 @@ from .config import ConfigView
 from .context_orchestrator import RetrievalIntent, RetrievalIntentBuilder
 from .continuity import build_context_snapshot
 from .memory_revision import current_memory, memory_ref
-from .memory_lifecycle import is_open_loop_candidate, open_loop_expired
+from .memory_lifecycle import is_open_loop_candidate, is_open_loop_resolved, open_loop_expired
 from .emotion_event_contract import normalize_emotion_event
 from .emotion_targeting import memory_emotion_refs
 from .forward_extractor import (
@@ -4963,21 +4963,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def bridge_search_open_loops(self, *, session_id: str = "", limit: int = 3) -> list[dict[str, Any]]:
         """Search for unresolved open-loop / promise memories for proactive companionship."""
         ctx = SessionContext(session_id=session_id or "", scope="private")
-        try:
-            results = await self.search(
-                "约定 承诺 下次 继续 没完成 待续 还没 回头",
-                ctx,
-                top_k=max(limit * 3, 6),
-            )
-        except Exception:
-            return []
-        open_loops: list[dict[str, Any]] = []
         now = time.time()
         recently_injected = await self._recently_injected_memory_ids(
             session_id=session_id, scope="private",
         )
-        for item in results:
-            memory = item.memory
+        open_loops: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        def _append_candidate(memory: MemoryRecord) -> bool:
+            if memory.id in seen_ids or memory.id in recently_injected:
+                return False
+            if clean_text(memory.sensitivity, 24).lower() == "restricted":
+                return False
             metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
             try:
                 open_loop_w = float(metadata.get("open_loop_weight") or 0.0)
@@ -4986,11 +4983,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 open_loop_w = promise_w = emotional_debt_w = 0.0
             if max(open_loop_w, promise_w, emotional_debt_w) < 0.30 and not is_open_loop_candidate(memory):
-                continue
-            if metadata.get("resolved_at"):
-                continue
-            if open_loop_expired(memory) or memory.id in recently_injected:
-                continue
+                return False
+            if is_open_loop_resolved(memory) or open_loop_expired(memory):
+                return False
             occurred = clean_text(memory.occurred_at or memory.created_at, 40)
             age_days = None
             if occurred:
@@ -5000,7 +4995,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 except Exception:
                     pass
             if age_days is not None and age_days < 0.5:
-                continue
+                return False
+            seen_ids.add(memory.id)
             open_loops.append({
                 "memory_id": memory.id,
                 "content": clean_text(memory.content, 300),
@@ -5010,7 +5006,39 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "open_loop_weight": round(open_loop_w, 3),
                 "promise_weight": round(promise_w, 3),
                 "memory_reason": clean_text(metadata.get("memory_reason"), 200),
+                "open_loops": list(metadata.get("open_loops") or []) if isinstance(metadata.get("open_loops"), list) else [],
             })
+            return True
+
+        if session_id:
+            try:
+                structured_rows = await self.store.list_active_open_loops(
+                    session_id=session_id,
+                    scope="private",
+                    limit=max(limit * 2, 6),
+                )
+            except Exception:
+                structured_rows = []
+            for item in structured_rows:
+                mid = clean_text(item.get("memory_id"), 120)
+                if not mid or mid in seen_ids:
+                    continue
+                memory = await self.store.get_memory(mid)
+                if memory is not None:
+                    _append_candidate(memory)
+                    if len(open_loops) >= limit:
+                        return open_loops
+
+        try:
+            results = await self.search(
+                "约定 承诺 下次 没完成 待续 还没 回头 提醒",
+                ctx,
+                top_k=max(limit * 3, 6),
+            )
+        except Exception:
+            return open_loops
+        for item in results:
+            _append_candidate(item.memory)
             if len(open_loops) >= limit:
                 break
         return open_loops
@@ -8544,6 +8572,50 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             best_valid_payload: dict[str, Any] | None = None
             best_valid_attempt: dict[str, Any] = {}
             lease_token = secrets.token_urlsafe(24)
+            owner_bot_id = self._bot_subject_id(ctx)
+            active_open_loops: list[dict[str, Any]] = []
+            if ctx.scope == "private":
+                try:
+                    active_open_loops = await self.store.list_active_open_loops(
+                        session_id=ctx.session_id,
+                        owner_bot_id=owner_bot_id,
+                        scope=ctx.scope,
+                        limit=8,
+                    )
+                except Exception:
+                    active_open_loops = []
+            speaker_ids = list(
+                dict.fromkeys(
+                    [
+                        *[
+                            clean_text(row.get("subject_id"), 120)
+                            for row in rows
+                            if clean_text(row.get("event_type"), 40).lower() == "user_message"
+                            and clean_text(row.get("subject_id"), 120)
+                            and clean_text(row.get("subject_id"), 120).lower() != "self"
+                        ],
+                        *(
+                            [clean_text(ctx.user_id, 120)]
+                            if ctx.scope == "private" and clean_text(ctx.user_id, 120)
+                            else []
+                        ),
+                    ]
+                )
+            )
+            active_assertions: list[dict[str, Any]] = []
+            if speaker_ids and self.config.bool("memory_assertions.enabled", True):
+                try:
+                    active_assertions = await self.store.list_active_assertions_for_summary(
+                        platform=ctx.platform,
+                        scope=ctx.scope,
+                        group_id=ctx.group_id,
+                        visibility="group_public" if ctx.scope == "group" else "private_pair",
+                        owner_bot_id=owner_bot_id,
+                        subject_ids=speaker_ids,
+                        limit=15,
+                    )
+                except Exception:
+                    active_assertions = []
             try:
                 while attempt_index < len(summary_attempts) and round_calls < max_calls:
                     attempt = summary_attempts[attempt_index]
@@ -8576,6 +8648,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             usage_recorder=self._record_token_usage,
                             usage_task="memory_summary_repair" if repair else "memory_summary",
                             repair_feedback=feedback, previous_response=previous_response,
+                            active_open_loops=active_open_loops,
+                            active_assertions=active_assertions,
                         )
                         errors = self.summarizer.validation_errors(payload or {})
                         content = self.summarizer.compose_memory_content(payload or {})
@@ -8910,7 +8984,54 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 lease_token=lease_token if not force else "",
             )
             self._schedule_memory_embedding(memory_id, record)
-            await self._persist_assertions(ctx, payload or {}, memory_id, rows)
+            if (
+                ctx.scope == "private"
+                and evidence_gate_passed
+                and active_open_loops
+                and isinstance((payload or {}).get("resolved_open_loop_ids"), list)
+                and (payload or {}).get("resolved_open_loop_ids")
+            ):
+                allowed_loop_ids = {
+                    clean_text(item.get("memory_id"), 120)
+                    for item in active_open_loops
+                    if isinstance(item, dict) and clean_text(item.get("memory_id"), 120)
+                }
+                valid_row_ids = {
+                    clean_text(row.get("id"), 160)
+                    for row in rows
+                    if clean_text(row.get("id"), 160)
+                }
+                checked_resolutions = [
+                    item
+                    for item in (payload or {}).get("resolved_open_loop_ids") or []
+                    if isinstance(item, dict)
+                    and clean_text(item.get("memory_id"), 120) in allowed_loop_ids
+                    and isinstance(item.get("refs"), list)
+                    and item["refs"]
+                    and all(clean_text(ref, 160) in valid_row_ids for ref in item["refs"])
+                ]
+                if checked_resolutions:
+                    try:
+                        await self.store.resolve_open_loops(
+                            checked_resolutions,
+                            session_id=ctx.session_id,
+                            owner_bot_id=owner_bot_id,
+                            batch_id=batch_id,
+                            summary_memory_id=memory_id,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[MemoryCompanion] 自动闭合未完成事项失败，已跳过: session=%s error=%s",
+                            ctx.session_id,
+                            self._describe_exception(exc),
+                        )
+            await self._persist_assertions(
+                ctx,
+                payload or {},
+                memory_id,
+                rows,
+                active_assertions=active_assertions,
+            )
             await self._record_verified_group_bot_self_facts(ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(ctx, record, payload or {}, memory_id)
@@ -8962,6 +9083,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             llm_sens = clean_text(payload.get("sensitivity"), 24).lower()
             if llm_sens in {"internal", "private", "restricted"}:
                 extra["llm_sensitivity"] = llm_sens
+            if payload.get("_open_loops_structured") is True:
+                extra["open_loops_structured"] = True
+                extra["open_loops"] = list(payload.get("open_loops") or [])
+            elif isinstance(payload.get("open_loops"), list) and payload.get("open_loops"):
+                extra["open_loops"] = list(payload.get("open_loops") or [])
         participant_ids: list[str] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -9093,6 +9219,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         payload: dict[str, Any],
         summary_memory_id: str,
         rows: list[dict[str, Any]],
+        *,
+        active_assertions: list[dict[str, Any]] | None = None,
     ) -> list[str]:
         """Store what this window says is true about the person, merged by slot.
 
@@ -9116,6 +9244,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             for row in rows
             if clean_text(row.get("id"), 160)
         }
+        allowed_active_by_subject: dict[str, set[str]] = {}
+        for active_item in active_assertions or []:
+            if not isinstance(active_item, dict):
+                continue
+            aid = clean_text(active_item.get("memory_id") or active_item.get("id"), 120)
+            asub = clean_text(active_item.get("subject_id"), 120)
+            if aid and asub:
+                allowed_active_by_subject.setdefault(asub, set()).add(aid)
         stored: list[str] = []
         promoted = 0
         portrait_batches: dict[str, tuple[SessionContext, list[dict[str, Any]]]] = {}
@@ -9154,6 +9290,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     assertion, evidence, has_forward=has_forward
                 )
             )
+            allowed_subject_ids = allowed_active_by_subject.get(
+                clean_text(subject_ctx.user_id, 120), set()
+            )
+            if promotable and allowed_subject_ids:
+                explicit_supersedes = [
+                    sid
+                    for sid in (assertion.get("supersedes_ids") or [])
+                    if sid in allowed_subject_ids
+                ][:4]
+                raw_merge_id = clean_text(assertion.get("merges_with_id"), 120)
+                explicit_merge_id = raw_merge_id if raw_merge_id in allowed_subject_ids else ""
+            else:
+                explicit_supersedes = []
+                explicit_merge_id = ""
             cited_occurred_at = ""
             for row in reversed(cited):
                 cited_occurred_at = clean_text(row.get("occurred_at") or row.get("created_at"), 80)
@@ -9168,6 +9318,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 short_term_visible=short_term_visible,
                 occurred_at=cited_occurred_at,
                 summary_sensitivity=clean_text(payload.get("sensitivity"), 24),
+                explicit_supersedes_ids=explicit_supersedes,
+                explicit_merges_with_id=explicit_merge_id,
             )
             try:
                 result = await self.store.upsert_assertion(record)
@@ -9271,6 +9423,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         short_term_visible: bool = False,
         occurred_at: str = "",
         summary_sensitivity: str = "",
+        explicit_supersedes_ids: list[str] | None = None,
+        explicit_merges_with_id: str = "",
     ) -> MemoryRecord:
         """Build one assertion row, scoped exactly like the conversation it came from.
 
@@ -9327,19 +9481,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         extra_meta: dict[str, Any] = {
             "portrait_sensitivity": portrait_sensitivity,
         }
+        if qualifier:
+            extra_meta["assertion_qualifier"] = qualifier
         if assertion.get("epistemic_stance"):
             extra_meta["epistemic_stance"] = assertion["epistemic_stance"]
         if assertion.get("about_who"):
             extra_meta["about_who"] = assertion["about_who"]
         if llm_cross_scene is not None:
             extra_meta["llm_cross_scene_safe"] = llm_cross_scene
+        if promotable and explicit_supersedes_ids:
+            extra_meta["assertion_supersedes_ids"] = list(explicit_supersedes_ids)[:4]
+        if promotable and explicit_merges_with_id:
+            extra_meta["assertion_merges_with_id"] = clean_text(explicit_merges_with_id, 120)
         if short_term_auto:
             extra_meta["situational_ttl_days"] = SITUATIONAL_ASSERTION_TTL_DAYS
         return MemoryRecord(
             id=self.stable_id(
                 "assertion", self._bot_subject_id(ctx), ctx.platform, ctx.scope,
-                ctx.session_id, ctx.user_id, dimension, assertion["polarity"], value,
-                summary_memory_id,
+                ctx.session_id, ctx.user_id, dimension, assertion["polarity"],
+                *([qualifier] if qualifier else []), value, summary_memory_id,
             ),
             memory_type=ASSERTION_MEMORY_TYPE,
             subject=EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="assertion_subject"),
@@ -17332,9 +17492,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     continue
                 metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
                 if slot == "open_loop" and (
-                    metadata.get("resolved_at")
-                    or clean_text(metadata.get("open_loop_status") or metadata.get("status"), 40).lower()
-                    in {"resolved", "closed", "completed"}
+                    is_open_loop_resolved(memory)
                     or open_loop_expired(memory)
                 ):
                     continue
@@ -17395,7 +17553,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         explicit_memory = self._message_is_contextual_memory_request(text) or self._message_requests_temporal_aggregate(text)
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
         if slot == "open_loop":
-            if metadata.get("resolved_at") or open_loop_expired(memory):
+            if is_open_loop_resolved(memory) or open_loop_expired(memory):
                 return "tone", "open_loop_closed_or_expired"
             if recently_injected and not (explicit_memory or open_loop_followup):
                 return "tone", "open_loop_recently_surfaced"
