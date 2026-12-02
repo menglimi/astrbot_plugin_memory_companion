@@ -20206,3 +20206,257 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     if cleaned_id:
                         self._schedule_memory_embedding(cleaned_id, None)
         return result
+
+    def _session_context_for_memory_record(self, record: MemoryRecord) -> SessionContext:
+        """Reconstruct a faithful SessionContext from a persisted memory's preserved identity."""
+        meta = record.metadata if isinstance(record.metadata, dict) else {}
+        scope = clean_text(record.scope, 40).lower() or "private"
+        user_id = ""
+        user_name = ""
+        group_id = clean_text(record.group_id, 120)
+        group_name = ""
+        if record.subject.kind == "user":
+            user_id = clean_text(record.subject.id, 120)
+            user_name = clean_text(record.subject.name, 80)
+        elif record.object.kind == "user":
+            user_id = clean_text(record.object.id, 120)
+            user_name = clean_text(record.object.name, 80)
+        if not user_id:
+            user_id = clean_text(meta.get("user_id") or meta.get("participant_user_id"), 120)
+        if not user_name:
+            user_name = clean_text(meta.get("user_name") or meta.get("sender_name"), 80)
+        if record.object.kind == "group":
+            group_id = group_id or clean_text(record.object.id, 120)
+            group_name = clean_text(record.object.name, 80)
+        if not group_name:
+            group_name = clean_text(meta.get("group_name") or meta.get("source_group_name"), 80)
+        bot_id = clean_text(record.owner_bot_id or meta.get("owner_bot_id") or meta.get("bot_id"), 120)
+        persona_id = clean_text(meta.get("persona_id"), 96)
+        return SessionContext(
+            session_id=clean_text(record.session_id, 200),
+            scope=scope,
+            platform=clean_text(record.platform, 80),
+            user_id=user_id,
+            user_name=user_name,
+            group_id=group_id,
+            group_name=group_name,
+            bot_id=bot_id,
+            persona_id=persona_id,
+            subject_person_id=clean_text(record.subject_person_id, 120),
+            identity_assurance=clean_text(record.identity_assurance, 40),
+        )
+
+    async def resummarize_memory_from_timeline(
+        self,
+        memory_id: str,
+        *,
+        action: str = "preview",
+    ) -> dict[str, Any]:
+        """Preview, apply, or revert one-click re-summarization from preserved verbatim timeline rows."""
+        mid = clean_text(memory_id, 120)
+        mode = clean_text(action, 24).lower() or "preview"
+        if not mid:
+            raise ValueError("缺少记忆 ID")
+        if mode not in {"preview", "apply", "revert"}:
+            raise ValueError("action 必须为 preview（预览）、apply（重新总结）或 revert（撤销回滚）")
+
+        if mode == "revert":
+            reverted = await self.store.revert_memory_resummarize(mid)
+            inv_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+            if callable(inv_prefix):
+                inv_prefix()
+            inj_cache = getattr(self, "_injection_cache", None)
+            if isinstance(inj_cache, dict):
+                inj_cache.clear()
+            restored_record = reverted.get("memory_record")
+            self._schedule_memory_embedding(mid, restored_record if isinstance(restored_record, MemoryRecord) else None)
+            source_info = await self.store.resolve_memory_source_timeline_rows(mid)
+            reverted["source_event_count"] = int(source_info.get("source_event_count") or 0)
+            reverted["resummarize_eligible"] = bool(source_info.get("resummarize_eligible"))
+            return reverted
+
+        source_info = await self.store.resolve_memory_source_timeline_rows(mid)
+        if not source_info.get("found") or not isinstance(source_info.get("memory"), MemoryRecord):
+            raise LookupError("memory not found")
+        record: MemoryRecord = source_info["memory"]
+        if clean_text(record.source_plugin, 120) == "bot_personal_bridge":
+            raise ValueError("伴侣个人档案桥接记忆不支持基于对话原文重新总结")
+        if not clean_text(record.session_id, 200):
+            raise ValueError("该记忆缺少会话归属（session_id），为保证隔离安全无法重新总结")
+        if not source_info.get("resummarize_eligible"):
+            raise ValueError("该记忆关联的保留原文不足 2 条，无法基于原文重新总结")
+
+        raw_rows = list(source_info.get("rows") or [])
+        prompt_rows = self.summarizer.rows_for_prompt(raw_rows)
+        if len(prompt_rows) < 2:
+            raise ValueError("过滤无效消息后可用原文不足 2 条，无法重新总结")
+
+        ctx = self._session_context_for_memory_record(record)
+        summary_attempts = await self._summary_provider_attempts(ctx)
+        if not summary_attempts:
+            raise RuntimeError("当前未配置可用的总结模型 Provider，请先在设置中配置总结模型")
+
+        payload: dict[str, Any] | None = None
+        used_attempt: dict[str, Any] = {}
+        last_error = ""
+        for attempt in summary_attempts:
+            feedback = ""
+            previous_response = ""
+            for round_idx in range(2):
+                try:
+                    candidate = await self.summarizer.summarize_with_provider(
+                        attempt["provider"],
+                        rows=prompt_rows,
+                        session_label=ctx.label,
+                        provider_id=attempt.get("provider_id") or attempt.get("source") or "",
+                        usage_recorder=self._record_token_usage,
+                        usage_task="memory_resummarize_repair" if round_idx > 0 else "memory_resummarize",
+                        repair_feedback=feedback,
+                        previous_response=previous_response,
+                    )
+                    errors = self.summarizer.validation_errors(candidate or {})
+                    is_no_memory = isinstance(candidate, dict) and candidate.get("outcome") == "no_memory"
+                    composed = self.summarizer.compose_memory_content(candidate or {})
+                    if candidate and not errors and (is_no_memory or composed):
+                        payload = candidate
+                        used_attempt = attempt
+                        break
+                    reason = "; ".join(errors) if errors else "empty summary body"
+                    last_error = reason
+                    feedback = reason
+                    previous_response = json_dumps(candidate or {})
+                except SummaryFormatError as exc:
+                    last_error = self._describe_exception(exc)
+                    feedback = last_error
+                    previous_response = exc.response
+                except Exception as exc:
+                    last_error = self._describe_exception(exc)
+                    break
+            if payload is not None:
+                break
+
+        if not payload:
+            raise RuntimeError(f"重新总结调用失败：{last_error or '总结模型未返回有效结果'}")
+        if payload.get("outcome") == "no_memory" or self.summarizer.summary_quality(payload) == "no_memory":
+            raise RuntimeError("总结模型判定这批原文无长期记忆价值，已保留原记忆内容不变")
+        final_errors = self.summarizer.validation_errors(payload)
+        if final_errors:
+            raise RuntimeError(f"重新总结证据校验未通过，已保留原记忆内容不变：{'; '.join(final_errors)}")
+
+        new_content = self.summarizer.compose_memory_content(payload)
+        if not new_content:
+            raise RuntimeError("重新总结返回内容为空，已保留原记忆内容不变")
+
+        evidence_limit = max(1, self.config.int("memory_summary.evidence_events", 12))
+        new_evidence = "\n".join(
+            clean_text(row.get("content"), 220)
+            for row in prompt_rows[:evidence_limit]
+            if clean_text(row.get("content"), 220)
+        )
+        summary_quality = self.summarizer.summary_quality(payload)
+        provider_id = clean_text(used_attempt.get("provider_id"), 120)
+        provider_source = clean_text(used_attempt.get("source"), 40)
+        source_event_ids = [
+            clean_text(row.get("id"), 160)
+            for row in prompt_rows
+            if clean_text(row.get("id"), 160)
+        ]
+
+        old_meta = record.metadata if isinstance(record.metadata, dict) else {}
+        before_view = {
+            "content": clean_text(record.content, 4000),
+            "canonical_summary": clean_text(old_meta.get("canonical_summary"), 2000),
+            "key_facts": list(old_meta.get("key_facts") or []) if isinstance(old_meta.get("key_facts"), list) else [],
+            "topics": list(old_meta.get("topics") or []) if isinstance(old_meta.get("topics"), list) else [],
+            "summary_provider_id": clean_text(old_meta.get("summary_provider_id"), 120),
+        }
+        new_canonical = clean_text(payload.get("canonical_summary"), 2000)
+        new_persona = clean_text(payload.get("persona_summary") or payload.get("summary"), 2000)
+        new_topics = list(payload.get("topics") or []) if isinstance(payload.get("topics"), list) else []
+        new_key_facts = list(payload.get("key_facts") or []) if isinstance(payload.get("key_facts"), list) else []
+        new_key_facts_refs = (
+            list(payload.get("key_facts_with_refs") or [])
+            if isinstance(payload.get("key_facts_with_refs"), list)
+            else []
+        )
+        new_participants = (
+            list(payload.get("participants") or [])
+            if isinstance(payload.get("participants"), list)
+            else []
+        )
+        after_view = {
+            "content": new_content,
+            "canonical_summary": new_canonical,
+            "persona_summary": new_persona,
+            "key_facts": new_key_facts,
+            "topics": new_topics,
+            "participants": new_participants,
+            "sentiment": clean_text(payload.get("sentiment"), 20),
+            "summary_quality": summary_quality,
+            "summary_provider_id": provider_id,
+            "style_warnings": self.summarizer.style_warnings(payload),
+        }
+
+        if mode == "preview":
+            return {
+                "ok": True,
+                "action": "preview",
+                "memory_id": mid,
+                "source_event_count": len(prompt_rows),
+                "source_event_ids": source_event_ids,
+                "provider_id": provider_id,
+                "provider_source": provider_source,
+                "before": before_view,
+                "after": after_view,
+                "resummarize_eligible": True,
+                "can_revert_resummarize": bool(source_info.get("can_revert_resummarize")),
+                "history_count": int(source_info.get("resummarize_history_count") or 0),
+            }
+
+        metadata_updates: dict[str, Any] = {
+            "canonical_summary": new_canonical,
+            "persona_summary": new_persona,
+            "summary": clean_text(payload.get("summary"), 2000),
+            "topics": new_topics,
+            "key_facts": new_key_facts,
+            "key_facts_with_refs": new_key_facts_refs,
+            "associations": list(payload.get("associations") or []) if isinstance(payload.get("associations"), list) else [],
+            "routine_check_notes": list(payload.get("routine_check_notes") or []) if isinstance(payload.get("routine_check_notes"), list) else [],
+            "participants": new_participants,
+            "sentiment": clean_text(payload.get("sentiment"), 20),
+            "summary_refs": list(payload.get("summary_refs") or []) if isinstance(payload.get("summary_refs"), list) else [],
+            "summary_quality": summary_quality,
+            "evidence_gate_passed": summary_quality == "normal",
+            "quality_warnings": list(payload.get("_quality_warnings") or []),
+            "style_warnings": self.summarizer.style_warnings(payload),
+        }
+        applied = await self.store.apply_memory_resummarize(
+            mid,
+            content=new_content,
+            evidence=new_evidence,
+            metadata_updates=metadata_updates,
+            topics=new_topics,
+            provider_id=provider_id,
+            provider_source=provider_source,
+            source_event_ids=source_event_ids,
+        )
+        inv_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(inv_prefix):
+            inv_prefix()
+        inj_cache = getattr(self, "_injection_cache", None)
+        if isinstance(inj_cache, dict):
+            inj_cache.clear()
+        updated_record = applied.get("memory_record")
+        self._schedule_memory_embedding(mid, updated_record if isinstance(updated_record, MemoryRecord) else None)
+        applied.update(
+            {
+                "source_event_count": len(prompt_rows),
+                "source_event_ids": source_event_ids,
+                "provider_id": provider_id,
+                "provider_source": provider_source,
+                "before": before_view,
+                "after": after_view,
+                "resummarize_eligible": True,
+            }
+        )
+        return applied

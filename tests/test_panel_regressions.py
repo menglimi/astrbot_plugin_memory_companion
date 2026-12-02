@@ -69,7 +69,7 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn("go(\"botlife\", { date: button.dataset.date })", self.script)
 
     def test_memory_management_uses_one_update_request(self) -> None:
-        start = self.script.index("function bindMemoryActions(memoryId)")
+        start = self.script.index("function bindMemoryActions(memoryId")
         end = self.script.index("async function openMemory(memoryId)", start)
         block = self.script[start:end]
 
