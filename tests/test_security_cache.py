@@ -242,12 +242,40 @@ class SecurityAndCacheTests(unittest.IsolatedAsyncioTestCase):
             {
                 "query": "显微镜锚点",
                 "context_mode": "all",
-                "bot_id": "不应进入管理检索上下文",
+                "scope": "private",
+                "session_id": "qq:FriendMessage:u1",
+                "user_id": "u1",
+                "bot_id": "__all__",
+                "persona_id": "__all__",
             }
         )
+        self.assertTrue(search.await_args.kwargs["admin_read_all"])
         context = search.await_args.args[1]
+        self.assertEqual("unknown", context.scope)
+        self.assertEqual("", context.session_id)
+        self.assertEqual("", context.user_id)
         self.assertEqual("", context.bot_id)
+        self.assertEqual("", context.persona_id)
         self.assertEqual("", response["search_context"]["bot_id"])
+        self.assertEqual("", response["search_context"]["persona_id"])
+
+        response, search = await self.page_search(
+            {
+                "query": "显微镜锚点",
+                "context_mode": "all",
+                "session_id": "qq:FriendMessage:u1",
+                "bot_id": "bot-admin-filter",
+                "persona_id": "persona-admin-filter",
+            }
+        )
+        self.assertTrue(search.await_args.kwargs["admin_read_all"])
+        context = search.await_args.args[1]
+        self.assertEqual("unknown", context.scope)
+        self.assertEqual("", context.session_id)
+        self.assertEqual("bot-admin-filter", context.bot_id)
+        self.assertEqual("persona-admin-filter", context.persona_id)
+        self.assertEqual("bot-admin-filter", response["search_context"]["bot_id"])
+        self.assertEqual("persona-admin-filter", response["search_context"]["persona_id"])
 
     async def test_page_search_preserves_private_and_group_visibility_contexts(self) -> None:
         cases = (

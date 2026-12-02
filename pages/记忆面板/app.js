@@ -1451,7 +1451,10 @@ function memoryDetailHtml(memory) {
     ),
   ].join("");
 
+  const remStrip = buildDrawerRemediationHtml(memory);
+
   const actions =
+    remStrip +
     '<div class="drawer-section"><h4>操作</h4>' +
     '<div class="card is-tight" style="background:var(--surface-2)">' +
     '<div class="config-form">' +
@@ -1474,9 +1477,195 @@ function memoryDetailHtml(memory) {
   return rows + actions;
 }
 
+function buildDrawerRemediationHtml(memory) {
+  if (!memory || typeof memory !== "object" || !compact(memory.id)) return "";
+  const meta = memory.metadata && typeof memory.metadata === "object" ? memory.metadata : {};
+  const memType = compact(memory.memory_type).toLowerCase();
+  const validity = compact(memory.validity_status).toLowerCase();
+  const lifecycle = compact(memory.lifecycle).toLowerCase();
+  const visibility = compact(memory.visibility).toLowerCase();
+  const durability = compact(memory.durability).toLowerCase();
+  const sensitivity = compact(memory.sensitivity).toLowerCase();
+  const mentionPolicy = compact(memory.mention_policy || meta.mention_policy).toLowerCase();
+  const sayability = compact(memory.sayability).toLowerCase();
+  const reviewStatus = compact(memory.review_status).toLowerCase();
+  const profileState = compact(memory.profile_state || meta.profile_state || meta.status).toLowerCase();
+  const extractor = compact(meta.extractor).toLowerCase();
+  const producerKind = compact(meta.producer_kind).toLowerCase();
+  const isProfileType =
+    memType === "user_profile" ||
+    memType === "user_preference" ||
+    memType === "user_habit" ||
+    memType === "person_profile" ||
+    memType === "relationship_state" ||
+    memType === "relationship_claim";
+  const isRuleProfile =
+    (extractor.indexOf("rule_") === 0 || producerKind.indexOf("rule_") === 0) &&
+    (isProfileType || Boolean(compact(meta.profile_dimension)) || Boolean(profileState));
+  const needsProfileActivation =
+    (Boolean(profileState) && profileState !== "active") ||
+    (isRuleProfile && profileState !== "active");
+  const validTo = compact(memory.valid_to);
+  const validToMs = validTo ? Date.parse(validTo) : NaN;
+  const isExpiredByTime = Number.isFinite(validToMs) && validToMs <= Date.now();
+  const needsReactivate =
+    needsProfileActivation ||
+    isExpiredByTime ||
+    (validity && validity !== "active") ||
+    lifecycle === "archived" ||
+    lifecycle === "raw_event" ||
+    reviewStatus === "pending" ||
+    reviewStatus === "rejected" ||
+    visibility === "internal";
+  const needsMentionRelax =
+    sensitivity === "restricted" ||
+    mentionPolicy === "avoid_unless_asked" ||
+    mentionPolicy === "tone_only" ||
+    sayability === "indirect";
+  const isPinned = durability === "pinned";
+
+  const btns = [];
+  if (needsReactivate) {
+    btns.push(
+      '<button class="btn is-sm is-primary" type="button" data-drawer-remediate="reactivate">' +
+        (needsProfileActivation ? "激活画像并恢复" : "恢复有效") +
+      "</button>"
+    );
+  }
+  if (!isPinned) {
+    btns.push(
+      '<button class="btn is-sm' + (needsReactivate ? "" : " is-primary") + '" type="button" data-drawer-remediate="promote_important">提升为重要记忆（免衰减）</button>'
+    );
+  }
+  if (needsMentionRelax) {
+    btns.push(
+      '<button class="btn is-sm" type="button" data-drawer-remediate="allow_direct_mention">允许正常提及</button>'
+    );
+  }
+  btns.push(
+    '<button class="btn is-sm is-ghost" type="button" id="drawerSimulateMicroBtn">按此记忆上下文模拟召回</button>'
+  );
+
+  const statusHints = [];
+  if (needsProfileActivation) statusHints.push("画像状态未激活（" + (profileState || "profile_state_missing") + "）");
+  if (isExpiredByTime || (validity && validity !== "active")) statusHints.push("当前状态不可直接召回");
+  if (lifecycle === "archived") statusHints.push("已归档");
+  if (sensitivity === "restricted") statusHints.push("受限敏感度");
+  if (mentionPolicy === "avoid_unless_asked" || mentionPolicy === "tone_only") {
+    statusHints.push("提及策略：" + mentionPolicy);
+  }
+  if (isPinned) statusHints.push("已钉选免衰减");
+
+  const undo = microState.lastRemediation && microState.lastRemediation.id === compact(memory.id)
+    ? microState.lastRemediation
+    : null;
+  const undoStrip = undo
+    ? '<div class="micro-rem-feedback is-ok" id="drawerRemFeedback">' +
+        "<span>已执行：" + esc(undo.summary) + "</span>" +
+        '<div class="micro-rem-feedback-actions">' +
+          (compact(microState.query)
+            ? '<button class="btn is-xs is-primary" type="button" id="drawerRerunMicroBtn">重新运行本次模拟</button>'
+            : "") +
+          (undo.previousState
+            ? '<button class="btn is-xs is-ghost" type="button" id="drawerUndoRemBtn">撤销刚才修改</button>'
+            : "") +
+        "</div>" +
+      "</div>"
+    : "";
+
+  return (
+    '<div class="drawer-section"><h4>快捷修复与召回诊断</h4>' +
+    '<div class="card is-tight micro-drawer-rem-card">' +
+      (statusHints.length
+        ? '<div class="micro-drawer-rem-status">' + esc(statusHints.join(" · ")) + "</div>"
+        : '<div class="micro-drawer-rem-status">所有修复均支持一键撤销，修改后可立即在显微镜验证效果。</div>') +
+      '<div class="micro-drawer-rem-actions">' + btns.join("") + "</div>" +
+      undoStrip +
+    "</div></div>"
+  );
+}
+
+let currentDrawerMemory = null;
+
 function bindMemoryActions(memoryId) {
+  const memory = currentDrawerMemory && compact(currentDrawerMemory.id) === compact(memoryId) ? currentDrawerMemory : null;
   const viewerBtn = $("#openAssemblyViewerBtn");
   if (viewerBtn) viewerBtn.addEventListener("click", () => openAssemblyViewer(memoryId));
+
+  $$("[data-drawer-remediate]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const action = compact(btn.dataset.drawerRemediate);
+      if (!action) return;
+      await withBusy("正在修复记忆…", async () => {
+        const res = await apiPost("/memory/remediate", { id: memoryId, action });
+        microState.lastRemediation = {
+          id: memoryId,
+          action,
+          summary: compact(res && res.summary) || "记忆已修复",
+          previousState: (res && res.previous_state) || null,
+          title: memory ? clip(memoryTitle(memory), 42) : memoryId,
+        };
+        invalidatePool();
+        toast(microState.lastRemediation.summary, "ok");
+        await openMemory(memoryId);
+      });
+    });
+  });
+
+  const undoBtn = $("#drawerUndoRemBtn");
+  if (undoBtn) {
+    undoBtn.addEventListener("click", async () => {
+      const undo = microState.lastRemediation;
+      if (!undo || undo.id !== memoryId || !undo.previousState) return;
+      await withBusy("正在撤销修改…", async () => {
+        const res = await apiPost("/memory/remediate", {
+          id: memoryId,
+          action: "revert",
+          previous_state: undo.previousState,
+        });
+        microState.lastRemediation = null;
+        invalidatePool();
+        toast(compact(res && res.summary) || "已撤销修复", "ok");
+        await openMemory(memoryId);
+      });
+    });
+  }
+
+  const rerunBtn = $("#drawerRerunMicroBtn");
+  if (rerunBtn) {
+    rerunBtn.addEventListener("click", () => {
+      closeDrawer();
+      openMicroscopeWithContext({
+        query: microState.query,
+        scope: microState.scope,
+        user_id: microState.userId,
+        group_id: microState.groupId,
+        bot_id: microState.botId,
+        persona_id: microState.personaId,
+        focus_memory_id: memoryId,
+        auto_run: true,
+      });
+    });
+  }
+
+  const simBtn = $("#drawerSimulateMicroBtn");
+  if (simBtn && memory) {
+    simBtn.addEventListener("click", () => {
+      const ctx = extractMemoryMicroContext(memory);
+      closeDrawer();
+      openMicroscopeWithContext({
+        query: compact(memory.canonical_summary) || compact(memory.content) || microState.query,
+        scope: ctx.scope,
+        user_id: ctx.userId,
+        group_id: ctx.groupId,
+        bot_id: ctx.botId,
+        persona_id: ctx.personaId,
+        focus_memory_id: memoryId,
+        auto_run: true,
+      });
+    });
+  }
+
   const saveBtn = $("#saveMemoryBtn");
   if (saveBtn) {
     saveBtn.addEventListener("click", async () => {
@@ -1521,6 +1710,7 @@ async function openMemory(memoryId) {
     // here so all detail renderers receive the actual memory object.
     const memory = response && response.memory ? response.memory : response;
     if (!memory || typeof memory !== "object") throw new Error("记忆详情为空");
+    currentDrawerMemory = memory;
     openDrawer(clip(memoryTitle(memory), 42), "记忆详情", memoryDetailHtml(memory));
     bindMemoryActions(memoryId);
   });
@@ -3179,8 +3369,139 @@ function hexAlpha(hex, alpha) {
 /* ============================================================
    视图：记忆显微镜
    ============================================================ */
-const microState = { query: "", scope: "all", userId: "", groupId: "", topK: 8 };
+const microState = {
+  query: "",
+  scope: "all",
+  userId: "",
+  groupId: "",
+  botId: "",
+  personaId: "",
+  topK: 8,
+  botExplicit: false,
+  personaExplicit: false,
+  focusMemoryId: "",
+  pendingAutoRun: false,
+  lastRemediation: null,
+  drillCache: {},
+};
 let microResult = null;
+
+function trimMicroQueryNaturally(rawText, maxLen) {
+  const limit = Math.max(16, int(maxLen) || 72);
+  const text = compact(rawText).replace(/\s+/g, " ");
+  if (!text || text.length <= limit) return text;
+  const floor = Math.max(12, Math.floor(limit * 0.55));
+  const slice = text.slice(0, limit);
+  const boundaryRe = /[。！？；.!?;，,、\s]/g;
+  let lastBoundary = -1;
+  let match;
+  while ((match = boundaryRe.exec(slice)) !== null) {
+    if (match.index >= floor) lastBoundary = match.index;
+  }
+  if (lastBoundary >= floor) {
+    const ch = slice.charAt(lastBoundary);
+    return slice.slice(0, /[。！？.!?]/.test(ch) ? lastBoundary + 1 : lastBoundary).trim();
+  }
+  // Avoid chopping inside an ASCII/alphanumeric token at the cut boundary.
+  let cut = limit;
+  if (/[A-Za-z0-9_-]/.test(text.charAt(cut - 1)) && /[A-Za-z0-9_-]/.test(text.charAt(cut))) {
+    while (cut > floor && /[A-Za-z0-9_-]/.test(text.charAt(cut - 1))) cut -= 1;
+  }
+  return text.slice(0, Math.max(floor, cut)).trim();
+}
+
+function extractMemoryMicroContext(memory) {
+  const obj = memory && typeof memory === "object" ? memory : {};
+  const rawScope = compact(obj.scope).toLowerCase();
+  const sessionId = compact(obj.session_id);
+  let userId = compact(obj.user_id);
+  if (!userId && rawScope === "private") {
+    const m = /(?:friendmessage|privatemessage|private|friend)[:_!/-]([^:_!/-]+)$/i.exec(sessionId);
+    if (m) userId = compact(m[1]);
+    if (!userId && obj.subject && compact(obj.subject.kind).toLowerCase() === "user") {
+      userId = compact(obj.subject.id);
+    }
+    if (!userId && obj.object && compact(obj.object.kind).toLowerCase() === "user") {
+      userId = compact(obj.object.id);
+    }
+  }
+  let groupId = compact(obj.group_id);
+  if (!groupId && rawScope === "group") {
+    const m = /(?:groupmessage|group)[:_!/-]([^:_!/-]+)$/i.exec(sessionId);
+    if (m) groupId = compact(m[1]);
+  }
+  const scope = rawScope === "private" && userId
+    ? "private"
+    : rawScope === "group" && groupId
+      ? "group"
+      : "all";
+  let botId = compact(obj.owner_bot_id || obj.bot_id);
+  if (botId === "self") botId = "";
+  let personaId = compact(obj.persona_id);
+  if (personaId === "legacy") personaId = "";
+  return { scope, userId, groupId, botId, personaId };
+}
+
+function openMicroscopeWithContext(opts) {
+  const cfg = opts && typeof opts === "object" ? opts : {};
+  const nextQuery = trimMicroQueryNaturally(cfg.query !== undefined ? cfg.query : microState.query, 72);
+  if (nextQuery) microState.query = nextQuery;
+
+  const rawScope = compact(cfg.scope).toLowerCase();
+  const nextUser = compact(cfg.user_id !== undefined ? cfg.user_id : cfg.userId);
+  const nextGroup = compact(cfg.group_id !== undefined ? cfg.group_id : cfg.groupId);
+  if (rawScope === "private" && nextUser) {
+    microState.scope = "private";
+    microState.userId = nextUser;
+  } else if (rawScope === "group" && nextGroup) {
+    microState.scope = "group";
+    microState.groupId = nextGroup;
+  } else if (rawScope === "all" || rawScope === "unknown") {
+    microState.scope = "all";
+  }
+
+  const nextBot = compact(
+    cfg.bot_id !== undefined ? cfg.bot_id : cfg.owner_bot_id !== undefined ? cfg.owner_bot_id : cfg.botId
+  );
+  if (cfg.bot_id !== undefined || cfg.owner_bot_id !== undefined || cfg.botId !== undefined) {
+    microState.botId = nextBot === "self" ? "" : nextBot;
+    microState.botExplicit = Boolean(microState.botId);
+  }
+
+  const nextPersona = compact(cfg.persona_id !== undefined ? cfg.persona_id : cfg.personaId);
+  if (cfg.persona_id !== undefined || cfg.personaId !== undefined) {
+    microState.personaId = nextPersona === "legacy" ? "" : nextPersona;
+    microState.personaExplicit = Boolean(microState.personaId);
+  }
+
+  const nextFocus = compact(cfg.focus_memory_id !== undefined ? cfg.focus_memory_id : cfg.focusMemoryId);
+  if (cfg.focus_memory_id !== undefined || cfg.focusMemoryId !== undefined) {
+    microState.focusMemoryId = nextFocus;
+  }
+
+  microState.pendingAutoRun = Boolean(cfg.auto_run !== false && microState.query);
+  if (typeof go === "function") {
+    return go("microscope", { inPlace: state && state.view === "microscope" });
+  }
+  return null;
+}
+
+microState.openWithContext = openMicroscopeWithContext;
+if (typeof window !== "undefined") {
+  window.MemoryMicroscopeHandoff = openMicroscopeWithContext;
+}
+
+function jumpToMicroConfig(moduleId, fieldKey) {
+  const mod = compact(moduleId);
+  if (!mod) return;
+  state.configModule = mod;
+  if (typeof configSearchState === "object" && configSearchState) {
+    configSearchState.pendingTarget = compact(fieldKey)
+      ? { moduleId: mod, fieldKey: compact(fieldKey), isAdvanced: true }
+      : null;
+  }
+  go("config", { useCachedSchema: Boolean(state.configSchema && state.configSchema.schema) });
+}
 
 function jsonPreview(value, maxDepth) {
   try {
@@ -3191,134 +3512,1866 @@ function jsonPreview(value, maxDepth) {
   }
 }
 
+const MICRO_EXAMPLE_QUERIES = [
+  "你最近记住我喜欢什么？",
+  "之前约好要做的事有哪些？",
+  "今天在群里聊了什么？",
+  "关于我的称呼和习惯",
+];
+
+const MICRO_TOPK_PRESETS = [4, 8, 12, 20];
+
+const MICRO_STAGE_LABELS = {
+  prefilter: "前置筛选",
+  visibility: "可见性与权限",
+  lifecycle: "生命周期校验",
+  scoring: "评分与重排",
+  budget: "分槽与预算",
+};
+
+const MICRO_REM_CATEGORY_LABELS = {
+  context: { label: "上下文/隔离", tone: "accent" },
+  lifecycle: { label: "生命周期/属性", tone: "warn" },
+  ranking: { label: "评分/预算", tone: "fact" },
+};
+
+const MICRO_WATERFALL_STAGES = [
+  { key: "prefilter_ms", label: "前置筛选", cls: "is-prefilter" },
+  { key: "fts_ms", label: "全文检索", cls: "is-fts" },
+  { key: "vector_ms", label: "向量检索", cls: "is-vector" },
+  { key: "graph_ms", label: "图谱扩展", cls: "is-graph" },
+  { key: "rerank_ms", label: "模型重排", cls: "is-rerank" },
+  { key: "budget_ms", label: "槽位编排", cls: "is-budget" },
+];
+
+const MICRO_SCORE_CHANNELS = [
+  { key: "bm25", label: "词面 BM25", cls: "is-bm25" },
+  { key: "vector", label: "向量语义", cls: "is-vector" },
+  { key: "graph", label: "图谱关联", cls: "is-graph" },
+  { key: "rerank", label: "重排", cls: "is-rerank" },
+  { key: "time_decay", label: "时效", cls: "is-time" },
+  { key: "agreement_bonus", label: "多路协同", cls: "is-agree" },
+  { key: "base_prior", label: "基础先验", cls: "is-prior" },
+];
+
+function fmtMicroMs(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "0 ms";
+  if (n === 0) return "0 ms";
+  if (n < 1) return n.toFixed(2) + " ms";
+  if (n < 100) return n.toFixed(1) + " ms";
+  return Math.round(n) + " ms";
+}
+
+function renderMicroScoreBreakdownHtml(memory) {
+  const sb = memory && typeof memory === "object" && memory.score_breakdown && typeof memory.score_breakdown === "object"
+    ? memory.score_breakdown
+    : null;
+  if (!sb) return "";
+
+  const segments = MICRO_SCORE_CHANNELS
+    .map((spec) => ({
+      key: spec.key,
+      label: spec.label,
+      cls: spec.cls,
+      val: Math.max(0, Number(sb[spec.key]) || 0),
+    }))
+    .filter((seg) => seg.val > 0.0005);
+
+  const sum = segments.reduce((acc, seg) => acc + seg.val, 0);
+  const barHtml = sum > 0
+    ? '<span class="hit-sb-bar" role="img" aria-label="' +
+        esc(segments.map((seg) => seg.label + " " + seg.val.toFixed(2)).join("，")) +
+      '">' +
+        segments
+          .map((seg) => {
+            const share = Math.max(2, (seg.val / sum) * 100);
+            return (
+              '<i class="hit-sb-seg ' + seg.cls + '" style="flex-grow:' + share.toFixed(2) +
+              '" title="' + esc(seg.label + "：" + seg.val.toFixed(3) + "（占比 " + Math.round((seg.val / sum) * 100) + "%）") + '"></i>'
+            );
+          })
+          .join("") +
+      "</span>"
+    : "";
+
+  const pills = [];
+  const addPill = (cls, text, title) => {
+    pills.push(
+      '<span class="hit-sb-pill ' + cls + '"' + (title ? ' title="' + esc(title) + '"' : "") + ">" +
+        esc(text) +
+      "</span>"
+    );
+  };
+  const bm25Val = Math.max(0, Number(sb.bm25) || 0);
+  const vecVal = Math.max(0, Number(sb.vector) || 0);
+  const graphVal = Math.max(0, Number(sb.graph) || 0);
+  const rerankVal = Math.max(0, Number(sb.rerank) || 0);
+  const timeVal = Math.max(0, Number(sb.time_decay) || 0);
+  const agreeVal = Math.max(0, Number(sb.agreement_bonus) || 0);
+  const intentBoost = Number(sb.intent_boost) || 0;
+  const decayFactor = Number(sb.decay_factor);
+
+  if (bm25Val > 0.0005) addPill("is-bm25", "词面 BM25 " + bm25Val.toFixed(2), "词面与 BM25 贡献分");
+  if (vecVal > 0.0005) addPill("is-vector", "向量语义 " + vecVal.toFixed(2), "向量语义相似度贡献分");
+  if (graphVal > 0.0005) addPill("is-graph", "图谱关联 " + graphVal.toFixed(2), "知识图谱扩展锚点命中贡献分");
+  if (rerankVal > 0.0005) addPill("is-rerank", "重排 " + rerankVal.toFixed(2), "模型重排融合贡献分");
+  if (timeVal > 0.0005 || (Number.isFinite(decayFactor) && decayFactor > 0 && decayFactor < 0.995)) {
+    const timeText = Number.isFinite(decayFactor) && decayFactor > 0
+      ? "时效 " + (timeVal > 0.0005 ? "+" + timeVal.toFixed(2) + " · " : "") + "×" + decayFactor.toFixed(2)
+      : "时效 +" + timeVal.toFixed(2);
+    addPill("is-time", timeText, "时间新鲜度加分与半衰期衰减系数");
+  }
+  if (agreeVal > 0.0005) {
+    addPill("is-agree", "多路协同 +" + agreeVal.toFixed(2), "多条独立召回通道共同命中同一记忆的共识奖励");
+  }
+  if (Math.abs(intentBoost) >= 0.005) {
+    const sign = intentBoost >= 0 ? "+" : "";
+    addPill("is-intent", "意图加权 " + sign + intentBoost.toFixed(2), "查询意图自适应通道加权净增益");
+  }
+
+  if (!barHtml && !pills.length) return "";
+  return (
+    '<span class="hit-sb-wrap">' +
+      barHtml +
+      (pills.length ? '<span class="hit-sb-pills">' + pills.join("") + "</span>" : "") +
+    "</span>"
+  );
+}
+
+function renderMicroWaterfallHtml(result) {
+  if (!result || typeof result !== "object") return "";
+  const retrieval = result.retrieval && typeof result.retrieval === "object" ? result.retrieval : {};
+  const timings =
+    (result.stage_timings_ms && typeof result.stage_timings_ms === "object" && Object.keys(result.stage_timings_ms).length
+      ? result.stage_timings_ms
+      : retrieval.stage_timings_ms && typeof retrieval.stage_timings_ms === "object"
+        ? retrieval.stage_timings_ms
+        : null);
+  if (!timings || !Object.keys(timings).length) return "";
+
+  const totalMs = Math.max(0, Number(timings.total_ms) || 0);
+  const stageRows = MICRO_WATERFALL_STAGES.map((stage) => ({
+    key: stage.key,
+    label: stage.label,
+    cls: stage.cls,
+    ms: Math.max(0, Number(timings[stage.key]) || 0),
+  }));
+  const scaleMax = Math.max(
+    totalMs,
+    stageRows.reduce((mx, row) => Math.max(mx, row.ms), 0),
+    0.1
+  );
+
+  const intent = retrieval.intent_profile && typeof retrieval.intent_profile === "object"
+    ? retrieval.intent_profile
+    : null;
+  const intentLabel = compact(intent && intent.label);
+  const intentKind = compact(intent && intent.kind);
+  const isCacheHit = compact(retrieval.cache).toLowerCase() === "hit";
+
+  const rowsHtml = stageRows
+    .map((row) => {
+      const pct = row.ms > 0 ? Math.max(2, Math.min(100, (row.ms / scaleMax) * 100)) : 0;
+      const shareText = totalMs > 0 && row.ms > 0
+        ? Math.min(100, Math.round((row.ms / totalMs) * 100)) + "%"
+        : "0%";
+      return (
+        '<div class="micro-wf-row' + (row.ms <= 0 ? " is-idle" : "") + '" data-wf-stage="' + esc(row.key) + '">' +
+          '<span class="micro-wf-label">' + esc(row.label) + "</span>" +
+          '<span class="micro-wf-track">' +
+            '<i class="micro-wf-fill ' + row.cls + '" style="width:' + pct.toFixed(1) + '%"></i>' +
+          "</span>" +
+          '<span class="micro-wf-val">' + esc(fmtMicroMs(row.ms)) + "</span>" +
+          '<span class="micro-wf-share">' + esc(shareText) + "</span>" +
+        "</div>"
+      );
+    })
+    .join("");
+
+  const weights = intent && intent.weights && typeof intent.weights === "object" ? intent.weights : null;
+  const weightNote = weights && intentKind && intentKind !== "balanced"
+    ? " · 意图权重：词面 ×" + Number(weights.bm25 || 1).toFixed(2) +
+      " / 向量 ×" + Number(weights.vector || 1).toFixed(2) +
+      " / 图谱 ×" + Number(weights.graph || 1).toFixed(2) +
+      " / 时效 ×" + Number(weights.time || 1).toFixed(2)
+    : "";
+
+  return (
+    '<details class="micro-waterfall-card" open>' +
+      '<summary class="micro-waterfall-summary">' +
+        '<span class="micro-wf-head-left">' +
+          '<strong class="micro-wf-title">检索耗时瀑布图</strong>' +
+          '<span class="micro-wf-total">总耗时 <b>' + esc(fmtMicroMs(totalMs)) + "</b></span>" +
+          (intentLabel ? badge(intentLabel, intentKind === "balanced" ? "" : "accent") : "") +
+          (isCacheHit ? badge("缓存复用", "ok") : "") +
+        "</span>" +
+        '<span class="micro-wf-cue">展开 / 收起 ▾</span>' +
+      "</summary>" +
+      '<div class="micro-wf-body">' +
+        '<div class="micro-wf-rows">' + rowsHtml + "</div>" +
+        '<div class="micro-wf-note">注：全文检索与向量检索并行执行，总耗时为串行阶段与较慢一路的合集' + esc(weightNote) + "。</div>" +
+      "</div>" +
+    "</details>"
+  );
+}
+
+function explainMicroBlockedRule(rawReason, item) {
+  const obj = item && typeof item === "object" ? item : {};
+  const raw = compact(rawReason || obj.reason);
+  const explicitCode = compact(obj.rule_code);
+  const codeBasis = explicitCode || raw;
+  const lower = codeBasis.toLowerCase();
+  const stageRaw = compact(obj.stage).toLowerCase();
+
+  let cat = "policy";
+  let catLabel = "策略拦截";
+  let tone = "warn";
+  let showAclLink = false;
+  let stage = stageRaw || "scoring";
+  let title = "规则拦截";
+  let summary = "这条候选记忆未满足当前召回规则条件，因此没有进入最终结果。";
+  let hint = "";
+
+  if (lower.indexOf("prefiltered_out_of_search_range") === 0) {
+    cat = "scope";
+    catLabel = "前置筛选";
+    tone = "accent";
+    stage = stageRaw || "prefilter";
+    const totalMatch = /^prefiltered_out_of_search_range:(\d+)/i.exec(raw);
+    const totalNum = totalMatch ? int(totalMatch[1]) : 0;
+    title = totalNum ? "前置筛选排除 " + totalNum.toLocaleString("zh-CN") + " 条候选" : "前置筛选阶段已排除";
+    summary = "在进入打分前，这批记忆因检索范围、机器人/人设上下文或生命周期规则被批量跳过。";
+  } else if (lower.indexOf("time_window_filtered") === 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "prefilter";
+    const rangeMatch = /range=([^;]+)/i.exec(raw);
+    const countMatch = /^time_window_filtered:(\d+)/i.exec(raw);
+    title = countMatch ? "时间窗口过滤 " + int(countMatch[1]).toLocaleString("zh-CN") + " 条" : "超出提问时间窗口";
+    summary = rangeMatch && compact(rangeMatch[1])
+      ? "提问指向特定时间范围（" + compact(rangeMatch[1]) + "），发生时间落在该区间之外的记忆已被过滤。"
+      : "提问包含时间限定词，记忆发生时间落在目标时间窗口之外。";
+  } else if (lower.indexOf("owner_bot_context_missing") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "lifecycle";
+    title = "缺少机器人上下文";
+    summary = "这条记忆归属于指定机器人（Bot），当前检索未携带对应机器人身份，系统为防串号将其隔离。";
+    hint = "在上方召回控制台选择对应的「机器人 (Bot)」后再试。";
+  } else if (lower.indexOf("owner_bot_mismatch") >= 0 || lower.indexOf("other_bot_owner") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "归属其他机器人";
+    summary = "这条记忆由另一位机器人账号记录，与当前指定的机器人身份不一致。";
+    hint = "可在上方控制台切换「机器人 (Bot)」或选择「全部机器人」。";
+  } else if (lower.indexOf("ambiguous_bot_owner") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "历史群摘要归属不明";
+    summary = "旧版群聊摘要未标记所属机器人，指定特定机器人检索时为防误召自动跳过。";
+  } else if (lower.indexOf("persona_context_missing") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "lifecycle";
+    title = "缺少人设上下文";
+    summary = "这条记忆绑定了特定角色人设，当前检索未指定人设标识，因此被隔离。";
+    hint = "在上方召回控制台填写对应的「人设」标识后再试。";
+  } else if (lower.indexOf("persona_mismatch") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "lifecycle";
+    title = "归属其他人设";
+    summary = "这条记忆属于另一个角色人设，与当前指定的人设标识不一致。";
+  } else if (lower.indexOf("acl_") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "ACL 跨窗隔离拦截";
+    summary = "权限拓扑规则禁止当前窗口读取来源窗口的记忆。";
+    hint = "如需跨窗共享，可点击「去权限拓扑调整」放行对应窗口。";
+  } else if (lower.indexOf("topology_disabled") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "跨窗记忆拓扑已关闭";
+    summary = "当前作用域的跨窗口拓扑总开关未开启，禁止跨窗口读取。";
+  } else if (lower.indexOf("private_pair_not_current_private") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "私聊记忆不进入群聊";
+    summary = "私聊专属记忆受隐私护栏保护，默认不会跨入群聊窗口。";
+  } else if (lower.indexOf("other_private_pair") >= 0 || lower.indexOf("other_person") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "其他私聊对象专属记忆";
+    summary = "这条记忆属于另一位私聊对象，默认按人隔离防止隐私泄露。";
+  } else if (lower.indexOf("other_group_public") >= 0) {
+    cat = "acl";
+    catLabel = "ACL 隔离";
+    tone = "danger";
+    showAclLink = true;
+    stage = stageRaw || "visibility";
+    title = "其他群聊窗口隔离";
+    summary = "来源群聊当前未对目标会话开放读取权限。";
+  } else if (lower.indexOf("other_platform") >= 0 || lower.indexOf("other_legacy_together_session") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "跨平台会话隔离";
+    summary = "记忆来自其他聊天平台或未关联的旧会话，为防跨平台串话自动屏蔽。";
+  } else if (lower.indexOf("strict_session") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "严格单会话锁定";
+    summary = "当前处于严格单会话模式，仅允许召回本会话自身产生的记忆。";
+  } else if (lower.indexOf("scope_") >= 0) {
+    cat = "scope";
+    catLabel = "作用域过滤";
+    tone = "accent";
+    stage = stageRaw || "visibility";
+    title = "作用域不匹配";
+    summary = "记忆所属的私聊/群聊作用域与本次模拟检索条件不一致。";
+  } else if (lower.indexOf("keyword_hit_too_weak") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    const hitsMatch = /hits=(\d+)\/(\d+)/i.exec(raw);
+    const hitNum = obj.keyword_hits !== undefined && obj.keyword_hits !== null ? int(obj.keyword_hits) : hitsMatch ? int(hitsMatch[1]) : null;
+    const totalHits = obj.keyword_total !== undefined && obj.keyword_total !== null ? int(obj.keyword_total) : hitsMatch ? int(hitsMatch[2]) : null;
+    title = hitNum !== null && totalHits !== null
+      ? "词面与语义均未达阈值（命中 " + hitNum + "/" + totalHits + " 词）"
+      : "词面与语义均未达阈值";
+    summary = "这条候选既未命中足够多的提问关键词，语义向量相似度也未达到语义直通门槛，因此未进入召回列表。";
+  } else if (lower.indexOf("no_query_terms") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "提问缺少有效关键词";
+    summary = "当前提问提取不到有效检索词，无法完成词面相关性匹配。";
+  } else if (lower.indexOf("validity=open_loop_expired") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "待办/约定已过期";
+    summary = "这条待办事项或约定已超过有效提醒窗口，不再主动召回。";
+  } else if (lower.indexOf("validity=expired") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "记忆已过有效期";
+    summary = "该记忆的有效期已结束，生命周期校验已将其拦截。";
+  } else if (lower.indexOf("validity=not_started") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "记忆尚未生效";
+    summary = "该记忆的生效时间晚于当前时刻，暂不参与召回。";
+  } else if (lower.indexOf("validity=") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "生命周期状态不可召回";
+    summary = "该记忆处于非活跃（失效、合并或停用）状态，已被生命周期校验拦截。";
+  } else if (lower === "archived" || lower.indexOf("archived") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "记忆已归档";
+    summary = "已归档记忆保存在历史库中，不参与常规对话召回。";
+  } else if (lower.indexOf("pending_review") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "visibility";
+    title = "待审阅记忆暂未放行";
+    summary = "系统已开启「隐藏待审阅记忆」，需在审阅后才会进入对话召回。";
+  } else if (lower.indexOf("sensitivity=restricted") >= 0 || lower === "internal") {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "lifecycle";
+    title = "内部或受限记忆";
+    summary = "该条目标记为系统内部或受限敏感级别，不会直接注入回复上下文。";
+  } else if (lower.indexOf("profile_state_missing") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "画像状态上下文缺失";
+    summary = "当前会话缺少匹配的用户画像状态信息，该画像类候选被跳过。";
+  } else if (lower.indexOf("placeholder_memory") >= 0 || lower.indexOf("raw_event_disabled") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "visibility";
+    title = lower.indexOf("placeholder") >= 0 ? "占位记忆跳过" : "原始事件不直接召回";
+    summary = "该条目属于内部占位符或未摘要原始事件，不会作为长期记忆直接注入。";
+  } else if (lower.indexOf("slot_capped") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "分槽配额已满";
+    summary = "对应记忆分槽已达到本轮上限，同槽较低分候选被编排截断。";
+  } else if (lower.indexOf("dedup") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "内容重复已去重";
+    summary = "与更高分命中记忆内容高度重复，已由去重机制合并折叠。";
+  } else if (lower.indexOf("low_score") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "综合得分低于阈值";
+    summary = "综合词面匹配、语义相似度与时间衰减后，最终得分未达到入选门槛。";
+  } else if (lower.indexOf("graph") >= 0 || lower.indexOf("livingmemory") >= 0) {
+    cat = "policy";
+    catLabel = "策略拦截";
+    tone = "warn";
+    stage = stageRaw || "scoring";
+    title = "图谱相关性守卫拦截";
+    summary = "导入的图谱/外部记忆未达到额外的相关性守卫要求，已被过滤。";
+  }
+
+  return {
+    cat,
+    label: catLabel,
+    tone,
+    showAclLink,
+    stage,
+    stageLabel: MICRO_STAGE_LABELS[stage] || "召回过滤",
+    title,
+    summary,
+    hint,
+    rawCode: raw || explicitCode,
+  };
+}
+
+function classifyMicroBlockedReason(rawReason, item) {
+  const explained = explainMicroBlockedRule(rawReason, item);
+  return {
+    cat: explained.cat,
+    label: explained.label,
+    tone: explained.tone,
+    showAclLink: explained.showAclLink,
+  };
+}
+
+function parseMicroPrefilterBreakdown(rawReason, item) {
+  const obj = item && typeof item === "object" ? item : {};
+  const raw = compact(rawReason || obj.reason);
+  const totalMatch = /^prefiltered_out_of_search_range:(\d+)/i.exec(raw);
+  let total = totalMatch ? int(totalMatch[1]) : 0;
+  let pairs = [];
+
+  if (Array.isArray(obj.breakdown) && obj.breakdown.length) {
+    pairs = obj.breakdown
+      .map((entry) => ({
+        code: compact(entry && (entry.code || entry.reason)),
+        count: int(entry && entry.count),
+        indexedCount: entry && entry.indexed_count !== undefined ? int(entry.indexed_count) : null,
+        drillable: entry && entry.drillable !== undefined ? Boolean(entry.drillable) : null,
+        remediationCategory: compact(entry && entry.remediation_category),
+      }))
+      .filter((entry) => entry.code && entry.count > 0);
+  } else if (raw.indexOf(";") >= 0) {
+    const tail = raw.slice(raw.indexOf(";") + 1);
+    pairs = tail
+      .split(/[;,]/)
+      .map((part) => compact(part))
+      .filter(Boolean)
+      .map((part) => {
+        const idx = part.lastIndexOf(":");
+        if (idx <= 0) return { code: part, count: 0, indexedCount: null, drillable: null, remediationCategory: "" };
+        const count = int(part.slice(idx + 1));
+        return { code: compact(part.slice(0, idx)), count, indexedCount: null, drillable: null, remediationCategory: "" };
+      })
+      .filter((entry) => entry.code);
+  }
+
+  if (!total && pairs.length) {
+    total = pairs.reduce((sum, entry) => sum + int(entry.count), 0);
+  }
+
+  return {
+    total,
+    items: pairs.map((entry) => ({
+      code: entry.code,
+      count: entry.count,
+      indexedCount: entry.indexedCount,
+      drillable: entry.drillable,
+      remediationCategory: entry.remediationCategory,
+      explained: explainMicroBlockedRule(entry.code),
+    })),
+  };
+}
+
+function highlightMicroExcerpt(text, query) {
+  const source = String(text || "");
+  const q = compact(query);
+  if (!source || !q) return esc(source);
+  const tokens = Array.from(
+    new Set(
+      (q.match(/[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}/g) || [])
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+    )
+  )
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 6);
+  if (!tokens.length) return esc(source);
+  const escapedTokens = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp("(" + escapedTokens.join("|") + ")", "gi");
+  let out = "";
+  let last = 0;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    if (match.index > last) out += esc(source.slice(last, match.index));
+    out += "<mark>" + esc(match[0]) + "</mark>";
+    last = match.index + match[0].length;
+    if (match[0].length === 0) re.lastIndex += 1;
+  }
+  if (last < source.length) out += esc(source.slice(last));
+  return out;
+}
+
+function microBucketSuggestions(scope) {
+  const list = Array.isArray(state.buckets) ? state.buckets : [];
+  const seen = new Set();
+  const options = [];
+  list.forEach((b) => {
+    if (!b || compact(b.scope).toLowerCase() !== scope) return;
+    const tid = compact(b.target_id);
+    if (!tid || seen.has(tid)) return;
+    if (tid.indexOf("bot_personal:") === 0 || tid.indexOf("webchat!") === 0 || tid.indexOf("private_companion") === 0) {
+      return;
+    }
+    seen.add(tid);
+    const label = compact(b.display_name || b.target_name || b.label);
+    options.push({ id: tid, label: label && label !== tid ? label + " (" + tid + ")" : tid });
+  });
+  return options.slice(0, 30);
+}
+
+function microBotSuggestions() {
+  const rawList = Array.isArray(state.bots) && state.bots.length
+    ? state.bots
+    : Object.keys((state.stats && state.stats.by_owner_bot) || {}).map((key) => ({
+        id: key === "<empty>" ? "" : key,
+        name: "",
+        count: int(((state.stats && state.stats.by_owner_bot) || {})[key]),
+      }));
+  const seen = new Set();
+  const options = [];
+  rawList.forEach((item) => {
+    if (!item || typeof item !== "object") return;
+    const id = compact(item.id);
+    if (!id || id === "self" || seen.has(id)) return;
+    seen.add(id);
+    const name = compact(item.label || item.name);
+    const count = int(item.count);
+    const base = name && name !== id ? name + " (" + id + ")" : "Bot " + id;
+    options.push({
+      id,
+      count,
+      label: count > 0 ? base + " · " + count.toLocaleString("zh-CN") + " 条" : base,
+    });
+  });
+  return options;
+}
+
+function microPersonaSuggestions() {
+  const list = [];
+  const seen = new Set();
+  const push = (val) => {
+    const clean = compact(val);
+    if (!clean || clean === "legacy" || seen.has(clean)) return;
+    seen.add(clean);
+    list.push(clean);
+  };
+  push(state.activePersona);
+  if (microResult && microResult.search_context) push(microResult.search_context.persona_id);
+  return list;
+}
+
+function inferMicroRemCategory(ruleCode) {
+  const lower = compact(ruleCode).toLowerCase();
+  if (
+    lower.indexOf("owner_bot_") === 0 ||
+    lower.indexOf("other_bot_owner") === 0 ||
+    lower.indexOf("ambiguous_bot_owner") === 0 ||
+    lower.indexOf("persona_") === 0 ||
+    lower.indexOf("acl_") === 0 ||
+    lower.indexOf("topology_disabled") === 0 ||
+    lower.indexOf("private_pair_") === 0 ||
+    lower.indexOf("other_private_pair") === 0 ||
+    lower.indexOf("other_person") === 0 ||
+    lower.indexOf("other_group_public") === 0 ||
+    lower.indexOf("other_platform") === 0 ||
+    lower.indexOf("strict_session") === 0 ||
+    lower.indexOf("scope_") === 0 ||
+    lower.indexOf("time_window_filtered") === 0 ||
+    lower.indexOf("not_visible") === 0 ||
+    lower === "bot_self"
+  ) {
+    return "context";
+  }
+  if (
+    lower.indexOf("validity=") === 0 ||
+    lower.indexOf("archived") === 0 ||
+    lower.indexOf("superseded") === 0 ||
+    lower.indexOf("pending_review") === 0 ||
+    lower.indexOf("raw_event_disabled") === 0 ||
+    lower === "internal" ||
+    lower.indexOf("sensitivity=") === 0 ||
+    lower.indexOf("profile_state_") === 0 ||
+    lower.indexOf("profile_review_") === 0 ||
+    lower.indexOf("profile_quality_") === 0 ||
+    lower.indexOf("mention_policy") === 0 ||
+    lower.indexOf("avoid_unless_asked") === 0 ||
+    lower.indexOf("tone_only") === 0
+  ) {
+    return "lifecycle";
+  }
+  return "ranking";
+}
+
+function renderMicroRemediationButtons(actions, item, ruleCode) {
+  const list = Array.isArray(actions) ? actions : [];
+  const memId = item && typeof item === "object" ? compact(item.id) : "";
+  const code = compact(ruleCode || (item && item.rule_code) || (item && item.reason));
+  if (!list.length) return "";
+  return list
+    .map((act) => {
+      if (!act || typeof act !== "object") return "";
+      const kind = compact(act.kind);
+      const label = compact(act.label);
+      if (!kind || !label) return "";
+      const toneCls = act.tone === "primary" ? " is-primary" : " is-ghost";
+      if (kind === "simulate_context") {
+        const ctx = act.context && typeof act.context === "object" ? act.context : {};
+        const scope = compact(ctx.scope || (item && item.scope)) || "all";
+        const userId = compact(ctx.user_id || (item && item.user_id));
+        const groupId = compact(ctx.group_id || (item && item.group_id));
+        const botId = compact(ctx.bot_id || (item && item.owner_bot_id));
+        const personaId = compact(ctx.persona_id || (item && item.persona_id));
+        return (
+          '<button class="micro-act-btn' + toneCls + '" type="button"' +
+            ' data-micro-sim-scope="' + esc(scope) + '"' +
+            ' data-micro-sim-user="' + esc(userId) + '"' +
+            ' data-micro-sim-group="' + esc(groupId) + '"' +
+            ' data-micro-sim-bot="' + esc(botId) + '"' +
+            ' data-micro-sim-persona="' + esc(personaId) + '"' +
+            (memId ? ' data-micro-sim-focus="' + esc(memId) + '"' : "") +
+          ">" + esc(label) + "</button>"
+        );
+      }
+      if (kind === "open_acl") {
+        return '<button class="micro-act-btn' + toneCls + '" type="button" data-micro-go="acl">' + esc(label) + "</button>";
+      }
+      if (kind === "open_config") {
+        const mod = compact(act.module_id);
+        const field = compact(act.field_key);
+        if (!mod) return "";
+        return (
+          '<button class="micro-act-btn' + toneCls + '" type="button"' +
+            ' data-micro-cfg-mod="' + esc(mod) + '"' +
+            (field ? ' data-micro-cfg-field="' + esc(field) + '"' : "") +
+          ">" + esc(label) + "</button>"
+        );
+      }
+      if (
+        memId &&
+        (kind === "reactivate" || kind === "promote_important" || kind === "allow_direct_mention")
+      ) {
+        return (
+          '<button class="micro-act-btn' + toneCls + '" type="button"' +
+            ' data-micro-remediate="' + esc(kind) + '"' +
+            ' data-rem-id="' + esc(memId) + '"' +
+            ' data-rem-code="' + esc(code) + '"' +
+          ">" + esc(label) + "</button>"
+        );
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("");
+}
+
+function renderMicroDrillItem(entry) {
+  const item = entry && typeof entry === "object" ? entry : {};
+  const memId = compact(item.id);
+  const scopeRaw = compact(item.scope).toLowerCase();
+  const scopeLabel = scopeRaw === "group" ? "群聊" : scopeRaw === "private" ? "私聊" : "";
+  const memType = compact(item.memory_type);
+  const typeText = TYPE_LABEL[memType] || memType;
+  const ownerBot = compact(item.owner_bot_id);
+  const personaId = compact(item.persona_id);
+  const validity = compact(item.validity_status).toLowerCase();
+  const durability = compact(item.durability).toLowerCase();
+  const sensitivity = compact(item.sensitivity).toLowerCase();
+  const mentionPolicy = compact(item.mention_policy).toLowerCase();
+  const occurred = compact(item.occurred_at || item.created_at);
+  const excerpt = compact(item.content) || ("记忆 ID：" + memId);
+  const remBtns = renderMicroRemediationButtons(item.suggested_actions, item, item.rule_code);
+
+  const pills = [
+    typeText ? badge(typeText, "fact") : "",
+    scopeLabel ? badge(scopeLabel, scopeRaw === "group" ? "group" : "private") : "",
+    ownerBot ? '<span class="block-meta-chip is-mono">Bot ' + esc(clip(ownerBot, 20)) + "</span>" : "",
+    personaId ? '<span class="block-meta-chip">人设 ' + esc(clip(personaId, 18)) + "</span>" : "",
+    validity && validity !== "active" ? badge(VALIDITY_LABEL[validity] || validity, "warn") : "",
+    durability === "pinned" ? badge("免衰减钉选", "ok") : "",
+    sensitivity === "restricted" ? badge("受限", "danger") : "",
+    mentionPolicy === "avoid_unless_asked" || mentionPolicy === "tone_only"
+      ? badge("提及:" + mentionPolicy, "warn")
+      : "",
+    occurred ? '<span class="block-meta-chip is-mono">' + esc(fmtTime(occurred)) + "</span>" : "",
+  ].filter(Boolean).join("");
+
+  return (
+    '<div class="micro-drill-item" data-drill-memory-id="' + esc(memId) + '">' +
+      '<div class="micro-drill-item-top">' +
+        '<div class="micro-drill-item-content">' + esc(clip(excerpt, 160)) + "</div>" +
+        (memId
+          ? '<button class="block-open-btn is-compact" type="button" data-memory="' + esc(memId) + '">查看详情 ›</button>'
+          : "") +
+      "</div>" +
+      (pills ? '<div class="micro-drill-item-meta">' + pills + "</div>" : "") +
+      (remBtns ? '<div class="micro-drill-item-actions">' + remBtns + "</div>" : "") +
+      '<div class="micro-drill-item-status" hidden></div>' +
+    "</div>"
+  );
+}
+
+function renderMicroDrillBoxHtml(code, count, searchId, opts) {
+  const cfg = opts && typeof opts === "object" ? opts : {};
+  const countText = count > 0 ? count.toLocaleString("zh-CN") + " 条" : "";
+  const cat = cfg.category || inferMicroRemCategory(code);
+  const catMeta = MICRO_REM_CATEGORY_LABELS[cat] || MICRO_REM_CATEGORY_LABELS.ranking;
+  const explained = cfg.explained || explainMicroBlockedRule(code);
+  const canDrill = Boolean(searchId && cfg.drillable !== false);
+  const cls = cfg.inlineMore ? "block-bd-drill is-inline-more" : "block-bd-drill";
+  const summaryTitle = cfg.inlineMore
+    ? "展开查看全部同类排除记忆"
+    : explained.title;
+  return (
+    '<details class="' + cls + '"' +
+      ' data-drill-code="' + esc(code) + '"' +
+      ' data-drill-count="' + int(count) + '"' +
+      ' data-drill-search-id="' + esc(searchId || "") + '"' +
+      (canDrill ? ' data-drillable="1"' : ' data-drillable="0"') +
+    ">" +
+      '<summary class="block-bd-drill-summary">' +
+        '<div class="block-bd-item-head">' +
+          '<span class="block-bd-head-left">' +
+            "<strong>" + esc(summaryTitle) + "</strong>" +
+            (countText ? badge(countText, explained.tone) : "") +
+            (!cfg.inlineMore ? badge(catMeta.label, catMeta.tone) : "") +
+          "</span>" +
+          '<span class="block-bd-cue">' + (canDrill ? "展开记忆明细 ▾" : "规则说明 ▾") + "</span>" +
+        "</div>" +
+        (!cfg.inlineMore
+          ? '<div class="block-bd-item-desc">' + esc(explained.summary) + "</div>"
+          : "") +
+      "</summary>" +
+      '<div class="block-bd-drill-body">' +
+        '<div class="block-bd-drill-code-row">' +
+          '<code class="block-raw-code">' + esc(code) + "</code>" +
+          (explained.hint ? '<span class="block-bd-drill-hint">💡 ' + esc(explained.hint) + "</span>" : "") +
+        "</div>" +
+        (canDrill
+          ? '<div class="micro-drill-toolbar">' +
+              '<input class="micro-drill-filter" type="search" data-drill-filter="' + esc(code) + '" placeholder="按关键词、记忆 ID、Bot 或会话筛选…" aria-label="筛选排除记忆" />' +
+              '<span class="micro-drill-counter" data-drill-counter="' + esc(code) + '">展开后按需加载明细</span>' +
+            "</div>" +
+            '<div class="micro-drill-list" data-drill-list="' + esc(code) + '">' +
+              '<div class="micro-drill-placeholder">点击展开即可分页查看实际被排除的记忆与一键修复选项。</div>' +
+            "</div>" +
+            '<div class="micro-drill-footer" data-drill-footer="' + esc(code) + '" hidden></div>'
+          : '<div class="micro-drill-placeholder">本次快照未记录单条明细，点击上方「开始检索」可生成可下钻快照。</div>') +
+      "</div>" +
+    "</details>"
+  );
+}
+
+function renderMicroFocusBanner(result) {
+  const focus = result && result.focus_status && typeof result.focus_status === "object" ? result.focus_status : null;
+  if (!focus || !compact(focus.memory_id)) return "";
+  const mid = compact(focus.memory_id);
+  const outcome = compact(focus.outcome);
+  if (outcome === "hit") {
+    return (
+      '<div class="micro-focus-banner is-ok">' +
+        '<div class="micro-focus-main">' +
+          "<strong>🎯 目标记忆已命中</strong>" +
+          "<span>排名第 #" + int(focus.rank) + " · 综合召回得分 " + esc(num(focus.score)) + "</span>" +
+        "</div>" +
+        '<div class="micro-focus-actions">' +
+          '<button class="micro-act-btn is-primary" type="button" data-memory="' + esc(mid) + '">查看完整记忆 ›</button>' +
+          '<button class="micro-act-btn is-ghost" type="button" id="microClearFocusBtn">清除聚焦</button>' +
+        "</div>" +
+      "</div>"
+    );
+  }
+  const focusItem = focus.item && typeof focus.item === "object" ? focus.item : null;
+  const explained = outcome === "blocked" ? explainMicroBlockedRule(focus.reason || focus.rule_code, focus) : null;
+  const remBtns = focusItem ? renderMicroRemediationButtons(focusItem.suggested_actions, focusItem, focus.rule_code) : "";
+  const headline = outcome === "blocked"
+    ? "🎯 目标记忆被拦截：" + (explained ? explained.title : compact(focus.rule_code))
+    : "🎯 目标记忆未进入本次召回候选集";
+  const desc = outcome === "blocked" && explained
+    ? explained.summary
+    : "该记忆可能归属于其他机器人/会话，或当前提问词面与语义相关度偏低。可一键按该记忆上下文重新模拟或提升重要度。";
+  return (
+    '<div class="micro-focus-banner is-warn">' +
+      '<div class="micro-focus-main">' +
+        "<strong>" + esc(headline) + "</strong>" +
+        "<span>" + esc(desc) + "</span>" +
+      "</div>" +
+      '<div class="micro-focus-actions">' +
+        remBtns +
+        '<button class="micro-act-btn is-ghost" type="button" data-memory="' + esc(mid) + '">查看完整记忆 ›</button>' +
+        '<button class="micro-act-btn is-ghost" type="button" id="microClearFocusBtn">清除聚焦</button>' +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function renderMicroRemediationBanner() {
+  const rec = microState.lastRemediation;
+  if (!rec || !compact(rec.id)) return "";
+  return (
+    '<div class="micro-rem-banner" id="microRemBanner">' +
+      '<div class="micro-rem-banner-main">' +
+        "<strong>✅ " + esc(compact(rec.summary) || "已修复记忆") + "</strong>" +
+        (rec.title ? "<span>" + esc(rec.title) + "</span>" : "") +
+      "</div>" +
+      '<div class="micro-rem-banner-actions">' +
+        '<button class="micro-act-btn is-primary" type="button" id="microRerunAfterFixBtn">重新运行本次模拟</button>' +
+        (rec.previousState
+          ? '<button class="micro-act-btn is-ghost" type="button" id="microUndoFixBtn">撤销刚才修改</button>'
+          : "") +
+        '<button class="micro-act-btn is-ghost" type="button" id="microDismissFixBtn">关闭提示</button>' +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function renderMicroBlockedCard(item, opts) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  const searchId = compact(options.searchId || (microResult && microResult.search_id));
+  const isObj = typeof item === "object" && item !== null;
+  const rawText = typeof item === "string"
+    ? item
+    : compact(item.reason) || compact(item.rule_code) || compact(item.memory_type) || jsonPreview(item);
+  const memId = isObj ? compact(item.id) : "";
+  const fullContent = isObj ? compact(item.content) || compact(item.title) : "";
+  const explained = explainMicroBlockedRule(rawText, isObj ? item : null);
+  const lowerRaw = rawText.toLowerCase();
+  const isPrefilterAgg = !memId && (
+    lowerRaw.indexOf("prefiltered_out_of_search_range") === 0 ||
+    lowerRaw.indexOf("time_window_filtered") === 0
+  );
+
+  if (isPrefilterAgg) {
+    const parsed = parseMicroPrefilterBreakdown(rawText, item);
+    const hasCtxMissing = parsed.items.some(
+      (entry) =>
+        entry.code.toLowerCase().indexOf("owner_bot_context_missing") >= 0 ||
+        entry.code.toLowerCase().indexOf("persona_context_missing") >= 0
+    );
+    const topChips = parsed.items
+      .slice(0, 3)
+      .map(
+        (entry) =>
+          '<span class="block-bd-chip" title="' + esc(entry.code) + '">' +
+            esc(entry.explained.title) +
+            (entry.count > 0 ? " <b>" + entry.count.toLocaleString("zh-CN") + "</b>" : "") +
+          "</span>"
+      )
+      .join("");
+    const breakdownList = parsed.items.length
+      ? '<div class="block-bd-list">' +
+          parsed.items
+            .map((entry) =>
+              renderMicroDrillBoxHtml(entry.code, entry.count, searchId, {
+                explained: entry.explained,
+                category: entry.remediationCategory || inferMicroRemCategory(entry.code),
+                drillable: entry.drillable !== null ? entry.drillable : Boolean(searchId),
+              })
+            )
+            .join("") +
+        "</div>"
+      : "";
+    return (
+      '<details class="block-row is-expandable is-aggregate" data-block-cat="' + explained.cat + '">' +
+        '<summary class="block-row-summary">' +
+          '<div class="block-row-top">' +
+            '<span class="block-row-badges">' +
+              badge(explained.label, explained.tone) +
+              '<span class="block-row-rule-title">' + esc(explained.title) + "</span>" +
+            "</span>" +
+            '<span class="block-expand-cue">查看原因明细 ▾</span>' +
+          "</div>" +
+          (topChips ? '<div class="block-bd-chips">' + topChips + "</div>" : "") +
+        "</summary>" +
+        '<div class="block-row-detail">' +
+          '<p class="block-detail-desc">' + esc(explained.summary) + "</p>" +
+          breakdownList +
+          (hasCtxMissing
+            ? '<div class="block-detail-hint">💡 如需检索特定机器人或人设的记忆，可展开上方任意原因桶点击「按此记忆上下文重新模拟」，或在「召回控制台」选择对应「机器人 (Bot)」/「人设」后重新检索。</div>'
+            : "") +
+          '<div class="block-detail-meta">' +
+            '<span class="block-meta-chip">阶段：' + esc(explained.stageLabel) + "</span>" +
+            '<code class="block-raw-code" title="原始规则码">' + esc(clip(explained.rawCode, 140)) + "</code>" +
+          "</div>" +
+        "</div>" +
+      "</details>"
+    );
+  }
+
+  const previewText = fullContent ? clip(fullContent, 92) : memId ? "记忆 ID：" + memId : "";
+  const scopeRaw = isObj ? compact(item.scope).toLowerCase() : "";
+  const scopeLabel = scopeRaw === "group" ? "群聊" : scopeRaw === "private" ? "私聊" : scopeRaw;
+  const memType = isObj ? compact(item.memory_type) : "";
+  const occurred = isObj ? compact(item.occurred_at) : "";
+  const vecScore = isObj && item.vector_score !== undefined && item.vector_score !== null && Number.isFinite(Number(item.vector_score))
+    ? Number(item.vector_score)
+    : null;
+  const kwHits = isObj && item.keyword_hits !== undefined && item.keyword_hits !== null ? int(item.keyword_hits) : null;
+  const kwTotal = isObj && item.keyword_total !== undefined && item.keyword_total !== null ? int(item.keyword_total) : null;
+  const ruleCode = isObj ? compact(item.rule_code) || explained.rawCode : explained.rawCode;
+  const indexedCount = isObj && item.indexed_count ? int(item.indexed_count) : 0;
+  const remBtns = isObj ? renderMicroRemediationButtons(item.suggested_actions, item, ruleCode) : "";
+
+  const metaChips = [
+    '<span class="block-meta-chip">阶段：' + esc(explained.stageLabel) + "</span>",
+    scopeLabel ? '<span class="block-meta-chip">范围：' + esc(scopeLabel) + "</span>" : "",
+    memType ? '<span class="block-meta-chip">类型：' + esc(memType) + "</span>" : "",
+    vecScore !== null ? '<span class="block-meta-chip is-mono">向量分 ' + esc(vecScore.toFixed(3)) + "</span>" : "",
+    kwHits !== null && kwTotal !== null ? '<span class="block-meta-chip is-mono">词面 ' + kwHits + "/" + kwTotal + "</span>" : "",
+    occurred ? '<span class="block-meta-chip is-mono">' + esc(fmtTime(occurred)) + "</span>" : "",
+  ].filter(Boolean).join("");
+
+  const inlineMoreDrill = searchId && indexedCount > 1 && ruleCode
+    ? renderMicroDrillBoxHtml(ruleCode, indexedCount, searchId, {
+        explained,
+        category: (isObj && compact(item.remediation_category)) || inferMicroRemCategory(ruleCode),
+        drillable: true,
+        inlineMore: true,
+      })
+    : "";
+
+  return (
+    '<details class="block-row is-expandable" data-block-cat="' + explained.cat + '"' + (memId ? ' data-block-id="' + esc(memId) + '"' : "") + ">" +
+      '<summary class="block-row-summary">' +
+        '<div class="block-row-top">' +
+          '<span class="block-row-badges">' +
+            badge(explained.label, explained.tone) +
+            '<span class="block-row-rule-title" title="' + esc(explained.rawCode) + '">' + esc(explained.title) + "</span>" +
+          "</span>" +
+          '<span class="block-row-top-right">' +
+            (explained.showAclLink
+              ? '<button class="block-acl-link" type="button" data-micro-go="acl">去权限拓扑调整 ›</button>'
+              : "") +
+            '<span class="block-expand-cue">详情 ▾</span>' +
+          "</span>" +
+        "</div>" +
+        (previewText ? '<div class="block-row-title">' + esc(previewText) + "</div>" : "") +
+      "</summary>" +
+      '<div class="block-row-detail">' +
+        '<p class="block-detail-desc">' + esc(explained.summary) + "</p>" +
+        (explained.hint ? '<div class="block-detail-hint">💡 ' + esc(explained.hint) + "</div>" : "") +
+        (fullContent ? '<div class="block-detail-excerpt">' + esc(fullContent) + "</div>" : "") +
+        '<div class="block-detail-meta">' +
+          metaChips +
+          (explained.rawCode ? '<code class="block-raw-code" title="原始规则码">' + esc(explained.rawCode) + "</code>" : "") +
+        "</div>" +
+        (memId || remBtns || explained.showAclLink
+          ? '<div class="block-detail-actions">' +
+              (memId
+                ? '<button class="block-open-btn" type="button" data-memory="' + esc(memId) + '">查看完整记忆 ›</button>'
+                : "") +
+              remBtns +
+              (!remBtns && explained.showAclLink
+                ? '<button class="block-acl-link" type="button" data-micro-go="acl">去权限拓扑调整 ›</button>'
+                : "") +
+            "</div>"
+          : "") +
+        inlineMoreDrill +
+      "</div>" +
+    "</details>"
+  );
+}
+
 defineView("microscope", {
   title: "记忆显微镜",
   navLabel: "记忆显微镜",
   eyebrow: "Insight · Microscope",
   hint: "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉",
   async load() {
+    if (!Array.isArray(state.bots) && typeof apiTry === "function" && typeof apiGet === "function") {
+      const botPayload = await apiTry(() => apiGet("/bots"), { bots: [], persona: "" });
+      state.bots = Array.isArray(botPayload && botPayload.bots) ? botPayload.bots : [];
+      if (botPayload && compact(botPayload.persona)) {
+        state.activePersona = compact(botPayload.persona);
+      }
+    }
     return { result: microResult, form: microState };
   },
   render(data) {
     const form = data.form || microState;
     const result = data.result;
+    const currentScope = form.scope === "private" || form.scope === "group" ? form.scope : "all";
+    const currentTopK = int(form.topK || 8) || 8;
+    const currentBotId = compact(form.botId);
+    const currentPersonaId = compact(form.personaId);
+    const scopeChoices = [
+      ["all", "全部可检索记忆（管理检索）"],
+      ["private", "指定私聊窗口"],
+      ["group", "指定群聊窗口"],
+    ];
+    const scopeShort = {
+      all: "全部可检索",
+      private: "指定私聊",
+      group: "指定群聊",
+    };
 
-    const queryPanel =
-      '<div class="config-form">' +
-      '<label class="field"><span>模拟提问</span><textarea id="microQuery" rows="4" placeholder="例如：你最近写了什么 / 那个蓝色渐变小猪是什么">' +
-      esc(form.query) + "</textarea></label>" +
-      '<label class="field"><span>检索范围</span><select id="microScope">' +
-        [["all", "全部可检索记忆（管理检索）"], ["private", "指定私聊窗口"], ["group", "指定群聊窗口"]]
-          .map((row) => '<option value="' + row[0] + '"' + (form.scope === row[0] ? " selected" : "") + ">" + row[1] + "</option>")
-          .join("") +
-      "</select></label>" +
-      '<label class="field is-inline"><span>用户 ID</span><input id="microUser" type="text" value="' + esc(form.userId) + '" placeholder="私聊时填写" /></label>' +
-      '<label class="field is-inline"><span>群 ID</span><input id="microGroup" type="text" value="' + esc(form.groupId) + '" placeholder="群聊时填写" /></label>' +
-      '<label class="field is-inline"><span>召回条数</span><input id="microTopK" type="number" min="1" max="50" value="' + int(form.topK || 8) + '" /></label>' +
-      '<div class="pill-row"><button class="btn is-primary" type="button" id="microRunBtn">开始检索</button>' +
-      '<button class="btn is-ghost" type="button" id="microClearBtn">清空结果</button></div>' +
+    const userSuggestions = microBucketSuggestions("private");
+    const groupSuggestions = microBucketSuggestions("group");
+    const botSuggestions = microBotSuggestions();
+    const personaSuggestions = microPersonaSuggestions();
+
+    const userDatalist = userSuggestions.length
+      ? '<datalist id="microUserOptions">' +
+        userSuggestions.map((item) => '<option value="' + esc(item.id) + '" label="' + esc(item.label) + '"></option>').join("") +
+        "</datalist>"
+      : "";
+    const groupDatalist = groupSuggestions.length
+      ? '<datalist id="microGroupOptions">' +
+        groupSuggestions.map((item) => '<option value="' + esc(item.id) + '" label="' + esc(item.label) + '"></option>').join("") +
+        "</datalist>"
+      : "";
+    const personaDatalist = personaSuggestions.length
+      ? '<datalist id="microPersonaOptions">' +
+        personaSuggestions.map((name) => '<option value="' + esc(name) + '"></option>').join("") +
+        "</datalist>"
+      : "";
+
+    const botDefaultLabel = currentScope === "all" ? "全部机器人（不限）" : "自动识别当前机器人";
+    const hasCurrentBotInList = !currentBotId || botSuggestions.some((b) => b.id === currentBotId);
+    const botOptionsHtml =
+      '<option value=""' + (!currentBotId ? " selected" : "") + ">" + esc(botDefaultLabel) + "</option>" +
+      botSuggestions
+        .map(
+          (b) =>
+            '<option value="' + esc(b.id) + '"' + (currentBotId === b.id ? " selected" : "") + ">" +
+              esc(b.label) +
+            "</option>"
+        )
+        .join("") +
+      (!hasCurrentBotInList
+        ? '<option value="' + esc(currentBotId) + '" selected>' + esc(currentBotId) + "</option>"
+        : "");
+
+    const examplesRow = !compact(form.query)
+      ? '<div class="micro-examples">' +
+        '<span class="micro-examples-label">试试示例：</span>' +
+        MICRO_EXAMPLE_QUERIES.map(
+          (text) => '<button class="micro-example-chip" type="button" data-micro-example="' + esc(text) + '">' + esc(text) + "</button>"
+        ).join("") +
+        "</div>"
+      : "";
+
+    let telemetryHtml = "";
+    let modeNoteHtml = "";
+    let hits =
+      '<div class="micro-empty">' +
+        '<span class="micro-empty-icon" aria-hidden="true">🔬</span>' +
+        "<strong>还没有检索结果</strong>" +
+        "<p>在上方输入一句模拟提问（或点一个示例词），即可观察每条记忆的命中得分、分槽归属与排序依据。</p>" +
       "</div>";
-
-    let hits = emptyState("还没有检索结果", "输入一句模拟提问，看看记忆库会召回什么。");
-    let blocked = emptyState("暂无过滤记录", "召回过程中被 ACL、作用域或策略拦截的记忆会列在这里。");
-    let retrieval = "";
+    let blocked =
+      '<div class="micro-empty">' +
+        '<span class="micro-empty-icon is-ok" aria-hidden="true">🛡️</span>' +
+        "<strong>暂无过滤记录</strong>" +
+        "<p>召回过程中被 ACL 隔离、作用域过滤或策略拦截的候选记忆会按中文规则说明整理在这里，点击可展开详情并查看完整记忆。</p>" +
+      "</div>";
+    let hitSubtitle = "待运行 · 尚未执行模拟检索";
+    let blockedSubtitle = "被拦截的候选记忆与中文规则诊断";
 
     if (result) {
       const rows = Array.isArray(result.results) ? result.results : [];
+      const blockedRows = Array.isArray(result.blocked) ? result.blocked : [];
+      const maxScore = rows.reduce((mx, m) => Math.max(mx, Number(m && m.score) || 0), 0) || 1;
+      hitSubtitle = rows.length
+        ? "命中 " + rows.length + " 条 · 点击任意条目查看完整记忆详情"
+        : "本次检索命中 0 条";
+
       hits = rows.length
         ? rows
             .map((memory, index) => {
               const tone = memoryTone(memory);
+              const scoreVal = Number(memory && memory.score) || 0;
+              const pct = Math.max(8, Math.min(100, Math.round((scoreVal / maxScore) * 100)));
+              const scopeText = compact(memory.scope) === "group" ? "群聊" : compact(memory.scope) === "private" ? "私聊" : compact(memory.scope);
+              const visLabel = VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-";
+              const rawReason = compact(memory.reason);
+              const breakdownHtml = renderMicroScoreBreakdownHtml(memory);
               return (
                 '<button class="hit" type="button" data-memory="' + esc(memory.id) + '" data-rank="' + (index + 1) + '">' +
-                '<span class="hit-rank">' + (index + 1) + "</span>" +
-                '<span class="hit-main"><span class="hit-content">' + esc(clip(memoryTitle(memory), 110)) + "</span>" +
-                '<span class="hit-meta">' +
-                  badge(typeLabel(memory), tone || "fact") +
-                  badge(VISIBILITY_LABEL[compact(memory.visibility)] || compact(memory.visibility) || "-") +
-                  (compact(memory.reason) ? badge(clip(memory.reason, 24)) : "") +
-                  '<span class="hit-score">' + num(memory.score) + "</span>" +
-                "</span></span></button>"
+                  '<span class="hit-rank">' + (index + 1) + "</span>" +
+                  '<span class="hit-main">' +
+                    '<span class="hit-head">' +
+                      '<span class="hit-content">' + highlightMicroExcerpt(clip(memoryTitle(memory), 140), form.query) + "</span>" +
+                      '<span class="hit-score-wrap" title="综合召回得分 ' + esc(num(memory.score)) + '">' +
+                        '<span class="hit-score">' + esc(num(memory.score)) + "</span>" +
+                        '<span class="hit-meter"><i style="width:' + pct + '%"></i></span>' +
+                      "</span>" +
+                    "</span>" +
+                    breakdownHtml +
+                    '<span class="hit-meta">' +
+                      badge(typeLabel(memory), tone || "fact") +
+                      (scopeText ? badge(scopeText, compact(memory.scope) === "group" ? "group" : "private") : "") +
+                      badge(visLabel) +
+                      (rawReason ? '<span class="badge" title="' + esc(rawReason) + '">' + esc(clip(rawReason, 32)) + "</span>" : "") +
+                      '<span class="hit-open-cue">查看详情 ›</span>' +
+                    "</span>" +
+                  "</span>" +
+                "</button>"
               );
             })
             .join("")
-        : emptyState("没有召回任何记忆", "这句话没有命中记忆库，可以换个说法或放宽范围再试。");
+        : '<div class="micro-empty">' +
+            '<span class="micro-empty-icon" aria-hidden="true">🔍</span>' +
+            "<strong>没有召回任何记忆</strong>" +
+            "<p>这句话在当前上下文中没有命中可见记忆，可展开右侧被拦截诊断排查具体规则，或调整范围/机器人/人设再试。</p>" +
+          "</div>";
 
-      const blockedRows = Array.isArray(result.blocked) ? result.blocked : [];
-      blocked = blockedRows.length
-        ? blockedRows
-            .slice(0, 12)
-            .map((item) => {
-              const text =
-                typeof item === "string"
-                  ? item
-                  : compact(item.reason) || compact(item.memory_type) || jsonPreview(item);
-              const title =
-                typeof item === "object" && item !== null
-                  ? clip(compact(item.content) || compact(item.title) || compact(item.id), 60)
-                  : "";
-              return '<div class="block-row"><span>' + esc(text) + (title ? "<br /><b>" + esc(title) + "</b>" : "") + "</span></div>";
-            })
-            .join("")
-        : emptyState("没有过滤记录", "本次召回没有记忆被拦截。");
+      blockedSubtitle = blockedRows.length
+        ? "共记录 " + blockedRows.length + " 条拦截诊断 · 点击任意卡片展开规则详解"
+        : "本次召回无拦截记录";
+
+      if (blockedRows.length) {
+        const counts = { acl: 0, scope: 0, policy: 0 };
+        blockedRows.forEach((item) => {
+          const text = typeof item === "string"
+            ? item
+            : compact(item && item.reason) || compact(item && item.rule_code) || compact(item && item.memory_type);
+          const cls = classifyMicroBlockedReason(text, typeof item === "object" ? item : null);
+          counts[cls.cat] += 1;
+        });
+        const searchId = compact(result.search_id);
+        const renderedBlocked = blockedRows
+          .slice(0, 16)
+          .map((item) => renderMicroBlockedCard(item, { searchId }))
+          .join("");
+        const summaryChips =
+          '<div class="micro-blocked-summary">' +
+            (counts.acl ? badge("ACL 隔离 " + counts.acl, "danger") : "") +
+            (counts.scope ? badge("作用域/前置筛选 " + counts.scope, "accent") : "") +
+            (counts.policy ? badge("策略拦截 " + counts.policy, "warn") : "") +
+          "</div>";
+        const moreNote = blockedRows.length > 16
+          ? '<div class="micro-blocked-more">已展示前 16 条，共 ' + blockedRows.length + " 条拦截记录</div>"
+          : "";
+        blocked = summaryChips + renderedBlocked + moreNote;
+      } else {
+        blocked =
+          '<div class="micro-empty">' +
+            '<span class="micro-empty-icon is-ok" aria-hidden="true">✅</span>' +
+            "<strong>没有过滤记录</strong>" +
+            "<p>本次模拟召回中，没有候选记忆被 ACL、作用域或策略拦截。</p>" +
+          "</div>";
+      }
 
       const info = result.retrieval || {};
       const slotCounts = info.slot_counts || {};
-      retrieval =
-        '<dl class="kv" style="margin-bottom:10px">' +
-        "<dt>检索模式</dt><dd>" + esc(compact((result.search_context || {}).mode) || "-") + "</dd>" +
-        "<dt>编排</dt><dd>" + (info.orchestration_enabled ? "已启用" : "未启用") + "</dd>" +
-        "<dt>Top K</dt><dd>" + int(info.top_k) + "</dd>" +
-        "<dt>命中</dt><dd>" + ((result.results || []).length) + " 条</dd>" +
-        "</dl>" +
-        (Object.keys(slotCounts).length
-          ? '<div class="tag-row">' + Object.keys(slotCounts).map((slot) => badge(slot + " " + int(slotCounts[slot]), "accent")).join("") + "</div>"
-          : "") +
-        ((info.capped_slots || []).length
-          ? '<div class="tag-row" style="margin-top:6px">' + info.capped_slots.map((slot) => badge("受限 " + slot, "warn")).join("") + "</div>"
-          : "");
+      const sctx = result.search_context || {};
+      const modeText = compact(sctx.mode) || (currentScope === "all" ? "all" : "session");
+      const effBot = compact(sctx.bot_id);
+      const effPersona = compact(sctx.persona_id);
+      const autoTag = sctx.auto_resolved ? " (自动)" : "";
+      telemetryHtml =
+        '<div class="micro-telemetry">' +
+          '<div class="micro-telemetry-metrics">' +
+            "<span>模式 <b>" + esc(modeText) + "</b></span>" +
+            "<span>编排 <b>" + (info.orchestration_enabled ? "已启用" : "未启用") + "</b></span>" +
+            "<span>Top K <b>" + int(info.top_k || currentTopK) + "</b></span>" +
+            "<span>命中 <b>" + rows.length + " 条</b></span>" +
+            "<span>过滤 <b>" + blockedRows.length + " 条</b></span>" +
+            (effBot ? "<span>机器人 <b>" + esc(effBot) + esc(autoTag) + "</b></span>" : "") +
+            (effPersona ? "<span>人设 <b>" + esc(effPersona) + esc(autoTag) + "</b></span>" : "") +
+          "</div>" +
+          (Object.keys(slotCounts).length || (info.capped_slots || []).length
+            ? '<div class="micro-telemetry-slots">' +
+                Object.keys(slotCounts).map((slot) => badge(slot + " " + int(slotCounts[slot]), "accent")).join("") +
+                (info.capped_slots || []).map((slot) => badge("受限 " + slot, "warn")).join("") +
+              "</div>"
+            : "") +
+        "</div>";
+      modeNoteHtml =
+        '<div class="micro-mode-note">' +
+          "说明：<b>记忆显微镜</b> 模拟真实对话综合召回（多路召回 + 时间衰减 + 重排 + 槽位编排）；如需按纯向量余弦相似度直搜，可前往 <b>记忆星图 · 探针</b>。" +
+        "</div>";
     }
 
+    const consoleBody =
+      '<div class="micro-console">' +
+        '<div class="micro-prompt-row">' +
+          '<div class="micro-prompt-box">' +
+            '<textarea id="microQuery" rows="2" placeholder="输入一句模拟提问，例如：你最近记住我喜欢什么？ / 之前约好要做的事（Ctrl + Enter 快速检索）">' +
+              esc(form.query) +
+            "</textarea>" +
+            examplesRow +
+          "</div>" +
+          '<div class="micro-prompt-actions">' +
+            '<button class="btn is-primary" type="button" id="microRunBtn">开始检索</button>' +
+            '<button class="btn is-ghost" type="button" id="microClearBtn">清空结果</button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="micro-params">' +
+          '<div class="micro-param micro-scope-field">' +
+            '<span class="micro-param-label">检索范围</span>' +
+            '<div class="micro-scope-seg" role="radiogroup" aria-label="检索范围">' +
+              scopeChoices
+                .map(
+                  (row) =>
+                    '<button class="micro-scope-pill' + (currentScope === row[0] ? " is-active" : "") +
+                    '" type="button" role="radio" aria-checked="' + (currentScope === row[0] ? "true" : "false") +
+                    '" data-micro-scope="' + row[0] + '">' +
+                      esc(scopeShort[row[0]] || row[1]) +
+                    "</button>"
+                )
+                .join("") +
+            "</div>" +
+            '<select id="microScope" class="micro-scope-native" aria-label="检索范围选择">' +
+              scopeChoices
+                .map((row) => '<option value="' + row[0] + '"' + (currentScope === row[0] ? " selected" : "") + ">" + row[1] + "</option>")
+                .join("") +
+            "</select>" +
+          "</div>" +
+          '<label class="micro-param micro-id-field ' + (currentScope === "private" ? "is-active" : "is-muted") + '">' +
+            '<span class="micro-param-label">用户 ID<span class="micro-param-req" data-req-for="private"' + (currentScope === "private" ? "" : " hidden") + '>私聊必填</span></span>' +
+            '<input id="microUser" type="text" list="microUserOptions" value="' + esc(form.userId) + '" placeholder="' +
+              (currentScope === "private" ? "输入或选择私聊用户 ID" : "切换「指定私聊」后填写") + '" />' +
+          "</label>" +
+          '<label class="micro-param micro-id-field ' + (currentScope === "group" ? "is-active" : "is-muted") + '">' +
+            '<span class="micro-param-label">群 ID<span class="micro-param-req" data-req-for="group"' + (currentScope === "group" ? "" : " hidden") + '>群聊必填</span></span>' +
+            '<input id="microGroup" type="text" list="microGroupOptions" value="' + esc(form.groupId) + '" placeholder="' +
+              (currentScope === "group" ? "输入或选择群 ID" : "切换「指定群聊」后填写") + '" />' +
+          "</label>" +
+          '<label class="micro-param micro-bot-field">' +
+            '<span class="micro-param-label">机器人 (Bot)</span>' +
+            '<select id="microBot" aria-label="机器人选择">' + botOptionsHtml + "</select>" +
+          "</label>" +
+          '<label class="micro-param micro-persona-field">' +
+            '<span class="micro-param-label">人设（可选）</span>' +
+            '<input id="microPersona" type="text" list="microPersonaOptions" value="' + esc(currentPersonaId) + '" placeholder="' +
+              (state.activePersona ? "默认不限，如：" + esc(state.activePersona) : "留空则不限人设") + '" />' +
+          "</label>" +
+          '<div class="micro-param micro-topk-field">' +
+            '<span class="micro-param-label">召回条数</span>' +
+            '<div class="micro-topk-row">' +
+              '<input id="microTopK" class="micro-topk-input" type="number" min="1" max="50" value="' + currentTopK + '" aria-label="召回条数" />' +
+              MICRO_TOPK_PRESETS.map(
+                (n) =>
+                  '<button class="micro-topk-step' + (currentTopK === n ? " is-active" : "") + '" type="button" data-micro-topk="' + n + '">' + n + "</button>"
+              ).join("") +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        userDatalist +
+        groupDatalist +
+        personaDatalist +
+        telemetryHtml +
+        modeNoteHtml +
+      "</div>";
+
+    const focusBannerHtml = result ? renderMicroFocusBanner(result) : "";
+    const remBannerHtml = renderMicroRemediationBanner();
+    const waterfallHtml = result ? renderMicroWaterfallHtml(result) : "";
+
     return (
-      '<div class="micro-grid">' +
-      card("召回测试", "模拟一次真实提问", queryPanel + (retrieval ? '<div style="margin-top:14px">' + retrieval + "</div>" : "")) +
-      card("命中记忆", result ? (result.results || []).length + " 条" : "待运行", '<div class="row-list">' + hits + "</div>") +
-      card("过滤原因", "被拦截的记忆", '<div style="display:grid;gap:6px">' + blocked + "</div>") +
+      '<div class="micro-lab">' +
+        card(
+          "召回控制台",
+          "模拟一次真实提问 · 观察评分、槽位编排与权限拦截链路",
+          consoleBody,
+          badge("Ctrl + Enter 快速检索", ""),
+          "micro-console-card"
+        ) +
+        remBannerHtml +
+        focusBannerHtml +
+        waterfallHtml +
+        '<div class="micro-grid">' +
+          card("命中记忆", hitSubtitle, '<div class="micro-pane-body">' + hits + "</div>", "", "micro-results-card") +
+          card("过滤原因 · 被拦截诊断", blockedSubtitle, '<div class="micro-pane-body">' + blocked + "</div>", "", "micro-blocked-card") +
+        "</div>" +
       "</div>"
     );
   },
   mount(node) {
+    const botSel = $("#microBot", node);
+    const personaInput = $("#microPersona", node);
+
+    const syncScopeUi = (nextScope) => {
+      const scopeSel = $("#microScope", node);
+      if (scopeSel && scopeSel.value !== nextScope) scopeSel.value = nextScope;
+      microState.scope = nextScope;
+      $$("[data-micro-scope]", node).forEach((btn) => {
+        const active = btn.dataset.microScope === nextScope;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      });
+      const userInput = $("#microUser", node);
+      const groupInput = $("#microGroup", node);
+      const userField = userInput && userInput.closest(".micro-id-field");
+      const groupField = groupInput && groupInput.closest(".micro-id-field");
+      if (userField) {
+        userField.classList.toggle("is-active", nextScope === "private");
+        userField.classList.toggle("is-muted", nextScope !== "private");
+      }
+      if (groupField) {
+        groupField.classList.toggle("is-active", nextScope === "group");
+        groupField.classList.toggle("is-muted", nextScope !== "group");
+      }
+      if (userInput) {
+        userInput.placeholder = nextScope === "private" ? "输入或选择私聊用户 ID" : "切换「指定私聊」后填写";
+      }
+      if (groupInput) {
+        groupInput.placeholder = nextScope === "group" ? "输入或选择群 ID" : "切换「指定群聊」后填写";
+      }
+      $$("[data-req-for]", node).forEach((badgeEl) => {
+        badgeEl.hidden = badgeEl.dataset.reqFor !== nextScope;
+      });
+      if (botSel) {
+        const firstOpt = botSel.options && botSel.options[0];
+        if (firstOpt && firstOpt.value === "") {
+          firstOpt.textContent = nextScope === "all" ? "全部机器人（不限）" : "自动识别当前机器人";
+        }
+        if (nextScope === "all") {
+          if (!microState.botExplicit) {
+            microState.botId = "";
+            botSel.value = "";
+          }
+        } else if (!microState.botExplicit && !microState.botId) {
+          const suggestions = microBotSuggestions();
+          if (suggestions.length) {
+            microState.botId = suggestions[0].id;
+            botSel.value = suggestions[0].id;
+          }
+        }
+      }
+      if (personaInput) {
+        if (nextScope === "all") {
+          if (!microState.personaExplicit) {
+            microState.personaId = "";
+            personaInput.value = "";
+          }
+        } else if (!microState.personaExplicit && !microState.personaId && compact(state.activePersona)) {
+          microState.personaId = compact(state.activePersona);
+          personaInput.value = microState.personaId;
+        }
+      }
+    };
+
     const run = async () => {
       microState.query = $("#microQuery", node).value.trim();
       microState.scope = $("#microScope", node).value;
       microState.userId = $("#microUser", node).value.trim();
       microState.groupId = $("#microGroup", node).value.trim();
-      microState.topK = int($("#microTopK", node).value) || 8;
+      microState.botId = botSel ? botSel.value.trim() : microState.botId;
+      microState.personaId = personaInput ? personaInput.value.trim() : microState.personaId;
+      microState.topK = Math.max(1, Math.min(50, int($("#microTopK", node).value) || 8));
       if (!microState.query) {
         toast("请先输入一句模拟提问", "error");
         return;
       }
+      if (microState.scope === "private" && !microState.userId) {
+        toast("指定私聊窗口时请先填写用户 ID", "error");
+        $("#microUser", node).focus();
+        return;
+      }
+      if (microState.scope === "group" && !microState.groupId) {
+        toast("指定群聊窗口时请先填写群 ID", "error");
+        $("#microGroup", node).focus();
+        return;
+      }
       await withBusy("正在召回…", async () => {
-        microResult = await apiPost("/search", {
+        const searchBody = {
           query: microState.query,
           scope: microState.scope === "all" ? "unknown" : microState.scope,
-          user_id: microState.userId,
-          group_id: microState.groupId,
+          user_id: microState.scope === "private" ? microState.userId : "",
+          group_id: microState.scope === "group" ? microState.groupId : "",
+          bot_id: microState.botId,
+          persona_id: microState.personaId,
           top_k: microState.topK,
           context_mode: microState.scope === "all" ? "all" : "session",
-        });
+        };
+        if (compact(microState.focusMemoryId)) {
+          searchBody.focus_memory_id = compact(microState.focusMemoryId);
+        }
+        microState.drillCache = {};
+        microResult = await apiPost("/search", searchBody);
         toast("召回完成", "ok");
-        go("microscope");
+        go("microscope", { inPlace: true });
       });
     };
+
+    const runUndoRemediation = async (undoRec) => {
+      const rec = undoRec || microState.lastRemediation;
+      if (!rec || !compact(rec.id) || !rec.previousState) return;
+      await withBusy("正在撤销修改…", async () => {
+        const res = await apiPost("/memory/remediate", {
+          id: rec.id,
+          action: "revert",
+          previous_state: rec.previousState,
+        });
+        microState.lastRemediation = null;
+        invalidatePool();
+        toast(compact(res && res.summary) || "已撤销刚才修改", "ok");
+        go("microscope", { inPlace: true });
+      });
+    };
+
+    const loadDrillPage = async (drillEl, opts) => {
+      if (!drillEl) return;
+      const code = compact(drillEl.dataset.drillCode);
+      const searchId = compact(drillEl.dataset.drillSearchId || (microResult && microResult.search_id));
+      if (!code || !searchId) return;
+      const listEl = drillEl.querySelector(".micro-drill-list");
+      const counterEl = drillEl.querySelector(".micro-drill-counter");
+      const footerEl = drillEl.querySelector(".micro-drill-footer");
+      if (!listEl) return;
+
+      const offset = Math.max(0, int(opts && opts.offset));
+      const limit = 15;
+      const q = compact(opts && opts.q);
+      const append = Boolean(opts && opts.append);
+      const reqSeq = (int(drillEl.dataset.drillSeq) || 0) + 1;
+      drillEl.dataset.drillSeq = String(reqSeq);
+
+      if (!append) {
+        listEl.innerHTML = '<div class="micro-drill-placeholder">正在加载排除记忆明细…</div>';
+        if (footerEl) footerEl.hidden = true;
+      } else if (footerEl) {
+        const moreBtn = footerEl.querySelector("[data-drill-more]");
+        if (moreBtn) {
+          moreBtn.disabled = true;
+          moreBtn.textContent = "加载中…";
+        }
+      }
+
+      try {
+        const res = await apiPost("/search/blocked-items", {
+          search_id: searchId,
+          rule_code: code,
+          offset,
+          limit,
+          q,
+        });
+        if (int(drillEl.dataset.drillSeq) !== reqSeq) return;
+        if (res && res.expired_snapshot) {
+          listEl.innerHTML =
+            '<div class="micro-drill-placeholder">' +
+              "当前排查快照已过期，请重新运行检索以刷新排除明细。" +
+              ' <button class="micro-act-btn is-primary" type="button" data-drill-refresh="1">重新运行检索</button>' +
+            "</div>";
+          if (counterEl) counterEl.textContent = "快照已过期";
+          if (footerEl) footerEl.hidden = true;
+          return;
+        }
+        const items = Array.isArray(res && res.items) ? res.items : [];
+        const total = int(res && res.total);
+        const matched = int(res && res.matched_total);
+        const hasMore = Boolean(res && res.has_more);
+        const html = items.map((entry) => renderMicroDrillItem(entry)).join("");
+
+        if (!append) {
+          listEl.innerHTML = html || (
+            '<div class="micro-drill-placeholder">' +
+              (q ? "未找到包含「" + esc(q) + "」的排除记忆。" : "当前原因桶暂无可展示的记忆记录。") +
+            "</div>"
+          );
+        } else if (html) {
+          listEl.insertAdjacentHTML("beforeend", html);
+        }
+
+        const loadedCount = listEl.querySelectorAll(".micro-drill-item").length;
+        drillEl.dataset.drillLoaded = String(loadedCount);
+        drillEl.dataset.drillQuery = q;
+        if (counterEl) {
+          counterEl.textContent = q
+            ? "筛选命中 " + matched.toLocaleString("zh-CN") + " 条（已载入 " + loadedCount + " / 原桶 " + total.toLocaleString("zh-CN") + " 条）"
+            : "已载入 " + loadedCount.toLocaleString("zh-CN") + " / 共 " + total.toLocaleString("zh-CN") + " 条";
+        }
+        if (footerEl) {
+          if (hasMore) {
+            const remaining = Math.max(0, (q ? matched : total) - (offset + items.length));
+            footerEl.hidden = false;
+            footerEl.innerHTML =
+              '<button class="btn is-sm is-ghost" type="button" data-drill-more="' + (offset + items.length) + '">' +
+                "加载更多（剩余 " + remaining.toLocaleString("zh-CN") + " 条）" +
+              "</button>";
+          } else {
+            footerEl.hidden = true;
+            footerEl.innerHTML = "";
+          }
+        }
+      } catch (err) {
+        if (int(drillEl.dataset.drillSeq) !== reqSeq) return;
+        listEl.innerHTML =
+          '<div class="micro-drill-placeholder">加载排除明细失败：' + esc(err && err.message ? err.message : "请求异常") + "</div>";
+      }
+    };
+
     $("#microRunBtn", node).addEventListener("click", run);
     $("#microClearBtn", node).addEventListener("click", () => {
+      microState.query = "";
+      microState.focusMemoryId = "";
+      microState.lastRemediation = null;
+      microState.drillCache = {};
       microResult = null;
-      go("microscope");
+      go("microscope", { inPlace: true });
     });
-    $$("[data-memory]", node).forEach((row) => {
-      row.addEventListener("click", () => openMemory(row.dataset.memory));
+
+    const queryInput = $("#microQuery", node);
+    if (queryInput) {
+      queryInput.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          event.preventDefault();
+          run();
+        }
+      });
+    }
+
+    const scopeSel = $("#microScope", node);
+    if (scopeSel) {
+      scopeSel.addEventListener("change", () => syncScopeUi(scopeSel.value));
+    }
+    $$("[data-micro-scope]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.microScope || "all";
+        syncScopeUi(next);
+        if (next === "private" && $("#microUser", node)) $("#microUser", node).focus();
+        if (next === "group" && $("#microGroup", node)) $("#microGroup", node).focus();
+      });
     });
+
+    if (botSel) {
+      botSel.addEventListener("change", () => {
+        microState.botId = botSel.value.trim();
+        microState.botExplicit = Boolean(microState.botId);
+      });
+    }
+    if (personaInput) {
+      personaInput.addEventListener("input", () => {
+        microState.personaId = personaInput.value.trim();
+        microState.personaExplicit = Boolean(microState.personaId);
+      });
+    }
+
+    const topKInput = $("#microTopK", node);
+    const syncTopKPills = (val) => {
+      $$("[data-micro-topk]", node).forEach((el) => {
+        el.classList.toggle("is-active", int(el.dataset.microTopk) === val);
+      });
+    };
+    if (topKInput) {
+      topKInput.addEventListener("input", () => {
+        const val = int(topKInput.value);
+        if (val >= 1 && val <= 50) microState.topK = val;
+        syncTopKPills(val);
+      });
+    }
+    $$("[data-micro-topk]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = int(btn.dataset.microTopk) || 8;
+        microState.topK = val;
+        if (topKInput) topKInput.value = String(val);
+        syncTopKPills(val);
+      });
+    });
+
+    $$("[data-micro-example]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const text = btn.dataset.microExample || "";
+        if (queryInput) queryInput.value = text;
+        microState.query = text;
+        run();
+      });
+    });
+
+    $$("details.block-bd-drill[data-drillable='1']", node).forEach((drillEl) => {
+      drillEl.addEventListener("toggle", () => {
+        if (!drillEl.open) return;
+        if (drillEl.dataset.drillLoaded) return;
+        const filterInput = drillEl.querySelector(".micro-drill-filter");
+        loadDrillPage(drillEl, { offset: 0, append: false, q: filterInput ? filterInput.value : "" });
+      });
+      const filterInput = drillEl.querySelector(".micro-drill-filter");
+      if (filterInput) {
+        let timer = null;
+        filterInput.addEventListener("input", () => {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            loadDrillPage(drillEl, { offset: 0, append: false, q: filterInput.value });
+          }, 220);
+        });
+      }
+    });
+
+    const clearFocusBtn = $("#microClearFocusBtn", node);
+    if (clearFocusBtn) {
+      clearFocusBtn.addEventListener("click", () => {
+        microState.focusMemoryId = "";
+        if (microResult && typeof microResult === "object") {
+          microResult = Object.assign({}, microResult, { focus_status: null });
+        }
+        go("microscope", { inPlace: true });
+      });
+    }
+    const rerunFixBtn = $("#microRerunAfterFixBtn", node);
+    if (rerunFixBtn) rerunFixBtn.addEventListener("click", run);
+    const undoFixBtn = $("#microUndoFixBtn", node);
+    if (undoFixBtn) undoFixBtn.addEventListener("click", () => runUndoRemediation());
+    const dismissFixBtn = $("#microDismissFixBtn", node);
+    if (dismissFixBtn) {
+      dismissFixBtn.addEventListener("click", () => {
+        microState.lastRemediation = null;
+        const banner = $("#microRemBanner", node);
+        if (banner) banner.remove();
+      });
+    }
+
+    // Delegated actions across static cards, focus banners, and lazy-loaded drill-down items.
+    if (node && typeof node.addEventListener === "function") {
+      node.addEventListener("click", async (event) => {
+        const target = event && event.target && typeof event.target.closest === "function" ? event.target : null;
+        if (!target) return;
+
+        const moreBtn = target.closest("[data-drill-more]");
+        if (moreBtn) {
+          event.stopPropagation();
+          const drillEl = moreBtn.closest("details.block-bd-drill");
+          if (drillEl) {
+            const filterInput = drillEl.querySelector(".micro-drill-filter");
+            loadDrillPage(drillEl, {
+              offset: int(moreBtn.dataset.drillMore),
+              append: true,
+              q: filterInput ? filterInput.value : "",
+            });
+          }
+          return;
+        }
+
+        const refreshBtn = target.closest("[data-drill-refresh]");
+        if (refreshBtn) {
+          event.stopPropagation();
+          run();
+          return;
+        }
+
+        const goBtn = target.closest("[data-micro-go]");
+        if (goBtn) {
+          event.stopPropagation();
+          event.preventDefault();
+          if (goBtn.dataset.microGo) go(goBtn.dataset.microGo);
+          return;
+        }
+
+        const cfgBtn = target.closest("[data-micro-cfg-mod]");
+        if (cfgBtn) {
+          event.stopPropagation();
+          event.preventDefault();
+          jumpToMicroConfig(cfgBtn.dataset.microCfgMod, cfgBtn.dataset.microCfgField || "");
+          return;
+        }
+
+        const simBtn = target.closest("[data-micro-sim-scope]");
+        if (simBtn) {
+          event.stopPropagation();
+          event.preventDefault();
+          const nextScope = compact(simBtn.dataset.microSimScope) || "all";
+          const nextUser = compact(simBtn.dataset.microSimUser);
+          const nextGroup = compact(simBtn.dataset.microSimGroup);
+          const nextBot = compact(simBtn.dataset.microSimBot);
+          const nextPersona = compact(simBtn.dataset.microSimPersona);
+          const nextFocus = compact(simBtn.dataset.microSimFocus);
+          const effectiveScope =
+            nextScope === "private" && nextUser
+              ? "private"
+              : nextScope === "group" && nextGroup
+                ? "group"
+                : "all";
+          microState.botId = nextBot;
+          microState.botExplicit = Boolean(nextBot);
+          microState.personaId = nextPersona;
+          microState.personaExplicit = Boolean(nextPersona);
+          if (nextUser) microState.userId = nextUser;
+          if (nextGroup) microState.groupId = nextGroup;
+          if (nextFocus) microState.focusMemoryId = nextFocus;
+
+          syncScopeUi(effectiveScope);
+          const userEl = $("#microUser", node);
+          const groupEl = $("#microGroup", node);
+          if (userEl && nextUser) userEl.value = nextUser;
+          if (groupEl && nextGroup) groupEl.value = nextGroup;
+          if (botSel) {
+            if (nextBot && !Array.from(botSel.options || []).some((opt) => opt.value === nextBot)) {
+              const opt = document.createElement("option");
+              opt.value = nextBot;
+              opt.textContent = nextBot;
+              botSel.appendChild(opt);
+            }
+            botSel.value = nextBot;
+          }
+          if (personaInput) personaInput.value = nextPersona;
+          run();
+          return;
+        }
+
+        const undoInlineBtn = target.closest("[data-micro-inline-undo]");
+        if (undoInlineBtn) {
+          event.stopPropagation();
+          event.preventDefault();
+          runUndoRemediation();
+          return;
+        }
+
+        const remBtn = target.closest("[data-micro-remediate]");
+        if (remBtn) {
+          event.stopPropagation();
+          event.preventDefault();
+          const action = compact(remBtn.dataset.microRemediate);
+          const memId = compact(remBtn.dataset.remId);
+          const reasonCode = compact(remBtn.dataset.remCode);
+          if (!action || !memId) return;
+          const cardEl = remBtn.closest(".micro-drill-item") || remBtn.closest(".block-row");
+          remBtn.disabled = true;
+          try {
+            const res = await apiPost("/memory/remediate", {
+              id: memId,
+              action,
+              reason_code: reasonCode,
+            });
+            const summary = compact(res && res.summary) || "记忆已修复";
+            const excerptEl = cardEl && cardEl.querySelector(".micro-drill-item-content, .block-row-title");
+            microState.lastRemediation = {
+              id: memId,
+              action,
+              summary,
+              previousState: (res && res.previous_state) || null,
+              title: excerptEl ? clip(excerptEl.textContent, 42) : memId,
+            };
+            microState.focusMemoryId = memId;
+            invalidatePool();
+            toast(summary + "，点击「重新运行本次模拟」验证效果", "ok");
+            if (cardEl) {
+              cardEl.classList.add("is-remediated");
+              const statusEl = cardEl.querySelector(".micro-drill-item-status");
+              if (statusEl) {
+                statusEl.hidden = false;
+                statusEl.innerHTML =
+                  '<span class="micro-rem-done-text">✅ ' + esc(summary) + "</span>" +
+                  '<button class="micro-act-btn is-primary" type="button" data-drill-refresh="1">重新运行本次模拟</button>' +
+                  (microState.lastRemediation.previousState
+                    ? '<button class="micro-act-btn is-ghost" type="button" data-micro-inline-undo="1">撤销刚才修改</button>'
+                    : "");
+              }
+            }
+            const existingBanner = $("#microRemBanner", node);
+            const nextBannerHtml = renderMicroRemediationBanner();
+            if (existingBanner) {
+              existingBanner.outerHTML = nextBannerHtml;
+            } else {
+              const consoleCard = $(".micro-console-card", node);
+              if (consoleCard && nextBannerHtml) {
+                consoleCard.insertAdjacentHTML("afterend", nextBannerHtml);
+              }
+            }
+            const freshRerun = $("#microRerunAfterFixBtn", node);
+            if (freshRerun) freshRerun.addEventListener("click", run);
+            const freshUndo = $("#microUndoFixBtn", node);
+            if (freshUndo) freshUndo.addEventListener("click", () => runUndoRemediation());
+            const freshDismiss = $("#microDismissFixBtn", node);
+            if (freshDismiss) {
+              freshDismiss.addEventListener("click", () => {
+                microState.lastRemediation = null;
+                const b = $("#microRemBanner", node);
+                if (b) b.remove();
+              });
+            }
+          } catch (err) {
+            toast("修复失败：" + (err && err.message ? err.message : "请重试"), "error");
+          } finally {
+            remBtn.disabled = false;
+          }
+          return;
+        }
+
+        const memRow = target.closest("[data-memory]");
+        if (memRow) {
+          event.stopPropagation();
+          openMemory(memRow.dataset.memory);
+        }
+      });
+    } else {
+      $$("[data-micro-go]", node).forEach((btn) => {
+        btn.addEventListener("click", (event) => {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (event && typeof event.preventDefault === "function") event.preventDefault();
+          if (btn.dataset.microGo) go(btn.dataset.microGo);
+        });
+      });
+      $$("[data-memory]", node).forEach((row) => {
+        row.addEventListener("click", (event) => {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          openMemory(row.dataset.memory);
+        });
+      });
+    }
+
+    if (microState.pendingAutoRun) {
+      microState.pendingAutoRun = false;
+      if (compact(microState.query)) {
+        setTimeout(() => run(), 0);
+      }
+    }
   },
 });
 
