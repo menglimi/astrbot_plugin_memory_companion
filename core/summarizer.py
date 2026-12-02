@@ -324,6 +324,7 @@ class MemorySummarizer:
         {"未知", "用户", "群成员", "某人", "某用户", "某群成员", "bot", "self", "unknown"}
     )
     _COLLECTIVE_MEMBER_RE = re.compile(r"(?<!某)群成员")
+    _UNKNOWN_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9_])unknown(?![A-Za-z0-9_])", re.IGNORECASE)
 
     @classmethod
     def _has_explicit_participant_mention(
@@ -361,10 +362,28 @@ class MemorySummarizer:
         cls,
         summary: str,
         rows: list[dict[str, Any]],
+        *,
+        canonical_summary: str = "",
+        key_facts: list[str] | None = None,
     ) -> str:
+        raw_corpus = "\n".join(clean_text(row.get("content"), 700) for row in rows)
+        checked_outputs = [
+            text
+            for text in (
+                clean_text(summary, 2000),
+                clean_text(canonical_summary, 2000),
+                *(clean_text(fact, 300) for fact in (key_facts or [])),
+            )
+            if text
+        ]
+        if not checked_outputs:
+            return ""
+        if not cls._UNKNOWN_PLACEHOLDER_RE.search(raw_corpus) and any(
+            cls._UNKNOWN_PLACEHOLDER_RE.search(text) for text in checked_outputs
+        ):
+            return "摘要正文或事实含未落地的 unknown 占位符，请改用原文昵称或稳定 ID（若确无对象名请自然省略）"
         if not summary:
             return ""
-        raw_corpus = "\n".join(clean_text(row.get("content"), 700) for row in rows)
         has_anonymous = any(
             term in summary and term not in raw_corpus
             for term in cls._GENERIC_PERSON_PLACEHOLDERS
@@ -394,7 +413,9 @@ class MemorySummarizer:
             else:
                 name = clean_text(metadata.get("sender_name") or row.get("subject_id") or "未知", 80)
                 speaker = name
-            sender_id = clean_text(row.get("subject_id"), 80) or "unknown"
+            sender_id = clean_text(row.get("subject_id"), 80)
+            if sender_id.casefold() == "unknown":
+                sender_id = ""
             occurred = self._format_local_time(row.get("occurred_at") or row.get("created_at"))
             original_content = clean_text(row.get("content"), 700)
             if not original_content:
@@ -590,7 +611,7 @@ class MemorySummarizer:
             "refs 只填写直接支持该事实的真实 event_id；evidence 是短引文数组，每项包含 ref 和 quote，quote 必须逐字摘自对应消息，"
             "只保留足以核对该事实的最短片段，不要复制整条聊天。没有直接证据的内容不要输出。\n"
             "若重要事件由一问一答共同说明，保留回答中的具体信息及其来源；问题只能证明问过，不能替代答案。相似话题和后来的复述不是独立证据。\n"
-            "6. 必须使用消息前缀里的具体昵称或稳定 ID，禁止用“用户、某用户、某人、有人、群成员、对方”替代。\n"
+            "6. 必须使用消息前缀里的具体昵称或稳定 ID，禁止用“用户、某用户、某人、有人、群成员、对方、unknown”替代。\n"
             f"7. 每条消息的 time 字段都是 {timezone_name()} 本地绝对时间；总结时必须按各条消息自己的 time 判断上午/中午/晚上，不能只按总结触发时间判断。\n"
             "time 首先表示消息记录时间；消息可能在追问或回忆更早的事，事情的实际日期须由原文和明确的时间锚点支持，无法确定时保留未知。\n"
             "8. 长期记忆正文、canonical_summary 和 key_facts 禁止使用“今天、昨天、明天、今晚、昨晚、刚才、现在”等相对时间词；必须写成“YYYY-MM-DD 中午/晚上”这类绝对日期表达。\n"
@@ -1217,7 +1238,12 @@ class MemorySummarizer:
             cited = [row for row in rows if clean_text(row.get("id"), 160) in refs]
             if cited and self.citation_check(summary, cited)[0] == "unsupported":
                 warnings.append("摘要正文与所引用消息缺乏对应")
-        generic_person_warning = self._detect_generic_person_style_warning(summary, rows)
+        generic_person_warning = self._detect_generic_person_style_warning(
+            summary,
+            rows,
+            canonical_summary=canonical,
+            key_facts=key_facts,
+        )
         if generic_person_warning:
             style_warnings.append(generic_person_warning)
             repairable_style_warnings.append(generic_person_warning)

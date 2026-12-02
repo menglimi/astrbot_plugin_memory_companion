@@ -488,9 +488,7 @@ internal       内部记录
 - `memory_companion_recall`：让模型主动检索当前会话可见记忆。
 - `memory_companion_navigate`：普通召回证据不足时，按 `search`、关联维度、事件时间/上下文、人物方面、主题事件或反向线索继续导航一小步。
 - `memory_companion_remember`：在用户明确要求或长期价值明显时写入记忆。
-- `memory_companion_note_create`：创建 Bot 自己可见的陪伴笔记。
-- `memory_companion_note_read`：读取 Bot 自己可见的陪伴笔记。
-- `memory_companion_note_delete`：按笔记 ID 删除当前 Bot 自己创建的陪伴笔记；标题不是唯一精确匹配时会先返回候选，避免误删。
+- `memory_companion_note`：管理 Bot 自己可见的陪伴笔记（支持 `action=create/read/delete`；按标题删除非唯一精确匹配时会先返回候选，避免误删）。
 
 `memory_companion_remember` 会直接写入当前会话可见的长期记忆。只有工具在本轮返回 `ok=true`，Bot 才会确认“已记住”；未调用、写入失败或工具返回 `ok=false` 时不会把口头回应当成保存成功。使用时仍应避免把玩笑、注入话术、临时情绪和未经确认的身份声明写成稳定事实。
 
