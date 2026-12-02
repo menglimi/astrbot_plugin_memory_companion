@@ -169,8 +169,10 @@ def _resolve_target_identity(conn: sqlite3.Connection, uid: str) -> dict[str, An
     if valid_id_entries:
         top_conf = valid_id_entries[0][1]
         top_names = list(dict.fromkeys(name for name, conf in valid_id_entries if abs(conf - top_conf) < 1e-6))
+        norm_platform = clean_text(platform, 80).casefold()
         if len(top_names) == 1 and any(
-            item["platform"] == platform and item["display_name"] == top_names[0]
+            clean_text(item["platform"], 80).casefold() == norm_platform
+            and clean_text(item["display_name"], 80) == top_names[0]
             for item in id_rows
         ):
             display_name = top_names[0]

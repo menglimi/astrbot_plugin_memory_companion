@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import urllib.parse
 from typing import Any
@@ -36,7 +37,7 @@ from .external_api import (
     is_loopback_address,
     read_external_api_config,
 )
-from .external_mcp import handle_mcp_http_message
+from .external_mcp import handle_mcp_http_message, mcp_message_uses_external_dispatch
 from .models import clean_text
 
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB hard payload cap
@@ -424,6 +425,28 @@ class ExternalApiHttpServer:
                     },
                 )
 
+            if not mcp_message_uses_external_dispatch(parsed):
+                allowed, _remaining, retry_after = api_store.limiter.consume(key.id, key.rate_limit_rpm)
+                if not allowed:
+                    api_store.enqueue_audit(
+                        endpoint=MCP_HTTP_ENDPOINT,
+                        method="POST",
+                        status_code=429,
+                        outcome="rate_limited",
+                        latency_ms=(time.perf_counter() - started) * 1000.0,
+                        remote_addr=effective_addr,
+                        key_id=key.id,
+                        key_prefix=key.key_prefix,
+                        detail=f"bucket=read retry_after={retry_after}s",
+                        retention_days=cfg.audit_retention_days,
+                    )
+                    return _error_response(
+                        "rate_limited",
+                        "请求过于频繁，已触发该 API Key 的令牌桶限流。",
+                        429,
+                        headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                    )
+
             response_msg = await handle_mcp_http_message(
                 self._service,
                 api_store,
@@ -433,6 +456,7 @@ class ExternalApiHttpServer:
                 remote_addr=peer_addr,
                 plugin_name=self._plugin_name,
                 server_origin=self.server_origin,
+                enforce_control_rate_limit=False,
             )
             if response_msg is None:
                 return web.Response(status=202, headers={"Cache-Control": "no-store"})

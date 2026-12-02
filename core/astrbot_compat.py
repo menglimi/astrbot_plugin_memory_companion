@@ -773,7 +773,7 @@ def detect_private_companion_request(req: Any) -> dict[str, Any]:
         "v2_sections": sorted(v2_sections),
         "has_state": "<!-- private_companion_state_v1 -->" in surface or has_v2_state,
         "has_group_context": "<!-- private_companion_group_context_v1 -->" in surface
-        or bool(v2_sections & _COMPANION_V2_GROUP_CONTEXT_SECTIONS),
+        or has_v2_group_context,
         "has_self_timeline": "<!-- private_companion_self_timeline_v1 -->" in surface or has_v2_self_timeline,
         "has_user_profile": has_v2_user_profile,
         "has_cross_window": has_v2_cross_window,
