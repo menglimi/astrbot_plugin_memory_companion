@@ -326,12 +326,12 @@ test("module config mount: choice cards update hidden input and support keyboard
   assert.equal(card32.focused, true);
 });
 
-test("module config: all 30 schema modules have pure-Chinese labels and fallback helper works", () => {
+test("module config: all 31 schema modules have pure-Chinese labels and fallback helper works", () => {
   const rt = loadAppConfigRuntime();
   const { MODULE_LABELS, moduleLabel, moduleSubtitle, CONFIG_COMMON_KEYS } = rt.exports;
   const moduleIds = Object.keys(realSchema);
 
-  assert.equal(moduleIds.length, 30);
+  assert.equal(moduleIds.length, 31);
   for (const modId of moduleIds) {
     const label = moduleLabel(modId, realSchema[modId]);
     assert.ok(MODULE_LABELS[modId], `MODULE_LABELS 缺少模块: ${modId}`);
@@ -340,6 +340,7 @@ test("module config: all 30 schema modules have pure-Chinese labels and fallback
   }
 
   assert.equal(moduleLabel("performance", realSchema.performance), "性能调优");
+  assert.equal(moduleLabel("atlas", realSchema.atlas), "记忆星图");
   assert.equal(moduleLabel("memory_humanization", realSchema.memory_humanization), "拟人化记忆");
   assert.equal(moduleLabel("persona_memory", realSchema.persona_memory), "记得这个人");
   assert.equal(moduleLabel("identity", realSchema.identity), "跨平台身份");
@@ -1649,10 +1650,10 @@ test("schema hygiene: zero stale vector_storage_precision keys, 100% real schema
     assert.ok(realSchema[modId] && realSchema[modId].items && realSchema[modId].items[fieldKey], `配置元数据引用了不存在的 schema 键: ${fullKey}`);
   }
 
-  // 核对前端 12 个性能调优参数键与 core/performance_tuning.py 严格一致
+  // 核对前端 19 个性能调优参数键与 core/performance_tuning.py 严格一致
   const pyPerfKeys = Array.from(perfPySource.matchAll(/PerformanceParamSpec\(\s*key="([^"]+)"/g), (m) => m[1]).sort();
-  assert.equal(pyPerfKeys.length, 12, "performance_tuning.py 应定义 12 个调优参数");
-  assert.deepEqual(Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES).sort(), pyPerfKeys, "app.js 性能参数清单应与后端 12 项严格一致");
+  assert.equal(pyPerfKeys.length, 19, "performance_tuning.py 应定义 19 个调优参数");
+  assert.deepEqual(Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES).sort(), pyPerfKeys, "app.js 性能参数清单应与后端 19 项严格一致");
 
   // 核对 people.html 以一致版本号在 people.js 之前加载 search-engine.js
   const pSearch = /src="\.\/search-engine\.js\?v=([^"]+)"/.exec(peopleHtmlSource);
@@ -1939,12 +1940,12 @@ test("config search IME safety, 90ms debounce, Escape isolation, mousemove guard
   assert.equal(escImmStopped, true);
 });
 
-test("12 performance tuning params jump directly to performance view and auto-expand #perfAdvancedDetails", async () => {
+test("19 performance tuning params jump directly to performance view and auto-expand #perfAdvancedDetails", async () => {
   const rt = loadAppConfigRuntime();
   const data = { schema: realSchema, values: {}, protected_keys: [], protected_modules: [] };
   const { catalog } = rt.exports.buildConfigSearchCatalog(data);
   const perfKeys = Object.keys(rt.exports.PERFORMANCE_TUNING_PARAM_ALIASES);
-  assert.equal(perfKeys.length, 12);
+  assert.equal(perfKeys.length, 19);
 
   for (const key of perfKeys) {
     const entry = catalog.find((it) => it.kind === "field" && it.key === key);

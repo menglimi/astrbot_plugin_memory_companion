@@ -31,6 +31,7 @@ except Exception:  # pragma: no cover - optional in isolated page tests.
     astrbot_web_request = None
 
 from .core.astrbot_compat import logger
+from .core.atlas_service import AtlasService
 from .core.brand_icon import (
     BrandIconStore,
     BrandIconValidationError,
@@ -138,9 +139,133 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "suggested_actions",
     ),
     "/brand-icon/meta": ("custom", "updated_at", "mime", "size", "url"),
+    "/atlas/overview": (
+        "vector_corpus_revision",
+        "knowledge_revision",
+        "cache_revision",
+        "graph_cache_revision",
+        "revalidating",
+        "perf_tier",
+        "total_memories",
+        "recallable_count",
+        "embedding_count",
+        "embedding_coverage",
+        "embedding_enabled",
+        "using_cached_embeddings",
+        "embedding_providers",
+        "embedding_dim",
+        "embedding_dimensions",
+        "has_mixed_dimensions",
+        "node_counts",
+        "effective_node_count",
+        "cue_node_count",
+        "edge_counts",
+        "effective_edge_count",
+        "route_noise_edge_count",
+        "relationship_edge_count",
+        "person_count",
+        "emotion_event_count",
+        "cache_state",
+        "build_progress",
+        "numpy_available",
+    ),
+    "/atlas/vector-space": (
+        "not_modified",
+        "revision",
+        "live_revision",
+        "mode",
+        "cache_hit",
+        "is_stale",
+        "stale_delta",
+        "revalidating",
+        "count",
+        "sampled_total",
+        "truncated",
+        "perf_tier",
+        "provider_id",
+        "dimension",
+        "layout_source",
+        "fallback_reason",
+        "incremental_basis",
+        "embedding_enabled",
+        "using_cached_embeddings",
+        "build_ms",
+        "type_dict",
+        "scope_dict",
+        "durability_dict",
+        "emotion_dict",
+        "bot_dict",
+        "person_dict",
+        "session_dict",
+        "clusters",
+        "knn_links",
+        "timeline",
+        "columns",
+    ),
+    "/atlas/graph": (
+        "not_modified",
+        "revision",
+        "live_revision",
+        "tier",
+        "cache_hit",
+        "is_stale",
+        "stale_delta",
+        "revalidating",
+        "perf_tier",
+        "min_degree",
+        "include_cues",
+        "truncated",
+        "truncated_node_count",
+        "truncated_edge_count",
+        "filtered_cue_nodes",
+        "filtered_route_edges",
+        "nodes",
+        "edges",
+        "communities",
+        "stats",
+    ),
+    "/atlas/ego": (
+        "revision",
+        "tier",
+        "hops",
+        "center_ids",
+        "include_cues",
+        "truncated",
+        "truncated_edge_count",
+        "nodes",
+        "edges",
+        "communities",
+        "stats",
+    ),
+    "/atlas/probe": (
+        "query",
+        "mode",
+        "fallback_reason",
+        "provider_id",
+        "probe_point",
+        "hits",
+        "total_searched",
+    ),
+    "/atlas/preview": ("items",),
+    "/atlas/rebuild": (
+        "rebuilt",
+        "vector_count",
+        "cluster_count",
+        "graph_node_count",
+        "graph_edge_count",
+        "vector_revision",
+        "knowledge_revision",
+    ),
 }
 COMPANION_PERSONAL_FIELDS = ENDPOINT_FIELD_CONTRACT["/companion/personal-memory"]
 QQ_HISTORY_CAPABILITY_FIELDS = ENDPOINT_FIELD_CONTRACT["/conversation-import/qq/capabilities"]
+ATLAS_OVERVIEW_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/overview"]
+ATLAS_VECTOR_SPACE_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/vector-space"]
+ATLAS_GRAPH_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/graph"]
+ATLAS_EGO_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/ego"]
+ATLAS_PROBE_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/probe"]
+ATLAS_PREVIEW_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/preview"]
+ATLAS_REBUILD_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/rebuild"]
 
 THEME_NAME_TO_KEY = {
     "黄白游": "huangbaiyou",
@@ -199,6 +324,13 @@ UI_VIEW_ENDPOINTS = {
         "/persona-state",
         "/emotion/traces",
         "/emotion/trace",
+        "/atlas/overview",
+        "/atlas/vector-space",
+        "/atlas/graph",
+        "/atlas/ego",
+        "/atlas/probe",
+        "/atlas/preview",
+        "/atlas/rebuild",
     ),
     "microscope": ("/search", "/search/blocked-items", "/memory/remediate"),
     "archive": (
@@ -399,6 +531,12 @@ UI_READ_ENDPOINTS = frozenset(
         "/timeline",
         "/relations",
         "/graph",
+        "/atlas/overview",
+        "/atlas/vector-space",
+        "/atlas/graph",
+        "/atlas/ego",
+        "/atlas/probe",
+        "/atlas/preview",
         "/threads",
         "/logs",
         "/context/config",
@@ -470,6 +608,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
         "/maintenance/db_optimize",
+        "/atlas/rebuild",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -543,6 +682,7 @@ class PluginPageApi:
         self._registered_routes: list[str] = []
         self._unregistered = False
         self._terminate_hook_installed = False
+        self._atlas_service_cache: tuple[int, AtlasService] | None = None
 
     def _route_specs(self) -> list[tuple[str, Any, list[str], str]]:
         return [
@@ -589,6 +729,13 @@ class PluginPageApi:
             ("/timeline", self.timeline, ["GET"], "MemoryCompanion Page timeline"),
             ("/relations", self.relations, ["GET"], "MemoryCompanion Page relations"),
             ("/graph", self.graph, ["GET"], "MemoryCompanion Page knowledge graph"),
+            ("/atlas/overview", self.atlas_overview, ["GET"], "MemoryCompanion Memory Atlas overview"),
+            ("/atlas/vector-space", self.atlas_vector_space, ["GET"], "MemoryCompanion Memory Atlas vector space"),
+            ("/atlas/graph", self.atlas_graph, ["GET"], "MemoryCompanion Memory Atlas knowledge graph"),
+            ("/atlas/ego", self.atlas_ego, ["GET"], "MemoryCompanion Memory Atlas ego subgraph"),
+            ("/atlas/probe", self.atlas_probe, ["GET"], "MemoryCompanion Memory Atlas semantic probe"),
+            ("/atlas/preview", self.atlas_preview, ["GET"], "MemoryCompanion Memory Atlas hover preview"),
+            ("/atlas/rebuild", self.atlas_rebuild, ["POST"], "MemoryCompanion Memory Atlas cache rebuild"),
             ("/threads", self.threads, ["GET"], "MemoryCompanion Page threads"),
             ("/thread/status", self.thread_status, ["POST"], "MemoryCompanion Page thread status"),
             ("/logs", self.logs, ["GET"], "MemoryCompanion Page injection logs"),
@@ -1874,6 +2021,7 @@ class PluginPageApi:
                 preserve_overrides=preserve_overrides,
                 reset_overrides=reset_overrides,
             )
+            self._invalidate_atlas_policy_cache()
             return self._ok({"tuning": result})
         except ValueError as exc:
             return self._err(str(exc), 400)
@@ -3611,6 +3759,200 @@ class PluginPageApi:
             logger.warning("[MemoryCompanion] graph 端点异常: %s", exc, exc_info=True)
             return self._err("graph_unavailable", 500)
 
+    def _invalidate_atlas_policy_cache(self) -> None:
+        cached = getattr(self, "_atlas_service_cache", None)
+        if cached is not None and hasattr(cached[1], "invalidate_policy_cache"):
+            try:
+                cached[1].invalidate_policy_cache()
+            except Exception:
+                pass
+
+    def _atlas_service(self) -> AtlasService:
+        service = self.plugin.service
+        store = service.store
+        cached = getattr(self, "_atlas_service_cache", None)
+        if cached is not None and cached[0] == id(store):
+            return cached[1]
+        if cached is not None and hasattr(cached[1], "shutdown"):
+            try:
+                cached[1].shutdown()
+            except Exception:
+                pass
+        data_dir = self._page_data_dir()
+        cache_path = (data_dir / "atlas_cache.db") if data_dir is not None else None
+        instance = AtlasService(store, service=service, cache_path=cache_path)
+        self._atlas_service_cache = (id(store), instance)
+        return instance
+
+    @staticmethod
+    def _atlas_scope_param(raw: Any) -> str:
+        value = clean_text(raw, 40).lower()
+        return value if value in {"private", "group", "personal", "unknown"} else ""
+
+    def _query_bool(self, key: str, default: bool = False) -> bool:
+        raw = request.args.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        return self._bool(raw, default)
+
+    async def atlas_overview(self):
+        try:
+            data = await self._atlas_service().get_overview()
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_OVERVIEW_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/overview 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_overview_unavailable", 500)
+
+    async def atlas_vector_space(self):
+        mode = clean_text(request.args.get("mode", "manifold"), 20).lower()
+        if mode not in {"manifold", "pca"}:
+            mode = "manifold"
+        scope = self._atlas_scope_param(request.args.get("scope", ""))
+        bot_id = clean_text(request.args.get("bot_id", ""), 120)
+        provider_id = clean_text(request.args.get("provider_id", ""), 120)
+        include_archived = self._query_bool("include_archived", False)
+        allow_stale = self._query_bool("allow_stale", True)
+        compact = self._query_bool("compact", False)
+        raw_known_rev = request.args.get("known_revision")
+        known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
+        if known_revision is not None and known_revision < 0:
+            known_revision = None
+        known_policy = clean_text(request.args.get("known_policy", ""), 128)
+        try:
+            data = await self._atlas_service().get_vector_space(
+                mode=mode,
+                scope=scope,
+                bot_id=bot_id,
+                provider_id=provider_id,
+                include_archived=include_archived,
+                known_revision=known_revision,
+                known_policy=known_policy,
+                allow_stale=allow_stale,
+                compact=compact,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/vector-space 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_vector_space_unavailable", 500)
+
+    async def atlas_graph(self):
+        tier = clean_text(request.args.get("tier", "macro"), 20).lower()
+        if tier not in {"macro", "full"}:
+            tier = "macro"
+        scope = self._atlas_scope_param(request.args.get("scope", ""))
+        bot_id = clean_text(request.args.get("bot_id", ""), 120)
+        min_degree = max(0, min(50, self._query_int("min_degree", 2)))
+        include_cues = self._query_bool("include_cues", False)
+        allow_stale = self._query_bool("allow_stale", True)
+        raw_known_rev = request.args.get("known_revision")
+        known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
+        if known_revision is not None and known_revision < 0:
+            known_revision = None
+        known_policy = clean_text(request.args.get("known_policy", ""), 128)
+        raw_max_nodes = request.args.get("max_nodes")
+        raw_max_edges = request.args.get("max_edges")
+        max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
+        max_edges = self._int(raw_max_edges, 0) if raw_max_edges not in (None, "") else None
+        try:
+            data = await self._atlas_service().get_graph(
+                tier=tier,
+                scope=scope,
+                bot_id=bot_id,
+                min_degree=min_degree,
+                include_cues=include_cues,
+                max_nodes=max_nodes if (max_nodes and max_nodes > 0) else None,
+                max_edges=max_edges if (max_edges and max_edges > 0) else None,
+                known_revision=known_revision,
+                known_policy=known_policy,
+                allow_stale=allow_stale,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_GRAPH_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/graph 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_graph_unavailable", 500)
+
+    async def atlas_ego(self):
+        node_id = clean_text(request.args.get("node_id", ""), 160)
+        person_id = clean_text(request.args.get("person_id", ""), 160)
+        memory_id = clean_text(request.args.get("memory_id", ""), 160)
+        if not (node_id or person_id or memory_id):
+            return self._err("atlas_ego requires node_id, person_id, or memory_id", 400)
+        hops = 2 if self._query_int("hops", 1) >= 2 else 1
+        include_cues = self._query_bool("include_cues", False)
+        max_nodes = max(10, min(600, self._query_int("max_nodes", 320)))
+        max_edges = max(20, min(1200, self._query_int("max_edges", 600)))
+        try:
+            data = await self._atlas_service().get_ego(
+                node_id=node_id,
+                person_id=person_id,
+                memory_id=memory_id,
+                hops=hops,
+                include_cues=include_cues,
+                max_nodes=max_nodes,
+                max_edges=max_edges,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_EGO_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/ego 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_ego_unavailable", 500)
+
+    async def atlas_probe(self):
+        query = clean_text(request.args.get("q") or request.args.get("query") or "", 400)
+        if not query:
+            return self._err("missing probe query", 400)
+        top_k = max(1, min(50, self._query_int("top_k", 12)))
+        scope = self._atlas_scope_param(request.args.get("scope", ""))
+        bot_id = clean_text(request.args.get("bot_id", ""), 120)
+        mode = clean_text(request.args.get("mode", "manifold"), 20).lower()
+        if mode not in {"manifold", "pca"}:
+            mode = "manifold"
+        try:
+            data = await self._atlas_service().probe(
+                query,
+                top_k=top_k,
+                scope=scope,
+                bot_id=bot_id,
+                mode=mode,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_PROBE_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/probe 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_probe_unavailable", 500)
+
+    async def atlas_preview(self):
+        raw_ids = clean_text(request.args.get("ids", ""), 2400)
+        memory_ids = [clean_text(item, 120) for item in raw_ids.split(",") if clean_text(item, 120)][:24]
+        try:
+            data = await self._atlas_service().get_preview(memory_ids)
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_PREVIEW_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/preview 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_preview_unavailable", 500)
+
+    async def atlas_rebuild(self):
+        payload = await self._json()
+        clear_cache = self._bool(payload.get("clear_cache"), True)
+        try:
+            data = await self._atlas_service().rebuild(clear_cache=clear_cache)
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_REBUILD_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/rebuild 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_rebuild_unavailable", 500)
+
     async def threads(self):
         try:
             rows = await self.plugin.service.store.list_cross_window_threads(
@@ -4057,19 +4399,50 @@ class PluginPageApi:
                 return self._err(str(exc), 400)
             changed_sections = {
                 sec: updated_full[sec]
-                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup")
+                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas")
+                if sec in updated_full
+            }
+            self._write_plugin_config(changed_sections)
+        elif module == "atlas":
+            from .core.performance_tuning import (
+                PERFORMANCE_PARAM_BY_KEY,
+                build_performance_config_updates,
+            )
+
+            atlas_overrides: dict[str, Any] = {}
+            for key in values:
+                dotted = f"atlas.{key}"
+                if dotted in PERFORMANCE_PARAM_BY_KEY and key in target:
+                    atlas_overrides[dotted] = target.get(key)
+            try:
+                updated_full, _plan = build_performance_config_updates(
+                    raw,
+                    overrides=atlas_overrides,
+                    preserve_overrides=True,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
+            atlas_section = dict(updated_full.get("atlas") or {})
+            for key, val in target.items():
+                if f"atlas.{key}" not in PERFORMANCE_PARAM_BY_KEY:
+                    atlas_section[key] = val
+            updated_full["atlas"] = atlas_section
+            changed_sections = {
+                sec: updated_full[sec]
+                for sec in ("performance", "atlas")
                 if sec in updated_full
             }
             self._write_plugin_config(changed_sections)
         else:
             self._write_plugin_config({module: target})
-        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup"}:
+        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):
                 try:
                     refresher()
                 except Exception:
                     pass
+            self._invalidate_atlas_policy_cache()
         return self._ok(
             {
                 "module": module,

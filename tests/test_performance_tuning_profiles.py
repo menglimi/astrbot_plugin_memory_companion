@@ -79,7 +79,7 @@ def _fake_jsonify(payload=None, **kwargs):
 class PerformanceTierAndHardwareTests(unittest.TestCase):
     def test_five_tiers_resolve_expected_matrix(self) -> None:
         self.assertEqual(5, len(PERFORMANCE_TIER_SPECS))
-        self.assertEqual(12, len(PERFORMANCE_PARAMS))
+        self.assertEqual(19, len(PERFORMANCE_PARAMS))
 
         hw_low = detect_host_hardware(host_memory_mb=1536, cpu_count=2, is_32bit=False)
         plan_auto_low = resolve_performance_plan({}, hardware=hw_low)
@@ -589,8 +589,8 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(200, get_resp.status_code)
             tuning = get_resp.payload["tuning"]
             self.assertEqual(5, len(tuning["tiers"]))
-            self.assertEqual(4, len(tuning["groups"]))
-            self.assertEqual(12, len(tuning["params"]))
+            self.assertEqual(5, len(tuning["groups"]))
+            self.assertEqual(19, len(tuning["params"]))
             self.assertIn("hardware", tuning)
             self.assertIn("db_summary", tuning)
 

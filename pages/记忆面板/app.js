@@ -561,9 +561,10 @@ function setBusyText(text) {
   if (el && text) el.textContent = text;
 }
 
-function openDrawer(title, eyebrow, html) {
+function openDrawer(title, eyebrow, html, options) {
   const drawer = $("#drawer");
   const scrim = $("#scrim");
+  const nonModal = Boolean(options && options.nonModal);
   if (drawer && !drawer.classList.contains("is-open")) {
     drawerLastFocus = document.activeElement;
   }
@@ -573,18 +574,25 @@ function openDrawer(title, eyebrow, html) {
   window.clearTimeout(scrimTimer);
   scrimTimer = 0;
   if (scrim) {
-    scrim.hidden = false;
-    if (prefersReducedMotion()) {
-      scrim.classList.add("is-open");
+    if (nonModal) {
+      scrim.classList.remove("is-open");
+      scrim.hidden = true;
     } else {
-      void scrim.offsetWidth;
-      requestAnimationFrame(() => {
-        if (drawer && drawer.classList.contains("is-open")) scrim.classList.add("is-open");
-      });
+      scrim.hidden = false;
+      if (prefersReducedMotion()) {
+        scrim.classList.add("is-open");
+      } else {
+        void scrim.offsetWidth;
+        requestAnimationFrame(() => {
+          if (drawer && drawer.classList.contains("is-open")) scrim.classList.add("is-open");
+        });
+      }
     }
   }
   if (drawer) {
     drawer.inert = false;
+    if (nonModal) drawer.classList.add("is-atlas-peek");
+    else drawer.classList.remove("is-atlas-peek");
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
   }
@@ -599,6 +607,7 @@ function closeDrawer() {
       active.blur();
     }
     drawer.classList.remove("is-open");
+    drawer.classList.remove("is-atlas-peek");
     drawer.setAttribute("aria-hidden", "true");
     drawer.inert = true;
   }
@@ -693,10 +702,16 @@ function applyPalette(key) {
   if (PALETTE_KEYS.has(value)) {
     document.documentElement.dataset.palette = value;
     try { window.localStorage.setItem(PALETTE_KEY, value); } catch (error) { /* 忽略存储禁用 */ }
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      window.dispatchEvent(new CustomEvent("mc:palette", { detail: value }));
+    }
     return value;
   }
   delete document.documentElement.dataset.palette;
   try { window.localStorage.removeItem(PALETTE_KEY); } catch (error) { /* 忽略存储禁用 */ }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("mc:palette", { detail: "" }));
+  }
   return "";
 }
 
@@ -729,7 +744,7 @@ function peopleHref() {
   try {
     if (typeof URLSearchParams === "function") {
       const params = new URLSearchParams(search);
-      ["view", "module", "field", "focus"].forEach((k) => params.delete(k));
+      ["view", "module", "field", "focus", "tab", "dim", "focus_person", "focus_memory", "focus_node", "probe", "bot_id"].forEach((k) => params.delete(k));
       if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
         params.set("theme", state.theme);
       }
@@ -821,7 +836,7 @@ const NAV = [
     id: "insight",
     label: "洞察",
     icon: "spark",
-    views: ["microscope", "synergy"],
+    views: ["atlas", "microscope", "synergy"],
   },
   {
     id: "bridge",
@@ -1074,9 +1089,13 @@ async function go(viewId, options) {
   if (!view || view.hidden) return;
   const opts = options || {};
   const host = $("#content");
+  const prevView = VIEWS[state.view];
   const isSameView = state.view === viewId;
   const hasMountedChild = Boolean(host && (host.firstElementChild || (host.children && host.children.length > 0)));
   const canInPlace = Boolean(opts.inPlace) && isSameView && hasMountedChild;
+  if (!canInPlace && prevView && typeof prevView.unmount === "function") {
+    try { prevView.unmount(); } catch (error) { /* 忽略卸载异常 */ }
+  }
   const prevScrollTop = canInPlace ? (host.scrollTop || 0) : 0;
   const prevWinScrollY = canInPlace && typeof window !== "undefined" ? (window.scrollY || 0) : 0;
   const activeEl = canInPlace && typeof document !== "undefined" ? document.activeElement : null;
@@ -1455,6 +1474,14 @@ function memoryDetailHtml(memory) {
 
   const actions =
     remStrip +
+    '<div class="drawer-section"><h4>星图关联与定位</h4>' +
+    '<div class="card is-tight" style="background:var(--surface-2);display:grid;gap:10px">' +
+      '<div class="pill-row">' +
+        '<button class="btn is-sm is-primary" type="button" id="locateInAtlasVectorBtn">在语义星海定位</button>' +
+        '<button class="btn is-sm" type="button" id="locateInAtlasGraphBtn">在脉络图谱查看</button>' +
+      "</div>" +
+      '<div id="memoryMiniAtlasWrap" class="section-note">正在读取关联星图预览…</div>' +
+    "</div></div>" +
     '<div class="drawer-section"><h4>操作</h4>' +
     '<div class="card is-tight" style="background:var(--surface-2)">' +
     '<div class="config-form">' +
@@ -1589,6 +1616,68 @@ let currentDrawerMemory = null;
 
 function bindMemoryActions(memoryId) {
   const memory = currentDrawerMemory && compact(currentDrawerMemory.id) === compact(memoryId) ? currentDrawerMemory : null;
+  const vecBtn = $("#locateInAtlasVectorBtn");
+  if (vecBtn) {
+    vecBtn.addEventListener("click", () => {
+      closeDrawer();
+      go("atlas", { tab: "vector", focusMemory: memoryId });
+    });
+  }
+  const graphBtn = $("#locateInAtlasGraphBtn");
+  if (graphBtn) {
+    graphBtn.addEventListener("click", () => {
+      closeDrawer();
+      go("atlas", { tab: "graph", focusMemory: memoryId });
+    });
+  }
+  const miniWrap = $("#memoryMiniAtlasWrap");
+  if (miniWrap) {
+    apiGet("/atlas/ego?memory_id=" + encodeURIComponent(memoryId) + "&hops=1&max_nodes=14&max_edges=18")
+      .then((ego) => {
+        const cur = $("#memoryMiniAtlasWrap");
+        if (!cur || cur !== miniWrap) return;
+        const nodes = (ego && ego.nodes) || [];
+        const edges = (ego && ego.edges) || [];
+        if (!nodes.length) {
+          cur.textContent = "该记忆暂无直接知识图谱连边，可点击上方在语义星海中查看语义近邻。";
+          return;
+        }
+        const W = 280;
+        const H = 128;
+        const pos = new Map();
+        const centers = new Set(ego.center_ids || []);
+        const pts = nodes.map((n, i) => {
+          const isCenter = centers.has(n.id) || i === 0;
+          const ang = (Math.PI * 2 * i) / Math.max(1, nodes.length);
+          const x = W * 0.5 + (isCenter ? 0 : Math.cos(ang) * 96);
+          const y = H * 0.5 + (isCenter ? 0 : Math.sin(ang) * 44);
+          pos.set(n.id, { x, y, n, isCenter });
+          return { x, y, n, isCenter };
+        });
+        const lines = edges
+          .map((e) => {
+            const a = pos.get(e.source);
+            const b = pos.get(e.target);
+            if (!a || !b) return "";
+            return '<line x1="' + a.x.toFixed(1) + '" y1="' + a.y.toFixed(1) + '" x2="' + b.x.toFixed(1) + '" y2="' + b.y.toFixed(1) + '" stroke="var(--accent-line)" stroke-width="1.2" />';
+          })
+          .join("");
+        const circles = pts
+          .map(
+            (p) =>
+              '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (p.isCenter ? 6 : 4) + '" fill="' + (p.isCenter ? "var(--accent)" : "var(--c-fact)") + '" />' +
+              '<text x="' + p.x.toFixed(1) + '" y="' + (p.y - (p.isCenter ? 9 : 7)).toFixed(1) + '" text-anchor="middle" fill="var(--text-2)" font-size="9.5">' + esc(clip(p.n.label || p.n.id, 9)) + "</text>"
+          )
+          .join("");
+        cur.innerHTML =
+          '<svg viewBox="0 0 ' + W + " " + H + '" style="width:100%;height:128px;display:block;border-radius:var(--r-xs);background:var(--space-1)" aria-hidden="true">' +
+          lines + circles + "</svg>";
+      })
+      .catch(() => {
+        const cur = $("#memoryMiniAtlasWrap");
+        if (cur && cur === miniWrap) cur.textContent = "关联星图预览暂不可用。";
+      });
+  }
   const viewerBtn = $("#openAssemblyViewerBtn");
   if (viewerBtn) viewerBtn.addEventListener("click", () => openAssemblyViewer(memoryId));
 
@@ -1779,6 +1868,9 @@ function applyMode(mode) {
     window.localStorage.setItem(MODE_KEY, state.mode);
   } catch (error) {
     /* 忽略存储禁用 */
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("mc:mode", { detail: state.mode }));
   }
 }
 
@@ -3278,88 +3370,163 @@ function openLightbox(src, caption) {
    中央恒星 = 选中的核心记忆；卫星 = 关联记忆，按关联强度落在
    内 / 中 / 外三条星轨上，带透视与流动尾迹。
    ============================================================ */
-const ORBIT_TIERS = [
-  { key: "inner", label: "内轨 · 强关联", ratio: 0.34, speed: 4.0, color: "#a99bff" },
-  { key: "mid", label: "中轨 · 相关", ratio: 0.56, speed: 2.6, color: "#7c6cf0" },
-  { key: "outer", label: "外轨 · 弱相关", ratio: 0.79, speed: 1.7, color: "#4c5a7a" },
-];
-
-const TYPE_COLORS = {
-  profile: "#f472b6",
-  preference: "#f472b6",
-  relationship: "#f472b6",
-  fact: "#60a5fa",
-  state: "#60a5fa",
-  event: "#2dd4bf",
-  action: "#2dd4bf",
-  image_action: "#fb923c",
-  schedule: "#fb923c",
-  promise: "#fcd34d",
-  emotion: "#f87171",
-  thought: "#a99bff",
-};
-
-function satelliteColor(memory) {
-  const source = compact(memory.source_plugin);
-  if (source && source !== "self" && source !== "astrbot_plugin_memory_companion") return "#7dd3fc";
-  return TYPE_COLORS[compact(memory.memory_type)] || "#a99bff";
-}
-
 function typeLabel(memory) {
   const type = compact(memory.memory_type);
   return TYPE_LABEL[type] || type || "记忆";
 }
 
-function memoryTimestamp(memory) {
-  const value = compact(memory.occurred_at) || compact(memory.created_at) || compact(memory.updated_at);
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
+/* ============================================================
+   视图：记忆星图 · Memory Atlas（按需懒加载 atlas.css + atlas-view.js）
+   ============================================================ */
+let atlasAssetsPromise = null;
 
-function relationScore(center, other) {
-  if (!center || !other || center.id === other.id) return 0;
-  let score = 0;
-  const centerTags = new Set((Array.isArray(center.tags) ? center.tags : []).map((t) => compact(t)).filter(Boolean));
-  const otherTags = Array.isArray(other.tags) ? other.tags : [];
-  const sharedTags = otherTags.filter((tag) => centerTags.has(compact(tag)));
-  score += Math.min(3, sharedTags.length) * 0.22;
+const ATLAS_ASSET_VERSION = "2.6.10-atlas10";
 
-  const centerSubject = compact(center.subject && center.subject.id);
-  const otherSubject = compact(other.subject && other.subject.id);
-  if (centerSubject && centerSubject === otherSubject) score += 0.3;
-
-  const centerSession = compact(center.session_id);
-  if (centerSession && centerSession === compact(other.session_id)) score += 0.2;
-  const centerGroup = compact(center.group_id);
-  if (centerGroup && centerGroup === compact(other.group_id)) score += 0.16;
-
-  if (compact(center.scope) === compact(other.scope)) score += 0.1;
-  if (compact(center.memory_type) === compact(other.memory_type)) score += 0.08;
-
-  const batch = compact(center.import_batch_id);
-  if (batch && batch === compact(other.import_batch_id)) score += 0.18;
-
-  const ct = memoryTimestamp(center);
-  const ot = memoryTimestamp(other);
-  if (ct && ot) {
-    const days = Math.abs(ct - ot) / 86400000;
-    if (days <= 1) score += 0.16;
-    else if (days <= 7) score += 0.1;
-    else if (days <= 30) score += 0.05;
+function buildAtlasAssetUrl(relPath) {
+  const search = currentPageSearch();
+  try {
+    const params = new URLSearchParams(search);
+    params.set("v", ATLAS_ASSET_VERSION);
+    return relPath + "?" + params.toString();
+  } catch (error) {
+    return relPath + "?v=" + ATLAS_ASSET_VERSION;
   }
-  return clamp(score, 0, 1);
 }
 
-
-
-function hexAlpha(hex, alpha) {
-  const value = compact(hex).replace("#", "");
-  const full = value.length === 3 ? value.split("").map((c) => c + c).join("") : value;
-  const r = parseInt(full.slice(0, 2), 16) || 0;
-  const g = parseInt(full.slice(2, 4), 16) || 0;
-  const b = parseInt(full.slice(4, 6), 16) || 0;
-  return "rgba(" + r + "," + g + "," + b + "," + clamp(alpha, 0, 1).toFixed(3) + ")";
+function ensureAtlasHostBridge() {
+  if (typeof window === "undefined") return;
+  const microHandoff =
+    typeof window.MemoryMicroscopeHandoff === "function"
+      ? window.MemoryMicroscopeHandoff
+      : null;
+  window.__MC_ATLAS_HOST__ = {
+    apiGet,
+    apiPost,
+    esc,
+    compact,
+    clip,
+    num,
+    fmtInt,
+    fmtTime,
+    toast,
+    showInlineConfirmation,
+    openDrawer,
+    closeDrawer,
+    openMemory,
+    go,
+    prefersReducedMotion,
+    state,
+    TYPE_LABEL,
+    SCOPE_META,
+    VISIBILITY_LABEL,
+    LIFECYCLE_LABEL,
+    DURABILITY_LABEL,
+    invalidatePool,
+    currentPageSearch,
+    peopleHref,
+    microState,
+    openMicroscopeWithContext: microHandoff,
+  };
 }
+
+function ensureAtlasAssets() {
+  ensureAtlasHostBridge();
+  if (typeof window !== "undefined" && window.MemoryAtlasView) {
+    return Promise.resolve(window.MemoryAtlasView);
+  }
+  if (atlasAssetsPromise) return atlasAssetsPromise;
+  atlasAssetsPromise = new Promise((resolve, reject) => {
+    if (typeof document === "undefined" || !document.head) {
+      reject(new Error("当前环境不支持动态加载星图模块"));
+      return;
+    }
+    if (!document.getElementById("mcAtlasStylesheet")) {
+      const link = document.createElement("link");
+      link.id = "mcAtlasStylesheet";
+      link.rel = "stylesheet";
+      link.href = buildAtlasAssetUrl("./atlas.css");
+      document.head.appendChild(link);
+    }
+    const script = document.createElement("script");
+    script.id = "mcAtlasScript";
+    script.src = buildAtlasAssetUrl("./atlas-view.js");
+    script.async = true;
+    script.onload = () => {
+      if (window.MemoryAtlasView) resolve(window.MemoryAtlasView);
+      else reject(new Error("记忆星图模块未正确导出"));
+    };
+    script.onerror = () => {
+      atlasAssetsPromise = null;
+      reject(new Error("无法加载记忆星图脚本 atlas-view.js"));
+    };
+    document.head.appendChild(script);
+  });
+  return atlasAssetsPromise;
+}
+
+defineView("atlas", {
+  title: "记忆星图",
+  navLabel: "记忆星图",
+  eyebrow: "Insight · Memory Atlas",
+  hint: "在真实向量语义星海与人物话题脉络中漫游记忆",
+  aliases: [
+    "记忆星图",
+    "星图",
+    "知识图谱",
+    "向量空间",
+    "语义星海",
+    "脉络图谱",
+    "立体 3D",
+    "语义探针",
+    "时光轴",
+    "记忆明信片",
+    "明信片",
+    "atlas",
+    "memory atlas",
+    "jyxt",
+    "yyxh",
+    "mltp",
+    "yytz",
+    "sgz",
+    "mxp",
+  ],
+  async load() {
+    const mod = await ensureAtlasAssets();
+    return { ready: Boolean(mod) };
+  },
+  render() {
+    if (typeof window !== "undefined" && window.MemoryAtlasView) {
+      return window.MemoryAtlasView.render();
+    }
+    return emptyState("记忆星图准备中", "正在加载星图画布…");
+  },
+  mount(node, payload, opts) {
+    ensureAtlasHostBridge();
+    const mergedOpts = Object.assign({}, opts || {});
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "atlas") {
+      const target = compact(state.pendingViewFocus.target);
+      state.pendingViewFocus = null;
+      if (target === "tab:graph") mergedOpts.tab = "graph";
+      else if (target === "tab:vector") mergedOpts.tab = "vector";
+      else if (target === "dim:3d") {
+        mergedOpts.tab = "vector";
+        mergedOpts.dim = "3d";
+      } else if (target === "focus:probe") mergedOpts.focusAction = "probe";
+      else if (target === "focus:timeline") {
+        mergedOpts.tab = "vector";
+        mergedOpts.focusAction = "timeline";
+      } else if (target === "focus:postcard") mergedOpts.focusAction = "postcard";
+    }
+    if (typeof window !== "undefined" && window.MemoryAtlasView) {
+      window.MemoryAtlasView.mount(node, payload, mergedOpts);
+    }
+  },
+  unmount() {
+    if (typeof window !== "undefined" && window.MemoryAtlasView) {
+      window.MemoryAtlasView.unmount();
+    }
+  },
+});
 
 
 
@@ -4749,6 +4916,11 @@ defineView("microscope", {
         "</div>";
     }
 
+    const atlasHighlightBtn =
+      result && Array.isArray(result.results) && result.results.length
+        ? '<button class="btn is-sm is-primary" type="button" id="microOpenAtlasBtn">在记忆星图中高亮本次命中</button>'
+        : "";
+
     const consoleBody =
       '<div class="micro-console">' +
         '<div class="micro-prompt-row">' +
@@ -4838,7 +5010,7 @@ defineView("microscope", {
         focusBannerHtml +
         waterfallHtml +
         '<div class="micro-grid">' +
-          card("命中记忆", hitSubtitle, '<div class="micro-pane-body">' + hits + "</div>", "", "micro-results-card") +
+          card("命中记忆", hitSubtitle, '<div class="micro-pane-body">' + hits + "</div>", atlasHighlightBtn, "micro-results-card") +
           card("过滤原因 · 被拦截诊断", blockedSubtitle, '<div class="micro-pane-body">' + blocked + "</div>", "", "micro-blocked-card") +
         "</div>" +
       "</div>"
@@ -5091,6 +5263,16 @@ defineView("microscope", {
         if (next === "group" && $("#microGroup", node)) $("#microGroup", node).focus();
       });
     });
+    const atlasBtn = $("#microOpenAtlasBtn", node);
+    if (atlasBtn && microResult && Array.isArray(microResult.results)) {
+      atlasBtn.addEventListener("click", () => {
+        go("atlas", {
+          tab: "vector",
+          probeQuery: microState.query,
+          highlightIds: microResult.results.map((item) => item.id).filter(Boolean),
+        });
+      });
+    }
 
     if (botSel) {
       botSel.addEventListener("change", () => {
@@ -6989,6 +7171,32 @@ defineView("processed", batchesView("processed", "processed"));
 /* ============================================================
    视图：模块配置
    ============================================================ */
+function clearAtlasClientCaches() {
+  try {
+    if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+      window.MemoryAtlasView.clearAllAtlasClientCaches();
+      return;
+    }
+    const idb = (typeof window !== "undefined" && window && window.indexedDB) || (typeof indexedDB !== "undefined" ? indexedDB : null);
+    if (!idb || typeof idb.open !== "function") return;
+    const req = idb.open("mc_atlas_snapshot_v1");
+    req.onsuccess = () => {
+      try {
+        const db = req.result;
+        if (!db) return;
+        if (db.objectStoreNames && db.objectStoreNames.contains("snapshots")) {
+          const tx = db.transaction("snapshots", "readwrite");
+          tx.objectStore("snapshots").clear();
+          tx.oncomplete = () => { try { db.close(); } catch (_) {} };
+          tx.onerror = () => { try { db.close(); } catch (_) {} };
+        } else {
+          db.close();
+        }
+      } catch (_) { /* 忽略 */ }
+    };
+  } catch (_) { /* 忽略 */ }
+}
+
 // 与 search-engine.js 共用单一真相源 PANEL_MODULE_LABELS（people.html 与 legacy.html 零分叉）
 const MODULE_LABELS =
   (typeof window !== "undefined" &&
@@ -7081,9 +7289,17 @@ const CONFIG_COMMON_KEYS = {
     "sqlite_synchronous",
   ],
   identity: ["merge_platform_accounts"],
+  atlas: ["perf_tier", "max_vector_points", "max_clusters", "background_prewarm_enabled"],
 };
 
 const CONFIG_OPTION_LABELS = {
+  "atlas.perf_tier": {
+    follow_global: "跟随全局档位（推荐）",
+    eco: "省资源（低配机 / 容器）",
+    balanced: "均衡推荐（日常主机）",
+    turbo: "高性能（高配机 / 大库）",
+    compat: "慢盘 / 稳妥兼容",
+  },
   "retrieval.mode": {
     auto: "自动（有重排模型时自动启用）",
     basic: "基础检索（语义 + 关键词）",
@@ -7464,6 +7680,12 @@ defineView("config", {
           invalidatePool();
           // 配色改完当场生效，不用刷新页面——不然用户会以为这项又没生效
           if (moduleId === "appearance") syncPalette();
+          if (moduleId === "atlas" || moduleId === "performance") {
+            if (typeof clearAtlasClientCaches === "function") clearAtlasClientCaches();
+            else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+              window.MemoryAtlasView.clearAllAtlasClientCaches();
+            }
+          }
           await go("config");
         });
       });
@@ -7599,6 +7821,7 @@ const configSearchState = {
 };
 
 const CONFIG_SEARCH_QUICK_CHIPS = [
+  "记忆星图",
   "性能调优",
   "一键瘦身",
   "向量存储精度",
@@ -7671,6 +7894,174 @@ function collectLiveNavViewSignature() {
     : "";
   return navPart + "##" + viewPart;
 }
+
+const ATLAS_SEARCH_ENTRIES = [
+  {
+    key: "atlas.overview",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "",
+    href: "./legacy.html#atlas",
+    title: "记忆星图",
+    group: "快捷入口 · 洞察",
+    desc: "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片。",
+    aliases: [
+      "记忆星图",
+      "星图",
+      "知识图谱",
+      "向量空间",
+      "atlas",
+      "memory atlas",
+      "jyxt",
+      "xt",
+      "zstp",
+      "xlkj",
+    ],
+    priority: 110,
+  },
+  {
+    key: "atlas.vector_space",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "dim:3d",
+    href: "./legacy.html?view=atlas&tab=vector&dim=3d#atlas",
+    title: "记忆星图 · 语义星海与立体 3D",
+    group: "记忆星图 · 洞察",
+    desc: "在真实嵌入向量空间中探索记忆星团与聚类轮廓，支持 2D 与 WebGL2 立体 3D 无缝切换。",
+    aliases: [
+      "语义星海",
+      "立体 3D",
+      "立体3D",
+      "3D 星图",
+      "3D",
+      "向量空间",
+      "星海",
+      "星团",
+      "WebGL2",
+      "yyxh",
+      "lt3d",
+      "vector",
+      "3d",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.graph",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "tab:graph",
+    href: "./legacy.html?view=atlas&tab=graph#atlas",
+    title: "记忆星图 · 脉络图谱",
+    group: "记忆星图 · 洞察",
+    desc: "按人物、话题、群聊与 Bot 展开三层渐进式知识关系图谱与 1–2 跳星轨子图。",
+    aliases: [
+      "脉络图谱",
+      "知识图谱",
+      "关系图谱",
+      "人物脉络",
+      "星轨",
+      "mltp",
+      "zstp",
+      "graph",
+      "ego",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.probe",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "focus:probe",
+    href: "./legacy.html?view=atlas&focus=probe#atlas",
+    title: "记忆星图 · 语义探针",
+    group: "记忆星图 · 洞察",
+    desc: "输入自然语言实时发射语义射线，在向量星海中点亮最相近的 Top-K 记忆并查看相似度。",
+    aliases: [
+      "语义探针",
+      "探针",
+      "语义射线",
+      "向量探针",
+      "相似检索",
+      "yytz",
+      "probe",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.timeline",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "focus:timeline",
+    href: "./legacy.html?view=atlas&focus=timeline#atlas",
+    title: "记忆星图 · 时光轴回放",
+    group: "记忆星图 · 洞察",
+    desc: "沿月份直方图拖动或播放记忆成长轨迹，回看记忆星空逐渐点亮的过程。",
+    aliases: [
+      "时光轴",
+      "时光胶片",
+      "时间轴",
+      "时光回放",
+      "记忆轨迹",
+      "sgz",
+      "timeline",
+      "atlas",
+    ],
+    priority: 18,
+  },
+  {
+    key: "atlas.postcard",
+    view: "atlas",
+    viewId: "atlas",
+    focusTarget: "focus:postcard",
+    href: "./legacy.html?view=atlas&focus=postcard#atlas",
+    title: "记忆星图 · 记忆明信片与导出",
+    group: "记忆星图 · 洞察",
+    desc: "将当前星图视角定制为 2× 高清记忆明信片 PNG，或导出子图 JSON。",
+    aliases: [
+      "记忆明信片",
+      "明信片",
+      "星图快照",
+      "导出星图",
+      "导出明信片",
+      "jymxp",
+      "mxp",
+      "postcard",
+      "snapshot",
+      "atlas",
+    ],
+    priority: 18,
+  },
+];
+
+function registerAtlasPanelSearchEntries(entries) {
+  if (typeof window === "undefined" || !Array.isArray(entries) || !entries.length) return;
+  window.__MC_ATLAS_SEARCH_ENTRIES__ = entries.slice();
+  const queue = Array.isArray(window.__MC_PANEL_SEARCH_ENTRIES__) ? window.__MC_PANEL_SEARCH_ENTRIES__ : [];
+  const indexByKey = new Map();
+  for (let i = 0; i < queue.length; i += 1) {
+    if (queue[i] && queue[i].key) indexByKey.set(queue[i].key, i);
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || !entry.key) continue;
+    if (indexByKey.has(entry.key)) queue[indexByKey.get(entry.key)] = entry;
+    else {
+      indexByKey.set(entry.key, queue.length);
+      queue.push(entry);
+    }
+  }
+  window.__MC_PANEL_SEARCH_ENTRIES__ = queue;
+  if (window.MemorySearchEngine && typeof window.MemorySearchEngine.registerPanelSearchEntries === "function") {
+    try { window.MemorySearchEngine.registerPanelSearchEntries(entries); } catch (error) { /* 忽略注册异常 */ }
+  } else if (typeof window.registerPanelSearchEntries === "function") {
+    try { window.registerPanelSearchEntries(entries); } catch (error) { /* 忽略注册异常 */ }
+  }
+}
+
+registerAtlasPanelSearchEntries(ATLAS_SEARCH_ENTRIES);
 
 function isMacPlatform() {
   try {
@@ -8817,12 +9208,20 @@ function fmtMemMb(mb) {
 
 function fmtPerfValue(param, rawVal) {
   if (param.value_type === "bool") return rawVal ? "已开启" : "已关闭";
-  if (param.value_type === "enum") return compact(rawVal, "-");
+  if (param.value_type === "enum") {
+    const opts = Array.isArray(param.options) ? param.options : [];
+    const hit = opts.find((o) => String(o.value) === String(rawVal));
+    return hit ? compact(hit.label, String(rawVal)) : compact(rawVal, "-");
+  }
   const scale = Number(param.display_scale) || 1;
   const numeric = Number(rawVal);
   if (!Number.isFinite(numeric)) return "-";
   const shown = scale > 1 ? num(numeric / scale, 1) : num(numeric, param.value_type === "float" ? 1 : 0);
   return param.unit ? shown + " " + param.unit : shown;
+}
+
+function isPerfZeroAutoParam(param) {
+  return Boolean(param && param.zero_means_auto && param.value_type === "int");
 }
 
 function toDisplayInputValue(param, rawVal) {
@@ -8982,21 +9381,37 @@ defineView("performance", {
         );
       }
       const scale = Number(param.display_scale) || 1;
-      const minAttr = param.min != null ? ' min="' + esc(scale > 1 ? Math.round(param.min / scale) : param.min) + '"' : "";
+      const zeroAuto = isPerfZeroAutoParam(param);
+      const minVal = zeroAuto ? 0 : (param.min != null ? (scale > 1 ? Math.round(param.min / scale) : param.min) : null);
+      const minAttr = minVal != null ? ' min="' + esc(minVal) + '"' : "";
       const maxAttr = param.max != null ? ' max="' + esc(scale > 1 ? Math.round(param.max / scale) : param.max) + '"' : "";
       const stepAttr = param.step != null ? ' step="' + esc(scale > 1 ? Math.max(1, Math.round(param.step / scale)) : param.step) + '"' : "";
+      const shownInputVal = zeroAuto
+        ? (param.overridden ? toDisplayInputValue(param, val) : "0")
+        : toDisplayInputValue(param, val);
+      const placeholderAttr = zeroAuto ? ' placeholder="0（跟随档位）"' : "";
       return (
-        '<div class="perf-num-wrap">' +
-          '<input type="number" id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '" value="' + esc(toDisplayInputValue(param, val)) + '"' + minAttr + maxAttr + stepAttr + " />" +
-          (param.unit ? '<span class="perf-unit">' + esc(param.unit) + "</span>" : "") +
+        '<div class="perf-num-col">' +
+          '<div class="perf-num-wrap">' +
+            '<input type="number" id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '" value="' + esc(shownInputVal) + '"' + minAttr + maxAttr + stepAttr + placeholderAttr + " />" +
+            (param.unit ? '<span class="perf-unit">' + esc(param.unit) + "</span>" : "") +
+          "</div>" +
+          (zeroAuto
+            ? '<div class="perf-zero-hint">0 = 跟随档位（推荐 <b data-perf-auto-rec="' + esc(param.key) + '">' + esc(fmtPerfValue(param, param.tier_default)) + "</b>）</div>"
+            : "") +
         "</div>"
       );
     };
+
+    const atlasTierLabel = compact(data.atlas_effective_tier_label || effectiveTierLabel, "均衡推荐");
+    const atlasPerfTierSaved = compact(data.atlas_perf_tier, "follow_global");
+    const atlasOverrideCount = params.filter((p) => p.group === "atlas" && p.overridden).length;
 
     const groupsHtml = groups
       .map((grp) => {
         const grpParams = params.filter((p) => p.group === grp.id);
         if (!grpParams.length) return "";
+        const isAtlasGrp = grp.id === "atlas";
         const rows = grpParams
           .map((p) => {
             const overridden = Boolean(p.overridden);
@@ -9018,8 +9433,8 @@ defineView("performance", {
                     '<span><b>▼</b> ' + esc(p.down_effect) + "</span>" +
                   "</div>" +
                   '<div class="perf-param-meta">' +
-                    '<span>当前生效：<b>' + esc(fmtPerfValue(p, p.effective_value)) + "</b></span>" +
-                    '<span>档位默认：' + esc(fmtPerfValue(p, p.tier_default)) + "</span>" +
+                    '<span>当前生效：<b data-perf-eff-val="' + esc(p.key) + '">' + esc(fmtPerfValue(p, p.effective_value)) + "</b></span>" +
+                    '<span>档位默认：<span data-perf-tier-def="' + esc(p.key) + '">' + esc(fmtPerfValue(p, p.tier_default)) + "</span></span>" +
                     '<code class="mono">' + esc(p.key) + "</code>" +
                   "</div>" +
                 "</div>" +
@@ -9031,9 +9446,22 @@ defineView("performance", {
             );
           })
           .join("");
+        const atlasHeaderExtra = isAtlasGrp
+          ? '<div class="perf-group-actions">' +
+              '<span class="perf-atlas-effective-badge" id="perfAtlasEffectiveBadge">' +
+                esc(atlasPerfTierSaved === "follow_global" ? "星图当前跟随：" + atlasTierLabel : "星图独立档位：" + atlasTierLabel) +
+              "</span>" +
+              '<button type="button" class="btn is-sm" id="perfAtlasResetBtn"' + (atlasOverrideCount > 0 ? "" : " disabled") + ">恢复跟随档位默认</button>" +
+            "</div>"
+          : "";
         return (
-          '<section class="perf-group">' +
-            '<div class="perf-group-head"><h4>' + esc(grp.label) + "</h4><span>" + esc(grp.desc) + "</span></div>" +
+          '<section class="perf-group' + (isAtlasGrp ? " is-atlas-group" : "") + '"' +
+          (isAtlasGrp ? ' id="perfAtlasTuningSection"' : "") +
+          ' data-perf-group="' + esc(grp.id) + '">' +
+            '<div class="perf-group-head-row">' +
+              '<div class="perf-group-head"><h4>' + esc(grp.label) + "</h4><span>" + esc(grp.desc) + "</span></div>" +
+              atlasHeaderExtra +
+            "</div>" +
             '<div class="perf-group-list">' + rows + "</div>" +
           "</section>"
         );
@@ -9105,7 +9533,7 @@ defineView("performance", {
       "</div>"
     );
   },
-  mount(node, data) {
+  mount(node, data, opts) {
     const params = Array.isArray(data.params) ? data.params : [];
     const paramMap = {};
     params.forEach((p) => { paramMap[p.key] = p; });
@@ -9116,6 +9544,69 @@ defineView("performance", {
     // Track per-field edits made inside this view before clicking Save.
     const editedOverrides = Object.assign({}, data.overrides || {});
     const dirtyOverrides = {};
+    const atlasTierDefaultsMap = (data && data.atlas_tier_defaults && typeof data.atlas_tier_defaults === "object") ? data.atlas_tier_defaults : {};
+    const tierLabelById = {};
+    (Array.isArray(data.tiers) ? data.tiers : []).forEach((t) => { tierLabelById[t.id] = t.label; });
+    const recommendedGlobalTier = compact((data.hardware && data.hardware.recommended_tier) || data.effective_tier, "balanced");
+
+    const resolveDraftAtlasTier = () => {
+      const explicit = compact(editedOverrides["atlas.perf_tier"], "follow_global").toLowerCase();
+      if (explicit && explicit !== "follow_global" && atlasTierDefaultsMap[explicit]) return explicit;
+      return selectedProfile === "auto" ? recommendedGlobalTier : selectedProfile;
+    };
+
+    const getDynamicTierDefault = (key) => {
+      const param = paramMap[key];
+      if (!param) return null;
+      if (param.group === "atlas" && key !== "atlas.perf_tier") {
+        const tId = resolveDraftAtlasTier();
+        const tbl = atlasTierDefaultsMap[tId];
+        if (tbl && Object.prototype.hasOwnProperty.call(tbl, key)) return tbl[key];
+      }
+      return param.tier_default;
+    };
+
+    const syncAtlasResetButton = () => {
+      const atlasResetBtn = $("#perfAtlasResetBtn", node);
+      if (!atlasResetBtn) return;
+      const anyAtlasOverridden = params.some(
+        (p) => p.group === "atlas" && editedOverrides[p.key] !== null && editedOverrides[p.key] !== undefined
+      );
+      atlasResetBtn.disabled = !anyAtlasOverridden;
+    };
+
+    const syncAtlasLiveHints = () => {
+      const explicit = compact(editedOverrides["atlas.perf_tier"], "follow_global").toLowerCase();
+      const effTier = resolveDraftAtlasTier();
+      const effLabel = tierLabelById[effTier] || effTier;
+      const badge = $("#perfAtlasEffectiveBadge", node);
+      if (badge) {
+        badge.textContent = explicit && explicit !== "follow_global"
+          ? "星图独立档位：" + effLabel
+          : "星图当前跟随：" + effLabel;
+      }
+      params.forEach((p) => {
+        if (p.group !== "atlas" || p.key === "atlas.perf_tier") return;
+        const nextDef = getDynamicTierDefault(p.key);
+        const safeKey = p.key.replace(/["\\]/g, "\\$&");
+        const recEl = $('[data-perf-auto-rec="' + safeKey + '"]', node);
+        if (recEl) recEl.textContent = fmtPerfValue(p, nextDef);
+        const defEl = $('[data-perf-tier-def="' + safeKey + '"]', node);
+        if (defEl) defEl.textContent = fmtPerfValue(p, nextDef);
+        const isOver = editedOverrides[p.key] !== null && editedOverrides[p.key] !== undefined;
+        const effEl = $('[data-perf-eff-val="' + safeKey + '"]', node);
+        if (effEl) effEl.textContent = fmtPerfValue(p, isOver ? editedOverrides[p.key] : nextDef);
+        if (!isOver && p.value_type === "bool") {
+          const inp = $('[data-perf-input="' + safeKey + '"]', node);
+          if (inp) {
+            inp.checked = Boolean(nextDef);
+            const lbl = inp.parentElement && inp.parentElement.querySelector(".perf-switch-text");
+            if (lbl) lbl.textContent = inp.checked ? "已开启" : "已关闭";
+          }
+        }
+      });
+      syncAtlasResetButton();
+    };
 
     const syncTierCards = (nextProfile, shouldFocus) => {
       selectedProfile = nextProfile;
@@ -9132,6 +9623,7 @@ defineView("performance", {
       if (existingBar) {
         existingBar.hidden = !shouldShowSwitchBar;
       }
+      syncAtlasLiveHints();
     };
 
     const tierButtons = $$(".perf-tier-card", node);
@@ -9162,7 +9654,13 @@ defineView("performance", {
     const syncParamRow = (key, rawVal) => {
       const param = paramMap[key];
       if (!param) return;
-      const isDiff = rawVal !== null && !perfValuesEqual(param, rawVal, param.tier_default);
+      const tierDef = getDynamicTierDefault(key);
+      const zeroAuto = isPerfZeroAutoParam(param);
+      const isSentinel =
+        rawVal === null ||
+        (zeroAuto && Number(rawVal) <= 0) ||
+        (key === "atlas.perf_tier" && String(rawVal || "").trim().toLowerCase() === "follow_global");
+      const isDiff = !isSentinel && !perfValuesEqual(param, rawVal, tierDef);
       if (isDiff) {
         editedOverrides[key] = rawVal;
         dirtyOverrides[key] = rawVal;
@@ -9170,20 +9668,26 @@ defineView("performance", {
         editedOverrides[key] = null;
         dirtyOverrides[key] = null;
       }
-      const row = $('[data-perf-param="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      const safeKey = key.replace(/["\\]/g, "\\$&");
+      const row = $('[data-perf-param="' + safeKey + '"]', node);
       if (row) row.classList.toggle("is-overridden", isDiff);
-      const pill = $('[data-perf-override-pill="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      const pill = $('[data-perf-override-pill="' + safeKey + '"]', node);
       if (pill) {
         pill.classList.toggle("is-on", isDiff);
         pill.textContent = isDiff ? "● 已微调" : "跟随档位";
       }
-      const resetBtn = $('[data-perf-reset-key="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      const effEl = $('[data-perf-eff-val="' + safeKey + '"]', node);
+      if (effEl) effEl.textContent = fmtPerfValue(param, isDiff ? rawVal : tierDef);
+      const resetBtn = $('[data-perf-reset-key="' + safeKey + '"]', node);
       if (resetBtn) resetBtn.disabled = !isDiff;
       const anyOverridden = Object.keys(editedOverrides).some((k) => editedOverrides[k] !== null && editedOverrides[k] !== undefined);
       const r1 = $("#perfResetAllBtn", node);
       const r2 = $("#perfResetAllFooterBtn", node);
       if (r1) r1.disabled = !anyOverridden;
       if (r2) r2.disabled = !anyOverridden;
+      if (key === "atlas.perf_tier" || param.group === "atlas") {
+        syncAtlasLiveHints();
+      }
     };
 
     $$("[data-perf-input]", node).forEach((input) => {
@@ -9201,26 +9705,44 @@ defineView("performance", {
       if (input.type === "number") input.addEventListener("input", onChange);
     });
 
-    $$("[data-perf-reset-key]", node).forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.perfResetKey;
-        const param = paramMap[key];
-        if (!param) return;
-        const input = $('[data-perf-input="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
-        if (input) {
-          if (param.value_type === "bool") {
-            input.checked = Boolean(param.tier_default);
-            const lbl = input.parentElement && input.parentElement.querySelector(".perf-switch-text");
-            if (lbl) lbl.textContent = input.checked ? "已开启" : "已关闭";
-          } else if (param.value_type === "enum") {
-            input.value = String(param.tier_default);
-          } else {
-            input.value = toDisplayInputValue(param, param.tier_default);
-          }
+    const resetSingleParamUi = (key) => {
+      const param = paramMap[key];
+      if (!param) return;
+      const tierDef = getDynamicTierDefault(key);
+      const safeKey = key.replace(/["\\]/g, "\\$&");
+      const input = $('[data-perf-input="' + safeKey + '"]', node);
+      if (input) {
+        if (param.value_type === "bool") {
+          input.checked = Boolean(tierDef);
+          const lbl = input.parentElement && input.parentElement.querySelector(".perf-switch-text");
+          if (lbl) lbl.textContent = input.checked ? "已开启" : "已关闭";
+        } else if (param.value_type === "enum") {
+          input.value = String(tierDef);
+        } else if (isPerfZeroAutoParam(param)) {
+          input.value = "0";
+        } else {
+          input.value = toDisplayInputValue(param, tierDef);
         }
-        syncParamRow(key, null);
-      });
+      }
+      syncParamRow(key, null);
+    };
+
+    $$("[data-perf-reset-key]", node).forEach((btn) => {
+      btn.addEventListener("click", () => resetSingleParamUi(btn.dataset.perfResetKey));
     });
+
+    const atlasResetBtn = $("#perfAtlasResetBtn", node);
+    if (atlasResetBtn) {
+      atlasResetBtn.addEventListener("click", () => {
+        // Reset atlas.perf_tier first so subordinate defaults resolve against the active global tier.
+        resetSingleParamUi("atlas.perf_tier");
+        params.forEach((p) => {
+          if (p.group === "atlas" && p.key !== "atlas.perf_tier") {
+            resetSingleParamUi(p.key);
+          }
+        });
+      });
+    }
 
     const advDetails = $("#perfAdvancedDetails", node);
     if (advDetails) {
@@ -9254,6 +9776,10 @@ defineView("performance", {
           perfUiState.lastHotReload = tuning.hot_reload || null;
           state.configSchema = null;
           invalidatePool();
+          if (typeof clearAtlasClientCaches === "function") clearAtlasClientCaches();
+          else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+            window.MemoryAtlasView.clearAllAtlasClientCaches();
+          }
           const clampedCount = Array.isArray(tuning.clamped_fields) ? tuning.clamped_fields.length : 0;
           if (clampedCount > 0) {
             toast("性能调优已生效（" + clampedCount + " 项已触发防爆内存限幅）", "ok");
@@ -9282,14 +9808,18 @@ defineView("performance", {
       });
     }
 
-    applyPendingPerformanceFocus(node);
+    applyPendingPerformanceFocus(node, opts);
   },
 });
 
-function applyPendingPerformanceFocus(rootNode) {
-  if (!state.pendingViewFocus || state.pendingViewFocus.viewId !== "performance") return;
-  const target = compact(state.pendingViewFocus.target);
-  state.pendingViewFocus = null;
+function applyPendingPerformanceFocus(rootNode, opts) {
+  const target =
+    (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance"
+      ? compact(state.pendingViewFocus.target)
+      : "") || compact(opts && opts.focusAction);
+  if (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance") {
+    state.pendingViewFocus = null;
+  }
   const scope = rootNode || $("#content");
   if (!scope || !target) return;
 
@@ -9306,6 +9836,28 @@ function applyPendingPerformanceFocus(rootNode) {
         if (typeof cardEl.focus === "function") {
           try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
         }
+      });
+    }
+    return;
+  }
+
+  if (target.startsWith("group:")) {
+    const groupId = target.slice(6);
+    const advDetails = $("#perfAdvancedDetails", scope);
+    if (advDetails) {
+      if (typeof advDetails.__cancelSmoothAnim === "function") advDetails.__cancelSmoothAnim();
+      advDetails.open = true;
+      perfUiState.advancedOpen = true;
+    }
+    const safeGroup = groupId.replace(/["\\]/g, "\\$&");
+    const groupEl = $('[data-perf-group="' + safeGroup + '"]', scope) || advDetails;
+    if (groupEl) {
+      requestAnimationFrame(() => {
+        try { groupEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        groupEl.classList.remove("is-search-hit");
+        void groupEl.offsetWidth;
+        groupEl.classList.add("is-search-hit");
+        window.setTimeout(() => groupEl.classList.remove("is-search-hit"), 2200);
       });
     }
     return;
@@ -9599,6 +10151,30 @@ function applyDeepLinkState(deepLink) {
   return deepLink.view;
 }
 
+function parseUrlViewTarget() {
+  let urlView = "";
+  const urlOptions = {};
+  try {
+    const sp = new URLSearchParams(currentPageSearch());
+    const rawHash = currentPageHash().replace(/^#/, "");
+    const hashParts = rawHash.split("?");
+    const hashView = compact(hashParts[0]);
+    const hashSp = hashParts[1] ? new URLSearchParams(hashParts[1]) : null;
+    const pick = (key) => compact(sp.get(key)) || (hashSp ? compact(hashSp.get(key)) : "");
+    const vParam = compact(sp.get("view")) || hashView;
+    if (vParam && VIEWS[vParam]) urlView = vParam;
+    if (pick("tab")) urlOptions.tab = pick("tab");
+    if (pick("dim")) urlOptions.dim = pick("dim");
+    if (pick("focus")) urlOptions.focusAction = pick("focus");
+    if (pick("focus_person")) urlOptions.focusPerson = pick("focus_person");
+    if (pick("focus_memory")) urlOptions.focusMemory = pick("focus_memory");
+    if (pick("focus_node")) urlOptions.focusNode = pick("focus_node");
+    if (pick("probe")) urlOptions.probeQuery = pick("probe");
+    if (pick("bot_id")) urlOptions.botId = pick("bot_id");
+  } catch (error) { /* 忽略非法查询串或锚点 */ }
+  return { view: urlView, options: urlOptions };
+}
+
 async function boot() {
   bindShell();
   applyTheme(state.theme, { persist: false });
@@ -9608,8 +10184,11 @@ async function boot() {
   setRailStatus("loading", "正在连接…");
 
   const deepLink = parseDeepLinkParams();
+  const parsedUrl = parseUrlViewTarget();
+  const urlView = parsedUrl.view;
+  const urlOptions = parsedUrl.options;
   const initial = document.documentElement.dataset.initialNav;
-  let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  let target = urlView || (state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview"));
   const deepTarget = applyDeepLinkState(deepLink);
   if (deepTarget) {
     target = deepTarget;
@@ -9620,8 +10199,10 @@ async function boot() {
       if (!state.ready) return;
       const nextDeep = parseDeepLinkParams({ preferHash: true });
       const nextView = applyDeepLinkState(nextDeep);
-      if (nextView && (nextView !== state.view || nextDeep.focus || nextDeep.field)) {
-        go(nextView);
+      const nextUrl = parseUrlViewTarget();
+      const chosenView = nextView || (nextUrl.view && VIEWS[nextUrl.view] ? nextUrl.view : "");
+      if (chosenView && (chosenView !== state.view || nextDeep.focus || nextDeep.field || Object.keys(nextUrl.options || {}).length > 0)) {
+        go(chosenView, nextUrl.view === chosenView ? nextUrl.options : undefined);
       }
     });
   }
@@ -9648,7 +10229,7 @@ async function boot() {
   }
 
   state.ready = true;
-  await go(target);
+  await go(target, urlView ? urlOptions : undefined);
   // 配色放最后：不阻塞首屏，失败也不影响面板可用
   if (!prefsLoaded) syncPalette();
 }

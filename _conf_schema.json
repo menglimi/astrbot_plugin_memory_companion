@@ -3186,5 +3186,71 @@
         "hint": "开启后读取 plugin_data/<插件名>/identity_alias.json，形如 {\"ou_xxx\": \"302578963\"}。默认关闭，单平台用户不需要开"
       }
     }
+  },
+  "atlas": {
+    "type": "object",
+    "description": "记忆星图",
+    "hint": "控制记忆星图（星海与人物关系网）的独立性能档位、点数与聚类数上限、缓存刷新周期及后台预热；也可在面板「设置 → 性能调优 → 高级设置」中一站式调整。",
+    "items": {
+      "perf_tier": {
+        "type": "string",
+        "description": "记忆星图性能档位",
+        "hint": "follow_global 表示自动跟随全局「性能调优」档位（推荐）；也可单独为记忆星图指定省资源 / 均衡推荐 / 高性能 / 慢盘兼容档位，互不影响主记忆检索。",
+        "default": "follow_global",
+        "options": [
+          "follow_global",
+          "eco",
+          "balanced",
+          "turbo",
+          "compat"
+        ]
+      },
+      "max_vector_points": {
+        "type": "int",
+        "description": "星海最大点数上限",
+        "hint": "0 表示跟随当前星图性能档位自动分配；手动填写 500–50000 可覆盖星海计算的记忆点数上限。",
+        "default": 0,
+        "min": 0,
+        "max": 50000
+      },
+      "max_clusters": {
+        "type": "int",
+        "description": "星团最大聚类数",
+        "hint": "0 表示跟随当前星图性能档位默认；手动填写 4–48 可控制星海自动聚合的主题星团数量上限。",
+        "default": 0,
+        "min": 0,
+        "max": 48
+      },
+      "core_graph_max_nodes": {
+        "type": "int",
+        "description": "核心关系网节点上限",
+        "hint": "0 表示跟随当前星图性能档位自动分配；手动填写 80–2000 可控制默认「核心关系网」展示的高频枢纽节点上限。",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "full_graph_max_nodes": {
+        "type": "int",
+        "description": "完整关系网节点上限",
+        "hint": "0 表示跟随当前星图性能档位自动分配；手动填写 500–20000 可控制展开「完整关系网」时加载的最大节点数。",
+        "default": 0,
+        "min": 0,
+        "max": 20000
+      },
+      "cache_ttl_seconds": {
+        "type": "int",
+        "description": "星图缓存有效期（秒）",
+        "hint": "0 表示跟随当前星图性能档位默认；手动填写 30–86400 可调整后台静默刷新星图快照的时间间隔（秒）。",
+        "default": 0,
+        "min": 0,
+        "max": 86400
+      },
+      "background_prewarm_enabled": {
+        "type": "bool",
+        "description": "星图后台自动预热",
+        "hint": "开启后在后台错峰预热记忆星图缓存，打开星图可瞬时呈现；关闭则仅在手动进入星图时按需构建。",
+        "default": true
+      }
+    }
   }
 }

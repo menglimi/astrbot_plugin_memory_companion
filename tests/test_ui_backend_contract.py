@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PAGE_API = ROOT / "page_api.py"
 PANEL_SCRIPT = ROOT / "pages" / "记忆面板" / "app.js"
+PANEL_ATLAS_SCRIPT = ROOT / "pages" / "记忆面板" / "atlas-view.js"
 PANEL_PAGE = ROOT / "pages" / "记忆面板" / "index.html"
 PANEL_SHELL = ROOT / "pages" / "记忆面板" / "legacy.html"
 
@@ -43,6 +44,9 @@ class UiBackendContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.backend_source = PAGE_API.read_text(encoding="utf-8")
         cls.frontend_source = PANEL_SCRIPT.read_text(encoding="utf-8")
+        cls.atlas_source = (
+            PANEL_ATLAS_SCRIPT.read_text(encoding="utf-8") if PANEL_ATLAS_SCRIPT.exists() else ""
+        )
         cls.page_source = PANEL_PAGE.read_text(encoding="utf-8")
         cls.shell_source = PANEL_SHELL.read_text(encoding="utf-8")
         cls.tree = ast.parse(cls.backend_source)
@@ -68,7 +72,7 @@ class UiBackendContractTests(unittest.TestCase):
         # （bridge.apiGet("page/...") 与 /api/plug/... 同源回退）。只扫描 app.js
         # 会把 index.html 独占的端点误判成"后端独有"。
         raw: set[str] = set()
-        for source in (self.frontend_source, self.page_source):
+        for source in (self.frontend_source, self.atlas_source, self.page_source):
             raw.update(re.findall(r"api(?:Get|Post)\(\s*[\"'`]([^\"'`?${}]*)", source))
             raw.update(
                 re.findall(
