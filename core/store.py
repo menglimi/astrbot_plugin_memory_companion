@@ -2530,6 +2530,8 @@ class MemoryStore(SummaryBatchStore):
             initialize_source_semantic(self._conn)
             from .shadow_embedding import initialize_shadow_embedding_tables
             initialize_shadow_embedding_tables(self._conn)
+            from .external_api import initialize as initialize_external_api
+            initialize_external_api(self._conn)
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory_correction_receipts (
                     scope_ref TEXT NOT NULL, correction_id TEXT NOT NULL,

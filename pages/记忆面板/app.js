@@ -6018,15 +6018,925 @@ defineView("companion", {
 });
 
 /* ============================================================
-   视图：外部接口记忆
+   视图：外部接口记忆 & 外部记忆 API / MCP 桥接控制台
    ============================================================ */
+const EXTERNAL_API_KEY_PRESETS = {
+  readonly: {
+    id: "readonly",
+    label: "外部只读助手（推荐）",
+    hint: "适合 Antigravity / Claude Code / Codex / Cursor / OpenClaw 只读查记忆与人物画像",
+    scopes: ["read"],
+    rate_limit_rpm: 60,
+    write_limit_rpm: 20,
+    max_results_cap: 20,
+  },
+  full: {
+    id: "full",
+    label: "全功能读写 Harness",
+    hint: "允许读取并幂等写入/更新记忆、结案未闭环与维护核心记忆块（独立写限流 + 强制脱敏）",
+    scopes: ["read", "write"],
+    rate_limit_rpm: 120,
+    write_limit_rpm: 30,
+    max_results_cap: 30,
+  },
+  custom: {
+    id: "custom",
+    label: "自定义",
+    hint: "自由调整读写权限、人设/用户白名单、读写独立限流与单次返回上限",
+    scopes: ["read"],
+    rate_limit_rpm: 60,
+    write_limit_rpm: 20,
+    max_results_cap: 20,
+  },
+};
+
+const EXTERNAL_API_CONFIG_TABS = [
+  { id: "mcp_http", label: "Streamable HTTP MCP（零脚本直连 · 推荐）" },
+  { id: "mcp_json", label: "Stdio MCP（本地脚本）" },
+  { id: "codex_toml", label: "Codex（config.toml）" },
+  { id: "http_curl", label: "HTTP / OpenAPI（DSH / cURL）" },
+  { id: "agents_md", label: "Harness 记忆协作规则（AGENTS.md / CLAUDE.md）" },
+];
+
+const externalApiState = {
+  createOpen: false,
+  preset: "readonly",
+  configTab: "mcp_http",
+  selfTest: null,
+  selfTestBusy: false,
+  reconcileBusy: false,
+  data: null,
+  error: "",
+};
+
+const DEFAULT_EXTERNAL_LOOPBACK_URL = "http://127.0.0.1:18765/external/v1";
+const DEFAULT_EXTERNAL_MCP_URL = "http://127.0.0.1:18765/mcp";
+const DEFAULT_EXTERNAL_OPENAPI_URL = "http://127.0.0.1:18765/external/v1/openapi.json";
+
+function externalApiEndpointUrl(infoOrUrl) {
+  if (infoOrUrl && typeof infoOrUrl === "object") {
+    const direct = compact(infoOrUrl.listener_url || infoOrUrl.endpoint_url);
+    if (direct && /^https?:\/\//i.test(direct)) {
+      return direct.replace(/\/+$/, "");
+    }
+    const rawHost = compact(infoOrUrl.listener_host || infoOrUrl.listen_host) || "127.0.0.1";
+    const host = rawHost === "0.0.0.0" || rawHost === "*" ? "127.0.0.1" : rawHost === "::" ? "::1" : rawHost;
+    const fmtHost = host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+    const port = int(infoOrUrl.listener_port || infoOrUrl.listen_port) || 18765;
+    return "http://" + fmtHost + ":" + port + "/external/v1";
+  }
+  const raw = compact(infoOrUrl);
+  if (!raw) {
+    return DEFAULT_EXTERNAL_LOOPBACK_URL;
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, "");
+  }
+  let origin = "http://127.0.0.1:6185";
+  try {
+    if (window.location && ["http:", "https:"].includes(window.location.protocol) && window.location.origin) {
+      origin = window.location.origin;
+    }
+  } catch (error) { /* 使用默认回环地址 */ }
+  return origin.replace(/\/+$/, "") + raw;
+}
+
+function externalApiMcpUrl(infoOrUrl) {
+  if (infoOrUrl && typeof infoOrUrl === "object") {
+    const direct = compact(infoOrUrl.mcp_http_url);
+    if (direct && /^https?:\/\//i.test(direct)) {
+      return direct.replace(/\/+$/, "");
+    }
+  }
+  const endpoint = externalApiEndpointUrl(infoOrUrl);
+  if (!endpoint) return DEFAULT_EXTERNAL_MCP_URL;
+  return endpoint.replace(/\/external\/v1\/?$/i, "") + "/mcp";
+}
+
+function externalApiOpenApiUrl(infoOrUrl) {
+  if (infoOrUrl && typeof infoOrUrl === "object") {
+    const direct = compact(infoOrUrl.openapi_url);
+    if (direct && /^https?:\/\//i.test(direct)) {
+      return direct.replace(/\/+$/, "");
+    }
+  }
+  const endpoint = externalApiEndpointUrl(infoOrUrl);
+  if (!endpoint) return DEFAULT_EXTERNAL_OPENAPI_URL;
+  return endpoint.replace(/\/+$/, "") + "/openapi.json";
+}
+
+function externalApiScriptPath(rawPath) {
+  const cleaned = compact(rawPath).replace(/\\/g, "/");
+  return cleaned || "<ASTRBOT_PLUGIN_DIR>/astrbot_plugin_memory_companion/scripts/memory_mcp_server.py";
+}
+
+function escapeTomlString(value) {
+  return String(value == null ? "" : value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function buildStreamableHttpMcpSnippet(mcpHttpUrl, apiKey) {
+  const url = compact(mcpHttpUrl) || DEFAULT_EXTERNAL_MCP_URL;
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "memory-companion": {
+          type: "http",
+          url,
+          headers: {
+            Authorization: "Bearer " + key,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+function buildMcpClientSnippet(endpointUrl, apiKey, scriptPath, opts) {
+  const url = compact(endpointUrl) || externalApiEndpointUrl("");
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  const script = externalApiScriptPath(scriptPath);
+  const args = [script];
+  if (opts && opts.readOnly) {
+    args.push("--read-only");
+  }
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "memory-companion": {
+          command: "python",
+          args,
+          env: {
+            MEMORY_COMPANION_API_URL: url,
+            MEMORY_COMPANION_API_KEY: key,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+}
+
+function buildCodexConfigSnippet(endpointUrl, apiKey, scriptPath, opts) {
+  const url = compact(endpointUrl) || externalApiEndpointUrl("");
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  const script = externalApiScriptPath(scriptPath);
+  const argsList = [script];
+  if (opts && opts.readOnly) {
+    argsList.push("--read-only");
+  }
+  const argsToml = argsList.map((item) => '"' + escapeTomlString(item) + '"').join(", ");
+  return [
+    "# 粘贴到 ~/.codex/config.toml",
+    "[mcp_servers.memory_companion]",
+    'command = "python"',
+    "args = [" + argsToml + "]",
+    "",
+    "[mcp_servers.memory_companion.env]",
+    'MEMORY_COMPANION_API_URL = "' + escapeTomlString(url) + '"',
+    'MEMORY_COMPANION_API_KEY = "' + escapeTomlString(key) + '"',
+  ].join("\n");
+}
+
+function buildHttpCurlSnippet(endpointUrl, apiKey, openapiUrl) {
+  const base = (compact(endpointUrl) || externalApiEndpointUrl("")).replace(/\/+$/, "");
+  const specUrl = compact(openapiUrl) || (base + "/openapi.json");
+  const key = compact(apiKey) || "<YOUR_MEMORY_API_KEY>";
+  const safeKey = key.replace(/'/g, "'\\''");
+  const safeBase = base.replace(/'/g, "'\\''");
+  const safeSpec = specUrl.replace(/'/g, "'\\''");
+  return [
+    "# 1) 健康检查与权限自检（GET /health）",
+    "curl -sS '" + safeBase + "/health' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "'",
+    "",
+    "# 2) 轮次启动上下文包（POST /context，单次获取核心记忆 + 人物 + 未闭环 + 召回）",
+    "curl -sS -X POST '" + safeBase + "/context' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "' \\",
+    "  -H 'Content-Type: application/json' \\",
+    "  -d '{\"query\":\"最近聊了什么\",\"max_chars\":4000,\"format\":\"both\"}'",
+    "",
+    "# 3) 精准记忆召回（POST /recall）",
+    "curl -sS -X POST '" + safeBase + "/recall' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "' \\",
+    "  -H 'Content-Type: application/json' \\",
+    "  -d '{\"query\":\"咖啡偏好\",\"top_k\":5,\"format\":\"both\"}'",
+    "",
+    "# 4) OpenAPI 3.1 规范导入（Dify / n8n / DSH / OpenAI Agents）",
+    "curl -sS '" + safeSpec + "' \\",
+    "  -H 'Authorization: Bearer " + safeKey + "'",
+  ].join("\n");
+}
+
+function buildHarnessAgentsRuleSnippet(opts) {
+  const isReadOnly = Boolean(opts && opts.readOnly);
+  const writeRule = isReadOnly
+    ? "- 当前密钥为**只读模式**，仅检索与参考长期记忆，不调用写入工具。"
+    : "- **沉淀与维护**：仅当用户给出长期稳定偏好、明确纠错或完成约定事项时，调用 `memory_remember`（必填 `idempotency_key` 防重）、`memory_update`（修正内容、传 `resolve_open_loop: true` 结案未闭环或 `archive: true` 软归档）或 `memory_core_blocks`；绝不写入密钥、Token 或临时寒暄。";
+  return [
+    "## 长期记忆协作规范（MemoryCompanion MCP）",
+    "",
+    "- **首次会话探测**：不确定可用人设/作用域时，先调用 `memory_scopes` 获取当前密钥允许的 `personas`、`scopes`、`users` 与 `groups`，不要猜测 ID。",
+    "- **轮次启动加载**：每轮新话题开始时优先调用一次 `memory_context`（带 `query` 与预算 `max_chars`），单次获取核心记忆块、人物档案、未闭环约定与高相关召回。",
+    "- **按需深查与核实原文**：需要追查细节、近期连续对话或核对原话证据时，按需调用 `memory_recall`、`memory_timeline`、`memory_get` 或 `memory_people`，不要编造未检索到的经历。",
+    writeRule,
+    "- **隐私边界**：严格遵守返回结果的私聊/群聊作用域与人设边界，不跨用户或跨群转述私密记忆。",
+  ].join("\n");
+}
+
+function buildHarnessConfigByTab(tabId, endpointUrl, apiKey, scriptPath, opts) {
+  const options = opts && typeof opts === "object" ? opts : {};
+  if (tabId === "mcp_http") {
+    const mcpUrl = compact(options.mcpHttpUrl) || externalApiMcpUrl(endpointUrl);
+    return buildStreamableHttpMcpSnippet(mcpUrl, apiKey);
+  }
+  if (tabId === "codex_toml") {
+    return buildCodexConfigSnippet(endpointUrl, apiKey, scriptPath, options);
+  }
+  if (tabId === "http_curl") {
+    const specUrl = compact(options.openapiUrl) || externalApiOpenApiUrl(endpointUrl);
+    return buildHttpCurlSnippet(endpointUrl, apiKey, specUrl);
+  }
+  if (tabId === "agents_md") {
+    return buildHarnessAgentsRuleSnippet(options);
+  }
+  return buildMcpClientSnippet(endpointUrl, apiKey, scriptPath, options);
+}
+
+function renderHarnessTabsHtml(activeTabId, scopeAttr) {
+  return (
+    '<div class="ext-api-tabs" role="tablist">' +
+    EXTERNAL_API_CONFIG_TABS.map((tab) => {
+      const active = tab.id === activeTabId;
+      return (
+        '<button type="button" role="tab" class="ext-api-tab' +
+        (active ? " is-active" : "") +
+        '" aria-selected="' +
+        (active ? "true" : "false") +
+        '" ' +
+        scopeAttr +
+        '="' +
+        esc(tab.id) +
+        '">' +
+        esc(tab.label) +
+        "</button>"
+      );
+    }).join("") +
+    "</div>"
+  );
+}
+
+function openExternalKeyRevealModal(created, endpointUrl, scriptPath, extraUrls) {
+  const keyObj = (created && created.key) || {};
+  const plaintext = compact(created && created.plaintext_key);
+  const warning =
+    compact(created && created.warning) ||
+    "明文 API Key 仅此一次显示，数据库仅保存 SHA-256 哈希，关闭后无法找回。";
+  const resolvedScript = externalApiScriptPath((created && created.script_path) || scriptPath);
+  const resolvedMcpUrl = externalApiMcpUrl(
+    (created && created.mcp_http_url) || (extraUrls && extraUrls.mcpHttpUrl) || endpointUrl
+  );
+  const resolvedOpenApiUrl = externalApiOpenApiUrl(
+    (created && created.openapi_url) || (extraUrls && extraUrls.openapiUrl) || endpointUrl
+  );
+  const scopes = Array.isArray(keyObj.scopes) ? keyObj.scopes : ["read"];
+  const tabOpts = {
+    readOnly: !scopes.includes("write"),
+    mcpHttpUrl: resolvedMcpUrl,
+    openapiUrl: resolvedOpenApiUrl,
+  };
+  let activeModalTab = externalApiState.configTab || "mcp_http";
+  const currentSnippet = () =>
+    buildHarnessConfigByTab(activeModalTab, endpointUrl, plaintext, resolvedScript, tabOpts);
+  const prevFocus = document.activeElement;
+
+  const overlay = document.createElement("div");
+  overlay.className = "inline-confirm-overlay ext-api-modal-overlay";
+  overlay.innerHTML =
+    '<section class="inline-confirm ext-api-reveal-modal" role="dialog" aria-modal="true" aria-labelledby="extKeyRevealTitle">' +
+    '<h2 id="extKeyRevealTitle">API Key 已创建 · 请立即妥善保存</h2>' +
+    '<div class="ext-api-warning-banner" role="alert">' + esc(warning) + "</div>" +
+    '<div class="ext-api-reveal-meta">' +
+      "<span>名称：<b>" + esc(compact(keyObj.name) || "-") + "</b></span>" +
+      "<span>权限：<b>" + esc(scopes.join(" / ") || "read") + "</b></span>" +
+      "<span>限流：<b>读 " + esc(String(keyObj.rate_limit_rpm || 60)) + "/分 · 写 " + esc(String(keyObj.write_limit_rpm || 20)) + "/分</b></span>" +
+      "<span>单次上限：<b>" + esc(String(keyObj.max_results_cap || 20)) + " 条</b></span>" +
+    "</div>" +
+    '<label class="ext-api-field-label">一次性明文密钥</label>' +
+    '<div class="ext-api-secret-box">' +
+      '<code class="mono ext-api-secret-code" data-ext-secret-text>' + esc(plaintext) + "</code>" +
+      '<button type="button" class="btn is-sm is-primary" data-ext-copy-secret>复制密钥</button>' +
+    "</div>" +
+    '<label class="ext-api-field-label" style="margin-top:12px">即用客户端配置（已自动填入本次密钥与本机路径）</label>' +
+    renderHarnessTabsHtml(activeModalTab, "data-ext-modal-tab") +
+    '<pre class="ext-api-code-block mono' + (activeModalTab === "agents_md" ? " is-prose" : "") + '" data-ext-modal-mcp>' + esc(currentSnippet()) + "</pre>" +
+    '<div class="inline-confirm-actions ext-api-modal-actions">' +
+      '<button type="button" class="btn is-sm" data-ext-copy-modal-mcp>复制当前标签配置</button>' +
+      '<button type="button" class="btn is-sm is-primary" data-ext-close-reveal>我已安全保存，关闭</button>' +
+    "</div></section>";
+
+  const closeModal = () => {
+    document.removeEventListener("keydown", onKeyDown);
+    const codeEl = $("[data-ext-secret-text]", overlay);
+    if (codeEl) codeEl.textContent = "";
+    const mcpEl = $("[data-ext-modal-mcp]", overlay);
+    if (mcpEl) mcpEl.textContent = "";
+    overlay.classList.remove("is-open");
+    if (prefersReducedMotion()) {
+      overlay.remove();
+    } else {
+      window.setTimeout(() => overlay.remove(), 180);
+    }
+    if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
+      try { prevFocus.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+    }
+  };
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeModal();
+    }
+  };
+
+  $$("[data-ext-modal-tab]", overlay).forEach((tabBtn) => {
+    tabBtn.addEventListener("click", () => {
+      activeModalTab = tabBtn.dataset.extModalTab || "mcp_http";
+      $$("[data-ext-modal-tab]", overlay).forEach((el) => {
+        const isOn = (el.dataset.extModalTab || "") === activeModalTab;
+        el.classList.toggle("is-active", isOn);
+        el.setAttribute("aria-selected", isOn ? "true" : "false");
+      });
+      const mcpEl = $("[data-ext-modal-mcp]", overlay);
+      if (mcpEl) {
+        mcpEl.classList.toggle("is-prose", activeModalTab === "agents_md");
+        mcpEl.textContent = currentSnippet();
+      }
+    });
+  });
+
+  $("[data-ext-copy-secret]", overlay).addEventListener("click", async () => {
+    const ok = await copyTextValue(plaintext);
+    toast(ok ? "已复制一次性明文 API Key" : "复制失败，请手动选中复制");
+  });
+  $("[data-ext-copy-modal-mcp]", overlay).addEventListener("click", async () => {
+    const ok = await copyTextValue(currentSnippet());
+    toast(ok ? "已复制含本次密钥的客户端配置" : "复制失败，请手动选中复制");
+  });
+  $("[data-ext-close-reveal]", overlay).addEventListener("click", closeModal);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeModal();
+  });
+
+  document.addEventListener("keydown", onKeyDown);
+  document.body.appendChild(overlay);
+  if (prefersReducedMotion()) {
+    overlay.classList.add("is-open");
+  } else {
+    void overlay.offsetWidth;
+    requestAnimationFrame(() => overlay.classList.add("is-open"));
+  }
+  const copyBtn = $("[data-ext-copy-secret]", overlay);
+  if (copyBtn) copyBtn.focus();
+}
+
+function renderExternalApiKeyRow(item) {
+  const status = compact(item.status) || "revoked";
+  const statusLabel = status === "active" ? "有效" : status === "expired" ? "已过期" : "已吊销";
+  const statusCls = status === "active" ? "is-ok" : status === "expired" ? "is-warn" : "is-off";
+  const scopes = Array.isArray(item.scopes) && item.scopes.length ? item.scopes : ["read"];
+  const aclBadges = [];
+  if (Array.isArray(item.allowed_scopes) && item.allowed_scopes.length) {
+    aclBadges.push("范围:" + item.allowed_scopes.join("/"));
+  }
+  if (Array.isArray(item.allowed_personas) && item.allowed_personas.length) {
+    aclBadges.push("人设:" + item.allowed_personas.join(","));
+  }
+  if (Array.isArray(item.allowed_user_ids) && item.allowed_user_ids.length) {
+    aclBadges.push("用户:" + item.allowed_user_ids.join(","));
+  }
+  if (!aclBadges.length) {
+    aclBadges.push("未限定人设/用户");
+  }
+  return (
+    '<div class="ext-api-key-row" data-ext-key-id="' + esc(item.id) + '">' +
+      '<div class="ext-api-key-main">' +
+        '<div class="ext-api-key-title-row">' +
+          '<b class="ext-api-key-name">' + esc(item.name || item.id) + "</b>" +
+          '<span class="ext-api-badge ' + statusCls + '">' + esc(statusLabel) + "</span>" +
+          scopes.map((sc) => '<span class="ext-api-pill mono">' + esc(sc) + "</span>").join("") +
+        "</div>" +
+        '<div class="ext-api-key-meta">' +
+          '<span class="mono">' + esc(item.key_prefix || "mc_sk_…") + "…</span>" +
+          "<span>读 " + esc(String(item.rate_limit_rpm || 60)) + "/分 · 写 " + esc(String(item.write_limit_rpm || 20)) + "/分</span>" +
+          "<span>单次上限 " + esc(String(item.max_results_cap || 20)) + " 条</span>" +
+          "<span>" + esc(aclBadges.join(" · ")) + "</span>" +
+          "<span>最近使用：" + esc(item.last_used_at ? fmtDate(item.last_used_at) : "未使用") + "</span>" +
+          (item.expires_at ? "<span>到期：" + esc(fmtDate(item.expires_at)) + "</span>" : "") +
+        "</div>" +
+      "</div>" +
+      '<div class="ext-api-key-actions">' +
+        (status === "active"
+          ? '<button type="button" class="btn is-sm is-danger" data-ext-revoke="' + esc(item.id) + '" data-ext-revoke-name="' + esc(item.name || item.key_prefix) + '">吊销</button>'
+          : '<span class="ext-api-muted">' + esc(item.revoked_at ? fmtDate(item.revoked_at) : statusLabel) + "</span>") +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function renderExternalApiAuditRow(log) {
+  const code = int(log.status_code || 0);
+  const tone = code >= 200 && code < 300 ? "is-ok" : code === 429 ? "is-warn" : "is-bad";
+  return (
+    '<div class="ext-api-audit-row">' +
+      '<span class="ext-api-badge mono ' + tone + '">' + esc(String(code || "-")) + "</span>" +
+      '<span class="mono ext-api-audit-ep">' + esc((log.method || "POST") + " " + (log.endpoint || "")) + "</span>" +
+      '<span class="mono ext-api-audit-key">' + esc(log.key_prefix || "anonymous") + "</span>" +
+      '<span class="ext-api-audit-outcome">' + esc(log.outcome || "-") + "</span>" +
+      '<span class="mono ext-api-audit-ms">' + esc(String(Math.round(Number(log.latency_ms) || 0))) + "ms</span>" +
+      '<span class="ext-api-audit-ts">' + esc(fmtDate(log.created_at)) + "</span>" +
+    "</div>"
+  );
+}
+
+function renderExternalApiSelfTest(report) {
+  if (!report || typeof report !== "object") return "";
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const overallCls = report.ready ? "is-ok" : "is-warn";
+  const overallLabel = report.ready ? "本机连通就绪" : "连通正常 · 需完成配置";
+  return (
+    '<div class="ext-api-selftest" data-ext-selftest-panel>' +
+      '<div class="ext-api-selftest-head">' +
+        '<span class="ext-api-badge ' + overallCls + '">' + esc(overallLabel) + "</span>" +
+        '<span class="ext-api-selftest-summary">' + esc(compact(report.summary) || "") + "</span>" +
+        '<span class="mono ext-api-muted">' + esc(String(report.latency_ms != null ? report.latency_ms : 0)) + "ms</span>" +
+      "</div>" +
+      (checks.length
+        ? '<div class="ext-api-selftest-checks">' +
+          checks.map((item) => {
+            const st = compact(item.status) || "warn";
+            const cls = st === "ok" ? "is-ok" : st === "error" ? "is-bad" : "is-warn";
+            const badge = st === "ok" ? "正常" : st === "error" ? "异常" : "提示";
+            return (
+              '<div class="ext-api-selftest-row">' +
+                '<span class="ext-api-badge ' + cls + '">' + esc(badge) + "</span>" +
+                '<b class="ext-api-selftest-label">' + esc(item.label || item.id) + "</b>" +
+                '<span class="ext-api-selftest-detail">' + esc(item.detail || "") + "</span>" +
+              "</div>"
+            );
+          }).join("") +
+          "</div>"
+        : "") +
+    "</div>"
+  );
+}
+
+function renderExternalApiConsole(apiData, apiError) {
+  const info = apiData && typeof apiData === "object" ? apiData : null;
+  const enabled = Boolean(info && info.enabled);
+  const allowRemote = Boolean(info && info.allow_remote);
+  const defaultRpm = (info && info.default_rate_limit_rpm) || 60;
+  const defaultWriteRpm = (info && info.default_write_limit_rpm) || 20;
+  const defaultCap = (info && info.default_max_results_cap) || 20;
+  const endpointUrl = externalApiEndpointUrl(info);
+  const mcpHttpUrl = externalApiMcpUrl(info);
+  const openapiUrl = externalApiOpenApiUrl(info);
+  const listenerState = compact(info && info.listener_state) || (enabled ? "running" : "disabled");
+  const listenerHost = compact(info && (info.listener_host || info.listen_host)) || "127.0.0.1";
+  const listenerPort = int(info && (info.listener_port || info.listen_port)) || 18765;
+  const listenerError = compact(info && info.listener_error);
+  const scriptPath = externalApiScriptPath(info && info.script_path);
+  const keys = (info && Array.isArray(info.keys)) ? info.keys : [];
+  const auditLogs = (info && Array.isArray(info.audit_logs)) ? info.audit_logs : [];
+  const activeTab = externalApiState.configTab || "mcp_http";
+  const activePreset = EXTERNAL_API_KEY_PRESETS[externalApiState.preset] || EXTERNAL_API_KEY_PRESETS.readonly;
+  const activeSnippet = buildHarnessConfigByTab(
+    activeTab,
+    endpointUrl,
+    "<YOUR_MEMORY_API_KEY>",
+    scriptPath,
+    { readOnly: false, mcpHttpUrl, openapiUrl }
+  );
+
+  const statusTone =
+    listenerState === "error"
+      ? "is-bad"
+      : enabled
+        ? (allowRemote ? "is-warn" : "is-ok")
+        : "is-off";
+  const statusText =
+    listenerState === "error"
+      ? "端口冲突 / 启动失败"
+      : enabled
+        ? (allowRemote
+          ? "监听中 " + listenerHost + ":" + listenerPort + " · 允许远程访问"
+          : "监听中 " + listenerHost + ":" + listenerPort + " · 仅本机回环")
+        : "已关闭 · 默认安全模式（未监听端口）";
+
+  const actions =
+    '<button class="btn is-sm is-primary" type="button" data-ext-toggle-create>' +
+      (externalApiState.createOpen ? "收起表单" : "+ 创建 API Key") +
+    "</button>" +
+    '<button class="btn is-sm" type="button" data-ext-reconcile' +
+      (externalApiState.reconcileBusy ? " disabled" : "") + ">" +
+      (externalApiState.reconcileBusy ? "同步中…" : "同步监听状态") +
+    "</button>" +
+    '<button class="btn is-sm" type="button" data-ext-self-test' +
+      (externalApiState.selfTestBusy ? " disabled" : "") + ">" +
+      (externalApiState.selfTestBusy ? "检测中…" : "测试本机连通性") +
+    "</button>" +
+    '<button class="btn is-sm" type="button" data-ext-open-config>接口开关配置</button>' +
+    '<button class="btn is-sm" type="button" data-ext-refresh>刷新</button>';
+
+  const presetRpm = activePreset.id === "custom" ? defaultRpm : activePreset.rate_limit_rpm;
+  const presetWriteRpm = activePreset.id === "custom" ? defaultWriteRpm : (activePreset.write_limit_rpm || defaultWriteRpm);
+  const presetCap = activePreset.id === "custom" ? defaultCap : activePreset.max_results_cap;
+  const presetReadChecked = activePreset.scopes.includes("read");
+  const presetWriteChecked = activePreset.scopes.includes("write");
+
+  const createFormHtml =
+    '<form class="ext-api-create-form' + (externalApiState.createOpen ? " is-open" : "") + '" id="extApiCreateForm"' +
+      (externalApiState.createOpen ? "" : " hidden") + ">" +
+      '<div class="ext-api-preset-bar">' +
+        '<span class="ext-api-preset-title">角色预设</span>' +
+        '<div class="ext-api-preset-group" role="group" aria-label="API Key 角色预设">' +
+          Object.keys(EXTERNAL_API_KEY_PRESETS).map((pid) => {
+            const p = EXTERNAL_API_KEY_PRESETS[pid];
+            const isOn = activePreset.id === pid;
+            return (
+              '<button type="button" class="ext-api-preset-btn' + (isOn ? " is-active" : "") +
+              '" aria-pressed="' + (isOn ? "true" : "false") +
+              '" data-ext-preset="' + esc(pid) + '">' + esc(p.label) + "</button>"
+            );
+          }).join("") +
+        "</div>" +
+        '<p class="ext-api-preset-hint" data-ext-preset-hint>' + esc(activePreset.hint) + "</p>" +
+      "</div>" +
+      '<div class="ext-api-form-grid">' +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyName">Key 名称</label>' +
+          '<input id="extKeyName" name="name" type="text" maxlength="80" placeholder="例如：Antigravity / Claude Code 只读助手" required />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          "<label>权限范围</label>" +
+          '<div class="ext-api-check-row">' +
+            '<label class="ext-api-check"><input type="checkbox" name="scope_read" value="read"' + (presetReadChecked ? " checked" : "") + " /> 只读 (read)</label>" +
+            '<label class="ext-api-check"><input type="checkbox" name="scope_write" value="write"' + (presetWriteChecked ? " checked" : "") + " /> 可写 (write)</label>" +
+          "</div>" +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          "<label>允许记忆范围（全不选 = 不限）</label>" +
+          '<div class="ext-api-check-row">' +
+            '<label class="ext-api-check"><input type="checkbox" name="mem_private" value="private" /> 私聊 (private)</label>' +
+            '<label class="ext-api-check"><input type="checkbox" name="mem_group" value="group" /> 群聊 (group)</label>' +
+          "</div>" +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyPersonas">限定人设 ID（逗号分隔，留空不限）</label>' +
+          '<input id="extKeyPersonas" name="allowed_personas" type="text" placeholder="例如：default, assistant_a" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyUsers">限定用户 ID（逗号分隔，留空不限）</label>' +
+          '<input id="extKeyUsers" name="allowed_user_ids" type="text" placeholder="例如：10001, 10002" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyRpm">读取/总限流（次/分）</label>' +
+          '<input id="extKeyRpm" name="rate_limit_rpm" type="number" min="1" max="600" value="' + esc(String(presetRpm)) + '" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyWriteRpm">写入限流（次/分）</label>' +
+          '<input id="extKeyWriteRpm" name="write_limit_rpm" type="number" min="1" max="600" value="' + esc(String(presetWriteRpm)) + '" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyMaxResults">单次最多返回条数 (1–50)</label>' +
+          '<input id="extKeyMaxResults" name="max_results_cap" type="number" min="1" max="50" value="' + esc(String(presetCap)) + '" />' +
+        "</div>" +
+        '<div class="ext-api-form-field">' +
+          '<label for="extKeyExpires">有效期天数（留空 = 永不过期）</label>' +
+          '<input id="extKeyExpires" name="expires_in_days" type="number" min="1" max="3650" placeholder="例如：90" />' +
+        "</div>" +
+      "</div>" +
+      '<div class="ext-api-form-foot">' +
+        '<span class="ext-api-muted">创建后明文密钥仅显示一次，数据库仅保存 SHA-256 哈希，读写采用独立限流桶互不阻塞。</span>' +
+        '<button type="submit" class="btn is-sm is-primary">生成并显示一次性密钥</button>' +
+      "</div>" +
+    "</form>";
+
+  const body =
+    '<div class="ext-api-status-bar">' +
+      '<div class="ext-api-status-main">' +
+        '<span class="ext-api-badge ' + statusTone + '">' + esc(statusText) + "</span>" +
+      "</div>" +
+      '<div class="ext-api-endpoints">' +
+        '<span class="ext-api-endpoint-item"><span class="ext-api-pill mono">MCP</span><code class="ext-api-endpoint mono" data-ext-mcp-url>' + esc(mcpHttpUrl) + "</code></span>" +
+        '<span class="ext-api-endpoint-item"><span class="ext-api-pill mono">REST</span><code class="ext-api-endpoint mono" data-ext-rest-url>' + esc(endpointUrl) + "</code></span>" +
+        '<span class="ext-api-endpoint-item"><span class="ext-api-pill mono">OpenAPI</span><code class="ext-api-endpoint mono" data-ext-openapi-url>' + esc(openapiUrl) + "</code></span>" +
+      "</div>" +
+      (!enabled
+        ? '<p class="ext-api-hint">出于默认安全策略，外部记忆 API 初始处于关闭状态（不监听任何端口）。你可以在此处预先创建/管理限定权限的 API Key，并在 AstrBot 插件配置中将 <code class="mono">external_api.enabled</code> 设为开启后点击「同步监听状态」即可免重启启用独立本机回环服务。</p>'
+        : "") +
+      (listenerError
+        ? '<p class="ext-api-hint ext-api-err" data-ext-listener-error>' + esc(listenerError) + "</p>"
+        : "") +
+      (apiError
+        ? '<p class="ext-api-hint ext-api-err">' + esc(apiError) + "</p>"
+        : "") +
+      renderExternalApiSelfTest(externalApiState.selfTest) +
+    "</div>" +
+    createFormHtml +
+    '<div class="ext-api-section">' +
+      '<div class="ext-api-section-head"><h4>API Key 列表</h4><span class="ext-api-muted">' +
+        esc(String(keys.filter((k) => k.status === "active").length)) + " 个有效 · 共 " + esc(String(keys.length)) + " 个" +
+      "</span></div>" +
+      (keys.length
+        ? '<div class="ext-api-key-list">' + keys.map(renderExternalApiKeyRow).join("") + "</div>"
+        : '<div class="ext-api-empty">尚未创建外部 API Key。点击右上角「+ 创建 API Key」即可生成限定范围与独立读写限流的本机访问密钥。</div>') +
+    "</div>" +
+    '<div class="ext-api-section">' +
+      '<div class="ext-api-section-head">' +
+        "<h4>一键接入配置（Streamable HTTP / Stdio MCP · 11 端点 REST / OpenAPI · Harness 协作规则）</h4>" +
+        '<button type="button" class="btn is-sm" data-ext-copy-mcp>一键复制当前配置</button>' +
+      "</div>" +
+      renderHarnessTabsHtml(activeTab, "data-ext-config-tab") +
+      '<pre class="ext-api-code-block mono' + (activeTab === "agents_md" ? " is-prose" : "") + '" data-ext-mcp-snippet>' + esc(activeSnippet) + "</pre>" +
+    "</div>" +
+    '<div class="ext-api-section">' +
+      '<div class="ext-api-section-head"><h4>最近调用审计</h4><span class="ext-api-muted">仅记录前缀、路径、状态码与耗时，异步批量落盘不阻塞读请求</span></div>' +
+      (auditLogs.length
+        ? '<div class="ext-api-audit-list">' + auditLogs.map(renderExternalApiAuditRow).join("") + "</div>"
+        : '<div class="ext-api-empty">暂无外部 API 调用记录。</div>') +
+    "</div>";
+
+  return (
+    '<div id="externalApiCard" class="ext-api-wrap">' +
+    card(
+      "外部记忆 API 与 MCP 桥接",
+      "默认关闭 · 仅回环 + DNS Origin 防护 · 原生 Streamable HTTP /mcp + 11 端点 OpenAPI · 读写独立限流与审计",
+      body,
+      actions,
+      "ext-api-card"
+    ) +
+    "</div>"
+  );
+}
+
+function mountExternalApiConsole(node, data) {
+  const slot = $("#externalApiSlot", node);
+  if (!slot) return;
+
+  const rerender = () => {
+    slot.innerHTML = renderExternalApiConsole(externalApiState.data, externalApiState.error);
+    bind();
+  };
+
+  const refreshFromServer = async () => {
+    try {
+      externalApiState.data = await apiPost("/maintenance/external-api-keys", { action: "list", audit_limit: 25 });
+      externalApiState.error = "";
+    } catch (error) {
+      externalApiState.error = (error && error.message) || "外部 API 控制台加载失败";
+    }
+    rerender();
+  };
+
+  const runSelfTest = async () => {
+    externalApiState.selfTestBusy = true;
+    rerender();
+    try {
+      const report = await apiPost("/maintenance/external-api-keys", { action: "self_test" });
+      externalApiState.selfTest = report;
+      toast(report && report.ready ? "本机外部记忆接口连通就绪" : "连通自检完成，请查看诊断提示");
+    } catch (error) {
+      externalApiState.selfTest = {
+        ready: false,
+        latency_ms: 0,
+        summary: (error && error.message) || "连通性测试请求失败",
+        checks: [],
+      };
+      toast("本机连通性测试失败");
+    } finally {
+      externalApiState.selfTestBusy = false;
+      rerender();
+    }
+  };
+
+  const runReconcile = async () => {
+    externalApiState.reconcileBusy = true;
+    rerender();
+    try {
+      const res = await apiPost("/maintenance/external-api-keys", { action: "reconcile" });
+      const act = compact(res && res.action);
+      const msg =
+        act === "started"
+          ? "已启动独立本机回环监听"
+          : act === "restarted"
+            ? "已按最新配置热重启本机监听"
+            : act === "stopped"
+              ? "已按最新配置停止本机监听"
+              : act === "error"
+                ? compact(res && res.listener_error) || "同步监听状态失败"
+                : "监听状态已与当前配置一致";
+      toast(msg);
+      await refreshFromServer();
+    } catch (error) {
+      toast((error && error.message) || "同步监听状态失败");
+    } finally {
+      externalApiState.reconcileBusy = false;
+      rerender();
+    }
+  };
+
+  const bind = () => {
+    const toggleBtn = $("[data-ext-toggle-create]", slot);
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        externalApiState.createOpen = !externalApiState.createOpen;
+        rerender();
+        if (externalApiState.createOpen) {
+          const input = $("#extKeyName", slot);
+          if (input) input.focus();
+        }
+      });
+    }
+
+    const reconcileBtn = $("[data-ext-reconcile]", slot);
+    if (reconcileBtn) {
+      reconcileBtn.addEventListener("click", runReconcile);
+    }
+
+    const selfTestBtn = $("[data-ext-self-test]", slot);
+    if (selfTestBtn) {
+      selfTestBtn.addEventListener("click", runSelfTest);
+    }
+
+    const cfgBtn = $("[data-ext-open-config]", slot);
+    if (cfgBtn) {
+      cfgBtn.addEventListener("click", () => {
+        state.configModule = "external_api";
+        go("config");
+      });
+    }
+
+    const refreshBtn = $("[data-ext-refresh]", slot);
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => withBusy("刷新外部 API 状态…", refreshFromServer));
+    }
+
+    $$("[data-ext-config-tab]", slot).forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        externalApiState.configTab = tabBtn.dataset.extConfigTab || "mcp_http";
+        rerender();
+      });
+    });
+
+    const copyMcpBtn = $("[data-ext-copy-mcp]", slot);
+    if (copyMcpBtn) {
+      copyMcpBtn.addEventListener("click", async () => {
+        const snippetEl = $("[data-ext-mcp-snippet]", slot);
+        const text = snippetEl ? snippetEl.textContent || "" : "";
+        const ok = await copyTextValue(text);
+        toast(ok ? "已复制当前接入配置" : "复制失败，请手动选中复制");
+      });
+    }
+
+    const form = $("#extApiCreateForm", slot);
+    if (form) {
+      const applyPresetToForm = (presetId) => {
+        const p = EXTERNAL_API_KEY_PRESETS[presetId] || EXTERNAL_API_KEY_PRESETS.readonly;
+        externalApiState.preset = p.id;
+        $$("[data-ext-preset]", form).forEach((btn) => {
+          const isOn = (btn.dataset.extPreset || "") === p.id;
+          btn.classList.toggle("is-active", isOn);
+          btn.setAttribute("aria-pressed", isOn ? "true" : "false");
+        });
+        const hintEl = $("[data-ext-preset-hint]", form);
+        if (hintEl) hintEl.textContent = p.hint;
+        if (p.id !== "custom") {
+          const readEl = $('input[name="scope_read"]', form);
+          const writeEl = $('input[name="scope_write"]', form);
+          const rpmEl = $("#extKeyRpm", form);
+          const writeRpmEl = $("#extKeyWriteRpm", form);
+          const capEl = $("#extKeyMaxResults", form);
+          if (readEl) readEl.checked = p.scopes.includes("read");
+          if (writeEl) writeEl.checked = p.scopes.includes("write");
+          if (rpmEl) rpmEl.value = String(p.rate_limit_rpm);
+          if (writeRpmEl) writeRpmEl.value = String(p.write_limit_rpm || 20);
+          if (capEl) capEl.value = String(p.max_results_cap);
+        }
+      };
+
+      $$("[data-ext-preset]", form).forEach((btn) => {
+        btn.addEventListener("click", () => applyPresetToForm(btn.dataset.extPreset || "readonly"));
+      });
+
+      const markCustom = () => {
+        if (externalApiState.preset !== "custom") {
+          applyPresetToForm("custom");
+        }
+      };
+      ['input[name="scope_read"]', 'input[name="scope_write"]', "#extKeyRpm", "#extKeyWriteRpm", "#extKeyMaxResults"].forEach((sel) => {
+        const el = $(sel, form);
+        if (el) el.addEventListener("change", markCustom);
+      });
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const name = compact($("#extKeyName", form) && $("#extKeyName", form).value);
+        if (!name) {
+          toast("请先填写 API Key 名称");
+          return;
+        }
+        const scopes = [];
+        if ($('input[name="scope_read"]', form) && $('input[name="scope_read"]', form).checked) scopes.push("read");
+        if ($('input[name="scope_write"]', form) && $('input[name="scope_write"]', form).checked) scopes.push("write");
+        if (!scopes.length) {
+          toast("请至少勾选 read 或 write 权限");
+          return;
+        }
+        const allowedScopes = [];
+        if ($('input[name="mem_private"]', form) && $('input[name="mem_private"]', form).checked) allowedScopes.push("private");
+        if ($('input[name="mem_group"]', form) && $('input[name="mem_group"]', form).checked) allowedScopes.push("group");
+        const allowedPersonas = compact($("#extKeyPersonas", form) && $("#extKeyPersonas", form).value);
+        const allowedUsers = compact($("#extKeyUsers", form) && $("#extKeyUsers", form).value);
+        const rpm = int($("#extKeyRpm", form) && $("#extKeyRpm", form).value) || 60;
+        const writeRpm = int($("#extKeyWriteRpm", form) && $("#extKeyWriteRpm", form).value) || 20;
+        const maxResultsCap = int($("#extKeyMaxResults", form) && $("#extKeyMaxResults", form).value) || 20;
+        const expiresRaw = compact($("#extKeyExpires", form) && $("#extKeyExpires", form).value);
+        const payload = {
+          action: "create",
+          name,
+          scopes,
+          allowed_scopes: allowedScopes,
+          allowed_personas: allowedPersonas,
+          allowed_user_ids: allowedUsers,
+          rate_limit_rpm: rpm,
+          write_limit_rpm: writeRpm,
+          max_results_cap: maxResultsCap,
+        };
+        if (expiresRaw) payload.expires_in_days = int(expiresRaw);
+
+        await withBusy("创建 API Key…", async () => {
+          const created = await apiPost("/maintenance/external-api-keys", payload);
+          externalApiState.createOpen = false;
+          await refreshFromServer();
+          openExternalKeyRevealModal(
+            created,
+            externalApiEndpointUrl(created || externalApiState.data),
+            (created && created.script_path) || (externalApiState.data && externalApiState.data.script_path),
+            {
+              mcpHttpUrl: externalApiMcpUrl(created || externalApiState.data),
+              openapiUrl: externalApiOpenApiUrl(created || externalApiState.data),
+            }
+          );
+        });
+      });
+    }
+
+    $$("[data-ext-revoke]", slot).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const keyId = btn.dataset.extRevoke || "";
+        const keyName = btn.dataset.extRevokeName || keyId;
+        const confirmed = await showInlineConfirmation(
+          "吊销 API Key",
+          "确定吊销密钥「" + keyName + "」？吊销后立即失效且不可恢复。",
+          "确认吊销"
+        );
+        if (!confirmed) return;
+        await withBusy("吊销 API Key…", async () => {
+          await apiPost("/maintenance/external-api-keys", { action: "revoke", key_id: keyId });
+          toast("已吊销密钥 " + keyName);
+          await refreshFromServer();
+        });
+      });
+    });
+  };
+
+  externalApiState.data = data.externalApi || null;
+  externalApiState.error = data.externalApiError || "";
+  bind();
+}
+
 defineView("external", {
-  title: "外部接口记忆",
+  title: "外部接口与 MCP 桥接",
   navLabel: "外部接口",
-  eyebrow: "Bridge · External",
-  hint: "由其他插件经 bridge 写入的记忆，按来源插件归类并可单独检索",
+  eyebrow: "Bridge · External & MCP",
+  hint: "管理本机受限外部记忆 API Key / MCP 桥接，并按来源查看外部写入的记忆",
   async load() {
-    const pool = await loadPool();
+    let externalApi = null;
+    let externalApiError = "";
+    const [pool] = await Promise.all([
+      loadPool(),
+      apiPost("/maintenance/external-api-keys", { action: "list", audit_limit: 25 })
+        .then((res) => {
+          externalApi = res;
+        })
+        .catch((err) => {
+          externalApiError = (err && err.message) || "外部 API 控制台暂不可用";
+        }),
+    ]);
     const external = pool.filter((memory) => {
       const source = compact(memory.source_plugin);
       return source && source !== "self" && source !== "astrbot_plugin_memory_companion";
@@ -6041,7 +6951,14 @@ defineView("external", {
       const ts = compact(memory.created_at);
       if (ts > bySource[source].latest) bySource[source].latest = ts;
     });
-    return { external, bySource, poolSize: pool.length, capped: external.length >= pool.length && pool.length >= 800 };
+    return {
+      external,
+      bySource,
+      poolSize: pool.length,
+      capped: external.length >= pool.length && pool.length >= 800,
+      externalApi,
+      externalApiError,
+    };
   },
   render(data) {
     const external = data.external || [];
@@ -6067,7 +6984,7 @@ defineView("external", {
             );
           })
           .join("")
-      : emptyState("没有外部写入的记忆", "其他插件通过 bridge 写入记忆后，会按来源插件归类显示在这里。");
+      : emptyState("没有外部写入的记忆", "其他插件或外部 MCP 客户端写入记忆后，会按来源归类显示在这里。");
 
     const rows = external.length
       ? external
@@ -6078,19 +6995,31 @@ defineView("external", {
 
     return (
       '<div class="grid" style="gap:16px">' +
+      '<div id="externalApiSlot">' + renderExternalApiConsole(data.externalApi, data.externalApiError) + "</div>" +
       (data.capped
         ? card("抽样提示", "", '<p style="font-size:12px;color:var(--text-2)">当前统计基于最近 ' + fmtInt(data.poolSize) + " 条记忆抽样，实际数量可能更多。</p>")
         : "") +
-      '<div class="section-label"><h2>来源插件</h2><span class="section-note">' + sources.length + " 个来源 · 共 " + fmtInt(external.length) + " 条</span></div>" +
+      '<div class="section-label"><h2>来源插件与外部写入</h2><span class="section-note">' + sources.length + " 个来源 · 共 " + fmtInt(external.length) + " 条</span></div>" +
       '<div class="grid g3">' + sourceCards + "</div>" +
       (rows ? card("最近写入", "最多显示 60 条", '<div class="row-list">' + rows + "</div>") : "") +
       "</div>"
     );
   },
-  mount(node) {
+  mount(node, data) {
+    mountExternalApiConsole(node, data);
     $$("[data-memory]", node).forEach((row) => {
       row.addEventListener("click", () => openMemory(row.dataset.memory));
     });
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "external") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const el = targetId ? $("#" + targetId, node) : null;
+      if (el && typeof el.scrollIntoView === "function") {
+        try {
+          el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+        } catch (error) { /* 忽略 */ }
+      }
+    }
   },
 });
 
@@ -8426,6 +9355,7 @@ const CONFIG_COMMON_KEYS = {
   ],
   identity: ["merge_platform_accounts"],
   atlas: ["perf_tier", "max_vector_points", "max_clusters", "background_prewarm_enabled"],
+  external_api: ["enabled", "listen_host", "listen_port", "allow_remote", "default_rate_limit_rpm", "default_write_limit_rpm", "audit_retention_days"],
 };
 
 const CONFIG_OPTION_LABELS = {

@@ -9,7 +9,7 @@ from typing import Any, Mapping
 REDACTED = "[REDACTED]"
 
 _TOKEN_PREFIX = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{16,})\b"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{16,}|mc_sk_[A-Za-z0-9_-]{16,})\b"
 )
 _CHINESE_CREDENTIAL = re.compile(
     r"(?i)((?:密码|口令|暗号|验证码|令牌|pin|passcode|token|密钥|秘钥)\s*(?:是|为|[:：=]|is)\s*)([^；，。！？!?\r\n]{1,80})"
@@ -26,7 +26,7 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
 )
 _URL_CREDENTIAL = re.compile(r"(?i)(https?://[^:/\s]+:)([^@/\s]+)(@)")
 _SENSITIVE_QUICK_CHECK = re.compile(
-    r"(?i)(?:gh[pousr]_|github_pat_|sk-|bearer\s|https?://|-----begin |"
+    r"(?i)(?:gh[pousr]_|github_pat_|sk-|mc_sk_|bearer\s|https?://|-----begin |"
     r"password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|"
     r"authorization|client[_-]?secret|private[_-]?key|"
     r"密码|口令|暗号|验证码|令牌|pin|passcode|token|密钥|秘钥)"

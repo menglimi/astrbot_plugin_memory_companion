@@ -8493,6 +8493,480 @@ html[data-ui-mode="cinema"] .mc-as-knob {
   }
 }
 
+/* ---------- 外部记忆 API 与 MCP 桥接控制台 ---------- */
+.ext-api-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+.ext-api-card {
+  min-width: 0;
+  max-width: 100%;
+}
+.ext-api-status-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+.ext-api-status-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.ext-api-endpoints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+}
+.ext-api-endpoint-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.ext-api-endpoint {
+  font-size: 12px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ext-api-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.ext-api-hint.ext-api-err {
+  color: var(--danger);
+}
+.ext-api-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.ext-api-badge.is-ok {
+  color: var(--ok);
+  border-color: var(--ok);
+  background: var(--surface);
+}
+.ext-api-badge.is-warn {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: var(--surface);
+}
+.ext-api-badge.is-bad {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--surface);
+}
+.ext-api-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-xs);
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-2);
+  border: 1px solid var(--accent-line);
+}
+.ext-api-create-form {
+  margin: 0 0 16px;
+  padding: 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-line);
+  background: var(--surface-2);
+}
+.ext-api-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 12px;
+}
+.ext-api-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.ext-api-form-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.ext-api-form-field input[type="text"],
+.ext-api-form-field input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+.ext-api-check-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  min-height: 34px;
+}
+.ext-api-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+}
+.ext-api-form-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.ext-api-section {
+  margin-top: 16px;
+  min-width: 0;
+}
+.ext-api-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ext-api-section-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.ext-api-muted {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.ext-api-empty {
+  padding: 14px;
+  border-radius: var(--r-sm);
+  border: 1px dashed var(--border-strong);
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: center;
+}
+.ext-api-key-list,
+.ext-api-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ext-api-key-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.ext-api-key-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.ext-api-key-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ext-api-key-name {
+  font-size: 13.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.ext-api-key-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 12px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.ext-api-key-actions {
+  flex: 0 0 auto;
+}
+.ext-api-code-block {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre;
+}
+.ext-api-code-block.is-prose {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ext-api-audit-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1.4fr) auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  min-width: 0;
+}
+.ext-api-audit-ep,
+.ext-api-audit-key,
+.ext-api-audit-outcome {
+  color: var(--text);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ext-api-audit-ms,
+.ext-api-audit-ts {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.ext-api-reveal-modal {
+  width: min(640px, 92vw);
+  max-width: 100%;
+  max-height: 86vh;
+  overflow-y: auto;
+}
+.ext-api-warning-banner {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--warn);
+  background: var(--surface-2);
+  color: var(--warn);
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.ext-api-reveal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  margin-bottom: 10px;
+}
+.ext-api-field-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: 6px;
+}
+.ext-api-secret-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent-line);
+  background: var(--surface-2);
+}
+.ext-api-secret-code {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.ext-api-modal-actions {
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.ext-api-preset-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.ext-api-preset-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.ext-api-preset-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ext-api-preset-btn {
+  padding: 6px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ext-api-preset-btn.is-active {
+  border-color: var(--accent-line);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ext-api-preset-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.ext-api-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.ext-api-tab {
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.ext-api-tab.is-active {
+  border-color: var(--accent-line);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ext-api-selftest {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ext-api-selftest-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+.ext-api-selftest-summary {
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--text);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.ext-api-selftest-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ext-api-selftest-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+.ext-api-selftest-label {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ext-api-selftest-detail {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .ext-api-card .card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ext-api-card .card-head-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .ext-api-key-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ext-api-key-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .ext-api-audit-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .ext-api-selftest-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .ext-api-selftest-detail {
+    grid-column: 1 / -1;
+  }
+  .ext-api-tab,
+  .ext-api-preset-btn {
+    min-height: 34px;
+  }
+  .ext-api-form-foot .btn,
+  .ext-api-modal-actions .btn {
+    width: 100%;
+    min-height: 36px;
+  }
+}
+
 .content > .is-inplace-refresh {
   animation: none;
 }
