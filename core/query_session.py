@@ -724,18 +724,23 @@ def _marked_discovery_handler(tool: Any, module_path: str) -> bool:
     )
 
 
+def _source_discovery_config_enabled(service: Any) -> bool:
+    """Pin tool discovery exposure to static config (never transient runtime/ctx state)."""
+    explicit = service.config.get("memory_tools.enable_source_discovery", None)
+    if isinstance(explicit, bool):
+        return explicit
+    return bool(service.config.bool("source_semantic.enabled", False))
+
+
 def _discovery_available(service: Any, ctx: Any, tools: list[Any], wrapper: Any) -> bool:
     if not callable(getattr(service, "tool_discover_sources", None)):
         return False
-    if not service.config.bool("source_semantic.enabled", False):
+    if not _source_discovery_config_enabled(service):
         return False
     if not service._memory_reconstruction_enabled(ctx):
         return False
     try:
         request_validator_v3()
-        provider_id = str(service.config.get("source_semantic.provider_id", "") or "").strip()
-        if service._source_semantic_build_configuration(ctx, provider_id) is None:
-            return False
     except (AttributeError, OSError, ValueError, KeyError, ImportError):
         return False
     module_path = getattr(wrapper, "handler_module_path", None)

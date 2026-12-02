@@ -248,6 +248,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_style_warning_triggers_single_repair_and_never_hides_in_pending(self) -> None:
         service = self.make_service()
+        service.config.raw.setdefault("memory_summary", {})["enable_style_repair"] = True
         ctx = SessionContext(
             session_id="onebot_qq:GroupMessage:g_main",
             scope="group",
@@ -301,6 +302,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unrepaired_style_warning_still_lands_as_auto_not_pending(self) -> None:
         service = self.make_service()
+        service.config.raw.setdefault("memory_summary", {})["enable_style_repair"] = True
         ctx = SessionContext(
             session_id="onebot_qq:GroupMessage:g_style",
             scope="group",
@@ -1451,6 +1453,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_style_repair_returning_no_memory_falls_back_to_first_valid_summary(self) -> None:
         service = self.make_service()
+        service.config.raw.setdefault("memory_summary", {})["enable_style_repair"] = True
         ctx = SessionContext(
             session_id="onebot_qq:GroupMessage:g_nomem",
             scope="group",

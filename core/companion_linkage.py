@@ -4,14 +4,13 @@ private_companion 7.x（内部领域标识 ``private_companion.v2``）在宿主 
 ``_private_companion_memory_providers`` 注册表，第三方记忆插件通过
 ``companion.external-memory.v1`` 协议声明 read / write / summary 能力：
 
-- 私聊回复前，V2 会调用 ``read`` 召回本插件记忆，注入「【外部记忆参考】」段；
-- 记忆面板的 summary 统计优先走 ``summary`` 回调。
+- 当本插件开启自身记忆注入（``memory_injection.enabled=True`` 且优先由本插件注入）时，
+  注册 ``handles_model_memory=True``，让 V2 跳过前台私聊重复检索/重复注入，只保留单次召回；
+  当本插件关闭注入时自动声明 ``handles_model_memory=False`` 退回由 V2 经 ``read`` 召回；
+- 同时注册 ``write`` 回调，承接 V2 后台的日记/梦境/主动消息/共同体验持久化写入；
+- 记忆面板的 summary 统计继续走 ``summary`` 回调。
 
-这里只声明 ``handles_model_memory=False``：V2 继续自己管模型记忆，本插件作为
-「外部记忆源」参与。让 V2 完全让位需要完整的 owner 契约句柄（见
-``companion_v2/adapters/astrbot/memory_owner.py`` 的 ``RENDER_EXTERNAL`` 分支），
-不属于本模块职责。v1 的 ``get_memory_companion_bridge()`` 兼容探测保持不变，
-两条路互不冲突。
+v1 的 ``get_memory_companion_bridge()`` 兼容探测保持不变，两条路互不冲突。
 """
 
 from __future__ import annotations
@@ -95,11 +94,25 @@ class CompanionMemoryLinkage:
     def _service(self) -> Any:
         return getattr(self.plugin, "service", None)
 
+    def _handles_model_memory(self) -> bool:
+        """MC 主动执行模型记忆注入时声明接管，避免 V2 前台重复召回与重复注入。"""
+        config = getattr(self._service, "config", None)
+        if config is None:
+            return False
+        if not config.bool("private_companion_bridge.enabled", True):
+            return False
+        if not config.bool("memory_injection.enabled", True):
+            return False
+        if not config.bool("private_companion_bridge.dedupe_prompt_context", True):
+            return False
+        return bool(config.bool("private_companion_bridge.prefer_memory_companion_memory", True))
+
     def status(self) -> dict[str, Any]:
         return {
             "registered": bool(self._registration_id),
             "provider_id": PROVIDER_ID if self._registration_id else "",
             "registry_present": self._registry is not None,
+            "handles_model_memory": self._handles_model_memory() if self._registration_id else False,
             "last_reason": getattr(self, "_last_reason", ""),
         }
 
@@ -124,10 +137,11 @@ class CompanionMemoryLinkage:
                 PROVIDER_ID,
                 plugin=self.plugin,
                 read=self._read,
+                write=self._write,
                 summary=self._summary,
                 display_name=DISPLAY_NAME,
                 priority=10,
-                handles_model_memory=False,
+                handles_model_memory=self._handles_model_memory(),
                 timeout_seconds=5.0,
                 linked_memory_read=True,
             )
@@ -426,6 +440,120 @@ class CompanionMemoryLinkage:
                 "source_bot_id": provenance.get("owner_bot_id", record.owner_bot_id),
                 "source_original_bot_id": record.owner_bot_id})
         return {"items": items}
+
+    async def _write(self, request: Any) -> str:
+        """承接 private_companion V2 后台写入（生活片段 / 主动消息 / 共同体验）。
+
+        返回写入后的 ``memory_id`` 字符串（与 V2 ``AstrBotMemoryPush.push()`` 契约一致）；
+        桥接关闭、桥接实例缺失或参数无效时返回空字符串。
+        """
+        config = getattr(self._service, "config", None)
+        if config is None or not config.bool("private_companion_bridge.enabled", True):
+            return ""
+        bridge = getattr(self.plugin, "memory_companion", None)
+        if bridge is None:
+            return ""
+        payload = request if isinstance(request, Mapping) else {}
+        content = _clean(payload.get("content"), 4000)
+        if not content:
+            return ""
+        kind = _clean(payload.get("kind"), 60).lower()
+        memory_id = _clean(payload.get("memory_id"), 120)
+        scope = _clean(payload.get("scope"), 40) or "unknown"
+        session_id = _clean(payload.get("session_id"), 200)
+        platform = _clean(payload.get("platform"), 80)
+        occurred_at = _clean(payload.get("occurred_at"), 64)
+        source_plugin = _clean(payload.get("source_plugin"), 80) or "astrbot_plugin_private_companion"
+        raw_tags = payload.get("tags")
+        tags = [_clean(tag, 80) for tag in raw_tags if isinstance(tag, str) and _clean(tag, 80)] if isinstance(raw_tags, (list, tuple)) else []
+        raw_metadata = payload.get("metadata")
+        metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+
+        ctx_user_id, ctx_platform, ctx_bot_id = _request_identity(payload)
+        if not platform and ctx_platform:
+            platform = ctx_platform
+        if not session_id:
+            ctx_scope = _request_context(payload).get("scope")
+            if isinstance(ctx_scope, Mapping):
+                session_id = _clean(ctx_scope.get("session_id"), 200)
+
+        kwargs: dict[str, Any] = {
+            "memory_id": memory_id,
+            "source_plugin": source_plugin,
+            "scope": scope,
+            "session_id": session_id,
+            "platform": platform,
+            "tags": tags,
+            "metadata": metadata,
+        }
+        if occurred_at:
+            kwargs["occurred_at"] = occurred_at
+        confidence = payload.get("confidence")
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            kwargs["confidence"] = float(confidence)
+        importance = payload.get("importance")
+        if isinstance(importance, (int, float)) and not isinstance(importance, bool):
+            kwargs["importance"] = float(importance)
+
+        try:
+            if kind == "persona_life":
+                writer = getattr(bridge, "record_persona_life", None)
+                if not callable(writer):
+                    return ""
+                result = await writer(content=content, **kwargs)
+            elif kind == "proactive_message":
+                writer = getattr(bridge, "record_proactive_message", None)
+                if not callable(writer):
+                    return ""
+                result = await writer(content=content, **kwargs)
+            elif kind == "shared_experience":
+                writer = getattr(bridge, "record_event", None)
+                if not callable(writer):
+                    return ""
+                memory_type = _clean(metadata.get("memory_type"), 60) or "shared_experience"
+                owner_bot_id = _clean(metadata.get("owner_bot_id"), 120)
+                raw_bot_id = _clean(metadata.get("bot_id"), 120) or ctx_bot_id
+                platform_norm = platform.casefold()
+                if raw_bot_id and raw_bot_id.casefold() != platform_norm:
+                    subject_bot_id = raw_bot_id
+                else:
+                    subject_bot_id = owner_bot_id or "self"
+                if not owner_bot_id and subject_bot_id != "self":
+                    metadata["owner_bot_id"] = subject_bot_id
+                bot_name = _clean(metadata.get("bot_name"), 120)
+                user_id = _clean(metadata.get("user_id"), 120) or ctx_user_id or session_id
+                user_name = _clean(metadata.get("user_name"), 120)
+                kwargs.update(
+                    {
+                        "memory_type": memory_type,
+                        "scope": "private",
+                        "visibility": "private_pair",
+                        "sayability": "direct",
+                        "reality_level": "bot_action",
+                        "lifecycle": "stable_memory",
+                        "review_status": "auto",
+                        "subject": {
+                            "kind": "bot",
+                            "id": subject_bot_id,
+                            "name": bot_name,
+                            "role": "companion",
+                        },
+                    }
+                )
+                if user_id:
+                    kwargs["object"] = {
+                        "kind": "user",
+                        "id": user_id,
+                        "name": user_name,
+                        "role": "shared_experience_partner",
+                    }
+                result = await writer(content=content, **kwargs)
+            else:
+                return ""
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] companion write failed: %s", type(exc).__name__)
+            return ""
+        return result if isinstance(result, str) else ""
 
     async def _summary(self, request: Any) -> dict[str, Any]:
         try:
