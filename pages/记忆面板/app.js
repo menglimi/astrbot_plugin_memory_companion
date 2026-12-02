@@ -9980,7 +9980,7 @@ const CONFIG_COMMON_KEYS = {
     "max_summary_chars",
   ],
   historical_chat_import: ["qq_max_range_days", "qq_max_messages", "max_retries"],
-  retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
+  retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "retrieval_gate_engine", "rerank_provider_id"],
   retrieval_advanced: [
     "vector_precision",
     "embedding_top_k",
@@ -10046,6 +10046,11 @@ const CONFIG_OPTION_LABELS = {
     auto: "自动（有重排模型时自动启用）",
     basic: "基础检索（语义 + 关键词）",
     rerank: "强制重排",
+  },
+  "retrieval.retrieval_gate_engine": {
+    auto_jev: "自动优先 Laya JEV",
+    llm: "轻量 LLM 辅助",
+    rules_only: "仅本地规则",
   },
   "memory_capture.proposal_mode": {
     hybrid: "混合模式（推荐）",

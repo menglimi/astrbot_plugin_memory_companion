@@ -78,6 +78,107 @@ REACTION_TOKENS = {
     "嗯呢",
     "嗯哼",
 }
+_MEDIA_PLACEHOLDER_RE = re.compile(
+    r"(?:"
+    r"\[CQ:(?:image|face|mface|bface|sface|poke|record|video|rps|dice|shake|emoji)[^\]]*\]"
+    r"|\[(?:图片|图像|照片|表情|表情包|动画表情|贴纸|语音|视频|戳一戳|image|img|photo|picture|sticker|emoji|face|gif|animation|audio|voice|video|poke)(?::[^\]]{0,160})?\]"
+    r"|<(?:image|sticker|emoji|face|gif|photo|audio|voice|video)(?:\s[^>]*)?/?>"
+    r")",
+    re.IGNORECASE,
+)
+_EMOJI_CHAR_RE = re.compile(
+    r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U0000200D]+"
+)
+_SUBSTANTIVE_GUARD_MARKERS = (
+    "记得",
+    "记不记得",
+    "以前",
+    "之前",
+    "上次",
+    "那次",
+    "昨天",
+    "昨晚",
+    "前天",
+    "上周",
+    "上个月",
+    "去年",
+    "曾经",
+    "当初",
+    "回忆",
+    "忘了",
+    "忘记",
+    "说过",
+    "提过",
+    "聊过",
+    "答应",
+    "约定",
+    "承诺",
+    "喜欢",
+    "讨厌",
+    "过敏",
+    "忌口",
+    "爱吃",
+    "不想吃",
+    "住在",
+    "生日",
+    "名字",
+    "叫什么",
+    "叫我",
+    "明天",
+    "后天",
+    "下周",
+    "周末",
+    "几点",
+    "日程",
+    "安排",
+    "计划",
+    "提醒",
+    "密码",
+    "账号",
+    "地址",
+    "电话",
+    "邮箱",
+    "记住",
+    "老样子",
+    "老地方",
+    "remember",
+    "yesterday",
+    "tomorrow",
+    "schedule",
+    "prefer",
+)
+_PHATIC_GREETING_RE = re.compile(
+    r"^(?:大家|各位|你|您|宝|宝宝|宝贝|喂|诶|哎|嗨|哈|嗯)?"
+    r"(?:早安|早上好|早|上午好|中午好|午安|下午好|晚上好|晚安好梦|晚安|好梦|你好|您好|哈喽|哈啰|嗨|hi+|hello+|hey+|"
+    r"goodmorning|morning|goodafternoon|goodevening|goodnight|gm|gn|"
+    r"拜拜|再见|回头见|回见|先睡了|睡啦|去睡了|886|88|bye+|byebye|seeu|seeya|"
+    r"我回来了|回来啦|我来了|来啦|上线了|上线啦)"
+    r"(?:呀|啊|哦|喔|哇|啦|咯|呢|嘛|呐|哟|呦|哒|滴|嘞|哈|喵|宝|宝宝|宝贝|大家|各位|好梦){0,2}$"
+)
+_PHATIC_LAUGHTER_RE = re.compile(
+    r"^(?:(?:哈|呵|嘿|嘻|草|乐|啊|哇|噗|噗嗤|h|w)*"
+    r"(?:笑死我了|笑死了|笑死啦|笑死|笑不活了|笑哭了|笑哭|笑喷了|笑喷|笑发财了|"
+    r"乐死我了|乐死了|乐死|太好笑了|好笑死了|太逗了|好逗|xswl|lmao+|lmfao+|rofl+|lol+|233+|666+|www+|hhh+|hehe+|haha+)"
+    r"(?:哈|呵|嘿|嘻|啊|呀|啦|了|哦|喔|吧|呢|233+|666+|w+|h+)*)$"
+)
+_PHATIC_ACK_PREFIX = (
+    r"(?:好的|好哒|好滴|好嘞|好呀|好吧|好好|好|嗯嗯|嗯呢|嗯哼|嗯呐|嗯|哦哦|哦|噢噢|噢|行吧|行呀|行|ok+|okay|kk)?"
+)
+_PHATIC_ACK_CORE = (
+    r"(?:收到|知道|明白|了解|懂|谢谢|多谢|感谢|辛苦|不客气|没事|没关系|不要紧|"
+    r"可以|没问题|妥妥|妥|成|中|行|好|对|没错|确实|有道理|赞|棒棒|棒|牛逼|牛|厉害|不错|"
+    r"随便|都行|随意|算了|加油|冲鸭|冲|ok+|okay|kk|roger|gotit|copy|yes|yep|yeah|yup|no|nope|"
+    r"好好好|对对对|是的是的|可以可以|行行行|收到收到)"
+)
+_PHATIC_ACK_SUFFIX = r"(?:的|了|啦|呀|啊|哦|喔|呢|吧|嘛|咯|哒|滴|嘞|哈|捏|呐|你|您){0,2}"
+_PHATIC_ACK_RE = re.compile(rf"^{_PHATIC_ACK_PREFIX}{_PHATIC_ACK_CORE}{_PHATIC_ACK_SUFFIX}$")
+_PHATIC_CHECKIN_RE = re.compile(
+    r"^(?:你|您|喂|诶|哎|呀)?"
+    r"(?:在吗|在嘛|在不在|还在吗|还在嘛|在呢吗|有人吗|有人在吗|活着吗|"
+    r"在干嘛|在干啥|干嘛|干啥|在做什么|在做啥|忙什么|忙啥|忙吗|忙不忙|"
+    r"睡了吗|睡了没|醒了吗|醒了没|出来玩|出来聊天|出来冒泡|冒泡)"
+    r"(?:呢|呀|啊|嘛|吗|哦|喔|哈|啦|呀呀){0,2}$"
+)
 CORRECTION_TOKENS = {
     "不对",
     "不是",
@@ -359,8 +460,10 @@ INTIMACY_MARKERS = (
 
 
 def analyze_turn_signal(text: str) -> TurnSignal:
-    compact = _compact_message(text)
-    terms = message_terms(text)
+    cleaned_raw = clean_text(text, 1200)
+    stripped_media, had_media = _strip_media_placeholders(cleaned_raw)
+    compact = _compact_message(stripped_media)
+    terms = message_terms(stripped_media)
     context_dependent = _has_context_dependent_marker(compact)
     standalone_request = _has_standalone_request_marker(compact)
     emotional_tone = _detect_emotional_tone(compact)
@@ -369,28 +472,10 @@ def analyze_turn_signal(text: str) -> TurnSignal:
         return TurnSignal(
             kind="empty",
             low_information=True,
-            reason="empty_message",
+            reason="media_only" if had_media else "empty_message",
             terms=terms,
             emotional_tone="neutral",
             intimacy_level=0.0,
-        )
-    if _is_reaction_only(compact):
-        return TurnSignal(
-            kind="reaction",
-            low_information=True,
-            reason="reaction_only",
-            terms=terms,
-            emotional_tone="playful" if any(m in compact for m in ("哈", "嘻", "嘿", "草", "乐")) else "neutral",
-            intimacy_level=intimacy_level,
-        )
-    if _is_affection_only(compact):
-        return TurnSignal(
-            kind="affection",
-            low_information=True,
-            reason="affection_only",
-            terms=terms,
-            emotional_tone="warm",
-            intimacy_level=max(intimacy_level, 0.72),
         )
     if _is_correction_only(compact):
         return TurnSignal(
@@ -402,6 +487,30 @@ def analyze_turn_signal(text: str) -> TurnSignal:
             emotional_tone="serious",
             intimacy_level=intimacy_level,
         )
+    reaction_reason = _reaction_or_phatic_reason(compact, standalone_request=standalone_request)
+    if reaction_reason:
+        tone = emotional_tone
+        if reaction_reason == "phatic_laughter" or any(m in compact for m in ("哈", "嘻", "嘿", "草", "乐", "笑")):
+            tone = "playful"
+        elif reaction_reason == "phatic_greeting" and tone == "neutral":
+            tone = "warm" if any(m in compact for m in ("早安", "晚安", "好梦", "早上好", "晚上好")) else "neutral"
+        return TurnSignal(
+            kind="reaction",
+            low_information=True,
+            reason=reaction_reason,
+            terms=terms,
+            emotional_tone=tone,
+            intimacy_level=intimacy_level,
+        )
+    if _is_affection_only(compact):
+        return TurnSignal(
+            kind="affection",
+            low_information=True,
+            reason="affection_only",
+            terms=terms,
+            emotional_tone="warm",
+            intimacy_level=max(intimacy_level, 0.72),
+        )
     return TurnSignal(
         terms=terms,
         context_dependent=context_dependent,
@@ -411,9 +520,18 @@ def analyze_turn_signal(text: str) -> TurnSignal:
     )
 
 
+def _strip_media_placeholders(text: str) -> tuple[str, bool]:
+    if not text:
+        return "", False
+    without_media, media_count = _MEDIA_PLACEHOLDER_RE.subn(" ", text)
+    without_emoji, emoji_count = _EMOJI_CHAR_RE.subn(" ", without_media)
+    return without_emoji, bool(media_count or emoji_count)
+
+
 def _compact_message(text: str) -> str:
     value = clean_text(text, 1200)
     value = re.sub(r"\[At:\d+\]", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"\[CQ:at,[^\]]*\]", "", value, flags=re.IGNORECASE)
     value = re.sub(r"@\S+", "", value)
     value = re.sub(r"[\s,，。.!！~～…、:：;；\"'“”‘’()（）\[\]【】<>《》]+", "", value)
     return value.lower()
@@ -447,12 +565,32 @@ def _is_affection_target(rest: str) -> bool:
     return False
 
 
-def _is_reaction_only(compact: str) -> bool:
+def _has_substantive_guard_marker(compact: str) -> bool:
+    return any(marker in compact for marker in _SUBSTANTIVE_GUARD_MARKERS)
+
+
+def _reaction_or_phatic_reason(compact: str, *, standalone_request: bool = False) -> str:
+    if not compact:
+        return ""
     if compact in REACTION_TOKENS:
-        return True
-    if len(compact) <= 12 and re.fullmatch(r"(哈|呵|嘿|嘻|嗯|啊|哦|噢|唔|哇|草|乐)+", compact):
-        return True
-    return False
+        return "reaction_only"
+    if len(compact) <= 20 and re.fullmatch(r"(哈|呵|嘿|嘻|嗯|啊|哦|噢|唔|哇|草|乐|额|呃|诶|欸)+", compact):
+        return "reaction_only"
+    if standalone_request or _has_substantive_guard_marker(compact):
+        return ""
+    if len(compact) <= 20 and _PHATIC_LAUGHTER_RE.fullmatch(compact):
+        return "phatic_laughter"
+    if len(compact) <= 14 and _PHATIC_GREETING_RE.fullmatch(compact):
+        return "phatic_greeting"
+    if len(compact) <= 12 and _PHATIC_CHECKIN_RE.fullmatch(compact):
+        return "phatic_checkin"
+    if len(compact) <= 12 and _PHATIC_ACK_RE.fullmatch(compact):
+        return "phatic_ack"
+    return ""
+
+
+def _is_reaction_only(compact: str) -> bool:
+    return bool(_reaction_or_phatic_reason(compact))
 
 
 def _is_correction_only(compact: str) -> bool:

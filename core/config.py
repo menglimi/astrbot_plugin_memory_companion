@@ -6,6 +6,11 @@ from typing import Any
 class ConfigView:
     ALIASES = {
         # retrieval → retrieval_advanced
+        "retrieval.mode": ("retrieval_advanced.mode",),
+        "retrieval.retrieval_gate_engine": (
+            "retrieval_advanced.retrieval_gate_engine",
+            "retrieval_gate_engine",
+        ),
         "retrieval.embedding_candidate_limit": ("retrieval_advanced.embedding_candidate_limit",),
         "retrieval.embedding_top_k": ("retrieval_advanced.embedding_top_k",),
         "retrieval.embedding_score_threshold": ("retrieval_advanced.embedding_score_threshold",),

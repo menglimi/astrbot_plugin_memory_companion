@@ -919,6 +919,17 @@
         ],
         "default": "auto"
       },
+      "retrieval_gate_engine": {
+        "description": "记忆检索与摘要智能门控引擎",
+        "hint": "控制热路径记忆检索与摘要批次价值预筛的门控方式：auto_jev（推荐）优先调用 AstrBot 已配置的 Laya JEV（System One 决策模型，约 30ms），未配置时静默回退 0ms 本地规则，绝不偷跑付费 LLM；llm 改用轻量任务/总结 LLM 辅助判断；rules_only 仅使用 0ms 本地确定性规则。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "llm",
+          "rules_only"
+        ],
+        "default": "auto_jev"
+      },
       "rerank_provider_id": {
         "description": "重排模型 Provider",
         "hint": "选择 AstrBot 中具备 rerank() 能力的 Provider。留空时 auto 自动扫描第一个可用重排模型。",
