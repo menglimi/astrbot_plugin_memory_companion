@@ -413,6 +413,32 @@ class MemoryCompanionPlugin(Star):
             return
         await self.service.handle_decorating_result(event)
 
+    async def reconcile_checkpoint_rollback(
+        self,
+        session_id: str,
+        *,
+        checkpoint_id: str = "",
+        keep_checkpoint_id: str = "",
+        inclusive: bool = True,
+        bot_id: str = "",
+        scope: str = "",
+        reason: str = "explicit_rollback",
+    ) -> dict[str, Any]:
+        """Explicit rollback hook for host/WebChat checkpoint restore or regenerate."""
+        if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return {"rolled_back": False, "discarded_count": 0, "reason": "plugin_unavailable"}
+        if not await self.service.initialize_database():
+            return {"rolled_back": False, "discarded_count": 0, "reason": "database_unavailable"}
+        return await self.service.reconcile_checkpoint_rollback(
+            session_id,
+            checkpoint_id=checkpoint_id,
+            keep_checkpoint_id=keep_checkpoint_id,
+            inclusive=inclusive,
+            bot_id=bot_id,
+            scope=scope,
+            reason=reason,
+        )
+
     @filter.llm_tool(name="memory_companion_recall")
     async def memory_companion_recall_tool(self, event: AstrMessageEvent, **kwargs: Any) -> str:
         """按主题回忆当前会话可见记忆。群聊中的 acl_allowed 私聊候选仅用于回答发言者明确问及的本人事实。

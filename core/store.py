@@ -955,6 +955,7 @@ class MemoryStore(SummaryBatchStore):
         # happily created an empty database at the same path.
         self._schema_ready = False
         self.last_schema_backup_path = ""
+        self._context_checkpoint_sessions: set[str] = set()
 
     def _effective_sqlite_pragmas(self, *, role: str) -> dict[str, Any]:
         plan = getattr(self, "_performance_plan", None)
@@ -1939,6 +1940,7 @@ class MemoryStore(SummaryBatchStore):
                 self._source_fts_enabled = bool(self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_source_fts'"
                 ).fetchone())
+                self._reload_context_checkpoint_sessions_locked()
                 self._schema_ready = True
                 self._memory_archive_ref_available_sync()
             return
@@ -2086,7 +2088,17 @@ class MemoryStore(SummaryBatchStore):
                     retention_class TEXT NOT NULL DEFAULT 'normal',
                     import_batch_id TEXT NOT NULL DEFAULT '',
                     source_sequence INTEGER NOT NULL DEFAULT 0,
-                    bot_id TEXT NOT NULL DEFAULT ''
+                    bot_id TEXT NOT NULL DEFAULT '',
+                    llm_checkpoint_id TEXT NOT NULL DEFAULT '',
+                    checkpoint_discarded_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS session_revisions (
+                    session_id TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    last_checkpoint_id TEXT NOT NULL DEFAULT '',
+                    context_checkpoints_seen INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS summary_failures (
@@ -2550,6 +2562,14 @@ class MemoryStore(SummaryBatchStore):
                 "ON timeline(session_id, scope, occurred_at, created_at) WHERE summarized_at=''"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_session_checkpoint "
+                "ON timeline(session_id, llm_checkpoint_id) WHERE llm_checkpoint_id!=''"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_checkpoint_discarded "
+                "ON timeline(id) WHERE checkpoint_discarded_at!=''"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_scope_recent ON timeline(scope, occurred_at DESC)"
             )
             self._conn.execute("DROP INDEX IF EXISTS idx_timeline_subject_recent")
@@ -2832,6 +2852,7 @@ class MemoryStore(SummaryBatchStore):
             self._migrate_summary_batch_retry_state_sync()
             self.rebuild_acl_projection_sync()
             self._acl_projection_revision = self._memory_revision_sync()
+            self._reload_context_checkpoint_sessions_locked()
             # From here on a reconnect must find this schema, never a fresh file.
             self._schema_ready = True
 
@@ -4228,6 +4249,8 @@ class MemoryStore(SummaryBatchStore):
             # 时会互相读到对方的事件。旧库用幂等 ALTER 补列，历史行默认 ''
             # （按「公共」处理，保持旧数据可读）。
             "bot_id": "TEXT NOT NULL DEFAULT ''",
+            "llm_checkpoint_id": "TEXT NOT NULL DEFAULT ''",
+            "checkpoint_discarded_at": "TEXT NOT NULL DEFAULT ''",
         }
         for name, ddl in additions.items():
             if name not in existing:
@@ -4243,6 +4266,34 @@ class MemoryStore(SummaryBatchStore):
             except sqlite3.OperationalError:
                 # 极老的 SQLite 没有 JSON1：保留 ''（公共）语义，绝不阻断启动。
                 pass
+        if "llm_checkpoint_id" not in existing:
+            try:
+                self._conn.execute(
+                    """UPDATE timeline
+                       SET llm_checkpoint_id=COALESCE(json_extract(metadata,'$.llm_checkpoint_id'),'')
+                       WHERE llm_checkpoint_id='' AND metadata LIKE '%"llm_checkpoint_id"%'"""
+                )
+            except sqlite3.OperationalError:
+                pass
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_revisions (
+                session_id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 0,
+                last_checkpoint_id TEXT NOT NULL DEFAULT '',
+                context_checkpoints_seen INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_timeline_session_checkpoint "
+            "ON timeline(session_id, llm_checkpoint_id) WHERE llm_checkpoint_id!=''"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_timeline_checkpoint_discarded "
+            "ON timeline(id) WHERE checkpoint_discarded_at!=''"
+        )
 
     def _ensure_acl_columns_sync(self) -> None:
         existing = {
@@ -5641,6 +5692,7 @@ class MemoryStore(SummaryBatchStore):
             "portrait_people",
             "review_queue",
             "injection_logs",
+            "session_revisions",
             "summary_failures",
             "summary_batches",
             "chat_import_segments",
@@ -5671,6 +5723,7 @@ class MemoryStore(SummaryBatchStore):
             # The policy table was just emptied; the projection has to follow,
             # otherwise window switches would keep answering with deleted rows.
             self.clear_acl_projection_sync()
+            self._context_checkpoint_sessions.clear()
         return {"backup": str(backup), "deleted": deleted}
 
     async def preview_scoped_memory_clear(
@@ -5728,6 +5781,7 @@ class MemoryStore(SummaryBatchStore):
         knowledge_node_where, knowledge_node_params = self._scoped_knowledge_node_where(target_type, group_id, user_id)
         knowledge_edge_where, knowledge_edge_params = self._scoped_knowledge_edge_where(target_type, group_id, user_id)
         injection_where, injection_params = self._scoped_session_log_where(target_type, group_id, user_id)
+        session_rev_where, session_rev_params = self._scoped_session_revision_where(target_type, group_id, user_id)
         thread_where, thread_params = self._scoped_thread_where(target_type, group_id, user_id)
 
         with self._lock:
@@ -5738,12 +5792,22 @@ class MemoryStore(SummaryBatchStore):
                     memory_params,
                 ).fetchall()
             ]
-            timeline_ids = [
-                row["id"]
-                for row in self._conn.execute(
-                    f"SELECT id FROM timeline WHERE {timeline_where}", timeline_params
-                ).fetchall()
-            ]
+            timeline_rows = self._conn.execute(
+                f"SELECT id, session_id FROM timeline WHERE {timeline_where}", timeline_params
+            ).fetchall()
+            timeline_ids = [row["id"] for row in timeline_rows]
+            if target_type in {"group", "private"}:
+                extra_sessions = sorted(
+                    {
+                        clean_text(row["session_id"], 200)
+                        for row in timeline_rows
+                        if clean_text(row["session_id"], 200)
+                    }
+                )
+                if extra_sessions:
+                    marks = ",".join("?" for _ in extra_sessions)
+                    session_rev_where = f"({session_rev_where} OR session_id IN ({marks}))"
+                    session_rev_params = [*session_rev_params, *extra_sessions]
             linked_memory_ids = [
                 memory_id
                 for memory_id, _metadata in self._timeline_reference_memories_sync(set(timeline_ids))
@@ -5764,6 +5828,7 @@ class MemoryStore(SummaryBatchStore):
                     all_memory_ids,
                 ),
                 "injection_logs": self._count_where("injection_logs", injection_where, injection_params),
+                "session_revisions": self._count_where("session_revisions", session_rev_where, session_rev_params),
                 "summary_failures": self._count_where("summary_failures", injection_where, injection_params),
                 "summary_batches": self._count_where("summary_batches", injection_where, injection_params),
                 "cross_window_threads": self._count_where("cross_window_threads", thread_where, thread_params),
@@ -5800,6 +5865,8 @@ class MemoryStore(SummaryBatchStore):
                 )
                 deleted["knowledge_nodes"] = self._delete_where("knowledge_nodes", knowledge_node_where, knowledge_node_params)
                 deleted["injection_logs"] = self._delete_where("injection_logs", injection_where, injection_params)
+                deleted["session_revisions"] = self._delete_where("session_revisions", session_rev_where, session_rev_params)
+                self._reload_context_checkpoint_sessions_locked()
                 deleted["summary_failures"] = self._delete_where("summary_failures", injection_where, injection_params)
                 deleted["summary_batches"] = self._delete_where("summary_batches", injection_where, injection_params)
                 deleted["cross_window_threads"] = self._delete_where("cross_window_threads", thread_where, thread_params)
@@ -5978,6 +6045,13 @@ class MemoryStore(SummaryBatchStore):
         if target_type == "private":
             session_where, session_params = self._session_target_where("session_id", "private", user_id)
             return (f"scope='private' AND {session_where}", session_params)
+        return ("1=0", [])
+
+    def _scoped_session_revision_where(self, target_type: str, group_id: str, user_id: str) -> tuple[str, list[Any]]:
+        if target_type == "group":
+            return self._session_target_where("session_id", "group", group_id)
+        if target_type == "private":
+            return self._session_target_where("session_id", "private", user_id)
         return ("1=0", [])
 
     def _scoped_thread_where(self, target_type: str, group_id: str, user_id: str) -> tuple[str, list[Any]]:
@@ -12030,6 +12104,10 @@ class MemoryStore(SummaryBatchStore):
         # 归属从 metadata 推导：service 写事件时统一塞了 owner_bot_id，
         # 这里落成独立列，供查询按 bot 过滤（缺省 '' 表示旧数据/公共）。
         owner_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
+        llm_checkpoint_id = clean_text(metadata.get("llm_checkpoint_id"), 160)
+        if llm_checkpoint_id:
+            metadata = dict(metadata)
+            metadata["llm_checkpoint_id"] = llm_checkpoint_id
         row_id = new_id("tl")
         event_type = clean_text(event_type, 80)
         session_id = clean_text(session_id, 200)
@@ -12056,6 +12134,7 @@ class MemoryStore(SummaryBatchStore):
                         "session_id=?",
                         "subject_id=?",
                         "message_id=?",
+                        "COALESCE(checkpoint_discarded_at,'')=''",
                     ]
                     match_params: list[Any] = [event_type, session_id, subject_id, message_id]
                     if object_id_clean:
@@ -12077,7 +12156,7 @@ class MemoryStore(SummaryBatchStore):
                         )
                         match_params.append(persona_key)
                     existing_msg = self._conn.execute(
-                        f"SELECT id, metadata FROM timeline WHERE {' AND '.join(match_clauses)} LIMIT 1",
+                        f"SELECT id, metadata, llm_checkpoint_id FROM timeline WHERE {' AND '.join(match_clauses)} LIMIT 1",
                         match_params,
                     ).fetchone()
                     if existing_msg:
@@ -12085,6 +12164,10 @@ class MemoryStore(SummaryBatchStore):
                         self._backfill_timeline_display_metadata_in_tx(
                             existing_id, existing_msg["metadata"], metadata,
                         )
+                        if llm_checkpoint_id and not clean_text(existing_msg["llm_checkpoint_id"], 160):
+                            self._attach_timeline_checkpoint_in_tx(
+                                existing_id, llm_checkpoint_id, restore_active=False,
+                            )
                         return existing_id
                 cur = self._conn.execute(
                     """
@@ -12092,9 +12175,10 @@ class MemoryStore(SummaryBatchStore):
                         id, event_type, session_id, scope, subject_id, object_id,
                         content, metadata, message_id, dedupe_key,
                         occurred_at, created_at, summarized_at,
-                        retention_class, import_batch_id, source_sequence, bot_id
+                        retention_class, import_batch_id, source_sequence, bot_id,
+                        llm_checkpoint_id
                     )
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         row_id,
@@ -12114,6 +12198,7 @@ class MemoryStore(SummaryBatchStore):
                         clean_text(metadata.get("import_batch_id"), 120),
                         max(0, int(metadata.get("source_sequence") or 0)),
                         owner_bot_id,
+                        llm_checkpoint_id,
                     ),
                 )
                 if cur.rowcount == 0 and dedupe_key:
@@ -13451,7 +13536,7 @@ class MemoryStore(SummaryBatchStore):
                 safe_limit, scope, session_id, entity_id, safe_offset, conn, lock, owner_bot
             )
         params: list[Any] = []
-        where = "1=1"
+        where = "COALESCE(checkpoint_discarded_at,'')=''"
         if scope:
             where += " AND scope=?"
             params.append(scope)
@@ -13506,7 +13591,7 @@ class MemoryStore(SummaryBatchStore):
                 rows = conn.execute(
                     f"""
                     SELECT * FROM timeline
-                    WHERE scope=? AND session_id=? AND {column}=?{bot_clause}
+                    WHERE scope=? AND session_id=? AND {column}=? AND COALESCE(checkpoint_discarded_at,'')=''{bot_clause}
                     ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                     LIMIT ?
                     """,
@@ -13611,6 +13696,7 @@ class MemoryStore(SummaryBatchStore):
                 SELECT * FROM timeline
                 WHERE scope=?
                   AND session_id!=?
+                  AND COALESCE(checkpoint_discarded_at,'')=''
                   AND {event_time_sql} >= julianday(?)
                   {event_filter}{excluded_clause}{bot_clause}
                 ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
@@ -13654,7 +13740,10 @@ class MemoryStore(SummaryBatchStore):
     ) -> list[dict[str, Any]]:
         params: list[Any] = [clean_text(start_at, 80), clean_text(end_at, 80)]
         event_time_sql = _timeline_time_sql()
-        where = f"{event_time_sql} >= julianday(?) AND {event_time_sql} < julianday(?)"
+        where = (
+            f"COALESCE(checkpoint_discarded_at,'')='' "
+            f"AND {event_time_sql} >= julianday(?) AND {event_time_sql} < julianday(?)"
+        )
         if scope:
             where += " AND scope=?"
             params.append(clean_text(scope, 40))
@@ -13744,6 +13833,7 @@ class MemoryStore(SummaryBatchStore):
             f"{event_time_sql} < julianday(?)",
             "scope='group'",
             "event_type='user_message'",
+            "COALESCE(checkpoint_discarded_at,'')=''",
             "subject_id=?",
             f"{participant_expr} IN ('', ?)",
             f"{persona_expr} IN ('', 'legacy', ?)",
@@ -13840,7 +13930,7 @@ class MemoryStore(SummaryBatchStore):
                 revision = str(revision_row[0]) if revision_row else ""
                 if not revision or (expected_revision is not None and expected_revision != revision):
                     raise SourceQueryError("cursor_invalid")
-                clauses = [partition]
+                clauses = [partition, "COALESCE(t.checkpoint_discarded_at,'')=''"]
                 if query.action != "read":
                     clauses.append("julianday(t.occurred_at) IS NOT NULL")
                 params: list[Any] = list(owner_params)
@@ -13984,7 +14074,11 @@ class MemoryStore(SummaryBatchStore):
                 revision = str(revision_row[0]) if revision_row else ""
                 if not revision or (expected_revision is not None and expected_revision != revision):
                     raise SourceQueryError("cursor_invalid")
-                where = partition + " AND julianday(t.occurred_at)>=julianday(?) AND julianday(t.occurred_at)<julianday(?)"
+                where = (
+                    partition
+                    + " AND COALESCE(t.checkpoint_discarded_at,'')=''"
+                    + " AND julianday(t.occurred_at)>=julianday(?) AND julianday(t.occurred_at)<julianday(?)"
+                )
                 params.extend([start_at, end_at])
                 if boundary is not None:
                     # The cursor identifies the next unread row, including a partially delivered body.
@@ -14521,7 +14615,7 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str = "",
     ) -> dict[str, Any]:
         params: list[Any] = [clean_text(session_id, 200)]
-        where = "session_id=? AND summarized_at=''"
+        where = "session_id=? AND summarized_at='' AND COALESCE(checkpoint_discarded_at,'')=''"
         if exclude_assigned:
             where += " AND NOT EXISTS (SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)"
         if scope:
@@ -14600,7 +14694,7 @@ class MemoryStore(SummaryBatchStore):
             for chunk in _chunk_sequence(ids, SQLITE_IN_CHUNK_SIZE):
                 placeholders = ",".join("?" for _ in chunk)
                 cur = self._conn.execute(
-                    f"UPDATE timeline SET summarized_at=? WHERE id IN ({placeholders})",
+                    f"UPDATE timeline SET summarized_at=? WHERE id IN ({placeholders}) AND COALESCE(checkpoint_discarded_at,'')=''",
                     [now] + chunk,
                 )
                 updated += int(cur.rowcount or 0)
@@ -14608,6 +14702,854 @@ class MemoryStore(SummaryBatchStore):
             if _commit:
                 self._conn.commit()
         return updated
+
+    def _get_session_revision_in_tx(self, session_id: str) -> int:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return 0
+        row = self._conn.execute(
+            "SELECT revision FROM session_revisions WHERE session_id=?",
+            (normalized_session,),
+        ).fetchone()
+        return max(0, int(row["revision"] or 0)) if row else 0
+
+    def _get_session_revision_state_in_tx(self, session_id: str) -> dict[str, Any]:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return {
+                "session_id": "",
+                "revision": 0,
+                "last_checkpoint_id": "",
+                "context_checkpoints_seen": False,
+                "updated_at": "",
+            }
+        row = self._conn.execute(
+            "SELECT session_id, revision, last_checkpoint_id, context_checkpoints_seen, updated_at "
+            "FROM session_revisions WHERE session_id=?",
+            (normalized_session,),
+        ).fetchone()
+        if not row:
+            return {
+                "session_id": normalized_session,
+                "revision": 0,
+                "last_checkpoint_id": "",
+                "context_checkpoints_seen": False,
+                "updated_at": "",
+            }
+        return {
+            "session_id": clean_text(row["session_id"], 200),
+            "revision": max(0, int(row["revision"] or 0)),
+            "last_checkpoint_id": clean_text(row["last_checkpoint_id"], 160),
+            "context_checkpoints_seen": bool(row["context_checkpoints_seen"]),
+            "updated_at": clean_text(row["updated_at"], 80),
+        }
+
+    async def get_session_revision(self, session_id: str) -> int:
+        return await asyncio.to_thread(self._get_session_revision_sync, session_id)
+
+    def _get_session_revision_sync(self, session_id: str) -> int:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return 0
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT revision FROM session_revisions WHERE session_id=?",
+                (normalized_session,),
+            ).fetchone()
+        return max(0, int(row["revision"] or 0)) if row else 0
+
+    async def get_session_revision_state(self, session_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._get_session_revision_state_sync, session_id)
+
+    def _get_session_revision_state_sync(self, session_id: str) -> dict[str, Any]:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return {
+                "session_id": "",
+                "revision": 0,
+                "last_checkpoint_id": "",
+                "context_checkpoints_seen": False,
+                "updated_at": "",
+            }
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT session_id, revision, last_checkpoint_id, context_checkpoints_seen, updated_at "
+                "FROM session_revisions WHERE session_id=?",
+                (normalized_session,),
+            ).fetchone()
+        if not row:
+            return {
+                "session_id": normalized_session,
+                "revision": 0,
+                "last_checkpoint_id": "",
+                "context_checkpoints_seen": False,
+                "updated_at": "",
+            }
+        return {
+            "session_id": clean_text(row["session_id"], 200),
+            "revision": max(0, int(row["revision"] or 0)),
+            "last_checkpoint_id": clean_text(row["last_checkpoint_id"], 160),
+            "context_checkpoints_seen": bool(row["context_checkpoints_seen"]),
+            "updated_at": clean_text(row["updated_at"], 80),
+        }
+
+    def _attach_timeline_checkpoint_in_tx(
+        self,
+        row_id: str,
+        checkpoint_id: str,
+        *,
+        restore_active: bool = False,
+    ) -> bool:
+        clean_row_id = clean_text(row_id, 160)
+        clean_cp_id = clean_text(checkpoint_id, 160)
+        if not clean_row_id or not clean_cp_id:
+            return False
+        row = self._conn.execute(
+            "SELECT metadata, llm_checkpoint_id, checkpoint_discarded_at FROM timeline WHERE id=?",
+            (clean_row_id,),
+        ).fetchone()
+        if not row:
+            return False
+        meta = json_loads(row["metadata"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+        changed = clean_text(row["llm_checkpoint_id"], 160) != clean_cp_id or clean_text(
+            meta.get("llm_checkpoint_id"), 160
+        ) != clean_cp_id
+        meta["llm_checkpoint_id"] = clean_cp_id
+        discarded_at = clean_text(row["checkpoint_discarded_at"], 80)
+        if restore_active and (discarded_at or meta.get("discarded_by_checkpoint_rollback")):
+            discarded_at = ""
+            for key in (
+                "discarded_by_checkpoint_rollback",
+                "checkpoint_discarded_at",
+                "checkpoint_rollback_reason",
+                "checkpoint_rollback_revision",
+                "checkpoint_rollback_target",
+                "checkpoint_rollback_keep",
+            ):
+                meta.pop(key, None)
+            changed = True
+        if not changed:
+            return False
+        self._conn.execute(
+            "UPDATE timeline SET llm_checkpoint_id=?, checkpoint_discarded_at=?, metadata=? WHERE id=?",
+            (clean_cp_id, discarded_at, json_dumps(redact_sensitive_value(meta)), clean_row_id),
+        )
+        return True
+
+    async def attach_timeline_checkpoint(
+        self,
+        row_id: str,
+        checkpoint_id: str,
+        *,
+        restore_active: bool = False,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._guard_operation_sync,
+            self._attach_timeline_checkpoint_sync,
+            clean_text(row_id, 160),
+            clean_text(checkpoint_id, 160),
+            bool(restore_active),
+        )
+
+    def _attach_timeline_checkpoint_sync(
+        self,
+        row_id: str,
+        checkpoint_id: str,
+        restore_active: bool = False,
+    ) -> bool:
+        if not row_id or not checkpoint_id:
+            return False
+        with self._lock, self._transaction_sync():
+            return self._attach_timeline_checkpoint_in_tx(
+                row_id, checkpoint_id, restore_active=restore_active,
+            )
+
+    def _reload_context_checkpoint_sessions_locked(self) -> None:
+        try:
+            rows = self._conn.execute(
+                "SELECT session_id FROM session_revisions WHERE context_checkpoints_seen=1"
+            ).fetchall()
+            self._context_checkpoint_sessions = {
+                clean_text(row[0], 200) for row in rows if row and clean_text(row[0], 200)
+            }
+        except sqlite3.Error:
+            self._context_checkpoint_sessions = set()
+
+    def session_has_context_checkpoints(self, session_id: str) -> bool:
+        """O(1) in-memory check for whether ``session_id`` has ever carried context checkpoints."""
+        normalized = clean_text(session_id, 200)
+        if not normalized:
+            return False
+        return normalized in self._context_checkpoint_sessions
+
+    def _touch_session_checkpoint_state_in_tx(
+        self,
+        session_id: str,
+        *,
+        last_checkpoint_id: str = "",
+        context_checkpoints_seen: bool = False,
+    ) -> None:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return
+        cp_id = clean_text(last_checkpoint_id, 160)
+        seen_flag = 1 if context_checkpoints_seen else 0
+        if not cp_id and not seen_flag:
+            return
+        now = utc_now()
+        self._conn.execute(
+            """
+            INSERT INTO session_revisions(
+                session_id, revision, last_checkpoint_id, context_checkpoints_seen, updated_at
+            )
+            VALUES(?, 0, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                last_checkpoint_id=CASE
+                    WHEN excluded.last_checkpoint_id!='' THEN excluded.last_checkpoint_id
+                    ELSE session_revisions.last_checkpoint_id
+                END,
+                context_checkpoints_seen=MAX(
+                    session_revisions.context_checkpoints_seen,
+                    excluded.context_checkpoints_seen
+                ),
+                updated_at=excluded.updated_at
+            """,
+            (normalized_session, cp_id, seen_flag, now),
+        )
+        if seen_flag:
+            self._context_checkpoint_sessions.add(normalized_session)
+
+    def _discard_timeline_rows_in_tx(
+        self,
+        session_id: str,
+        row_ids: list[str],
+        *,
+        reason: str,
+        checkpoint_id: str = "",
+        keep_checkpoint_id: str = "",
+        next_checkpoint_id: str = "",
+        mark_context_checkpoints_seen: bool = False,
+    ) -> dict[str, Any]:
+        normalized_session = clean_text(session_id, 200)
+        prev_rev = self._get_session_revision_in_tx(normalized_session)
+        clean_reason = clean_text(reason, 80) or "checkpoint_rollback"
+        unique_ids = list(
+            dict.fromkeys(clean_text(item, 160) for item in row_ids if clean_text(item, 160))
+        )
+        if not normalized_session or not unique_ids:
+            return {
+                "rolled_back": False,
+                "discarded_count": 0,
+                "discarded_ids": [],
+                "previous_revision": prev_rev,
+                "session_revision": prev_rev,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": clean_reason,
+            }
+        placeholders = ",".join("?" for _ in unique_ids)
+        targets = self._conn.execute(
+            f"""
+            SELECT id, metadata
+            FROM timeline
+            WHERE session_id=?
+              AND id IN ({placeholders})
+              AND summarized_at=''
+              AND COALESCE(checkpoint_discarded_at,'')=''
+            ORDER BY rowid ASC
+            """,
+            [normalized_session, *unique_ids],
+        ).fetchall()
+        if not targets:
+            return {
+                "rolled_back": False,
+                "discarded_count": 0,
+                "discarded_ids": [],
+                "previous_revision": prev_rev,
+                "session_revision": prev_rev,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": clean_reason,
+            }
+        now = utc_now()
+        new_rev = prev_rev + 1
+        recorded_cp = clean_text(next_checkpoint_id or keep_checkpoint_id, 160)
+        seen_flag = 1 if mark_context_checkpoints_seen else 0
+        self._conn.execute(
+            """
+            INSERT INTO session_revisions(
+                session_id, revision, last_checkpoint_id, context_checkpoints_seen, updated_at
+            )
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                revision=excluded.revision,
+                last_checkpoint_id=CASE
+                    WHEN excluded.last_checkpoint_id!='' THEN excluded.last_checkpoint_id
+                    ELSE session_revisions.last_checkpoint_id
+                END,
+                context_checkpoints_seen=MAX(
+                    session_revisions.context_checkpoints_seen,
+                    excluded.context_checkpoints_seen
+                ),
+                updated_at=excluded.updated_at
+            """,
+            (normalized_session, new_rev, recorded_cp, seen_flag, now),
+        )
+        if seen_flag:
+            self._context_checkpoint_sessions.add(normalized_session)
+        discarded_ids: list[str] = []
+        for row in targets:
+            row_id = clean_text(row["id"], 160)
+            meta = json_loads(row["metadata"], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["discarded_by_checkpoint_rollback"] = True
+            meta["checkpoint_discarded_at"] = now
+            meta["checkpoint_rollback_reason"] = clean_reason
+            meta["checkpoint_rollback_revision"] = new_rev
+            if checkpoint_id:
+                meta["checkpoint_rollback_target"] = clean_text(checkpoint_id, 160)
+            if keep_checkpoint_id:
+                meta["checkpoint_rollback_keep"] = clean_text(keep_checkpoint_id, 160)
+            cur = self._conn.execute(
+                """
+                UPDATE timeline
+                SET checkpoint_discarded_at=?, dedupe_key='', metadata=?
+                WHERE id=? AND summarized_at='' AND COALESCE(checkpoint_discarded_at,'')=''
+                """,
+                (now, json_dumps(redact_sensitive_value(meta)), row_id),
+            )
+            if cur.rowcount:
+                discarded_ids.append(row_id)
+        detached_batch_ids: list[str] = []
+        closed_batch_ids: list[str] = []
+        if discarded_ids:
+            d_placeholders = ",".join("?" for _ in discarded_ids)
+            affected_rows = self._conn.execute(
+                f"""
+                SELECT DISTINCT e.batch_id
+                FROM summary_batch_events e
+                JOIN summary_batches b ON b.id=e.batch_id
+                WHERE e.event_id IN ({d_placeholders})
+                  AND b.state NOT IN ('completed', 'no_memory')
+                """,
+                discarded_ids,
+            ).fetchall()
+            detached_batch_ids = [
+                clean_text(item["batch_id"], 160)
+                for item in affected_rows
+                if clean_text(item["batch_id"], 160)
+            ]
+            if detached_batch_ids:
+                b_placeholders = ",".join("?" for _ in detached_batch_ids)
+                self._conn.execute(
+                    f"""
+                    DELETE FROM summary_batch_events
+                    WHERE event_id IN ({d_placeholders})
+                      AND batch_id IN ({b_placeholders})
+                    """,
+                    [*discarded_ids, *detached_batch_ids],
+                )
+                for batch_id in detached_batch_ids:
+                    batch_row = self._conn.execute(
+                        "SELECT state, lease_token, lease_expires_at FROM summary_batches WHERE id=?",
+                        (batch_id,),
+                    ).fetchone()
+                    if not batch_row or batch_row["state"] not in {"pending", "retry_pending", "quarantined"}:
+                        continue
+                    remaining = int(
+                        self._conn.execute(
+                            "SELECT COUNT(*) FROM summary_batch_events WHERE batch_id=?",
+                            (batch_id,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if remaining > 0:
+                        continue
+                    lease_token = clean_text(batch_row["lease_token"], 160)
+                    lease_expires = clean_text(batch_row["lease_expires_at"], 40)
+                    has_active_lease = bool(lease_token and lease_expires and lease_expires > now)
+                    if not has_active_lease:
+                        self._conn.execute(
+                            """
+                            UPDATE summary_batches
+                            SET state='completed', memory_id='', last_error='discarded_by_checkpoint_rollback',
+                                next_retry_at=NULL, retry_reason='', lease_token='', lease_expires_at=NULL,
+                                updated_at=?
+                            WHERE id=?
+                            """,
+                            (now, batch_id),
+                        )
+                        closed_batch_ids.append(batch_id)
+        return {
+            "rolled_back": bool(discarded_ids),
+            "discarded_count": len(discarded_ids),
+            "discarded_ids": discarded_ids,
+            "previous_revision": prev_rev,
+            "session_revision": new_rev,
+            "detached_batch_ids": detached_batch_ids,
+            "closed_batch_ids": closed_batch_ids,
+            "reason": clean_reason,
+        }
+
+    def _checkpoint_scope_filter(
+        self,
+        session_id: str,
+        *,
+        scope: str = "",
+        bot_id: str = "",
+    ) -> tuple[str, list[Any]]:
+        where = "session_id=?"
+        params: list[Any] = [clean_text(session_id, 200)]
+        clean_scope = clean_text(scope, 40)
+        if clean_scope:
+            where += " AND scope=?"
+            params.append(clean_scope)
+        bot_clause, bot_params = self._bot_scope_clause("bot_id", clean_text(bot_id, 120))
+        if bot_clause:
+            where += bot_clause
+            params.extend(bot_params)
+        return where, params
+
+    async def rollback_session_checkpoint(
+        self,
+        session_id: str,
+        *,
+        checkpoint_id: str = "",
+        keep_checkpoint_id: str = "",
+        inclusive: bool = True,
+        bot_id: str = "",
+        scope: str = "",
+        reason: str = "explicit_rollback",
+        exclude_checkpoint_id: str = "",
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._rollback_session_checkpoint_sync,
+            session_id,
+            checkpoint_id,
+            keep_checkpoint_id,
+            inclusive,
+            bot_id,
+            scope,
+            reason,
+            exclude_checkpoint_id,
+        )
+
+    def _rollback_session_checkpoint_sync(
+        self,
+        session_id: str,
+        checkpoint_id: str = "",
+        keep_checkpoint_id: str = "",
+        inclusive: bool = True,
+        bot_id: str = "",
+        scope: str = "",
+        reason: str = "explicit_rollback",
+        exclude_checkpoint_id: str = "",
+    ) -> dict[str, Any]:
+        normalized_session = clean_text(session_id, 200)
+        cp_id = clean_text(checkpoint_id, 160)
+        keep_cp_id = clean_text(keep_checkpoint_id, 160)
+        exclude_cp_id = clean_text(exclude_checkpoint_id, 160)
+        if not normalized_session:
+            return {
+                "rolled_back": False,
+                "discarded_count": 0,
+                "discarded_ids": [],
+                "previous_revision": 0,
+                "session_revision": 0,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": clean_text(reason, 80) or "explicit_rollback",
+            }
+        event_time_sql = _timeline_time_sql()
+        base_where, base_params = self._checkpoint_scope_filter(
+            normalized_session, scope=scope, bot_id=bot_id,
+        )
+        with self._lock, self._transaction_sync():
+            prev_rev = self._get_session_revision_in_tx(normalized_session)
+            candidate_ids: list[str] = []
+            already_rolled_back = False
+            if cp_id:
+                anchor_order = "ASC" if inclusive else "DESC"
+                anchor = self._conn.execute(
+                    f"""
+                    SELECT rowid AS _rid, {event_time_sql} AS _event_time
+                    FROM timeline
+                    WHERE {base_where}
+                      AND COALESCE(checkpoint_discarded_at,'')=''
+                      AND llm_checkpoint_id!=''
+                      AND llm_checkpoint_id=?
+                    ORDER BY _event_time {anchor_order}, rowid {anchor_order}
+                    LIMIT 1
+                    """,
+                    [*base_params, cp_id],
+                ).fetchone()
+                if anchor is None:
+                    discarded_hit = self._conn.execute(
+                        f"""
+                        SELECT 1 FROM timeline
+                        WHERE {base_where}
+                          AND COALESCE(checkpoint_discarded_at,'')!=''
+                          AND llm_checkpoint_id!=''
+                          AND llm_checkpoint_id=?
+                        LIMIT 1
+                        """,
+                        [*base_params, cp_id],
+                    ).fetchone()
+                    already_rolled_back = discarded_hit is not None
+                else:
+                    comparator = ">=" if inclusive else ">"
+                    exclude_sql = " AND llm_checkpoint_id!=?" if exclude_cp_id else ""
+                    extra_params = [exclude_cp_id] if exclude_cp_id else []
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT id
+                        FROM timeline
+                        WHERE {base_where}
+                          AND summarized_at=''
+                          AND COALESCE(checkpoint_discarded_at,'')=''
+                          AND ({event_time_sql}, rowid) {comparator} (?, ?)
+                          {exclude_sql}
+                        ORDER BY {event_time_sql} ASC, rowid ASC
+                        """,
+                        [*base_params, anchor["_event_time"], int(anchor["_rid"]), *extra_params],
+                    ).fetchall()
+                    candidate_ids = [clean_text(row["id"], 160) for row in rows]
+            elif keep_cp_id:
+                anchor = self._conn.execute(
+                    f"""
+                    SELECT rowid AS _rid, {event_time_sql} AS _event_time
+                    FROM timeline
+                    WHERE {base_where}
+                      AND COALESCE(checkpoint_discarded_at,'')=''
+                      AND llm_checkpoint_id!=''
+                      AND llm_checkpoint_id=?
+                    ORDER BY _event_time DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    [*base_params, keep_cp_id],
+                ).fetchone()
+                if anchor is not None:
+                    exclude_sql = " AND llm_checkpoint_id!=?" if exclude_cp_id else ""
+                    extra_params = [exclude_cp_id] if exclude_cp_id else []
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT id
+                        FROM timeline
+                        WHERE {base_where}
+                          AND summarized_at=''
+                          AND COALESCE(checkpoint_discarded_at,'')=''
+                          AND ({event_time_sql}, rowid) > (?, ?)
+                          {exclude_sql}
+                        ORDER BY {event_time_sql} ASC, rowid ASC
+                        """,
+                        [*base_params, anchor["_event_time"], int(anchor["_rid"]), *extra_params],
+                    ).fetchall()
+                    candidate_ids = [clean_text(row["id"], 160) for row in rows]
+            else:
+                exclude_sql = " AND llm_checkpoint_id!=?" if exclude_cp_id else ""
+                extra_params = [exclude_cp_id] if exclude_cp_id else []
+                rows = self._conn.execute(
+                    f"""
+                    SELECT id
+                    FROM timeline
+                    WHERE {base_where}
+                      AND summarized_at=''
+                      AND COALESCE(checkpoint_discarded_at,'')=''
+                      AND llm_checkpoint_id!=''
+                      {exclude_sql}
+                    ORDER BY {event_time_sql} ASC, rowid ASC
+                    """,
+                    [*base_params, *extra_params],
+                ).fetchall()
+                candidate_ids = [clean_text(row["id"], 160) for row in rows]
+
+            if not candidate_ids:
+                return {
+                    "rolled_back": False,
+                    "already_rolled_back": already_rolled_back,
+                    "discarded_count": 0,
+                    "discarded_ids": [],
+                    "previous_revision": prev_rev,
+                    "session_revision": prev_rev,
+                    "detached_batch_ids": [],
+                    "closed_batch_ids": [],
+                    "reason": clean_text(reason, 80) or "explicit_rollback",
+                }
+            return self._discard_timeline_rows_in_tx(
+                normalized_session,
+                candidate_ids,
+                reason=reason,
+                checkpoint_id=cp_id,
+                keep_checkpoint_id=keep_cp_id,
+            )
+
+    async def reconcile_checkpoint_state(
+        self,
+        session_id: str,
+        *,
+        current_checkpoint_id: str = "",
+        active_context_checkpoints: list[str] | tuple[str, ...] | None = None,
+        event_type: str = "user_message",
+        message_id: str = "",
+        content: str = "",
+        bot_id: str = "",
+        scope: str = "",
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._reconcile_checkpoint_state_sync,
+            session_id,
+            current_checkpoint_id,
+            active_context_checkpoints,
+            event_type,
+            message_id,
+            content,
+            bot_id,
+            scope,
+        )
+
+    def _reconcile_checkpoint_state_sync(
+        self,
+        session_id: str,
+        current_checkpoint_id: str = "",
+        active_context_checkpoints: list[str] | tuple[str, ...] | None = None,
+        event_type: str = "user_message",
+        message_id: str = "",
+        content: str = "",
+        bot_id: str = "",
+        scope: str = "",
+    ) -> dict[str, Any]:
+        normalized_session = clean_text(session_id, 200)
+        cp_id = clean_text(current_checkpoint_id, 160)
+        ctx_cps = (
+            [clean_text(item, 160) for item in active_context_checkpoints if clean_text(item, 160)]
+            if active_context_checkpoints is not None
+            else None
+        )
+        if not normalized_session or (not cp_id and ctx_cps is None):
+            return {
+                "rolled_back": False,
+                "discarded_count": 0,
+                "discarded_ids": [],
+                "previous_revision": 0,
+                "session_revision": 0,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "",
+            }
+        normalized_event_type = clean_text(event_type, 80) or "user_message"
+        clean_msg_id = clean_text(message_id, 120)
+        clean_content = clean_text(content, 1000)
+        event_time_sql = _timeline_time_sql()
+        base_where, base_params = self._checkpoint_scope_filter(
+            normalized_session, scope=scope, bot_id=bot_id,
+        )
+        with self._lock, self._transaction_sync():
+            state = self._get_session_revision_state_in_tx(normalized_session)
+            prev_rev = state["revision"]
+            discard_ids: list[str] = []
+            rollback_reason = ""
+            rollback_target = ""
+            rollback_keep = ""
+            saw_ctx_cps = bool(ctx_cps)
+
+            # Signal A: current_checkpoint_id already exists on active timeline rows.
+            if cp_id:
+                matches = self._conn.execute(
+                    f"""
+                    SELECT id, event_type, message_id, content, rowid AS _rid,
+                           {event_time_sql} AS _event_time
+                    FROM timeline
+                    WHERE {base_where}
+                      AND COALESCE(checkpoint_discarded_at,'')=''
+                      AND llm_checkpoint_id!=''
+                      AND llm_checkpoint_id=?
+                    ORDER BY _event_time ASC, rowid ASC
+                    """,
+                    [*base_params, cp_id],
+                ).fetchall()
+                if matches:
+                    first_match = matches[0]
+                    last_match = matches[-1]
+                    later_row = self._conn.execute(
+                        f"""
+                        SELECT 1 FROM timeline
+                        WHERE {base_where}
+                          AND COALESCE(checkpoint_discarded_at,'')=''
+                          AND ({event_time_sql}, rowid) > (?, ?)
+                          AND llm_checkpoint_id!=?
+                        LIMIT 1
+                        """,
+                        [*base_params, last_match["_event_time"], int(last_match["_rid"]), cp_id],
+                    ).fetchone()
+                    has_later_rows = later_row is not None
+                    if normalized_event_type == "bot_response":
+                        prior_bots = [r for r in matches if clean_text(r["event_type"], 80) == "bot_response"]
+                        if prior_bots:
+                            exact_dup = (
+                                not has_later_rows
+                                and any(
+                                    (
+                                        clean_content
+                                        and clean_text(r["content"], 1000) == clean_content
+                                    )
+                                    or (
+                                        not clean_content
+                                        and clean_msg_id
+                                        and clean_text(r["message_id"], 120) == clean_msg_id
+                                    )
+                                    for r in prior_bots
+                                )
+                            )
+                            if not exact_dup:
+                                anchor = prior_bots[0]
+                                rows = self._conn.execute(
+                                    f"""
+                                    SELECT id FROM timeline
+                                    WHERE {base_where}
+                                      AND summarized_at=''
+                                      AND COALESCE(checkpoint_discarded_at,'')=''
+                                      AND ({event_time_sql}, rowid) >= (?, ?)
+                                    ORDER BY {event_time_sql} ASC, rowid ASC
+                                    """,
+                                    [*base_params, anchor["_event_time"], int(anchor["_rid"])],
+                                ).fetchall()
+                                discard_ids.extend(clean_text(r["id"], 160) for r in rows)
+                                rollback_reason = "checkpoint_bot_response_regenerated"
+                                rollback_target = cp_id
+                    else:
+                        has_bot_reply = any(
+                            clean_text(r["event_type"], 80) == "bot_response" for r in matches
+                        )
+                        user_rows = [
+                            r for r in matches if clean_text(r["event_type"], 80) == "user_message"
+                        ]
+                        content_changed = bool(
+                            clean_content
+                            and user_rows
+                            and all(clean_text(r["content"], 1000) != clean_content for r in user_rows)
+                        )
+                        message_id_changed = bool(
+                            clean_msg_id
+                            and user_rows
+                            and all(
+                                clean_text(r["message_id"], 120)
+                                and clean_text(r["message_id"], 120) != clean_msg_id
+                                for r in user_rows
+                            )
+                        )
+                        if has_bot_reply or has_later_rows or content_changed or message_id_changed:
+                            rows = self._conn.execute(
+                                f"""
+                                SELECT id FROM timeline
+                                WHERE {base_where}
+                                  AND summarized_at=''
+                                  AND COALESCE(checkpoint_discarded_at,'')=''
+                                  AND ({event_time_sql}, rowid) >= (?, ?)
+                                ORDER BY {event_time_sql} ASC, rowid ASC
+                                """,
+                                [*base_params, first_match["_event_time"], int(first_match["_rid"])],
+                            ).fetchall()
+                            discard_ids.extend(clean_text(r["id"], 160) for r in rows)
+                            rollback_reason = "checkpoint_reseen_regenerate"
+                            rollback_target = cp_id
+
+            # Signal B: req.contexts checkpoint trail restored an earlier checkpoint.
+            if ctx_cps is not None:
+                if ctx_cps:
+                    anchor_cp = ""
+                    anchor_row = None
+                    for candidate_cp in reversed(ctx_cps):
+                        found = self._conn.execute(
+                            f"""
+                            SELECT rowid AS _rid, {event_time_sql} AS _event_time
+                            FROM timeline
+                            WHERE {base_where}
+                              AND COALESCE(checkpoint_discarded_at,'')=''
+                              AND llm_checkpoint_id!=''
+                              AND llm_checkpoint_id=?
+                            ORDER BY _event_time DESC, rowid DESC
+                            LIMIT 1
+                            """,
+                            [*base_params, candidate_cp],
+                        ).fetchone()
+                        if found is not None:
+                            anchor_cp = candidate_cp
+                            anchor_row = found
+                            break
+                    if anchor_row is not None:
+                        exclude_sql = " AND llm_checkpoint_id!=?" if cp_id else ""
+                        extra_params = [cp_id] if cp_id else []
+                        tail_rows = self._conn.execute(
+                            f"""
+                            SELECT id FROM timeline
+                            WHERE {base_where}
+                              AND summarized_at=''
+                              AND COALESCE(checkpoint_discarded_at,'')=''
+                              AND llm_checkpoint_id!=''
+                              AND ({event_time_sql}, rowid) > (?, ?)
+                              {exclude_sql}
+                            ORDER BY {event_time_sql} ASC, rowid ASC
+                            """,
+                            [*base_params, anchor_row["_event_time"], int(anchor_row["_rid"]), *extra_params],
+                        ).fetchall()
+                        tail_ids = [clean_text(r["id"], 160) for r in tail_rows if clean_text(r["id"], 160)]
+                        if tail_ids:
+                            discard_ids.extend(tail_ids)
+                            if not rollback_reason:
+                                rollback_reason = "earlier_checkpoint_restored"
+                            rollback_keep = anchor_cp
+                elif not discard_ids and state["context_checkpoints_seen"]:
+                    # Host previously supplied context checkpoints and now explicitly
+                    # cleared conversation history back to empty before regenerating.
+                    exclude_sql = " AND llm_checkpoint_id!=?" if cp_id else ""
+                    extra_params = [cp_id] if cp_id else []
+                    tail_rows = self._conn.execute(
+                        f"""
+                        SELECT id FROM timeline
+                        WHERE {base_where}
+                          AND summarized_at=''
+                          AND COALESCE(checkpoint_discarded_at,'')=''
+                          AND llm_checkpoint_id!=''
+                          {exclude_sql}
+                        ORDER BY {event_time_sql} ASC, rowid ASC
+                        """,
+                        [*base_params, *extra_params],
+                    ).fetchall()
+                    tail_ids = [clean_text(r["id"], 160) for r in tail_rows if clean_text(r["id"], 160)]
+                    if tail_ids:
+                        discard_ids.extend(tail_ids)
+                        if not rollback_reason:
+                            rollback_reason = "context_history_cleared"
+
+            if discard_ids:
+                return self._discard_timeline_rows_in_tx(
+                    normalized_session,
+                    discard_ids,
+                    reason=rollback_reason or "checkpoint_rollback",
+                    checkpoint_id=rollback_target,
+                    keep_checkpoint_id=rollback_keep,
+                    next_checkpoint_id=cp_id,
+                    mark_context_checkpoints_seen=saw_ctx_cps,
+                )
+
+            self._touch_session_checkpoint_state_in_tx(
+                normalized_session,
+                last_checkpoint_id=cp_id,
+                context_checkpoints_seen=saw_ctx_cps,
+            )
+            return {
+                "rolled_back": False,
+                "discarded_count": 0,
+                "discarded_ids": [],
+                "previous_revision": prev_rev,
+                "session_revision": prev_rev,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "",
+            }
 
     async def get_summary_failure(self, session_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
@@ -19670,7 +20612,7 @@ class MemoryStore(SummaryBatchStore):
                     SELECT COUNT(*) AS total,
                            MIN(COALESCE(NULLIF(occurred_at, ''), created_at)) AS oldest
                     FROM timeline
-                    WHERE summarized_at=''
+                    WHERE summarized_at='' AND COALESCE(checkpoint_discarded_at,'')=''
                     """
                 ).fetchone()
                 frozen = self._conn.execute(
@@ -19678,7 +20620,7 @@ class MemoryStore(SummaryBatchStore):
                     SELECT COUNT(*) FROM timeline t
                     JOIN summary_batch_events e ON e.event_id=t.id
                     JOIN summary_batches b ON b.id=e.batch_id
-                    WHERE t.summarized_at='' AND b.state='quarantined'
+                    WHERE t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')='' AND b.state='quarantined'
                     """
                 ).fetchone()
             return {
@@ -19718,6 +20660,7 @@ class MemoryStore(SummaryBatchStore):
                           'qzone_action',
                           'schedule_fragment'
                       )
+                      AND COALESCE(checkpoint_discarded_at,'')=''
                       AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)
                     GROUP BY session_id
                     ORDER BY oldest
