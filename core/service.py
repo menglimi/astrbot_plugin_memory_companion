@@ -86,6 +86,12 @@ from .forward_extractor import (
     normalize_forward_timestamp,
     split_distinct_card_entries,
     strip_forward_digest_segments,
+    timeline_row_has_forward,
+)
+from .portrait import (
+    cross_scene_whitelisted_fact,
+    escalate_memory_sensitivity,
+    escalate_portrait_sensitivity,
 )
 from .identity import (
     IdentityResolver,
@@ -1466,7 +1472,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         }
 
     @staticmethod
-    def _prepare_rule_profile_write(record: MemoryRecord) -> tuple[str, str]:
+    def _prepare_rule_profile_write(
+        record: MemoryRecord,
+        *,
+        demote_to_candidate: bool = False,
+    ) -> tuple[str, str]:
         """Return (write mode, reason) and normalize rule profile state in place."""
         metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
         extractor = clean_text(metadata.get("extractor"), 40).lower()
@@ -1509,7 +1519,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             32,
         ).lower()
         explicit_active = bool(
-            requested_state == "active"
+            not demote_to_candidate
+            and requested_state == "active"
             and extraction_quality == "explicit"
             and evidence_strength == "direct_statement"
             and quality_score >= 0.8
@@ -1531,13 +1542,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         metadata["required_evidence_count"] = (
             1 if explicit_active else max(2, min(10, configured_evidence_count))
         )
+        if demote_to_candidate:
+            metadata["hybrid_regex_demoted"] = True
         record.metadata = metadata
         record.confidence = quality_score
-        record.lifecycle = "stable_memory" if explicit_active else "raw_event"
+        record.lifecycle = (
+            "stable_memory"
+            if explicit_active
+            else ("short_term_candidate" if demote_to_candidate else "raw_event")
+        )
         record.review_status = "auto" if explicit_active else "pending"
         if not explicit_active:
             record.importance = min(float(record.importance or 0.3), 0.55)
+            if demote_to_candidate:
+                record.durability = "short"
         return "profile", next_state
+
+    @staticmethod
+    def _demote_hybrid_non_profile_record(record: MemoryRecord) -> None:
+        """Demote single-turn regex non-profile derivations (promises/claims) to candidate."""
+        metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
+        metadata["hybrid_regex_demoted"] = True
+        metadata["decay_mode"] = "short_decay"
+        record.metadata = metadata
+        record.lifecycle = "short_term_candidate"
+        record.review_status = "pending"
+        record.durability = "short"
+        record.importance = min(float(record.importance or 0.45), 0.55)
+        if not clean_text(record.valid_to, 80):
+            record.valid_to = (
+                datetime.now(timezone.utc) + timedelta(days=7)
+            ).isoformat(timespec="seconds")
 
     @staticmethod
     def _log_profile_write_gate(
@@ -2015,12 +2050,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         clean_text(ctx.user_id, 120),
                         clean_text(memory_id, 160),
                     )
+            demote_hybrid_regex = bool(
+                capture_mode == "hybrid"
+                and self.config.bool("memory_capture.hybrid_demote_regex_to_candidate", True)
+            )
             for derived in derived_memories:
                 derived.id = self.stable_id(
                     "derived", derived.memory_type, ctx.session_id, derived.content
                 )
                 self.importance.calibrate(derived, source="stable_fact_extraction")
-                write_mode, gate_reason = self._prepare_rule_profile_write(derived)
+                write_mode, gate_reason = self._prepare_rule_profile_write(
+                    derived, demote_to_candidate=demote_hybrid_regex
+                )
                 if write_mode == "reject":
                     self._log_profile_write_gate(
                         derived,
@@ -2031,6 +2072,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if write_mode == "profile":
                     write_ops.append({"kind": "profile", "record": derived})
                 else:
+                    if demote_hybrid_regex:
+                        self._demote_hybrid_non_profile_record(derived)
                     write_ops.append({"kind": "memory", "record": derived})
                 op_index = len(write_ops) - 1
                 derived_jobs.append((op_index, derived, write_mode))
@@ -8781,6 +8824,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if not evidence_gate_passed
                 else ""
             )
+            summary_sensitivity = escalate_memory_sensitivity(
+                (payload or {}).get("sensitivity"),
+                f"{content}\n{evidence}",
+                scope=ctx.scope,
+            )
             record = MemoryRecord(
                 id=self.stable_id("summary_batch", batch_id),
                 memory_type="conversation_summary",
@@ -8810,7 +8858,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 valid_to=candidate_valid_to,
                 occurred_at=end_at or start_at,
                 durability="normal" if evidence_gate_passed else "short",
-                sensitivity="internal",
+                sensitivity=summary_sensitivity,
                 metadata={
                     "summary_batch_id": batch_id,
                     "summary_refs": payload.get("summary_refs", []),
@@ -8842,6 +8890,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "participants": (payload or {}).get("participants", []),
                     "sentiment": clean_text((payload or {}).get("sentiment"), 20),
                     **self._extract_summary_emotion_metadata(payload),
+                    **self._extract_summary_governance_metadata(payload, rows, ctx),
                     "summary_provider_id": clean_text(used_summary.get("provider_id"), 120),
                     "summary_provider_source": clean_text(used_summary.get("source"), 40),
                     "summary_boundary": clean_text(rows[-1].get("id") if rows else "", 160),
@@ -8895,6 +8944,41 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["unresolved_hurt"] = False
         return extra
 
+    @staticmethod
+    def _extract_summary_governance_metadata(
+        payload: dict[str, Any] | None,
+        rows: list[dict[str, Any]] | None,
+        ctx: SessionContext,
+    ) -> dict[str, Any]:
+        """Extract P0-3/P0-5/P1-2 governance metadata (tier, sensitivity, participant_user_ids)."""
+        extra: dict[str, Any] = {}
+        if isinstance(payload, dict):
+            llm_tier = clean_text(payload.get("memory_tier"), 24).lower()
+            if llm_tier in {"normal", "important", "imprint"}:
+                extra["llm_memory_tier"] = llm_tier
+            tier_reason = clean_text(payload.get("tier_reason"), 80)
+            if tier_reason and llm_tier == "imprint":
+                extra["memory_tier_reason"] = tier_reason
+            llm_sens = clean_text(payload.get("sensitivity"), 24).lower()
+            if llm_sens in {"internal", "private", "restricted"}:
+                extra["llm_sensitivity"] = llm_sens
+        participant_ids: list[str] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            if clean_text(row.get("event_type"), 40).lower() != "user_message":
+                continue
+            sid = clean_text(row.get("subject_id"), 120)
+            if sid and sid != "self" and sid not in participant_ids:
+                participant_ids.append(sid)
+        if not participant_ids and ctx.scope == "private" and clean_text(ctx.user_id, 120):
+            participant_ids.append(clean_text(ctx.user_id, 120))
+        if participant_ids:
+            extra["participant_user_ids"] = participant_ids[:24]
+            if len(participant_ids) == 1:
+                extra["participant_user_id"] = participant_ids[0]
+        return extra
+
     async def _store_summary_evidence_candidate(
         self,
         ctx: SessionContext,
@@ -8925,6 +9009,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             1,
             self.config.int("memory_summary.candidate_valid_days", 30),
         )
+        candidate_evidence = "\n".join(
+            clean_text(row.get("content"), 220)
+            for row in rows[: self.config.int("memory_summary.evidence_events", 12)]
+            if clean_text(row.get("content"), 220)
+        )
+        candidate_sensitivity = escalate_memory_sensitivity(
+            (payload or {}).get("sensitivity"),
+            f"{body}\n{candidate_evidence}",
+            scope=ctx.scope,
+        )
         record = MemoryRecord(
             id=self.stable_id("summary_batch", batch_id),
             memory_type="conversation_summary",
@@ -8939,11 +9033,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             reality_level="llm_summary",
             lifecycle="short_term_candidate",
             content=body,
-            evidence="\n".join(
-                clean_text(row.get("content"), 220)
-                for row in rows[: self.config.int("memory_summary.evidence_events", 12)]
-                if clean_text(row.get("content"), 220)
-            ),
+            evidence=candidate_evidence,
             confidence=0.4,
             importance=0.3,
             subject_person_id=ctx.subject_person_id,
@@ -8954,12 +9044,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             valid_to=(datetime.now(timezone.utc) + timedelta(days=valid_days)).isoformat(timespec="seconds"),
             occurred_at=candidate_occurred_at,
             durability="short",
-            sensitivity="internal",
+            sensitivity=candidate_sensitivity,
             metadata={
                 "summary_batch_id": batch_id,
                 "summary_event_count": len(rows),
                 **aggregate_source_surface(rows, **self._source_surface_rules()),
                 "degraded_summary": True,
+                "evidence_gate_passed": False,
+                "summary_quality": "degraded",
                 "summary_validation_error": clean_text(feedback, 1800),
                 "quality_warnings": list(
                     (payload or {}).get("_quality_warnings")
@@ -8970,6 +9062,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "key_facts_with_refs": (payload or {}).get("key_facts_with_refs", []),
                 "topics": (payload or {}).get("topics", []),
                 **self._extract_summary_emotion_metadata(payload),
+                **self._extract_summary_governance_metadata(payload, rows, ctx),
                 "raw_timeline_preserved": True,
                 "owner_bot_id": self._bot_subject_id(ctx),
                 "policy_version": "memory_capture_v1",
@@ -9025,6 +9118,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         }
         stored: list[str] = []
         promoted = 0
+        portrait_batches: dict[str, tuple[SessionContext, list[dict[str, Any]]]] = {}
         for item in raw[:limit]:
             assertion = normalize_assertion(item)
             if not assertion:
@@ -9042,9 +9136,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 for row in cited
                 if clean_text(row.get("content"), 2000)
             ]
-            promotable = assertion_is_promotable(assertion, evidence)
+            has_forward = any(
+                timeline_row_has_forward(
+                    row,
+                    json_loads(row.get("metadata"), {})
+                    if not isinstance(row.get("metadata"), dict)
+                    else row.get("metadata"),
+                )
+                for row in cited
+            )
+            promotable = assertion_is_promotable(
+                assertion, evidence, has_forward=has_forward
+            )
             short_term_visible = (
-                (not promotable) and assertion_is_short_term_visible(assertion, evidence)
+                (not promotable)
+                and assertion_is_short_term_visible(
+                    assertion, evidence, has_forward=has_forward
+                )
             )
             cited_occurred_at = ""
             for row in reversed(cited):
@@ -9059,6 +9167,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 promotable,
                 short_term_visible=short_term_visible,
                 occurred_at=cited_occurred_at,
+                summary_sensitivity=clean_text(payload.get("sensitivity"), 24),
             )
             try:
                 result = await self.store.upsert_assertion(record)
@@ -9071,7 +9180,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if not result.get("ok"):
                 continue
             stored.append(clean_text(result.get("memory_id"), 120))
-            promoted += 1 if promotable else 0
+            if promotable:
+                promoted += 1
+                batch_key = clean_text(subject_ctx.user_id, 120)
+                if batch_key:
+                    bucket = portrait_batches.setdefault(batch_key, (subject_ctx, []))
+                    bucket[1].append({"assertion": assertion, "evidence": evidence})
+        if portrait_batches and getattr(self, "portraits", None) is not None:
+            for subject_ctx, verified_items in portrait_batches.values():
+                try:
+                    await self.portraits.record_verified_assertions(
+                        subject_ctx,
+                        verified_items,
+                        summary_memory_id=summary_memory_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[MemoryCompanion] 断言同步画像失败，已跳过: session=%s user=%s error=%s",
+                        ctx.session_id,
+                        clean_text(subject_ctx.user_id, 120),
+                        self._describe_exception(exc),
+                    )
         if stored:
             logger.info(
                 "[MemoryCompanion] 已提炼断言: session=%s stored=%s promoted=%s",
@@ -9086,13 +9215,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         cited: list[dict[str, Any]],
     ) -> SessionContext | None:
         """Bind a personal assertion to its cited speaker, including group turns."""
+        about_who = clean_text(assertion.get("about_who"), 40).lower()
+        if about_who and about_who != "speaker_self":
+            return None
         subject = clean_text(assertion.get("subject"), 160).casefold()
         speakers: dict[str, str] = {}
         for row in cited:
             if clean_text(row.get("event_type"), 40) != "user_message":
                 continue
+            row_meta = row.get("metadata")
+            if not isinstance(row_meta, dict):
+                row_meta = json_loads(row_meta, {})
+                if not isinstance(row_meta, dict):
+                    row_meta = {}
             actor_id = clean_text(row.get("subject_id"), 160)
-            actor_name = clean_text(row.get("subject_name"), 160)
+            actor_name = clean_text(
+                row.get("subject_name") or row_meta.get("sender_name"),
+                160,
+            )
             # Older private timeline rows may omit the actor, but the pair still
             # identifies them. Group rows need an explicit speaker.
             if not actor_id and ctx.scope != "group":
@@ -9110,6 +9250,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if len(speakers) != 1:
             return None
         actor_id, actor_name = next(iter(speakers.items()))
+        if actor_id != ctx.user_id:
+            return replace(
+                ctx,
+                user_id=actor_id,
+                user_name=actor_name,
+                subject_person_id="",
+                identity_assurance="",
+            )
         return replace(ctx, user_id=actor_id, user_name=actor_name)
 
     def _assertion_record(
@@ -9122,6 +9270,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         short_term_visible: bool = False,
         occurred_at: str = "",
+        summary_sensitivity: str = "",
     ) -> MemoryRecord:
         """Build one assertion row, scoped exactly like the conversation it came from.
 
@@ -9131,10 +9280,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         cross-scene, and only for the user themselves.
         """
         dimension = assertion["dimension"]
-        cross_scene = ctx.scope != "group" and dimension in CROSS_SCENE_DIMENSIONS
         value = assertion["value"]
         qualifier = assertion["qualifier"]
         content = f"{qualifier}：{value}" if qualifier else value
+        portrait_sensitivity = escalate_portrait_sensitivity(
+            assertion.get("sensitivity"),
+            f"{value} {content}",
+        )
+        llm_cross_scene = assertion.get("cross_scene_safe")
+        if not isinstance(llm_cross_scene, bool):
+            llm_cross_scene = None
+        if ctx.scope == "group" or portrait_sensitivity != "low" or llm_cross_scene is False:
+            cross_scene = False
+        elif dimension in CROSS_SCENE_DIMENSIONS:
+            cross_scene = True
+        elif llm_cross_scene is True:
+            cross_scene = cross_scene_whitelisted_fact(
+                dimension=dimension,
+                claim_summary=content,
+                sensitivity=portrait_sensitivity,
+                source_scope="private",
+                llm_cross_scene_safe=True,
+            )
+        else:
+            cross_scene = False
+        assertion_memory_floor = "private" if portrait_sensitivity == "high" else "internal"
+        memory_sensitivity = escalate_memory_sensitivity(
+            summary_sensitivity,
+            f"{content}\n" + "\n".join(evidence[:3]),
+            scope=ctx.scope,
+            floor=assertion_memory_floor,
+        )
         short_term_auto = (not promotable) and bool(short_term_visible)
         visible_auto = promotable or short_term_auto
         valid_to = (
@@ -9148,7 +9324,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "active" if promotable else ("short_term_active" if short_term_auto else "candidate")
         )
         quality_score = 0.78 if promotable else (0.68 if short_term_auto else 0.5)
-        extra_meta: dict[str, Any] = {}
+        extra_meta: dict[str, Any] = {
+            "portrait_sensitivity": portrait_sensitivity,
+        }
+        if assertion.get("epistemic_stance"):
+            extra_meta["epistemic_stance"] = assertion["epistemic_stance"]
+        if assertion.get("about_who"):
+            extra_meta["about_who"] = assertion["about_who"]
+        if llm_cross_scene is not None:
+            extra_meta["llm_cross_scene_safe"] = llm_cross_scene
         if short_term_auto:
             extra_meta["situational_ttl_days"] = SITUATIONAL_ASSERTION_TTL_DAYS
         return MemoryRecord(
@@ -9185,7 +9369,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             valid_to=valid_to,
             occurred_at=occurred_at,
             durability="normal" if promotable else "short",
-            sensitivity="internal",
+            sensitivity=memory_sensitivity,
             metadata={
                 "profile_dimension": dimension,
                 "profile_polarity": assertion["polarity"],
@@ -9494,6 +9678,45 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 0.74,
             )
 
+        fact_subject_ids: dict[str, list[str]] = {}
+        for traced in payload.get("key_facts_with_refs") or []:
+            if not isinstance(traced, dict):
+                continue
+            traced_fact = clean_text(traced.get("fact"), 180).casefold()
+            sids = [
+                clean_text(sid, 120)
+                for sid in (traced.get("subject_ids") or [])
+                if clean_text(sid, 120)
+            ]
+            if traced_fact and sids:
+                fact_subject_ids[traced_fact] = list(dict.fromkeys(sids))[:4]
+        referenced_subject_ids = {
+            sid for sids in fact_subject_ids.values() for sid in sids
+        }
+        allowed_participant_ids = {
+            clean_text(sid, 120)
+            for sid in ((record.metadata or {}).get("participant_user_ids") or [])
+            if clean_text(sid, 120)
+        }
+        person_nodes_by_id: dict[str, str] = {}
+        for sid in sorted(referenced_subject_ids):
+            if allowed_participant_ids and sid not in allowed_participant_ids:
+                continue
+            if sid in person_nodes:
+                person_nodes_by_id[sid] = person_nodes[sid]
+                continue
+            sid_node = await self.store.upsert_knowledge_node(
+                node_type="person",
+                label=sid,
+                scope=scope,
+                session_id=session_id,
+                group_id=group_id,
+                confidence=0.78,
+                metadata={"source_memory_id": memory_id, "user_id": sid},
+            )
+            if sid_node:
+                person_nodes_by_id[sid] = sid_node
+
         fact_nodes_by_label: dict[str, str] = {}
         for fact in key_facts:
             fact_node = await self.store.upsert_knowledge_node(
@@ -9517,17 +9740,34 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 fact,
                 0.68,
             )
-            for name, person_node in person_nodes.items():
-                if name and name in fact:
+            linked_person_nodes: set[str] = set()
+            explicit_sids = fact_subject_ids.get(fact.casefold()) or []
+            for sid in explicit_sids:
+                sid_node = person_nodes_by_id.get(sid)
+                if sid_node and sid_node not in linked_person_nodes:
+                    linked_person_nodes.add(sid_node)
                     edge_count += await self._kg_edge(
-                        person_node,
+                        sid_node,
                         fact_node,
                         "mentioned_fact",
                         ctx,
                         memory_id,
                         fact,
-                        0.64,
+                        0.72,
                     )
+            if not linked_person_nodes:
+                for name, person_node in person_nodes.items():
+                    if name and name in fact and person_node not in linked_person_nodes:
+                        linked_person_nodes.add(person_node)
+                        edge_count += await self._kg_edge(
+                            person_node,
+                            fact_node,
+                            "mentioned_fact",
+                            ctx,
+                            memory_id,
+                            fact,
+                            0.64,
+                        )
             for topic, topic_node in topic_nodes:
                 if topic and topic in fact:
                     edge_count += await self._kg_edge(

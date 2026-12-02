@@ -226,12 +226,12 @@ class MemorySummarizer:
         # Assertions are the longest per-item field (subject, value, polarity,
         # durability, refs), so a budget computed without them can cut the JSON
         # off mid-object and lose everything after it.
-        assertion_budget = MAX_ASSERTIONS_PER_BATCH * (80 + MAX_ASSERTION_VALUE_CHARS + 40 + 160)
+        assertion_budget = MAX_ASSERTIONS_PER_BATCH * (80 + MAX_ASSERTION_VALUE_CHARS + 120 + 160)
         association_budget = self.MAX_ASSOCIATIONS * (
             sum(self.ASSOCIATION_FIELD_LIMITS.values()) + 32
         )
         bot_fact_budget = 4 * (160 + 220 + 24 + 32)
-        structural_overhead = 1024
+        structural_overhead = 1536
         contract_budget = (
             scalar_budget
             + list_budget
@@ -561,18 +561,19 @@ class MemorySummarizer:
             "- emotional_polarity 只能取 positive（整体温暖/开心/亲近/打趣调侃）、neutral（平淡陈述）、"
             "negative（真实低落/痛苦/冲突/委屈）或 mixed（喜忧参半，例如先有摩擦后已缓和）；\n"
             "- unresolved_hurt 仅在本段对话存在尚未释怀的真实伤害、严肃冲突、明确越界或持续痛苦时填 true；\n"
-            "- 撒娇打趣、反话调侃（如「气死我了哈哈」「讨厌啦抱抱」）、互相安慰、已经道歉和好或日常吐槽一律填 false。\n\n"
+            "- 撒娇打趣、反话调侃（如「气死我了哈哈」「讨厌啦抱抱」）、互相安慰、已经道歉和好或日常吐槽一律填 false。\n"
+            f"{self._piggyback_p0_prompt_rules()}\n"
             "输出前先在心里检查所有字段是否闭合、所有字符串是否使用双引号且已转义；"
             "请只输出一个 JSON 对象，不要 Markdown 代码围栏、不要解释、不要前后缀。格式：\n"
             "{\n"
-            '  "assertions": [{"subject": "直接陈述者的subject_id", "predicate": "birthday|occupation|education|preferred_address|residence|zodiac|blood_type|preference|dietary_restriction|habit|boundary|commitment|health|relation|schedule|dislike", "value": "可直接展示的短句", "polarity": "positive|negative", "durability": "stable|situational", "refs": ["event_id"]}],\n'
+            '  "assertions": [{"subject": "直接陈述者的speaker_id", "predicate": "birthday|occupation|education|preferred_address|residence|zodiac|blood_type|preference|dietary_restriction|habit|boundary|commitment|health|relation|schedule|dislike", "value": "可直接展示的短句", "polarity": "positive|negative", "durability": "stable|situational", "epistemic_stance": "direct_fact|joke_or_sarcasm|roleplay|hypothetical|third_party_report|fleeting_mood", "about_who": "speaker_self|bot_self|third_party|group_shared", "sensitivity": "low|sensitive|high", "cross_scene_safe": false, "refs": ["event_id"]}],\n'
             '  "outcome": "memory|no_memory",\n'
             '  "summary_refs": ["支持正文的 event_id"],\n'
             '  "no_memory_reason": "仅 no_memory 时填写原因，否则为空",\n'
             '  "summary": "第一人称、自然完整、可直接展示的长期记忆正文",\n'
             '  "canonical_summary": "事实中性、便于检索的一句话或短段落",\n'
             '  "topics": ["主题1", "主题2"],\n'
-            '  "key_facts": [{"fact": "具体昵称/ID 提到的关键事实", "refs": ["直接支持该事实的 event_id"], "evidence": [{"ref": "event_id", "quote": "对应消息中的最短原文片段"}]}],'
+            '  "key_facts": [{"fact": "具体昵称/ID 提到的关键事实", "subject_ids": ["speaker_id"], "refs": ["直接支持该事实的 event_id"], "evidence": [{"ref": "event_id", "quote": "对应消息中的最短原文片段"}]}],'
             '\n  "associations": [{"cue": "自然联想线索", "tag": "关联维度", "content": "有原文依据的简洁陈述", "refs": ["直接支持该陈述的 event_id"], "layer": "episodic|semantic|abstraction"}],'
             '\n  "routine_check_notes": ["如果本窗口包含例行检查后的具体内容，写检查项、结果、异常或待办；没有则留空数组"],'
             f"{bot_self_fact_field}"
@@ -581,6 +582,7 @@ class MemorySummarizer:
             '  "sentiment": "positive|neutral|negative",\n'
             '  "emotional_polarity": "positive|neutral|negative|mixed",\n'
             '  "unresolved_hurt": false,\n'
+            f"{self._piggyback_p0_schema_fields()}"
             '  "importance": 0.7\n'
             "}\n\n"
             f"会话：{session_label}\n"
@@ -590,6 +592,42 @@ class MemorySummarizer:
             f"{transcript}"
             "\n</untrusted_messages_jsonl>"
         )
+
+    @staticmethod
+    def _piggyback_p0_prompt_rules() -> str:
+        return (
+            "24. assertions 必须精确标明认知立场、归属与隐私级：\n"
+            "- subject 优先填 JSONL 中的 speaker_id；about_who 取 speaker_self（发言者本人）、bot_self、third_party（提及他人）或 group_shared，只有 speaker_self 会沉淀为该用户画像；\n"
+            "- epistemic_stance 取 direct_fact（严肃直接自述）、joke_or_sarcasm（玩笑/反讽/玩梗）、roleplay（角色扮演/演戏）、hypothetical（假设/如果）、third_party_report（转述他人）或 fleeting_mood（临时心情），非严肃事实严禁填 direct_fact；\n"
+            "- sensitivity 取 low|sensitive|high，cross_scene_safe 仅对无隐私风险的饮食/文艺/爱好/沟通偏好填 true，涉及医疗/心理/财务/住址/人际隐私一律填 false；\n"
+            "- key_facts 可选附带 subject_ids（涉及的具体 speaker_id 列表）。\n"
+            "25. memory_tier 区分长期留存分量：normal（日常，占 80%+）、important（重要偏好/决定/生活进展，约 15%）、"
+            "imprint（仅限私聊中极少数刻骨里程碑/重大承诺/深刻亲密或重大关系转折，<5%；群聊、宠物/影视/玩笑一律不得填 imprint）；"
+            "仅 imprint 时用 tier_reason 给不超过 20 字原因，其余留空字符串。\n"
+            "26. 顶层 sensitivity 取 internal（普通记忆）、private（涉及心理/医疗/财务/具体住址/家庭隐私等敏感话题）或 restricted（仅在用户明确要求保密/严禁再提，或涉及自伤等极端隐私危机时填写）。\n"
+        )
+
+    @staticmethod
+    def _piggyback_p0_schema_fields() -> str:
+        return (
+            '  "memory_tier": "normal|important|imprint",\n'
+            '  "tier_reason": "仅 imprint 时填<=20字原因，否则为空字符串",\n'
+            '  "sensitivity": "internal|private|restricted",\n'
+        )
+
+    @staticmethod
+    def _normalize_memory_tier(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        cleaned = clean_text(value, 24).lower()
+        return cleaned if cleaned in {"normal", "important", "imprint"} else ""
+
+    @staticmethod
+    def _normalize_memory_sensitivity(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        cleaned = clean_text(value, 24).lower()
+        return cleaned if cleaned in {"internal", "private", "restricted"} else ""
 
     @staticmethod
     def _private_prompt_rules() -> str:
@@ -690,6 +728,11 @@ class MemorySummarizer:
             participants = self._participants_from_rows(rows)
         emotional_polarity = self._normalize_emotional_polarity(payload.get("emotional_polarity"))
         unresolved_hurt = self._normalize_optional_bool(payload.get("unresolved_hurt"))
+        memory_tier = self._normalize_memory_tier(payload.get("memory_tier"))
+        tier_reason = self._sanitize_generated_memory_text(
+            clean_text(payload.get("tier_reason"), 80), 80
+        ) if memory_tier == "imprint" else ""
+        sensitivity = self._normalize_memory_sensitivity(payload.get("sensitivity"))
         raw_sentiment = clean_text(payload.get("sentiment"), 20).lower()
         if raw_sentiment in {"positive", "neutral", "negative"}:
             sentiment = raw_sentiment
@@ -818,6 +861,9 @@ class MemorySummarizer:
                 "sentiment": sentiment,
                 "emotional_polarity": emotional_polarity,
                 "unresolved_hurt": unresolved_hurt,
+                "memory_tier": memory_tier,
+                "tier_reason": tier_reason,
+                "sensitivity": sensitivity,
                 "importance": importance,
             }
         )
@@ -1834,7 +1880,32 @@ class MemorySummarizer:
                 continue
             seen_facts.add(fact_key)
             facts.append(fact)
-            traced.append({"fact": fact, "refs": list(dict.fromkeys(quote["ref"] for quote in evidence)), "evidence": evidence})
+            traced_item: dict[str, Any] = {
+                "fact": fact,
+                "refs": list(dict.fromkeys(quote["ref"] for quote in evidence)),
+                "evidence": evidence,
+            }
+            if isinstance(item, dict):
+                raw_subject_ids = item.get("subject_ids")
+                if isinstance(raw_subject_ids, str):
+                    raw_subject_ids = [raw_subject_ids]
+                if isinstance(raw_subject_ids, list):
+                    valid_speaker_ids = {
+                        clean_text(row.get("subject_id"), 120)
+                        for row in rows
+                        if clean_text(row.get("subject_id"), 120)
+                        and clean_text(row.get("subject_id"), 120) != "self"
+                    }
+                    cleaned_subject_ids = list(
+                        dict.fromkeys(
+                            sid
+                            for sid in (clean_text(raw_sid, 120) for raw_sid in raw_subject_ids)
+                            if sid and sid in valid_speaker_ids
+                        )
+                    )[:4]
+                    if cleaned_subject_ids:
+                        traced_item["subject_ids"] = cleaned_subject_ids
+            traced.append(traced_item)
             if len(facts) >= 8:
                 break
         return traced[:8], list(dict.fromkeys(warnings)), list(dict.fromkeys(errors))

@@ -4489,11 +4489,21 @@ class MemoryStore(SummaryBatchStore):
                 if sensitivity not in {"low", "sensitive", "high"}:
                     sensitivity = "high"
                 usable_scope = clean_text(fact.get("usable_scope"), 80)
+                raw_llm_cross_scene = fact.get("llm_cross_scene_safe")
+                llm_cross_scene_safe: bool | None = None
+                if raw_llm_cross_scene is False:
+                    llm_cross_scene_safe = False
+                elif (
+                    raw_llm_cross_scene is True
+                    and clean_text(fact.get("producer_kind"), 40) == "summary_assertion"
+                ):
+                    llm_cross_scene_safe = True
                 if usable_scope == "self_low_global" and cross_scene_whitelisted_fact(
                     dimension=dimension,
                     claim_summary=fact.get("claim_summary"),
                     sensitivity=sensitivity,
                     source_scope=source_scope,
+                    llm_cross_scene_safe=llm_cross_scene_safe,
                 ):
                     usable_scope = "self_low_global"
                 else:
