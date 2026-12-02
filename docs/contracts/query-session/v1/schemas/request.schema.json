@@ -55,6 +55,20 @@
               "minimum": 1,
               "maximum": 10,
               "default": 5
+            },
+            "target_person": {
+              "type": "string",
+              "maxLength": 120,
+              "default": ""
+            },
+            "target_scope": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "private",
+                "group"
+              ],
+              "default": "auto"
             }
           },
           "required": [
