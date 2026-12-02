@@ -5229,6 +5229,16 @@ defineView("config", {
     const fields = renderFields(commonKeys);
     const advancedFields = renderFields(advancedKeys);
 
+    const brandIconEntry = moduleId === "appearance"
+      ? '<div class="mc-bi-appearance-card">' +
+          '<div class="mc-bi-appearance-copy">' +
+            "<strong>自定义左上角面板图标</strong>" +
+            "<span>上传并裁剪专属图标，同步替换「记忆面板」与「她记得的人」左上角徽章，也可直接点击左上角图标打开。</span>" +
+          "</div>" +
+          '<button class="btn is-sm" type="button" data-open-brand-icon>自定义图标</button>' +
+        "</div>"
+      : "";
+
     return (
       '<div class="config-layout">' +
       '<nav class="config-nav" aria-label="配置模块">' + nav + "</nav>" +
@@ -5236,6 +5246,7 @@ defineView("config", {
         card(
           moduleLabel(moduleId, moduleSchema),
           moduleSubtitle(moduleId, moduleSchema),
+          brandIconEntry +
           '<form id="configForm" class="config-form">' +
   (fields || (advancedFields ? "" : emptyState("该模块没有可配置项", ""))) +
   (advancedFields
@@ -5261,6 +5272,21 @@ defineView("config", {
     $$("[data-open-config-search]", node).forEach((button) => {
       button.addEventListener("click", () => openConfigSearch());
     });
+
+    $$("[data-open-brand-icon]", node).forEach((button) => {
+      button.addEventListener("click", () => {
+        if (window.MemoryBrandIcon && typeof window.MemoryBrandIcon.openStudio === "function") {
+          window.MemoryBrandIcon.openStudio();
+        }
+      });
+    });
+
+    if (state.pendingViewFocus && state.pendingViewFocus.target === "brand-icon") {
+      state.pendingViewFocus = null;
+      if (window.MemoryBrandIcon && typeof window.MemoryBrandIcon.openStudio === "function") {
+        window.MemoryBrandIcon.openStudio();
+      }
+    }
 
     $$(".cfg-choice-group", node).forEach((group) => {
       const key = group.dataset.choiceGroup;
@@ -6360,6 +6386,10 @@ async function activateConfigSearchHit(hit) {
       if (typeof location.assign === "function") location.assign(dest);
       else location.href = dest;
     }
+    return;
+  }
+  if (item.focusTarget === "brand-icon" && window.MemoryBrandIcon && typeof window.MemoryBrandIcon.openStudio === "function") {
+    window.MemoryBrandIcon.openStudio();
     return;
   }
   if (item.perfParamKey) {
