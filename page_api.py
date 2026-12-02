@@ -57,6 +57,7 @@ from .core.external_api import (
 from .core.identity import normalize_session_context_fields, parse_scope_from_session
 from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
+from .core.memory_revision import MemoryRevisionError
 from .core.microscope_remediation import (
     REMEDIATION_ACTIONS,
     build_blocked_item_payload,
@@ -73,6 +74,7 @@ from .core.acl_explain import (
 from .core.models import SessionContext, clean_text
 from .core.operations import persist_runtime_config
 from .core.person_weight import clamp_weight
+from .core.prompt_overrides import PROMPT_OVERRIDES_FILENAME, PromptOverrideStore
 from .core.store import MemoryStoreUnavailableError
 from .companion_page_bridge import (
     COMPANION_PLUGIN_ID,
@@ -88,6 +90,61 @@ PAGE_API_PREFIXES = (f"/{PLUGIN_NAME}/page",)
 # Windows 绝对路径（盘符或 UNC）：非 Windows 平台上必须显式拒绝，
 # 否则 Path() 会把它当成普通相对路径拼到当前目录下。
 _WINDOWS_ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+UI_DENSITY_VALUES = frozenset({"comfortable", "compact"})
+MAX_CUSTOM_CSS_CHARS = 16384
+MAX_BATCH_MEMORY_IDS = 100
+BATCH_LIFECYCLE_VALUES = frozenset(
+    {"active", "stable_memory", "recent", "fading", "archived", "expired", "current_window"}
+)
+
+_CSS_COMMENT_RE = re.compile(r"/\*[\s\S]*?(?:\*/|$)")
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[\t \r\n\f]?")
+_CSS_CHAR_ESCAPE_RE = re.compile(r"\\([^\n\r\f0-9a-fA-F])")
+_CSS_DANGEROUS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"@\s*import\b[^;\n]*;?", re.IGNORECASE),
+    re.compile(r"@\s*charset\b[^;\n]*;?", re.IGNORECASE),
+    re.compile(r"javascript\s*:", re.IGNORECASE),
+    re.compile(r"vbscript\s*:", re.IGNORECASE),
+    re.compile(r"data\s*:\s*(?:text/html|image/svg\+xml|application/xhtml\+xml)", re.IGNORECASE),
+    re.compile(r"expression\s*\(", re.IGNORECASE),
+    re.compile(r"behavior\s*:", re.IGNORECASE),
+    re.compile(r"-moz-binding\s*:", re.IGNORECASE),
+    re.compile(r"</\s*style", re.IGNORECASE),
+    re.compile(r"<\s*script", re.IGNORECASE),
+    re.compile(r"<\s*iframe", re.IGNORECASE),
+)
+
+
+def _decode_css_hex_escape(match: re.Match[str]) -> str:
+    try:
+        code = int(match.group(1), 16)
+    except ValueError:
+        return ""
+    if code <= 0x1F or 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
+        return ""
+    return chr(code)
+
+
+def sanitize_custom_css(raw: Any) -> str:
+    """Sanitize user-supplied appearance CSS via a true fixpoint loop."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")[:MAX_CUSTOM_CSS_CHARS]
+    # True fixpoint loop: strip comments, decode CSS backslash escapes, and strip dangerous vectors
+    # repeatedly until no further change occurs so nested/obfuscated payloads cannot survive.
+    while True:
+        previous = cleaned
+        cleaned = _CSS_COMMENT_RE.sub("", cleaned)
+        cleaned = _CSS_HEX_ESCAPE_RE.sub(_decode_css_hex_escape, cleaned)
+        cleaned = _CSS_CHAR_ESCAPE_RE.sub(r"\1", cleaned)
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", cleaned)
+        for pattern in _CSS_DANGEROUS_PATTERNS:
+            cleaned = pattern.sub("", cleaned)
+        if cleaned == previous:
+            break
+    return cleaned.strip()[:MAX_CUSTOM_CSS_CHARS]
 
 
 def _split_capture_keywords(raw: Any) -> list[str]:
@@ -310,6 +367,7 @@ UI_VIEW_ENDPOINTS = {
     "overview": ("/stats", "/buckets", "/logs", "/maintenance/backups"),
     "users": (
         "/memories",
+        "/memories/batch",
         "/memory",
         "/memory/update",
         "/memory/remediate",
@@ -323,6 +381,7 @@ UI_VIEW_ENDPOINTS = {
     ),
     "groups": (
         "/memories",
+        "/memories/batch",
         "/memory",
         "/memory/update",
         "/memory/resummarize",
@@ -367,6 +426,7 @@ UI_VIEW_ENDPOINTS = {
         "/maintenance/summary_orphans/resolve",
         "/maintenance/backups",
         "/maintenance/shadow-embedding",
+        "/maintenance/prompt-templates",
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
         "/maintenance/audit/apply",
@@ -504,6 +564,7 @@ UI_ENDPOINT_EXPOSURE = {
 UI_DANGEROUS_ENDPOINTS = frozenset(
     {
         "/memory/delete",
+        "/memories/batch",
         "/core-memory/delete",
         "/portrait/govern",
         "/maintenance/audit/apply",
@@ -526,6 +587,7 @@ UI_DANGEROUS_ENDPOINTS = frozenset(
 # 危险端点为什么危险——审计日志与 /ui/capabilities 都要给人话解释。
 UI_DANGEROUS_REASONS = {
     "/memory/delete": "删除单条记忆，不可撤销",
+    "/memories/batch": "批量归档、调整重要度或删除多条记忆，批量删除不可撤销",
     "/core-memory/delete": "删除核心记忆块，不可撤销",
     "/portrait/govern": "改写统一画像，影响她对这个人的长期判断",
     "/maintenance/audit/apply": "应用审计批次，会批量改写记忆",
@@ -657,6 +719,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/external/v1/core-memory",
         "/external/v1/remember",
         "/external/v1/memory/update",
+        "/maintenance/prompt-templates",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -774,6 +837,7 @@ class PluginPageApi:
             ("/person/erase", self.person_erase, ["POST"], "MemoryCompanion people panel erase one person"),
             ("/buckets", self.buckets, ["GET"], "MemoryCompanion Page buckets"),
             ("/memories", self.memories, ["GET"], "MemoryCompanion Page memories"),
+            ("/memories/batch", self.memories_batch, ["POST"], "MemoryCompanion Page batch memory actions"),
             ("/memory", self.memory_detail, ["GET"], "MemoryCompanion Page memory detail"),
             ("/memory/update", self.memory_update, ["POST"], "MemoryCompanion Page memory update"),
             ("/memory/remediate", self.memory_remediate, ["POST"], "MemoryCompanion Microscope memory remediation"),
@@ -879,6 +943,7 @@ class PluginPageApi:
             ("/external/v1/core-memory", self.external_v1_core_memory, ["POST"], "MemoryCompanion scoped external API core memory blocks"),
             ("/external/v1/remember", self.external_v1_remember, ["POST"], "MemoryCompanion scoped external API remember"),
             ("/external/v1/openapi.json", self.external_v1_openapi, ["GET"], "MemoryCompanion scoped external API OpenAPI 3.1 spec"),
+            ("/maintenance/prompt-templates", self.prompt_templates, ["POST"], "MemoryCompanion Page prompt template overrides"),
             ("/maintenance/release_summary_batches", self.release_summary_batches, ["POST"], "MemoryCompanion Page bulk release quarantined summary batches"),
             ("/import/livingmemory/preview", self.import_preview, ["GET"], "MemoryCompanion Page import preview"),
             ("/import/livingmemory/run", self.import_run, ["POST"], "MemoryCompanion Page import run"),
@@ -1253,10 +1318,14 @@ class PluginPageApi:
     @staticmethod
     def _audit_target(payload: dict[str, Any], fallback: str = "") -> str:
         for key in ("id", "memory_id", "user_id", "batch_id", "group_id",
-                    "entity_id", "session_id", "target_id", "path"):
+                    "entity_id", "session_id", "target_id", "template_id", "path"):
             value = clean_text(payload.get(key), 160)
             if value:
                 return value
+        ids = payload.get("ids")
+        if isinstance(ids, list) and ids:
+            action = clean_text(payload.get("action"), 40) or "batch"
+            return clean_text(f"{action}:{len(ids)}", 160)
         return clean_text(fallback, 160)
 
     def _page_data_dir(self) -> Path | None:
@@ -1463,6 +1532,9 @@ class PluginPageApi:
         saved = self._read_ui_preferences()
         dark_mode_saved = isinstance(saved.get("dark_mode"), bool)
         dark_mode = saved["dark_mode"] if dark_mode_saved else True
+        density_raw = str(saved.get("density") or "comfortable").strip().lower()
+        density = density_raw if density_raw in UI_DENSITY_VALUES else "comfortable"
+        custom_css = sanitize_custom_css(saved.get("custom_css", ""))
         return self._ok(
             {
                 "ui_style": ui_style,
@@ -1470,25 +1542,62 @@ class PluginPageApi:
                 "theme": theme_name,
                 "dark_mode": bool(dark_mode),
                 "dark_mode_saved": dark_mode_saved,
+                "density": density,
+                "custom_css": custom_css,
                 "available_palettes": list(THEME_NAME_TO_KEY.keys()),
             }
         )
 
     async def ui_preferences_save(self):
-        """落盘深色/浅色偏好。
+        """落盘深色/浅色、界面密度与自定义 CSS 偏好。
 
         单独一个 POST 路由而不是给 ``/ui-preferences`` 加方法：AstrBot 的
         ``register_web_api`` 只在「路由 + 方法列表完全相同」时替换旧条目，改了方法
         列表会在重载后留下旧 GET 条目，请求先命中旧 handler 直接 503。
         """
         payload = await self._json()
-        dark_mode = payload.get("dark_mode")
-        if not isinstance(dark_mode, bool):
-            return self._err("dark_mode must be a boolean", 400)
         prefs = self._read_ui_preferences()
-        prefs["dark_mode"] = dark_mode
+        updated = False
+        result: dict[str, Any] = {}
+
+        if "dark_mode" in payload:
+            dark_mode = payload.get("dark_mode")
+            if not isinstance(dark_mode, bool):
+                return self._err("dark_mode must be a boolean", 400)
+            prefs["dark_mode"] = dark_mode
+            result["dark_mode"] = dark_mode
+            updated = True
+
+        if "density" in payload:
+            density = str(payload.get("density") or "").strip().lower()
+            if density not in UI_DENSITY_VALUES:
+                return self._err("density must be 'comfortable' or 'compact'", 400)
+            prefs["density"] = density
+            result["density"] = density
+            updated = True
+
+        if "custom_css" in payload:
+            raw_css = payload.get("custom_css")
+            if not isinstance(raw_css, str):
+                return self._err("custom_css must be a string", 400)
+            sanitized = sanitize_custom_css(raw_css)
+            prefs["custom_css"] = sanitized
+            result["custom_css"] = sanitized
+            result["css_sanitized"] = sanitized != raw_css.strip()
+            updated = True
+
+        if not updated:
+            return self._err("dark_mode, density, or custom_css is required", 400)
+
         self._write_ui_preferences(prefs)
-        return self._ok({"dark_mode": dark_mode})
+        if "dark_mode" not in result and isinstance(prefs.get("dark_mode"), bool):
+            result["dark_mode"] = prefs["dark_mode"]
+        if "density" not in result:
+            saved_density = str(prefs.get("density") or "comfortable").strip().lower()
+            result["density"] = saved_density if saved_density in UI_DENSITY_VALUES else "comfortable"
+        if "custom_css" not in result:
+            result["custom_css"] = sanitize_custom_css(prefs.get("custom_css", ""))
+        return self._ok(result)
 
     def _ui_preferences_path(self) -> Path | None:
         data_dir = getattr(self.plugin.service, "data_dir", None)
@@ -2714,6 +2823,8 @@ class PluginPageApi:
             )
         except LookupError:
             return self._err("memory not found", 404)
+        except MemoryRevisionError as exc:
+            return self._err(clean_text(exc, 300), 409)
         except ValueError as exc:
             return self._err(clean_text(exc, 300), 400)
         except RuntimeError as exc:
@@ -2923,6 +3034,298 @@ class PluginPageApi:
             clean_text(payload.get("lifecycle"), 40),
         )
         return self._ok({"updated": ok})
+
+    def _prompt_override_store(self) -> PromptOverrideStore:
+        existing = getattr(self.plugin.service, "prompt_overrides", None)
+        if isinstance(existing, PromptOverrideStore):
+            return existing
+        return PromptOverrideStore(getattr(self.plugin.service, "data_dir", None))
+
+    async def prompt_templates(self):
+        """Bridge-safe admin+CSRF endpoint for listing, saving, and resetting prompt templates."""
+        payload = await self._json()
+        action = clean_text(payload.get("action") or "list", 24).lower()
+        store = self._prompt_override_store()
+        if action == "list":
+            templates = store.list_templates()
+            return self._ok(
+                {
+                    "templates": templates,
+                    "overridden_count": sum(1 for item in templates if item["overridden"]),
+                    "storage_file": PROMPT_OVERRIDES_FILENAME,
+                }
+            )
+        if action == "save":
+            template_id = clean_text(payload.get("template_id"), 64)
+            content = payload.get("content")
+            try:
+                result = store.save_override(template_id, content)
+            except ValueError as exc:
+                return self._err(str(exc), 400)
+            except OSError as exc:
+                return self._err(f"保存提示词模板失败：{clean_text(exc, 240)}", 500)
+            result["storage_file"] = PROMPT_OVERRIDES_FILENAME
+            return self._ok(result)
+        if action == "reset":
+            template_id = clean_text(payload.get("template_id"), 64)
+            reset_all = bool(payload.get("reset_all")) or template_id == "*"
+            try:
+                result = store.reset_override(
+                    None if reset_all else template_id,
+                    reset_all=reset_all,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
+            except OSError as exc:
+                return self._err(f"恢复默认提示词失败：{clean_text(exc, 240)}", 500)
+            result["storage_file"] = PROMPT_OVERRIDES_FILENAME
+            return self._ok(result)
+        return self._err("action must be 'list', 'save', or 'reset'", 400)
+
+    @staticmethod
+    def _format_memories_markdown(records: list[dict[str, Any]], exported_at: str) -> str:
+        lines = [
+            "# 选中记忆导出",
+            "",
+            f"- 导出时间：{exported_at}",
+            f"- 记忆条数：{len(records)}",
+            "",
+        ]
+        for idx, item in enumerate(records, start=1):
+            mid = clean_text(item.get("id"), 120) or f"#{idx}"
+            mtype = clean_text(item.get("memory_type"), 40) or "memory"
+            scope = clean_text(item.get("scope"), 32) or "-"
+            lifecycle = clean_text(item.get("lifecycle"), 32) or "-"
+            importance = item.get("importance")
+            imp_str = f"{float(importance):.2f}" if isinstance(importance, (int, float)) else "-"
+            when = clean_text(item.get("updated_at_local") or item.get("updated_at") or item.get("created_at"), 64) or "-"
+            subject = item.get("subject") if isinstance(item.get("subject"), dict) else {}
+            subject_name = clean_text(subject.get("name"), 80)
+            content = clean_text(item.get("content"), 4000) or "（空）"
+            lines.append(f"## {idx}. {mid}")
+            meta = [
+                f"类型：`{mtype}`",
+                f"范围：`{scope}`",
+                f"重要度：`{imp_str}`",
+                f"生命周期：`{lifecycle}`",
+                f"时间：{when}",
+            ]
+            if subject_name:
+                meta.append(f"主体：{subject_name}")
+            lines.append("- " + " · ".join(meta))
+            lines.append("")
+            lines.append(content)
+            facts = item.get("key_facts")
+            if isinstance(facts, list) and facts:
+                lines.append("")
+                lines.append("**关键事实**")
+                for fact in facts[:12]:
+                    text = clean_text(fact, 300)
+                    if text:
+                        lines.append(f"- {text}")
+            topics = item.get("topics")
+            if isinstance(topics, list) and topics:
+                clean_topics = [clean_text(t, 40) for t in topics[:10] if clean_text(t, 40)]
+                if clean_topics:
+                    lines.append("")
+                    lines.append("标签：" + " / ".join(f"`{t}`" for t in clean_topics))
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    async def memories_batch(self):
+        """Bridge-safe admin+CSRF endpoint for batch archive, importance/tier, export, and delete."""
+        payload = await self._json()
+        action = clean_text(payload.get("action"), 32).lower()
+        if action not in {"archive", "set_importance", "delete", "export"}:
+            return self._err("action must be 'archive', 'set_importance', 'delete', or 'export'", 400)
+
+        raw_ids = payload.get("ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return self._err("ids must be a non-empty list", 400)
+        ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in raw_ids:
+            mid = clean_text(raw_id, 120)
+            if mid and mid not in seen:
+                seen.add(mid)
+                ids.append(mid)
+        if not ids:
+            return self._err("ids must contain at least one valid memory id", 400)
+        if len(ids) > MAX_BATCH_MEMORY_IDS:
+            return self._err(f"单次批量操作最多支持 {MAX_BATCH_MEMORY_IDS} 条记忆。", 400)
+
+        store = self.plugin.service.store
+
+        if action == "archive":
+            updated_ids: list[str] = []
+            failed_ids: list[str] = []
+            for mid in ids:
+                try:
+                    ok = await store.update_memory_lifecycle(mid, "archived")
+                except (MemoryStoreUnavailableError, sqlite3.Error) as exc:
+                    return self._err(f"批量归档失败：{self._database_unavailable_message(exc)}", 503)
+                if ok:
+                    updated_ids.append(mid)
+                else:
+                    failed_ids.append(mid)
+            return self._ok(
+                {
+                    "action": "archive",
+                    "requested": len(ids),
+                    "succeeded": len(updated_ids),
+                    "failed": len(failed_ids),
+                    "updated_ids": updated_ids,
+                    "failed_ids": failed_ids,
+                }
+            )
+
+        if action == "set_importance":
+            importance: float | None = None
+            if "importance" in payload and payload.get("importance") not in (None, ""):
+                try:
+                    importance = float(payload.get("importance"))
+                except (TypeError, ValueError):
+                    return self._err("importance must be a number between 0 and 1", 400)
+                if not (0.0 <= importance <= 1.0):
+                    return self._err("importance must be between 0.0 and 1.0", 400)
+                importance = round(importance, 3)
+
+            lifecycle: str | None = None
+            if "lifecycle" in payload and clean_text(payload.get("lifecycle"), 40):
+                lc = clean_text(payload.get("lifecycle"), 40)
+                if lc not in BATCH_LIFECYCLE_VALUES:
+                    return self._err("invalid lifecycle value", 400)
+                lifecycle = lc
+
+            durability = self._optional_choice(payload, "durability", DURABILITY_LEVELS)
+            if durability is False:
+                return self._err("invalid durability value", 400)
+
+            if importance is None and lifecycle is None and durability is None:
+                return self._err("请至少提供 importance、lifecycle 或 durability 之一。", 400)
+
+            updated_ids = []
+            failed_ids = []
+            for mid in ids:
+                try:
+                    ok = await store.update_memory_payload(
+                        mid,
+                        importance=importance,
+                        lifecycle=lifecycle,
+                        durability=durability,
+                    )
+                except (MemoryStoreUnavailableError, sqlite3.Error) as exc:
+                    return self._err(f"批量调整失败：{self._database_unavailable_message(exc)}", 503)
+                if ok:
+                    updated_ids.append(mid)
+                else:
+                    failed_ids.append(mid)
+            return self._ok(
+                {
+                    "action": "set_importance",
+                    "requested": len(ids),
+                    "succeeded": len(updated_ids),
+                    "failed": len(failed_ids),
+                    "importance": importance,
+                    "lifecycle": lifecycle,
+                    "durability": durability,
+                    "updated_ids": updated_ids,
+                    "failed_ids": failed_ids,
+                }
+            )
+
+        if action == "delete":
+            if payload.get("confirm_delete") is not True:
+                return self._err("批量删除需要显式二次确认（confirm_delete=true）。", 400)
+            try:
+                confirm_count = int(payload.get("confirm_count") or 0)
+            except (TypeError, ValueError):
+                confirm_count = 0
+            if confirm_count != len(ids):
+                return self._err(f"二次确认数量不匹配：预期 {len(ids)} 条。", 400)
+
+            deleted_ids: list[str] = []
+            failed_ids = []
+            for mid in ids:
+                try:
+                    ok = await store.delete_memory(mid)
+                except MemoryStoreUnavailableError as exc:
+                    return self._err(
+                        f"批量删除中断：{self._database_unavailable_message(exc)}",
+                        503,
+                        extra={"deleted_ids": deleted_ids, "failed_ids": failed_ids},
+                    )
+                except sqlite3.Error as exc:
+                    return self._err(
+                        f"批量删除时 SQLite 写入异常（{clean_text(exc, 240)}）",
+                        503,
+                        extra={"deleted_ids": deleted_ids, "failed_ids": failed_ids},
+                    )
+                if ok:
+                    deleted_ids.append(mid)
+                else:
+                    failed_ids.append(mid)
+            return self._ok(
+                {
+                    "action": "delete",
+                    "requested": len(ids),
+                    "succeeded": len(deleted_ids),
+                    "failed": len(failed_ids),
+                    "deleted_ids": deleted_ids,
+                    "failed_ids": failed_ids,
+                }
+            )
+
+        # action == "export"
+        fmt = clean_text(payload.get("format") or "json", 20).lower()
+        if fmt in {"md", "markdown"}:
+            fmt = "markdown"
+        elif fmt != "json":
+            return self._err("format must be 'json' or 'markdown'", 400)
+
+        exported: list[dict[str, Any]] = []
+        missing_ids: list[str] = []
+        for mid in ids:
+            record = await store.get_memory(mid)
+            if record is None:
+                missing_ids.append(mid)
+                continue
+            item = serialize_memory(record)
+            item["metadata"] = record.metadata
+            exported.append(item)
+
+        now_local = datetime.now(local_tz())
+        exported_at = now_local.isoformat(timespec="seconds")
+        stamp = now_local.strftime("%Y%m%d-%H%M%S")
+        if fmt == "markdown":
+            content = self._format_memories_markdown(exported, exported_at)
+            filename = f"memories-selected-{stamp}.md"
+            mime = "text/markdown;charset=utf-8"
+        else:
+            bundle = {
+                "schema": "memory_companion.memories_export.v1",
+                "exported_at": exported_at,
+                "count": len(exported),
+                "memories": exported,
+            }
+            content = json.dumps(bundle, ensure_ascii=False, indent=2) + "\n"
+            filename = f"memories-selected-{stamp}.json"
+            mime = "application/json;charset=utf-8"
+        return self._ok(
+            {
+                "action": "export",
+                "format": fmt,
+                "requested": len(ids),
+                "count": len(exported),
+                "missing_ids": missing_ids,
+                "filename": filename,
+                "mime": mime,
+                "content": content,
+                "memories": exported,
+            }
+        )
 
     @staticmethod
     def _core_memory_payload(record: Any) -> dict[str, Any]:

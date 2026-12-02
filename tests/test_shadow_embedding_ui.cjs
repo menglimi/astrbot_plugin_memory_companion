@@ -240,8 +240,9 @@ test("shadow embedding CSS has zero hex colors, zero backdrop-filter, and respon
 });
 
 test("migrate view mounts shadow poll cleanup on view switch", () => {
-  assert.match(appJs, /let activeViewCleanup = null;/);
-  assert.match(appJs, /runActiveViewCleanup\(\);/);
+  assert.match(appJs, /function registerViewCleanup\(fn\)/);
+  assert.match(appJs, /registerViewCleanup\(cleanup\);/);
+  assert.match(appJs, /runActiveViewCleanups\(\);/);
   assert.match(appJs, /stopShadowPoll\(\);/);
   assert.match(appJs, /apiPost\("\/maintenance\/shadow-embedding"/);
 });

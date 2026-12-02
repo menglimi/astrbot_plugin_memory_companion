@@ -1943,6 +1943,38 @@ html, body {
   border-color: var(--accent);
 }
 
+/* 紧凑密度模式（与控制台的外观工坊实时联动，零硬编码色值） */
+:root[data-density="compact"] {
+  --radius: 12px;
+}
+:root[data-density="compact"] .top {
+  padding: 16px 20px 10px;
+  gap: 12px;
+}
+:root[data-density="compact"] main {
+  padding: 6px 20px 44px;
+}
+:root[data-density="compact"] .grid {
+  gap: 10px;
+}
+:root[data-density="compact"] .card {
+  padding: 12px 14px;
+  gap: 8px;
+}
+:root[data-density="compact"] .memories {
+  gap: 4px;
+}
+:root[data-density="compact"] .memories li {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+:root[data-density="compact"] .drawer {
+  padding: 18px 18px 28px;
+}
+:root[data-density="compact"] .detail-list li {
+  padding: 8px 10px;
+}
+
 @media (max-width: 720px) {
   .top { padding: 16px 14px 10px; gap: 12px; }
   main { padding: 6px 14px calc(48px + env(safe-area-inset-bottom)); }

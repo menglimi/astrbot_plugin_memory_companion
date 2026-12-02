@@ -62,6 +62,8 @@ function loadDrawerRuntime(overrides = {}) {
     memoryTone: () => "private",
     memoryTitle: (m) => (m && m.content) || "记忆",
     $: (sel) => elements.get(sel) || null,
+    $$: () => [],
+    microState: {},
     apiGet: async () => ({}),
     apiPost: async (url, payload) => {
       postCalls.push({ url, payload });

@@ -26,11 +26,13 @@ if "quart" not in sys.modules:
     sys.modules["quart"] = _quart_stub
 
 page_api = importlib.import_module("astrbot_plugin_memory_companion.page_api")
+from astrbot_plugin_memory_companion.core.memory_revision import MemoryRevisionError, memory_ref
 from astrbot_plugin_memory_companion.core.models import (
     json_dumps,
     json_loads,
     utc_now,
 )
+from astrbot_plugin_memory_companion.core.source_evidence import message_source_version
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
 from astrbot_plugin_memory_companion.core.summarizer import SummaryFormatError
 
@@ -196,6 +198,20 @@ class OneClickResummarizeStoreAndServiceTests(unittest.IsolatedAsyncioTestCase):
                 r1 = await service.store.resolve_memory_source_timeline_rows("mem_by_ids")
                 self.assertTrue(r1["resummarize_eligible"])
                 self.assertEqual(3, r1["source_event_count"])
+                discarded_id = r1["rows"][0]["id"]
+                with service.store._lock, service.store._transaction_sync():
+                    service.store._conn.execute(
+                        "UPDATE timeline SET checkpoint_discarded_at=? WHERE id=?",
+                        (utc_now(), discarded_id),
+                    )
+                with self.assertRaises(MemoryRevisionError):
+                    await service.store.apply_memory_resummarize(
+                        "mem_by_ids", content="updated", evidence="", metadata_updates={},
+                        expected_memory_version=memory_ref(r1["memory"])["version"],
+                        expected_source_versions={row["id"]: message_source_version(row) for row in r1["rows"]},
+                    )
+                resolved = await service.store.resolve_memory_source_timeline_rows("mem_by_ids")
+                self.assertNotIn(discarded_id, resolved["source_event_ids"])
 
                 r2 = await service.store.resolve_memory_source_timeline_rows("mem_by_batch")
                 self.assertTrue(r2["resummarize_eligible"])

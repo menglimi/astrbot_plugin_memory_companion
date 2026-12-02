@@ -14259,6 +14259,8 @@ class MemoryStore(SummaryBatchStore):
             def _collect(fetched: list[Any]) -> None:
                 for row in fetched:
                     row_dict = dict(row)
+                    if row_dict.get("checkpoint_discarded_at"):
+                        continue
                     rid = clean_text(row_dict.get("id"), 160)
                     if not rid or rid in by_id:
                         continue
@@ -14368,6 +14370,8 @@ class MemoryStore(SummaryBatchStore):
         provider_id: str = "",
         provider_source: str = "",
         source_event_ids: list[str] | None = None,
+        expected_memory_version: str = "",
+        expected_source_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Atomically update a memory with a re-summarized body while saving a byte-exact rollback snapshot."""
         return await self._run_recoverable_database_operation(
@@ -14380,6 +14384,8 @@ class MemoryStore(SummaryBatchStore):
             provider_id,
             provider_source,
             source_event_ids or [],
+            expected_memory_version,
+            expected_source_versions or {},
         )
 
     def _apply_memory_resummarize_sync(
@@ -14392,7 +14398,11 @@ class MemoryStore(SummaryBatchStore):
         provider_id: str,
         provider_source: str,
         source_event_ids: list[str],
+        expected_memory_version: str,
+        expected_source_versions: dict[str, str],
     ) -> dict[str, Any]:
+        from .source_evidence import message_source_version
+
         mid = clean_text(memory_id, 120)
         next_content = clean_text(redact_sensitive_text(content), 4000)
         if not next_content:
@@ -14406,6 +14416,22 @@ class MemoryStore(SummaryBatchStore):
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
                 if not row:
                     raise LookupError("memory not found")
+                record = MemoryRecord.from_row(row)
+                if expected_memory_version and memory_ref(record)["version"] != expected_memory_version:
+                    raise MemoryRevisionError("记忆在总结期间已更新，请刷新后重试")
+                if expected_source_versions:
+                    placeholders = ",".join("?" for _ in expected_source_versions)
+                    sources = self._conn.execute(
+                        f"SELECT * FROM timeline WHERE id IN ({placeholders})",
+                        tuple(expected_source_versions),
+                    ).fetchall()
+                    actual_versions = {
+                        source["id"]: message_source_version(dict(source))
+                        for source in sources
+                        if not source["checkpoint_discarded_at"] and source["session_id"] == record.session_id
+                    }
+                    if actual_versions != expected_source_versions:
+                        raise MemoryRevisionError("关联原文在总结期间已变化，请刷新后重试")
                 meta = json_loads(row["metadata"], {})
                 if not isinstance(meta, dict):
                     meta = {}
