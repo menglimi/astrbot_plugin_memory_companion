@@ -11426,11 +11426,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     def ensure_request_prefix_contracts_on_fallback(self, event: Any, req: Any) -> None:
         """Keep static tool contracts and reuse only an identity-matched hot person card."""
-        self._apply_core_memory_prefix_text(req, "")
         if bool(getattr(event, "private_companion_req036_denied", False)):
             return
         if self._private_companion_internal_generation_event(event):
             return
+        self._apply_core_memory_prefix_text(req, "")
         resolved = getattr(req, "_memory_companion_fallback_context", None)
         if resolved is not None and resolved[0] == id(event):
             ctx = resolved[1]
