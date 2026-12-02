@@ -171,13 +171,51 @@ class MemoryClassifier:
         source_plugin: str = "external",
         occurred_at: str = "",
     ) -> MemoryRecord:
+        meta = dict(metadata) if isinstance(metadata, dict) else {}
+        if isinstance(subject, EntityRef):
+            resolved_subject = subject
+        elif isinstance(subject, dict):
+            resolved_subject = EntityRef(
+                kind=clean_text(subject.get("kind"), 40) or "bot",
+                id=clean_text(subject.get("id"), 120) or "self",
+                name=clean_text(subject.get("name"), 120),
+                role=clean_text(subject.get("role"), 60) or "self",
+            )
+        else:
+            resolved_subject = EntityRef.bot_self()
+        if isinstance(object, EntityRef):
+            resolved_object = object
+        elif isinstance(object, dict):
+            resolved_object = EntityRef(
+                kind=clean_text(object.get("kind"), 40) or "session",
+                id=clean_text(object.get("id"), 120) or session_id,
+                name=clean_text(object.get("name"), 120),
+                role=clean_text(object.get("role"), 60) or "target_session",
+            )
+        else:
+            resolved_object = EntityRef(kind="session", id=session_id, role="target_session")
+        platform_clean = clean_text(platform, 80)
+        platform_norm = platform_clean.casefold()
+        bot_placeholders = {"", "self", "bot", "bot_self", "unknown", "none", "null"}
+        owner_bot_id = ""
+        for candidate in (
+            resolved_subject.id if resolved_subject.kind == "bot" else "",
+            meta.get("owner_bot_id"),
+            meta.get("bot_id"),
+        ):
+            cleaned = clean_text(candidate, 120)
+            if cleaned and cleaned.casefold() not in bot_placeholders and cleaned.casefold() != platform_norm:
+                owner_bot_id = cleaned
+                break
+        if owner_bot_id and not clean_text(meta.get("owner_bot_id"), 120):
+            meta["owner_bot_id"] = owner_bot_id
         return MemoryRecord(
             memory_type=memory_type,
-            subject=subject or EntityRef.bot_self(),
-            object=object or EntityRef(kind="session", id=session_id, role="target_session"),
+            subject=resolved_subject,
+            object=resolved_object,
             scope=scope,
             session_id=session_id,
-            platform=platform,
+            platform=platform_clean,
             message_id=message_id,
             group_id=group_id,
             visibility=visibility,
@@ -188,9 +226,10 @@ class MemoryClassifier:
             evidence=clean_text(content, 4000),
             confidence=confidence,
             importance=importance,
+            owner_bot_id=owner_bot_id,
             review_status=review_status,
             tags=tags or ["external"],
-            metadata=metadata or {},
+            metadata=meta,
             occurred_at=clean_text(occurred_at, 80),
             source_plugin=source_plugin,
         )

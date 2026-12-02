@@ -206,8 +206,18 @@ def sanitize_display_name(value: Any, limit: int = 80) -> str:
     return clean_text(text.rstrip(" :：-—·"), limit)
 
 
+_SYNTHETIC_SESSION_PLATFORMS = frozenset(
+    {"private_companion", "private_companion_v2", "together_companion", "bot_personal"}
+)
+
+
 def parse_scope_from_session(session_id: str) -> tuple[str, str]:
     normalized = session_id.lower()
+    if normalized.startswith("private_companion_v2:proactive:"):
+        target = session_id.split(":", 2)[2].strip()
+        if target and target.casefold() not in {"role", "unknown", "self"}:
+            return "private", target
+        return "unknown", ""
     if ":groupmessage:" in normalized:
         return "group", _tail_after_token(session_id, normalized, ":groupmessage:")
     if ":group:" in normalized:
@@ -247,7 +257,9 @@ def normalize_session_context_fields(
     if scope == "unknown" and parsed_scope != "unknown":
         scope = parsed_scope
     if not platform and session_id and ":" in session_id:
-        platform = clean_text(session_id.split(":", 1)[0], 80)
+        candidate_platform = clean_text(session_id.split(":", 1)[0], 80)
+        if candidate_platform.casefold() not in _SYNTHETIC_SESSION_PLATFORMS:
+            platform = candidate_platform
     if scope == "private" and not user_id and parsed_target:
         user_id = clean_text(parsed_target, 120)
     # 补丁：页面/工具侧也会走这个函数，user_id 不归一的话跨平台看不到对方的记忆

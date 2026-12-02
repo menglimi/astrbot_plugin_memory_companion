@@ -4317,7 +4317,17 @@ defineView("migrate", {
         ],
       },
       {
-        title: "9. 危险清理",
+        id: "proactiveIdentityRepairCard",
+        title: "9. 主动消息身份与 unknown 记忆无损修复",
+        desc: "无损修复历史主动消息合成会话的身份归属，并将未在原文出现的 unknown 称呼替换为真实昵称；保留完整逐行快照，支持预览与一键回滚，不删除正常总结。",
+        actions: [
+          ["proactiveRepairPreviewBtn", "预览受影响记录"],
+          ["proactiveRepairApplyBtn", "一键无损修复"],
+          ["proactiveRepairRevertBtn", "一键回滚"],
+        ],
+      },
+      {
+        title: "10. 危险清理",
         desc: "清空会先备份数据库，再删除记忆、权限规则、时间线、关系、身份与注入日志。",
         danger: true,
         actions: [["clearAllBtn", "清空全部记忆"]],
@@ -4334,7 +4344,7 @@ defineView("migrate", {
             "</div>"
           : "";
         return (
-          '<div class="tool-block"><b>' + esc(tool.title) + "</b><p>" + esc(tool.desc) + "</p>" +
+          '<div class="tool-block"' + (tool.id ? ' id="' + esc(tool.id) + '"' : "") + '><b>' + esc(tool.title) + "</b><p>" + esc(tool.desc) + "</p>" +
           (tool.pathHint || "") + input + audits +
           '<div class="tool-actions">' +
           (tool.actions || [])
@@ -4566,6 +4576,59 @@ defineView("migrate", {
     bind("#auditStatusBtn", () => apiGet("/maintenance/audit/status?batch_id=" + encodeURIComponent($("#auditBatch", node).value.trim())), "读取审计状态");
     bind("#auditApplyBtn", () => apiPost("/maintenance/audit/apply", { batch_id: $("#auditBatch", node).value.trim(), confirm: "应用" }), "应用审计");
     bind("#auditRollbackBtn", () => apiPost("/maintenance/audit/rollback", { batch_id: $("#auditBatch", node).value.trim(), confirm: "回滚" }), "回滚审计");
+    const runProactiveIdentityRepair = async (action) => {
+      if (action === "revert") {
+        const confirmed = await showInlineConfirmation(
+          "确认回滚主动消息身份修复",
+          "将把此前无损修复过的记忆、知识节点与时间线记录逐字节恢复到修复前状态，并标记为已手动回滚（下次启动不会再次自动修复）。确定继续？",
+          "确认回滚"
+        );
+        if (!confirmed) return;
+      }
+      const label =
+        action === "preview"
+          ? "预览主动消息身份修复"
+          : action === "revert"
+            ? "回滚主动消息身份修复"
+            : "执行主动消息身份无损修复";
+      await withBusy(label + "…", async () => {
+        try {
+          const res = await apiPost("/maintenance/repair-proactive-identity", { action });
+          migrateOutput = res;
+          if (action === "preview") {
+            const affected = Number((res && res.affected_total) || 0);
+            toast("预览完成：发现 " + affected + " 条可修复记录", "ok");
+          } else if (action === "revert") {
+            const reverted = Number((res && res.reverted_total) || 0);
+            toast("回滚完成：已恢复 " + reverted + " 条记录", "ok");
+            invalidatePool();
+          } else {
+            const repaired = Number((res && res.repaired_total) || 0);
+            toast("无损修复完成：已处理 " + repaired + " 条记录", "ok");
+            invalidatePool();
+          }
+        } catch (error) {
+          migrateOutput = { error: error.message };
+          toast(label + "失败：" + error.message, "error");
+        }
+        syncMigrateOutputSlot();
+        if (action !== "preview") {
+          await refreshDbHealthInPlace({ showToast: false });
+        }
+      });
+    };
+    const proactivePreviewBtn = $("#proactiveRepairPreviewBtn", node);
+    if (proactivePreviewBtn) {
+      proactivePreviewBtn.addEventListener("click", () => runProactiveIdentityRepair("preview"));
+    }
+    const proactiveApplyBtn = $("#proactiveRepairApplyBtn", node);
+    if (proactiveApplyBtn) {
+      proactiveApplyBtn.addEventListener("click", () => runProactiveIdentityRepair("apply"));
+    }
+    const proactiveRevertBtn = $("#proactiveRepairRevertBtn", node);
+    if (proactiveRevertBtn) {
+      proactiveRevertBtn.addEventListener("click", () => runProactiveIdentityRepair("revert"));
+    }
     bind("#clearAllBtn", async () => {
       const confirmed = await showInlineConfirmation("清空全部记忆", "将清空全部记忆数据（会先备份数据库）。确定继续？", "清空");
       if (!confirmed) throw new Error("已取消");

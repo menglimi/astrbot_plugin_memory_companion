@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from .astrbot_compat import logger
+from .identity import session_target_id
 from .models import SessionContext
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
@@ -29,12 +30,92 @@ PROVIDER_ID = "memory_companion"
 DISPLAY_NAME = "我会牢牢记住你"
 SUMMARY_CATEGORIES = ("profile", "preference", "relationship", "private_conversation", "other")
 _QUERY_SEARCH_TIMEOUT_SECONDS = 3.0
+_PLACEHOLDER_IDS = frozenset({"", "self", "bot", "bot_self", "unknown", "role", "none", "null"})
+_SYNTHETIC_PROACTIVE_PREFIX = "private_companion_v2:proactive:"
 
 
 def _clean(value: Any, limit: int = 200) -> str:
     if not isinstance(value, str):
         return ""
     return value.strip()[:limit]
+
+
+def _clean_real_name(value: Any, limit: int = 120) -> str:
+    text = _clean(value, limit)
+    if text.casefold() in {"unknown", "none", "null", "n/a"}:
+        return ""
+    return text
+
+
+def _clean_bot_id(value: Any, platform: str = "") -> str:
+    text = _clean(value, 120)
+    if not text or text.casefold() in _PLACEHOLDER_IDS:
+        return ""
+    if platform and text.casefold() == platform.casefold():
+        return ""
+    return text
+
+
+def _clean_entity_mapping(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    kind = _clean(value.get("kind"), 40)
+    entity_id = _clean(value.get("id"), 120)
+    name = _clean_real_name(value.get("name"), 120)
+    role = _clean(value.get("role"), 80)
+    if not kind and not entity_id:
+        return None
+    return {"kind": kind, "id": entity_id, "name": name, "role": role}
+
+
+def _extract_write_context_fields(payload: Mapping[str, Any]) -> dict[str, str]:
+    context = _request_context(payload)
+    scope_doc = context.get("scope")
+    scope_doc = scope_doc if isinstance(scope_doc, Mapping) else {}
+    user_doc = context.get("user")
+    user_doc = user_doc if isinstance(user_doc, Mapping) else {}
+    role_doc = context.get("role")
+    role_doc = role_doc if isinstance(role_doc, Mapping) else {}
+    platform = _clean(scope_doc.get("platform"), 80)
+    scope_kind = _clean(scope_doc.get("kind") or scope_doc.get("scope"), 40).lower()
+    native_scope = _clean(
+        scope_doc.get("native_scope_id")
+        or scope_doc.get("target_id")
+        or scope_doc.get("scope_id"),
+        120,
+    )
+    if scope_kind == "group":
+        group_id = native_scope
+        user_id = _clean(user_doc.get("id"), 120)
+    else:
+        group_id = ""
+        user_id = native_scope or _clean(user_doc.get("id"), 120)
+    user_name = _clean_real_name(
+        user_doc.get("name") or user_doc.get("display_name") or scope_doc.get("user_name"),
+        120,
+    )
+    account_id = _clean_bot_id(scope_doc.get("account_id"), platform)
+    bot_id = _clean_bot_id(scope_doc.get("bot_id"), platform)
+    persona_id = _clean(
+        scope_doc.get("persona_id") or role_doc.get("persona_id") or context.get("persona_id"),
+        96,
+    )
+    bot_name = _clean_real_name(
+        scope_doc.get("bot_name") or role_doc.get("name") or context.get("bot_name"),
+        120,
+    )
+    return {
+        "platform": platform,
+        "scope_kind": scope_kind,
+        "session_id": _clean(scope_doc.get("session_id"), 200),
+        "group_id": group_id,
+        "user_id": user_id,
+        "user_name": user_name,
+        "owner_bot_id": account_id or bot_id,
+        "bot_id": bot_id or account_id,
+        "persona_id": persona_id,
+        "bot_name": bot_name,
+    }
 
 
 def _int(value: Any, default: int, low: int, high: int) -> int:
@@ -470,12 +551,27 @@ class CompanionMemoryLinkage:
         metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
 
         ctx_user_id, ctx_platform, ctx_bot_id = _request_identity(payload)
-        if not platform and ctx_platform:
-            platform = ctx_platform
-        if not session_id:
-            ctx_scope = _request_context(payload).get("scope")
-            if isinstance(ctx_scope, Mapping):
-                session_id = _clean(ctx_scope.get("session_id"), 200)
+        ctx_fields = _extract_write_context_fields(payload)
+        if not platform and (ctx_platform or ctx_fields["platform"]):
+            platform = ctx_platform or ctx_fields["platform"]
+        if not session_id and ctx_fields["session_id"]:
+            session_id = ctx_fields["session_id"]
+
+        resolved_owner_bot_id = (
+            _clean_bot_id(payload.get("owner_bot_id"), platform)
+            or _clean_bot_id(metadata.get("owner_bot_id"), platform)
+            or _clean_bot_id(metadata.get("bot_id"), platform)
+            or ctx_fields["owner_bot_id"]
+            or _clean_bot_id(ctx_bot_id, platform)
+        )
+        resolved_persona_id = _clean(
+            payload.get("persona_id") or metadata.get("persona_id") or ctx_fields["persona_id"],
+            96,
+        )
+        resolved_bot_name = _clean_real_name(
+            payload.get("bot_name") or metadata.get("bot_name") or ctx_fields["bot_name"],
+            120,
+        )
 
         kwargs: dict[str, Any] = {
             "memory_id": memory_id,
@@ -500,11 +596,154 @@ class CompanionMemoryLinkage:
                 writer = getattr(bridge, "record_persona_life", None)
                 if not callable(writer):
                     return ""
+                if resolved_owner_bot_id:
+                    metadata.setdefault("owner_bot_id", resolved_owner_bot_id)
+                    metadata.setdefault("bot_id", resolved_owner_bot_id)
+                if resolved_persona_id:
+                    metadata.setdefault("persona_id", resolved_persona_id)
+                explicit_subject = _clean_entity_mapping(payload.get("subject"))
+                if explicit_subject:
+                    kwargs["subject"] = explicit_subject
+                elif resolved_owner_bot_id:
+                    kwargs["subject"] = {
+                        "kind": "bot",
+                        "id": resolved_owner_bot_id,
+                        "name": resolved_bot_name,
+                        "role": "companion",
+                    }
                 result = await writer(content=content, **kwargs)
             elif kind == "proactive_message":
                 writer = getattr(bridge, "record_proactive_message", None)
                 if not callable(writer):
                     return ""
+                raw_session_id = session_id
+                synthetic_tail = ""
+                if raw_session_id.casefold().startswith(_SYNTHETIC_PROACTIVE_PREFIX):
+                    tail = raw_session_id.split(":", 2)[2].strip()
+                    if tail.casefold() not in _PLACEHOLDER_IDS:
+                        synthetic_tail = tail
+                explicit_object = _clean_entity_mapping(payload.get("object"))
+                explicit_subject = _clean_entity_mapping(payload.get("subject"))
+                if scope == "unknown" and ctx_fields["scope_kind"] in {"private", "group"}:
+                    scope = ctx_fields["scope_kind"]
+                if synthetic_tail and scope == "unknown":
+                    scope = "private"
+                is_group_scope = (
+                    scope == "group"
+                    or ctx_fields["scope_kind"] == "group"
+                    or (explicit_object is not None and explicit_object["kind"] == "group")
+                )
+                group_id = ""
+                if is_group_scope:
+                    scope = "group"
+                    group_id = (
+                        _clean(payload.get("group_id"), 120)
+                        or _clean(metadata.get("group_id"), 120)
+                        or (
+                            explicit_object["id"]
+                            if explicit_object and explicit_object["kind"] == "group"
+                            else ""
+                        )
+                        or ctx_fields["group_id"]
+                        or session_target_id(raw_session_id, "group")
+                    )
+                    if group_id.casefold() in _PLACEHOLDER_IDS:
+                        group_id = ""
+                    user_id = (
+                        _clean(payload.get("user_id"), 120)
+                        or _clean(metadata.get("user_id"), 120)
+                        or (
+                            explicit_object["id"]
+                            if explicit_object and explicit_object["kind"] == "user"
+                            else ""
+                        )
+                        or ctx_fields["user_id"]
+                    )
+                    if user_id.casefold() in _PLACEHOLDER_IDS or (group_id and user_id == group_id):
+                        user_id = ""
+                else:
+                    user_id = (
+                        _clean(payload.get("user_id"), 120)
+                        or _clean(metadata.get("user_id"), 120)
+                        or (
+                            explicit_object["id"]
+                            if explicit_object and explicit_object["kind"] == "user"
+                            else ""
+                        )
+                        or ctx_user_id
+                        or ctx_fields["user_id"]
+                        or synthetic_tail
+                        or session_target_id(raw_session_id, "private")
+                    )
+                    if user_id.casefold() in _PLACEHOLDER_IDS:
+                        user_id = ""
+                user_name = (
+                    _clean_real_name(payload.get("user_name"), 120)
+                    or _clean_real_name(metadata.get("user_name"), 120)
+                    or (
+                        explicit_object["name"]
+                        if explicit_object and explicit_object["kind"] == "user"
+                        else ""
+                    )
+                    or ctx_fields["user_name"]
+                )
+                if raw_session_id.casefold().startswith(_SYNTHETIC_PROACTIVE_PREFIX) and user_id and not is_group_scope:
+                    scope = "private"
+                    metadata.setdefault("synthetic_session_id", raw_session_id)
+                    if platform:
+                        session_id = f"{platform}:FriendMessage:{user_id}"
+                kwargs["scope"] = scope
+                kwargs["session_id"] = session_id
+                if group_id:
+                    kwargs["group_id"] = group_id
+                    metadata["group_id"] = group_id
+                if resolved_owner_bot_id:
+                    metadata["owner_bot_id"] = resolved_owner_bot_id
+                    metadata.setdefault("bot_id", resolved_owner_bot_id)
+                if resolved_persona_id:
+                    metadata["persona_id"] = resolved_persona_id
+                if user_id:
+                    metadata["user_id"] = user_id
+                elif is_group_scope and group_id and _clean(metadata.get("user_id"), 120) == group_id:
+                    metadata.pop("user_id", None)
+                if user_name:
+                    metadata["user_name"] = user_name
+                if resolved_bot_name:
+                    metadata.setdefault("bot_name", resolved_bot_name)
+                explicit_visibility = _clean(payload.get("visibility"), 40).lower()
+                if explicit_visibility in {"private_pair", "bot_self", "group_public", "shareable"}:
+                    kwargs["visibility"] = explicit_visibility
+                elif scope == "private" and user_id:
+                    kwargs["visibility"] = "private_pair"
+                if explicit_subject:
+                    if not _clean_bot_id(explicit_subject.get("id"), platform) and resolved_owner_bot_id:
+                        explicit_subject["id"] = resolved_owner_bot_id
+                    kwargs["subject"] = explicit_subject
+                elif resolved_owner_bot_id or resolved_bot_name:
+                    kwargs["subject"] = {
+                        "kind": "bot",
+                        "id": resolved_owner_bot_id or "self",
+                        "name": resolved_bot_name,
+                        "role": "companion",
+                    }
+                if explicit_object:
+                    if explicit_object["kind"] == "user" and not explicit_object["name"] and user_name:
+                        explicit_object["name"] = user_name
+                    kwargs["object"] = explicit_object
+                elif scope == "group" and group_id:
+                    kwargs["object"] = {
+                        "kind": "group",
+                        "id": group_id,
+                        "name": "",
+                        "role": "proactive_target",
+                    }
+                elif scope == "private" and user_id:
+                    kwargs["object"] = {
+                        "kind": "user",
+                        "id": user_id,
+                        "name": user_name,
+                        "role": "proactive_target",
+                    }
                 result = await writer(content=content, **kwargs)
             elif kind == "shared_experience":
                 writer = getattr(bridge, "record_event", None)

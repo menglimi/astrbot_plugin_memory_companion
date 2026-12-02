@@ -1167,14 +1167,113 @@ class MemoryCompanionBridge:
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "persona_life")
         kwargs.setdefault("sayability", "indirect")
+        raw_meta = kwargs.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        for extra_key in ("owner_bot_id", "bot_id", "persona_id", "bot_name"):
+            if extra_key in kwargs:
+                extra_val = clean_text(kwargs.pop(extra_key), 120)
+                if extra_val:
+                    meta.setdefault(extra_key, extra_val)
+        if meta:
+            kwargs["metadata"] = meta
         return await self.record_event(content=content, **kwargs)
 
     async def record_proactive_message(self, *, content: str, **kwargs: Any) -> str:
         kwargs.setdefault("memory_type", "proactive_message")
-        kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "bot_action")
         kwargs.setdefault("tags", ["proactive", "bot_action"])
         kwargs.setdefault("importance", 0.55)
+        raw_meta = kwargs.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        for extra_key in ("user_id", "user_name", "owner_bot_id", "bot_id", "persona_id", "bot_name"):
+            if extra_key in kwargs:
+                extra_val = clean_text(kwargs.pop(extra_key), 120)
+                if extra_val:
+                    meta.setdefault(extra_key, extra_val)
+        session_id = clean_text(kwargs.get("session_id"), 200)
+        platform = clean_text(kwargs.get("platform"), 80)
+        scope = clean_text(kwargs.get("scope"), 40) or "unknown"
+        placeholders = {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+        user_id = clean_text(meta.get("user_id"), 120)
+        if user_id.casefold() in placeholders:
+            user_id = ""
+        if session_id.casefold().startswith("private_companion_v2:proactive:"):
+            tail = session_id.split(":", 2)[2].strip()
+            if tail.casefold() not in placeholders:
+                user_id = user_id or tail
+                scope = "private"
+                meta.setdefault("synthetic_session_id", session_id)
+                if platform:
+                    session_id = f"{platform}:FriendMessage:{user_id}"
+                    kwargs["session_id"] = session_id
+                kwargs["scope"] = scope
+        if not user_id and scope == "private" and session_id:
+            from .identity import session_target_id
+            parsed = session_target_id(session_id, "private")
+            if parsed and parsed.casefold() not in placeholders:
+                user_id = parsed
+        group_id = clean_text(kwargs.get("group_id") or meta.get("group_id"), 120)
+        if group_id.casefold() in placeholders:
+            group_id = ""
+        if scope == "group" and not group_id:
+            raw_obj = kwargs.get("object")
+            if isinstance(raw_obj, dict) and clean_text(raw_obj.get("kind"), 40) == "group":
+                cand_gid = clean_text(raw_obj.get("id"), 120)
+                if cand_gid and cand_gid.casefold() not in placeholders:
+                    group_id = cand_gid
+            elif isinstance(raw_obj, EntityRef) and raw_obj.kind == "group":
+                cand_gid = clean_text(raw_obj.id, 120)
+                if cand_gid and cand_gid.casefold() not in placeholders:
+                    group_id = cand_gid
+            if not group_id and session_id:
+                from .identity import session_target_id
+                parsed_gid = session_target_id(session_id, "group")
+                if parsed_gid and parsed_gid.casefold() not in placeholders:
+                    group_id = parsed_gid
+        if scope == "group" and group_id:
+            kwargs["group_id"] = group_id
+            meta.setdefault("group_id", group_id)
+            if clean_text(meta.get("user_id"), 120) == group_id:
+                meta.pop("user_id", None)
+                if user_id == group_id:
+                    user_id = ""
+        user_name = clean_text(meta.get("user_name"), 120)
+        if user_name.casefold() in {"unknown", "none", "null", "n/a"}:
+            user_name = ""
+            meta.pop("user_name", None)
+        owner_bot_id = clean_text(meta.get("owner_bot_id") or meta.get("bot_id"), 120)
+        if owner_bot_id.casefold() in placeholders or (platform and owner_bot_id.casefold() == platform.casefold()):
+            owner_bot_id = ""
+        if owner_bot_id and not kwargs.get("subject"):
+            kwargs["subject"] = {
+                "kind": "bot",
+                "id": owner_bot_id,
+                "name": clean_text(meta.get("bot_name"), 120),
+                "role": "companion",
+            }
+        if scope == "group" and group_id:
+            if not kwargs.get("object"):
+                kwargs["object"] = {
+                    "kind": "group",
+                    "id": group_id,
+                    "name": "",
+                    "role": "proactive_target",
+                }
+            kwargs.setdefault("visibility", "bot_self")
+        elif scope == "private" and user_id:
+            meta.setdefault("user_id", user_id)
+            if not kwargs.get("object"):
+                kwargs["object"] = {
+                    "kind": "user",
+                    "id": user_id,
+                    "name": user_name,
+                    "role": "proactive_target",
+                }
+            kwargs.setdefault("visibility", "private_pair")
+        else:
+            kwargs.setdefault("visibility", "bot_self")
+        if meta:
+            kwargs["metadata"] = meta
         return await self.record_event(content=content, **kwargs)
 
     async def record_visible_turn(self, *, role: str, content: str, **kwargs: Any) -> str:
