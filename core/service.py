@@ -42,6 +42,10 @@ from .assertions import (
     normalize_assertion,
 )
 from .audit import MemoryAuditManager
+from .backup_manager import (
+    clamp_backup_max_total_mb,
+    clamp_backup_retention_days,
+)
 from .absorb import (
     RELATION_SOURCE_USER,
     merge_relation_profile,
@@ -724,11 +728,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         plugin_root: Path,
         data_dir: Path,
         defer_database_initialization: bool = False,
+        plugin_version: str = "",
     ):
         self.context = context
         self.config = ConfigView(config)
         self.plugin_root = Path(plugin_root)
         self.data_dir = Path(data_dir)
+        self.plugin_version = clean_text(plugin_version, 64)
         # The host owns the wall-clock timezone; bind it before any time-based
         # work so summaries and queries use the same zone as AstrBot itself.
         bind_timezone_provider(self._host_timezone_name)
@@ -746,6 +752,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.store = MemoryStore(
             self.data_dir / "memory_companion.db",
             performance_plan=self._performance_plan,
+            plugin_version=self.plugin_version,
+            backup_max_total_mb=clamp_backup_max_total_mb(
+                self.config.int("maintenance.backup_max_total_mb", 512)
+            ),
+            backup_retention_days=clamp_backup_retention_days(
+                self.config.int("maintenance.backup_retention_days", 7)
+            ),
+            backup_dir=clean_text(self.config.get("maintenance.backup_dir", ""), 400),
         )
         self._sync_store_vector_precision()
         self.store.vector_snapshot_cache_bytes = bounded_cache_bytes(
@@ -821,6 +835,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._decay_lock = asyncio.Lock()
         self._core_distill_lock = asyncio.Lock()
         self._db_optimize_lock = asyncio.Lock()
+        self._backup_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._portrait_dispatch_task: asyncio.Task[Any] | None = None
         self._maintenance_dispatch_task: asyncio.Task[Any] | None = None
@@ -2755,6 +2770,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         older_than_days=quarantine_days,
                         limit=max(1, self.config.int("memory_summary.quarantine_auto_retry_limit", 50)),
                     )
+                try:
+                    await self.maybe_run_daily_backup()
+                except Exception as exc:
+                    logger.warning("[MemoryCompanion] 每日自动滚动备份失败: %s", exc)
                 self._maintenance_dispatch_status.update(
                     {
                         "state": "scheduled",
@@ -13496,6 +13515,96 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         }
         self.sleep_state_path.write_text(json_dumps(state), encoding="utf-8")
         return state
+
+    def backup_policy(self) -> dict[str, Any]:
+        """Read current rolling backup policy from live plugin configuration."""
+        raw_backup_dir = str(self.config.get("maintenance.backup_dir", "") or "").strip()[:400]
+        policy = {
+            "daily_enabled": self.config.bool("maintenance.daily_backup_enabled", True),
+            "max_total_mb": clamp_backup_max_total_mb(
+                self.config.int("maintenance.backup_max_total_mb", 512)
+            ),
+            "retention_days": clamp_backup_retention_days(
+                self.config.int("maintenance.backup_retention_days", 7)
+            ),
+            "backup_dir": raw_backup_dir,
+        }
+        store = getattr(self, "store", None)
+        if store is not None:
+            store._backup_max_total_mb = policy["max_total_mb"]
+            store._backup_retention_days = policy["retention_days"]
+            configure_dir = getattr(store, "configure_backup_dir", None)
+            if callable(configure_dir):
+                try:
+                    configure_dir(raw_backup_dir, check_writable=False)
+                except ValueError as exc:
+                    logger.warning("[MemoryCompanion] 配置中的自定义备份目录无效，保持安全回退: %s", exc)
+        return policy
+
+    async def list_backups(self) -> dict[str, Any]:
+        policy = self.backup_policy()
+        return await self.store.list_backups_async(
+            max_total_mb=policy["max_total_mb"],
+            retention_days=policy["retention_days"],
+            daily_enabled=policy["daily_enabled"],
+        )
+
+    async def create_backup(
+        self,
+        *,
+        trigger: str = "manual",
+        note: str = "",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        lock = getattr(self, "_backup_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._backup_lock = lock
+        if lock.locked():
+            raise RuntimeError("backup_in_progress")
+        policy = self.backup_policy()
+        async with lock:
+            created = await self.store.create_managed_backup_async(
+                trigger=trigger,
+                note=clean_text(note, 160),
+                pinned=bool(pinned),
+                auto_prune=True,
+                max_total_mb=policy["max_total_mb"],
+                retention_days=policy["retention_days"],
+            )
+            created.pop("path", None)
+            return created
+
+    async def verify_backup(self, backup_id: str) -> dict[str, Any]:
+        self.backup_policy()
+        return await self.store.verify_managed_backup_async(backup_id)
+
+    async def delete_backup(self, backup_id: str) -> dict[str, Any]:
+        self.backup_policy()
+        lock = getattr(self, "_backup_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._backup_lock = lock
+        async with lock:
+            return await self.store.delete_managed_backup_async(backup_id)
+
+    async def maybe_run_daily_backup(self) -> dict[str, Any]:
+        policy = self.backup_policy()
+        lock = getattr(self, "_backup_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._backup_lock = lock
+        if lock.locked():
+            return {"ok": True, "skipped": True, "reason": "backup_in_progress"}
+        async with lock:
+            result = await self.store.maybe_run_daily_backup_async(
+                enabled=policy["daily_enabled"],
+                max_total_mb=policy["max_total_mb"],
+                retention_days=policy["retention_days"],
+            )
+            if isinstance(result.get("backup"), dict):
+                result["backup"].pop("path", None)
+            return result
 
     async def database_health_snapshot(self) -> dict[str, Any]:
         """Read-only database storage, vector precision, FTS, and sidecar health overview."""

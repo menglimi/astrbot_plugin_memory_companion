@@ -2161,11 +2161,14 @@ defineView("overview", {
       ["inspect", "记忆检视", "逐条查看并修正记忆参数", "db"],
       ["microscope", "记忆显微镜", "模拟一次真实召回", "scope"],
       ["botlife", "Bot 日程与相册", "Bot 自身的生活记录", "camera"],
+      ["migrate", "自动备份与维护", "版本快照、每日滚动备份与数据库体检", "shield", "backupManagerCard"],
       ["config", "模块配置", "按模块调整检索与注入策略", "sliders"],
     ]
       .map(
         (item) =>
-          '<button class="row" type="button" data-goto="' + item[0] + '">' +
+          '<button class="row" type="button" data-goto="' + item[0] + '"' +
+          (item[4] ? ' data-focus-target="' + esc(item[4]) + '"' : "") +
+          ">" +
           icon(item[3], "scope-icon") +
           '<div class="row-main"><div class="row-title">' + esc(item[1]) + "</div>" +
           '<div class="row-sub">' + esc(item[2]) + "</div></div>" +
@@ -2355,7 +2358,7 @@ defineView("overview", {
       '<div class="grid" style="gap:16px">' +
       '<div class="kpi-row">' + kpis + "</div>" +
       '<div class="grid split-2">' +
-        card("功能入口", "六个常用工作区", '<div class="row-list">' + entries + "</div>") +
+        card("功能入口", "七个常用工作区", '<div class="row-list">' + entries + "</div>") +
         '<div style="display:grid;gap:16px">' +
           card("最近活跃范围", (data.buckets || []).length + " 个窗口", '<div class="row-list">' + (recent || emptyState("暂无范围", "还没有可展示的记忆窗口。")) + "</div>") +
           card(
@@ -6397,6 +6400,262 @@ function fetchDbHealthSnapshot() {
     .catch((err) => ({ ok: false, error: (err && err.message) || "数据库体检读取失败" }));
 }
 
+const BACKUP_QUOTA_MIN_MB = 64;
+const BACKUP_QUOTA_MAX_MB = 51200;
+const BACKUP_RETENTION_MIN_DAYS = 1;
+const BACKUP_RETENTION_MAX_DAYS = 365;
+
+const BACKUP_TRIGGER_META = {
+  version_upgrade: { label: "版本升级", tone: "accent" },
+  pre_migration: { label: "迁移前快照", tone: "warn" },
+  daily_auto: { label: "每日滚动", tone: "ok" },
+  manual: { label: "手动快照", tone: "" },
+};
+
+const BACKUP_INTEGRITY_META = {
+  ok: { label: "校验通过", tone: "ok" },
+  corrupted: { label: "校验失败", tone: "danger" },
+  unchecked: { label: "未校验", tone: "" },
+};
+
+function formatBackupMbLabel(mb) {
+  const value = Math.max(0, Math.round(Number(mb) || 0));
+  if (value >= 1024) {
+    if (value % 1024 === 0) return (value / 1024) + " GB";
+    return (value / 1024).toFixed(1) + " GB";
+  }
+  return value + " MB";
+}
+
+function computeBackupQuotaPresets(referenceBytes, currentMaxMb) {
+  const refBytes = Math.max(0, Number(referenceBytes) || 0);
+  const refMb = refBytes > 0 ? Math.ceil(refBytes / (1024 * 1024)) : 0;
+  let recommendedMb = 0;
+  if (refMb > 0) {
+    const raw3x = refMb * 3;
+    recommendedMb =
+      raw3x >= 1024
+        ? Math.min(BACKUP_QUOTA_MAX_MB, Math.ceil(raw3x / 1024) * 1024)
+        : Math.max(512, Math.ceil(raw3x / 256) * 256);
+  }
+  const values = [1024, 2048, 4096, 8192];
+  if (recommendedMb > 0 && values.indexOf(recommendedMb) === -1) {
+    values.push(recommendedMb);
+    values.sort((a, b) => a - b);
+  }
+  return values.map((mb) => ({
+    mb,
+    label: formatBackupMbLabel(mb),
+    recommended: refMb > 0 && mb === recommendedMb,
+    active: mb === currentMaxMb,
+  }));
+}
+
+function fetchBackupsSnapshot() {
+  return apiPost("/maintenance/backups", { action: "list" })
+    .then((res) => ({ ok: true, data: (res && res.data) || res || { backups: [], summary: {} } }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "备份列表读取失败" }));
+}
+
+function renderBackupManagerCard(backupsRes) {
+  const actions =
+    '<button class="btn is-sm" type="button" id="backupRefreshBtn">刷新列表</button>' +
+    '<button class="btn is-sm is-primary" type="button" id="backupCreateBtn">立即备份</button>';
+
+  if (!backupsRes || !backupsRes.ok) {
+    const errText = compact(backupsRes && backupsRes.error) || "无法读取备份快照列表";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到备份列表") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看版本快照、执行手动备份或校验。" : errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="backupManagerCard" class="backup-panel-wrap">' +
+      card("自动版本与每日滚动备份", "版本升级与迁移前强制快照，日常按容量与天数自动滚动留存", body, actions, "backup-manager-card") +
+      "</div>"
+    );
+  }
+
+  const payload = backupsRes.data || {};
+  const list = Array.isArray(payload.backups) ? payload.backups : [];
+  const summary = payload.summary || {};
+  const totalBytes = Math.max(0, int(summary.total_bytes));
+  const maxMb = Math.max(0, int(summary.max_total_mb || 512));
+  const maxMbMin = Math.max(1, int(summary.max_total_mb_min || BACKUP_QUOTA_MIN_MB));
+  const maxMbLimit = Math.max(maxMbMin, int(summary.max_total_mb_limit || BACKUP_QUOTA_MAX_MB));
+  const maxBytes = Math.max(0, int(summary.max_total_bytes || maxMb * 1024 * 1024));
+  const retentionDays = Math.max(1, int(summary.retention_days || 7));
+  const retentionMin = Math.max(1, int(summary.retention_days_min || BACKUP_RETENTION_MIN_DAYS));
+  const retentionLimit = Math.max(retentionMin, int(summary.retention_days_limit || BACKUP_RETENTION_MAX_DAYS));
+  const dailyEnabled = summary.daily_enabled !== false;
+  const protectedVer = compact(summary.plugin_version || summary.last_backup_plugin_version, "-");
+  const usingCustomDir = Boolean(summary.using_custom_dir);
+  const configuredBackupDir = compact(summary.configured_backup_dir);
+  const diskFreeBytes = Math.max(0, int(summary.disk_free_bytes));
+  const usagePct = maxBytes > 0 ? Math.min(100, Math.round((totalBytes / maxBytes) * 1000) / 10) : 0;
+  const isOverQuota = maxBytes > 0 && totalBytes > maxBytes;
+  const latestSnapBytes =
+    (list[0] && int(list[0].size_bytes) > 0 ? int(list[0].size_bytes) : 0) ||
+    int(summary.db_size_bytes) ||
+    totalBytes;
+  const fillTone = isOverQuota || usagePct >= 95 ? " is-danger" : usagePct >= 80 ? " is-warn" : "";
+  const maxDisplayLabel = maxMb > 0 ? (maxMb >= 1024 ? formatBackupMbLabel(maxMb) + "（" + maxMb + " MB）" : maxMb + " MB") : "不限";
+
+  const kpis =
+    '<div class="db-kpi-grid">' +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">受控快照数</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtInt(list.length)) + " 份</strong>" +
+        '<span class="db-kpi-sub">' + esc(summary.last_backup_at ? "最新：" + fmtTime(summary.last_backup_at) : "暂无快照记录") + "</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">备份总占用</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtBytes(totalBytes)) + "</strong>" +
+        '<span class="db-kpi-sub">上限 ' + esc(maxMb > 0 ? formatBackupMbLabel(maxMb) : "不限") + "</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">每日滚动策略</span>' +
+        '<strong class="db-kpi-val' + (dailyEnabled ? " is-highlight" : "") + '">' + esc(dailyEnabled ? "已开启" : "已关闭") + "</strong>" +
+        '<span class="db-kpi-sub">保留 ' + esc(fmtInt(retentionDays)) + " 天 · 自动清理旧快照</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">已保护版本</span>' +
+        '<strong class="db-kpi-val">' + esc(protectedVer === "-" ? "-" : "v" + protectedVer) + "</strong>" +
+        '<span class="db-kpi-sub">升级 / 迁移前强制一致性备份</span>' +
+      "</div>" +
+    "</div>";
+
+  const overQuotaNotice = isOverQuota
+    ? '<div class="backup-over-quota-note" role="status">' +
+        "<b>当前已超出滚动备份空间配额</b>" +
+        "<span>当前单份快照约 " + esc(fmtBytes(latestSnapBytes)) + "，超出配额时仍会安全保留最新 1 份；如需保留多天历史快照，请直接在下方调高「滚动备份空间配额」并保存。</span>" +
+      "</div>"
+    : "";
+
+  const capBox =
+    '<div class="backup-cap-box">' +
+      '<div class="backup-cap-head">' +
+        '<span class="backup-cap-title">滚动备份空间配额</span>' +
+        '<span class="backup-cap-meta">' + esc(fmtBytes(totalBytes)) + " / " + esc(maxDisplayLabel) + "（" + esc(usagePct) + "%）</span>" +
+      "</div>" +
+      '<div class="backup-cap-bar" aria-label="备份空间占用比例"><i class="backup-cap-fill' + fillTone + '" style="width:' + usagePct + '%"></i></div>' +
+      overQuotaNotice +
+      '<div class="backup-cap-note">所有快照统一通过 SQLite 在线备份 API 与 PRAGMA integrity_check 校验后落盘至' + (usingCustomDir ? "自定义备份目录" : " backups/ 目录") + "；超出配额或保留期时自动清理最旧非置顶快照，并始终保留最新一份校验通过的备份。</div>" +
+    "</div>";
+
+  const presets = computeBackupQuotaPresets(latestSnapBytes, maxMb);
+  const presetChipsHtml = presets
+    .map(
+      (preset) =>
+        '<button type="button" class="backup-preset-chip' +
+        (preset.active ? " is-active" : "") +
+        (preset.recommended ? " is-recommended" : "") +
+        '" data-backup-quota-preset="' + esc(preset.mb) + '">' +
+        esc(preset.label) +
+        (preset.recommended ? "<em>推荐</em>" : "") +
+        "</button>"
+    )
+    .join("");
+
+  const policyBar =
+    '<div class="backup-policy-bar" id="backupPolicyForm">' +
+      '<div class="backup-policy-head">' +
+        '<div class="backup-policy-title-group">' +
+          '<span class="backup-policy-title">滚动备份策略</span>' +
+          '<span class="backup-policy-sub">修改后立即生效，无需离开当前页面</span>' +
+        "</div>" +
+        '<label class="switch backup-policy-toggle" for="backupDailyEnabledInput">' +
+          '<input type="checkbox" id="backupDailyEnabledInput"' + (dailyEnabled ? " checked" : "") + " />" +
+          '<span class="switch-track"></span>' +
+          '<span class="backup-policy-toggle-text">每日自动滚动备份</span>' +
+        "</label>" +
+      "</div>" +
+      '<div class="backup-policy-grid">' +
+        '<label class="backup-policy-field" for="backupRetentionDaysInput">' +
+          '<span class="backup-policy-label">保留天数（天）</span>' +
+          '<input type="number" id="backupRetentionDaysInput" min="' + esc(retentionMin) + '" max="' + esc(retentionLimit) + '" step="1" value="' + esc(retentionDays) + '" />' +
+          '<span class="backup-policy-hint">' + esc(retentionMin) + "–" + esc(retentionLimit) + " 天 · 超期自动清理最旧非置顶快照</span>" +
+        "</label>" +
+        '<label class="backup-policy-field" for="backupMaxTotalMbInput">' +
+          '<span class="backup-policy-label">滚动备份空间配额（MB）</span>' +
+          '<input type="number" id="backupMaxTotalMbInput" min="' + esc(maxMbMin) + '" max="' + esc(maxMbLimit) + '" step="64" value="' + esc(maxMb || 512) + '" />' +
+          '<span class="backup-policy-hint">' + esc(maxMbMin) + "–" + esc(maxMbLimit) + " MB（最大 50 GB）" + (latestSnapBytes > 0 ? " · 建议 ≥ 3× 单库体积" : "") + "</span>" +
+        "</label>" +
+      "</div>" +
+      '<div class="backup-dir-field">' +
+        '<div class="backup-dir-head">' +
+          '<label class="backup-policy-label" for="backupDirInput">自动备份保存目录</label>' +
+          '<div class="backup-dir-meta">' +
+            '<span class="backup-pill' + (usingCustomDir ? " is-accent" : "") + '">' + esc(usingCustomDir ? "自定义目录" : "默认目录") + "</span>" +
+            (diskFreeBytes > 0 ? '<span class="backup-pill">磁盘可用 ' + esc(fmtBytes(diskFreeBytes)) + "</span>" : "") +
+          "</div>" +
+        "</div>" +
+        '<div class="backup-dir-input-row">' +
+          '<input type="text" id="backupDirInput" value="' + esc(configuredBackupDir) + '" placeholder="留空使用默认 backups/ 目录，可填绝对路径如 D:\\Backups\\memory_companion" autocomplete="off" spellcheck="false" />' +
+          (usingCustomDir ? '<button class="btn is-sm" type="button" id="backupDirResetBtn">恢复默认目录</button>' : "") +
+        "</div>" +
+        '<span class="backup-policy-hint">支持将快照保存到其他本地磁盘以节省系统盘空间；切换后立即生效，原目录中的历史快照会被完整保留、不会被删除。</span>' +
+      "</div>" +
+      '<div class="backup-policy-foot">' +
+        '<div class="backup-preset-chips" aria-label="快捷空间配额预设">' +
+          '<span class="backup-preset-label">快捷配额</span>' +
+          presetChipsHtml +
+        "</div>" +
+        '<button class="btn is-sm is-primary" type="button" id="backupPolicySaveBtn">保存备份策略</button>' +
+      "</div>" +
+    "</div>";
+
+  const rowsHtml = list.length
+    ? '<div class="backup-list">' +
+      list
+        .map((item) => {
+          const triggerMeta = BACKUP_TRIGGER_META[item.trigger] || BACKUP_TRIGGER_META.manual;
+          const integrityMeta = BACKUP_INTEGRITY_META[item.integrity_status] || BACKUP_INTEGRITY_META.unchecked;
+          const versionText = compact(item.plugin_version) ? "v" + compact(item.plugin_version) : "";
+          const noteText = compact(item.note);
+          const idAttr = esc(item.id || item.filename || "");
+          return (
+            '<div class="backup-row" data-backup-id="' + idAttr + '">' +
+              '<div class="backup-row-main">' +
+                '<div class="backup-row-head">' +
+                  '<span class="backup-row-time">' + esc(fmtTime(item.created_at)) + "</span>" +
+                  '<span class="backup-pill' + (triggerMeta.tone ? " is-" + triggerMeta.tone : "") + '">' + esc(triggerMeta.label) + "</span>" +
+                  (versionText ? '<span class="backup-pill">' + esc(versionText) + "</span>" : "") +
+                  '<span class="backup-pill' + (integrityMeta.tone ? " is-" + integrityMeta.tone : "") + '">' + esc(integrityMeta.label) + "</span>" +
+                  (item.pinned ? '<span class="backup-pill is-accent">已置顶</span>' : "") +
+                "</div>" +
+                '<div class="backup-row-sub">' +
+                  "<span>" + esc(fmtBytes(item.size_bytes || 0)) + "</span>" +
+                  '<span>·</span>' +
+                  '<code class="backup-row-file">' + esc(item.filename || item.id || "") + "</code>" +
+                  (noteText ? "<span>· " + esc(noteText) + "</span>" : "") +
+                "</div>" +
+              "</div>" +
+              '<div class="backup-row-actions">' +
+                '<button class="btn is-sm" type="button" data-backup-verify="' + idAttr + '">校验</button>' +
+                '<button class="btn is-sm is-danger" type="button" data-backup-delete="' + idAttr + '">删除</button>' +
+              "</div>" +
+            "</div>"
+          );
+        })
+        .join("") +
+      "</div>"
+    : emptyState("暂无受控备份快照", "点击右上角「立即备份」生成首份经过完整性校验的 SQLite 快照。");
+
+  return (
+    '<div id="backupManagerCard" class="backup-panel-wrap">' +
+    card(
+      "自动版本与每日滚动备份",
+      "按时间倒序查看全部一致性快照，支持在线调优配额与保留策略、一键备份、完整性校验与安全删除",
+      kpis + capBox + policyBar + rowsHtml,
+      actions,
+      "backup-manager-card"
+    ) +
+    "</div>"
+  );
+}
+
 function renderMigrateOutputContent(output) {
   return output
     ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
@@ -6453,13 +6712,15 @@ defineView("migrate", {
   eyebrow: "Import · Maintenance",
   hint: "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const [preset, dbHealth] = await Promise.all([
+    const [preset, dbHealth, backups] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
       fetchDbHealthSnapshot(),
+      fetchBackupsSnapshot(),
     ]);
     return {
       preset: preset.preset || {},
       dbHealth,
+      backups,
       dbShrinkReport: migrateDbShrinkReport,
       allowedRoots: preset.allowed_import_roots || {},
       output: migrateOutput,
@@ -6471,6 +6732,7 @@ defineView("migrate", {
     const current = compact(preset.preset) || compact(preset.current) || "-";
 
     const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
+    const backupCard = renderBackupManagerCard(data.backups);
 
     const presets =
       '<div class="tool-block"><b>1. 功能预设（轻量 / 标准 / 陪伴）</b>' +
@@ -6592,6 +6854,7 @@ defineView("migrate", {
 
     return (
       '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
+      '<div id="backupManagerSlot">' + backupCard + "</div>" +
       '<div class="grid split-2">' +
       card("维护工具", "按顺序执行更稳妥", presets + tools) +
       card(
@@ -6604,9 +6867,233 @@ defineView("migrate", {
   },
   mount(node) {
     let dbHealthRefreshBusy = false;
+    let backupBusy = false;
     const syncMigrateOutputSlot = () => {
       const outputSlot = $("#migrateOutputSlot", node);
       if (outputSlot) outputSlot.innerHTML = renderMigrateOutputContent(migrateOutput);
+    };
+
+    const renderBackupsSlot = (nextRes) => {
+      const slot = $("#backupManagerSlot", node);
+      if (!slot || node.isConnected === false || state.view !== "migrate") return;
+      slot.innerHTML = renderBackupManagerCard(nextRes);
+      bindBackupControls();
+    };
+
+    const refreshBackupsInPlace = async (opts) => {
+      if (backupBusy) return;
+      backupBusy = true;
+      const slot = $("#backupManagerSlot", node);
+      const refreshBtn = $("#backupRefreshBtn", slot || node);
+      if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "刷新中…";
+      }
+      try {
+        const nextRes = await fetchBackupsSnapshot();
+        renderBackupsSlot(nextRes);
+        if (opts && opts.showToast) {
+          toast(
+            nextRes.ok ? "备份列表已刷新" : ("备份列表刷新失败：" + (nextRes.error || "未知错误")),
+            nextRes.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        backupBusy = false;
+      }
+    };
+
+    const bindBackupControls = () => {
+      const slot = $("#backupManagerSlot", node) || node;
+      const refreshBtn = $("#backupRefreshBtn", slot);
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => refreshBackupsInPlace({ showToast: true }));
+      }
+      const createBtn = $("#backupCreateBtn", slot);
+      if (createBtn) {
+        createBtn.addEventListener("click", async () => {
+          if (backupBusy) return;
+          backupBusy = true;
+          try {
+            await withBusy("正在生成并校验数据库快照…", async () => {
+              try {
+                const res = await apiPost("/maintenance/backups", { action: "create", note: "面板手动快照" });
+                const payload = (res && res.data) || res || {};
+                migrateOutput = payload.created || payload;
+                renderBackupsSlot({ ok: true, data: payload });
+                toast("已创建并校验备份快照", "ok");
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("立即备份失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            backupBusy = false;
+          }
+        });
+      }
+      const quotaInput = $("#backupMaxTotalMbInput", slot);
+      const retentionInput = $("#backupRetentionDaysInput", slot);
+      const dailyInput = $("#backupDailyEnabledInput", slot);
+      const dirInput = $("#backupDirInput", slot);
+      const dirResetBtn = $("#backupDirResetBtn", slot);
+      const presetBtns = $$("[data-backup-quota-preset]", slot);
+      const syncPresetChips = () => {
+        const currentVal = quotaInput ? Math.round(Number(quotaInput.value)) : 0;
+        presetBtns.forEach((chip) => {
+          chip.classList.toggle("is-active", Math.round(Number(chip.dataset.backupQuotaPreset)) === currentVal);
+        });
+      };
+      presetBtns.forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const val = Math.round(Number(chip.dataset.backupQuotaPreset));
+          if (!Number.isFinite(val) || !quotaInput) return;
+          quotaInput.value = String(val);
+          syncPresetChips();
+          if (typeof quotaInput.focus === "function") {
+            try { quotaInput.focus({ preventScroll: true }); } catch (err) { quotaInput.focus(); }
+          }
+        });
+      });
+      if (quotaInput) {
+        quotaInput.addEventListener("input", syncPresetChips);
+      }
+      const saveBackupPolicy = async (opts) => {
+        if (backupBusy) return;
+        const nextDaily = dailyInput ? Boolean(dailyInput.checked) : true;
+        const rawDays = retentionInput ? Number(retentionInput.value) : 7;
+        const rawMb = quotaInput ? Number(quotaInput.value) : 512;
+        if (!Number.isFinite(rawDays) || rawDays < BACKUP_RETENTION_MIN_DAYS || rawDays > BACKUP_RETENTION_MAX_DAYS) {
+          toast("保留天数需在 " + BACKUP_RETENTION_MIN_DAYS + "–" + BACKUP_RETENTION_MAX_DAYS + " 天之间", "error");
+          if (retentionInput && typeof retentionInput.focus === "function") retentionInput.focus();
+          return;
+        }
+        if (!Number.isFinite(rawMb) || rawMb < BACKUP_QUOTA_MIN_MB || rawMb > BACKUP_QUOTA_MAX_MB) {
+          toast("滚动备份空间配额需在 " + BACKUP_QUOTA_MIN_MB + "–" + BACKUP_QUOTA_MAX_MB + " MB（最大 50 GB）之间", "error");
+          if (quotaInput && typeof quotaInput.focus === "function") quotaInput.focus();
+          return;
+        }
+        const nextDays = Math.round(rawDays);
+        const nextMb = Math.round(rawMb);
+        const hasDirOverride = opts && Object.prototype.hasOwnProperty.call(opts, "backupDir");
+        const nextBackupDir = hasDirOverride
+          ? String(opts.backupDir || "").trim()
+          : dirInput
+            ? String(dirInput.value || "").trim()
+            : "";
+        const values = {
+          daily_backup_enabled: nextDaily,
+          backup_retention_days: nextDays,
+          backup_max_total_mb: nextMb,
+          backup_dir: nextBackupDir,
+        };
+        backupBusy = true;
+        try {
+          await withBusy(opts && opts.resetDir ? "正在恢复默认备份目录…" : "正在保存滚动备份策略…", async () => {
+            try {
+              const saved = await apiPost("/config/module/update", { module: "maintenance", values });
+              if (state.configSchema && state.configSchema.values) {
+                state.configSchema.values.maintenance =
+                  saved && saved.values && typeof saved.values === "object"
+                    ? saved.values
+                    : Object.assign({}, state.configSchema.values.maintenance || {}, values);
+              }
+              invalidatePool();
+              const nextRes = await fetchBackupsSnapshot();
+              if (nextRes && nextRes.ok) {
+                renderBackupsSlot(nextRes);
+              }
+              toast(
+                opts && opts.resetDir
+                  ? "已恢复默认备份目录（原自定义目录中的历史快照保留不变）"
+                  : "已保存滚动备份策略（配额 " +
+                      formatBackupMbLabel(nextMb) +
+                      " · 保留 " +
+                      nextDays +
+                      " 天" +
+                      (nextBackupDir ? " · 自定义目录" : "") +
+                      "）",
+                "ok"
+              );
+            } catch (error) {
+              migrateOutput = { error: error.message };
+              toast("保存备份策略失败：" + error.message, "error");
+              if (dirInput && /目录|路径|盘符|符号链接/.test(String(error.message || "")) && typeof dirInput.focus === "function") {
+                dirInput.focus();
+              }
+              syncMigrateOutputSlot();
+            }
+          });
+        } finally {
+          backupBusy = false;
+        }
+      };
+      const policySaveBtn = $("#backupPolicySaveBtn", slot);
+      if (policySaveBtn) {
+        policySaveBtn.addEventListener("click", () => saveBackupPolicy());
+      }
+      if (dirResetBtn) {
+        dirResetBtn.addEventListener("click", () => saveBackupPolicy({ backupDir: "", resetDir: true }));
+      }
+      $$("[data-backup-verify]", slot).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const backupId = compact(btn.dataset.backupVerify);
+          if (!backupId || backupBusy) return;
+          backupBusy = true;
+          try {
+            await withBusy("正在校验备份完整性…", async () => {
+              try {
+                const res = await apiPost("/maintenance/backups", { action: "verify", backup_id: backupId });
+                const payload = (res && res.data) || res || {};
+                const verification = payload.verification || {};
+                migrateOutput = verification;
+                renderBackupsSlot({ ok: true, data: payload });
+                toast(
+                  verification.ok ? "快照完整性校验通过" : ("快照校验异常：" + (verification.integrity_detail || "已损坏")),
+                  verification.ok ? "ok" : "error"
+                );
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("校验失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            backupBusy = false;
+          }
+        });
+      });
+      $$("[data-backup-delete]", slot).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const backupId = compact(btn.dataset.backupDelete);
+          if (!backupId || backupBusy) return;
+          const confirmed = await showInlineConfirmation(
+            "删除该备份快照",
+            "将从 backups/ 目录永久移除快照文件「" + backupId + "」（不影响当前运行中的记忆数据库）。确定继续？",
+            "确认删除"
+          );
+          if (!confirmed) return;
+          backupBusy = true;
+          try {
+            await withBusy("正在删除备份快照…", async () => {
+              try {
+                const res = await apiPost("/maintenance/backups", { action: "delete", backup_id: backupId });
+                const payload = (res && res.data) || res || {};
+                migrateOutput = payload.deleted || payload;
+                renderBackupsSlot({ ok: true, data: payload });
+                toast("备份快照已删除", "ok");
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("删除失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            backupBusy = false;
+          }
+        });
+      });
     };
 
     const runDbShrink = async (fullVacuum) => {
@@ -6722,11 +7209,13 @@ defineView("migrate", {
         }
         if (/导入|迁移|修复|维护|清空/.test(label)) {
           await refreshDbHealthInPlace({ showToast: false });
+          await refreshBackupsInPlace({ showToast: false });
         }
       });
     };
 
     bindDbHealthControls();
+    bindBackupControls();
 
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
       const targetId = state.pendingViewFocus.target;
@@ -6734,22 +7223,37 @@ defineView("migrate", {
       const targetEl = targetId ? $("#" + targetId, node) : null;
       if (targetEl) {
         requestAnimationFrame(() => {
-          const hitBox =
-            typeof targetEl.closest === "function" && targetEl.closest(".tool-block")
-              ? targetEl.closest(".tool-block")
+          const scrollTarget =
+            typeof targetEl.closest === "function"
+              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
               : targetEl;
+          const highlightEl =
+            typeof targetEl.closest === "function"
+              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              : targetEl;
+          const isBackupTarget =
+            typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
           try {
-            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+            scrollTarget.scrollIntoView({
+              behavior: prefersReducedMotion() ? "auto" : "smooth",
+              block: isBackupTarget ? "start" : "center",
+            });
           } catch (err) { /* 忽略 */ }
-          hitBox.classList.remove("is-search-hit");
-          void hitBox.offsetWidth;
-          hitBox.classList.add("is-search-hit");
-          window.setTimeout(() => hitBox.classList.remove("is-search-hit"), 2200);
+          highlightEl.classList.remove("is-search-hit");
+          void highlightEl.offsetWidth;
+          highlightEl.classList.add("is-search-hit");
+          window.setTimeout(() => highlightEl.classList.remove("is-search-hit"), 2200);
           if (typeof targetEl.focus === "function") {
-            if (typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex") && !/^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(String(targetEl.tagName || ""))) {
+            const isFormControl = /^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/i.test(String(targetEl.tagName || ""));
+            if (!isFormControl && typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex")) {
               targetEl.setAttribute("tabindex", "-1");
             }
-            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+            try { targetEl.focus({ preventScroll: true }); } catch (err) {
+              try { targetEl.focus(); } catch (_err) { /* 忽略 */ }
+            }
+            if (isFormControl && typeof targetEl.select === "function") {
+              try { targetEl.select(); } catch (err) { /* 忽略 */ }
+            }
           }
         });
       }
@@ -7277,7 +7781,16 @@ const CONFIG_COMMON_KEYS = {
   memory_reconstruction: ["enabled", "max_steps", "per_step_limit"],
   knowledge_graph: ["enabled", "retrieval_expansion_enabled"],
   livingmemory_migration: ["import_limit", "livingmemory_db_path"],
-  maintenance: ["memory_decay_enabled", "auto_schedule_enabled", "retention_raw_event_days", "backup_before_import"],
+  maintenance: [
+    "memory_decay_enabled",
+    "auto_schedule_enabled",
+    "retention_raw_event_days",
+    "backup_before_import",
+    "daily_backup_enabled",
+    "backup_max_total_mb",
+    "backup_retention_days",
+    "backup_dir",
+  ],
   maintenance_audit: ["enabled", "max_candidates"],
   maintenance_decay: ["memory_decay_after_days", "memory_decay_idle_days", "memory_decay_gradual_enabled"],
   startup: ["background_grace_seconds"],
@@ -10018,6 +10531,10 @@ function bindShell() {
         go(filter.slice(4) === "pending" ? "queue" : "quarantine", options);
         return;
       }
+    }
+    const focusTarget = compact(target.dataset.focusTarget);
+    if (focusTarget) {
+      state.pendingViewFocus = { viewId: view, target: focusTarget };
     }
     go(view, options);
   });

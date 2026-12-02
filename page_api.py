@@ -293,7 +293,7 @@ UI_MODES = (
     {"id": "cinema", "label": "放映馆界面"},
 )
 UI_VIEW_ENDPOINTS = {
-    "overview": ("/stats", "/buckets", "/logs"),
+    "overview": ("/stats", "/buckets", "/logs", "/maintenance/backups"),
     "users": (
         "/memories",
         "/memory",
@@ -349,6 +349,7 @@ UI_VIEW_ENDPOINTS = {
         "/maintenance/db_optimize",
         "/maintenance/summary_orphans/preview",
         "/maintenance/summary_orphans/resolve",
+        "/maintenance/backups",
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
         "/maintenance/audit/apply",
@@ -416,6 +417,7 @@ UI_ENDPOINT_EXPOSURE = {
     "/maintenance/db_health": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看数据库体积、向量精度分布与索引体检状态"},
     "/maintenance/db_optimize": {"exposure": "visible", "reason": "管理员在维护与迁移面板执行一键数据库瘦身、旧向量精度转码与回收"},
     "/maintenance/repair-proactive-identity": {"exposure": "visible", "reason": "管理员在维护与迁移面板预览、无损修复或回滚主动消息身份与 unknown 记忆"},
+    "/maintenance/backups": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看自动版本快照与每日滚动备份，并执行手动备份、完整性校验与删除"},
     "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
@@ -609,6 +611,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/summary_admission",
         "/maintenance/db_optimize",
         "/atlas/rebuild",
+        "/maintenance/backups",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -792,6 +795,7 @@ class PluginPageApi:
             ("/maintenance/summary_admission", self.summary_admission, ["POST"], "MemoryCompanion Page control summary admission"),
             ("/maintenance/db_health", self.db_health, ["GET"], "MemoryCompanion Page database health snapshot"),
             ("/maintenance/db_optimize", self.db_optimize, ["POST"], "MemoryCompanion Page database shrink and optimize"),
+            ("/maintenance/backups", self.maintenance_backups, ["POST"], "MemoryCompanion Page managed SQLite backups"),
             ("/maintenance/release_summary_batches", self.release_summary_batches, ["POST"], "MemoryCompanion Page bulk release quarantined summary batches"),
             ("/import/livingmemory/preview", self.import_preview, ["GET"], "MemoryCompanion Page import preview"),
             ("/import/livingmemory/run", self.import_run, ["POST"], "MemoryCompanion Page import run"),
@@ -4376,6 +4380,29 @@ class PluginPageApi:
             if key not in values or not isinstance(item_schema, dict):
                 continue
             target[key] = self._coerce_config_value(values.get(key), item_schema)
+        if module == "maintenance":
+            from .core.backup_manager import (
+                clamp_backup_max_total_mb,
+                clamp_backup_retention_days,
+                validate_custom_backup_dir,
+            )
+
+            if "backup_max_total_mb" in target:
+                target["backup_max_total_mb"] = clamp_backup_max_total_mb(target.get("backup_max_total_mb"))
+            if "backup_retention_days" in target:
+                target["backup_retention_days"] = clamp_backup_retention_days(target.get("backup_retention_days"))
+            if "backup_dir" in values:
+                raw_backup_dir = values.get("backup_dir")
+                store = getattr(self.plugin.service, "store", None)
+                try:
+                    validated_dir = validate_custom_backup_dir(
+                        raw_backup_dir,
+                        db_path=getattr(store, "db_path", None),
+                        check_writable=True,
+                    )
+                except ValueError as exc:
+                    return self._err(str(exc), 400)
+                target["backup_dir"] = "" if validated_dir is None else str(validated_dir)
         if module == "performance":
             from .core.performance_tuning import (
                 SQLITE_SENTINELS,
@@ -4443,6 +4470,13 @@ class PluginPageApi:
                 except Exception:
                     pass
             self._invalidate_atlas_policy_cache()
+        if module == "maintenance":
+            policy_sync = getattr(self.plugin.service, "backup_policy", None)
+            if callable(policy_sync):
+                try:
+                    policy_sync()
+                except Exception:
+                    pass
         return self._ok(
             {
                 "module": module,
@@ -5769,6 +5803,61 @@ class PluginPageApi:
                 },
             )
         return self._ok({"data": result})
+
+    async def maintenance_backups(self):
+        """Manage consistent SQLite snapshots inside <data_dir>/backups/ (list/create/verify/delete)."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        action = clean_text(payload.get("action"), 32).lower() or "list"
+        if action not in {"list", "create", "verify", "delete"}:
+            return self._err("action 必须为 list、create、verify 或 delete", 400)
+        try:
+            if action == "list":
+                listing = await self.plugin.service.list_backups()
+                return self._ok({"data": listing})
+            if action == "create":
+                note = clean_text(payload.get("note"), 160)
+                pinned = bool(payload.get("pinned", False))
+                created = await self.plugin.service.create_backup(
+                    trigger="manual",
+                    note=note,
+                    pinned=pinned,
+                )
+                listing = await self.plugin.service.list_backups()
+                return self._ok({"data": {**listing, "created": created}})
+            raw_id = payload.get("backup_id") if "backup_id" in payload else payload.get("id")
+            if raw_id is None:
+                return self._err("backup_id 不能为空", 400)
+            if not isinstance(raw_id, str) or "\x00" in raw_id or "\n" in raw_id or "\r" in raw_id:
+                return self._err("备份标识不合法，仅允许操作 backups 目录内的受控快照文件", 400)
+            backup_id = raw_id.strip()
+            if not backup_id:
+                return self._err("backup_id 不能为空", 400)
+            if action == "verify":
+                verification = await self.plugin.service.verify_backup(backup_id)
+                listing = await self.plugin.service.list_backups()
+                return self._ok({"data": {**listing, "verification": verification}})
+            deleted = await self.plugin.service.delete_backup(backup_id)
+            listing = await self.plugin.service.list_backups()
+            return self._ok({"data": {**listing, "deleted": deleted}})
+        except ValueError as exc:
+            code = str(exc) or "invalid_backup_id"
+            msg = "备份标识不合法，仅允许操作 backups 目录内的受控快照文件" if code == "invalid_backup_id" else clean_text(exc, 240)
+            return self._err(msg, 400)
+        except FileNotFoundError:
+            return self._err("未找到指定的备份快照文件", 404)
+        except RuntimeError as exc:
+            if str(exc) == "backup_in_progress":
+                return self._err("已有备份任务正在运行中，请稍后再试", 409)
+            if getattr(exc, "code", "") == "backup_integrity_failed":
+                logger.warning("备份快照完整性校验失败 (action=%s): %s", action, exc)
+                return self._err("备份完整性校验失败，快照未落盘", 500)
+            logger.warning("备份操作失败 (action=%s): %s", action, exc)
+            return self._err("备份操作失败，请检查服务端日志", 500)
+        except Exception as exc:
+            logger.warning("备份操作异常 (action=%s): %s", action, exc)
+            return self._err("备份操作失败，请检查服务端日志", 500)
 
     async def maintenance(self):
         result = await self.plugin.service.sleep_maintenance(reason="page_maintenance")

@@ -2593,6 +2593,44 @@
         "type": "bool",
         "default": false
       },
+      "daily_backup_enabled": {
+        "description": "启用每日自动滚动备份",
+        "hint": "开启后后台维护循环每天最多生成一份经过完整性校验的 SQLite 快照，并按滚动备份空间配额与保留天数自动清理旧备份（版本升级与表结构迁移前始终强制备份）。",
+        "type": "bool",
+        "default": true
+      },
+      "backup_max_total_mb": {
+        "description": "滚动备份空间配额（MB）",
+        "hint": "自动滚动清理时保留的备份目录空间配额上限（64–51200 MB，最大 50 GB，默认 512 MB）。若单份数据库较大，建议调高至单库体积的 3 倍以上以便保留多天历史快照；超出配额时仍会安全保留最新一份校验通过的备份。",
+        "type": "int",
+        "default": 512,
+        "min": 64,
+        "max": 51200,
+        "slider": {
+          "min": 64,
+          "max": 51200,
+          "step": 64
+        }
+      },
+      "backup_retention_days": {
+        "description": "滚动备份保留天数",
+        "hint": "超过该天数的非置顶备份会在滚动清理时自动删除（1–365 天，默认保留 7 天；始终保留最新一份校验通过的快照）。",
+        "type": "int",
+        "default": 7,
+        "min": 1,
+        "max": 365,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        }
+      },
+      "backup_dir": {
+        "description": "自动备份保存目录",
+        "hint": "留空则保存在默认插件数据目录 backups/ 下；可填写其他本地磁盘的绝对路径（如 D:\\AstrBotBackups\\memory_companion）以释放系统盘空间。切换后立即生效，原目录中的历史快照不会被删除。",
+        "type": "string",
+        "default": ""
+      },
       "retention_raw_event_days": {
         "description": "原始事件保留天数",
         "hint": "原始流水事件超过该天数后可进入清理。0 表示暂不自动清理。",

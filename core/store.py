@@ -86,6 +86,12 @@ from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
 from .source_query import SourceQuery, SourceQueryError, source_partition
 from .performance_tuning import MemoryPerformancePlan
+from .backup_manager import (
+    BackupManager,
+    DEFAULT_MAX_TOTAL_MB,
+    DEFAULT_RETENTION_DAYS,
+    validate_custom_backup_dir,
+)
 
 
 _ACL_UNSET = object()
@@ -822,10 +828,41 @@ class MemoryStore(SummaryBatchStore):
         *,
         read_only: bool = False,
         performance_plan: MemoryPerformancePlan | None = None,
+        plugin_version: str = "",
+        backup_max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
+        backup_retention_days: int = DEFAULT_RETENTION_DAYS,
+        backup_dir: str = "",
     ):
         self.db_path = Path(db_path)
         self._read_only = bool(read_only)
         self._performance_plan: MemoryPerformancePlan | None = performance_plan
+        self._plugin_version: str = clean_text(plugin_version, 64)
+        self._backup_max_total_mb: int = max(0, int(backup_max_total_mb))
+        self._backup_retention_days: int = max(0, int(backup_retention_days))
+        self._default_backups_dir: Path = self.db_path.parent / "backups"
+        self._configured_backup_dir: str = ""
+        self.backup_manager = BackupManager(
+            self._default_backups_dir,
+            db_stem=self.db_path.stem,
+        )
+        if str(backup_dir or "").strip():
+            try:
+                validated_dir = validate_custom_backup_dir(
+                    str(backup_dir),
+                    db_path=self.db_path,
+                    check_writable=False,
+                )
+                if validated_dir is not None:
+                    self._configured_backup_dir = str(validated_dir)
+                    self.backup_manager = BackupManager(
+                        validated_dir,
+                        db_stem=self.db_path.stem,
+                    )
+            except ValueError as exc:
+                logger.warning(
+                    "[MemoryCompanion] 自定义备份目录无效，已回退默认 backups/ 目录: %s",
+                    exc,
+                )
         if self._read_only:
             if not self.db_path.is_file():
                 raise FileNotFoundError(
@@ -2764,6 +2801,12 @@ class MemoryStore(SummaryBatchStore):
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
                 (self.SCHEMA_VERSION, utc_now()),
             )
+            if self._plugin_version:
+                self._conn.execute(
+                    """INSERT INTO schema_metadata(key,value,updated_at) VALUES('last_backup_plugin_version',?,?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                    (self._plugin_version, utc_now()),
+                )
             self._initialize_summary_batches()
             self._initialize_recallable_memory_view()
             self._conn.commit()
@@ -2936,9 +2979,22 @@ class MemoryStore(SummaryBatchStore):
                     )
         return deleted
 
-    def _backup_before_schema_upgrade_sync(self) -> str:
-        """Create a consistent, private rollback copy before mutating an existing schema."""
+    def _read_schema_meta_value_locked(self, key: str) -> str:
+        schema_columns = self._table_column_names_sync("schema_metadata")
+        if schema_columns != {"key", "value", "updated_at"}:
+            return ""
+        row = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key=?",
+            (key,),
+        ).fetchone()
+        return clean_text(row["value"], 120) if row is not None else ""
 
+    def _backup_before_schema_upgrade_sync(self) -> str:
+        """Create a verified rollback snapshot before schema migrations or plugin version changes.
+
+        Fail-closed: if the backup or its ``PRAGMA integrity_check`` fails, this
+        method raises so ``initialize()`` aborts before mutating the database schema.
+        """
         tables = {
             clean_text(row["name"], 160)
             for row in self._conn.execute(
@@ -2947,22 +3003,32 @@ class MemoryStore(SummaryBatchStore):
         }
         if not tables:
             return ""
-        schema_columns = self._table_column_names_sync("schema_metadata")
-        if schema_columns == {"key", "value", "updated_at"}:
-            row = self._conn.execute(
-                "SELECT value FROM schema_metadata WHERE key='schema_version'"
-            ).fetchone()
-            if row is not None and clean_text(row["value"], 80) == self.SCHEMA_VERSION:
-                return ""
 
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        backup_path = self.db_path.with_name(
-            f"{self.db_path.stem}.before-{self.SCHEMA_VERSION}.{timestamp}{self.db_path.suffix or '.db'}"
+        existing_schema_version = self._read_schema_meta_value_locked("schema_version")
+        needs_migration = existing_schema_version != self.SCHEMA_VERSION
+        stored_plugin_version = self._read_schema_meta_value_locked("last_backup_plugin_version")
+        version_changed = bool(self._plugin_version) and stored_plugin_version != self._plugin_version
+
+        if not needs_migration and not version_changed:
+            return ""
+
+        trigger = "pre_migration" if needs_migration else "version_upgrade"
+        note = (
+            f"schema {existing_schema_version or 'legacy'} -> {self.SCHEMA_VERSION}"
+            if needs_migration
+            else f"plugin {stored_plugin_version or 'unknown'} -> {self._plugin_version}"
         )
-        with closing(sqlite3.connect(str(backup_path))) as backup_conn:
-            self._conn.backup(backup_conn)
-        backup_path.chmod(0o600)
-        return str(backup_path)
+        created = self.backup_manager.create_backup(
+            self._conn,
+            trigger=trigger,
+            plugin_version=self._plugin_version,
+            schema_version=existing_schema_version or "legacy",
+            note=note,
+            auto_prune=True,
+            max_total_mb=self._backup_max_total_mb,
+            retention_days=self._backup_retention_days,
+        )
+        return str(created["path"])
 
     def _table_column_names_sync(self, table: str) -> set[str]:
         return {
@@ -5398,6 +5464,164 @@ class MemoryStore(SummaryBatchStore):
         inside a worker thread.
         """
         return await asyncio.to_thread(self.backup, suffix)
+
+    def configure_backup_dir(
+        self,
+        raw_backup_dir: str = "",
+        *,
+        check_writable: bool = False,
+    ) -> Path:
+        """Hot-switch the active backup directory without touching previous snapshots."""
+        validated = validate_custom_backup_dir(
+            raw_backup_dir,
+            db_path=self.db_path,
+            check_writable=check_writable,
+        )
+        target_dir = validated if validated is not None else self._default_backups_dir
+        configured = str(validated) if validated is not None else ""
+        with self._lock:
+            self._configured_backup_dir = configured
+            if self.backup_manager.backups_dir != target_dir:
+                self.backup_manager = BackupManager(
+                    target_dir,
+                    db_stem=self.db_path.stem,
+                )
+        return target_dir
+
+    def _last_backup_plugin_version_sync(self) -> str:
+        with self._lock:
+            return self._read_schema_meta_value_locked("last_backup_plugin_version")
+
+    def list_backups_sync(
+        self,
+        *,
+        max_total_mb: int | None = None,
+        retention_days: int | None = None,
+        daily_enabled: bool = True,
+    ) -> dict[str, Any]:
+        last_ver = self._last_backup_plugin_version_sync()
+        try:
+            db_size = int(self.db_path.stat().st_size) if self.db_path.is_file() else 0
+        except OSError:
+            db_size = 0
+        with self._lock:
+            manager = self.backup_manager
+            configured_dir = self._configured_backup_dir
+        return manager.list_backups(
+            max_total_mb=self._backup_max_total_mb if max_total_mb is None else max_total_mb,
+            retention_days=self._backup_retention_days if retention_days is None else retention_days,
+            daily_enabled=daily_enabled,
+            plugin_version=self._plugin_version,
+            last_backup_plugin_version=last_ver,
+            last_pre_migration_backup=Path(self.last_schema_backup_path).name if self.last_schema_backup_path else "",
+            db_size_bytes=db_size,
+            using_custom_dir=bool(configured_dir),
+            configured_backup_dir=configured_dir,
+        )
+
+    async def list_backups_async(
+        self,
+        *,
+        max_total_mb: int | None = None,
+        retention_days: int | None = None,
+        daily_enabled: bool = True,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.list_backups_sync,
+            max_total_mb=max_total_mb,
+            retention_days=retention_days,
+            daily_enabled=daily_enabled,
+        )
+
+    def create_managed_backup_sync(
+        self,
+        *,
+        trigger: str = "manual",
+        note: str = "",
+        pinned: bool = False,
+        auto_prune: bool = True,
+        max_total_mb: int | None = None,
+        retention_days: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self.backup_manager.create_backup(
+                self._conn,
+                trigger=trigger,
+                plugin_version=self._plugin_version,
+                schema_version=self.SCHEMA_VERSION,
+                note=note,
+                pinned=pinned,
+                auto_prune=auto_prune,
+                max_total_mb=self._backup_max_total_mb if max_total_mb is None else max_total_mb,
+                retention_days=self._backup_retention_days if retention_days is None else retention_days,
+            )
+
+    async def create_managed_backup_async(
+        self,
+        *,
+        trigger: str = "manual",
+        note: str = "",
+        pinned: bool = False,
+        auto_prune: bool = True,
+        max_total_mb: int | None = None,
+        retention_days: int | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.create_managed_backup_sync,
+            trigger=trigger,
+            note=note,
+            pinned=pinned,
+            auto_prune=auto_prune,
+            max_total_mb=max_total_mb,
+            retention_days=retention_days,
+        )
+
+    def verify_managed_backup_sync(self, backup_id: str) -> dict[str, Any]:
+        with self._lock:
+            manager = self.backup_manager
+        return manager.verify_backup(backup_id)
+
+    async def verify_managed_backup_async(self, backup_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.verify_managed_backup_sync, backup_id)
+
+    def delete_managed_backup_sync(self, backup_id: str) -> dict[str, Any]:
+        with self._lock:
+            manager = self.backup_manager
+        return manager.delete_backup(backup_id)
+
+    async def delete_managed_backup_async(self, backup_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.delete_managed_backup_sync, backup_id)
+
+    def maybe_run_daily_backup_sync(
+        self,
+        *,
+        enabled: bool = True,
+        max_total_mb: int | None = None,
+        retention_days: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self.backup_manager.maybe_create_daily_backup(
+                self._conn,
+                enabled=enabled,
+                plugin_version=self._plugin_version,
+                schema_version=self.SCHEMA_VERSION,
+                max_total_mb=self._backup_max_total_mb if max_total_mb is None else max_total_mb,
+                retention_days=self._backup_retention_days if retention_days is None else retention_days,
+            )
+
+    async def maybe_run_daily_backup_async(
+        self,
+        *,
+        enabled: bool = True,
+        max_total_mb: int | None = None,
+        retention_days: int | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.maybe_run_daily_backup_sync,
+            enabled=enabled,
+            max_total_mb=max_total_mb,
+            retention_days=retention_days,
+        )
 
     async def clear_all_memory_data(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._clear_all_memory_data_sync)
