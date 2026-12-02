@@ -1138,7 +1138,10 @@ async function go(viewId, options) {
     node.innerHTML = view.render(payload, opts);
     if (typeof wrapResponsiveTables === "function") wrapResponsiveTables(node);
     host.appendChild(node);
-    if (typeof view.mount === "function") view.mount(node, payload, opts);
+    if (typeof view.mount === "function") {
+      const cleanup = view.mount(node, payload, opts);
+      registerViewCleanup(cleanup);
+    }
     if (canInPlace) {
       host.scrollTop = prevScrollTop;
       if (prevWinScrollY && typeof window !== "undefined" && typeof window.scrollTo === "function") {
@@ -6854,6 +6857,274 @@ function renderBackupManagerCard(backupsRes) {
   );
 }
 
+const SHADOW_STATUS_META = {
+  idle: { label: "空闲待命", tone: "idle" },
+  running: { label: "影子构建中", tone: "running" },
+  replaying: { label: "重放增量中", tone: "running" },
+  paused: { label: "已暂停", tone: "warn" },
+  interrupted: { label: "中断待续", tone: "warn" },
+  completed: { label: "已完成切换", tone: "ok" },
+  aborted: { label: "已中止（原库完好）", tone: "danger" },
+  cancelled: { label: "已取消（原库完好）", tone: "idle" },
+};
+
+function describeShadowMismatchReason(reason) {
+  const code = compact(reason);
+  if (code === "model_changed_same_dim") return "同维度模型切换（必须影子重建）";
+  if (code === "provider_changed_same_dim") return "同维度 Provider 切换（必须影子重建）";
+  if (code === "provider_and_model_changed") return "Provider 与模型均已变更";
+  if (code === "provider_changed") return "Embedding Provider 已变更";
+  if (code === "model_changed") return "Embedding 模型已变更";
+  if (code === "model_and_dimension_changed") return "模型与向量维度均已变更";
+  if (code === "dimension_changed") return "向量维度已变更";
+  if (code === "legacy_provider_changed") return "历史向量来源 Provider 不一致";
+  if (code === "legacy_dimension_changed") return "历史向量维度不一致";
+  if (code === "mixed_active_dimensions") return "活跃索引存在多维度混存";
+  if (code === "matched") return "模型指纹一致";
+  if (code === "empty_index") return "活跃索引为空";
+  if (code === "uninitialized") return "待登记完整指纹";
+  if (code === "provider_unavailable") return "无可用 Embedding Provider";
+  return code || "状态未知";
+}
+
+function describeShadowAbortReason(reason) {
+  const text = compact(reason);
+  if (!text) return "";
+  if (text.indexOf("failure_rate_exceeded:") === 0) {
+    return "嵌入失败率超过 2% 安全门槛（" + text.slice("failure_rate_exceeded:".length) + "），已自动中止并完整保留原有活跃向量。";
+  }
+  if (text === "cancelled_by_operator") return "已由管理员手动取消，原有活跃向量保持 100% 完好。";
+  if (text === "embedding_provider_unavailable") return "Embedding Provider 不可用，重建已安全中止。";
+  return "重建中止原因：" + text;
+}
+
+function formatFingerprintMeta(fp, emptyText) {
+  if (!fp || (!compact(fp.provider_id) && !compact(fp.model_name) && !int(fp.dim))) {
+    return '<div class="shadow-fp-empty">' + esc(emptyText || "尚未记录") + "</div>";
+  }
+  const provider = compact(fp.provider_id) || "-";
+  const model = compact(fp.model_name) || "（Provider 未声明模型名）";
+  const dim = int(fp.dim) > 0 ? int(fp.dim) + "D" : "待探测";
+  const key = compact(fp.normalized_key) || "-";
+  return (
+    '<dl class="shadow-fp-dl">' +
+      '<div><dt>Provider</dt><dd>' + esc(provider) + "</dd></div>" +
+      '<div><dt>模型名</dt><dd>' + esc(model) + "</dd></div>" +
+      '<div><dt>维度</dt><dd>' + esc(dim) + "</dd></div>" +
+      '<div><dt>指纹键</dt><dd><code class="shadow-fp-code">' + esc(key) + "</code></dd></div>" +
+    "</dl>"
+  );
+}
+
+function renderShadowEmbeddingCard(shadowRes, draftInputs) {
+  const actions =
+    '<button class="btn is-sm" type="button" id="shadowEmbedRefreshBtn">刷新状态</button>';
+
+  if (!shadowRes || !shadowRes.ok) {
+    const errText = compact(shadowRes && shadowRes.error) || "无法读取影子索引重建状态";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到影子重建状态") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看 Embedding 模型指纹与控制影子索引重建。" : errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="shadowEmbeddingCard" class="shadow-embed-wrap">' +
+      card(
+        "影子索引重建与 Embedding 模型指纹",
+        "同维度换模型零污染检测、断点续建、增量重放与 ≤ 2% 失败率原子切换",
+        body,
+        actions,
+        "shadow-embed-card"
+      ) +
+      "</div>"
+    );
+  }
+
+  const st = shadowRes.data || {};
+  const statusCode = compact(st.status) || "idle";
+  const meta = SHADOW_STATUS_META[statusCode] || { label: statusCode, tone: "idle" };
+  const mismatch = Boolean(st.model_fingerprint_mismatch);
+  const progressPct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
+  const failurePct = (Number(st.failure_rate || 0) * 100).toFixed(2);
+  const maxFailurePct = (Number(st.max_failure_rate || 0.02) * 100).toFixed(0);
+  const generation = Math.max(0, int(st.generation));
+  const batchSizeVal =
+    draftInputs && draftInputs.batchSize !== "" && draftInputs.batchSize != null
+      ? draftInputs.batchSize
+      : Math.max(1, int(st.batch_size || 16));
+  const batchDelayVal =
+    draftInputs && draftInputs.batchDelayMs !== "" && draftInputs.batchDelayMs != null
+      ? draftInputs.batchDelayMs
+      : Math.max(0, int(st.batch_delay_ms != null ? st.batch_delay_ms : 250));
+
+  let bannerHtml = "";
+  if (mismatch) {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-mismatch" role="alert">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-warn">模型指纹不一致</span>' +
+          "<b>" + esc(describeShadowMismatchReason(st.mismatch_reason)) + "</b>" +
+        "</div>" +
+        "<p>" + esc(compact(st.mismatch_detail) || "当前活跃向量与实时配置模型指纹不匹配，请启动影子索引重建。") + "</p>" +
+      "</div>";
+  } else if (statusCode === "aborted") {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-danger" role="alert">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-danger">切换已安全中止</span>' +
+          "<b>原活跃向量已 100% 完整保留</b>" +
+        "</div>" +
+        "<p>" + esc(describeShadowAbortReason(st.abort_reason) || "本次影子构建未满足切换门槛，活跃索引未受任何影响。") + "</p>" +
+        (compact(st.last_error) ? '<p class="shadow-err-detail">最近错误：' + esc(st.last_error) + "</p>" : "") +
+      "</div>";
+  } else if (statusCode === "interrupted") {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-mismatch">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-warn">检测到断点检查点</span>' +
+          "<b>第 " + esc(fmtInt(generation)) + " 版索引重建因进程重启暂停</b>" +
+        "</div>" +
+        "<p>已保存进度与已生成影子向量完好保留，点击「继续重建」即可从检查点续跑，无需从头消耗额度。</p>" +
+      "</div>";
+  } else if (statusCode === "completed") {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-ok">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-ok">指纹一致</span>' +
+          "<b>第 " + esc(fmtInt(generation)) + " 版影子索引已原子切换生效</b>" +
+        "</div>" +
+        "<p>" + esc(compact(st.mismatch_detail) || "活跃向量索引已与当前模型指纹完全同步。") + "</p>" +
+      "</div>";
+  } else {
+    bannerHtml =
+      '<div class="shadow-embed-banner is-neutral">' +
+        '<div class="shadow-banner-head">' +
+          '<span class="shadow-pill is-' + esc(meta.tone) + '">' + esc(describeShadowMismatchReason(st.mismatch_reason)) + "</span>" +
+          "<b>" + esc(compact(st.mismatch_detail) || "活跃向量索引状态正常。") + "</b>" +
+        "</div>" +
+      "</div>";
+  }
+
+  const fpGrid =
+    '<div class="shadow-fp-grid">' +
+      '<div class="shadow-fp-box">' +
+        '<div class="shadow-fp-head">' +
+          "<b>当前活跃索引指纹</b>" +
+          '<span class="shadow-fp-count">活跃向量 ' + esc(fmtInt(st.active_vector_count || 0)) + " 条</span>" +
+        "</div>" +
+        formatFingerprintMeta(st.active_fingerprint, "尚未登记活跃模型指纹") +
+      "</div>" +
+      '<div class="shadow-fp-box' + (mismatch ? " is-mismatch" : "") + '">' +
+        '<div class="shadow-fp-head">' +
+          "<b>实时配置 Provider 指纹</b>" +
+          '<span class="shadow-fp-count">候选记忆 ' + esc(fmtInt(st.eligible_memory_count || 0)) + " 条</span>" +
+        "</div>" +
+        formatFingerprintMeta(st.live_fingerprint, "未检测到可用 Embedding Provider") +
+      "</div>" +
+    "</div>";
+
+  const progressTone =
+    statusCode === "aborted"
+      ? "is-danger"
+      : statusCode === "completed"
+      ? "is-ok"
+      : statusCode === "paused" || statusCode === "interrupted"
+      ? "is-warn"
+      : "is-accent";
+
+  const genVersionLabel =
+    generation > 0 ? "索引版本 · 第 " + fmtInt(generation) + " 版" : "索引版本 · 初始版";
+  const genVersionTooltip =
+    "当前使用初始向量索引；每次完成影子重建并切换新模型后版本号 +1，切库失败则自动保持原版";
+
+  const progressBox =
+    '<div class="shadow-progress-box">' +
+      '<div class="shadow-progress-head">' +
+        '<div class="shadow-progress-title">' +
+          '<span class="shadow-pill is-' + esc(meta.tone) + '">' + esc(meta.label) + "</span>" +
+          '<span class="shadow-gen-tag" title="' + esc(genVersionTooltip) + '">' + esc(genVersionLabel) + "</span>" +
+        "</div>" +
+        '<span class="shadow-progress-num">' +
+          esc(fmtInt(st.processed_count || 0)) + " / " + esc(fmtInt(st.total_candidates || 0)) +
+          "（" + esc(progressPct.toFixed(1)) + "%）" +
+        "</span>" +
+      "</div>" +
+      '<div class="shadow-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + esc(String(Math.round(progressPct))) + '">' +
+        '<div class="shadow-progress-fill ' + progressTone + '" style="width:' + esc(String(progressPct)) + '%"></div>' +
+      "</div>" +
+      '<div class="shadow-kpi-row">' +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">已写入影子</span>' +
+          '<strong>' + esc(fmtInt(st.succeeded_count || 0)) + "</strong>" +
+          '<span class="shadow-kpi-sub">暂存 ' + esc(fmtInt(st.shadow_vector_count || 0)) + " 条</span>" +
+        "</div>" +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">失败 / 失败率</span>' +
+          '<strong' + (Number(st.failure_rate || 0) > Number(st.max_failure_rate || 0.02) ? ' class="is-danger"' : "") + ">" +
+            esc(fmtInt(st.failed_count || 0)) + "（" + esc(failurePct) + "%）" +
+          "</strong>" +
+          '<span class="shadow-kpi-sub">切库门槛 ≤ ' + esc(maxFailurePct) + "%</span>" +
+        "</div>" +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">增量重放队列</span>' +
+          "<strong>" + esc(fmtInt(st.dirty_pending_count || 0)) + " 待重放</strong>" +
+          '<span class="shadow-kpi-sub">已重放 ' + esc(fmtInt(st.dirty_replayed_count || 0)) + " 条</span>" +
+        "</div>" +
+        '<div class="shadow-kpi">' +
+          '<span class="shadow-kpi-label">检查点游标</span>' +
+          '<strong class="shadow-cursor-val">' + esc(compact(st.cursor_memory_id) || "—") + "</strong>" +
+          '<span class="shadow-kpi-sub">重启后支持断点续建</span>' +
+        "</div>" +
+      "</div>" +
+    "</div>";
+
+  const canStart = Boolean(st.can_start);
+  const canPause = Boolean(st.can_pause);
+  const canResume = Boolean(st.can_resume);
+  const canCancel = Boolean(st.can_cancel);
+
+  const actionBar =
+    '<div class="shadow-action-bar">' +
+      '<div class="shadow-rate-controls">' +
+        '<label class="shadow-rate-field" for="shadowBatchSize">' +
+          "<span>每批条数</span>" +
+          '<input id="shadowBatchSize" type="number" min="1" max="200" value="' + esc(String(batchSizeVal)) + '" />' +
+        "</label>" +
+        '<label class="shadow-rate-field" for="shadowBatchDelayMs">' +
+          "<span>批次间隔 (ms)</span>" +
+          '<input id="shadowBatchDelayMs" type="number" min="0" max="30000" step="50" value="' + esc(String(batchDelayVal)) + '" />' +
+        "</label>" +
+      "</div>" +
+      '<div class="shadow-action-btns">' +
+        (canResume
+          ? '<button class="btn is-primary" type="button" id="shadowEmbedResumeBtn">继续重建</button>'
+          : '<button class="btn is-primary" type="button" id="shadowEmbedStartBtn"' + (canStart ? "" : " disabled") + ">启动影子重建</button>") +
+        '<button class="btn" type="button" id="shadowEmbedPauseBtn"' + (canPause ? "" : " disabled") + ">暂停</button>" +
+        '<button class="btn is-warn-outline" type="button" id="shadowEmbedCancelBtn"' + (canCancel ? "" : " disabled") + ">取消重建</button>" +
+      "</div>" +
+      '<div class="db-action-hint">影子重建在独立表分批限速生成新向量，期间日常聊天、记忆写入与旧向量召回零中断；主扫描完成后自动重放期间新增/编辑/删除记录，仅当失败率 ≤ 2% 时单事务原子切换并刷新缓存，超阈值或取消时原有活跃向量 100% 完好保留。</div>' +
+    "</div>";
+
+  return (
+    '<div id="shadowEmbeddingCard" class="shadow-embed-wrap">' +
+    card(
+      "影子索引重建与 Embedding 模型指纹",
+      "检测同维度换模型等指纹变更，在独立影子表限速分批重建并在 ≤ 2% 失败率门槛内原子切库",
+      bannerHtml + fpGrid + progressBox + actionBar,
+      actions,
+      "shadow-embed-card"
+    ) +
+    "</div>"
+  );
+}
+
+function fetchShadowEmbeddingSnapshot() {
+  return apiPost("/maintenance/shadow-embedding", { action: "status" })
+    .then((res) => ({ ok: true, data: (res && res.data) || res || {} }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "影子索引状态读取失败" }));
+}
+
 function renderMigrateOutputContent(output) {
   return output
     ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
@@ -6908,17 +7179,19 @@ defineView("migrate", {
   title: "维护与迁移",
   navLabel: "维护与迁移",
   eyebrow: "Import · Maintenance",
-  hint: "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
+  hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const [preset, dbHealth, backups] = await Promise.all([
+    const [preset, dbHealth, backups, shadowEmbed] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
       fetchDbHealthSnapshot(),
       fetchBackupsSnapshot(),
+      fetchShadowEmbeddingSnapshot(),
     ]);
     return {
       preset: preset.preset || {},
       dbHealth,
       backups,
+      shadowEmbed,
       dbShrinkReport: migrateDbShrinkReport,
       allowedRoots: preset.allowed_import_roots || {},
       output: migrateOutput,
@@ -6931,6 +7204,7 @@ defineView("migrate", {
 
     const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
     const backupCard = renderBackupManagerCard(data.backups);
+    const shadowEmbedCard = renderShadowEmbeddingCard(data.shadowEmbed, null);
 
     const presets =
       '<div class="tool-block"><b>1. 功能预设（轻量 / 标准 / 陪伴）</b>' +
@@ -7053,6 +7327,7 @@ defineView("migrate", {
     return (
       '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
       '<div id="backupManagerSlot">' + backupCard + "</div>" +
+      '<div id="shadowEmbeddingSlot">' + shadowEmbedCard + "</div>" +
       '<div class="grid split-2">' +
       card("维护工具", "按顺序执行更稳妥", presets + tools) +
       card(
@@ -7063,9 +7338,152 @@ defineView("migrate", {
       "</div>"
     );
   },
-  mount(node) {
+  mount(node, data) {
     let dbHealthRefreshBusy = false;
     let backupBusy = false;
+    let shadowRefreshBusy = false;
+    let shadowPollTimer = 0;
+    const shadowDraft = { batchSize: "", batchDelayMs: "" };
+
+    const stopShadowPoll = () => {
+      if (shadowPollTimer) {
+        window.clearTimeout(shadowPollTimer);
+        shadowPollTimer = 0;
+      }
+    };
+
+    const scheduleShadowPollIfActive = (shadowRes) => {
+      stopShadowPoll();
+      const st = shadowRes && shadowRes.ok && shadowRes.data ? shadowRes.data : null;
+      const statusCode = st ? compact(st.status) : "";
+      if (statusCode === "running" || statusCode === "replaying") {
+        shadowPollTimer = window.setTimeout(() => {
+          shadowPollTimer = 0;
+          if (node.isConnected === false || state.view !== "migrate") return;
+          refreshShadowEmbedInPlace({ showToast: false, silent: true });
+        }, 1200);
+      }
+    };
+
+    const readShadowDraftInputs = () => {
+      const slot = $("#shadowEmbeddingSlot", node) || node;
+      const bsInput = $("#shadowBatchSize", slot);
+      const bdInput = $("#shadowBatchDelayMs", slot);
+      if (bsInput) shadowDraft.batchSize = bsInput.value;
+      if (bdInput) shadowDraft.batchDelayMs = bdInput.value;
+    };
+
+    const controlShadowEmbed = async (action, label) => {
+      readShadowDraftInputs();
+      if (action === "cancel") {
+        const confirmed = await showInlineConfirmation(
+          "确认取消影子索引重建",
+          "将停止本次影子构建并清理暂存的影子向量；原有活跃向量与模型指纹将保持 100% 完好不受任何影响。确定取消？",
+          "确认取消"
+        );
+        if (!confirmed) return;
+      }
+      const payload = { action };
+      if (action === "start" || action === "resume") {
+        const parsedBatch = parseInt(shadowDraft.batchSize, 10);
+        const parsedDelay = parseInt(shadowDraft.batchDelayMs, 10);
+        if (Number.isFinite(parsedBatch) && parsedBatch > 0) payload.batch_size = parsedBatch;
+        if (Number.isFinite(parsedDelay) && parsedDelay >= 0) payload.batch_delay_ms = parsedDelay;
+      }
+      await withBusy(label + "中…", async () => {
+        try {
+          const res = await apiPost("/maintenance/shadow-embedding", payload);
+          const dataObj = (res && res.data) || res || {};
+          migrateOutput = dataObj;
+          toast(label + "成功", "ok");
+          const nextRes = { ok: true, data: dataObj };
+          const slot = $("#shadowEmbeddingSlot", node);
+          if (slot && node.isConnected !== false && state.view === "migrate") {
+            slot.innerHTML = renderShadowEmbeddingCard(nextRes, shadowDraft);
+            bindShadowEmbedControls();
+            scheduleShadowPollIfActive(nextRes);
+          }
+          if (dataObj.status === "completed") {
+            invalidatePool();
+            await refreshDbHealthInPlace({ showToast: false });
+          }
+        } catch (error) {
+          migrateOutput = { error: error.message };
+          toast(label + "失败：" + error.message, "error");
+          await refreshShadowEmbedInPlace({ showToast: false, silent: true });
+        }
+        syncMigrateOutputSlot();
+      });
+    };
+
+    const bindShadowEmbedControls = () => {
+      const slot = $("#shadowEmbeddingSlot", node) || node;
+      const bsInput = $("#shadowBatchSize", slot);
+      const bdInput = $("#shadowBatchDelayMs", slot);
+      if (bsInput) bsInput.addEventListener("input", () => { shadowDraft.batchSize = bsInput.value; });
+      if (bdInput) bdInput.addEventListener("input", () => { shadowDraft.batchDelayMs = bdInput.value; });
+      const refreshBtn = $("#shadowEmbedRefreshBtn", slot);
+      if (refreshBtn) refreshBtn.addEventListener("click", () => refreshShadowEmbedInPlace({ showToast: true }));
+      const startBtn = $("#shadowEmbedStartBtn", slot);
+      if (startBtn) startBtn.addEventListener("click", () => controlShadowEmbed("start", "启动影子重建"));
+      const resumeBtn = $("#shadowEmbedResumeBtn", slot);
+      if (resumeBtn) resumeBtn.addEventListener("click", () => controlShadowEmbed("resume", "继续影子重建"));
+      const pauseBtn = $("#shadowEmbedPauseBtn", slot);
+      if (pauseBtn) pauseBtn.addEventListener("click", () => controlShadowEmbed("pause", "暂停影子重建"));
+      const cancelBtn = $("#shadowEmbedCancelBtn", slot);
+      if (cancelBtn) cancelBtn.addEventListener("click", () => controlShadowEmbed("cancel", "取消影子重建"));
+    };
+
+    const refreshShadowEmbedInPlace = async (opts) => {
+      if (shadowRefreshBusy) return;
+      shadowRefreshBusy = true;
+      readShadowDraftInputs();
+      const slot = $("#shadowEmbeddingSlot", node);
+      const refreshBtn = $("#shadowEmbedRefreshBtn", slot || node);
+      const prevBtnText = refreshBtn ? refreshBtn.textContent : "";
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const focusedId =
+        activeEl && activeEl.id && slot && typeof slot.contains === "function" && slot.contains(activeEl)
+          ? activeEl.id
+          : "";
+      if (refreshBtn && !(opts && opts.silent)) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "刷新中…";
+      }
+      try {
+        const nextShadow = await fetchShadowEmbeddingSnapshot();
+        if (node.isConnected === false || state.view !== "migrate") return;
+        if (slot) {
+          slot.innerHTML = renderShadowEmbeddingCard(nextShadow, shadowDraft);
+          bindShadowEmbedControls();
+          scheduleShadowPollIfActive(nextShadow);
+          if (focusedId) {
+            const nextFocused = $("#" + focusedId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), slot);
+            if (nextFocused && !nextFocused.disabled && typeof nextFocused.focus === "function") {
+              try { nextFocused.focus({ preventScroll: true }); } catch (err) { nextFocused.focus(); }
+            }
+          }
+        }
+        if (nextShadow.ok && nextShadow.data && nextShadow.data.status === "completed" && opts && opts.silent) {
+          invalidatePool();
+          refreshDbHealthInPlace({ showToast: false });
+        }
+        if (opts && opts.showToast) {
+          toast(
+            nextShadow.ok ? "影子索引状态已刷新" : ("状态刷新失败：" + (nextShadow.error || "未知错误")),
+            nextShadow.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        shadowRefreshBusy = false;
+        const currentBtn = $("#shadowEmbedRefreshBtn", slot || node);
+        if (currentBtn && currentBtn === refreshBtn) {
+          currentBtn.disabled = false;
+          currentBtn.textContent = prevBtnText || "刷新状态";
+        }
+      }
+    };
+
     const syncMigrateOutputSlot = () => {
       const outputSlot = $("#migrateOutputSlot", node);
       if (outputSlot) outputSlot.innerHTML = renderMigrateOutputContent(migrateOutput);
@@ -7408,12 +7826,15 @@ defineView("migrate", {
         if (/导入|迁移|修复|维护|清空/.test(label)) {
           await refreshDbHealthInPlace({ showToast: false });
           await refreshBackupsInPlace({ showToast: false });
+          await refreshShadowEmbedInPlace({ showToast: false, silent: true });
         }
       });
     };
 
     bindDbHealthControls();
     bindBackupControls();
+    bindShadowEmbedControls();
+    scheduleShadowPollIfActive(data && data.shadowEmbed);
 
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
       const targetId = state.pendingViewFocus.target;
@@ -7571,6 +7992,10 @@ defineView("migrate", {
       if (!confirmed) throw new Error("已取消");
       return apiPost("/maintenance/clear_all", { confirm: "清空" });
     }, "清空记忆");
+
+    return () => {
+      stopShadowPoll();
+    };
   },
 });
 

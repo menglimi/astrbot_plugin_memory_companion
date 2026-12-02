@@ -1066,6 +1066,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.store.register_invalidation("injection", self._injection_cache.clear)
         self._person_card_cache: dict[tuple[str, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
+        self.store.register_invalidation("query_vector", self._query_vector_cache.clear)
+        self.store.register_invalidation("retrieval_result", self._retrieval_result_cache.clear)
         self._reconstruction_states: dict[str, dict[str, Any]] = {}
         self._query_generation = secrets.token_hex(8)
         self._reconstruction_lock = asyncio.Lock()
@@ -7998,6 +8000,44 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 vector = self._normalize_embedding_vector(vector)
                 if not vector:
                     return False
+                from .shadow_embedding import (
+                    build_embedding_fingerprint,
+                    compare_embedding_fingerprints,
+                    extract_provider_model_name,
+                    inspect_active_embedding_state_sync,
+                    set_active_embedding_fingerprint_sync,
+                )
+                model_name = extract_provider_model_name(provider)
+                live_fp = build_embedding_fingerprint(provider_id, model_name, len(vector))
+                (
+                    stored_fp,
+                    active_vector_count,
+                    observed_provider_ids,
+                    observed_dims,
+                ) = await asyncio.to_thread(inspect_active_embedding_state_sync, self.store)
+                fp_cmp = compare_embedding_fingerprints(
+                    stored_fp,
+                    live_fp,
+                    active_vector_count=active_vector_count,
+                    observed_provider_ids=observed_provider_ids,
+                    observed_dims=observed_dims,
+                )
+                if fp_cmp.get("mismatch"):
+                    stored_desc = (
+                        stored_fp.normalized_key
+                        if stored_fp is not None
+                        else f"legacy({','.join(observed_provider_ids)}|{','.join(str(d) for d in observed_dims)})"
+                    )
+                    warn_key = f"fp_mismatch:{stored_desc}->{live_fp.normalized_key}"
+                    if warn_key not in self._embedding_provider_warned:
+                        self._embedding_provider_warned.add(warn_key)
+                        logger.warning(
+                            "[MemoryCompanion] 检测到 Embedding 模型指纹不一致（%s），已跳过实时写入以免污染活跃向量；请在维护面板执行影子索引重建: stored=%s live=%s",
+                            fp_cmp.get("reason", "mismatch"),
+                            stored_desc,
+                            live_fp.normalized_key,
+                        )
+                    return False
                 current = await self.store.get_memory(record.id)
                 if current is None or self._memory_embedding_text_hash(current) != text_hash:
                     return False
@@ -8007,6 +8047,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     text_hash=text_hash,
                     vector=vector,
                 )
+                if stored_fp is None or (
+                    (not stored_fp.model_name and live_fp.model_name)
+                    or (stored_fp.dim == 0 and live_fp.dim > 0)
+                ):
+                    await asyncio.to_thread(
+                        set_active_embedding_fingerprint_sync,
+                        self.store,
+                        live_fp,
+                    )
                 return True
             except Exception as error:
                 logger.warning(
@@ -13747,6 +13796,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         cooldown_map = self.__dict__.get("_memory_recall_emotion_cooldown")
         if isinstance(cooldown_map, dict):
             cooldown_map.clear()
+        self._query_vector_cache.clear()
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
@@ -13788,6 +13838,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        rebuilder = self.__dict__.get("_shadow_embedding_rebuilder_instance")
+        if rebuilder is not None:
+            await rebuilder.cancel_for_clear()
         self._embedding_backfill_inflight.clear()
         self._embedding_memory_inflight.clear()
         self._embedding_backfill_last_run.clear()
@@ -20391,10 +20444,46 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 task.cancel()
         hook_tasks.clear()
 
+    @property
+    def shadow_embedding_rebuilder(self) -> Any:
+        rebuilder = self.__dict__.get("_shadow_embedding_rebuilder_instance")
+        if rebuilder is None:
+            from .shadow_embedding import ShadowEmbeddingRebuilder
+
+            rebuilder = ShadowEmbeddingRebuilder(self)
+            self._shadow_embedding_rebuilder_instance = rebuilder
+        return rebuilder
+
+    async def shadow_embedding_status(self) -> dict[str, Any]:
+        """Return active vs live embedding fingerprint and shadow rebuild progress."""
+        return await self.shadow_embedding_rebuilder.status()
+
+    async def control_shadow_embedding(
+        self,
+        action: str,
+        *,
+        batch_size: int | None = None,
+        batch_delay_ms: int | None = None,
+        wait_for_completion: bool = False,
+    ) -> dict[str, Any]:
+        """Control generational shadow embedding index rebuild safely."""
+        return await self.shadow_embedding_rebuilder.control(
+            action,
+            batch_size=batch_size,
+            batch_delay_ms=batch_delay_ms,
+            wait_for_completion=wait_for_completion,
+        )
+
     def close(self) -> None:
         if self._closed:
             return
         self._closing = True
+        rebuilder = self.__dict__.get("_shadow_embedding_rebuilder_instance")
+        if rebuilder is not None:
+            try:
+                rebuilder.shutdown()
+            except Exception as exc:
+                logger.warning("[MemoryCompanion] 停止影子索引重建任务失败: %s", exc)
         if self._summary_recovery_task is not None and not self._summary_recovery_task.done():
             self._summary_recovery_status["state"] = "stopping"
         for task in list(self._background_tasks):

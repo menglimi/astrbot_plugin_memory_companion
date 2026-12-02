@@ -352,6 +352,7 @@ UI_VIEW_ENDPOINTS = {
         "/maintenance/summary_orphans/preview",
         "/maintenance/summary_orphans/resolve",
         "/maintenance/backups",
+        "/maintenance/shadow-embedding",
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
         "/maintenance/audit/apply",
@@ -616,6 +617,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/db_optimize",
         "/atlas/rebuild",
         "/maintenance/backups",
+        "/maintenance/shadow-embedding",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -801,6 +803,12 @@ class PluginPageApi:
             ("/maintenance/db_health", self.db_health, ["GET"], "MemoryCompanion Page database health snapshot"),
             ("/maintenance/db_optimize", self.db_optimize, ["POST"], "MemoryCompanion Page database shrink and optimize"),
             ("/maintenance/backups", self.maintenance_backups, ["POST"], "MemoryCompanion Page managed SQLite backups"),
+            (
+                "/maintenance/shadow-embedding",
+                self.shadow_embedding_maintenance,
+                ["POST"],
+                "MemoryCompanion Page shadow embedding rebuild and fingerprint",
+            ),
             ("/maintenance/release_summary_batches", self.release_summary_batches, ["POST"], "MemoryCompanion Page bulk release quarantined summary batches"),
             ("/import/livingmemory/preview", self.import_preview, ["GET"], "MemoryCompanion Page import preview"),
             ("/import/livingmemory/run", self.import_run, ["POST"], "MemoryCompanion Page import run"),
@@ -5923,6 +5931,41 @@ class PluginPageApi:
         except Exception as exc:
             logger.warning("备份操作异常 (action=%s): %s", action, exc)
             return self._err("备份操作失败，请检查服务端日志", 500)
+
+    async def shadow_embedding_maintenance(self):
+        """Manage embedding model fingerprint verification and generational shadow rebuild."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        action = clean_text(payload.get("action"), 32).lower() or "status"
+        if action not in {"status", "start", "pause", "resume", "cancel"}:
+            return self._err("action 必须为 status、start、pause、resume 或 cancel", 400)
+        raw_batch_size = payload.get("batch_size")
+        raw_batch_delay_ms = payload.get("batch_delay_ms")
+        batch_size = (
+            self._int(raw_batch_size, 0)
+            if raw_batch_size not in (None, "")
+            else None
+        )
+        batch_delay_ms = (
+            self._int(raw_batch_delay_ms, 0)
+            if raw_batch_delay_ms not in (None, "")
+            else None
+        )
+        result = await self.plugin.service.control_shadow_embedding(
+            action,
+            batch_size=batch_size,
+            batch_delay_ms=batch_delay_ms,
+        )
+        if isinstance(result, dict) and result.get("ok") is False:
+            error_code = str(result.get("error_code") or "shadow_embedding_failed")
+            status = 409 if error_code == "shadow_rebuild_in_progress" else 400
+            return self._err(
+                str(result.get("error") or "影子索引重建操作失败"),
+                status,
+                extra={"error_code": error_code, "data": result},
+            )
+        return self._ok({"data": result})
 
     async def maintenance(self):
         result = await self.plugin.service.sleep_maintenance(reason="page_maintenance")
