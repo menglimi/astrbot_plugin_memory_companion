@@ -9795,7 +9795,18 @@ class MemoryStore(SummaryBatchStore):
                                     NULLIF(created_at, ''), updated_at)) AS first_at,
                        MAX(COALESCE(NULLIF(occurred_at, ''),
                                     NULLIF(created_at, ''), updated_at)) AS last_at,
-                       SUM(CASE WHEN memory_type='relationship_claim' THEN 1 ELSE 0 END) AS commitments
+                       SUM(
+                           CASE
+                               WHEN memory_type='relationship_claim' THEN 1
+                               WHEN memory_type='assertion'
+                                    AND json_valid(metadata)
+                                    AND COALESCE(json_extract(metadata, '$.profile_state'), 'active') IN ('active', '')
+                                    AND LOWER(COALESCE(json_extract(metadata, '$.profile_dimension'), '')) IN ('commitment', 'relation')
+                                    AND LOWER(COALESCE(json_extract(metadata, '$.profile_polarity'), 'positive')) != 'negative'
+                               THEN 1
+                               ELSE 0
+                           END
+                       ) AS commitments
                 FROM memories
                 WHERE {where}
                 """,

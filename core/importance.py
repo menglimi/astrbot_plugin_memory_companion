@@ -210,6 +210,64 @@ class ImportanceEvaluator:
             "final": self.evaluate(record, base=base, dimensions=dimensions),
         }
 
+    _SIGNAL_DIMENSIONS = (
+        "preference",
+        "relationship",
+        "promise",
+        "open_loop",
+        "creative",
+        "emotional",
+        "self_continuity",
+        "intimacy",
+        "vulnerability",
+    )
+    _SIGNAL_PHASES = frozenset({
+        "neutral",
+        "closeness",
+        "comfort",
+        "conflict",
+        "repair",
+        "boundary",
+        "promise",
+        "sensitive",
+    })
+    _SIGNAL_MENTION_HINTS = frozenset({
+        "direct",
+        "soft_echo",
+        "tone_only",
+        "avoid_unless_asked",
+    })
+
+    @classmethod
+    def _structured_signals(cls, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Parse optional structured LLM signals from memory metadata without trusting raw types."""
+        raw = metadata.get("signals")
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[str, Any] = {}
+        polarity = cls._normalize_emotional_polarity(raw.get("emotional_polarity"))
+        if polarity:
+            parsed["emotional_polarity"] = polarity
+        hurt = cls._normalize_optional_bool(raw.get("unresolved_hurt"))
+        if hurt is not None:
+            parsed["unresolved_hurt"] = hurt
+        phase = clean_text(raw.get("relationship_phase"), 40).lower()
+        if phase in cls._SIGNAL_PHASES:
+            parsed["relationship_phase"] = phase
+        raw_dims = raw.get("dimensions")
+        if isinstance(raw_dims, list):
+            valid_set = set(cls._SIGNAL_DIMENSIONS)
+            dims: list[str] = []
+            for item in raw_dims[:12]:
+                name = clean_text(item, 40).lower()
+                if name in valid_set and name not in dims:
+                    dims.append(name)
+            parsed["dimensions"] = dims
+        mention_hint = clean_text(raw.get("mention_hint"), 40).lower()
+        if mention_hint in cls._SIGNAL_MENTION_HINTS:
+            parsed["mention_hint"] = mention_hint
+        return parsed
+
     def persona_dimensions(self, record: MemoryRecord) -> dict[str, Any]:
         text = self._memory_text(record)
         compact = re.sub(r"\s+", "", text.lower())
@@ -217,18 +275,38 @@ class ImportanceEvaluator:
         memory_type = clean_text(record.memory_type, 120).lower()
         tags = {clean_text(tag, 80).lower() for tag in record.tags or []}
         occurred_at = self._event_time(record)
+        signals = self._structured_signals(metadata)
+        has_structured_dims = isinstance(signals.get("dimensions"), list)
 
-        # S6：维度词表已外置到 core/lexicon/importance_lexicon.json，这里只传维度名，
-        # 词表命中数与打分曲线由 _dimension_score 统一处理（可解释、可配置）。
-        preference = self._dimension_score(compact, "preference")
-        relationship = self._dimension_score(compact, "relationship")
-        promise = self._dimension_score(compact, "promise")
-        open_loop = self._dimension_score(compact, "open_loop")
-        creative = self._dimension_score(compact, "creative")
-        emotional = self._dimension_score(compact, "emotional")
-        self_continuity = self._dimension_score(compact, "self_continuity")
-        intimacy = self._dimension_score(compact, "intimacy")
-        vulnerability = self._dimension_score(compact, "vulnerability")
+        if has_structured_dims:
+            # 结构化摘要已给出语义维度时跳过词表子串猜测，避免“修复 bug/笑哭了/特别好吃”触发伪维度。
+            active_signal_dims = set(signals["dimensions"])
+            base_neutral = self._neutral_score
+            dim_values = {
+                dim: (0.64 if dim in active_signal_dims else base_neutral)
+                for dim in self._SIGNAL_DIMENSIONS
+            }
+            preference = dim_values["preference"]
+            relationship = dim_values["relationship"]
+            promise = dim_values["promise"]
+            open_loop = dim_values["open_loop"]
+            creative = dim_values["creative"]
+            emotional = dim_values["emotional"]
+            self_continuity = dim_values["self_continuity"]
+            intimacy = dim_values["intimacy"]
+            vulnerability = dim_values["vulnerability"]
+        else:
+            # S6：维度词表已外置到 core/lexicon/importance_lexicon.json，这里只传维度名，
+            # 词表命中数与打分曲线由 _dimension_score 统一处理（可解释、可配置）。
+            preference = self._dimension_score(compact, "preference")
+            relationship = self._dimension_score(compact, "relationship")
+            promise = self._dimension_score(compact, "promise")
+            open_loop = self._dimension_score(compact, "open_loop")
+            creative = self._dimension_score(compact, "creative")
+            emotional = self._dimension_score(compact, "emotional")
+            self_continuity = self._dimension_score(compact, "self_continuity")
+            intimacy = self._dimension_score(compact, "intimacy")
+            vulnerability = self._dimension_score(compact, "vulnerability")
 
         if memory_type in {"user_profile", "user_preference", "user_habit"}:
             preference = max(preference, 0.72)
@@ -244,8 +322,14 @@ class ImportanceEvaluator:
             relationship = max(relationship, 0.20)
 
         sentiment = clean_text(metadata.get("sentiment"), 40).lower()
-        emotional_polarity = self._normalize_emotional_polarity(metadata.get("emotional_polarity"))
-        unresolved_hurt = self._normalize_optional_bool(metadata.get("unresolved_hurt"))
+        emotional_polarity = signals.get("emotional_polarity") or self._normalize_emotional_polarity(
+            metadata.get("emotional_polarity")
+        )
+        unresolved_hurt = (
+            signals["unresolved_hurt"]
+            if "unresolved_hurt" in signals
+            else self._normalize_optional_bool(metadata.get("unresolved_hurt"))
+        )
         if sentiment in {"positive", "negative"} or emotional_polarity in {"positive", "negative", "mixed"}:
             emotional = max(emotional, 0.46)
         open_loops_structured = metadata.get("open_loops_structured") is True
@@ -326,7 +410,8 @@ class ImportanceEvaluator:
             persona_importance = max(persona_importance, min(0.95, (promise + open_loop) / 2 + 0.14))
         if intimacy >= 0.45 and vulnerability >= 0.35:
             persona_importance = max(persona_importance, min(0.95, (intimacy + vulnerability) / 2 + 0.10))
-        phase = self._relationship_phase(compact, relationship, emotional, promise)
+        structured_phase = clean_text(signals.get("relationship_phase"), 40).lower()
+        phase = structured_phase or self._relationship_phase(compact, relationship, emotional, promise)
         scar = self._scar_weight(
             compact,
             relationship,
@@ -340,6 +425,8 @@ class ImportanceEvaluator:
             unresolved_hurt=unresolved_hurt,
         )
         emotional_debt = self._emotional_debt_weight(compact, emotional, relationship, open_loop, promise, phase)
+        if signals and unresolved_hurt is False and phase not in {"conflict", "boundary"}:
+            emotional_debt = min(0.28, max(open_loop, promise) * 0.25)
         if structured_emotional_debt and not is_group_summary and not open_loop_already_closed:
             emotional_debt = max(emotional_debt, 0.65)
         freshness = self._freshness_weight(occurred_at, emotional, relationship, open_loop, promise)
@@ -363,14 +450,24 @@ class ImportanceEvaluator:
         rounded["last_emotional_touch_at"] = occurred_at if max(emotional, relationship, promise, open_loop, scar, emotional_debt) >= 0.35 else ""
         rounded["relationship_phase"] = phase
         rounded["decay_mode"] = decay_mode
-        mention_policy, mentionability = self._mention_policy(record, rounded)
+        mention_policy, mentionability = self._mention_policy(
+            record,
+            rounded,
+            mention_hint=clean_text(signals.get("mention_hint"), 40).lower(),
+        )
         rounded["mention_policy"] = mention_policy
         rounded["mentionability_score"] = mentionability
         rounded["active_dimensions"] = active
         rounded["memory_reason"] = self._memory_reason(active, rounded)
         return rounded
 
-    def _mention_policy(self, record: MemoryRecord, weights: dict[str, Any]) -> tuple[str, float]:
+    def _mention_policy(
+        self,
+        record: MemoryRecord,
+        weights: dict[str, Any],
+        *,
+        mention_hint: str = "",
+    ) -> tuple[str, float]:
         memory_type = clean_text(record.memory_type, 120).lower()
         visibility = clean_text(record.visibility, 80).lower()
         reality = clean_text(record.reality_level, 80).lower()
@@ -393,7 +490,7 @@ class ImportanceEvaluator:
         creative = weight("creative_weight")
         preference = weight("preference_weight")
 
-        if "avoid_unless_asked" in tags or (phase == "conflict" and max(scar, emotional_debt) >= 0.78):
+        if "avoid_unless_asked" in tags or (phase in {"conflict", "boundary"} and max(scar, emotional_debt) >= 0.78):
             return "avoid_unless_asked", 0.18
         if visibility == "bot_self" or reality in {"bot_action", "persona_life", "fictional_content"}:
             if max(open_loop, promise, creative) >= 0.58:
@@ -402,6 +499,15 @@ class ImportanceEvaluator:
             if self.mention_policy_relax:
                 return "soft_echo", 0.52
             return "tone_only", 0.34
+        hint = clean_text(mention_hint, 40).lower()
+        if hint == "avoid_unless_asked":
+            return "avoid_unless_asked", 0.22
+        if hint == "tone_only":
+            return "tone_only", 0.38
+        if hint == "direct" and scar < 0.35 and record.sayability == "direct" and float(record.confidence or 0.0) >= 0.65:
+            return "direct", 0.70
+        if hint == "soft_echo" and scar < 0.78:
+            return "soft_echo", 0.58
         if max(scar, emotional_debt, emotional) >= 0.66:
             # relax：情绪重的记忆从 tone_only 提为 soft_echo（conversation_summary 主来源）
             if self.mention_policy_relax:
@@ -494,6 +600,10 @@ class ImportanceEvaluator:
         if not isinstance(value, str):
             return ""
         cleaned = clean_text(value, 24).lower()
+        if cleaned == "warm":
+            return "positive"
+        if cleaned == "hurt":
+            return "negative"
         if cleaned in {"positive", "neutral", "negative", "mixed"}:
             return cleaned
         return ""
@@ -538,7 +648,7 @@ class ImportanceEvaluator:
         pain_markers = tuple(dict.fromkeys((*raw_scar_markers, *conflict_markers)))
         pain_hits = sum(1 for marker in pain_markers if marker in compact)
 
-        is_conflict_phase = phase == "conflict"
+        is_conflict_phase = phase in {"conflict", "boundary"}
         is_positive_sentiment = sentiment_lower == "positive" or polarity == "positive"
         is_negative_sentiment = sentiment_lower == "negative" or polarity == "negative"
 
@@ -635,7 +745,7 @@ class ImportanceEvaluator:
             return "no_decay"
         if max(weight("promise_weight"), weight("open_loop_weight"), weight("emotional_debt_weight")) >= 0.70:
             return "no_decay"
-        if scar >= 0.55 or phase in {"conflict", "repair", "comfort"}:
+        if scar >= 0.55 or phase in {"conflict", "boundary", "repair", "comfort"}:
             return "scar_slow_decay"
         if memory_type == "creative_work" or weight("creative_weight") >= 0.66 or "creative_work" in tags:
             return "creative_milestone"
@@ -765,9 +875,11 @@ class ImportanceEvaluator:
         topics = metadata.get("topics")
         if isinstance(topics, list) and topics:
             bonus += min(0.05, 0.015 * len(topics))
+        signals = metadata.get("signals") if isinstance(metadata.get("signals"), dict) else {}
         if (
             clean_text(metadata.get("sentiment"), 40).lower() in {"positive", "negative"}
-            or clean_text(metadata.get("emotional_polarity"), 40).lower() in {"positive", "negative", "mixed"}
+            or clean_text(metadata.get("emotional_polarity"), 40).lower() in {"positive", "negative", "mixed", "warm", "hurt"}
+            or clean_text(signals.get("emotional_polarity"), 40).lower() in {"positive", "negative", "mixed", "warm", "hurt"}
         ):
             bonus += 0.03
         source_count = metadata.get("source_memory_count") or metadata.get("summary_event_count")

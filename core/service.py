@@ -5069,18 +5069,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """Guard against playful/positive/reconciled rows carrying stale or noisy scar_weight."""
         if scar_w < 0.55:
             return False
-        unresolved_hurt = metadata.get("unresolved_hurt")
+        signals = metadata.get("signals") if isinstance(metadata.get("signals"), dict) else {}
+        unresolved_hurt = signals.get("unresolved_hurt") if "unresolved_hurt" in signals else metadata.get("unresolved_hurt")
         if unresolved_hurt is False:
             return False
-        emotional_polarity = clean_text(metadata.get("emotional_polarity"), 40).lower()
-        if emotional_polarity == "positive":
+        raw_polarity = clean_text(
+            signals.get("emotional_polarity") or metadata.get("emotional_polarity"),
+            40,
+        ).lower()
+        if raw_polarity in {"positive", "warm"}:
             return False
         if unresolved_hurt is True:
             return True
         sentiment = clean_text(metadata.get("sentiment"), 40).lower()
         if sentiment == "positive":
             return False
-        phase = clean_text(metadata.get("relationship_phase"), 40).lower()
+        phase = clean_text(
+            signals.get("relationship_phase") or metadata.get("relationship_phase"),
+            40,
+        ).lower()
         if phase in {"closeness", "promise", "repair", "comfort", "neutral"}:
             return False
         if phase == "sensitive" and sentiment != "negative":
@@ -9032,6 +9039,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 rows,
                 active_assertions=active_assertions,
             )
+            await self._persist_summary_interaction_events(ctx, payload or {}, batch_id, rows)
+            await self._apply_summary_memory_feedback(ctx, payload or {}, batch_id, rows)
             await self._record_verified_group_bot_self_facts(ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(ctx, record, payload or {}, memory_id)
@@ -9047,22 +9056,68 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     @staticmethod
     def _extract_summary_emotion_metadata(payload: dict[str, Any] | None) -> dict[str, Any]:
-        """Persist optional LLM semantic polarity/hurt flags only when validly present."""
+        """Persist optional LLM semantic signals/polarity/hurt flags only when validly present."""
         if not isinstance(payload, dict):
             return {}
         extra: dict[str, Any] = {}
-        polarity = clean_text(payload.get("emotional_polarity"), 24).lower()
+        raw_signals = payload.get("signals")
+        clean_signals: dict[str, Any] = {}
+        if isinstance(raw_signals, dict):
+            s_pol = clean_text(raw_signals.get("emotional_polarity"), 24).lower()
+            if s_pol == "warm":
+                s_pol = "positive"
+            elif s_pol == "hurt":
+                s_pol = "negative"
+            if s_pol in {"positive", "neutral", "negative", "mixed"}:
+                clean_signals["emotional_polarity"] = s_pol
+            s_hurt = raw_signals.get("unresolved_hurt")
+            if isinstance(s_hurt, bool):
+                clean_signals["unresolved_hurt"] = s_hurt
+            elif isinstance(s_hurt, str):
+                cleaned_sh = clean_text(s_hurt, 16).lower()
+                if cleaned_sh in {"true", "yes", "1"}:
+                    clean_signals["unresolved_hurt"] = True
+                elif cleaned_sh in {"false", "no", "0"}:
+                    clean_signals["unresolved_hurt"] = False
+            s_phase = clean_text(raw_signals.get("relationship_phase"), 40).lower()
+            if s_phase in {"neutral", "closeness", "comfort", "conflict", "repair", "boundary", "promise", "sensitive"}:
+                clean_signals["relationship_phase"] = s_phase
+            if isinstance(raw_signals.get("dimensions"), list):
+                valid_dims = {
+                    "preference", "relationship", "promise", "open_loop",
+                    "creative", "emotional", "self_continuity", "intimacy", "vulnerability",
+                }
+                dims = list(dict.fromkeys(
+                    clean_text(d, 40).lower()
+                    for d in raw_signals["dimensions"][:12]
+                    if clean_text(d, 40).lower() in valid_dims
+                ))[:6]
+                clean_signals["dimensions"] = dims
+            s_hint = clean_text(raw_signals.get("mention_hint"), 40).lower()
+            if s_hint in {"direct", "soft_echo", "tone_only", "avoid_unless_asked"}:
+                clean_signals["mention_hint"] = s_hint
+        if clean_signals:
+            extra["signals"] = clean_signals
+
+        polarity = clean_signals.get("emotional_polarity") or clean_text(payload.get("emotional_polarity"), 24).lower()
+        if polarity == "warm":
+            polarity = "positive"
+        elif polarity == "hurt":
+            polarity = "negative"
         if polarity in {"positive", "neutral", "negative", "mixed"}:
             extra["emotional_polarity"] = polarity
-        raw_hurt = payload.get("unresolved_hurt")
-        if isinstance(raw_hurt, bool):
-            extra["unresolved_hurt"] = raw_hurt
-        elif isinstance(raw_hurt, str):
-            cleaned_hurt = clean_text(raw_hurt, 16).lower()
-            if cleaned_hurt in {"true", "yes", "1"}:
-                extra["unresolved_hurt"] = True
-            elif cleaned_hurt in {"false", "no", "0"}:
-                extra["unresolved_hurt"] = False
+        if "unresolved_hurt" in clean_signals:
+            extra["unresolved_hurt"] = clean_signals["unresolved_hurt"]
+        else:
+            raw_hurt = payload.get("unresolved_hurt")
+            if isinstance(raw_hurt, bool):
+                extra["unresolved_hurt"] = raw_hurt
+            elif isinstance(raw_hurt, str):
+                cleaned_hurt = clean_text(raw_hurt, 16).lower()
+                if cleaned_hurt in {"true", "yes", "1"}:
+                    extra["unresolved_hurt"] = True
+                elif cleaned_hurt in {"false", "no", "0"}:
+                    extra["unresolved_hurt"] = False
         return extra
 
     @staticmethod
@@ -9104,6 +9159,186 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if len(participant_ids) == 1:
                 extra["participant_user_id"] = participant_ids[0]
         return extra
+
+    _SUMMARY_INTERACTION_EVENT_TYPES = frozenset({
+        "hurt", "apology", "comfort", "praise", "intimacy", "play", "boundary",
+    })
+
+    async def _persist_summary_interaction_events(
+        self,
+        ctx: SessionContext,
+        payload: dict[str, Any],
+        batch_id: str,
+        rows: list[dict[str, Any]],
+    ) -> int:
+        """Persist up to 2 grounded private-chat interaction_events into emotion_events."""
+        if clean_text(ctx.scope, 24).lower() != "private" or not clean_text(ctx.user_id, 160):
+            return 0
+        raw_events = payload.get("interaction_events")
+        if not isinstance(raw_events, list) or not raw_events:
+            return 0
+        row_by_id: dict[str, dict[str, Any]] = {}
+        for row in rows or []:
+            row_id = clean_text(row.get("id"), 160)
+            event_type = clean_text(row.get("event_type"), 40)
+            if not row_id or event_type == "bot_response" or row.get("subject_id") == "self":
+                continue
+            row_meta = json_loads(row.get("metadata"), {})
+            if isinstance(row_meta, dict) and row_meta.get("forward_only"):
+                continue
+            row_by_id[row_id] = row
+        if not row_by_id:
+            return 0
+        bot_id = self._bot_subject_id(ctx)
+        safe_batch = clean_text(batch_id, 120) or "batch"
+        stored = 0
+        seen_types: set[str] = set()
+        for item in raw_events:
+            if not isinstance(item, dict):
+                continue
+            event_type = clean_text(item.get("event_type"), 48).lower()
+            if event_type not in self._SUMMARY_INTERACTION_EVENT_TYPES or event_type in seen_types:
+                continue
+            raw_refs = item.get("refs") or []
+            if isinstance(raw_refs, str):
+                raw_refs = [raw_refs]
+            if not isinstance(raw_refs, list):
+                continue
+            cited = [row_by_id[clean_text(ref, 160)] for ref in raw_refs if clean_text(ref, 160) in row_by_id]
+            if not cited:
+                continue
+            try:
+                raw_intensity = float(item.get("intensity", 0.5))
+                if isinstance(item.get("intensity"), bool) or not math.isfinite(raw_intensity):
+                    raw_intensity = 0.5
+            except (TypeError, ValueError):
+                raw_intensity = 0.5
+            norm_intensity = max(0.0, min(1.0, raw_intensity / 100.0 if raw_intensity > 1.0 else raw_intensity))
+            try:
+                raw_valence = float(item.get("valence", 0.0))
+                if isinstance(item.get("valence"), bool) or not math.isfinite(raw_valence):
+                    raw_valence = 0.0
+            except (TypeError, ValueError):
+                raw_valence = 0.0
+            valence = max(-1.0, min(1.0, raw_valence))
+            occurred_at = ""
+            for cited_row in reversed(cited):
+                occurred_at = clean_text(cited_row.get("occurred_at") or cited_row.get("created_at"), 80)
+                if occurred_at:
+                    break
+            dedupe_key = f"summary:{safe_batch}:{event_type}"
+            digest = hashlib.sha1(f"{ctx.session_id}|{dedupe_key}".encode("utf-8", errors="ignore")).hexdigest()[:20]
+            event = normalize_emotion_event({
+                "event_id": f"emo_{digest}",
+                "trace_id": f"etr_{digest}",
+                "producer_plugin": "memory_companion",
+                "origin_kind": "summary_observation",
+                "platform": ctx.platform,
+                "bot_id": bot_id,
+                "scope": "private",
+                "session_id": ctx.session_id,
+                "actor_ref": {"kind": "user", "id": ctx.user_id, "role": "speaker"},
+                "target_ref": {"kind": "bot", "id": bot_id, "role": "bot_self"},
+                "quoted_target_ref": {"kind": "unknown", "id": "", "role": ""},
+                "event_type": event_type,
+                "intensity": round(norm_intensity * 100.0, 2),
+                "confidence": 0.78,
+                "valence_hint": round(valence, 4),
+                "arousal_hint": round(norm_intensity, 4),
+                "vulnerability_hint": 0.5 if event_type in {"hurt", "comfort"} else 0.0,
+                "source_rule": f"summary_observation:{event_type}",
+                "occurred_at": occurred_at or utc_now(),
+                "dedupe_key": dedupe_key,
+                "privacy_level": "redacted",
+                "status": "observed",
+                "reason_codes": [event_type, "summary_observation"],
+            }, producer_plugin="memory_companion")
+            try:
+                await self.store.upsert_emotion_event(event)
+                seen_types.add(event_type)
+                stored += 1
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] 总结互动情绪事件写入失败（已跳过）: session=%s type=%s error=%s",
+                    ctx.session_id, event_type, self._describe_exception(exc),
+                )
+            if stored >= 2:
+                break
+        return stored
+
+    async def _apply_summary_memory_feedback(
+        self,
+        ctx: SessionContext,
+        payload: dict[str, Any],
+        batch_id: str,
+        rows: list[dict[str, Any]],
+    ) -> int:
+        """Apply LLM-verified memory_feedback from summary batch under strict target & delta guardrails."""
+        raw_feedback = payload.get("memory_feedback")
+        if not isinstance(raw_feedback, list) or not raw_feedback:
+            return 0
+        allowed_targets: dict[str, str] = {}
+        user_rows_by_id: dict[str, dict[str, Any]] = {}
+        for row in rows or []:
+            row_id = clean_text(row.get("id"), 160)
+            event_type = clean_text(row.get("event_type"), 40)
+            metadata = json_loads(row.get("metadata"), {})
+            if event_type == "bot_response":
+                state = metadata.get("memory_companion_injection_state") if isinstance(metadata, dict) else {}
+                target_ids = state.get("feedback_target_memory_ids") if isinstance(state, dict) else []
+                if isinstance(target_ids, list):
+                    for mid in target_ids:
+                        clean_mid = clean_text(mid, 120)
+                        if clean_mid:
+                            allowed_targets[clean_mid] = row_id or f"summary:{clean_text(batch_id, 80)}"
+            elif row_id and row.get("subject_id") != "self":
+                user_rows_by_id[row_id] = row
+        if not allowed_targets or not user_rows_by_id:
+            return 0
+        valid_reactions = {"corrected", "denied", "awkward", "touched", "accepted", "comforted", "nostalgic"}
+        updated = 0
+        seen_memory_ids: set[str] = set()
+        for item in raw_feedback[:4]:
+            if not isinstance(item, dict):
+                continue
+            memory_id = clean_text(item.get("memory_id"), 120)
+            reaction = clean_text(item.get("reaction"), 40).lower()
+            if not memory_id or memory_id not in allowed_targets or memory_id in seen_memory_ids:
+                continue
+            if reaction not in valid_reactions:
+                continue
+            raw_refs = item.get("refs") or []
+            if isinstance(raw_refs, str):
+                raw_refs = [raw_refs]
+            if not isinstance(raw_refs, list):
+                continue
+            cited_texts = [
+                clean_text(user_rows_by_id[clean_text(ref, 160)].get("content"), 240)
+                for ref in raw_refs
+                if clean_text(ref, 160) in user_rows_by_id
+            ]
+            cited_texts = [text for text in cited_texts if text]
+            if not cited_texts:
+                continue
+            deltas = self._reaction_feedback_deltas(reaction)
+            try:
+                ok = await self.store.update_memory_reaction_feedback(
+                    memory_id,
+                    reaction=reaction,
+                    evidence="；".join(cited_texts[:2])[:400],
+                    source_id=allowed_targets[memory_id],
+                    mention_delta=deltas["mention"],
+                    confidence_delta=deltas["confidence"],
+                    emotional_delta=deltas["emotional"],
+                )
+                seen_memory_ids.add(memory_id)
+                updated += int(bool(ok))
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] 总结记忆反馈写入失败（已跳过）: session=%s memory=%s error=%s",
+                    ctx.session_id, memory_id, self._describe_exception(exc),
+                )
+        return updated
 
     async def _store_summary_evidence_candidate(
         self,
@@ -17297,11 +17532,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 break
         if not target_ids:
             return
-        if reaction in {"corrected", "denied"}:
+        if reaction in {"corrected", "denied", "awkward"}:
             target_ids = await self._filter_reaction_feedback_targets(ctx.message_text, target_ids)
             if not target_ids:
                 logger.info(
-                    "[MemoryCompanion] 用户纠正未命中具体记忆，跳过批量纠正反馈: session=%s reaction=%s",
+                    "[MemoryCompanion] 用户负向反应未命中具体记忆，跳过批量反馈: session=%s reaction=%s",
                     ctx.session_id,
                     reaction,
                 )
@@ -17377,18 +17612,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         compact = re.sub(r"\s+", "", clean_text(text, 800)).lower()
         if not compact:
             return ""
+        # 仅保留高置信度显式表达，移除高频通用子串（不是/不对/其实是/算了/过去了/你真的/哭了/单字对），
+        # 避免把「不是吧你居然还记得」「算了不加班了」「我对这个没兴趣」反向加减分；细粒度反馈由批总结负责。
         correction_markers = (
-            "不是", "不对", "错了", "记错", "不是这样", "应该是", "其实是", "我说的是",
-            "你搞错了", "你理解错", "弄错了", "搞混了", "说反了", "正好相反",
+            "你记错了", "记错了", "记错", "不是这样", "我说的是", "说错了",
+            "你搞错了", "你理解错", "弄错了", "搞混了", "说反了", "正好相反", "你记反了",
         )
         denied_markers = (
-            "没有这回事", "我没说过", "别乱记", "你记错了", "不是这个", "不要这么说",
+            "没有这回事", "我没说过", "别乱记", "不是这个", "不要这么说",
             "没发生过", "不存在", "瞎说", "乱讲", "怎么可能", "才没有", "根本没有",
             "别瞎编", "别乱说", "你听谁说的",
         )
         awkward_markers = (
-            "别提", "别说了", "尴尬", "不想提", "算了", "别翻", "别回忆", "有点怪",
-            "别聊这个", "换个话题", "不想聊", "别问了", "过去了", "别提了",
+            "别提", "别说了", "尴尬", "不想提", "别翻", "别回忆", "有点怪",
+            "别聊这个", "换个话题", "不想聊", "别问了", "别提了",
             "别旧事重提", "好尴尬", "太尴尬", "脚趾抠地", "社死",
         )
         comforted_markers = (
@@ -17397,18 +17634,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "好感动", "谢谢你懂我", "被理解了", "安心了好多", "没那么难过了",
         )
         touched_markers = (
-            "感动", "好感动", "泪目", "哭了", "暖到了", "戳中", "破防了",
-            "眼眶湿了", "好想哭", "太感人了", "心化了", "你真的", "好珍惜",
-            "谢谢你一直记得", "没想到你还记得", "你居然记得", "好幸福",
+            "感动", "好感动", "泪目", "暖到了", "戳中", "破防了",
+            "眼眶湿了", "好想哭", "太感人了", "心化了", "好珍惜",
+            "谢谢你一直记得", "没想到你还记得", "你居然记得", "你居然还记得", "好幸福",
             "被在乎的感觉", "被惦记", "心里好暖",
         )
         nostalgic_markers = (
             "怀念", "好怀念", "想念", "好想念", "那时候", "从前", "以前真好",
             "回忆好美", "好回忆", "想起来就", "忆当年", "好想回到",
-            "那时候的", "曾经的", "好感慨", "时光啊", "好感慨",
+            "那时候的", "曾经的", "好感慨", "时光啊",
         )
         accepted_markers = (
-            "对", "是的", "没错", "嗯嗯", "就是这个", "你记得", "你还记得", "确实",
+            "是的", "没错", "嗯嗯", "就是这个", "你记得", "你还记得", "确实",
             "对的", "是呀", "是哦", "没错呀", "对啊", "嗯对", "是的呢",
             "就是这样", "你说得对", "可不是嘛", "确实如此", "真的是",
         )
