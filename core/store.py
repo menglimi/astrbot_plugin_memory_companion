@@ -14833,6 +14833,332 @@ class MemoryStore(SummaryBatchStore):
             params + [max(1, int(limit or 1))],
         ).fetchall()
 
+    async def list_authorized_target_identities(
+        self,
+        *,
+        private_user_ids: list[str] | tuple[str, ...] = (),
+        allowed_group_ids: list[str] | tuple[str, ...] = (),
+        allow_all_groups: bool = False,
+        denied_group_ids: list[str] | tuple[str, ...] = (),
+        include_group_users: bool = False,
+        bot_id: str = "",
+        platform: str = "",
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Load identity metadata ONLY for ACL-authorized private/group user IDs."""
+        return await asyncio.to_thread(
+            self._list_authorized_target_identities_sync,
+            tuple(private_user_ids or ()),
+            tuple(allowed_group_ids or ()),
+            bool(allow_all_groups),
+            tuple(denied_group_ids or ()),
+            bool(include_group_users),
+            clean_text(bot_id, 120),
+            clean_text(platform, 80),
+            max(1, min(1000, int(limit or 500))),
+        )
+
+    def _list_authorized_target_identities_sync(
+        self,
+        private_user_ids: tuple[str, ...],
+        allowed_group_ids: tuple[str, ...],
+        allow_all_groups: bool,
+        denied_group_ids: tuple[str, ...],
+        include_group_users: bool,
+        bot_id: str,
+        platform: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        from .visibility import _platform_family
+
+        caller_family = _platform_family(platform)
+
+        def _platform_compatible(raw_platform: Any) -> bool:
+            if not caller_family:
+                return True
+            row_family = _platform_family(clean_text(raw_platform, 80))
+            return not row_family or row_family == caller_family
+
+        private_set = {
+            uid
+            for raw in private_user_ids
+            if (uid := clean_text(raw, 160)) and uid != "self"
+        }
+        allowed_groups = [gid for raw in allowed_group_ids if (gid := clean_text(raw, 160))]
+        denied_groups = [gid for raw in denied_group_ids if (gid := clean_text(raw, 160))]
+        group_users: set[str] = set()
+        private_matching_users: set[str] = set()
+        subject_names_by_uid: dict[str, list[str]] = {}
+
+        with self._read_conn_sync() as conn:
+            # 1) Pull subject_name fallback from authorized private memories (scoped by bot + platform family)
+            if private_set:
+                for chunk in self._chunk_ids(sorted(private_set)):
+                    marks = ",".join("?" for _ in chunk)
+                    p_clauses = [
+                        "lifecycle != 'archived'",
+                        "subject_kind = 'user'",
+                        f"subject_id IN ({marks})",
+                        "(scope = 'private' OR visibility = 'private_pair')",
+                    ]
+                    p_params: list[Any] = list(chunk)
+                    if bot_id and bot_id != "self":
+                        p_clauses.append("(COALESCE(owner_bot_id, '') IN ('', 'self', ?))")
+                        p_params.append(bot_id)
+                    rows = conn.execute(
+                        f"""
+                        SELECT subject_id, subject_name, platform
+                        FROM memories
+                        WHERE {' AND '.join(p_clauses)}
+                        GROUP BY subject_id, subject_name, platform
+                        """,
+                        p_params,
+                    ).fetchall()
+                    for row in rows:
+                        if not _platform_compatible(row["platform"]):
+                            continue
+                        uid = clean_text(row["subject_id"], 160)
+                        if not uid:
+                            continue
+                        private_matching_users.add(uid)
+                        sname = clean_text(row["subject_name"], 80)
+                        if sname:
+                            bucket = subject_names_by_uid.setdefault(uid, [])
+                            if sname not in bucket:
+                                bucket.append(sname)
+
+            # 2) Pull user IDs visible inside authorized group_public memories only (scoped by bot + platform family)
+            if include_group_users and (allow_all_groups or allowed_groups):
+                clauses = [
+                    "lifecycle != 'archived'",
+                    self._recallable_memory_sql(),
+                    "subject_kind = 'user'",
+                    "subject_id != ''",
+                    "subject_id != 'self'",
+                    "(scope = 'group' OR visibility = 'group_public')",
+                ]
+                params: list[Any] = []
+                if bot_id and bot_id != "self":
+                    clauses.append("(COALESCE(owner_bot_id, '') IN ('', 'self', ?))")
+                    params.append(bot_id)
+                if not allow_all_groups:
+                    marks = ",".join("?" for _ in allowed_groups)
+                    clauses.append(f"group_id IN ({marks})")
+                    params.extend(allowed_groups)
+                if denied_groups:
+                    marks = ",".join("?" for _ in denied_groups)
+                    clauses.append(f"group_id NOT IN ({marks})")
+                    params.extend(denied_groups)
+                rows = conn.execute(
+                    f"""
+                    SELECT subject_id, subject_name, platform
+                    FROM memories
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY subject_id, subject_name, platform
+                    LIMIT ?
+                    """,
+                    params + [limit * 4],
+                ).fetchall()
+                for row in rows:
+                    if not _platform_compatible(row["platform"]):
+                        continue
+                    uid = clean_text(row["subject_id"], 160)
+                    if not uid:
+                        continue
+                    group_users.add(uid)
+                    sname = clean_text(row["subject_name"], 80)
+                    if sname:
+                        bucket = subject_names_by_uid.setdefault(uid, [])
+                        if sname not in bucket:
+                            bucket.append(sname)
+
+            authorized_uids = sorted(private_set | group_users)[:limit]
+            if not authorized_uids:
+                return []
+            identity_rows = self._person_identity_rows_sync(conn, authorized_uids)
+
+        results: list[dict[str, Any]] = []
+        for uid in authorized_uids:
+            raw_rows = identity_rows.get(uid, [])
+            compatible_rows = [row for row in raw_rows if _platform_compatible(row["platform"])]
+            # If the user has stored identity rows ONLY on conflicting platforms and no
+            # platform-compatible memories, do not leak their cross-platform identity.
+            if (
+                caller_family
+                and raw_rows
+                and not compatible_rows
+                and uid not in group_users
+                and uid not in private_matching_users
+            ):
+                continue
+            ident = self._person_panel_identity(compatible_rows, platform)
+            profile = ident.get("profile") if isinstance(ident.get("profile"), dict) else {}
+            results.append(
+                {
+                    "user_id": uid,
+                    "display_name": clean_text(ident.get("display_name"), 80),
+                    "relation_address": clean_text(profile.get("relation_address"), 60),
+                    "aliases": list(ident.get("aliases") or ()),
+                    "subject_names": subject_names_by_uid.get(uid, []),
+                    "has_private": uid in private_set,
+                    "has_group": uid in group_users,
+                }
+            )
+        return results
+
+    async def count_unsummarized_private_timeline(
+        self,
+        *,
+        user_id: str,
+        start_at: str,
+        end_at: str,
+        bot_id: str = "",
+        platform: str = "",
+    ) -> int:
+        """Count unsummarized private timeline events for an authorized user (count only, zero content)."""
+        return await asyncio.to_thread(
+            self._count_unsummarized_private_timeline_sync,
+            clean_text(user_id, 160),
+            clean_text(start_at, 80),
+            clean_text(end_at, 80),
+            clean_text(bot_id, 120),
+            clean_text(platform, 80),
+        )
+
+    def _count_unsummarized_private_timeline_sync(
+        self,
+        user_id: str,
+        start_at: str,
+        end_at: str,
+        bot_id: str,
+        platform: str = "",
+    ) -> int:
+        if not user_id or not start_at or not end_at:
+            return 0
+        from .visibility import _platform_family
+
+        caller_family = _platform_family(platform)
+        time_expr = "julianday(COALESCE(NULLIF(occurred_at, ''), created_at))"
+        clauses = [
+            "scope = 'private'",
+            "COALESCE(summarized_at, '') = ''",
+            "event_type IN ('user_message', 'bot_response')",
+            "(object_id = ? OR subject_id = ?)",
+            f"{time_expr} >= julianday(?)",
+            f"{time_expr} < julianday(?)",
+        ]
+        params: list[Any] = [user_id, user_id, start_at, end_at]
+        if bot_id and bot_id != "self":
+            meta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END"
+            clauses.append(
+                f"(COALESCE(bot_id, '') IN ('', 'self', ?) "
+                f"AND COALESCE(json_extract({meta}, '$.owner_bot_id'), '') IN ('', 'self', ?))"
+            )
+            params.extend([bot_id, bot_id])
+        with self._read_conn_sync() as conn:
+            if not caller_family:
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM timeline WHERE {' AND '.join(clauses)}",
+                    params,
+                ).fetchone()
+                return int(row[0] or 0) if row else 0
+            # Select ONLY structural routing fields (session_id, metadata) — never read content.
+            rows = conn.execute(
+                f"SELECT session_id, metadata FROM timeline WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchall()
+        matched = 0
+        for row in rows:
+            meta_dict = json_loads(row["metadata"], {})
+            row_platform = (
+                clean_text(meta_dict.get("platform"), 80)
+                if isinstance(meta_dict, dict)
+                else ""
+            )
+            if not row_platform:
+                sid = clean_text(row["session_id"], 200)
+                if ":" in sid:
+                    row_platform = clean_text(sid.split(":", 1)[0], 80)
+            row_family = _platform_family(row_platform)
+            if not row_family or row_family == caller_family:
+                matched += 1
+        return matched
+
+    def _target_person_candidate_rows(
+        self,
+        conn: sqlite3.Connection,
+        target_filter: dict[str, Any] | None,
+        include_pending: bool,
+    ) -> list[Any]:
+        if not isinstance(target_filter, dict):
+            return []
+        user_id = clean_text(target_filter.get("user_id"), 160)
+        if not user_id:
+            return []
+        allow_private = bool(target_filter.get("allow_private", True))
+        allow_group = bool(target_filter.get("allow_group", True))
+        if not allow_private and not allow_group:
+            return []
+        bounded_limit = max(1, min(1200, int(target_filter.get("limit", 600) or 600)))
+        base_where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
+        if not include_pending:
+            base_where += " AND review_status != 'pending'"
+        scope_clauses: list[str] = []
+        if allow_private:
+            scope_clauses.append("(scope = 'private' OR visibility = 'private_pair')")
+        if allow_group:
+            scope_clauses.append("(scope = 'group' OR visibility = 'group_public')")
+        scope_sql = "(" + " OR ".join(scope_clauses) + ")"
+        time_sql = _memory_time_sql(include_updated=True)
+
+        escaped_uid = user_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        match_clauses = [
+            "subject_id = ?",
+            "object_id = ?",
+            "session_id LIKE ? ESCAPE '\\'",
+        ]
+        params: list[Any] = [user_id, user_id, f"%:{escaped_uid}"]
+        display_name = clean_text(target_filter.get("display_name"), 80)
+        if allow_group and len(display_name) >= 2:
+            escaped_name = display_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            match_clauses.append(
+                "(memory_type = 'conversation_summary' AND (scope = 'group' OR visibility = 'group_public') "
+                "AND content LIKE ? ESCAPE '\\')"
+            )
+            params.append(f"%{escaped_name}%")
+        return conn.execute(
+            f"""
+            SELECT *
+            FROM memories
+            WHERE {base_where}
+              AND {scope_sql}
+              AND ({' OR '.join(match_clauses)})
+            ORDER BY importance DESC, {time_sql} DESC
+            LIMIT ?
+            """,
+            params + [bounded_limit],
+        ).fetchall()
+
+    async def list_target_person_candidate_memories(
+        self,
+        target_filter: dict[str, Any] | None,
+        include_pending: bool = False,
+    ) -> list[MemoryRecord]:
+        return await asyncio.to_thread(
+            self._list_target_person_candidate_memories_sync,
+            target_filter,
+            include_pending,
+        )
+
+    def _list_target_person_candidate_memories_sync(
+        self,
+        target_filter: dict[str, Any] | None,
+        include_pending: bool,
+    ) -> list[MemoryRecord]:
+        with self._read_conn_sync() as conn:
+            rows = self._target_person_candidate_rows(conn, target_filter, include_pending)
+        return [self._cached_from_row_light(row) for row in rows]
+
     async def list_retrieval_candidate_bundle(
         self,
         *,
@@ -14845,6 +15171,7 @@ class MemoryStore(SummaryBatchStore):
         keyword_fallback_min_fts: int,
         time_window: tuple[str, str, int] | None,
         include_pending: bool = False,
+        target_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Load all retrieval candidate sources in one read-only pass.
 
@@ -14868,6 +15195,7 @@ class MemoryStore(SummaryBatchStore):
             keyword_fallback_min_fts,
             time_window,
             include_pending,
+            target_filter,
         )
 
     def _cached_from_row_light(
@@ -15035,6 +15363,7 @@ class MemoryStore(SummaryBatchStore):
         keyword_fallback_min_fts: int,
         time_window: tuple[str, str, int] | None,
         include_pending: bool,
+        target_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         bundle_started = time.perf_counter()
         with self._read_conn_sync() as conn:
@@ -15069,6 +15398,11 @@ class MemoryStore(SummaryBatchStore):
             if time_window is not None:
                 start_at, end_at, tw_limit = time_window
                 time_rows = self._time_window_candidate_rows(conn, start_at, end_at, tw_limit, include_pending)
+            target_rows = (
+                self._target_person_candidate_rows(conn, target_filter, include_pending)
+                if target_filter
+                else []
+            )
             queries_done_at = time.perf_counter()
         parsed = {
             "ranked_candidates": [
@@ -15086,6 +15420,9 @@ class MemoryStore(SummaryBatchStore):
             "keyword_fallback_used": keyword_fallback_used,
             "time_window_candidates": [
                 self._cached_from_row_light(row, revision=bundle_revision) for row in time_rows
+            ],
+            "target_person_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in target_rows
             ],
         }
         parsed["_timing"] = {
@@ -17126,6 +17463,7 @@ class MemoryStore(SummaryBatchStore):
         importance: Any | None = None,
         confidence: Any | None = None,
         visibility: str | None = None,
+        sayability: str | None = None,
         lifecycle: str | None = None,
         review_status: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -17154,6 +17492,7 @@ class MemoryStore(SummaryBatchStore):
             salience,
             durability,
             sensitivity,
+            sayability,
         )
 
     def _update_memory_payload_sync(
@@ -17174,6 +17513,7 @@ class MemoryStore(SummaryBatchStore):
         salience: Any | None,
         durability: str | None,
         sensitivity: str | None,
+        sayability: str | None = None,
     ) -> bool:
         memory_id = clean_text(memory_id, 120)
         with self._lock:
@@ -17191,6 +17531,11 @@ class MemoryStore(SummaryBatchStore):
                     4000,
                 )
                 next_visibility = clean_text(visibility if visibility is not None else row["visibility"], 40) or row["visibility"]
+                raw_sayability = clean_text(
+                    sayability if sayability is not None else row["sayability"],
+                    40,
+                ).lower()
+                next_sayability = raw_sayability if raw_sayability in {"direct", "indirect"} else (clean_text(row["sayability"], 40) or "indirect")
                 next_lifecycle = clean_text(lifecycle if lifecycle is not None else row["lifecycle"], 40) or row["lifecycle"]
                 next_review_status = clean_text(
                     review_status if review_status is not None else row["review_status"],
@@ -17284,6 +17629,7 @@ class MemoryStore(SummaryBatchStore):
                         importance=?,
                         confidence=?,
                         visibility=?,
+                        sayability=?,
                         lifecycle=?,
                         validity_status=?,
                         valid_from=?,
@@ -17305,6 +17651,7 @@ class MemoryStore(SummaryBatchStore):
                         next_importance,
                         next_confidence,
                         next_visibility,
+                        next_sayability,
                         next_lifecycle,
                         next_validity,
                         next_valid_from,
@@ -19973,6 +20320,171 @@ class MemoryStore(SummaryBatchStore):
         if not row:
             return "0"
         return str(int(row["revision"] or 0))
+
+    async def resolve_search_window_context(
+        self,
+        *,
+        scope: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        group_id: str = "",
+        bot_id: str = "",
+    ) -> dict[str, str]:
+        """Resolve dominant active owner_bot_id and persona_id for a panel search window."""
+        return await self._run_recoverable_database_operation(
+            self._resolve_search_window_context_sync,
+            clean_text(scope, 40).lower(),
+            clean_text(session_id, 200),
+            clean_text(user_id, 120),
+            clean_text(group_id, 120),
+            clean_text(bot_id, 120),
+        )
+
+    def _resolve_search_window_context_sync(
+        self,
+        scope: str,
+        session_id: str,
+        user_id: str,
+        group_id: str,
+        bot_id: str,
+    ) -> dict[str, str]:
+        generic_bot_labels = {
+            "",
+            "self",
+            "qq",
+            "qqbot",
+            "aiocqhttp",
+            "onebot",
+            "onebot_qq",
+            "napcat",
+            "go-cqhttp",
+            "webchat",
+            "telegram",
+            "discord",
+            "wechat",
+        }
+
+        def _specific_owner(raw_bot: Any, raw_platform: Any) -> str:
+            candidate = clean_text(raw_bot, 120)
+            plat = clean_text(raw_platform, 80)
+            if not candidate or candidate.casefold() in generic_bot_labels:
+                return ""
+            if plat and candidate.casefold() == plat.casefold():
+                return ""
+            return candidate
+
+        def _pick_dominant(stats: dict[str, tuple[int, str]]) -> str:
+            if not stats:
+                return ""
+            return max(stats.items(), key=lambda item: (item[1][0], item[1][1], item[0]))[0]
+
+        window_clauses: list[str] = ["lifecycle != 'archived'"]
+        window_params: list[Any] = []
+        or_parts: list[str] = []
+        if session_id:
+            or_parts.append("session_id = ?")
+            window_params.append(session_id)
+        if scope == "private" and user_id:
+            or_parts.append("(scope = 'private' AND (subject_id = ? OR object_id = ?))")
+            window_params.extend([user_id, user_id])
+        elif scope == "group" and group_id:
+            or_parts.append("((scope = 'group' OR visibility = 'group_public') AND group_id = ?)")
+            window_params.append(group_id)
+        if or_parts:
+            window_clauses.append("(" + " OR ".join(or_parts) + ")")
+
+        window_rows: list[Any] = []
+        with self._read_conn_sync() as conn:
+            if or_parts:
+                window_rows = conn.execute(
+                    f"""
+                    SELECT owner_bot_id, platform, metadata,
+                           COALESCE(NULLIF(occurred_at, ''), created_at) AS ts
+                    FROM memories
+                    WHERE {' AND '.join(window_clauses)}
+                    ORDER BY ts DESC
+                    LIMIT 400
+                    """,
+                    window_params,
+                ).fetchall()
+
+            bot_stats: dict[str, tuple[int, str]] = {}
+            parsed_rows: list[tuple[str, str, str]] = []
+            for row in window_rows:
+                meta = json_loads(row["metadata"], {})
+                meta_dict = meta if isinstance(meta, dict) else {}
+                row_bot = _specific_owner(row["owner_bot_id"], row["platform"]) or _specific_owner(
+                    meta_dict.get("owner_bot_id"), row["platform"]
+                )
+                row_persona = clean_text(meta_dict.get("persona_id"), 96)
+                if row_persona == "legacy":
+                    row_persona = ""
+                row_ts = clean_text(row["ts"], 80)
+                parsed_rows.append((row_bot, row_persona, row_ts))
+                if row_bot:
+                    prev_cnt, prev_ts = bot_stats.get(row_bot, (0, ""))
+                    bot_stats[row_bot] = (prev_cnt + 1, max(prev_ts, row_ts))
+
+            resolved_bot = clean_text(bot_id, 120)
+            if not resolved_bot:
+                resolved_bot = _pick_dominant(bot_stats)
+            if not resolved_bot:
+                # Fallback to global DB ONLY when there is a single unambiguous specific bot.
+                global_bots: set[str] = set()
+                for row in conn.execute(
+                    """
+                    SELECT owner_bot_id, platform
+                    FROM memories
+                    WHERE lifecycle != 'archived'
+                      AND COALESCE(owner_bot_id, '') NOT IN ('', 'self')
+                    GROUP BY owner_bot_id, platform
+                    LIMIT 20
+                    """
+                ).fetchall():
+                    specific = _specific_owner(row["owner_bot_id"], row["platform"])
+                    if specific:
+                        global_bots.add(specific)
+                if len(global_bots) == 1:
+                    resolved_bot = next(iter(global_bots))
+
+            persona_stats: dict[str, tuple[int, str]] = {}
+            for row_bot, row_persona, row_ts in parsed_rows:
+                if not row_persona:
+                    continue
+                if resolved_bot and row_bot and row_bot != resolved_bot:
+                    continue
+                prev_cnt, prev_ts = persona_stats.get(row_persona, (0, ""))
+                persona_stats[row_persona] = (prev_cnt + 1, max(prev_ts, row_ts))
+
+            resolved_persona = _pick_dominant(persona_stats)
+            if not resolved_persona:
+                # Fallback to global DB ONLY when there is a single unambiguous persona.
+                p_clauses = [
+                    "lifecycle != 'archived'",
+                    "json_valid(metadata)",
+                    "COALESCE(json_extract(metadata, '$.persona_id'), '') NOT IN ('', 'legacy')",
+                ]
+                p_params: list[Any] = []
+                if resolved_bot:
+                    p_clauses.append("COALESCE(owner_bot_id, '') IN ('', 'self', ?)")
+                    p_params.append(resolved_bot)
+                global_personas: set[str] = set()
+                for row in conn.execute(
+                    f"""
+                    SELECT DISTINCT json_extract(metadata, '$.persona_id') AS persona_id
+                    FROM memories
+                    WHERE {' AND '.join(p_clauses)}
+                    LIMIT 10
+                    """,
+                    p_params,
+                ).fetchall():
+                    pid = clean_text(row["persona_id"], 96)
+                    if pid and pid != "legacy":
+                        global_personas.add(pid)
+                if len(global_personas) == 1:
+                    resolved_persona = next(iter(global_personas))
+
+        return {"bot_id": resolved_bot, "persona_id": resolved_persona}
 
     async def owner_bot_counts(self) -> dict[str, int]:
         return await self._run_recoverable_database_operation(self._owner_bot_counts_sync)

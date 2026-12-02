@@ -396,6 +396,8 @@ async def execute(service: Any, event: Any, operation: str = "status", parameter
     if operation == "sources" and isinstance(params, dict):
         from .source_query import normalize_source_query_parameters
         params = normalize_source_query_parameters(params)
+    elif operation == "recall" and isinstance(params, dict) and params.get("target_scope") == "":
+        params = {**params, "target_scope": "auto"}
     payload = {"operation": operation, "parameters": params}
     validator = request_validator()
     if not validator.is_valid(payload):
@@ -500,6 +502,8 @@ async def execute_v3(service: Any, event: Any, operation: str = "status", parame
     if normalized_operation == "sources" and isinstance(params, dict):
         from .source_query import normalize_source_query_parameters
         params = normalize_source_query_parameters(params)
+    elif normalized_operation == "recall" and isinstance(params, dict) and params.get("target_scope") == "":
+        params = {**params, "target_scope": "auto"}
     payload = {"operation": operation, "parameters": params}
     validator_v3 = request_validator_v3()
     if not validator_v3.is_valid(payload):

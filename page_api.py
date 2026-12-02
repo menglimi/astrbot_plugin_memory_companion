@@ -31,6 +31,7 @@ except Exception:  # pragma: no cover - optional in isolated page tests.
     astrbot_web_request = None
 
 from .core.astrbot_compat import logger
+from .core.atlas_service import AtlasService
 from .core.brand_icon import (
     BrandIconStore,
     BrandIconValidationError,
@@ -42,6 +43,13 @@ from .core.coordination_status import build_coordination_status, project_p6_stat
 from .core.identity import normalize_session_context_fields, parse_scope_from_session
 from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
+from .core.microscope_remediation import (
+    REMEDIATION_ACTIONS,
+    build_blocked_item_payload,
+    classify_remediation,
+    matches_blocked_item_query,
+    plan_memory_remediation,
+)
 from .core.absorb import ADDRESS_MAX_CHARS, NOTE_MAX_CHARS, RELATION_MAX_CHARS
 from .core.acl_explain import (
     build_effective_matrix_and_diagnostics,
@@ -131,9 +139,133 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "suggested_actions",
     ),
     "/brand-icon/meta": ("custom", "updated_at", "mime", "size", "url"),
+    "/atlas/overview": (
+        "vector_corpus_revision",
+        "knowledge_revision",
+        "cache_revision",
+        "graph_cache_revision",
+        "revalidating",
+        "perf_tier",
+        "total_memories",
+        "recallable_count",
+        "embedding_count",
+        "embedding_coverage",
+        "embedding_enabled",
+        "using_cached_embeddings",
+        "embedding_providers",
+        "embedding_dim",
+        "embedding_dimensions",
+        "has_mixed_dimensions",
+        "node_counts",
+        "effective_node_count",
+        "cue_node_count",
+        "edge_counts",
+        "effective_edge_count",
+        "route_noise_edge_count",
+        "relationship_edge_count",
+        "person_count",
+        "emotion_event_count",
+        "cache_state",
+        "build_progress",
+        "numpy_available",
+    ),
+    "/atlas/vector-space": (
+        "not_modified",
+        "revision",
+        "live_revision",
+        "mode",
+        "cache_hit",
+        "is_stale",
+        "stale_delta",
+        "revalidating",
+        "count",
+        "sampled_total",
+        "truncated",
+        "perf_tier",
+        "provider_id",
+        "dimension",
+        "layout_source",
+        "fallback_reason",
+        "incremental_basis",
+        "embedding_enabled",
+        "using_cached_embeddings",
+        "build_ms",
+        "type_dict",
+        "scope_dict",
+        "durability_dict",
+        "emotion_dict",
+        "bot_dict",
+        "person_dict",
+        "session_dict",
+        "clusters",
+        "knn_links",
+        "timeline",
+        "columns",
+    ),
+    "/atlas/graph": (
+        "not_modified",
+        "revision",
+        "live_revision",
+        "tier",
+        "cache_hit",
+        "is_stale",
+        "stale_delta",
+        "revalidating",
+        "perf_tier",
+        "min_degree",
+        "include_cues",
+        "truncated",
+        "truncated_node_count",
+        "truncated_edge_count",
+        "filtered_cue_nodes",
+        "filtered_route_edges",
+        "nodes",
+        "edges",
+        "communities",
+        "stats",
+    ),
+    "/atlas/ego": (
+        "revision",
+        "tier",
+        "hops",
+        "center_ids",
+        "include_cues",
+        "truncated",
+        "truncated_edge_count",
+        "nodes",
+        "edges",
+        "communities",
+        "stats",
+    ),
+    "/atlas/probe": (
+        "query",
+        "mode",
+        "fallback_reason",
+        "provider_id",
+        "probe_point",
+        "hits",
+        "total_searched",
+    ),
+    "/atlas/preview": ("items",),
+    "/atlas/rebuild": (
+        "rebuilt",
+        "vector_count",
+        "cluster_count",
+        "graph_node_count",
+        "graph_edge_count",
+        "vector_revision",
+        "knowledge_revision",
+    ),
 }
 COMPANION_PERSONAL_FIELDS = ENDPOINT_FIELD_CONTRACT["/companion/personal-memory"]
 QQ_HISTORY_CAPABILITY_FIELDS = ENDPOINT_FIELD_CONTRACT["/conversation-import/qq/capabilities"]
+ATLAS_OVERVIEW_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/overview"]
+ATLAS_VECTOR_SPACE_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/vector-space"]
+ATLAS_GRAPH_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/graph"]
+ATLAS_EGO_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/ego"]
+ATLAS_PROBE_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/probe"]
+ATLAS_PREVIEW_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/preview"]
+ATLAS_REBUILD_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/rebuild"]
 
 THEME_NAME_TO_KEY = {
     "黄白游": "huangbaiyou",
@@ -166,6 +298,7 @@ UI_VIEW_ENDPOINTS = {
         "/memories",
         "/memory",
         "/memory/update",
+        "/memory/remediate",
         "/memory/rebind-owner",
         "/memory/delete",
         "/portrait/profiles",
@@ -191,8 +324,15 @@ UI_VIEW_ENDPOINTS = {
         "/persona-state",
         "/emotion/traces",
         "/emotion/trace",
+        "/atlas/overview",
+        "/atlas/vector-space",
+        "/atlas/graph",
+        "/atlas/ego",
+        "/atlas/probe",
+        "/atlas/preview",
+        "/atlas/rebuild",
     ),
-    "microscope": ("/search",),
+    "microscope": ("/search", "/search/blocked-items", "/memory/remediate"),
     "archive": (
         "/core-memory",
         "/core-memory/upsert",
@@ -387,9 +527,16 @@ UI_READ_ENDPOINTS = frozenset(
         "/acl/matrix",
         "/acl/explain",
         "/search",
+        "/search/blocked-items",
         "/timeline",
         "/relations",
         "/graph",
+        "/atlas/overview",
+        "/atlas/vector-space",
+        "/atlas/graph",
+        "/atlas/ego",
+        "/atlas/probe",
+        "/atlas/preview",
         "/threads",
         "/logs",
         "/context/config",
@@ -434,6 +581,7 @@ UI_WRITE_ENDPOINTS = frozenset(
     {
         "/ui/confirm-nonce",
         "/memory/update",
+        "/memory/remediate",
         "/memory/rebind-owner",
         "/memory/visibility",
         "/memory/lifecycle",
@@ -460,6 +608,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
         "/maintenance/db_optimize",
+        "/atlas/rebuild",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -527,10 +676,13 @@ class PluginPageApi:
         # P13/P9：CSRF 令牌与一次性确认 nonce 只活在内存里，进程重启即全部失效。
         self._csrf_tokens: dict[str, float] = {}
         self._confirm_nonces: dict[str, tuple[str, str, float]] = {}
+        # Microscope 排除项分页下钻快照（短 TTL 有界 LRU，仅存内存，不新增表结构）。
+        self._search_blocked_snapshots: dict[str, dict[str, Any]] = {}
         # A6：记下真正挂到宿主上的路由，卸载时尽力摘除（宿主不支持时靠入口快速失败兜底）。
         self._registered_routes: list[str] = []
         self._unregistered = False
         self._terminate_hook_installed = False
+        self._atlas_service_cache: tuple[int, AtlasService] | None = None
 
     def _route_specs(self) -> list[tuple[str, Any, list[str], str]]:
         return [
@@ -557,6 +709,7 @@ class PluginPageApi:
             ("/memories", self.memories, ["GET"], "MemoryCompanion Page memories"),
             ("/memory", self.memory_detail, ["GET"], "MemoryCompanion Page memory detail"),
             ("/memory/update", self.memory_update, ["POST"], "MemoryCompanion Page memory update"),
+            ("/memory/remediate", self.memory_remediate, ["POST"], "MemoryCompanion Microscope memory remediation"),
             ("/memory/rebind-owner", self.memory_rebind_owner, ["POST"], "MemoryCompanion Page memory owner rebind"),
             ("/memory/delete", self.memory_delete, ["POST"], "MemoryCompanion Page memory delete"),
             ("/memory/visibility", self.memory_visibility, ["POST"], "MemoryCompanion Page memory visibility"),
@@ -572,9 +725,17 @@ class PluginPageApi:
             ("/acl/delete", self.acl_delete, ["POST"], "MemoryCompanion Page memory ACL delete"),
             ("/acl/batch", self.acl_batch, ["POST"], "MemoryCompanion Page memory ACL batch dry-run and apply"),
             ("/search", self.search, ["POST"], "MemoryCompanion Page search"),
+            ("/search/blocked-items", self.search_blocked_items, ["POST"], "MemoryCompanion Microscope blocked items drill-down"),
             ("/timeline", self.timeline, ["GET"], "MemoryCompanion Page timeline"),
             ("/relations", self.relations, ["GET"], "MemoryCompanion Page relations"),
             ("/graph", self.graph, ["GET"], "MemoryCompanion Page knowledge graph"),
+            ("/atlas/overview", self.atlas_overview, ["GET"], "MemoryCompanion Memory Atlas overview"),
+            ("/atlas/vector-space", self.atlas_vector_space, ["GET"], "MemoryCompanion Memory Atlas vector space"),
+            ("/atlas/graph", self.atlas_graph, ["GET"], "MemoryCompanion Memory Atlas knowledge graph"),
+            ("/atlas/ego", self.atlas_ego, ["GET"], "MemoryCompanion Memory Atlas ego subgraph"),
+            ("/atlas/probe", self.atlas_probe, ["GET"], "MemoryCompanion Memory Atlas semantic probe"),
+            ("/atlas/preview", self.atlas_preview, ["GET"], "MemoryCompanion Memory Atlas hover preview"),
+            ("/atlas/rebuild", self.atlas_rebuild, ["POST"], "MemoryCompanion Memory Atlas cache rebuild"),
             ("/threads", self.threads, ["GET"], "MemoryCompanion Page threads"),
             ("/thread/status", self.thread_status, ["POST"], "MemoryCompanion Page thread status"),
             ("/logs", self.logs, ["GET"], "MemoryCompanion Page injection logs"),
@@ -1860,6 +2021,7 @@ class PluginPageApi:
                 preserve_overrides=preserve_overrides,
                 reset_overrides=reset_overrides,
             )
+            self._invalidate_atlas_policy_cache()
             return self._ok({"tuning": result})
         except ValueError as exc:
             return self._err(str(exc), 400)
@@ -2472,7 +2634,70 @@ class PluginPageApi:
         )
         if not ok:
             return self._err("memory not found", 404)
+        invalidate = getattr(self.plugin.service, "invalidate_retrieval_cache", None)
+        if callable(invalidate):
+            invalidate()
         return self._ok({"updated": ok})
+
+    async def memory_remediate(self):
+        """Audited, reversible one-click remediation for excluded Microscope memories."""
+        payload = await self._json()
+        memory_id = clean_text(payload.get("id"), 120)
+        if not memory_id:
+            return self._err("missing id", 400)
+        action = clean_text(payload.get("action"), 40).lower()
+        if action not in REMEDIATION_ACTIONS:
+            return self._err("invalid remediation action", 400)
+        store = self.plugin.service.store
+        current = await store.get_memory(memory_id)
+        if current is None:
+            return self._err("memory not found", 404)
+        previous_state = payload.get("previous_state")
+        if previous_state is not None and not isinstance(previous_state, dict):
+            return self._err("invalid previous_state", 400)
+        try:
+            update_kwargs, captured_prev, summary_zh = plan_memory_remediation(
+                current,
+                action,
+                previous_state=previous_state,
+            )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 240), 400)
+        try:
+            ok = await store.update_memory_payload(memory_id, **update_kwargs)
+        except MemoryStoreUnavailableError as exc:
+            return self._err(f"修复失败：{self._database_unavailable_message(exc)}", 503)
+        except sqlite3.Error as exc:
+            logger.exception("[MemoryCompanion] Microscope 修复写入异常 id=%s action=%s", memory_id, action)
+            return self._err(f"修复失败：记忆库写入异常（{clean_text(exc, 240)}）", 503)
+        if not ok:
+            return self._err("remediation update rejected (conflict or missing memory)", 409)
+        invalidate_service = getattr(self.plugin.service, "invalidate_retrieval_cache", None)
+        if callable(invalidate_service):
+            invalidate_service()
+        invalidate_store = getattr(store, "invalidate_registered_caches", None)
+        if callable(invalidate_store):
+            try:
+                invalidate_store(reason="memory_remediate")
+            except Exception:
+                pass
+        updated = await store.get_memory(memory_id)
+        logger.info(
+            "[MemoryCompanion] Microscope 记忆修复完成 id=%s action=%s reason_code=%s",
+            memory_id,
+            action,
+            clean_text(payload.get("reason_code"), 80) or "-",
+        )
+        return self._ok(
+            {
+                "ok": True,
+                "id": memory_id,
+                "action": action,
+                "summary": summary_zh,
+                "previous_state": captured_prev,
+                "memory": serialize_memory(updated) if updated is not None else None,
+            }
+        )
 
     async def memory_rebind_owner(self):
         payload = await self._json()
@@ -2952,6 +3177,11 @@ class PluginPageApi:
             "group_id": clean_text(payload.get("group_id"), 120),
         }
         requested_bot_id = clean_text(payload.get("bot_id"), 120)
+        if requested_bot_id == "__all__":
+            requested_bot_id = ""
+        requested_persona_id = clean_text(payload.get("persona_id"), 96)
+        if requested_persona_id == "__all__":
+            requested_persona_id = ""
         context_mode = clean_text(
             payload.get("context_mode") or payload.get("search_mode"),
             20,
@@ -3012,6 +3242,9 @@ class PluginPageApi:
         admin_read_all = context_mode == "all" or (
             context_mode == "auto" and not has_context_intent
         )
+        effective_bot_id = requested_bot_id
+        effective_persona_id = requested_persona_id
+        auto_resolved_fields: list[str] = []
         if admin_read_all:
             normalized = {
                 "session_id": "",
@@ -3020,7 +3253,27 @@ class PluginPageApi:
                 "user_id": "",
                 "group_id": "",
             }
-            requested_bot_id = ""
+        elif not effective_bot_id or not effective_persona_id:
+            store = getattr(self.plugin.service, "store", None)
+            resolver = getattr(store, "resolve_search_window_context", None)
+            if callable(resolver):
+                try:
+                    resolved = await resolver(
+                        scope=normalized["scope"],
+                        session_id=normalized["session_id"],
+                        user_id=normalized["user_id"],
+                        group_id=normalized["group_id"],
+                        bot_id=effective_bot_id,
+                    )
+                except Exception:
+                    resolved = {}
+                if isinstance(resolved, dict):
+                    if not effective_bot_id and clean_text(resolved.get("bot_id"), 120):
+                        effective_bot_id = clean_text(resolved.get("bot_id"), 120)
+                        auto_resolved_fields.append("bot_id")
+                    if not effective_persona_id and clean_text(resolved.get("persona_id"), 96):
+                        effective_persona_id = clean_text(resolved.get("persona_id"), 96)
+                        auto_resolved_fields.append("persona_id")
         ctx = SessionContext(
             session_id=normalized["session_id"],
             scope=normalized["scope"],
@@ -3029,7 +3282,8 @@ class PluginPageApi:
             user_name=clean_text(payload.get("user_name"), 80),
             group_id=normalized["group_id"],
             group_name=clean_text(payload.get("group_name"), 80),
-            bot_id=requested_bot_id,
+            bot_id=effective_bot_id,
+            persona_id=effective_persona_id,
             message_text=query,
         )
         top_k = max(1, min(50, self._int(payload.get("top_k"), 8)))
@@ -3057,7 +3311,7 @@ class PluginPageApi:
         capped_slots: set[str] = set()
         cap_builder = getattr(self.plugin.service, "_slot_capped_slots", None)
         if callable(cap_builder):
-            capped_slots = set(cap_builder(query, bot_id=requested_bot_id) or set())
+            capped_slots = set(cap_builder(query, bot_id=effective_bot_id) or set())
         orchestration_enabled = callable(search_context_slots)
         config = getattr(self.plugin.service, "config", None)
         config_bool = getattr(config, "bool", None)
@@ -3065,32 +3319,402 @@ class PluginPageApi:
             orchestration_enabled = orchestration_enabled and bool(
                 config_bool("context_orchestration.enabled", True)
             )
+        raw_index = getattr(self.plugin.service, "_last_blocked_index", None)
+        blocked_index = self._collect_blocked_index(raw_index, blocked)
+        search_id = self._store_blocked_snapshot(
+            query=query,
+            blocked_index=blocked_index,
+            search_context={
+                "mode": "all" if admin_read_all else "session",
+                "scope": normalized["scope"],
+                "session_id": normalized["session_id"],
+                "user_id": normalized["user_id"],
+                "group_id": normalized["group_id"],
+                "bot_id": effective_bot_id,
+                "persona_id": effective_persona_id,
+            },
+        )
+        enriched_blocked = self._enrich_blocked_rows(blocked[:30], blocked_index)
+        focus_memory_id = clean_text(payload.get("focus_memory_id"), 120)
+        focus_status = (
+            await self._resolve_focus_status(focus_memory_id, results, blocked_index)
+            if focus_memory_id
+            else None
+        )
+        path_info = getattr(self.plugin.service, "_last_retrieval_path_info", None)
+        path_info_dict = path_info if isinstance(path_info, dict) else {}
+        raw_timings = (
+            path_info_dict.get("stage_timings_ms")
+            or getattr(self.plugin.service, "_last_stage_timings_ms", None)
+            or {}
+        )
+        stage_timings_ms = dict(raw_timings) if isinstance(raw_timings, dict) else {}
+        raw_intent = (
+            path_info_dict.get("intent_profile")
+            or getattr(self.plugin.service, "_last_intent_profile", None)
+            or {}
+        )
+        intent_profile = dict(raw_intent) if isinstance(raw_intent, dict) else {}
+
+        def _serialize_hit(item: Any) -> dict[str, Any]:
+            row = serialize_memory(item.memory, item.score, item.reason)
+            breakdown = getattr(item, "score_breakdown", None)
+            if isinstance(breakdown, dict) and breakdown:
+                row["score_breakdown"] = dict(breakdown)
+            return row
+
+        response_payload: dict[str, Any] = {
+            "search_id": search_id,
+            "results": [_serialize_hit(item) for item in results],
+            "blocked": enriched_blocked,
+            "blocked_index_counts": {
+                code: len(entries) for code, entries in blocked_index.items() if entries
+            },
+            "stage_timings_ms": stage_timings_ms,
+            "retrieval": {
+                "top_k": top_k,
+                "orchestration_enabled": orchestration_enabled,
+                "slot_counts": {
+                    clean_text(slot, 60): len(items)
+                    for slot, items in slot_map.items()
+                    if isinstance(items, list) and items
+                },
+                "slot_limits": slot_limits if orchestration_enabled else {},
+                "capped_slots": sorted(capped_slots) if orchestration_enabled else [],
+                "stage_timings_ms": stage_timings_ms,
+                "intent_profile": intent_profile,
+                "cache": clean_text(path_info_dict.get("cache"), 24),
+            },
+            "search_context": {
+                "mode": "all" if admin_read_all else "session",
+                "scope": normalized["scope"],
+                "session_id": normalized["session_id"],
+                "user_id": normalized["user_id"],
+                "group_id": normalized["group_id"],
+                "bot_id": effective_bot_id,
+                "persona_id": effective_persona_id,
+                "auto_resolved": bool(auto_resolved_fields),
+                "auto_resolved_fields": auto_resolved_fields,
+            },
+        }
+        if focus_status is not None:
+            response_payload["focus_status"] = focus_status
+        return self._ok(response_payload)
+
+    _SEARCH_BLOCKED_SNAPSHOT_MAX = 24
+    _SEARCH_BLOCKED_SNAPSHOT_TTL = 600.0
+
+    @staticmethod
+    def _collect_blocked_index(
+        raw_index: Any,
+        blocked_rows: list[Any],
+    ) -> dict[str, list[dict[str, str]]]:
+        index: dict[str, list[dict[str, str]]] = {}
+        seen_by_code: dict[str, set[str]] = {}
+        if isinstance(raw_index, dict):
+            for raw_code, raw_entries in raw_index.items():
+                code = clean_text(raw_code, 180)
+                if not code or not isinstance(raw_entries, list):
+                    continue
+                bucket = index.setdefault(code, [])
+                seen = seen_by_code.setdefault(code, set())
+                for entry in raw_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    mid = clean_text(entry.get("id"), 120)
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    bucket.append(
+                        {
+                            "id": mid,
+                            "reason": clean_text(entry.get("reason") or code, 280),
+                            "stage": clean_text(entry.get("stage") or "prefilter", 40),
+                        }
+                    )
+        for row in blocked_rows or ():
+            if not isinstance(row, dict):
+                continue
+            mid = clean_text(row.get("id"), 120)
+            if not mid:
+                continue
+            reason = clean_text(row.get("reason"), 280)
+            code = clean_text(row.get("rule_code"), 180) or clean_text(reason.split(";", 1)[0], 180) or "blocked"
+            stage = clean_text(row.get("stage") or "scoring", 40)
+            bucket = index.setdefault(code, [])
+            seen = seen_by_code.setdefault(code, set())
+            if mid not in seen:
+                seen.add(mid)
+                bucket.append({"id": mid, "reason": reason or code, "stage": stage})
+        return index
+
+    @staticmethod
+    def _enrich_blocked_rows(
+        rows: list[Any],
+        blocked_index: dict[str, list[dict[str, str]]],
+    ) -> list[Any]:
+        enriched: list[Any] = []
+        for item in rows or ():
+            if not isinstance(item, dict):
+                enriched.append(item)
+                continue
+            copy_item = dict(item)
+            breakdown = copy_item.get("breakdown")
+            if isinstance(breakdown, list):
+                next_bd = []
+                for entry in breakdown:
+                    if not isinstance(entry, dict):
+                        next_bd.append(entry)
+                        continue
+                    code = clean_text(entry.get("code") or entry.get("reason"), 180)
+                    indexed_count = len(blocked_index.get(code, ()))
+                    bd_copy = dict(entry)
+                    bd_copy["indexed_count"] = indexed_count
+                    bd_copy["drillable"] = indexed_count > 0
+                    bd_copy["remediation_category"] = classify_remediation(
+                        code, stage=clean_text(entry.get("stage"), 40)
+                    )["category"]
+                    next_bd.append(bd_copy)
+                copy_item["breakdown"] = next_bd
+            else:
+                rule_code = clean_text(copy_item.get("rule_code") or copy_item.get("reason"), 180)
+                if rule_code:
+                    rem = classify_remediation(
+                        rule_code, stage=clean_text(copy_item.get("stage"), 40)
+                    )
+                    copy_item.setdefault("remediation_category", rem["category"])
+                    copy_item.setdefault("suggested_actions", rem["actions"])
+                    indexed_count = len(blocked_index.get(rule_code, ()))
+                    if indexed_count:
+                        copy_item["indexed_count"] = indexed_count
+                        copy_item["drillable"] = True
+            enriched.append(copy_item)
+        return enriched
+
+    def _prune_blocked_snapshots(self) -> None:
+        now = time.monotonic()
+        expired = [
+            key
+            for key, snap in self._search_blocked_snapshots.items()
+            if now - float(snap.get("ts") or 0.0) > self._SEARCH_BLOCKED_SNAPSHOT_TTL
+        ]
+        for key in expired:
+            self._search_blocked_snapshots.pop(key, None)
+        if len(self._search_blocked_snapshots) <= self._SEARCH_BLOCKED_SNAPSHOT_MAX:
+            return
+        oldest = sorted(
+            self._search_blocked_snapshots.items(),
+            key=lambda pair: float((pair[1] or {}).get("last_hit") or 0.0),
+        )
+        for key, _snap in oldest[: len(self._search_blocked_snapshots) - self._SEARCH_BLOCKED_SNAPSHOT_MAX]:
+            self._search_blocked_snapshots.pop(key, None)
+
+    def _store_blocked_snapshot(
+        self,
+        *,
+        query: str,
+        blocked_index: dict[str, list[dict[str, str]]],
+        search_context: dict[str, Any],
+    ) -> str:
+        self._prune_blocked_snapshots()
+        now = time.monotonic()
+        search_id = f"ms_{secrets.token_hex(8)}"
+        self._search_blocked_snapshots[search_id] = {
+            "ts": now,
+            "last_hit": now,
+            "query": clean_text(query, 400),
+            "search_context": dict(search_context),
+            "index": blocked_index,
+        }
+        return search_id
+
+    def _get_blocked_snapshot(self, search_id: str) -> dict[str, Any] | None:
+        self._prune_blocked_snapshots()
+        key = clean_text(search_id, 64)
+        snap = self._search_blocked_snapshots.get(key)
+        if not isinstance(snap, dict):
+            return None
+        snap["last_hit"] = time.monotonic()
+        return snap
+
+    async def _resolve_focus_status(
+        self,
+        focus_memory_id: str,
+        results: list[Any],
+        blocked_index: dict[str, list[dict[str, str]]],
+    ) -> dict[str, Any]:
+        for idx, item in enumerate(results or (), start=1):
+            mid = clean_text(getattr(getattr(item, "memory", None), "id", ""), 120)
+            if mid == focus_memory_id:
+                return {
+                    "memory_id": focus_memory_id,
+                    "outcome": "hit",
+                    "rank": idx,
+                    "score": round(float(getattr(item, "score", 0.0) or 0.0), 4),
+                    "reason": clean_text(getattr(item, "reason", ""), 240),
+                }
+        for code, entries in blocked_index.items():
+            for entry in entries:
+                if entry.get("id") == focus_memory_id:
+                    store = getattr(self.plugin.service, "store", None)
+                    memory = None
+                    if store is not None and callable(getattr(store, "get_memory", None)):
+                        try:
+                            memory = await store.get_memory(focus_memory_id)
+                        except Exception:
+                            memory = None
+                    payload: dict[str, Any] = {
+                        "memory_id": focus_memory_id,
+                        "outcome": "blocked",
+                        "rule_code": code,
+                        "reason": clean_text(entry.get("reason") or code, 280),
+                        "stage": clean_text(entry.get("stage") or "prefilter", 40),
+                    }
+                    if memory is not None:
+                        payload["item"] = build_blocked_item_payload(
+                            memory,
+                            rule_code=code,
+                            reason=payload["reason"],
+                            stage=payload["stage"],
+                        )
+                    return payload
+        store = getattr(self.plugin.service, "store", None)
+        memory = None
+        if store is not None and callable(getattr(store, "get_memory", None)):
+            try:
+                memory = await store.get_memory(focus_memory_id)
+            except Exception:
+                memory = None
+        status: dict[str, Any] = {
+            "memory_id": focus_memory_id,
+            "outcome": "not_in_candidates",
+        }
+        if memory is not None:
+            status["item"] = build_blocked_item_payload(
+                memory,
+                rule_code="not_in_candidates",
+                reason="not_in_candidates",
+                stage="scoring",
+            )
+        return status
+
+    async def search_blocked_items(self):
+        """Lazy-loaded, paginated drill-down for any excluded Microscope reason bucket."""
+        payload = await self._json()
+        search_id = clean_text(payload.get("search_id"), 64)
+        rule_code = clean_text(payload.get("rule_code"), 180)
+        offset = max(0, self._int(payload.get("offset"), 0))
+        limit = max(1, min(50, self._int(payload.get("limit"), 20)))
+        q = clean_text(payload.get("q"), 120)
+        if not search_id:
+            return self._err("missing search_id", 400)
+        if not rule_code:
+            return self._err("missing rule_code", 400)
+
+        snap = self._get_blocked_snapshot(search_id)
+        if snap is None:
+            return self._ok(
+                {
+                    "search_id": search_id,
+                    "rule_code": rule_code,
+                    "items": [],
+                    "total": 0,
+                    "matched_total": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": False,
+                    "expired_snapshot": True,
+                }
+            )
+
+        index = snap.get("index") if isinstance(snap.get("index"), dict) else {}
+        if rule_code == "*":
+            entries = [
+                {**entry, "rule_code": code}
+                for code, bucket in index.items()
+                for entry in bucket
+            ]
+        elif rule_code in index:
+            entries = [{**entry, "rule_code": rule_code} for entry in index[rule_code]]
+        elif rule_code == "slot_capped":
+            entries = [
+                {**entry, "rule_code": code}
+                for code, bucket in index.items()
+                if code.startswith("slot_capped")
+                for entry in bucket
+            ]
+        else:
+            entries = []
+
+        total = len(entries)
+        store = getattr(self.plugin.service, "store", None)
+        batch_getter = getattr(store, "get_memories_by_ids", None)
+        single_getter = getattr(store, "get_memory", None)
+
+        async def _load_map(ids: list[str]) -> dict[str, Any]:
+            if not ids:
+                return {}
+            if callable(batch_getter):
+                return await batch_getter(ids)
+            loaded: dict[str, Any] = {}
+            if callable(single_getter):
+                for mid in ids:
+                    rec = await single_getter(mid)
+                    if rec is not None:
+                        loaded[mid] = rec
+            return loaded
+
+        items: list[dict[str, Any]] = []
+        if not q:
+            page_entries = entries[offset : offset + limit]
+            mem_map = await _load_map([e["id"] for e in page_entries if e.get("id")])
+            for entry in page_entries:
+                rec = mem_map.get(entry["id"])
+                if rec is None:
+                    continue
+                items.append(
+                    build_blocked_item_payload(
+                        rec,
+                        rule_code=entry["rule_code"],
+                        reason=entry.get("reason", ""),
+                        stage=entry.get("stage", ""),
+                    )
+                )
+            matched_total = total
+            has_more = (offset + limit) < total
+        else:
+            matched_total = 0
+            chunk_size = 400
+            for start in range(0, total, chunk_size):
+                chunk = entries[start : start + chunk_size]
+                mem_map = await _load_map([e["id"] for e in chunk if e.get("id")])
+                for entry in chunk:
+                    rec = mem_map.get(entry["id"])
+                    if rec is None or not matches_blocked_item_query(rec, q):
+                        continue
+                    if matched_total >= offset and len(items) < limit:
+                        items.append(
+                            build_blocked_item_payload(
+                                rec,
+                                rule_code=entry["rule_code"],
+                                reason=entry.get("reason", ""),
+                                stage=entry.get("stage", ""),
+                            )
+                        )
+                    matched_total += 1
+            has_more = (offset + len(items)) < matched_total
+
         return self._ok(
             {
-                "results": [
-                    serialize_memory(item.memory, item.score, item.reason)
-                    for item in results
-                ],
-                "blocked": blocked[:30],
-                "retrieval": {
-                    "top_k": top_k,
-                    "orchestration_enabled": orchestration_enabled,
-                    "slot_counts": {
-                        clean_text(slot, 60): len(items)
-                        for slot, items in slot_map.items()
-                        if isinstance(items, list) and items
-                    },
-                    "slot_limits": slot_limits if orchestration_enabled else {},
-                    "capped_slots": sorted(capped_slots) if orchestration_enabled else [],
-                },
-                "search_context": {
-                    "mode": "all" if admin_read_all else "session",
-                    "scope": normalized["scope"],
-                    "session_id": normalized["session_id"],
-                    "user_id": normalized["user_id"],
-                    "group_id": normalized["group_id"],
-                    "bot_id": requested_bot_id,
-                },
+                "search_id": search_id,
+                "rule_code": rule_code,
+                "items": items,
+                "total": total,
+                "matched_total": matched_total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "expired_snapshot": False,
             }
         )
 
@@ -3134,6 +3758,200 @@ class PluginPageApi:
         except Exception as exc:
             logger.warning("[MemoryCompanion] graph 端点异常: %s", exc, exc_info=True)
             return self._err("graph_unavailable", 500)
+
+    def _invalidate_atlas_policy_cache(self) -> None:
+        cached = getattr(self, "_atlas_service_cache", None)
+        if cached is not None and hasattr(cached[1], "invalidate_policy_cache"):
+            try:
+                cached[1].invalidate_policy_cache()
+            except Exception:
+                pass
+
+    def _atlas_service(self) -> AtlasService:
+        service = self.plugin.service
+        store = service.store
+        cached = getattr(self, "_atlas_service_cache", None)
+        if cached is not None and cached[0] == id(store):
+            return cached[1]
+        if cached is not None and hasattr(cached[1], "shutdown"):
+            try:
+                cached[1].shutdown()
+            except Exception:
+                pass
+        data_dir = self._page_data_dir()
+        cache_path = (data_dir / "atlas_cache.db") if data_dir is not None else None
+        instance = AtlasService(store, service=service, cache_path=cache_path)
+        self._atlas_service_cache = (id(store), instance)
+        return instance
+
+    @staticmethod
+    def _atlas_scope_param(raw: Any) -> str:
+        value = clean_text(raw, 40).lower()
+        return value if value in {"private", "group", "personal", "unknown"} else ""
+
+    def _query_bool(self, key: str, default: bool = False) -> bool:
+        raw = request.args.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        return self._bool(raw, default)
+
+    async def atlas_overview(self):
+        try:
+            data = await self._atlas_service().get_overview()
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_OVERVIEW_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/overview 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_overview_unavailable", 500)
+
+    async def atlas_vector_space(self):
+        mode = clean_text(request.args.get("mode", "manifold"), 20).lower()
+        if mode not in {"manifold", "pca"}:
+            mode = "manifold"
+        scope = self._atlas_scope_param(request.args.get("scope", ""))
+        bot_id = clean_text(request.args.get("bot_id", ""), 120)
+        provider_id = clean_text(request.args.get("provider_id", ""), 120)
+        include_archived = self._query_bool("include_archived", False)
+        allow_stale = self._query_bool("allow_stale", True)
+        compact = self._query_bool("compact", False)
+        raw_known_rev = request.args.get("known_revision")
+        known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
+        if known_revision is not None and known_revision < 0:
+            known_revision = None
+        known_policy = clean_text(request.args.get("known_policy", ""), 128)
+        try:
+            data = await self._atlas_service().get_vector_space(
+                mode=mode,
+                scope=scope,
+                bot_id=bot_id,
+                provider_id=provider_id,
+                include_archived=include_archived,
+                known_revision=known_revision,
+                known_policy=known_policy,
+                allow_stale=allow_stale,
+                compact=compact,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/vector-space 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_vector_space_unavailable", 500)
+
+    async def atlas_graph(self):
+        tier = clean_text(request.args.get("tier", "macro"), 20).lower()
+        if tier not in {"macro", "full"}:
+            tier = "macro"
+        scope = self._atlas_scope_param(request.args.get("scope", ""))
+        bot_id = clean_text(request.args.get("bot_id", ""), 120)
+        min_degree = max(0, min(50, self._query_int("min_degree", 2)))
+        include_cues = self._query_bool("include_cues", False)
+        allow_stale = self._query_bool("allow_stale", True)
+        raw_known_rev = request.args.get("known_revision")
+        known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
+        if known_revision is not None and known_revision < 0:
+            known_revision = None
+        known_policy = clean_text(request.args.get("known_policy", ""), 128)
+        raw_max_nodes = request.args.get("max_nodes")
+        raw_max_edges = request.args.get("max_edges")
+        max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
+        max_edges = self._int(raw_max_edges, 0) if raw_max_edges not in (None, "") else None
+        try:
+            data = await self._atlas_service().get_graph(
+                tier=tier,
+                scope=scope,
+                bot_id=bot_id,
+                min_degree=min_degree,
+                include_cues=include_cues,
+                max_nodes=max_nodes if (max_nodes and max_nodes > 0) else None,
+                max_edges=max_edges if (max_edges and max_edges > 0) else None,
+                known_revision=known_revision,
+                known_policy=known_policy,
+                allow_stale=allow_stale,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_GRAPH_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/graph 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_graph_unavailable", 500)
+
+    async def atlas_ego(self):
+        node_id = clean_text(request.args.get("node_id", ""), 160)
+        person_id = clean_text(request.args.get("person_id", ""), 160)
+        memory_id = clean_text(request.args.get("memory_id", ""), 160)
+        if not (node_id or person_id or memory_id):
+            return self._err("atlas_ego requires node_id, person_id, or memory_id", 400)
+        hops = 2 if self._query_int("hops", 1) >= 2 else 1
+        include_cues = self._query_bool("include_cues", False)
+        max_nodes = max(10, min(600, self._query_int("max_nodes", 320)))
+        max_edges = max(20, min(1200, self._query_int("max_edges", 600)))
+        try:
+            data = await self._atlas_service().get_ego(
+                node_id=node_id,
+                person_id=person_id,
+                memory_id=memory_id,
+                hops=hops,
+                include_cues=include_cues,
+                max_nodes=max_nodes,
+                max_edges=max_edges,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_EGO_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/ego 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_ego_unavailable", 500)
+
+    async def atlas_probe(self):
+        query = clean_text(request.args.get("q") or request.args.get("query") or "", 400)
+        if not query:
+            return self._err("missing probe query", 400)
+        top_k = max(1, min(50, self._query_int("top_k", 12)))
+        scope = self._atlas_scope_param(request.args.get("scope", ""))
+        bot_id = clean_text(request.args.get("bot_id", ""), 120)
+        mode = clean_text(request.args.get("mode", "manifold"), 20).lower()
+        if mode not in {"manifold", "pca"}:
+            mode = "manifold"
+        try:
+            data = await self._atlas_service().probe(
+                query,
+                top_k=top_k,
+                scope=scope,
+                bot_id=bot_id,
+                mode=mode,
+            )
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_PROBE_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/probe 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_probe_unavailable", 500)
+
+    async def atlas_preview(self):
+        raw_ids = clean_text(request.args.get("ids", ""), 2400)
+        memory_ids = [clean_text(item, 120) for item in raw_ids.split(",") if clean_text(item, 120)][:24]
+        try:
+            data = await self._atlas_service().get_preview(memory_ids)
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_PREVIEW_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/preview 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_preview_unavailable", 500)
+
+    async def atlas_rebuild(self):
+        payload = await self._json()
+        clear_cache = self._bool(payload.get("clear_cache"), True)
+        try:
+            data = await self._atlas_service().rebuild(clear_cache=clear_cache)
+            return self._no_store(self._ok(self._declared_payload(data, ATLAS_REBUILD_FIELDS)))
+        except MemoryStoreUnavailableError:
+            return self._err("memory_store_unavailable", 503)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/rebuild 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_rebuild_unavailable", 500)
 
     async def threads(self):
         try:
@@ -3581,19 +4399,50 @@ class PluginPageApi:
                 return self._err(str(exc), 400)
             changed_sections = {
                 sec: updated_full[sec]
-                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup")
+                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas")
+                if sec in updated_full
+            }
+            self._write_plugin_config(changed_sections)
+        elif module == "atlas":
+            from .core.performance_tuning import (
+                PERFORMANCE_PARAM_BY_KEY,
+                build_performance_config_updates,
+            )
+
+            atlas_overrides: dict[str, Any] = {}
+            for key in values:
+                dotted = f"atlas.{key}"
+                if dotted in PERFORMANCE_PARAM_BY_KEY and key in target:
+                    atlas_overrides[dotted] = target.get(key)
+            try:
+                updated_full, _plan = build_performance_config_updates(
+                    raw,
+                    overrides=atlas_overrides,
+                    preserve_overrides=True,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
+            atlas_section = dict(updated_full.get("atlas") or {})
+            for key, val in target.items():
+                if f"atlas.{key}" not in PERFORMANCE_PARAM_BY_KEY:
+                    atlas_section[key] = val
+            updated_full["atlas"] = atlas_section
+            changed_sections = {
+                sec: updated_full[sec]
+                for sec in ("performance", "atlas")
                 if sec in updated_full
             }
             self._write_plugin_config(changed_sections)
         else:
             self._write_plugin_config({module: target})
-        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup"}:
+        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):
                 try:
                     refresher()
                 except Exception:
                     pass
+            self._invalidate_atlas_policy_cache()
         return self._ok(
             {
                 "module": module,
