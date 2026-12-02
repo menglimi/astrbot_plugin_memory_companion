@@ -8465,6 +8465,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             continue
                         if context is None:
                             skipped += 1
+                            if reason == "batch_already_summarized":
+                                continue
                             retry_delay = self._summary_identity_retry_delay_seconds(poll_interval)
                             cron_like = await self._summary_recovery_sources_look_like_cron(
                                 batch, list(window.get("rows") or []) if not batch_id else None
@@ -8574,6 +8576,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         events = persisted.get("events") if isinstance(persisted.get("events"), list) else []
         if not events:
             return None, "batch_or_event_missing"
+        if (all(event.get("summarized_at") for event in events)
+                and await self.store.finish_already_summarized_batch(batch_id)):
+            return None, "batch_already_summarized"
         batch_metadata = persisted.get("batch_metadata")
         return self._summary_context_from_sources(batch_session, batch_scope, batch_metadata, events)
 
@@ -8665,27 +8670,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         sources = [batch_metadata, *event_metadata]
         metadata_sources = [without_cron_transport(source) for source in sources]
 
-        def identity_value(keys: tuple[str, ...], *, required: bool = True) -> tuple[str, str]:
+        def platform_type(value: str) -> str:
+            # Historic OneBot sessions used either the NapCat name or the
+            # AstrBot adapter type. The persisted session and target still have
+            # to agree before using any of the events.
+            return "aiocqhttp" if value.casefold() in {"napcat", "aiocqhttp"} else value
+
+        def identity_value(
+            keys: tuple[str, ...], *, required: bool = True, normalize=None
+        ) -> tuple[str, str]:
             values = [
                 clean_text(source.get(key), 160)
                 for source in metadata_sources
                 for key in keys
                 if key in source and clean_text(source.get(key), 160)
             ]
+            if normalize is not None:
+                values = [normalize(value) for value in values]
             if len(set(values)) > 1:
                 return "", "conflict"
             if not values:
                 return "", "missing" if required else ""
             return values[0], ""
 
-        platform, error = identity_value(("platform",))
+        platform, error = identity_value(("platform",), normalize=platform_type)
         if error:
             return None, f"platform_{error}"
         bot_id, error = identity_value(("bot_id", "owner_bot_id"))
         if error or bot_id.casefold() in {"self", "bot", "bot_self", "unknown"}:
             return None, f"bot_{error or 'unstable'}"
         if any(cleaned is not source for cleaned, source in zip(metadata_sources, sources)) and not any(
-            clean_text(source.get("platform"), 160) == platform
+            platform_type(clean_text(source.get("platform"), 160)) == platform
             and bot_id in {clean_text(source.get(key), 160) for key in ("bot_id", "owner_bot_id")}
             for source in metadata_sources
         ):
@@ -8713,9 +8728,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             user_id = ""
 
         for event, metadata in zip(events, event_metadata):
-            event_platform = clean_text(metadata.get("platform"), 80)
-            if event_platform and event_platform != platform:
-                return None, "event_platform_mismatch"
             event_bot_values = [
                 clean_text(metadata.get(key), 120)
                 for key in ("bot_id", "owner_bot_id")
@@ -9232,6 +9244,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             rows = await self.store.summary_batch_rows(batch_id)
             total = len(rows)
             if not rows:
+                await self.store.finish_already_summarized_batch(batch_id)
                 return ""
             summary_attempts = await self._summary_provider_attempts(ctx)
             if not summary_attempts:
