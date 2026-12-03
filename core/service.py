@@ -105,6 +105,7 @@ from .identity import (
     looks_like_command,
     maybe_await,
     normalize_session_context_fields,
+    sanitize_display_name,
     session_target_id,
 )
 from .importance import ImportanceEvaluator
@@ -3234,13 +3235,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     if cand_gname and cand_gname.casefold() not in placeholders:
                         group_name = cand_gname
 
-        if resolved_scope == "private" and user_id and not user_name:
+        if resolved_scope == "private" and user_id:
+            relation_address = ""
             try:
-                user_name = await self.store.resolve_identity_display_name(
-                    "user", user_id, platform=platform
+                relation_address = await self.store.resolve_identity_relation_address(
+                    user_id, platform=platform
                 )
             except Exception:
-                user_name = ""
+                relation_address = ""
+            if relation_address:
+                user_name = relation_address
+            elif not user_name:
+                try:
+                    user_name = await self.store.resolve_identity_display_name(
+                        "user", user_id, platform=platform
+                    )
+                except Exception:
+                    user_name = ""
         elif resolved_scope == "group" and group_id and not group_name:
             try:
                 group_name = await self.store.resolve_identity_display_name(
@@ -9246,6 +9257,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if not rows:
                 await self.store.finish_already_summarized_batch(batch_id)
                 return ""
+            summary_ctx, prompt_rows = await self._resolve_summary_speaker_context(ctx, rows)
             summary_attempts = await self._summary_provider_attempts(ctx)
             if not summary_attempts:
                 return ""
@@ -9349,7 +9361,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     provider_failed = False
                     try:
                         payload = await self.summarizer.summarize_with_provider(
-                            attempt["provider"], rows=rows, session_label=ctx.label,
+                            attempt["provider"], rows=prompt_rows, session_label=summary_ctx.label,
                             provider_id=attempt["provider_id"] or attempt["source"],
                             usage_recorder=self._record_token_usage,
                             usage_task="memory_summary_repair" if repair else "memory_summary",
@@ -9558,9 +9570,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         ctx.session_id, batch_id, feedback,
                     )
                     return await self._store_summary_evidence_candidate(
-                        ctx,
+                        summary_ctx,
                         batch_id,
-                        rows,
+                        prompt_rows,
                         payload,
                         feedback,
                         mark_timeline_summarized=(
@@ -9597,6 +9609,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             }
             if consumed_ids:
                 rows = [row for row in rows if clean_text(row.get("id"), 160) in consumed_ids]
+                prompt_rows = [row for row in prompt_rows if clean_text(row.get("id"), 160) in consumed_ids]
             if not rows:
                 logger.warning("[MemoryCompanion] 阶段性总结没有可确认的已消费事件，拒绝标记时间线: session=%s", ctx.session_id)
                 return ""
@@ -9647,8 +9660,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             record = MemoryRecord(
                 id=self.stable_id("summary_batch", batch_id),
                 memory_type="conversation_summary",
-                subject=self._bot_entity(ctx) if ctx.scope == "group" else EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="conversation_partner"),
-                object=EntityRef(kind="group", id=ctx.group_id, name=ctx.group_name, role="group") if ctx.scope == "group" else self._bot_entity(ctx),
+                subject=self._bot_entity(summary_ctx) if summary_ctx.scope == "group" else EntityRef(kind="user", id=summary_ctx.user_id, name=summary_ctx.user_name, role="conversation_partner"),
+                object=EntityRef(kind="group", id=summary_ctx.group_id, name=summary_ctx.group_name, role="group") if summary_ctx.scope == "group" else self._bot_entity(summary_ctx),
                 scope=ctx.scope,
                 session_id=ctx.session_id,
                 platform=ctx.platform,
@@ -9778,17 +9791,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             self._describe_exception(exc),
                         )
             await self._persist_assertions(
-                ctx,
+                summary_ctx,
                 payload or {},
                 memory_id,
-                rows,
+                prompt_rows,
                 active_assertions=active_assertions,
             )
-            await self._persist_summary_interaction_events(ctx, payload or {}, batch_id, rows)
-            await self._apply_summary_memory_feedback(ctx, payload or {}, batch_id, rows)
-            await self._record_verified_group_bot_self_facts(ctx, rows, payload or {}, memory_id)
-            await self._record_self_experience(ctx, rows, payload or {}, memory_id)
-            await self._index_summary_knowledge_graph(ctx, record, payload or {}, memory_id)
+            await self._persist_summary_interaction_events(summary_ctx, payload or {}, batch_id, rows)
+            await self._apply_summary_memory_feedback(summary_ctx, payload or {}, batch_id, rows)
+            await self._record_verified_group_bot_self_facts(summary_ctx, rows, payload or {}, memory_id)
+            await self._record_self_experience(summary_ctx, rows, payload or {}, memory_id)
+            await self._index_summary_knowledge_graph(summary_ctx, record, payload or {}, memory_id)
             marked = len(rows)
             logger.info(
                 "[MemoryCompanion] 已生成阶段性长期记忆: session=%s memory=%s events=%s marked=%s",
@@ -9798,6 +9811,95 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 marked,
             )
             return memory_id
+
+    async def _resolve_summary_speaker_context(
+        self,
+        ctx: SessionContext,
+        rows: list[dict[str, Any]],
+    ) -> tuple[SessionContext, list[dict[str, Any]]]:
+        """Resolve preferred/fallback speaker names for summary prompts and KG indexing.
+
+        - Private chats prefer explicit ``ctx.preferred_address`` or
+          ``identities.profile.relation_address`` over raw platform nicknames/IDs,
+          and fall back to ``identities.display_name`` when ``sender_name`` is missing.
+        - Group chats NEVER inject private ``relation_address``; they only fall back
+          to ``identities.display_name`` for rows whose ``sender_name`` is missing,
+          a placeholder, or identical to ``subject_id``.
+        """
+        override_names: dict[str, str] = {}
+        fallback_names: dict[str, str] = {}
+        platform = clean_text(ctx.platform, 80)
+        scope = clean_text(ctx.scope, 24).lower()
+        is_private = scope == "private"
+
+        missing_name_ids: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            event_type = clean_text(row.get("event_type"), 40)
+            sid = clean_text(row.get("subject_id"), 120)
+            if not sid or event_type == "bot_response" or sid.casefold() == "self":
+                continue
+            raw_meta = row.get("metadata")
+            meta = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+            meta = meta if isinstance(meta, dict) else {}
+            current_name = clean_text(meta.get("sender_name"), 80)
+            if not self.summarizer.is_usable_speaker_name(current_name, subject_id=sid):
+                missing_name_ids.add(sid)
+
+        effective_ctx = ctx
+        if is_private and clean_text(ctx.user_id, 120):
+            uid = clean_text(ctx.user_id, 120)
+            preferred = sanitize_display_name(getattr(ctx, "preferred_address", ""), 80)
+            if not self.summarizer.is_usable_speaker_name(preferred, subject_id=uid):
+                preferred = ""
+            if not preferred:
+                try:
+                    preferred = await self.store.resolve_identity_relation_address(
+                        uid, platform=platform
+                    )
+                except Exception:
+                    preferred = ""
+            if preferred:
+                override_names[uid] = preferred
+
+            ctx_name = sanitize_display_name(ctx.user_name, 80)
+            if not self.summarizer.is_usable_speaker_name(ctx_name, subject_id=uid):
+                ctx_name = ""
+            resolved_display = ctx_name
+            if not resolved_display:
+                try:
+                    resolved_display = await self.store.resolve_identity_display_name(
+                        "user", uid, platform=platform
+                    )
+                except Exception:
+                    resolved_display = ""
+            if resolved_display:
+                fallback_names[uid] = resolved_display
+
+            effective_partner_name = preferred or resolved_display or ctx.user_name
+            if effective_partner_name != ctx.user_name:
+                effective_ctx = replace(ctx, user_name=effective_partner_name)
+            missing_name_ids.discard(uid)
+
+        for sid in sorted(missing_name_ids):
+            if sid in fallback_names or sid in override_names:
+                continue
+            try:
+                resolved = await self.store.resolve_identity_display_name(
+                    "user", sid, platform=platform
+                )
+            except Exception:
+                resolved = ""
+            if resolved:
+                fallback_names[sid] = resolved
+
+        resolved_rows = self.summarizer.apply_speaker_names(
+            rows,
+            override_names=override_names,
+            fallback_names=fallback_names,
+        )
+        return effective_ctx, resolved_rows
 
     @staticmethod
     def _extract_summary_emotion_metadata(payload: dict[str, Any] | None) -> dict[str, Any]:
@@ -10384,6 +10486,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if not actor_id:
                 continue
             aliases = {actor_id.casefold(), actor_name.casefold()}
+            raw_sender_name = clean_text(row_meta.get("raw_sender_name"), 160)
+            if raw_sender_name:
+                aliases.add(raw_sender_name.casefold())
             if actor_id == ctx.user_id:
                 aliases.add(clean_text(ctx.user_name, 160).casefold())
             if subject in aliases and subject:
@@ -10851,11 +10956,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if clean_text(sid, 120)
         }
         person_nodes_by_id: dict[str, str] = {}
+        private_partner_node = (
+            person_nodes.get(ctx.user_name)
+            if scope == "private" and ctx.user_id and ctx.user_name
+            else ""
+        )
         for sid in sorted(referenced_subject_ids):
             if allowed_participant_ids and sid not in allowed_participant_ids:
                 continue
             if sid in person_nodes:
                 person_nodes_by_id[sid] = person_nodes[sid]
+                continue
+            if scope == "private" and sid == ctx.user_id and private_partner_node:
+                person_nodes_by_id[sid] = private_partner_node
                 continue
             sid_node = await self.store.upsert_knowledge_node(
                 node_type="person",
@@ -20847,6 +20960,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             raise ValueError("过滤无效消息后可用原文不足 2 条，无法重新总结")
 
         ctx = self._session_context_for_memory_record(record)
+        summary_ctx, prompt_rows = await self._resolve_summary_speaker_context(ctx, prompt_rows)
         summary_attempts = await self._summary_provider_attempts(ctx)
         if not summary_attempts:
             raise RuntimeError("当前未配置可用的总结模型 Provider，请先在设置中配置总结模型")
@@ -20862,7 +20976,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     candidate = await self.summarizer.summarize_with_provider(
                         attempt["provider"],
                         rows=prompt_rows,
-                        session_label=ctx.label,
+                        session_label=summary_ctx.label,
                         provider_id=attempt.get("provider_id") or attempt.get("source") or "",
                         usage_recorder=self._record_token_usage,
                         usage_task="memory_resummarize_repair" if round_idx > 0 else "memory_resummarize",

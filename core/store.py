@@ -20733,6 +20733,99 @@ class MemoryStore(SummaryBatchStore):
 
         return await asyncio.to_thread(read)
 
+    _INVALID_IDENTITY_SPEAKER_NAMES = frozenset(
+        {
+            "",
+            "unknown",
+            "none",
+            "null",
+            "n/a",
+            "用户",
+            "某用户",
+            "某人",
+            "某群成员",
+            "群成员",
+            "未知",
+            "bot",
+            "self",
+        }
+    )
+
+    @classmethod
+    def _clean_resolved_identity_name(cls, value: Any, *, entity_id: str) -> str:
+        candidate = sanitize_display_name(value, 80)
+        if not candidate or candidate == entity_id:
+            return ""
+        if candidate.casefold() in cls._INVALID_IDENTITY_SPEAKER_NAMES:
+            return ""
+        return candidate
+
+    async def resolve_identity_relation_address(
+        self,
+        entity_id: str,
+        *,
+        platform: str = "",
+    ) -> str:
+        """Resolve user-confirmed or absorbed ``relation_address`` from ``identities.profile``."""
+        eid = clean_text(entity_id, 120)
+        plat = clean_text(platform, 80)
+        if not eid:
+            return ""
+
+        def read() -> str:
+            with self._read_conn_sync() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT platform, profile, confidence, updated_at
+                    FROM identities
+                    WHERE entity_kind='user' AND entity_id=?
+                    ORDER BY updated_at DESC
+                    LIMIT 16
+                    """,
+                    (eid,),
+                ).fetchall()
+            candidates: list[tuple[int, int, str, str, bool]] = []
+            for row in rows:
+                row_plat = clean_text(row["platform"], 80)
+                if plat and row_plat and row_plat.casefold() != plat.casefold():
+                    continue
+                profile = json_loads(row["profile"], {})
+                if not isinstance(profile, dict) or "relation_address" not in profile:
+                    continue
+                is_user = (
+                    clean_text(profile.get("relation_source"), 40) == RELATION_SOURCE_USER
+                )
+                is_exact_plat = bool(plat and row_plat.casefold() == plat.casefold()) or (
+                    not plat and not row_plat
+                )
+                raw_addr = clean_text(profile.get("relation_address"), 80)
+                updated_at = clean_text(row["updated_at"], 40)
+                candidates.append(
+                    (
+                        1 if is_user else 0,
+                        1 if is_exact_plat else 0,
+                        updated_at,
+                        raw_addr,
+                        is_user,
+                    )
+                )
+            if not candidates:
+                return ""
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            # If the highest-priority user-authored profile explicitly cleared
+            # relation_address to "", respect the clear instead of falling back
+            # to a stale lower-priority absorbed entry.
+            top_raw, top_is_user = candidates[0][3], candidates[0][4]
+            if top_is_user and not top_raw:
+                return ""
+            for _, _, _, raw_addr, _ in candidates:
+                cleaned = self._clean_resolved_identity_name(raw_addr, entity_id=eid)
+                if cleaned:
+                    return cleaned
+            return ""
+
+        return await asyncio.to_thread(read)
+
     async def resolve_identity_display_name(
         self,
         entity_kind: str,
@@ -20746,19 +20839,6 @@ class MemoryStore(SummaryBatchStore):
         plat = clean_text(platform, 80)
         if not kind or not eid:
             return ""
-        invalid_names = {
-            "",
-            "unknown",
-            "none",
-            "null",
-            "n/a",
-            "用户",
-            "某用户",
-            "某人",
-            "未知",
-            "bot",
-            "self",
-        }
 
         def read() -> str:
             with self._read_conn_sync() as conn:
@@ -20775,12 +20855,11 @@ class MemoryStore(SummaryBatchStore):
                     (kind, eid, plat, plat),
                 ).fetchall()
                 for row in rows:
-                    candidate = clean_text(row["display_name"], 80)
-                    if not candidate or candidate == eid or candidate.casefold() in invalid_names:
-                        continue
-                    if "回应了你的消息" in candidate or "撤回了一条消息" in candidate:
-                        continue
-                    return candidate
+                    candidate = self._clean_resolved_identity_name(
+                        row["display_name"], entity_id=eid
+                    )
+                    if candidate:
+                        return candidate
                 return ""
 
         return await asyncio.to_thread(read)

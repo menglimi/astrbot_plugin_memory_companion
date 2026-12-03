@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .forward_extractor import strip_forward_digest_segments, timeline_row_has_forward
+from .identity import sanitize_display_name
 from .local_time import local_tz, timezone_name
 from .models import clean_text, json_dumps, json_loads
 from .prompt_overrides import (
@@ -343,8 +344,102 @@ class MemorySummarizer:
     _GENERIC_SPEAKER_LABELS = frozenset(
         {"未知", "用户", "群成员", "某人", "某用户", "某群成员", "bot", "self", "unknown"}
     )
+    _INVALID_SPEAKER_NAMES = frozenset(
+        {
+            "",
+            "unknown",
+            "none",
+            "null",
+            "n/a",
+            "未知",
+            "用户",
+            "某用户",
+            "某人",
+            "某群成员",
+            "群成员",
+            "bot",
+            "self",
+        }
+    )
     _COLLECTIVE_MEMBER_RE = re.compile(r"(?<!某)群成员")
     _UNKNOWN_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9_])unknown(?![A-Za-z0-9_])", re.IGNORECASE)
+
+    @classmethod
+    def is_usable_speaker_name(cls, value: Any, *, subject_id: str = "") -> bool:
+        cleaned = sanitize_display_name(value, 80)
+        if not cleaned:
+            return False
+        sid = clean_text(subject_id, 120)
+        if sid and cleaned == sid:
+            return False
+        if cleaned.casefold() in cls._INVALID_SPEAKER_NAMES:
+            return False
+        return True
+
+    @classmethod
+    def apply_speaker_names(
+        cls,
+        rows: list[dict[str, Any]],
+        *,
+        override_names: dict[str, str] | None = None,
+        fallback_names: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return shallow copies of timeline rows with resolved speaker display names.
+
+        - ``override_names`` (e.g. private-chat confirmed ``relation_address``) takes
+          precedence over raw platform ``sender_name`` for matching ``subject_id`` rows.
+        - ``fallback_names`` (e.g. ``identities.display_name``) only fills rows whose
+          ``sender_name`` is missing, a generic placeholder, or identical to ``subject_id``.
+        - Bot rows, ``subject_id``, event ownership, and original row dicts are untouched.
+        """
+        overrides = {
+            clean_text(k, 120): sanitize_display_name(v, 80)
+            for k, v in (override_names or {}).items()
+            if clean_text(k, 120) and cls.is_usable_speaker_name(v, subject_id=clean_text(k, 120))
+        }
+        fallbacks = {
+            clean_text(k, 120): sanitize_display_name(v, 80)
+            for k, v in (fallback_names or {}).items()
+            if clean_text(k, 120) and cls.is_usable_speaker_name(v, subject_id=clean_text(k, 120))
+        }
+        if not overrides and not fallbacks:
+            return list(rows)
+        updated: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                updated.append(row)
+                continue
+            event_type = clean_text(row.get("event_type"), 40)
+            subject_id = clean_text(row.get("subject_id"), 120)
+            if (
+                not subject_id
+                or event_type == "bot_response"
+                or subject_id.casefold() == "self"
+            ):
+                updated.append(row)
+                continue
+            raw_meta = row.get("metadata")
+            meta_dict = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+            meta_dict = dict(meta_dict) if isinstance(meta_dict, dict) else {}
+            current_name = clean_text(meta_dict.get("sender_name"), 80)
+            replacement = ""
+            if subject_id in overrides:
+                replacement = overrides[subject_id]
+            elif (
+                subject_id in fallbacks
+                and not cls.is_usable_speaker_name(current_name, subject_id=subject_id)
+            ):
+                replacement = fallbacks[subject_id]
+            if not replacement or replacement == current_name:
+                updated.append(row)
+                continue
+            if current_name and current_name != replacement:
+                meta_dict.setdefault("raw_sender_name", current_name)
+            meta_dict["sender_name"] = replacement
+            copied = dict(row)
+            copied["metadata"] = json_dumps(meta_dict) if isinstance(raw_meta, str) else meta_dict
+            updated.append(copied)
+        return updated
 
     @classmethod
     def _has_explicit_participant_mention(
@@ -426,7 +521,10 @@ class MemorySummarizer:
         routine_check_window = 0
         for row in rows:
             event_type = clean_text(row.get("event_type"), 40)
-            metadata = json_loads(row.get("metadata"), {})
+            raw_meta = row.get("metadata")
+            metadata = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
             if event_type == "bot_response" or row.get("subject_id") == "self":
                 name = clean_text(metadata.get("sender_name") or "Bot", 80)
                 speaker = f"Bot: {name}"
@@ -2011,7 +2109,10 @@ class MemorySummarizer:
     def _participants_from_rows(self, rows: list[dict[str, Any]]) -> list[str]:
         participants: list[str] = []
         for row in rows:
-            metadata = json_loads(row.get("metadata"), {})
+            raw_meta = row.get("metadata")
+            metadata = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
             if row.get("subject_id") == "self" or row.get("event_type") == "bot_response":
                 name = "Bot"
             else:
