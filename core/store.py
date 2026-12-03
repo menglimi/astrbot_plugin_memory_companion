@@ -15347,6 +15347,202 @@ class MemoryStore(SummaryBatchStore):
                 keep_checkpoint_id=keep_cp_id,
             )
 
+    async def withdraw_timeline_message(
+        self,
+        session_id: str,
+        message_id: Any,
+        *,
+        reason: str = "message_withdrawn",
+        bot_id: str = "",
+        scope: str = "",
+        recent_limit: int = 50,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._guard_operation_sync,
+            self._withdraw_timeline_message_sync,
+            session_id,
+            message_id,
+            reason,
+            bot_id,
+            scope,
+            recent_limit,
+        )
+
+    def _withdraw_timeline_message_sync(
+        self,
+        session_id: str,
+        message_id: Any,
+        reason: str = "message_withdrawn",
+        bot_id: str = "",
+        scope: str = "",
+        recent_limit: int = 50,
+    ) -> dict[str, Any]:
+        normalized_session = clean_text(session_id, 200)
+        normalized_message_id = clean_text(message_id, 120)
+        clean_reason = clean_text(reason, 80) or "message_withdrawn"
+        if not normalized_session or not normalized_message_id:
+            return {
+                "ok": False,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "missing_session_or_message_id",
+            }
+        safe_limit = max(1, min(200, int(recent_limit or 50)))
+        base_where, base_params = self._checkpoint_scope_filter(
+            normalized_session, scope=scope, bot_id=bot_id,
+        )
+        msg_match_sql = (
+            "(message_id=? OR ("
+            "json_valid(metadata) AND "
+            "CAST(COALESCE(json_extract(metadata, '$.message_id'), '') AS TEXT)=?"
+            "))"
+        )
+        with self._lock, self._transaction_sync():
+            rows = self._conn.execute(
+                f"""
+                SELECT id, metadata, summarized_at
+                FROM timeline
+                WHERE {base_where}
+                  AND COALESCE(checkpoint_discarded_at,'')=''
+                  AND {msg_match_sql}
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                [*base_params, normalized_message_id, normalized_message_id, safe_limit],
+            ).fetchall()
+            if not rows:
+                already = self._conn.execute(
+                    f"""
+                    SELECT 1 FROM timeline
+                    WHERE {base_where}
+                      AND COALESCE(checkpoint_discarded_at,'')!=''
+                      AND {msg_match_sql}
+                    LIMIT 1
+                    """,
+                    [*base_params, normalized_message_id, normalized_message_id],
+                ).fetchone()
+                return {
+                    "ok": True,
+                    "withdrawn": False,
+                    "withdrawn_count": 0,
+                    "withdrawn_ids": [],
+                    "already_withdrawn": already is not None,
+                    "detached_batch_ids": [],
+                    "closed_batch_ids": [],
+                    "reason": clean_reason if already is not None else "not_found",
+                }
+            now = utc_now()
+            prev_rev = self._get_session_revision_in_tx(normalized_session)
+            new_rev = prev_rev + 1
+            self._conn.execute(
+                """
+                INSERT INTO session_revisions(
+                    session_id, revision, last_checkpoint_id, context_checkpoints_seen, updated_at
+                )
+                VALUES(?, ?, '', 0, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    revision=excluded.revision,
+                    updated_at=excluded.updated_at
+                """,
+                (normalized_session, new_rev, now),
+            )
+            withdrawn_ids: list[str] = []
+            for row in rows:
+                row_id = clean_text(row["id"], 160)
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                meta["withdrawn"] = True
+                meta["withdrawn_at"] = now
+                meta["withdrawn_reason"] = clean_reason
+                meta["checkpoint_discarded_at"] = now
+                cur = self._conn.execute(
+                    """
+                    UPDATE timeline
+                    SET checkpoint_discarded_at=?, dedupe_key='', metadata=?
+                    WHERE id=? AND COALESCE(checkpoint_discarded_at,'')=''
+                    """,
+                    (now, json_dumps(redact_sensitive_value(meta)), row_id),
+                )
+                if cur.rowcount:
+                    withdrawn_ids.append(row_id)
+            detached_batch_ids: list[str] = []
+            closed_batch_ids: list[str] = []
+            if withdrawn_ids:
+                w_placeholders = ",".join("?" for _ in withdrawn_ids)
+                affected_rows = self._conn.execute(
+                    f"""
+                    SELECT DISTINCT e.batch_id
+                    FROM summary_batch_events e
+                    JOIN summary_batches b ON b.id=e.batch_id
+                    WHERE e.event_id IN ({w_placeholders})
+                      AND b.state NOT IN ('completed', 'no_memory')
+                    """,
+                    withdrawn_ids,
+                ).fetchall()
+                detached_batch_ids = [
+                    clean_text(item["batch_id"], 160)
+                    for item in affected_rows
+                    if clean_text(item["batch_id"], 160)
+                ]
+                if detached_batch_ids:
+                    b_placeholders = ",".join("?" for _ in detached_batch_ids)
+                    self._conn.execute(
+                        f"""
+                        DELETE FROM summary_batch_events
+                        WHERE event_id IN ({w_placeholders})
+                          AND batch_id IN ({b_placeholders})
+                        """,
+                        [*withdrawn_ids, *detached_batch_ids],
+                    )
+                    for batch_id in detached_batch_ids:
+                        batch_row = self._conn.execute(
+                            "SELECT state, lease_token, lease_expires_at FROM summary_batches WHERE id=?",
+                            (batch_id,),
+                        ).fetchone()
+                        if not batch_row or batch_row["state"] not in {"pending", "retry_pending", "quarantined"}:
+                            continue
+                        remaining = int(
+                            self._conn.execute(
+                                "SELECT COUNT(*) FROM summary_batch_events WHERE batch_id=?",
+                                (batch_id,),
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        if remaining > 0:
+                            continue
+                        lease_token = clean_text(batch_row["lease_token"], 160)
+                        lease_expires = clean_text(batch_row["lease_expires_at"], 40)
+                        has_active_lease = bool(lease_token and lease_expires and lease_expires > now)
+                        if not has_active_lease:
+                            self._conn.execute(
+                                """
+                                UPDATE summary_batches
+                                SET state='completed', memory_id='', last_error='withdrawn_message',
+                                    next_retry_at=NULL, retry_reason='', lease_token='', lease_expires_at=NULL,
+                                    updated_at=?
+                                WHERE id=?
+                                """,
+                                (now, batch_id),
+                            )
+                            closed_batch_ids.append(batch_id)
+            return {
+                "ok": True,
+                "withdrawn": bool(withdrawn_ids),
+                "withdrawn_count": len(withdrawn_ids),
+                "withdrawn_ids": withdrawn_ids,
+                "already_withdrawn": False,
+                "previous_revision": prev_rev,
+                "session_revision": new_rev,
+                "detached_batch_ids": detached_batch_ids,
+                "closed_batch_ids": closed_batch_ids,
+                "reason": clean_reason,
+            }
+
     async def reconcile_checkpoint_state(
         self,
         session_id: str,

@@ -385,7 +385,7 @@ class QQHistoryReader:
                 value = int(raw.get(key) or 0)
             except Exception:
                 value = 0
-            if value > 0:
+            if value != 0:
                 return value
         return 0
 
@@ -487,7 +487,7 @@ class QQHistoryReader:
                 exhausted = True
                 break
             sequences = [self._sequence(item) for item in page]
-            sequences = [value for value in sequences if value > 0]
+            sequences = [value for value in sequences if value != 0]
             if not sequences:
                 cursor_stalled = True
                 break
