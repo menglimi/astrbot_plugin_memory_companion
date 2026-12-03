@@ -101,6 +101,34 @@ class ImportanceEvaluator:
             text for text in (clean_text(value, 40) for value in values) if text
         )
 
+    @classmethod
+    def _has_authoritative_llm_output(
+        cls,
+        record: MemoryRecord,
+        metadata: dict[str, Any],
+        signals: dict[str, Any] | None = None,
+    ) -> bool:
+        """Whether this record carries authoritative structured LLM summarizer output."""
+        if metadata.get("llm_structured_authoritative") is True:
+            return True
+        if metadata.get("llm_importance_authoritative") is True:
+            return True
+        if metadata.get("llm_importance") is not None and not isinstance(
+            metadata.get("llm_importance"), bool
+        ):
+            return True
+        if clean_text(record.reality_level, 80).lower() == "llm_summary":
+            parsed_signals = (
+                signals if isinstance(signals, dict) else cls._structured_signals(metadata)
+            )
+            if parsed_signals or clean_text(metadata.get("llm_memory_tier"), 24).lower() in {
+                "normal",
+                "important",
+                "imprint",
+            }:
+                return True
+        return False
+
     def calibrate(self, record: MemoryRecord, *, source: str = "") -> MemoryRecord:
         base = self._base_importance(record.importance)
         dimensions = self.persona_dimensions(record)
@@ -111,8 +139,13 @@ class ImportanceEvaluator:
         score = self.evaluate(record, base=base, dimensions=dimensions)
         record.importance = score
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        signals = self._structured_signals(metadata)
+        llm_authoritative = self._has_authoritative_llm_output(record, metadata, signals)
         metadata.setdefault("base_importance", round(base, 3))
         metadata["importance_evaluator"] = self.version
+        metadata["importance_authority"] = (
+            "llm_authoritative" if llm_authoritative else "lexicon_fallback"
+        )
         metadata["persona_importance"] = dimensions["persona_importance"]
         metadata["relationship_weight"] = dimensions["relationship_weight"]
         metadata["emotional_weight"] = dimensions["emotional_weight"]
@@ -150,6 +183,18 @@ class ImportanceEvaluator:
         dimensions: dict[str, Any] | None = None,
     ) -> float:
         base_score = self._base_importance(record.importance if base is None else base)
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        signals = self._structured_signals(metadata)
+        if self._has_authoritative_llm_output(record, metadata, signals):
+            raw_llm_imp = metadata.get("llm_importance")
+            if raw_llm_imp is not None and not isinstance(raw_llm_imp, bool):
+                llm_score = self._base_importance(raw_llm_imp)
+            else:
+                llm_score = base_score
+            # Honor LLM contextual importance strictly without letting
+            # importance_lexicon.json keyword bonuses or summary floors override it.
+            ceiling = self._authoritative_ceiling(record)
+            return round(max(0.0, min(ceiling, llm_score)), 3)
         text = self._memory_text(record)
         compact = re.sub(r"\s+", "", text.lower())
         dimensions = dimensions or self.persona_dimensions(record)
@@ -163,6 +208,16 @@ class ImportanceEvaluator:
         final = max(self._min_floor(record), min(self._max_ceiling(record, compact), final))
         return round(max(0.0, min(1.0, final)), 3)
 
+    @staticmethod
+    def _authoritative_ceiling(record: MemoryRecord) -> float:
+        if record.lifecycle == "raw_event":
+            return 0.56
+        if record.memory_type == "memory_decay_summary":
+            return 0.82
+        if record.memory_type in {"manual_memory", "explicit_memory"}:
+            return 0.95
+        return 0.95
+
     def _semantic_features(
         self,
         record: MemoryRecord,
@@ -171,6 +226,8 @@ class ImportanceEvaluator:
         dimensions: dict[str, Any],
     ) -> dict[str, float]:
         """S6：语义分的逐项特征贡献（相加即语义分，正负号自带语义）。"""
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        llm_authoritative = self._has_authoritative_llm_output(record, metadata)
 
         def dimension_weight(name: str) -> float:
             return float(dimensions.get(name, 0.0) or 0.0)
@@ -178,7 +235,7 @@ class ImportanceEvaluator:
         return {
             "memory_type": self._memory_type_bonus(record),
             "lifecycle": self._lifecycle_bonus(record),
-            "markers": self._marker_bonus(compact),
+            "markers": 0.0 if llm_authoritative else self._marker_bonus(compact),
             "metadata": self._metadata_bonus(record),
             "persona": dimension_weight("persona_importance") * self._evaluate_weight("persona", 0.18),
             "freshness": dimension_weight("freshness_weight") * self._evaluate_weight("freshness", 0.05),
@@ -187,7 +244,7 @@ class ImportanceEvaluator:
             "vulnerability": dimension_weight("vulnerability_weight") * self._evaluate_weight("vulnerability", 0.05),
             "length": self._length_bonus(text),
             "confidence": self._confidence_bonus(record),
-            "low_value": -self._low_value_penalty(compact, record),
+            "low_value": 0.0 if llm_authoritative else -self._low_value_penalty(compact, record),
         }
 
     def explain(self, record: MemoryRecord) -> dict[str, Any]:
@@ -412,6 +469,7 @@ class ImportanceEvaluator:
             persona_importance = max(persona_importance, min(0.95, (intimacy + vulnerability) / 2 + 0.10))
         structured_phase = clean_text(signals.get("relationship_phase"), 40).lower()
         phase = structured_phase or self._relationship_phase(compact, relationship, emotional, promise)
+        authoritative_signals = bool(signals)
         scar = self._scar_weight(
             compact,
             relationship,
@@ -423,8 +481,17 @@ class ImportanceEvaluator:
             sentiment=sentiment,
             emotional_polarity=emotional_polarity,
             unresolved_hurt=unresolved_hurt,
+            skip_lexicon=authoritative_signals,
         )
-        emotional_debt = self._emotional_debt_weight(compact, emotional, relationship, open_loop, promise, phase)
+        emotional_debt = self._emotional_debt_weight(
+            compact,
+            emotional,
+            relationship,
+            open_loop,
+            promise,
+            phase,
+            skip_lexicon=authoritative_signals,
+        )
         if signals and unresolved_hurt is False and phase not in {"conflict", "boundary"}:
             emotional_debt = min(0.28, max(open_loop, promise) * 0.25)
         if structured_emotional_debt and not is_group_summary and not open_loop_already_closed:
@@ -632,21 +699,24 @@ class ImportanceEvaluator:
         sentiment: str = "",
         emotional_polarity: str = "",
         unresolved_hurt: bool | None = None,
+        skip_lexicon: bool = False,
     ) -> float:
         sentiment_lower = clean_text(sentiment, 40).lower()
         polarity = self._normalize_emotional_polarity(emotional_polarity)
         hurt_flag = self._normalize_optional_bool(unresolved_hurt)
 
-        raw_scar_markers = [
-            marker
-            for marker in self._guard_markers("scar_markers")
-            if marker and marker not in self._NON_SCAR_REPAIR_MARKERS
-        ]
-        conflict_markers = [
-            marker for marker in self._guard_markers("phase_conflict") if marker
-        ]
-        pain_markers = tuple(dict.fromkeys((*raw_scar_markers, *conflict_markers)))
-        pain_hits = sum(1 for marker in pain_markers if marker in compact)
+        pain_hits = 0
+        if not skip_lexicon:
+            raw_scar_markers = [
+                marker
+                for marker in self._guard_markers("scar_markers")
+                if marker and marker not in self._NON_SCAR_REPAIR_MARKERS
+            ]
+            conflict_markers = [
+                marker for marker in self._guard_markers("phase_conflict") if marker
+            ]
+            pain_markers = tuple(dict.fromkeys((*raw_scar_markers, *conflict_markers)))
+            pain_hits = sum(1 for marker in pain_markers if marker in compact)
 
         is_conflict_phase = phase in {"conflict", "boundary"}
         is_positive_sentiment = sentiment_lower == "positive" or polarity == "positive"
@@ -673,7 +743,7 @@ class ImportanceEvaluator:
             base = 0.46 if (polarity == "negative" or sentiment_lower == "negative") else 0.38
             marker_bonus = min(0.24, 0.12 + (pain_hits - 1) * 0.06) if pain_hits > 0 else 0.0
             if is_conflict_phase:
-                marker_bonus += 0.08
+                marker_bonus += 0.10 if skip_lexicon else 0.08
             blended = emotional * 0.28 + relationship * 0.14
             return max(0.0, min(0.95, base + marker_bonus + blended))
 
@@ -705,12 +775,15 @@ class ImportanceEvaluator:
         open_loop: float,
         promise: float,
         phase: str,
+        *,
+        skip_lexicon: bool = False,
     ) -> float:
-        debt_markers = self._guard_markers("debt_markers")
         marker_score = 0.0
-        hits = sum(1 for marker in debt_markers if marker in compact)
-        if hits:
-            marker_score = min(0.42, 0.18 + hits * 0.08)
+        if not skip_lexicon:
+            debt_markers = self._guard_markers("debt_markers")
+            hits = sum(1 for marker in debt_markers if marker in compact)
+            if hits:
+                marker_score = min(0.42, 0.18 + hits * 0.08)
         if phase in {"conflict", "repair", "comfort", "sensitive"}:
             marker_score += 0.12
         return min(0.95, marker_score + emotional * 0.44 + relationship * 0.18 + max(open_loop, promise) * 0.20)

@@ -218,8 +218,18 @@ from .query_session import (
     query_context,
     track_query,
 )
+from .laya_turn_bundle import (
+    SharedTurnIntentBundle,
+    evaluate_recall_gate_with_bundle,
+    evaluate_shared_recall_bundle,
+    extract_laya_turn_bundle,
+)
 from .scoped_store import ScopedStore
-from .summarizer import MemorySummarizer, SummaryFormatError
+from .summarizer import (
+    MemorySummarizer,
+    SummaryFormatError,
+    normalize_weight_adjustment,
+)
 from .summary_admission import SummaryAdmission, SummaryAdmissionMethods
 from .summary_batches import SummarySessionRevisionMismatchError
 from .summary_status import SummaryStatusMethods
@@ -2287,20 +2297,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             capture_mode = clean_text(
                 self.config.get("memory_capture.proposal_mode", "hybrid"), 32
             ).lower()
-            if capture_mode not in {"hybrid", "summary_first", "explicit_only"}:
+            if capture_mode not in {"hybrid", "summary_first", "explicit_only", "rules_only"}:
                 capture_mode = "hybrid"
-            if self.config.bool("memory_capture.extract_stable_facts", True) and capture_mode == "hybrid":
-                # Hybrid remains backward compatible. summary_first leaves
-                # semantic extraction to the summary provider; explicit_only
-                # keeps timeline capture while requiring the remember tool for
-                # durable user initiated writes.
+            llm_summarizer_healthy = await self._llm_summarizer_active_and_healthy(ctx)
+            allow_regex_profile_extraction = (
+                capture_mode == "rules_only"
+                or (capture_mode == "hybrid" and not llm_summarizer_healthy)
+            )
+            if self.config.bool("memory_capture.extract_stable_facts", True) and allow_regex_profile_extraction:
+                # Regex profile/fact extraction runs only in rules_only or
+                # offline fallback mode when the LLM summarizer is unavailable;
+                # when the LLM summarizer is enabled and healthy, semantic
+                # extraction is owned authoritatively by the summarizer so
+                # ironic/negated chat never pollutes profile memories.
                 derived_memories = self.classifier.derived_user_memories(
                     ctx,
                     source_memory_id=memory_id,
                 )
             else:
                 derived_memories = []
-            if not any(
+            if allow_regex_profile_extraction and not any(
                 clean_text((item.metadata or {}).get("profile_dimension"), 80)
                 for item in derived_memories
             ):
@@ -2316,7 +2332,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         clean_text(memory_id, 160),
                     )
             demote_hybrid_regex = bool(
-                capture_mode == "hybrid"
+                capture_mode in {"hybrid", "rules_only"}
                 and self.config.bool("memory_capture.hybrid_demote_regex_to_candidate", True)
             )
             for derived in derived_memories:
@@ -2400,8 +2416,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         continue
                     derived_id = clean_text(result.get("memory_id"), 120)
                     self._schedule_memory_embedding(derived_id, derived)
-            if capture_mode != "explicit_only":
+            if capture_mode != "explicit_only" and allow_regex_profile_extraction:
                 await self.portraits.capture_user_message(ctx, event=event, req=req)
+                self._ensure_portrait_daily_dispatcher()
+            elif capture_mode != "explicit_only":
                 self._ensure_portrait_daily_dispatcher()
             if not self.config.bool("memory_capture.capture_bot_responses", True):
                 self._schedule_session_summary(ctx, reason="after_user_message")
@@ -5132,6 +5150,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         companion_bot_energy: float = 0.0,
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
         _p5_gate_passed: bool = False,
     ) -> str:
         if not _p5_gate_passed:
@@ -5155,6 +5175,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             write_log=False,
             companion_bot_mood=companion_bot_mood,
             companion_bot_energy=companion_bot_energy,
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
         )
 
     async def bridge_compose_context(
@@ -5169,6 +5191,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         retrieval_profile: str = "",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> str:
         gate = await self._p5_gate(
             sink="bridge_serialization",
@@ -5205,6 +5229,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_chars=max_chars,
             companion_bot_mood=companion_bot_mood,
             companion_bot_energy=companion_bot_energy,
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
             _p5_gate_passed=True,
         )
 
@@ -9704,6 +9730,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "bot_self_fact_count": len((payload or {}).get("bot_self_facts", []) or []),
                     "participants": (payload or {}).get("participants", []),
                     "sentiment": clean_text((payload or {}).get("sentiment"), 20),
+                    "llm_structured_authoritative": True,
+                    **(
+                        {"llm_importance": round(max(0.0, min(1.0, float((payload or {}).get("importance")))), 3)}
+                        if (payload or {}).get("_llm_importance_explicit") is True
+                        else {}
+                    ),
                     **self._extract_summary_emotion_metadata(payload),
                     **self._extract_summary_governance_metadata(payload, rows, ctx),
                     "summary_provider_id": clean_text(used_summary.get("provider_id"), 120),
@@ -9786,6 +9818,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             await self._persist_summary_interaction_events(ctx, payload or {}, batch_id, rows)
             await self._apply_summary_memory_feedback(ctx, payload or {}, batch_id, rows)
+            await self._apply_summary_weight_adjustment(
+                ctx,
+                payload or {},
+                batch_id,
+                rows,
+                evidence_gate_passed=evidence_gate_passed,
+            )
             await self._record_verified_group_bot_self_facts(ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(ctx, record, payload or {}, memory_id)
@@ -9888,6 +9927,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
             elif isinstance(payload.get("open_loops"), list) and payload.get("open_loops"):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
+            wa = normalize_weight_adjustment(payload.get("weight_adjustment"))
+            if wa["action"] != "none":
+                extra["weight_adjustment"] = wa
+            elif payload.get("_weight_adjustment_structured") is True:
+                extra["weight_adjustment_structured"] = True
         participant_ids: list[str] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -10010,6 +10054,116 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if stored >= 2:
                 break
         return stored
+
+    async def _apply_summary_weight_adjustment(
+        self,
+        ctx: SessionContext,
+        payload: dict[str, Any],
+        batch_id: str,
+        rows: list[dict[str, Any]],
+        *,
+        evidence_gate_passed: bool = True,
+    ) -> dict[str, Any]:
+        """Apply LLM-verified structured ``weight_adjustment`` under H6 scope guardrails."""
+        if not evidence_gate_passed or not self.config.bool("persona_memory.weight_enabled", True):
+            return {"applied": False, "action": "none"}
+        wa = normalize_weight_adjustment((payload or {}).get("weight_adjustment"))
+        action = wa["action"]
+        if action == "none":
+            return {"applied": False, "action": "none"}
+        user_id = clean_text(getattr(ctx, "user_id", ""), 120)
+        if clean_text(getattr(ctx, "scope", ""), 24).lower() == "group":
+            row_user_ids = {
+                clean_text(row.get("subject_id"), 120)
+                for row in (rows or [])
+                if isinstance(row, dict)
+                and clean_text(row.get("event_type"), 40).lower() == "user_message"
+                and clean_text(row.get("subject_id"), 120) not in {"", "self"}
+            }
+            candidate_target = clean_text(wa.get("target"), 120)
+            if candidate_target and candidate_target in row_user_ids:
+                user_id = candidate_target
+        if not user_id:
+            return {"applied": False, "action": action, "code": "user_required"}
+        platform = clean_text(getattr(ctx, "platform", ""), 40)
+        bot_id = self._bot_subject_id(ctx)
+        current = await self.store.person_weight(
+            user_id=user_id,
+            platform=platform,
+            bot_id=bot_id,
+        )
+        try:
+            current_weight = int(current.get("weight") or 0)
+        except (TypeError, ValueError):
+            current_weight = 0
+        if action == "boost":
+            target_weight = min(95, max(current_weight + 8, 25))
+        elif action == "demote":
+            target_weight = max(1, current_weight - 15) if current_weight > 1 else current_weight
+        else:  # forget
+            target_weight = max(1, min(current_weight, 10)) if current_weight > 1 else current_weight
+        decision = can_change_person_weight(
+            ctx,
+            self.config,
+            action="set",
+            target_weight=target_weight,
+            current_weight=current_weight,
+            weight_adjustment=wa,
+        )
+        if not decision.allowed:
+            return {
+                "applied": False,
+                "action": action,
+                "code": decision.code,
+                "weight": current_weight,
+            }
+        info = await self.store.set_person_weight(
+            user_id=user_id,
+            weight=target_weight,
+            platform=platform,
+            bot_id=bot_id,
+        )
+        logger.info(
+            "[MemoryCompanion] 总结结构化分量调整已应用: session=%s batch=%s user=%s action=%s %s->%s",
+            ctx.session_id,
+            clean_text(batch_id, 80),
+            user_id,
+            action,
+            current_weight,
+            int((info or {}).get("weight") or target_weight),
+        )
+        return {
+            "applied": True,
+            "action": action,
+            "before": current_weight,
+            "after": int((info or {}).get("weight") or target_weight),
+            "target": user_id,
+            "reason": wa.get("reason", ""),
+        }
+
+    async def _llm_summarizer_active_and_healthy(self, ctx: SessionContext) -> bool:
+        """Return True when LLM summarization is enabled, healthy, and not in rules_only mode."""
+        capture_mode = clean_text(
+            self.config.get("memory_capture.proposal_mode", "hybrid"), 32
+        ).lower()
+        if capture_mode == "rules_only":
+            return False
+        if clean_text(
+            self.config.get("memory_capture.write_gate_engine", ""), 40
+        ).lower() == "rules_only":
+            return False
+        if not self.config.bool("memory_summary.enabled", True):
+            return False
+        admission = getattr(self, "_summary_admission", None)
+        if admission is not None and not admission.allows("", force=False):
+            return False
+        if bool(getattr(self, "_summary_provider_unhealthy", False)):
+            return False
+        try:
+            attempts = await self._summary_provider_attempts(ctx)
+        except Exception:
+            return False
+        return bool(attempts)
 
     async def _apply_summary_memory_feedback(
         self,
@@ -11723,12 +11877,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             current_weight = int(current.get("weight") or 0)
         except (TypeError, ValueError):
             current_weight = 0
+        structured_weight_adjustment = (
+            getattr(event, "summary_weight_adjustment", None)
+            or _read_event_extra(event, "summary_weight_adjustment")
+            or getattr(event, "weight_adjustment", None)
+            or _read_event_extra(event, "weight_adjustment")
+        )
         decision = can_change_person_weight(
             ctx,
             self.config,
             action=normalized,
             target_weight=weight,
             current_weight=current_weight,
+            weight_adjustment=structured_weight_adjustment,
         )
         if not decision.allowed:
             return {
@@ -12530,6 +12691,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         target_scope: str = "auto",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> dict[str, Any]:
         from .target_resolver import (
             normalize_target_scope,
@@ -12563,6 +12726,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "state": p5_gate.get("state", "degraded"),
                 "error": p5_gate.get("error_code", "p5_attestation_required"),
                 "memories": [],
+            }
+
+        bundle_eval = evaluate_shared_recall_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            sources=(event,),
+        )
+        if bundle_eval.handled and not bundle_eval.allow:
+            return {
+                "ok": True,
+                "state": p5_gate.get("state", "legacy"),
+                "usage": "",
+                "memories": [],
+                "skipped": True,
+                "reason": bundle_eval.reason,
+                "recall_source": bundle_eval.source,
+                "memory_recall_need": "none",
             }
 
         target_filter = None
@@ -12610,6 +12790,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             target_filter = resolution.target
 
         limit = max(1, min(10, int(top_k or 5)))
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "light":
+                limit = max(1, min(limit, max(2, int(round(limit * 0.75)))))
+            elif bundle_eval.recall_need == "deep":
+                limit = max(limit, min(10, max(limit, 8)))
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,
@@ -12652,6 +12837,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             "memories": [serialize_memory(item.memory, item.score, item.reason) for item in results],
         }
+        if bundle_eval.handled:
+            payload["recall_source"] = bundle_eval.source
+            payload["memory_recall_need"] = bundle_eval.recall_need
         if target_filter is not None:
             payload["target_resolution"] = {
                 "status": "resolved",
@@ -15537,6 +15725,43 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 cache.pop(key, None)
         return block
 
+    async def _evaluate_turn_recall_gate(
+        self,
+        ctx: SessionContext,
+        *,
+        req: Any = None,
+        event: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
+    ) -> Any:
+        """Honor a shared host ``laya_turn_bundle`` before consulting any standalone recall gate.
+
+        When a valid ``laya_turn_bundle`` supplies ``memory_recall_need``,
+        returns immediately with ``skip_model_call=True`` so no duplicate
+        JEV/Laya HTTP call is ever fired.  When absent, delegates to an
+        attached ``self.recall_gate`` (if present) or defaults to allow.
+        """
+        async def _standalone_gate() -> Any:
+            gate = getattr(self, "recall_gate", None)
+            if gate is None:
+                return None
+            judge = getattr(gate, "judge_needs_long_term_recall", None) or getattr(
+                gate, "evaluate", None
+            )
+            if not callable(judge):
+                return None
+            result = judge(ctx, req=req)
+            if asyncio.iscoroutine(result):
+                return await result
+            return result
+
+        return await evaluate_recall_gate_with_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            sources=(event, req),
+            fallback_gate=_standalone_gate,
+        )
+
     async def _compose_memory_injection_core(
         self,
         ctx: SessionContext,
@@ -15550,18 +15775,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         write_log: bool = True,
         companion_bot_mood: str = "",
         companion_bot_energy: float = 0.0,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> str:
         ctx = self._normalized_session_context(ctx)
+        shared_bundle = extract_laya_turn_bundle(
+            laya_turn_bundle, turn_intent_bundle, event, req
+        )
         core_memories = await self.core_memories_for_context(ctx)
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
-        recent_fact_context = await self._recent_fact_guard_context(ctx)
+        recent_fact_context = await self._recent_fact_guard_context(
+            ctx, laya_turn_bundle=shared_bundle
+        )
         recent_cross_window_context = await self._recent_cross_window_context(ctx)
-        turn_signal = analyze_turn_signal(explicit_query or ctx.message_text)
+        turn_signal = analyze_turn_signal(
+            explicit_query or ctx.message_text,
+            laya_turn_bundle=shared_bundle,
+        )
         time_intent = parse_time_intent(explicit_query or ctx.message_text)
         route_text = explicit_query or ctx.message_text
         directed_at_bot = ctx.scope == "group" and self._message_is_directed_at_bot(ctx, event)
         decision = self._memory_route_decision(
-            ctx, turn_signal, time_intent, route_text=route_text, directed_at_bot=directed_at_bot
+            ctx,
+            turn_signal,
+            time_intent,
+            route_text=route_text,
+            directed_at_bot=directed_at_bot,
+            laya_turn_bundle=shared_bundle,
         )
         query_mode = decision.query_mode
         intent = self.intent_builder.build(
@@ -15681,12 +15921,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         results, blocked, slot_map = await self.search_context_slots(
             retrieval_query,
             ctx,
-            top_k or self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent),
+            top_k
+            or self._retrieval_top_k_for_query(
+                ctx,
+                retrieval_query,
+                time_intent=time_intent,
+                laya_turn_bundle=shared_bundle,
+            ),
             time_intent=time_intent if time_intent.active else None,
         )
         retrieval_path_info = dict(self._last_retrieval_path_info or {})
         retrieval_path_info["route_layer"] = decision.layer
-        slot_map, current_state_reasons = self._filter_current_state_memory_slots(ctx, slot_map)
+        slot_map, current_state_reasons = self._filter_current_state_memory_slots(
+            ctx, slot_map, laya_turn_bundle=shared_bundle
+        )
         if current_state_reasons:
             blocked.extend({"id": "", "reason": reason, "content": clean_text(ctx.message_text, 180)} for reason in current_state_reasons)
             results = self._flatten_slot_map(slot_map)
@@ -15879,8 +16127,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return
         self._sanitize_request_history_for_companion(ctx, req)
-        turn_signal = analyze_turn_signal(ctx.message_text)
+        shared_bundle = extract_laya_turn_bundle(event, req)
+        turn_signal = analyze_turn_signal(ctx.message_text, laya_turn_bundle=shared_bundle)
         low_guard_enabled = self._context_bool(ctx, "low_information_guard_enabled", True)
+        bundle_skip_long = bool(
+            shared_bundle is not None
+            and shared_bundle.has_recall_decision
+            and not shared_bundle.needs_recall
+        )
         skip_long_memory = bool(
             low_guard_enabled
             and turn_signal.low_information
@@ -15892,6 +16146,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # Low-information turns discard old memory below, so avoid loading
             # large windows that cannot affect this reply.
             core_memories = []
+            recent_fact_context = ""
+            recent_cross_window_context = ""
+            if stage_timer:
+                stage_timer.mark("core_memories")
+                stage_timer.mark("recent_fact")
+                stage_timer.mark("cross_window")
+        elif bundle_skip_long:
+            # Shared bundle judged memory_recall_need="none": keep Layer-2
+            # core_memory prefix warm while skipping long-term recall & recent-fact regexes.
+            static_core_revision = await self.store.memory_revision()
+            core_memories = await self.core_memories_for_context(ctx)
             recent_fact_context = ""
             recent_cross_window_context = ""
             if stage_timer:
@@ -15910,7 +16175,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         isolate_topic_shift = False
         topic_shift_reason = ""
         previous_gap = None
-        if low_guard_enabled and turn_signal.low_information:
+        if bundle_skip_long:
+            isolate_low_information = True
+        elif shared_bundle is not None and shared_bundle.has_recall_decision:
+            # Shared host bundle explicitly judged this turn needs recall
+            # ("light" or "deep"): never let bag-of-words low-info or topic-shift
+            # heuristics falsely suppress it.
+            isolate_low_information = False
+            isolate_topic_shift = False
+        elif low_guard_enabled and turn_signal.low_information:
             if turn_signal.kind == "affection":
                 isolate_low_information = True
             else:
@@ -15968,6 +16241,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             directed_at_bot=(
                 ctx.scope == "group" and self._message_is_directed_at_bot(ctx, event)
             ),
+            laya_turn_bundle=shared_bundle,
         )
         query_mode = decision.query_mode
         intent = self.intent_builder.build(
@@ -16111,22 +16385,56 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "route_layer": decision.layer,
             }
         else:
-            retrieval_top_k = self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent)
-            results, blocked, slot_map = await self._await_profiled_stage(
-                self.search_context_slots(
-                    retrieval_query,
-                    ctx,
-                    retrieval_top_k,
-                    time_intent=time_intent if time_intent.active else None,
-                ),
-                stage_timer,
-                "retrieve",
+            recall_gate_eval = await self._evaluate_turn_recall_gate(
+                ctx,
+                req=req,
+                event=event,
+                laya_turn_bundle=shared_bundle,
             )
-            retrieval_path_info = dict(self._last_retrieval_path_info or {})
-            retrieval_path_info["route_layer"] = decision.layer
+            if recall_gate_eval.handled and not recall_gate_eval.allow:
+                results = []
+                slot_map = {}
+                blocked.append(
+                    {
+                        "id": "",
+                        "reason": recall_gate_eval.reason or "recall_gate_skip",
+                        "content": clean_text(ctx.message_text, 180),
+                    }
+                )
+                retrieval_path_info = {
+                    "mode": clean_text(self.config.get("retrieval.mode", "auto"), 40),
+                    "path": "skipped",
+                    "reason": recall_gate_eval.reason or "recall_gate_skip",
+                    "route_layer": decision.layer,
+                    "recall_gate_source": recall_gate_eval.source,
+                }
+            else:
+                retrieval_top_k = self._retrieval_top_k_for_query(
+                    ctx,
+                    retrieval_query,
+                    time_intent=time_intent,
+                    laya_turn_bundle=shared_bundle,
+                )
+                results, blocked, slot_map = await self._await_profiled_stage(
+                    self.search_context_slots(
+                        retrieval_query,
+                        ctx,
+                        retrieval_top_k,
+                        time_intent=time_intent if time_intent.active else None,
+                    ),
+                    stage_timer,
+                    "retrieve",
+                )
+                retrieval_path_info = dict(self._last_retrieval_path_info or {})
+                retrieval_path_info["route_layer"] = decision.layer
+                if recall_gate_eval.handled:
+                    retrieval_path_info["recall_gate_source"] = recall_gate_eval.source
+                    retrieval_path_info["memory_recall_need"] = recall_gate_eval.recall_need
         if stage_timer:
             stage_timer.mark("retrieve")
-        slot_map, current_state_reasons = self._filter_current_state_memory_slots(ctx, slot_map)
+        slot_map, current_state_reasons = self._filter_current_state_memory_slots(
+            ctx, slot_map, laya_turn_bundle=shared_bundle
+        )
         if current_state_reasons:
             blocked.extend({"id": "", "reason": reason, "content": clean_text(ctx.message_text, 180)} for reason in current_state_reasons)
             results = self._flatten_slot_map(slot_map)
@@ -16991,10 +17299,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         return ""
 
-    async def _recent_fact_guard_context(self, ctx: SessionContext) -> str:
+    async def _recent_fact_guard_context(
+        self,
+        ctx: SessionContext,
+        *,
+        laya_turn_bundle: Any = None,
+    ) -> str:
         if ctx.scope != "private" or not ctx.session_id or not ctx.user_id:
             return ""
         if not self._context_bool(ctx, "recent_fact_guard_enabled", True):
+            return ""
+        bundle_eval = evaluate_shared_recall_bundle(laya_turn_bundle=laya_turn_bundle)
+        if bundle_eval.handled and not bundle_eval.allow:
+            return ""
+        capture_mode = clean_text(
+            self.config.get("memory_capture.proposal_mode", "hybrid"), 32
+        ).lower()
+        if capture_mode == "summary_first":
             return ""
 
         event_limit = max(8, min(80, self._context_int(ctx, "recent_fact_guard_event_limit", 24)))
@@ -17155,8 +17476,47 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         isolate_request_context: bool = False,
         topic_shift_reason: str = "",
         directed_at_bot: bool = False,
-        ) -> MemoryRouteDecision:
+        laya_turn_bundle: Any = None,
+    ) -> MemoryRouteDecision:
         text = clean_text(route_text or ctx.message_text, 1200)
+        bundle_eval = evaluate_shared_recall_bundle(laya_turn_bundle=laya_turn_bundle)
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "none":
+                return MemoryRouteDecision(
+                    layer="laya_bundle_skip",
+                    query_mode="current_message",
+                    allow_contextual_expansion=False,
+                    suppress_long_memory=True,
+                    suppress_reason=bundle_eval.reason,
+                    guard_lines=[
+                        "- 宿主语义意图判断本轮无需召回长期记忆；贴近当前上下文自然回复即可。"
+                    ],
+                )
+            if bundle_eval.recall_need == "deep":
+                return MemoryRouteDecision(
+                    layer="time_window" if time_intent.active else "laya_bundle_deep_recall",
+                    query_mode=str(
+                        self.config.get("context_orchestration.query_mode", "")
+                        or "current_message"
+                    ),
+                    allow_contextual_expansion=not time_intent.active,
+                    guard_lines=(
+                        [f"- 当前消息包含时间窗口：{time_intent.display_range}；只围绕该时间范围组织记忆。"]
+                        if time_intent.active
+                        else []
+                    ),
+                )
+            if bundle_eval.recall_need == "light":
+                return MemoryRouteDecision(
+                    layer="time_window" if time_intent.active else "laya_bundle_light_recall",
+                    query_mode="current_message",
+                    allow_contextual_expansion=False,
+                    guard_lines=(
+                        [f"- 当前消息包含时间窗口：{time_intent.display_range}；只围绕该时间范围组织记忆。"]
+                        if time_intent.active
+                        else []
+                    ),
+                )
         vague_recent_followup = self._message_is_vague_recent_followup(text)
         recent_context_request = self._message_requests_recent_context(text)
         temporal_request = self._message_requests_temporal_aggregate(text) or (time_intent.active and time_intent.summary_like)
@@ -18208,8 +18568,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self,
         ctx: SessionContext,
         slot_map: dict[str, list[Any]],
+        *,
+        laya_turn_bundle: Any = None,
     ) -> tuple[dict[str, list[Any]], list[str]]:
         if not self.config.bool("context_orchestration.current_state_relevance_guard_enabled", True):
+            return slot_map, []
+        bundle_eval = evaluate_shared_recall_bundle(laya_turn_bundle=laya_turn_bundle)
+        if bundle_eval.handled and bundle_eval.recall_need == "deep":
+            # Shared host Laya bundle explicitly requested deep memory recall:
+            # do not let bare-char anchors ("穿"/"吃"/"心情") drop retrieved memories.
             return slot_map, []
         anchors = self._current_state_query_anchors(ctx.message_text)
         if not anchors:
@@ -19296,8 +19663,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
         return clean_text(query, 1400)
 
-    def _retrieval_top_k_for_query(self, ctx: SessionContext, query: str, *, time_intent: TimeIntent | None = None) -> int:
+    def _retrieval_top_k_for_query(
+        self,
+        ctx: SessionContext,
+        query: str,
+        *,
+        time_intent: TimeIntent | None = None,
+        laya_turn_bundle: Any = None,
+    ) -> int:
         base = self.config.int("memory_injection.top_k", 8)
+        bundle_eval = evaluate_shared_recall_bundle(laya_turn_bundle=laya_turn_bundle)
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "none":
+                return 0
+            if bundle_eval.recall_need == "light":
+                return max(2, min(base, int(round(base * bundle_eval.top_k_multiplier))))
+            if bundle_eval.recall_need == "deep":
+                return min(20, max(base + 2, int(round(base * bundle_eval.top_k_multiplier))))
         if (time_intent is not None and time_intent.active) or self._message_requests_temporal_aggregate(ctx.message_text or query):
             if time_intent is not None and time_intent.summary_like:
                 return max(base, 12)
