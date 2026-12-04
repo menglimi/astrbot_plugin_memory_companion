@@ -478,9 +478,10 @@ async def _fetch_forward_messages(
     if not fid or not callable(call_action):
         return None
     param_attempts: list[dict[str, Any]] = [{"id": fid}, {"message_id": fid}]
-    if fid.isdigit():
+    if re.fullmatch(r"-?[0-9]+", fid):
         int_id = int(fid)
-        param_attempts.extend([{"id": int_id}, {"message_id": int_id}])
+        if int_id != 0:
+            param_attempts.extend([{"id": int_id}, {"message_id": int_id}])
     for params in param_attempts:
         remaining = deadline_mono - time.monotonic()
         if remaining <= 0.02:

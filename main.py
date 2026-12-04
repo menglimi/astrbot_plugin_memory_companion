@@ -378,6 +378,8 @@ class MemoryCompanionPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1000)
     async def on_group_message(self, event: AstrMessageEvent):
         """群聊消息采集入口，转发给共用链路（A1）。"""
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
         await self._observe_message_event(event)
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=1000)
@@ -389,6 +391,8 @@ class MemoryCompanionPlugin(Star):
         共用 _observe_message_event()，采集门槛（开关、指令、scope 特性位、去重）仍由
         service 侧统一判定，不在钩子里重复实现。
         """
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
         await self._observe_message_event(event)
 
     async def _observe_message_event(self, event: AstrMessageEvent):
@@ -400,6 +404,8 @@ class MemoryCompanionPlugin(Star):
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
         if not await self.service.initialize_database():
             return
         await self.service.handle_group_message(event)
@@ -407,6 +413,8 @@ class MemoryCompanionPlugin(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
             return
         if not await self.service.initialize_database():
             return
@@ -443,6 +451,46 @@ class MemoryCompanionPlugin(Star):
             bot_id=bot_id,
             scope=scope,
             reason=reason,
+        )
+
+    async def withdraw_message(
+        self,
+        session_id: str,
+        message_id: Any,
+        *,
+        reason: str = "message_withdrawn",
+        bot_id: str = "",
+        scope: str = "",
+    ) -> dict[str, Any]:
+        """Mark matching recent timeline event(s) withdrawn and exclude them from summary batches."""
+        if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return {
+                "ok": False,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "plugin_unavailable",
+            }
+        if not await self.service.initialize_database():
+            return {
+                "ok": False,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "database_unavailable",
+            }
+        return await self.service.withdraw_message(
+            session_id,
+            message_id,
+            reason=reason,
+            bot_id=bot_id,
+            scope=scope,
         )
 
     @filter.llm_tool(name="memory_companion_recall")

@@ -1280,6 +1280,49 @@ class MemoryCompanionBridge:
         """Record a real visible chat turn into the short-term timeline only."""
         return await self._plugin.record_visible_turn(role=role, content=content, **kwargs)
 
+    async def withdraw_message(
+        self,
+        session_id: str,
+        message_id: Any,
+        *,
+        reason: str = "message_withdrawn",
+        bot_id: str = "",
+        scope: str = "",
+        producer_capability: Any = None,
+    ) -> dict[str, Any]:
+        """Mark matching recent timeline event(s) withdrawn and exclude them from summary batches."""
+        denial = self._authorize_write_capability(producer_capability)
+        if denial is not None:
+            return {
+                **denial,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+            }
+        handler = getattr(self._plugin, "withdraw_message", None)
+        if not callable(handler):
+            return {
+                "ok": False,
+                "state": "unavailable",
+                "error_code": "withdraw_message_unavailable",
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+            }
+        return await handler(
+            session_id,
+            message_id,
+            reason=reason,
+            bot_id=bot_id,
+            scope=scope,
+        )
+
     async def record_shared_experience(
         self,
         *,
