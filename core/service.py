@@ -16,7 +16,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .astrbot_compat import (
     _plain_request_text,
@@ -105,6 +105,7 @@ from .identity import (
     looks_like_command,
     maybe_await,
     normalize_session_context_fields,
+    parse_scope_from_session,
     session_target_id,
 )
 from .importance import ImportanceEvaluator
@@ -1787,6 +1788,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # Companion owns the fixed-reply branch. Do not resolve identity,
             # read memory, write evidence, or enter any LLM path here.
             return
+        if self._private_companion_internal_generation_event(event):
+            # Internal Private Companion background generation (proactive drafts,
+            # diaries, etc.) must exit before identity resolution, capture, and
+            # relation-hint absorption so internal prompts never pollute memory.
+            return
         stage_timer = _HookStageTimer(
             self.config.bool("memory_injection.debug_stage_timing_enabled", False)
         )
@@ -1939,9 +1945,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         stage_timer.mark("context_projection")
         self._ensure_reconstruction_turn_token(event, ctx)
         self._apply_private_companion_preferred_address(ctx, req=req, event=event)
-        if self._private_companion_internal_generation_event(event):
-            self._emit_hook_stage_timing(stage_timer, ctx, note="internal_generation_skip")
-            return
         # Apply invariant static tool contracts and compact query-tool schema
         # projection BEFORE command short-circuiting and async retrieval I/O so
         # system_prompt and func_tool prefixes never drift on bare-mention,
@@ -6528,42 +6531,229 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         provider, detected_id = await self._first_rerank_provider()
         return provider, detected_id
 
-    async def _rerank_provider_by_id(self, provider_id: str) -> Any:
+    def _provider_manager_inst_map(self) -> Mapping[str, Any] | None:
         if self.context is None:
             return None
-        for getter_name in ("get_rerank_provider_by_id", "get_provider_by_id"):
-            getter = getattr(self.context, getter_name, None)
-            if not callable(getter):
-                continue
-            try:
-                provider = await maybe_await(getter(provider_id))
-            except Exception as error:
-                logger.warning(
-                    "[MemoryCompanion] 获取记忆重排 Provider 失败: getter=%s provider_id=%s error=%s",
-                    getter_name,
-                    provider_id,
-                    error,
-                )
-                continue
-            if provider is not None and hasattr(provider, "rerank"):
-                return provider
-        return None
+        manager = getattr(self.context, "provider_manager", None)
+        if manager is None:
+            return None
+        inst_map = getattr(manager, "inst_map", None)
+        return inst_map if isinstance(inst_map, Mapping) else None
 
-    async def _first_rerank_provider(self) -> tuple[Any, str]:
+    async def _live_providers_catalog(
+        self,
+        list_getters: tuple[str, ...],
+        *,
+        manager_list_attrs: tuple[str, ...] = (),
+        supplemental_list_getters: tuple[str, ...] = (),
+        include_inst_map: bool = True,
+    ) -> tuple[bool, list[Any]]:
+        """Query live provider lists from AstrBot context without invoking get_provider_by_id.
+
+        Returns ``(catalog_available, providers)``. ``catalog_available`` is ``True``
+        only when an authoritative source for the requested provider category exists
+        (a dedicated ``context.get_all_*`` getter, ``context.provider_manager.<attr>``,
+        or ``context.provider_manager.inst_map``). Supplemental getters such as
+        chat-only ``get_all_providers()`` for rerank/embedding lookups are searched
+        when present, but never mark the catalog authoritative so they cannot block
+        ``get_*_by_id`` fallback on hosts without a rerank/embedding list getter.
+        """
         if self.context is None:
-            return None, ""
-        for getter_name in ("get_all_rerank_providers", "get_all_providers"):
+            return False, []
+        catalog_available = False
+        collected: list[Any] = []
+        seen: set[int] = set()
+
+        def _append_provider(provider: Any) -> None:
+            if provider is None:
+                return
+            marker = id(provider)
+            if marker in seen:
+                return
+            seen.add(marker)
+            collected.append(provider)
+
+        for getter_name in list_getters:
             getter = getattr(self.context, getter_name, None)
             if not callable(getter):
                 continue
             try:
                 providers = await maybe_await(getter())
             except Exception as error:
-                logger.warning("[MemoryCompanion] 扫描记忆重排 Provider 失败: getter=%s error=%s", getter_name, error)
+                logger.debug(
+                    "[MemoryCompanion] 扫描实时 Provider 列表失败: getter=%s error=%s",
+                    getter_name,
+                    error,
+                )
                 continue
-            for provider in providers or []:
-                if hasattr(provider, "rerank"):
-                    return provider, self._provider_runtime_id(provider) or "<auto>"
+            if providers is None:
+                continue
+            catalog_available = True
+            for provider in providers:
+                _append_provider(provider)
+
+        manager = getattr(self.context, "provider_manager", None)
+        if manager is not None:
+            for attr_name in manager_list_attrs:
+                attr_val = getattr(manager, attr_name, None)
+                if isinstance(attr_val, (list, tuple, set, frozenset)):
+                    catalog_available = True
+                    for provider in attr_val:
+                        _append_provider(provider)
+            if include_inst_map:
+                inst_map = self._provider_manager_inst_map()
+                if inst_map is not None:
+                    catalog_available = True
+                    for provider in inst_map.values():
+                        _append_provider(provider)
+
+        for getter_name in supplemental_list_getters:
+            getter = getattr(self.context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                providers = await maybe_await(getter())
+            except Exception as error:
+                logger.debug(
+                    "[MemoryCompanion] 扫描补充 Provider 列表失败: getter=%s error=%s",
+                    getter_name,
+                    error,
+                )
+                continue
+            if providers is None:
+                continue
+            for provider in providers:
+                _append_provider(provider)
+
+        return catalog_available, collected
+
+    def _provider_matches_id(self, provider: Any, provider_id: str) -> bool:
+        target = clean_text(provider_id, 160)
+        if not target or provider is None:
+            return False
+        candidates: list[str] = []
+        runtime_id = self._provider_runtime_id(provider, fallback_type=False)
+        if runtime_id:
+            candidates.append(runtime_id)
+        try:
+            meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
+        except Exception:
+            meta = None
+        if meta is not None:
+            meta_id = clean_text(
+                meta.get("id") if isinstance(meta, dict) else getattr(meta, "id", ""),
+                160,
+            )
+            if meta_id:
+                candidates.append(meta_id)
+        provider_config = getattr(provider, "provider_config", None)
+        if isinstance(provider_config, dict):
+            cfg_id = clean_text(provider_config.get("id"), 160)
+            if cfg_id:
+                candidates.append(cfg_id)
+        elif provider_config is not None:
+            cfg_id = clean_text(getattr(provider_config, "id", ""), 160)
+            if cfg_id:
+                candidates.append(cfg_id)
+        for attr in ("id", "provider_id", "name"):
+            val = clean_text(getattr(provider, attr, ""), 160)
+            if val:
+                candidates.append(val)
+        return target in candidates
+
+    async def _safe_get_provider_by_id(
+        self,
+        provider_id: str,
+        *,
+        list_getters: tuple[str, ...],
+        id_getters: tuple[str, ...],
+        manager_list_attrs: tuple[str, ...] = (),
+        supplemental_list_getters: tuple[str, ...] = (),
+        predicate: Callable[[Any], bool] | None = None,
+        log_label: str = "Provider",
+    ) -> Any:
+        target = clean_text(provider_id, 160)
+        if not target or self.context is None:
+            return None
+        inst_map = self._provider_manager_inst_map()
+        if inst_map is not None and target in inst_map:
+            candidate = inst_map.get(target)
+            if candidate is not None and (predicate is None or predicate(candidate)):
+                return candidate
+        catalog_available, live_providers = await self._live_providers_catalog(
+            list_getters,
+            manager_list_attrs=manager_list_attrs,
+            supplemental_list_getters=supplemental_list_getters,
+            include_inst_map=True,
+        )
+        for provider in live_providers:
+            if self._provider_matches_id(provider, target):
+                if predicate is None or predicate(provider):
+                    return provider
+        if catalog_available:
+            # Provider is absent from the authoritative live host catalog
+            # (deleted or not yet loaded): skip context.get_provider_by_id()
+            # to avoid AstrBot Core warning log spam.
+            return None
+        for getter_name in id_getters:
+            getter = getattr(self.context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                provider = await maybe_await(getter(target))
+            except Exception as error:
+                logger.warning(
+                    "[MemoryCompanion] 获取%s失败: getter=%s provider_id=%s error=%s",
+                    log_label,
+                    getter_name,
+                    target,
+                    error,
+                )
+                continue
+            if provider is not None and (predicate is None or predicate(provider)):
+                return provider
+        return None
+
+    def _detected_provider_id(self, provider: Any, inst_map: Mapping[str, Any] | None = None) -> str:
+        direct_id = self._provider_runtime_id(provider, fallback_type=False)
+        if direct_id:
+            return direct_id
+        if inst_map is not None:
+            for pid, inst in inst_map.items():
+                if inst is provider:
+                    cleaned = clean_text(pid, 160)
+                    if cleaned:
+                        return cleaned
+        return self._provider_runtime_id(provider) or "<auto>"
+
+    @staticmethod
+    def _is_rerank_provider(provider: Any) -> bool:
+        return callable(getattr(provider, "rerank", None))
+
+    async def _rerank_provider_by_id(self, provider_id: str) -> Any:
+        return await self._safe_get_provider_by_id(
+            provider_id,
+            list_getters=("get_all_rerank_providers",),
+            manager_list_attrs=("rerank_provider_insts", "rerank_providers"),
+            supplemental_list_getters=("get_all_providers",),
+            id_getters=("get_rerank_provider_by_id", "get_provider_by_id"),
+            predicate=self._is_rerank_provider,
+            log_label="记忆重排 Provider",
+        )
+
+    async def _first_rerank_provider(self) -> tuple[Any, str]:
+        if self.context is None:
+            return None, ""
+        _, live_providers = await self._live_providers_catalog(
+            ("get_all_rerank_providers",),
+            manager_list_attrs=("rerank_provider_insts", "rerank_providers"),
+            supplemental_list_getters=("get_all_providers",),
+            include_inst_map=True,
+        )
+        inst_map = self._provider_manager_inst_map()
+        for provider in live_providers:
+            if self._is_rerank_provider(provider):
+                return provider, self._detected_provider_id(provider, inst_map)
         return None, ""
 
     async def _resolve_embedding_provider(self, ctx: SessionContext) -> tuple[Any, str]:
@@ -6591,41 +6781,29 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return provider, detected_id
 
     async def _embedding_provider_by_id(self, provider_id: str) -> Any:
-        if self.context is None:
-            return None
-        for getter_name in ("get_embedding_provider_by_id", "get_provider_by_id"):
-            getter = getattr(self.context, getter_name, None)
-            if not callable(getter):
-                continue
-            try:
-                provider = await maybe_await(getter(provider_id))
-            except Exception as error:
-                logger.warning(
-                    "[MemoryCompanion] 获取记忆嵌入 Provider 失败: getter=%s provider_id=%s error=%s",
-                    getter_name,
-                    provider_id,
-                    error,
-                )
-                continue
-            if provider is not None and self._is_embedding_provider(provider):
-                return provider
-        return None
+        return await self._safe_get_provider_by_id(
+            provider_id,
+            list_getters=("get_all_embedding_providers",),
+            manager_list_attrs=("embedding_provider_insts", "embedding_providers"),
+            supplemental_list_getters=("get_all_providers",),
+            id_getters=("get_embedding_provider_by_id", "get_provider_by_id"),
+            predicate=self._is_embedding_provider,
+            log_label="记忆嵌入 Provider",
+        )
 
     async def _first_embedding_provider(self) -> tuple[Any, str]:
         if self.context is None:
             return None, ""
-        for getter_name in ("get_all_embedding_providers", "get_all_providers"):
-            getter = getattr(self.context, getter_name, None)
-            if not callable(getter):
-                continue
-            try:
-                providers = await maybe_await(getter())
-            except Exception as error:
-                logger.warning("[MemoryCompanion] 扫描记忆嵌入 Provider 失败: getter=%s error=%s", getter_name, error)
-                continue
-            for provider in providers or []:
-                if self._is_embedding_provider(provider):
-                    return provider, self._provider_runtime_id(provider) or "<auto>"
+        _, live_providers = await self._live_providers_catalog(
+            ("get_all_embedding_providers",),
+            manager_list_attrs=("embedding_provider_insts", "embedding_providers"),
+            supplemental_list_getters=("get_all_providers",),
+            include_inst_map=True,
+        )
+        inst_map = self._provider_manager_inst_map()
+        for provider in live_providers:
+            if self._is_embedding_provider(provider):
+                return provider, self._detected_provider_id(provider, inst_map)
         return None, ""
 
     @staticmethod
@@ -8694,8 +8872,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return values[0], ""
 
         platform, error = identity_value(("platform",), normalize=platform_type)
-        if error:
-            return None, f"platform_{error}"
+        if error or platform == "cron":
+            return None, f"platform_{error or 'synthetic'}"
         bot_id, error = identity_value(("bot_id", "owner_bot_id"))
         if error or bot_id.casefold() in {"self", "bot", "bot_self", "unknown"}:
             return None, f"bot_{error or 'unstable'}"
@@ -8719,7 +8897,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return None, "private_group_identity_conflict"
         else:
             group_id, error = identity_value(("group_id", "source_group_id"))
-            if error:
+            if error == "conflict":
+                return None, "group_conflict"
+            if error == "missing":
+                event_group_values = {
+                    clean_text(event.get("group_id"), 120)
+                    for event in events
+                    if clean_text(event.get("group_id"), 120)
+                }
+                if len(event_group_values) > 1:
+                    return None, "group_conflict"
+                event_group = next(iter(event_group_values), "")
+                umo_scope, umo_target = parse_scope_from_session(batch_session)
+                umo_group = clean_text(umo_target, 120) if umo_scope == "group" else ""
+                if event_group and umo_group and event_group != umo_group:
+                    return None, "group_conflict"
+                group_id = event_group or umo_group
+                if not group_id:
+                    return None, "group_missing"
+            elif error:
                 return None, f"group_{error}"
             # Group batches can contain messages from many members. Participant
             # identity is event-level context, not the group session identity;
@@ -8727,7 +8923,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # group batch because members differ.
             user_id = ""
 
-        for event, metadata in zip(events, event_metadata):
+        for event, original, metadata in zip(events, event_metadata, metadata_sources[1:]):
+            row_bot_id = clean_text(event.get("bot_id"), 120)
+            if row_bot_id and row_bot_id != bot_id and not (
+                row_bot_id == "astrbot" and metadata is not original
+            ):
+                return None, "event_bot_mismatch"
             event_bot_values = [
                 clean_text(metadata.get(key), 120)
                 for key in ("bot_id", "owner_bot_id")
@@ -8816,7 +9017,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         current_task = asyncio.current_task()
         try:
             if self._scope_feature_enabled(ctx, "capture"):
-                memory_id = await self.maybe_summarize_session(ctx, recovery_batch_id=batch_id)
+                memory_id = await self.maybe_summarize_session(
+                    ctx, recovery_batch_id=batch_id, recover_unassigned=not batch_id,
+                )
                 if memory_id:
                     logger.info(
                         "[MemoryCompanion] 已恢复静默会话摘要批次: session=%s batch=%s memory=%s",
@@ -9149,6 +9352,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         force: bool = False,
         recovery_batch_id: str = "",
+        recover_unassigned: bool = False,
         allow_aged_backlog: bool = False,
     ) -> str:
         if not self._summary_admission.allows(recovery_batch_id, force=force):
@@ -9202,20 +9406,29 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             transient=self._summary_failure_is_transient(legacy_failure.get("last_error")),
                         ),
                     )
-                old_batch = await self.store.next_summary_batch(ctx.session_id, force=force)
+                if not recover_unassigned:
+                    old_batch = await self.store.next_summary_batch(ctx.session_id, force=force)
                 batch = old_batch if force or self._summary_prefer_old.get(ctx.session_id, False) else None
                 window = await self.store.unsummarized_timeline_window(
                     session_id=ctx.session_id, scope=ctx.scope,
                     limit=self.config.int("memory_summary.max_events_per_summary", 40),
                     exclude_assigned=True,
-                    # Keep current upstream's bot ownership filter.
-                    bot_id=ctx.bot_id,
+                    # The dispatcher checked an unfiltered recovery window. Read it again
+                    # under the session lock, including any legacy scheduler events.
+                    bot_id="" if recover_unassigned else ctx.bot_id,
                 )
                 # Alternate old batches and fresh windows when both are ready.
                 if batch is None and self._summary_window_ready(
                     window, force=force, allow_aged_backlog=allow_aged_backlog,
                 ):
-                    rows = self.summarizer.rows_for_prompt(list(window.get("rows") or []))
+                    window_rows = list(window.get("rows") or [])
+                    if recover_unassigned:
+                        confirmed, _ = self._summary_context_from_sources(
+                            ctx.session_id, ctx.scope, {}, window_rows
+                        )
+                        if confirmed != ctx:
+                            return ""
+                    rows = self.summarizer.rows_for_prompt(window_rows)
                     if not rows:
                         return ""
                     batch_metadata = {
@@ -11237,26 +11450,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         provider_id = clean_text(provider_id, 120)
         if not provider_id or self.context is None:
             return None
-        getter = getattr(self.context, "get_provider_by_id", None)
-        if not callable(getter):
-            return None
-        try:
-            provider = await maybe_await(getter(provider_id))
-            if provider is not None:
-                return provider
+        provider = await self._safe_get_provider_by_id(
+            provider_id,
+            list_getters=("get_all_providers",),
+            manager_list_attrs=("provider_insts", "providers"),
+            id_getters=("get_provider_by_id",),
+            log_label="总结模型提供商",
+        )
+        if provider is not None:
+            return provider
+        warned = getattr(self, "_summary_provider_warned", None)
+        if not isinstance(warned, set):
+            warned = set()
+            self._summary_provider_warned = warned
+        warn_key = f"{source}:{provider_id}"
+        if warn_key not in warned:
+            warned.add(warn_key)
             logger.warning(
                 "[MemoryCompanion] 总结模型提供商不可用: source=%s provider_id=%s session=%s",
                 source,
                 provider_id,
                 ctx.session_id,
-            )
-        except Exception as exc:
-            logger.warning(
-                "[MemoryCompanion] 获取总结模型提供商失败: source=%s provider_id=%s error=%s",
-                source,
-                provider_id,
-                exc,
-                exc_info=True,
             )
         return None
 
@@ -17118,7 +17332,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "当年",
             "上次",
             "还记得",
-            "记得",
+            "记得之前",
+            "记得上次",
+            "你记得吗",
             "我说过",
             "你忘了",
             "记不记得",
