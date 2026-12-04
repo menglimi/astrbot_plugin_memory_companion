@@ -11703,7 +11703,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             record,
             expected_revision=expected_revision,
         )
-        self._invalidate_core_memory_prefix_cache()
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         return result
 
     async def delete_core_memory_block(self, memory_id: str) -> dict[str, Any]:
@@ -11714,7 +11718,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if record.memory_type != "core_memory":
             return {"ok": False, "code": "memory_type_conflict"}
         deleted = bool(await self.store.delete_memory(memory_id))
-        self._invalidate_core_memory_prefix_cache()
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         return {"ok": deleted}
 
     @staticmethod
@@ -14055,7 +14063,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             cooldown_map.clear()
         self._query_vector_cache.clear()
         self._retrieval_result_cache.clear()
-        self._invalidate_core_memory_prefix_cache()
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
         self._embedding_memory_inflight.clear()
@@ -14105,7 +14117,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     def _clear_scoped_runtime_state(self, *, target_type: str, group_id: str, user_id: str) -> None:
         self._invalidate_person_card_cache()
-        self._invalidate_core_memory_prefix_cache()
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         target_type = clean_text(target_type, 40).lower()
         group_id = clean_text(group_id, 120)
         user_id = clean_text(user_id, 120)
