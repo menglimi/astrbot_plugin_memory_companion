@@ -23,7 +23,16 @@ function createFakeElement(tag) {
   const el = {
     tagName: String(tag || "div").toUpperCase(),
     id: "",
-    className: "",
+    get className() {
+      return Array.from(classSet).join(" ");
+    },
+    set className(val) {
+      classSet.clear();
+      String(val || "")
+        .split(/\s+/)
+        .filter(Boolean)
+        .forEach((c) => classSet.add(c));
+    },
     hidden: false,
     disabled: false,
     textContent: "",
@@ -69,8 +78,8 @@ function createFakeElement(tag) {
     },
     querySelector: (sel) => {
       for (const child of el.children) {
-        if (sel === ".mc-brand-frame" && child.className === "mc-brand-frame") return child;
-        if (sel === "img.mc-brand-img" && child.tagName === "IMG" && child.className === "mc-brand-img") return child;
+        if (sel === ".mc-brand-frame" && child.classList.contains("mc-brand-frame")) return child;
+        if (sel === "img.mc-brand-img" && child.tagName === "IMG" && child.classList.contains("mc-brand-img")) return child;
         const deep = child.querySelector(sel);
         if (deep) return deep;
       }
@@ -428,4 +437,353 @@ test("嵌入式桥接环境优先走 include_data=1 无 401 水合且重置走 b
   const parsedFallback = JSON.parse(postFallback.body);
   assert.equal(parsedFallback.action, "delete");
   assert.equal(parsedFallback.csrf_token, "csrf_http_405");
+});
+
+const BRAND_BOOT_JS = path.join(PANEL_DIR, "brand-icon-boot.js");
+const brandBoot = require(BRAND_BOOT_JS);
+
+function createMemoryStorage(initial) {
+  const map = new Map(Object.entries(initial || {}));
+  return {
+    getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      map.set(String(k), String(v));
+    },
+    removeItem(k) {
+      map.delete(String(k));
+    },
+    _dump() {
+      return Object.fromEntries(map.entries());
+    },
+  };
+}
+
+function createFakeRootElement() {
+  const props = new Map();
+  return {
+    dataset: {},
+    style: {
+      setProperty(k, v) {
+        props.set(String(k), String(v));
+      },
+      getPropertyValue(k) {
+        return props.get(String(k)) || "";
+      },
+      removeProperty(k) {
+        props.delete(String(k));
+      },
+    },
+  };
+}
+
+test("Layer 1 首帧预绘引导：legacy.html 与 people.html 在样式表之前建立 data-mc-brand-icon 且严守沙箱安全", () => {
+  const legacy = fs.readFileSync(LEGACY_HTML, "utf8");
+  const people = fs.readFileSync(PEOPLE_HTML, "utf8");
+  const css = fs.readFileSync(BRAND_CSS, "utf8");
+
+  // 1) legacy.html: 内联 <head> 脚本与 body 内同步挂载点均就位
+  assert.ok(legacy.includes("mc_brand_icon_cache_v1"));
+  assert.ok(legacy.includes("dataset.mcBrandIcon"));
+  assert.ok(legacy.includes("__mcBrandIconBootHydrate"));
+  assert.ok(
+    legacy.indexOf("dataset.mcBrandIcon") < legacy.indexOf('./app.css?v='),
+    "legacy.html 首帧图标状态必须在 app.css 之前同步写入"
+  );
+
+  // 2) people.html: 零 localStorage/sessionStorage 字面量，先设 loading 再加载同版本 brand-icon-boot.js
+  assert.equal(people.includes("localStorage"), false);
+  assert.equal(people.includes("sessionStorage"), false);
+  const pplCss = /href="\.\/people\.css\?v=([^"]+)"/.exec(people);
+  const pplBootJs = /src="\.\/brand-icon-boot\.js\?v=([^"]+)"/.exec(people);
+  assert.ok(pplCss && pplBootJs, "people.html 必须加载带版本号的 brand-icon-boot.js");
+  assert.equal(pplBootJs[1], pplCss[1], "brand-icon-boot.js 版本号必须与 people.css 严格一致");
+  assert.ok(pplBootJs.index < pplCss.index, "brand-icon-boot.js 必须在样式表之前执行");
+  assert.ok(people.includes('root.dataset.mcBrandIcon = "loading"'));
+  assert.ok(people.includes("__mcBrandIconBootHydrate"));
+
+  // 3) brand-icon.css 必须完整定义 loading / custom 首帧零闪烁与 160ms 显隐规则
+  assert.ok(css.includes('html[data-mc-brand-icon="loading"]'));
+  assert.ok(css.includes('html[data-mc-brand-icon="custom"]'));
+  assert.ok(css.includes(".mc-brand-frame.is-ready"));
+  assert.ok(css.includes(".mc-brand-frame.is-instant"));
+  assert.ok(css.includes("@keyframes mc-brand-shimmer"));
+
+  // 4) 在 VM 中直接运行 legacy.html 的 <head> 预绘脚本：覆盖 custom / default / cold / corrupt / SecurityError
+  const headScriptMatch = legacy.match(/<head>[\s\S]*?<script>([\s\S]*?)<\/script>[\s\S]*?<\/head>/i);
+  assert.ok(headScriptMatch, "应提取到 legacy.html 内联 head 引导脚本");
+  const headScript = headScriptMatch[1];
+
+  const samplePngData =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+  function runLegacyHead(storageImpl) {
+    const rootEl = createFakeRootElement();
+    const markEl = createFakeElement("span");
+    const ctx = {
+      location: { search: "" },
+      URLSearchParams,
+      document: {
+        documentElement: rootEl,
+        head: { appendChild: () => {} },
+        createElement: (tag) => createFakeElement(tag),
+        querySelector: (sel) => (sel === ".rail-brand .brand-mark" ? markEl : null),
+      },
+      window: {
+        matchMedia: () => ({ matches: false }),
+      },
+    };
+    Object.defineProperty(ctx.window, "localStorage", {
+      configurable: true,
+      get: typeof storageImpl === "function" ? storageImpl : () => storageImpl,
+    });
+    vm.createContext(ctx);
+    vm.runInContext(headScript, ctx);
+    const hydrated = ctx.window.__mcBrandIconBootHydrate();
+    return { rootEl, markEl, boot: ctx.window.__MC_BRAND_ICON_BOOT__, hydrated };
+  }
+
+  // 4a) 命中 custom 缓存 -> Frame 1 直接 custom + 注入 <img>
+  const customStore = createMemoryStorage({
+    mc_brand_icon_cache_v1: JSON.stringify({
+      v: 1,
+      state: "custom",
+      dataUrl: samplePngData,
+      imageUrl: "/api/plug/astrbot_plugin_memory_companion/page/brand-icon?v=etag111",
+      etag: "etag111",
+      updatedAt: "2026-12-01T10:00:00Z",
+      size: 67,
+    }),
+  });
+  const warmCustom = runLegacyHead(customStore);
+  assert.equal(warmCustom.rootEl.dataset.mcBrandIcon, "custom");
+  assert.equal(warmCustom.hydrated, true);
+  assert.equal(warmCustom.markEl.classList.contains("has-custom-icon"), true);
+  const bootImg = warmCustom.markEl.querySelector("img.mc-brand-img");
+  assert.ok(bootImg && bootImg.getAttribute("src") === samplePngData);
+  assert.equal(bootImg.dataset.mcBiVersion, "etag111");
+  assert.ok(warmCustom.rootEl.style.getPropertyValue("--mc-brand-icon-boot-img").includes(samplePngData));
+
+  // 4b) 命中 default 缓存 -> Frame 1 直接 default，不注入自定义 <img>
+  const defaultStore = createMemoryStorage({
+    mc_brand_icon_cache_v1: JSON.stringify({ v: 1, state: "default" }),
+  });
+  const warmDefault = runLegacyHead(defaultStore);
+  assert.equal(warmDefault.rootEl.dataset.mcBrandIcon, "default");
+  assert.equal(warmDefault.hydrated, false);
+  assert.equal(warmDefault.markEl.classList.contains("has-custom-icon"), false);
+
+  // 4c) 冷启动无缓存 -> Frame 1 为 loading 占位，绝不展示默认图标
+  const cold = runLegacyHead(createMemoryStorage({}));
+  assert.equal(cold.rootEl.dataset.mcBrandIcon, "loading");
+  assert.equal(cold.hydrated, false);
+
+  // 4d) 损坏 JSON / XSS SVG 缓存 -> 自动清理脏缓存并安全退回 loading
+  const corruptStore = createMemoryStorage({ mc_brand_icon_cache_v1: "{not-json" });
+  const corruptRes = runLegacyHead(corruptStore);
+  assert.equal(corruptRes.rootEl.dataset.mcBrandIcon, "loading");
+  assert.equal(corruptStore.getItem("mc_brand_icon_cache_v1"), null);
+
+  const svgPoisonStore = createMemoryStorage({
+    mc_brand_icon_cache_v1: JSON.stringify({
+      v: 1,
+      state: "custom",
+      dataUrl: "data:image/svg+xml;base64,PHN2Zz4=",
+      imageUrl: "javascript:alert(1)",
+    }),
+  });
+  const poisonRes = runLegacyHead(svgPoisonStore);
+  assert.equal(poisonRes.rootEl.dataset.mcBrandIcon, "loading");
+  assert.equal(svgPoisonStore.getItem("mc_brand_icon_cache_v1"), null);
+
+  // 4e) 沙箱禁用 localStorage（SecurityError）-> 不抛错且安全进入 loading
+  const sandboxBlocked = runLegacyHead(() => {
+    throw new Error("SecurityError: storage blocked");
+  });
+  assert.equal(sandboxBlocked.rootEl.dataset.mcBrandIcon, "loading");
+  assert.equal(sandboxBlocked.hydrated, false);
+
+  // 5) brand-icon-boot.js（people.html 使用）同样完整通过 custom / default / corrupt / oversized 校验
+  const peopleRoot = createFakeRootElement();
+  const peopleHeart = createFakeElement("span");
+  const peopleStorage = createMemoryStorage({
+    mc_brand_icon_cache_v1: JSON.stringify({
+      v: 1,
+      state: "custom",
+      dataUrl: samplePngData,
+      imageUrl: "/api/plug/astrbot_plugin_memory_companion/page/brand-icon?v=p_etag",
+      etag: "p_etag",
+      size: 67,
+    }),
+  });
+  const peopleDoc = {
+    documentElement: peopleRoot,
+    createElement: (tag) => createFakeElement(tag),
+    querySelectorAll: () => [peopleHeart],
+  };
+  const peopleWin = { document: peopleDoc, localStorage: peopleStorage };
+  const pBoot = brandBoot.bootstrapDocument(peopleDoc, peopleWin);
+  assert.equal(pBoot.state, "custom");
+  assert.equal(peopleRoot.dataset.mcBrandIcon, "custom");
+  assert.equal(brandBoot.hydrateBootTargets(peopleDoc, peopleWin), true);
+  assert.equal(peopleHeart.classList.contains("has-custom-icon"), true);
+  assert.equal(peopleHeart.querySelector("img.mc-brand-img").getAttribute("src"), samplePngData);
+
+  // 超大 dataUrl（>180KB）写入缓存时应自动降级仅存 imageUrl + etag，绝不撑爆 localStorage
+  const hugeDataUrl = "data:image/png;base64," + "A".repeat(200000);
+  const savedLight = brandBoot.writeCache(
+    {
+      custom: true,
+      data_url: hugeDataUrl,
+      url: "/api/plug/astrbot_plugin_memory_companion/page/brand-icon?v=biggif",
+      size: 160000,
+    },
+    peopleWin
+  );
+  assert.ok(savedLight && savedLight.dataUrl === "" && savedLight.imageUrl.includes("v=biggif"));
+});
+
+test("Layer 2 零抖动 SWR：相同 etag 零 DOM/src 变更，新版本先离屏解码再切换，坏图回退默认无空白框", async () => {
+  const src = fs.readFileSync(BRAND_JS, "utf8");
+  const pngV1 =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const pngV2 =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  const rootEl = createFakeRootElement();
+  const brandMark = createFakeElement("span");
+  const storage = createMemoryStorage({
+    mc_brand_icon_cache_v1: JSON.stringify({
+      v: 1,
+      state: "custom",
+      dataUrl: pngV1,
+      imageUrl: "/api/plug/astrbot_plugin_memory_companion/page/brand-icon?v=ver1",
+      etag: "ver1",
+      updatedAt: "2026-12-01T09:00:00Z",
+      mime: "image/png",
+      size: 67,
+    }),
+  });
+
+  // 模拟 Frame 1 boot 阶段已经同步注入好的 DOM
+  const bootDoc = {
+    readyState: "complete",
+    activeElement: null,
+    documentElement: rootEl,
+    body: createFakeElement("body"),
+    createElement: (tag) => createFakeElement(tag),
+    querySelectorAll: (sel) => (sel.includes(".brand-mark") ? [brandMark] : []),
+    getElementById: () => null,
+    addEventListener: () => {},
+  };
+  const bootWin = { document: bootDoc, localStorage: storage };
+  brandBoot.bootstrapDocument(bootDoc, bootWin);
+  brandBoot.hydrateBootTargets(bootDoc, bootWin);
+
+  const bootImg = brandMark.querySelector("img.mc-brand-img");
+  assert.ok(bootImg);
+  let srcSetCount = 0;
+  const origSetAttr = bootImg.setAttribute.bind(bootImg);
+  bootImg.setAttribute = (k, v) => {
+    if (k === "src") srcSetCount += 1;
+    origSetAttr(k, v);
+  };
+  let removeChildCount = 0;
+  const origRemoveChild = brandMark.removeChild.bind(brandMark);
+  brandMark.removeChild = (child) => {
+    removeChildCount += 1;
+    return origRemoveChild(child);
+  };
+
+  let serverMeta = {
+    success: true,
+    custom: true,
+    updated_at: "2026-12-01T09:00:00Z",
+    mime: "image/png",
+    size: 67,
+    url: "/api/plug/astrbot_plugin_memory_companion/page/brand-icon?v=ver1",
+  };
+  const decodedLog = [];
+
+  class FakeImage {
+    constructor() {
+      this.complete = false;
+      this.naturalWidth = 0;
+      this._src = "";
+    }
+    set src(val) {
+      this._src = val;
+      this.complete = true;
+      this.naturalWidth = 1;
+      decodedLog.push(val);
+    }
+    get src() {
+      return this._src;
+    }
+    decode() {
+      return Promise.resolve();
+    }
+  }
+
+  const sandbox = {
+    location: { protocol: "http:", pathname: "/pages/legacy.html", search: "", hash: "" },
+    localStorage: storage,
+    MemoryBrandIconBoot: brandBoot,
+    Image: FakeImage,
+    fetch: async (url) => {
+      if (url.includes("/brand-icon/meta")) {
+        return { ok: true, status: 200, json: async () => serverMeta };
+      }
+      return { ok: false, status: 404, json: async () => ({ success: false }) };
+    },
+    document: bootDoc,
+    addEventListener: () => {},
+    setTimeout: () => 0,
+    URLSearchParams,
+    CustomEvent: function CustomEvent(name, init) {
+      this.name = name;
+      this.detail = init && init.detail;
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(src, sandbox);
+
+  // 1) 同版本后台复验 -> 零 src 变更、零 removeChild 抖动，且保留缓存 dataUrl
+  await sandbox.MemoryBrandIcon.hydrate();
+  assert.equal(srcSetCount, 0, "同 etag 后台校验必须做到零 src 写入");
+  assert.equal(removeChildCount, 0, "同 etag 后台校验必须做到零 DOM 卸载抖动");
+  assert.equal(rootEl.dataset.mcBrandIcon, "custom");
+  assert.equal(sandbox.MemoryBrandIcon.getState().meta.data_url, pngV1);
+
+  // 2) 服务端更新为新版本 ver2 -> 先离屏解码再平滑切换，同时刷新 localStorage 缓存
+  serverMeta = {
+    success: true,
+    custom: true,
+    updated_at: "2026-12-01T10:30:00Z",
+    mime: "image/png",
+    size: 68,
+    url: "/api/plug/astrbot_plugin_memory_companion/page/brand-icon?v=ver2",
+    data_url: pngV2,
+  };
+  await sandbox.MemoryBrandIcon.hydrate();
+  assert.ok(decodedLog.includes(pngV2), "切换新版本前必须完成离屏 decode");
+  assert.equal(bootImg.getAttribute("src"), pngV2);
+  assert.equal(bootImg.dataset.mcBiVersion, "ver2");
+  const updatedCache = JSON.parse(storage.getItem("mc_brand_icon_cache_v1"));
+  assert.equal(updatedCache.etag, "ver2");
+  assert.equal(updatedCache.dataUrl, pngV2);
+
+  // 3) 触发坏图 error 且服务端已回退默认 -> 清理脏缓存并优雅退回 default，无空白框
+  serverMeta = { success: true, custom: false, updated_at: "", mime: "", size: 0, url: "" };
+  bootImg.dispatch("error");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rootEl.dataset.mcBrandIcon, "default");
+  assert.equal(brandMark.classList.contains("has-custom-icon"), false);
+  assert.equal(brandMark.querySelector(".mc-brand-frame"), null);
+  assert.equal(rootEl.style.getPropertyValue("--mc-brand-icon-boot-img"), "");
+  const defaultCache = JSON.parse(storage.getItem("mc_brand_icon_cache_v1"));
+  assert.equal(defaultCache.state, "default");
 });

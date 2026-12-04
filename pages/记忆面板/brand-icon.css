@@ -6,6 +6,62 @@
    - 移动端 360px-430px 触控交互与 prefers-reduced-motion
    ============================================================ */
 
+/* ---------- 首帧零闪烁状态（loading 骨架 / custom 瞬时呈现 / default 平滑过渡） ---------- */
+@keyframes mc-brand-shimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -40% 0;
+  }
+}
+
+.rail-brand .brand-mark,
+header.top .brand .heart {
+  position: relative;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+html[data-mc-brand-icon="loading"] .rail-brand .brand-mark,
+html[data-mc-brand-icon="loading"] header.top .brand .heart {
+  background: var(--surface-2, var(--bg-soft));
+  box-shadow: 0 0 0 1px var(--border, var(--line));
+  overflow: hidden;
+}
+
+html[data-mc-brand-icon="loading"] .rail-brand .brand-mark::before,
+html[data-mc-brand-icon="loading"] header.top .brand .heart::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    color-mix(in srgb, var(--text) 10%, transparent) 50%,
+    transparent 80%
+  );
+  background-size: 220% 100%;
+  animation: mc-brand-shimmer 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+html[data-mc-brand-icon="loading"] .rail-brand .brand-mark::after,
+html[data-mc-brand-icon="custom"] .rail-brand .brand-mark::after {
+  opacity: 0;
+  pointer-events: none;
+}
+
+html[data-mc-brand-icon="custom"] .rail-brand .brand-mark,
+html[data-mc-brand-icon="custom"] header.top .brand .heart {
+  background-color: var(--surface-2, var(--bg-soft));
+  background-image: var(--mc-brand-icon-boot-img, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  box-shadow: 0 0 0 1px var(--border, var(--line));
+}
+
 /* ---------- 可交互左上角图标徽章（legacy.html .brand-mark & people.html .heart） ---------- */
 .mc-brand-trigger {
   position: relative;
@@ -19,12 +75,17 @@
   transform: scale(1.05);
 }
 
-.mc-brand-trigger:focus-visible {
+.mc-brand-trigger:focus-visible,
+html[data-mc-brand-icon="loading"] .rail-brand .brand-mark.mc-brand-trigger:focus-visible,
+html[data-mc-brand-icon="loading"] header.top .brand .heart.mc-brand-trigger:focus-visible,
+html[data-mc-brand-icon="custom"] .rail-brand .brand-mark.mc-brand-trigger:focus-visible,
+html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focus-visible {
   box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
 }
 
 .mc-brand-trigger.has-custom-icon {
-  background: var(--surface-2, var(--bg-soft));
+  background-color: var(--surface-2, var(--bg-soft));
+  box-shadow: 0 0 0 1px var(--border, var(--line));
 }
 
 .brand-mark.mc-brand-trigger.has-custom-icon::after {
@@ -38,6 +99,17 @@
   border-radius: inherit;
   overflow: hidden;
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.mc-brand-frame.is-ready {
+  opacity: 1;
+}
+
+.mc-brand-frame.is-instant {
+  opacity: 1;
+  transition: none;
 }
 
 .mc-brand-img {
@@ -650,6 +722,9 @@ html[data-ui-mode="cinema"] .mc-bi-appearance-card {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .rail-brand .brand-mark,
+  header.top .brand .heart,
+  .mc-brand-frame,
   .mc-brand-trigger,
   .mc-brand-edit-badge,
   .mc-bi-close,
@@ -657,5 +732,9 @@ html[data-ui-mode="cinema"] .mc-bi-appearance-card {
   .mc-bi-mini-btn,
   .mc-bi-btn {
     transition: none;
+  }
+  html[data-mc-brand-icon="loading"] .rail-brand .brand-mark::before,
+  html[data-mc-brand-icon="loading"] header.top .brand .heart::before {
+    animation: none;
   }
 }
