@@ -12382,12 +12382,23 @@ function toDisplayInputValue(param, rawVal) {
   return String(rawVal ?? "");
 }
 
+function isPerfZeroAutoParam(param) {
+  return Boolean(
+    param &&
+    param.zero_means_auto &&
+    (param.value_type === "int" || param.value_type === "float")
+  );
+}
+
 function parseInputToRawValue(param, el) {
   if (!el) return null;
   if (param.value_type === "bool") return Boolean(el.checked);
   if (param.value_type === "enum") return String(el.value || "");
-  const numeric = Number(el.value);
+  const text = String(el.value ?? "").trim();
+  if (!text) return null;
+  const numeric = Number(text);
   if (!Number.isFinite(numeric)) return null;
+  if (isPerfZeroAutoParam(param) && numeric <= 0) return null;
   const scale = Number(param.display_scale) || 1;
   if (param.value_type === "int") return Math.round(numeric * scale);
   return Math.round(numeric * 100) / 100;
@@ -12459,14 +12470,25 @@ defineView("performance", {
         "</div>" +
       "</section>";
 
-    const clampBanner = clamped.length
-      ? '<section class="perf-clamp-banner" role="status">' +
-          '<div class="perf-clamp-head"><b>已触发防爆内存安全限幅（' + clamped.length + ' 项）</b><span>为防止低配机器 OOM 崩溃，系统已按本机可用内存自动收紧下列参数：</span></div>' +
-          '<ul class="perf-clamp-list">' +
-            clamped.map((c) => "<li>" + esc(c.reason || (c.label + " 已自动限幅")) + "</li>").join("") +
-          "</ul>" +
-        "</section>"
-      : "";
+    const ramClamped = clamped.filter((c) => !c || c.kind !== "range_bound");
+    const rangeClamped = clamped.filter((c) => c && c.kind === "range_bound");
+    const clampBanner =
+      (ramClamped.length
+        ? '<section class="perf-clamp-banner" role="status">' +
+            '<div class="perf-clamp-head"><b>已触发防爆内存安全限幅（' + ramClamped.length + ' 项）</b><span>为防止低配机器 OOM 崩溃，系统已按本机可用内存自动收紧下列参数：</span></div>' +
+            '<ul class="perf-clamp-list">' +
+              ramClamped.map((c) => "<li>" + esc(c.reason || (c.label + " 已自动限幅")) + "</li>").join("") +
+            "</ul>" +
+          "</section>"
+        : "") +
+      (rangeClamped.length
+        ? '<section class="perf-clamp-banner is-range-bound" role="status">' +
+            '<div class="perf-clamp-head"><b>已触发参数安全范围自动调整（' + rangeClamped.length + ' 项）</b><span>下列参数超出了允许的安全范围，系统已自动调整至边界值（填 0 可恢复跟随档位默认）：</span></div>' +
+            '<ul class="perf-clamp-list">' +
+              rangeClamped.map((c) => "<li>" + esc(c.reason || (c.label + " 已自动调整")) + "</li>").join("") +
+            "</ul>" +
+          "</section>"
+        : "");
 
     const tierCards = tiers
       .map((tier) => {
@@ -12927,9 +12949,15 @@ defineView("performance", {
           else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
             window.MemoryAtlasView.clearAllAtlasClientCaches();
           }
-          const clampedCount = Array.isArray(tuning.clamped_fields) ? tuning.clamped_fields.length : 0;
-          if (clampedCount > 0) {
-            toast("性能调优已生效（" + clampedCount + " 项已触发防爆内存限幅）", "ok");
+          const clampedItems = Array.isArray(tuning.clamped_fields) ? tuning.clamped_fields : [];
+          const ramCount = clampedItems.filter((c) => !c || c.kind !== "range_bound").length;
+          const rangeCount = clampedItems.filter((c) => c && c.kind === "range_bound").length;
+          if (ramCount > 0 && rangeCount > 0) {
+            toast("性能调优已生效（" + ramCount + " 项防爆内存限幅，" + rangeCount + " 项按安全范围调整）", "ok");
+          } else if (ramCount > 0) {
+            toast("性能调优已生效（" + ramCount + " 项已触发防爆内存限幅）", "ok");
+          } else if (rangeCount > 0) {
+            toast("性能调优已生效（" + rangeCount + " 项已按安全范围自动调整）", "ok");
           } else {
             toast(resetAll ? "已恢复所选档位全部默认参数" : "性能调优已保存并热生效", "ok");
           }

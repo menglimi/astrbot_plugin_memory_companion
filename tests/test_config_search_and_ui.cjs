@@ -1015,6 +1015,21 @@ test("performance view and migrate DB health card: render semantic markup and ze
   assert.ok(perfHtml.includes("调大：读盘更少"));
   assert.ok(perfHtml.includes("前往数据库体检与一键瘦身"));
 
+  // Verify range_bound clamping does NOT mislabel as RAM OOM
+  const rangeOnlyHtml = views.performance.render({
+    ...sampleTuning,
+    clamped_fields: [
+      {
+        key: "memory_injection.hook_request_budget_seconds",
+        label: "回复前记忆等待上限",
+        kind: "range_bound",
+        reason: "「回复前记忆等待上限」已从 0.05 秒自动限幅为 0.1 秒（低于安全下限，已调整至最小值）",
+      },
+    ],
+  });
+  assert.ok(rangeOnlyHtml.includes("已触发参数安全范围自动调整"));
+  assert.ok(!rangeOnlyHtml.includes("已触发防爆内存安全限幅"));
+
   // 2) Verify migrate view renderDbHealthCard renders KPIs, vector bar, recommendations, preflight warning, and shrink report
   const migStart = appSource.indexOf("/* ============================================================\r\n   视图：维护与迁移");
   const migAlt = appSource.indexOf("/* ============================================================\n   视图：维护与迁移");
