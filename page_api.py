@@ -4619,6 +4619,12 @@ class PluginPageApi:
                 "embedding_provider_options": await self._embedding_provider_options(),
                 "retrieval": {
                     "mode": str(config.get("retrieval.mode", "auto") or "auto"),
+                    "retrieval_gate_engine": (
+                        str(config.get("retrieval.retrieval_gate_engine", "auto_jev") or "auto_jev").strip().lower()
+                        if str(config.get("retrieval.retrieval_gate_engine", "auto_jev") or "auto_jev").strip().lower()
+                        in {"auto_jev", "llm", "rules_only"}
+                        else "auto_jev"
+                    ),
                     "rerank_provider_id": str(config.get("retrieval.rerank_provider_id", "") or ""),
                     "rerank_candidate_multiplier": config.int("retrieval.rerank_candidate_multiplier", 5),
                     "rerank_candidate_limit": config.int("retrieval.rerank_candidate_limit", 32),
@@ -4783,8 +4789,22 @@ class PluginPageApi:
         mode = clean_text(payload.get("mode"), 40).lower()
         if mode not in {"auto", "basic", "rerank"}:
             mode = "auto"
+        current_gate_engine = clean_text(
+            self.plugin.service.config.get("retrieval.retrieval_gate_engine", "auto_jev"),
+            40,
+        ).lower()
+        if current_gate_engine not in {"auto_jev", "llm", "rules_only"}:
+            current_gate_engine = "auto_jev"
+        gate_engine = (
+            clean_text(payload.get("retrieval_gate_engine"), 40).lower()
+            if "retrieval_gate_engine" in payload
+            else current_gate_engine
+        )
+        if gate_engine not in {"auto_jev", "llm", "rules_only"}:
+            gate_engine = "auto_jev"
         core_values = {
             "mode": mode,
+            "retrieval_gate_engine": gate_engine,
             "rerank_provider_id": clean_text(payload.get("rerank_provider_id"), 160),
             "rerank_candidate_multiplier": max(1, self._int(payload.get("rerank_candidate_multiplier"), 5)),
             "rerank_candidate_limit": max(1, self._int(payload.get("rerank_candidate_limit"), 32)),
@@ -4815,6 +4835,13 @@ class PluginPageApi:
             {
                 "retrieval": {
                     "mode": str(self.plugin.service.config.get("retrieval.mode", core_values["mode"]) or core_values["mode"]),
+                    "retrieval_gate_engine": str(
+                        self.plugin.service.config.get(
+                            "retrieval.retrieval_gate_engine",
+                            core_values["retrieval_gate_engine"],
+                        )
+                        or core_values["retrieval_gate_engine"]
+                    ),
                     "rerank_provider_id": str(
                         self.plugin.service.config.get("retrieval.rerank_provider_id", core_values["rerank_provider_id"])
                         or core_values["rerank_provider_id"]

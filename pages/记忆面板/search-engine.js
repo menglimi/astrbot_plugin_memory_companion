@@ -1877,6 +1877,20 @@
   // 字段级规范别名表（legacy.html 与 people.html 共享，确保 UI 卡片文案、俗称与底层配置键双向命中）
   const PANEL_FIELD_ALIASES = Object.freeze({
     "retrieval.mode": ["自动（有重排模型时自动启用）", "基础检索（语义 + 关键词）", "强制重排"],
+    "retrieval.retrieval_gate_engine": [
+      "记忆检索与摘要智能门控引擎",
+      "智能门控",
+      "门控引擎",
+      "自动优先 Laya JEV",
+      "轻量 LLM 辅助",
+      "仅本地规则",
+      "Laya JEV",
+      "JEV",
+      "System One",
+      "auto_jev",
+      "rules_only",
+      "retrieval_gate_engine",
+    ],
     "memory_capture.proposal_mode": ["混合模式（推荐）", "阶段总结优先", "仅显式记住"],
     "context_orchestration.query_mode": ["按当前消息检索", "带保护的陪伴协同", "陪伴上下文增强"],
     "livingmemory_migration.default_review_status": ["直接生效（auto）", "进入待复核（pending）"],

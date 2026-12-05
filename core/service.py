@@ -218,6 +218,14 @@ from .query_session import (
     query_context,
     track_query,
 )
+from .recall_gate import (
+    DEFAULT_RETRIEVAL_GATE_ENGINE,
+    GateDecision,
+    HybridSemanticGate,
+    assess_summary_batch_worthiness,
+    is_ambiguous_short_turn_for_recall_gate,
+    normalize_retrieval_gate_engine,
+)
 from .scoped_store import ScopedStore
 from .summarizer import MemorySummarizer, SummaryFormatError
 from .summary_admission import SummaryAdmission, SummaryAdmissionMethods
@@ -1069,6 +1077,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.store.register_invalidation("injection", self._injection_cache.clear)
         self._person_card_cache: dict[tuple[str, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
+        self._core_memory_prefix_cache: dict[tuple[str, ...], dict[str, Any]] = {}
+        self.store.register_invalidation("core_memory_prefix", self._invalidate_core_memory_prefix_cache)
+        self.recall_gate = HybridSemanticGate()
         self.store.register_invalidation("query_vector", self._query_vector_cache.clear)
         self.store.register_invalidation("retrieval_result", self._retrieval_result_cache.clear)
         self._reconstruction_states: dict[str, dict[str, Any]] = {}
@@ -9069,22 +9080,30 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         total = int(window.get("total") or 0)
         # Old automatic work may relax the event threshold, but must keep
         # ordinary budgets, concurrency, cooldowns and quarantine boundaries.
+        ready = False
         if allow_aged_backlog and total >= 2 and self.summarizer.interval_elapsed(
             str(window.get("first_occurred_at") or ""), 2 * 24 * 60,
         ):
-            return True
-        min_events = self.config.int("memory_summary.min_events", 20)
-        if total < (1 if force else min_events):
-            return False
-        if force:
-            return True
-        trigger_count = self.config.int("memory_summary.trigger_event_count", 20)
-        if total >= max(min_events, trigger_count):
-            return True
-        return self.summarizer.interval_elapsed(
-            str(window.get("first_occurred_at") or ""),
-            self.config.int("memory_summary.trigger_interval_minutes", 60),
-        )
+            ready = True
+        else:
+            min_events = self.config.int("memory_summary.min_events", 20)
+            if total < (1 if force else min_events):
+                return False
+            if force:
+                return True
+            trigger_count = self.config.int("memory_summary.trigger_event_count", 20)
+            if total >= max(min_events, trigger_count):
+                ready = True
+            else:
+                ready = self.summarizer.interval_elapsed(
+                    str(window.get("first_occurred_at") or ""),
+                    self.config.int("memory_summary.trigger_interval_minutes", 60),
+                )
+        if ready and not force and isinstance(window, dict):
+            rows = list(window.get("rows") or [])
+            if len(rows) >= 2:
+                window["worthiness_gate"] = assess_summary_batch_worthiness(rows).to_dict()
+        return ready
 
     async def _summary_window_after_failure(
         self,
@@ -9246,6 +9265,41 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if not rows:
                 await self.store.finish_already_summarized_batch(batch_id)
                 return ""
+            if not force and total >= 2:
+                worthiness = assess_summary_batch_worthiness(rows)
+                short_circuit_reason = ""
+                if worthiness.tier == "skip_chatter":
+                    short_circuit_reason = f"lexical_gate:{worthiness.reason}"
+                elif worthiness.tier == "borderline":
+                    gate_verdict = await self._evaluate_summary_batch_worthiness_gate(ctx, rows)
+                    if not gate_verdict.allow:
+                        short_circuit_reason = f"{gate_verdict.source}_gate:{gate_verdict.reason}"
+                if short_circuit_reason:
+                    try:
+                        await self.store.finish_summary_batch(
+                            batch_id,
+                            [str(row["id"]) for row in rows],
+                            no_memory=True,
+                            reason=short_circuit_reason,
+                            expected_session_revision=expected_session_revision,
+                        )
+                    except SummarySessionRevisionMismatchError as exc:
+                        logger.info(
+                            "[MemoryCompanion] 会话检查点已回滚，放弃过期预筛无记忆批次提交: session=%s batch=%s expected_rev=%s current_rev=%s",
+                            ctx.session_id,
+                            batch_id,
+                            exc.expected_revision,
+                            exc.current_revision,
+                        )
+                        return ""
+                    logger.info(
+                        "[MemoryCompanion] 摘要批次经价值预筛直接结算为 no_memory，已省去总结模型调用: session=%s batch=%s events=%s reason=%s",
+                        ctx.session_id,
+                        batch_id,
+                        total,
+                        short_circuit_reason,
+                    )
+                    return ""
             summary_attempts = await self._summary_provider_attempts(ctx)
             if not summary_attempts:
                 return ""
@@ -11645,10 +11699,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return {"ok": False, "code": "invalid_expected_revision"}
         elif not payload.get("id"):
             expected_revision = 0
-        return await self.store.save_core_memory(
+        result = await self.store.save_core_memory(
             record,
             expected_revision=expected_revision,
         )
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
+        return result
 
     async def delete_core_memory_block(self, memory_id: str) -> dict[str, Any]:
         memory_id = clean_text(memory_id, 120)
@@ -11658,6 +11718,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if record.memory_type != "core_memory":
             return {"ok": False, "code": "memory_type_conflict"}
         deleted = bool(await self.store.delete_memory(memory_id))
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         return {"ok": deleted}
 
     @staticmethod
@@ -12078,6 +12143,163 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             req.system_prompt = current
 
+    def _invalidate_core_memory_prefix_cache(self) -> None:
+        self._core_memory_prefix_cache = {}
+
+    def _retrieval_gate_engine(self) -> str:
+        return normalize_retrieval_gate_engine(
+            self.config.get("retrieval.retrieval_gate_engine", DEFAULT_RETRIEVAL_GATE_ENGINE)
+        )
+
+    def _core_memory_prefix_cache_key(
+        self,
+        ctx: SessionContext,
+        core_memory_max_chars: int,
+    ) -> tuple[str, ...]:
+        return (
+            clean_text(getattr(ctx, "bot_id", ""), 120),
+            clean_text(getattr(ctx, "platform", ""), 40),
+            clean_text(getattr(ctx, "scope", ""), 40),
+            clean_text(getattr(ctx, "session_id", ""), 160),
+            clean_text(getattr(ctx, "user_id", ""), 120),
+            clean_text(getattr(ctx, "group_id", ""), 120),
+            clean_text(getattr(ctx, "persona_id", ""), 96),
+            str(int(core_memory_max_chars or 0)),
+            "1" if self.config.bool("core_memory.enabled", True) else "0",
+        )
+
+    async def _current_core_prefix_revisions(self) -> tuple[str, str]:
+        mem_rev = ""
+        acl_rev = ""
+        store = getattr(self, "store", None)
+        if store is not None:
+            mem_fn = getattr(store, "memory_revision", None)
+            if callable(mem_fn):
+                mem_rev = str(await mem_fn() or "")
+            acl_fn = getattr(store, "acl_revision", None)
+            if callable(acl_fn):
+                try:
+                    acl_rev = str(await acl_fn() or "")
+                except Exception:
+                    acl_rev = ""
+        return mem_rev, acl_rev
+
+    async def _load_cached_core_memory_prefix(
+        self,
+        ctx: SessionContext,
+        core_memory_max_chars: int,
+    ) -> dict[str, Any] | None:
+        cache = getattr(self, "_core_memory_prefix_cache", None)
+        if not isinstance(cache, dict) or not cache:
+            return None
+        key = self._core_memory_prefix_cache_key(ctx, core_memory_max_chars)
+        entry = cache.get(key)
+        if not isinstance(entry, dict):
+            return None
+        mem_rev, acl_rev = await self._current_core_prefix_revisions()
+        if (
+            not mem_rev
+            or entry.get("memory_revision") != mem_rev
+            or entry.get("acl_revision") != acl_rev
+        ):
+            cache.pop(key, None)
+            return None
+        return entry
+
+    def _store_cached_core_memory_prefix(
+        self,
+        ctx: SessionContext,
+        core_memory_max_chars: int,
+        *,
+        memory_revision: str,
+        acl_revision: str,
+        prefix_text: str,
+        core_ids: list[str],
+        core_refs: list[dict[str, str]],
+    ) -> None:
+        if not memory_revision:
+            return
+        cache = getattr(self, "_core_memory_prefix_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._core_memory_prefix_cache = cache
+        key = self._core_memory_prefix_cache_key(ctx, core_memory_max_chars)
+        cache[key] = {
+            "memory_revision": memory_revision,
+            "acl_revision": acl_revision,
+            "prefix_text": prefix_text,
+            "core_ids": list(core_ids),
+            "core_refs": [dict(ref) for ref in core_refs],
+        }
+        if len(cache) > 256:
+            for old_key in list(cache.keys())[:64]:
+                cache.pop(old_key, None)
+
+    async def _resolve_gate_llm_provider(self, ctx: SessionContext) -> tuple[Any, str]:
+        configured_id = clean_text(self.config.get("retrieval.gate_llm_provider_id", ""), 120)
+        if configured_id:
+            provider = await self._provider_by_id(configured_id, ctx, "recall_gate")
+            if provider is not None and callable(getattr(provider, "text_chat", None)):
+                return provider, configured_id
+        attempts = await self._summary_provider_attempts(ctx)
+        for attempt in attempts:
+            provider = attempt.get("provider")
+            if provider is not None and callable(getattr(provider, "text_chat", None)):
+                return provider, clean_text(attempt.get("provider_id") or attempt.get("source"), 120)
+        return None, ""
+
+    def _recent_turns_for_recall_gate(self, req: Any, *, limit: int = 3) -> list[str]:
+        raw_contexts = getattr(req, "contexts", None) or []
+        turns: list[str] = []
+        for item in raw_contexts[-max(1, limit * 2):]:
+            if is_static_begin_dialog_context_item(item):
+                continue
+            role = item.get("role") if isinstance(item, dict) else getattr(item, "role", "")
+            if role not in {"user", "assistant"}:
+                continue
+            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+            snippet = clean_text(retrieval_history_text(content), 160)
+            if snippet:
+                turns.append(f"{role}: {snippet}")
+        return turns[-limit:]
+
+    async def _evaluate_hot_path_recall_gate(
+        self,
+        ctx: SessionContext,
+        *,
+        req: Any = None,
+    ) -> GateDecision:
+        gate = getattr(self, "recall_gate", None)
+        if gate is None:
+            gate = HybridSemanticGate()
+            self.recall_gate = gate
+        return await gate.judge_needs_long_term_recall(
+            engine=self._retrieval_gate_engine(),
+            context=getattr(self, "context", None),
+            message_text=ctx.message_text,
+            recent_turns=self._recent_turns_for_recall_gate(req),
+            llm_provider_resolver=lambda: self._resolve_gate_llm_provider(ctx),
+            usage_recorder=getattr(self, "_record_token_usage", None),
+        )
+
+    async def _evaluate_summary_batch_worthiness_gate(
+        self,
+        ctx: SessionContext,
+        rows: list[dict[str, Any]],
+    ) -> GateDecision:
+        gate = getattr(self, "recall_gate", None)
+        if gate is None:
+            gate = HybridSemanticGate()
+            self.recall_gate = gate
+        return await gate.judge_summary_batch_worthy(
+            engine=self._retrieval_gate_engine(),
+            context=getattr(self, "context", None),
+            rows=rows,
+            session_label=ctx.label,
+            llm_provider_resolver=lambda: self._resolve_gate_llm_provider(ctx),
+            usage_recorder=getattr(self, "_record_token_usage", None),
+        )
+
     async def _publish_core_memory_prefix(
         self,
         ctx: SessionContext,
@@ -12086,9 +12308,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_memory_max_chars: int,
         *,
         preloaded_core_revision: str = "",
+        cached_prefix: dict[str, Any] | None = None,
     ) -> tuple[list[str], list[dict[str, str]], bool, int]:
         """Validate and hoist window-stable <core_memory> blocks into Layer 2 system_prompt."""
+        if cached_prefix is not None:
+            prefix_text = str(cached_prefix.get("prefix_text") or "")
+            core_ids = list(cached_prefix.get("core_ids") or [])
+            core_refs = [dict(ref) for ref in (cached_prefix.get("core_refs") or [])]
+            self._apply_core_memory_prefix_text(req, prefix_text)
+            return core_ids, core_refs, bool(prefix_text), len(prefix_text)
         if not core_memories:
+            mem_rev, acl_rev = await self._current_core_prefix_revisions()
+            self._store_cached_core_memory_prefix(
+                ctx,
+                core_memory_max_chars,
+                memory_revision=preloaded_core_revision or mem_rev,
+                acl_revision=acl_rev,
+                prefix_text="",
+                core_ids=[],
+                core_refs=[],
+            )
             return [], [], False, 0
         prefix_text, core_ids, core_refs = self.injection.compose_core_memory_prefix(
             core_memories,
@@ -12096,7 +12335,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         if not prefix_text or not core_refs:
             return [], [], False, 0
-        current, _ = await self._validate_reply_memory_refs(
+        current, validated_revision = await self._validate_reply_memory_refs(
             ctx,
             core_refs,
             {},
@@ -12110,6 +12349,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return [], [], False, 0
         self._apply_core_memory_prefix_text(req, prefix_text)
+        _, acl_rev = await self._current_core_prefix_revisions()
+        self._store_cached_core_memory_prefix(
+            ctx,
+            core_memory_max_chars,
+            memory_revision=validated_revision or preloaded_core_revision,
+            acl_revision=acl_rev,
+            prefix_text=prefix_text,
+            core_ids=core_ids,
+            core_refs=core_refs,
+        )
         return core_ids, core_refs, True, len(prefix_text)
 
     @staticmethod
@@ -13814,6 +14063,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             cooldown_map.clear()
         self._query_vector_cache.clear()
         self._retrieval_result_cache.clear()
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
         self._embedding_memory_inflight.clear()
@@ -13863,6 +14117,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     def _clear_scoped_runtime_state(self, *, target_type: str, group_id: str, user_id: str) -> None:
         self._invalidate_person_card_cache()
+        invalidate_prefix = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate_prefix):
+            invalidate_prefix()
+        elif isinstance(getattr(self, "__dict__", None), dict) and "_core_memory_prefix_cache" in self.__dict__:
+            self._core_memory_prefix_cache = {}
         target_type = clean_text(target_type, 40).lower()
         group_id = clean_text(group_id, 120)
         user_id = clean_text(user_id, 120)
@@ -15884,16 +16143,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         skip_long_memory = bool(
             low_guard_enabled
             and turn_signal.low_information
-            and turn_signal.kind == "affection"
+            and turn_signal.kind in {"affection", "reaction", "empty"}
             and self._context_bool(ctx, "suppress_memory_on_low_information", True)
+            and not self._message_has_long_term_recall_cue(ctx.message_text)
         )
+        core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         static_core_revision = ""
+        cached_core_prefix: dict[str, Any] | None = None
         if skip_long_memory:
-            # Low-information turns discard old memory below, so avoid loading
-            # large windows that cannot affect this reply.
-            core_memories = []
+            # Low-information turns skip timeline/cross-window loads and dynamic
+            # retrieval, while preserving the revision-validated Layer 2
+            # <core_memory> prefix so LLM KV-cache stays intact.
             recent_fact_context = ""
             recent_cross_window_context = ""
+            cached_core_prefix = await self._load_cached_core_memory_prefix(ctx, core_memory_max_chars)
+            if cached_core_prefix is not None:
+                core_memories = []
+            else:
+                static_core_revision = await self.store.memory_revision()
+                core_memories = await self.core_memories_for_context(ctx)
             if stage_timer:
                 stage_timer.mark("core_memories")
                 stage_timer.mark("recent_fact")
@@ -15905,13 +16173,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 recent_fact_context,
                 recent_cross_window_context,
             ) = await self._load_static_memory_context(ctx, stage_timer)
-        core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         isolate_low_information = False
         isolate_topic_shift = False
         topic_shift_reason = ""
         previous_gap = None
         if low_guard_enabled and turn_signal.low_information:
-            if turn_signal.kind == "affection":
+            if skip_long_memory or turn_signal.kind == "affection":
                 isolate_low_information = True
             else:
                 previous_gap = await self._previous_context_gap_minutes(ctx)
@@ -16043,6 +16310,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
                 ctx, req, core_memories, core_memory_max_chars,
                 preloaded_core_revision=static_core_revision,
+                cached_prefix=cached_core_prefix,
             )
             if core_published:
                 await self._merge_core_memory_publication(
@@ -16111,19 +16379,71 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "route_layer": decision.layer,
             }
         else:
-            retrieval_top_k = self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent)
-            results, blocked, slot_map = await self._await_profiled_stage(
-                self.search_context_slots(
-                    retrieval_query,
-                    ctx,
-                    retrieval_top_k,
-                    time_intent=time_intent if time_intent.active else None,
-                ),
-                stage_timer,
-                "retrieve",
+            semantic_gate_decision: GateDecision | None = None
+            casual_today_only = bool(
+                time_intent.active
+                and time_intent.source == "today"
+                and not time_intent.summary_like
             )
-            retrieval_path_info = dict(self._last_retrieval_path_info or {})
-            retrieval_path_info["route_layer"] = decision.layer
+            if (
+                (
+                    decision.layer in {"memory_retrieval", "current_state_chat", "isolated_current_request"}
+                    or (decision.layer == "time_window" and casual_today_only)
+                )
+                and (not time_intent.active or casual_today_only)
+                and not self._message_has_long_term_recall_cue(ctx.message_text)
+                and not self._message_requests_memory_context(ctx.message_text)
+                and not self._message_requests_personalized_context(ctx.message_text)
+                and is_ambiguous_short_turn_for_recall_gate(ctx.message_text, turn_signal)
+            ):
+                semantic_gate_decision = await self._await_profiled_stage(
+                    self._evaluate_hot_path_recall_gate(ctx, req=req),
+                    stage_timer,
+                    "recall_gate",
+                )
+            if semantic_gate_decision is not None and not semantic_gate_decision.allow:
+                results = []
+                slot_map = {}
+                gate_reason = f"semantic_gate:{semantic_gate_decision.reason}"
+                blocked.append(
+                    {
+                        "id": "",
+                        "reason": gate_reason,
+                        "content": clean_text(ctx.message_text, 180),
+                    }
+                )
+                retrieval_path_info = {
+                    "mode": clean_text(self.config.get("retrieval.mode", "auto"), 40),
+                    "path": "skipped",
+                    "reason": gate_reason,
+                    "gate_engine": semantic_gate_decision.engine,
+                    "gate_source": semantic_gate_decision.source,
+                    "gate_provider": semantic_gate_decision.provider_id,
+                    "gate_probability": semantic_gate_decision.probability,
+                    "gate_elapsed_ms": semantic_gate_decision.elapsed_ms,
+                    "route_layer": decision.layer,
+                }
+            else:
+                retrieval_top_k = self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent)
+                results, blocked, slot_map = await self._await_profiled_stage(
+                    self.search_context_slots(
+                        retrieval_query,
+                        ctx,
+                        retrieval_top_k,
+                        time_intent=time_intent if time_intent.active else None,
+                    ),
+                    stage_timer,
+                    "retrieve",
+                )
+                retrieval_path_info = dict(self._last_retrieval_path_info or {})
+                retrieval_path_info["route_layer"] = decision.layer
+                if semantic_gate_decision is not None:
+                    retrieval_path_info["gate_engine"] = semantic_gate_decision.engine
+                    retrieval_path_info["gate_source"] = semantic_gate_decision.source
+                    retrieval_path_info["gate_reason"] = semantic_gate_decision.reason
+                    if semantic_gate_decision.probability is not None:
+                        retrieval_path_info["gate_probability"] = semantic_gate_decision.probability
+        self._last_retrieval_path_info = dict(retrieval_path_info)
         if stage_timer:
             stage_timer.mark("retrieve")
         slot_map, current_state_reasons = self._filter_current_state_memory_slots(ctx, slot_map)
@@ -16278,6 +16598,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
             ctx, req, core_memories, core_memory_max_chars,
             preloaded_core_revision=static_core_revision,
+            cached_prefix=cached_core_prefix,
         )
         if core_published:
             await self._merge_core_memory_publication(
@@ -17241,13 +17562,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 suppress_reason=f"current_correction:{getattr(turn_signal, 'reason', '') or 'correction'}",
                 guard_lines=["- 当前消息是低信息纠错/否定；只回应纠正本身，不主动召回或延续旧长期记忆。"],
             )
-        if self._message_is_casual_current_state_question(text) and not explicit_memory:
-            return MemoryRouteDecision(
-                layer="current_state_chat",
-                query_mode="current_message",
-                allow_contextual_expansion=False,
-                guard_lines=["- 当前消息是当前状态寒暄/询问；只能使用近期且直接命中当前状态的记忆，不要用旧长期记忆回答今天、现在或此刻的状态。"],
-            )
         if bool(getattr(turn_signal, "low_information", False)) and not explicit_memory:
             reason = f"low_information_turn:{getattr(turn_signal, 'kind', 'unknown')}:{getattr(turn_signal, 'reason', '')}"
             return MemoryRouteDecision(
@@ -17257,6 +17571,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 suppress_long_memory=self._context_bool(ctx, "suppress_memory_on_low_information", True),
                 suppress_reason=reason,
                 guard_lines=["- 当前消息信息量较低；优先贴着当前消息与原始短上下文，不主动展开长期记忆。"],
+            )
+        if self._message_is_casual_current_state_question(text) and not explicit_memory:
+            return MemoryRouteDecision(
+                layer="current_state_chat",
+                query_mode="current_message",
+                allow_contextual_expansion=False,
+                guard_lines=["- 当前消息是当前状态寒暄/询问；只能使用近期且直接命中当前状态的记忆，不要用旧长期记忆回答今天、现在或此刻的状态。"],
             )
         if (
             bool(getattr(turn_signal, "context_dependent", False))
