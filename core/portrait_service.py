@@ -67,6 +67,9 @@ class PortraitService:
                 group_id="",
                 hide_pending=True,
                 include_raw_events=False,
+                persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
+                session_id=clean_text(getattr(ctx, "session_id", ""), 200),
+                strict_session_only=bool(getattr(ctx, "strict_session_only", False)),
             )
         except Exception:
             return []

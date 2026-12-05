@@ -15,6 +15,12 @@ from .memory_tier import (
     tier_of,
     tier_rank,
 )
+from .scope_envelope import (
+    GROUP_CARD_ALLOWED_PROFILE_KEYS,
+    ScopeEnvelope,
+    normalize_scope,
+)
+from .sensitive_data import redact_sensitive_text, redact_sensitive_value
 
 CARD_OPEN = "<person_memory>"
 CARD_CLOSE = "</person_memory>"
@@ -35,12 +41,12 @@ SCOPE_LABELS = {
 
 
 def _text(value: Any, limit: int = 240) -> str:
-    """统一清洗：压空白、限长，并把尖括号转义掉。
+    """统一清洗：先脱敏，再压空白、限长，并把尖括号转义掉。
 
     人卡是塞进提示词标签块里的，记忆正文里若带 </person_memory> 之类的字面量，
     不转义就等于让人（或别的插件写入的内容）截断这一块、伪造后面的指令。
     """
-    text = str(value or "").strip()
+    text = redact_sensitive_text(str(value or "")).strip()
     if not text:
         return ""
     text = " ".join(text.split())
@@ -105,7 +111,15 @@ PROFILE_LABELS = {
 }
 
 
-def _profile_facts(profile: Any, limit: int = 4) -> list[str]:
+def _profile_facts(
+    profile: Any,
+    limit: int = 4,
+    *,
+    scope: Any = "",
+) -> list[str]:
+    # 群聊人卡严格走白名单：不从全局无作用域 identities.profile 读取任何私聊关系/住址/健康/界限等字段。
+    if normalize_scope(scope) == "group" and not GROUP_CARD_ALLOWED_PROFILE_KEYS:
+        return []
     if isinstance(profile, str):
         try:
             import json as _json
@@ -115,10 +129,16 @@ def _profile_facts(profile: Any, limit: int = 4) -> list[str]:
             return []
     if not isinstance(profile, Mapping):
         return []
+    safe_profile = redact_sensitive_value(profile)
+    if not isinstance(safe_profile, Mapping):
+        return []
+    group_mode = normalize_scope(scope) == "group"
     facts: list[str] = []
-    for key, value in profile.items():
+    for key, value in safe_profile.items():
         raw_key = _text(key, 40)
         if not raw_key or raw_key in PROFILE_META_KEYS or raw_key.endswith("_at"):
+            continue
+        if group_mode and raw_key not in GROUP_CARD_ALLOWED_PROFILE_KEYS:
             continue
         name = PROFILE_LABELS.get(raw_key, raw_key)
         if isinstance(value, (list, tuple)):
@@ -157,6 +177,8 @@ def build_person_card(
     user_name: Any = "",
     platform: Any = "",
     bot_id: Any = "",
+    scope: Any = "",
+    envelope: ScopeEnvelope | None = None,
     identity: Mapping[str, Any] | None = None,
     memories: Sequence[Mapping[str, Any]] | None = None,
     preferred_address: Any = "",
@@ -168,12 +190,30 @@ def build_person_card(
 ) -> dict[str, Any]:
     """把散在各处的线索拼成一张卡。缺什么就缺着，别编。"""
     identity = identity if isinstance(identity, Mapping) else {}
-    rows = [row for row in (memories or []) if isinstance(row, Mapping)]
+    effective_scope = envelope.scope if envelope is not None else normalize_scope(scope)
+    is_group = effective_scope == "group"
+    guard_env = envelope or ScopeEnvelope.from_fields(
+        owner_bot_id=bot_id,
+        scope=effective_scope,
+        platform=platform,
+        user_id=user_id,
+    )
+    raw_rows = [row for row in (memories or []) if isinstance(row, Mapping)]
+    rows = (
+        [row for row in raw_rows if guard_env.allows_group_card_memory_row(row)]
+        if is_group
+        else raw_rows
+    )
 
-    display_name = _text(identity.get("display_name"), 80) or _text(user_name, 80)
-    aliases = _first_text(identity.get("aliases") or [], 60, 6)
-    if display_name and display_name not in aliases:
-        aliases.insert(0, display_name)
+    if is_group:
+        # 群聊人卡严格白名单：优先当前群公开昵称，硬剥全局私聊 aliases 与私聊 profile。
+        display_name = _text(user_name, 80) or _text(identity.get("display_name"), 80)
+        aliases = [display_name] if display_name else []
+    else:
+        display_name = _text(identity.get("display_name"), 80) or _text(user_name, 80)
+        aliases = _first_text(identity.get("aliases") or [], 60, 6)
+        if display_name and display_name not in aliases:
+            aliases.insert(0, display_name)
 
     anchors: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -204,10 +244,15 @@ def build_person_card(
         }
     )
 
-    try:
-        score_value: int | None = int(relationship_score) if relationship_score is not None else None
-    except (TypeError, ValueError):
-        score_value = None
+    if is_group:
+        score_value: int | None = None
+        phase_text = ""
+    else:
+        try:
+            score_value = int(relationship_score) if relationship_score is not None else None
+        except (TypeError, ValueError):
+            score_value = None
+        phase_text = _text(relationship_phase, 40)
 
     try:
         total_value = int(memory_total) if memory_total is not None else 0
@@ -219,18 +264,19 @@ def build_person_card(
         "user_id": _text(user_id, 80),
         "bot_id": _text(bot_id, 80),
         "platform": _text(platform, 40),
+        "scope": effective_scope,
         "display_name": display_name,
         "aliases": aliases,
         "address": _text(preferred_address, 60),
         "relationship_label": _text(relationship_label, 40),
         "relationship_score": score_value,
-        "relationship_phase": _text(relationship_phase, 40),
+        "relationship_phase": phase_text,
         "first_seen": dates[0] if dates else "",
         "last_seen": dates[-1] if dates else "",
         "memory_count": len(rows),
         "memory_total": max(len(rows), total_value),
         "anchors": anchors,
-        "facts": _profile_facts(identity.get("profile")),
+        "facts": _profile_facts(identity.get("profile"), scope=effective_scope),
     }
 
 
@@ -315,7 +361,9 @@ def render_person_card(
     if anchor_lines:
         body = body + "\n要紧的事：\n" + "\n".join(anchor_lines)
 
-    block = CARD_OPEN + "\n她记得这个人：\n" + body + "\n" + CARD_CLOSE
+    block = redact_sensitive_text(
+        CARD_OPEN + "\n她记得这个人：\n" + body + "\n" + CARD_CLOSE
+    )
 
     if len(block) <= budget:
         return block
@@ -332,10 +380,12 @@ def render_person_card(
                     for line in anchor_lines[:count]
                 )
             )
-        candidate = CARD_OPEN + "\n她记得这个人：\n" + trimmed + "\n" + CARD_CLOSE
+        candidate = redact_sensitive_text(
+            CARD_OPEN + "\n她记得这个人：\n" + trimmed + "\n" + CARD_CLOSE
+        )
         if len(candidate) <= budget:
             return candidate
-    head_only = CARD_OPEN + "\n" + header + "\n" + CARD_CLOSE
+    head_only = redact_sensitive_text(CARD_OPEN + "\n" + header + "\n" + CARD_CLOSE)
     if len(head_only) <= budget:
         return head_only
     return head_only[:budget]

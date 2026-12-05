@@ -11,33 +11,69 @@ group, session, or visibility dimensions are missing, unknown, or conflicting.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 
+ACTIVE_VALIDITY_STATUS: str = "active"
+ACTIVE_VALIDITY_STATUSES: frozenset[str] = frozenset({ACTIVE_VALIDITY_STATUS})
+NON_RETRIEVABLE_VALIDITY_STATUSES: frozenset[str] = frozenset(
+    {"superseded", "expired", "archived", "deleted", "quarantined"}
+)
 VALID_SCOPES: frozenset[str] = frozenset({"private", "group"})
 VISIBILITY_LEVELS: frozenset[str] = frozenset(
     {"internal", "private_pair", "bot_self", "group_public", "shareable"}
 )
+GROUP_PUBLIC_VISIBILITIES: frozenset[str] = frozenset({"group_public", "shareable"})
+PRIVATE_ONLY_VISIBILITIES: frozenset[str] = frozenset({"private_pair", "internal"})
 SENSITIVITY_RANK: dict[str, int] = {
     "public": 0,
     "internal": 1,
     "private": 2,
     "restricted": 3,
 }
-ACTIVE_VALIDITY_STATUSES: frozenset[str] = frozenset({"active"})
+_RANK_TO_SENSITIVITY: dict[int, str] = {
+    rank: name for name, rank in SENSITIVITY_RANK.items()
+}
 
 _PLACEHOLDER_PLATFORMS: frozenset[str] = frozenset({"", "unknown", "default"})
 _QQ_PLATFORM_ALIASES: frozenset[str] = frozenset(
     {"qq", "qqbot", "aiocqhttp", "onebot", "onebot_qq", "napcat", "go-cqhttp"}
 )
+QQ_PLATFORM_ALIASES: frozenset[str] = _QQ_PLATFORM_ALIASES
 _PLACEHOLDER_BOT_IDS: frozenset[str] = frozenset(
     {"", "self", "unknown", "none", "null"}
 )
 _PLACEHOLDER_PERSONA_IDS: frozenset[str] = frozenset(
     {"", "[%none]", "none", "null", "unknown", "legacy"}
 )
+PRIVATE_ONLY_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "relation_label",
+        "relation_address",
+        "relation_note",
+        "relation",
+        "residence",
+        "health",
+        "boundary",
+        "commitment",
+        "birthday",
+        "blood_type",
+        "zodiac",
+        "schedule",
+        "dietary_restriction",
+        "occupation",
+        "education",
+        "preference",
+        "dislike",
+        "habit",
+    }
+)
+# Strict group-card whitelist for un-scoped global identities.profile:
+# empty by design so no private identity profile dimension can ever leak into a group card.
+GROUP_CARD_ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset()
 _MISSING = object()
 
 
@@ -147,6 +183,83 @@ def monotonic_sensitivity(existing: Any, incoming: Any) -> str:
     return left if SENSITIVITY_RANK[left] >= SENSITIVITY_RANK[right] else right
 
 
+def max_sensitivity(*values: Any, default: str = "internal") -> str:
+    """Monotonic sensitivity upgrade across any number of inputs."""
+    best_rank = -1
+    for raw in values:
+        if raw is None or _clean_token(raw, 24) == "":
+            continue
+        normalized = normalize_sensitivity(raw, default="restricted")
+        rank = SENSITIVITY_RANK.get(normalized, SENSITIVITY_RANK["restricted"])
+        if rank > best_rank:
+            best_rank = rank
+    if best_rank < 0:
+        return normalize_sensitivity(default, default="internal")
+    return _RANK_TO_SENSITIVITY[best_rank]
+
+
+def _parse_utc_moment(value: Any) -> datetime | None:
+    text = _clean_token(value, 96)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def is_active_validity(
+    validity_status: Any,
+    lifecycle: Any = "",
+    valid_to: Any = "",
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True iff the row is active, non-archived, and not past ``valid_to``."""
+    if _clean_token(lifecycle, 40).casefold() == "archived":
+        return False
+    raw_status = _clean_token(validity_status, 32).casefold()
+    status = raw_status or ACTIVE_VALIDITY_STATUS
+    if status != ACTIVE_VALIDITY_STATUS:
+        return False
+    end_at = _parse_utc_moment(valid_to)
+    if end_at is not None:
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if current >= end_at:
+            return False
+    return True
+
+
+def extract_record_persona_id(record_or_meta: Any) -> str:
+    """Extract normalized persona_id from a record, row, or metadata mapping."""
+    if record_or_meta is None:
+        return ""
+    if isinstance(record_or_meta, Mapping):
+        if "persona_id" in record_or_meta and not isinstance(
+            record_or_meta.get("persona_id"), Mapping
+        ):
+            direct = normalize_persona_id(record_or_meta.get("persona_id"))
+            if direct:
+                return direct
+        if "metadata" in record_or_meta:
+            return normalize_persona_id(
+                _extract_metadata(record_or_meta).get("persona_id")
+            )
+        return ""
+    direct = normalize_persona_id(_read_field(record_or_meta, "persona_id", ""))
+    if direct:
+        return direct
+    return normalize_persona_id(_extract_metadata(record_or_meta).get("persona_id"))
+
+
+def extract_record_bot_ids(memory: Any) -> set[str]:
+    """Compatibility alias returning a mutable set of concrete bot owner ids."""
+    return set(extract_specific_bot_ids(memory))
+
+
 def _normalize_validity(value: Any) -> str:
     return _clean_token(value, 32).casefold()
 
@@ -249,10 +362,12 @@ class ScopeEnvelope:
     strict_session_only: bool = False
     visibility_ceiling: str = "internal"
     has_attribution_conflict: bool = False
+    platform: str = ""
+    user_id: str = ""
 
     def __post_init__(self) -> None:
-        raw_platform = _clean_token(self.platform_family, 80)
-        norm_platform = normalize_platform_family(raw_platform)
+        raw_platform = _clean_token(self.platform or self.platform_family, 80)
+        norm_platform = normalize_platform_family(self.platform_family or raw_platform)
         norm_bot = normalize_owner_bot_id(
             self.owner_bot_id,
             platform=raw_platform or norm_platform,
@@ -274,6 +389,68 @@ class ScopeEnvelope:
             "has_attribution_conflict",
             bool(self.has_attribution_conflict),
         )
+        object.__setattr__(self, "platform", raw_platform)
+        object.__setattr__(self, "user_id", _clean_token(self.user_id, 120))
+
+    @property
+    def visibility(self) -> str:
+        return self.visibility_ceiling
+
+    @property
+    def is_group(self) -> bool:
+        return self.scope == "group"
+
+    @property
+    def is_private(self) -> bool:
+        return self.scope == "private"
+
+    @classmethod
+    def from_fields(
+        cls,
+        *,
+        owner_bot_id: Any = "",
+        persona_id: Any = "",
+        scope: Any = "",
+        visibility: Any = _MISSING,
+        visibility_ceiling: Any = None,
+        platform: Any = "",
+        platform_family: Any = "",
+        group_id: Any = "",
+        session_id: Any = "",
+        user_id: Any = "",
+        strict_session_only: bool = False,
+        has_attribution_conflict: bool = False,
+    ) -> ScopeEnvelope:
+        """Build a normalized ScopeEnvelope from explicit keyword fields."""
+        clean_platform = _clean_token(platform, 80)
+        clean_family = _clean_token(platform_family, 80) or clean_platform
+        clean_scope = normalize_scope(scope)
+        clean_group = _clean_token(group_id, 160) if clean_scope != "private" else ""
+        if has_attribution_conflict:
+            ceiling = ""
+        elif visibility_ceiling is not None:
+            ceiling = normalize_visibility(visibility_ceiling)
+        elif visibility is not _MISSING:
+            ceiling = normalize_visibility(visibility)
+        elif clean_scope == "private":
+            ceiling = "private_pair"
+        elif clean_scope == "group":
+            ceiling = "group_public"
+        else:
+            ceiling = ""
+        return cls(
+            owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            scope=clean_scope,
+            platform_family=clean_family,
+            group_id=clean_group,
+            session_id=session_id,
+            strict_session_only=bool(strict_session_only),
+            visibility_ceiling=ceiling,
+            has_attribution_conflict=bool(has_attribution_conflict),
+            platform=clean_platform,
+            user_id=user_id,
+        )
 
     @classmethod
     def from_context(
@@ -281,23 +458,38 @@ class ScopeEnvelope:
         ctx: Any,
         *,
         visibility_ceiling: str | None = None,
+        owner_bot_id: Any = None,
+        visibility: Any = None,
     ) -> ScopeEnvelope:
         """Build a normalized ScopeEnvelope from a ``SessionContext`` or mapping."""
+        eff_ceiling = visibility_ceiling if visibility_ceiling is not None else visibility
         if ctx is None:
-            return cls(visibility_ceiling="internal")
+            return cls(
+                owner_bot_id=owner_bot_id or "",
+                visibility_ceiling=eff_ceiling if eff_ceiling is not None else "internal",
+            )
         if isinstance(ctx, cls):
-            if visibility_ceiling is None:
+            override_bot = (
+                normalize_owner_bot_id(owner_bot_id, platform=ctx.platform or ctx.platform_family)
+                if owner_bot_id is not None and _clean_token(owner_bot_id, 160)
+                else ""
+            )
+            if eff_ceiling is None and not override_bot:
                 return ctx
             return cls(
-                owner_bot_id=ctx.owner_bot_id,
+                owner_bot_id=override_bot or ctx.owner_bot_id,
                 persona_id=ctx.persona_id,
                 scope=ctx.scope,
                 platform_family=ctx.platform_family,
                 group_id=ctx.group_id,
                 session_id=ctx.session_id,
                 strict_session_only=ctx.strict_session_only,
-                visibility_ceiling=visibility_ceiling,
+                visibility_ceiling=(
+                    ctx.visibility_ceiling if eff_ceiling is None else eff_ceiling
+                ),
                 has_attribution_conflict=ctx.has_attribution_conflict,
+                platform=ctx.platform,
+                user_id=ctx.user_id,
             )
         raw_platform = (
             _clean_token(_read_field(ctx, "platform", ""), 80)
@@ -309,18 +501,26 @@ class ScopeEnvelope:
         bot_from_owner = normalize_owner_bot_id(
             _read_field(ctx, "owner_bot_id", ""), platform=raw_platform
         )
-        bot_conflict = bool(
-            bot_from_ctx and bot_from_owner and bot_from_ctx != bot_from_owner
+        override_bot = (
+            normalize_owner_bot_id(owner_bot_id, platform=raw_platform)
+            if owner_bot_id is not None and _clean_token(owner_bot_id, 160)
+            else ""
         )
-        owner_bot_id = "" if bot_conflict else (bot_from_ctx or bot_from_owner)
+        bot_conflict = bool(
+            not override_bot
+            and bot_from_ctx
+            and bot_from_owner
+            and bot_from_ctx != bot_from_owner
+        )
+        resolved_bot = "" if bot_conflict else (override_bot or bot_from_ctx or bot_from_owner)
         explicit_conflict = bool(_read_field(ctx, "has_attribution_conflict", False))
         has_conflict = bool(explicit_conflict or bot_conflict)
         scope = normalize_scope(_read_field(ctx, "scope", ""))
         group_id = _clean_token(_read_field(ctx, "group_id", ""), 160) if scope == "group" else ""
         if has_conflict:
             ceiling = ""
-        elif visibility_ceiling is not None:
-            ceiling = normalize_visibility(visibility_ceiling)
+        elif eff_ceiling is not None:
+            ceiling = normalize_visibility(eff_ceiling)
         else:
             explicit_ceiling = _clean_token(_read_field(ctx, "visibility_ceiling", ""), 32)
             if explicit_ceiling:
@@ -332,7 +532,7 @@ class ScopeEnvelope:
             else:
                 ceiling = "internal"
         return cls(
-            owner_bot_id=owner_bot_id,
+            owner_bot_id=resolved_bot,
             persona_id=_read_field(ctx, "persona_id", ""),
             scope=scope,
             platform_family=raw_platform,
@@ -341,6 +541,8 @@ class ScopeEnvelope:
             strict_session_only=bool(_read_field(ctx, "strict_session_only", False)),
             visibility_ceiling=ceiling,
             has_attribution_conflict=has_conflict,
+            platform=raw_platform,
+            user_id=_clean_token(_read_field(ctx, "user_id", ""), 120),
         )
 
     @classmethod
@@ -353,8 +555,8 @@ class ScopeEnvelope:
     ) -> ScopeEnvelope:
         """Build a normalized ScopeEnvelope from a ``MemoryRecord``, dict, or DB row.
 
-        Conflicting bot or persona attributions fail closed rather than picking
-        an arbitrary side.
+        Conflicting bot, persona, or scope attributions fail closed rather than
+        picking an arbitrary side.
         """
         if record is None:
             return cls(visibility_ceiling="internal")
@@ -379,6 +581,8 @@ class ScopeEnvelope:
                     else visibility_ceiling
                 ),
                 has_attribution_conflict=record.has_attribution_conflict,
+                platform=record.platform,
+                user_id=record.user_id,
             )
         metadata = _extract_metadata(record)
         raw_platform = _extract_raw_platform(record, metadata)
@@ -413,6 +617,13 @@ class ScopeEnvelope:
             _clean_token(_read_field(record, "session_id", ""), 200)
             or _clean_token(metadata.get("session_id"), 200)
         )
+        subject = _read_field(record, "subject", None)
+        if subject is not None and _clean_token(getattr(subject, "kind", ""), 32).casefold() == "user":
+            user_id = _clean_token(getattr(subject, "id", ""), 120)
+        elif _clean_token(_read_field(record, "subject_kind", ""), 32).casefold() == "user":
+            user_id = _clean_token(_read_field(record, "subject_id", ""), 120)
+        else:
+            user_id = _clean_token(_read_field(record, "user_id", ""), 120)
         if strict_session_only is not None:
             strict_flag = bool(strict_session_only)
         else:
@@ -444,7 +655,14 @@ class ScopeEnvelope:
             strict_session_only=strict_flag,
             visibility_ceiling=ceiling,
             has_attribution_conflict=has_conflict,
+            platform=raw_platform,
+            user_id=user_id,
         )
+
+    @classmethod
+    def from_row(cls, row: Any) -> ScopeEnvelope:
+        """Build a ScopeEnvelope from a sqlite3.Row or mapping via ``from_record``."""
+        return cls.from_record(row)
 
     def check_bot_and_persona(
         self,
@@ -527,6 +745,259 @@ class ScopeEnvelope:
             is_private_relation=is_private_relation,
             require_persona=require_persona,
         ).allowed
+
+    def dedup_domain_key(
+        self,
+    ) -> tuple[str, str, str, str, str, str, bool, str]:
+        """Hard isolation key for dedup/merge."""
+        return (
+            self.scope,
+            self.visibility_ceiling,
+            self.group_id,
+            self.platform_family,
+            self.owner_bot_id,
+            self.persona_id,
+            self.strict_session_only,
+            self.session_id if self.strict_session_only else "",
+        )
+
+    def can_dedup_merge_with(self, other: ScopeEnvelope | None) -> bool:
+        """Fail-closed dedup compatibility delegated to ``can_dedup_merge``."""
+        if self.has_attribution_conflict:
+            return False
+        return can_dedup_merge(other, self).allowed
+
+    def persona_matches(
+        self,
+        row_persona_id: Any,
+        *,
+        exact: bool = False,
+        allow_legacy_empty: bool = False,
+    ) -> bool:
+        """Check whether ``row_persona_id`` aligns with ``self.persona_id``."""
+        if self.has_attribution_conflict:
+            return False
+        target = normalize_persona_id(row_persona_id)
+        current = self.persona_id
+        if exact:
+            return target == current
+        if target:
+            if not current:
+                return False
+            return target == current
+        if not current:
+            return True
+        return bool(allow_legacy_empty)
+
+    def bot_owner_allows(
+        self,
+        specific_bot_ids: Iterable[str] | str,
+        *,
+        row_platform: Any = "",
+        allow_unattributed: bool = False,
+    ) -> tuple[bool, str]:
+        """Verify bot ownership against ``self.owner_bot_id`` (fail-closed default)."""
+        if self.has_attribution_conflict:
+            return False, "attribution_conflict"
+        if isinstance(specific_bot_ids, str):
+            normalized = normalize_owner_bot_id(specific_bot_ids, platform=row_platform)
+            bot_ids = {normalized} if normalized else set()
+        else:
+            bot_ids = {
+                normalized
+                for item in specific_bot_ids
+                if (normalized := normalize_owner_bot_id(item, platform=row_platform))
+            }
+        if len(bot_ids) > 1:
+            return False, "attribution_conflict"
+        if not bot_ids:
+            if allow_unattributed:
+                return True, "no_specific_bot_owner"
+            return False, "ambiguous_bot_owner"
+        if not self.owner_bot_id:
+            return False, "owner_bot_context_missing"
+        if self.owner_bot_id in bot_ids:
+            return True, "same_bot_owner"
+        return False, "other_bot_owner"
+
+    def relation_bucket_tuple(self) -> tuple[str, str, str, str]:
+        """Unique bucket ``(bot_id, persona_id, scope, group_id)`` for relationship fields."""
+        return (
+            self.owner_bot_id,
+            self.persona_id,
+            self.scope,
+            self.group_id if self.is_group else "",
+        )
+
+    def relation_bucket_key(self) -> str:
+        return "|".join(self.relation_bucket_tuple())
+
+    def allows_group_card_memory_row(self, row: Mapping[str, Any]) -> bool:
+        """Defense-in-depth whitelist for memories rendered inside a group person card."""
+        if self.has_attribution_conflict:
+            return False
+        if not isinstance(row, Mapping):
+            return False
+        row_env = ScopeEnvelope.from_row(row)
+        if row_env.has_attribution_conflict:
+            return False
+        if not self.is_group:
+            return True
+        row_scope = normalize_scope(row.get("scope"))
+        row_vis = normalize_visibility(row.get("visibility"))
+        row_sensitivity = _clean_token(row.get("sensitivity"), 32).casefold()
+        if row_sensitivity == "restricted":
+            return False
+        if row_vis:
+            if row_vis not in GROUP_PUBLIC_VISIBILITIES:
+                return False
+        elif row_scope == "private":
+            return False
+        if row_scope == "private" and row_vis != "shareable":
+            return False
+        return True
+
+    def allows_knowledge_node(
+        self,
+        node: ScopeEnvelope,
+        *,
+        allow_group_public_in_private: bool = False,
+        allow_shared_seed: bool = False,
+    ) -> bool:
+        """Fail-closed graph node visibility unified onto ``can_traverse_graph_edge()``."""
+        if not isinstance(node, ScopeEnvelope):
+            return False
+        if self.has_attribution_conflict or node.has_attribution_conflict:
+            return False
+        if node.visibility_ceiling == "internal":
+            return False
+
+        is_pure_unscoped = (
+            not node.scope
+            and not node.visibility_ceiling
+            and not node.owner_bot_id
+            and not node.persona_id
+            and not node.group_id
+            and not node.session_id
+        )
+        if allow_shared_seed and is_pure_unscoped:
+            if self.strict_session_only and not self.session_id:
+                return False
+            return True
+
+        if (
+            not self.scope
+            and not self.owner_bot_id
+            and not self.persona_id
+            and not self.group_id
+            and not self.session_id
+            and not self.strict_session_only
+        ):
+            if (
+                node.scope == "private"
+                or node.visibility_ceiling in PRIVATE_ONLY_VISIBILITIES
+                or node.owner_bot_id
+                or node.persona_id
+            ):
+                return False
+            return True
+
+        return can_traverse_graph_edge(
+            node,
+            self,
+            edge_sensitivity="internal",
+            source_validity="active",
+            allow_group_public_in_private=allow_group_public_in_private,
+            require_platform=bool(self.platform_family and node.platform_family),
+        ).allowed
+
+    def allows_knowledge_edge(
+        self,
+        edge: ScopeEnvelope,
+        neighbor: ScopeEnvelope,
+        *,
+        source_memory_id: str = "",
+        source_memory_env: ScopeEnvelope | None = None,
+        source_memory_present: bool = False,
+        source_memory_active: bool = True,
+        source_memory_sensitivity: str = "",
+        allow_group_public_in_private: bool = False,
+    ) -> bool:
+        """Hard 1-hop visibility check over edge + neighbor + source memory,
+        unified onto ``can_traverse_graph_edge()`` semantics."""
+        if not isinstance(edge, ScopeEnvelope) or not isinstance(
+            neighbor, ScopeEnvelope
+        ):
+            return False
+        if (
+            self.has_attribution_conflict
+            or edge.has_attribution_conflict
+            or neighbor.has_attribution_conflict
+            or (
+                source_memory_env is not None
+                and source_memory_env.has_attribution_conflict
+            )
+        ):
+            return False
+
+        has_source_memory = bool(_clean_token(source_memory_id, 120))
+        effective_sens = (
+            _clean_token(source_memory_sensitivity, 32).casefold() or "internal"
+        )
+        if has_source_memory:
+            if not source_memory_present or not source_memory_active:
+                return False
+            if normalize_sensitivity(effective_sens) == "restricted":
+                return False
+            if source_memory_env is not None:
+                if not can_traverse_graph_edge(
+                    source_memory_env,
+                    self,
+                    edge_sensitivity=effective_sens,
+                    source_validity="active",
+                    allow_group_public_in_private=allow_group_public_in_private,
+                    require_platform=bool(
+                        self.platform_family and source_memory_env.platform_family
+                    ),
+                ).allowed:
+                    return False
+
+        if (
+            not self.scope
+            and not self.owner_bot_id
+            and not self.persona_id
+            and not self.group_id
+            and not self.session_id
+            and not self.strict_session_only
+        ):
+            if (
+                edge.scope == "private"
+                or edge.visibility_ceiling in PRIVATE_ONLY_VISIBILITIES
+                or edge.owner_bot_id
+                or edge.persona_id
+            ):
+                return False
+            return self.allows_knowledge_node(
+                neighbor,
+                allow_group_public_in_private=allow_group_public_in_private,
+                allow_shared_seed=False,
+            )
+
+        if not can_traverse_graph_edge(
+            edge,
+            self,
+            edge_sensitivity=effective_sens if has_source_memory else "internal",
+            source_validity="active",
+            allow_group_public_in_private=allow_group_public_in_private,
+            require_platform=bool(self.platform_family and edge.platform_family),
+        ).allowed:
+            return False
+
+        return self.allows_knowledge_node(
+            neighbor,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=False,
+        )
 
     def cache_key_tuple(self) -> tuple[str, str, str, str, str, str, bool, str]:
         """Deterministic hashable cache key covering every isolation dimension."""
@@ -825,6 +1296,7 @@ def can_traverse_graph_edge(
     source_validity: str = "active",
     allow_group_public_in_private: bool = False,
     require_persona: bool = False,
+    require_platform: bool = True,
 ) -> ScopeDecision:
     """Hard scope/bot/persona/visibility gate for 1-hop knowledge-graph expansion.
 
@@ -869,9 +1341,16 @@ def can_traverse_graph_edge(
     if not bp.allowed:
         return bp
 
-    if not edge_env.platform_family or not query_env.platform_family:
-        return ScopeDecision(False, "platform_family_missing")
-    if edge_env.platform_family != query_env.platform_family:
+    if require_platform:
+        if not edge_env.platform_family or not query_env.platform_family:
+            return ScopeDecision(False, "platform_family_missing")
+        if edge_env.platform_family != query_env.platform_family:
+            return ScopeDecision(False, "other_platform")
+    elif (
+        edge_env.platform_family
+        and query_env.platform_family
+        and edge_env.platform_family != query_env.platform_family
+    ):
         return ScopeDecision(False, "other_platform")
 
     strict_err = _check_strict_session(edge_env, query_env)
@@ -931,7 +1410,14 @@ def can_traverse_graph_edge(
 
 
 __all__ = [
+    "ACTIVE_VALIDITY_STATUS",
     "ACTIVE_VALIDITY_STATUSES",
+    "GROUP_CARD_ALLOWED_PROFILE_KEYS",
+    "GROUP_PUBLIC_VISIBILITIES",
+    "NON_RETRIEVABLE_VALIDITY_STATUSES",
+    "PRIVATE_ONLY_PROFILE_KEYS",
+    "PRIVATE_ONLY_VISIBILITIES",
+    "QQ_PLATFORM_ALIASES",
     "SENSITIVITY_RANK",
     "VALID_SCOPES",
     "VISIBILITY_LEVELS",
@@ -941,7 +1427,11 @@ __all__ = [
     "can_project_to_scope",
     "can_traverse_graph_edge",
     "extract_explicit_owner_bot_id",
+    "extract_record_bot_ids",
+    "extract_record_persona_id",
     "extract_specific_bot_ids",
+    "is_active_validity",
+    "max_sensitivity",
     "monotonic_sensitivity",
     "normalize_owner_bot_id",
     "normalize_persona_id",
