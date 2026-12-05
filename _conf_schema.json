@@ -115,6 +115,16 @@
         "hint": "留空表示只用内置来源：游戏内消息按 mc- 前缀判为 minecraft，QQ 平台族判为 qq。需要接入第三方来源时填 JSON 数组，例如 [{\"name\":\"discord\",\"message_id_prefixes\":[\"dc-\"],\"platforms\":[\"discord\"]}]。name 只能用 2-32 位小写字母、数字、下划线或连字符（首字符为字母），unknown 与 mixed 是状态保留值、不能注册；message_id_prefixes 按最长前缀优先匹配；platforms 在内置 QQ 平台族之上覆盖。写错（非法 JSON、名字不合法）只会忽略该条目并回落到内置来源，不影响捕获；本项只影响之后新写入的来源标记。",
         "type": "string",
         "default": ""
+      },
+      "write_gate_engine": {
+        "description": "写入与伤痕智能门控引擎",
+        "hint": "控制写入显著性、记忆反应分类与伤痕场景敏感度门控。auto_jev 在 AstrBot 配置了 Laya / Gemini Decision 快速决策模型时自动启用，未配置或仅配置付费决策模型时零延迟静默回退本地规则。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "rules_only"
+        ],
+        "default": "auto_jev"
       }
     }
   },
@@ -518,6 +528,18 @@
           "max": 20,
           "step": 1
         }
+      },
+      "structured_output_mode": {
+        "description": "结构化输出模式",
+        "hint": "控制记忆总结、睡眠衰减、审计与历史导入调用模型时的 JSON 结构化输出协议。auto 会按服务商自动探测 L1 严格 Schema → L2 JSON 对象 / Gemini JSON / Anthropic 工具 → L3 提示词解析，并用 30 分钟负能力缓存避免重复报错。",
+        "type": "string",
+        "options": [
+          "auto",
+          "json_schema",
+          "json_object",
+          "off"
+        ],
+        "default": "auto"
       },
       "evidence_events": {
         "description": "证据事件条数",
@@ -3094,6 +3116,19 @@
           "min": 0,
           "max": 5000,
           "step": 10
+        }
+      },
+      "memory_decay_timeout_seconds": {
+        "description": "衰减摘要超时秒数",
+        "hint": "睡眠衰减调用模型归并旧记忆碎片时的最长等待时间（秒），防止异常服务商无限挂起维护任务；0 表示不限制。",
+        "type": "int",
+        "default": 120,
+        "min": 0,
+        "max": 600,
+        "slider": {
+          "min": 0,
+          "max": 600,
+          "step": 5
         }
       },
       "memory_decay_scan_limit": {

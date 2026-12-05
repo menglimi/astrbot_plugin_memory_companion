@@ -5572,6 +5572,105 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   padding-left: 20px;
 }
 
+.mc-structured-status-card {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mc-structured-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mc-structured-status-head strong {
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--text);
+}
+.mc-structured-status-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.mc-structured-tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mc-structured-tier-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.mc-structured-tier-id {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mc-structured-tier-id strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-structured-tier-meta {
+  font-size: 11px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+}
+.mc-structured-tier-empty {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+}
+.mc-tier-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 580;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+.mc-tier-badge.is-l1 {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-2);
+}
+[data-theme="light"]:not([data-palette]) .mc-tier-badge.is-l1 {
+  color: var(--accent);
+}
+.mc-tier-badge.is-l2 {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.mc-tier-badge.is-l3 {
+  background: var(--surface-3);
+  border-color: var(--border);
+  color: var(--text-2);
+}
+.mc-tier-badge.is-pending {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text-3);
+}
+
 /* ---------- 3. 搜索命中定位 2.2s 呼吸脉冲高亮 ---------- */
 .config-field {
   border-radius: var(--r-sm);

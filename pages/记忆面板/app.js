@@ -9959,7 +9959,13 @@ function moduleSubtitle(id, moduleSchema) {
 // 免得一个模块几十个输入框糊一屏、找不到该改哪一项。完整配置仍在 AstrBot 配置页。
 const CONFIG_COMMON_KEYS = {
   appearance: ["theme", "ui_style"],
-  memory_capture: ["enabled", "capture_user_messages", "capture_bot_responses", "extract_stable_facts"],
+  memory_capture: [
+    "enabled",
+    "capture_user_messages",
+    "capture_bot_responses",
+    "extract_stable_facts",
+    "write_gate_engine",
+  ],
   scope_control: [
     "private_capture_enabled",
     "group_capture_enabled",
@@ -9972,6 +9978,7 @@ const CONFIG_COMMON_KEYS = {
   memory_assertions: ["enabled", "max_per_batch"],
   memory_summary: [
     "enabled",
+    "structured_output_mode",
     "provider_id",
     "private_provider_id",
     "group_provider_id",
@@ -10020,7 +10027,12 @@ const CONFIG_COMMON_KEYS = {
     "backup_dir",
   ],
   maintenance_audit: ["enabled", "max_candidates"],
-  maintenance_decay: ["memory_decay_after_days", "memory_decay_idle_days", "memory_decay_gradual_enabled"],
+  maintenance_decay: [
+    "memory_decay_after_days",
+    "memory_decay_idle_days",
+    "memory_decay_gradual_enabled",
+    "memory_decay_timeout_seconds",
+  ],
   startup: ["background_grace_seconds"],
   performance: [
     "profile",
@@ -10051,6 +10063,16 @@ const CONFIG_OPTION_LABELS = {
     hybrid: "混合模式（推荐）",
     summary_first: "阶段总结优先",
     explicit_only: "仅显式记住",
+  },
+  "memory_capture.write_gate_engine": {
+    auto_jev: "自动优先 Laya / Decision 快速决策（推荐）",
+    rules_only: "仅本地确定性规则（零外部调用）",
+  },
+  "memory_summary.structured_output_mode": {
+    auto: "智能自动（推荐 · 严格 Schema → JSON 对象 → 提示词解析）",
+    json_schema: "严格 JSON Schema（L1 优先）",
+    json_object: "JSON 对象模式（L2 兼容）",
+    off: "关闭原生约束（仅提示词 + 解析器）",
   },
   "context_orchestration.query_mode": {
     current_message: "按当前消息检索",
@@ -10127,10 +10149,84 @@ const VECTOR_PRECISION_CHOICES = {
   },
 };
 
+const STRUCTURED_OUTPUT_MODE_CHOICES = {
+  auto: {
+    title: "智能自动",
+    tag: "推荐",
+    code: "auto",
+    desc: "按服务商自动探测 L1 严格 Schema → L2 JSON 对象 / 工具 → L3 提示词解析，并缓存不兼容能力",
+  },
+  json_schema: {
+    title: "严格 Schema",
+    tag: "L1 优先",
+    code: "json_schema",
+    desc: "优先启用 OpenAI strict / Gemini response_schema 字段约束，遇不兼容自动降级",
+  },
+  json_object: {
+    title: "JSON 对象",
+    tag: "L2 兼容",
+    code: "json_object",
+    desc: "直接走广泛兼容的 json_object / Gemini JSON / Anthropic 工具模式，自动保底 json 锚点",
+  },
+  off: {
+    title: "关闭约束",
+    tag: "纯提示词",
+    code: "off",
+    desc: "不发送原生结构化参数，仅依赖提示词协议与统一 raw_decode 解析器",
+  },
+};
+
 const CONFIG_CHOICE_CARDS = {
   "retrieval_advanced.vector_precision": VECTOR_PRECISION_CHOICES,
   "performance.profile": PERFORMANCE_PROFILE_CHOICES,
+  "memory_summary.structured_output_mode": STRUCTURED_OUTPUT_MODE_CHOICES,
 };
+
+function renderStructuredOutputStatusStrip(status) {
+  const safe = status && typeof status === "object" ? status : {};
+  const providers = Array.isArray(safe.providers) ? safe.providers : [];
+  const tierClass = (tier) => {
+    const t = String(tier || "");
+    if (t === "L1_json_schema") return "is-l1";
+    if (t === "L2_json_object" || t === "L2_gemini_json" || t === "L2_anthropic_tool") return "is-l2";
+    if (t === "L3_prompt_only") return "is-l3";
+    return "is-pending";
+  };
+  const rowsHtml = providers.length
+    ? providers
+        .map((item) => {
+          const pid = compact(item && item.provider_id) || "未命名服务商";
+          const model = compact(item && item.model);
+          const dialect = compact(item && item.dialect);
+          const tier = compact(item && item.resolved_tier) || "pending";
+          const label = compact(item && item.tier_label) || "待探测";
+          const downgraded = Boolean(item && item.downgraded);
+          const metaParts = [model, dialect].filter(Boolean).join(" · ");
+          return (
+            '<div class="mc-structured-tier-row" data-structured-provider="' + esc(pid) + '">' +
+              '<div class="mc-structured-tier-id">' +
+                '<strong>' + esc(pid) + "</strong>" +
+                (metaParts ? '<span class="mc-structured-tier-meta">' + esc(metaParts) + "</span>" : "") +
+              "</div>" +
+              '<span class="mc-tier-badge ' + tierClass(tier) + '" data-resolved-tier="' + esc(tier) + '">' +
+                esc(label) + (downgraded ? " · 已自动降级" : "") +
+              "</span>" +
+            "</div>"
+          );
+        })
+        .join("")
+    : '<div class="mc-structured-tier-empty">尚未产生总结/审计调用记录，首次调用后将自动显示各服务商实时生效层级。</div>';
+
+  return (
+    '<div class="mc-structured-status-card" data-structured-status-panel>' +
+      '<div class="mc-structured-status-head">' +
+        '<strong>各服务商结构化输出实时层级</strong>' +
+        '<span class="mc-structured-status-sub">30 分钟负能力缓存 · 自动避开重复 400</span>' +
+      "</div>" +
+      '<div class="mc-structured-tier-list">' + rowsHtml + "</div>" +
+    "</div>"
+  );
+}
 
 function fieldOptions(item) {
   if (item && Array.isArray(item.options) && item.options.length) return item.options;
@@ -10314,6 +10410,9 @@ defineView("config", {
           '<button class="btn is-sm" type="button" data-open-brand-icon>自定义图标</button>' +
         "</div>"
       : "";
+    const structuredStatusEntry = moduleId === "memory_summary"
+      ? renderStructuredOutputStatusStrip(data.structured_output_status)
+      : "";
 
     return (
       '<div class="config-layout">' +
@@ -10323,6 +10422,7 @@ defineView("config", {
           moduleLabel(moduleId, moduleSchema),
           moduleSubtitle(moduleId, moduleSchema),
           brandIconEntry +
+          structuredStatusEntry +
           '<form id="configForm" class="config-form">' +
   (fields || (advancedFields ? "" : emptyState("该模块没有可配置项", ""))) +
   (advancedFields
@@ -10420,6 +10520,9 @@ defineView("config", {
               saved && saved.values && typeof saved.values === "object"
                 ? saved.values
                 : Object.assign({}, state.configSchema.values[moduleId] || {}, values);
+            if (saved && saved.structured_output_status) {
+              state.configSchema.structured_output_status = saved.structured_output_status;
+            }
           }
           toast("已保存 " + moduleLabel(moduleId, schema[moduleId]), "ok");
           invalidatePool();
