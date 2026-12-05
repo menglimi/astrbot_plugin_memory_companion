@@ -196,6 +196,14 @@ def get_summarizer_schema(
         }
     )
 
+    weight_adjustment_obj = _strict_object(
+        {
+            "action": _str_field(enum=["boost", "demote", "forget", "none"]),
+            "target": _str_field(),
+            "reason": _str_field(),
+        }
+    )
+
     properties: dict[str, Any] = {
         "assertions": _arr_field(assertion_item),
         "outcome": _str_field(enum=["memory", "no_memory"]),
@@ -260,6 +268,7 @@ def get_summarizer_schema(
     properties["sensitivity"] = _str_field(enum=["internal", "private", "restricted"])
     properties["open_loops"] = _arr_field(open_loop_item)
     properties["resolved_open_loop_ids"] = _arr_field(resolved_open_loop_item)
+    properties["weight_adjustment"] = weight_adjustment_obj
     properties["importance"] = _num_field()
 
     return _strict_object(properties)

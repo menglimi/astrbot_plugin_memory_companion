@@ -118,32 +118,51 @@ class ScarGateDecision:
 @dataclass(frozen=True, slots=True)
 class _CompatDecisionScoreQuestion:
     instructions: str
-    min_value: float = 0.0
-    max_value: float = 1.0
-    criteria: Mapping[str, str] | None = None
+    criteria: tuple[str, ...] = ("low", "high")
 
 
 @dataclass(frozen=True, slots=True)
 class _CompatDecisionChoiceQuestion:
     instructions: str
-    choices: tuple[str, ...]
-    criteria: Mapping[str, str] | None = None
+    criteria: Mapping[str, str]
+    choices: tuple[str, ...] = ()
+
+
+def _normalize_score_criteria(
+    criteria: Sequence[str] | Mapping[str, str] | None,
+) -> list[str]:
+    """Normalize score criteria into 2-10 ordered non-empty level descriptions (lowest -> highest)."""
+    levels: list[str] = []
+    if isinstance(criteria, Mapping):
+        if "low" in criteria and "high" in criteria:
+            ordered_vals = [criteria["low"], criteria["high"]]
+        else:
+            ordered_vals = list(criteria.values())
+        levels = [str(v).strip() for v in ordered_vals if str(v).strip()]
+    elif isinstance(criteria, Sequence) and not isinstance(criteria, (str, bytes)):
+        levels = [str(item).strip() for item in criteria if str(item).strip()]
+    if len(levels) > 10:
+        levels = levels[:10]
+    if len(levels) < 2:
+        levels = ["low", "high"]
+    return levels
 
 
 def _build_score_question(
     instructions: str,
     *,
-    criteria: Mapping[str, str] | None = None,
+    criteria: Sequence[str] | Mapping[str, str] | None = None,
 ) -> Any:
+    criteria_list = _normalize_score_criteria(criteria)
     try:
         from astrbot.core.provider.entities import DecisionScoreQuestion
 
-        try:
-            return DecisionScoreQuestion(instructions=instructions, criteria=criteria)
-        except TypeError:
-            return DecisionScoreQuestion(instructions=instructions)
+        return DecisionScoreQuestion(instructions=instructions, criteria=criteria_list)
     except Exception:
-        return _CompatDecisionScoreQuestion(instructions=instructions, criteria=criteria)
+        return _CompatDecisionScoreQuestion(
+            instructions=instructions,
+            criteria=tuple(criteria_list),
+        )
 
 
 def _build_choice_question(
@@ -152,23 +171,30 @@ def _build_choice_question(
     *,
     criteria: Mapping[str, str] | None = None,
 ) -> Any:
-    choice_list = list(choices)
+    choice_list = [str(c).strip() for c in choices if str(c).strip()]
+    if criteria:
+        criteria_map: dict[str, str] = {}
+        for c in choice_list:
+            desc = str(criteria.get(c) or "").strip()
+            criteria_map[c] = desc or c
+        for k, v in criteria.items():
+            key = str(k).strip()
+            if key and key not in criteria_map:
+                criteria_map[key] = str(v).strip() or key
+    else:
+        criteria_map = {c: c for c in choice_list}
     try:
         from astrbot.core.provider.entities import DecisionChoiceQuestion
 
-        try:
-            return DecisionChoiceQuestion(
-                instructions=instructions,
-                choices=choice_list,
-                criteria=criteria,
-            )
-        except TypeError:
-            return DecisionChoiceQuestion(instructions=instructions, choices=choice_list)
+        return DecisionChoiceQuestion(
+            instructions=instructions,
+            criteria=criteria_map,
+        )
     except Exception:
         return _CompatDecisionChoiceQuestion(
             instructions=instructions,
+            criteria=criteria_map,
             choices=tuple(choice_list),
-            criteria=criteria,
         )
 
 
@@ -249,6 +275,8 @@ def _is_fast_decision_provider(obj: Any) -> bool:
 
 
 def _coerce_float32_unit(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         num = float(value)
     except (TypeError, ValueError):
@@ -261,6 +289,34 @@ def _coerce_float32_unit(value: Any) -> float | None:
         # Handle 0..100 score scales smoothly.
         return max(0.0, min(1.0, num / 100.0))
     return None
+
+
+def _normalize_score_value(
+    value: Any,
+    *,
+    legend: Mapping[Any, Any] | None = None,
+    num_levels: int | None = None,
+) -> float | None:
+    """Normalize a 0-indexed score into ``[0.0, 1.0]`` using legend/level bounds."""
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if isinstance(legend, Mapping) and len(legend) >= 2:
+        max_level = float(len(legend) - 1)
+        if -_FLOAT32_TOL <= num <= max_level + _FLOAT32_TOL:
+            return max(0.0, min(1.0, num / max_level))
+        return None
+    if isinstance(num_levels, int) and num_levels > 2:
+        max_level = float(num_levels - 1)
+        if -_FLOAT32_TOL <= num <= max_level + _FLOAT32_TOL:
+            return max(0.0, min(1.0, num / max_level))
+        return None
+    return _coerce_float32_unit(num)
 
 
 def _unwrap_head_answer(raw: Any, head: str) -> Any:
@@ -278,22 +334,43 @@ def _unwrap_head_answer(raw: Any, head: str) -> Any:
     return raw
 
 
-def _extract_score_value(raw: Any, head: str) -> float | None:
+def _extract_score_value(
+    raw: Any,
+    head: str,
+    *,
+    num_levels: int | None = None,
+) -> float | None:
     ans = _unwrap_head_answer(raw, head)
     if ans is None:
         return None
+    legend: Mapping[Any, Any] | None = None
     if isinstance(ans, Mapping):
-        for key in ("score", "value", "probability", "prob", "noul"):
+        cand_legend = ans.get("legend")
+        if isinstance(cand_legend, Mapping):
+            legend = cand_legend
+        for key in ("score", "value"):
+            if key in ans:
+                return _normalize_score_value(ans[key], legend=legend, num_levels=num_levels)
+        for key in ("probability", "prob", "noul"):
             if key in ans:
                 return _coerce_float32_unit(ans[key])
         return None
-    for attr in ("score", "value", "probability", "prob"):
+    cand_legend = getattr(ans, "legend", None)
+    if isinstance(cand_legend, Mapping):
+        legend = cand_legend
+    for attr in ("score", "value"):
+        val = getattr(ans, attr, None)
+        if val is not None:
+            parsed = _normalize_score_value(val, legend=legend, num_levels=num_levels)
+            if parsed is not None:
+                return parsed
+    for attr in ("probability", "prob"):
         val = getattr(ans, attr, None)
         if val is not None:
             parsed = _coerce_float32_unit(val)
             if parsed is not None:
                 return parsed
-    return _coerce_float32_unit(ans)
+    return _normalize_score_value(ans, legend=legend, num_levels=num_levels)
 
 
 def _extract_choice_value(
@@ -497,12 +574,13 @@ class MemoryWriteGates:
             )
         target, provider_id = resolved
         started = time.monotonic()
+        score_criteria = [
+            "低显著性：无意义寒暄、纯粹玩梗反讽、临时一次性随口吐槽、缺少真实信息量的噪音",
+            "高显著性：明确的个人偏好、身份/生活事实、重要约定、健康/边界、显著情感或关系里程碑",
+        ]
         question = _build_score_question(
             "评估这条待写入记忆的长期留存显著性（0=纯水话/玩笑/临时噪音，1=重要事实/稳定偏好/明确承诺/关键关系事件）。",
-            criteria={
-                "high": "明确的个人偏好、身份/生活事实、重要约定、健康/边界、显著情感或关系里程碑",
-                "low": "无意义寒暄、纯粹玩梗反讽、临时一次性随口吐槽、缺少真实信息量的噪音",
-            },
+            criteria=score_criteria,
         )
         state = {
             "sink": clean_text(sink, 60),
@@ -516,7 +594,11 @@ class MemoryWriteGates:
                 target.ask({"write_salience": question}, state),
                 timeout=max(0.05, float(timeout_seconds)),
             )
-            score = _extract_score_value(raw, "write_salience")
+            score = _extract_score_value(
+                raw,
+                "write_salience",
+                num_levels=len(score_criteria),
+            )
         except Exception as exc:
             logger.debug("[MemoryCompanion] 写入显著性快速决策回退本地逻辑: %s", exc)
             return WriteSalienceDecision(

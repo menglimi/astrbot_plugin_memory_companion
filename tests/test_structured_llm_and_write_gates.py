@@ -146,6 +146,16 @@ class StructuredSchemasTests(unittest.TestCase):
         self.assertIn("participants", get_summarizer_schema(True, False)["properties"])
         self.assertIn("bot_self_facts", get_summarizer_schema(True, False)["properties"])
         self.assertNotIn("interaction_events", get_summarizer_schema(True, False)["properties"])
+        for is_group in (False, True):
+            for has_fb in (False, True):
+                s = get_summarizer_schema(is_group, has_fb)
+                self.assertIn("weight_adjustment", s["properties"])
+                self.assertIn("weight_adjustment", s["required"])
+                wa = s["properties"]["weight_adjustment"]
+                self.assertEqual(
+                    ["boost", "demote", "forget", "none"],
+                    wa["properties"]["action"]["enum"],
+                )
 
         for name, schema in schemas:
             with self.subTest(schema=name):
@@ -892,6 +902,200 @@ class LayaWriteReactionScarGatesTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual("tone_only", gated["conversation_summary"][0].memory.metadata["mention_policy"])
         self.assertTrue(gated["conversation_summary"][0].memory.metadata["_scene_gated"])
+
+    def test_score_normalization_handles_multilevel_legend_and_float32(self) -> None:
+        from astrbot_plugin_memory_companion.core.write_gates import (
+            _build_choice_question,
+            _build_score_question,
+            _extract_score_value,
+        )
+
+        # 5-level legend (indices 0..4): score=3.5 must normalize to 3.5/4 = 0.875 (NOT 0.035).
+        legend_5 = {
+            "0": "noise",
+            "1": "trivial",
+            "2": "moderate",
+            "3": "important",
+            "4": "critical",
+        }
+        high_ans = SimpleNamespace(
+            score=3.5,
+            legend=legend_5,
+            probabilities={"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.5, "4": 0.5},
+            confidence=0.9,
+        )
+        self.assertAlmostEqual(0.875, _extract_score_value({"write_salience": high_ans}, "write_salience") or 0.0, places=4)
+
+        low_ans = SimpleNamespace(score=0.8, legend=legend_5)
+        self.assertAlmostEqual(0.2, _extract_score_value({"write_salience": low_ans}, "write_salience") or 0.0, places=4)
+
+        # 2-level legend (indices 0..1): native [0, 1] score stays exact.
+        two_ans = SimpleNamespace(score=0.9, legend={"0": "low", "1": "high"})
+        self.assertAlmostEqual(0.9, _extract_score_value({"write_salience": two_ans}, "write_salience") or 0.0, places=4)
+
+        # Float32 boundary tolerance on multi-level legend + bool rejection.
+        edge_ans = SimpleNamespace(score=4.0005, legend=legend_5)
+        self.assertAlmostEqual(1.0, _extract_score_value({"write_salience": edge_ans}, "write_salience") or 0.0, places=4)
+        self.assertIsNone(_extract_score_value({"write_salience": {"score": True}}, "write_salience"))
+
+        # Question builders always produce valid criteria structures.
+        sq = _build_score_question("score", criteria={"high": "高", "low": "低"})
+        self.assertEqual(["低", "高"], list(sq.criteria))
+        cq = _build_choice_question("pick", ("a", "b"), criteria={"a": "A desc", "b": "B desc"})
+        self.assertEqual({"a": "A desc", "b": "B desc"}, dict(cq.criteria))
+
+    async def test_live_astrbot_system_one_decision_provider_score_and_choice_contracts(self) -> None:
+        astrbot_root = ROOT.parent.parent / "AstrBot"
+        if astrbot_root.is_dir() and str(astrbot_root) not in sys.path:
+            sys.path.insert(0, str(astrbot_root))
+        try:
+            import httpx
+            from astrbot.core.provider.entities import (
+                DecisionChoiceQuestion,
+                DecisionScoreQuestion,
+            )
+            from astrbot.core.provider.sources.system_one_decision_source import (
+                SystemOneDecisionProvider,
+            )
+        except ImportError:
+            self.skipTest("AstrBot runtime not available in this Python environment")
+
+        from astrbot_plugin_memory_companion.core.write_gates import (
+            MEMORY_REACTION_CHOICES,
+            SCAR_SCENE_POLICY_CHOICES,
+            _build_choice_question,
+            _build_score_question,
+        )
+
+        # 1) Builders construct genuine AstrBot entity classes (never compat fallbacks).
+        sq = _build_score_question("salience", criteria=["低显著性", "高显著性"])
+        self.assertIsInstance(sq, DecisionScoreQuestion)
+        self.assertIsInstance(sq.criteria, list)
+        self.assertEqual(2, len(sq.criteria))
+
+        cq = _build_choice_question(
+            "reaction",
+            MEMORY_REACTION_CHOICES,
+            criteria={c: f"desc:{c}" for c in MEMORY_REACTION_CHOICES},
+        )
+        self.assertIsInstance(cq, DecisionChoiceQuestion)
+        self.assertEqual(set(MEMORY_REACTION_CHOICES), set(cq.criteria.keys()))
+
+        # 2) Round-trip ALL 3 write gates through real SystemOneDecisionProvider.ask().
+        seen_payloads: list[dict] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(payload)
+            questions = payload["questions"]
+            if "write_salience" in questions:
+                q = questions["write_salience"]
+                legend = {str(idx): text for idx, text in enumerate(q["criteria"])}
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "write_salience": {
+                                "score": 0.85,
+                                "legend": legend,
+                                "probabilities": {"0": 0.15, "1": 0.85},
+                                "confidence": 0.85,
+                            }
+                        }
+                    },
+                )
+            if "memory_reaction" in questions:
+                probs = {k: 0.02 for k in MEMORY_REACTION_CHOICES}
+                probs["touched"] = round(1.0 - 0.02 * (len(MEMORY_REACTION_CHOICES) - 1), 6)
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "memory_reaction": {
+                                "choice": "touched",
+                                "probabilities": probs,
+                                "confidence": probs["touched"],
+                            }
+                        }
+                    },
+                )
+            if "scar_scene_policy" in questions:
+                probs = {k: 0.05 for k in SCAR_SCENE_POLICY_CHOICES}
+                probs["avoid_unless_asked"] = 0.90
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "scar_scene_policy": {
+                                "choice": "avoid_unless_asked",
+                                "probabilities": probs,
+                                "confidence": 0.90,
+                            }
+                        }
+                    },
+                )
+            raise AssertionError(f"unexpected head: {questions}")
+
+        provider = SystemOneDecisionProvider(
+            provider_config={
+                "id": "laya-live-test",
+                "type": "system_one_decision",
+                "api_base": "https://decision.example.test",
+                "model": "jev-latest",
+                "key": "test-key",
+            },
+            provider_settings={},
+            transport=httpx.MockTransport(_handler),
+        )
+        ctx = SimpleNamespace(
+            provider_manager=SimpleNamespace(
+                curr_decision_provider_inst=provider,
+                decision_provider_insts=[provider],
+            )
+        )
+        gates = MemoryWriteGates()
+        try:
+            sal = await gates.judge_write_salience(
+                context=ctx,
+                engine="auto_jev",
+                content="我对花生严重过敏，点餐一定不能放花生。",
+                memory_type="user_preference",
+            )
+            rx = await gates.classify_memory_reaction(
+                context=ctx,
+                engine="auto_jev",
+                text="天哪你居然还记得我爱喝乌龙茶",
+                local_reaction="",
+            )
+            scar = await gates.judge_scar_scene_sensitivity(
+                context=ctx,
+                engine="auto_jev",
+                memory_content="之前发生过争执很难过",
+                user_message="今天天气很好",
+                scar_weight=0.85,
+                current_policy="soft_echo",
+            )
+        finally:
+            await provider.terminate()
+
+        self.assertEqual("jev", sal.source)
+        self.assertTrue(sal.allow)
+        self.assertAlmostEqual(0.85, sal.score or 0.0, places=4)
+
+        self.assertEqual("jev", rx.source)
+        self.assertEqual("touched", rx.reaction)
+
+        self.assertEqual("jev", scar.source)
+        self.assertTrue(scar.tightened)
+        self.assertEqual("avoid_unless_asked", scar.policy)
+
+        self.assertEqual(3, len(seen_payloads))
+        self.assertEqual("score", seen_payloads[0]["questions"]["write_salience"]["type"])
+        self.assertIsInstance(seen_payloads[0]["questions"]["write_salience"]["criteria"], list)
+        self.assertEqual("choice", seen_payloads[1]["questions"]["memory_reaction"]["type"])
+        self.assertIsInstance(seen_payloads[1]["questions"]["memory_reaction"]["criteria"], dict)
+        self.assertEqual("choice", seen_payloads[2]["questions"]["scar_scene_policy"]["type"])
+        self.assertIsInstance(seen_payloads[2]["questions"]["scar_scene_policy"]["criteria"], dict)
 
 
 class ConfigApiUiAndSkillContractTests(unittest.IsolatedAsyncioTestCase):
