@@ -7,6 +7,16 @@ from typing import Any
 
 from .identity import canonical_user_id, identity_merge_enabled, session_target_id
 from .models import MemoryRecord, SessionContext, normalize_explicit_person_binding
+from .scope_envelope import (
+    ScopeDecision as ScopeDecision,
+    ScopeEnvelope as ScopeEnvelope,
+    can_dedup_merge as can_dedup_merge,
+    can_project_to_scope as can_project_to_scope,
+    can_traverse_graph_edge as can_traverse_graph_edge,
+    extract_explicit_owner_bot_id,
+    extract_specific_bot_ids,
+    normalize_platform_family as normalize_platform_family,
+)
 
 
 def _clean_id(value: str | None) -> str:
@@ -16,39 +26,15 @@ def _clean_id(value: str | None) -> str:
 def _specific_bot_ids(memory: MemoryRecord) -> set[str]:
     """Bot instances this row is explicitly attributed to.
 
-    An empty result means the row is *unattributed*: legacy imports often carry
-    no bot column at all, so the row cannot be pinned to another bot either. A
-    ``self`` placeholder, or an owner id that merely repeats the platform name,
-    is not an attribution.
+    Delegates to ``core.scope_envelope.extract_specific_bot_ids`` so bot
+    attribution semantics stay identical across visibility and scope guards.
     """
-    metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
-    owner_bot_id = _clean_id(metadata.get("owner_bot_id"))
-    platform_id = _clean_id(memory.platform)
-    if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold():
-        owner_bot_id = ""
-    bot_entity_ids = {
-        _clean_id(entity.id)
-        for entity in (memory.subject, memory.object)
-        if getattr(entity, "kind", "") == "bot" and _clean_id(getattr(entity, "id", ""))
-    }
-    specific_bot_ids = {bot_id for bot_id in bot_entity_ids if bot_id != "self"}
-    if owner_bot_id and owner_bot_id != "self":
-        specific_bot_ids.add(owner_bot_id)
-    return specific_bot_ids
+    return set(extract_specific_bot_ids(memory))
 
 
 def _platform_family(value: str | None) -> str:
     """Normalize adapter/product names without merging unrelated platforms."""
-    platform = _clean_id(value).casefold()
-    if platform in {"", "unknown", "default"}:
-        return ""
-    # ``onebot_qq`` is the same QQ transport under its OneBot v11 name; a
-    # renamed adapter must not read as a different platform.
-    if platform in {
-        "qq", "qqbot", "aiocqhttp", "onebot", "onebot_qq", "napcat", "go-cqhttp",
-    }:
-        return "qq"
-    return platform
+    return normalize_platform_family(value)
 
 
 def visibility_prefilter_sql(
@@ -145,6 +131,10 @@ class VisibilityPolicy:
                 return False, owner_reason
             return (self.allow_self_timeline_everywhere, "bot_self")
         if memory.visibility == "shareable":
+            owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
+            if not owner_ok:
+                if owner_reason != "owner_bot_context_missing" or extract_explicit_owner_bot_id(memory):
+                    return False, owner_reason
             return True, "shareable"
         if memory.visibility == "private_pair":
             if self.explicit_person_link_matches(memory, ctx):
@@ -345,6 +335,24 @@ class VisibilityPolicy:
             memory_target != current_target
             and canonical_user_id(memory_target) == reader == canonical_user_id(current_target)
         )
+
+    @staticmethod
+    def envelope_for_context(
+        ctx: SessionContext,
+        *,
+        visibility_ceiling: str | None = None,
+    ) -> ScopeEnvelope:
+        """Build a canonical ScopeEnvelope from a ``SessionContext``."""
+        return ScopeEnvelope.from_context(ctx, visibility_ceiling=visibility_ceiling)
+
+    @staticmethod
+    def envelope_for_record(
+        memory: MemoryRecord,
+        *,
+        visibility_ceiling: str | None = None,
+    ) -> ScopeEnvelope:
+        """Build a canonical ScopeEnvelope from a ``MemoryRecord``."""
+        return ScopeEnvelope.from_record(memory, visibility_ceiling=visibility_ceiling)
 
     def _bot_owner_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
         """Keep bot-perspective group memories tied to the bot that produced them."""
