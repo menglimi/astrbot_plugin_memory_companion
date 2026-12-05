@@ -12136,16 +12136,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not isinstance(entry, dict):
             self._apply_core_memory_prefix_text(req, "")
             return False
-        cached_revision = str(entry.get("revision") or "")
-        rev_getter = getattr(getattr(self, "store", None), "_memory_revision_sync", None)
-        if callable(rev_getter):
-            try:
-                current_revision = str(rev_getter())
-            except Exception:
-                cache.pop(cache_key, None)
-                self._apply_core_memory_prefix_text(req, "")
-                return False
-            if not cached_revision or current_revision != cached_revision:
+        store = getattr(self, "store", None)
+        current_counter = getattr(store, "_mem_rev_counter", None)
+        if isinstance(current_counter, int):
+            if entry.get("mem_rev_counter") != current_counter:
                 cache.pop(cache_key, None)
                 self._apply_core_memory_prefix_text(req, "")
                 return False
@@ -12182,6 +12176,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not prefix_text or not core_refs:
             cache.pop(cache_key, None)
             return [], [], False, 0
+        store = getattr(self, "store", None)
+        counter_before = getattr(store, "_mem_rev_counter", None)
         current, revision = await self._validate_reply_memory_refs(
             ctx,
             core_refs,
@@ -12197,14 +12193,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return [], [], False, 0
         self._apply_core_memory_prefix_text(req, prefix_text)
-        if len(cache) >= 256 and cache_key not in cache:
-            cache.pop(next(iter(cache)), None)
-        cache[cache_key] = {
-            "text": prefix_text,
-            "ids": list(core_ids),
-            "refs": list(core_refs),
-            "revision": revision,
-        }
+        counter_after = getattr(store, "_mem_rev_counter", None)
+        if not isinstance(counter_before, int) or counter_after == counter_before:
+            if len(cache) >= 256 and cache_key not in cache:
+                cache.pop(next(iter(cache)), None)
+            cache[cache_key] = {
+                "text": prefix_text,
+                "ids": list(core_ids),
+                "refs": list(core_refs),
+                "revision": revision,
+                "mem_rev_counter": counter_before,
+            }
+        else:
+            cache.pop(cache_key, None)
         return core_ids, core_refs, True, len(prefix_text)
 
     @staticmethod

@@ -131,6 +131,72 @@ class V2615HardeningFixesTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 service.close()
 
+    async def test_fallback_core_prefix_performs_zero_sqlite_read_pool_io(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            service = MemoryCompanionService(
+                context=SimpleNamespace(get_all_stars=lambda: []),
+                config={
+                    "memory_injection": {"enabled": True, "enable_injection_logs": False},
+                    "core_memory": {"enabled": True},
+                    "memory_capture": {"enabled": False},
+                    "conversation_memory": {"enabled": False},
+                },
+                data_dir=Path(td),
+                plugin_root=Path(td),
+            )
+            await service.initialize_database()
+            try:
+                saved = await service.save_core_memory_block(
+                    {
+                        "scope": "private",
+                        "target_id": "u1",
+                        "bot_id": "bot1",
+                        "platform": "qq",
+                        "label": "偏好",
+                        "content": "喜欢乌龙茶。",
+                        "kind": "preference",
+                        "priority": 90,
+                        "enabled": True,
+                    }
+                )
+                self.assertTrue(saved["ok"])
+                req_warm = _FakeReq(prompt="你好")
+                await service.handle_llm_request(_FakeEvent("你好"), req_warm)
+                self.assertIn(CORE_MEMORY_PREFIX_HEADER, req_warm.system_prompt)
+                self.assertIn("喜欢乌龙茶。", req_warm.system_prompt)
+
+                # Fallback path must never touch SQLite read-pool or sync revision queries on the event loop.
+                def _forbid_db(*_args, **_kwargs):
+                    raise AssertionError("sync SQLite read I/O must not run on fallback path")
+
+                with (
+                    patch.object(service.store, "_acquire_pooled_read_conn_sync", side_effect=_forbid_db),
+                    patch.object(service.store, "_read_conn_sync", side_effect=_forbid_db),
+                    patch.object(service.store, "_memory_revision_sync", side_effect=_forbid_db),
+                ):
+                    req_fallback = _FakeReq(prompt="timeout")
+                    service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("timeout"), req_fallback)
+                    self.assertEqual(
+                        hashlib.sha256(req_warm.system_prompt.encode("utf-8")).hexdigest(),
+                        hashlib.sha256(req_fallback.system_prompt.encode("utf-8")).hexdigest(),
+                    )
+
+                # Direct store deletion advances the lock-free counter so fallback invalidates with zero DB I/O.
+                deleted = await service.store.delete_memory(saved["id"])
+                self.assertTrue(deleted)
+
+                with (
+                    patch.object(service.store, "_acquire_pooled_read_conn_sync", side_effect=_forbid_db),
+                    patch.object(service.store, "_read_conn_sync", side_effect=_forbid_db),
+                    patch.object(service.store, "_memory_revision_sync", side_effect=_forbid_db),
+                ):
+                    req_after_del = _FakeReq(prompt="timeout")
+                    req_after_del.system_prompt = req_warm.system_prompt
+                    service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("timeout"), req_after_del)
+                    self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_after_del.system_prompt)
+            finally:
+                service.close()
+
     def test_atlas_asset_versions_align_with_plugin_version_and_app_ui_guards(self) -> None:
         panel_dir = ROOT / "pages" / "记忆面板"
         app_js = (panel_dir / "app.js").read_text(encoding="utf-8")
