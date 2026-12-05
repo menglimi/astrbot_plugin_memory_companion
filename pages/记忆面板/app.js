@@ -10032,6 +10032,7 @@ const CONFIG_COMMON_KEYS = {
   identity: ["merge_platform_accounts"],
   atlas: ["perf_tier", "max_vector_points", "max_clusters", "background_prewarm_enabled"],
   external_api: ["enabled", "listen_host", "listen_port", "allow_remote", "default_rate_limit_rpm", "default_write_limit_rpm", "audit_retention_days"],
+  recall_gate: ["mode", "timeout_seconds"],
 };
 
 const CONFIG_OPTION_LABELS = {
@@ -10076,6 +10077,12 @@ const CONFIG_OPTION_LABELS = {
     auto: "跟随性能档位（auto）",
     NORMAL: "NORMAL（速度与安全兼顾 · 推荐）",
     FULL: "FULL（每次提交强刷磁盘 · 防断电）",
+  },
+  "recall_gate.mode": {
+    auto: "自动复用决策总线并安全降级（auto · 推荐）",
+    laya_only: "仅使用语义决策（laya_only）",
+    rules_only: "仅使用本地规则（rules_only）",
+    off: "关闭语义召回门控（off）",
   },
 };
 
