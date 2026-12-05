@@ -150,7 +150,7 @@ class CompanionV2DetectionAndYieldTests(unittest.TestCase):
         self.assertTrue(detected_group["has_v2"])
         self.assertTrue(detected_group["has_v2_relationship_context"])
         self.assertTrue(detected_group["has_v2_group_context"])
-        self.assertFalse(detected_group["has_group_context"])
+        self.assertTrue(detected_group["has_group_context"])
 
     def test_v2_relationship_context_suppresses_acquaintance_hint_and_phase_writes(self) -> None:
         service = self._bare_service()

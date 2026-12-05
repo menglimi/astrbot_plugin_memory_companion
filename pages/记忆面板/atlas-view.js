@@ -6030,7 +6030,7 @@
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
           const params = new URLSearchParams(search);
-          params.set("v", "2.6.10-atlas10");
+          params.set("v", "2.6.15");
           const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
           const mod = await import(modUrl);
           engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);

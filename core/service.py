@@ -1067,6 +1067,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # 注入缓存是派生投影：数据 revision 变化后必须整体失效。注册到 store
         # 的失效广播里，而不是让每个缓存各自记得去比对 revision。
         self.store.register_invalidation("injection", self._injection_cache.clear)
+        self._core_memory_prefix_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self.store.register_invalidation("core_memory_prefix", self._core_memory_prefix_cache.clear)
         self._person_card_cache: dict[tuple[str, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
         self.store.register_invalidation("query_vector", self._query_vector_cache.clear)
@@ -1277,14 +1279,30 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return clean_text(getattr(conversation, "persona_id", None), 96) or None
 
     @staticmethod
-    async def _event_platform_name(event: Any) -> str:
+    def _platform_name_from_umo(event: Any) -> str:
+        umo = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
+        if ":" in umo:
+            return clean_text(umo.split(":", 1)[0], 80).casefold()
+        return ""
+
+    @classmethod
+    def _event_platform_name_sync(cls, event: Any) -> str:
+        raw = clean_text(cls._call_event_sync(event, "get_platform_name"), 80).casefold()
+        if raw:
+            return raw
+        return cls._platform_name_from_umo(event)
+
+    @classmethod
+    async def _event_platform_name(cls, event: Any) -> str:
         getter = getattr(event, "get_platform_name", None)
-        if not callable(getter):
-            return ""
-        try:
-            return clean_text(await maybe_await(getter()), 80)
-        except Exception:
-            return ""
+        if callable(getter):
+            try:
+                raw = clean_text(await maybe_await(getter()), 80).casefold()
+                if raw:
+                    return raw
+            except Exception:
+                pass
+        return cls._platform_name_from_umo(event)
 
     async def _fallback_persona_id(
         self,
@@ -1952,7 +1970,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._apply_static_recall_contract(req, ctx, event=event)
         self._mark_request_static_prefix_applied(req, True)
         if is_command_event or event_looks_like_command(event, ctx.message_text):
-            self._apply_core_memory_prefix_text(req, "")
+            self._apply_cached_core_memory_prefix(req, ctx)
             remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
             remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
@@ -2424,6 +2442,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         落库前统一用 message_id + 3 秒同文本去重（_timeline_already_has_message），
         因此私聊不会被「观察入口」和 on_llm_request 采集链各写一条。
         """
+        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
+            return
         observed_at = event_capture_observed_at(event)
         self._ensure_lifecycle_maintenance_dispatcher()
         self._ensure_wal_checkpoint_loop()
@@ -2431,8 +2451,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not self.config.bool("memory_capture.enabled", True):
             return
         if not self.config.bool("conversation_memory.enabled", True):
-            return
-        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
         # 宿主人格回退可能读取整段会话，等消息通过采集门槛再解析。
         ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
@@ -11645,10 +11663,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return {"ok": False, "code": "invalid_expected_revision"}
         elif not payload.get("id"):
             expected_revision = 0
-        return await self.store.save_core_memory(
+        result = await self.store.save_core_memory(
             record,
             expected_revision=expected_revision,
         )
+        invalidate = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+        if callable(invalidate):
+            invalidate()
+        return result
 
     async def delete_core_memory_block(self, memory_id: str) -> dict[str, Any]:
         memory_id = clean_text(memory_id, 120)
@@ -11658,6 +11680,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if record.memory_type != "core_memory":
             return {"ok": False, "code": "memory_type_conflict"}
         deleted = bool(await self.store.delete_memory(memory_id))
+        if deleted:
+            invalidate = getattr(self, "_invalidate_core_memory_prefix_cache", None)
+            if callable(invalidate):
+                invalidate()
         return {"ok": deleted}
 
     @staticmethod
@@ -12008,7 +12034,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if self._private_companion_internal_generation_event(event):
             return
-        self._apply_core_memory_prefix_text(req, "")
+        if self._event_platform_name_sync(event) == "cron":
+            return
         resolved = getattr(req, "_memory_companion_fallback_context", None)
         if resolved is not None and resolved[0] == id(event):
             ctx = resolved[1]
@@ -12018,6 +12045,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 logger.debug("[MemoryCompanion] fallback context unavailable", exc_info=True)
                 return
+        if clean_text(getattr(ctx, "platform", ""), 80).casefold() == "cron":
+            return
         if not getattr(req, "_memory_companion_static_prefix_applied", False):
             try:
                 self._apply_remember_tool_contract(req)
@@ -12033,10 +12062,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (
             not self.config.bool("memory_injection.enabled", True)
             or self._p5_gate_enabled("memory_recall")
-            or ctx.platform == "cron"
-            or event_looks_like_command(event, ctx.message_text)
             or not self._scope_feature_enabled(ctx, "recall")
         ):
+            self._apply_core_memory_prefix_text(req, "")
+            return
+        self._apply_cached_core_memory_prefix(req, ctx)
+        if event_looks_like_command(event, ctx.message_text):
             return
         try:
             self._append_cached_person_card_on_fallback(ctx, req)
@@ -12064,6 +12095,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         req.system_prompt = f"{current}\n\n{rules}" if current else rules
 
     @staticmethod
+    def _core_memory_prefix_cache_key(ctx: SessionContext) -> tuple[str, str, str, str]:
+        return (
+            clean_text(getattr(ctx, "session_id", ""), 200),
+            clean_text(getattr(ctx, "scope", ""), 40),
+            clean_text(getattr(ctx, "bot_id", ""), 120),
+            clean_text(getattr(ctx, "persona_id", ""), 96),
+        )
+
+    def _invalidate_core_memory_prefix_cache(self) -> None:
+        cache = getattr(self, "_core_memory_prefix_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+
+    @staticmethod
     def _apply_core_memory_prefix_text(req: Any, prefix_text: str) -> None:
         current = getattr(req, "system_prompt", "") or ""
         if not isinstance(current, str):
@@ -12078,6 +12123,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             req.system_prompt = current
 
+    def _apply_cached_core_memory_prefix(self, req: Any, ctx: SessionContext) -> bool:
+        if not self.config.bool("memory_injection.enabled", True):
+            self._apply_core_memory_prefix_text(req, "")
+            return False
+        cache = getattr(self, "_core_memory_prefix_cache", None)
+        if not isinstance(cache, dict):
+            self._apply_core_memory_prefix_text(req, "")
+            return False
+        cache_key = self._core_memory_prefix_cache_key(ctx)
+        entry = cache.get(cache_key)
+        if not isinstance(entry, dict):
+            self._apply_core_memory_prefix_text(req, "")
+            return False
+        store = getattr(self, "store", None)
+        current_counter = getattr(store, "_mem_rev_counter", None)
+        if isinstance(current_counter, int):
+            if entry.get("mem_rev_counter") != current_counter:
+                cache.pop(cache_key, None)
+                self._apply_core_memory_prefix_text(req, "")
+                return False
+        text = entry.get("text", "")
+        if text:
+            self._apply_core_memory_prefix_text(req, text)
+            return True
+        self._apply_core_memory_prefix_text(req, "")
+        return False
+
     async def _publish_core_memory_prefix(
         self,
         ctx: SessionContext,
@@ -12088,15 +12160,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         preloaded_core_revision: str = "",
     ) -> tuple[list[str], list[dict[str, str]], bool, int]:
         """Validate and hoist window-stable <core_memory> blocks into Layer 2 system_prompt."""
+        cache = getattr(self, "_core_memory_prefix_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._core_memory_prefix_cache = cache
+        cache_key = self._core_memory_prefix_cache_key(ctx)
+        self._apply_core_memory_prefix_text(req, "")
         if not core_memories:
+            cache.pop(cache_key, None)
             return [], [], False, 0
         prefix_text, core_ids, core_refs = self.injection.compose_core_memory_prefix(
             core_memories,
             max_chars=core_memory_max_chars,
         )
         if not prefix_text or not core_refs:
+            cache.pop(cache_key, None)
             return [], [], False, 0
-        current, _ = await self._validate_reply_memory_refs(
+        store = getattr(self, "store", None)
+        counter_before = getattr(store, "_mem_rev_counter", None)
+        current, revision = await self._validate_reply_memory_refs(
             ctx,
             core_refs,
             {},
@@ -12104,12 +12186,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             preloaded_core_revision=preloaded_core_revision,
         )
         if not current:
+            cache.pop(cache_key, None)
             logger.info(
                 "[MemoryCompanion] 核心记忆依据已变化或不可用，本轮跳过核心记忆前缀注入: session=%s",
                 ctx.session_id,
             )
             return [], [], False, 0
         self._apply_core_memory_prefix_text(req, prefix_text)
+        counter_after = getattr(store, "_mem_rev_counter", None)
+        if not isinstance(counter_before, int) or counter_after == counter_before:
+            if len(cache) >= 256 and cache_key not in cache:
+                cache.pop(next(iter(cache)), None)
+            cache[cache_key] = {
+                "text": prefix_text,
+                "ids": list(core_ids),
+                "refs": list(core_refs),
+                "revision": revision,
+                "mem_rev_counter": counter_before,
+            }
+        else:
+            cache.pop(cache_key, None)
         return core_ids, core_refs, True, len(prefix_text)
 
     @staticmethod
@@ -13814,6 +13910,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             cooldown_map.clear()
         self._query_vector_cache.clear()
         self._retrieval_result_cache.clear()
+        self._invalidate_core_memory_prefix_cache()
         self._reconstruction_states.clear()
         self._embedding_backfill_inflight.clear()
         self._embedding_memory_inflight.clear()
@@ -13922,6 +14019,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 elif target_type == "group_member" and scope == "group" and normalized["group_id"] == group_id:
                     cooldown_map.pop(cooldown_key, None)
         self._retrieval_result_cache.clear()
+        self._invalidate_core_memory_prefix_cache()
         self._reconstruction_states.clear()
 
     async def sleep_maintenance(self, *, reason: str = "manual") -> dict[str, Any]:
@@ -15836,17 +15934,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def _inject_memories_impl(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         stage_timer = getattr(self, "_hook_stage_timer", None)
-        self._apply_core_memory_prefix_text(req, "")
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         removed = remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)
         if not self.config.bool("memory_injection.enabled", True):
+            self._apply_core_memory_prefix_text(req, "")
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
             if self.config.bool("memory_injection.debug_log_injection_enabled", False):
                 logger.info("[MemoryCompanion] 记忆注入已关闭: session=%s", ctx.session_id)
             return
         if not self._scope_feature_enabled(ctx, "recall"):
+            self._apply_core_memory_prefix_text(req, "")
             self._mark_memory_companion_injection_state(
                 event, req, injected=False, conversation_memory=False, slot_map={}
             )
@@ -15864,6 +15963,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if stage_timer:
             stage_timer.mark("p5_gate")
         if not p5_gate.get("ok"):
+            self._apply_core_memory_prefix_text(req, "")
             self._mark_memory_companion_injection_state(
                 event,
                 req,
@@ -15958,6 +16058,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             companion_v2_blocked.append(
                 {"id": "", "reason": "companion_v2_dedup:recent_cross_window_suppressed", "content": ""}
             )
+        if skip_long_memory:
+            self._apply_cached_core_memory_prefix(req, ctx)
+            core_ids, core_refs, core_published, core_prefix_chars = [], [], False, 0
+        else:
+            core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
+                ctx,
+                req,
+                core_memories,
+                core_memory_max_chars,
+                preloaded_core_revision=static_core_revision,
+            )
         time_intent = parse_time_intent(ctx.message_text)
         decision = self._memory_route_decision(
             ctx,
@@ -16040,17 +16151,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx, req, event=event, injection=injection, slot_map={},
                     strategy_id="existing.core_and_recent_context",
                 )
-            core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
-                ctx, req, core_memories, core_memory_max_chars,
-                preloaded_core_revision=static_core_revision,
-            )
+            layer4_published = published
             if core_published:
                 await self._merge_core_memory_publication(
                     event, req, slot_map={}, core_ids=core_ids, core_refs=core_refs,
-                    layer4_published=published, actual_injected_memory_ids=actual_injected_memory_ids,
+                    layer4_published=layer4_published, actual_injected_memory_ids=actual_injected_memory_ids,
                 )
                 published = True
-            total_injected_chars = (len(injection) if injection and published else 0) + (core_prefix_chars if core_published else 0)
+            total_injected_chars = (len(injection) if layer4_published else 0) + (core_prefix_chars if core_published else 0)
             if self.config.bool("memory_injection.enable_injection_logs", True):
                 self._enqueue_hook_persistence(
                     self.store.add_injection_log(
@@ -16260,7 +16368,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             conversation_memory=conversation_memory_note,
             intent_context=intent_context,
             injection=injection,
-            note="composed" if injection else "no_injection_body",
+            note="composed" if injection else ("core_prefix_only" if core_published else "no_injection_body"),
             retrieval_info=retrieval_path_info,
         )
         published = False
@@ -16275,10 +16383,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
         layer4_published = published
-        core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
-            ctx, req, core_memories, core_memory_max_chars,
-            preloaded_core_revision=static_core_revision,
-        )
         if core_published:
             await self._merge_core_memory_publication(
                 event, req, slot_map=slot_map, core_ids=core_ids, core_refs=core_refs,

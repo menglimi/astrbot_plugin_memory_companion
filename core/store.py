@@ -942,6 +942,11 @@ class MemoryStore(SummaryBatchStore):
         ] = {}
         self._acl_projection_lock = threading.Lock()
         self._acl_projection_revision = ""
+        # Lock-free monotonic counter incremented when committed writes alter
+        # memory or ACL state; read directly on the asyncio event loop without
+        # touching SQLite or the read connection pool.
+        self._mem_rev_counter: int = 0
+        self._mem_rev_dirty: bool = False
         self._cache_invalidation_lock = threading.Lock()
         self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
         self.haystack_cache = SharedTextCache(4096)
@@ -1748,6 +1753,7 @@ class MemoryStore(SummaryBatchStore):
             savepoint = f"memory_companion_{self._savepoint_counter}"
             with self._acl_projection_lock:
                 staged_before = dict(self._acl_projection_pending)
+            mem_rev_dirty_before = self._mem_rev_dirty
             self._conn.execute(f"SAVEPOINT {savepoint}")
             try:
                 yield
@@ -1755,6 +1761,7 @@ class MemoryStore(SummaryBatchStore):
                 self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 self._restore_acl_projection_pending_sync(staged_before)
+                self._mem_rev_dirty = mem_rev_dirty_before
                 raise
             else:
                 self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -1765,10 +1772,25 @@ class MemoryStore(SummaryBatchStore):
         except BaseException:
             self._conn.rollback()
             self._discard_acl_projection_pending_sync()
+            self._mem_rev_dirty = False
             raise
         else:
             self._conn.commit()
             self._flush_acl_projection_pending_sync()
+            if self._mem_rev_dirty:
+                self._mem_rev_dirty = False
+                self._mem_rev_counter += 1
+
+    def _mark_mem_rev_changed(self) -> None:
+        """Record a memory/ACL write for the lock-free in-memory revision counter.
+
+        Inside an active transaction the bump is deferred until the outermost
+        commit succeeds; outside a transaction it takes effect immediately.
+        """
+        if self._conn.in_transaction:
+            self._mem_rev_dirty = True
+        else:
+            self._mem_rev_counter += 1
 
     def register_invalidation(self, name: str, callback: Callable[[], None]) -> None:
         """Register a cache that must be dropped whenever stored data changes.
@@ -1786,6 +1808,7 @@ class MemoryStore(SummaryBatchStore):
 
     def invalidate_registered_caches(self, *, reason: str = "") -> list[str]:
         """Broadcast an invalidation to every registered cache."""
+        self._mem_rev_counter += 1
         with self._cache_invalidation_lock:
             callbacks = list(self._cache_invalidation_callbacks.items())
         cleared: list[str] = []
@@ -5759,6 +5782,7 @@ class MemoryStore(SummaryBatchStore):
             # otherwise window switches would keep answering with deleted rows.
             self.clear_acl_projection_sync()
             self._context_checkpoint_sessions.clear()
+            self._mem_rev_counter += 1
         return {"backup": str(backup), "deleted": deleted}
 
     async def preview_scoped_memory_clear(
@@ -5905,6 +5929,7 @@ class MemoryStore(SummaryBatchStore):
                 deleted["summary_failures"] = self._delete_where("summary_failures", injection_where, injection_params)
                 deleted["summary_batches"] = self._delete_where("summary_batches", injection_where, injection_params)
                 deleted["cross_window_threads"] = self._delete_where("cross_window_threads", thread_where, thread_params)
+                self._mark_mem_rev_changed()
         return {
             "target_type": target_type,
             "group_id": group_id,
@@ -6238,6 +6263,7 @@ class MemoryStore(SummaryBatchStore):
             "SELECT * FROM memories WHERE id=?", (record.id,)
         ).fetchone()
         self._upsert_memory_fts_row(row)
+        self._mark_mem_rev_changed()
         return row
 
     @staticmethod
@@ -9060,6 +9086,9 @@ class MemoryStore(SummaryBatchStore):
                 self._upsert_memory_fts_row(row)
                 if _commit:
                     self._conn.commit()
+                    self._mem_rev_counter += 1
+                else:
+                    self._mark_mem_rev_changed()
                 return str(duplicate["id"])
             self._conn.execute(
                 f"INSERT INTO memories ({columns}) VALUES ({placeholders}) "
@@ -9072,6 +9101,9 @@ class MemoryStore(SummaryBatchStore):
             self._upsert_memory_fts_row(row)
             if _commit:
                 self._conn.commit()
+                self._mem_rev_counter += 1
+            else:
+                self._mark_mem_rev_changed()
         return record.id
 
     def _person_duplicate_sync(self, record: MemoryRecord) -> Any:
@@ -16153,6 +16185,7 @@ class MemoryStore(SummaryBatchStore):
                     (record.id,),
                 ).fetchone()
                 self._upsert_memory_fts_row(row)
+                self._mark_mem_rev_changed()
         return {"ok": True, "id": record.id, "revision": next_revision}
 
     async def delete_automatic_core_memory(self, memory_id: str, *, expected_revision: int) -> dict[str, Any]:
@@ -18700,6 +18733,9 @@ class MemoryStore(SummaryBatchStore):
             ).fetchone()
             if _commit:
                 self._conn.commit()
+                self._mem_rev_counter += 1
+            else:
+                self._mark_mem_rev_changed()
         return self._acl_rule_from_row(row) if row else data
 
     async def delete_acl_rule(self, rule_id: str) -> bool:
@@ -18712,6 +18748,8 @@ class MemoryStore(SummaryBatchStore):
                 (clean_text(rule_id, 120),),
             )
             self._conn.commit()
+            if cur.rowcount > 0:
+                self._mem_rev_counter += 1
             return cur.rowcount > 0
 
     @staticmethod
@@ -18831,11 +18869,13 @@ class MemoryStore(SummaryBatchStore):
                     (window_scope, window_id),
                     (next_capture, next_recall),
                 )
+                self._mem_rev_counter += 1
             else:
                 self._stage_acl_projection_sync(
                     (window_scope, window_id),
                     (next_capture, next_recall),
                 )
+                self._mark_mem_rev_changed()
         return self._acl_policy_from_row(row) if row else data
 
     async def delete_acl_policy(self, window_scope: str, window_id: str) -> bool:
@@ -18861,8 +18901,12 @@ class MemoryStore(SummaryBatchStore):
             if _commit:
                 self._conn.commit()
                 self._drop_acl_projection_sync((window_scope, window_id))
+                if deleted:
+                    self._mem_rev_counter += 1
             else:
                 self._stage_acl_projection_sync((window_scope, window_id), None)
+                if deleted:
+                    self._mark_mem_rev_changed()
         return deleted
 
     async def apply_acl_batch(
@@ -18901,6 +18945,8 @@ class MemoryStore(SummaryBatchStore):
                         continue
                     cur = self._conn.execute("DELETE FROM memory_acl_rules WHERE id=?", (clean_id,))
                     deleted_rule_count += int(cur.rowcount or 0)
+                    if cur.rowcount:
+                        self._mark_mem_rev_changed()
                 for item in upsert_rules:
                     rule = self._upsert_acl_rule_sync(
                         clean_text(item.get("owner_scope"), 40),
@@ -19070,6 +19116,8 @@ class MemoryStore(SummaryBatchStore):
                 )
                 refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 self._upsert_memory_fts_row(refreshed)
+                if cur.rowcount > 0:
+                    self._mark_mem_rev_changed()
                 return cur.rowcount > 0
 
     async def correct_user_memory(self, ctx, *, action="correct", memory_id="", expected_version="",
@@ -19345,6 +19393,8 @@ class MemoryStore(SummaryBatchStore):
                 )
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 self._upsert_memory_fts_row(row)
+                if cur.rowcount > 0:
+                    self._mark_mem_rev_changed()
                 return cur.rowcount > 0
 
     async def update_memory_reaction_feedback(
@@ -19582,6 +19632,8 @@ class MemoryStore(SummaryBatchStore):
                 self._conn.execute("DELETE FROM knowledge_edges WHERE source_memory_id=?", (memory_id,))
                 self._delete_memory_fts_row(memory_id)
                 self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+            if memory_ids:
+                self._mark_mem_rev_changed()
         return len(memory_ids)
 
     def _table_exists_sync(self, table: str) -> bool:
@@ -19871,6 +19923,8 @@ class MemoryStore(SummaryBatchStore):
                 self._delete_many_by_ids("timeline", "id", [timeline_id], deleted)
             deleted["timeline_skipped"] = deleted.get("timeline_skipped", 0) + skipped
         self._delete_many_by_ids("memories", "id", ids, deleted)
+        if deleted.get("memories"):
+            self._mark_mem_rev_changed()
         return deleted
 
     def _delete_memory_sync(self, memory_id: str, *, purge_sources: bool = False) -> bool:
@@ -20104,6 +20158,7 @@ class MemoryStore(SummaryBatchStore):
                         "UPDATE review_queue SET status=?, updated_at=? WHERE memory_id=?",
                         (review_status, now, memory_id),
                     )
+                    self._mark_mem_rev_changed()
                     return True
 
                 if review_status == "rejected":
@@ -20352,6 +20407,7 @@ class MemoryStore(SummaryBatchStore):
                 if cur.rowcount:
                     self._embedding_candidate_cache.clear()
                     self._embedding_candidate_cache_revision = ""
+                    self._mark_mem_rev_changed()
                 return cur.rowcount > 0
 
     async def update_memory_lifecycle(self, memory_id: str, lifecycle: str) -> bool:
@@ -20372,6 +20428,8 @@ class MemoryStore(SummaryBatchStore):
                 ),
             )
             self._conn.commit()
+            if cur.rowcount > 0:
+                self._mem_rev_counter += 1
             return cur.rowcount > 0
 
     async def maintenance_repair(self) -> dict[str, Any]:
@@ -21091,6 +21149,8 @@ class MemoryStore(SummaryBatchStore):
                 )
                 archived += int(cur.rowcount or 0)
             self._conn.commit()
+            if archived > 0:
+                self._mem_rev_counter += 1
         return archived
 
     async def list_review_queue(self, limit: int = 20) -> list[dict[str, Any]]:

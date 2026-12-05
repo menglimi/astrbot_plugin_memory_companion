@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -397,17 +398,20 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(ev.memory_companion_injection_state["injected"])
                 self.assertIn(core_id, [r["id"] for r in ev.memory_companion_injection_state["memory_refs"]])
 
-                # Reused requests keep the static contracts and drop the earlier turn's core memory.
+                # Prefix sha256 stays byte-identical on a command turn AND a fallback turn!
                 req_cmd = _FakeReq(func_tool=_make_v3_toolset(), prompt="/help")
-                req_cmd.system_prompt = req_empty_mem.system_prompt
                 await service.handle_llm_request(_FakeEvent("/help"), req_cmd)
-                self.assertIn(MEMORY_CONTEXT_RULES_HEADER, req_cmd.system_prompt)
-                self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_cmd.system_prompt)
+                self.assertEqual(
+                    hashlib.sha256(req_empty_mem.system_prompt.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(req_cmd.system_prompt.encode("utf-8")).hexdigest(),
+                )
 
                 req_fallback = _FakeReq(func_tool=_make_v3_toolset(), prompt="timeout")
-                req_fallback.system_prompt = req_empty_mem.system_prompt
                 service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("timeout"), req_fallback)
-                self.assertEqual(req_cmd.system_prompt, req_fallback.system_prompt)
+                self.assertEqual(
+                    hashlib.sha256(req_empty_mem.system_prompt.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(req_fallback.system_prompt.encode("utf-8")).hexdigest(),
+                )
 
                 # 2. When a real memory IS retrieved, Layer 4 emits slim <MemoryCompanion-Context>
                 #    WITHOUT duplicated <instruction>, <current_user_message>, or <core_memory>.
@@ -441,14 +445,17 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("<current_user_message>", hit_tail)
                 self.assertNotIn("<core_memory>", hit_tail)
 
-                # 3. Fresh turns exclude deleted core memory.
+                # 3. Deleting core memory invalidates the Layer 2 prefix cache immediately,
+                #    even when the caller reuses a previous system_prompt on a command turn.
                 deleted = await service.delete_core_memory_block(core_id)
                 self.assertTrue(deleted["ok"])
-                req_after_del = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
-                await service.handle_llm_request(_FakeEvent("你好"), req_after_del)
+                req_after_del = _FakeReq(func_tool=_make_v3_toolset(), prompt="/help")
+                req_after_del.system_prompt = req_empty_mem.system_prompt
+                await service.handle_llm_request(_FakeEvent("/help"), req_after_del)
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_after_del.system_prompt)
 
-                # 4. Store deletion and scoped/full clears also affect the next turn.
+                # 4. Direct store deletion (e.g. panel /memory/delete), scoped clear, and full clear
+                #    all invalidate _core_memory_prefix_cache via store.register_invalidation & clear hooks.
                 saved2 = await service.save_core_memory_block(
                     {
                         "scope": "private",
@@ -467,11 +474,14 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 await service.handle_llm_request(_FakeEvent("你好"), req_warm)
                 self.assertIn("绝密偏好不可在擦除后残留", req_warm.system_prompt)
 
+                # Direct store.delete_memory bypasses delete_core_memory_block -> store invalidation clears cache.
                 await service.store.delete_memory(saved2["id"])
-                req_post_store_del = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
-                await service.handle_llm_request(_FakeEvent("你好"), req_post_store_del)
+                req_post_store_del = _FakeReq(func_tool=_make_v3_toolset(), prompt="/help")
+                req_post_store_del.system_prompt = req_warm.system_prompt
+                service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("/help"), req_post_store_del)
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_post_store_del.system_prompt)
 
+                # Re-seed & verify clear_scoped_memory and clear_all_memory_data wipe cache cleanly.
                 saved3 = await service.save_core_memory_block(
                     {
                         "scope": "private",
@@ -491,10 +501,12 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("范围清理后不能残留在前缀缓存", req_warm2.system_prompt)
 
                 await service.clear_scoped_memory(target_type="private", user_id="u1")
-                req_post_scoped = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
-                await service.handle_llm_request(_FakeEvent("你好"), req_post_scoped)
+                self.assertEqual({}, service._core_memory_prefix_cache)
+                req_post_scoped = _FakeReq(func_tool=_make_v3_toolset(), prompt="/help")
+                await service.handle_llm_request(_FakeEvent("/help"), req_post_scoped)
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_post_scoped.system_prompt)
 
+                # Seed again & verify clear_all_memory_data wipes cache cleanly.
                 saved4 = await service.save_core_memory_block(
                     {
                         "scope": "private",
@@ -514,8 +526,9 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("全量清库后不能残留在前缀缓存", req_warm3.system_prompt)
 
                 await service.clear_all_memory_data()
-                req_post_clear_all = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
-                await service.handle_llm_request(_FakeEvent("你好"), req_post_clear_all)
+                self.assertEqual({}, service._core_memory_prefix_cache)
+                req_post_clear_all = _FakeReq(func_tool=_make_v3_toolset(), prompt="/help")
+                service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("/help"), req_post_clear_all)
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_post_clear_all.system_prompt)
             finally:
                 service.close()

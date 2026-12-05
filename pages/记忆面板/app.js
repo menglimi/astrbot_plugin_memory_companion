@@ -504,7 +504,6 @@ const state = {
   filters: { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", ownerBot: "" },
   inspectSelected: new Set(),
   inspectLastIndex: -1,
-  inspectItems: [],
   promptGroupFilter: "",
   selected: null,
   configSchema: null,
@@ -4260,7 +4259,7 @@ function typeLabel(memory) {
    ============================================================ */
 let atlasAssetsPromise = null;
 
-const ATLAS_ASSET_VERSION = "2.6.10-atlas10";
+const ATLAS_ASSET_VERSION = "2.6.15";
 
 function buildAtlasAssetUrl(relPath) {
   const search = currentPageSearch();
@@ -12328,8 +12327,20 @@ defineView("acl", {
       if (target) {
         requestAnimationFrame(() => {
           if (!target.isConnected) return;
-          target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
-          target.focus({ preventScroll: true });
+          try {
+            if (typeof target.scrollIntoView === "function") {
+              target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+            }
+          } catch (_) {
+            /* 忽略旧 WebView */
+          }
+          try {
+            if (typeof target.focus === "function") {
+              target.focus({ preventScroll: true });
+            }
+          } catch (_) {
+            /* 忽略 */
+          }
         });
       }
     }
