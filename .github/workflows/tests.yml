@@ -40,6 +40,15 @@ jobs:
       - name: Byte-compile every module
         run: python -m compileall -q .
 
+      # 性能防退化红线门禁（<5s）：拦截大库 SQL 全表扫描、float16 混合精度退化与事件循环慢回调。
+      - name: Run SQL query plan, float16 precision & event-loop guards
+        run: >-
+          python -m pytest
+          tests/test_sql_query_plan_guards.py
+          tests/test_vector_precision_float16_guards.py
+          tests/test_event_loop_slow_callback_guards.py
+          -q -p no:cacheprovider --confcutdir=tests
+
       - name: Run test suite
         # 显式带 --confcutdir=tests：与 pyproject 的 addopts 同值，避免有人删掉
         # addopts 后 CI 又踩「根 __init__.py 被当顶层模块 import」。
