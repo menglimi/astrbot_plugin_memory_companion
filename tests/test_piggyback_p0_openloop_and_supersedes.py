@@ -324,10 +324,14 @@ class AssertionQualifierAndSupersedesStoreTests(unittest.IsolatedAsyncioTestCase
 
         hometown_after = await self.store.get_memory(hometown["memory_id"])
         old_current_after = await self.store.get_memory(current["memory_id"])
+        moved_after = await self.store.get_memory(moved["memory_id"])
         self.assertEqual("stable_memory", hometown_after.lifecycle)
         self.assertEqual("archived", old_current_after.lifecycle)
         self.assertEqual("superseded", old_current_after.validity_status)
-        self.assertEqual(moved["memory_id"], old_current_after.supersedes_id)
+        self.assertEqual(moved["memory_id"], old_current_after.metadata.get("superseded_by"))
+        self.assertTrue(old_current_after.valid_to)
+        self.assertEqual(current["memory_id"], moved_after.supersedes_id)
+        self.assertTrue(moved_after.valid_from)
 
     async def test_semantic_merges_with_id_folds_paraphrase_and_blocks_cross_dimension_merge(self) -> None:
         first = await self.store.upsert_assertion(
@@ -429,9 +433,13 @@ class AssertionQualifierAndSupersedesStoreTests(unittest.IsolatedAsyncioTestCase
         )
         self.assertEqual([u1_like["memory_id"]], u1_dislike["superseded"])
         old_u1 = await self.store.get_memory(u1_like["memory_id"])
+        new_u1 = await self.store.get_memory(u1_dislike["memory_id"])
         self.assertEqual("archived", old_u1.lifecycle)
         self.assertEqual("superseded", old_u1.validity_status)
-        self.assertEqual(u1_dislike["memory_id"], old_u1.supersedes_id)
+        self.assertEqual(u1_dislike["memory_id"], old_u1.metadata.get("superseded_by"))
+        self.assertTrue(old_u1.valid_to)
+        self.assertEqual(u1_like["memory_id"], new_u1.supersedes_id)
+        self.assertTrue(new_u1.valid_from)
         self.assertEqual("llm_explicit_supersedes", old_u1.metadata.get("assertion_superseded_reason"))
 
         other_after = await self.store.get_memory(other_user["memory_id"])

@@ -580,10 +580,13 @@ class InjectionComposer:
                 lines.append(fallback)
             else:
                 fallback = ""
+        fuzzy_records: dict[str, MemoryRecord] = {}
         fuzzy_lines = [] if rest_check_hint else self._build_fuzzy_impression_lines(
             base_lines=lines,
             closing_lines=closing_lines,
             inner_limit=inner_limit,
+            included_memory_ids=included_memory_ids,
+            rendered_records=fuzzy_records,
         )
         if fuzzy_lines:
             lines.extend(fuzzy_lines)
@@ -598,6 +601,7 @@ class InjectionComposer:
             text = self._minimal_body(ctx, inner_limit, has_results=bool(results))
         records = {item.memory.id: item.memory for item in results}
         records.update({item.id: item for item in core_memories})
+        records.update(fuzzy_records)
         rendered_refs: list[dict[str, Any]] = []
         for memory_id in included_memory_ids:
             record = records.get(memory_id)
@@ -894,6 +898,8 @@ class InjectionComposer:
         base_lines: list[str],
         closing_lines: list[str],
         inner_limit: int,
+        included_memory_ids: list[str] | None = None,
+        rendered_records: dict[str, MemoryRecord] | None = None,
     ) -> list[str]:
         """A2：把 uncertain 候选渲染成「模糊印象」区块。
 
@@ -915,19 +921,28 @@ class InjectionComposer:
             return len("\n".join([*base_lines, *candidate, *closing_lines])) <= inner_limit
 
         lines = list(opening)
+        seen_ids = set(included_memory_ids) if included_memory_ids is not None else set()
         for entry in entries:
             age_days = entry.get("age_days")
             if isinstance(age_days, (int, float)):
                 age_label = f"大约 {int(age_days)} 天前"
             else:
                 age_label = "具体时间想不起"
-            gist = self._fuzzy_gist(entry.get("item"), limit=item_limit)
+            item = entry.get("item")
+            gist = self._fuzzy_gist(item, limit=item_limit)
             if not gist:
                 continue
             candidate_line = f"- {age_label}，隐约记得：{gist}（细节不确定，可向对方求证）"
             if not fits([*lines, candidate_line, *closing]):
                 break
             lines.append(candidate_line)
+            memory = getattr(item, "memory", None)
+            if isinstance(memory, MemoryRecord) and memory.id:
+                if included_memory_ids is not None and memory.id not in seen_ids:
+                    included_memory_ids.append(memory.id)
+                    seen_ids.add(memory.id)
+                if rendered_records is not None:
+                    rendered_records[memory.id] = memory
         if len(lines) <= len(opening):
             return []
         return [*lines, *closing]
@@ -954,34 +969,6 @@ class InjectionComposer:
 
     def _append_memory_item(self, lines: list[str], item: SearchResult, *, slot_name: str, compact: bool = False) -> None:
         lines.append(self._memory_item_line(item, slot_name=slot_name, compact=compact))
-
-    @staticmethod
-    def _select_relevant_facts(
-        facts: list[Any],
-        *,
-        query: str = "",
-        limit: int = 4,
-    ) -> list[str]:
-        """Put the facts this question is about first.
-
-        Without a query every fact keeps its stored order, so the one that
-        matters can lose the character budget to whatever happened to be
-        written first.
-        """
-        cleaned = [clean_text(value, 120) for value in facts]
-        cleaned = [value for value in cleaned if value]
-        if not cleaned:
-            return [], []
-        terms = [term for term in message_terms(clean_text(query, 400), limit=24) if len(term) >= 2]
-        if not terms:
-            return cleaned[:limit]
-        return sorted(
-            cleaned,
-            key=lambda value: (
-                -sum(1 for term in terms if term in value),
-                cleaned.index(value),
-            ),
-        )[:limit]
 
     def _memory_item_line(
         self,

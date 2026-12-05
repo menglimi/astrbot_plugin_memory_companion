@@ -545,7 +545,7 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 mid_store.close()
 
-        # High tier (16 GiB / 8C): 64 MiB cache, 512 MiB mmap, pool=8
+        # High tier (16 GiB / 8C): 64 MiB main cache, 512 MiB mmap, pool capped <= 4
         with (
             patch.object(store_mod, "_detect_total_memory_mb", return_value=16384),
             patch.object(store_mod, "_detect_cpu_count", return_value=8),
@@ -556,11 +556,11 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(-65536, hi_store._conn.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(2, hi_store._conn.execute("PRAGMA temp_store").fetchone()[0])
                 self.assertEqual(536870912, hi_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
-                self.assertEqual(8, hi_store._read_pool_max)
+                self.assertEqual(4, hi_store._read_pool_max)
             finally:
                 hi_store.close()
 
-        # High tier (>= 20 GiB / 16C): 64 MiB cache, 1 GiB mmap, pool=12
+        # High tier (>= 20 GiB / 16C): 64 MiB main cache, 1 GiB mmap, pool capped <= 4
         with (
             patch.object(store_mod, "_detect_total_memory_mb", return_value=32768),
             patch.object(store_mod, "_detect_cpu_count", return_value=16),
@@ -570,7 +570,7 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual(-65536, hi32_store._conn.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(1073741824, hi32_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
-                self.assertEqual(12, hi32_store._read_pool_max)
+                self.assertEqual(4, hi32_store._read_pool_max)
             finally:
                 hi32_store.close()
 
@@ -922,7 +922,7 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(2, owners.get("b1"))
                 self.assertTrue(buckets)
                 self.assertEqual(["lf-1"], [m.id for m in sched])
-                self.assertEqual("contentless-rowid-v2", health["fts_schema_version"])
+                self.assertEqual(MemoryStore.MEMORY_FTS_SCHEMA_VERSION, health["fts_schema_version"])
                 self.assertEqual(2, health["auto_vacuum"])
             finally:
                 release_lock.set()
@@ -1150,7 +1150,7 @@ class ServiceScopedAndApiPerfTests(unittest.IsolatedAsyncioTestCase):
             h_status, h_body = await api.db_health()
             self.assertEqual(200, h_status)
             self.assertEqual("float16", h_body["health"]["configured_vector_precision"])
-            self.assertEqual("contentless-rowid-v2", h_body["health"]["primary"]["fts_schema_version"])
+            self.assertEqual(MemoryStore.MEMORY_FTS_SCHEMA_VERSION, h_body["health"]["primary"]["fts_schema_version"])
 
             o_status, o_body = await api.db_optimize()
             self.assertEqual(200, o_status)

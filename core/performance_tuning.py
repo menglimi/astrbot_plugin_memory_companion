@@ -212,8 +212,8 @@ PERFORMANCE_TIER_SPECS: tuple[PerformanceTierSpec, ...] = (
         badge="16G+ 桌面机 / 大库",
         tagline="充分缓存热记忆与并行查询，大库也丝滑",
         target_scene="16G+ 台式机/高配服务器、万条以上大记忆库、多群高并发同时聊",
-        summary="拉满 SQLite 页缓存、最高 1GB 内存映射与 6–12 路并行读连接池，显著提速大库与多群并发。",
-        highlights=("最高 1GB 内存映射热读", "6–12 路并发读池零排队", "后台向量补齐提速"),
+        summary="拉满 SQLite 页缓存、最高 1GB 内存映射与最多 4 路并行读连接池，显著提速大库与多群并发同时控住内存上限。",
+        highlights=("最高 1GB 内存映射热读", "最高 4 路并发读池控内存", "后台向量补齐提速"),
     ),
     PerformanceTierSpec(
         id="compat",
@@ -970,7 +970,7 @@ def resolve_tier_defaults(
         defaults = {
             "performance.sqlite_cache_size_mb": 64,
             "performance.sqlite_mmap_size_mb": turbo_mmap,
-            "performance.sqlite_read_pool_size": max(6, min(12, cpus)),
+            "performance.sqlite_read_pool_size": min(4, max(2, cpus)),
             "performance.sqlite_synchronous": "NORMAL",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 512,
@@ -1001,7 +1001,7 @@ def resolve_tier_defaults(
         defaults = {
             "performance.sqlite_cache_size_mb": 32,
             "performance.sqlite_mmap_size_mb": balanced_mmap,
-            "performance.sqlite_read_pool_size": max(3, min(6, cpus)),
+            "performance.sqlite_read_pool_size": min(4, max(2, cpus)),
             "performance.sqlite_synchronous": "NORMAL",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 256,
