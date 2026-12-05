@@ -50,6 +50,13 @@ class SummaryBatchStore:
         with self._lock:
             yield self._conn
 
+    async def _run_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        """Execute a synchronous DB operation off-loop under the store's close barrier."""
+        guard = getattr(self, "_guard_operation_sync", None)
+        if callable(guard):
+            return await asyncio.to_thread(guard, operation, *args, **kwargs)
+        return await asyncio.to_thread(operation, *args, **kwargs)
+
     @staticmethod
     def _summary_content_clause(*, unsummarized: bool = False, all_timeline_nonempty: bool = False) -> str:
         pending = (
@@ -300,7 +307,7 @@ class SummaryBatchStore:
                     ):
                         raise ValueError('summary event is outside the pending session')
                 return self._create_summary_batch_sync(session_id, scope, rows, metadata=metadata)
-        return await asyncio.to_thread(create)
+        return await self._run_sync(create)
 
     async def migrate_summary_failure(self, session_id: str, max_calls: int, cooldown: int = 0) -> None:
         """Import the old session blocker once; preserve its candidate and raw events."""
@@ -341,14 +348,14 @@ class SummaryBatchStore:
                     WHERE id=?''', ('retry_pending' if rows else 'quarantined', max(0, max_calls - 1), due,
                                     'repair:旧批次需要纠正引用、移除无来源的结论并同步修正正文。' if is_evidence else failure['last_error'], batch_id))
                 self._conn.execute('DELETE FROM summary_failures WHERE session_id=?', (session_id,))
-        await asyncio.to_thread(migrate)
+        await self._run_sync(migrate)
 
     async def get_summary_batch(self, batch_id: str):
         def read():
             with self._lock:
                 row = self._conn.execute('SELECT * FROM summary_batches WHERE id=?', (batch_id,)).fetchone()
                 return dict(row) if row else None
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def get_due_summary_batch(
         self,
@@ -376,7 +383,7 @@ class SummaryBatchStore:
                 ).fetchone()
                 return dict(row) if row else None
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def next_summary_batch(self, session_id: str, *, force=False):
         def _query(conn):
@@ -395,7 +402,10 @@ class SummaryBatchStore:
                     return _query(conn)
             with self._lock:
                 return _query(self._conn)
-        return await asyncio.to_thread(read)
+        run_sync = getattr(self, "_run_sync", None)
+        if callable(run_sync):
+            return await run_sync(read)
+        return await SummaryBatchStore._run_sync(self, read)
 
     async def oldest_due_summary_batches(self, *, limit: int = 5) -> list[dict[str, Any]]:
         """Freeze a globally oldest bounded trial manifest, including one session's multiple batches."""
@@ -410,7 +420,7 @@ class SummaryBatchStore:
                     [*self._due_params(), max(1, min(5, int(limit)))],
                 ).fetchall()
                 return [dict(row) for row in rows]
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def next_due_summary_batches(
         self,
@@ -496,7 +506,7 @@ class SummaryBatchStore:
                 rows = self._conn.execute(query, params).fetchall()
                 return [dict(row) for row in rows]
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def summary_recovery_sessions(self, *, limit=1, after_session_id="", exclude_session_ids=()):
         """Discover quiet sessions with due batches or unassigned originals."""
@@ -521,7 +531,7 @@ class SummaryBatchStore:
                     [*self._due_params(), *excluded, clean_text(after_session_id, 200), max(1, int(limit))],
                 ).fetchall()
                 return [dict(row) for row in rows]
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def release_summary_budget_deferrals(self) -> None:
         """Release pending delays that were caused only by the hourly budget."""
@@ -532,7 +542,7 @@ class SummaryBatchStore:
                     "WHERE state IN ('pending','retry_pending') AND retry_reason=?",
                     (utc_now(), self.BUDGET_RETRY_REASON),
                 )
-        await asyncio.to_thread(release)
+        await self._run_sync(release)
 
     async def summary_budget_available(self, session_id: str, hourly_limit: int) -> bool:
         """Cheap admission hint; reserve_summary_call remains the final authority."""
@@ -547,7 +557,7 @@ class SummaryBatchStore:
                     (session_id, cutoff),
                 ).fetchone()[0]
                 return calls < max(1, hourly_limit)
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def summary_batch_context(self, batch_id: str) -> dict[str, Any] | None:
         """Return the batch snapshot and every owned event's persisted context.
@@ -610,7 +620,7 @@ class SummaryBatchStore:
                     ],
                 }
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def summary_batch_rows(self, batch_id: str):
         def read():
@@ -620,7 +630,7 @@ class SummaryBatchStore:
                     WHERE e.batch_id=? AND t.summarized_at='' AND COALESCE(t.checkpoint_discarded_at,'')=''
                     ORDER BY COALESCE(julianday(NULLIF(t.occurred_at,'')),julianday(NULLIF(t.created_at,'')),0),
                              t.created_at,t.id''', (batch_id,)).fetchall()]
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def finish_already_summarized_batch(self, batch_id: str) -> bool:
         """Retire a due, unleased batch whose original events already have receipts."""
@@ -642,7 +652,7 @@ class SummaryBatchStore:
                     (utc_now(), batch_id, *self._due_params()),
                 )
                 return cursor.rowcount == 1
-        return await asyncio.to_thread(finish)
+        return await self._run_sync(finish)
 
     def _session_revision_for_summary_in_tx(self, session_id: str) -> int:
         reader = getattr(self, "_get_session_revision_in_tx", None)
@@ -748,7 +758,7 @@ class SummaryBatchStore:
                 )
                 return True
 
-        return await asyncio.to_thread(abort)
+        return await self._run_sync(abort)
 
     @staticmethod
     def _budget_release_at(oldest_attempt: Any, now: datetime) -> str:
@@ -886,7 +896,7 @@ class SummaryBatchStore:
                 # The hourly budget needs only recent reservations; lifetime counts live on the batch.
                 self._conn.execute('DELETE FROM summary_batch_calls WHERE attempted_at<?', ((now - timedelta(days=2)).isoformat(timespec='seconds'),))
                 return True
-        return await asyncio.to_thread(reserve)
+        return await self._run_sync(reserve)
 
     async def defer_summary_batch(
         self,
@@ -958,7 +968,7 @@ class SummaryBatchStore:
                      utc_now(), *where_params),
                 )
                 return bool(cursor.rowcount)
-        return await asyncio.to_thread(update)
+        return await self._run_sync(update)
 
     async def release_summary_batch(self, batch_id: str, *, mode: str = "retry") -> dict[str, Any]:
         """Release a quarantined batch's events after explicit human review.
@@ -1027,7 +1037,7 @@ class SummaryBatchStore:
                     "state": state,
                 }
 
-        return await asyncio.to_thread(release)
+        return await self._run_sync(release)
 
     async def list_quarantined_batches(self, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """Read the quarantined queue for the panel, most recently touched first.
@@ -1055,7 +1065,7 @@ class SummaryBatchStore:
                     "legacy_failures": int(legacy or 0),
                     "batches": [dict(row) for row in rows],
                 }
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def close_orphan_retry_batches(self) -> int:
         """Retire queued batches whose raw events are gone; they can never run."""
@@ -1075,7 +1085,7 @@ class SummaryBatchStore:
                     )
                     return int(cursor.rowcount or 0)
 
-        return await asyncio.to_thread(update)
+        return await self._run_sync(update)
 
     async def list_pending_batches(self, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """Read the batches still waiting for a normal summary pass.
@@ -1106,7 +1116,7 @@ class SummaryBatchStore:
                     "legacy_failures": 0,
                     "batches": [dict(row) for row in rows],
                 }
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def list_processed_batches(self, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         """Read batches that already finished, most recently touched first.
@@ -1132,7 +1142,7 @@ class SummaryBatchStore:
                     "legacy_failures": 0,
                     "batches": [dict(row) for row in rows],
                 }
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def release_quarantined_batches(
         self, *, mode: str = "retry", batch_ids=None, all_quarantined: bool = False, limit=None
@@ -1202,7 +1212,7 @@ class SummaryBatchStore:
                     "skipped": skipped,
                     "candidates": len(ids),
                 }
-        return await asyncio.to_thread(release)
+        return await self._run_sync(release)
 
     async def reap_stale_quarantined_batches(
         self, *, older_than_days: int, limit: int = 50, mode: str = "retry"
@@ -1228,7 +1238,7 @@ class SummaryBatchStore:
                 ).fetchall()
                 return [clean_text(row[0], 160) for row in rows if clean_text(row[0], 160)]
 
-        ids = await asyncio.to_thread(select)
+        ids = await self._run_sync(select)
         if not ids:
             return {"ok": True, "released": 0, "mode": mode, "cutoff": cutoff}
         result = await self.release_quarantined_batches(mode=mode, batch_ids=ids)
@@ -1303,7 +1313,7 @@ class SummaryBatchStore:
                     "batch_ids": released_ids,
                 }
 
-        return await asyncio.to_thread(recover)
+        return await self._run_sync(recover)
 
     async def finish_summary_batch(
         self,
@@ -1394,7 +1404,7 @@ class SummaryBatchStore:
             if mismatch_error is not None:
                 raise mismatch_error
             return result_memory_id
-        return await asyncio.to_thread(finish)
+        return await self._run_sync(finish)
 
     async def summary_progress(self) -> dict[str, Any]:
         def read():
@@ -1433,7 +1443,7 @@ class SummaryBatchStore:
                         'legacy_failures': int(legacy or 0),
                         'frozen_events': int(frozen or 0),
                         'no_memory_batches': counts.get('no_memory', 0)}
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def summary_status_snapshot(
         self,
@@ -1534,7 +1544,7 @@ class SummaryBatchStore:
                 return {'batches': batches, 'sources': by_batch, 'budgets': budgets,
                         'originals': originals, 'counts': counts, 'memories': memories,
                         'raw_events': int(raw_events)}
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def archive_unbatched_orphan_windows(
         self,
@@ -1606,7 +1616,7 @@ class SummaryBatchStore:
                         affected_by_window[token] = affected
             return affected_by_window
 
-        return await asyncio.to_thread(write)
+        return await self._run_sync(write)
 
     async def reconcile_unbatched_orphan_rows(
         self,
@@ -1666,4 +1676,4 @@ class SummaryBatchStore:
                         affected_by_window[token] = affected
             return affected_by_window
 
-        return await asyncio.to_thread(write)
+        return await self._run_sync(write)

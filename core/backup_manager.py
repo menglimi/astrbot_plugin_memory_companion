@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -18,7 +19,7 @@ import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 
 
 TRIGGER_TYPES = frozenset({"version_upgrade", "pre_migration", "daily_auto", "manual"})
@@ -28,8 +29,58 @@ DEFAULT_MAX_TOTAL_MB = 512
 MIN_RETENTION_DAYS = 1
 MAX_RETENTION_DAYS = 365
 DEFAULT_RETENTION_DAYS = 7
+DEFAULT_BACKUP_PAGES_PER_STEP = 2048
+DEFAULT_BACKUP_SLEEP_SECONDS = 0.01
+DEFAULT_MIN_KEEP_COPIES = 3
+DEFAULT_QUOTA_HEADROOM_FACTOR = 1.15
+WEEKLY_FULL_INTEGRITY_INTERVAL_DAYS = 7
 MANIFEST_FILENAME = "manifest.json"
 MANIFEST_VERSION = 1
+
+
+def compute_effective_max_total_mb(
+    configured_max_total_mb: int,
+    *,
+    db_size_bytes: int = 0,
+    min_keep_copies: int = DEFAULT_MIN_KEEP_COPIES,
+    headroom_factor: float = DEFAULT_QUOTA_HEADROOM_FACTOR,
+) -> int:
+    """Return effective rolling backup quota (MiB) with a dynamic large-DB floor.
+
+    Ensures a single large database (e.g. > 512 MiB) never causes auto-pruning
+    to wipe all historical snapshots down to a single copy:
+    ``effective = max(configured_mb, ceil(db_mb * min_keep * 1.15))``.
+    """
+    safe_cfg_mb = min(MAX_TOTAL_MB, max(0, int(configured_max_total_mb)))
+    if safe_cfg_mb == 0:
+        return 0
+    safe_db_bytes = max(0, int(db_size_bytes or 0))
+    safe_keep = max(0, int(min_keep_copies or 0))
+    if safe_db_bytes <= 0 or safe_keep <= 0:
+        return safe_cfg_mb
+    db_mb = safe_db_bytes / (1024 * 1024)
+    floor_mb = int(math.ceil(db_mb * safe_keep * max(1.0, float(headroom_factor))))
+    return max(safe_cfg_mb, floor_mb)
+
+
+def compute_effective_max_total_bytes(
+    configured_max_total_mb: int,
+    *,
+    db_size_bytes: int = 0,
+    min_keep_copies: int = DEFAULT_MIN_KEEP_COPIES,
+    headroom_factor: float = DEFAULT_QUOTA_HEADROOM_FACTOR,
+) -> int:
+    """Return effective rolling backup quota in bytes with a dynamic large-DB floor."""
+    safe_cfg_mb = min(MAX_TOTAL_MB, max(0, int(configured_max_total_mb)))
+    if safe_cfg_mb == 0:
+        return 0
+    safe_cfg_bytes = safe_cfg_mb * 1024 * 1024
+    safe_db_bytes = max(0, int(db_size_bytes or 0))
+    safe_keep = max(0, int(min_keep_copies or 0))
+    if safe_db_bytes <= 0 or safe_keep <= 0:
+        return safe_cfg_bytes
+    floor_bytes = int(math.ceil(safe_db_bytes * safe_keep * max(1.0, float(headroom_factor))))
+    return max(safe_cfg_bytes, floor_bytes)
 
 
 def clamp_backup_max_total_mb(value: Any, *, default: int = DEFAULT_MAX_TOTAL_MB) -> int:
@@ -213,10 +264,17 @@ class BackupError(RuntimeError):
 
 
 class BackupIntegrityError(BackupError):
-    """Raised when a backup snapshot fails ``PRAGMA integrity_check``."""
+    """Raised when a backup snapshot fails ``PRAGMA integrity_check`` or ``PRAGMA quick_check``."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message, code="backup_integrity_failed")
+
+
+class BackupCancelledError(BackupError):
+    """Raised when an online backup is interrupted by store shutdown."""
+
+    def __init__(self, message: str = "backup cancelled during shutdown") -> None:
+        super().__init__(message, code="backup_cancelled")
 
 
 def _utc_now_dt() -> datetime:
@@ -249,10 +307,16 @@ def _clean_label(value: Any, limit: int = 160) -> str:
     return " ".join(str(value or "").strip().split())[:limit]
 
 
-def _file_sha256(path: Path) -> str:
+def _file_sha256(
+    path: Path,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while True:
+            if cancel_check is not None and cancel_check():
+                raise BackupCancelledError("backup checksum cancelled during shutdown")
             chunk = handle.read(_HASH_CHUNK_BYTES)
             if not chunk:
                 break
@@ -260,13 +324,38 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _integrity_check_connection(conn: sqlite3.Connection) -> tuple[bool, str]:
-    rows = conn.execute("PRAGMA integrity_check").fetchall()
+def _integrity_check_connection(
+    conn: sqlite3.Connection,
+    *,
+    quick: bool = False,
+) -> tuple[bool, str]:
+    pragma = "PRAGMA quick_check" if quick else "PRAGMA integrity_check"
+    rows = conn.execute(pragma).fetchall()
     messages = [str(row[0] or "").strip() for row in rows if row]
     if len(messages) == 1 and messages[0].lower() == "ok":
         return True, "ok"
-    detail = "; ".join(messages[:5]) or "integrity_check returned empty result"
+    detail = "; ".join(messages[:5]) or f"{pragma} returned empty result"
     return False, detail
+
+
+def _open_readonly_backup_source(db_path: Path, *, timeout: float = 10.0) -> sqlite3.Connection:
+    """Open a short-lived read-only SQLite connection for lock-free online backup."""
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA query_only=1")
+        conn.execute(f"PRAGMA busy_timeout={int(max(1.0, float(timeout)) * 1000)}")
+        try:
+            conn.execute("PRAGMA mmap_size=0")
+        except sqlite3.OperationalError:
+            pass
+    except BaseException:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    return conn
 
 
 def _integrity_check_file(path: Path) -> tuple[bool, str]:
@@ -386,6 +475,9 @@ class BackupManager:
         status = str(item.get("integrity_status") or "unchecked").strip().lower()
         if status not in {"ok", "corrupted", "unchecked"}:
             status = "unchecked"
+        integrity_mode = _clean_label(item.get("integrity_mode"), 32).lower()
+        if integrity_mode not in {"quick_check", "integrity_check"}:
+            integrity_mode = "integrity_check" if status == "ok" else ""
         return {
             "id": backup_id,
             "filename": backup_id,
@@ -396,6 +488,7 @@ class BackupManager:
             "size_bytes": size_bytes,
             "sha256": _clean_label(item.get("sha256"), 128),
             "integrity_status": status,
+            "integrity_mode": integrity_mode,
             "integrity_checked_at": _clean_label(item.get("integrity_checked_at"), 64),
             "integrity_detail": _clean_label(item.get("integrity_detail"), 240),
             "pinned": bool(item.get("pinned", False)),
@@ -456,10 +549,46 @@ class BackupManager:
             changed = True
         return reconciled, changed
 
+    def _should_use_quick_check(
+        self,
+        trigger: str,
+        created_dt: datetime,
+        integrity_mode: str = "auto",
+    ) -> bool:
+        mode = str(integrity_mode or "auto").strip().lower()
+        if mode in {"full", "integrity_check"}:
+            return False
+        if mode in {"quick", "quick_check"}:
+            return True
+        if trigger in {"pre_migration", "version_upgrade"}:
+            return False
+        if trigger == "daily_auto":
+            utc_dt = created_dt.astimezone(timezone.utc)
+            if utc_dt.weekday() == 6:
+                return False
+            cutoff = utc_dt - timedelta(days=WEEKLY_FULL_INTEGRITY_INTERVAL_DAYS)
+            with self._lock:
+                entries = self._read_manifest_locked()
+            has_recent_full = False
+            for item in entries.values():
+                if (
+                    item.get("integrity_status") == "ok"
+                    and item.get("integrity_mode") == "integrity_check"
+                ):
+                    checked_dt = _parse_iso_utc(
+                        item.get("integrity_checked_at") or item.get("created_at")
+                    )
+                    if checked_dt is not None and checked_dt >= cutoff:
+                        has_recent_full = True
+                        break
+            return has_recent_full
+        return True
+
     def create_backup(
         self,
-        source_conn: sqlite3.Connection,
+        source_conn: sqlite3.Connection | None = None,
         *,
+        source_db_path: Path | str | None = None,
         trigger: str = "manual",
         plugin_version: str = "",
         schema_version: str = "",
@@ -469,12 +598,26 @@ class BackupManager:
         max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
         max_total_bytes: int | None = None,
         retention_days: int = DEFAULT_RETENTION_DAYS,
+        min_keep_copies: int = DEFAULT_MIN_KEEP_COPIES,
+        db_size_bytes: int = 0,
+        pages_per_step: int = DEFAULT_BACKUP_PAGES_PER_STEP,
+        sleep_seconds: float = DEFAULT_BACKUP_SLEEP_SECONDS,
+        integrity_mode: str = "auto",
+        cancel_check: Callable[[], bool] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Take a consistent online SQLite backup, verify integrity, and register it in manifest."""
+        """Take a consistent online SQLite backup, verify integrity, and register it in manifest.
+
+        When ``source_db_path`` is supplied, the snapshot opens a dedicated short-lived
+        ``mode=ro`` source connection and runs paginated yielding ``backup()``, integrity
+        verification, and SHA-256 hashing completely lock-free so foreground writers are
+        never stalled.
+        """
         clean_trigger = str(trigger or "manual").strip().lower()
         if clean_trigger not in TRIGGER_TYPES:
             raise ValueError(f"unsupported backup trigger: {clean_trigger}")
+        if source_conn is None and source_db_path is None:
+            raise ValueError("either source_conn or source_db_path is required")
 
         created_dt = now or _utc_now_dt()
         if created_dt.tzinfo is None:
@@ -482,63 +625,123 @@ class BackupManager:
         stamp = created_dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         filename = f"{self.db_stem}.{clean_trigger}.{stamp}.{secrets.token_hex(2)}.db"
 
-        with self._lock:
-            self._ensure_dir()
-            final_path = self.resolve_safe_path(filename)
-            temp_path = self.backups_dir / f".{filename}.tmp"
-            try:
+        use_quick = self._should_use_quick_check(clean_trigger, created_dt, integrity_mode)
+        safe_pages = max(1, int(pages_per_step)) if int(pages_per_step) > 0 else -1
+        safe_sleep = max(0.0, float(sleep_seconds))
+
+        def _check_cancelled() -> None:
+            if cancel_check is not None and cancel_check():
+                raise BackupCancelledError("backup cancelled during shutdown")
+
+        def _progress_callback(_status: int, _remaining: int, _total: int) -> None:
+            _check_cancelled()
+
+        self._ensure_dir()
+        final_path = self.resolve_safe_path(filename)
+        temp_path = self.backups_dir / f".{filename}.tmp"
+
+        # Phase 1: lock-free paginated online copy, integrity verification, and SHA-256.
+        try:
+            _check_cancelled()
+            opened_src: sqlite3.Connection | None = None
+            if source_db_path is not None:
+                src_path = Path(source_db_path)
+                if src_path.is_file():
+                    opened_src = _open_readonly_backup_source(src_path)
+                    active_src = opened_src
+                elif source_conn is not None:
+                    active_src = source_conn
+                else:
+                    raise BackupError(f"source database does not exist: {src_path}")
+            else:
+                assert source_conn is not None
+                active_src = source_conn
                 try:
-                    source_conn.commit()
+                    active_src.commit()
                 except sqlite3.Error:
                     pass
-                with closing(sqlite3.connect(str(temp_path), timeout=30.0)) as dest_conn:
-                    source_conn.backup(dest_conn)
-                    dest_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
-                    ok, detail = _integrity_check_connection(dest_conn)
-                _cleanup_sqlite_sidecars(temp_path)
-                if not ok:
-                    raise BackupIntegrityError(f"backup failed PRAGMA integrity_check: {detail}")
-                _best_effort_chmod(temp_path, 0o600)
-                os.replace(temp_path, final_path)
-            except BackupError:
-                _cleanup_sqlite_sidecars(temp_path)
-                if temp_path.exists():
-                    try:
-                        temp_path.unlink()
-                    except OSError:
-                        pass
-                raise
-            except Exception as exc:
-                _cleanup_sqlite_sidecars(temp_path)
-                if temp_path.exists():
-                    try:
-                        temp_path.unlink()
-                    except OSError:
-                        pass
-                raise BackupError(f"backup snapshot failed: {type(exc).__name__}: {exc}") from exc
 
-            stat = final_path.stat()
-            checksum = _file_sha256(final_path)
-            checked_at = _iso_utc(created_dt)
-            entry = self._normalize_entry(
-                filename,
-                {
-                    "id": filename,
-                    "filename": filename,
-                    "trigger": clean_trigger,
-                    "created_at": checked_at,
-                    "plugin_version": plugin_version,
-                    "schema_version": schema_version,
-                    "size_bytes": stat.st_size,
-                    "sha256": checksum,
-                    "integrity_status": "ok",
-                    "integrity_checked_at": checked_at,
-                    "integrity_detail": "ok",
-                    "pinned": bool(pinned),
-                    "note": note,
-                },
-                file_stat=stat,
-            )
+            try:
+                with closing(sqlite3.connect(str(temp_path), timeout=30.0)) as dest_conn:
+                    try:
+                        dest_conn.execute("PRAGMA mmap_size=0")
+                    except sqlite3.OperationalError:
+                        pass
+                    try:
+                        active_src.backup(
+                            dest_conn,
+                            pages=safe_pages,
+                            sleep=safe_sleep,
+                            progress=_progress_callback if cancel_check is not None else None,
+                        )
+                    finally:
+                        if opened_src is not None:
+                            try:
+                                opened_src.close()
+                            except Exception:
+                                pass
+                            opened_src = None
+                    _check_cancelled()
+                    dest_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                    ok, detail = _integrity_check_connection(dest_conn, quick=use_quick)
+            finally:
+                if opened_src is not None:
+                    try:
+                        opened_src.close()
+                    except Exception:
+                        pass
+
+            _cleanup_sqlite_sidecars(temp_path)
+            if not ok:
+                check_label = "PRAGMA quick_check" if use_quick else "PRAGMA integrity_check"
+                raise BackupIntegrityError(f"backup failed {check_label}: {detail}")
+            _check_cancelled()
+            checksum = _file_sha256(temp_path, cancel_check=cancel_check)
+            _check_cancelled()
+            stat = temp_path.stat()
+            _best_effort_chmod(temp_path, 0o600)
+            os.replace(temp_path, final_path)
+        except BackupError:
+            _cleanup_sqlite_sidecars(temp_path)
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+            raise
+        except Exception as exc:
+            _cleanup_sqlite_sidecars(temp_path)
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+            raise BackupError(f"backup snapshot failed: {type(exc).__name__}: {exc}") from exc
+
+        # Phase 2: brief manifest update + rolling retention under BackupManager._lock.
+        checked_at = _iso_utc(created_dt)
+        entry = self._normalize_entry(
+            filename,
+            {
+                "id": filename,
+                "filename": filename,
+                "trigger": clean_trigger,
+                "created_at": checked_at,
+                "plugin_version": plugin_version,
+                "schema_version": schema_version,
+                "size_bytes": stat.st_size,
+                "sha256": checksum,
+                "integrity_status": "ok",
+                "integrity_mode": "quick_check" if use_quick else "integrity_check",
+                "integrity_checked_at": checked_at,
+                "integrity_detail": "ok",
+                "pinned": bool(pinned),
+                "note": note,
+            },
+            file_stat=stat,
+        )
+        effective_db_bytes = max(int(db_size_bytes or 0), int(stat.st_size))
+        with self._lock:
             entries, _ = self._reconcile_entries_locked()
             entries[filename] = entry
             self._write_manifest_locked(entries)
@@ -555,6 +758,8 @@ class BackupManager:
                         max_total_mb=max_total_mb,
                         max_total_bytes=max_total_bytes,
                         retention_days=retention_days,
+                        min_keep_copies=min_keep_copies,
+                        db_size_bytes=effective_db_bytes,
                         now=created_dt,
                         protect_ids={filename},
                     )
@@ -594,13 +799,36 @@ class BackupManager:
             )
             total_bytes = sum(int(item.get("size_bytes") or 0) for item in ordered)
             safe_max_mb = min(MAX_TOTAL_MB, max(0, int(max_total_mb)))
+            safe_db_bytes = max(0, int(db_size_bytes or 0))
+            inferred_db_bytes = max(
+                safe_db_bytes,
+                max(
+                    (
+                        int(item.get("size_bytes") or 0)
+                        for item in ordered
+                        if item.get("integrity_status") == "ok"
+                    ),
+                    default=0,
+                ),
+            )
+            effective_max_mb = compute_effective_max_total_mb(
+                safe_max_mb,
+                db_size_bytes=inferred_db_bytes,
+            )
             resolved_max_bytes = (
                 max(0, int(max_total_bytes))
                 if max_total_bytes is not None
                 else safe_max_mb * 1024 * 1024
             )
+            effective_max_bytes = (
+                resolved_max_bytes
+                if max_total_bytes is not None
+                else compute_effective_max_total_bytes(
+                    safe_max_mb,
+                    db_size_bytes=inferred_db_bytes,
+                )
+            )
             safe_days = min(MAX_RETENTION_DAYS, max(0, int(retention_days)))
-            safe_db_bytes = max(0, int(db_size_bytes or 0))
             disk_free_bytes, disk_total_bytes = _disk_usage_for_dir(self.backups_dir)
             newest = ordered[0] if ordered else None
             return {
@@ -615,6 +843,10 @@ class BackupManager:
                     "configured_backup_dir": str(configured_backup_dir or "").strip()[:400] if using_custom_dir else "",
                     "max_total_mb": safe_max_mb,
                     "max_total_bytes": resolved_max_bytes,
+                    "effective_max_total_mb": effective_max_mb,
+                    "effective_max_total_bytes": effective_max_bytes,
+                    "min_keep_copies": DEFAULT_MIN_KEEP_COPIES,
+                    "dynamic_quota_applied": effective_max_bytes > resolved_max_bytes,
                     "max_total_mb_min": MIN_TOTAL_MB,
                     "max_total_mb_limit": MAX_TOTAL_MB,
                     "retention_days": safe_days,
@@ -654,6 +886,7 @@ class BackupManager:
             if not expected_sha256:
                 entry["sha256"] = actual_sha256
             entry["integrity_status"] = "ok" if ok else "corrupted"
+            entry["integrity_mode"] = "integrity_check"
             entry["integrity_checked_at"] = checked_at
             entry["integrity_detail"] = _clean_label(detail, 240)
             entries[target.name] = entry
@@ -692,6 +925,8 @@ class BackupManager:
         max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
         max_total_bytes: int | None = None,
         retention_days: int = DEFAULT_RETENTION_DAYS,
+        min_keep_copies: int = DEFAULT_MIN_KEEP_COPIES,
+        db_size_bytes: int = 0,
         now: datetime | None = None,
         protect_ids: set[str] | None = None,
     ) -> dict[str, Any]:
@@ -703,6 +938,8 @@ class BackupManager:
                 max_total_mb=max_total_mb,
                 max_total_bytes=max_total_bytes,
                 retention_days=retention_days,
+                min_keep_copies=min_keep_copies,
+                db_size_bytes=db_size_bytes,
                 now=now or _utc_now_dt(),
                 protect_ids=set(protect_ids or ()),
             )
@@ -714,6 +951,8 @@ class BackupManager:
         max_total_mb: int,
         max_total_bytes: int | None = None,
         retention_days: int,
+        min_keep_copies: int = DEFAULT_MIN_KEEP_COPIES,
+        db_size_bytes: int = 0,
         now: datetime,
         protect_ids: set[str],
     ) -> dict[str, Any]:
@@ -772,11 +1011,27 @@ class BackupManager:
                 if created_dt is not None and created_dt < cutoff:
                     _remove_item(item)
 
-        # Pass 2: capacity cap (oldest first).
+        # Pass 2: capacity cap (oldest first) with dynamic large-DB floor so a
+        # single DB larger than max_total_mb never wipes all historical snapshots.
+        unit_db_bytes = max(
+            max(0, int(db_size_bytes or 0)),
+            max(
+                (
+                    int(item.get("size_bytes") or 0)
+                    for item in ordered_newest
+                    if item.get("integrity_status") == "ok"
+                ),
+                default=0,
+            ),
+        )
         safe_max_bytes = (
             max(0, int(max_total_bytes))
             if max_total_bytes is not None
-            else min(MAX_TOTAL_MB, max(0, int(max_total_mb))) * 1024 * 1024
+            else compute_effective_max_total_bytes(
+                max_total_mb,
+                db_size_bytes=unit_db_bytes,
+                min_keep_copies=min_keep_copies,
+            )
         )
         if safe_max_bytes > 0:
             remaining_oldest = sorted(
@@ -803,6 +1058,7 @@ class BackupManager:
             "freed_bytes": freed_bytes,
             "remaining_count": len(entries),
             "remaining_bytes": remaining_bytes,
+            "effective_max_total_bytes": safe_max_bytes,
         }
 
     def needs_daily_backup(self, *, now: datetime | None = None) -> bool:
@@ -823,39 +1079,54 @@ class BackupManager:
 
     def maybe_create_daily_backup(
         self,
-        source_conn: sqlite3.Connection,
+        source_conn: sqlite3.Connection | None = None,
         *,
+        source_db_path: Path | str | None = None,
         enabled: bool = True,
         plugin_version: str = "",
         schema_version: str = "",
         max_total_mb: int = DEFAULT_MAX_TOTAL_MB,
         max_total_bytes: int | None = None,
         retention_days: int = DEFAULT_RETENTION_DAYS,
+        min_keep_copies: int = DEFAULT_MIN_KEEP_COPIES,
+        db_size_bytes: int = 0,
+        pages_per_step: int = DEFAULT_BACKUP_PAGES_PER_STEP,
+        sleep_seconds: float = DEFAULT_BACKUP_SLEEP_SECONDS,
+        integrity_mode: str = "auto",
+        cancel_check: Callable[[], bool] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Create today's rolling ``daily_auto`` backup if enabled and not yet taken today."""
         if not enabled:
             return {"ok": True, "skipped": True, "reason": "daily_backup_disabled"}
         current = now or _utc_now_dt()
-        with self._lock:
-            if not self.needs_daily_backup(now=current):
-                pruned = self.prune_backups(
-                    max_total_mb=max_total_mb,
-                    max_total_bytes=max_total_bytes,
-                    retention_days=retention_days,
-                    now=current,
-                )
-                return {"ok": True, "skipped": True, "reason": "already_backed_up_today", "pruned": pruned}
-            created = self.create_backup(
-                source_conn,
-                trigger="daily_auto",
-                plugin_version=plugin_version,
-                schema_version=schema_version,
-                note="每日自动滚动备份",
-                auto_prune=True,
+        if not self.needs_daily_backup(now=current):
+            pruned = self.prune_backups(
                 max_total_mb=max_total_mb,
                 max_total_bytes=max_total_bytes,
                 retention_days=retention_days,
+                min_keep_copies=min_keep_copies,
+                db_size_bytes=db_size_bytes,
                 now=current,
             )
-            return {"ok": True, "skipped": False, "backup": created}
+            return {"ok": True, "skipped": True, "reason": "already_backed_up_today", "pruned": pruned}
+        created = self.create_backup(
+            source_conn,
+            source_db_path=source_db_path,
+            trigger="daily_auto",
+            plugin_version=plugin_version,
+            schema_version=schema_version,
+            note="每日自动滚动备份",
+            auto_prune=True,
+            max_total_mb=max_total_mb,
+            max_total_bytes=max_total_bytes,
+            retention_days=retention_days,
+            min_keep_copies=min_keep_copies,
+            db_size_bytes=db_size_bytes,
+            pages_per_step=pages_per_step,
+            sleep_seconds=sleep_seconds,
+            integrity_mode=integrity_mode,
+            cancel_check=cancel_check,
+            now=current,
+        )
+        return {"ok": True, "skipped": False, "backup": created}
