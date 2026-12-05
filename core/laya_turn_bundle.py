@@ -68,6 +68,7 @@ _BUNDLE_CONTAINER_KEYS = (
     "laya_turn_bundle",
     "turn_intent_bundle",
     "private_companion_turn_bundle",
+    "_companion_v2_laya_turn_bundle",
 )
 _BUNDLE_NESTED_KEYS = (
     "prepared",
@@ -75,6 +76,7 @@ _BUNDLE_NESTED_KEYS = (
     "extras",
     "context",
     "metadata",
+    "_companion_v2_core_reply_context",
 )
 
 
@@ -173,7 +175,7 @@ def _read_field(obj: Any, key: str) -> Any:
 
 
 def _unwrap_bundle_candidate(raw: Any, *, _depth: int = 0) -> Any:
-    if raw is None or _depth > 3:
+    if raw is None or _depth > 4:
         return None
     if isinstance(raw, SharedTurnIntentBundle):
         return raw
@@ -197,12 +199,9 @@ def _unwrap_bundle_candidate(raw: Any, *, _depth: int = 0) -> Any:
             continue
         if isinstance(container, (str, bytes, int, float, bool, list, tuple, set)):
             continue
-        for key in _BUNDLE_CONTAINER_KEYS:
-            nested = _read_field(container, key)
-            if nested is not None and nested is not raw:
-                found = _unwrap_bundle_candidate(nested, _depth=_depth + 1)
-                if found is not None:
-                    return found
+        found = _unwrap_bundle_candidate(container, _depth=_depth + 1)
+        if found is not None:
+            return found
     return None
 
 

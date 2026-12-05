@@ -10083,6 +10083,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             candidate_target = clean_text(wa.get("target"), 120)
             if candidate_target and candidate_target in row_user_ids:
                 user_id = candidate_target
+            elif len(row_user_ids) == 1 and candidate_target.lower() in {"", "speaker"}:
+                user_id = next(iter(row_user_ids))
+            else:
+                user_id = ""
         if not user_id:
             return {"applied": False, "action": action, "code": "user_required"}
         platform = clean_text(getattr(ctx, "platform", ""), 40)
@@ -15742,6 +15746,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         attached ``self.recall_gate`` (if present) or defaults to allow.
         """
         async def _standalone_gate() -> Any:
+            hot_path_gate = getattr(self, "_evaluate_hot_path_recall_gate", None)
+            if callable(hot_path_gate):
+                res = hot_path_gate(ctx, req=req)
+                if inspect.isawaitable(res):
+                    return await res
+                return res
             gate = getattr(self, "recall_gate", None)
             if gate is None:
                 return None
@@ -15750,8 +15760,65 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             if not callable(judge):
                 return None
-            result = judge(ctx, req=req)
-            if asyncio.iscoroutine(result):
+            try:
+                sig = inspect.signature(judge)
+            except (TypeError, ValueError):
+                sig = None
+            accepts_positional = True
+            has_var_kw = False
+            param_names: set[str] = set()
+            if sig is not None:
+                params = list(sig.parameters.values())
+                param_names = {p.name for p in params}
+                has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+                accepts_positional = any(
+                    p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
+                    )
+                    for p in params
+                )
+            if not accepts_positional:
+                engine_fn = getattr(self, "_retrieval_gate_engine", None)
+                engine = (
+                    engine_fn()
+                    if callable(engine_fn)
+                    else clean_text(
+                        self.config.get("retrieval.retrieval_gate_engine", "auto_jev"),
+                        40,
+                    )
+                    or "auto_jev"
+                )
+                recent_fn = getattr(self, "_recent_turns_for_recall_gate", None)
+                recent_turns = recent_fn(req) if callable(recent_fn) else ()
+                resolver_fn = getattr(self, "_resolve_gate_llm_provider", None)
+                candidate_kwargs: dict[str, Any] = {
+                    "engine": engine,
+                    "context": getattr(self, "context", None),
+                    "message_text": clean_text(getattr(ctx, "message_text", ""), 2000),
+                    "recent_turns": recent_turns,
+                    "llm_provider_resolver": (
+                        (lambda: resolver_fn(ctx)) if callable(resolver_fn) else None
+                    ),
+                    "usage_recorder": getattr(self, "_record_token_usage", None),
+                }
+                if "ctx" in param_names:
+                    candidate_kwargs["ctx"] = ctx
+                if "req" in param_names:
+                    candidate_kwargs["req"] = req
+                call_kwargs = (
+                    candidate_kwargs
+                    if has_var_kw
+                    else {k: v for k, v in candidate_kwargs.items() if k in param_names}
+                )
+                result = judge(**call_kwargs)
+            elif has_var_kw or "req" in param_names or sig is None:
+                result = judge(ctx, req=req)
+            else:
+                result = judge(ctx)
+            if inspect.isawaitable(result):
                 return await result
             return result
 

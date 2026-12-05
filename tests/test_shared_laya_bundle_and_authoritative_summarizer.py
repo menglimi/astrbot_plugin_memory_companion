@@ -243,6 +243,103 @@ class SharedLayaBundleRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("jev", res_standalone.source)
         self.assertEqual(1, duplicate_gate.await_count)
 
+    def test_extract_laya_turn_bundle_hits_companion_v2_foreground_extra_keys(self) -> None:
+        raw_bundle = {
+            "memory_recall_need": "none",
+            "turn_tone": "playful",
+            "turn_posture": "casual",
+            "source": "laya_bundle",
+        }
+        # Direct foreground extra key from companion host router
+        ev_direct = _FakeEventWithExtras(
+            extras={"_companion_v2_laya_turn_bundle": raw_bundle}
+        )
+        extracted_direct = extract_laya_turn_bundle(ev_direct)
+        self.assertIsNotNone(extracted_direct)
+        assert extracted_direct is not None
+        self.assertEqual("none", extracted_direct.memory_recall_need)
+        self.assertEqual("playful", extracted_direct.turn_tone)
+
+        # Nested core reply context extra key: {"prepared": {"laya_turn_bundle": bundle}}
+        ev_nested = _FakeEventWithExtras(
+            extras={
+                "_companion_v2_core_reply_context": {
+                    "prepared": {"laya_turn_bundle": raw_bundle}
+                }
+            }
+        )
+        extracted_nested = extract_laya_turn_bundle(ev_nested)
+        self.assertIsNotNone(extracted_nested)
+        assert extracted_nested is not None
+        self.assertEqual("none", extracted_nested.memory_recall_need)
+        self.assertEqual("casual", extracted_nested.turn_posture)
+
+    async def test_evaluate_turn_recall_gate_delegates_hot_path_and_handles_kwonly_gate(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as cleanup:
+            service = MemoryCompanionService(
+                context=SimpleNamespace(marker="ctx-obj"),
+                config=_base_config(),
+                plugin_root=ROOT,
+                data_dir=Path(tmp),
+            )
+            cleanup.callback(service.close)
+            ctx = SessionContext(
+                session_id="qq:FriendMessage:u1",
+                scope="private",
+                platform="qq",
+                user_id="u1",
+                bot_id="bot-1",
+                message_text="今天天气怎么样",
+            )
+            req = SimpleNamespace(contexts=[], system_prompt="", prompt="今天天气怎么样")
+
+            # 1) Keyword-only HybridSemanticGate signature must NOT raise TypeError.
+            captured_kwargs: dict = {}
+
+            class _KwOnlyHybridGate:
+                async def judge_needs_long_term_recall(
+                    self,
+                    *,
+                    engine: str,
+                    context,
+                    message_text: str,
+                    recent_turns=(),
+                    llm_provider_resolver=None,
+                    usage_recorder=None,
+                ):
+                    captured_kwargs.update(
+                        {
+                            "engine": engine,
+                            "context": context,
+                            "message_text": message_text,
+                            "recent_turns": recent_turns,
+                        }
+                    )
+                    return SimpleNamespace(allow=False, source="jev", reason="kwonly_skip")
+
+            service.recall_gate = _KwOnlyHybridGate()
+            res_kw = await service._evaluate_turn_recall_gate(ctx, req=req)
+            self.assertTrue(res_kw.handled)
+            self.assertFalse(res_kw.allow)
+            self.assertEqual("jev", res_kw.source)
+            self.assertEqual("kwonly_skip", res_kw.reason)
+            self.assertEqual("今天天气怎么样", captured_kwargs["message_text"])
+            self.assertEqual("ctx-obj", getattr(captured_kwargs["context"], "marker", ""))
+
+            # 2) When _evaluate_hot_path_recall_gate is present, delegate cleanly to it.
+            hot_path_calls: list[tuple] = []
+
+            async def _fake_hot_path(c, *, req=None):
+                hot_path_calls.append((c, req))
+                return SimpleNamespace(allow=True, source="jev", reason="hot_path_allow")
+
+            service._evaluate_hot_path_recall_gate = _fake_hot_path
+            res_hp = await service._evaluate_turn_recall_gate(ctx, req=req)
+            self.assertTrue(res_hp.handled)
+            self.assertTrue(res_hp.allow)
+            self.assertEqual("hot_path_allow", res_hp.reason)
+            self.assertEqual(1, len(hot_path_calls))
+
     async def test_service_inject_and_bridge_recall_honor_bundle_without_duplicate_gate_call(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as cleanup:
             service = MemoryCompanionService(
@@ -753,11 +850,86 @@ class AuthoritativeSummarizerTests(unittest.IsolatedAsyncioTestCase):
                 group_ctx,
                 {"weight_adjustment": {"action": "boost", "target": "u1", "reason": "群里请求抬升"}},
                 "batch-group-boost",
-                [],
+                [{"event_type": "user_message", "subject_id": "u1", "content": "群里请求抬升"}],
                 evidence_gate_passed=True,
             )
             self.assertFalse(group_boost_res["applied"])
             self.assertEqual("person_weight_raise_requires_private", group_boost_res["code"])
+
+            # Group scope target resolution guardrails: never silently adjust ctx.user_id
+            # when target is ambiguous ("speaker") in multi-speaker batches or non-participant.
+            await service.store.set_person_weight(
+                user_id="u1", weight=60, platform="qq", bot_id="bot-1"
+            )
+            await service.store.set_person_weight(
+                user_id="u2", weight=60, platform="qq", bot_id="bot-1"
+            )
+            multi_rows = [
+                {"event_type": "user_message", "subject_id": "u1", "content": "随便聊聊"},
+                {"event_type": "user_message", "subject_id": "u2", "content": "以后当普通朋友吧"},
+            ]
+            ambiguous_res = await service._apply_summary_weight_adjustment(
+                group_ctx,
+                {"weight_adjustment": {"action": "demote", "target": "speaker", "reason": "请求疏远"}},
+                "batch-group-ambiguous",
+                multi_rows,
+                evidence_gate_passed=True,
+            )
+            self.assertFalse(ambiguous_res["applied"])
+            self.assertEqual("user_required", ambiguous_res["code"])
+
+            outsider_res = await service._apply_summary_weight_adjustment(
+                group_ctx,
+                {"weight_adjustment": {"action": "demote", "target": "u999", "reason": "非参与者"}},
+                "batch-group-outsider",
+                multi_rows,
+                evidence_gate_passed=True,
+            )
+            self.assertFalse(outsider_res["applied"])
+            self.assertEqual("user_required", outsider_res["code"])
+
+            # Neither u1 nor u2 should have been touched by ambiguous/outsider targets.
+            self.assertEqual(
+                60,
+                (await service.store.person_weight(user_id="u1", platform="qq", bot_id="bot-1", max_age_seconds=0))["weight"],
+            )
+            self.assertEqual(
+                60,
+                (await service.store.person_weight(user_id="u2", platform="qq", bot_id="bot-1", max_age_seconds=0))["weight"],
+            )
+
+            # Explicit participant target adjusts u2 (NOT ctx.user_id=u1).
+            exact_res = await service._apply_summary_weight_adjustment(
+                group_ctx,
+                {"weight_adjustment": {"action": "demote", "target": "u2", "reason": "u2明确请求疏远"}},
+                "batch-group-exact",
+                multi_rows,
+                evidence_gate_passed=True,
+            )
+            self.assertTrue(exact_res["applied"])
+            self.assertEqual(45, exact_res["after"])
+            self.assertEqual(
+                60,
+                (await service.store.person_weight(user_id="u1", platform="qq", bot_id="bot-1", max_age_seconds=0))["weight"],
+            )
+
+            # Single-speaker group batch with target="speaker" resolves to that sole speaker (u2), NOT ctx.user_id (u1).
+            single_speaker_rows = [
+                {"event_type": "user_message", "subject_id": "u2", "content": "真的别太熟了"},
+            ]
+            sole_res = await service._apply_summary_weight_adjustment(
+                group_ctx,
+                {"weight_adjustment": {"action": "demote", "target": "speaker", "reason": "唯一发言者要求疏远"}},
+                "batch-group-sole",
+                single_speaker_rows,
+                evidence_gate_passed=True,
+            )
+            self.assertTrue(sole_res["applied"])
+            self.assertEqual(30, sole_res["after"])
+            self.assertEqual(
+                60,
+                (await service.store.person_weight(user_id="u1", platform="qq", bot_id="bot-1", max_age_seconds=0))["weight"],
+            )
 
 
 class RegexProfileGatingTests(unittest.IsolatedAsyncioTestCase):
