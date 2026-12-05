@@ -10,7 +10,25 @@ from typing import Any
 
 MIN_MEMORY_HOOK_BUDGET_SECONDS = 0.1
 MAX_MEMORY_HOOK_BUDGET_SECONDS = 8.0
-DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = 2.0
+# Single source of truth for per-tier latency budgets (shared with
+# performance_tuning.py and _conf_schema.json so unmanaged fallback and
+# performance tiers never drift).
+TIER_MEMORY_HOOK_BUDGET_SECONDS: dict[str, float] = {
+    "eco": 2.0,
+    "balanced": 3.0,
+    "turbo": 3.0,
+    "compat": 5.0,
+}
+DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"]
+MIN_RECALL_LATENCY_BUDGET_MS = 500
+MAX_RECALL_LATENCY_BUDGET_MS = 8000
+TIER_RECALL_LATENCY_BUDGET_MS: dict[str, int] = {
+    "eco": 1200,
+    "balanced": 1800,
+    "turbo": 2200,
+    "compat": 3000,
+}
+DEFAULT_RECALL_LATENCY_BUDGET_MS = TIER_RECALL_LATENCY_BUDGET_MS["balanced"]
 MAX_MODEL_CALL_TIMEOUT_MS = 2000
 
 
@@ -282,8 +300,8 @@ def bounded_memory_hook_budget_seconds(value: Any) -> float:
     Booleans and values that are missing, non-finite or not positive fall back
     to the default, while positive values are clamped to ``[0.1, 8.0]``. The
     upper cap stops a local failure from holding a reply indefinitely while
-    giving slow-disk or ``compat`` deployments enough headroom; the default
-    stays at one second for fast local turns.
+    giving slow-disk or ``compat`` deployments enough headroom; the unmanaged
+    fallback default matches the ``balanced`` performance tier.
     """
     if isinstance(value, bool):
         return DEFAULT_MEMORY_HOOK_BUDGET_SECONDS

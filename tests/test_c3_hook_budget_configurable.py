@@ -34,7 +34,7 @@ MIN_MEMORY_HOOK_BUDGET_SECONDS = getattr(
     latency_module, "MIN_MEMORY_HOOK_BUDGET_SECONDS", 0.0
 )
 DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = getattr(
-    latency_module, "DEFAULT_MEMORY_HOOK_BUDGET_SECONDS", 2.0
+    latency_module, "DEFAULT_MEMORY_HOOK_BUDGET_SECONDS", 3.0
 )
 MAX_MEMORY_HOOK_BUDGET_SECONDS = getattr(
     latency_module, "MAX_MEMORY_HOOK_BUDGET_SECONDS", 8.0
@@ -43,11 +43,12 @@ MAX_MEMORY_HOOK_BUDGET_SECONDS = getattr(
 
 class HookBudgetConfigurabilityTests(unittest.TestCase):
     def test_configured_budget_above_one_second_is_honoured(self) -> None:
-        """The reported defect: a configured 3s could never take effect."""
+        """The reported defect: a configured 3s/5s could never take effect."""
         self.assertEqual(3.0, bounded_memory_hook_budget_seconds(3))
         self.assertEqual(2.0, bounded_memory_hook_budget_seconds(2.0))
+        self.assertEqual(5.0, bounded_memory_hook_budget_seconds(5.0))
         self.assertGreater(
-            bounded_memory_hook_budget_seconds(3), DEFAULT_MEMORY_HOOK_BUDGET_SECONDS
+            bounded_memory_hook_budget_seconds(5), DEFAULT_MEMORY_HOOK_BUDGET_SECONDS
         )
 
     def test_configured_budget_below_one_second_is_still_honoured(self) -> None:
@@ -87,17 +88,36 @@ class HookBudgetConfigurabilityTests(unittest.TestCase):
         self.assertLessEqual(DEFAULT_MEMORY_HOOK_BUDGET_SECONDS, MAX_MEMORY_HOOK_BUDGET_SECONDS)
 
     def test_schema_matches_the_code_cap_and_default(self) -> None:
-        """The schema used to advertise 10s while the code capped at 1s."""
+        """Schema uses 0.0 / 0 (follow active performance tier) and matches code bounds."""
+        from astrbot_plugin_memory_companion.core.performance_tuning import (
+            PERFORMANCE_PARAM_BY_KEY,
+            TIER_MEMORY_HOOK_BUDGET_SECONDS,
+            TIER_RECALL_LATENCY_BUDGET_MS,
+        )
+
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         entry = schema["memory_injection"]["items"]["hook_request_budget_seconds"]
 
         self.assertEqual("float", entry["type"])
-        self.assertEqual(DEFAULT_MEMORY_HOOK_BUDGET_SECONDS, entry["default"])
+        self.assertEqual(0.0, entry["default"])
         self.assertEqual(0.0, entry["min"])
         self.assertEqual(8.0, entry["max"])
         self.assertEqual({"min": 0.0, "max": 8.0, "step": 0.1}, entry["slider"])
+        self.assertIs(latency_module.TIER_MEMORY_HOOK_BUDGET_SECONDS, TIER_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertIs(latency_module.TIER_RECALL_LATENCY_BUDGET_MS, TIER_RECALL_LATENCY_BUDGET_MS)
+        self.assertEqual(DEFAULT_MEMORY_HOOK_BUDGET_SECONDS, TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"])
+        self.assertEqual(0.0, PERFORMANCE_PARAM_BY_KEY["memory_injection.hook_request_budget_seconds"].schema_default)
         self.assertLessEqual(entry["min"], DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
         self.assertIn(str(MAX_MEMORY_HOOK_BUDGET_SECONDS).rstrip("0").rstrip("."), entry["hint"])
+        self.assertIn("性能调优", entry["hint"])
+
+        recall_entry = schema["retrieval_advanced"]["items"]["recall_latency_budget_ms"]
+        self.assertEqual("int", recall_entry["type"])
+        self.assertEqual(0, recall_entry["default"])
+        self.assertEqual(0, recall_entry["min"])
+        self.assertEqual(8000, recall_entry["max"])
+        self.assertEqual({"min": 0, "max": 8000, "step": 100}, recall_entry["slider"])
+        self.assertIn("性能调优", recall_entry["hint"])
 
         timing_hint = schema["memory_injection"]["items"]["debug_stage_timing_enabled"]["hint"]
         self.assertIn("来源采集", timing_hint)

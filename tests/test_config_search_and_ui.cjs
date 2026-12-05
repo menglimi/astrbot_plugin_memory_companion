@@ -932,7 +932,7 @@ test("performance view and migrate DB health card: render semantic markup and ze
   assert.ok(pStart > 0 && pEnd > pStart, "应在 app.js 中找到 视图：性能调优 区块");
 
   const views = {};
-  vm.runInNewContext(appSource.slice(pStart, pEnd), {
+  const perfCtx = {
     window: { setTimeout: () => 1, clearTimeout: () => {} },
     state: { view: "performance", pendingViewFocus: null, configSchema: null },
     defineView: (id, cfg) => { views[id] = cfg; },
@@ -955,7 +955,12 @@ test("performance view and migrate DB health card: render semantic markup and ze
     prefersReducedMotion: () => false,
     requestAnimationFrame: (fn) => fn(),
     go: async () => {},
-  });
+  };
+  vm.runInNewContext(
+    appSource.slice(pStart, pEnd) +
+      "\nthis.__isPerfZeroAutoParam = isPerfZeroAutoParam;\nthis.__parseInputToRawValue = parseInputToRawValue;",
+    perfCtx
+  );
 
   const sampleTuning = {
     profile: "eco",
@@ -1014,6 +1019,61 @@ test("performance view and migrate DB health card: render semantic markup and ze
   assert.ok(perfHtml.includes("展开高级性能微调"));
   assert.ok(perfHtml.includes("调大：读盘更少"));
   assert.ok(perfHtml.includes("前往数据库体检与一键瘦身"));
+
+  // Verify range_bound clamping does NOT mislabel as RAM OOM, and mixed clamping separates both banners
+  const rangeOnlyHtml = views.performance.render({
+    ...sampleTuning,
+    clamped_fields: [
+      {
+        key: "memory_injection.hook_request_budget_seconds",
+        label: "回复前记忆等待上限",
+        kind: "range_bound",
+        reason: "「回复前记忆等待上限」已从 0.05 秒自动限幅为 0.1 秒（低于安全下限，已调整至最小值）",
+      },
+    ],
+  });
+  assert.ok(rangeOnlyHtml.includes("已触发参数安全范围自动调整"));
+  assert.ok(!rangeOnlyHtml.includes("已触发防爆内存安全限幅"));
+
+  const mixedClampHtml = views.performance.render({
+    ...sampleTuning,
+    clamped_fields: [
+      {
+        key: "performance.sqlite_cache_size_mb",
+        label: "数据库页缓存",
+        kind: "ram_oom",
+        reason: "防爆内存保护：已限幅至 102 MB",
+      },
+      {
+        key: "memory_injection.hook_request_budget_seconds",
+        label: "回复前记忆等待上限",
+        kind: "range_bound",
+        reason: "「回复前记忆等待上限」已从 0.05 秒自动限幅为 0.1 秒",
+      },
+    ],
+  });
+  assert.ok(mixedClampHtml.includes("已触发防爆内存安全限幅（1 项）"));
+  assert.ok(mixedClampHtml.includes("已触发参数安全范围自动调整（1 项）"));
+
+  // Verify float & int zero_means_auto helpers treat <= 0 / blank as follow-tier sentinel (null)
+  const floatBudgetParam = {
+    key: "memory_injection.hook_request_budget_seconds",
+    value_type: "float",
+    display_scale: 1,
+    zero_means_auto: true,
+  };
+  assert.equal(perfCtx.__isPerfZeroAutoParam(floatBudgetParam), true);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "0" }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "0.0" }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "-1" }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "   " }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "0.05" }), 0.05);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "2.5" }), 2.5);
+  assert.equal(
+    (appSource.match(/function\s+isPerfZeroAutoParam\s*\(/g) || []).length,
+    1,
+    "isPerfZeroAutoParam 在 app.js 中应仅有唯一定义"
+  );
 
   // 2) Verify migrate view renderDbHealthCard renders KPIs, vector bar, recommendations, preflight warning, and shrink report
   const migStart = appSource.indexOf("/* ============================================================\r\n   视图：维护与迁移");
