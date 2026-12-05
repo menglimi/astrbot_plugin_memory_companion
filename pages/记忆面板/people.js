@@ -608,7 +608,10 @@ async function loadPreferences() {
 }
 
 function esc(value) {
-  return String(value == null ? "" : value).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
+  return String(value == null ? "" : value).replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]
+  );
 }
 
 function initials(name) {
@@ -647,13 +650,32 @@ function getBridge() {
   return null;
 }
 
+function hasNativeBridge(bridge) {
+  return Boolean(bridge && typeof bridge.apiGet === "function");
+}
+
+let bridgeProbePromise = null;
+let bridgeProbeSettled = false;
+
 async function waitForBridge() {
-  for (let index = 0; index < 40; index += 1) {
-    const bridge = getBridge();
-    if (bridge) return bridge;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  const immediate = getBridge();
+  if (hasNativeBridge(immediate)) return immediate;
+  if (bridgeProbeSettled) return null;
+  if (!bridgeProbePromise) {
+    bridgeProbePromise = (async () => {
+      const deadline = Date.now() + 600;
+      while (Date.now() < deadline) {
+        const current = getBridge();
+        if (hasNativeBridge(current)) return current;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const finalBridge = getBridge();
+      if (hasNativeBridge(finalBridge)) return finalBridge;
+      bridgeProbeSettled = true;
+      return null;
+    })();
   }
-  return null;
+  return bridgeProbePromise;
 }
 
 function unwrap(payload) {

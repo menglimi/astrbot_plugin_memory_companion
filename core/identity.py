@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
-
-import inspect
 import re
+import secrets
+import threading
+import time
 from collections.abc import Mapping
 from typing import Any, Callable
 
@@ -16,62 +18,172 @@ except ImportError:  # Existing standalone core.* test/import compatibility.
 from .models import EntityRef, SessionContext, clean_text, normalize_explicit_person_binding
 
 
+_IDENTITY_CACHE_LOCK = threading.RLock()
+_ALIAS_CACHE: dict[str, Any] = {"path": "", "mtime": None, "size": None, "map": {}}
+_CONFIG_CACHE: dict[str, Any] = {"path": "", "mtime": None, "size": None, "enabled": False}
+_DEFAULT_PLUGIN_DIR_NAME = "astrbot_plugin_memory_companion"
 
-_ALIAS_CACHE = {"mtime": None, "map": {}}
 
-
-def _identity_alias_path():
-    """插件数据目录下的身份映射表。"""
-    here = os.path.abspath(__file__)
-    plugin_dir = os.path.dirname(os.path.dirname(here))          # .../data/plugins/<name>
-    data_root = os.path.dirname(os.path.dirname(plugin_dir))     # .../data
-    name = os.path.basename(plugin_dir)
-    candidates = [
-        os.path.join(data_root, "plugin_data", name, "identity_alias.json"),
-        os.path.join(plugin_dir, "identity_alias.json"),
-    ]
+def _resolve_astrbot_data_root() -> str | None:
+    """Resolve AstrBot's active data directory (desktop / custom ASTRBOT_ROOT aware)."""
     try:
         from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-        candidates.insert(0, os.path.join(str(get_astrbot_data_path()), "plugin_data",
-                                          name, "identity_alias.json"))
+
+        resolved = str(get_astrbot_data_path() or "").strip()
+        if resolved:
+            return os.path.realpath(resolved)
     except Exception:
         pass
+    env_root = str(os.environ.get("ASTRBOT_ROOT") or "").strip()
+    if env_root:
+        return os.path.realpath(os.path.join(env_root, "data"))
+    return None
+
+
+def _plugin_dir_and_name() -> tuple[str, str, str]:
+    here = os.path.abspath(__file__)
+    plugin_dir = os.path.dirname(os.path.dirname(here))          # .../data/plugins/<name>
+    legacy_data_root = os.path.dirname(os.path.dirname(plugin_dir))  # .../data
+    name = os.path.basename(plugin_dir) or _DEFAULT_PLUGIN_DIR_NAME
+    return plugin_dir, legacy_data_root, name
+
+
+def _identity_alias_path() -> str:
+    """插件数据目录下的身份映射表。"""
+    plugin_dir, legacy_data_root, name = _plugin_dir_and_name()
+    candidates: list[str] = []
+    data_root = _resolve_astrbot_data_root()
+    if data_root:
+        candidates.append(os.path.join(data_root, "plugin_data", name, "identity_alias.json"))
+        if name != _DEFAULT_PLUGIN_DIR_NAME:
+            candidates.append(
+                os.path.join(
+                    data_root, "plugin_data", _DEFAULT_PLUGIN_DIR_NAME, "identity_alias.json"
+                )
+            )
+    candidates.append(os.path.join(legacy_data_root, "plugin_data", name, "identity_alias.json"))
+    candidates.append(os.path.join(plugin_dir, "identity_alias.json"))
     for path in candidates:
         if os.path.exists(path):
             return path
     return candidates[0]
 
 
-_CONFIG_CACHE = {"mtime": None, "enabled": False}
+def _identity_config_path() -> str:
+    """插件配置：优先基于 get_astrbot_data_path() 解析 <data>/config/<plugin>_config.json。"""
+    _plugin_dir, legacy_data_root, name = _plugin_dir_and_name()
+    candidates: list[str] = []
+    data_root = _resolve_astrbot_data_root()
+    if data_root:
+        candidates.append(os.path.join(data_root, "config", f"{name}_config.json"))
+        if name != _DEFAULT_PLUGIN_DIR_NAME:
+            candidates.append(
+                os.path.join(data_root, "config", f"{_DEFAULT_PLUGIN_DIR_NAME}_config.json")
+            )
+    candidates.append(os.path.join(legacy_data_root, "config", f"{name}_config.json"))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[0]
 
 
-def _identity_config_path():
-    """插件配置：data/config/astrbot_plugin_memory_companion_config.json。"""
-    here = os.path.abspath(__file__)
-    plugin_dir = os.path.dirname(os.path.dirname(here))
-    data_root = os.path.dirname(os.path.dirname(plugin_dir))
-    return os.path.join(data_root, "config", os.path.basename(plugin_dir) + "_config.json")
+def _stat_file_signature(path: str) -> tuple[str, int | None, int | None]:
+    try:
+        st = os.stat(path)
+        return (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (path, None, None)
 
 
-def identity_merge_enabled():
+def _atomic_write_json_file(path: str, payload: Any) -> str:
+    """Atomically write JSON via sibling temp file + fsync + os.replace (Windows-safe)."""
+    target = os.path.abspath(str(path))
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_name = (
+        f".{os.path.basename(target)}.{os.getpid()}.{threading.get_ident()}"
+        f".{secrets.token_hex(4)}.tmp"
+    )
+    tmp_path = os.path.join(parent or ".", tmp_name)
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        last_exc: OSError | None = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, target)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.015 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+        return target
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def save_identity_aliases(mapping: Mapping[str, Any], path: str | None = None) -> str:
+    """Atomically persist cross-platform identity alias mapping and refresh cache."""
+    cleaned = {
+        str(k).strip(): str(v).strip()
+        for k, v in (mapping or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    with _IDENTITY_CACHE_LOCK:
+        target = str(path) if path else _identity_alias_path()
+        written = _atomic_write_json_file(target, cleaned)
+        sig_path, mtime_ns, size = _stat_file_signature(written)
+        _ALIAS_CACHE["path"] = sig_path
+        _ALIAS_CACHE["mtime"] = mtime_ns
+        _ALIAS_CACHE["size"] = size
+        _ALIAS_CACHE["map"] = dict(cleaned)
+        return written
+
+
+def identity_merge_enabled() -> bool:
     """跨平台身份归一开关，默认关闭（不配置就不改变任何行为）。"""
     try:
-        path = _identity_config_path()
-        mtime = os.path.getmtime(path) if os.path.exists(path) else None
-        if mtime != _CONFIG_CACHE["mtime"]:
+        with _IDENTITY_CACHE_LOCK:
+            path = _identity_config_path()
+            sig_path, mtime_ns, size = _stat_file_signature(path)
+            cached_path = _CONFIG_CACHE.get("path")
+            cached_mtime = _CONFIG_CACHE.get("mtime")
+            cached_size = _CONFIG_CACHE.get("size")
+            if cached_path == sig_path and cached_mtime == mtime_ns and cached_size == size:
+                return bool(_CONFIG_CACHE.get("enabled", False))
+            if mtime_ns is None:
+                _CONFIG_CACHE["path"] = sig_path
+                _CONFIG_CACHE["mtime"] = None
+                _CONFIG_CACHE["size"] = None
+                _CONFIG_CACHE["enabled"] = False
+                return False
+            with open(sig_path, encoding="utf-8-sig") as fh:
+                cfg = json.load(fh)
             enabled = False
-            if mtime is not None:
-                with open(path, encoding="utf-8-sig") as fh:
-                    cfg = json.load(fh)
-                if isinstance(cfg, dict):
-                    section = cfg.get("identity")
-                    if isinstance(section, dict):
-                        enabled = bool(section.get("merge_platform_accounts", False))
-                    if "merge_platform_accounts" in cfg:
-                        enabled = bool(cfg.get("merge_platform_accounts"))
-            _CONFIG_CACHE["mtime"] = mtime
+            if isinstance(cfg, dict):
+                section = cfg.get("identity")
+                if isinstance(section, dict):
+                    enabled = bool(section.get("merge_platform_accounts", False))
+                if "merge_platform_accounts" in cfg:
+                    enabled = bool(cfg.get("merge_platform_accounts"))
+            _CONFIG_CACHE["path"] = sig_path
+            _CONFIG_CACHE["mtime"] = mtime_ns
+            _CONFIG_CACHE["size"] = size
             _CONFIG_CACHE["enabled"] = enabled
-        return _CONFIG_CACHE["enabled"]
+            return enabled
     except Exception:
         return False
 
@@ -88,19 +200,34 @@ def canonical_user_id(user_id):
     if not identity_merge_enabled():
         return value
     try:
-        path = _identity_alias_path()
-        mtime = os.path.getmtime(path) if os.path.exists(path) else None
-        if mtime != _ALIAS_CACHE["mtime"]:
-            mapping = {}
-            if mtime is not None:
-                with open(path, "r", encoding="utf-8") as fh:
-                    raw = json.load(fh)
-                if isinstance(raw, dict):
-                    mapping = {str(k).strip(): str(v).strip() for k, v in raw.items()
-                               if str(k).strip() and str(v).strip()}
-            _ALIAS_CACHE["mtime"] = mtime
+        with _IDENTITY_CACHE_LOCK:
+            path = _identity_alias_path()
+            sig_path, mtime_ns, size = _stat_file_signature(path)
+            cached_path = _ALIAS_CACHE.get("path")
+            cached_mtime = _ALIAS_CACHE.get("mtime")
+            cached_size = _ALIAS_CACHE.get("size")
+            if cached_path == sig_path and cached_mtime == mtime_ns and cached_size == size:
+                return _ALIAS_CACHE["map"].get(value, value)
+            if mtime_ns is None:
+                _ALIAS_CACHE["path"] = sig_path
+                _ALIAS_CACHE["mtime"] = None
+                _ALIAS_CACHE["size"] = None
+                _ALIAS_CACHE["map"] = {}
+                return value
+            with open(sig_path, "r", encoding="utf-8-sig") as fh:
+                raw = json.load(fh)
+            mapping: dict[str, str] = {}
+            if isinstance(raw, dict):
+                mapping = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw.items()
+                    if str(k).strip() and str(v).strip()
+                }
+            _ALIAS_CACHE["path"] = sig_path
+            _ALIAS_CACHE["mtime"] = mtime_ns
+            _ALIAS_CACHE["size"] = size
             _ALIAS_CACHE["map"] = mapping
-        return _ALIAS_CACHE["map"].get(value, value)
+            return mapping.get(value, value)
     except Exception:
         return value
 

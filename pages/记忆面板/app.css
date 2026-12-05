@@ -9472,7 +9472,7 @@ html[data-density="compact"] .kpi {
   border: 1px solid var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-2);
-  font-family: var(--mono);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11.5px;
   cursor: pointer;
 }
@@ -9484,7 +9484,7 @@ html[data-density="compact"] .kpi {
   border-radius: var(--r-md);
   background: var(--surface-2);
   color: var(--text);
-  font-family: var(--mono);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12.5px;
   line-height: 1.62;
   resize: vertical;
@@ -9562,7 +9562,7 @@ html[data-density="compact"] .kpi {
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--text-2);
-  font-family: var(--mono);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11.5px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -9721,7 +9721,7 @@ html[data-density="compact"] .kpi {
   border-radius: var(--r-md);
   background: var(--surface);
   color: var(--text);
-  font-family: var(--mono);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
   line-height: 1.6;
   resize: vertical;

@@ -176,24 +176,98 @@ function canUseHttpFallback() {
   return ["http:", "https:"].includes(window.location.protocol) && typeof window.fetch === "function";
 }
 
+function hasNativeBridge(bridge) {
+  return Boolean(bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function");
+}
+
+let bridgeProbePromise = null;
+let bridgeProbeSettled = false;
+
 async function waitForBridge() {
-  for (let i = 0; i < 24; i += 1) {
-    const bridge = getBridge();
-    if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") return bridge;
-    await sleep(80);
+  const immediate = getBridge();
+  if (hasNativeBridge(immediate)) return immediate;
+  if (bridgeProbeSettled) return null;
+  if (!bridgeProbePromise) {
+    bridgeProbePromise = (async () => {
+      const deadline = Date.now() + 600;
+      while (Date.now() < deadline) {
+        const current = getBridge();
+        if (hasNativeBridge(current)) return current;
+        await sleep(50);
+      }
+      const finalBridge = getBridge();
+      if (hasNativeBridge(finalBridge)) return finalBridge;
+      bridgeProbeSettled = true;
+      return null;
+    })();
   }
-  return null;
+  return bridgeProbePromise;
 }
 
-async function apiGet(path) {
-  return apiRequest(path, { method: "GET" });
+function createLatestRequestGuard() {
+  let seq = 0;
+  let activeController = null;
+  return {
+    next() {
+      seq += 1;
+      if (activeController) {
+        try {
+          activeController.abort();
+        } catch (error) { /* 忽略已中止异常 */ }
+      }
+      activeController = typeof AbortController === "function" ? new AbortController() : null;
+      return {
+        seq,
+        signal: activeController ? activeController.signal : undefined,
+      };
+    },
+    isCurrent(ticket) {
+      return Boolean(ticket && ticket.seq === seq);
+    },
+    abort() {
+      seq += 1;
+      if (activeController) {
+        try {
+          activeController.abort();
+        } catch (error) { /* 忽略已中止异常 */ }
+        activeController = null;
+      }
+    },
+    currentSeq() {
+      return seq;
+    },
+  };
 }
 
-async function apiPost(path, payload) {
-  return apiRequest(path, { method: "POST", body: payload || {} });
+function isAbortError(error) {
+  return Boolean(error && (error.name === "AbortError" || error.code === 20));
+}
+
+const openMemoryGuard = createLatestRequestGuard();
+const viewNavigationGuard = createLatestRequestGuard();
+
+let activeScopedRequestSignal = null;
+
+function withRequestSignal(signal, fn) {
+  const prev = activeScopedRequestSignal;
+  activeScopedRequestSignal = signal || null;
+  try {
+    return fn();
+  } finally {
+    activeScopedRequestSignal = prev;
+  }
+}
+
+async function apiGet(path, reqOptions) {
+  return apiRequest(path, Object.assign({ method: "GET" }, reqOptions || {}));
+}
+
+async function apiPost(path, payload, reqOptions) {
+  return apiRequest(path, Object.assign({ method: "POST", body: payload || {} }, reqOptions || {}));
 }
 
 async function apiRequest(path, options) {
+  const signal = (options && options.signal) || activeScopedRequestSignal || undefined;
   const method = (options.method || "GET").toUpperCase();
   // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
   if (method !== "GET") {
@@ -206,7 +280,7 @@ async function apiRequest(path, options) {
   if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
     data = await bridgeRequest(bridge, path, method, options.body);
   } else if (httpAvailable) {
-    data = await httpRequest(path, method, options.body);
+    data = await httpRequest(path, method, options.body, signal);
   } else {
     throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
   }
@@ -342,14 +416,16 @@ async function bridgeRequest(bridge, path, method, body) {
   return bridge.apiPost(endpoint, body || {});
 }
 
-async function httpRequest(path, method, body) {
-  const response = await fetch(API + path, {
+async function httpRequest(path, method, body, signal) {
+  const fetchInit = {
     method,
     cache: "no-store",
     credentials: "same-origin",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
-  });
+  };
+  if (signal) fetchInit.signal = signal;
+  const response = await fetch(API + path, fetchInit);
   let data = null;
   try {
     data = await response.json();
@@ -608,6 +684,7 @@ function openDrawer(title, eyebrow, html, options) {
 }
 
 function closeDrawer() {
+  if (typeof openMemoryGuard !== "undefined" && openMemoryGuard) openMemoryGuard.abort();
   const drawer = $("#drawer");
   const scrim = $("#scrim");
   if (drawer) {
@@ -1248,14 +1325,21 @@ async function go(viewId, options) {
 
   const token = renderToken + 1;
   renderToken = token;
+  const navGuard = typeof viewNavigationGuard !== "undefined" ? viewNavigationGuard : null;
+  const navTicket = navGuard ? navGuard.next() : null;
   if (!canInPlace) {
     runActiveViewCleanups();
     host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:13px"></div>';
   }
 
   try {
-    const payload = await view.load(opts);
-    if (token !== renderToken) return;
+    const runLoad = () => view.load(opts);
+    const payload = await (
+      typeof withRequestSignal === "function" && navTicket
+        ? withRequestSignal(navTicket.signal, runLoad)
+        : runLoad()
+    );
+    if (token !== renderToken || (navGuard && !navGuard.isCurrent(navTicket))) return;
     runActiveViewCleanups();
     host.innerHTML = "";
     const node = document.createElement("div");
@@ -1282,7 +1366,11 @@ async function go(viewId, options) {
       }
     }
   } catch (error) {
-    if (token !== renderToken) return;
+    if (
+      token !== renderToken
+      || (navGuard && !navGuard.isCurrent(navTicket))
+      || (typeof isAbortError === "function" && isAbortError(error))
+    ) return;
     if (canInPlace) {
       toast("刷新视图失败：" + (error.message || "未知错误"), "error");
       return;
@@ -2121,8 +2209,22 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
 }
 
 async function openMemory(memoryId) {
+  const ticket = openMemoryGuard.next();
   await withBusy("正在读取记忆…", async () => {
-    const response = await apiGet("/memory?id=" + encodeURIComponent(memoryId));
+    let response;
+    try {
+      response = await withRequestSignal(ticket.signal, () => {
+        const req = (async () => {
+          const response = await apiGet("/memory?id=" + encodeURIComponent(memoryId));
+          return response;
+        })();
+        return req;
+      });
+    } catch (error) {
+      if (isAbortError(error) || !openMemoryGuard.isCurrent(ticket)) return;
+      throw error;
+    }
+    if (!openMemoryGuard.isCurrent(ticket)) return;
     // The page API wraps detail responses as { memory: ... }; normalize it
     // here so all detail renderers receive the actual memory object.
     const memory = response && response.memory ? response.memory : response;
@@ -2131,6 +2233,60 @@ async function openMemory(memoryId) {
     openDrawer(clip(memoryTitle(memory), 42), "记忆详情", memoryDetailHtml(memory));
     bindMemoryActions(memoryId);
   });
+}
+
+let cinema3DBundlePromise = null;
+const CINEMA_3D_BUNDLE_VERSION = "2.6.15";
+
+function buildCinema3DBundleUrl() {
+  const relPath = "./assets/cinema-3d.bundle.js";
+  const search = currentPageSearch();
+  try {
+    const params = new URLSearchParams(search);
+    params.set("v", CINEMA_3D_BUNDLE_VERSION);
+    return relPath + "?" + params.toString();
+  } catch (error) {
+    return relPath + "?v=" + CINEMA_3D_BUNDLE_VERSION;
+  }
+}
+
+function ensureCinema3DBundle() {
+  if (window.MemoryCinema3D && typeof window.MemoryCinema3D.mountArchiveScene === "function") {
+    return Promise.resolve(window.MemoryCinema3D);
+  }
+  if (cinema3DBundlePromise) return cinema3DBundlePromise;
+  cinema3DBundlePromise = new Promise((resolve) => {
+    let settled = false;
+    let timer = 0;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) window.clearTimeout(timer);
+      window.removeEventListener("memory-cinema-ready", onReady);
+      if (!value) cinema3DBundlePromise = null;
+      resolve(value || null);
+    };
+    const onReady = () => finish(window.MemoryCinema3D || null);
+    window.addEventListener("memory-cinema-ready", onReady, { once: true });
+    timer = window.setTimeout(() => finish(window.MemoryCinema3D || null), 8000);
+    if (typeof document !== "undefined" && document.head) {
+      const existing = document.getElementById("mcCinema3DScript");
+      if (!existing) {
+        const script = document.createElement("script");
+        script.id = "mcCinema3DScript";
+        script.type = "module";
+        script.src = buildCinema3DBundleUrl();
+        script.onerror = () => {
+          if (script.parentNode) script.parentNode.removeChild(script);
+          finish(null);
+        };
+        document.head.appendChild(script);
+      }
+    } else {
+      finish(window.MemoryCinema3D || null);
+    }
+  });
+  return cinema3DBundlePromise;
 }
 
 async function openAssemblyViewer(memoryId) {
@@ -2153,10 +2309,7 @@ async function openAssemblyViewer(memoryId) {
   let mounted;
   if (window.MemoryCinema3D?.mountAssemblyViewer) mounted = await mount();
   else {
-    await Promise.race([
-      new Promise((resolve) => window.addEventListener("memory-cinema-ready", resolve, { once: true })),
-      sleep(8000),
-    ]);
+    await ensureCinema3DBundle();
     if (!window.MemoryCinema3D?.mountAssemblyViewer) {
       canvas.innerHTML = '<span class="scene-loading">ASSEMBLY VIEWER / UNAVAILABLE</span>';
       $("#assemblyViewerLoading").hidden = true;
@@ -2717,13 +2870,20 @@ defineView("overview", {
     const sceneRoot = $("#cinemaScene", node);
     if (sceneRoot) {
       const mountScene = () => window.MemoryCinema3D && window.MemoryCinema3D.mountArchiveScene(sceneRoot);
-      if (window.MemoryCinema3D) mountScene();
-      else window.addEventListener("memory-cinema-ready", mountScene, { once: true });
-      if (!window.MemoryCinema3D) sceneRoot.dataset.waitingForScene = "true";
-      /* Static module loading is rewritten by AstrBot to include its asset token. */
-      window.setTimeout(() => {
-        if (!window.MemoryCinema3D && sceneRoot.isConnected) sceneRoot.innerHTML = '<span class="scene-loading">ARCHIVE SCENE / UNAVAILABLE</span>';
-      }, 8000);
+      if (window.MemoryCinema3D) {
+        mountScene();
+      } else {
+        sceneRoot.dataset.waitingForScene = "true";
+        ensureCinema3DBundle().then((cinema3D) => {
+          if (!sceneRoot.isConnected) return;
+          if (cinema3D && typeof cinema3D.mountArchiveScene === "function") {
+            delete sceneRoot.dataset.waitingForScene;
+            cinema3D.mountArchiveScene(sceneRoot);
+          } else {
+            sceneRoot.innerHTML = '<span class="scene-loading">ARCHIVE SCENE / UNAVAILABLE</span>';
+          }
+        });
+      }
     }
     const records = $$(".terminal-record", node);
     const search = $("#terminalSearch", node);
@@ -2943,11 +3103,14 @@ const PROFILE_SCOPE_TYPES = new Set([
   "relationship", "relationship_claim", "relationship_phase_summary",
 ]);
 
-function buildInspectParams(filters, offset, limit) {
+function buildInspectParams(filters, offset, limit, cursor) {
   const f = filters || {};
   const pageLimit = Math.max(1, int(limit) || INSPECT_PAGE_SIZE);
   const pageOffset = Math.max(0, int(offset));
-  const params = ["limit=" + pageLimit, "offset=" + pageOffset];
+  const cursorToken = compact(cursor);
+  const params = cursorToken
+    ? ["limit=" + pageLimit, "cursor=" + encodeURIComponent(cursorToken)]
+    : ["limit=" + pageLimit, "offset=" + pageOffset];
   if (f.scope) params.push("scope=" + encodeURIComponent(f.scope));
   if (f.visibility) params.push("visibility=" + encodeURIComponent(f.visibility));
   if (f.lifecycle) params.push("lifecycle=" + encodeURIComponent(f.lifecycle));
@@ -3012,11 +3175,13 @@ defineView("inspect", {
       result.next_offset != null && Number.isFinite(Number(result.next_offset))
         ? Math.max(0, Number(result.next_offset))
         : rawList.length;
+    const nextCursor = typeof result.next_cursor === "string" ? result.next_cursor : "";
     return {
       memories,
       filters,
       hasMore,
       nextOffset,
+      nextCursor,
       bots: Array.isArray(botsPayload.bots) ? botsPayload.bots : [],
       persona: botsPayload.persona || "",
     };
@@ -3175,10 +3340,14 @@ defineView("inspect", {
       loadedCount += 1;
     }
     let nextOffset = Number.isFinite(Number(initial.nextOffset)) ? Number(initial.nextOffset) : loadedCount;
+    let nextCursor = typeof initial.nextCursor === "string" ? initial.nextCursor : "";
     let hasMore = Boolean(initial.hasMore);
     let loadingMore = false;
     let loadError = "";
     let disposed = false;
+    const inspectPageGuard = typeof createLatestRequestGuard === "function"
+      ? createLatestRequestGuard()
+      : { next: () => ({ seq: 1, signal: undefined }), isCurrent: () => true, abort: () => {} };
 
     const updateCount = () => {
       if (!countEl) return;
@@ -3272,11 +3441,16 @@ defineView("inspect", {
     const loadNextPage = async () => {
       if (disposed || loadingMore || !hasMore) return;
       const reqOffset = nextOffset;
+      const reqCursor = nextCursor;
+      const ticket = inspectPageGuard.next();
       loadingMore = true;
       loadError = "";
       try {
-        const result = await apiGet("/memories?" + buildInspectParams(filters, reqOffset, INSPECT_PAGE_SIZE));
-        if (disposed) return;
+        const result = await apiGet(
+          "/memories?" + buildInspectParams(filters, reqOffset, INSPECT_PAGE_SIZE, reqCursor),
+          { signal: ticket.signal }
+        );
+        if (disposed || !inspectPageGuard.isCurrent(ticket)) return;
         const rawList = Array.isArray(result.memories) ? result.memories : [];
         const filtered = filterInspectMemories(rawList, filters);
         const fresh = [];
@@ -3305,10 +3479,11 @@ defineView("inspect", {
           result.next_offset != null && Number.isFinite(Number(result.next_offset))
             ? Math.max(reqOffset + rawList.length, Number(result.next_offset))
             : reqOffset + rawList.length;
+        nextCursor = typeof result.next_cursor === "string" ? result.next_cursor : "";
         hasMore = apiHasMore && rawList.length > 0;
         updateCount();
       } catch (err) {
-        if (disposed) return;
+        if (disposed || isAbortError(err) || !inspectPageGuard.isCurrent(ticket)) return;
         loadError = err && err.message ? err.message : String(err || "请求失败");
         toast("加载更多记忆失败：" + loadError, "error");
         throw err;
@@ -3336,6 +3511,7 @@ defineView("inspect", {
 
     registerViewCleanup(() => {
       disposed = true;
+      inspectPageGuard.abort();
       if (autoCtrl && typeof autoCtrl.destroy === "function") autoCtrl.destroy();
     });
 
@@ -4282,6 +4458,8 @@ function ensureAtlasHostBridge() {
   window.__MC_ATLAS_HOST__ = {
     apiGet,
     apiPost,
+    createLatestRequestGuard,
+    isAbortError,
     esc,
     compact,
     clip,

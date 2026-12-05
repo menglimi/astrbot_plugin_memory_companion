@@ -1556,6 +1556,45 @@
     );
   }
 
+  function createLatestRequestGuard() {
+    let seq = 0;
+    let activeController = null;
+    return {
+      next() {
+        seq += 1;
+        if (activeController) {
+          try {
+            activeController.abort();
+          } catch (_) { /* ignore */ }
+        }
+        activeController = typeof AbortController === "function" ? new AbortController() : null;
+        return {
+          seq,
+          signal: activeController ? activeController.signal : undefined,
+        };
+      },
+      isCurrent(ticket) {
+        return Boolean(ticket && ticket.seq === seq);
+      },
+      abort() {
+        seq += 1;
+        if (activeController) {
+          try {
+            activeController.abort();
+          } catch (_) { /* ignore */ }
+          activeController = null;
+        }
+      },
+      currentSeq() {
+        return seq;
+      },
+    };
+  }
+
+  function isAbortError(error) {
+    return Boolean(error && (error.name === "AbortError" || error.code === 20));
+  }
+
   /* ============================================================
      Atlas Controller (State, Canvas 2D Engine, Interaction, Studios)
      ============================================================ */
@@ -1563,6 +1602,14 @@
     const host = getHost();
     const opts = initialOptions || {};
     const q = (sel) => container.querySelector(sel);
+    const makeGuard = typeof host.createLatestRequestGuard === "function"
+      ? host.createLatestRequestGuard
+      : createLatestRequestGuard;
+    const hoverPreviewGuard = makeGuard();
+    const vectorSelectGuard = makeGuard();
+    const miniEgoGuard = makeGuard();
+    const personWeightGuard = makeGuard();
+    const probeGuard = makeGuard();
 
     const els = {
       root: q("#atlasRoot"),
@@ -3861,8 +3908,10 @@
           tip.hidden = false;
 
           if (!cached && typeof host.apiGet === "function") {
+            const hoverTicket = hoverPreviewGuard.next();
             try {
-              const res = await host.apiGet("/atlas/preview?ids=" + encodeURIComponent(mid));
+              const res = await host.apiGet("/atlas/preview?ids=" + encodeURIComponent(mid), { signal: hoverTicket.signal });
+              if (st.disposed || !hoverPreviewGuard.isCurrent(hoverTicket)) return;
               const item = res && res.items && res.items[mid];
               if (item) {
                 st.previewCache.set(mid, item);
@@ -4108,13 +4157,15 @@
       sync3DSelection();
       markDirty();
 
+      const selectTicket = vectorSelectGuard.next();
       try {
-        const res = await host.apiGet("/memory?id=" + encodeURIComponent(mid));
-        if (st.disposed || !st.selected || st.selected.id !== mid) return;
+        const res = await host.apiGet("/memory?id=" + encodeURIComponent(mid), { signal: selectTicket.signal });
+        if (st.disposed || !vectorSelectGuard.isCurrent(selectTicket) || !st.selected || st.selected.id !== mid) return;
         const mem = res && res.memory ? res.memory : res;
         if (!mem) return;
         renderMemoryPeekDrawer(mem, nbrList, idx, miniNbrList);
       } catch (err) {
+        if (st.disposed || isAbortError(err) || !vectorSelectGuard.isCurrent(selectTicket)) return;
         openPeekDrawer(truncateAtlasLabel(mid, 18), "记忆星点", '<p class="section-note">读取详情失败：' + esc(err.message) + "</p>");
       }
     }
@@ -4466,13 +4517,19 @@
     async function hydrateMiniEgoPreview(queryStr) {
       const box = document.getElementById("atlasMiniGraphHost");
       if (!box || typeof host.apiGet !== "function") return;
+      const ticket = miniEgoGuard.next();
       try {
-        const ego = await host.apiGet("/atlas/ego?" + queryStr + "&hops=1&max_nodes=18&max_edges=24");
-        if (!document.getElementById("atlasMiniGraphHost")) return;
+        const ego = await host.apiGet(
+          "/atlas/ego?" + queryStr + "&hops=1&max_nodes=18&max_edges=24",
+          { signal: ticket.signal }
+        );
+        if (st.disposed || !miniEgoGuard.isCurrent(ticket)) return;
+        const liveBox = document.getElementById("atlasMiniGraphHost");
+        if (!liveBox) return;
         const nodes = (ego && ego.nodes) || [];
         const edges = (ego && ego.edges) || [];
         if (!nodes.length) {
-          box.innerHTML = '<span class="section-note">这条记录暂无直接知识图谱连边</span>';
+          liveBox.innerHTML = '<span class="section-note">这条记录暂无直接知识图谱连边</span>';
           return;
         }
         const W = 280;
@@ -4502,9 +4559,11 @@
             '<text x="' + item.x.toFixed(1) + '" y="' + (item.y - (item.isCenter ? 9 : 7)).toFixed(1) + '" text-anchor="middle" fill="var(--text-2)" font-size="9.5">' + esc((item.n.label || "").slice(0, 8)) + "</text>"
           )
           .join("");
-        box.innerHTML = '<svg class="atlas-mini-svg" viewBox="0 0 ' + W + " " + H + '" aria-hidden="true">' + lines + dots + "</svg>";
-      } catch (_) {
-        box.innerHTML = '<span class="section-note">迷你关联图暂不可用</span>';
+        liveBox.innerHTML = '<svg class="atlas-mini-svg" viewBox="0 0 ' + W + " " + H + '" aria-hidden="true">' + lines + dots + "</svg>";
+      } catch (err) {
+        if (st.disposed || isAbortError(err) || !miniEgoGuard.isCurrent(ticket)) return;
+        const liveBox = document.getElementById("atlasMiniGraphHost");
+        if (liveBox) liveBox.innerHTML = '<span class="section-note">迷你关联图暂不可用</span>';
       }
     }
 
@@ -4716,19 +4775,23 @@
         const rawKey = String(node.node_key || "").replace(/^(?:user|person|rel:person):/i, "").trim();
         let resolvedUserId = rawKey || String(node.node_key || "");
         if (typeof host.apiGet === "function") {
+          const pwTicket = personWeightGuard.next();
           (async () => {
             try {
               let found = null;
               if (rawKey) {
                 try {
-                  const pRes = await host.apiGet("/person?user_id=" + encodeURIComponent(rawKey));
+                  const pRes = await host.apiGet("/person?user_id=" + encodeURIComponent(rawKey), { signal: pwTicket.signal });
+                  if (st.disposed || !personWeightGuard.isCurrent(pwTicket)) return;
                   const card = (pRes && (pRes.person || pRes.card || pRes)) || null;
                   if (card && Number.isFinite(Number(card.weight))) found = card;
                 } catch (_) { /* try /people search fallback */ }
               }
               if ((!found || Number(found.weight || 0) === 0) && (node.full_label || node.label)) {
+                if (st.disposed || !personWeightGuard.isCurrent(pwTicket)) return;
                 const qName = String(node.full_label || node.label || "").trim();
-                const listRes = await host.apiGet("/people?q=" + encodeURIComponent(qName) + "&limit=8");
+                const listRes = await host.apiGet("/people?q=" + encodeURIComponent(qName) + "&limit=8", { signal: pwTicket.signal });
+                if (st.disposed || !personWeightGuard.isCurrent(pwTicket)) return;
                 const items = (listRes && (listRes.people || listRes.items || listRes.cards)) || [];
                 const hit = items.find((it) =>
                   String(it.user_id || "") === rawKey ||
@@ -4736,7 +4799,7 @@
                 ) || items[0];
                 if (hit && Number.isFinite(Number(hit.weight))) found = hit;
               }
-              if (found && st.selected && st.selected.id === node.id && !st.drawerDirty) {
+              if (found && !st.disposed && personWeightGuard.isCurrent(pwTicket) && st.selected && st.selected.id === node.id && !st.drawerDirty) {
                 const realW = clamp(Math.round(Number(found.weight || 0)), 0, 100);
                 const realBand = String(found.band_label || found.band || node.band_label || "");
                 if (found.user_id) {
@@ -5530,6 +5593,7 @@
       }
 
       const gen = ++st.generation;
+      const probeTicket = probeGuard.next();
       try {
         const params = new URLSearchParams({
           q: query,
@@ -5538,8 +5602,8 @@
         });
         if (st.filters.scope) params.set("scope", st.filters.scope);
         if (st.filters.bot) params.set("bot_id", st.filters.bot);
-        const res = await host.apiGet("/atlas/probe?" + params.toString());
-        if (st.disposed || gen !== st.generation) return;
+        const res = await host.apiGet("/atlas/probe?" + params.toString(), { signal: probeTicket.signal });
+        if (st.disposed || gen !== st.generation || !probeGuard.isCurrent(probeTicket)) return;
 
         const hits = (res && res.hits) || [];
         const dim = Number(
@@ -5574,6 +5638,7 @@
         }
         markDirty();
       } catch (err) {
+        if (st.disposed || isAbortError(err) || !probeGuard.isCurrent(probeTicket)) return;
         host.toast("语义探针请求失败：" + err.message, "error");
       }
     }
@@ -7796,6 +7861,11 @@
         cancelAnimationFrame(st.rafId);
         st.rafId = 0;
       }
+      hoverPreviewGuard.abort();
+      vectorSelectGuard.abort();
+      miniEgoGuard.abort();
+      personWeightGuard.abort();
+      probeGuard.abort();
       if (st.paceTimer) {
         clearTimeout(st.paceTimer);
         st.paceTimer = 0;
@@ -7867,6 +7937,7 @@
     AtlasIdbCache,
     SESSION_CACHE,
     clearAllAtlasClientCaches,
+    createLatestRequestGuard,
   };
 
   root.MemoryAtlasView = MemoryAtlasView;

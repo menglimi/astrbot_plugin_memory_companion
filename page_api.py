@@ -8,10 +8,12 @@ import hashlib
 import inspect
 import math
 import mimetypes
+import os
 import re
 import sqlite3
 import secrets
 import sys
+import threading
 import time
 from datetime import datetime
 from io import BytesIO
@@ -19,17 +21,238 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from quart import jsonify, request, send_file
+try:
+    from astrbot.api.web import (
+        file_response as astrbot_file_response,
+        json_response as astrbot_json_response,
+        request as astrbot_web_request,
+    )
+except Exception:  # pragma: no cover - optional in isolated page tests.
+    astrbot_file_response = None
+    astrbot_json_response = None
+    astrbot_web_request = None
+
+try:
+    from starlette.responses import Response as StarletteResponse
+except Exception:  # pragma: no cover - optional outside FastAPI/Starlette hosts.
+    StarletteResponse = None
+
+try:
+    from quart import (
+        jsonify as _quart_jsonify,
+        request as _quart_request,
+        send_file as _quart_send_file,
+    )
+except ImportError:  # pragma: no cover - AstrBot 4.30+ FastAPI-only hosts without quart.
+    _quart_jsonify = None
+    _quart_request = None
+    _quart_send_file = None
 
 try:
     from quart import Response as QuartResponse
-except Exception:  # pragma: no cover - optional in stubbed quart test environments.
+except Exception:  # pragma: no cover - optional in stubbed or quart-free environments.
     QuartResponse = None
 
-try:
-    from astrbot.api.web import request as astrbot_web_request
-except Exception:  # pragma: no cover - optional in isolated page tests.
-    astrbot_web_request = None
+_ORIGINAL_QUART_RESPONSE = QuartResponse
+
+
+class _FallbackWebResponse:
+    """Lightweight JSON/binary response fallback when neither FastAPI nor Quart is loaded."""
+
+    def __init__(
+        self,
+        body: bytes = b"",
+        *,
+        status_code: int = 200,
+        media_type: str = "application/json",
+        json_data: Any = None,
+    ) -> None:
+        self.body = body
+        self.status_code = status_code
+        self.media_type = media_type
+        self.mimetype = media_type
+        self.headers: dict[str, str] = {"content-type": media_type}
+        self._json_data = json_data
+
+    @property
+    def json(self) -> Any:
+        if self._json_data is not None:
+            return self._json_data
+        return json.loads(self.body.decode("utf-8"))
+
+    async def get_data(self) -> bytes:
+        return self.body
+
+
+class _EmptyRequest:
+    method: str = "GET"
+    path: str = ""
+    args: dict[str, str] = {}
+    query: dict[str, str] = {}
+    headers: dict[str, str] = {}
+
+    async def get_json(self, silent: bool = True) -> Any:
+        return None
+
+    async def json(self, default: Any = None) -> Any:
+        return default
+
+    async def body(self) -> bytes:
+        return b""
+
+
+_EMPTY_REQUEST = _EmptyRequest()
+
+
+class _WebRequestProxy:
+    """Host-agnostic request proxy: prefers astrbot.api.web.request, falls back to quart.request."""
+
+    @staticmethod
+    def _active() -> Any:
+        web_req = astrbot_web_request
+        if web_req is not None:
+            getter = getattr(web_req, "_get_current", None)
+            if callable(getter):
+                try:
+                    current = getter()
+                    if current is not None:
+                        return current
+                except RuntimeError:
+                    pass
+            elif any(hasattr(web_req, attr) for attr in ("query", "args", "method", "headers")):
+                return web_req
+        if _quart_request is not None:
+            return _quart_request
+        return _EMPTY_REQUEST
+
+    @property
+    def args(self) -> Any:
+        active = self._active()
+        query = getattr(active, "query", None)
+        if query is not None:
+            return query
+        args = getattr(active, "args", None)
+        return args if args is not None else {}
+
+    @property
+    def query(self) -> Any:
+        return self.args
+
+    @property
+    def method(self) -> str:
+        return str(getattr(self._active(), "method", "GET") or "GET")
+
+    @property
+    def headers(self) -> Any:
+        headers = getattr(self._active(), "headers", None)
+        return headers if headers is not None else {}
+
+    @property
+    def path(self) -> str:
+        return str(getattr(self._active(), "path", "") or "")
+
+    @property
+    def files(self) -> Any:
+        active = self._active()
+        files_attr = getattr(active, "files", None)
+        if callable(files_attr):
+            return files_attr()
+        return files_attr
+
+    async def get_json(self, silent: bool = True) -> Any:
+        active = self._active()
+        web_json = getattr(active, "json", None)
+        if callable(web_json):
+            try:
+                result = web_json(default=None)
+            except TypeError:
+                result = web_json()
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        legacy_json = getattr(active, "get_json", None)
+        if callable(legacy_json):
+            result = legacy_json(silent=silent)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        return None
+
+    async def json(self, default: Any = None) -> Any:
+        data = await self.get_json(silent=True)
+        return default if data is None else data
+
+    async def body(self) -> bytes:
+        active = self._active()
+        body_fn = getattr(active, "body", None)
+        if callable(body_fn):
+            result = body_fn()
+            return await result if inspect.isawaitable(result) else bytes(result or b"")
+        get_data = getattr(active, "get_data", None)
+        if callable(get_data):
+            result = get_data()
+            return await result if inspect.isawaitable(result) else bytes(result or b"")
+        return b""
+
+    def __getattr__(self, key: str) -> Any:
+        return getattr(self._active(), key)
+
+
+request: Any = _WebRequestProxy()
+
+
+def jsonify(payload: Any = None, **kwargs: Any) -> Any:
+    """Create a JSON response preferring astrbot.api.web.json_response over legacy quart.jsonify."""
+    data = payload if payload is not None else kwargs
+    if astrbot_json_response is not None:
+        return astrbot_json_response(data)
+    if _quart_jsonify is not None:
+        return _quart_jsonify(data)
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return _FallbackWebResponse(raw, status_code=200, media_type="application/json", json_data=data)
+
+
+async def send_file(file_or_path: Any, mimetype: str | None = None, **kwargs: Any) -> Any:
+    """Send bytes/file preferring astrbot.api.web / Starlette responses over legacy quart.send_file."""
+    if isinstance(file_or_path, (str, Path)) and astrbot_file_response is not None:
+        return astrbot_file_response(file_or_path, content_type=mimetype)
+    if isinstance(file_or_path, (bytes, bytearray)) or hasattr(file_or_path, "read"):
+        raw = bytes(file_or_path) if isinstance(file_or_path, (bytes, bytearray)) else file_or_path.read()
+        if StarletteResponse is not None:
+            return StarletteResponse(
+                content=raw,
+                status_code=200,
+                media_type=mimetype or "application/octet-stream",
+            )
+        if _quart_send_file is not None:
+            return await _quart_send_file(BytesIO(raw), mimetype=mimetype, **kwargs)
+        return _FallbackWebResponse(
+            raw,
+            status_code=200,
+            media_type=mimetype or "application/octet-stream",
+        )
+    if _quart_send_file is not None:
+        return await _quart_send_file(file_or_path, mimetype=mimetype, **kwargs)
+    raise RuntimeError("No file response backend is available")
+
+
+def _build_binary_response(data: bytes, *, status: int = 200, mimetype: str | None = None) -> Any:
+    """Build a binary/304 response using Starlette first, honoring test patches on QuartResponse."""
+    if QuartResponse is not None and QuartResponse is not _ORIGINAL_QUART_RESPONSE:
+        if status == 304:
+            return QuartResponse(b"", status=304)
+        return QuartResponse(data, status=status, mimetype=mimetype)
+    if StarletteResponse is not None:
+        return StarletteResponse(content=data, status_code=status, media_type=mimetype)
+    if QuartResponse is not None:
+        if status == 304:
+            return QuartResponse(b"", status=304)
+        return QuartResponse(data, status=status, mimetype=mimetype)
+    return _FallbackWebResponse(
+        data,
+        status_code=status,
+        media_type=mimetype or "application/octet-stream",
+    )
 
 from .core.astrbot_compat import logger
 from .core.atlas_service import AtlasService
@@ -72,10 +295,14 @@ from .core.acl_explain import (
     evaluate_window_access,
 )
 from .core.models import SessionContext, clean_text
-from .core.operations import persist_runtime_config
+from .core.operations import persist_runtime_config, persist_runtime_config_async
 from .core.person_weight import clamp_weight
 from .core.prompt_overrides import PROMPT_OVERRIDES_FILENAME, PromptOverrideStore
-from .core.store import MemoryStoreUnavailableError
+from .core.store import (
+    MemoryStoreUnavailableError,
+    decode_time_keyset_cursor,
+    encode_time_keyset_cursor,
+)
 from .companion_page_bridge import (
     COMPANION_PLUGIN_ID,
     CompanionPageBridge,
@@ -743,6 +970,21 @@ UI_CONFIRM_PREFIX = "CONFIRM"
 PAGE_ACCESS_LOG_NAME = "page_access.log"
 PAGE_ACCESS_LOG_ROTATE_BYTES = 1024 * 1024
 AUDIT_CONFIRM_TEXT = "确认"
+_AUDIT_BATCH_COALESCED_ROUTES = frozenset({"/atlas/preview"})
+_AUDIT_BATCH_FLUSH_DELAY_SECONDS = 0.025
+_AUDIT_BATCH_IMMEDIATE_THRESHOLD = 32
+_AUDIT_FILE_LOCKS_GUARD = threading.Lock()
+_AUDIT_FILE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_audit_file_lock(log_path: Path) -> threading.Lock:
+    key = os.path.abspath(str(log_path))
+    with _AUDIT_FILE_LOCKS_GUARD:
+        lock = _AUDIT_FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDIT_FILE_LOCKS[key] = lock
+        return lock
 
 # P13：写操作要求 CSRF 令牌。会话建立时由 GET /ui/csrf 下发，服务端内存校验，短 TTL。
 UI_CSRF_HEADER = "X-CSRF-Token"
@@ -813,6 +1055,9 @@ class PluginPageApi:
         self._unregistered = False
         self._terminate_hook_installed = False
         self._atlas_service_cache: tuple[int, AtlasService] | None = None
+        self._audit_queue: list[tuple[Path, str, int]] = []
+        self._audit_queue_lock = threading.Lock()
+        self._audit_flush_task: asyncio.Task[Any] | None = None
 
     def _route_specs(self) -> list[tuple[str, Any, list[str], str]]:
         return [
@@ -1012,6 +1257,10 @@ class PluginPageApi:
         self._unregistered = True
         self._csrf_tokens.clear()
         self._confirm_nonces.clear()
+        try:
+            self._flush_audit_batch_sync()
+        except Exception:
+            pass
         context = getattr(self.plugin, "context", None)
         removed = 0
         for path in list(getattr(self, "_registered_routes", [])):
@@ -1343,7 +1592,7 @@ class PluginPageApi:
         outcome: str,
         target: str = "",
     ) -> None:
-        """每次 /page 请求追加一行 JSON 访问日志；写失败只 warning，不影响业务。"""
+        """将 /page 访问日志入队等待后台线程批刷，避免阻塞主事件循环与并发轮转冲突。"""
         data_dir = self._page_data_dir()
         if data_dir is None:
             return
@@ -1358,26 +1607,105 @@ class PluginPageApi:
             },
             ensure_ascii=False,
         )
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
+        with self._audit_queue_lock:
+            self._audit_queue.append((data_dir, line, int(PAGE_ACCESS_LOG_ROTATE_BYTES)))
+
+    def _flush_audit_batch_sync(self) -> int:
+        """在工作线程中串行加锁批量落盘访问日志，Windows 轮转遇短暂占用自动退避重试。"""
+        with self._audit_queue_lock:
+            if not self._audit_queue:
+                return 0
+            pending = self._audit_queue
+            self._audit_queue = []
+
+        written = 0
+        grouped: dict[Path, list[tuple[str, int]]] = {}
+        for data_dir, line, rotate_bytes in pending:
+            grouped.setdefault(data_dir, []).append((line, rotate_bytes))
+
+        for data_dir, entries in grouped.items():
             log_path = data_dir / PAGE_ACCESS_LOG_NAME
+            file_lock = _get_audit_file_lock(log_path)
+            with file_lock:
+                try:
+                    data_dir.mkdir(parents=True, exist_ok=True)
+                    rotate_limit = min(max(1, limit) for _line, limit in entries)
+                    try:
+                        if (
+                            log_path.exists()
+                            and log_path.stat().st_size > rotate_limit
+                        ):
+                            rotated_path = log_path.with_name(log_path.name + ".1")
+                            for attempt in range(4):
+                                try:
+                                    log_path.replace(rotated_path)
+                                    break
+                                except PermissionError:
+                                    if attempt >= 3:
+                                        raise
+                                    time.sleep(0.01 * (attempt + 1))
+                    except OSError as exc:
+                        logger.warning("page_access.log 轮转失败: %s", exc)
+                    chunk = "".join(line + "\n" for line, _limit in entries)
+                    with log_path.open("a", encoding="utf-8") as handle:
+                        handle.write(chunk)
+                    written += len(entries)
+                except OSError as exc:
+                    logger.warning("page_access.log 写入失败: %s", exc)
+                except Exception as exc:  # pragma: no cover - 审计不能影响业务
+                    logger.warning("page_access.log 写入异常: %s", exc)
+        return written
+
+    async def flush_audit_log(self) -> int:
+        """等待并刷新当前排队中的全部面板访问审计日志。"""
+        task = getattr(self, "_audit_flush_task", None)
+        if task is not None and not task.done():
             try:
-                if (
-                    log_path.exists()
-                    and log_path.stat().st_size > PAGE_ACCESS_LOG_ROTATE_BYTES
-                ):
-                    log_path.replace(log_path.with_name(log_path.name + ".1"))
-            except OSError as exc:
-                logger.warning("page_access.log 轮转失败: %s", exc)
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
-        except OSError as exc:
-            logger.warning("page_access.log 写入失败: %s", exc)
-        except Exception as exc:  # pragma: no cover - 审计不能影响业务
-            logger.warning("page_access.log 写入异常: %s", exc)
+                await task
+            except Exception:
+                pass
+        with self._audit_queue_lock:
+            has_pending = bool(self._audit_queue)
+        if not has_pending:
+            return 0
+        return await asyncio.to_thread(self._flush_audit_batch_sync)
+
+    def _schedule_coalesced_audit_flush(self) -> None:
+        existing = getattr(self, "_audit_flush_task", None)
+        if existing is not None and not existing.done():
+            return
+        with self._audit_queue_lock:
+            qlen = len(self._audit_queue)
+        delay = 0.0 if qlen >= _AUDIT_BATCH_IMMEDIATE_THRESHOLD else _AUDIT_BATCH_FLUSH_DELAY_SECONDS
+
+        async def _runner() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                while True:
+                    with self._audit_queue_lock:
+                        if not self._audit_queue:
+                            return
+                    await asyncio.to_thread(self._flush_audit_batch_sync)
+            except Exception as exc:  # pragma: no cover - 审计不能影响业务
+                logger.warning("page_access.log 异步批刷异常: %s", exc)
+
+        try:
+            self._audit_flush_task = asyncio.create_task(_runner())
+        except RuntimeError:
+            self._flush_audit_batch_sync()
+
+    async def _flush_audit_after_request(self, route: str, policy: str, outcome: str) -> None:
+        with self._audit_queue_lock:
+            if not self._audit_queue:
+                return
+        if route in _AUDIT_BATCH_COALESCED_ROUTES and outcome == "ok":
+            self._schedule_coalesced_audit_flush()
+            return
+        await asyncio.to_thread(self._flush_audit_batch_sync)
 
     def _wrap_route(self, route: str, handler: Any):
-        """所有页面请求的唯一入口：分档 -> 危险确认 -> 执行 -> 审计。"""
+        """所有页面请求的唯一入口：分档 -> 危险确认 -> 执行 -> 异步审计。"""
 
         async def guarded(*args: Any, **kwargs: Any):
             # A6：宿主不能反注册已经挂上的 web api，插件 terminate 之后这些路由仍存在。
@@ -1419,12 +1747,14 @@ class PluginPageApi:
                     self._audit_page_access(
                         route, method, policy["policy"], "csrf_required", target
                     )
+                    await self._flush_audit_after_request(route, policy["policy"], "csrf_required")
                     return rejected
                 rejected = self._require_dashboard_admin(route, method)
                 if rejected is not None:
                     self._audit_page_access(
                         route, method, policy["policy"], "admin_required", target
                     )
+                    await self._flush_audit_after_request(route, policy["policy"], "admin_required")
                     return rejected
             if not is_external_api and policy["policy"] == "dangerous":
                 rejected = self._require_confirmation(route, payload)
@@ -1432,6 +1762,7 @@ class PluginPageApi:
                     self._audit_page_access(
                         route, method, policy["policy"], "confirm_required", target
                     )
+                    await self._flush_audit_after_request(route, policy["policy"], "confirm_required")
                     return rejected
             try:
                 response = await handler(*args, **kwargs)
@@ -1439,6 +1770,7 @@ class PluginPageApi:
                 self._audit_page_access(
                     route, method, policy["policy"], "exception", target
                 )
+                await self._flush_audit_after_request(route, policy["policy"], "exception")
                 raise
             status_code = getattr(response, "status_code", 200) or 200
             try:
@@ -1446,6 +1778,7 @@ class PluginPageApi:
             except (TypeError, ValueError):
                 outcome = "ok"
             self._audit_page_access(route, method, policy["policy"], outcome, target)
+            await self._flush_audit_after_request(route, policy["policy"], outcome)
             return response
 
         guarded.__name__ = getattr(handler, "__name__", "page_api_handler")
@@ -1674,17 +2007,12 @@ class PluginPageApi:
 
     async def people(self):
         """人物面板：她记得的人。一个人一张卡，带分量和最近记得的事。"""
-        bot_id = clean_text(request.args.get("bot_id", ""), 120)
-        query = clean_text(request.args.get("q", ""), 120)
-        sort = clean_text(request.args.get("sort", "weight"), 20)
-        try:
-            limit = max(1, min(120, int(request.args.get("limit", "24"))))
-        except (TypeError, ValueError):
-            limit = 24
-        try:
-            offset = max(0, int(request.args.get("offset", "0")))
-        except (TypeError, ValueError):
-            offset = 0
+        args = self._request_args()
+        bot_id = clean_text(args.get("bot_id", ""), 120)
+        query = clean_text(args.get("q", ""), 120)
+        sort = clean_text(args.get("sort", "weight"), 20)
+        limit = self._query_int("limit", 24, min_value=1, max_value=120)
+        offset = self._query_int("offset", 0, min_value=0, max_value=10000)
         data = await self.plugin.service.store.list_person_cards(
             bot_id=bot_id,
             query=query,
@@ -2236,11 +2564,12 @@ class PluginPageApi:
             return self._err(f"导出失败: {exc}", 500)
 
     async def data_import_preview(self):
-        path = self._strip_path_input(request.args.get("path", ""))
+        path = self._strip_path_input(self._request_args().get("path", ""))
         if not path:
             return self._err("请填写可移植档案路径（path is required）", 400)
         try:
-            return self._ok({"data": self.plugin.service.preview_portable_data(path)})
+            preview = await asyncio.to_thread(self.plugin.service.preview_portable_data, path)
+            return self._ok({"data": preview})
         except (OSError, ValueError) as exc:
             return self._err(str(exc), 400)
 
@@ -2684,7 +3013,7 @@ class PluginPageApi:
 
     async def buckets(self):
         buckets = await self.plugin.service.store.list_memory_buckets(
-            limit=self._query_int("limit", 160),
+            limit=self._query_int("limit", 160, min_value=1, max_value=500),
             include_raw_events=self.plugin.service.config.bool(
                 "memory_injection.include_raw_events",
                 False,
@@ -2697,30 +3026,31 @@ class PluginPageApi:
     async def memories(self):
         # 2.6.0：不做无范围的全量导出。scope 或 entity_id 至少要有一个，
         # "scope=all" 是面板总览显式声明的通配，不代表缺省放开。
-        scope = clean_text(request.args.get("scope", ""), 40)
-        entity_id = clean_text(request.args.get("entity_id", ""), 120)
+        args = self._request_args()
+        scope = clean_text(args.get("scope", ""), 40)
+        entity_id = clean_text(args.get("entity_id", ""), 120)
         if not scope and not entity_id:
             return self._err(
                 "missing scope or entity_id：列表查询必须限定范围（scope 或 entity_id），不接受无范围的全量导出。",
                 400,
             )
-        try:
-            limit = max(1, min(200, int(request.args.get("limit", "50") or "50")))
-        except (TypeError, ValueError):
-            limit = 50
-        try:
-            offset = max(0, int(request.args.get("offset", "0") or "0"))
-        except (TypeError, ValueError):
-            offset = 0
-        query = clean_text(request.args.get("q", ""), 200)
-        raw_owner_bot = clean_text(request.args.get("owner_bot", ""), 120)
+        limit = self._query_int("limit", 50, min_value=1, max_value=200)
+        raw_cursor = clean_text(args.get("cursor", ""), 512)
+        parsed_cursor: tuple[str, str, str] | None = None
+        if raw_cursor:
+            parsed_cursor = decode_time_keyset_cursor(raw_cursor)
+            if parsed_cursor is None:
+                return self._err("无效的分页游标（cursor）", 400)
+        offset = 0 if parsed_cursor is not None else self._query_int("offset", 0, min_value=0, max_value=10000)
+        query = clean_text(args.get("q", ""), 200)
+        raw_owner_bot = clean_text(args.get("owner_bot", ""), 120)
         owner_bot = "" if raw_owner_bot == "__empty__" else raw_owner_bot
         owner_bot_strict = bool(raw_owner_bot)
-        visibility = clean_text(request.args.get("visibility", ""), 40)
-        lifecycle = clean_text(request.args.get("lifecycle", ""), 40)
+        visibility = clean_text(args.get("visibility", ""), 40)
+        lifecycle = clean_text(args.get("lifecycle", ""), 40)
         lifecycle_values = MEMORY_LIFECYCLE_FILTERS.get(lifecycle)
         visibility_values = MEMORY_VISIBILITY_FILTERS.get(visibility)
-        requested_type = clean_text(request.args.get("memory_type", ""), 80)
+        requested_type = clean_text(args.get("memory_type", ""), 80)
         memory_types = MEMORY_TYPE_FILTERS.get(requested_type)
         if scope == "profile" and not memory_types:
             memory_types = MEMORY_TYPE_FILTERS["profile"] + MEMORY_TYPE_FILTERS["preference"] + MEMORY_TYPE_FILTERS["relationship"]
@@ -2729,6 +3059,7 @@ class PluginPageApi:
         if scope == "all":
             scope = ""
         extra_excludes = (PLUGIN_NAME,) if scope == "external" else None
+        cursor_kwargs: dict[str, Any] = {"cursor": parsed_cursor} if parsed_cursor is not None else {}
         records = await self.plugin.service.store.list_memories(
             limit=limit + 1,
             include_pending=False,
@@ -2743,12 +3074,13 @@ class PluginPageApi:
             review_status="",
             lifecycle="" if lifecycle_values else lifecycle,
             lifecycle_values=lifecycle_values,
-            session_id=clean_text(request.args.get("session_id", ""), 200),
-            group_id=clean_text(request.args.get("group_id", ""), 120),
+            session_id=clean_text(args.get("session_id", ""), 200),
+            group_id=clean_text(args.get("group_id", ""), 120),
             entity_id=entity_id,
             offset=offset,
             owner_bot_id=owner_bot,
             owner_bot_strict=owner_bot_strict,
+            **cursor_kwargs,
         )
         if scope == "external":
             records = [record for record in records if clean_text(getattr(record, "source_plugin", ""), 120) != PLUGIN_NAME]
@@ -2759,13 +3091,23 @@ class PluginPageApi:
         ]
         has_more = len(records) > limit
         page_records = records[:limit]
+        next_cursor = (
+            encode_time_keyset_cursor(
+                occurred_at=getattr(page_records[-1], "occurred_at", ""),
+                created_at=getattr(page_records[-1], "created_at", ""),
+                row_id=getattr(page_records[-1], "id", ""),
+            )
+            if has_more and page_records
+            else None
+        )
         return self._ok(
             {
                 "memories": [serialize_memory(record) for record in page_records],
                 "offset": offset,
                 "limit": limit,
                 "has_more": has_more,
-                "next_offset": offset + len(page_records) if has_more else None,
+                "next_offset": (offset + len(page_records)) if (has_more and parsed_cursor is None) else None,
+                "next_cursor": next_cursor,
             }
         )
 
@@ -4275,25 +4617,60 @@ class PluginPageApi:
 
     async def timeline(self):
         try:
-            rows = await self.plugin.service.store.recent_timeline(
-                limit=self._query_int("limit", 30),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
-                entity_id=clean_text(request.args.get("entity_id", ""), 120),
+            args = self._request_args()
+            limit = self._query_int("limit", 30, min_value=1, max_value=500)
+            raw_cursor = clean_text(args.get("cursor", ""), 512)
+            parsed_cursor: tuple[str, str, str] | None = None
+            if raw_cursor:
+                parsed_cursor = decode_time_keyset_cursor(raw_cursor)
+                if parsed_cursor is None:
+                    return self._err("无效的分页游标（cursor）", 400)
+            offset = 0 if parsed_cursor is not None else self._query_int("offset", 0, min_value=0, max_value=10000)
+            timeline_kwargs: dict[str, Any] = {
+                "limit": limit + 1,
+                "scope": clean_text(args.get("scope", ""), 40),
+                "session_id": clean_text(args.get("session_id", ""), 200),
+                "entity_id": clean_text(args.get("entity_id", ""), 120),
+            }
+            if offset > 0:
+                timeline_kwargs["offset"] = offset
+            if parsed_cursor is not None:
+                timeline_kwargs["cursor"] = parsed_cursor
+            rows = await self.plugin.service.store.recent_timeline(**timeline_kwargs)
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            next_cursor = (
+                encode_time_keyset_cursor(
+                    occurred_at=str(page_rows[-1].get("occurred_at") or ""),
+                    created_at=str(page_rows[-1].get("created_at") or ""),
+                    row_id=str(page_rows[-1].get("id") or ""),
+                )
+                if has_more and page_rows and isinstance(page_rows[-1], dict)
+                else None
             )
-            return self._ok({"items": rows})
+            return self._ok(
+                {
+                    "items": page_rows,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": has_more,
+                    "next_offset": (offset + len(page_rows)) if (has_more and parsed_cursor is None) else None,
+                    "next_cursor": next_cursor,
+                }
+            )
         except Exception as exc:
             logger.warning("[MemoryCompanion] timeline 端点异常: %s", exc, exc_info=True)
             return self._err("timeline_unavailable", 500)
 
     async def relations(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.list_relationships(
-                limit=self._query_int("limit", 50),
-                entity_id=clean_text(request.args.get("entity_id", ""), 120),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
-                group_id=clean_text(request.args.get("group_id", ""), 120),
+                limit=self._query_int("limit", 50, min_value=1, max_value=500),
+                entity_id=clean_text(args.get("entity_id", ""), 120),
+                scope=clean_text(args.get("scope", ""), 40),
+                session_id=clean_text(args.get("session_id", ""), 200),
+                group_id=clean_text(args.get("group_id", ""), 120),
             )
             return self._ok({"items": rows})
         except Exception as exc:
@@ -4302,12 +4679,13 @@ class PluginPageApi:
 
     async def graph(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.list_knowledge_edges(
-                limit=self._query_int("limit", 50),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
-                group_id=clean_text(request.args.get("group_id", ""), 120),
-                node=clean_text(request.args.get("node") or request.args.get("q"), 160),
+                limit=self._query_int("limit", 50, min_value=1, max_value=500),
+                scope=clean_text(args.get("scope", ""), 40),
+                session_id=clean_text(args.get("session_id", ""), 200),
+                group_id=clean_text(args.get("group_id", ""), 120),
+                node=clean_text(args.get("node") or args.get("q"), 160),
             )
             return self._ok({"items": rows})
         except Exception as exc:
@@ -4345,7 +4723,7 @@ class PluginPageApi:
         return value if value in {"private", "group", "personal", "unknown"} else ""
 
     def _query_bool(self, key: str, default: bool = False) -> bool:
-        raw = request.args.get(key)
+        raw = self._request_args().get(key)
         if raw is None or str(raw).strip() == "":
             return default
         return self._bool(raw, default)
@@ -4408,10 +4786,18 @@ class PluginPageApi:
         if known_revision is not None and known_revision < 0:
             known_revision = None
         known_policy = clean_text(request.args.get("known_policy", ""), 128)
-        raw_max_nodes = request.args.get("max_nodes")
-        raw_max_edges = request.args.get("max_edges")
-        max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
-        max_edges = self._int(raw_max_edges, 0) if raw_max_edges not in (None, "") else None
+        raw_max_nodes = self._request_args().get("max_nodes")
+        raw_max_edges = self._request_args().get("max_edges")
+        max_nodes = (
+            max(10, min(20000, self._int(raw_max_nodes, 0)))
+            if raw_max_nodes not in (None, "") and self._int(raw_max_nodes, 0) > 0
+            else None
+        )
+        max_edges = (
+            max(20, min(40000, self._int(raw_max_edges, 0)))
+            if raw_max_edges not in (None, "") and self._int(raw_max_edges, 0) > 0
+            else None
+        )
         try:
             data = await self._atlas_service().get_graph(
                 tier=tier,
@@ -4510,10 +4896,11 @@ class PluginPageApi:
 
     async def threads(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.list_cross_window_threads(
-                status=clean_text(request.args.get("status", "open"), 40) or "open",
-                limit=self._query_int("limit", 30),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
+                status=clean_text(args.get("status", "open"), 40) or "open",
+                limit=self._query_int("limit", 30, min_value=1, max_value=200),
+                session_id=clean_text(args.get("session_id", ""), 200),
             )
             return self._ok({"items": rows})
         except Exception as exc:
@@ -4536,10 +4923,11 @@ class PluginPageApi:
 
     async def logs(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.recent_injection_logs(
-                limit=self._query_int("limit", 20),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
+                limit=self._query_int("limit", 20, min_value=1, max_value=200),
+                scope=clean_text(args.get("scope", ""), 40),
+                session_id=clean_text(args.get("session_id", ""), 200),
             )
             all_ids: list[str] = []
             for row in rows:
@@ -4804,7 +5192,7 @@ class PluginPageApi:
         }
         retrieval = raw.get("retrieval")
         retrieval_advanced = raw.get("retrieval_advanced")
-        self._write_plugin_config(
+        await self._write_plugin_config_async(
             {
                 "retrieval": (retrieval if isinstance(retrieval, dict) else {}) | core_values,
                 "retrieval_advanced": (retrieval_advanced if isinstance(retrieval_advanced, dict) else {})
@@ -4927,10 +5315,27 @@ class PluginPageApi:
 
         current = raw.get(module)
         target = dict(current) if isinstance(current, dict) else {}
+        clamped_keys: set[str] = set()
+        if module == "maintenance":
+            clamped_keys.update({"backup_max_total_mb", "backup_retention_days"})
+        elif module == "atlas":
+            from .core.performance_tuning import PERFORMANCE_PARAM_BY_KEY
+
+            for key in values:
+                if f"atlas.{key}" in PERFORMANCE_PARAM_BY_KEY:
+                    clamped_keys.add(str(key))
         for key, item_schema in items.items():
             if key not in values or not isinstance(item_schema, dict):
                 continue
-            target[key] = self._coerce_config_value(values.get(key), item_schema)
+            try:
+                target[key] = self._coerce_config_value(
+                    values.get(key),
+                    item_schema,
+                    key=key,
+                    enforce_bounds=key not in clamped_keys,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
         if module == "maintenance":
             from .core.backup_manager import (
                 clamp_backup_max_total_mb,
@@ -4980,7 +5385,7 @@ class PluginPageApi:
                 for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas")
                 if sec in updated_full
             }
-            self._write_plugin_config(changed_sections)
+            await self._write_plugin_config_async(changed_sections)
         elif module == "atlas":
             from .core.performance_tuning import (
                 PERFORMANCE_PARAM_BY_KEY,
@@ -5010,9 +5415,9 @@ class PluginPageApi:
                 for sec in ("performance", "atlas")
                 if sec in updated_full
             }
-            self._write_plugin_config(changed_sections)
+            await self._write_plugin_config_async(changed_sections)
         else:
-            self._write_plugin_config({module: target})
+            await self._write_plugin_config_async({module: target})
         if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):
@@ -6757,10 +7162,13 @@ class PluginPageApi:
         )
 
     async def import_preview(self):
-        resolved, error = self._resolve_page_path(request.args.get("path", ""))
+        resolved, error = self._resolve_page_path(self._request_args().get("path", ""))
         if error:
             return self._err(error, 400)
-        report = self.plugin.service.migrator.preview(str(resolved) if resolved else "")
+        report = await asyncio.to_thread(
+            self.plugin.service.migrator.preview,
+            str(resolved) if resolved else "",
+        )
         return self._ok({"report": report})
 
     async def import_run(self):
@@ -6828,8 +7236,22 @@ class PluginPageApi:
         return response
 
     async def _json(self) -> dict[str, Any]:
-        payload = await request.get_json(silent=True)
-        return payload if isinstance(payload, dict) else {}
+        get_json_fn = getattr(request, "get_json", None)
+        if callable(get_json_fn):
+            payload = get_json_fn(silent=True)
+            if inspect.isawaitable(payload):
+                payload = await payload
+            return payload if isinstance(payload, dict) else {}
+        web_json_fn = getattr(request, "json", None)
+        if callable(web_json_fn):
+            try:
+                payload = web_json_fn(default=None)
+            except TypeError:
+                payload = web_json_fn()
+            if inspect.isawaitable(payload):
+                payload = await payload
+            return payload if isinstance(payload, dict) else {}
+        return {}
 
     @staticmethod
     def _strict_weight(raw: Any) -> int | None:
@@ -6863,6 +7285,19 @@ class PluginPageApi:
 
     def _write_plugin_config(self, updates: dict[str, Any]) -> None:
         persist_runtime_config(self.plugin.service.config.raw, updates)
+
+    async def _write_plugin_config_async(self, updates: dict[str, Any]) -> None:
+        """异步保存插件配置：优先 save_config_async()，其次 asyncio.to_thread，同时兼容单测覆写。"""
+        bound_sync = getattr(self, "_write_plugin_config", None)
+        if (
+            callable(bound_sync)
+            and getattr(bound_sync, "__func__", None) is not PluginPageApi._write_plugin_config
+        ):
+            result = bound_sync(updates)
+            if inspect.isawaitable(result):
+                await result
+            return
+        await persist_runtime_config_async(self.plugin.service.config.raw, updates)
 
     def _load_config_schema(self) -> dict[str, Any]:
         path = Path(__file__).with_name("_conf_schema.json")
@@ -6914,14 +7349,92 @@ class PluginPageApi:
                         return value
         return config.get(dotted, default)
 
-    def _coerce_config_value(self, value: Any, item_schema: dict[str, Any]) -> Any:
+    @staticmethod
+    def _schema_numeric_bounds(item_schema: dict[str, Any]) -> tuple[float | None, float | None]:
+        slider = item_schema.get("slider") if isinstance(item_schema.get("slider"), dict) else {}
+        raw_min = item_schema.get("min")
+        if raw_min is None:
+            raw_min = slider.get("min")
+        raw_max = item_schema.get("max")
+        if raw_max is None:
+            raw_max = slider.get("max")
+        min_bound: float | None = None
+        max_bound: float | None = None
+        if raw_min is not None and not isinstance(raw_min, bool):
+            try:
+                parsed = float(raw_min)
+                if math.isfinite(parsed):
+                    min_bound = parsed
+            except (TypeError, ValueError):
+                pass
+        if raw_max is not None and not isinstance(raw_max, bool):
+            try:
+                parsed = float(raw_max)
+                if math.isfinite(parsed):
+                    max_bound = parsed
+            except (TypeError, ValueError):
+                pass
+        return min_bound, max_bound
+
+    @staticmethod
+    def _format_bound_num(value: float, *, as_int: bool = False) -> str:
+        if as_int and float(value).is_integer():
+            return str(int(value))
+        if float(value).is_integer():
+            return str(int(value))
+        return f"{value:g}"
+
+    def _coerce_config_value(
+        self,
+        value: Any,
+        item_schema: dict[str, Any],
+        *,
+        key: str = "",
+        enforce_bounds: bool = True,
+    ) -> Any:
         value_type = clean_text(item_schema.get("type"), 40)
+        label = clean_text(item_schema.get("description"), 80) or clean_text(key, 80) or "数值配置项"
         if value_type == "bool":
             return self._bool(value, bool(item_schema.get("default", False)))
-        if value_type == "int":
-            return self._int(value, int(item_schema.get("default", 0) or 0))
-        if value_type == "float":
-            return self._float(value, float(item_schema.get("default", 0.0) or 0.0))
+        if value_type in {"int", "float"}:
+            as_int = value_type == "int"
+            if value is None or (isinstance(value, str) and value.strip() == ""):
+                default_val = item_schema.get("default", 0 if as_int else 0.0)
+                num = float(default_val or 0)
+            elif isinstance(value, bool):
+                raise ValueError(f"「{label}」必须是有限数值，不能填写布尔值")
+            else:
+                try:
+                    num = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"「{label}」必须是有效数值") from exc
+            if not math.isfinite(num):
+                raise ValueError(f"「{label}」必须是有限数值，不能为 NaN 或无穷大")
+            if as_int:
+                if not num.is_integer():
+                    raise ValueError(f"「{label}」必须是整数（当前值：{value}）")
+                parsed_value: int | float = int(num)
+            else:
+                parsed_value = float(num)
+            if enforce_bounds:
+                min_bound, max_bound = self._schema_numeric_bounds(item_schema)
+                if min_bound is not None and max_bound is not None and (num < min_bound or num > max_bound):
+                    raise ValueError(
+                        f"「{label}」需在 {self._format_bound_num(min_bound, as_int=as_int)} ~ "
+                        f"{self._format_bound_num(max_bound, as_int=as_int)} 之间（当前值："
+                        f"{self._format_bound_num(num, as_int=as_int)}）"
+                    )
+                if min_bound is not None and num < min_bound:
+                    raise ValueError(
+                        f"「{label}」不能小于 {self._format_bound_num(min_bound, as_int=as_int)}"
+                        f"（当前值：{self._format_bound_num(num, as_int=as_int)}）"
+                    )
+                if max_bound is not None and num > max_bound:
+                    raise ValueError(
+                        f"「{label}」不能大于 {self._format_bound_num(max_bound, as_int=as_int)}"
+                        f"（当前值：{self._format_bound_num(num, as_int=as_int)}）"
+                    )
+            return parsed_value
         text = clean_text(value, 2000)
         options = item_schema.get("options")
         if isinstance(options, list) and options and text not in {str(option) for option in options}:
@@ -7220,8 +7733,28 @@ class PluginPageApi:
         root = data_dir.parent.parent if data_dir.parent.name == "plugin_data" else data_dir.parent
         return root / "cmd_config.json"
 
-    def _query_int(self, key: str, default: int) -> int:
-        return self._int(request.args.get(key), default)
+    @staticmethod
+    def _request_args() -> Any:
+        args = getattr(request, "args", None)
+        if args is not None:
+            return args
+        query = getattr(request, "query", None)
+        return query if query is not None else {}
+
+    def _query_int(
+        self,
+        key: str,
+        default: int,
+        *,
+        min_value: int | None = None,
+        max_value: int | None = None,
+    ) -> int:
+        value = self._int(self._request_args().get(key), default)
+        if min_value is not None:
+            value = max(min_value, value)
+        if max_value is not None:
+            value = min(max_value, value)
+        return value
 
     @staticmethod
     def _optional_choice(payload: dict[str, Any], key: str, allowed: set[str] | frozenset[str]) -> Any:
@@ -7568,7 +8101,8 @@ class PluginPageApi:
     @staticmethod
     def _float(value: Any, default: float) -> float:
         try:
-            return float(value)
+            parsed = float(value)
+            return parsed if math.isfinite(parsed) else default
         except Exception:
             return default
 
@@ -7655,12 +8189,10 @@ class PluginPageApi:
             if stored is None:
                 return self._no_store(self._err("brand_icon_not_set", 404))
             if_none_match = self._request_header("If-None-Match")
-            if if_none_match and if_none_match == stored.etag and QuartResponse is not None:
-                resp = QuartResponse(b"", status=304)
-            elif QuartResponse is not None:
-                resp = QuartResponse(stored.data, status=200, mimetype=stored.mime)
+            if if_none_match and if_none_match == stored.etag:
+                resp = _build_binary_response(b"", status=304)
             else:
-                resp = await send_file(BytesIO(stored.data), mimetype=stored.mime)
+                resp = _build_binary_response(stored.data, status=200, mimetype=stored.mime)
             headers = getattr(resp, "headers", None)
             if headers is not None:
                 headers["X-Content-Type-Options"] = "nosniff"
@@ -7689,10 +8221,11 @@ class PluginPageApi:
             else:
                 files = getattr(request, "files", None)
                 if files is not None:
-                    try:
-                        uploaded = (await files).get("file") or (await files).get("icon")
-                    except TypeError:
-                        uploaded = files.get("file") or files.get("icon")
+                    if callable(files):
+                        files = files()
+                    if inspect.isawaitable(files):
+                        files = await files
+                    uploaded = files.get("file") or files.get("icon") if files is not None else None
                     if uploaded is not None:
                         read_fn = getattr(uploaded, "read", None)
                         if callable(read_fn):

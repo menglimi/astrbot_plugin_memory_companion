@@ -1406,6 +1406,44 @@
   gap: 7px;
 }
 
+/* ---------- 键盘焦点可见性（WCAG 2.1 :focus-visible） ---------- */
+.acl-root button:focus-visible,
+.acl-root a:focus-visible,
+.acl-root summary:focus-visible,
+.acl-root input:focus-visible,
+.acl-root select:focus-visible,
+.acl-root [tabindex]:focus-visible,
+.acl-tab:focus-visible,
+.acl-win-item:focus-visible,
+.acl-copy-id:focus-visible,
+.acl-seg-btn:focus-visible,
+.acl-mx-rh:focus-visible,
+.acl-mx-cell:focus-visible,
+.acl-check-card:focus-visible,
+.acl-strategy-btn:focus-visible,
+.acl-isolate-toggle:focus-visible,
+.acl-modal button:focus-visible,
+.acl-modal input:focus-visible,
+.acl-modal select:focus-visible,
+.acl-popover button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.acl-picker-search:focus-visible,
+.acl-picker-card .acl-search-input:focus-visible,
+.acl-toolbar .acl-search-input:focus-visible,
+.acl-checker-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.acl-mx-cell:focus-visible {
+  outline-offset: -2px;
+  position: relative;
+  z-index: 3;
+}
+
 /* ---------- 放映馆终端模式（cinema）档案风专属适配 ---------- */
 html[data-ui-mode="cinema"] .acl-tabs,
 html[data-ui-mode="cinema"] .acl-tab,

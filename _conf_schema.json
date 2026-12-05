@@ -2244,14 +2244,14 @@
         "default": true
       },
       "enable_p5_b1_recall_gate": {
-        "description": "启用 P5-B1 召回闸门",
-        "hint": "默认关闭。开启后普通记忆注入和主动 recall 需要陪伴侧当前请求的一次性 attestation；无效时返回明确 degraded。",
+        "description": "联动记忆读取强校验（高级）",
+        "hint": "默认关闭，普通用户无需开启。开启后，普通记忆注入与主动检索会要求陪伴插件附带本轮一次性联动凭证；凭证缺失或失效时将自动回退为安全降级状态，不影响其他配置中的语义召回门控。",
         "type": "bool",
         "default": false
       },
       "enable_p5_b1_bridge_gate": {
-        "description": "启用 P5-B1 Bridge 闸门",
-        "hint": "默认关闭。开启后 Bridge 搜索、上下文和序列化入口需要一次性 attestation；不会删除原版娱乐写入。",
+        "description": "跨插件接口调用强校验（高级）",
+        "hint": "默认关闭，普通用户无需开启。开启后，外部插件经跨插件桥接执行搜索、上下文读取或数据序列化时需提供本轮一次性联动凭证；不会删除已有互动或娱乐写入。",
         "type": "bool",
         "default": false
       },

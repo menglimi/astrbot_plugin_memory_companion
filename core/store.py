@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -458,6 +459,75 @@ def _timeline_order_key(row: dict[str, Any]) -> tuple[float, str, str]:
         except (TypeError, ValueError, OverflowError):
             continue
     return float("-inf"), clean_text(row.get("created_at"), 80), clean_text(row.get("id"), 160)
+
+
+def encode_time_keyset_cursor(
+    *, occurred_at: str = "", created_at: str = "", row_id: str = ""
+) -> str:
+    """Encode a stable Keyset pagination cursor for (event_time DESC, created_at DESC, id DESC)."""
+    payload = json.dumps(
+        {
+            "v": 1,
+            "o": clean_text(occurred_at, 80),
+            "c": clean_text(created_at, 80),
+            "i": clean_text(row_id, 160),
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_time_keyset_cursor(token: Any) -> tuple[str, str, str] | None:
+    """Decode a Keyset cursor token (or 3-tuple) into (occurred_at, created_at, id)."""
+    if isinstance(token, tuple) and len(token) == 3:
+        row_id = clean_text(token[2], 160)
+        if not row_id:
+            return None
+        return (clean_text(token[0], 80), clean_text(token[1], 80), row_id)
+    raw = clean_text(token, 512)
+    if not raw:
+        return None
+    pad = "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode((raw + pad).encode("ascii"))
+        data = json.loads(decoded.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 1:
+        return None
+    row_id = clean_text(data.get("i"), 160)
+    if not row_id:
+        return None
+    return (clean_text(data.get("o"), 80), clean_text(data.get("c"), 80), row_id)
+
+
+def _keyset_seek_predicate(
+    conn: sqlite3.Connection,
+    time_sql: str,
+    cursor: tuple[str, str, str] | str | None,
+) -> tuple[str, list[Any]]:
+    """Build an expression-index-friendly Keyset seek predicate for SQLite.
+
+    SQLite does not match row-value comparisons ``(expr, created_at, id) < (?, ?, ?)``
+    against expression indexes, so we emit an explicit scalar upper bound ``expr <= ?``
+    (which triggers an O(log N) B-Tree seek on ``idx_memories_list_order`` /
+    ``idx_timeline_*``) combined with the strict tuple tie-breaker.
+    """
+    parsed = decode_time_keyset_cursor(cursor) if cursor is not None else None
+    if parsed is None:
+        return "", []
+    cur_occurred, cur_created, cur_id = parsed
+    row = conn.execute(
+        "SELECT COALESCE(julianday(NULLIF(?, '')), julianday(NULLIF(?, '')), 0)",
+        (cur_occurred, cur_created),
+    ).fetchone()
+    cursor_jd = float(row[0]) if row and row[0] is not None else 0.0
+    clause = (
+        f" AND {time_sql} <= ?"
+        f" AND ({time_sql} < ? OR created_at < ? OR (created_at = ? AND id < ?))"
+    )
+    return clause, [cursor_jd, cursor_jd, cur_created, cur_created, cur_id]
 
 
 class SharedTextCache:
@@ -2709,6 +2779,10 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_scope_event_time "
                 f"ON timeline(scope, {event_time_sql}, created_at, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_event_time_order "
+                f"ON timeline({event_time_sql} DESC, created_at DESC, id DESC)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_subject_event_time "
@@ -13541,6 +13615,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         offset: int = 0,
         bot_id: str = "",
+        cursor: tuple[str, str, str] | str | None = None,
     ) -> list[dict[str, Any]]:
         return await asyncio.to_thread(
             self._guard_operation_sync,
@@ -13551,6 +13626,7 @@ class MemoryStore(SummaryBatchStore):
             entity_id,
             offset,
             bot_id,
+            cursor,
         )
 
     def _recent_timeline_sync(
@@ -13561,14 +13637,24 @@ class MemoryStore(SummaryBatchStore):
         entity_id: str,
         offset: int,
         bot_id: str = "",
+        cursor: tuple[str, str, str] | str | None = None,
     ) -> list[dict[str, Any]]:
         safe_limit = max(1, int(limit))
-        safe_offset = max(0, int(offset))
+        parsed_cursor = decode_time_keyset_cursor(cursor) if cursor is not None else None
+        safe_offset = 0 if parsed_cursor is not None else max(0, int(offset))
         owner_bot = clean_text(bot_id, 120)
         conn, lock = self._timeline_read_connection()
         if scope and session_id and entity_id:
             return self._recent_timeline_entity_split_sync(
-                safe_limit, scope, session_id, entity_id, safe_offset, conn, lock, owner_bot
+                safe_limit,
+                scope,
+                session_id,
+                entity_id,
+                safe_offset,
+                conn,
+                lock,
+                owner_bot,
+                parsed_cursor,
             )
         params: list[Any] = []
         where = "COALESCE(checkpoint_discarded_at,'')=''"
@@ -13588,14 +13674,15 @@ class MemoryStore(SummaryBatchStore):
             params.extend(bot_params)
         event_time_sql = _timeline_time_sql()
         with lock:
+            cursor_clause, cursor_params = _keyset_seek_predicate(conn, event_time_sql, parsed_cursor)
             rows = conn.execute(
                 f"""
                 SELECT * FROM timeline
-                WHERE {where}
+                WHERE {where}{cursor_clause}
                 ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
-                params + [safe_limit, safe_offset],
+                params + cursor_params + [safe_limit, safe_offset],
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -13609,6 +13696,7 @@ class MemoryStore(SummaryBatchStore):
         conn: sqlite3.Connection,
         lock: threading.RLock,
         bot_id: str = "",
+        cursor: tuple[str, str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Read the subject/object branches through dedicated indexes and merge.
 
@@ -13622,15 +13710,16 @@ class MemoryStore(SummaryBatchStore):
         event_time_sql = _timeline_time_sql()
         bot_clause, bot_params = self._bot_scope_clause("bot_id", bot_id)
         with lock:
+            cursor_clause, cursor_params = _keyset_seek_predicate(conn, event_time_sql, cursor)
             for column in ("subject_id", "object_id"):
                 rows = conn.execute(
                     f"""
                     SELECT * FROM timeline
-                    WHERE scope=? AND session_id=? AND {column}=? AND COALESCE(checkpoint_discarded_at,'')=''{bot_clause}
+                    WHERE scope=? AND session_id=? AND {column}=? AND COALESCE(checkpoint_discarded_at,'')=''{bot_clause}{cursor_clause}
                     ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                     LIMIT ?
                     """,
-                    (scope, session_id, entity_id, *bot_params, branch_size),
+                    (scope, session_id, entity_id, *bot_params, *cursor_params, branch_size),
                 ).fetchall()
                 for row in rows:
                     merged.setdefault(str(row["id"]), dict(row))
@@ -17333,6 +17422,7 @@ class MemoryStore(SummaryBatchStore):
         source_plugin_excludes: list[str] | tuple[str, ...] | None = None,
         owner_bot_id: str = "",
         owner_bot_strict: bool = False,
+        cursor: tuple[str, str, str] | str | None = None,
     ) -> list[MemoryRecord]:
         return await self._run_recoverable_database_operation(
             self._list_memories_sync,
@@ -17355,6 +17445,7 @@ class MemoryStore(SummaryBatchStore):
             source_plugin_excludes,
             owner_bot_id,
             owner_bot_strict,
+            cursor,
         )
 
     def _list_memories_sync(
@@ -17378,6 +17469,7 @@ class MemoryStore(SummaryBatchStore):
         source_plugin_excludes: list[str] | tuple[str, ...] | None = None,
         owner_bot_id: str = "",
         owner_bot_strict: bool = False,
+        cursor: tuple[str, str, str] | str | None = None,
     ) -> list[MemoryRecord]:
         params: list[Any] = []
         where = "1=1"
@@ -17459,15 +17551,19 @@ class MemoryStore(SummaryBatchStore):
         # 列表/面板最热的纯读路径：走硬件自适应只读连接池，
         # 既保持单请求复用 _read_conn 热缓存，又支持并发突发多路并行、零写锁阻塞，
         # 同时在主连接存在未提交事务时自动回读主连接保证读己之写。
+        memory_time_sql = _memory_time_sql()
+        parsed_cursor = decode_time_keyset_cursor(cursor) if cursor is not None else None
+        effective_offset = 0 if parsed_cursor is not None else max(0, int(offset))
         with self._read_conn_sync() as conn:
+            cursor_clause, cursor_params = _keyset_seek_predicate(conn, memory_time_sql, parsed_cursor)
             rows = conn.execute(
                 f"""
                 SELECT * FROM memories
-                WHERE {where}
-                ORDER BY {_memory_time_sql()} DESC, created_at DESC, id DESC
+                WHERE {where}{cursor_clause}
+                ORDER BY {memory_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
-                params + [max(1, int(limit)), max(0, int(offset))],
+                params + cursor_params + [max(1, int(limit)), effective_offset],
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
