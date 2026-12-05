@@ -1013,7 +1013,9 @@ class MemoryCompanionPlugin(Star):
     async def cmd_mcomp_import_livingmemory(
         self, event: AstrMessageEvent, mode: str = "preview", path: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
-        yield event.plain_result(await self.commands.import_livingmemory(mode, path))
+        yield event.plain_result(
+            await self.commands.import_livingmemory(mode, path, event=event)
+        )
 
     @permission_type(PermissionType.MEMBER)
     @mcomp.command("help", priority=10)

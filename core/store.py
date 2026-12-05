@@ -5713,6 +5713,8 @@ class MemoryStore(SummaryBatchStore):
             "memory_embeddings",
             "identities",
             "memories",
+            "livingmemory_claim_batch_items",
+            "livingmemory_claim_batches",
             "import_batches",
         ]
         deleted: dict[str, int] = {}
@@ -5751,7 +5753,13 @@ class MemoryStore(SummaryBatchStore):
                     try:
                         cur = self._conn.execute(f"DELETE FROM {table}")
                     except sqlite3.Error:
-                        if table in {"memory_fts", "memory_vectors_shadow", "shadow_rebuild_dirty"}:
+                        if table in {
+                            "memory_fts",
+                            "memory_vectors_shadow",
+                            "shadow_rebuild_dirty",
+                            "livingmemory_claim_batch_items",
+                            "livingmemory_claim_batches",
+                        }:
                             continue
                         raise
                     deleted[table] = int(cur.rowcount or 0)

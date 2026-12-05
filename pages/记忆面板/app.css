@@ -9743,6 +9743,264 @@ html[data-density="compact"] .kpi {
   color: var(--text-3);
 }
 
+/* ============================================================
+   LivingMemory 孤儿与全局记忆一键认领卡片
+   ============================================================ */
+.lm-orphan-wrap {
+  margin-bottom: 14px;
+  transition: box-shadow 180ms var(--ease);
+}
+.lm-orphan-wrap.is-search-hit {
+  box-shadow: 0 0 0 2px var(--accent);
+  border-radius: var(--r-md);
+}
+.lm-orphan-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.lm-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.lm-metric.is-warn {
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--border));
+}
+.lm-metric-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.lm-metric-val {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+.lm-metric.is-warn .lm-metric-val {
+  color: var(--warn);
+}
+.lm-orphan-control-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.lm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.lm-field > span {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.lm-import-bind-row {
+  margin-top: 2px;
+}
+.lm-claim-select {
+  width: 100%;
+  min-height: 34px;
+  transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+}
+.lm-claim-select:focus-visible,
+.lm-orphan-card .btn:focus-visible,
+.lm-orphan-card .migrate-inline-input:focus-visible,
+.lm-import-bind-row .lm-claim-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent-line);
+}
+.lm-orphan-manual-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+  padding-top: 4px;
+}
+.lm-orphan-manual-grid[hidden] {
+  display: none;
+}
+.lm-orphan-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+.lm-orphan-safe-hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.lm-orphan-preview-box {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent-line);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-2));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: opacity 180ms var(--ease-out);
+}
+.lm-orphan-preview-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lm-orphan-preview-head b {
+  font-size: 12.5px;
+  color: var(--text);
+}
+.lm-orphan-preview-note {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.lm-orphan-sample-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lm-orphan-sample-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  min-width: 0;
+}
+.lm-orphan-sample-text {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.lm-orphan-sample-diff {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+.lm-diff-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.lm-diff-chip.is-before {
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+.lm-diff-chip.is-after {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 12%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--border));
+}
+.lm-diff-arrow {
+  color: var(--text-3);
+}
+.lm-orphan-batches {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lm-orphan-batches-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.lm-orphan-batches-head b {
+  color: var(--text);
+  font-weight: 600;
+}
+.lm-batch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lm-batch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  transition: border-color 160ms var(--ease);
+}
+.lm-batch-item:hover {
+  border-color: var(--border-strong);
+}
+.lm-batch-item.is-reverted {
+  opacity: 0.72;
+}
+.lm-batch-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.lm-batch-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.lm-batch-id {
+  font-size: 11.5px;
+  color: var(--text);
+  word-break: break-all;
+}
+.lm-batch-count {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.lm-batch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.lm-batch-done-note {
+  font-size: 11.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.lm-undo-btn {
+  flex-shrink: 0;
+}
+
 @media (max-width: 640px) {
   .inspect-bulk-tip {
     margin-left: 0;
@@ -9781,6 +10039,31 @@ html[data-density="compact"] .kpi {
   .prompt-card-actions .btn {
     flex: 1 1 auto;
   }
+  .lm-orphan-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .lm-orphan-manual-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .lm-orphan-safe-hint {
+    margin-left: 0;
+    width: 100%;
+  }
+  .lm-orphan-actions .btn {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+  .lm-claim-select {
+    min-height: 44px;
+  }
+  .lm-batch-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .lm-undo-btn {
+    width: 100%;
+    min-height: 44px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -9818,6 +10101,10 @@ html[data-density="compact"] .kpi {
   .backup-preset-chip,
   .shadow-embed-wrap,
   .shadow-progress-fill,
+  .lm-orphan-wrap,
+  .lm-claim-select,
+  .lm-orphan-preview-box,
+  .lm-batch-item,
   .batch-bar,
   .prompt-card,
   .studio-card,
@@ -9838,6 +10125,7 @@ html[data-density="compact"] .kpi {
   .perf-tier-card.is-search-hit,
   .perf-param.is-search-hit,
   .db-health-wrap.is-search-hit,
+  .lm-orphan-wrap.is-search-hit,
   .tool-block.is-search-hit {
     animation: none;
     box-shadow: 0 0 0 2px var(--accent);

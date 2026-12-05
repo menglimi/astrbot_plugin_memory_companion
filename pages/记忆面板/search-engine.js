@@ -657,6 +657,16 @@
       "repair_proactive_identity",
       "repair-proactive-identity",
     ],
+    [
+      "孤儿记忆",
+      "global记忆",
+      "全局记忆",
+      "认领记忆",
+      "一键认领",
+      "撤销认领",
+      "livingmemory认领",
+      "livingmemory-orphans",
+    ],
   ];
 
   let charPinyinMap = null;
@@ -2753,9 +2763,30 @@
       focusTarget: "lmPath",
       title: "LivingMemory 旧库预览与迁移",
       group: "快捷入口 · 维护与迁移",
-      desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
+      desc: "扫描或指定 LivingMemory 数据库路径，预览可导入数量、直接绑定 global/孤儿记忆并执行迁移或内容修复。",
       aliases: ["livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"],
       priority: 14,
+    },
+    {
+      key: "maintenance.livingmemory_orphan_claim",
+      kind: "action",
+      viewId: "migrate",
+      focusTarget: "livingMemoryOrphanCard",
+      title: "LivingMemory 孤儿与全局记忆一键认领",
+      group: "快捷入口 · 维护与迁移",
+      desc: "体检未归属的 global / unknown 旧库记忆，先预览影响再一键认领到指定私聊，支持自动备份与按批次无损撤销。",
+      aliases: [
+        "孤儿记忆",
+        "global记忆",
+        "全局记忆",
+        "认领记忆",
+        "一键认领",
+        "撤销认领",
+        "livingmemory认领",
+        "livingmemory-orphans",
+        "unknown孤儿",
+      ],
+      priority: 20,
     },
     {
       key: "migrate.maintenance",

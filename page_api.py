@@ -58,6 +58,7 @@ from .core.identity import normalize_session_context_fields, parse_scope_from_se
 from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
 from .core.memory_revision import MemoryRevisionError
+from .core.migration_livingmemory import BindingTarget
 from .core.microscope_remediation import (
     REMEDIATION_ACTIONS,
     build_blocked_item_payload,
@@ -446,6 +447,9 @@ UI_VIEW_ENDPOINTS = {
         "/conversation-import/rollback",
         "/maintenance/repair_livingmemory_content",
         "/maintenance/repair-proactive-identity",
+        "/maintenance/livingmemory-orphans/status",
+        "/maintenance/livingmemory-orphans/claim",
+        "/maintenance/livingmemory-orphans/undo",
         "/maintenance/clear_all",
         "/import/livingmemory/preview",
         "/import/livingmemory/run",
@@ -495,6 +499,9 @@ UI_ENDPOINT_EXPOSURE = {
     "/maintenance/db_health": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看数据库体积、向量精度分布与索引体检状态"},
     "/maintenance/db_optimize": {"exposure": "visible", "reason": "管理员在维护与迁移面板执行一键数据库瘦身、旧向量精度转码与回收"},
     "/maintenance/repair-proactive-identity": {"exposure": "visible", "reason": "管理员在维护与迁移面板预览、无损修复或回滚主动消息身份与 unknown 记忆"},
+    "/maintenance/livingmemory-orphans/status": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看 LivingMemory 孤儿与全局记忆体检、可选私聊目标与可撤销批次"},
+    "/maintenance/livingmemory-orphans/claim": {"exposure": "visible", "reason": "管理员在维护与迁移面板预览影响或一键认领 LivingMemory 孤儿与全局记忆（执行前自动备份）"},
+    "/maintenance/livingmemory-orphans/undo": {"exposure": "visible", "reason": "管理员在维护与迁移面板按批次编号完整无损撤销 LivingMemory 孤儿记忆认领"},
     "/maintenance/backups": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看自动版本快照与每日滚动备份，并执行手动备份、完整性校验与删除"},
     "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
@@ -660,6 +667,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/summary_status",
         "/maintenance/summary_orphans/preview",
         "/maintenance/db_health",
+        "/maintenance/livingmemory-orphans/status",
         "/import/livingmemory/preview",
         "/persona-state",
         "/external/v1/health",
@@ -708,6 +716,8 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/repair_livingmemory_content",
         "/maintenance/repair_group_names",
         "/maintenance/repair-proactive-identity",
+        "/maintenance/livingmemory-orphans/claim",
+        "/maintenance/livingmemory-orphans/undo",
         "/maintenance/release_summary_batch",
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
@@ -914,6 +924,9 @@ class PluginPageApi:
             ("/maintenance/repair_livingmemory_content", self.repair_livingmemory_content, ["POST"], "MemoryCompanion Page repair LivingMemory content"),
             ("/maintenance/repair_group_names", self.repair_group_names, ["POST"], "MemoryCompanion Page repair legacy stringified group names"),
             ("/maintenance/repair-proactive-identity", self.repair_proactive_identity, ["POST"], "MemoryCompanion lossless proactive identity and unknown memory repair"),
+            ("/maintenance/livingmemory-orphans/status", self.livingmemory_orphans_status, ["GET"], "MemoryCompanion LivingMemory orphan health and target catalog"),
+            ("/maintenance/livingmemory-orphans/claim", self.livingmemory_orphans_claim, ["POST"], "MemoryCompanion preview or claim LivingMemory orphan memories"),
+            ("/maintenance/livingmemory-orphans/undo", self.livingmemory_orphans_undo, ["POST"], "MemoryCompanion undo LivingMemory orphan claim batch"),
             ("/maintenance/clear_all", self.clear_all, ["POST"], "MemoryCompanion Page clear all memory data"),
             ("/maintenance/clear_scope", self.clear_scope, ["POST"], "MemoryCompanion Page clear scoped memory data"),
             ("/maintenance/release_summary_batch", self.release_summary_batch, ["POST"], "MemoryCompanion Page release quarantined summary batch"),
@@ -6756,11 +6769,74 @@ class PluginPageApi:
             f"路径（path）超出允许的插件数据目录范围，请将文件放到以下目录后再填写路径：{allowed_hint}",
         )
 
+    async def livingmemory_orphans_status(self):
+        """Return read-only LivingMemory orphan health, target dropdown catalog, and claim batches."""
+        if self._dashboard_admin_state() == "denied":
+            return self._admin_required_response()
+        sample_limit = max(0, min(30, self._int(request.args.get("sample_limit"), 8)))
+        batch_limit = max(1, min(30, self._int(request.args.get("batch_limit"), 12)))
+        try:
+            data = await self.plugin.service.livingmemory_orphan_status(
+                sample_limit=sample_limit,
+                batch_limit=batch_limit,
+            )
+        except Exception as exc:
+            logger.exception("读取 LivingMemory 孤儿体检状态失败")
+            return self._err(f"读取孤儿记忆体检状态失败：{clean_text(exc, 200)}", 500)
+        return self._ok({"data": data})
+
+    async def livingmemory_orphans_claim(self):
+        """Preview (dry_run=True) or apply reversible LivingMemory orphan claim."""
+        if self._dashboard_admin_state() == "denied":
+            return self._admin_required_response()
+        payload = await self._json()
+        dry_run = self._bool(payload.get("dry_run"), True)
+        create_backup = self._bool(payload.get("create_backup"), True)
+        import_batch_id = clean_text(payload.get("import_batch_id"), 120)
+        sample_limit = max(0, min(30, self._int(payload.get("sample_limit"), 10)))
+        note = clean_text(payload.get("note"), 200)
+        raw_target = payload.get("target") or payload.get("binding_target") or payload
+        try:
+            result = await self.plugin.service.claim_livingmemory_orphans(
+                raw_target,
+                dry_run=dry_run,
+                create_backup=create_backup,
+                import_batch_id=import_batch_id,
+                sample_limit=sample_limit,
+                note=note,
+            )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        except Exception as exc:
+            logger.exception("LivingMemory 孤儿记忆认领失败")
+            return self._err(f"认领处理失败：{clean_text(exc, 200)}", 500)
+        return self._ok({"data": result})
+
+    async def livingmemory_orphans_undo(self):
+        """Atomically revert one reversible LivingMemory orphan claim batch."""
+        if self._dashboard_admin_state() == "denied":
+            return self._admin_required_response()
+        payload = await self._json()
+        batch_id = clean_text(payload.get("batch_id"), 120)
+        if not batch_id:
+            return self._err("请提供要撤销的认领批次编号", 400)
+        try:
+            result = await self.plugin.service.undo_livingmemory_claim(batch_id)
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        except Exception as exc:
+            logger.exception("撤销 LivingMemory 孤儿认领批次失败")
+            return self._err(f"撤销批次失败：{clean_text(exc, 200)}", 500)
+        return self._ok({"data": result})
+
     async def import_preview(self):
         resolved, error = self._resolve_page_path(request.args.get("path", ""))
         if error:
             return self._err(error, 400)
-        report = self.plugin.service.migrator.preview(str(resolved) if resolved else "")
+        report = await asyncio.to_thread(
+            self.plugin.service.migrator.preview,
+            str(resolved) if resolved else "",
+        )
         return self._ok({"report": report})
 
     async def import_run(self):
@@ -6768,9 +6844,39 @@ class PluginPageApi:
         resolved, error = self._resolve_page_path(payload.get("path"))
         if error:
             return self._err(error, 400)
-        result = await self.plugin.service.import_livingmemory(
-            configured_path=str(resolved) if resolved else ""
-        )
+        raw_binding = payload.get("binding_target") or payload.get("target")
+        if raw_binding is None:
+            flat_keys = (
+                "target_user_id",
+                "target_identity_id",
+                "target_session_id",
+                "target_platform",
+                "target_persona_id",
+                "target_owner_bot_id",
+                "target_scope",
+                "target_visibility",
+                "target_group_id",
+            )
+            if any(clean_text(payload.get(k), 200) for k in flat_keys):
+                raw_binding = payload
+        try:
+            binding_target = BindingTarget.from_mapping(raw_binding) if raw_binding is not None else None
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        try:
+            if binding_target is not None:
+                result = await self.plugin.service.import_livingmemory(
+                    configured_path=str(resolved) if resolved else "",
+                    binding_target=binding_target,
+                )
+            else:
+                result = await self.plugin.service.import_livingmemory(
+                    configured_path=str(resolved) if resolved else "",
+                )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        except (sqlite3.DatabaseError, OSError):
+            return self._err("所选 LivingMemory 数据库文件已损坏或无法读取，请确认文件完整后重试。", 400)
         return self._ok({"data": result})
 
     @staticmethod
