@@ -6,7 +6,7 @@ import math
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, is_dataclass, replace
 import json
 import hashlib
@@ -167,7 +167,7 @@ from .latency import (
     bounded_model_call_timeout_ms,
     detach_memory_hook_budget,
 )
-from .retrieval import RerankCircuitBreaker, RetrievalEngine
+from .retrieval import RerankCircuitBreaker, RetrievalEngine, is_transient_provider_failure
 from .store import DEFAULT_VECTOR_PRECISION, MemoryStore, normalize_vector_precision
 from .vector_search import bounded_cache_bytes
 from .source_query import query_sources, source_visible
@@ -684,6 +684,10 @@ class _HookStageTimer:
 _TURN_TIMELINE_CACHE: ContextVar[
     dict[tuple[str, str, str, str], tuple[int, list[dict[str, Any]]]] | None
 ] = ContextVar("_mc_turn_timeline_cache", default=None)
+
+_TURN_INJECTION_MEMO: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_mc_turn_injection_memo", default=None
+)
 
 
 class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
@@ -1946,6 +1950,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # projection BEFORE command short-circuiting and async retrieval I/O so
         # system_prompt and func_tool prefixes never drift on bare-mention,
         # command-like, or hook-budget-timeout turns.
+        self._prune_disallowed_scope_tools(req, ctx)
         self._apply_remember_tool_contract(req)
         self._apply_core_memory_tool_contract(req)
         self._apply_memory_context_static_contract(req)
@@ -2053,7 +2058,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         stage_timer: _HookStageTimer | None,
     ) -> tuple[list[MemoryRecord], str, str]:
         stages = (
-            ("core_memories", self.core_memories_for_context(ctx)),
+            ("core_memories", self._turn_core_memories(ctx)),
             ("recent_fact", self._recent_fact_guard_context(ctx)),
             ("cross_window", self._recent_cross_window_context(ctx)),
         )
@@ -5977,7 +5982,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         target_filter: Any = None,
     ) -> str:
         try:
-            revision = await self.store.memory_revision()
+            revision = await self._turn_memory_revision()
         except Exception:
             revision = ""
         if not revision:
@@ -6013,7 +6018,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             "latency_budget_ms": self.performance_plan().recall_latency_budget_ms,
             "query_vector_cache_ttl_seconds": self.config.float(
-                "retrieval_advanced.query_vector_cache_ttl_seconds", 120.0
+                "retrieval_advanced.query_vector_cache_ttl_seconds", 30.0
             ),
             "vector_precision": self._configured_vector_precision(),
             "embedding_enabled": self.config.bool("retrieval.embedding_enabled", False),
@@ -6457,9 +6462,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self.config.int("retrieval.rerank_timeout_ms", MAX_MODEL_CALL_TIMEOUT_MS)
             ),
             rerank_circuit_breaker=self._configured_rerank_circuit_breaker(),
+            embedding_circuit_breaker=self._configured_embedding_circuit_breaker(),
             latency_budget_ms=perf_plan.recall_latency_budget_ms,
             query_vector_cache_ttl_seconds=self.config.float(
-                "retrieval_advanced.query_vector_cache_ttl_seconds", 120.0
+                "retrieval_advanced.query_vector_cache_ttl_seconds", 30.0
             ),
             query_vector_cache=self._query_vector_cache,
             embedding_provider=embedding_provider,
@@ -7149,20 +7155,52 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         threshold = self.config.int("retrieval_advanced.rerank_failure_cooldown_threshold", 2)
         if threshold < 0:
             threshold = 2
-        cooldown_raw = self.config.float("retrieval_advanced.rerank_failure_cooldown_seconds", 60.0)
+        cooldown_raw = self.config.float("retrieval_advanced.rerank_failure_cooldown_seconds", 30.0)
         if not math.isfinite(cooldown_raw) or cooldown_raw <= 0.0:
-            cooldown = 60.0
+            cooldown = 30.0
         else:
             cooldown = max(5.0, min(600.0, cooldown_raw))
+        max_cooldown = max(cooldown, 120.0)
         breaker = self.__dict__.get("_rerank_circuit_breaker")
         if not isinstance(breaker, RerankCircuitBreaker):
             breaker = RerankCircuitBreaker(
                 failure_threshold=threshold,
                 cooldown_seconds=cooldown,
+                max_cooldown_seconds=max_cooldown,
             )
             self._rerank_circuit_breaker = breaker
         else:
-            breaker.configure(failure_threshold=threshold, cooldown_seconds=cooldown)
+            breaker.configure(
+                failure_threshold=threshold,
+                cooldown_seconds=cooldown,
+                max_cooldown_seconds=max_cooldown,
+            )
+        return breaker
+
+    def _configured_embedding_circuit_breaker(self) -> RerankCircuitBreaker:
+        threshold = self.config.int("retrieval_advanced.embedding_failure_cooldown_threshold", 2)
+        if threshold < 0:
+            threshold = 2
+        cooldown_raw = self.config.float("retrieval_advanced.embedding_failure_cooldown_seconds", 30.0)
+        if not math.isfinite(cooldown_raw) or cooldown_raw <= 0.0:
+            cooldown = 30.0
+        else:
+            cooldown = max(5.0, min(600.0, cooldown_raw))
+        max_cooldown = max(cooldown, 120.0)
+        breaker = self.__dict__.get("_embedding_circuit_breaker")
+        if not isinstance(breaker, RerankCircuitBreaker):
+            breaker = RerankCircuitBreaker(
+                failure_threshold=threshold,
+                cooldown_seconds=cooldown,
+                max_cooldown_seconds=max_cooldown,
+            )
+            self._embedding_circuit_breaker = breaker
+        else:
+            breaker.configure(
+                failure_threshold=threshold,
+                cooldown_seconds=cooldown,
+                max_cooldown_seconds=max_cooldown,
+            )
         return breaker
 
     def schedule_startup_vector_warmup(self, *, settle_seconds: float | None = None) -> bool:
@@ -8088,6 +8126,30 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             text = clean_text(text, max(200, self.config.int("retrieval.embedding_max_text_chars", 1200)))
 
+        resolved_provider_id = provider_id or self._provider_runtime_id(provider) or "<auto>"
+        query_cache_ttl = 0.0
+        if not strict_input and usage_task == "memory_embedding_query":
+            from .vector_search import get_shared_query_embedding, put_shared_query_embedding
+
+            query_cache_ttl = max(
+                0.0,
+                self.config.float("retrieval_advanced.query_vector_cache_ttl_seconds", 30.0),
+            )
+            if query_cache_ttl > 0.0 and text:
+                cached_vec = get_shared_query_embedding(
+                    provider, resolved_provider_id, text, query_cache_ttl
+                )
+                if cached_vec:
+                    return cached_vec
+
+        emb_breaker = self._configured_embedding_circuit_breaker() if not strict_input else None
+        emb_is_probe = False
+        emb_probe_settled = False
+        if emb_breaker is not None:
+            allowed, emb_is_probe = emb_breaker.allow_request(resolved_provider_id)
+            if not allowed:
+                raise RuntimeError("embedding_circuit_open")
+
         timeout_ms = self._embedding_timeout_ms()
         deadline = time.monotonic() + timeout_ms / 1000.0
 
@@ -8122,19 +8184,31 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 called_provider = True
                 payload = await wait_result(get_embedding, text)
                 success = True
-                return (
+                result_vec = (
                     self._coerce_single_embedding_response(payload)
                     if strict_input else self._coerce_embedding_vector(payload)
                 )
+                if emb_breaker is not None and result_vec:
+                    emb_breaker.record_success(resolved_provider_id)
+                    emb_probe_settled = True
+                if query_cache_ttl > 0.0 and result_vec:
+                    put_shared_query_embedding(provider, resolved_provider_id, text, result_vec)
+                return result_vec
 
             if callable(get_embeddings):
                 called_provider = True
                 payload = await wait_result(get_embeddings, [text])
                 success = True
-                return (
+                result_vec = (
                     self._coerce_single_embedding_response(payload)
                     if strict_input else self._first_embedding_vector(payload)
                 )
+                if emb_breaker is not None and result_vec:
+                    emb_breaker.record_success(resolved_provider_id)
+                    emb_probe_settled = True
+                if query_cache_ttl > 0.0 and result_vec:
+                    put_shared_query_embedding(provider, resolved_provider_id, text, result_vec)
+                return result_vec
 
             if callable(get_embeddings_batch):
                 called_provider = True
@@ -8152,22 +8226,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     except TypeError:
                         payload = await wait_result(get_embeddings_batch, [text])
                 success = True
-                return (
+                result_vec = (
                     self._coerce_single_embedding_response(payload)
                     if strict_input else self._first_embedding_vector(payload)
                 )
+                if emb_breaker is not None and result_vec:
+                    emb_breaker.record_success(resolved_provider_id)
+                    emb_probe_settled = True
+                if query_cache_ttl > 0.0 and result_vec:
+                    put_shared_query_embedding(provider, resolved_provider_id, text, result_vec)
+                return result_vec
             return []
         except asyncio.CancelledError as exc:
             error = self._describe_exception(exc)
             raise
         except Exception as exc:
             error = self._describe_exception(exc)
+            if emb_breaker is not None and is_transient_provider_failure(exc):
+                emb_breaker.record_failure(resolved_provider_id, is_probe=emb_is_probe)
+                emb_probe_settled = True
             raise
         finally:
+            if emb_breaker is not None and emb_is_probe and not emb_probe_settled:
+                emb_breaker.release_probe(resolved_provider_id)
             if called_provider:
                 self._record_token_usage(
                     task=usage_task,
-                    provider_id=provider_id or self._provider_runtime_id(provider) or "<auto>",
+                    provider_id=resolved_provider_id,
                     prompt=text,
                     completion="",
                     resp=payload,
@@ -12020,6 +12105,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return
         if not getattr(req, "_memory_companion_static_prefix_applied", False):
             try:
+                self._prune_disallowed_scope_tools(req, ctx)
                 self._apply_remember_tool_contract(req)
                 self._apply_core_memory_tool_contract(req)
                 self._apply_memory_context_static_contract(req)
@@ -12111,6 +12197,32 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return [], [], False, 0
         self._apply_core_memory_prefix_text(req, prefix_text)
         return core_ids, core_refs, True, len(prefix_text)
+
+    def _prune_disallowed_scope_tools(self, req: Any, ctx: SessionContext) -> None:
+        """Deterministically omit scope-disallowed tools (e.g. remember in group) per scope.
+
+        Cloning ``req.func_tool`` avoids mutating the host's shared toolset while
+        keeping tool schemas byte-for-byte stable across every turn in the same scope.
+        """
+        toolset = getattr(req, "func_tool", None)
+        tools = getattr(toolset, "tools", None)
+        if not isinstance(tools, list) or not tools:
+            return
+        normalized_ctx = self._normalized_session_context(ctx)
+        scope = clean_text(getattr(normalized_ctx, "scope", ""), 40).lower()
+        is_group = scope == "group" or (
+            not scope and bool(clean_text(getattr(normalized_ctx, "group_id", ""), 120))
+        )
+        drop_names: set[str] = set()
+        if is_group and not self.config.bool("memory_tools.allow_group_remember", False):
+            drop_names.add("memory_companion_remember")
+        if not drop_names:
+            return
+        if not any(getattr(tool, "name", "") in drop_names for tool in tools):
+            return
+        clone = copy(toolset)
+        clone.tools = [tool for tool in tools if getattr(tool, "name", "") not in drop_names]
+        req.func_tool = clone
 
     @staticmethod
     def _apply_remember_tool_contract(req: Any) -> None:
@@ -14127,11 +14239,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def database_health_snapshot(self) -> dict[str, Any]:
         """Read-only database storage, vector precision, FTS, and sidecar health overview."""
         precision = self._sync_store_vector_precision()
-        primary = await self.store.database_health_snapshot()
-        try:
-            scoped = await asyncio.to_thread(self.scoped_store.health_snapshot)
-        except Exception as exc:
-            scoped = {"error": self._describe_exception(exc)}
+
+        async def _read_scoped() -> dict[str, Any]:
+            try:
+                return await asyncio.to_thread(self.scoped_store.health_snapshot)
+            except Exception as exc:
+                return {"error": self._describe_exception(exc)}
+
+        primary, scoped = await asyncio.gather(
+            self.store.database_health_snapshot(),
+            _read_scoped(),
+        )
         token_usage = self._token_usage if isinstance(self._token_usage, dict) else {}
         by_hour = token_usage.get("by_hour") if isinstance(token_usage.get("by_hour"), dict) else {}
         token_file_bytes = 0
@@ -15825,16 +15943,86 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         return injection
 
+    async def _turn_memory_revision(self, *, fresh_if_untracked: bool = False) -> str:
+        """Turn-local memoized memory_revision(), automatically invalidated on any in-process write."""
+        memo = _TURN_INJECTION_MEMO.get()
+        store = getattr(self, "store", None)
+        counter = getattr(store, "_mem_rev_counter", None)
+        if memo is not None and "memory_revision" in memo:
+            if isinstance(counter, int):
+                if memo.get("mem_rev_counter") == counter:
+                    return str(memo["memory_revision"])
+            elif not fresh_if_untracked:
+                return str(memo["memory_revision"])
+        revision = str(await self.store.memory_revision())
+        if memo is not None:
+            memo["memory_revision"] = revision
+            memo["mem_rev_counter"] = getattr(store, "_mem_rev_counter", None)
+        return revision
+
+    async def _turn_core_memories(
+        self,
+        ctx: SessionContext,
+        *,
+        limit: int | None = None,
+    ) -> list[MemoryRecord]:
+        """Turn-local memoized core_memories_for_context(ctx), invalidated on any in-process write."""
+        memo = _TURN_INJECTION_MEMO.get()
+        store = getattr(self, "store", None)
+        counter = getattr(store, "_mem_rev_counter", None)
+        cache_key = (
+            clean_text(getattr(ctx, "scope", ""), 40),
+            clean_text(getattr(ctx, "session_id", ""), 200),
+            clean_text(getattr(ctx, "user_id", ""), 120),
+            clean_text(getattr(ctx, "group_id", ""), 120),
+            clean_text(getattr(ctx, "bot_id", ""), 120),
+            clean_text(getattr(ctx, "persona_id", ""), 120),
+            limit,
+        )
+        if memo is not None:
+            core_map = memo.setdefault("core_memories", {})
+            cached = core_map.get(cache_key)
+            if cached is not None:
+                stored_counter, stored_records = cached
+                if stored_counter == counter:
+                    return list(stored_records)
+        records = (
+            await self.core_memories_for_context(ctx)
+            if limit is None
+            else await self.core_memories_for_context(ctx, limit=limit)
+        )
+        if memo is not None:
+            memo.setdefault("core_memories", {})[cache_key] = (
+                getattr(store, "_mem_rev_counter", None),
+                list(records),
+            )
+        return records
+
     async def inject_memories(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
+        timeline_token = None
+        memo_token = None
         if _TURN_TIMELINE_CACHE.get() is None:
-            turn_cache_token = _TURN_TIMELINE_CACHE.set({})
-            try:
-                return await self._inject_memories_impl(ctx, req, event=event)
-            finally:
-                _TURN_TIMELINE_CACHE.reset(turn_cache_token)
-        return await self._inject_memories_impl(ctx, req, event=event)
+            timeline_token = _TURN_TIMELINE_CACHE.set({})
+        if _TURN_INJECTION_MEMO.get() is None:
+            memo_token = _TURN_INJECTION_MEMO.set({})
+        try:
+            return await self._inject_memories_impl(ctx, req, event=event)
+        finally:
+            if memo_token is not None:
+                _TURN_INJECTION_MEMO.reset(memo_token)
+            if timeline_token is not None:
+                _TURN_TIMELINE_CACHE.reset(timeline_token)
 
     async def _inject_memories_impl(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
+        if _TURN_INJECTION_MEMO.get() is None:
+            memo_token = _TURN_INJECTION_MEMO.set({})
+            try:
+                return await self._inject_memories_body(ctx, req, event=event)
+            finally:
+                _TURN_INJECTION_MEMO.reset(memo_token)
+        return await self._inject_memories_body(ctx, req, event=event)
+
+    async def _inject_memories_body(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         stage_timer = getattr(self, "_hook_stage_timer", None)
         self._apply_core_memory_prefix_text(req, "")
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
@@ -15899,12 +16087,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 stage_timer.mark("recent_fact")
                 stage_timer.mark("cross_window")
         else:
-            static_core_revision = await self.store.memory_revision()
-            (
+            static_core_revision, (
                 core_memories,
                 recent_fact_context,
                 recent_cross_window_context,
-            ) = await self._load_static_memory_context(ctx, stage_timer)
+            ) = await asyncio.gather(
+                self._turn_memory_revision(),
+                self._load_static_memory_context(ctx, stage_timer),
+            )
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         isolate_low_information = False
         isolate_topic_shift = False
@@ -16369,23 +16559,62 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         preloaded_core_memories: list[MemoryRecord] | None = None,
         preloaded_core_revision: str = "",
     ) -> tuple[bool, str]:
-        revision = await self.store.memory_revision()
-        records = await self.store.get_memories_by_ids([ref["id"] for ref in refs]) if refs else {}
         timeline_items = {
             item.memory.id: item.memory for items in slot_map.values() for item in items
             if item.memory.memory_type == "timeline_event"
             and (item.memory.metadata or {}).get("source") == "time_window_timeline"
-            and item.memory.id not in records
         }
-        timeline_ids = [ref["id"] for ref in refs if ref["id"] in timeline_items]
-        if timeline_ids:
-            rows = await self.store.get_timeline_by_ids([key.removeprefix("timeline_") for key in timeline_ids])
-            group_policy: dict[str, Any] | None = None
-            if ctx.scope == "private" and any(
+        timeline_candidate_ids = [ref["id"] for ref in refs if ref["id"] in timeline_items]
+
+        async def _load_records() -> dict[str, MemoryRecord]:
+            return await self.store.get_memories_by_ids([ref["id"] for ref in refs]) if refs else {}
+
+        async def _load_timeline_rows() -> dict[str, dict[str, Any]]:
+            if not timeline_candidate_ids:
+                return {}
+            return await self.store.get_timeline_by_ids(
+                [key.removeprefix("timeline_") for key in timeline_candidate_ids]
+            )
+
+        revision, records, rows = await asyncio.gather(
+            self._turn_memory_revision(),
+            _load_records(),
+            _load_timeline_rows(),
+        )
+        timeline_ids = [key for key in timeline_candidate_ids if key not in records]
+        need_group_policy = bool(
+            timeline_ids
+            and ctx.scope == "private"
+            and any(
                 row is not None and clean_text(row.get("scope"), 40) == "group"
                 for row in rows.values()
-            ):
-                group_policy = await self._authorized_private_group_read_policy(ctx)
+            )
+        )
+        core_ids = {
+            key for key, record in records.items()
+            if record.memory_type == "core_memory" or (record.metadata or {}).get("core_memory") is True
+        }
+        need_core_fetch = bool(
+            core_ids
+            and not (
+                preloaded_core_memories is not None
+                and preloaded_core_revision
+                and preloaded_core_revision == revision
+            )
+        )
+        group_policy: dict[str, Any] | None = None
+        fetched_core_memories: list[MemoryRecord] | None = None
+        if need_group_policy and need_core_fetch:
+            group_policy, fetched_core_memories = await asyncio.gather(
+                self._authorized_private_group_read_policy(ctx),
+                self._turn_core_memories(ctx),
+            )
+        elif need_group_policy:
+            group_policy = await self._authorized_private_group_read_policy(ctx)
+        elif need_core_fetch:
+            fetched_core_memories = await self._turn_core_memories(ctx)
+
+        if timeline_ids:
             for key in timeline_ids:
                 row = rows.get(key.removeprefix("timeline_"))
                 if not row:
@@ -16402,10 +16631,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     record = self._timeline_row_as_memory(ctx, row)
                     if record is not None:
                         records[key] = record
-        core_ids = {
-            key for key, record in records.items()
-            if record.memory_type == "core_memory" or (record.metadata or {}).get("core_memory") is True
-        }
         if core_ids:
             if (
                 preloaded_core_memories is not None
@@ -16414,7 +16639,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ):
                 allowed_core = {record.id for record in preloaded_core_memories}
             else:
-                allowed_core = {record.id for record in await self.core_memories_for_context(ctx)}
+                allowed_core = {record.id for record in (fetched_core_memories or [])}
             if not core_ids.issubset(allowed_core):
                 return False, revision
         for ref in refs:
@@ -16425,22 +16650,38 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if persona_id not in {None, "", "legacy", ctx.persona_id}:
                 return False, revision
         if refs:
-            engine = self._retrieval_validation_engine()
-            visible, _ = await engine.filter_visible_candidates(
-                [record for key, record in records.items() if key not in timeline_ids],
-                ctx, reason="reply_injection", include_core_memory=True,
-            )
+            non_timeline_records = [record for key, record in records.items() if key not in timeline_ids]
             if timeline_ids:
-                # Explicit timeline evidence is separate from raw Memory rows.
-                engine.policy.include_raw_events = True
-                timeline_visible, _ = await engine.filter_visible_candidates(
-                    [records[key] for key in timeline_ids], ctx, reason="reply_timeline_source",
+                # Explicit timeline evidence is separate from raw Memory rows; run both visibility checks concurrently.
+                mem_engine = self._retrieval_validation_engine()
+                tl_engine = self._retrieval_validation_engine()
+                tl_engine.policy.include_raw_events = True
+                (visible, _), (timeline_visible, _) = await asyncio.gather(
+                    mem_engine.filter_visible_candidates(
+                        non_timeline_records,
+                        ctx,
+                        reason="reply_injection",
+                        include_core_memory=True,
+                    ),
+                    tl_engine.filter_visible_candidates(
+                        [records[key] for key in timeline_ids],
+                        ctx,
+                        reason="reply_timeline_source",
+                    ),
                 )
-                visible.extend(timeline_visible)
+                visible = [*visible, *timeline_visible]
+            else:
+                engine = self._retrieval_validation_engine()
+                visible, _ = await engine.filter_visible_candidates(
+                    non_timeline_records,
+                    ctx,
+                    reason="reply_injection",
+                    include_core_memory=True,
+                )
             if {item.memory.id for item in visible} != {ref["id"] for ref in refs}:
                 return False, revision
         # A concurrent write must not combine rows and ACL from different revisions.
-        current = revision == await self.store.memory_revision()
+        current = revision == await self._turn_memory_revision(fresh_if_untracked=True)
         if current and timeline_reads is not None:
             from .source_evidence import message_source_version
             timeline_reads.extend({**ref, "source_id": ref["id"].removeprefix("timeline_"),

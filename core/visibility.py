@@ -37,18 +37,39 @@ def _specific_bot_ids(memory: MemoryRecord) -> set[str]:
     return specific_bot_ids
 
 
+_QQ_PLATFORM_FAMILY_ALIASES: tuple[str, ...] = (
+    "qq", "qqbot", "aiocqhttp", "onebot", "onebot_qq", "napcat", "go-cqhttp",
+)
+_EMPTY_PLATFORM_ALIASES: tuple[str, ...] = ("", "unknown", "default")
+
+
 def _platform_family(value: str | None) -> str:
     """Normalize adapter/product names without merging unrelated platforms."""
     platform = _clean_id(value).casefold()
-    if platform in {"", "unknown", "default"}:
+    if platform in _EMPTY_PLATFORM_ALIASES:
         return ""
     # ``onebot_qq`` is the same QQ transport under its OneBot v11 name; a
     # renamed adapter must not read as a different platform.
-    if platform in {
-        "qq", "qqbot", "aiocqhttp", "onebot", "onebot_qq", "napcat", "go-cqhttp",
-    }:
+    if platform in _QQ_PLATFORM_FAMILY_ALIASES:
         return "qq"
     return platform
+
+
+def _platform_family_sql_values(value: str | None) -> tuple[str, ...]:
+    """Return concrete SQL ``platform`` values matching ``value`` or its family/wildcard."""
+    raw = _clean_id(value)
+    family = _platform_family(raw)
+    candidates: list[str] = list(_EMPTY_PLATFORM_ALIASES)
+    if raw:
+        candidates.append(raw)
+        lowered = raw.casefold()
+        if lowered != raw:
+            candidates.append(lowered)
+    if family == "qq":
+        candidates.extend(_QQ_PLATFORM_FAMILY_ALIASES)
+    elif family:
+        candidates.append(family)
+    return tuple(dict.fromkeys(candidates))
 
 
 def visibility_prefilter_sql(

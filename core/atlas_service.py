@@ -25,6 +25,7 @@ import struct
 import threading
 import time
 from typing import Any, Awaitable, Callable
+import weakref
 import zlib
 
 from .models import SessionContext, clean_text, json_loads
@@ -927,24 +928,83 @@ def _unpack_basis_blob(blob: bytes | None) -> dict[str, Any] | None:
 
 
 class _AtlasSidecarCache:
-    """Dedicated sidecar SQLite cache (`atlas_cache.db`) with zero main-DB contention."""
+    """Dedicated sidecar SQLite cache (`atlas_cache.db`) with reused thread-safe connection."""
 
     def __init__(self, cache_path: Path) -> None:
         self.cache_path = Path(cache_path)
         self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
         self._initialized = False
+        self._closed = False
 
     def _connect(self) -> sqlite3.Connection:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self.cache_path),
-            timeout=2.0,
+            timeout=3.0,
             check_same_thread=False,
         )
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA busy_timeout=3000")
+        conn.execute("PRAGMA wal_autocheckpoint=500")
+        try:
+            conn.execute("PRAGMA analysis_limit=400")
+        except sqlite3.OperationalError:
+            pass
         return conn
+
+    def _get_conn(self, *, create: bool = True) -> sqlite3.Connection | None:
+        """Return the thread-safe reused SQLite connection, validating file integrity."""
+        if self._closed:
+            return None
+        exists = self.cache_path.exists()
+        if not exists:
+            if self._conn is not None:
+                self.close(permanent=False)
+            if not create:
+                return None
+        elif self._conn is not None:
+            try:
+                if self.cache_path.stat().st_size < 100:
+                    self._reset_corrupt_file()
+                    if not create:
+                        return None
+            except OSError:
+                self.close(permanent=False)
+                if not create:
+                    return None
+        if self._conn is None:
+            self._conn = self._connect()
+            self._initialized = False
+        self._ensure_schema(self._conn)
+        return self._conn
+
+    def close(self, *, permanent: bool = True) -> None:
+        with self._lock:
+            if permanent:
+                self._closed = True
+            conn = self._conn
+            self._conn = None
+            self._initialized = False
+            if conn is not None:
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("PRAGMA analysis_limit=400")
+                        conn.execute("PRAGMA optimize")
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         if self._initialized:
@@ -991,7 +1051,7 @@ class _AtlasSidecarCache:
         self._initialized = True
 
     def _reset_corrupt_file(self) -> None:
-        self._initialized = False
+        self.close(permanent=False)
         for suffix in ("", "-wal", "-shm"):
             target = Path(f"{self.cache_path}{suffix}")
             try:
@@ -1002,23 +1062,19 @@ class _AtlasSidecarCache:
 
     def get_vector(self, cache_key: str, expected_revision: int) -> tuple[dict[str, Any], bytes] | None:
         with self._lock:
-            if not self.cache_path.exists():
-                return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT vector_revision, payload_zlib, basis_blob FROM vector_projections WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None or int(row[0]) != int(expected_revision):
-                        return None
-                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    basis = bytes(row[2] or b"")
-                    return payload, basis
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT vector_revision, payload_zlib, basis_blob FROM vector_projections WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None or int(row[0]) != int(expected_revision):
+                    return None
+                payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                basis = bytes(row[2] or b"")
+                return payload, basis
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
@@ -1026,21 +1082,17 @@ class _AtlasSidecarCache:
     def peek_vector_meta(self, cache_key: str) -> tuple[int, float, str] | None:
         """Read vector cache revision/timestamp without decompressing payload blobs (<0.5ms)."""
         with self._lock:
-            if not self.cache_path.exists():
-                return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT vector_revision, updated_at, provider_id FROM vector_projections WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    return int(row[0] or 0), float(row[1] or 0.0), str(row[2] or "")
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT vector_revision, updated_at, provider_id FROM vector_projections WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return int(row[0] or 0), float(row[1] or 0.0), str(row[2] or "")
             except (sqlite3.DatabaseError, ValueError):
                 return None
 
@@ -1048,22 +1100,18 @@ class _AtlasSidecarCache:
         self, cache_key: str
     ) -> tuple[int, dict[str, Any], bytes, float] | None:
         with self._lock:
-            if not self.cache_path.exists():
-                return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT vector_revision, payload_zlib, basis_blob, updated_at FROM vector_projections WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    return int(row[0]), payload, bytes(row[2] or b""), float(row[3] or 0.0)
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT vector_revision, payload_zlib, basis_blob, updated_at FROM vector_projections WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                return int(row[0]), payload, bytes(row[2] or b""), float(row[3] or 0.0)
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
@@ -1082,68 +1130,62 @@ class _AtlasSidecarCache:
         payload: dict[str, Any],
         basis_blob: bytes,
     ) -> None:
+        if self._closed:
+            return
         raw_zlib = zlib.compress(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             level=3,
         )
         with self._lock:
+            if self._closed:
+                return
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO vector_projections(
-                            cache_key, vector_revision, provider_id, payload_zlib, basis_blob, updated_at
-                        ) VALUES(?, ?, ?, ?, ?, ?)
-                        """,
-                        (cache_key, int(vector_revision), provider_id, raw_zlib, basis_blob or b"", time.time()),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=True)
+                if conn is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO vector_projections(
+                        cache_key, vector_revision, provider_id, payload_zlib, basis_blob, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?)
+                    """,
+                    (cache_key, int(vector_revision), provider_id, raw_zlib, basis_blob or b"", time.time()),
+                )
+                conn.commit()
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
     def peek_graph_meta(self, cache_key: str) -> tuple[int, float] | None:
         """Read graph cache revision/timestamp without decompressing payload blobs (<0.5ms)."""
         with self._lock:
-            if not self.cache_path.exists():
-                return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT knowledge_revision, updated_at FROM graph_snapshots WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    return int(row[0] or 0), float(row[1] or 0.0)
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT knowledge_revision, updated_at FROM graph_snapshots WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return int(row[0] or 0), float(row[1] or 0.0)
             except (sqlite3.DatabaseError, ValueError):
                 return None
 
     def get_latest_graph_entry(self, cache_key: str) -> tuple[int, dict[str, Any], float] | None:
         with self._lock:
-            if not self.cache_path.exists():
-                return None
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    row = conn.execute(
-                        "SELECT knowledge_revision, payload_zlib, updated_at FROM graph_snapshots WHERE cache_key=?",
-                        (cache_key,),
-                    ).fetchone()
-                    if row is None:
-                        return None
-                    payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-                    return int(row[0]), payload, float(row[2] or 0.0)
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return None
+                row = conn.execute(
+                    "SELECT knowledge_revision, payload_zlib, updated_at FROM graph_snapshots WHERE cache_key=?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
+                return int(row[0]), payload, float(row[2] or 0.0)
             except (sqlite3.DatabaseError, zlib.error, ValueError):
                 self._reset_corrupt_file()
                 return None
@@ -1155,42 +1197,42 @@ class _AtlasSidecarCache:
         return entry[1]
 
     def put_graph(self, cache_key: str, knowledge_revision: int, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
         raw_zlib = zlib.compress(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             level=3,
         )
         with self._lock:
+            if self._closed:
+                return
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO graph_snapshots(
-                            cache_key, knowledge_revision, payload_zlib, updated_at
-                        ) VALUES(?, ?, ?, ?)
-                        """,
-                        (cache_key, int(knowledge_revision), raw_zlib, time.time()),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=True)
+                if conn is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO graph_snapshots(
+                        cache_key, knowledge_revision, payload_zlib, updated_at
+                    ) VALUES(?, ?, ?, ?)
+                    """,
+                    (cache_key, int(knowledge_revision), raw_zlib, time.time()),
+                )
+                conn.commit()
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
     def clear(self) -> None:
         with self._lock:
-            if not self.cache_path.exists():
+            if self._closed or not self.cache_path.exists():
                 return
             try:
-                conn = self._connect()
-                try:
-                    self._ensure_schema(conn)
-                    conn.execute("DELETE FROM vector_projections")
-                    conn.execute("DELETE FROM graph_snapshots")
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn = self._get_conn(create=False)
+                if conn is None:
+                    return
+                conn.execute("DELETE FROM vector_projections")
+                conn.execute("DELETE FROM graph_snapshots")
+                conn.commit()
             except sqlite3.DatabaseError:
                 self._reset_corrupt_file()
 
@@ -1239,10 +1281,21 @@ class AtlasService:
         self._build_percent = 0
         self._build_message = ""
         self._cancel_event = threading.Event()
+        register_close = getattr(store, "register_close_callback", None)
+        if callable(register_close):
+            self_ref = weakref.ref(self)
+
+            def _close_on_store_shutdown() -> None:
+                inst = self_ref()
+                if inst is not None:
+                    inst.shutdown()
+
+            register_close(_close_on_store_shutdown)
 
     def shutdown(self) -> None:
         """Signal any background SWR tasks to stop cleanly without touching main DB."""
         self._cancel_event.set()
+        self._sidecar.close()
 
     def invalidate_policy_cache(self) -> None:
         """Flush in-memory Atlas snapshot caches so updated atlas/performance settings take effect immediately."""
@@ -1448,23 +1501,27 @@ class AtlasService:
                 dim_counts = {}
                 active_dim = 0
                 if self._table_exists(conn, "memory_embeddings"):
+                    dim_totals: dict[int, int] = {}
+                    # Single covering-index scan over idx_memory_embeddings_provider_dim(provider_id, dimension)
+                    # avoids reading large vector BLOBs from memory_embeddings table pages.
                     for row in conn.execute(
-                        "SELECT provider_id, COUNT(*) AS cnt FROM memory_embeddings GROUP BY provider_id"
+                        "SELECT provider_id, dimension, COUNT(*) AS cnt FROM memory_embeddings GROUP BY provider_id, dimension"
                     ):
-                        cnt = int(row[1] or 0)
+                        prov = str(row[0] or "")
+                        d_val = int(row[1] or 0)
+                        cnt = int(row[2] or 0)
+                        if cnt <= 0:
+                            continue
                         embedding_count += cnt
-                        provider_counts[str(row[0] or "")] = cnt
+                        provider_counts[prov] = provider_counts.get(prov, 0) + cnt
+                        if d_val > 0:
+                            dim_totals[d_val] = dim_totals.get(d_val, 0) + cnt
                     best_dim_cnt = -1
-                    for row in conn.execute(
-                        "SELECT dimension, COUNT(*) AS cnt FROM memory_embeddings WHERE dimension > 0 GROUP BY dimension ORDER BY cnt DESC"
-                    ):
-                        d_val = int(row[0] or 0)
-                        cnt = int(row[1] or 0)
-                        if d_val > 0 and cnt > 0:
-                            dim_counts[str(d_val)] = cnt
-                            if cnt > best_dim_cnt:
-                                best_dim_cnt = cnt
-                                active_dim = d_val
+                    for d_val, cnt in sorted(dim_totals.items(), key=lambda item: (-item[1], item[0])):
+                        dim_counts[str(d_val)] = cnt
+                        if cnt > best_dim_cnt:
+                            best_dim_cnt = cnt
+                            active_dim = d_val
 
                 node_counts = {}
                 cue_node_count = 0

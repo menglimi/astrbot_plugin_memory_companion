@@ -782,7 +782,7 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
             from .source_query_v2 import request_schema as batch_schema
             item = copy(item)
             item.parameters = compact_tool_schema(_legacy_source_schema(), strip_descriptions=True)
-            if (event is not None and service.config.bool("memory_tools.enable_source_query_v2", False)
+            if (service.config.bool("memory_tools.enable_source_query_v2", False)
                     and service._memory_reconstruction_enabled(ctx)):
                 legacy = deepcopy(item.parameters)
                 batch = {k: deepcopy(v) for k, v in batch_schema().items() if k not in {"$schema", "$id", "title"}}
@@ -796,8 +796,9 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
                 )
                 if range_batch_desc not in item.description:
                     item.description += range_batch_desc
-                event._memory_source_query_v2 = True
-                event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
+                if event is not None:
+                    event._memory_source_query_v2 = True
+                    event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
         if item.name == "memory_companion_sources" and "query_note" in item.parameters.get("properties", {}):
             item = copy(item)
             item.parameters = deepcopy(item.parameters)
@@ -830,10 +831,10 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
                and t.handler_module_path and t.handler_module_path == wrapper.handler_module_path for t in source_tools)]
     if not service.config.bool("memory_tools.enable_recall_tool", True) and "recall" in allowed:
         allowed.remove("recall")
-    discover_available = event is not None and _discovery_available(service, ctx, source_tools, wrapper)
+    discover_available = _discovery_available(service, ctx, source_tools, wrapper)
     if discover_available:
         allowed.append("discover")
-    if not allowed or event is None:
+    if not allowed:
         clone = copy(toolset)
         clone.tools = [
             t for t in source_tools if getattr(t, "name", "") not in {TOOL_NAME, DISCOVER_TOOL_NAME}
@@ -870,7 +871,8 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
                     query_notes.status_parameters(), strip_descriptions=True
                 )
                 projected.description += " sources 可附 query_note 记简短理解，status 可用 note_ids 回看（细节以原文为准）。"
-                event._memory_query_notes = service._reconstruction_budget_key(event, ctx)
+                if event is not None:
+                    event._memory_query_notes = service._reconstruction_budget_key(event, ctx)
     projected.parameters = compact_tool_schema(projected.parameters, strip_descriptions=True)
     clone = copy(toolset)
     clone.tools = [
@@ -879,8 +881,9 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         if discover_available or getattr(t, "name", "") != DISCOVER_TOOL_NAME
     ]
     req.func_tool = clone
-    turn_key = service._reconstruction_budget_key(event, ctx)
-    event._memory_query_operations = (turn_key, {"status", *allowed})
-    if discover_available:
-        event._memory_query_v3 = True
-        event._memory_query_v3_key = turn_key
+    if event is not None:
+        turn_key = service._reconstruction_budget_key(event, ctx)
+        event._memory_query_operations = (turn_key, {"status", *allowed})
+        if discover_available:
+            event._memory_query_v3 = True
+            event._memory_query_v3_key = turn_key
