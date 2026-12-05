@@ -1607,6 +1607,12 @@ class InjectionComposer:
             hints.append("对方此刻比较脆弱；如果记忆中有安慰、陪伴、被接住的经历，用更温柔的语气自然融入，不要像查档案一样翻旧事。")
         elif emotional_tone == "distressed":
             hints.append("对方此刻情绪激动；记忆只用来理解为什么，不要急着翻旧账或讲道理；先接住情绪再考虑是否提及相关记忆。")
+        elif emotional_tone == "stressed":
+            hints.append("对方此刻压力较大或偏疲惫；记忆以轻量体贴为主，不要一次翻出太多琐碎旧事或说教，避免加重对方负担。")
+        elif emotional_tone == "upset":
+            hints.append("对方此刻有些委屈、难过或烦躁；记忆只用来理解背景，先接住情绪再决定是否轻提相关经历，不要急着翻旧账或讲道理。")
+        elif emotional_tone == "distant":
+            hints.append("对方此刻语气偏冷淡或保持距离；记忆以克制、低打扰为先，不要过度热情地主动套近乎或硬翻亲密旧事。")
         elif emotional_tone == "nostalgic":
             hints.append("对方此刻在回忆过去；如果有相关记忆，可以自然接上，用“我也记得”的语气而不是“根据记录”的语气。")
         elif emotional_tone == "warm":

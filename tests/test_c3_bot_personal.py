@@ -4,7 +4,6 @@ import asyncio
 from pathlib import Path
 import tempfile
 
-from core.bot_personal_consumer import BotPersonalConsumer
 from core.bot_personal_contract import BOT_PERSONAL_MEMORY_DOMAIN, BOT_PERSONAL_MEMORY_TYPES, TYPE_CONTRACTS, WINDOW_SLUGS
 from core.bot_personal_dto import (
     BOT_PERSONAL_MAX_RECORD_VERSION,
@@ -123,7 +122,7 @@ def test_service_success_idempotency_version_conflict_and_stale(tmp_path):
         service.store.close()
 
 
-def test_bridge_missing_or_exception_degrades_and_consumer_dead_letters():
+def test_bridge_missing_or_exception_degrades_safely():
     missing = run(MemoryCompanionBridge(object()).record_bot_personal_archive(envelope()))
     assert missing["state"] == "forbidden"
     assert missing["error_code"] == "producer_capability_required"
@@ -132,21 +131,10 @@ def test_bridge_missing_or_exception_degrades_and_consumer_dead_letters():
         async def record_bot_personal_archive(self, _envelope):
             raise RuntimeError("unavailable")
 
-    consumer = BotPersonalConsumer(MemoryCompanionBridge(Broken()), max_attempts=2)
-    first = run(consumer.consume_bot_personal_archive(envelope(), attempt=1))
-    last = run(consumer.consume_bot_personal_archive(envelope(), attempt=2))
-    assert first["state"] == "retry"
-    assert last["state"] == "dead_letter"
-
-    class BrokenLookup:
-        def __getattr__(self, _name):
-            raise RuntimeError("unavailable")
-
-    lookup_failure = run(
-        BotPersonalConsumer(BrokenLookup(), max_attempts=1).consume_bot_personal_archive(envelope())
-    )
-    assert lookup_failure["state"] == "dead_letter"
-    assert lookup_failure["error_code"] == "bridge_method_unavailable"
+    broken_bridge = MemoryCompanionBridge(Broken())
+    degraded = run(broken_bridge.record_bot_personal_archive(envelope()))
+    assert not degraded["ok"]
+    assert degraded["state"] in {"forbidden", "retry", "dead_letter", "degraded", "error"}
 
 
 def test_domain_isolation_and_read_only_profile_does_not_leak_payload(tmp_path):

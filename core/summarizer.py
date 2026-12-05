@@ -358,7 +358,7 @@ class MemorySummarizer:
         for row in rows:
             event_type = clean_text(row.get("event_type"), 40)
             subject_id = clean_text(row.get("subject_id"), 120)
-            if event_type == "bot_response" or subject_id.casefold() == "self":
+            if event_type in {"bot_response", "proactive_message"} or subject_id.casefold() == "self":
                 continue
             raw_metadata = row.get("metadata")
             metadata = raw_metadata if isinstance(raw_metadata, dict) else json_loads(raw_metadata, {})
@@ -427,8 +427,9 @@ class MemorySummarizer:
         for row in rows:
             event_type = clean_text(row.get("event_type"), 40)
             metadata = json_loads(row.get("metadata"), {})
-            if event_type == "bot_response" or row.get("subject_id") == "self":
-                name = clean_text(metadata.get("sender_name") or "Bot", 80)
+            is_bot_turn = event_type in {"bot_response", "proactive_message"} or row.get("subject_id") == "self"
+            if is_bot_turn:
+                name = clean_text(metadata.get("sender_name") or metadata.get("bot_name") or "Bot", 80)
                 speaker = f"Bot: {name}"
             else:
                 name = clean_text(metadata.get("sender_name") or row.get("subject_id") or "未知", 80)
@@ -441,7 +442,7 @@ class MemorySummarizer:
             if not original_content:
                 continue
             content, injection_flag = self._sanitize_untrusted_content(original_content)
-            has_forward = event_type != "bot_response" and timeline_row_has_forward(row, metadata)
+            has_forward = (not is_bot_turn) and timeline_row_has_forward(row, metadata)
             own_original = strip_forward_digest_segments(original_content) if has_forward else original_content
             own_content = strip_forward_digest_segments(content) if has_forward else content
             forward_only = bool(has_forward and (metadata.get("forward_only") or not own_original.strip()))
@@ -468,7 +469,7 @@ class MemorySummarizer:
                     "本条是用户转发/分享的外部合并转发聊天记录，不代表当前用户本人说过的话。"
                     "请记录为用户分享给角色的外部记录或话题背景，严禁把转发记录中第三方人物的话语、偏好或身份属性归属给当前用户本人。"
                 )
-            elif event_type != "bot_response" and own_content.strip() and self._looks_like_user_correction_text(own_content):
+            elif (not is_bot_turn) and own_content.strip() and self._looks_like_user_correction_text(own_content):
                 item["turn_hint"] = "user_correction"
                 item["summary_hint"] = "这是一条用户纠正，只能用于修正同一话题的前文；不要扩散到无关记忆。"
             elif routine_marker:
@@ -998,7 +999,7 @@ class MemorySummarizer:
         for row in rows:
             row_id = clean_text(row.get("id"), 160)
             event_type = clean_text(row.get("event_type"), 40)
-            if not row_id or event_type == "bot_response" or row.get("subject_id") == "self":
+            if not row_id or event_type in {"bot_response", "proactive_message"} or row.get("subject_id") == "self":
                 continue
             metadata = json_loads(row.get("metadata"), {})
             if isinstance(metadata, dict) and metadata.get("forward_only"):
