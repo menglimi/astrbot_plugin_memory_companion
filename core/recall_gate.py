@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .forward_extractor import timeline_row_has_forward
-from .models import clean_text
+from .models import clean_text, json_loads
 from .turn_signal import (
     _compact_message,
     _has_substantive_guard_marker,
@@ -162,7 +162,13 @@ def assess_summary_batch_worthiness(rows: Sequence[Mapping[str, Any]]) -> Summar
     terms_seen: set[str] = set()
 
     for row in items:
-        if timeline_row_has_forward(dict(row)):
+        raw_meta = row.get("metadata")
+        if isinstance(raw_meta, Mapping):
+            meta: dict[str, Any] = dict(raw_meta)
+        else:
+            parsed_meta = json_loads(raw_meta, {})
+            meta = parsed_meta if isinstance(parsed_meta, dict) else {}
+        if timeline_row_has_forward(dict(row), meta):
             has_fact_cue = True
             fact_cue_reason = "forwarded_chat_log"
         content = clean_text(row.get("content"), 1200)

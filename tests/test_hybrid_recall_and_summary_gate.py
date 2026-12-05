@@ -234,6 +234,44 @@ class Tier1TurnSignalTests(unittest.TestCase):
                     is_ambiguous_short_turn_for_recall_gate(safe_msg, analyze_turn_signal(safe_msg))
                 )
 
+    def test_assess_summary_batch_worthiness_detects_forward_from_parsed_metadata(self) -> None:
+        # Forwarded rows whose content does not begin with "[合并转发聊天记录"
+        # must still be recognized via parsed metadata (both JSON string and dict).
+        batch_json_meta = [
+            {"event_type": "user_message", "content": "哈哈", "metadata": "{}"},
+            {
+                "event_type": "user_message",
+                "content": "看看这个",
+                "metadata": '{"has_forward": true}',
+            },
+        ]
+        res_json = assess_summary_batch_worthiness(batch_json_meta)
+        self.assertEqual("worthy", res_json.tier)
+        self.assertEqual("forwarded_chat_log", res_json.reason)
+        self.assertTrue(res_json.has_fact_cue)
+
+        batch_media_meta = [
+            {"event_type": "user_message", "content": "嗯嗯"},
+            {
+                "event_type": "user_message",
+                "content": "[图片]",
+                "metadata": {"media": [{"kind": "forward"}]},
+            },
+        ]
+        res_media = assess_summary_batch_worthiness(batch_media_meta)
+        self.assertEqual("worthy", res_media.tier)
+        self.assertEqual("forwarded_chat_log", res_media.reason)
+        self.assertTrue(res_media.has_fact_cue)
+
+        # Malformed or non-object metadata must never crash and pure chatter still skips.
+        batch_bad_meta = [
+            {"event_type": "user_message", "content": "早安", "metadata": "not-json"},
+            {"event_type": "user_message", "content": "哈哈哈", "metadata": "[1, 2, 3]"},
+        ]
+        res_bad = assess_summary_batch_worthiness(batch_bad_meta)
+        self.assertEqual("skip_chatter", res_bad.tier)
+        self.assertFalse(res_bad.has_fact_cue)
+
 
 class HybridRecallAndSummaryGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def make_service(
