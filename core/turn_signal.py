@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
+from .laya_turn_bundle import (
+    map_bundle_tone_and_intimacy,
+    normalize_laya_turn_bundle,
+)
 from .models import clean_text
 
 
@@ -16,6 +21,9 @@ class TurnSignal:
     standalone_request: bool = False
     emotional_tone: str = "neutral"
     intimacy_level: float = 0.0
+    turn_posture: str = ""
+    memory_recall_need: str = ""
+    signal_source: str = "rules"
 
 
 AFFECTION_CHARS = "摸贴抱蹭亲揉拍戳"
@@ -358,9 +366,118 @@ INTIMACY_MARKERS = (
 )
 
 
-def analyze_turn_signal(text: str) -> TurnSignal:
+def analyze_turn_signal(
+    text: str,
+    *,
+    laya_turn_bundle: Any = None,
+    turn_intent_bundle: Any = None,
+) -> TurnSignal:
     compact = _compact_message(text)
     terms = message_terms(text)
+    bundle = normalize_laya_turn_bundle(
+        laya_turn_bundle if laya_turn_bundle is not None else turn_intent_bundle
+    )
+    if bundle is not None:
+        if bundle.has_tone_or_posture:
+            emotional_tone, intimacy_level = map_bundle_tone_and_intimacy(bundle)
+        else:
+            emotional_tone = _detect_emotional_tone(compact)
+            intimacy_level = _detect_intimacy_level(compact)
+        recall_need = bundle.memory_recall_need
+        if not compact:
+            return TurnSignal(
+                kind="empty",
+                low_information=True,
+                reason="empty_message",
+                terms=terms,
+                emotional_tone="neutral",
+                intimacy_level=0.0,
+                turn_posture=bundle.turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=bundle.source,
+            )
+        if recall_need == "none":
+            return TurnSignal(
+                kind="normal",
+                low_information=True,
+                reason="laya_bundle:memory_recall_need=none",
+                terms=terms,
+                context_dependent=False,
+                standalone_request=False,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=bundle.turn_posture,
+                memory_recall_need="none",
+                signal_source=bundle.source,
+            )
+        context_dependent = (
+            False if recall_need == "deep" else _has_context_dependent_marker(compact)
+        )
+        standalone_request = _has_standalone_request_marker(compact)
+        if recall_need in {"light", "deep"}:
+            return TurnSignal(
+                kind="normal",
+                low_information=False,
+                reason=f"laya_bundle:memory_recall_need={recall_need}",
+                terms=terms,
+                context_dependent=context_dependent,
+                standalone_request=standalone_request,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=bundle.turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=bundle.source,
+            )
+        # Bundle supplied tone/posture without memory_recall_need: keep
+        # structural phatic classification while trusting bundle tone/intimacy.
+        if _is_reaction_only(compact):
+            return TurnSignal(
+                kind="reaction",
+                low_information=True,
+                reason="reaction_only",
+                terms=terms,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=bundle.turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=bundle.source,
+            )
+        if _is_affection_only(compact):
+            return TurnSignal(
+                kind="affection",
+                low_information=True,
+                reason="affection_only",
+                terms=terms,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=bundle.turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=bundle.source,
+            )
+        if _is_correction_only(compact):
+            return TurnSignal(
+                kind="correction",
+                low_information=True,
+                context_dependent=True,
+                reason="correction_only",
+                terms=terms,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=bundle.turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=bundle.source,
+            )
+        return TurnSignal(
+            terms=terms,
+            context_dependent=context_dependent,
+            standalone_request=standalone_request,
+            emotional_tone=emotional_tone,
+            intimacy_level=intimacy_level,
+            turn_posture=bundle.turn_posture,
+            memory_recall_need=recall_need,
+            signal_source=bundle.source,
+        )
+
     context_dependent = _has_context_dependent_marker(compact)
     standalone_request = _has_standalone_request_marker(compact)
     emotional_tone = _detect_emotional_tone(compact)

@@ -135,10 +135,6 @@ def classify_tier(
         manual_mark = True
     if recorded in TIER_CHOICES and manual_mark:
         return recorded
-    # 记过档位（哪怕是 pinned 这种物化结果）说明它当初是按内容判出来的，
-    # 允许按新规则重算；只有「从没记过档位」的记录才拿 durability 兜底。
-    if recorded not in TIER_CHOICES and declared in {"pinned", "durable"}:
-        return TIER_BY_DURABILITY[declared]
 
     tag_set = {str(tag).strip().casefold() for tag in (tags or []) if str(tag).strip()}
     if tag_set & PROTECTED_TAGS:
@@ -148,11 +144,14 @@ def classify_tier(
     if meta.get("hybrid_regex_demoted"):
         return TIER_NORMAL
 
-    # 优先采信总结 LLM 顺路给出的语义档位，并叠加确定性护栏：
+    # 优先采信总结 LLM 顺路给出的语义档位（严格优先于 INTIMATE_MARKERS 等词表规则，
+    # 也优先于非手动的默认 durability），并叠加确定性护栏：
     #   * 未通过证据门禁或已降级的候选摘要（含 degraded_summary）一律封死在 normal；
     #   * 群聊摘要最高封顶 important（绝不自动 imprint/pinned）；
     #   * 自动 imprint 必须满足 summary_quality == "normal" 且 confidence >= 0.7。
     llm_tier = normalize_llm_tier(meta.get("llm_memory_tier"))
+    if not llm_tier and bool(meta.get("llm_structured_authoritative")):
+        llm_tier = normalize_llm_tier(meta.get("memory_tier"))
     if llm_tier:
         effective_quality = str(summary_quality or meta.get("summary_quality") or "").strip().lower()
         evidence_ok = (
@@ -173,6 +172,11 @@ def classify_tier(
         if llm_tier == TIER_IMPRINT and not conf_ok:
             llm_tier = TIER_IMPORTANT
         return llm_tier
+
+    # 记过档位（哪怕是 pinned 这种物化结果）说明它当初是按内容判出来的，
+    # 允许按新规则重算；只有「从没记过档位且无 LLM 权威档位」的记录才拿 durability 兜底。
+    if recorded not in TIER_CHOICES and declared in {"pinned", "durable"}:
+        return TIER_BY_DURABILITY[declared]
 
     text = compact(content)
     if not text:
@@ -316,6 +320,16 @@ def apply_tier_to_record(record: Any) -> str:
     if tier == TIER_IMPRINT and (tag_set & PROTECTED_TAGS):
         metadata["memory_tier_manual"] = True
         protected = True
+    if protected or str(metadata.get("managed_by") or "").strip().lower() in {"memory_panel", "panel", "user"} or str(getattr(record, "memory_type", "") or "").strip().lower() == "core_memory":
+        metadata["memory_tier_source"] = "manual"
+    elif metadata.get("hybrid_regex_demoted"):
+        metadata["memory_tier_source"] = "hybrid_regex_demoted"
+    elif normalize_llm_tier(metadata.get("llm_memory_tier")) or (
+        bool(metadata.get("llm_structured_authoritative")) and normalize_llm_tier(metadata.get("memory_tier"))
+    ):
+        metadata["memory_tier_source"] = "llm_authoritative"
+    else:
+        metadata["memory_tier_source"] = "lexicon_fallback"
 
     current = str(getattr(record, "durability", "normal") or "normal").strip().lower()
     if (

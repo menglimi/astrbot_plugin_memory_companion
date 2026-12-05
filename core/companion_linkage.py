@@ -22,6 +22,7 @@ from typing import Any
 
 from .astrbot_compat import logger
 from .identity import session_target_id
+from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .models import SessionContext
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
@@ -498,6 +499,20 @@ class CompanionMemoryLinkage:
         limit = _int(payload.get("limit"), 8, 1, 20)
         max_chars = _int(payload.get("max_chars"), 2400, 0, 20000)
         query = _clean(payload.get("query"), 1000)
+        bundle_eval = evaluate_shared_recall_bundle(
+            laya_turn_bundle=payload.get("laya_turn_bundle"),
+            turn_intent_bundle=payload.get("turn_intent_bundle"),
+            sources=(payload, _request_context(payload)),
+        )
+        if bundle_eval.handled and not bundle_eval.allow:
+            return {
+                "items": [],
+                "reason": bundle_eval.reason,
+                "recall_need": "none",
+                "source": bundle_eval.source,
+            }
+        if bundle_eval.handled and bundle_eval.recall_need == "light":
+            limit = max(1, min(limit, max(2, int(round(limit * 0.65)))))
         try:
             raw = await self._authorized_records(request, limit=limit, query=query)
         except Exception as exc:
@@ -520,6 +535,12 @@ class CompanionMemoryLinkage:
                     record.subject.id if record.subject.kind == "user" else record.object.id),
                 "source_bot_id": provenance.get("owner_bot_id", record.owner_bot_id),
                 "source_original_bot_id": record.owner_bot_id})
+        if bundle_eval.handled:
+            return {
+                "items": items,
+                "recall_need": bundle_eval.recall_need,
+                "source": bundle_eval.source,
+            }
         return {"items": items}
 
     async def _write(self, request: Any) -> str:

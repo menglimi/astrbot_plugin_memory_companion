@@ -84,6 +84,9 @@ _ONE_OFF_CONTEXT_RE = re.compile(
     r"(?:这次|本次|这一回|这一轮|刚刚|今晚|今早|今晨|这顿|这一顿|这杯|当前)"
 )
 _UNCERTAIN_RE = re.compile(r"(?:大概|可能|也许|好像|似乎|说不定|没准)")
+_IRONY_OR_SARCASTIC_RE = re.compile(
+    r"(?:才怪|鬼才信|骗你的?|开玩笑的?|说笑的?|个鬼|个屁|拉倒吧?)[呀啊呢哦嘛啦吧！!。.~～]*$"
+)
 _PROFILE_ATTEMPT_RE = re.compile(
     r"(?:叫我|喊我|称呼我|我(?:真的|很|最|超|特别|有点|超级|最近|现在|今天|可能|也许)?"
     r"(?:喜欢|最爱|超爱|不喜欢|不爱|讨厌)|我的(?:生日|职业|专业|星座|血型)|"
@@ -655,7 +658,7 @@ def _education_candidates(clause: str) -> list[dict[str, Any]]:
 
 def _non_address_candidates(clause: str) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    if _UNCERTAIN_RE.search(clause):
+    if _UNCERTAIN_RE.search(clause) or _IRONY_OR_SARCASTIC_RE.search(clause):
         return results
     transient_context = bool(
         _TEMPORARY_RE.search(clause) or _ONE_OFF_CONTEXT_RE.search(clause)
@@ -840,12 +843,21 @@ def _non_address_candidates(clause: str) -> list[dict[str, Any]]:
     return results
 
 
-def extract_profile_candidates(text: Any) -> list[dict[str, Any]]:
+def extract_profile_candidates(
+    text: Any,
+    *,
+    llm_summarizer_active: bool = False,
+    rules_only: bool = True,
+) -> list[dict[str, Any]]:
     """Extract explicit, self-attributed stable profile candidates.
 
-    Rejected, reported, quoted, temporary, and interrogative statements are not
-    returned.  Their source message remains available to the ordinary timeline.
+    Rejected, reported, quoted, temporary, ironic, and interrogative statements
+    are not returned.  When ``llm_summarizer_active=True`` and ``rules_only`` is
+    False, hot-path regex profile extraction is bypassed so contextual LLM
+    summarization owns profile assertions without regex pollution.
     """
+    if llm_summarizer_active and not rules_only:
+        return []
     source = _source_text(text)
     if not source:
         return []
@@ -875,6 +887,20 @@ def extract_profile_candidates(text: Any) -> list[dict[str, Any]]:
             seen.add(key)
             results.append(candidate)
     return results
+
+
+def extract_profile_candidates_gated(
+    text: Any,
+    *,
+    llm_summarizer_active: bool = False,
+    rules_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Hot-path gated wrapper: only runs regex extraction in rules_only / offline fallback."""
+    return extract_profile_candidates(
+        text,
+        llm_summarizer_active=llm_summarizer_active,
+        rules_only=rules_only,
+    )
 
 
 def profile_rejection_reason(text: Any) -> str:
@@ -1139,6 +1165,7 @@ __all__ = [
     "RULE_EXTRACTOR",
     "extract_preferred_address",
     "extract_profile_candidates",
+    "extract_profile_candidates_gated",
     "normalize_profile_value",
     "profile_candidate_metadata",
     "profile_quality_activation_check",

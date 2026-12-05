@@ -4,10 +4,54 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
 from zoneinfo import ZoneInfo
+
+WEIGHT_ADJUSTMENT_ACTIONS: tuple[str, ...] = ("boost", "demote", "forget", "none")
+WEIGHT_ADJUSTMENT_ACTION_SET: frozenset[str] = frozenset(WEIGHT_ADJUSTMENT_ACTIONS)
+
+# Drop-in OpenAI-strict JSON Schema fragment for structured_schemas.py and
+# summarizer structured outputs (additionalProperties=False, all keys required).
+WEIGHT_ADJUSTMENT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {
+            "type": "string",
+            "enum": list(WEIGHT_ADJUSTMENT_ACTIONS),
+        },
+        "target": {"type": "string"},
+        "reason": {"type": "string"},
+    },
+    "required": ["action", "target", "reason"],
+    "additionalProperties": False,
+}
+
+
+def normalize_weight_adjustment(
+    value: Any,
+    *,
+    sanitize: Callable[[str, int], str] | None = None,
+) -> dict[str, str]:
+    """Normalize optional summarizer ``weight_adjustment`` structured object."""
+    default = {"action": "none", "target": "", "reason": ""}
+    if not isinstance(value, dict):
+        return default
+    action = clean_text(value.get("action"), 24).lower()
+    if action not in WEIGHT_ADJUSTMENT_ACTION_SET or action == "none":
+        return default
+    raw_target = clean_text(value.get("target"), 120)
+    raw_reason = clean_text(value.get("reason"), 160)
+    if callable(sanitize):
+        raw_target = clean_text(sanitize(raw_target, 120), 120)
+        raw_reason = clean_text(sanitize(raw_reason, 160), 160)
+    return {
+        "action": action,
+        "target": raw_target,
+        "reason": raw_reason,
+    }
 
 from .forward_extractor import strip_forward_digest_segments, timeline_row_has_forward
 from .local_time import local_tz, timezone_name
@@ -776,6 +820,11 @@ class MemorySummarizer:
             "在 supersedes_ids 中填入被替代旧断言的 memory_id；\n"
             "  * 当新断言与已有同维度同极性断言只是同义改写（如「喜欢喝冰美式」与「爱喝冰美式咖啡」），在 merges_with_id 中填入已有断言的 memory_id；\n"
             "  * 严禁跨人、跨维度乱合并，也严禁编造不在 <active_assertions> 中的 ID；不确定时留空。\n"
+            "29. weight_adjustment 用于精确识别用户本人对人物分量/关系距离的明确调整指令（替代脆弱正则匹配）：\n"
+            "- 默认一律填 {\"action\": \"none\", \"target\": \"\", \"reason\": \"\"}；\n"
+            "- 仅当发言者本人在本窗口明确要求拉近（boost，仅限私聊）、降级/疏远（demote，如明确说「我们没那么熟」「以后按普通朋友相处」）或忘记/淡化（forget，如「忘了我」「别再记我了」）时填写对应 action；\n"
+            "- 严禁把第三方转述（「他说他俩没那么熟」）、撒娇打趣或反话调侃（「别理我啦哈哈」「忘了我刚才的蠢话」）判为 demote/forget/boost；\n"
+            "- target 填发言者稳定 speaker_id 或 \"speaker\"（action=none 时留空字符串），reason 用不超过 40 字写明直接依据。\n"
         )
 
     @staticmethod
@@ -783,6 +832,7 @@ class MemorySummarizer:
         return (
             '  "open_loops": [{"topic": "未完成事项或约定", "kind": "promise|unfinished_topic|todo|emotional_debt", "owner": "user|bot|both", "due_at": "", "refs": ["event_id"]}],\n'
             '  "resolved_open_loop_ids": [{"memory_id": "来自<active_open_loops>的ID", "status": "resolved|cancelled", "refs": ["event_id"]}],\n'
+            '  "weight_adjustment": {"action": "boost|demote|forget|none", "target": "", "reason": ""},\n'
         )
 
     @staticmethod
@@ -1170,6 +1220,12 @@ class MemorySummarizer:
             clean_text(payload.get("tier_reason"), 80), 80
         ) if memory_tier == "imprint" else ""
         sensitivity = self._normalize_memory_sensitivity(payload.get("sensitivity"))
+        raw_weight_adjustment = payload.get("weight_adjustment")
+        weight_adjustment_structured = isinstance(raw_weight_adjustment, dict)
+        weight_adjustment = normalize_weight_adjustment(
+            raw_weight_adjustment,
+            sanitize=self._sanitize_generated_memory_text,
+        )
         raw_sentiment = clean_text(payload.get("sentiment"), 20).lower()
         if raw_sentiment in {"positive", "neutral", "negative"}:
             sentiment = raw_sentiment
@@ -1177,8 +1233,18 @@ class MemorySummarizer:
             sentiment = emotional_polarity
         else:
             sentiment = "neutral"
+        raw_importance = payload.get("importance")
+        llm_importance_explicit = False
         try:
-            importance = max(0.0, min(1.0, float(payload.get("importance", 0.5))))
+            if raw_importance is not None and not isinstance(raw_importance, bool):
+                parsed_importance = float(raw_importance)
+                if parsed_importance == parsed_importance and abs(parsed_importance) != float("inf"):
+                    importance = max(0.0, min(1.0, parsed_importance))
+                    llm_importance_explicit = True
+                else:
+                    importance = 0.5
+            else:
+                importance = 0.5
         except Exception:
             importance = 0.5
         canonical, canonical_injection_sanitized = self._sanitize_generated_memory_text_with_flag(
@@ -1309,6 +1375,10 @@ class MemorySummarizer:
                 "open_loops": open_loops,
                 "resolved_open_loop_ids": resolved_open_loop_ids,
                 "_open_loops_structured": open_loops_structured,
+                "weight_adjustment": weight_adjustment,
+                "_weight_adjustment_structured": weight_adjustment_structured,
+                "_llm_structured_authoritative": True,
+                "_llm_importance_explicit": llm_importance_explicit,
                 "signals": signals,
                 "interaction_events": interaction_events,
                 "memory_feedback": memory_feedback,
