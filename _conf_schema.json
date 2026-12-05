@@ -717,9 +717,22 @@
   },
   "historical_chat_import": {
     "description": "历史对话整理导入",
-    "hint": "上传 UTF-8 对话文本，确认用户/Bot 身份后按时间和会话片段逐步整理；原始时间线默认永久保留，并支持暂停、恢复和整批回滚。",
+    "hint": "支持导入 TXT/LOG/Markdown、QQChatExporter JSON 与 Telegram Desktop 官方 result.json（单会话/多会话）；大文件自动分片上传并支持 data/ 白名单本地直读，原始时间线默认永久保留且支持暂停、恢复和整批回滚。",
     "type": "object",
     "items": {
+      "max_upload_mb": {
+        "description": "历史聊天导入单文件大小上限 (MB)",
+        "hint": "允许通过浏览器上传或本地路径直读的历史聊天文件最大体积（MiB）。默认 32 MiB，支持 8–128 MiB；超过 4 MiB 时面板会自动分片上传以绕过宿主请求体限制。",
+        "type": "int",
+        "default": 32,
+        "min": 8,
+        "max": 128,
+        "slider": {
+          "min": 8,
+          "max": 128,
+          "step": 4
+        }
+      },
       "max_retries": {
         "description": "片段失败重试次数",
         "hint": "单个历史会话片段连续失败达到该次数后暂停整个批次，保留已完成进度。",

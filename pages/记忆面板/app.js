@@ -7702,21 +7702,75 @@ defineView("external", {
 /* ============================================================
    视图：历史聊天导入
    ============================================================ */
-const importState = { tab: "qq", caps: null, preview: null, status: null, batchId: "" };
+const importState = { tab: "qq", caps: null, importCaps: null, preview: null, telegramSelection: null, status: null, batchId: "", selectedFile: null, uploadController: null, uploadError: "" };
 
 function previewSummary(result) {
   if (!result || typeof result !== "object") return "";
   const stats = result.stats && typeof result.stats === "object" ? result.stats : {};
   const speakers = Array.isArray(stats.speakers) ? stats.speakers : Object.keys(stats.speakers || {});
+  const firstTime = compact(stats.first_at || stats.first_time);
+  const lastTime = compact(stats.last_at || stats.last_time);
+  const kindLabels = {
+    telegram_export: "Telegram Desktop 导出",
+    qq_chat_exporter: "QQChatExporter JSON",
+    qq_history_reader: "QQ 好友历史读取",
+    text_file: "文本记录文件",
+  };
   const pairs = [
     ["来源", compact(result.source_name)],
-    ["类型", compact(result.source_kind)],
+    ["类型", kindLabels[compact(result.source_kind)] || compact(result.source_kind)],
     ["消息数", int(stats.message_count ?? stats.messages ?? stats.total ?? 0)],
     ["说话人", speakers.length ? speakers.join(" / ") : "-"],
-    ["时间跨度", compact(stats.first_time) && compact(stats.last_time) ? compact(stats.first_time) + " → " + compact(stats.last_time) : "-"],
+    ["时间跨度", firstTime && lastTime ? firstTime + " → " + lastTime : "-"],
     ["截断", result.truncated ? "是" : "否"],
   ].filter((row) => row[1] !== "" && row[1] !== "-" || row[0] === "截断");
   return '<dl class="kv">' + pairs.map((row) => "<dt>" + esc(row[0]) + "</dt><dd>" + esc(row[1]) + "</dd>").join("") + "</dl>";
+}
+
+function telegramChatTypeLabel(chatType) {
+  const labels = {
+    personal_chat: "私聊",
+    bot_chat: "Bot 私聊",
+    saved_messages: "收藏夹",
+    private_group: "私密群组",
+    public_group: "公开群组",
+    private_supergroup: "超级群组",
+    public_supergroup: "公开超级群组",
+    private_channel: "私密频道",
+    public_channel: "公开频道",
+  };
+  return labels[compact(chatType).toLowerCase()] || compact(chatType) || "会话";
+}
+
+function telegramSelectionHtml(selection) {
+  const chats = Array.isArray(selection && selection.chats) ? selection.chats : [];
+  const options = chats
+    .map((chat) => {
+      const id = compact(chat.chat_id);
+      const name = compact(chat.name) || id;
+      const typeText = telegramChatTypeLabel(chat.chat_type);
+      const count = int(chat.message_count);
+      const suffix = chat.is_private === false ? " · 非私聊" : "";
+      return (
+        '<option value="' + esc(id) + '">' +
+        esc(name + "（" + typeText + " · " + count + " 条" + suffix + "）") +
+        "</option>"
+      );
+    })
+    .join("");
+  return (
+    '<div class="config-form">' +
+    '<p class="tg-picker-meta">检测到 Telegram 全量多会话导出，共 ' + fmtInt(chats.length) + " 个会话。请选择一个私聊会话继续解析（无需重新上传文件）：</p>" +
+    '<label class="field"><span>筛选会话</span><input id="tgChatFilter" type="search" placeholder="按会话名称或 ID 过滤" autocomplete="off" /></label>' +
+    '<label class="field"><span>目标会话</span><select id="tgChatSelect" class="tg-chat-select">' +
+      (options || '<option value="">未找到可选会话</option>') +
+    "</select></label>" +
+    '<div class="pill-row">' +
+      '<button class="btn is-primary" type="button" id="tgSelectConfirmBtn"' + (chats.length ? "" : " disabled") + ">解析所选会话</button>" +
+      '<button class="btn is-ghost" type="button" id="tgSelectCancelBtn">取消</button>' +
+    "</div>" +
+    "</div>"
+  );
 }
 
 function speakerConfirmHtml(result) {
@@ -7726,12 +7780,21 @@ function speakerConfirmHtml(result) {
   const identity = (result && result.identity_context && typeof result.identity_context === "object") ? result.identity_context : {};
   const matches = identity.matches && typeof identity.matches === "object" ? identity.matches : {};
   const botInfo = identity.bot && typeof identity.bot === "object" ? identity.bot : {};
+  const targetUsers = Array.isArray(identity.target_users) ? identity.target_users : [];
+  const firstTargetUser = targetUsers[0] && typeof targetUsers[0] === "object" ? targetUsers[0] : {};
+  const defaultPlatform = compact(result && result.source_kind) === "telegram_export" ? "telegram" : "qq";
 
   const rows = speakers
     .map((speaker) => {
       const suggestion = suggestions.find((item) => compact(item.speaker) === compact(speaker));
-      const role = compact(suggestion && suggestion.role) || (matches[speaker] ? "bot" : "user");
-      const entity = compact(suggestion && suggestion.entity_id) || compact(matches[speaker] && (matches[speaker].entity_id || matches[speaker].id)) || "";
+      const suggestedRole = compact(suggestion && (suggestion.suggested_role || suggestion.role));
+      const role = suggestedRole === "bot" || suggestedRole === "user"
+        ? suggestedRole
+        : (matches[speaker] ? "bot" : "user");
+      const entity =
+        compact(suggestion && suggestion.entity_id) ||
+        compact(matches[speaker] && (matches[speaker].entity_id || matches[speaker].id)) ||
+        "";
       return (
         '<div class="acl-row speaker-map-row">' +
         '<div class="acl-node"><b>' + esc(speaker) + "</b></div>" +
@@ -7749,10 +7812,10 @@ function speakerConfirmHtml(result) {
     '<div class="section-label" style="margin-top:4px"><h2>确认身份</h2><span class="section-note">必须恰好一个 Bot，至少一个用户</span></div>' +
     (rows || '<p class="section-note">未能解析出说话人。</p>') +
     '<div class="grid g3" style="margin-top:12px">' +
-      '<label class="field"><span>目标用户 ID</span><input id="impUserId" type="text" placeholder="例如 QQ 号" /></label>' +
-      '<label class="field"><span>目标用户名称</span><input id="impUserName" type="text" placeholder="可留空" /></label>' +
+      '<label class="field"><span>目标用户 ID</span><input id="impUserId" type="text" value="' + esc(compact(firstTargetUser.user_id)) + '" placeholder="例如 QQ 号或 Telegram 用户 ID" /></label>' +
+      '<label class="field"><span>目标用户名称</span><input id="impUserName" type="text" value="' + esc(compact(firstTargetUser.name)) + '" placeholder="可留空" /></label>' +
       '<label class="field"><span>目标 Bot ID</span><input id="impBotId" type="text" placeholder="多 Bot 时必填" value="' + esc(compact(botInfo.bot_id) || compact(botInfo.id)) + '" /></label>' +
-      '<label class="field"><span>平台</span><input id="impPlatform" type="text" value="qq" /></label>' +
+      '<label class="field"><span>平台</span><input id="impPlatform" type="text" value="' + esc(defaultPlatform) + '" /></label>' +
       '<label class="field"><span>会话 ID</span><input id="impSession" type="text" placeholder="留空自动推断" /></label>' +
       '<label class="field"><span>关联人物 ID</span><input id="impPersonId" type="text" placeholder="person_...（可留空）" /></label>' +
     "</div>" +
@@ -7767,8 +7830,9 @@ defineView("chatimport", {
   title: "历史聊天导入",
   navLabel: "历史聊天",
   eyebrow: "Import · Chat",
-  hint: "从当前 QQ 连接读取时段记录，或导入已有聊天文件，确认身份后再生成记忆",
+  hint: "支持 QQ 直接读取、TXT/LOG/Markdown、QQChatExporter JSON、Telegram Desktop result.json 与 data/ 白名单本地直读",
   async load() {
+    importState.importCaps = await apiTry(() => apiGet("/conversation-import/capabilities"), importState.importCaps);
     if (importState.tab === "qq" && !importState.caps) {
       importState.caps = await apiTry(() => apiGet("/conversation-import/qq/capabilities"), null);
     }
@@ -7778,10 +7842,21 @@ defineView("chatimport", {
         null
       );
     }
-    return { caps: importState.caps, preview: importState.preview, status: importState.status, tab: importState.tab };
+    return {
+      caps: importState.caps,
+      importCaps: importState.importCaps,
+      preview: importState.preview,
+      telegramSelection: importState.telegramSelection,
+      status: importState.status,
+      tab: importState.tab,
+      uploadError: importState.uploadError,
+    };
   },
   render(data) {
     const caps = data.caps || {};
+    const importCaps = data.importCaps || {};
+    const maxUploadMb = int(importCaps.max_upload_mb) || 32;
+    const chunkThresholdMb = ((int(importCaps.chunk_threshold_bytes) || 4194304) / 1048576).toFixed(0);
     const adapters = Array.isArray(caps.adapters) ? caps.adapters : [];
     const available = caps.available === true;
     const adapterError = adapters.map((item) => compact(item.error)).find((value) => value) || "";
@@ -7805,17 +7880,46 @@ defineView("chatimport", {
       (caps.available === false ? '<p class="section-note">' + esc(adapterError || "当前连接不支持读取历史") + "</p>" : "") +
       "</div>";
 
+    const localDirHint = renderAllowedPathHint(
+      "白名单本地导入目录（填写相对此目录的路径）",
+      compact(importCaps.default_local_dir) || compact(importCaps.allowed_local_root)
+    );
+
     const filePanel =
       '<div class="config-form">' +
       '<label class="dropzone" id="fileDrop" for="fileInput">' +
         '<span aria-hidden="true" style="font-size:20px">＋</span>' +
         "<b>拖入聊天记录，或点击选择文件</b>" +
-        "<small>支持 TXT、LOG、Markdown 和 QQChatExporter 私聊 JSON，最大 8 MiB</small>" +
+        "<small>支持 TXT、LOG、Markdown、QQChatExporter JSON 与 Telegram Desktop result.json，最大 " + esc(maxUploadMb) + " MiB（超过 " + esc(chunkThresholdMb) + " MiB 自动分片）</small>" +
       "</label>" +
       '<input id="fileInput" type="file" accept=".txt,.log,.md,.json,text/plain,text/markdown,application/json" style="display:none" />' +
       '<label class="field is-inline"><span>缺失年份</span><input id="fileBaseYear" type="number" min="1970" max="2200" placeholder="通常留空" /></label>' +
       '<div class="pill-row"><button class="btn is-primary" type="button" id="filePreviewBtn" disabled>解析并预览</button></div>' +
       '<p class="section-note" id="fileMeta">尚未选择文件</p>' +
+      '<div class="import-progress-card" id="fileProgressCard" hidden aria-live="polite">' +
+        '<div class="import-progress-head">' +
+          '<span class="import-progress-name" id="fileProgressName">-</span>' +
+          '<span class="import-progress-pct" id="fileProgressPct">0%</span>' +
+        "</div>" +
+        '<div class="import-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="fileProgressTrack">' +
+          '<div class="import-progress-fill" id="fileProgressFill"></div>' +
+        "</div>" +
+        '<div class="import-progress-foot">' +
+          '<span class="import-progress-detail" id="fileProgressDetail">准备上传…</span>' +
+          '<button class="btn is-sm is-danger" type="button" id="fileCancelBtn">取消上传</button>' +
+        "</div>" +
+      "</div>" +
+      '<div class="import-error-box" id="fileUploadError"' + (data.uploadError ? "" : " hidden") + ">" + esc(data.uploadError) + "</div>" +
+      '<hr class="import-local-divider" />' +
+      '<details class="import-local-block tool-block" id="localDirectBlock">' +
+        '<summary><span>服务器本地白名单直读（推荐用于超大文件，零浏览器内存）</span><span class="badge">data/ 白名单</span></summary>' +
+        '<div class="import-local-body">' +
+          localDirHint +
+          '<label class="field"><span>相对文件路径</span><input id="localImportPath" type="text" placeholder="例如：result.json 或 telegram/result.json" autocomplete="off" /></label>' +
+          '<p class="section-note">文件需放在上述白名单目录内；仅接受相对路径，自动拦截 ..、绝对路径与符号链接越权。</p>' +
+          '<div class="pill-row"><button class="btn is-sm is-primary" type="button" id="localPreviewBtn">本地直读并预览</button></div>' +
+        "</div>" +
+      "</details>" +
       "</div>";
 
     const recentPanel =
@@ -7826,23 +7930,29 @@ defineView("chatimport", {
 
     const tabs = [
       ["qq", "QQ 直接读取"],
-      ["file", "文件导入"],
+      ["file", "文件 / Telegram 导入"],
       ["recent", "最近任务"],
     ]
       .map((item) => '<button class="pill' + (data.tab === item[0] ? " is-active" : "") + '" type="button" data-tab="' + item[0] + '">' + esc(item[1]) + "</button>")
       .join("");
 
-    const output = data.preview
+    const output = data.telegramSelection
       ? card(
-          "预览结果",
-          compact(data.preview.source_name),
-          previewSummary(data.preview) +
-            ((data.preview.warnings || []).length
-              ? '<div class="tag-row" style="margin-top:8px">' + data.preview.warnings.map((w) => badge(clip(w, 40), "warn")).join("") + "</div>"
-              : "") +
-            speakerConfirmHtml(data.preview)
+          "选择 Telegram 会话",
+          compact(data.telegramSelection.source_name),
+          telegramSelectionHtml(data.telegramSelection)
         )
-      : emptyState("预览会显示在这里", "先选择 QQ 时段或聊天文件。系统只会在你确认身份后开始生成记忆。");
+      : data.preview
+        ? card(
+            "预览结果",
+            compact(data.preview.source_name),
+            previewSummary(data.preview) +
+              ((data.preview.warnings || []).length
+                ? '<div class="tag-row" style="margin-top:8px">' + data.preview.warnings.map((w) => badge(clip(w, 48), "warn")).join("") + "</div>"
+                : "") +
+              speakerConfirmHtml(data.preview)
+          )
+        : emptyState("预览会显示在这里", "先选择 QQ 时段、聊天导出文件（含 Telegram result.json）或本地白名单路径。系统只会在你确认身份后开始生成记忆。");
 
     const statusCard = data.status
       ? card("导入进度", compact(data.status.state) || "进行中", '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(data.status.result || data.status)) + "</pre>" +
@@ -7857,12 +7967,12 @@ defineView("chatimport", {
 
     return (
       '<div class="grid" style="gap:16px">' +
-      '<div class="section-label"><h2>选择来源</h2><span class="section-note">两种来源共用身份确认与记忆整理流程</span></div>' +
+      '<div class="section-label"><h2>选择来源</h2><span class="section-note">QQ、Telegram 与文本文件共用身份确认与记忆整理流程</span></div>' +
       '<div class="pill-row">' + tabs + "</div>" +
       '<div class="grid split-2">' +
         card(
-          data.tab === "qq" ? "QQ 直接读取" : data.tab === "file" ? "文件导入" : "最近任务",
-          data.tab === "qq" ? "通过 NapCat / aiocqhttp 好友历史接口读取" : data.tab === "file" ? "适合接口不可用或已有导出文件" : "查看、继续或回滚批次",
+          data.tab === "qq" ? "QQ 直接读取" : data.tab === "file" ? "文件 / Telegram 导入" : "最近任务",
+          data.tab === "qq" ? "通过 NapCat / aiocqhttp 好友历史接口读取" : data.tab === "file" ? "支持大文件自动分片上传与 data/ 本地直读" : "查看、继续或回滚批次",
           data.tab === "qq" ? qqPanel : data.tab === "file" ? filePanel : recentPanel
         ) +
         '<div style="display:grid;gap:16px">' + output + statusCard + "</div>" +
@@ -7871,10 +7981,32 @@ defineView("chatimport", {
     );
   },
   mount(node) {
+    const applyImportPreviewResponse = (rawResult) => {
+      const body = rawResult && rawResult.result ? rawResult.result : rawResult;
+      importState.uploadError = "";
+      if (body && body.needs_chat_selection === true) {
+        importState.preview = null;
+        importState.telegramSelection = body;
+        toast("检测到 Telegram 多会话导出，请选择目标会话", "ok");
+      } else {
+        importState.telegramSelection = null;
+        importState.preview = body;
+        toast("预览已生成", "ok");
+      }
+      go("chatimport");
+    };
+
     $$("[data-tab]", node).forEach((button) => {
       button.addEventListener("click", () => {
         importState.tab = button.dataset.tab;
         go("chatimport");
+      });
+    });
+
+    $$("[data-copy-path]", node).forEach((button) => {
+      button.addEventListener("click", async () => {
+        const ok = await copyTextWithFallback(button.dataset.copyPath || "");
+        toast(ok ? "目录路径已复制" : "复制失败，请手动选中复制", ok ? "ok" : "warn");
       });
     });
 
@@ -7912,6 +8044,7 @@ defineView("chatimport", {
               toast("没读到这个 QQ 号的历史消息：确认号是否填对、时间范围覆盖到聊天、当前连接支持读取历史", "warn");
               return;
             }
+            importState.telegramSelection = null;
             importState.preview = preview;
             toast("预览已生成：" + messageCount + " 条消息", "ok");
             go("chatimport");
@@ -7923,36 +8056,253 @@ defineView("chatimport", {
     }
 
     const fileInput = $("#fileInput", node);
+    const fileDrop = $("#fileDrop", node);
+    const fileMeta = $("#fileMeta", node);
+    const filePreview = $("#filePreviewBtn", node);
+    const fileProgressCard = $("#fileProgressCard", node);
+    const fileProgressName = $("#fileProgressName", node);
+    const fileProgressPct = $("#fileProgressPct", node);
+    const fileProgressTrack = $("#fileProgressTrack", node);
+    const fileProgressFill = $("#fileProgressFill", node);
+    const fileProgressDetail = $("#fileProgressDetail", node);
+    const fileCancelBtn = $("#fileCancelBtn", node);
+    const fileUploadError = $("#fileUploadError", node);
+
+    const setUploadError = (msg) => {
+      const cleanMsg = compact(msg);
+      importState.uploadError = cleanMsg;
+      if (!fileUploadError) return;
+      fileUploadError.textContent = cleanMsg;
+      fileUploadError.hidden = !cleanMsg;
+    };
+
+    const setSelectedFile = (file) => {
+      importState.selectedFile = file || null;
+      setUploadError("");
+      if (!file) {
+        if (fileMeta) fileMeta.textContent = "尚未选择文件";
+        if (filePreview) filePreview.disabled = true;
+        return;
+      }
+      const importCaps = importState.importCaps || {};
+      const threshold = int(importCaps.chunk_threshold_bytes) || 4194304;
+      const modeHint = file.size > threshold ? "将自动分片上传" : "直传模式";
+      if (fileMeta) {
+        fileMeta.textContent = file.name + " · " + (file.size / 1048576).toFixed(2) + " MiB · " + modeHint;
+      }
+      if (filePreview) filePreview.disabled = false;
+    };
+
     if (fileInput) {
       fileInput.addEventListener("change", () => {
         const file = fileInput.files && fileInput.files[0];
-        const meta = $("#fileMeta", node);
-        const btn = $("#filePreviewBtn", node);
         if (!file) return;
-        meta.textContent = file.name + " · " + (file.size / 1048576).toFixed(2) + " MiB";
-        btn.disabled = false;
+        setSelectedFile(file);
       });
     }
 
-    const filePreview = $("#filePreviewBtn", node);
+    if (fileDrop) {
+      ["dragenter", "dragover"].forEach((evName) => {
+        fileDrop.addEventListener(evName, (event) => {
+          event.preventDefault();
+          fileDrop.classList.add("is-over");
+        });
+      });
+      ["dragleave", "drop"].forEach((evName) => {
+        fileDrop.addEventListener(evName, (event) => {
+          event.preventDefault();
+          fileDrop.classList.remove("is-over");
+        });
+      });
+      fileDrop.addEventListener("drop", (event) => {
+        const dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+        if (dropped) setSelectedFile(dropped);
+      });
+    }
+
+    if (fileCancelBtn) {
+      fileCancelBtn.addEventListener("click", () => {
+        if (importState.uploadController) {
+          importState.uploadController.abort();
+        }
+      });
+    }
+
     if (filePreview) {
       filePreview.addEventListener("click", async () => {
-        const file = fileInput.files && fileInput.files[0];
+        const file = importState.selectedFile || (fileInput && fileInput.files && fileInput.files[0]);
         if (!file) return;
-        const buffer = await file.arrayBuffer();
-        let binary = "";
-        const bytes = new Uint8Array(buffer);
-        for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
-        await withBusy("正在解析文件…", async () => {
-          const result = await apiPost("/conversation-import/upload", {
-            filename: file.name,
-            content_base64: window.btoa(binary),
-            base_year: int($("#fileBaseYear", node).value) || 0,
-          });
-          importState.preview = result.result || result;
-          toast("预览已生成", "ok");
-          go("chatimport");
+        const uploader = window.MemoryChatImportUploader;
+        const importCaps = importState.importCaps || {};
+        const baseYear = int($("#fileBaseYear", node).value) || 0;
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        importState.uploadController = controller;
+        setUploadError("");
+        filePreview.disabled = true;
+
+        const updateProgressUi = (info) => {
+          if (!fileProgressCard) return;
+          fileProgressCard.hidden = false;
+          const pct = clamp(int(info.percent), 0, 100);
+          if (fileProgressName) fileProgressName.textContent = file.name;
+          if (fileProgressPct) fileProgressPct.textContent = pct + "%";
+          if (fileProgressTrack) fileProgressTrack.setAttribute("aria-valuenow", String(pct));
+          if (fileProgressFill) {
+            fileProgressFill.style.width = pct + "%";
+            fileProgressFill.classList.toggle("is-done", info.phase === "done");
+          }
+          if (fileProgressDetail) {
+            const upMb = (Number(info.uploadedBytes || 0) / 1048576).toFixed(2);
+            const totMb = (Number(info.totalBytes || file.size) / 1048576).toFixed(2);
+            if (info.phase === "completing") {
+              fileProgressDetail.textContent = totMb + " / " + totMb + " MiB · 正在校验 SHA-256 并流式解析…";
+            } else if (info.phase === "done") {
+              fileProgressDetail.textContent = totMb + " / " + totMb + " MiB · 上传与解析完成";
+            } else if (info.mode === "chunked") {
+              fileProgressDetail.textContent =
+                upMb + " / " + totMb + " MiB · 分片 " + int(info.chunkIndex) + " / " + int(info.totalChunks);
+            } else {
+              fileProgressDetail.textContent = totMb + " MiB · 正在直传并解析…";
+            }
+          }
+          if (fileCancelBtn) {
+            fileCancelBtn.disabled = info.phase === "completing" || info.phase === "done";
+          }
+        };
+
+        try {
+          if (uploader && typeof uploader.uploadChatFile === "function") {
+            const result = await uploader.uploadChatFile({
+              file,
+              baseYear,
+              config: importCaps,
+              signal: controller ? controller.signal : null,
+              onProgress: updateProgressUi,
+              transport: {
+                directUpload: (body) => apiPost("/conversation-import/upload", {
+                  filename: body.filename,
+                  content_base64: body.content_base64,
+                  base_year: body.base_year,
+                  chat_id: body.chat_id,
+                }),
+                initUpload: (body) => apiPost("/conversation-import/upload/init", body),
+                uploadChunk: (body) => apiPost("/conversation-import/upload/chunk", body),
+                completeUpload: (body) => apiPost("/conversation-import/upload/complete", body),
+                abortUpload: (body) => apiPost("/conversation-import/upload/abort", body),
+              },
+            });
+            applyImportPreviewResponse(result);
+          } else {
+            const buffer = await file.arrayBuffer();
+            let binary = "";
+            const bytes = new Uint8Array(buffer);
+            for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+            await withBusy("正在解析文件…", async () => {
+              const result = await apiPost("/conversation-import/upload", {
+                filename: file.name,
+                content_base64: window.btoa(binary),
+                base_year: baseYear,
+              });
+              applyImportPreviewResponse(result);
+            });
+          }
+        } catch (error) {
+          if (uploader && typeof uploader.isAbortError === "function" && uploader.isAbortError(error)) {
+            if (fileProgressCard) fileProgressCard.hidden = true;
+            toast("已取消上传并清理临时分片", "warn");
+          } else {
+            const msg = (error && error.message) || String(error || "上传失败");
+            setUploadError(msg);
+            toast("上传失败：" + msg, "error");
+          }
+        } finally {
+          importState.uploadController = null;
+          if (filePreview) filePreview.disabled = !importState.selectedFile;
+        }
+      });
+    }
+
+    const localPreviewBtn = $("#localPreviewBtn", node);
+    if (localPreviewBtn) {
+      localPreviewBtn.addEventListener("click", async () => {
+        const pathInput = $("#localImportPath", node);
+        const relPath = pathInput ? pathInput.value.trim() : "";
+        if (!relPath) {
+          setUploadError("请填写白名单目录内的相对路径，例如 result.json");
+          toast("请填写本地相对路径", "error");
+          return;
+        }
+        setUploadError("");
+        await withBusy("正在服务端流式直读…", async () => {
+          try {
+            const result = await apiPost("/conversation-import/local/preview", {
+              path: relPath,
+              base_year: int($("#fileBaseYear", node).value) || 0,
+            });
+            applyImportPreviewResponse(result);
+          } catch (error) {
+            const msg = (error && error.message) || String(error || "本地直读失败");
+            setUploadError(msg);
+            toast("本地直读失败：" + msg, "error");
+          }
         });
+      });
+    }
+
+    const tgFilter = $("#tgChatFilter", node);
+    const tgSelect = $("#tgChatSelect", node);
+    if (tgFilter && tgSelect && importState.telegramSelection) {
+      const allChats = Array.isArray(importState.telegramSelection.chats) ? importState.telegramSelection.chats : [];
+      tgFilter.addEventListener("input", () => {
+        const q = tgFilter.value.trim().toLowerCase();
+        const filtered = q
+          ? allChats.filter((chat) =>
+              (compact(chat.name) + " " + compact(chat.chat_id) + " " + telegramChatTypeLabel(chat.chat_type))
+                .toLowerCase()
+                .includes(q)
+            )
+          : allChats;
+        tgSelect.innerHTML = filtered.length
+          ? filtered
+              .map((chat) => {
+                const id = compact(chat.chat_id);
+                const label = (compact(chat.name) || id) + "（" + telegramChatTypeLabel(chat.chat_type) + " · " + int(chat.message_count) + " 条" + (chat.is_private === false ? " · 非私聊" : "") + "）";
+                return '<option value="' + esc(id) + '">' + esc(label) + "</option>";
+              })
+              .join("")
+          : '<option value="">没有匹配的会话</option>';
+      });
+    }
+
+    const tgConfirmBtn = $("#tgSelectConfirmBtn", node);
+    if (tgConfirmBtn && importState.telegramSelection) {
+      tgConfirmBtn.addEventListener("click", async () => {
+        const selectedChatId = tgSelect ? tgSelect.value.trim() : "";
+        if (!selectedChatId) {
+          toast("请选择一个会话", "error");
+          return;
+        }
+        const sel = importState.telegramSelection;
+        await withBusy("正在解析所选 Telegram 会话…", async () => {
+          try {
+            const result = await apiPost("/conversation-import/telegram/select", {
+              selection_token: compact(sel.selection_token),
+              local_path: compact(sel.local_path),
+              chat_id: selectedChatId,
+            });
+            applyImportPreviewResponse(result);
+          } catch (error) {
+            toast("解析会话失败：" + ((error && error.message) || error), "error");
+          }
+        });
+      });
+    }
+
+    const tgCancelBtn = $("#tgSelectCancelBtn", node);
+    if (tgCancelBtn) {
+      tgCancelBtn.addEventListener("click", () => {
+        importState.telegramSelection = null;
+        go("chatimport");
       });
     }
 
@@ -9979,7 +10329,7 @@ const CONFIG_COMMON_KEYS = {
     "trigger_interval_minutes",
     "max_summary_chars",
   ],
-  historical_chat_import: ["qq_max_range_days", "qq_max_messages", "max_retries"],
+  historical_chat_import: ["max_upload_mb", "qq_max_range_days", "qq_max_messages", "max_retries"],
   retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
   retrieval_advanced: [
     "vector_precision",

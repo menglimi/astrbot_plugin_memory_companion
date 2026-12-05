@@ -3147,7 +3147,140 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
 }
 .dropzone:hover, .dropzone.is-over { border-color: var(--accent-line); background: var(--accent-soft); }
 .dropzone b { font-size: 13px; font-weight: 560; }
-.dropzone small { font-size: 11.5px; color: var(--text-3); }
+.dropzone small { font-size: 11.5px; color: var(--text-3); overflow-wrap: anywhere; }
+
+/* ---------- 历史聊天大文件分片进度 / 本地直读 / Telegram 多会话选择 ---------- */
+.import-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  min-width: 0;
+  max-width: 100%;
+}
+.import-progress-card[hidden] { display: none; }
+.import-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.import-progress-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+.import-progress-pct {
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--accent-2);
+  flex: none;
+}
+.import-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.import-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition: width 0.2s var(--ease);
+}
+.import-progress-fill.is-done { background: var(--ok); }
+.import-progress-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-2);
+  min-width: 0;
+}
+.import-progress-detail {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.import-error-box {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--danger);
+  background: var(--surface-2);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.import-error-box[hidden] { display: none; }
+.import-local-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 6px 0;
+}
+.import-local-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.import-local-block > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.import-local-block > summary::-webkit-details-marker { display: none; }
+.import-local-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
+.tg-picker-meta {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.tg-chat-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .import-progress-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .import-progress-foot .btn {
+    width: 100%;
+    min-height: 40px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .import-progress-fill { transition: none; }
+}
 
 .tool-block {
   display: flex;

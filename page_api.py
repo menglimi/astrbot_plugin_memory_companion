@@ -40,6 +40,7 @@ from .core.brand_icon import (
 )
 from .core.bridge import serialize_memory
 from .core.capability_probe import CAPABILITY_SNAPSHOT_FIELDS
+from .core.chat_import_upload import LocalImportSecurityError, validate_max_upload_mb
 from .core.coordination_status import build_coordination_status, project_p6_status
 from .core.external_api import (
     DEFAULT_MAX_RESULTS_CAP,
@@ -435,9 +436,16 @@ UI_VIEW_ENDPOINTS = {
         "/data/import/preview",
         "/data/import/run",
         "/conversation-import/targets",
+        "/conversation-import/capabilities",
         "/conversation-import/qq/capabilities",
         "/conversation-import/qq/preview",
         "/conversation-import/upload",
+        "/conversation-import/upload/init",
+        "/conversation-import/upload/chunk",
+        "/conversation-import/upload/complete",
+        "/conversation-import/upload/abort",
+        "/conversation-import/local/preview",
+        "/conversation-import/telegram/select",
         "/conversation-import/start",
         "/conversation-import/status",
         "/conversation-import/pause",
@@ -642,6 +650,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/coordination/status",
         "/data/export",
         "/data/import/preview",
+        "/conversation-import/capabilities",
         "/conversation-import/qq/capabilities",
         "/conversation-import/qq/preview",
         "/conversation-import/status",
@@ -699,6 +708,12 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/config/module/update",
         "/retrieval/config/update",
         "/conversation-import/upload",
+        "/conversation-import/upload/init",
+        "/conversation-import/upload/chunk",
+        "/conversation-import/upload/complete",
+        "/conversation-import/upload/abort",
+        "/conversation-import/local/preview",
+        "/conversation-import/telegram/select",
         "/conversation-import/start",
         "/conversation-import/pause",
         "/conversation-import/resume",
@@ -884,9 +899,16 @@ class PluginPageApi:
             ("/data/export", self.data_export, ["POST"], "MemoryCompanion portable data export"),
             ("/data/import/preview", self.data_import_preview, ["GET"], "MemoryCompanion portable data preview"),
             ("/data/import/run", self.data_import_run, ["POST"], "MemoryCompanion portable data import"),
+            ("/conversation-import/capabilities", self.conversation_import_capabilities, ["GET"], "MemoryCompanion historical chat import capabilities"),
             ("/conversation-import/qq/capabilities", self.conversation_import_qq_capabilities, ["GET"], "MemoryCompanion QQ history capabilities"),
             ("/conversation-import/qq/preview", self.conversation_import_qq_preview, ["POST"], "MemoryCompanion QQ history preview"),
             ("/conversation-import/upload", self.conversation_import_upload, ["POST"], "MemoryCompanion historical chat upload"),
+            ("/conversation-import/upload/init", self.conversation_import_upload_init, ["POST"], "MemoryCompanion chunked historical chat upload init"),
+            ("/conversation-import/upload/chunk", self.conversation_import_upload_chunk, ["POST"], "MemoryCompanion chunked historical chat upload chunk"),
+            ("/conversation-import/upload/complete", self.conversation_import_upload_complete, ["POST"], "MemoryCompanion chunked historical chat upload complete"),
+            ("/conversation-import/upload/abort", self.conversation_import_upload_abort, ["POST"], "MemoryCompanion chunked historical chat upload abort"),
+            ("/conversation-import/local/preview", self.conversation_import_local_preview, ["POST"], "MemoryCompanion whitelisted local historical chat direct preview"),
+            ("/conversation-import/telegram/select", self.conversation_import_telegram_select, ["POST"], "MemoryCompanion Telegram multi-chat selection preview"),
             ("/conversation-import/start", self.conversation_import_start, ["POST"], "MemoryCompanion historical chat start"),
             ("/conversation-import/status", self.conversation_import_status, ["GET"], "MemoryCompanion historical chat status"),
             ("/conversation-import/targets", self.conversation_import_targets, ["GET"], "MemoryCompanion historical chat private targets"),
@@ -2256,6 +2278,14 @@ class PluginPageApi:
         except Exception as exc:
             return self._err(f"导入失败: {exc}", 500)
 
+    async def conversation_import_capabilities(self):
+        try:
+            result = await asyncio.to_thread(self.plugin.service.historical_chat_import_capabilities)
+            return self._ok({"data": result})
+        except Exception as exc:
+            logger.exception("读取历史聊天导入能力失败")
+            return self._err(f"读取历史聊天导入能力失败: {exc}", 500)
+
     async def conversation_import_upload(self):
         payload = await self._json()
         filename = clean_text(payload.get("filename"), 240) or "conversation.txt"
@@ -2271,6 +2301,7 @@ class PluginPageApi:
                 filename=filename,
                 content=content,
                 base_year=int(payload.get("base_year") or 0),
+                chat_id=clean_text(payload.get("chat_id"), 120),
             )
             return self._ok({"data": result})
         except (ValueError, OSError) as exc:
@@ -2278,6 +2309,161 @@ class PluginPageApi:
         except Exception as exc:
             logger.exception("历史对话预览失败")
             return self._err(f"历史对话预览失败: {exc}", 500)
+
+    async def conversation_import_upload_init(self):
+        payload = await self._json()
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.init_historical_chat_chunk_upload,
+                payload,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片上传初始化失败")
+            return self._err(f"历史对话分片上传初始化失败: {exc}", 500)
+
+    async def conversation_import_upload_chunk(self):
+        content_type = self._request_header("Content-Type").lower()
+        session_id = ""
+        chunk_index_raw: Any = None
+        chunk_sha256 = self._request_header("X-Chunk-Sha256")
+        chunk_bytes: bytes = b""
+        try:
+            if "application/octet-stream" in content_type:
+                session_id = clean_text(
+                    self._request_header("X-Upload-Session-Id") or request.args.get("session_id", ""),
+                    120,
+                )
+                chunk_index_raw = (
+                    self._request_header("X-Chunk-Index") or request.args.get("chunk_index", "")
+                )
+                get_data = getattr(request, "get_data", None)
+                if callable(get_data):
+                    chunk_bytes = await get_data()
+            elif "multipart/form-data" in content_type:
+                form = getattr(request, "form", None)
+                if inspect.isawaitable(form):
+                    form = await form
+                files = getattr(request, "files", None)
+                if inspect.isawaitable(files):
+                    files = await files
+                form_map = form if isinstance(form, dict) or hasattr(form, "get") else {}
+                session_id = clean_text(
+                    form_map.get("session_id") or request.args.get("session_id", ""),
+                    120,
+                )
+                chunk_index_raw = form_map.get("chunk_index")
+                if chunk_index_raw is None:
+                    chunk_index_raw = request.args.get("chunk_index", "")
+                chunk_sha256 = clean_text(form_map.get("chunk_sha256") or chunk_sha256, 128)
+                uploaded = files.get("chunk") or files.get("file") if hasattr(files, "get") else None
+                if uploaded is not None:
+                    read_fn = getattr(uploaded, "read", None)
+                    raw_part = read_fn() if callable(read_fn) else b""
+                    if inspect.isawaitable(raw_part):
+                        raw_part = await raw_part
+                    chunk_bytes = bytes(raw_part or b"")
+            else:
+                payload = await self._json()
+                session_id = clean_text(payload.get("session_id"), 120)
+                chunk_index_raw = payload.get("chunk_index")
+                chunk_sha256 = clean_text(payload.get("chunk_sha256") or chunk_sha256, 128)
+                encoded = str(payload.get("chunk_base64") or "").strip()
+                if not encoded:
+                    return self._err("chunk_base64 is required", 400)
+                if "," in encoded and encoded.lower().startswith("data:"):
+                    encoded = encoded.split(",", 1)[1]
+                chunk_bytes = base64.b64decode(encoded, validate=True)
+
+            if not session_id:
+                return self._err("session_id is required", 400)
+            if chunk_index_raw is None or str(chunk_index_raw).strip() == "":
+                return self._err("chunk_index is required", 400)
+            result = await asyncio.to_thread(
+                self.plugin.service.upload_historical_chat_chunk,
+                session_id=session_id,
+                chunk_index=int(chunk_index_raw),
+                chunk_bytes=chunk_bytes,
+                chunk_sha256=chunk_sha256,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片写入失败")
+            return self._err(f"历史对话分片写入失败: {exc}", 500)
+
+    async def conversation_import_upload_complete(self):
+        payload = await self._json()
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.complete_historical_chat_chunk_upload,
+                payload,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片合并解析失败")
+            return self._err(f"历史对话分片合并解析失败: {exc}", 500)
+
+    async def conversation_import_upload_abort(self):
+        payload = await self._json()
+        session_id = clean_text(payload.get("session_id"), 120)
+        if not session_id:
+            return self._err("session_id is required", 400)
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.abort_historical_chat_chunk_upload,
+                session_id,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片中止清理失败")
+            return self._err(f"历史对话分片中止清理失败: {exc}", 500)
+
+    async def conversation_import_local_preview(self):
+        payload = await self._json()
+        relative_path = payload.get("path")
+        if relative_path is None:
+            relative_path = payload.get("relative_path")
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.preview_local_historical_chat,
+                relative_path=str(relative_path or ""),
+                base_year=int(payload.get("base_year") or 0),
+                chat_id=clean_text(payload.get("chat_id"), 120),
+            )
+            return self._ok({"data": result})
+        except LocalImportSecurityError as exc:
+            return self._err(str(exc), 403)
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("本地白名单历史对话直读失败")
+            return self._err(f"本地白名单历史对话直读失败: {exc}", 500)
+
+    async def conversation_import_telegram_select(self):
+        payload = await self._json()
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.select_telegram_historical_chat,
+                selection_token=clean_text(payload.get("selection_token"), 120),
+                local_path=str(payload.get("local_path") or ""),
+                chat_id=clean_text(payload.get("chat_id"), 120),
+            )
+            return self._ok({"data": result})
+        except LocalImportSecurityError as exc:
+            return self._err(str(exc), 403)
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("Telegram 多会话选择解析失败")
+            return self._err(f"Telegram 多会话选择解析失败: {exc}", 500)
 
     async def conversation_import_qq_capabilities(self):
         try:
@@ -4931,6 +5117,11 @@ class PluginPageApi:
             if key not in values or not isinstance(item_schema, dict):
                 continue
             target[key] = self._coerce_config_value(values.get(key), item_schema)
+        if module == "historical_chat_import" and "max_upload_mb" in values:
+            try:
+                target["max_upload_mb"] = validate_max_upload_mb(values.get("max_upload_mb"))
+            except ValueError as exc:
+                return self._err(str(exc), 400)
         if module == "maintenance":
             from .core.backup_manager import (
                 clamp_backup_max_total_mb,
