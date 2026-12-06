@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import copy
 import json
 import hashlib
@@ -810,6 +811,11 @@ UI_PROTECTED_CONFIG_MODULES = frozenset({"visibility"})
 UI_PROTECTED_CONFIG_TOKENS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
 
 
+_BOUNDED_JSON_CACHE: contextvars.ContextVar[tuple[Any, dict[str, Any]] | None] = (
+    contextvars.ContextVar("_mc_bounded_json_cache", default=None)
+)
+
+
 class PluginPageApi:
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
@@ -1430,42 +1436,72 @@ class PluginPageApi:
                 and method != "GET"
                 and policy["policy"] in {"write", "dangerous"}
             )
-            if mutating or (not is_external_api and policy["policy"] == "dangerous"):
-                try:
-                    payload = await self._json()
-                except Exception:
-                    payload = {}
-                if not isinstance(payload, dict):
-                    payload = {}
-                target = self._audit_target(payload)
-            if mutating:
-                # P13：写档先过 CSRF；P7/P9/P10：再过管理员身份。
-                rejected = self._require_csrf(payload)
-                if rejected is not None:
+            content_type = self._request_header("Content-Type").lower()
+            body_limit = self._route_body_size_limit(route, content_type)
+            if body_limit is not None:
+                ok, err_resp = self._check_request_content_length(body_limit)
+                if not ok:
                     self._audit_page_access(
-                        route, method, policy["policy"], "csrf_required", target
+                        route, method, policy["policy"], "payload_too_large", ""
                     )
-                    return rejected
-                rejected = self._require_dashboard_admin(route, method)
-                if rejected is not None:
-                    self._audit_page_access(
-                        route, method, policy["policy"], "admin_required", target
-                    )
-                    return rejected
-            if not is_external_api and policy["policy"] == "dangerous":
-                rejected = self._require_confirmation(route, payload)
-                if rejected is not None:
-                    self._audit_page_access(
-                        route, method, policy["policy"], "confirm_required", target
-                    )
-                    return rejected
+                    return err_resp
+            is_non_json_chunk = route == "/conversation-import/upload/chunk" and (
+                "application/octet-stream" in content_type
+                or "multipart/form-data" in content_type
+            )
+            bounded_cache_token: contextvars.Token[Any] | None = None
             try:
-                response = await handler(*args, **kwargs)
-            except Exception:
-                self._audit_page_access(
-                    route, method, policy["policy"], "exception", target
-                )
-                raise
+                if mutating or (not is_external_api and policy["policy"] == "dangerous"):
+                    if is_non_json_chunk:
+                        payload = {}
+                    elif body_limit is not None:
+                        bounded_payload, err_resp = await self._read_bounded_json(body_limit)
+                        if err_resp is not None:
+                            self._audit_page_access(
+                                route, method, policy["policy"], "payload_too_large", ""
+                            )
+                            return err_resp
+                        payload = bounded_payload if isinstance(bounded_payload, dict) else {}
+                        bounded_cache_token = _BOUNDED_JSON_CACHE.set((request, payload))
+                    else:
+                        try:
+                            payload = await self._json()
+                        except Exception:
+                            payload = {}
+                        if not isinstance(payload, dict):
+                            payload = {}
+                    target = self._audit_target(payload)
+                if mutating:
+                    # P13：写档先过 CSRF；P7/P9/P10：再过管理员身份。
+                    rejected = self._require_csrf(payload)
+                    if rejected is not None:
+                        self._audit_page_access(
+                            route, method, policy["policy"], "csrf_required", target
+                        )
+                        return rejected
+                    rejected = self._require_dashboard_admin(route, method)
+                    if rejected is not None:
+                        self._audit_page_access(
+                            route, method, policy["policy"], "admin_required", target
+                        )
+                        return rejected
+                if not is_external_api and policy["policy"] == "dangerous":
+                    rejected = self._require_confirmation(route, payload)
+                    if rejected is not None:
+                        self._audit_page_access(
+                            route, method, policy["policy"], "confirm_required", target
+                        )
+                        return rejected
+                try:
+                    response = await handler(*args, **kwargs)
+                except Exception:
+                    self._audit_page_access(
+                        route, method, policy["policy"], "exception", target
+                    )
+                    raise
+            finally:
+                if bounded_cache_token is not None:
+                    _BOUNDED_JSON_CACHE.reset(bounded_cache_token)
             status_code = getattr(response, "status_code", 200) or 200
             try:
                 outcome = "ok" if int(status_code) < 400 else "error"
@@ -2290,6 +2326,24 @@ class PluginPageApi:
             logger.exception("读取历史聊天导入能力失败")
             return self._err(f"读取历史聊天导入能力失败: {exc}", 500)
 
+    def _route_body_size_limit(self, route: str, content_type: str) -> int | None:
+        """Return pre-read HTTP body ceiling for large historical-chat upload routes."""
+        if route == "/conversation-import/upload":
+            importer = getattr(self.plugin.service, "chat_importer", None)
+            max_raw_bytes = (
+                int(importer.max_upload_bytes())
+                if importer is not None and callable(getattr(importer, "max_upload_bytes", None))
+                else 32 * 1024 * 1024
+            )
+            return (max_raw_bytes * 4 // 3) + 256 * 1024
+        if route == "/conversation-import/upload/chunk":
+            if "application/octet-stream" in content_type:
+                return MAX_CHUNK_BYTES
+            if "multipart/form-data" in content_type:
+                return MAX_CHUNK_BYTES + 256 * 1024
+            return (MAX_CHUNK_BYTES * 4 // 3) + 256 * 1024
+        return None
+
     def _check_request_content_length(self, max_bytes: int) -> tuple[bool, Any]:
         """Reject oversized HTTP bodies via Content-Length before reading any payload bytes."""
         raw_cl = self._request_header("Content-Length")
@@ -2375,6 +2429,9 @@ class PluginPageApi:
         return data
 
     async def _read_bounded_json(self, max_bytes: int) -> tuple[dict[str, Any] | None, Any]:
+        cached = _BOUNDED_JSON_CACHE.get()
+        if cached is not None and cached[0] is request:
+            return cached[1], None
         ok, err_resp = self._check_request_content_length(max_bytes)
         if not ok:
             return None, err_resp

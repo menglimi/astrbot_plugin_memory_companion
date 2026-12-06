@@ -1043,6 +1043,102 @@ class WaveDHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(413, res3.status_code)
             get_json_spy.assert_not_called()
 
+            # 4) Real _wrap_route entry for /conversation-import/upload and /upload/chunk MUST reject
+            #    oversized Content-Length with 413 BEFORE _wrap_route calls request.get_json!
+            wrapped_upload = api._wrap_route("/conversation-import/upload", api.conversation_import_upload)
+            wrap_json_spy = AsyncMock(side_effect=AssertionError("_wrap_route must not call get_json before 413"))
+            fake_wrap_upload = SimpleNamespace(
+                args={},
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(524_288_000),
+                },
+                get_json=wrap_json_spy,
+            )
+            with patch.object(page_api_module, "request", fake_wrap_upload), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res4 = await wrapped_upload()
+            self.assertEqual(413, res4.status_code)
+            self.assertEqual(0, wrap_json_spy.call_count)
+
+            wrapped_chunk = api._wrap_route("/conversation-import/upload/chunk", api.conversation_import_upload_chunk)
+            wrap_chunk_json_spy = AsyncMock(side_effect=AssertionError("_wrap_route must not call get_json on chunk"))
+            wrap_chunk_data_spy = AsyncMock(side_effect=AssertionError("_wrap_route must not read oversized octet"))
+            fake_wrap_chunk_octet = SimpleNamespace(
+                args={"session_id": "chunkup_" + "a" * 24, "chunk_index": "0"},
+                method="POST",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(MAX_CHUNK_BYTES + 1024),
+                },
+                get_json=wrap_chunk_json_spy,
+                get_data=wrap_chunk_data_spy,
+            )
+            with patch.object(page_api_module, "request", fake_wrap_chunk_octet), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res5 = await wrapped_chunk()
+            self.assertEqual(413, res5.status_code)
+            self.assertEqual(0, wrap_chunk_json_spy.call_count)
+            self.assertEqual(0, wrap_chunk_data_spy.call_count)
+
+            # 5) Valid octet-stream chunk through _wrap_route skips get_json completely!
+            init = svc.chat_importer.init_chunked_upload(filename="ok.txt", total_bytes=16, chunk_size=1024)
+            sid_ok = init["session_id"]
+            ok_part = b"0123456789abcdef"
+            wrap_ok_json_spy = AsyncMock(side_effect=AssertionError("octet-stream chunk must skip _json() in _wrap_route"))
+            fake_wrap_ok_octet = SimpleNamespace(
+                args={"session_id": sid_ok, "chunk_index": "0"},
+                method="POST",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(ok_part)),
+                },
+                get_json=wrap_ok_json_spy,
+                get_data=AsyncMock(return_value=ok_part),
+            )
+            with patch.object(page_api_module, "request", fake_wrap_ok_octet), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res6 = await wrapped_chunk()
+            self.assertEqual(200, res6.status_code, res6.payload)
+            self.assertEqual(0, wrap_ok_json_spy.call_count)
+
+            # 6) Valid streaming JSON upload through _wrap_route reuses bounded JSON cache (no double-stream-read)
+            stream_payload = json.dumps(
+                {
+                    "filename": "s.txt",
+                    "content_base64": base64.b64encode("小月: 2026-01-01 10:00:00\n你好\n".encode("utf-8")).decode("ascii"),
+                }
+            ).encode("utf-8")
+            stream_reads = 0
+
+            async def _one_shot_stream():
+                nonlocal stream_reads
+                stream_reads += 1
+                if stream_reads > 1:
+                    return
+                yield stream_payload
+
+            fake_wrap_stream_json = SimpleNamespace(
+                args={},
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(stream_payload)),
+                },
+                stream=_one_shot_stream,
+                get_json=AsyncMock(side_effect=AssertionError("stream JSON should use bounded reader")),
+            )
+            with patch.object(page_api_module, "request", fake_wrap_stream_json), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res7 = await wrapped_upload()
+            self.assertEqual(200, res7.status_code, res7.payload)
+            self.assertEqual(1, stream_reads)
+
     def test_finalize_session_concurrency_guard_blocks_ttl_abort_and_duplicate_finalize(self) -> None:
         sample = (b'{"name":"A","type":"personal_chat","id":1,"messages":[]}' + b" " * 2048)
         full_sha = hashlib.sha256(sample).hexdigest()
