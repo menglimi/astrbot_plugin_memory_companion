@@ -133,10 +133,23 @@ class StructuredSchemasTests(unittest.TestCase):
             ("recall_gate", get_recall_worthiness_schema()),
             ("summary_gate", get_summary_worthiness_schema()),
         ]
-        # Verify @lru_cache identity stability
-        self.assertIs(get_summarizer_schema(False, False), get_summarizer_schema(False, False))
-        self.assertIs(get_decay_summary_schema(), get_decay_summary_schema())
-        self.assertIs(get_boolean_gate_schema("needs_recall"), get_recall_worthiness_schema())
+        # Verify cached builders return isolated deep copies (immune to in-place mutation)
+        s_a = get_summarizer_schema(False, False)
+        s_b = get_summarizer_schema(False, False)
+        self.assertEqual(s_a, s_b)
+        self.assertIsNot(s_a, s_b)
+        s_a["properties"]["_mutated"] = {"type": "string"}
+        self.assertNotIn("_mutated", get_summarizer_schema(False, False)["properties"])
+
+        d_a = get_decay_summary_schema()
+        d_b = get_decay_summary_schema()
+        self.assertEqual(d_a, d_b)
+        self.assertIsNot(d_a, d_b)
+        d_a["required"].append("_mutated")
+        self.assertNotIn("_mutated", get_decay_summary_schema()["required"])
+
+        self.assertEqual(get_boolean_gate_schema("needs_recall"), get_recall_worthiness_schema())
+        self.assertIsNot(get_boolean_gate_schema("needs_recall"), get_recall_worthiness_schema())
 
         # Conditional fields for the 4 summarizer variants
         self.assertIn("interaction_events", get_summarizer_schema(False, False)["properties"])
@@ -146,12 +159,19 @@ class StructuredSchemasTests(unittest.TestCase):
         self.assertIn("participants", get_summarizer_schema(True, False)["properties"])
         self.assertIn("bot_self_facts", get_summarizer_schema(True, False)["properties"])
         self.assertNotIn("interaction_events", get_summarizer_schema(True, False)["properties"])
+        # weight_adjustment is optional (omitted by default for standalone #191, opt-in for #192 Rule 29)
         for is_group in (False, True):
             for has_fb in (False, True):
-                s = get_summarizer_schema(is_group, has_fb)
-                self.assertIn("weight_adjustment", s["properties"])
-                self.assertIn("weight_adjustment", s["required"])
-                wa = s["properties"]["weight_adjustment"]
+                s_default = get_summarizer_schema(is_group, has_fb)
+                self.assertNotIn("weight_adjustment", s_default["properties"])
+                self.assertNotIn("weight_adjustment", s_default["required"])
+                self.assertEqual([], validate_openai_strict_schema(s_default))
+
+                s_wa = get_summarizer_schema(is_group, has_fb, include_weight_adjustment=True)
+                self.assertIn("weight_adjustment", s_wa["properties"])
+                self.assertIn("weight_adjustment", s_wa["required"])
+                self.assertEqual([], validate_openai_strict_schema(s_wa))
+                wa = s_wa["properties"]["weight_adjustment"]
                 self.assertEqual(
                     ["boost", "demote", "forget", "none"],
                     wa["properties"]["action"]["enum"],
@@ -863,26 +883,75 @@ class LayaWriteReactionScarGatesTests(unittest.IsolatedAsyncioTestCase):
         class _LayaStub:
             provider_config = {"id": "laya-svc", "type": "system_one_decision"}
 
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
             async def ask(self, questions, state):
                 head = next(iter(questions.keys()))
+                self.calls.append(head)
                 if head == "write_salience":
                     return {"answers": {"write_salience": {"score": 0.88}}}
                 return {"answers": {"scar_scene_policy": {"choice": "tone_only", "confidence": 0.91}}}
 
+        stub = _LayaStub()
         service = MemoryCompanionService.__new__(MemoryCompanionService)
         service.config = ConfigView({"memory_capture": {"write_gate_engine": "auto_jev"}})
         service.context = SimpleNamespace(
-            provider_manager=SimpleNamespace(curr_decision_provider_inst=_LayaStub())
+            provider_manager=SimpleNamespace(curr_decision_provider_inst=stub)
         )
 
-        p5_res = await service._p5_gate(
+        # Legacy P5 gate disabled -> must NOT make useless write_salience network requests
+        p5_legacy = await service._p5_gate(
             sink="bridge_write",
             content="对方约定周五一起去听音乐会。",
             memory_type="important_event",
         )
-        self.assertTrue(p5_res["ok"])
-        self.assertEqual("jev", p5_res["salience"]["source"])
-        self.assertTrue(p5_res["salience"]["allow"])
+        self.assertTrue(p5_legacy["ok"])
+        self.assertTrue(p5_legacy["legacy"])
+        self.assertNotIn("salience", p5_legacy)
+        self.assertEqual([], stub.calls)
+
+        # Enabled P5 bridge gate with valid allow attestation -> attaches write salience
+        from astrbot_plugin_memory_companion.core import provenance as prov
+
+        service.config = ConfigView(
+            {
+                "memory_capture": {"write_gate_engine": "auto_jev"},
+                "private_companion_bridge": {"enable_p5_b1_bridge_gate": True},
+            }
+        )
+        valid_snapshot = {
+            "schema_version": prov.ATTESTATION_SCHEMA_VERSION,
+            "issuer": prov.COMPANION_ATTESTATION_ISSUER,
+            "contract_name": prov.PROVENANCE_CONTRACT_NAME,
+            "contract_version": prov.PROVENANCE_CONTRACT_VERSION,
+            "contract_fingerprint": prov.contract_fingerprint(),
+            "p3_contract_name": prov.P3_CONTRACT_NAME,
+            "p3_contract_version": prov.P3_CONTRACT_VERSION,
+            "p3_contract_fingerprint": prov.P3_CONTRACT_FINGERPRINT,
+            "sink": "bridge_serialization",
+            "disposition": "allow",
+            "source_kind": "current_user_intent",
+            "source_trust": "T1",
+            "firewall_status": "allowed",
+            "provenance_state": "observed",
+            "source_event_ref_hash": "a" * 64,
+            "authority_attestation_ref_hash": "b" * 64,
+            "request_hash": "c" * 64,
+            "session_hash": "d" * 64,
+            "issuer_epoch": "e" * 64,
+        }
+        p5_enabled = await service._p5_gate(
+            sink="bridge_serialization",
+            attestation="att-1",
+            consumer=lambda _att, _sink: valid_snapshot,
+            content="对方约定周五一起去听音乐会。",
+            memory_type="important_event",
+        )
+        self.assertTrue(p5_enabled["ok"])
+        self.assertEqual("jev", p5_enabled["salience"]["source"])
+        self.assertTrue(p5_enabled["salience"]["allow"])
+        self.assertEqual(["write_salience"], stub.calls)
 
         scar_rec = MemoryRecord(
             id="scar-day-1",
@@ -1170,6 +1239,542 @@ class ConfigApiUiAndSkillContractTests(unittest.IsolatedAsyncioTestCase):
         wg = schema["memory_capture"]["items"]["write_gate_engine"]
         self.assertEqual(["auto_jev", "rules_only"], wg["options"])
         self.assertEqual("auto_jev", wg["default"])
+
+
+class WaveFRedTeamRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_p0_14_narrow_capability_error_prevents_cache_poison_and_3x_amplification(self) -> None:
+        from astrbot_plugin_memory_companion.core.structured_llm import (
+            is_capability_unsupported_error,
+        )
+
+        # Must NOT misclassify prompt-length, moderation, generic 400, or internal TypeError
+        self.assertFalse(is_capability_unsupported_error(_HttpStatusError(400, "invalid_request_error: Prompt is too long")))
+        self.assertFalse(is_capability_unsupported_error(_HttpStatusError(400, "invalid_request_error: input length exceeds limit")))
+        self.assertFalse(is_capability_unsupported_error(_HttpStatusError(400, "invalid_request_error: content_policy violation")))
+        self.assertFalse(is_capability_unsupported_error(_HttpStatusError(400, "unsupported media type")))
+        self.assertFalse(is_capability_unsupported_error(TypeError("'NoneType' object is not subscriptable")))
+
+        # Must classify genuine protocol rejections and unexpected keyword argument TypeError
+        self.assertTrue(is_capability_unsupported_error(TypeError("text_chat() got an unexpected keyword argument 'response_format'")))
+        self.assertTrue(is_capability_unsupported_error(_HttpStatusError(400, "invalid_request_error: json_schema response_format is not supported")))
+        self.assertTrue(is_capability_unsupported_error(_HttpStatusError(422, "response_schema cannot be used with tools")))
+        self.assertTrue(is_capability_unsupported_error(_HttpStatusError(400, "tool_choice is not supported on this model")))
+
+        cache = StructuredCapabilityCache()
+
+        class _TooLongProvider:
+            provider_config = {"id": "oai-long", "type": "openai", "model": "gpt-4o"}
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def text_chat(self, prompt="", system_prompt="", response_format=None, request_max_retries=1):
+                self.calls += 1
+                raise _HttpStatusError(400, "invalid_request_error: Prompt is too long")
+
+        p = _TooLongProvider()
+        with self.assertRaises(_HttpStatusError):
+            await call_structured_json(
+                p,
+                task="memory_summary",
+                schema_name="s",
+                schema=get_decay_summary_schema(),
+                system_prompt="JSON",
+                prompt="huge",
+                provider_id="oai-long",
+                capability_cache=cache,
+            )
+        # Single attempt only (no 3x L1->L2->L3 replay) and L1 NOT poisoned in cache
+        self.assertEqual(1, p.calls)
+        self.assertFalse(cache.is_tier_blocked(compute_provider_capability_key(p, "oai-long"), TIER_L1_JSON_SCHEMA))
+
+    async def test_p0_14_multikey_text_chat_rotation_preserved_on_native_provider(self) -> None:
+        cache = StructuredCapabilityCache()
+
+        class _MultiKeyOpenAIProvider:
+            provider_config = {"id": "oai-mk", "type": "openai", "model": "gpt-4o-mini"}
+
+            def __init__(self) -> None:
+                self.api_keys = ["key-1", "key-2"]
+                self.used_keys: list[str] = []
+                self.seen_payloads: list[dict] = []
+
+            async def _query(self, payloads, tools=None, *, request_max_retries=1):
+                self.seen_payloads.append(dict(payloads))
+                key = self.used_keys[-1]
+                if key == "key-1":
+                    raise _HttpStatusError(429, "429 rate limit exceeded on key-1")
+                return SimpleNamespace(
+                    completion_text='{"summary": "ok", "sensitivity": "internal", "memory_tier": "normal", "open_loops": []}'
+                )
+
+            async def text_chat(self, prompt="", system_prompt="", request_max_retries=1):
+                for key in list(self.api_keys):
+                    self.used_keys.append(key)
+                    payloads = {
+                        "model": "gpt-4o-mini",
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                    }
+                    try:
+                        return await self._query(payloads, None, request_max_retries=request_max_retries)
+                    except _HttpStatusError as exc:
+                        if exc.status_code == 429:
+                            continue
+                        raise
+                raise RuntimeError("all keys failed")
+
+        mk = _MultiKeyOpenAIProvider()
+        res = await call_structured_json(
+            mk,
+            task="memory_decay_summary",
+            schema_name="memory_decay_summary",
+            schema=get_decay_summary_schema(),
+            system_prompt="JSON",
+            prompt="data",
+            provider_id="oai-mk",
+            capability_cache=cache,
+        )
+        self.assertEqual(TIER_L1_JSON_SCHEMA, res.tier)
+        self.assertEqual(["key-1", "key-2"], mk.used_keys)
+        self.assertEqual(2, len(mk.seen_payloads))
+        self.assertEqual("json_schema", mk.seen_payloads[1]["response_format"]["type"])
+
+    async def test_p0_14_anthropic_l2_uses_native_tool_and_respects_model_config_max_tokens(self) -> None:
+        cache = StructuredCapabilityCache()
+
+        # 1) Patched Anthropic host: L1 fails -> L2 sends native tool payload, NOT duplicate response_format
+        class _PatchedAnthropicProvider:
+            provider_config = {"id": "anth-patched", "type": "anthropic", "model": "claude-sonnet"}
+            model_config = {"max_tokens": 16384}
+
+            def __init__(self) -> None:
+                self.thinking_config = {"type": "adaptive"}
+                self.text_chat_calls: list[dict] = []
+                self.query_calls: list[dict] = []
+
+            async def text_chat(self, prompt="", system_prompt="", response_format=None, request_max_retries=1):
+                self.text_chat_calls.append({"response_format": response_format})
+                raise _HttpStatusError(400, "invalid_request_error: json_schema response_format is not supported")
+
+            async def _query(self, payloads, tools=None, *, request_max_retries=1):
+                self.query_calls.append(dict(payloads))
+                return SimpleNamespace(
+                    completion_text="",
+                    tools_call_name=["emit_json"],
+                    tools_call_args=[{"summary": "big summary", "sensitivity": "internal", "memory_tier": "normal", "open_loops": []}],
+                )
+
+        ap = _PatchedAnthropicProvider()
+        res = await call_structured_json(
+            ap,
+            task="memory_decay_summary",
+            schema_name="memory_decay_summary",
+            schema=get_decay_summary_schema(),
+            system_prompt="JSON",
+            prompt="data",
+            provider_id="anth-patched",
+            capability_cache=cache,
+        )
+        self.assertEqual(TIER_L2_ANTHROPIC_TOOL, res.tier)
+        self.assertEqual(1, len(ap.text_chat_calls))
+        self.assertEqual(1, len(ap.query_calls))
+        self.assertEqual("emit_json", ap.query_calls[0]["tools"][0]["name"])
+        self.assertEqual({"type": "tool", "name": "emit_json"}, ap.query_calls[0]["tool_choice"])
+        # Respects model_config.max_tokens instead of hardcoding 4096
+        self.assertEqual(16384, ap.query_calls[0]["max_tokens"])
+
+        # 2) Unconfigured max_tokens must omit max_tokens so AstrBot default (65536) applies
+        class _UnconfiguredMaxAnthropic:
+            provider_config = {"id": "anth-nomax", "type": "anthropic", "model": "claude-sonnet"}
+
+            def __init__(self) -> None:
+                self.seen: list[dict] = []
+
+            async def _query(self, payloads, tools=None, *, request_max_retries=1):
+                self.seen.append(dict(payloads))
+                return SimpleNamespace(
+                    completion_text="",
+                    tools_call_name=["emit_json"],
+                    tools_call_args=[{"summary": "ok", "sensitivity": "internal", "memory_tier": "normal", "open_loops": []}],
+                )
+
+        am = _UnconfiguredMaxAnthropic()
+        res2 = await call_structured_json(
+            am,
+            task="memory_decay_summary",
+            schema_name="memory_decay_summary",
+            schema=get_decay_summary_schema(),
+            system_prompt="JSON",
+            prompt="data",
+            provider_id="anth-nomax",
+            capability_cache=cache,
+        )
+        self.assertEqual(TIER_L2_ANTHROPIC_TOOL, res2.tier)
+        self.assertNotIn("max_tokens", am.seen[0])
+
+    async def test_p0_14_gemini_tools_marks_downgraded_and_forced_thinking_retries(self) -> None:
+        cache = StructuredCapabilityCache()
+
+        # 1) Gemini with cfg.tools non-empty must NOT claim L1_json_schema in result or cache
+        class _GeminiWithTools:
+            provider_config = {"id": "gem-tools", "type": "google_genai", "model": "gemini-2.5-flash"}
+
+            async def _prepare_query_config(self, payloads, tools=None):
+                return SimpleNamespace(
+                    tools=["google_search"],
+                    response_mime_type=None,
+                    response_schema=None,
+                    thinking_config=SimpleNamespace(thinking_budget=1024),
+                )
+
+            async def _query(self, payloads, tools=None, *, request_max_retries=1):
+                cfg = await self._prepare_query_config(payloads, tools)
+                assert cfg.response_schema is None
+                return SimpleNamespace(completion_text='{"needs_recall": true}')
+
+        gt = _GeminiWithTools()
+        res_gt = await call_structured_json(
+            gt,
+            task="recall_gate",
+            schema_name="recall_gate",
+            schema=get_recall_worthiness_schema(),
+            system_prompt="JSON",
+            prompt="hi",
+            provider_id="gem-tools",
+            capability_cache=cache,
+        )
+        self.assertEqual(TIER_L3_PROMPT_ONLY, res_gt.tier)
+        self.assertTrue(res_gt.downgraded)
+        snap = {r["provider_id"]: r for r in cache.snapshot()}
+        self.assertEqual(TIER_L3_PROMPT_ONLY, snap["gem-tools"]["resolved_tier"])
+        self.assertTrue(snap["gem-tools"]["downgraded"])
+
+        # 2) Forced-thinking Gemini (e.g. gemini-2.5-pro) rejecting thinking_budget=0 retries cleanly
+        class _GeminiForcedThinking:
+            provider_config = {"id": "gem-pro", "type": "google_genai", "model": "gemini-2.5-pro"}
+
+            def __init__(self) -> None:
+                self.budgets_seen: list[int] = []
+
+            async def _prepare_query_config(self, payloads, tools=None):
+                return SimpleNamespace(
+                    tools=None,
+                    response_mime_type=None,
+                    response_schema=None,
+                    thinking_config=SimpleNamespace(thinking_budget=1024),
+                )
+
+            async def _query(self, payloads, tools=None, *, request_max_retries=1):
+                cfg = await self._prepare_query_config(payloads, tools)
+                budget = getattr(cfg.thinking_config, "thinking_budget", None)
+                self.budgets_seen.append(budget)
+                if budget == 0:
+                    raise _HttpStatusError(400, "Budget 0 is invalid. This model only works in thinking mode.")
+                return SimpleNamespace(completion_text='{"needs_recall": true}')
+
+        gp = _GeminiForcedThinking()
+        res_gp = await call_structured_json(
+            gp,
+            task="recall_gate",
+            schema_name="recall_gate",
+            schema=get_recall_worthiness_schema(),
+            system_prompt="JSON",
+            prompt="hi",
+            provider_id="gem-pro",
+            disable_thinking=True,
+            capability_cache=cache,
+        )
+        self.assertEqual(TIER_L1_JSON_SCHEMA, res_gp.tier)
+        self.assertEqual([0, 1024], gp.budgets_seen)
+
+    async def test_p1_12_unified_deadline_and_parse_error_reports_failure(self) -> None:
+        cache = StructuredCapabilityCache()
+        usage_events: list[dict] = []
+
+        # 1) StructuredParseError must report success=False
+        class _BadJsonProvider:
+            provider_config = {"id": "bad-json", "type": "openai", "model": "m1"}
+
+            async def text_chat(self, prompt="", system_prompt="", response_format=None, request_max_retries=1):
+                return SimpleNamespace(completion_text="not json at all")
+
+        with self.assertRaises(StructuredParseError):
+            await call_structured_json(
+                _BadJsonProvider(),
+                task="memory_summary",
+                schema_name="s",
+                schema=get_decay_summary_schema(),
+                system_prompt="JSON",
+                prompt="x",
+                provider_id="bad-json",
+                usage_recorder=lambda **kw: usage_events.append(kw),
+                capability_cache=cache,
+            )
+        self.assertEqual(1, len(usage_events))
+        self.assertFalse(usage_events[0]["success"])
+        self.assertEqual("structured_parse_error", usage_events[0]["error"])
+
+        # 2) Unified total deadline shared across downgrade ladder (NOT 3x timeout)
+        class _SlowDowngradeProvider:
+            provider_config = {"id": "slow-dl", "type": "openai", "model": "m2"}
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def text_chat(self, prompt="", system_prompt="", response_format=None, request_max_retries=1):
+                self.calls += 1
+                await asyncio.sleep(0.08)
+                if response_format is not None:
+                    raise _HttpStatusError(400, "response_format json_schema is not supported")
+                return SimpleNamespace(completion_text='{"summary": "late"}')
+
+        sp = _SlowDowngradeProvider()
+        started = asyncio.get_running_loop().time()
+        with self.assertRaises(TimeoutError):
+            await call_structured_json(
+                sp,
+                task="memory_decay_summary",
+                schema_name="s",
+                schema=get_decay_summary_schema(),
+                system_prompt="JSON",
+                prompt="x",
+                provider_id="slow-dl",
+                timeout_seconds=0.14,
+                capability_cache=cache,
+            )
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertLess(elapsed, 0.25)
+
+    async def test_p1_12_scar_gate_concurrent_bounded_and_write_gate_circuit_breaker_and_float32_recovery(self) -> None:
+        # 1) Scar gate runs concurrently with cap <= 3
+        in_flight = 0
+        max_in_flight = 0
+
+        class _ConcurrentLaya:
+            provider_config = {"id": "laya-conc", "type": "system_one_decision"}
+
+            async def ask(self, questions, state):
+                nonlocal in_flight, max_in_flight
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    await asyncio.sleep(0.04)
+                    return {"answers": {"scar_scene_policy": {"choice": "tone_only", "confidence": 0.9}}}
+                finally:
+                    in_flight -= 1
+
+        service = MemoryCompanionService.__new__(MemoryCompanionService)
+        service.config = ConfigView({"memory_capture": {"write_gate_engine": "auto_jev"}})
+        service.context = SimpleNamespace(
+            provider_manager=SimpleNamespace(curr_decision_provider_inst=_ConcurrentLaya())
+        )
+        items = [
+            SearchResult(
+                memory=MemoryRecord(
+                    id=f"scar-{i}",
+                    memory_type="conversation_summary",
+                    content=f"之前大吵一架非常受伤委屈哭了 {i}",
+                    metadata={
+                        "scar_weight": 0.85,
+                        "sentiment": "negative",
+                        "signals": {"unresolved_hurt": True, "emotional_polarity": "negative", "relationship_phase": "conflict"},
+                        "mention_policy": "soft_echo",
+                    },
+                ),
+                score=0.9,
+            )
+            for i in range(5)
+        ]
+        ctx = SessionContext(session_id="qq:FriendMessage:u1", scope="private", user_id="u1", message_text="今天天气真好")
+        gated = await service._apply_scar_scene_gate_async(
+            ctx, {"conversation_summary": items}, companion_bot_energy=80.0, time_of_day="afternoon"
+        )
+        self.assertGreaterEqual(max_in_flight, 2)
+        self.assertLessEqual(max_in_flight, 3)
+        self.assertTrue(all(it.memory.metadata["mention_policy"] == "tone_only" for it in gated["conversation_summary"]))
+
+        # 2) Circuit breaker opens after 3 failures & float32 DecisionError recovers embedded JSON
+        class _Float32DriftLaya:
+            provider_config = {"id": "laya-f32", "type": "system_one_decision"}
+
+            async def ask(self, questions, state):
+                raise RuntimeError(
+                    'System One endpoint returned an invalid score answer for write_salience: '
+                    '{"score": 0.85, "legend": {"0": "low", "1": "high"}, "probabilities": {"0": 0.1500001, "1": 0.8500001}, "confidence": 0.85}'
+                )
+
+        gates = MemoryWriteGates(failure_threshold=3, cooldown_seconds=60.0)
+        ctx_f32 = SimpleNamespace(
+            provider_manager=SimpleNamespace(curr_decision_provider_inst=_Float32DriftLaya())
+        )
+        rec_sal = await gates.judge_write_salience(context=ctx_f32, engine="auto_jev", content="我对花生过敏")
+        self.assertEqual("jev", rec_sal.source)
+        self.assertTrue(rec_sal.allow)
+        self.assertAlmostEqual(0.85, rec_sal.score or 0.0, places=3)
+
+        class _FailingLaya:
+            provider_config = {"id": "laya-fail", "type": "system_one_decision"}
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def ask(self, questions, state):
+                self.calls += 1
+                raise RuntimeError("network down")
+
+        fl = _FailingLaya()
+        ctx_fail = SimpleNamespace(provider_manager=SimpleNamespace(curr_decision_provider_inst=fl))
+        for _ in range(3):
+            dec = await gates.judge_write_salience(context=ctx_fail, engine="auto_jev", content="测试")
+            self.assertEqual("decision_call_failed", dec.reason)
+        dec_open = await gates.judge_write_salience(context=ctx_fail, engine="auto_jev", content="测试")
+        self.assertEqual("decision_circuit_open", dec_open.reason)
+        self.assertEqual(3, fl.calls)
+
+    async def test_p1_13_decay_timeout_zero_follows_summary_and_alias_aligned(self) -> None:
+        cfg_alias = ConfigView({"maintenance": {"memory_decay_llm_timeout_seconds": 75}})
+        self.assertEqual(75, cfg_alias.int("maintenance.memory_decay_timeout_seconds", 120))
+        self.assertEqual(75, cfg_alias.int("maintenance_decay.memory_decay_timeout_seconds", 120))
+
+        # 0 sentinel must follow memory_summary.provider_timeout_seconds (capped at 600), NEVER 0/infinite
+        service = MemoryCompanionService.__new__(MemoryCompanionService)
+        service.summarizer = MemorySummarizer()
+        service.config = ConfigView(
+            {
+                "maintenance_decay": {"memory_decay_timeout_seconds": 0},
+                "memory_summary": {"provider_timeout_seconds": 180, "structured_output_mode": "off"},
+            }
+        )
+        service._provider_runtime_id = MethodType(lambda _s, _p: "decay-p", service)
+        service._record_token_usage = MethodType(lambda _s, **_kw: None, service)
+
+        captured_timeouts: list[float] = []
+
+        async def _fake_call_structured(*args, **kwargs):
+            captured_timeouts.append(kwargs["timeout_seconds"])
+            return SimpleNamespace(
+                raw_text='{"summary": "归并后摘要", "sensitivity": "internal", "memory_tier": "normal", "open_loops": []}',
+                data={"summary": "归并后摘要", "sensitivity": "internal", "memory_tier": "normal", "open_loops": []},
+            )
+
+        rec = MemoryRecord(
+            id="d0",
+            memory_type="conversation_summary",
+            content="旧的聊天摘要。",
+            occurred_at="2025-01-01T10:00:00+00:00",
+        )
+        ctx = SessionContext(session_id="qq:FriendMessage:u1", scope="private", user_id="u1", user_name="林溪")
+        with patch("astrbot_plugin_memory_companion.core.service.call_structured_json", side_effect=_fake_call_structured):
+            await service._summarize_decay_records_structured(
+                SimpleNamespace(), ctx=ctx, items=[{"record": rec, "score": 0.8}]
+            )
+        self.assertEqual([180.0], captured_timeouts)
+
+    def test_p2_6_parse_json_object_text_resists_preamble_braces_and_embedded_backticks(self) -> None:
+        # 1) Preamble brace hijack without fence
+        text_preamble = (
+            '如你所说，我不会输出 {"outcome": "no_memory"}，以下是完整结果：'
+            '{"outcome": "memory", "summary": "今天讨论了手冲咖啡", "key_facts": ["喜欢浅烘"]}'
+        )
+        parsed = parse_json_object_text(text_preamble)
+        self.assertIsNotNone(parsed)
+        self.assertEqual("memory", parsed["outcome"])
+        self.assertEqual("今天讨论了手冲咖啡", parsed["summary"])
+
+        # 2) Same-key preamble vs final decision
+        text_same_keys = '不能返回 {"allow": false}，实际判断为 {"allow": true}'
+        parsed2 = parse_json_object_text(text_same_keys, expected_keys=["allow"])
+        self.assertEqual({"allow": True}, parsed2)
+
+        # 3) Embedded triple-backtick code fence inside JSON string value
+        text_embedded = (
+            "```json\n"
+            '{"summary": "示例代码：\\n```python\\nprint(1)\\n```\\n运行成功", "outcome": "memory"}\n'
+            "```"
+        )
+        parsed3 = parse_json_object_text(text_embedded)
+        self.assertIsNotNone(parsed3)
+        self.assertEqual("memory", parsed3["outcome"])
+        self.assertIn("```python", parsed3["summary"])
+
+    async def test_p1_14_chat_import_preserves_truncation_and_safe_importance_parsing(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = MemoryStore(Path(temp.name) / "memory_companion.db")
+        store.initialize()
+        self.addCleanup(store.close)
+        service = MemoryCompanionService.__new__(MemoryCompanionService)
+        service.data_dir = Path(temp.name)
+        service.store = store
+        service.config = ConfigView({"memory_summary": {"structured_output_mode": "off"}})
+        service._record_token_usage = MethodType(lambda _s, **_kw: None, service)
+
+        importer = HistoricalChatImporter(service)
+
+        # 1) Primary provider truncates, fallback fails with 429 -> must still raise StructuredTruncationError!
+        class _TruncPrimary:
+            async def text_chat(self, **kwargs):
+                return SimpleNamespace(completion_text='{"segments": [', finish_reason="length")
+
+        class _FailFallback:
+            async def text_chat(self, **kwargs):
+                raise RuntimeError("429 rate limited")
+
+        async def _fake_attempts(_self, _batch):
+            return [
+                {"provider": _TruncPrimary(), "provider_id": "p1"},
+                {"provider": _FailFallback(), "provider_id": "p2"},
+            ]
+
+        importer._provider_attempts = MethodType(_fake_attempts, importer)
+        batch = {
+            "id": "b-trunc",
+            "session_id": "qq:FriendMessage:u1",
+            "user_id": "u1",
+            "user_name": "林溪",
+            "bot_id": "bot1",
+            "bot_name": "伙伴",
+            "platform": "qq",
+        }
+        with self.assertRaises(StructuredTruncationError):
+            await importer._call_json_provider(batch, prompt="test", task="historical_chat_summary")
+
+        # 2) Non-numeric importance="high" and int/str source_message_ids must NOT crash _insert_reconciled_memories
+        inserted: list[MemoryRecord] = []
+
+        async def _capture_insert(rec: MemoryRecord):
+            inserted.append(rec)
+
+        store.insert_memory = _capture_insert  # type: ignore[method-assign]
+        await importer._insert_reconciled_memories(
+            batch,
+            {
+                "daily_digests": [
+                    {
+                        "date": "2026-03-15",
+                        "summary": "聊了周末旅行计划。",
+                        "importance": "high",
+                        "source_message_ids": [101, "m2"],
+                    }
+                ],
+                "stable_facts": [
+                    {
+                        "content": "喜欢喝乌龙茶。",
+                        "confidence": "very_high",
+                        "source_message_ids": "m9",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(2, len(inserted))
+        self.assertAlmostEqual(0.58, inserted[0].importance, places=2)
+        self.assertEqual("101；m2", inserted[0].evidence)
+        self.assertTrue(inserted[0].occurred_at.endswith("+00:00"))
+        self.assertAlmostEqual(0.68, inserted[1].confidence, places=2)
+        self.assertEqual("m9", inserted[1].evidence)
 
 
 if __name__ == "__main__":

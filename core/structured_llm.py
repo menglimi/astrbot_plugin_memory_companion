@@ -68,7 +68,7 @@ DEFAULT_CAPABILITY_CACHE_TTL_SECONDS = 1800.0  # 30 minutes
 _ANTHROPIC_EMIT_TOOL_NAME = "emit_json"
 
 _THINK_BLOCK_RE = re.compile(r"<(?:think|thinking)>[\s\S]*?</(?:think|thinking)>", re.IGNORECASE)
-_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"```(?:json)?[ \t]*\r?\n?", re.IGNORECASE)
 
 _TRUNCATION_REASONS = frozenset({
     "length",
@@ -85,32 +85,75 @@ _REFUSAL_REASONS = frozenset({
     "blocklist",
     "spii",
 })
-_CAPABILITY_UNSUPPORTED_HINTS = (
+_PROTOCOL_CAPABILITY_KEYWORDS = (
     "response_format",
     "json_schema",
     "json_object",
+    "json_mode",
+    "json mode",
     "response_schema",
     "response_mime_type",
     "structured output",
     "structured_output",
+    "structured outputs",
+    "structured_outputs",
     "additionalproperties",
     "additional_properties",
     "text.format",
     "tool_choice",
-    "unexpected keyword argument",
-    "unknown parameter",
-    "unrecognized request argument",
-    "extra_forbidden",
-    "is not supported",
-    "not supported",
-    "unsupported",
-    "invalid_request_error",
+    "input_schema",
     "invalid schema",
     "schema must",
     "must contain the word 'json'",
     'must contain the word "json"',
+)
+_CAPABILITY_REJECTION_HINTS = (
+    "not supported",
+    "unsupported",
     "does not support",
-    "cannot be used with",
+    "doesn't support",
+    "not enabled",
+    "not allowed",
+    "not permitted",
+    "cannot be used",
+    "can not be used",
+    "incompatible",
+    "invalid",
+    "unknown parameter",
+    "unrecognized",
+    "extra_forbidden",
+    "unexpected keyword argument",
+    "schema must",
+    "must be",
+    "must contain the word 'json'",
+    'must contain the word "json"',
+    "additionalproperties",
+    "additional_properties",
+    "rejected",
+    "disallowed",
+    "forbid",
+    "bad request",
+)
+_NON_CAPABILITY_ERROR_HINTS = (
+    "context_length",
+    "maximum context",
+    "context window",
+    "prompt is too long",
+    "too long",
+    "too many tokens",
+    "input length exceeds",
+    "token limit",
+    "content_policy",
+    "content policy",
+    "content_filter",
+    "content filter",
+    "moderation",
+    "invalid api key",
+    "invalid_api_key",
+    "insufficient_quota",
+    "rate limit",
+    "rate_limit",
+    "billing",
 )
 _TRANSIENT_OR_AUTH_STATUS_CODES = frozenset({401, 403, 408, 429, 500, 502, 503, 504})
 _THINKING_UNSUPPORTED_HINTS = (
@@ -119,6 +162,8 @@ _THINKING_UNSUPPORTED_HINTS = (
     "thinking_config",
     "thinking_budget",
     "thinking",
+    "budget 0",
+    "budget_tokens",
 )
 
 
@@ -179,10 +224,19 @@ class StructuredJsonResult:
     finish_reason: str = ""
 
 
-def parse_json_object_text(text: str, *, max_chars: int = 0) -> dict[str, Any] | None:
-    """Decode a JSON object reliably using fenced preference + ``JSONDecoder.raw_decode``.
+def parse_json_object_text(
+    text: str,
+    *,
+    max_chars: int = 0,
+    expected_keys: Any = None,
+) -> dict[str, Any] | None:
+    """Decode a JSON object reliably using fence-aware ``JSONDecoder.raw_decode``.
 
-    Replaces brittle ``find("{") .. rfind("}")`` slicing across all callers.
+    Resistant to:
+      - Preamble brace hijacking (e.g. prose quoting ``{"outcome": "no_memory"}``
+        before the real JSON payload).
+      - Embedded triple-backtick code fences inside JSON string values.
+      - Leaked ``<think>...</think>`` reasoning blocks.
     """
     raw = str(text or "")
     if max_chars > 0:
@@ -197,38 +251,68 @@ def parse_json_object_text(text: str, *, max_chars: int = 0) -> dict[str, Any] |
     if not cleaned:
         cleaned = raw
 
+    expected_key_set: frozenset[str] = (
+        frozenset(str(k) for k in expected_keys if str(k))
+        if expected_keys is not None
+        else frozenset()
+    )
     decoder = json.JSONDecoder()
+    # Map (start_idx, end_idx) -> (obj, from_fence)
+    found: dict[tuple[int, int], tuple[dict[str, Any], bool]] = {}
 
-    def _decode_first_dict(snippet: str) -> dict[str, Any] | None:
-        if not snippet:
-            return None
-        stripped = snippet.strip()
-        if stripped.startswith("{"):
-            try:
-                parsed, _ = decoder.raw_decode(stripped)
-                if isinstance(parsed, dict):
-                    return parsed
-            except Exception:
-                pass
-        for idx, ch in enumerate(snippet):
-            if ch != "{":
-                continue
-            try:
-                parsed, _ = decoder.raw_decode(snippet[idx:])
-                if isinstance(parsed, dict):
-                    return parsed
-            except Exception:
-                continue
+    # 1) Direct raw_decode right after opening markdown code fences.
+    # Avoids non-greedy regex truncation when JSON string values contain ```.
+    text_len = len(cleaned)
+    for match in _FENCE_OPEN_RE.finditer(cleaned):
+        pos = match.end()
+        while pos < text_len and cleaned[pos].isspace():
+            pos += 1
+        if pos >= text_len or cleaned[pos] != "{":
+            continue
+        try:
+            parsed, end = decoder.raw_decode(cleaned, pos)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            found[(pos, end)] = (parsed, True)
+
+    # 2) Scan all top-level JSON objects across the entire cleaned text,
+    # jumping past each decoded outer object so nested dicts do not compete.
+    idx = 0
+    while idx < text_len:
+        if cleaned[idx] != "{":
+            idx += 1
+            continue
+        try:
+            parsed, end = decoder.raw_decode(cleaned, idx)
+        except Exception:
+            idx += 1
+            continue
+        if isinstance(parsed, dict):
+            if (idx, end) not in found:
+                found[(idx, end)] = (parsed, False)
+            idx = end
+        else:
+            idx += 1
+
+    if not found:
         return None
+    if len(found) == 1:
+        return next(iter(found.values()))[0]
 
-    # 1) Prefer fenced code blocks (supports nested braces cleanly via raw_decode).
-    for match in _FENCE_BLOCK_RE.finditer(cleaned):
-        candidate = _decode_first_dict(match.group(1))
-        if candidate is not None:
-            return candidate
+    def _score(item: tuple[tuple[int, int], tuple[dict[str, Any], bool]]) -> tuple[int, int, int, int, int]:
+        (start_idx, end_idx), (obj, from_fence) = item
+        key_hits = sum(1 for k in expected_key_set if k in obj) if expected_key_set else 0
+        return (
+            key_hits,
+            1 if from_fence else 0,
+            len(obj),
+            start_idx,
+            end_idx - start_idx,
+        )
 
-    # 2) Fall back to scanning the full completion text.
-    return _decode_first_dict(cleaned)
+    best_item = max(found.items(), key=_score)
+    return best_item[1][0]
 
 
 def parse_boolean_json_text(text: str, key: str) -> bool | None:
@@ -583,25 +667,37 @@ def _extract_status_code(exc: BaseException) -> int | None:
 def is_capability_unsupported_error(exc: BaseException) -> bool:
     """Return True only when an error indicates the provider rejected the structured tier.
 
-    Never returns True on rate-limit, auth, timeout, or 5xx transport failures
-    so transient outages cannot poison the negative-capability cache.
+    Requires an explicit structured-output protocol keyword (or an
+    ``unexpected keyword argument`` ``TypeError``) and excludes prompt-length,
+    moderation, auth, rate-limit, timeout, and 5xx failures so transient or
+    payload-specific errors cannot poison the 30-minute negative cache or cause
+    3x retry amplification.
     """
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
         return False
-    if isinstance(exc, TypeError):
-        return True
     status_code = _extract_status_code(exc)
     if status_code in _TRANSIENT_OR_AUTH_STATUS_CODES:
         return False
     msg = str(exc or "").lower()
-    if status_code in {400, 404, 422}:
-        # Only treat 400/404/422 as structured-capability rejection when the
-        # error indicates a schema/format/parameter incompatibility (not a
-        # generic transient request error or context-length/quota failure).
-        if any(tok in msg for tok in ("context_length", "maximum context", "insufficient_quota", "rate limit", "billing")):
-            return False
-        return any(hint in msg for hint in _CAPABILITY_UNSUPPORTED_HINTS)
-    return any(hint in msg for hint in _CAPABILITY_UNSUPPORTED_HINTS)
+    if isinstance(exc, TypeError):
+        return "unexpected keyword argument" in msg or (
+            "keyword" in msg
+            and any(
+                kw in msg
+                for kw in (
+                    "response_format",
+                    "response_schema",
+                    "response_mime_type",
+                    "tool_choice",
+                    "json_schema",
+                )
+            )
+        )
+    if any(tok in msg for tok in _NON_CAPABILITY_ERROR_HINTS):
+        return False
+    if not any(kw in msg for kw in _PROTOCOL_CAPABILITY_KEYWORDS):
+        return False
+    return any(hint in msg for hint in _CAPABILITY_REJECTION_HINTS)
 
 
 def _is_thinking_param_error(exc: BaseException) -> bool:
@@ -824,6 +920,46 @@ def _has_native_query(provider: Any, dialect: str) -> bool:
     return callable(getattr(provider, "_query", None))
 
 
+def _provider_has_multi_api_keys(provider: Any) -> bool:
+    """Return True when the provider holds multiple API keys for ``text_chat()`` failover."""
+    keys = getattr(provider, "api_keys", None)
+    if isinstance(keys, (list, tuple)) and len(keys) > 1:
+        return True
+    getter = getattr(provider, "get_keys", None)
+    if callable(getter):
+        try:
+            resolved = getter()
+            if isinstance(resolved, (list, tuple)) and len(resolved) > 1:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _resolve_anthropic_max_tokens(provider: Any, explicit_max_tokens: int | None) -> int | None:
+    """Respect explicit caller budget or provider ``model_config.max_tokens``; never hardcode 4096."""
+    if explicit_max_tokens is not None:
+        return int(explicit_max_tokens)
+    sources: list[Any] = [getattr(provider, "model_config", None)]
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        sources.append(cfg.get("model_config"))
+        sources.append(cfg)
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        raw = src.get("max_tokens")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            return val
+    return None
+
+
 async def _call_text_chat_filtered(
     provider: Any,
     *,
@@ -833,6 +969,8 @@ async def _call_text_chat_filtered(
     response_format: dict[str, Any] | None = None,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: dict[str, Any] | str | None = None,
 ) -> Any:
     names, has_var_kw = _text_chat_param_info(provider)
     kwargs: dict[str, Any] = {
@@ -847,6 +985,10 @@ async def _call_text_chat_filtered(
         kwargs["max_tokens"] = int(max_tokens)
     if temperature is not None and ("temperature" in names or has_var_kw):
         kwargs["temperature"] = float(temperature)
+    if tools is not None and ("tools" in names or has_var_kw):
+        kwargs["tools"] = tools
+    if tool_choice is not None and ("tool_choice" in names or has_var_kw):
+        kwargs["tool_choice"] = tool_choice
     return await provider.text_chat(**kwargs)
 
 
@@ -864,23 +1006,192 @@ async def _dispatch_native_query(
     temperature: float | None,
     disable_thinking: bool,
     strict: bool,
-) -> tuple[Any, bool]:
-    """Dispatch via a shallow copy of AstrBot's native ``_query`` on unpatched hosts.
+) -> tuple[Any, bool, dict[str, Any]]:
+    """Dispatch via a shallow copy of AstrBot's native provider on unpatched hosts.
 
-    Returns ``(response, used_native)``. If pre-network payload preparation fails
-    (e.g. a non-standard subclass), returns ``(None, False)`` so caller can fall
-    back cleanly to ``provider.text_chat``.
+    When the provider holds multiple API keys (``len(api_keys) > 1``), wraps
+    ``native._query`` on the shallow copy and dispatches through
+    ``native.text_chat(...)`` so AstrBot's native multi-key rotation and
+    failover loop stays intact.
+
+    Returns ``(response, used_native, dispatch_meta)``.
     """
+    dispatch_meta: dict[str, Any] = {
+        "effective_tier": tier,
+        "downgraded_reason": "",
+    }
     try:
         native = copy.copy(provider)
     except Exception:
-        return None, False
+        return None, False, dispatch_meta
 
     model = _provider_model_name(native)
-    payloads: dict[str, Any] = {}
     native_tools: Any = None
+    thinking_override_active = bool(disable_thinking)
     applied_thinking_override = False
+    gemini_schema = (
+        normalize_schema_for_gemini(schema)
+        if dialect == "gemini" and tier == TIER_L1_JSON_SCHEMA
+        else None
+    )
+    use_gemini_json_mime = (
+        dialect == "gemini" and tier in {TIER_L1_JSON_SCHEMA, TIER_L2_GEMINI_JSON}
+    )
+    orig_prepare_cfg = getattr(native, "_prepare_query_config", None) if dialect == "gemini" else None
 
+    def _apply_payload_overrides(base_payloads: dict[str, Any]) -> dict[str, Any]:
+        nonlocal applied_thinking_override
+        req = dict(base_payloads)
+        if dialect == "openai":
+            if tier == TIER_L1_JSON_SCHEMA:
+                req["response_format"] = to_openai_response_format(
+                    schema_name, schema, strict=strict
+                )
+            elif tier == TIER_L2_JSON_OBJECT:
+                req["response_format"] = {"type": "json_object"}
+            if max_tokens is not None:
+                req["max_tokens"] = int(max_tokens)
+            if temperature is not None:
+                req["temperature"] = float(temperature)
+            if thinking_override_active:
+                req["reasoning_effort"] = "none"
+                applied_thinking_override = True
+            else:
+                req.pop("reasoning_effort", None)
+
+        elif dialect == "openai_responses":
+            if tier == TIER_L1_JSON_SCHEMA:
+                req["text"] = to_openai_responses_text_format(
+                    schema_name, schema, mode="json_schema", strict=strict
+                )
+            elif tier == TIER_L2_JSON_OBJECT:
+                req["text"] = to_openai_responses_text_format(
+                    schema_name, schema, mode="json_object", strict=strict
+                )
+            if max_tokens is not None:
+                req["max_output_tokens"] = int(max_tokens)
+            if temperature is not None:
+                req["temperature"] = float(temperature)
+            if thinking_override_active:
+                req["reasoning"] = {"effort": "none"}
+                applied_thinking_override = True
+            else:
+                req.pop("reasoning", None)
+
+        elif dialect == "gemini":
+            if max_tokens is not None:
+                req["max_output_tokens"] = int(max_tokens)
+            if temperature is not None:
+                req["temperature"] = float(temperature)
+            if not callable(orig_prepare_cfg):
+                if use_gemini_json_mime:
+                    req["response_mime_type"] = "application/json"
+                if gemini_schema is not None:
+                    req["response_schema"] = gemini_schema
+                if thinking_override_active:
+                    req["thinking_budget"] = 0
+                    applied_thinking_override = True
+                else:
+                    req.pop("thinking_budget", None)
+
+        elif dialect == "anthropic":
+            resolved_max = _resolve_anthropic_max_tokens(native, max_tokens)
+            if resolved_max is not None:
+                req["max_tokens"] = resolved_max
+            if temperature is not None:
+                req["temperature"] = float(temperature)
+            if tier in {TIER_L1_JSON_SCHEMA, TIER_L2_ANTHROPIC_TOOL}:
+                tool_def = to_anthropic_tool_definition(_ANTHROPIC_EMIT_TOOL_NAME, schema)
+                req["tools"] = [tool_def]
+                req["tool_choice"] = {"type": "tool", "name": _ANTHROPIC_EMIT_TOOL_NAME}
+                if hasattr(native, "thinking_config"):
+                    native.thinking_config = {}
+            elif thinking_override_active and hasattr(native, "thinking_config"):
+                native.thinking_config = {}
+        return req
+
+    try:
+        if dialect == "gemini" and callable(orig_prepare_cfg):
+            async def _wrapped_prepare_query_config(
+                *args: Any, _orig=orig_prepare_cfg, **kwargs: Any
+            ) -> Any:
+                nonlocal applied_thinking_override
+                cfg = _orig(*args, **kwargs)
+                if inspect.isawaitable(cfg):
+                    cfg = await cfg
+                if cfg is not None:
+                    has_tools = bool(getattr(cfg, "tools", None))
+                    if has_tools:
+                        if use_gemini_json_mime:
+                            dispatch_meta["effective_tier"] = TIER_L3_PROMPT_ONLY
+                            dispatch_meta["downgraded_reason"] = "gemini_tools_present"
+                    else:
+                        if use_gemini_json_mime and hasattr(cfg, "response_mime_type"):
+                            cfg.response_mime_type = "application/json"
+                        if gemini_schema is not None and hasattr(cfg, "response_schema"):
+                            cfg.response_schema = gemini_schema
+                    if thinking_override_active and hasattr(cfg, "thinking_config"):
+                        applied_here = False
+                        try:
+                            from google.genai import types as genai_types  # type: ignore[import-not-found]
+
+                            cfg.thinking_config = genai_types.ThinkingConfig(thinking_budget=0)
+                            applied_here = True
+                        except Exception:
+                            tc = getattr(cfg, "thinking_config", None)
+                            if tc is not None and hasattr(tc, "thinking_budget"):
+                                tc.thinking_budget = 0
+                                applied_here = True
+                        if applied_here:
+                            applied_thinking_override = True
+                return cfg
+
+            native._prepare_query_config = _wrapped_prepare_query_config
+        elif dialect not in {"openai", "openai_responses", "gemini", "anthropic"}:
+            return None, False, dispatch_meta
+    except Exception:
+        return None, False, dispatch_meta
+
+    # Preserve AstrBot text_chat() multi-API-key rotation / failover whenever
+    # multiple keys are configured on the provider.
+    if _provider_has_multi_api_keys(native) and callable(getattr(native, "text_chat", None)):
+        orig_query = native._query
+        wrapped_query_called = False
+
+        async def _wrapped_query(
+            req_payloads: dict[str, Any],
+            req_tools: Any = None,
+            *q_args: Any,
+            **q_kwargs: Any,
+        ) -> Any:
+            nonlocal wrapped_query_called, thinking_override_active, applied_thinking_override
+            wrapped_query_called = True
+            injected = _apply_payload_overrides(req_payloads if isinstance(req_payloads, dict) else {})
+            try:
+                return await orig_query(injected, req_tools, *q_args, **q_kwargs)
+            except Exception as exc:
+                if applied_thinking_override and _is_thinking_param_error(exc):
+                    thinking_override_active = False
+                    applied_thinking_override = False
+                    retry_injected = _apply_payload_overrides(
+                        req_payloads if isinstance(req_payloads, dict) else {}
+                    )
+                    return await orig_query(retry_injected, req_tools, *q_args, **q_kwargs)
+                raise
+
+        native._query = _wrapped_query
+        resp = await _call_text_chat_filtered(
+            native,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            request_max_retries=request_max_retries,
+        )
+        if not wrapped_query_called and tier != TIER_L3_PROMPT_ONLY:
+            dispatch_meta["effective_tier"] = TIER_L3_PROMPT_ONLY
+            dispatch_meta["downgraded_reason"] = "text_chat_bypassed_native_query"
+        return resp, True, dispatch_meta
+
+    payloads: dict[str, Any] = {}
     try:
         if dialect == "openai":
             prep = getattr(native, "_prepare_chat_payload", None)
@@ -894,19 +1205,6 @@ async def _dispatch_native_query(
                     msgs.append({"role": "system", "content": system_prompt})
                 msgs.append({"role": "user", "content": prompt})
                 payloads = {"model": model, "messages": msgs}
-            if tier == TIER_L1_JSON_SCHEMA:
-                payloads["response_format"] = to_openai_response_format(
-                    schema_name, schema, strict=strict
-                )
-            elif tier == TIER_L2_JSON_OBJECT:
-                payloads["response_format"] = {"type": "json_object"}
-            if max_tokens is not None:
-                payloads["max_tokens"] = int(max_tokens)
-            if temperature is not None:
-                payloads["temperature"] = float(temperature)
-            if disable_thinking:
-                payloads["reasoning_effort"] = "none"
-                applied_thinking_override = True
 
         elif dialect == "openai_responses":
             prep = getattr(native, "_prepare_chat_payload", None)
@@ -922,21 +1220,6 @@ async def _dispatch_native_query(
                 }
                 if system_prompt:
                     payloads["instructions"] = system_prompt
-            if tier == TIER_L1_JSON_SCHEMA:
-                payloads["text"] = to_openai_responses_text_format(
-                    schema_name, schema, mode="json_schema", strict=strict
-                )
-            elif tier == TIER_L2_JSON_OBJECT:
-                payloads["text"] = to_openai_responses_text_format(
-                    schema_name, schema, mode="json_object", strict=strict
-                )
-            if max_tokens is not None:
-                payloads["max_output_tokens"] = int(max_tokens)
-            if temperature is not None:
-                payloads["temperature"] = float(temperature)
-            if disable_thinking:
-                payloads["reasoning"] = {"effort": "none"}
-                applied_thinking_override = True
 
         elif dialect == "gemini":
             msgs = []
@@ -944,70 +1227,17 @@ async def _dispatch_native_query(
                 msgs.append({"role": "system", "content": system_prompt})
             msgs.append({"role": "user", "content": prompt})
             payloads = {"model": model, "messages": msgs}
-            if max_tokens is not None:
-                payloads["max_output_tokens"] = int(max_tokens)
-            if temperature is not None:
-                payloads["temperature"] = float(temperature)
-
-            gemini_schema = normalize_schema_for_gemini(schema) if tier == TIER_L1_JSON_SCHEMA else None
-            use_json_mime = tier in {TIER_L1_JSON_SCHEMA, TIER_L2_GEMINI_JSON}
-            orig_prepare_cfg = getattr(native, "_prepare_query_config", None)
-            if callable(orig_prepare_cfg):
-                async def _wrapped_prepare_query_config(*args: Any, _orig=orig_prepare_cfg, **kwargs: Any) -> Any:
-                    cfg = _orig(*args, **kwargs)
-                    if inspect.isawaitable(cfg):
-                        cfg = await cfg
-                    if cfg is not None and not getattr(cfg, "tools", None):
-                        if use_json_mime and hasattr(cfg, "response_mime_type"):
-                            cfg.response_mime_type = "application/json"
-                        if gemini_schema is not None and hasattr(cfg, "response_schema"):
-                            cfg.response_schema = gemini_schema
-                        if disable_thinking and hasattr(cfg, "thinking_config"):
-                            try:
-                                from google.genai import types as genai_types  # type: ignore[import-not-found]
-
-                                cfg.thinking_config = genai_types.ThinkingConfig(thinking_budget=0)
-                            except Exception:
-                                tc = getattr(cfg, "thinking_config", None)
-                                if tc is not None and hasattr(tc, "thinking_budget"):
-                                    tc.thinking_budget = 0
-                    return cfg
-
-                native._prepare_query_config = _wrapped_prepare_query_config
-            else:
-                # Lightweight test/custom Gemini stub reading payloads directly.
-                if use_json_mime:
-                    payloads["response_mime_type"] = "application/json"
-                if gemini_schema is not None:
-                    payloads["response_schema"] = gemini_schema
-                if disable_thinking:
-                    payloads["thinking_budget"] = 0
-                    applied_thinking_override = True
 
         elif dialect == "anthropic":
             payloads = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": int(max_tokens) if max_tokens is not None else 4096,
             }
             if system_prompt:
                 payloads["system"] = system_prompt
-            if temperature is not None:
-                payloads["temperature"] = float(temperature)
-            if tier in {TIER_L1_JSON_SCHEMA, TIER_L2_ANTHROPIC_TOOL}:
-                tool_def = to_anthropic_tool_definition(_ANTHROPIC_EMIT_TOOL_NAME, schema)
-                payloads["tools"] = [tool_def]
-                payloads["tool_choice"] = {"type": "tool", "name": _ANTHROPIC_EMIT_TOOL_NAME}
-                # Anthropic disallows thinking alongside forced tool_choice;
-                # clear on the shallow copy only.
-                if hasattr(native, "thinking_config"):
-                    native.thinking_config = {}
-            elif disable_thinking and hasattr(native, "thinking_config"):
-                native.thinking_config = {}
-        else:
-            return None, False
+        payloads = _apply_payload_overrides(payloads)
     except Exception:
-        return None, False
+        return None, False, dispatch_meta
 
     async def _invoke_query(req_payloads: dict[str, Any]) -> Any:
         q = native._query
@@ -1031,15 +1261,17 @@ async def _dispatch_native_query(
 
     try:
         resp = await _invoke_query(payloads)
-        return resp, True
+        return resp, True, dispatch_meta
     except Exception as exc:
         if applied_thinking_override and _is_thinking_param_error(exc):
+            thinking_override_active = False
+            applied_thinking_override = False
             retry_payloads = dict(payloads)
             retry_payloads.pop("reasoning_effort", None)
             retry_payloads.pop("reasoning", None)
             retry_payloads.pop("thinking_budget", None)
             resp = await _invoke_query(retry_payloads)
-            return resp, True
+            return resp, True, dispatch_meta
         raise
 
 
@@ -1102,8 +1334,14 @@ async def call_structured_json(
 
     # On unpatched Anthropic native providers, L1 OpenAI json_schema isn't a native
     # Anthropic field — go straight to L2 Anthropic typed tool so we never waste a 400.
-    if dialect == "anthropic" and not patched_text_chat and has_native:
-        ladder = [t for t in ladder if t != TIER_L1_JSON_SCHEMA]
+    supports_text_chat_tools = ("tools" in tc_names and "tool_choice" in tc_names) or tc_var_kw
+    if dialect == "anthropic":
+        if not patched_text_chat and has_native:
+            ladder = [t for t in ladder if t != TIER_L1_JSON_SCHEMA]
+        elif patched_text_chat and not has_native and not supports_text_chat_tools:
+            # Cannot send Anthropic forced tool payload without _query or tools/tool_choice;
+            # never replay an identical OpenAI json_schema response_format as L2.
+            ladder = [t for t in ladder if t != TIER_L2_ANTHROPIC_TOOL]
     # On non-native compat providers whose text_chat does NOT explicitly declare
     # response_format (e.g. generic custom adapters or test doubles accepting **kwargs
     # that ignore response_format), go straight to L3 prompt-only + raw_decode so we
@@ -1122,6 +1360,10 @@ async def call_structured_json(
 
     initial_tier = ladder[0] if ladder else TIER_L3_PROMPT_ONLY
     started = time.monotonic()
+    total_timeout = float(timeout_seconds or 0.0)
+    deadline = (started + total_timeout) if total_timeout > 0 else None
+    schema_props = schema.get("properties") if isinstance(schema, Mapping) else None
+    expected_keys = list(schema_props.keys()) if isinstance(schema_props, Mapping) else None
     attempts = 0
     last_exc: Exception | None = None
 
@@ -1149,10 +1391,16 @@ async def call_structured_json(
         if tier == TIER_L2_JSON_OBJECT:
             eff_system_prompt, eff_prompt = ensure_json_prompt_anchor(system_prompt, prompt)
 
+        dispatch_meta: dict[str, Any] = {
+            "effective_tier": tier,
+            "downgraded_reason": "",
+        }
+
         async def _dispatch_once() -> Any:
+            nonlocal dispatch_meta
             if tier == TIER_L3_PROMPT_ONLY:
                 if disable_thinking and has_native and not patched_text_chat:
-                    native_resp, used_native = await _dispatch_native_query(
+                    native_resp, used_native, meta = await _dispatch_native_query(
                         provider,
                         dialect=dialect,
                         tier=tier,
@@ -1167,6 +1415,7 @@ async def call_structured_json(
                         strict=strict,
                     )
                     if used_native:
+                        dispatch_meta = meta
                         return native_resp
                 return await _call_text_chat_filtered(
                     provider,
@@ -1179,11 +1428,44 @@ async def call_structured_json(
                 )
 
             # L1 or L2
-            # 1) Patched AstrBot host: text_chat declares response_format explicitly.
+            # Special case: Anthropic L2 MUST send native Anthropic forced tool
+            # payload (tools + tool_choice), NEVER duplicate OpenAI json_schema.
+            if tier == TIER_L2_ANTHROPIC_TOOL:
+                if has_native:
+                    native_resp, used_native, meta = await _dispatch_native_query(
+                        provider,
+                        dialect=dialect,
+                        tier=tier,
+                        schema_name=schema_name,
+                        schema=schema,
+                        system_prompt=eff_system_prompt,
+                        prompt=eff_prompt,
+                        request_max_retries=request_max_retries,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        disable_thinking=disable_thinking,
+                        strict=strict,
+                    )
+                    if used_native:
+                        dispatch_meta = meta
+                        return native_resp
+                tool_def = to_anthropic_tool_definition(_ANTHROPIC_EMIT_TOOL_NAME, schema)
+                return await _call_text_chat_filtered(
+                    provider,
+                    prompt=eff_prompt,
+                    system_prompt=eff_system_prompt,
+                    request_max_retries=request_max_retries,
+                    response_format=None,
+                    max_tokens=_resolve_anthropic_max_tokens(provider, max_tokens),
+                    temperature=temperature,
+                    tools=[tool_def],
+                    tool_choice={"type": "tool", "name": _ANTHROPIC_EMIT_TOOL_NAME},
+                )
+
+            # 1) Patched AstrBot host: text_chat declares response_format explicitly
+            # (preserves AstrBot multi-API-key rotation & failover natively).
             if patched_text_chat and not (disable_thinking and has_native):
                 if tier == TIER_L1_JSON_SCHEMA:
-                    rf = to_openai_response_format(schema_name, schema, strict=strict)
-                elif tier == TIER_L2_ANTHROPIC_TOOL:
                     rf = to_openai_response_format(schema_name, schema, strict=strict)
                 else:
                     rf = {"type": "json_object"}
@@ -1199,7 +1481,7 @@ async def call_structured_json(
 
             # 2) Unpatched AstrBot native provider (or disable_thinking requested on native provider).
             if has_native:
-                native_resp, used_native = await _dispatch_native_query(
+                native_resp, used_native, meta = await _dispatch_native_query(
                     provider,
                     dialect=dialect,
                     tier=tier,
@@ -1214,6 +1496,7 @@ async def call_structured_json(
                     strict=strict,
                 )
                 if used_native:
+                    dispatch_meta = meta
                     return native_resp
 
             # 3) Generic / compat provider supporting response_format or **kwargs.
@@ -1234,11 +1517,17 @@ async def call_structured_json(
 
         try:
             coro = _dispatch_once()
-            if timeout_seconds and timeout_seconds > 0:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    coro.close()
+                    msg = timeout_message or f"结构化模型调用在 {total_timeout:g} 秒内未返回"
+                    _record_usage(completion="", resp=None, success=False, error=msg)
+                    raise TimeoutError(msg)
                 try:
-                    resp = await asyncio.wait_for(coro, timeout=float(timeout_seconds))
+                    resp = await asyncio.wait_for(coro, timeout=remaining)
                 except TimeoutError as exc:
-                    msg = timeout_message or f"结构化模型调用在 {timeout_seconds:g} 秒内未返回"
+                    msg = timeout_message or f"结构化模型调用在 {total_timeout:g} 秒内未返回"
                     _record_usage(completion="", resp=None, success=False, error=msg)
                     raise TimeoutError(msg) from exc
             else:
@@ -1266,6 +1555,7 @@ async def call_structured_json(
             _record_usage(completion="", resp=None, success=False, error=str(exc))
             raise
 
+        effective_tier = str(dispatch_meta.get("effective_tier") or tier)
         # --- Truncation & Refusal Guard BEFORE JSON parsing ---
         finish_reason, refusal = inspect_response_stop_and_refusal(resp)
         raw_completion_text = str(getattr(resp, "completion_text", "") or "")
@@ -1281,7 +1571,7 @@ async def call_structured_json(
             raise StructuredRefusalError(
                 err_msg,
                 raw_text=bounded_text,
-                tier=tier,
+                tier=effective_tier,
                 finish_reason=finish_reason,
                 refusal=refusal,
                 provider_id=effective_provider_id,
@@ -1293,7 +1583,7 @@ async def call_structured_json(
             raise StructuredTruncationError(
                 err_msg,
                 raw_text=bounded_text,
-                tier=tier,
+                tier=effective_tier,
                 finish_reason=finish_reason,
                 provider_id=effective_provider_id,
             )
@@ -1303,22 +1593,31 @@ async def call_structured_json(
         if parsed is not None and not bounded_text:
             bounded_text = json.dumps(parsed, ensure_ascii=False)
         if parsed is None:
-            parsed = parse_json_object_text(bounded_text, max_chars=max_response_chars)
+            parsed = parse_json_object_text(
+                bounded_text,
+                max_chars=max_response_chars,
+                expected_keys=expected_keys,
+            )
 
         if parsed is None:
-            _record_usage(completion=bounded_text, resp=resp, success=True, error="")
+            _record_usage(
+                completion=bounded_text,
+                resp=resp,
+                success=False,
+                error="structured_parse_error",
+            )
             raise StructuredParseError(
                 "模型返回内容中未解析到有效 JSON 对象",
                 raw_text=bounded_text,
-                tier=tier,
+                tier=effective_tier,
                 finish_reason=finish_reason,
                 provider_id=effective_provider_id,
             )
 
-        downgraded = tier != initial_tier
+        downgraded = (effective_tier != initial_tier) or bool(dispatch_meta.get("downgraded_reason"))
         cache.mark_tier_success(
             cap_key,
-            tier,
+            effective_tier,
             dialect=dialect,
             downgraded=downgraded,
         )
@@ -1327,7 +1626,7 @@ async def call_structured_json(
             data=parsed,
             raw_text=bounded_text,
             response=resp,
-            tier=tier,
+            tier=effective_tier,
             dialect=dialect,
             downgraded=downgraded,
             attempts=attempts,

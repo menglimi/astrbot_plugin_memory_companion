@@ -104,19 +104,22 @@ def _str_array(*, enum: list[str] | None = None, description: str = "") -> dict[
     return _arr_field(_str_field(enum=enum), description=description)
 
 
-@lru_cache(maxsize=8)
-def get_summarizer_schema(
+@lru_cache(maxsize=16)
+def _build_summarizer_schema_cached(
     is_group: bool = False,
     has_injected_memories: bool = False,
+    include_weight_adjustment: bool = False,
 ) -> dict[str, Any]:
-    """Return cached OpenAI-strict JSON schema for memory summarization.
+    """Build cached OpenAI-strict JSON schema for memory summarization.
 
-    Four cached variants cover ``is_group × has_injected_memories`` so each
-    prompt contract matches its exact conditional fields without optional-key
-    ambiguity.
+    Cached variants cover ``is_group × has_injected_memories ×
+    include_weight_adjustment`` so standalone deployments do not force an
+    undocumented ``weight_adjustment`` field, while Rule-29 enabled prompts can
+    opt in strictly.
     """
     is_group = bool(is_group)
     has_injected_memories = bool(has_injected_memories)
+    include_weight_adjustment = bool(include_weight_adjustment)
 
     assertion_item = _strict_object(
         {
@@ -268,15 +271,31 @@ def get_summarizer_schema(
     properties["sensitivity"] = _str_field(enum=["internal", "private", "restricted"])
     properties["open_loops"] = _arr_field(open_loop_item)
     properties["resolved_open_loop_ids"] = _arr_field(resolved_open_loop_item)
-    properties["weight_adjustment"] = weight_adjustment_obj
+    if include_weight_adjustment:
+        properties["weight_adjustment"] = weight_adjustment_obj
     properties["importance"] = _num_field()
 
     return _strict_object(properties)
 
 
+def get_summarizer_schema(
+    is_group: bool = False,
+    has_injected_memories: bool = False,
+    *,
+    include_weight_adjustment: bool = False,
+) -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for memory summarization."""
+    return _clone_json_value(
+        _build_summarizer_schema_cached(
+            bool(is_group),
+            bool(has_injected_memories),
+            bool(include_weight_adjustment),
+        )
+    )
+
+
 @lru_cache(maxsize=1)
-def get_decay_summary_schema() -> dict[str, Any]:
-    """Return cached strict JSON schema for sleep decay consolidation."""
+def _build_decay_summary_schema_cached() -> dict[str, Any]:
     return _strict_object(
         {
             "summary": _str_field(),
@@ -287,9 +306,13 @@ def get_decay_summary_schema() -> dict[str, Any]:
     )
 
 
+def get_decay_summary_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for sleep decay consolidation."""
+    return _clone_json_value(_build_decay_summary_schema_cached())
+
+
 @lru_cache(maxsize=1)
-def get_audit_proposals_schema() -> dict[str, Any]:
-    """Return cached strict JSON schema for read-only memory audit proposals."""
+def _build_audit_proposals_schema_cached() -> dict[str, Any]:
     item = _strict_object(
         {
             "memory_id": _str_field(),
@@ -302,8 +325,13 @@ def get_audit_proposals_schema() -> dict[str, Any]:
     return _strict_object({"items": _arr_field(item)})
 
 
+def get_audit_proposals_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for read-only memory audit proposals."""
+    return _clone_json_value(_build_audit_proposals_schema_cached())
+
+
 @lru_cache(maxsize=1)
-def get_chat_import_summary_schema() -> dict[str, Any]:
+def _build_chat_import_summary_schema_cached() -> dict[str, Any]:
     """Return cached strict JSON schema for ``historical_chat_summary``."""
     important_event = _strict_object(
         {
@@ -374,9 +402,13 @@ def get_chat_import_summary_schema() -> dict[str, Any]:
     return _strict_object({"segments": _arr_field(segment)})
 
 
+def get_chat_import_summary_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for ``historical_chat_summary``."""
+    return _clone_json_value(_build_chat_import_summary_schema_cached())
+
+
 @lru_cache(maxsize=1)
-def get_chat_import_detail_enrichment_schema() -> dict[str, Any]:
-    """Return cached strict JSON schema for ``historical_chat_detail_enrichment``."""
+def _build_chat_import_detail_enrichment_schema_cached() -> dict[str, Any]:
     segment = _strict_object(
         {
             "segment_id": _str_field(),
@@ -387,8 +419,13 @@ def get_chat_import_detail_enrichment_schema() -> dict[str, Any]:
     return _strict_object({"segments": _arr_field(segment)})
 
 
+def get_chat_import_detail_enrichment_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for ``historical_chat_detail_enrichment``."""
+    return _clone_json_value(_build_chat_import_detail_enrichment_schema_cached())
+
+
 @lru_cache(maxsize=1)
-def get_chat_import_reconcile_schema() -> dict[str, Any]:
+def _build_chat_import_reconcile_schema_cached() -> dict[str, Any]:
     """Return cached strict JSON schema for ``historical_chat_reconcile``."""
     daily_digest = _strict_object(
         {
@@ -426,15 +463,23 @@ def get_chat_import_reconcile_schema() -> dict[str, Any]:
     )
 
 
+def get_chat_import_reconcile_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for ``historical_chat_reconcile``."""
+    return _clone_json_value(_build_chat_import_reconcile_schema_cached())
+
+
 @lru_cache(maxsize=1)
-def get_chat_import_phase_summary_schema() -> dict[str, Any]:
-    """Return cached strict JSON schema for ``historical_chat_phase_summary``."""
+def _build_chat_import_phase_summary_schema_cached() -> dict[str, Any]:
     return _strict_object({"phase_summary": _str_field()})
 
 
+def get_chat_import_phase_summary_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for ``historical_chat_phase_summary``."""
+    return _clone_json_value(_build_chat_import_phase_summary_schema_cached())
+
+
 @lru_cache(maxsize=1)
-def get_chat_import_daily_enrichment_schema() -> dict[str, Any]:
-    """Return cached strict JSON schema for ``historical_chat_daily_enrichment``."""
+def _build_chat_import_daily_enrichment_schema_cached() -> dict[str, Any]:
     digest = _strict_object(
         {
             "date": _str_field(),
@@ -444,11 +489,21 @@ def get_chat_import_daily_enrichment_schema() -> dict[str, Any]:
     return _strict_object({"daily_digests": _arr_field(digest)})
 
 
+def get_chat_import_daily_enrichment_schema() -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for ``historical_chat_daily_enrichment``."""
+    return _clone_json_value(_build_chat_import_daily_enrichment_schema_cached())
+
+
 @lru_cache(maxsize=16)
-def get_boolean_gate_schema(field_name: str) -> dict[str, Any]:
-    """Return cached strict JSON schema for tiny hot-path boolean gate tasks."""
+def _build_boolean_gate_schema_cached(field_name: str) -> dict[str, Any]:
     key = str(field_name or "allow").strip() or "allow"
     return _strict_object({key: _bool_field()})
+
+
+def get_boolean_gate_schema(field_name: str) -> dict[str, Any]:
+    """Return a deep-copied strict JSON schema for tiny hot-path boolean gate tasks."""
+    key = str(field_name or "allow").strip() or "allow"
+    return _clone_json_value(_build_boolean_gate_schema_cached(key))
 
 
 def get_recall_worthiness_schema() -> dict[str, Any]:

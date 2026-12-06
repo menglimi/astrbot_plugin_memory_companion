@@ -209,6 +209,7 @@ class MemorySummarizer:
         schema = get_summarizer_schema(
             is_group=is_group,
             has_injected_memories=has_injected_memories,
+            include_weight_adjustment=("weight_adjustment" in static_prefix),
         )
         schema_name = (
             f"memory_summary_{'group' if is_group else 'private'}"
@@ -747,7 +748,7 @@ class MemorySummarizer:
         rows = consumed_rows
         is_group = any(str(row.get("scope") or "") == "group" for row in rows)
         has_injected_memories = any(
-            clean_text(row.get("event_type"), 40) == "bot_response"
+            clean_text(row.get("event_type"), 40) in {"bot_response", "proactive_message"}
             and bool(self._extract_bot_feedback_target_ids(row, json_loads(row.get("metadata"), {})))
             for row in rows
         )

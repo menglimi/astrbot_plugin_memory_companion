@@ -9,7 +9,7 @@ import re
 import shutil
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date as date_cls, datetime, time as time_cls, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -2130,7 +2130,7 @@ class HistoricalChatImporter:
                 saw_truncation = exc
             except Exception as exc:
                 last_error = exc
-        if saw_truncation is not None and isinstance(last_error, StructuredTruncationError):
+        if saw_truncation is not None:
             raise saw_truncation
         raise RuntimeError(f"历史对话总结全部失败: {last_error}")
 
@@ -3624,6 +3624,49 @@ class HistoricalChatImporter:
             result["error"] = clean_text(exc, 180)
             return result
 
+    @staticmethod
+    def _coerce_unit_float(value: Any, default: float) -> float:
+        if value is None or isinstance(value, bool):
+            return default
+        if isinstance(value, str) and not value.strip():
+            return default
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(num):
+            return default
+        return max(0.0, min(1.0, num))
+
+    @staticmethod
+    def _coerce_id_list(value: Any, *, max_items: int = 32, max_chars: int = 120) -> list[str]:
+        if isinstance(value, str):
+            item = clean_text(value, max_chars)
+            return [item] if item else []
+        if not isinstance(value, (list, tuple)):
+            return []
+        items: list[str] = []
+        for raw_item in value[:max_items]:
+            cleaned = clean_text(str(raw_item), max_chars) if raw_item is not None else ""
+            if cleaned:
+                items.append(cleaned)
+        return items
+
+    @staticmethod
+    def _local_date_to_utc_iso(date_str: str) -> str:
+        try:
+            return (
+                datetime.combine(
+                    date_cls.fromisoformat(date_str),
+                    time_cls.min,
+                    tzinfo=local_tz(),
+                )
+                .astimezone(timezone.utc)
+                .isoformat(timespec="seconds")
+            )
+        except Exception:
+            return f"{date_str}T00:00:00+00:00"
+
     async def _insert_reconciled_memories(self, batch: dict[str, Any], output: dict[str, Any]) -> None:
         subject_person_id, identity_assurance = self._batch_subject_person_binding(batch)
         for raw in output.get("daily_digests") or []:
@@ -3633,6 +3676,9 @@ class HistoricalChatImporter:
             summary = clean_text(raw.get("summary"), 1800)
             if not date or not summary:
                 continue
+            source_ids = self._coerce_id_list(raw.get("source_message_ids"))
+            segment_ids = self._coerce_id_list(raw.get("segment_ids"))
+            importance = self._coerce_unit_float(raw.get("importance"), 0.58)
             record = MemoryRecord(
                 id="mem_" + stable_fingerprint(batch["id"], "daily_digest", date, summary)[:20],
                 memory_type="daily_digest",
@@ -3646,23 +3692,23 @@ class HistoricalChatImporter:
                 reality_level="imported_summary",
                 lifecycle="stable_memory",
                 content=summary,
-                evidence="；".join(raw.get("source_message_ids") or []),
+                evidence="；".join(source_ids),
                 confidence=0.72,
-                importance=max(0.0, min(1.0, float(raw.get("importance") or 0.58))),
+                importance=importance,
                 subject_person_id=subject_person_id,
                 identity_assurance=identity_assurance,
                 tags=["daily_digest", "historical_chat", date],
                 metadata={
                     "date": date,
                     "timezone": timezone_name(),
-                    "segment_ids": raw.get("segment_ids") or [],
-                    "source_message_ids": raw.get("source_message_ids") or [],
+                    "segment_ids": segment_ids,
+                    "source_message_ids": source_ids,
                     "import_batch_id": batch["id"],
                     "owner_bot_id": batch["bot_id"],
                     "summary_perspective": "neutral_third_person",
                     "detail_schema_version": self.DETAIL_SCHEMA_VERSION,
                 },
-                occurred_at=f"{date}T00:00:00+08:00",
+                occurred_at=self._local_date_to_utc_iso(date),
                 source_plugin="historical_chat_import",
                 import_batch_id=batch["id"],
             )
@@ -3673,10 +3719,9 @@ class HistoricalChatImporter:
             content = clean_text(raw.get("content"), 700)
             if not content:
                 continue
-            try:
-                confidence = max(0.0, min(1.0, float(raw.get("confidence") or 0.68)))
-            except Exception:
-                confidence = 0.68
+            confidence = self._coerce_unit_float(raw.get("confidence"), 0.68)
+            source_ids = self._coerce_id_list(raw.get("source_message_ids"))
+            segment_ids = self._coerce_id_list(raw.get("segment_ids"))
             record = MemoryRecord(
                 id="mem_" + stable_fingerprint(batch["id"], "stable_fact", content)[:20],
                 memory_type="stable_fact",
@@ -3691,7 +3736,7 @@ class HistoricalChatImporter:
                 sensitivity=self._normalize_sensitivity(raw.get("sensitivity"), "internal"),
                 lifecycle="stable_memory",
                 content=content,
-                evidence="；".join(raw.get("source_message_ids") or []),
+                evidence="；".join(source_ids),
                 confidence=confidence,
                 importance=0.7,
                 subject_person_id=subject_person_id,
@@ -3700,8 +3745,8 @@ class HistoricalChatImporter:
                 tags=["stable_fact", "historical_chat"],
                 metadata={
                     "valid_from": clean_text(raw.get("valid_from"), 80),
-                    "segment_ids": raw.get("segment_ids") or [],
-                    "source_message_ids": raw.get("source_message_ids") or [],
+                    "segment_ids": segment_ids,
+                    "source_message_ids": source_ids,
                     "import_batch_id": batch["id"],
                     "owner_bot_id": batch["bot_id"],
                 },

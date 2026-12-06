@@ -92,7 +92,21 @@ class ConfigView:
         "maintenance.memory_decay_max_items_per_summary": ("maintenance_decay.memory_decay_max_items_per_summary",),
         "maintenance.memory_decay_summary_input_chars": ("maintenance_decay.memory_decay_summary_input_chars",),
         "maintenance.memory_decay_summary_chars": ("maintenance_decay.memory_decay_summary_chars",),
-        "maintenance.memory_decay_timeout_seconds": ("maintenance_decay.memory_decay_timeout_seconds",),
+        "maintenance.memory_decay_timeout_seconds": (
+            "maintenance_decay.memory_decay_timeout_seconds",
+            "maintenance.memory_decay_llm_timeout_seconds",
+            "maintenance_decay.memory_decay_llm_timeout_seconds",
+        ),
+        "maintenance.memory_decay_llm_timeout_seconds": (
+            "maintenance_decay.memory_decay_timeout_seconds",
+            "maintenance.memory_decay_timeout_seconds",
+            "maintenance_decay.memory_decay_llm_timeout_seconds",
+        ),
+        "maintenance_decay.memory_decay_timeout_seconds": (
+            "maintenance.memory_decay_timeout_seconds",
+            "maintenance.memory_decay_llm_timeout_seconds",
+            "maintenance_decay.memory_decay_llm_timeout_seconds",
+        ),
         "memory_summary.structured_output_mode": ("structured_output_mode",),
         "memory_capture.write_gate_engine": ("write_gate_engine",),
         # 2.6.0 新增的渐进淡出四个键：service 仍按老前缀读，靠别名接到新 schema 域，

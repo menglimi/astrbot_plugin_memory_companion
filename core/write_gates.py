@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 import logging
 import math
 import time
@@ -456,10 +457,60 @@ def _extract_choice_value(
     return None
 
 
+def _extract_embedded_json_dict(text: str) -> dict[str, Any] | None:
+    """Recover an embedded JSON payload from AstrBot ``DecisionError`` text (float32 drift)."""
+    raw = str(text or "")
+    if "{" not in raw:
+        return None
+    decoder = json.JSONDecoder()
+    idx = 0
+    best: dict[str, Any] | None = None
+    while idx < len(raw):
+        if raw[idx] != "{":
+            idx += 1
+            continue
+        try:
+            parsed, end = decoder.raw_decode(raw, idx)
+        except Exception:
+            idx += 1
+            continue
+        if isinstance(parsed, dict):
+            best = parsed
+            idx = end
+        else:
+            idx += 1
+    return best
+
+
 class MemoryWriteGates:
     """Fast optional Laya / JEV / Gemini Decision micro-gates with 0ms fallback."""
 
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 60.0,
+    ) -> None:
+        self._cb_failure_threshold = max(1, int(failure_threshold))
+        self._cb_cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self._cb_consecutive_failures: int = 0
+        self._cb_open_until: float = 0.0
+
+    def _is_circuit_open(self) -> bool:
+        return self._cb_open_until > time.monotonic()
+
+    def _record_success(self) -> None:
+        self._cb_consecutive_failures = 0
+        self._cb_open_until = 0.0
+
+    def _record_failure(self) -> None:
+        self._cb_consecutive_failures += 1
+        if self._cb_consecutive_failures >= self._cb_failure_threshold:
+            self._cb_open_until = time.monotonic() + self._cb_cooldown_seconds
+
     async def has_fast_decision_provider(self, context: Any) -> bool:
+        if self._is_circuit_open():
+            return False
         return (await self._resolve_target(context)) is not None
 
     async def _resolve_target(self, context: Any) -> tuple[Any, str] | None:
@@ -563,6 +614,14 @@ class MemoryWriteGates:
                 source="rules_only",
                 reason="rules_only_mode",
             )
+        if self._is_circuit_open():
+            return WriteSalienceDecision(
+                allow=True,
+                score=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_circuit_open",
+            )
         resolved = await self._resolve_target(context)
         if resolved is None:
             return WriteSalienceDecision(
@@ -589,6 +648,7 @@ class MemoryWriteGates:
             "subject_id": clean_text(subject_id, 80),
             "content": text,
         }
+        score: float | None = None
         try:
             raw = await asyncio.wait_for(
                 target.ask({"write_salience": question}, state),
@@ -599,17 +659,29 @@ class MemoryWriteGates:
                 "write_salience",
                 num_levels=len(score_criteria),
             )
+            self._record_success()
         except Exception as exc:
-            logger.debug("[MemoryCompanion] 写入显著性快速决策回退本地逻辑: %s", exc)
-            return WriteSalienceDecision(
-                allow=True,
-                score=None,
-                engine=eff_engine,
-                source="fallback",
-                reason="decision_call_failed",
-                provider_id=provider_id,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-            )
+            recovered = _extract_embedded_json_dict(str(exc))
+            if recovered is not None:
+                score = _extract_score_value(
+                    recovered,
+                    "write_salience",
+                    num_levels=len(score_criteria),
+                )
+            if score is not None:
+                self._record_success()
+            else:
+                self._record_failure()
+                logger.debug("[MemoryCompanion] 写入显著性快速决策回退本地逻辑: %s", exc)
+                return WriteSalienceDecision(
+                    allow=True,
+                    score=None,
+                    engine=eff_engine,
+                    source="fallback",
+                    reason="decision_call_failed",
+                    provider_id=provider_id,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
         if score is None:
             return WriteSalienceDecision(
                 allow=True,
@@ -653,6 +725,14 @@ class MemoryWriteGates:
                 source="rules_only",
                 reason="rules_only_mode" if eff_engine == "rules_only" else "empty_text",
             )
+        if self._is_circuit_open():
+            return ReactionGateDecision(
+                reaction=local_reaction,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_circuit_open",
+            )
         resolved = await self._resolve_target(context)
         if resolved is None:
             return ReactionGateDecision(
@@ -683,23 +763,32 @@ class MemoryWriteGates:
             "local_hint": clean_text(local_reaction, 32),
             "recalled_memories": [clean_text(s, 180) for s in recalled_snippets[:3] if clean_text(s, 180)],
         }
+        picked: tuple[str, float] | None = None
         try:
             raw = await asyncio.wait_for(
                 target.ask({"memory_reaction": question}, state),
                 timeout=max(0.05, float(timeout_seconds)),
             )
             picked = _extract_choice_value(raw, "memory_reaction", MEMORY_REACTION_CHOICES)
+            self._record_success()
         except Exception as exc:
-            logger.debug("[MemoryCompanion] 记忆反应分类快速决策回退本地逻辑: %s", exc)
-            return ReactionGateDecision(
-                reaction=local_reaction,
-                confidence=None,
-                engine=eff_engine,
-                source="fallback",
-                reason="decision_call_failed",
-                provider_id=provider_id,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-            )
+            recovered = _extract_embedded_json_dict(str(exc))
+            if recovered is not None:
+                picked = _extract_choice_value(recovered, "memory_reaction", MEMORY_REACTION_CHOICES)
+            if picked is not None:
+                self._record_success()
+            else:
+                self._record_failure()
+                logger.debug("[MemoryCompanion] 记忆反应分类快速决策回退本地逻辑: %s", exc)
+                return ReactionGateDecision(
+                    reaction=local_reaction,
+                    confidence=None,
+                    engine=eff_engine,
+                    source="fallback",
+                    reason="decision_call_failed",
+                    provider_id=provider_id,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
         if picked is None:
             return ReactionGateDecision(
                 reaction=local_reaction,
@@ -758,6 +847,15 @@ class MemoryWriteGates:
                 source="rules_only",
                 reason="already_strictest" if cur_policy == "avoid_unless_asked" else "rules_only_mode",
             )
+        if self._is_circuit_open():
+            return ScarGateDecision(
+                policy=cur_policy,
+                tightened=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_circuit_open",
+            )
         resolved = await self._resolve_target(context)
         if resolved is None:
             return ScarGateDecision(
@@ -787,24 +885,33 @@ class MemoryWriteGates:
             "bot_energy": round(float(bot_energy or 0.0), 1),
             "current_policy": cur_policy or "soft_echo",
         }
+        picked: tuple[str, float] | None = None
         try:
             raw = await asyncio.wait_for(
                 target.ask({"scar_scene_policy": question}, state),
                 timeout=max(0.05, float(timeout_seconds)),
             )
             picked = _extract_choice_value(raw, "scar_scene_policy", SCAR_SCENE_POLICY_CHOICES)
+            self._record_success()
         except Exception as exc:
-            logger.debug("[MemoryCompanion] 伤痕场景门控快速决策回退本地逻辑: %s", exc)
-            return ScarGateDecision(
-                policy=cur_policy,
-                tightened=False,
-                confidence=None,
-                engine=eff_engine,
-                source="fallback",
-                reason="decision_call_failed",
-                provider_id=provider_id,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-            )
+            recovered = _extract_embedded_json_dict(str(exc))
+            if recovered is not None:
+                picked = _extract_choice_value(recovered, "scar_scene_policy", SCAR_SCENE_POLICY_CHOICES)
+            if picked is not None:
+                self._record_success()
+            else:
+                self._record_failure()
+                logger.debug("[MemoryCompanion] 伤痕场景门控快速决策回退本地逻辑: %s", exc)
+                return ScarGateDecision(
+                    policy=cur_policy,
+                    tightened=False,
+                    confidence=None,
+                    engine=eff_engine,
+                    source="fallback",
+                    reason="decision_call_failed",
+                    provider_id=provider_id,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
         if picked is None:
             return ScarGateDecision(
                 policy=cur_policy,
