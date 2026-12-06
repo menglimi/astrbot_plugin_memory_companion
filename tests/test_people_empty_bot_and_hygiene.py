@@ -540,6 +540,9 @@ class IdentityProfileAndClassifierHygieneTests(unittest.IsolatedAsyncioTestCase)
             platform="qq",
             entity=EntityRef(kind="user", id="u1", name="回应了你的消息:👍"),
         )
+        await store.insert_memory(
+            _record("m-hygiene", "u1", "在群里聊过一次。", owner_bot_id="bot-1")
+        )
         await store.person_weight(user_id="u1", platform="qq", bot_id="bot-1")
         cards = await store.list_person_cards(bot_id="bot-1")
         self.assertEqual("某群友", cards["items"][0]["display_name"])

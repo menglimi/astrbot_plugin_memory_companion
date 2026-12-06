@@ -135,7 +135,7 @@ class AutoScrollBackendPaginationTests(unittest.IsolatedAsyncioTestCase):
         for idx in range(145):
             uid = f"user-{idx:03d}"
             await self.store.upsert_identity(platform="qq", entity=EntityRef(kind="user", id=uid, name=f"人物{idx:03d}"))
-            await self.store.person_weight(user_id=uid, platform="qq", bot_id="bot-a")
+            await self.store.set_person_weight(user_id=uid, weight=10, platform="qq", bot_id="bot-a")
 
         seen: list[str] = []
         offset = 0

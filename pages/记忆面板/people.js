@@ -1119,9 +1119,13 @@ function renderRecoveryStatus(status) {
     <p>查看状态不会调用模型或通过候选。<a data-console-link href="${esc(pageHref("./legacy.html"))}">在完整控制台查看详细等待原因</a></p>`;
 }
 
+function visibleBots() {
+  return state.bots.filter((bot) => !isLegacyBotItem(bot) || safeInt(bot.people) > 0);
+}
+
 function findLegacyMergeCandidate() {
-  const legacyBots = state.bots.filter(isLegacyBotItem);
-  const realBots = state.bots.filter((bot) => !isLegacyBotItem(bot));
+  const legacyBots = state.bots.filter((bot) => isLegacyBotItem(bot) && safeInt(bot.people) > 0);
+  const realBots = state.bots.filter((bot) => !isLegacyBotItem(bot) && safeInt(bot.people) > 0);
   if (!legacyBots.length || !realBots.length) return null;
   const target = realBots[0];
   const legacyPeople = legacyBots.reduce((sum, bot) => sum + safeInt(bot.people), 0);
@@ -1148,14 +1152,21 @@ async function mergeLegacyBots(button) {
     const rowsCount = safeInt(preview.affected_weight_rows);
     const peopleCount = safeInt(preview.affected_people);
     const memCount = safeInt(preview.affected_memories);
-    if (!rowsCount && !memCount) {
+    const prunedPreview = safeInt(preview.pruned_ghost_rows);
+    const mergeRowsCount = Math.max(0, rowsCount - prunedPreview);
+    if (!rowsCount && !memCount && !prunedPreview) {
       toast("没有需要归并的历史记录");
       return;
     }
+    const confirmBody = prunedPreview > 0 && mergeRowsCount === 0 && memCount === 0
+      ? `检测到 ${prunedPreview} 条无记忆空分量记录（0 件事），将直接安全清理而不迁移到「${candidate.targetLabel}」，不会影响任何真实记忆。是否继续？`
+      : prunedPreview > 0
+        ? `将把 ${peopleCount} 位人物（${mergeRowsCount} 条有效分量记录，${memCount} 条关联记忆）安全归并到「${candidate.targetLabel}」，并自动清理 ${prunedPreview} 条无记忆空分量记录；保留已有手动称呼与较高分量，不删除任何聊天记录。是否继续？`
+        : `将把 ${peopleCount} 位人物（${rowsCount} 条分量记录，${memCount} 条关联记忆）安全归并到「${candidate.targetLabel}」，保留已有手动称呼与较高分量，不删除任何聊天记录。是否继续？`;
     const confirmed = await confirmPersonAction(
       "归并历史未归属/旧版来源",
-      `将把 ${peopleCount} 位人物（${rowsCount} 条分量记录，${memCount} 条关联记忆）安全归并到「${candidate.targetLabel}」，保留已有手动称呼与较高分量，不删除任何聊天记录。是否继续？`,
-      "确认归并",
+      confirmBody,
+      prunedPreview > 0 && mergeRowsCount === 0 && memCount === 0 ? "确认清理" : "确认归并",
     );
     if (!confirmed) return;
     const result = await request("POST", "people/merge-legacy-bots", null, {
@@ -1166,7 +1177,14 @@ async function mergeLegacyBots(button) {
     });
     const moved = safeInt(result.moved_weight_rows) + safeInt(result.merged_weight_rows);
     const memUpdated = safeInt(result.updated_memories);
-    toast(`已归并 ${moved} 条人物分量、${memUpdated} 条记忆到「${candidate.targetLabel}」`);
+    const pruned = safeInt(result.pruned_ghost_rows);
+    if (pruned > 0 && moved === 0 && memUpdated === 0) {
+      toast(`已清理 ${pruned} 条无记忆空分量记录`);
+    } else if (pruned > 0) {
+      toast(`已归并 ${moved} 条人物分量、${memUpdated} 条记忆到「${candidate.targetLabel}」，并清理 ${pruned} 条空分量记录`);
+    } else {
+      toast(`已归并 ${moved} 条人物分量、${memUpdated} 条记忆到「${candidate.targetLabel}」`);
+    }
     state.botId = BOT_FILTER_ALL;
     await load();
   } catch (error) {
@@ -1197,7 +1215,8 @@ function renderSummary() {
 }
 
 function renderBotFilter() {
-  if (state.bots.length <= 1 && !isBotFiltered()) {
+  const bots = visibleBots();
+  if (bots.length <= 1 && !isBotFiltered()) {
     botFilter.hidden = true;
     return;
   }
@@ -1205,7 +1224,7 @@ function renderBotFilter() {
   botFilter.innerHTML = [
     `<option value="${BOT_FILTER_ALL}"${!isBotFiltered() ? " selected" : ""}>所有来源（合并视图）</option>`,
   ].concat(
-    state.bots.map((bot) => {
+    bots.map((bot) => {
       const value = botOptionValue(bot);
       const label = botOptionLabel(bot);
       return `<option value="${esc(value)}"${value === state.botId ? " selected" : ""}>${esc(label)}（${safeInt(bot.people)} 人）</option>`;

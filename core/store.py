@@ -9812,7 +9812,98 @@ class MemoryStore(SummaryBatchStore):
             current = dict(row)
             if self._person_weight_is_fresh(current, max_age):
                 return self._person_weight_to_dict(current)
-        return self._refresh_person_weight_sync(user_id, platform, bot_id)
+        refreshed = self._refresh_person_weight_sync(user_id, platform, bot_id)
+        if (
+            row is None
+            and clamp_weight(refreshed.get("weight")) == 0
+            and int(refreshed.get("correction") or 0) == 0
+            and int((refreshed.get("components") or {}).get("memory_count") or 0) == 0
+        ):
+            fallback = self._best_existing_person_weight_fallback_sync(
+                user_id, platform, bot_id
+            )
+            if fallback is not None:
+                return fallback
+        return refreshed
+
+    def _best_existing_person_weight_fallback_sync(
+        self,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> dict[str, Any] | None:
+        """精确 (bot_id, platform, user_id) 未命中且 0 记忆时的只读回退。
+
+        - bot_id 为空（如跨端/桥接调用携带空 bot_id 或合成平台）时，可回退读取该用户
+          已有的最高记忆/最高分量行，且绝不写入 person_weights；
+        - bot_id 非空时仅在同一个 bot_id 内跨平台回退，保持不同机器人之间的分量隔离。
+        """
+        user_id = clean_text(user_id, 120)
+        bot_id = clean_text(bot_id, 120)
+        if not user_id:
+            return None
+        with self._read_conn_sync() as conn:
+            if bot_id:
+                candidates = [
+                    dict(item)
+                    for item in conn.execute(
+                        "SELECT * FROM person_weights "
+                        "WHERE bot_id=? AND user_id=? "
+                        "AND (weight > 0 OR correction != 0 OR COALESCE(NULLIF(TRIM(source), ''), 'auto') != 'auto')",
+                        (bot_id, user_id),
+                    ).fetchall()
+                ]
+            else:
+                candidates = [
+                    dict(item)
+                    for item in conn.execute(
+                        "SELECT * FROM person_weights "
+                        "WHERE user_id=? "
+                        "AND (weight > 0 OR correction != 0 OR COALESCE(NULLIF(TRIM(source), ''), 'auto') != 'auto')",
+                        (user_id,),
+                    ).fetchall()
+                ]
+            if not candidates:
+                return None
+            by_bot_plat: dict[tuple[str, str], int] = {}
+            by_bot: dict[str, int] = {}
+            for mem_row in conn.execute(
+                """
+                SELECT COALESCE(owner_bot_id, '') AS bot_id,
+                       COALESCE(platform, '') AS platform,
+                       COUNT(*) AS memory_count
+                FROM memories
+                WHERE subject_kind='user' AND subject_id=?
+                  AND lifecycle!='archived'
+                  AND COALESCE(validity_status, 'active') NOT IN
+                      ('archived', 'deleted', 'superseded', 'quarantined')
+                GROUP BY COALESCE(owner_bot_id, ''), COALESCE(platform, '')
+                """,
+                (user_id,),
+            ).fetchall():
+                m_bot = clean_text(mem_row["bot_id"], 120)
+                m_plat = clean_text(mem_row["platform"], 40)
+                m_cnt = int(mem_row["memory_count"] or 0)
+                by_bot_plat[(m_bot, m_plat)] = m_cnt
+                by_bot[m_bot] = by_bot.get(m_bot, 0) + m_cnt
+
+        def _rank(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
+            r_bot = clean_text(item.get("bot_id"), 120)
+            r_plat = clean_text(item.get("platform"), 40)
+            comps = json_loads(item.get("components"), {})
+            comp_cnt = int(comps.get("memory_count") or 0) if isinstance(comps, dict) else 0
+            live_cnt = by_bot_plat.get((r_bot, r_plat), 0) if r_plat else by_bot.get(r_bot, 0)
+            mem_cnt = max(live_cnt, comp_cnt)
+            return (
+                1 if mem_cnt > 0 else 0,
+                clamp_weight(item.get("weight")),
+                mem_cnt,
+                1 if r_bot else 0,
+                clean_text(item.get("updated_at"), 80),
+            )
+
+        best = max(candidates, key=_rank)
+        return self._person_weight_to_dict(best)
 
     async def person_weight_map(
         self, *, user_ids: list[str], platform: str = "", bot_id: str = ""
@@ -9935,6 +10026,24 @@ class MemoryStore(SummaryBatchStore):
                 computed["weight"], correction, stats["memory_count"]
             )
             band = band_of(weight)
+            if (
+                existing is None
+                and int(stats.get("memory_count") or 0) == 0
+                and weight == 0
+                and correction == 0
+            ):
+                return {
+                    "user_id": user_id,
+                    "weight": 0,
+                    "base": float(computed["weight"]),
+                    "correction": 0,
+                    "band": band,
+                    "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
+                    "source": "auto",
+                    "confidence": float(computed.get("confidence", 1.0) or 1.0),
+                    "components": computed.get("components", {}),
+                    "updated_at": now,
+                }
             self._conn.execute(
                 """
                 INSERT INTO person_weights (bot_id, platform, user_id, weight, base, correction,
@@ -10257,6 +10366,8 @@ class MemoryStore(SummaryBatchStore):
                     (user_id,),
                 ).fetchall()
             ]
+            if not rows and ((target is not None and target > 0) or value != 0):
+                rows = [{"bot_id": bot_id, "platform": platform, "base": base}]
             applied: list[tuple[str, str, int, str]] = []
             for row in rows:
                 row_bot = clean_text(row.get("bot_id"), 120)
@@ -10358,7 +10469,162 @@ class MemoryStore(SummaryBatchStore):
                     continue
             self._refresh_person_weight_sync(user_id, platform, bot_id)
             refreshed += 1
+        self._prune_ghost_person_weights_sync(bot_ids=None, dry_run=False)
         return refreshed
+
+    @staticmethod
+    def _is_auto_zero_person_weight_row(row: dict[str, Any]) -> bool:
+        return (
+            clamp_weight(row.get("weight")) == 0
+            and int(row.get("correction") or 0) == 0
+            and (clean_text(row.get("source"), 20) or "auto") == "auto"
+        )
+
+    def _ghost_person_weight_rows_sync(
+        self,
+        conn: sqlite3.Connection,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """识别没有任何有效记忆、0 分量、0 修正且 source='auto' 的幽灵人物分量行。
+
+        绝不触碰任何 memory_count > 0、weight > 0、correction != 0 或 source != 'auto' 的行。
+        """
+        candidates = [
+            row
+            for row in rows
+            if self._is_auto_zero_person_weight_row(row)
+            and clean_text(row.get("user_id"), 120)
+        ]
+        if not candidates:
+            return []
+        user_ids = sorted(
+            {clean_text(row.get("user_id"), 120) for row in candidates}
+        )
+        by_bot_plat: dict[tuple[str, str, str], int] = {}
+        by_bot: dict[tuple[str, str], int] = {}
+        for chunk in self._chunk_ids(user_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            for mem_row in conn.execute(
+                f"""
+                SELECT subject_id AS user_id,
+                       COALESCE(owner_bot_id, '') AS bot_id,
+                       COALESCE(platform, '') AS platform,
+                       COUNT(*) AS memory_count
+                FROM memories
+                WHERE subject_kind='user' AND lifecycle!='archived'
+                  AND COALESCE(validity_status, 'active') NOT IN
+                      ('archived', 'deleted', 'superseded', 'quarantined')
+                  AND subject_id IN ({placeholders})
+                GROUP BY subject_id, COALESCE(owner_bot_id, ''), COALESCE(platform, '')
+                """,
+                chunk,
+            ).fetchall():
+                m_uid = clean_text(mem_row["user_id"], 120)
+                m_bot = clean_text(mem_row["bot_id"], 120)
+                m_plat = clean_text(mem_row["platform"], 40)
+                m_cnt = int(mem_row["memory_count"] or 0)
+                by_bot_plat[(m_bot, m_plat, m_uid)] = m_cnt
+                by_bot[(m_bot, m_uid)] = by_bot.get((m_bot, m_uid), 0) + m_cnt
+
+        ghosts: list[dict[str, Any]] = []
+        for row in candidates:
+            r_bot = clean_text(row.get("bot_id"), 120)
+            r_plat = clean_text(row.get("platform"), 40)
+            r_uid = clean_text(row.get("user_id"), 120)
+            mem_cnt = (
+                by_bot_plat.get((r_bot, r_plat, r_uid), 0)
+                if r_plat
+                else by_bot.get((r_bot, r_uid), 0)
+            )
+            if mem_cnt == 0:
+                ghosts.append(row)
+        return ghosts
+
+    async def prune_ghost_person_weights(
+        self,
+        *,
+        bot_ids: list[str] | tuple[str, ...] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """幂等清理 0 记忆、0 分量、0 修正且 source='auto' 的幽灵人物分量行。"""
+        return await asyncio.to_thread(
+            self._prune_ghost_person_weights_sync,
+            tuple(bot_ids) if bot_ids is not None else None,
+            bool(dry_run),
+        )
+
+    def _prune_ghost_person_weights_sync(
+        self,
+        bot_ids: tuple[str, ...] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        sql = (
+            "SELECT bot_id, platform, user_id, weight, correction, source "
+            "FROM person_weights "
+            "WHERE weight <= 0 AND correction = 0 "
+            "AND COALESCE(NULLIF(TRIM(source), ''), 'auto') = 'auto'"
+        )
+        params: list[Any] = []
+        if bot_ids is not None:
+            normalized_bots: list[str] = []
+            for raw in bot_ids:
+                cleaned = clean_text(raw, 120)
+                if cleaned == self.EMPTY_BOT_ID_SENTINEL:
+                    cleaned = ""
+                if cleaned not in normalized_bots:
+                    normalized_bots.append(cleaned)
+            if not normalized_bots:
+                return {
+                    "ok": True,
+                    "dry_run": bool(dry_run),
+                    "pruned_ghost_rows": 0,
+                    "affected_people": 0,
+                }
+            placeholders = ",".join("?" for _ in normalized_bots)
+            sql += f" AND bot_id IN ({placeholders})"
+            params.extend(normalized_bots)
+
+        with self._lock, self._transaction_sync():
+            candidates = [
+                dict(row) for row in self._conn.execute(sql, params).fetchall()
+            ]
+            ghosts = self._ghost_person_weight_rows_sync(self._conn, candidates)
+            affected_people = len(
+                {
+                    clean_text(row.get("user_id"), 120)
+                    for row in ghosts
+                    if clean_text(row.get("user_id"), 120)
+                }
+            )
+            if dry_run or not ghosts:
+                return {
+                    "ok": True,
+                    "dry_run": bool(dry_run),
+                    "pruned_ghost_rows": len(ghosts),
+                    "affected_people": affected_people,
+                }
+            deleted = 0
+            for row in ghosts:
+                cur = self._conn.execute(
+                    "DELETE FROM person_weights "
+                    "WHERE bot_id=? AND platform=? AND user_id=? "
+                    "AND weight <= 0 AND correction = 0 "
+                    "AND COALESCE(NULLIF(TRIM(source), ''), 'auto') = 'auto'",
+                    (
+                        clean_text(row.get("bot_id"), 120),
+                        clean_text(row.get("platform"), 40),
+                        clean_text(row.get("user_id"), 120),
+                    ),
+                )
+                deleted += int(cur.rowcount or 0)
+        if deleted > 0:
+            self.invalidate_registered_caches(reason="prune_ghost_person_weights")
+        return {
+            "ok": True,
+            "dry_run": False,
+            "pruned_ghost_rows": deleted,
+            "affected_people": affected_people,
+        }
 
     def _seed_person_weights_if_empty_sync(self, limit: int = 500) -> int:
         """分量表还是空的旧库：按已有记忆先把人算一遍（只做一次）。"""
@@ -10711,6 +10977,19 @@ class MemoryStore(SummaryBatchStore):
         except (TypeError, ValueError):
             offset = 0
         sort = clean_text(sort, 20) or "weight"
+        has_auto_zero = False
+        with self._read_conn_sync() as conn:
+            has_auto_zero = (
+                conn.execute(
+                    "SELECT 1 FROM person_weights "
+                    "WHERE weight <= 0 AND correction = 0 "
+                    "AND COALESCE(NULLIF(TRIM(source), ''), 'auto') = 'auto' "
+                    "LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+        if has_auto_zero:
+            self._prune_ghost_person_weights_sync(bot_ids=None, dry_run=False)
         with self._read_conn_sync() as conn:
             # 始终按全量 person_weights 统计下拉选项，避免选中单个 bot 后其余选项消失导致无法切回。
             bots: dict[str, int] = {}
@@ -10718,7 +10997,10 @@ class MemoryStore(SummaryBatchStore):
                 "SELECT bot_id, COUNT(DISTINCT user_id) AS people "
                 "FROM person_weights WHERE TRIM(user_id) != '' GROUP BY bot_id"
             ).fetchall():
-                bots[clean_text(bot_row["bot_id"], 120)] = int(bot_row["people"] or 0)
+                people_count = int(bot_row["people"] or 0)
+                if people_count <= 0:
+                    continue
+                bots[clean_text(bot_row["bot_id"], 120)] = people_count
             bot_summary = [
                 {"bot_id": key, "people": value}
                 for key, value in sorted(bots.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -11003,11 +11285,28 @@ class MemoryStore(SummaryBatchStore):
                     if clean_text(row.get("user_id"), 120)
                 }
             )
+            ghost_rows = self._ghost_person_weight_rows_sync(self._conn, legacy_rows)
+            ghost_keys = {
+                (
+                    clean_text(row.get("bot_id"), 120),
+                    clean_text(row.get("platform"), 40),
+                    clean_text(row.get("user_id"), 120),
+                )
+                for row in ghost_rows
+            }
+            pruned_ghost_rows = len(ghost_rows)
             will_merge_existing = 0
             will_move_new = 0
             seen_new_keys: set[tuple[str, str]] = set()
             for row in legacy_rows:
-                key = (clean_text(row.get("platform"), 40), clean_text(row.get("user_id"), 120))
+                full_key = (
+                    clean_text(row.get("bot_id"), 120),
+                    clean_text(row.get("platform"), 40),
+                    clean_text(row.get("user_id"), 120),
+                )
+                if full_key in ghost_keys:
+                    continue
+                key = (full_key[1], full_key[2])
                 if key in existing_target_rows or key in seen_new_keys:
                     will_merge_existing += 1
                 else:
@@ -11025,14 +11324,26 @@ class MemoryStore(SummaryBatchStore):
                     "affected_memories": affected_memories,
                     "will_move_new": will_move_new,
                     "will_merge_existing": will_merge_existing,
+                    "pruned_ghost_rows": pruned_ghost_rows,
                 }
 
             moved_weight_rows = 0
             merged_weight_rows = 0
+            deleted_ghost_rows = 0
             for row in legacy_rows:
                 src_bot = clean_text(row.get("bot_id"), 120)
                 platform = clean_text(row.get("platform"), 40)
                 user_id = clean_text(row.get("user_id"), 120)
+                if (src_bot, platform, user_id) in ghost_keys:
+                    cur = self._conn.execute(
+                        "DELETE FROM person_weights "
+                        "WHERE bot_id=? AND platform=? AND user_id=? "
+                        "AND weight <= 0 AND correction = 0 "
+                        "AND COALESCE(NULLIF(TRIM(source), ''), 'auto') = 'auto'",
+                        (src_bot, platform, user_id),
+                    )
+                    deleted_ghost_rows += int(cur.rowcount or 0)
+                    continue
                 key = (platform, user_id)
                 existing = existing_target_rows.get(key)
                 if existing is not None:
@@ -11094,6 +11405,7 @@ class MemoryStore(SummaryBatchStore):
             "affected_people": affected_people,
             "moved_weight_rows": moved_weight_rows,
             "merged_weight_rows": merged_weight_rows,
+            "pruned_ghost_rows": deleted_ghost_rows,
             "updated_memories": updated_memories,
         }
 

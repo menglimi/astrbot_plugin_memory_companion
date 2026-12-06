@@ -244,12 +244,13 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  border-radius: 999px;
+  padding: 6px 12px;
+  border-radius: 12px;
   border: 1px solid var(--accent-line);
   background: var(--accent-soft);
   color: var(--text);
   font-size: 12px;
+  line-height: 1.45;
 }
 .legacy-bot-btn {
   height: 24px;
@@ -470,8 +471,8 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
 
 .toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
-  max-width: calc(100vw - 24px); text-align: center;
-  padding: 10px 18px; border-radius: 999px; z-index: 60;
+  width: max-content; max-width: min(360px, calc(100vw - 24px)); text-align: left; line-height: 1.48;
+  padding: 10px 16px; border-radius: 12px; z-index: 60;
   background: var(--toast-bg); border: 1px solid var(--toast-line); color: var(--toast-text); font-size: 13px;
   box-shadow: var(--toast-shadow);
 }
@@ -1975,16 +1976,25 @@ html, body {
   padding: 8px 10px;
 }
 
-@media (max-width: 720px) {
-  .top { padding: 16px 14px 10px; gap: 12px; }
+@media (max-width: 768px) {
+  .top { padding: 12px 14px 8px; gap: 8px; }
   main { padding: 6px 14px calc(48px + env(safe-area-inset-bottom)); }
-  .tools { width: 100%; }
-  .tools input, .tools select, .tools button, .ghost {
-    min-height: 44px;
+  .tools { width: 100%; gap: 6px; }
+  .tools input {
+    min-height: 38px;
     height: auto;
+    flex: 1 1 100%;
+    min-width: 0;
+    width: 100%;
   }
-  .tools input { flex: 1 1 100%; min-width: 0; width: 100%; }
-  .tools select { flex: 1 1 auto; max-width: 100%; min-width: 0; }
+  .tools select, .tools button, .ghost {
+    min-height: 36px;
+    height: auto;
+    padding: 0 10px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .tools select { flex: 1 1 42%; max-width: 100%; min-width: 0; }
   .tools button, .ghost { flex: 1 1 auto; justify-content: center; }
   .search-trigger kbd { display: none; }
   .cfg-search-overlay { padding: 12px 10px 18px; }
