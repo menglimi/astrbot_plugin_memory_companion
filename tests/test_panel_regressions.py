@@ -217,7 +217,7 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn("function applyMode(mode)", self.script)
         self.assertIn("const modeToggle = $(\"#modeToggle\");", self.script)
         self.assertIn("modeToggle.addEventListener(\"click\", () => {", self.script)
-        self.assertIn("window.localStorage.setItem(MODE_KEY, state.mode);", self.script)
+        self.assertIn("safeStorageSet(MODE_KEY, state.mode);", self.script)
         self.assertIn("document.documentElement.dataset.uiMode = state.mode;", self.script)
         self.assertIn('html[data-ui-mode="cinema"]', self.styles)
 

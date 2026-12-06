@@ -513,6 +513,99 @@ HTTP_GZIP_MIN_BYTES = _GZIP_JSON_MIN_BYTES
 _WINDOWS_ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
 UI_DENSITY_VALUES = frozenset({"comfortable", "compact"})
+UI_ATLAS_COLORWAY_VALUES = frozenset(
+    {"observatory", "archival_ivory", "spectrum", "obsidian_gold", "classic"}
+)
+ATLAS_DISPLAY_FACTORY_DEFAULTS: dict[str, Any] = {
+    "dim_mode": "2d",
+    "view_mode": "vector",
+    "projection_mode": "manifold",
+    "graph_tier": "macro",
+    "star_colorway": "observatory",
+    "stage_theme": "dark",
+    "show_nebula": True,
+    "show_hulls": True,
+    "motion_enabled": True,
+    "edge_style": "ribbon",
+    "edge_brightness": 1.0,
+    "label_density": "balanced",
+    "color_by": "cluster",
+    "perf_tier": "auto",
+}
+_ATLAS_DEFAULTS_ENUMS: dict[str, frozenset[str]] = {
+    "dim_mode": frozenset({"2d", "3d"}),
+    "view_mode": frozenset({"vector", "graph"}),
+    "projection_mode": frozenset({"manifold", "pca"}),
+    "graph_tier": frozenset({"macro", "full"}),
+    "star_colorway": frozenset({"observatory", "archival_ivory", "spectrum", "obsidian_gold"}),
+    "stage_theme": frozenset({"dark", "light"}),
+    "edge_style": frozenset({"ribbon", "crisp", "focus"}),
+    "label_density": frozenset({"sparse", "balanced", "dense"}),
+    "color_by": frozenset({"cluster", "scope", "type", "time", "emotion"}),
+    "perf_tier": frozenset({"auto", "high", "balanced", "eco"}),
+}
+_ATLAS_DEFAULTS_BOOLS = frozenset({"show_nebula", "show_hulls", "motion_enabled"})
+_ATLAS_DEFAULTS_KEYS = frozenset(ATLAS_DISPLAY_FACTORY_DEFAULTS.keys())
+
+
+def normalize_atlas_defaults(
+    raw: Any,
+    *,
+    base: dict[str, Any] | None = None,
+    strict: bool = False,
+) -> tuple[dict[str, Any], str | None]:
+    """Validate and normalize Memory Atlas startup display defaults (14 fields)."""
+    merged: dict[str, Any] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
+    if isinstance(base, dict):
+        base_clean, _ = normalize_atlas_defaults(base, base=None, strict=False)
+        merged.update(base_clean)
+
+    if raw is None:
+        return merged, None
+    if not isinstance(raw, dict):
+        if strict:
+            return merged, "atlas_defaults must be an object or null"
+        return merged, None
+
+    for key, value in raw.items():
+        if key not in _ATLAS_DEFAULTS_KEYS:
+            if strict:
+                return merged, f"unknown atlas_defaults field: {key}"
+            continue
+        if key in _ATLAS_DEFAULTS_BOOLS:
+            if not isinstance(value, bool):
+                if strict:
+                    return merged, f"atlas_defaults.{key} must be a boolean"
+                continue
+            merged[key] = value
+            continue
+        if key == "edge_brightness":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                if strict:
+                    return merged, "atlas_defaults.edge_brightness must be a number between 0.4 and 1.8"
+                continue
+            fval = float(value)
+            if not math.isfinite(fval) or fval < 0.4 or fval > 1.8:
+                if strict:
+                    return merged, "atlas_defaults.edge_brightness must be between 0.4 and 1.8"
+                continue
+            merged[key] = round(fval, 2)
+            continue
+        if not isinstance(value, str):
+            if strict:
+                return merged, f"atlas_defaults.{key} must be a string"
+            continue
+        norm = value.strip().lower()
+        if key == "star_colorway" and norm == "classic":
+            norm = "observatory"
+        allowed = _ATLAS_DEFAULTS_ENUMS[key]
+        if norm not in allowed:
+            if strict:
+                return merged, f"atlas_defaults.{key} must be one of: {', '.join(sorted(allowed))}"
+            continue
+        merged[key] = norm
+
+    return merged, None
 MAX_CUSTOM_CSS_CHARS = 16384
 MAX_BATCH_MEMORY_IDS = 100
 BATCH_LIFECYCLE_VALUES = frozenset(
@@ -2104,6 +2197,20 @@ class PluginPageApi:
         density_raw = str(saved.get("density") or "comfortable").strip().lower()
         density = density_raw if density_raw in UI_DENSITY_VALUES else "comfortable"
         custom_css = sanitize_custom_css(saved.get("custom_css", ""))
+        colorway_raw = str(saved.get("atlas_star_colorway") or "").strip().lower()
+        atlas_star_colorway = (
+            colorway_raw if colorway_raw in UI_ATLAS_COLORWAY_VALUES else ""
+        )
+        raw_atlas_defaults = saved.get("atlas_defaults")
+        atlas_defaults_saved = isinstance(raw_atlas_defaults, dict) and len(raw_atlas_defaults) > 0
+        atlas_defaults, _ = normalize_atlas_defaults(raw_atlas_defaults, strict=False)
+        if atlas_star_colorway and not (
+            isinstance(raw_atlas_defaults, dict) and "star_colorway" in raw_atlas_defaults
+        ):
+            mapped_cw = "observatory" if atlas_star_colorway == "classic" else atlas_star_colorway
+            atlas_defaults["star_colorway"] = mapped_cw
+        elif not atlas_star_colorway and atlas_defaults_saved:
+            atlas_star_colorway = atlas_defaults["star_colorway"]
         return self._ok(
             {
                 "ui_style": ui_style,
@@ -2113,12 +2220,15 @@ class PluginPageApi:
                 "dark_mode_saved": dark_mode_saved,
                 "density": density,
                 "custom_css": custom_css,
+                "atlas_star_colorway": atlas_star_colorway,
+                "atlas_defaults": atlas_defaults,
+                "atlas_defaults_saved": atlas_defaults_saved,
                 "available_palettes": list(THEME_NAME_TO_KEY.keys()),
             }
         )
 
     async def ui_preferences_save(self):
-        """落盘深色/浅色、界面密度与自定义 CSS 偏好。
+        """落盘深色/浅色、界面密度、自定义 CSS 与记忆星图启动默认显示偏好。
 
         单独一个 POST 路由而不是给 ``/ui-preferences`` 加方法：AstrBot 的
         ``register_web_api`` 只在「路由 + 方法列表完全相同」时替换旧条目，改了方法
@@ -2155,8 +2265,71 @@ class PluginPageApi:
             result["css_sanitized"] = sanitized != raw_css.strip()
             updated = True
 
+        reset_atlas_defaults = payload.get("reset_atlas_defaults")
+        if "reset_atlas_defaults" in payload:
+            if not isinstance(reset_atlas_defaults, bool):
+                return self._err("reset_atlas_defaults must be a boolean", 400)
+            if reset_atlas_defaults:
+                prefs.pop("atlas_defaults", None)
+                prefs["atlas_star_colorway"] = ""
+                result["atlas_defaults"] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
+                result["atlas_defaults_saved"] = False
+                result["atlas_star_colorway"] = ""
+                updated = True
+
+        if "atlas_defaults" in payload and not reset_atlas_defaults:
+            raw_defaults = payload.get("atlas_defaults")
+            if raw_defaults is None:
+                prefs.pop("atlas_defaults", None)
+                if "atlas_star_colorway" not in payload:
+                    prefs["atlas_star_colorway"] = ""
+                    result["atlas_star_colorway"] = ""
+                result["atlas_defaults"] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
+                result["atlas_defaults_saved"] = False
+                updated = True
+            else:
+                existing_defaults = prefs.get("atlas_defaults")
+                normalized, err = normalize_atlas_defaults(
+                    raw_defaults,
+                    base=existing_defaults if isinstance(existing_defaults, dict) else None,
+                    strict=True,
+                )
+                if err:
+                    return self._err(err, 400)
+                prefs["atlas_defaults"] = normalized
+                result["atlas_defaults"] = normalized
+                result["atlas_defaults_saved"] = True
+                if "atlas_star_colorway" not in payload:
+                    prefs["atlas_star_colorway"] = normalized["star_colorway"]
+                    result["atlas_star_colorway"] = normalized["star_colorway"]
+                updated = True
+
+        if "atlas_star_colorway" in payload:
+            raw_colorway = payload.get("atlas_star_colorway")
+            if not isinstance(raw_colorway, str):
+                return self._err("atlas_star_colorway must be a string", 400)
+            colorway = raw_colorway.strip().lower()
+            if colorway and colorway not in UI_ATLAS_COLORWAY_VALUES:
+                return self._err(
+                    "atlas_star_colorway must be one of observatory, archival_ivory, spectrum, obsidian_gold, classic, or empty",
+                    400,
+                )
+            prefs["atlas_star_colorway"] = colorway
+            result["atlas_star_colorway"] = colorway
+            if (
+                "atlas_defaults" not in payload
+                and not reset_atlas_defaults
+                and isinstance(prefs.get("atlas_defaults"), dict)
+            ):
+                mapped_cw = "observatory" if colorway in {"", "classic"} else colorway
+                prefs["atlas_defaults"]["star_colorway"] = mapped_cw
+            updated = True
+
         if not updated:
-            return self._err("dark_mode, density, or custom_css is required", 400)
+            return self._err(
+                "dark_mode, density, custom_css, atlas_star_colorway, atlas_defaults, or reset_atlas_defaults is required",
+                400,
+            )
 
         self._write_ui_preferences(prefs)
         if "dark_mode" not in result and isinstance(prefs.get("dark_mode"), bool):
@@ -2166,6 +2339,14 @@ class PluginPageApi:
             result["density"] = saved_density if saved_density in UI_DENSITY_VALUES else "comfortable"
         if "custom_css" not in result:
             result["custom_css"] = sanitize_custom_css(prefs.get("custom_css", ""))
+        if "atlas_defaults" not in result:
+            raw_saved_def = prefs.get("atlas_defaults")
+            clean_def, _ = normalize_atlas_defaults(raw_saved_def, strict=False)
+            result["atlas_defaults"] = clean_def
+            result["atlas_defaults_saved"] = isinstance(raw_saved_def, dict) and len(raw_saved_def) > 0
+        if "atlas_star_colorway" not in result:
+            saved_cw = str(prefs.get("atlas_star_colorway") or "").strip().lower()
+            result["atlas_star_colorway"] = saved_cw if saved_cw in UI_ATLAS_COLORWAY_VALUES else ""
         return self._ok(result)
 
     def _ui_preferences_path(self) -> Path | None:

@@ -13,16 +13,22 @@
       const paletteKey = "memory_companion_palette";
       const densityKey = "memory_companion_density";
       const customCssKey = "memory_companion_custom_css";
+      const safeLsGet = (key) => {
+        try {
+          const store = window.localStorage;
+          return store && typeof store.getItem === "function" ? store.getItem(key) : null;
+        } catch (_) {
+          return null;
+        }
+      };
       let theme = "";
       try {
         const param = new URLSearchParams(location.search).get("theme");
         if (param === "dark" || param === "light") theme = param;
       } catch (_) {}
       if (!theme) {
-        try {
-          const saved = window.localStorage.getItem(themeKey);
-          if (saved === "dark" || saved === "light") theme = saved;
-        } catch (_) {}
+        const saved = safeLsGet(themeKey);
+        if (saved === "dark" || saved === "light") theme = saved;
       }
       if (!theme) {
         const preset = document.documentElement.dataset.theme;
@@ -39,27 +45,19 @@
       document.documentElement.dataset.theme = theme;
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#0b0d12");
-      try {
-        const savedNav = window.localStorage.getItem(navKey);
-        if (savedNav) document.documentElement.dataset.initialNav = savedNav;
-      } catch (_) {}
-      try {
-        const savedMode = window.localStorage.getItem(modeKey);
-        if (savedMode === "cinema" || savedMode === "standard") {
-          document.documentElement.dataset.initialMode = savedMode;
-        }
-      } catch (_) {}
+      const savedNav = safeLsGet(navKey);
+      if (savedNav) document.documentElement.dataset.initialNav = savedNav;
+      const savedMode = safeLsGet(modeKey);
+      if (savedMode === "cinema" || savedMode === "standard") {
+        document.documentElement.dataset.initialMode = savedMode;
+      }
       // 首帧就把上次的配色、密度与安全自定义 CSS 打上，避免闪色或布局跳动
+      const savedPalette = safeLsGet(paletteKey);
+      if (savedPalette) document.documentElement.dataset.palette = savedPalette;
+      const savedDensity = safeLsGet(densityKey);
+      document.documentElement.dataset.density = savedDensity === "compact" ? "compact" : "comfortable";
       try {
-        const savedPalette = window.localStorage.getItem(paletteKey);
-        if (savedPalette) document.documentElement.dataset.palette = savedPalette;
-      } catch (_) {}
-      try {
-        const savedDensity = window.localStorage.getItem(densityKey);
-        document.documentElement.dataset.density = savedDensity === "compact" ? "compact" : "comfortable";
-      } catch (_) {}
-      try {
-        const rawCss = window.localStorage.getItem(customCssKey);
+        const rawCss = safeLsGet(customCssKey);
         if (rawCss && typeof rawCss === "string") {
           let css = rawCss.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "").replace(/\r\n?/g, "\n").slice(0, 16384);
           for (;;) {

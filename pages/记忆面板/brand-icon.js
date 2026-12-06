@@ -421,8 +421,9 @@
 
   function broadcastSync(meta) {
     try {
-      if (globalRoot && globalRoot.localStorage) {
-        globalRoot.localStorage.setItem(
+      const storage = globalRoot ? globalRoot.localStorage : null;
+      if (storage && typeof storage.setItem === "function") {
+        storage.setItem(
           SYNC_STORAGE_KEY,
           JSON.stringify({
             custom: Boolean(meta && meta.custom),

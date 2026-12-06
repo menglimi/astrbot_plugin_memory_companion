@@ -24,6 +24,31 @@ following permissively licensed projects:
   damping in `pages/记忆面板/atlas-3d.js`) is a clean-room implementation inspired by
   d3-force's simulation cooling model.
 
+## concaveman (ISC License)
+
+- **Project**: concaveman (`https://github.com/mapbox/concaveman`)
+- **License**: ISC License
+- **Attribution**: Iterative edge-splitting concave hull refinement (`computeConcaveHull2D`
+  in `pages/记忆面板/atlas-hulls-export.js`) is a clean-room implementation inspired by the
+  Park-Oh / concaveman concave hull refinement algorithm.
+
+## d3-delaunay (ISC License)
+
+- **Project**: d3-delaunay (`https://github.com/d3/d3-delaunay`)
+- **License**: ISC License
+- **Attribution**: Radius-bounded Voronoi nearest-site magnetic star picking
+  (`SpatialGrid.pickNearest` in `pages/记忆面板/atlas-view.js`) is a clean-room
+  implementation inspired by Voronoi proximity picking in interactive scatter plots.
+
+## @cosmos.gl/graph (MIT License)
+
+- **Project**: @cosmos.gl/graph (`https://github.com/cosmosgl/graph`)
+- **License**: MIT License
+- **Attribution**: GPU-uniform timeline histogram bidirectional range cross-filtering
+  (`aggregateTimelineDensityBuckets`, `computeTimelineRangeTopicStats`, and zero-reupload
+  brush scrubbing in `pages/记忆面板/atlas-view.js`) is a clean-room implementation inspired
+  by GPU-accelerated interactive histogram cross-filtering in `@cosmos.gl/graph`.
+
 ---
 
 For additional bundled UI asset notices, see `pages/记忆面板/licenses/`.

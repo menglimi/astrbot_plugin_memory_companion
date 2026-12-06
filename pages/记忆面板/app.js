@@ -18,6 +18,28 @@ const PALETTE_KEY = "memory_companion_palette";
 const DENSITY_KEY = "memory_companion_density";
 const CUSTOM_CSS_KEY = "memory_companion_custom_css";
 
+function safeStorageGet(key) {
+  try {
+    const store = typeof window !== "undefined" && window ? window.localStorage : null;
+    if (store && typeof store.getItem === "function") {
+      return store.getItem(key);
+    }
+  } catch (error) { /* 忽略沙箱存储禁用 */ }
+  return null;
+}
+
+function safeStorageSet(key, value) {
+  try {
+    const store = typeof window !== "undefined" && window ? window.localStorage : null;
+    if (!store) return;
+    if (value === null || value === undefined || value === "") {
+      if (typeof store.removeItem === "function") store.removeItem(key);
+    } else if (typeof store.setItem === "function") {
+      store.setItem(key, String(value));
+    }
+  } catch (error) { /* 忽略沙箱存储禁用 */ }
+}
+
 /* ------------------------------------------------------------
    基础工具
    ------------------------------------------------------------ */
@@ -745,6 +767,9 @@ function openDrawer(title, eyebrow, html, options) {
     else drawer.classList.remove("is-atlas-peek");
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
+    if (document.body && document.body.classList && typeof document.body.classList.add === "function") {
+      document.body.classList.add("is-drawer-open");
+    }
   }
 }
 
@@ -761,6 +786,9 @@ function closeDrawer() {
     drawer.classList.remove("is-atlas-peek");
     drawer.setAttribute("aria-hidden", "true");
     drawer.inert = true;
+  }
+  if (document.body && document.body.classList && typeof document.body.classList.remove === "function") {
+    document.body.classList.remove("is-drawer-open");
   }
   if (scrim) {
     window.clearTimeout(scrimTimer);
@@ -899,7 +927,8 @@ function applyDensity(density, options = {}) {
   const next = compact(density).toLowerCase() === "compact" ? "compact" : "comfortable";
   state.density = next;
   document.documentElement.dataset.density = next;
-  try { window.localStorage.setItem(DENSITY_KEY, next); } catch (error) { /* 忽略存储禁用 */ }
+  if (typeof safeStorageSet === "function") safeStorageSet(DENSITY_KEY, next);
+  else { try { const store = typeof window !== "undefined" && window ? window.localStorage : null; if (store && typeof store.setItem === "function") store.setItem(DENSITY_KEY, next); } catch (error) { /* 忽略存储禁用 */ } }
   window.dispatchEvent(new CustomEvent("mc:density", { detail: next }));
   if (options.persist === true) {
     return apiPost("/ui-preferences/save", { density: next });
@@ -921,10 +950,8 @@ function applyCustomCss(rawCss, options = {}) {
     }
     if (styleEl) styleEl.textContent = safeCss;
   }
-  try {
-    if (safeCss) window.localStorage.setItem(CUSTOM_CSS_KEY, safeCss);
-    else window.localStorage.removeItem(CUSTOM_CSS_KEY);
-  } catch (error) { /* 忽略存储禁用 */ }
+  if (typeof safeStorageSet === "function") safeStorageSet(CUSTOM_CSS_KEY, safeCss || null);
+  else { try { const store = typeof window !== "undefined" && window ? window.localStorage : null; if (store) { if (safeCss && typeof store.setItem === "function") store.setItem(CUSTOM_CSS_KEY, safeCss); else if (typeof store.removeItem === "function") store.removeItem(CUSTOM_CSS_KEY); } } catch (error) { /* 忽略存储禁用 */ } }
   if (options.persist === true) {
     return apiPost("/ui-preferences/save", { custom_css: safeCss });
   }
@@ -961,14 +988,14 @@ function applyPalette(key) {
   const value = compact(key).toLowerCase();
   if (PALETTE_KEYS.has(value)) {
     document.documentElement.dataset.palette = value;
-    try { window.localStorage.setItem(PALETTE_KEY, value); } catch (error) { /* 忽略存储禁用 */ }
+    safeStorageSet(PALETTE_KEY, value);
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
       window.dispatchEvent(new CustomEvent("mc:palette", { detail: value }));
     }
     return value;
   }
   delete document.documentElement.dataset.palette;
-  try { window.localStorage.removeItem(PALETTE_KEY); } catch (error) { /* 忽略存储禁用 */ }
+  safeStorageSet(PALETTE_KEY, null);
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
     window.dispatchEvent(new CustomEvent("mc:palette", { detail: "" }));
   }
@@ -978,14 +1005,13 @@ function applyPalette(key) {
 async function syncPalette() {
   const payload = await apiTry(() => apiGet("/ui-preferences"), null);
   if (payload) {
+    state.uiPreferences = payload;
     applyPalette(payload.palette);
     return;
   }
   // 后端暂时不可达时退回上次缓存，避免面板莫名变回默认紫色
-  try {
-    const cached = window.localStorage.getItem(PALETTE_KEY);
-    if (cached) applyPalette(cached);
-  } catch (error) { /* 忽略存储禁用 */ }
+  const cached = safeStorageGet(PALETTE_KEY);
+  if (cached) applyPalette(cached);
 }
 
 function currentPageSearch() {
@@ -1038,11 +1064,7 @@ function applyTheme(theme, options = {}) {
     meta.setAttribute("content", state.theme === "light" ? "#f6f7fa" : "#0b0d12");
   }
   syncPeopleLinks();
-  try {
-    window.localStorage.setItem(THEME_KEY, state.theme);
-  } catch (error) {
-    /* 忽略存储禁用 */
-  }
+  safeStorageSet(THEME_KEY, state.theme);
   window.dispatchEvent(new CustomEvent("mc:theme", { detail: state.theme }));
   // 2.6.6：localStorage 在部分 WebView 里会被清掉，主题再落一份到插件数据目录
   if (options.persist !== false) {
@@ -1375,11 +1397,8 @@ async function go(viewId, options) {
 
   state.view = viewId;
   state.group = findGroupOf(viewId);
-  try {
-    window.localStorage.setItem(NAV_KEY, viewId);
-  } catch (error) {
-    /* 忽略 */
-  }
+  if (typeof safeStorageSet === "function") safeStorageSet(NAV_KEY, viewId);
+  else { try { const store = typeof window !== "undefined" && window ? window.localStorage : null; if (store && typeof store.setItem === "function") store.setItem(NAV_KEY, viewId); } catch (error) { /* 忽略 */ } }
 
   const cinemaOverview = state.mode === "cinema" && viewId === "overview";
   $("#viewEyebrow").textContent = cinemaOverview ? "MEMORY COMPANION / ARCHIVE OS" : (view.eyebrow || "Memory Companion");
@@ -2412,11 +2431,7 @@ function applyMode(mode) {
   const label = $("#modeToggleLabel");
   if (button) button.setAttribute("aria-pressed", state.mode === "cinema" ? "true" : "false");
   if (label) label.textContent = state.mode === "cinema" ? "标准模式" : "终端模式";
-  try {
-    window.localStorage.setItem(MODE_KEY, state.mode);
-  } catch (error) {
-    /* 忽略存储禁用 */
-  }
+  safeStorageSet(MODE_KEY, state.mode);
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
     window.dispatchEvent(new CustomEvent("mc:mode", { detail: state.mode }));
   }
@@ -4572,6 +4587,14 @@ function typeLabel(memory) {
 let atlasAssetsPromise = null;
 
 const ATLAS_ASSET_VERSION = "2.6.15-atlas15";
+const ATLAS_3D_PRELOAD_MODULES = [
+  "./atlas-3d.js",
+  "./atlas-3d-shaders.js",
+  "./atlas-3d-hud.js",
+  "./atlas-3d-geometry.js",
+  "./atlas-3d-bloom.js",
+  "./atlas-hulls-export.js",
+];
 
 function buildAtlasAssetUrl(relPath) {
   const search = currentPageSearch();
@@ -4582,6 +4605,42 @@ function buildAtlasAssetUrl(relPath) {
   } catch (error) {
     return relPath + "?v=" + ATLAS_ASSET_VERSION;
   }
+}
+
+/**
+ * Dynamically inject <link rel="modulepreload"> hints for atlas-3d.js & all 5 WebGL2 submodules
+ * ONLY when entering the Memory Atlas tab (strictly 0 B 3D fetched on standard console initial load!).
+ */
+function prewarmAtlas3DModules() {
+  if (typeof document === "undefined" || !document.head) return;
+  for (let i = 0; i < ATLAS_3D_PRELOAD_MODULES.length; i += 1) {
+    const rel = ATLAS_3D_PRELOAD_MODULES[i];
+    const id = "mcAtlasModPreload_" + i;
+    if (document.getElementById(id)) continue;
+    const link = document.createElement("link");
+    link.id = id;
+    link.rel = "modulepreload";
+    link.href = buildAtlasAssetUrl(rel);
+    document.head.appendChild(link);
+  }
+}
+
+/**
+ * Kick off parallel vector-space + overview prefetch when switching into the Atlas tab
+ * so backend starfield data & ES module graph download concurrently (collapsing 3-hop waterfall to 1-2 hops).
+ */
+function startAtlasDataPrefetch() {
+  if (typeof window === "undefined" || typeof apiGet !== "function") return;
+  const prefs = state && state.uiPreferences && state.uiPreferences.atlas_defaults;
+  const viewMode = prefs && prefs.view_mode === "graph" ? "graph" : "vector";
+  if (viewMode !== "vector") return;
+  const projMode = prefs && prefs.projection_mode === "pca" ? "pca" : "manifold";
+  const key = projMode + "|0";
+  const existing = window.__MC_ATLAS_PREFETCH__;
+  if (existing && existing.key === key && Date.now() - existing.startedAt < 12000) return;
+  const qs = "mode=" + encodeURIComponent(projMode) + "&compact=1&allow_stale=1";
+  const promise = Promise.resolve(apiGet("/atlas/vector-space?" + qs)).catch(() => null);
+  window.__MC_ATLAS_PREFETCH__ = { key, startedAt: Date.now(), promise };
 }
 
 function ensureAtlasHostBridge() {
@@ -4624,6 +4683,7 @@ function ensureAtlasHostBridge() {
 
 function ensureAtlasAssets() {
   ensureAtlasHostBridge();
+  prewarmAtlas3DModules();
   if (typeof window !== "undefined" && window.MemoryAtlasView) {
     return Promise.resolve(window.MemoryAtlasView);
   }
@@ -4684,6 +4744,7 @@ defineView("atlas", {
     "mxp",
   ],
   async load() {
+    startAtlasDataPrefetch();
     const mod = await ensureAtlasAssets();
     return { ready: Boolean(mod) };
   },
@@ -13653,14 +13714,10 @@ async function boot() {
   bindShell();
   applyTheme(state.theme, { persist: false });
   applyMode(state.mode);
-  try {
-    const cachedDensity = window.localStorage.getItem(DENSITY_KEY);
-    if (cachedDensity) applyDensity(cachedDensity, { persist: false });
-  } catch (error) { /* 忽略存储禁用 */ }
-  try {
-    const cachedCss = window.localStorage.getItem(CUSTOM_CSS_KEY);
-    if (cachedCss) applyCustomCss(cachedCss, { persist: false });
-  } catch (error) { /* 忽略存储禁用 */ }
+  const cachedDensity = safeStorageGet(DENSITY_KEY);
+  if (cachedDensity) applyDensity(cachedDensity, { persist: false });
+  const cachedCss = safeStorageGet(CUSTOM_CSS_KEY);
+  if (cachedCss) applyCustomCss(cachedCss, { persist: false });
   renderRail();
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
@@ -13697,6 +13754,7 @@ async function boot() {
     const prefs = await apiGet("/ui-preferences").catch(() => null);
     if (prefs) {
       prefsLoaded = true;
+      state.uiPreferences = prefs;
       if (typeof prefs.palette === "string") applyPalette(prefs.palette);
       if (typeof prefs.density === "string") applyDensity(prefs.density, { persist: false });
       if (typeof prefs.custom_css === "string") applyCustomCss(prefs.custom_css, { persist: false });

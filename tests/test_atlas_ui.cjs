@@ -2968,7 +2968,7 @@ test("P0-15/P1-17/P1-18/P2-8/P2-10 regressions: switchDimension disposed guard, 
   const swEnd = atlasJs.indexOf("function dispose()", swStart);
   assert.ok(swStart > 0 && swEnd > swStart);
   const swSlice = atlasJs.slice(swStart, swStart + 4200);
-  assert.match(swSlice, /const mod = await import\(modUrl\);\s*if \(st\.disposed\) return;/, "await import(modUrl) 后必须立刻检查 st.disposed");
+  assert.match(swSlice, /await (?:import\(modUrl\)|prewarmAtlas3DEngine\(search\));\s*if \(st\.disposed\) return;/, "await 3D 引擎加载后必须立刻检查 st.disposed");
   assert.match(swSlice, /if \(st\.disposed\) \{\s*if \(instance && typeof instance\.dispose === "function"\)/, "engineFactory.create() 返回后若已 disposed 必须立即 instance.dispose()");
 
   // 2. P1-18: ensureHullsExportModule resets hullsExportLoadPromise on failure + empty graph export blocked

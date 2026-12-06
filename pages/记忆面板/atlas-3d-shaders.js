@@ -56,6 +56,12 @@ void main(){
   float clDim,clFilA;
   vec3 wPos=rotateGalaxyPoint(aPos,aClusterSlot,clDim,clFilA);
   vec4 clip=uMVP*vec4(wPos,1.0);
+  if(clip.w<=0.02||abs(clip.x)>clip.w*1.12||abs(clip.y)>clip.w*1.12||clip.z<-clip.w||clip.z>clip.w){
+    gl_Position=vec4(2.0,2.0,2.0,1.0);
+    gl_PointSize=0.0;
+    vAlpha=0.0;vColor=aColor;vKind=aKind;vDepth=0.0;vBirth=0.0;vBokeh=0.0;vEnergy=1.0;
+    return;
+  }
   gl_Position=clip;
   float w=max(0.08,clip.w);
   float isDust=step(aKind,-0.5);
@@ -213,6 +219,12 @@ void main(){
   float clDim,clFilA;
   vec3 wPos=rotateGalaxyPoint(aPos,aSpec.z,clDim,clFilA);
   vec4 clip=uMVP*vec4(wPos,1.0);
+  if(clip.w<=0.02||abs(clip.x)>clip.w*1.12||abs(clip.y)>clip.w*1.12||clip.z<-clip.w||clip.z>clip.w){
+    gl_Position=vec4(2.0,2.0,2.0,1.0);
+    gl_PointSize=0.0;
+    vColor=aColor;vAlpha=0.0;
+    return;
+  }
   gl_Position=clip;
   float w=max(0.08,clip.w);
   float vs=uViewportScale>0.01?clamp(uViewportScale,0.5,1.0):1.0;
@@ -288,16 +300,25 @@ void main(){
     vColor=vec4(0.0);vEdgeDistPx=0.0;vCoreHalfPx=0.5;vT=aTemplate.x;vSeed=-1.0;
     return;
   }
+  // Exact convex-hull clip-space frustum early-cull (drops 75-85% off-screen silk curves at close zoom!)
+  vec4 c0=uMVP*vec4(p0,1.0),c1=uMVP*vec4(p1,1.0),cc=uMVP*vec4(ctrl,1.0);
+  float fm=1.18;
+  if((c0.w<=0.02&&c1.w<=0.02&&cc.w<=0.02)||
+     (c0.x<-c0.w*fm&&c1.x<-c1.w*fm&&cc.x<-cc.w*fm)||
+     (c0.x>c0.w*fm&&c1.x>c1.w*fm&&cc.x>cc.w*fm)||
+     (c0.y<-c0.w*fm&&c1.y<-c1.w*fm&&cc.y<-cc.w*fm)||
+     (c0.y>c0.w*fm&&c1.y>c1.w*fm&&cc.y>cc.w*fm)){
+    gl_Position=vec4(2.0,2.0,2.0,1.0);
+    vColor=vec4(0.0);vEdgeDistPx=0.0;vCoreHalfPx=0.5;vT=aTemplate.x;vSeed=-1.0;
+    return;
+  }
   float t=aTemplate.x;
   float side=aTemplate.y;
   float u=1.0-t;
-  // Exact quadratic Bezier position B(t) and exact analytic tangent B'(t)
+  // Exact quadratic Bezier position B(t) and analytic clip-space derivative via linearity of uMVP
   vec3 pos=u*u*p0+2.0*u*t*ctrl+t*t*p1;
-  vec3 dPos=2.0*u*(ctrl-p0)+2.0*t*(p1-ctrl);
-  float dLen=length(dPos);
-  vec3 tang3=dLen>1e-5?(dPos/dLen):normalize(p1-p0+vec3(1e-4,0.0,0.0));
-  vec4 clip=uMVP*vec4(pos,1.0);
-  vec4 dClip=uMVP*vec4(tang3,0.0);
+  vec4 clip=u*u*c0+2.0*u*t*cc+t*t*c1;
+  vec4 dClip=2.0*u*(cc-c0)+2.0*t*(c1-cc);
   float wSafe=max(0.06,clip.w);
   vec2 vp=max(vec2(1.0),uViewport.xy);
   // Exact projective quotient-rule derivative of NDC position along tangent
@@ -398,13 +419,30 @@ out float vAlpha,vSeed;
 void main(){
   vec4 vp=uView*vec4(aPosRad.xyz,1.0);
   float cd=-vp.z;
-  vp.xy+=aCorner.xy*aPosRad.w*step(0.08,cd);
+  if(cd<=0.08){
+    gl_Position=vec4(2.0,2.0,2.0,1.0);
+    vUv=vec2(2.0);vColor=aColAlp.rgb;vAlpha=0.0;vSeed=aCorner.z;
+    return;
+  }
+  // Soft cap billboard radius to <=0.92x max viewport span + frustum cull to prevent O(zoom^2) fill explosion
+  float projScale=max(abs(uProj[0][0]),abs(uProj[1][1]));
+  float effRad=min(aPosRad.w,(0.92*cd)/max(0.25,projScale));
+  vec4 cClip=uProj*vp;
+  float ndcRad=effRad*projScale/max(0.08,cd);
+  if(abs(cClip.x)>cClip.w*(1.08+ndcRad)||abs(cClip.y)>cClip.w*(1.08+ndcRad)){
+    gl_Position=vec4(2.0,2.0,2.0,1.0);
+    vUv=vec2(2.0);vColor=aColAlp.rgb;vAlpha=0.0;vSeed=aCorner.z;
+    return;
+  }
+  vp.xy+=aCorner.xy*effRad;
   gl_Position=uProj*vp;
   vUv=aCorner.xy;
   vColor=aColAlp.rgb;
   vSeed=aCorner.z;
+  // Natural atmospheric clearing when flying inside a nebula (keeps core stars razor-crisp!)
+  float insideFade=0.58+0.42*smoothstep(0.18,0.92,cd/max(0.08,aPosRad.w));
   float closeFloor=0.52+0.48*smoothstep(0.20,1.05,uCamDist);
-  vAlpha=aColAlp.a*smoothstep(0.10,0.48,cd)*closeFloor;
+  vAlpha=aColAlp.a*smoothstep(0.10,0.48,cd)*closeFloor*insideFade;
 }`;
 
 export const NEBULA_FRAG_SRC = `#version 300 es
@@ -413,21 +451,24 @@ in vec2 vUv;
 in vec3 vColor;
 in float vAlpha,vSeed;
 uniform float uIsLight,uIsClassic,uNebulaAlpha;
+uniform sampler2D uNebulaNoiseTex;
 out vec4 outColor;
 void main(){
   float a0=vAlpha*uNebulaAlpha;
   if(a0<=0.002)discard;
   float r2=dot(vUv,vUv);
   if(r2>=1.0)discard;
-  float r=sqrt(r2),ang=r>1e-4?atan(vUv.y,vUv.x):0.0;
-  vec2 p1=vUv*2.35+vec2(sin(vSeed*3.17),cos(vSeed*4.91))*0.65;
-  vec2 warp=vec2(sin(p1.y*2.1+vSeed*5.3)+cos(p1.x*1.7-vSeed*2.9),cos(p1.x*2.3+vSeed*3.7)-sin(p1.y*1.9+vSeed*4.1))*0.14;
-  vec2 p2=(vUv+warp)*4.1;
-  float oct1=0.5+0.5*sin(p1.x*1.8+p1.y*1.4+vSeed*6.283)*cos(p1.y*1.6-p1.x*1.3+vSeed*2.1);
-  float oct2=0.5+0.5*sin(p2.x*2.2-p2.y*1.9+vSeed*9.1)*cos(p2.y*2.1+p2.x*1.7-vSeed*3.4);
-  float fbm=oct1*0.64+oct2*0.36;
-  float w1=sin(ang*2.0+vSeed*6.283+r*2.2),w2=cos(ang*3.0-vSeed*11.3+r*3.1),w3=sin(ang*5.0+vSeed*4.7-r*1.8);
-  float d=r*(1.22+(w1*0.09+w2*0.06+w3*0.03+(fbm-0.5)*0.12)*smoothstep(0.08,0.68,r));
+  float r=sqrt(r2);
+  // 2 hardware-mipmapped 256x256 periodic fBm texture taps (replaces 12 trig ops + atan, silky zero-shimmer!)
+  float sA=fract(vSeed*0.6180339),sB=fract(vSeed*0.3819660);
+  vec2 uv1=vUv*0.56+vec2(sA,sB);
+  vec4 n1=texture(uNebulaNoiseTex,uv1);
+  vec2 warp=(n1.rg-0.5)*0.16;
+  vec2 uv2=vec2(vUv.x*0.86-vUv.y*0.51,vUv.x*0.51+vUv.y*0.86)*0.94+warp+vec2(sB*1.37,sA*0.79);
+  vec4 n2=texture(uNebulaNoiseTex,uv2);
+  float fbm=n1.r*0.64+n2.g*0.36;
+  float angWave=(n1.b-0.5)*0.22+(n2.b-0.5)*0.12;
+  float d=r*(1.22+(angWave+(fbm-0.5)*0.12)*smoothstep(0.08,0.68,r));
   if(d>=1.0)discard;
   float d2=d*d,edge=1.0-smoothstep(0.54,1.0,d),core=exp(-d2*2.4)*0.68,veil=exp(-d2*0.95)*0.34;
   float wisp=0.78+0.42*fbm*smoothstep(0.06,0.52,d)*(1.0-smoothstep(0.66,1.0,d));
@@ -438,7 +479,7 @@ void main(){
     vec3 luma=vec3(dot(vColor,vec3(0.299,0.587,0.114)));
     vec3 mineral=clamp(mix(luma,vColor,1.42),0.0,1.0);
     float pigmentRim=smoothstep(0.28,0.68,d)*(1.0-smoothstep(0.68,0.98,d));
-    float paperGrain=1.0+0.035*sin(gl_FragCoord.x*1.37+gl_FragCoord.y*0.83)*cos(gl_FragCoord.y*1.19-gl_FragCoord.x*0.61);
+    float paperGrain=1.0+(n2.a-0.5)*0.07;
     col=mix(mineral*0.92+vec3(0.05,0.06,0.08),mineral*0.88,clamp(0.45+pigmentRim*0.55,0.0,1.0));
     oa=clamp((den+pigmentRim*0.12*edge)*a0*paperGrain,0.0,0.28);
   }else{

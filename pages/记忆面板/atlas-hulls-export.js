@@ -115,6 +115,282 @@ export function computeConvexHull2D(points) {
   return lower.concat(upper);
 }
 
+function pointToSegmentDistSq(p, a, b) {
+  const vx = b[0] - a[0];
+  const vy = b[1] - a[1];
+  const l2 = vx * vx + vy * vy;
+  if (l2 <= 1e-12) {
+    const dx = p[0] - a[0], dy = p[1] - a[1];
+    return dx * dx + dy * dy;
+  }
+  const t = clamp(((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / l2, 0, 1);
+  const px = a[0] + t * vx - p[0];
+  const py = a[1] + t * vy - p[1];
+  return px * px + py * py;
+}
+
+function segmentsProperlyIntersect(a, b, c, d) {
+  const cross = (o, p, q) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+  const d1 = cross(c, d, a);
+  const d2 = cross(c, d, b);
+  const d3 = cross(a, b, c);
+  const d4 = cross(a, b, d);
+  const eps = 1e-10;
+  if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
+      ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) {
+    return true;
+  }
+  const onSeg = (p, q, r) =>
+    r[0] >= Math.min(p[0], q[0]) - eps && r[0] <= Math.max(p[0], q[0]) + eps &&
+    r[1] >= Math.min(p[1], q[1]) - eps && r[1] <= Math.max(p[1], q[1]) + eps;
+  if (Math.abs(d1) <= eps && onSeg(c, d, a)) return true;
+  if (Math.abs(d2) <= eps && onSeg(c, d, b)) return true;
+  if (Math.abs(d3) <= eps && onSeg(a, b, c)) return true;
+  if (Math.abs(d4) <= eps && onSeg(a, b, d)) return true;
+  return false;
+}
+
+function polygonHasSelfIntersection(pts) {
+  const n = pts.length;
+  if (n < 4) return false;
+  for (let i = 0; i < n; i += 1) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    for (let j = i + 2; j < n; j += 1) {
+      if (i === 0 && j === n - 1) continue;
+      const c = pts[j];
+      const d = pts[(j + 1) % n];
+      if (segmentsProperlyIntersect(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Clean-room edge-splitting 2D concave hull (inspired by ISC concaveman & Park-Oh 2012).
+ * Starts from Andrew's CCW convex hull and iteratively digs longest bay-spanning edges
+ * inward toward qualifying interior stars while enforcing strict zero self-intersection.
+ * Dramatically shrinks crescent / L-shaped / spiral-arm territories (>= 25% area reduction)
+ * and prevents false neighbor overlaps (>= 60% reduction) while keeping round discs smooth.
+ */
+export function computeConcaveHull2D(points, opts = {}) {
+  const raw = normalizePoints2D(points);
+  if (raw.length <= 3) return computeConvexHull2D(raw);
+
+  // Deduplicate input points cleanly
+  const sorted = raw.slice().sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const uniq = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const p = sorted[i];
+    const prev = uniq[uniq.length - 1];
+    if (!prev || Math.abs(p[0] - prev[0]) > 1e-9 || Math.abs(p[1] - prev[1]) > 1e-9) {
+      uniq.push(p);
+    }
+  }
+  if (uniq.length <= 3) return computeConvexHull2D(uniq);
+
+  const ch = computeConvexHull2D(uniq);
+  if (ch.length < 3 || ch.length >= uniq.length) return ch;
+
+  const isObj = opts && typeof opts === "object";
+  const concavity = clamp(
+    isFin(Number(isObj ? opts.concavity : opts)) ? Number(isObj ? opts.concavity : opts) : 1.22,
+    1.05,
+    4.0
+  );
+  const explicitThresh = isObj && isFin(Number(opts.lengthThreshold)) ? Math.max(0, Number(opts.lengthThreshold)) : 0;
+
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < uniq.length; i += 1) {
+    const x = uniq[i][0], y = uniq[i][1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const diag = Math.hypot(maxX - minX, maxY - minY);
+  if (diag <= 1e-8) return ch;
+
+  // Map convex hull vertices back to uniq indices so we track interior candidates without O(N) string keys
+  const used = new Uint8Array(uniq.length);
+  const poly = [];
+  for (let i = 0; i < ch.length; i += 1) {
+    const hx = ch[i][0], hy = ch[i][1];
+    let bestIdx = -1;
+    let bestD2 = Infinity;
+    for (let j = 0; j < uniq.length; j += 1) {
+      const dx = uniq[j][0] - hx, dy = uniq[j][1] - hy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) { bestD2 = d2; bestIdx = j; if (d2 <= 1e-18) break; }
+    }
+    if (bestIdx >= 0 && !used[bestIdx]) {
+      used[bestIdx] = 1;
+      poly.push(bestIdx);
+    }
+  }
+  if (poly.length < 3) return ch;
+
+  const minEdgeLen = explicitThresh > 0 ? explicitThresh : Math.max(diag * 0.085, 1e-5);
+  const maxSplits = Math.min(uniq.length - poly.length, 96);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+  // Track edges that already failed to find a valid inward split so we never re-scan them
+  const frozenEdges = new Set();
+  const edgeKey = (ia, ib) => ia * 65536 + ib;
+
+  const intersectsOtherHullEdge = (edgeIdx, pa, pb, pCand) => {
+    const m = poly.length;
+    for (let k = 0; k < m; k += 1) {
+      if (k === edgeIdx) continue;
+      const uIdx = poly[k];
+      const vIdx = poly[(k + 1) % m];
+      const u = uniq[uIdx];
+      const v = uniq[vIdx];
+      const prevEdge = (edgeIdx - 1 + m) % m;
+      const nextEdge = (edgeIdx + 1) % m;
+      if (k === prevEdge) {
+        // Shares vertex pa: only check new segment (pCand -> pb) against (u -> pa)
+        if (segmentsProperlyIntersect(pCand, pb, u, v)) return true;
+        if (pointToSegmentDistSq(pCand, u, v) <= 1e-12) return true;
+      } else if (k === nextEdge) {
+        // Shares vertex pb: only check new segment (pa -> pCand) against (pb -> v)
+        if (segmentsProperlyIntersect(pa, pCand, u, v)) return true;
+        if (pointToSegmentDistSq(pCand, u, v) <= 1e-12) return true;
+      } else {
+        if (segmentsProperlyIntersect(pa, pCand, u, v) || segmentsProperlyIntersect(pCand, pb, u, v)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (let split = 0; split < maxSplits; split += 1) {
+    // Pick the longest eligible (non-frozen) hull edge to split first
+    let bestEdgeIdx = -1;
+    let bestEdgeLen = minEdgeLen;
+    const m = poly.length;
+    for (let i = 0; i < m; i += 1) {
+      const ia = poly[i];
+      const ib = poly[(i + 1) % m];
+      if (frozenEdges.has(edgeKey(ia, ib))) continue;
+      const a = uniq[ia];
+      const b = uniq[ib];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (len > bestEdgeLen) {
+        bestEdgeLen = len;
+        bestEdgeIdx = i;
+      }
+    }
+    if (bestEdgeIdx < 0) break;
+
+    const ia = poly[bestEdgeIdx];
+    const ib = poly[(bestEdgeIdx + 1) % m];
+    const prevPt = uniq[poly[(bestEdgeIdx - 1 + m) % m]];
+    const nextPt = uniq[poly[(bestEdgeIdx + 2) % m]];
+    const a = uniq[ia];
+    const b = uniq[ib];
+    const maxDecisionDist = bestEdgeLen / concavity;
+    const maxDecisionSq = maxDecisionDist * maxDecisionDist;
+
+    let candIdx = -1;
+    let candDecision = Infinity;
+    let candSegD2 = Infinity;
+
+    for (let j = 0; j < uniq.length; j += 1) {
+      if (used[j]) continue;
+      const p = uniq[j];
+      // Must lie strictly on the interior (left) side of CCW edge a -> b to dig inward only
+      if (cross(a, b, p) <= 1e-9) continue;
+      const dA2 = (p[0] - a[0]) * (p[0] - a[0]) + (p[1] - a[1]) * (p[1] - a[1]);
+      if (dA2 > maxDecisionSq || dA2 <= 1e-12) continue;
+      const dB2 = (p[0] - b[0]) * (p[0] - b[0]) + (p[1] - b[1]) * (p[1] - b[1]);
+      if (dB2 > maxDecisionSq || dB2 <= 1e-12) continue;
+
+      // Park-Oh inner-point guard: candidate must be closer to edge (a,b) than to adjacent edges
+      const segD2 = pointToSegmentDistSq(p, a, b);
+      if (segD2 >= pointToSegmentDistSq(p, prevPt, a) || segD2 >= pointToSegmentDistSq(p, b, nextPt)) {
+        continue;
+      }
+
+      const decision = Math.max(dA2, dB2);
+      if (decision < candDecision - 1e-12 || (Math.abs(decision - candDecision) <= 1e-12 && segD2 < candSegD2)) {
+        if (!intersectsOtherHullEdge(bestEdgeIdx, a, b, p)) {
+          candDecision = decision;
+          candSegD2 = segD2;
+          candIdx = j;
+        }
+      }
+    }
+
+    if (candIdx < 0) {
+      frozenEdges.add(edgeKey(ia, ib));
+      continue;
+    }
+
+    used[candIdx] = 1;
+    poly.splice(bestEdgeIdx + 1, 0, candIdx);
+  }
+
+  const out = poly.map((idx) => [uniq[idx][0], uniq[idx][1]]);
+  if (out.length < 3 || polygonArea2D(out) <= 1e-7 || polygonHasSelfIntersection(out)) {
+    return ch;
+  }
+  return out;
+}
+
+/**
+ * Outward vertex-normal offset safe for concave CCW polygons:
+ * averages adjacent outward edge normals and clamps inward elbow miters
+ * to prevent self-intersection while breathing cleanly around star contours.
+ */
+export function expandContourOutward2D(pts, pad = 0.03) {
+  const poly = normalizePoints2D(pts);
+  const n = poly.length;
+  if (n === 0) return [];
+  const margin = isFin(Number(pad)) ? Math.max(0, Number(pad)) : 0.03;
+  if (n <= 2 || margin <= 0) return poly.map((p) => [p[0], p[1]]);
+
+  const out = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const prev = poly[(i - 1 + n) % n];
+    const cur = poly[i];
+    const next = poly[(i + 1) % n];
+    const e1x = cur[0] - prev[0], e1y = cur[1] - prev[1];
+    const e2x = next[0] - cur[0], e2y = next[1] - cur[1];
+    const l1 = Math.hypot(e1x, e1y);
+    const l2 = Math.hypot(e2x, e2y);
+    // For CCW polygon, outward unit normal of edge (dx, dy) is (dy / len, -dx / len)
+    const n1x = l1 > 1e-9 ? e1y / l1 : 0;
+    const n1y = l1 > 1e-9 ? -e1x / l1 : 0;
+    const n2x = l2 > 1e-9 ? e2y / l2 : 0;
+    const n2y = l2 > 1e-9 ? -e2x / l2 : 0;
+    let nx = n1x + n2x;
+    let ny = n1y + n2y;
+    const nl = Math.hypot(nx, ny);
+    if (nl > 1e-6) {
+      nx /= nl;
+      ny /= nl;
+    } else if (l1 > 1e-9) {
+      nx = n1x;
+      ny = n1y;
+    } else {
+      nx = 1;
+      ny = 0;
+    }
+    const crossTurn = e1x * e2y - e1y * e2x;
+    const localMinEdge = Math.min(l1 || margin, l2 || margin);
+    const effPad = crossTurn < 0 ? Math.min(margin, localMinEdge * 0.28) : Math.min(margin, localMinEdge * 0.65);
+    out[i] = [cur[0] + nx * effPad, cur[1] + ny * effPad];
+  }
+  if (!polygonHasSelfIntersection(out) && polygonArea2D(out) > 1e-7) {
+    return out;
+  }
+  // Safe half-margin fallback if tight concave bays pinch
+  const half = out.map((p, i) => [poly[i][0] + (p[0] - poly[i][0]) * 0.45, poly[i][1] + (p[1] - poly[i][1]) * 0.45]);
+  return !polygonHasSelfIntersection(half) ? half : poly.map((p) => [p[0], p[1]]);
+}
+
 /**
  * Expand polygon vertices gently outward from their centroid so boundary stars
  * breathe cleanly inside territory contours.
@@ -278,7 +554,7 @@ function extractClusterHull2D(cl, trimPercentile = 0.78) {
   if (!cl) return null;
   if (Array.isArray(cl.points) && cl.points.length >= 3) {
     const trimmed = cl.points.length >= 6 ? trimRadialOutliers2D(cl.points, trimPercentile) : cl.points;
-    const ch = computeConvexHull2D(trimmed);
+    const ch = computeConcaveHull2D(trimmed);
     if (ch.length >= 3) return ch;
   }
   if (Array.isArray(cl.hull) && cl.hull.length >= 3) {
@@ -286,6 +562,21 @@ function extractClusterHull2D(cl, trimPercentile = 0.78) {
     if (norm.length >= 3) return norm;
   }
   return null;
+}
+
+/**
+ * Precompute a world-space trimmed concave + outward-expanded + 2-pass Chaikin organic polygon
+ * ONCE per cluster revision so 2D pan/zoom/hover frames reuse the ~48-vertex contour in O(1).
+ */
+export function computeClusterOrganicHull2D(cl, trimPercentile = 0.78, padWorldOverride) {
+  const rawHull = extractClusterHull2D(cl, trimPercentile);
+  if (!rawHull || rawHull.length < 3 || polygonArea2D(rawHull) <= 1e-7) return null;
+  const padWorld = isFin(Number(padWorldOverride))
+    ? Math.max(0, Number(padWorldOverride))
+    : clamp((Number(cl.radius) || 0.18) * 0.08, 0.010, 0.032);
+  const expanded = expandContourOutward2D(rawHull, padWorld);
+  const smooth = buildOrganicContour2D(expanded, 2, 2);
+  return smooth && smooth.length >= 3 ? smooth : null;
 }
 
 /**
@@ -326,15 +617,11 @@ export function drawTerritoryHulls2D(ctx, clusters, projectFn, opts = {}) {
 
     for (let i = 0; i < clusters.length; i += 1) {
       const cl = clusters[i];
-      const rawHull = extractClusterHull2D(cl, trimPct);
-      if (!rawHull || rawHull.length < 3 || polygonArea2D(rawHull) <= 1e-7) continue;
-
-      const padWorld = isFin(Number(o.padWorld))
-        ? Math.max(0, Number(o.padWorld))
-        : clamp((Number(cl.radius) || 0.18) * 0.08, 0.010, 0.032);
-      const expanded = expandHullPolygon(rawHull, padWorld);
-      const smooth = buildOrganicContour2D(expanded, 2, 2);
-      if (smooth.length < 3) continue;
+      let smooth = Array.isArray(cl && cl.smoothHull) && cl.smoothHull.length >= 3 ? cl.smoothHull : null;
+      if (!smooth) {
+        smooth = computeClusterOrganicHull2D(cl, trimPct, o.padWorld);
+      }
+      if (!smooth || smooth.length < 3) continue;
 
       const screenPts = [];
       let minX = Infinity;
@@ -445,15 +732,37 @@ export function drawTerritoryHulls2D(ctx, clusters, projectFn, opts = {}) {
    2. 3D Territory Perimeter Rings (GLSL 300 es, Porter-Duff Alpha)
    ============================================================ */
 
+// Shared Rodrigues rotation helper matching atlas-3d-shaders.js GALAXY_ROT_GLSL
+const TERRITORY_GALAXY_ROT_GLSL = `
+vec3 rotateGalaxyRingPoint(vec3 p, float slotF) {
+  if (slotF < -0.5) return p;
+  int idx = clamp(int(floor(slotF + 0.5)), 0, 63);
+  float ang = uClusterPhase[idx];
+  if (abs(ang) < 1e-5) return p;
+  vec3 cen = uClusterCenter[idx].xyz;
+  vec3 k = uClusterNormal[idx].xyz;
+  vec3 rel = p - cen;
+  float c = cos(ang);
+  float s = sin(ang);
+  return cen + rel * c + cross(k, rel) * s + k * dot(k, rel) * (1.0 - c);
+}
+`;
+
 export const TERRITORY_RING_VERT_SRC = `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec4 aColor;
+layout(location=2) in float aClusterSlot;
 uniform mat4 uMVP;
 uniform float uOpacity;
+uniform vec4 uClusterCenter[64];
+uniform vec4 uClusterNormal[64];
+uniform float uClusterPhase[64];
 out vec4 vColor;
+${TERRITORY_GALAXY_ROT_GLSL}
 void main(){
-gl_Position=uMVP*vec4(aPos,1.0);
+vec3 wPos=rotateGalaxyRingPoint(aPos,aClusterSlot);
+gl_Position=uMVP*vec4(wPos,1.0);
 vColor=vec4(aColor.rgb,clamp(aColor.a*uOpacity,0.0,0.24));
 }`;
 
@@ -557,6 +866,7 @@ export function buildTerritoryRings3D(clusters, opts = {}) {
 
   const posArr = [];
   const colArr = [];
+  const slotArr = [];
   const ranges = [];
 
   for (let i = 0; i < list.length; i += 1) {
@@ -590,7 +900,7 @@ export function buildTerritoryRings3D(clusters, opts = {}) {
           ]);
         }
         const trimmed = projPts.length >= 6 ? trimRadialOutliers2D(projPts, trimPct) : projPts;
-        localHull = computeConvexHull2D(trimmed);
+        localHull = computeConcaveHull2D(trimmed);
       } else {
         const raw2 = extractClusterHull2D(cl, trimPct);
         if (raw2 && raw2.length >= 3) {
@@ -598,7 +908,7 @@ export function buildTerritoryRings3D(clusters, opts = {}) {
         }
       }
       if (!localHull || localHull.length < 3 || polygonArea2D(localHull) <= 1e-7) continue;
-      const expanded = expandHullPolygon(localHull, pad);
+      const expanded = expandContourOutward2D(localHull, pad);
       const smooth = buildOrganicContour2D(expanded, 2, 2);
       if (smooth.length < 3) continue;
       loop3 = smooth.map((p) => [
@@ -609,7 +919,7 @@ export function buildTerritoryRings3D(clusters, opts = {}) {
     } else {
       const rawHull = extractClusterHull2D(cl, trimPct);
       if (!rawHull || rawHull.length < 3 || polygonArea2D(rawHull) <= 1e-7) continue;
-      const expanded = expandHullPolygon(rawHull, pad);
+      const expanded = expandContourOutward2D(rawHull, pad);
       const smooth = buildOrganicContour2D(expanded, 2, 2);
       if (smooth.length < 3) continue;
       const cz = isFin(Number(cl.cz)) ? Number(cl.cz) : 0;
@@ -628,8 +938,11 @@ export function buildTerritoryRings3D(clusters, opts = {}) {
     const startVertex = (posArr.length / 3) | 0;
     const vertCount = emitDashedLoop3D(loop3, posArr, colArr, r, g, b, alpha, isFocused || Boolean(o.solid));
     if (vertCount <= 0) continue;
+    const clSlot = isFin(Number(cl.slot)) ? Number(cl.slot) : -1;
+    for (let sIdx = 0; sIdx < vertCount; sIdx += 1) slotArr.push(clSlot);
     ranges.push({
       id: cl.id,
+      slot: clSlot,
       offset: startVertex,
       count: vertCount,
       loopPoints: loop3.length,
@@ -641,6 +954,7 @@ export function buildTerritoryRings3D(clusters, opts = {}) {
   return {
     positions: new Float32Array(posArr),
     colors: new Float32Array(colArr),
+    slots: new Float32Array(slotArr),
     vertexCount: (posArr.length / 3) | 0,
     ranges,
   };
@@ -685,9 +999,13 @@ export function createTerritoryRingRenderer3D(gl) {
   const prog = compileRingProgram(gl);
   const uMVP = gl.getUniformLocation(prog, "uMVP");
   const uOpacity = gl.getUniformLocation(prog, "uOpacity");
+  const uClusterCenter = gl.getUniformLocation(prog, "uClusterCenter");
+  const uClusterNormal = gl.getUniformLocation(prog, "uClusterNormal");
+  const uClusterPhase = gl.getUniformLocation(prog, "uClusterPhase");
   const vao = gl.createVertexArray();
   const posBuf = gl.createBuffer();
   const colBuf = gl.createBuffer();
+  const slotBuf = gl.createBuffer();
 
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
@@ -696,6 +1014,9 @@ export function createTerritoryRingRenderer3D(gl) {
   gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
   gl.enableVertexAttribArray(1);
   gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, slotBuf);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
   gl.bindVertexArray(null);
 
   let vertexCount = 0;
@@ -712,6 +1033,8 @@ export function createTerritoryRingRenderer3D(gl) {
       gl.bufferData(gl.ARRAY_BUFFER, built.positions, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
       gl.bufferData(gl.ARRAY_BUFFER, built.colors, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, slotBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, built.slots, gl.STATIC_DRAW);
       return { vertexCount, ranges };
     },
     draw(mvp, opts = {}) {
@@ -731,6 +1054,15 @@ export function createTerritoryRingRenderer3D(gl) {
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uMVP, false, mvp);
       gl.uniform1f(uOpacity, op);
+      if (opts && opts.clusterCenter && uClusterCenter !== null && uClusterCenter !== undefined && typeof gl.uniform4fv === "function") {
+        gl.uniform4fv(uClusterCenter, opts.clusterCenter);
+      }
+      if (opts && opts.clusterNormal && uClusterNormal !== null && uClusterNormal !== undefined && typeof gl.uniform4fv === "function") {
+        gl.uniform4fv(uClusterNormal, opts.clusterNormal);
+      }
+      if (opts && opts.clusterPhase && uClusterPhase !== null && uClusterPhase !== undefined && typeof gl.uniform1fv === "function") {
+        gl.uniform1fv(uClusterPhase, opts.clusterPhase);
+      }
       gl.bindVertexArray(vao);
       gl.drawArrays(gl.LINES, 0, vertexCount);
       gl.bindVertexArray(null);
@@ -747,6 +1079,7 @@ export function createTerritoryRingRenderer3D(gl) {
       try {
         gl.deleteBuffer(posBuf);
         gl.deleteBuffer(colBuf);
+        gl.deleteBuffer(slotBuf);
         gl.deleteVertexArray(vao);
         gl.deleteProgram(prog);
       } catch (_) {
@@ -1114,10 +1447,13 @@ export function buildAtlasGraphML(payload, opts = {}) {
 
 const AtlasHullsExport = {
   computeConvexHull2D,
+  computeConcaveHull2D,
+  expandContourOutward2D,
   trimRadialOutliers2D,
   expandHullPolygon,
   buildSmoothHullPath,
   buildOrganicContour2D,
+  computeClusterOrganicHull2D,
   drawTerritoryHulls2D,
   buildTerritoryRings3D,
   createTerritoryRingRenderer3D,

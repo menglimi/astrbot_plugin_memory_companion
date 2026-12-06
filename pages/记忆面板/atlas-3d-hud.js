@@ -117,14 +117,209 @@ function rgbaStr(rgb, a) {
   return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${clamp(a, 0, 1).toFixed(3)})`;
 }
 
-function approxLabelWidth(txt, isMajorCluster, isHub) {
-  const pad = isMajorCluster ? 32 : (isHub ? 30 : 24);
-  const ls = isMajorCluster ? 0.9 : 0.45;
-  let w = pad;
-  for (let i = 0; i < txt.length; i += 1) {
-    w += (txt.charCodeAt(i) > 255 ? 13.6 : 7.8) + ls;
+const DEFAULT_HUD_FONT_STACK = 'Inter, "Sarasa Gothic SC", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif';
+let _cachedHudFontStack = "";
+let _measureCtx = null;
+const _measureLru = new Map();
+const MEASURE_LRU_MAX = 4096;
+const _fitLru = new Map();
+const FIT_LRU_MAX = 4096;
+let _drawerEl = null;
+let _lastDrawerOpen = false;
+let _lastDrawerVw = 0;
+let _cachedDrawerW = 0;
+const _rotC = new Float64Array(64);
+const _rotS = new Float64Array(64);
+const _rotOn = new Uint8Array(64);
+
+function prepGalaxyRotCache(frames, phases) {
+  const n = frames && phases ? min(64, frames.length) : 0;
+  let any = false;
+  for (let i = 0; i < n; i += 1) {
+    const ang = phases[i];
+    if (abs(ang) > 1e-5) {
+      _rotC[i] = cos(ang);
+      _rotS[i] = sin(ang);
+      _rotOn[i] = 1;
+      any = true;
+    } else {
+      _rotOn[i] = 0;
+    }
   }
-  return min(196, ceil(w * 1.06));
+  return any ? n : 0;
+}
+
+export function resolveHudFontStack(forceRefresh = false) {
+  if (!forceRefresh && _cachedHudFontStack) return _cachedHudFontStack;
+  let stack = "";
+  if (typeof document !== "undefined" && typeof getComputedStyle === "function" && document.documentElement) {
+    try {
+      stack = String(getComputedStyle(document.documentElement).getPropertyValue("--font-sans") || "").trim();
+      if (!stack && document.body) {
+        stack = String(getComputedStyle(document.body).getPropertyValue("--font-sans") || "").trim();
+      }
+    } catch (_) {
+      stack = "";
+    }
+  }
+  _cachedHudFontStack = stack || DEFAULT_HUD_FONT_STACK;
+  return _cachedHudFontStack;
+}
+
+function getMeasureContext(preferredCtx) {
+  if (preferredCtx && typeof preferredCtx.measureText === "function") return preferredCtx;
+  if (_measureCtx) return _measureCtx;
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    try {
+      const c = document.createElement("canvas");
+      const ctx = c && typeof c.getContext === "function" ? c.getContext("2d") : null;
+      if (ctx && typeof ctx.measureText === "function") {
+        _measureCtx = ctx;
+        return _measureCtx;
+      }
+    } catch (_) { /* ignore */ }
+  }
+  return null;
+}
+
+function approxGlyphWidth(txt, fontSize, letterSpacingPx) {
+  const chars = Array.from(String(txt || ""));
+  const sz = isFin(fontSize) && fontSize > 0 ? fontSize : 11;
+  const ls = isFin(letterSpacingPx) ? letterSpacingPx : 0;
+  let w = 0;
+  for (let i = 0; i < chars.length; i += 1) {
+    const cp = chars[i].codePointAt(0) || 0;
+    const wide = cp > 0x2e7f || cp > 0xffff;
+    w += (wide ? sz * 1.02 : sz * 0.58) + ls;
+  }
+  return w;
+}
+
+function measureTextCached(ctx, fontStr, letterSpacingStr, txt, fontSize) {
+  const s = String(txt || "");
+  if (!s) return 0;
+  const mctx = getMeasureContext(ctx);
+  if (!mctx) {
+    const emVal = parseFloat(letterSpacingStr) || 0;
+    return approxGlyphWidth(s, fontSize, emVal * (fontSize || 11));
+  }
+  const key = fontStr + "|" + (letterSpacingStr || "") + "|" + s;
+  const cached = _measureLru.get(key);
+  if (cached !== undefined) {
+    _measureLru.delete(key);
+    _measureLru.set(key, cached);
+    return cached;
+  }
+  if (mctx.font !== fontStr) mctx.font = fontStr;
+  if ("letterSpacing" in mctx && letterSpacingStr !== undefined) {
+    try { mctx.letterSpacing = letterSpacingStr; } catch (_) { /* ignore */ }
+  }
+  const w = Number(mctx.measureText(s).width) || 0;
+  if (_measureLru.size >= MEASURE_LRU_MAX) {
+    const oldest = _measureLru.keys().next().value;
+    if (oldest !== undefined) _measureLru.delete(oldest);
+  }
+  _measureLru.set(key, w);
+  return w;
+}
+
+/**
+ * Pixel-exact binary-search ellipsis truncation (zero CJK horizontal squishing!).
+ * Splits by Unicode code points via Array.from so CJK glyphs and surrogate pairs never corrupt.
+ */
+export function fitHudTextToMaxWidth(text, maxWidthPx, measureFn) {
+  const raw = String(text || "");
+  const limit = max(24, Number(maxWidthPx) || 158);
+  const meas = typeof measureFn === "function" ? measureFn : (s) => approxGlyphWidth(s, 11.5, 0.45);
+  const fullW = meas(raw);
+  if (fullW <= limit + 0.5) return { text: raw, width: fullW, truncated: false };
+  const chars = Array.from(raw);
+  if (chars.length <= 1) return { text: raw, width: min(fullW, limit), truncated: false };
+
+  const ell = "…";
+  let lo = 1;
+  let hi = chars.length - 1;
+  let bestStr = chars[0] + ell;
+  let bestW = meas(bestStr);
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cand = chars.slice(0, mid).join("").trimEnd() + ell;
+    const cw = meas(cand);
+    if (cw <= limit + 0.25) {
+      bestStr = cand;
+      bestW = cw;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return { text: bestStr, width: bestW, truncated: true };
+}
+
+function fitHudTextCached(ctx, fontStr, lsStr, raw, maxWidthPx, fontSize) {
+  const s = String(raw || "");
+  if (!s) return { text: "", width: 0, truncated: false };
+  const limit = max(24, Number(maxWidthPx) || 158);
+  const mctx = getMeasureContext(ctx);
+  const fKey = (mctx ? "1|" : "0|") + fontStr + "|" + (lsStr || "") + "|" + Math.round(limit * 2) + "|" + s;
+  const hit = _fitLru.get(fKey);
+  if (hit !== undefined) {
+    _fitLru.delete(fKey);
+    _fitLru.set(fKey, hit);
+    return hit;
+  }
+  const res = fitHudTextToMaxWidth(s, limit, (sub) => measureTextCached(ctx, fontStr, lsStr, sub, fontSize));
+  if (_fitLru.size >= FIT_LRU_MAX) {
+    const oldest = _fitLru.keys().next().value;
+    if (oldest !== undefined) _fitLru.delete(oldest);
+  }
+  _fitLru.set(fKey, res);
+  return res;
+}
+
+function resolveDrawerRightInset(S) {
+  if (S && isFin(S.drawerRightPx) && S.drawerRightPx >= 0) {
+    return clamp(S.drawerRightPx, 0, max(0, (S.w || 800) - 180));
+  }
+  if (!S || S.w < 769 || typeof document === "undefined") return 0;
+  if (!_drawerEl || !_drawerEl.isConnected) {
+    _drawerEl = document.getElementById("drawer");
+    _lastDrawerOpen = false;
+    _cachedDrawerW = 0;
+  }
+  const d = _drawerEl;
+  if (!d || !d.classList || !d.classList.contains("is-open")) {
+    _lastDrawerOpen = false;
+    return 0;
+  }
+  if (!_lastDrawerOpen || _lastDrawerVw !== S.w || _cachedDrawerW <= 0) {
+    let rw = 0;
+    if (typeof d.getBoundingClientRect === "function") {
+      const rect = d.getBoundingClientRect();
+      if (rect && isFin(rect.width) && rect.width > 0) rw = rect.width;
+    }
+    if (rw <= 0) rw = S.w <= 1024 ? min(360, S.w * 0.44) : min(480, S.w * 0.45);
+    _cachedDrawerW = rw;
+    _lastDrawerOpen = true;
+    _lastDrawerVw = S.w;
+  }
+  return clamp(_cachedDrawerW + 10, 0, max(0, S.w - 180));
+}
+
+function measureHudLabelBox(txt, isMajorCluster, isHub, isCluster, isFocus, ctx) {
+  const fontFamily = resolveHudFontStack();
+  const fontSize = isCluster ? (isMajorCluster ? 12.0 : 10.5) : isFocus ? 11.8 : 10.4;
+  const fontWeight = isFocus ? "600" : (isCluster && isMajorCluster ? "500" : "400");
+  const fontStr = `${fontWeight} ${fontSize.toFixed(2)}px ${fontFamily}`;
+  const lsStr = isCluster ? (isMajorCluster ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : "0.015em");
+  const maxTextW = isCluster ? 158 : (isFocus ? 154 : 148);
+  const fitted = fitHudTextCached(ctx, fontStr, lsStr, txt, maxTextW, fontSize);
+  const pad = isCluster ? (isMajorCluster ? 26 : 22) : (isHub ? 20 : 16);
+  return {
+    text: fitted.text,
+    textW: fitted.width,
+    wb: min(196, ceil(fitted.width + pad)),
+  };
 }
 
 function drawPillRect(ctx, x, y, w, h, r) {
@@ -246,12 +441,34 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
   let lastLayoutMs = -1e9;
   let lastVisibleList = [];
   let layoutDirty = true;
+  let softDirty = false;
   let lastCam = null;
+  let lastHudSnap = "";
+  let lastHudCtx = null;
+  let lastHudCw = 0;
+  let lastHudCh = 0;
+  let lastHudDraw = null;
 
-  function invalidate() {
+  function invalidate(opts) {
+    const o = opts || null;
+    const fontDirty = !o || o.fontDirty !== false;
+    const soft = !!(o && o.soft);
+    if (fontDirty) {
+      _cachedHudFontStack = "";
+      _fitLru.clear();
+      lastHudSnap = "";
+      lastHudDraw = null;
+    }
     layoutDirty = true;
-    lastLayoutMs = -1e9;
-    lastCam = null;
+    if (soft) {
+      softDirty = true;
+    } else {
+      softDirty = false;
+      lastLayoutMs = -1e9;
+      lastCam = null;
+      lastHudSnap = "";
+      lastHudDraw = null;
+    }
   }
 
   function clear() {
@@ -260,11 +477,14 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     prevLabelIds = new Set();
     lastVisibleList = [];
     layoutDirty = true;
+    softDirty = false;
     lastLayoutMs = -1e9;
     lastCam = null;
+    lastHudSnap = "";
+    lastHudDraw = null;
   }
 
-  function runLayoutPass(S, proj, palRgb255, nodeRgb255, opts) {
+  function runLayoutPass(S, proj, palRgb255, nodeRgb255, opts, measureCtx) {
     const hasFocus = !!(S.sel || S.hovId || (S.probe && S.probe.hits && S.probe.hits.length));
     // Hierarchical Zoom LOD thresholds:
     // Panorama: S.dist >= 2.15 (top major galaxies)
@@ -274,7 +494,9 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     const midZoom = S.dist < 2.15;
     const isG = S.mode === "graph";
     const cands = [];
-    const inB = (x, y) => x >= 32 && x <= S.w - 32 && y >= 56 && y <= S.h - 52;
+    const rightInset = resolveDrawerRightInset(S);
+    const visRight = max(160, S.w - rightInset);
+    const inB = (x, y) => x >= 32 && x <= visRight - 20 && y >= 56 && y <= S.h - 52;
     const padX = isFin(opts && opts.padX) ? opts.padX : (isG ? 10 : 8);
     const padY = isG ? 6 : 5;
     const isObsidian = !(S.tokens && S.tokens.isLight) && S.starColorway === "obsidian_gold";
@@ -285,7 +507,8 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         .filter((cl) => cl && !(S.vMask && S.vData.columns && S.vData.columns.c && S.clVis && (S.clVis.get(cl.id) || 0) <= 0))
         .slice()
         .sort((a, b) => (b.count || 0) - (a.count || 0));
-      const majorQuota = S.w < 768 ? 6 : 10;
+      const denMul = S.lblDen === "sparse" ? 0.6 : S.lblDen === "dense" ? 1.45 : 1.0;
+      const majorQuota = max(4, Math.round((S.w < 768 ? 6 : 10) * denMul));
       const clC = [];
       for (let rank = 0; rank < sortedCl.length; rank += 1) {
         const cl = sortedCl[rank];
@@ -297,6 +520,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         if (!p || !inB(p.sx, p.sy)) continue;
         const tx = cleanLabel(cl.label);
         if (!tx) continue;
+        const fitted = measureHudLabelBox(tx, isMajor, false, true, isHCl, measureCtx);
         const id = "cl:" + cl.id;
         const hyst = prevLabelIds.has(id) ? 8 : 0;
         const subFade = isMajor || isHCl ? 1.0 : clamp((2.15 - S.dist) / 0.55, 0.25, 0.92);
@@ -305,7 +529,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           : palRgb255(cl.id);
         clC.push({
           id,
-          text: tx,
+          text: fitted.text,
           wx: cl.cx || 0,
           wy: cl.cy || 0,
           wz: cl.cz || 0,
@@ -316,7 +540,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           sx: p.sx,
           sy: p.sy - (isMajor ? 12 : 9),
           depth: p.depth,
-          wb: approxLabelWidth(tx, isMajor),
+          wb: fitted.wb,
           hb: isMajor ? 22 : 19,
           pri: (isHCl ? 205 : (hasFocus ? 58 : (isMajor ? 136 : 92))) + min(26, (cl.count || 0) / 14) + hyst,
           cls: isHCl ? "is-cluster is-focus" : (isMajor ? "is-cluster is-major" : "is-cluster is-sub"),
@@ -327,7 +551,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         });
       }
       if (clC.length > 1) {
-        relaxLabelsContinuous(clC, S.w, S.h, padX * 2 + 4, padY * 2 + 4, 24);
+        relaxLabelsContinuous(clC, visRight, S.h, padX * 2 + 4, padY * 2 + 4, 24);
       }
       for (let i = 0; i < clC.length; i += 1) cands.push(clC[i]);
     } else if (S.mode === "vector" && S.vData && isA(S.vData.clusters) && deep) {
@@ -354,11 +578,12 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       if (focalCl) {
         const tx = cleanLabel(focalCl.label);
         if (tx) {
-          const bcX = S.w * 0.5;
+          const fitted = measureHudLabelBox(tx, true, false, true, false, measureCtx);
+          const bcX = visRight * 0.5;
           const bcY = S.w < 768 ? 72 : 76;
           cands.push({
             id: "cl-bc:" + focalCl.id,
-            text: tx,
+            text: fitted.text,
             wx: focalCl.cx || 0,
             wy: focalCl.cy || 0,
             wz: focalCl.cz || 0,
@@ -370,7 +595,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             sx: bcX,
             sy: bcY,
             depth: 0.1,
-            wb: approxLabelWidth(tx, true),
+            wb: fitted.wb,
             hb: 22,
             pri: 215,
             cls: "is-cluster is-major is-breadcrumb",
@@ -383,53 +608,116 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       }
     }
 
+    const isCompactVp = S.w < 768;
+    const lblMul = S.lblDen === "sparse" ? 0.6 : S.lblDen === "dense" ? 1.45 : 1.0;
+    const baseMaxL = S.sel ? (isCompactVp ? 6 : (isG ? 16 : 8)) : (isCompactVp ? 6 : deep ? 18 : (midZoom ? 16 : 12));
+    const maxL = isCompactVp && lblMul <= 1.0 ? Math.min(6, max(4, Math.round(baseMaxL * lblMul))) : max(4, Math.round(baseMaxL * lblMul));
+
     const stride = deep ? 1 : (S.ptCnt > 480 ? ceil(S.ptCnt / 360) : 1);
-    const maxCh = isG ? 12 : 13;
     const checkTime = S.mode === "vector" && S.ptTime && S.ptTime.length >= S.ptCnt && (S.tlMin > 0 || S.tlMax < 1.5);
     const frames = S.clFrames || [];
     const phases = S.clPhases || null;
     const ptSlots = S.ptSlot || null;
+    const rotN = prepGalaxyRotCache(frames, phases);
+    const topK = min(128, max(64, maxL * 4));
+    const rawPts = [];
+    let minRawPri = -1e9;
+    const useInlineProj = !!(opts && opts.inlineProj && S.mvp && S.mvp.length >= 16);
+    const mvp = useInlineProj ? S.mvp : null;
+    const m0 = mvp ? mvp[0] : 0, m1 = mvp ? mvp[1] : 0, m2 = mvp ? mvp[2] : 0, m3 = mvp ? mvp[3] : 0;
+    const m4 = mvp ? mvp[4] : 0, m5 = mvp ? mvp[5] : 0, m6 = mvp ? mvp[6] : 0, m7 = mvp ? mvp[7] : 0;
+    const m8 = mvp ? mvp[8] : 0, m9 = mvp ? mvp[9] : 0, m10 = mvp ? mvp[10] : 0, m11 = mvp ? mvp[11] : 0;
+    const m12 = mvp ? mvp[12] : 0, m13 = mvp ? mvp[13] : 0, m14 = mvp ? mvp[14] : 0, m15 = mvp ? mvp[15] : 0;
+    const vw = S.w, vh = S.h, deepDepthMax = S.dist * 2.15;
+    const ptPos = S.ptPos;
+    const ptMeta = S.ptMeta;
+    const hovId = S.hovId;
+    const hasSelFlag = !!S.sel;
+    const idPrefix = isG ? "g:" : "m:";
 
+    // Phase 1: Lightweight projection + priority Top-K pre-filtering (ZERO measureText / regex on culled stars!)
     for (let i = 0; i < S.ptCnt; i += 1) {
-      const m = S.ptMeta[i];
+      const m = ptMeta[i];
       if (!m) continue;
       if (checkTime) {
         const tn = S.ptTime[i];
         if (tn >= 0 && (tn < S.tlMin || tn > S.tlMax)) continue;
       }
-      const isHovNode = !!(S.hovId && m.id === S.hovId);
+      const isHovNode = !!(hovId && m.id === hovId);
       const role = isHovNode ? "focus" : m.role;
       // STRICT MACRO SENTENCE LEAK GUARD: single-memory labels NEVER appear when S.dist >= 1.35!
       if (S.mode === "vector" && role === "normal" && !deep) continue;
       if (role === "normal") {
-        if (S.sel) continue;
+        if (hasSelFlag) continue;
         if (isG && m.data && (m.data.node_type === "memory" || m.data.node_type === "cue") && !deep) continue;
         if (!deep && ((!isG && i % stride !== 0) || m.priority < 64)) continue;
+        // Cheap upper-bound priority pre-reject before 3D rotation & projection
+        if (rawPts.length >= topK && (m.priority + (deep ? 60 : 8)) < minRawPri) continue;
       }
-      let wx = S.ptPos[i * 3], wy = S.ptPos[i * 3 + 1], wz = S.ptPos[i * 3 + 2];
+      const i3 = i * 3;
+      let wx = ptPos[i3], wy = ptPos[i3 + 1], wz = ptPos[i3 + 2];
       const clSlot = ptSlots && ptSlots.length > i ? ptSlots[i] : -1;
-      if (clSlot >= 0 && clSlot < frames.length && phases && abs(phases[clSlot]) > 1e-5) {
-        const rp = rotPt(wx, wy, wz, frames[clSlot], phases[clSlot]);
-        wx = rp[0]; wy = rp[1]; wz = rp[2];
+      if (rotN > 0 && clSlot >= 0 && clSlot < rotN && _rotOn[clSlot]) {
+        const f = frames[clSlot];
+        const rx = wx - f.cx, ry = wy - f.cy, rz = wz - f.cz;
+        const kx = f.n[0], ky = f.n[1], kz = f.n[2];
+        const rc = _rotC[clSlot], rs = _rotS[clSlot], oneC = 1 - rc;
+        const kdr = kx * rx + ky * ry + kz * rz;
+        wx = f.cx + rx * rc + (ky * rz - kz * ry) * rs + kx * kdr * oneC;
+        wy = f.cy + ry * rc + (kz * rx - kx * rz) * rs + ky * kdr * oneC;
+        wz = f.cz + rz * rc + (kx * ry - ky * rx) * rs + kz * kdr * oneC;
       }
-      const p = proj(wx, wy, wz);
-      if (!p || !inB(p.sx, p.sy)) continue;
-      if (deep && role === "normal" && p.depth > S.dist * 2.15) continue;
+      let sx, sy, depth;
+      if (useInlineProj) {
+        const cw = m3 * wx + m7 * wy + m11 * wz + m15;
+        if (cw <= 0.02) continue;
+        const ndcZ = (m2 * wx + m6 * wy + m10 * wz + m14) / cw;
+        if (ndcZ < -1 || ndcZ > 1) continue;
+        sx = (((m0 * wx + m4 * wy + m8 * wz + m12) / cw) * 0.5 + 0.5) * vw;
+        sy = (0.5 - ((m1 * wx + m5 * wy + m9 * wz + m13) / cw) * 0.5) * vh;
+        depth = cw;
+      } else {
+        const p = proj(wx, wy, wz);
+        if (!p) continue;
+        sx = p.sx; sy = p.sy; depth = p.depth;
+      }
+      if (!inB(sx, sy)) continue;
+      if (deep && role === "normal" && depth > deepDepthMax) continue;
 
-      const cleanedTxt = cleanLabel(m.label);
-      const txt = cleanedTxt.length > maxCh ? cleanedTxt.slice(0, maxCh) + "…" : cleanedTxt;
-      if (!txt) continue;
-      const id = (isG ? "g:" : "m:") + m.id;
+      const id = idPrefix + m.id;
       const hyst = prevLabelIds.has(id) ? 8 : 0;
       const basePri = role === "focus"
         ? max(224, m.priority)
-        : (role === "normal" && deep ? m.priority + max(0, 52 - p.depth * 24) : m.priority);
+        : (role === "normal" && deep ? m.priority + max(0, 52 - depth * 24) : m.priority);
+      const pri = basePri + hyst;
+      if (role === "normal" && rawPts.length >= topK && pri < minRawPri) continue;
+
+      rawPts.push({ i, m, id, role, sx, sy, depth, pri, clSlot });
+      if (rawPts.length >= topK * 2) {
+        rawPts.sort((a, b) => b.pri - a.pri);
+        rawPts.length = topK;
+        minRawPri = rawPts[topK - 1].pri;
+      }
+    }
+
+    // Phase 2: Measure text ONLY for the Top-K highest-priority in-viewport candidates!
+    if (rawPts.length > 1) rawPts.sort((a, b) => b.pri - a.pri);
+    const ptLimit = min(rawPts.length, topK);
+    for (let k = 0; k < ptLimit; k += 1) {
+      const rp = rawPts[k];
+      const m = rp.m;
+      const role = rp.role;
+      const cleanedTxt = m.labelCleaned ? m.label : cleanLabel(m.label);
+      if (!cleanedTxt) continue;
+      const isHubNode = isG && role === "normal";
+      const fittedNode = measureHudLabelBox(cleanedTxt, false, isHubNode, false, role === "focus", measureCtx);
+      const txt = fittedNode.text;
+      if (!txt) continue;
       const rgb = isG
         ? nodeRgb255(m.data && m.data.node_type)
         : isObsidian
           ? (role === "focus" ? [255, 240, 196] : [220, 232, 252])
           : (S.vData && S.vData.columns && S.vData.columns.c ? palRgb255(S.vData.columns.c[m.index]) : (S.tokens.accent || [188, 218, 245]));
-      const isHubNode = isG && role === "normal";
       // Graph mode: anchor each node label directly above its node at (p.sx, p.sy - r - 6)
       // with ZERO radial shoulder push and ZERO unbounded relaxation (MIT Sigma.js pattern).
       const nodeR = isG
@@ -446,23 +734,24 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           )
         : 5;
       const anchorOffY = nodeR + 6;
-      const baseAnchorY = p.sy - anchorOffY;
+      const baseAnchorY = rp.sy - anchorOffY;
+      const i3 = rp.i * 3;
       cands.push({
-        id,
+        id: rp.id,
         text: txt,
-        wx: S.ptPos[i * 3],
-        wy: S.ptPos[i * 3 + 1],
-        wz: S.ptPos[i * 3 + 2],
-        clSlot,
+        wx: ptPos[i3],
+        wy: ptPos[i3 + 1],
+        wz: ptPos[i3 + 2],
+        clSlot: rp.clSlot,
         anchorOffY,
-        anchorSx: p.sx,
+        anchorSx: rp.sx,
         anchorSy: baseAnchorY,
-        sx: p.sx,
+        sx: rp.sx,
         sy: baseAnchorY,
-        depth: p.depth,
-        wb: approxLabelWidth(txt, false, isHubNode),
+        depth: rp.depth,
+        wb: fittedNode.wb,
         hb: role === "focus" ? 21 : 18,
-        pri: basePri + hyst,
+        pri: rp.pri,
         cls: role === "focus" ? "is-focus" : role === "neighbor" ? "is-neighbor" : "",
         kind: role === "focus" ? "focus" : role === "neighbor" ? "neighbor" : (isG ? "hub" : "normal"),
         tier: role === "focus" ? "focus" : "detail",
@@ -472,9 +761,6 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     }
 
     cands.sort((a, b) => b.pri - a.pri);
-
-    const isCompactVp = S.w < 768;
-    const maxL = S.sel ? (isCompactVp ? 6 : (isG ? 16 : 8)) : (isCompactVp ? 6 : deep ? 18 : (midZoom ? 16 : 12));
 
     // O(1) priority-ordered screen-space spatial-grid label culling (Sigma.js pattern):
     // In Graph mode, ambient labels sit strictly anchored above their nodes and reject
@@ -495,7 +781,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       const wb = c.wb;
       const hb = c.hb;
       const tryP = (x, y) => {
-        if (x - wb * 0.5 < 10 || x + wb * 0.5 > S.w - 10 || y - hb < 46 || y > S.h - 46) return null;
+        if (x - wb * 0.5 < 10 || x + wb * 0.5 > visRight - 10 || y - hb < 46 || y > S.h - 46) return null;
         const b = { x1: x - wb * 0.5 - padX, y1: y - hb - padY, x2: x + wb * 0.5 + padX, y2: y + padY };
         return labelGrid.collides(b) ? null : b;
       };
@@ -586,8 +872,8 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     prevLabelIds = nextIds;
   }
 
-  function drawOffscreenFocusArrow(ctx, S, tokens) {
-    if (!S.sel || !isFin(S.focusWorldX)) return;
+  function computeOffscreenFocusArrow(S, tokens) {
+    if (!S.sel || !isFin(S.focusWorldX) || !S.mvp) return null;
     let x = S.focusWorldX, y = S.focusWorldY, z = S.focusWorldZ;
     const fSlot = S.focusClusterSlot;
     if (fSlot >= 0 && S.clFrames && fSlot < S.clFrames.length && S.clPhases && abs(S.clPhases[fSlot]) > 1e-5) {
@@ -601,46 +887,89 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     const sx = (ndcX * 0.5 + 0.5) * S.w;
     const sy = (0.5 - ndcY * 0.5) * S.h;
     const marginX = 28, marginTop = 64, marginBot = 60;
-    if (cw > 0.02 && sx >= marginX && sx <= S.w - marginX && sy >= marginTop && sy <= S.h - marginBot) return;
+    const visRight = max(160, S.w - resolveDrawerRightInset(S));
+    if (cw > 0.02 && sx >= marginX && sx <= visRight - marginX && sy >= marginTop && sy <= S.h - marginBot) return null;
 
-    const cx = S.w * 0.5, cy = S.h * 0.5;
+    const cx = visRight * 0.5, cy = S.h * 0.5;
     let dx = sx - cx, dy = sy - cy;
     if (cw <= 0.02) { dx = -dx; dy = -dy; }
     const len = hypot(dx, dy) || 1;
     dx /= len; dy /= len;
 
-    const halfW = max(60, S.w * 0.5 - 38);
+    const halfW = max(60, visRight * 0.5 - 38);
     const halfH = max(60, S.h * 0.5 - 78);
     const dist = min(abs(dx) > 1e-4 ? halfW / abs(dx) : 1e6, abs(dy) > 1e-4 ? halfH / abs(dy) : 1e6);
-    const ax = clamp(cx + dx * dist, 32, S.w - 32);
+    const ax = clamp(cx + dx * dist, 32, visRight - 32);
     const ay = clamp(cy + dy * dist, 74, S.h - 70);
     const ang = atan2(dy, dx);
     const isL = !!(tokens && tokens.isLight);
     const col = isL ? (tokens.accent || [46, 114, 182]) : [244, 199, 107];
+    return { ax, ay, ang, isL, col };
+  }
 
+  function drawOffscreenFocusArrow(ctx, arrow) {
+    if (!arrow) return;
     ctx.save();
-    ctx.translate(ax, ay);
-    ctx.rotate(ang);
+    ctx.translate(arrow.ax, arrow.ay);
+    ctx.rotate(arrow.ang);
     ctx.beginPath();
     ctx.moveTo(9, 0); ctx.lineTo(-6, -6); ctx.lineTo(-3, 0); ctx.lineTo(-6, 6);
     ctx.closePath();
-    ctx.fillStyle = rgbaStr(col, 0.94);
+    ctx.fillStyle = rgbaStr(arrow.col, 0.94);
     ctx.fill();
-    ctx.strokeStyle = isL ? "rgba(255,255,255,0.92)" : "rgba(5,7,13,0.90)";
+    ctx.strokeStyle = arrow.isL ? "rgba(255,255,255,0.92)" : "rgba(5,7,13,0.90)";
     ctx.lineWidth = 1.1;
     ctx.stroke();
     ctx.restore();
   }
 
   function drawHudCanvas(ctx, w, h, dpr, S, visible) {
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-
     const tokens = S.tokens || {};
     const isArchivalIvory = !!tokens.isArchivalIvory || S.starColorway === "archival_ivory";
     const isL = !!tokens.isLight || isArchivalIvory;
     const isObsv = !isL && S.starColorway === "observatory";
+    const arrow = computeOffscreenFocusArrow(S, tokens);
+
+    // Dirty snapshot guard: skip full-canvas clearRect + redraw (saves ~16MB/frame 2D texture upload)
+    // whenever backing canvas is unchanged and every label & focus arrow moved <0.25px with stable opacity!
+    const hasBacking = !!(ctx.canvas && ctx.canvas.width > 0 && ctx.canvas.height > 0);
+    if (hasBacking) {
+      const cW = ctx.canvas.width;
+      const cH = ctx.canvas.height;
+      const metaKey = `${w}|${h}|${dpr}|${isL ? 1 : 0}|${isObsv ? 1 : 0}|${isArchivalIvory ? 1 : 0}|${S.mode}|${arrow ? `${Math.round(arrow.ax * 4)},${Math.round(arrow.ay * 4)},${Math.round(arrow.ang * 40)}` : "0"}`;
+      if (ctx === lastHudCtx && cW === lastHudCw && cH === lastHudCh && metaKey === lastHudSnap && lastHudDraw && lastHudDraw.length === visible.length) {
+        let same = true;
+        for (let i = 0; i < visible.length; i += 1) {
+          const it = visible[i];
+          const prev = lastHudDraw[i];
+          if (
+            it.id !== prev.id || it.text !== prev.text || it.kind !== prev.kind || it.tier !== prev.tier ||
+            abs(it.sx - prev.sx) >= 0.25 || abs(it.sy - prev.sy) >= 0.25 ||
+            abs(it.anchorSx - prev.anchorSx) >= 0.25 || abs(it.anchorSy - prev.anchorSy) >= 0.25 ||
+            abs(it.opacity - prev.opacity) >= 0.015 || abs(it.dofScale - prev.dofScale) >= 0.025
+          ) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return;
+      }
+      lastHudCtx = ctx;
+      lastHudCw = cW;
+      lastHudCh = cH;
+      lastHudSnap = metaKey;
+      const nextDraw = new Array(visible.length);
+      for (let i = 0; i < visible.length; i += 1) {
+        const it = visible[i];
+        nextDraw[i] = { id: it.id, text: it.text, kind: it.kind, tier: it.tier, sx: it.sx, sy: it.sy, anchorSx: it.anchorSx, anchorSy: it.anchorSy, opacity: it.opacity, dofScale: it.dofScale };
+      }
+      lastHudDraw = nextDraw;
+    }
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
     const gold = isObsv ? [222, 195, 146] : [244, 199, 107];
     const ivory = isObsv ? [236, 234, 228] : [255, 247, 223];
     const accent = tokens.accent || [188, 218, 245];
@@ -681,6 +1010,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     }
 
     // Pass 2: Frameless Observatory & Archival Editorial Typography
+    const fontFamily = resolveHudFontStack();
     for (let i = 0; i < visible.length; i += 1) {
       const it = visible[i];
       if (it.opacity < 0.03) continue;
@@ -690,14 +1020,20 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       const isHub = it.kind === "hub";
       const isMajor = it.tier === "major";
       const col = it.rgb || accent;
-      const sc = it.dofScale;
+      const sc = Math.round(it.dofScale * 20) / 20;
       const fontSize = (isCluster ? (isMajor ? 12.0 : 10.5) : isFocus ? 11.8 : 10.4) * sc;
       const fontWeight = isFocus ? "600" : (isCluster && isMajor ? "500" : "400");
-      ctx.font = `${fontWeight} ${fontSize.toFixed(2)}px system-ui, -apple-system, "PingFang SC", sans-serif`;
+      const fontStr = `${fontWeight} ${fontSize.toFixed(2)}px ${fontFamily}`;
+      const lsStr = isCluster ? (isMajor ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : "0.015em");
+      ctx.font = fontStr;
       if ("letterSpacing" in ctx) {
-        ctx.letterSpacing = isCluster ? (isMajor ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : "0.015em");
+        ctx.letterSpacing = lsStr;
       }
-      const textW = min(158 * sc, ctx.measureText(it.text).width);
+      // Pixel-exact ellipsis truncation via cached measureText (NEVER pass maxWidth to fillText to squish CJK!)
+      const maxTextW = (isCluster ? 158 : isFocus ? 154 : 148) * sc;
+      const fitted = fitHudTextCached(ctx, fontStr, lsStr, it.text, maxTextW, fontSize);
+      const drawTxt = fitted.text;
+      const textW = fitted.width;
       const pillH = (isCluster ? (isMajor ? 21 : 18) : isFocus ? 21 : 18) * sc;
       const padX = isCluster ? 18 * sc : (isFocus ? 14 * sc : 10 * sc);
       const pillW = textW + padX;
@@ -731,7 +1067,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           ctx.lineWidth = isFocus ? 1.0 : 0.8;
           ctx.stroke();
           ctx.fillStyle = inkMain;
-          ctx.fillText(it.text, it.sx, cyMid + 0.5, textW + 4);
+          ctx.fillText(drawTxt, it.sx, cyMid + 0.5);
         } else if (isCluster) {
           const dmR = 2.6 * sc;
           const dmX = it.sx - textW * 0.5 - 6 * sc;
@@ -743,7 +1079,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           ctx.fillStyle = rgbaStr(col, 0.94);
           ctx.fill();
           ctx.fillStyle = isMajor ? inkMain : inkSub;
-          ctx.fillText(it.text, it.sx + 4 * sc, cyMid + 0.5, textW + 4);
+          ctx.fillText(drawTxt, it.sx + 4 * sc, cyMid + 0.5);
         } else {
           ctx.shadowColor = paperHalo;
           ctx.shadowBlur = isArchivalIvory ? 4 : 5;
@@ -754,11 +1090,11 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             ctx.fill();
           }
           ctx.fillStyle = inkMain;
-          ctx.fillText(it.text, it.sx + (isHub ? 3 * sc : 0), cyMid + 0.5, textW + 4);
+          ctx.fillText(drawTxt, it.sx + (isHub ? 3 * sc : 0), cyMid + 0.5);
         }
       } else {
         // Dark Stage: frameless astronomical catalog typography with crisp 2.5px dark halo stroke
-        const drawDarkText = (txt, tx, ty, mw) => {
+        const drawDarkText = (txt, tx, ty) => {
           if (typeof ctx.strokeText === "function") {
             ctx.save();
             ctx.shadowBlur = 0;
@@ -767,10 +1103,10 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             ctx.miterLimit = 2;
             ctx.lineWidth = 2.5;
             ctx.strokeStyle = "rgba(10,12,18,0.88)";
-            ctx.strokeText(txt, tx, ty, mw);
+            ctx.strokeText(txt, tx, ty);
             ctx.restore();
           }
-          ctx.fillText(txt, tx, ty, mw);
+          ctx.fillText(txt, tx, ty);
         };
         ctx.shadowColor = isObsv ? "rgba(10,11,14,0.92)" : "rgba(5,7,13,0.96)";
         ctx.shadowBlur = isObsv ? 4 : (isFocus ? 8 : 6);
@@ -779,7 +1115,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         if (isFocus) {
           const lineHalf = min(textW * 0.52, 68 * sc);
           ctx.fillStyle = rgbaStr(ivory, 0.98);
-          drawDarkText(it.text, it.sx, cyMid, textW + 4);
+          drawDarkText(drawTxt, it.sx, cyMid);
           ctx.shadowBlur = isObsv ? 2 : 4;
           ctx.beginPath();
           ctx.moveTo(it.sx - lineHalf, cyMid + fontSize * 0.68);
@@ -789,7 +1125,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           ctx.stroke();
         } else if (isNbr) {
           ctx.fillStyle = rgbaStr(mixRgb(col, ivory, 0.68), 0.94);
-          drawDarkText(it.text, it.sx, cyMid, textW + 4);
+          drawDarkText(drawTxt, it.sx, cyMid);
         } else if (isCluster) {
           const dmR = (isMajor ? 2.4 : 1.8) * sc;
           const dmX = it.sx - textW * 0.5 - 7 * sc;
@@ -806,7 +1142,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             mixRgb(col, ivory, isObsv ? (isMajor ? 0.78 : 0.64) : (isMajor ? 0.70 : 0.58)),
             isMajor ? 0.94 : 0.78
           );
-          drawDarkText(it.text, it.sx + 4 * sc, cyMid, textW + 4);
+          drawDarkText(drawTxt, it.sx + 4 * sc, cyMid);
         } else {
           const dotX = it.sx - textW * 0.5 - 5 * sc;
           if (isHub) {
@@ -816,14 +1152,14 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             ctx.fill();
           }
           ctx.fillStyle = rgbaStr(mixRgb(col, ivory, 0.74), 0.90);
-          drawDarkText(it.text, it.sx + (isHub ? 3 * sc : 0), cyMid, textW + 4);
+          drawDarkText(drawTxt, it.sx + (isHub ? 3 * sc : 0), cyMid);
         }
       }
       ctx.restore();
     }
 
     if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
-    drawOffscreenFocusArrow(ctx, S, tokens);
+    drawOffscreenFocusArrow(ctx, arrow);
     ctx.restore();
   }
 
@@ -843,16 +1179,27 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         + abs(ty0 - lastCam.ty) * 300
         + abs(tz0 - lastCam.tz) * 300
         + abs(phase0 - lastCam.phase0) * 180;
-    const stateChanged = !lastCam
+    const rightInset = resolveDrawerRightInset(S);
+    const visRight = max(160, S.w - rightInset);
+    const hctx = hudCanvas && typeof hudCanvas.getContext === "function" ? hudCanvas.getContext("2d") : null;
+    const hardStateChanged = !lastCam
       || S.w !== lastCam.w || S.h !== lastCam.h
+      || abs(rightInset - (lastCam.rightInset || 0)) > 1
       || S.mode !== lastCam.mode
       || S.sel !== lastCam.sel
-      || S.hovId !== lastCam.hovId
       || S.hCl !== lastCam.hCl;
-    const cameraMoved = stateChanged || camDelta > 0.35;
-    if (layoutDirty || (cameraMoved && nowMs - lastLayoutMs >= 96)) {
+    const hovChanged = !!(lastCam && S.hovId !== lastCam.hovId);
+    const cameraMoved = hardStateChanged || camDelta > 0.35;
+    const elapsedLayout = nowMs - lastLayoutMs;
+    const shouldRunHard = (layoutDirty && !softDirty) || hardStateChanged;
+    const shouldRunSoft = (softDirty || hovChanged) && elapsedLayout >= 48;
+    const shouldRunCam = cameraMoved && elapsedLayout >= 96;
+    let deferredSoft = (softDirty || hovChanged) && !shouldRunHard && !shouldRunSoft;
+    if (shouldRunHard || shouldRunSoft || shouldRunCam) {
       lastLayoutMs = nowMs;
       layoutDirty = false;
+      softDirty = false;
+      deferredSoft = false;
       lastCam = {
         yaw: S.yaw || 0,
         pitch: S.pitch || 0,
@@ -862,35 +1209,43 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         tz: tz0,
         w: S.w,
         h: S.h,
+        rightInset,
         mode: S.mode,
         sel: S.sel,
         hovId: S.hovId,
         hCl: S.hCl,
         phase0,
       };
-      runLayoutPass(S, proj, palRgb255, nodeRgb255, opts);
+      runLayoutPass(S, proj, palRgb255, nodeRgb255, opts, hctx);
     }
 
     // 2. EVERY FRAME (60/120fps) subpixel camera projection + exponential time-damped offset tracking!
     const damp = S.redM ? 1 : (1 - exp(-max(dt, 0.001) * 14));
     const rawVisible = [];
-    let settling = false;
+    let settling = deferredSoft;
     const frames = S.clFrames || [];
     const phases = S.clPhases || null;
+    const rotN = prepGalaxyRotCache(frames, phases);
 
     for (const [id, sl] of slots.entries()) {
       let anchorSx;
       let anchorSy;
       let pDepth;
       if (sl.fixedScreen) {
-        anchorSx = S.w * 0.5;
+        anchorSx = visRight * 0.5;
         anchorSy = S.w < 768 ? 72 : 76;
         pDepth = 0.1;
       } else {
         let wx = sl.wx, wy = sl.wy, wz = sl.wz;
-        if (sl.clSlot >= 0 && sl.clSlot < frames.length && phases && abs(phases[sl.clSlot]) > 1e-5) {
-          const rp = rotPt(wx, wy, wz, frames[sl.clSlot], phases[sl.clSlot]);
-          wx = rp[0]; wy = rp[1]; wz = rp[2];
+        if (rotN > 0 && sl.clSlot >= 0 && sl.clSlot < rotN && _rotOn[sl.clSlot]) {
+          const f = frames[sl.clSlot];
+          const rx = wx - f.cx, ry = wy - f.cy, rz = wz - f.cz;
+          const kx = f.n[0], ky = f.n[1], kz = f.n[2];
+          const rc = _rotC[sl.clSlot], rs = _rotS[sl.clSlot], oneC = 1 - rc;
+          const kdr = kx * rx + ky * ry + kz * rz;
+          wx = f.cx + rx * rc + (ky * rz - kz * ry) * rs + kx * kdr * oneC;
+          wy = f.cy + ry * rc + (kz * rx - kx * rz) * rs + ky * kdr * oneC;
+          wz = f.cz + rz * rc + (kx * ry - ky * rx) * rs + kz * kdr * oneC;
         }
         const p = proj(wx, wy, wz);
         if (!p) {
@@ -918,10 +1273,12 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       }
 
       const hw = sl.wb * 0.5;
-      const sx = clamp(anchorSx + sl.ox, hw + 10, max(hw + 10, S.w - hw - 10));
+      if (rightInset > 0 && anchorSx > visRight - 8) continue;
+      const sx = clamp(anchorSx + sl.ox, hw + 10, max(hw + 10, visRight - hw - 10));
       const sy = clamp(anchorSy + sl.oy, 58 + sl.hb, max(58 + sl.hb, S.h - 54));
       const relD = pDepth / max(0.85, S.dist);
-      const dofScale = sl.kind === "focus" || sl.tier === "breadcrumb" ? 1.04 : clamp(1.12 - relD * 0.18, 0.82, 1.06);
+      const rawDofScale = sl.kind === "focus" || sl.tier === "breadcrumb" ? 1.04 : clamp(1.12 - relD * 0.18, 0.82, 1.06);
+      const dofScale = Math.round(rawDofScale * 20) / 20;
       const dofAlpha = sl.kind === "focus" || sl.tier === "breadcrumb" ? 1.0 : clamp(1.22 - relD * 0.26, 0.44, 1.0);
       const opacity = clamp(sl.baseOp * sl.visAlpha * dofAlpha, 0, 1);
 
@@ -995,9 +1352,9 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     });
     lastVisibleList = visible;
 
-    const hctx = hudCanvas && typeof hudCanvas.getContext === "function" ? hudCanvas.getContext("2d") : null;
+    const drawDpr = isFin(S.hudDpr) && S.hudDpr > 0 ? S.hudDpr : (S.dpr || 1);
     if (hctx) {
-      drawHudCanvas(hctx, S.w, S.h, S.dpr, S, visible);
+      drawHudCanvas(hctx, S.w, S.h, drawDpr, S, visible);
     } else if (typeof fallbackDomWriter === "function") {
       fallbackDomWriter(visible);
     }

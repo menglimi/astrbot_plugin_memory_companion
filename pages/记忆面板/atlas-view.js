@@ -116,10 +116,96 @@
     all: "全部连线",
   };
 
+  const ATLAS_DEFAULTS_FALLBACK_KEY = "memory_companion_atlas_defaults";
   const ATLAS_EDGE_STYLE_KEY = "memory_companion_atlas_edge_style";
   const ATLAS_EDGE_BRIGHTNESS_KEY = "memory_companion_atlas_edge_brightness";
   const ATLAS_STAR_COLORWAY_KEY = "memory_companion_atlas_star_colorway";
+  const ATLAS_DISPLAY_FACTORY_DEFAULTS = Object.freeze({
+    dim_mode: "2d",
+    view_mode: "vector",
+    projection_mode: "manifold",
+    graph_tier: "macro",
+    star_colorway: "observatory",
+    stage_theme: "dark",
+    show_nebula: true,
+    show_hulls: true,
+    motion_enabled: true,
+    edge_style: "ribbon",
+    edge_brightness: 1.0,
+    label_density: "balanced",
+    color_by: "cluster",
+    perf_tier: "auto",
+  });
+  const LABEL_DENSITY_MULTIPLIERS = Object.freeze({
+    sparse: 0.6,
+    balanced: 1.0,
+    dense: 1.45,
+  });
+  const EDGE_STYLE_TO_DENSITY = Object.freeze({
+    ribbon: "backbone",
+    crisp: "all",
+    focus: "focus",
+  });
+  const DENSITY_TO_EDGE_STYLE = Object.freeze({
+    backbone: "ribbon",
+    all: "crisp",
+    focus: "focus",
+  });
   const ATLAS_ASSET_VERSION = "2.6.15-atlas15";
+  const ATLAS_3D_MODULE_FILES = Object.freeze([
+    "./atlas-3d.js",
+    "./atlas-3d-shaders.js",
+    "./atlas-3d-hud.js",
+    "./atlas-3d-geometry.js",
+    "./atlas-3d-bloom.js",
+    "./atlas-hulls-export.js",
+  ]);
+  let _atlas3dImportPromise = null;
+
+  function buildAtlasModuleUrl(relPath, hostSearch) {
+    const search = hostSearch !== undefined ? String(hostSearch || "") : (typeof location !== "undefined" ? (location.search || "") : "");
+    const params = new URLSearchParams(search);
+    params.set("v", ATLAS_ASSET_VERSION);
+    if (typeof location !== "undefined" && location.href) {
+      return new URL(relPath + "?" + params.toString(), location.href).href;
+    }
+    return relPath + "?" + params.toString();
+  }
+
+  function injectAtlas3DModulePreloads(hostSearch) {
+    if (typeof document === "undefined" || !document.head) return 0;
+    let added = 0;
+    for (let i = 0; i < ATLAS_3D_MODULE_FILES.length; i += 1) {
+      const id = "mcAtlasModPreload_" + i;
+      if (document.getElementById(id)) continue;
+      const link = document.createElement("link");
+      link.id = id;
+      link.rel = "modulepreload";
+      link.href = buildAtlasModuleUrl(ATLAS_3D_MODULE_FILES[i], hostSearch);
+      document.head.appendChild(link);
+      added += 1;
+    }
+    return added;
+  }
+
+  function prewarmAtlas3DEngine(hostSearch) {
+    if (root.MemoryAtlas3D && typeof root.MemoryAtlas3D.create === "function") {
+      return Promise.resolve(root.MemoryAtlas3D);
+    }
+    injectAtlas3DModulePreloads(hostSearch);
+    if (_atlas3dImportPromise) return _atlas3dImportPromise;
+    if (typeof location === "undefined" || !location.href) {
+      return Promise.resolve(root.MemoryAtlas3D || null);
+    }
+    const modUrl = buildAtlasModuleUrl("./atlas-3d.js", hostSearch);
+    _atlas3dImportPromise = import(modUrl)
+      .then((mod) => (mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D)) || null)
+      .catch((err) => {
+        _atlas3dImportPromise = null;
+        throw err;
+      });
+    return _atlas3dImportPromise;
+  }
   const STAR_COLORWAY_ORDER = ["observatory", "archival_ivory", "spectrum", "obsidian_gold"];
   const STAR_COLORWAY_META = {
     observatory: { short: "天文星表", full: "天文星表（默认）" },
@@ -233,6 +319,72 @@
     return persisted;
   }
 
+  function safeRemoveStorage(key, explicitStorage) {
+    const k = String(key || "");
+    if (!k) return;
+    try {
+      const store = resolveSafeLocalStorage(explicitStorage);
+      if (store && typeof store.removeItem === "function") store.removeItem(k);
+    } catch (_) { /* sandbox fallback */ }
+    ATLAS_MEMORY_STORAGE.delete(k);
+  }
+
+  function normalizeAtlasDefaults(raw) {
+    const out = Object.assign({}, ATLAS_DISPLAY_FACTORY_DEFAULTS);
+    if (!raw || typeof raw !== "object") return out;
+    const pickEnum = (val, allowed, fb) => {
+      const s = String(val || "").trim().toLowerCase();
+      return allowed.includes(s) ? s : fb;
+    };
+    out.dim_mode = pickEnum(raw.dim_mode, ["2d", "3d"], out.dim_mode);
+    out.view_mode = pickEnum(raw.view_mode, ["vector", "graph"], out.view_mode);
+    out.projection_mode = pickEnum(raw.projection_mode, ["manifold", "pca"], out.projection_mode);
+    out.graph_tier = pickEnum(raw.graph_tier, ["macro", "full"], out.graph_tier);
+    const rawCw = String(raw.star_colorway || "").trim().toLowerCase();
+    const mappedCw = rawCw === "classic" ? "observatory" : rawCw;
+    out.star_colorway = ["observatory", "archival_ivory", "spectrum", "obsidian_gold"].includes(mappedCw)
+      ? mappedCw
+      : out.star_colorway;
+    out.stage_theme = pickEnum(raw.stage_theme, ["dark", "light"], out.stage_theme);
+    if (out.star_colorway === "archival_ivory") out.stage_theme = "light";
+    if (typeof raw.show_nebula === "boolean") out.show_nebula = raw.show_nebula;
+    if (typeof raw.show_hulls === "boolean") out.show_hulls = raw.show_hulls;
+    if (typeof raw.motion_enabled === "boolean") out.motion_enabled = raw.motion_enabled;
+    out.edge_style = pickEnum(raw.edge_style, ["ribbon", "crisp", "focus"], out.edge_style);
+    if (raw.edge_brightness !== undefined && raw.edge_brightness !== null && typeof raw.edge_brightness !== "boolean") {
+      const n = Number(raw.edge_brightness);
+      if (Number.isFinite(n)) out.edge_brightness = Number(clamp(n, 0.4, 1.8).toFixed(2));
+    }
+    out.label_density = pickEnum(raw.label_density, ["sparse", "balanced", "dense"], out.label_density);
+    out.color_by = pickEnum(raw.color_by, ["cluster", "scope", "type", "time", "emotion"], out.color_by);
+    out.perf_tier = pickEnum(raw.perf_tier, ["auto", "high", "balanced", "eco"], out.perf_tier);
+    return out;
+  }
+
+  function loadAtlasDefaultsFallback(storage) {
+    const raw = safeGetStorage(ATLAS_DEFAULTS_FALLBACK_KEY, storage);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? normalizeAtlasDefaults(parsed) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveAtlasDefaultsFallback(defaults, storage) {
+    const clean = normalizeAtlasDefaults(defaults);
+    safeSetStorage(ATLAS_DEFAULTS_FALLBACK_KEY, JSON.stringify(clean), storage);
+    return clean;
+  }
+
+  function clearAtlasDefaultsFallback(storage) {
+    safeRemoveStorage(ATLAS_DEFAULTS_FALLBACK_KEY, storage);
+    safeRemoveStorage(ATLAS_EDGE_STYLE_KEY, storage);
+    safeRemoveStorage(ATLAS_EDGE_BRIGHTNESS_KEY, storage);
+    safeRemoveStorage(ATLAS_STAR_COLORWAY_KEY, storage);
+  }
+
   function loadAtlasEdgePrefs(storage) {
     let style = "ribbon";
     let brightness = 1.0;
@@ -299,6 +451,217 @@
   }
 
   const PERF_TIER_ORDER = ["high", "balanced", "eco"];
+
+  /**
+   * Pure client-side monthly memory density aggregator (0 backend changes required!).
+   * Aggregates existing vector-space node timestamps (`vs.columns.ts`) and enriches
+   * backend `vs.timeline.months` when present, returning normalized [0, 1] buckets.
+   */
+  function aggregateTimelineDensityBuckets(vectorData, mask) {
+    const vs = vectorData || null;
+    if (!vs) return { buckets: [], minTs: 0, maxTs: 0 };
+    const cols = vs.columns || {};
+    const tsArr = cols.ts || [];
+    const total = Number(vs.count || tsArr.length || 0);
+    let minTs = Number(vs.timeline && vs.timeline.min_ts) || 0;
+    let maxTs = Number(vs.timeline && vs.timeline.max_ts) || 0;
+
+    // Discover [minTs, maxTs] directly from client node timestamps if timeline bounds are absent
+    if (!(maxTs > minTs)) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let i = 0; i < total; i += 1) {
+        const tv = Number(tsArr[i] || 0);
+        if (tv > 0) {
+          if (tv < lo) lo = tv;
+          if (tv > hi) hi = tv;
+        }
+      }
+      if (Number.isFinite(lo) && Number.isFinite(hi)) {
+        minTs = lo;
+        maxTs = hi > lo ? hi : lo + 86400;
+      }
+    }
+
+    const span = maxTs > minTs ? (maxTs - minTs) : 0;
+    const rawMonths = vs.timeline && Array.isArray(vs.timeline.months) ? vs.timeline.months : [];
+    if (rawMonths.length > 0) {
+      const mLen = rawMonths.length;
+      const buckets = rawMonths.map((m, idx) => {
+        const sTs = Number(m.start_ts || 0);
+        const eTs = Number(m.end_ts || 0);
+        const sNorm = span > 0 && sTs > 0 ? clamp((sTs - minTs) / span, 0, 1) : (mLen > 1 ? idx / mLen : 0);
+        const eNorm = span > 0 && eTs > 0 ? clamp((eTs - minTs) / span, sNorm, 1) : ((idx + 1) / mLen);
+        return {
+          ym: String(m.ym || ""),
+          start_ts: sTs,
+          end_ts: eTs,
+          count: Math.max(0, Number(m.count || 0)),
+          startNorm: sNorm,
+          endNorm: Math.max(sNorm, eNorm),
+        };
+      });
+      return { buckets, minTs, maxTs };
+    }
+
+    if (!total || !(maxTs >= minTs && minTs > 0)) {
+      return { buckets: [], minTs: 0, maxTs: 0 };
+    }
+    const byYm = new Map();
+    for (let i = 0; i < total; i += 1) {
+      if (mask && !mask[i]) continue;
+      const tv = Number(tsArr[i] || 0);
+      if (!(tv > 0)) continue;
+      const ms = tv > 1e12 ? tv : tv * 1000;
+      const d = new Date(ms);
+      if (Number.isNaN(d.getTime())) continue;
+      const yr = d.getUTCFullYear();
+      const mo = d.getUTCMonth();
+      const ym = yr + "-" + String(mo + 1).padStart(2, "0");
+      let b = byYm.get(ym);
+      if (!b) {
+        const sSec = Math.floor(Date.UTC(yr, mo, 1) / 1000);
+        const eSec = Math.floor(Date.UTC(yr, mo + 1, 1) / 1000) - 1;
+        b = { ym, start_ts: sSec, end_ts: eSec, count: 0, startNorm: 0, endNorm: 1 };
+        byYm.set(ym, b);
+      }
+      b.count += 1;
+    }
+    const buckets = Array.from(byYm.values()).sort((a, b) => a.ym.localeCompare(b.ym));
+    const bLen = buckets.length;
+    for (let i = 0; i < bLen; i += 1) {
+      const b = buckets[i];
+      b.startNorm = span > 0 ? clamp((b.start_ts - minTs) / span, 0, 1) : (i / Math.max(1, bLen));
+      b.endNorm = span > 0 ? clamp((b.end_ts - minTs) / span, b.startNorm, 1) : ((i + 1) / Math.max(1, bLen));
+    }
+    return { buckets, minTs, maxTs };
+  }
+
+  /**
+   * Real-time O(N) topic statistics inside a brushed timeline window [minNorm, maxNorm]
+   * (zero backend queries; directly summarizes visible nodes & top 3 semantic clusters).
+   */
+  function computeTimelineRangeTopicStats(vectorData, mask, minNorm, maxNorm) {
+    const vs = vectorData || null;
+    if (!vs || !vs.columns || !vs.columns.ts) {
+      return { count: 0, total: 0, startTs: 0, endTs: 0, topTopics: [] };
+    }
+    const tsArr = vs.columns.ts;
+    const clArr = vs.columns.c || null;
+    const total = Number(vs.count || tsArr.length || 0);
+    const agg = aggregateTimelineDensityBuckets(vs, null);
+    const minTs = agg.minTs;
+    const maxTs = agg.maxTs;
+    const span = maxTs > minTs ? (maxTs - minTs) : 0;
+    const loN = clamp(Number.isFinite(Number(minNorm)) ? Number(minNorm) : 0, 0, 1);
+    const hiN = clamp(Number.isFinite(Number(maxNorm)) ? Number(maxNorm) : 1, loN, 1);
+    const isFull = loN <= 0.002 && hiN >= 0.998;
+    const tsLo = minTs + loN * span;
+    const tsHi = minTs + hiN * span;
+
+    const clLabels = new Map();
+    if (Array.isArray(vs.clusters)) {
+      for (let i = 0; i < vs.clusters.length; i += 1) {
+        const cl = vs.clusters[i];
+        if (cl) clLabels.set(cl.id, cleanDisplayLabel(cl.label || ("星团 #" + (Number(cl.id) + 1))));
+      }
+    }
+
+    const clCounts = new Map();
+    let count = 0;
+    for (let i = 0; i < total; i += 1) {
+      if (mask && !mask[i]) continue;
+      const tv = Number(tsArr[i] || 0);
+      if (!isFull && span > 0 && tv > 0 && (tv < tsLo || tv > tsHi)) continue;
+      count += 1;
+      if (clArr) {
+        const cid = clArr[i];
+        if (cid !== undefined && cid !== null) {
+          clCounts.set(cid, (clCounts.get(cid) || 0) + 1);
+        }
+      }
+    }
+
+    const topTopics = Array.from(clCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([id, cnt]) => ({
+        id,
+        label: clLabels.get(id) || ("星团 #" + (Number(id) + 1)),
+        count: cnt,
+        share: count > 0 ? cnt / count : 0,
+      }));
+
+    return { count, total, startTs: tsLo, endTs: tsHi, topTopics };
+  }
+
+  const _adaptSortScratch = new Float32Array(30);
+
+  /**
+   * 30-frame P95 sliding-window + sustained low-FPS adaptive quality step-down controller (pure & testable).
+   * Catches BOTH sustained slow frames (18 consecutive >42ms spanning >=750ms) AND periodic spikes
+   * (30-frame window P95 >40ms with >=25% frames >45ms), ignoring tab switches / pauses (>=500ms).
+   */
+  function stepAdaptivePerfTier(perfState, frameDtMs, nowMs) {
+    if (!perfState || perfState.locked || perfState.perfTier === "eco") {
+      return { downgraded: false, nextTier: (perfState && perfState.perfTier) || "eco" };
+    }
+    if (!Number.isFinite(frameDtMs) || frameDtMs <= 0 || frameDtMs >= 500) {
+      return { downgraded: false, nextTier: perfState.perfTier };
+    }
+    if (!(perfState.dtRing instanceof Float32Array) || perfState.dtRing.length !== 30) {
+      perfState.dtRing = new Float32Array(30);
+      perfState.dtIdx = 0;
+      perfState.dtCount = 0;
+      perfState.winStartMs = nowMs || 0;
+    }
+    const ring = perfState.dtRing;
+    const idx = perfState.dtIdx || 0;
+    ring[idx] = frameDtMs;
+    perfState.dtIdx = (idx + 1) % 30;
+    if ((perfState.dtCount || 0) < 30) perfState.dtCount = (perfState.dtCount || 0) + 1;
+    if (!perfState.winStartMs) perfState.winStartMs = nowMs;
+
+    let trigger = false;
+    if (frameDtMs > 42) {
+      perfState.lowFpsFrames = (perfState.lowFpsFrames || 0) + 1;
+      if (!perfState.lowFpsStartMs) perfState.lowFpsStartMs = nowMs;
+      if (perfState.lowFpsFrames >= 18 && nowMs - perfState.lowFpsStartMs >= 750) {
+        trigger = true;
+      }
+    } else if (frameDtMs < 34) {
+      perfState.lowFpsFrames = Math.max(0, (perfState.lowFpsFrames || 0) - 1);
+      if (perfState.lowFpsFrames === 0) perfState.lowFpsStartMs = 0;
+    }
+
+    const cnt = perfState.dtCount;
+    if (!trigger && cnt >= 24 && nowMs - perfState.winStartMs >= 1100) {
+      let slow45 = 0;
+      for (let i = 0; i < cnt; i += 1) {
+        const v = ring[i];
+        _adaptSortScratch[i] = v;
+        if (v > 45) slow45 += 1;
+      }
+      if (slow45 * 4 >= cnt) {
+        const view = _adaptSortScratch.subarray(0, cnt);
+        view.sort();
+        const p95 = view[Math.min(cnt - 1, Math.floor(cnt * 0.95))];
+        if (p95 > 40) trigger = true;
+      }
+    }
+
+    if (trigger) {
+      const nextTier = perfState.perfTier === "high" ? "balanced" : "eco";
+      perfState.perfTier = nextTier;
+      perfState.lowFpsFrames = 0;
+      perfState.lowFpsStartMs = 0;
+      perfState.dtCount = 0;
+      perfState.dtIdx = 0;
+      perfState.winStartMs = 0;
+      return { downgraded: true, nextTier };
+    }
+    return { downgraded: false, nextTier: perfState.perfTier };
+  }
   const PERF_TIER_LABELS = {
     high: "高清画质",
     balanced: "均衡画质",
@@ -2152,6 +2515,58 @@
       }
       return bestId;
     }
+
+    /**
+     * Clean-room O(1) Voronoi-equivalent magnetic nearest-site query within maxRadius (default 22px).
+     * Because the Voronoi cell of site i restricted to disk B(p, R) equals the Euclidean nearest
+     * site inside B(p, R), uniform grid lookup resolves magnetic snaps in < 0.05ms with zero GC churn.
+     */
+    pickNearest(px, py, maxRadius) {
+      const R = Number.isFinite(Number(maxRadius)) ? Math.max(4, Number(maxRadius)) : 22;
+      const maxR2 = R * R;
+      const cs = this.cellSize;
+      const minX = Math.floor((px - R) / cs);
+      const maxX = Math.floor((px + R) / cs);
+      const minY = Math.floor((py - R) / cs);
+      const maxY = Math.floor((py + R) / cs);
+
+      let bestId = null;
+      let bestX = 0;
+      let bestY = 0;
+      let bestR = 4;
+      let bestDistSq = maxR2;
+      for (let gx = minX; gx <= maxX; gx += 1) {
+        const xShift = (gx + 8192) << 15;
+        for (let gy = minY; gy <= maxY; gy += 1) {
+          const list = this.buckets.get(xShift | ((gy + 8192) & 0x7fff));
+          if (!list) continue;
+          for (let i = 0; i < list.length; i += 4) {
+            const x = list[i + 1];
+            const y = list[i + 2];
+            const dx = px - x;
+            const dy = py - y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq <= bestDistSq) {
+              bestDistSq = distSq;
+              bestId = list[i];
+              bestX = x;
+              bestY = y;
+              bestR = list[i + 3];
+            }
+          }
+        }
+      }
+      if (bestId === null) return null;
+      const dist = Math.sqrt(bestDistSq);
+      return {
+        id: bestId,
+        x: bestX,
+        y: bestY,
+        r: bestR,
+        dist,
+        magnetic: dist > Math.max(bestR, 4) + 2,
+      };
+    }
   }
 
   /* ============================================================
@@ -2439,12 +2854,15 @@
       ctx.lineCap = "round";
       for (let i = 0; i < clusters.length; i += 1) {
         const cl = clusters[i];
-        const raw = Array.isArray(cl && cl.points) && cl.points.length >= 3
-          ? _fallbackConvexHull2D(_fallbackTrimRadialOutliers2D(cl.points, 0.78))
-          : (Array.isArray(cl && cl.hull) && cl.hull.length >= 3 ? cl.hull.map(_normPt2).filter(Boolean) : null);
-        if (!raw || raw.length < 3) continue;
-        const padW = Number.isFinite(Number(o.padWorld)) ? Math.max(0, Number(o.padWorld)) : clamp((Number(cl.radius) || 0.18) * 0.08, 0.010, 0.032);
-        const smooth = _fallbackBuildOrganicContour2D(_fallbackExpandHullPolygon(raw, padW), 2, 2);
+        let smooth = Array.isArray(cl && cl.smoothHull) && cl.smoothHull.length >= 3 ? cl.smoothHull : null;
+        if (!smooth) {
+          const raw = Array.isArray(cl && cl.points) && cl.points.length >= 3
+            ? _fallbackConvexHull2D(_fallbackTrimRadialOutliers2D(cl.points, 0.78))
+            : (Array.isArray(cl && cl.hull) && cl.hull.length >= 3 ? cl.hull.map(_normPt2).filter(Boolean) : null);
+          if (!raw || raw.length < 3) continue;
+          const padW = Number.isFinite(Number(o.padWorld)) ? Math.max(0, Number(o.padWorld)) : clamp((Number(cl.radius) || 0.18) * 0.08, 0.010, 0.032);
+          smooth = _fallbackBuildOrganicContour2D(_fallbackExpandHullPolygon(raw, padW), 2, 2);
+        }
         const pts = [];
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, sumX = 0, sumY = 0;
         for (let k = 0; k < smooth.length; k += 1) {
@@ -2560,6 +2978,13 @@
       : _fallbackConvexHull2D(points);
   }
 
+  function computeConcaveHull2D(points, opts) {
+    const api = resolveHullsExportApi();
+    return api && typeof api.computeConcaveHull2D === "function"
+      ? api.computeConcaveHull2D(points, opts)
+      : _fallbackConvexHull2D(points);
+  }
+
   function expandHullPolygon(pts, pad) {
     const api = resolveHullsExportApi();
     return api && typeof api.expandHullPolygon === "function"
@@ -2586,6 +3011,21 @@
     return api && typeof api.buildOrganicContour2D === "function"
       ? api.buildOrganicContour2D(pts, passes, samplesPerEdge)
       : _fallbackBuildOrganicContour2D(pts, passes, samplesPerEdge);
+  }
+
+  function computeClusterOrganicHull2D(cl, trimPercentile, padWorld) {
+    const api = resolveHullsExportApi();
+    if (api && typeof api.computeClusterOrganicHull2D === "function") {
+      return api.computeClusterOrganicHull2D(cl, trimPercentile, padWorld);
+    }
+    if (!cl) return null;
+    const raw = Array.isArray(cl.points) && cl.points.length >= 3
+      ? _fallbackConvexHull2D(_fallbackTrimRadialOutliers2D(cl.points, trimPercentile || 0.78))
+      : (Array.isArray(cl.hull) && cl.hull.length >= 3 ? cl.hull.map(_normPt2).filter(Boolean) : null);
+    if (!raw || raw.length < 3) return null;
+    const padW = Number.isFinite(Number(padWorld)) ? Math.max(0, Number(padWorld)) : clamp((Number(cl.radius) || 0.18) * 0.08, 0.010, 0.032);
+    const sm = _fallbackBuildOrganicContour2D(_fallbackExpandHullPolygon(raw, padW), 2, 2);
+    return sm && sm.length >= 3 ? sm : null;
   }
 
   function drawTerritoryHulls2D(ctx, clusters, projectFn, opts) {
@@ -2651,8 +3091,8 @@
     return (
       '<section class="atlas-root" id="atlasRoot" data-atlas-stage="dark" data-atlas-star-colorway="observatory" aria-label="记忆星图工作台">' +
         '<div class="atlas-stage" id="atlasStage">' +
-          '<canvas class="atlas-canvas" id="atlasCanvas2d" role="img" aria-label="记忆图谱画布，按 I 键打开可搜索索引目录"></canvas>' +
-          '<canvas class="atlas-canvas-3d" id="atlasCanvas3d" hidden role="img" aria-label="记忆图谱三维空间画布"></canvas>' +
+          '<canvas class="atlas-canvas" id="atlasCanvas2d" tabindex="0" role="img" aria-label="记忆图谱画布，按 J/K 浏览主题组，按 I 键打开可搜索索引目录"></canvas>' +
+          '<canvas class="atlas-canvas-3d" id="atlasCanvas3d" tabindex="0" hidden role="img" aria-label="记忆图谱三维空间画布，按 J/K 浏览星团，方向键旋转视角"></canvas>' +
           '<canvas class="atlas-hud-canvas-3d" id="atlasHudCanvas3d" hidden aria-hidden="true"></canvas>' +
           '<div class="atlas-overlay-labels" id="atlasOverlayLabels" aria-hidden="true"></div>' +
           '<button class="atlas-compass-3d" id="atlasCompass3d" type="button" hidden aria-label="三维方位罗盘，点击回正北视角" data-atlas-tip="三维方位罗盘 · 点击平滑回正北 (R)">' +
@@ -2776,6 +3216,7 @@
             '<div class="atlas-pop-grid">' +
               '<button class="atlas-pill-btn" type="button" id="atlasCamBackBtn" disabled>← 上一视角</button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasCamFwdBtn" disabled>下一视角 →</button>' +
+              '<button class="atlas-pill-btn" type="button" id="atlasDefaultsBtn">默认显示设置</button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasExportJsonBtn">导出数据 JSON</button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasHelpBtn">快捷键 (?)</button>' +
             "</div>" +
@@ -2893,8 +3334,15 @@
               "</div>" +
             "</div>" +
             '<div class="atlas-timeline-chart-wrap">' +
-              '<div class="atlas-timeline-bars" id="atlasTlBars" role="slider" aria-label="拖动或点击柱状图跳转月份"></div>' +
-              '<div class="atlas-timeline-foot"><span id="atlasTlMinLabel">—</span><span id="atlasTlHoverHint">点击或拖动柱状图可随时跳转月份</span><span id="atlasTlMaxLabel">—</span></div>' +
+              '<div class="atlas-timeline-bars" id="atlasTlBars" role="group" aria-label="记忆密度迷你直方图，横向拖拉双向刷选时间区间，双击还原全时间段">' +
+                '<canvas class="atlas-tl-hist-canvas" id="atlasTlHistCanvas" height="36" aria-hidden="true"></canvas>' +
+                '<div class="atlas-tl-brush-window" id="atlasTlBrushWindow" hidden>' +
+                  '<span class="atlas-tl-brush-handle is-left" data-tl-handle="start" role="slider" tabindex="0" aria-label="调整起始时间"></span>' +
+                  '<span class="atlas-tl-brush-handle is-right" data-tl-handle="end" role="slider" tabindex="0" aria-label="调整结束时间"></span>' +
+                "</div>" +
+                '<div class="atlas-tl-track" id="atlasTlTrack" aria-hidden="true"><div class="atlas-tl-track-fill" id="atlasTlTrackFill"></div></div>' +
+              "</div>" +
+              '<div class="atlas-timeline-foot"><span id="atlasTlMinLabel">—</span><span class="atlas-tl-topic-stats" id="atlasTlHoverHint">拖拉直方图双向刷选任意时段 · 双击还原全部</span><span id="atlasTlMaxLabel">—</span></div>' +
               '<div class="atlas-timeline-sliders" hidden>' +
                 '<input id="atlasTlStart" type="range" min="0" max="100" value="0" aria-label="起始月份" />' +
                 '<input id="atlasTlEnd" type="range" min="0" max="100" value="100" aria-label="结束月份" />' +
@@ -2970,6 +3418,69 @@
           "</div>" +
         "</div>" +
 
+        /* Startup Display Defaults Modal */
+        '<div class="atlas-defaults-overlay" id="atlasDefaultsModal" hidden role="dialog" aria-modal="true" aria-label="默认显示设置">' +
+          '<div class="atlas-defaults-card">' +
+            '<div class="atlas-defaults-header">' +
+              '<div class="atlas-index-title-row"><h3>默认显示设置</h3><button class="atlas-search-clear" type="button" id="atlasDefaultsClose" aria-label="关闭默认显示设置">×</button></div>' +
+              '<p class="atlas-defaults-lead">配置每次打开记忆星图时的默认显示偏好，保存后将持久保存在插件数据目录中。</p>' +
+            "</div>" +
+            '<div class="atlas-defaults-body">' +
+              '<div class="atlas-defaults-section">' +
+                '<h4 class="atlas-defaults-section-title">启动视图与维度</h4>' +
+                '<div class="atlas-defaults-grid">' +
+                  '<label class="atlas-defaults-field"><span>默认维度</span>' +
+                    '<select id="atlasDefDimMode"><option value="2d">平面 2D</option><option value="3d">立体 3D</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span>默认视图</span>' +
+                    '<select id="atlasDefViewMode"><option value="vector">语义分布</option><option value="graph">关系图谱</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span>语义投影方式</span>' +
+                    '<select id="atlasDefProjectionMode"><option value="manifold">语义聚类（推荐）</option><option value="pca">正交语义坐标</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span>图谱展开层级</span>' +
+                    '<select id="atlasDefGraphTier"><option value="macro">宏观关系（默认）</option><option value="full">完整图谱</option></select></label>' +
+                "</div>" +
+              "</div>" +
+              '<div class="atlas-defaults-section">' +
+                '<h4 class="atlas-defaults-section-title">星图视觉与图层</h4>' +
+                '<div class="atlas-defaults-grid">' +
+                  '<label class="atlas-defaults-field"><span>画面风格</span>' +
+                    '<select id="atlasDefStarColorway"><option value="observatory">天文星表（默认）</option><option value="archival_ivory">宣纸图版</option><option value="spectrum">语义星彩</option><option value="obsidian_gold">鎏金星河</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span>画布明暗</span>' +
+                    '<select id="atlasDefStageTheme"><option value="dark">深色画布</option><option value="light">浅色画布</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span>默认着色维度</span>' +
+                    '<select id="atlasDefColorBy"><option value="cluster">按主题分组（推荐）</option><option value="scope">按私聊 / 群聊</option><option value="type">按记忆类型</option><option value="time">按时间远近</option><option value="emotion">按情绪印记</option></select></label>' +
+                "</div>" +
+                '<div class="atlas-defaults-checks">' +
+                  '<label class="atlas-check"><input type="checkbox" id="atlasDefShowNebula" checked /> 星团底雾</label>' +
+                  '<label class="atlas-check"><input type="checkbox" id="atlasDefShowHulls" checked /> 社群疆域</label>' +
+                  '<label class="atlas-check"><input type="checkbox" id="atlasDefMotionEnabled" checked /> 启用缓慢漂移</label>' +
+                "</div>" +
+              "</div>" +
+              '<div class="atlas-defaults-section">' +
+                '<h4 class="atlas-defaults-section-title">连线、标签与画质</h4>' +
+                '<div class="atlas-defaults-grid">' +
+                  '<label class="atlas-defaults-field"><span>连线风格</span>' +
+                    '<select id="atlasDefEdgeStyle"><option value="ribbon">主题连线（默认）</option><option value="crisp">完整骨架</option><option value="focus">仅聚焦连线</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span><span>连线亮度</span><span class="mono" id="atlasDefEdgeBrightnessVal">100%</span></span>' +
+                    '<input id="atlasDefEdgeBrightness" type="range" min="40" max="180" step="10" value="100" /></label>' +
+                  '<label class="atlas-defaults-field"><span>标签密度</span>' +
+                    '<select id="atlasDefLabelDensity"><option value="sparse">精简</option><option value="balanced">均衡（默认）</option><option value="dense">丰富</option></select></label>' +
+                  '<label class="atlas-defaults-field"><span>画质档位</span>' +
+                    '<select id="atlasDefPerfTier"><option value="auto">跟随性能调优（自动）</option><option value="high">高清画质</option><option value="balanced">均衡画质</option><option value="eco">省电模式</option></select></label>' +
+                "</div>" +
+              "</div>" +
+            "</div>" +
+            '<div class="atlas-defaults-footer">' +
+              '<div class="atlas-defaults-footer-left">' +
+                '<button class="atlas-pill-btn" type="button" id="atlasDefaultsSyncCurrentBtn">读取当前视图</button>' +
+                '<button class="atlas-pill-btn atlas-defaults-reset-btn" type="button" id="atlasDefaultsResetBtn">恢复默认</button>' +
+              "</div>" +
+              '<div class="atlas-defaults-footer-right">' +
+                '<button class="atlas-pc-primary" type="button" id="atlasDefaultsSaveBtn">保存为默认</button>' +
+              "</div>" +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+
         /* Loading / Empty State Overlay */
         '<div class="atlas-overlay-state" id="atlasOverlayState" hidden>' +
           '<div class="atlas-state-card" id="atlasStateCard"></div>' +
@@ -2987,7 +3498,7 @@
               '<div class="atlas-shortcut-row"><span>暂停漂移 / 播放时光轴</span><kbd>Space</kbd></div>' +
               '<div class="atlas-shortcut-row"><span>切换连线样式</span><kbd>L</kbd></div>' +
               '<div class="atlas-shortcut-row"><span>聚焦此节点 / 全屏浏览</span><kbd>F</kbd></div>' +
-              '<div class="atlas-shortcut-row"><span>主题组与核心节点浏览</span><span><kbd>Tab</kbd> <kbd>方向键</kbd></span></div>' +
+              '<div class="atlas-shortcut-row"><span>主题组与核心节点浏览</span><span><kbd>J</kbd> / <kbd>K</kbd> <kbd>方向键</kbd></span></div>' +
               '<div class="atlas-shortcut-row"><span>打开全量索引目录</span><kbd>I</kbd></div>' +
               '<div class="atlas-shortcut-row"><span>全屏浏览</span><kbd>H</kbd></div>' +
               '<div class="atlas-shortcut-row"><span>视角历史前后退</span><span><kbd>Alt+←</kbd> <kbd>Alt+→</kbd></span></div>' +
@@ -3072,9 +3583,13 @@
   /* ============================================================
      Atlas Controller (State, Canvas 2D Engine, Interaction, Studios)
      ============================================================ */
-  function createController(container, initialOptions) {
+  function createController(container, initialOptionsOrPayload, maybeOptions) {
     const host = getHost();
-    const opts = initialOptions || {};
+    const opts = (maybeOptions && typeof maybeOptions === "object")
+      ? maybeOptions
+      : (initialOptionsOrPayload && typeof initialOptionsOrPayload === "object" && !("ready" in initialOptionsOrPayload && Object.keys(initialOptionsOrPayload).length === 1)
+          ? initialOptionsOrPayload
+          : {});
     const q = (sel) => container.querySelector(sel);
     const makeGuard = typeof host.createLatestRequestGuard === "function"
       ? host.createLatestRequestGuard
@@ -3167,6 +3682,9 @@
       tlRangeLabel: q("#atlasTlRangeLabel"),
       tlLitCount: q("#atlasTlLitCount"),
       tlBars: q("#atlasTlBars"),
+      tlHistCanvas: q("#atlasTlHistCanvas"),
+      tlBrushWindow: q("#atlasTlBrushWindow"),
+      tlTrackFill: q("#atlasTlTrackFill"),
       tlMinLabel: q("#atlasTlMinLabel"),
       tlMaxLabel: q("#atlasTlMaxLabel"),
       tlHoverHint: q("#atlasTlHoverHint"),
@@ -3194,6 +3712,27 @@
       immersiveExit: q("#atlasImmersiveExit"),
       exportPngBtn: q("#atlasExportPngBtn"),
       exportJsonBtn: q("#atlasExportJsonBtn"),
+      defaultsBtn: q("#atlasDefaultsBtn"),
+      defaultsModal: q("#atlasDefaultsModal"),
+      defaultsClose: q("#atlasDefaultsClose"),
+      defDimMode: q("#atlasDefDimMode"),
+      defViewMode: q("#atlasDefViewMode"),
+      defProjectionMode: q("#atlasDefProjectionMode"),
+      defGraphTier: q("#atlasDefGraphTier"),
+      defStarColorway: q("#atlasDefStarColorway"),
+      defStageTheme: q("#atlasDefStageTheme"),
+      defColorBy: q("#atlasDefColorBy"),
+      defShowNebula: q("#atlasDefShowNebula"),
+      defShowHulls: q("#atlasDefShowHulls"),
+      defMotionEnabled: q("#atlasDefMotionEnabled"),
+      defEdgeStyle: q("#atlasDefEdgeStyle"),
+      defEdgeBrightness: q("#atlasDefEdgeBrightness"),
+      defEdgeBrightnessVal: q("#atlasDefEdgeBrightnessVal"),
+      defLabelDensity: q("#atlasDefLabelDensity"),
+      defPerfTier: q("#atlasDefPerfTier"),
+      defaultsSyncCurrentBtn: q("#atlasDefaultsSyncCurrentBtn"),
+      defaultsResetBtn: q("#atlasDefaultsResetBtn"),
+      defaultsSaveBtn: q("#atlasDefaultsSaveBtn"),
       helpBtn: q("#atlasHelpBtn"),
       shortcuts: q("#atlasShortcuts"),
       shortcutsClose: q("#atlasShortcutsClose"),
@@ -3218,34 +3757,72 @@
       pcDownloadGraphml: q("#atlasPcDownloadGraphml"),
     };
 
-    const reducedMotion = typeof host.prefersReducedMotion === "function" ? host.prefersReducedMotion() : false;
+    let reducedMotion = typeof host.prefersReducedMotion === "function" ? host.prefersReducedMotion() : false;
+    const explicitTabOpt = opts.tab === "graph" || opts.tab === "vector" ? opts.tab : "";
+    const explicitDimOpt = opts.dim === "3d" || opts.dim === "2d" ? opts.dim : "";
+
+    function extractPrefsDefaults(prefPayload) {
+      if (!prefPayload || typeof prefPayload !== "object") return null;
+      const body = prefPayload.data && typeof prefPayload.data === "object" ? prefPayload.data : prefPayload;
+      if (body.atlas_defaults && typeof body.atlas_defaults === "object") {
+        const merged = normalizeAtlasDefaults(body.atlas_defaults);
+        return { defaults: merged, saved: body.atlas_defaults_saved !== false };
+      }
+      if (typeof body.atlas_star_colorway === "string" && body.atlas_star_colorway.trim()) {
+        const merged = normalizeAtlasDefaults({ star_colorway: body.atlas_star_colorway });
+        return { defaults: merged, saved: false };
+      }
+      return null;
+    }
+
+    const hostCachedPrefs = host && host.state && host.state.uiPreferences ? extractPrefsDefaults(host.state.uiPreferences) : null;
+    const fallbackCachedDefaults = loadAtlasDefaultsFallback();
     const savedEdgePrefs = loadAtlasEdgePrefs();
-    const initialEdgeStyle = savedEdgePrefs.style;
-    const initialEdgeDensity = (EDGE_STYLE_META[initialEdgeStyle] && EDGE_STYLE_META[initialEdgeStyle].density) || "backbone";
-    const initialStarColorway = loadAtlasStarColorway();
-    const initialStageTheme = initialStarColorway === "archival_ivory" ? "light" : "dark";
+    const fallbackStarColorway = loadAtlasStarColorway();
+    const hasIndividualFallback = savedEdgePrefs.hasCustomStyle || fallbackStarColorway !== "observatory" || savedEdgePrefs.brightness !== 1.0;
+    const initialBootDefaults = hostCachedPrefs
+      ? hostCachedPrefs.defaults
+      : (fallbackCachedDefaults || normalizeAtlasDefaults(
+          hasIndividualFallback
+            ? {
+                star_colorway: fallbackStarColorway,
+                edge_style: savedEdgePrefs.style,
+                edge_brightness: savedEdgePrefs.brightness,
+              }
+            : null
+        ));
+    const initialDefaultsSaved = Boolean(hostCachedPrefs ? hostCachedPrefs.saved : fallbackCachedDefaults);
+    const initialPerfTier = initialBootDefaults.perf_tier === "auto" ? "high" : initialBootDefaults.perf_tier;
+    const initialStageTheme = initialBootDefaults.star_colorway === "archival_ivory" ? "light" : initialBootDefaults.stage_theme;
+    const initialEdgeStyle = initialBootDefaults.edge_style;
+    const initialEdgeDensity = EDGE_STYLE_TO_DENSITY[initialEdgeStyle] || "backbone";
 
     const st = {
       disposed: false,
       generation: 0,
       stageTheme: initialStageTheme,                      // "dark" | "light"
-      starColorway: initialStarColorway,                  // "observatory" (default) | "archival_ivory" | "spectrum" | "obsidian_gold"
-      viewMode: opts.tab === "graph" ? "graph" : "vector",
-      dimMode: opts.dim === "3d" ? "3d" : "2d",
-      projectionMode: "manifold",                         // "manifold" | "pca"
-      graphTier: "macro",                                 // "macro" | "ego" | "full"
-      hopDepth: 1,                                        // 1 | 2
-      motionEnabled: !reducedMotion,
-      edgeStyle: initialEdgeStyle,                        // "ribbon" | "crisp" | "focus"
-      edgeBrightness: savedEdgePrefs.brightness,          // 0.40 .. 1.80
-      hasSavedEdgeStyle: savedEdgePrefs.hasCustomStyle,
-      edgeDensity: initialEdgeDensity,                    // "backbone" | "focus" | "all"
-      showNebula: true,
-      showHulls: true,
-      perfTier: "high",                                   // "high" | "balanced" | "eco"
+      starColorway: initialBootDefaults.star_colorway,    // "observatory" (default) | "archival_ivory" | "spectrum" | "obsidian_gold"
+      viewMode: explicitTabOpt || initialBootDefaults.view_mode,
+      dimMode: explicitDimOpt || initialBootDefaults.dim_mode,
+      projectionMode: initialBootDefaults.projection_mode, // "manifold" | "pca"
+      graphTier: initialBootDefaults.graph_tier,           // "macro" | "ego" | "full"
+      hopDepth: 1,                                         // 1 | 2
+      motionEnabled: reducedMotion ? false : Boolean(initialBootDefaults.motion_enabled),
+      edgeStyle: initialEdgeStyle,                         // "ribbon" | "crisp" | "focus"
+      edgeBrightness: initialBootDefaults.edge_brightness, // 0.40 .. 1.80
+      hasSavedEdgeStyle: (initialDefaultsSaved && initialEdgeStyle !== ATLAS_DISPLAY_FACTORY_DEFAULTS.edge_style) || (!initialDefaultsSaved && savedEdgePrefs.hasCustomStyle),
+      edgeDensity: initialEdgeDensity,                     // "backbone" | "focus" | "all"
+      showNebula: Boolean(initialBootDefaults.show_nebula),
+      showHulls: Boolean(initialBootDefaults.show_hulls),
+      labelDensity: initialBootDefaults.label_density,     // "sparse" | "balanced" | "dense"
+      perfTierPref: initialBootDefaults.perf_tier,         // "auto" | "high" | "balanced" | "eco"
+      hasCustomPerfTier: initialBootDefaults.perf_tier !== "auto",
+      perfTier: initialPerfTier,                           // "high" | "balanced" | "eco"
+      savedDefaults: Object.assign({}, initialBootDefaults),
+      savedDefaultsActive: initialDefaultsSaved,
       immersive: false,
 
-      tokens: readThemeTokens(undefined, initialStageTheme, initialStarColorway),
+      tokens: readThemeTokens(undefined, initialStageTheme, initialBootDefaults.star_colorway),
       overview: null,
       vectorData: null,
       vectorMask: null,
@@ -3261,7 +3838,7 @@
       visibleNodeIds: new Set(),
 
       filters: {
-        colorBy: "cluster",
+        colorBy: initialBootDefaults.color_by,
         scope: "",
         bot: String(opts.botId || ""),
         person: "",
@@ -3304,6 +3881,12 @@
       tlSpeed: 1,
       tlLastStepMs: 0,
       tlScrubbing: false,
+      tlBrushMode: "",
+      tlBrushAnchorNorm: 0,
+      tlBrushMoved: false,
+      tlDragStartMin: 0,
+      tlDragStartMax: 1,
+      tlLastRangeStats: null,
       kbCycleIdx: -1,
       graphPosMap: new Map(),
       graphCentroid: { x: 400, y: 280 },
@@ -3344,6 +3927,12 @@
       baseCtx: null,
       baseKey: "",
       baseRev: 0,
+      maskRev: 0,
+      cachedHulls2DKey: "",
+      cachedHulls2DVs: null,
+      cachedHulls2D: new Map(),
+      measure2dLru: new Map(),
+      adaptiveEcoHud: false,
       spriteCache: new Map(),
       spriteKey: "",
       pinnedIndices: [],
@@ -3354,6 +3943,13 @@
       lastFrameMs: 0,
       lastIdleRenderMs: 0,
       lowFpsStartMs: 0,
+      lowFpsFrames: 0,
+      perfRing: new Float32Array(30),
+      perfRingIdx: 0,
+      perfRingCount: 0,
+      perfWinStartMs: 0,
+      prevActiveFrameMs: 0,
+      softwareRendererDetected: false,
       pulsePhase: 0,
       edgePulseClock: 0,
       renderer3d: null,
@@ -3411,11 +4007,21 @@
       return Math.min(cap, raw);
     }
 
+    function effectiveHudDpr() {
+      const raw = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      if (st.perfTier === "eco" && st.adaptiveEcoHud) return Math.min(1.25, raw);
+      const { w } = stageSize();
+      return Math.min(w < 768 ? 1.5 : 2, raw);
+    }
+
     function resizeCanvases() {
       const { w, h } = stageSize();
       const dpr = effectiveDpr();
+      const hudDpr = effectiveHudDpr();
       const bw = Math.round(w * dpr);
       const bh = Math.round(h * dpr);
+      const hbw = Math.round(w * hudDpr);
+      const hbh = Math.round(h * hudDpr);
       if (els.canvas2d) {
         if (els.canvas2d.width !== bw || els.canvas2d.height !== bh) {
           els.canvas2d.width = bw;
@@ -3423,16 +4029,19 @@
         }
       }
       if (els.hudCanvas3d) {
-        if (els.hudCanvas3d.width !== bw || els.hudCanvas3d.height !== bh) {
-          els.hudCanvas3d.width = bw;
-          els.hudCanvas3d.height = bh;
+        if (els.hudCanvas3d.width !== hbw || els.hudCanvas3d.height !== hbh) {
+          els.hudCanvas3d.width = hbw;
+          els.hudCanvas3d.height = hbh;
         }
       }
       if (st.renderer3d && typeof st.renderer3d.resize === "function") {
-        st.renderer3d.resize(w, h, dpr);
+        st.renderer3d.resize(w, h, dpr, hudDpr);
       }
       if (st.legendItems && st.legendItems.length) {
         fitLegendStrip();
+      }
+      if (els.timeline && !els.timeline.hidden) {
+        drawTimelineHistogramCanvas();
       }
       markDirty();
     }
@@ -3826,13 +4435,26 @@
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
 
-      // Subtle ambient deep-space dust flecks (dark stage only)
+      // Subtle ambient deep-space dust flecks batched into 6 color/opacity buckets (6 fill() calls vs 120!)
       if (!t.isLight && st.perfTier !== "eco") {
+        const TWO_PI = Math.PI * 2;
+        const bins = [[], [], [], [], [], []];
         for (let i = 0; i < COSMIC_DUST.length; i += 1) {
           const d = COSMIC_DUST[i];
-          ctx.fillStyle = rgba(i % 4 === 0 ? t.accent : [225, 236, 255], d[3]);
+          const cIdx = i % 4 === 0 ? 0 : 1;
+          const aIdx = d[3] < 0.13 ? 0 : (d[3] < 0.21 ? 1 : 2);
+          bins[cIdx * 3 + aIdx].push(d[0] * w, d[1] * h, d[2]);
+        }
+        const alphas = [0.10, 0.17, 0.25];
+        for (let b = 0; b < 6; b += 1) {
+          const pts = bins[b];
+          if (!pts.length) continue;
+          ctx.fillStyle = rgba(b < 3 ? t.accent : [225, 236, 255], alphas[b % 3]);
           ctx.beginPath();
-          ctx.arc(d[0] * w, d[1] * h, d[2], 0, Math.PI * 2);
+          for (let k = 0; k < pts.length; k += 3) {
+            ctx.moveTo(pts[k] + pts[k + 2], pts[k + 1]);
+            ctx.arc(pts[k], pts[k + 1], pts[k + 2], 0, TWO_PI);
+          }
           ctx.fill();
         }
       }
@@ -3925,9 +4547,8 @@
       return drawn;
     }
 
-    function drawFourPointGlint(ctx, x, y, r) {
+    function appendFourPointGlintPath(ctx, x, y, r) {
       const inner = r * 0.28;
-      ctx.beginPath();
       for (let i = 0; i < 8; i += 1) {
         const ang = (i * Math.PI) / 4;
         const rad = i % 2 === 0 ? r : inner;
@@ -3937,6 +4558,73 @@
         else ctx.lineTo(px, py);
       }
       ctx.closePath();
+    }
+
+    function drawFourPointGlint(ctx, x, y, r) {
+      ctx.beginPath();
+      appendFourPointGlintPath(ctx, x, y, r);
+    }
+
+    // World-space 2D concave hull & anisotropic covariance cache (recomputed ONCE per data/mask rev, 0ms on hover/pan!)
+    function ensureVectorHullsCache2D(vs, mask) {
+      const rev = (vs && vs.revision) || 0;
+      const key = rev + "|" + st.baseRev + "|" + (mask ? st.maskRev : "all");
+      if (st.cachedHulls2DKey === key && st.cachedHulls2DVs === vs && st.cachedHulls2D.size > 0) return st.cachedHulls2D;
+      const cache = new Map();
+      const clusters = (vs && vs.clusters) || [];
+      const cols = vs && vs.columns;
+      const n = (vs && vs.count) || 0;
+      const clVis = new Map();
+      const clWorldPts = new Map();
+      if (clusters.length > 0 && cols && cols.c) {
+        const sampleStep = n > 2400 ? Math.max(1, Math.floor(n / 1800)) : 1;
+        for (let i = 0; i < n; i += 1) {
+          if (mask && !mask[i]) continue;
+          const cid = cols.c[i];
+          clVis.set(cid, (clVis.get(cid) || 0) + 1);
+          if (i % sampleStep === 0) {
+            let arr = clWorldPts.get(cid);
+            if (!arr) { arr = []; clWorldPts.set(cid, arr); }
+            arr.push([cols.x[i], cols.y[i]]);
+          }
+        }
+      }
+      for (let ci = 0; ci < clusters.length; ci += 1) {
+        const cl = clusters[ci];
+        if (!cl) continue;
+        const vc = mask ? (clVis.get(cl.id) || 0) : (cl.count || clVis.get(cl.id) || 0);
+        const wPts = clWorldPts.get(cl.id) || null;
+        const hasHull = Array.isArray(cl.hull) && cl.hull.length >= 3;
+        const smoothHull = (hasHull || (wPts && wPts.length >= 3))
+          ? computeClusterOrganicHull2D({
+              id: cl.id,
+              cx: cl.cx,
+              cy: cl.cy,
+              radius: cl.radius,
+              hull: hasHull ? cl.hull : undefined,
+              points: wPts && wPts.length >= 3 ? wPts : undefined,
+            }, 0.78)
+          : null;
+        // Scale-invariant world-space covariance normalized by unit radius for zero-alloc nebula rendering
+        let covUnit = null;
+        if (wPts && wPts.length >= 3) {
+          const baseRadW = Math.max(0.05, cl.radius || 0.18);
+          const worldCov = computeClusterCovariance2D(wPts, cl.cx || 0, cl.cy || 0, baseRadW * 1.68, cl.id);
+          // Recompute directly in normalized unit space since computeClusterCovariance2D clamps fb >= 24px
+          const scaleNorm = 100 / baseRadW;
+          const normPts = new Array(wPts.length);
+          for (let k = 0; k < wPts.length; k += 1) {
+            normPts[k] = [(wPts[k][0] - (cl.cx || 0)) * scaleNorm, (wPts[k][1] - (cl.cy || 0)) * scaleNorm];
+          }
+          const nc = computeClusterCovariance2D(normPts, 0, 0, 100, cl.id);
+          covUnit = { rxMul: nc.rx / 100, ryMul: nc.ry / 100, theta: nc.theta || worldCov.theta };
+        }
+        cache.set(cl.id, { visCount: vc, smoothHull, covUnit });
+      }
+      st.cachedHulls2DKey = key;
+      st.cachedHulls2DVs = vs;
+      st.cachedHulls2D = cache;
+      return cache;
     }
 
     function bakeVectorBase2D(bctx, w, h, dpr, t) {
@@ -3952,24 +4640,8 @@
       bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawCelestialBackdrop(bctx, w, h, t);
 
-      // 1. Hubble-Grade Anisotropic Nebula Washes & IAU Star-Chart Territory Contours
-      let clVis = null;
-      let clWorldPts = null;
-      if ((st.showNebula || st.showHulls) && clusters.length > 0 && cols && cols.c) {
-        clVis = mask ? new Map() : null;
-        clWorldPts = new Map();
-        const sampleStep = n > 2400 ? Math.max(1, Math.floor(n / 1800)) : 1;
-        for (let i = 0; i < n; i += 1) {
-          if (mask && !mask[i]) continue;
-          const cid = cols.c[i];
-          if (clVis) clVis.set(cid, (clVis.get(cid) || 0) + 1);
-          if (i % sampleStep === 0) {
-            let arr = clWorldPts.get(cid);
-            if (!arr) { arr = []; clWorldPts.set(cid, arr); }
-            arr.push([cols.x[i], cols.y[i]]);
-          }
-        }
-      }
+      // 1. Hubble-Grade Anisotropic Nebula Washes & Cached World-Space IAU Territory Contours
+      const hullCache = (st.showNebula || st.showHulls) && clusters.length > 0 ? ensureVectorHullsCache2D(vs, mask) : null;
       const focusedVecCluster = (() => {
         if (st.hoveredClusterId !== null && st.hoveredClusterId !== undefined) return st.hoveredClusterId;
         if (st.hovered && st.hovered.kind === "memory" && cols && cols.c && Number.isFinite(st.hovered.index)) {
@@ -3985,28 +4657,23 @@
         if (nebulaFade > 0.02) {
           const isEco = st.perfTier === "eco";
           const colorMul = st.filters.colorBy === "cluster" ? 1.0 : 0.86;
+          const maxRadPx = Math.max(w, h) * 1.15;
           for (let ci = 0; ci < clusters.length; ci += 1) {
             const cl = clusters[ci];
+            const entry = hullCache ? hullCache.get(cl.id) : null;
             let visMul = 1.0;
-            if (clVis) {
-              const vc = clVis.get(cl.id) || 0;
+            if (mask) {
+              const vc = entry ? entry.visCount : 0;
               if (vc <= 0) continue;
               visMul = 0.55 + 0.45 * clamp(vc / Math.max(1, cl.count || 1), 0, 1);
             }
             const cRgb = t.clusterPalette[Math.abs(cl.id) % t.clusterPalette.length];
             const [cx, cy, scale] = worldToScreen(cl.cx, cl.cy, w, h);
-            const radPx = Math.max(54, (cl.radius || 0.18) * scale * (t.isLight ? 1.72 : 1.68));
+            const radPx = Math.min(maxRadPx, Math.max(54, (cl.radius || 0.18) * scale * (t.isLight ? 1.72 : 1.68)));
             if (cx + radPx * 1.65 < -80 || cx - radPx * 1.65 > w + 80 || cy + radPx * 1.65 < -80 || cy - radPx * 1.65 > h + 80) continue;
-            const wPts = clWorldPts ? clWorldPts.get(cl.id) : null;
-            let cov = null;
-            if (wPts && wPts.length >= 3) {
-              const sPts = new Array(wPts.length);
-              for (let k = 0; k < wPts.length; k += 1) {
-                const sp = worldToScreen(wPts[k][0], wPts[k][1], w, h);
-                sPts[k] = [sp[0], sp[1]];
-              }
-              cov = computeClusterCovariance2D(sPts, cx, cy, radPx, cl.id);
-            }
+            const cov = entry && entry.covUnit
+              ? { rx: radPx * entry.covUnit.rxMul, ry: radPx * entry.covUnit.ryMul, theta: entry.covUnit.theta }
+              : null;
             drawNebulaWash2D(bctx, cx, cy, radPx, cRgb, nebulaFade * visMul * colorMul, cl.id, t.isLight, isEco, cov);
           }
         }
@@ -4016,22 +4683,23 @@
         const hullEntries = [];
         for (let ci = 0; ci < clusters.length; ci += 1) {
           const cl = clusters[ci];
+          const entry = hullCache ? hullCache.get(cl.id) : null;
           let visMul = 1.0;
-          if (clVis) {
-            const vc = clVis.get(cl.id) || 0;
+          if (mask) {
+            const vc = entry ? entry.visCount : 0;
             if (vc <= 0) continue;
             visMul = 0.55 + 0.45 * clamp(vc / Math.max(1, cl.count || 1), 0, 1);
           }
+          const sm = entry && entry.smoothHull;
           const hasHull = Array.isArray(cl.hull) && cl.hull.length >= 3;
-          const pts = clWorldPts ? clWorldPts.get(cl.id) : null;
-          if (!hasHull && (!pts || pts.length < 3)) continue;
+          if (!sm && !hasHull) continue;
           hullEntries.push({
             id: cl.id,
             cx: cl.cx,
             cy: cl.cy,
             radius: cl.radius,
-            hull: hasHull ? cl.hull : undefined,
-            points: pts && pts.length >= 3 ? pts : undefined,
+            smoothHull: sm || undefined,
+            hull: !sm && hasHull ? cl.hull : undefined,
             alphaScale: visMul,
           });
         }
@@ -4256,85 +4924,145 @@
         bctx.fill();
       }
 
-      // 5. Top ~5% Hero Beacons & Pinned Stars (clean pinpoint reticle in observatory/ivory; optional 4-point glint in spectrum/obsidian_gold)
+      // 5. Batched Top ~5% Hero Beacons & Pinned Stars (grouped by color bucket -> ~16 draw calls instead of ~600!)
       const useFourPointSpikes = !t.isLight && (t.starColorway === "obsidian_gold" || t.starColorway === "spectrum");
+      const heroCorePts = [];
       if (heroDraws.length > 0) {
+        const heroBuckets = new Map();
+        if (useFourPointSpikes && st.perfTier !== "eco") {
+          bctx.save();
+          bctx.globalAlpha = t.starColorway === "obsidian_gold" ? 0.24 : 0.14;
+          for (let k = 0; k < heroDraws.length; k += 5) {
+            const sx = heroDraws[k], sy = heroDraws[k + 1], r = heroDraws[k + 2];
+            const sp = getGlowSprite(String(heroDraws[k + 3]), heroDraws[k + 4], false);
+            if (sp) { const hr = r * 2.4; bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2); }
+          }
+          bctx.restore();
+        }
         for (let k = 0; k < heroDraws.length; k += 5) {
           const sx = heroDraws[k], sy = heroDraws[k + 1], r = heroDraws[k + 2];
           const rgbKey = heroDraws[k + 3], rgb = heroDraws[k + 4];
-          if (useFourPointSpikes && st.perfTier !== "eco") {
-            const sp = getGlowSprite(String(rgbKey), rgb, false);
-            if (sp) {
-              const hr = r * 2.4;
-              bctx.save();
-              bctx.globalAlpha = t.starColorway === "obsidian_gold" ? 0.24 : 0.14;
-              bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
-              bctx.restore();
-            }
-          } else if (t.isLight) {
-            bctx.beginPath();
-            bctx.arc(sx, sy, r * 1.85, 0, TWO_PI);
-            bctx.fillStyle = rgba(rgb, 0.10);
-            bctx.fill();
-          }
-          if (useFourPointSpikes) {
-            drawFourPointGlint(bctx, sx, sy, r * 1.32);
-            bctx.fillStyle = rgba(mixRgb(rgb, [255, 250, 236], 0.35), 0.92);
-            bctx.fill();
-          } else {
-            bctx.beginPath();
-            bctx.arc(sx, sy, r * 1.05, 0, TWO_PI);
-            bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [242, 240, 234], 0.22), t.isLight ? 0.92 : 0.94);
-            bctx.fill();
-            bctx.beginPath();
-            bctx.arc(sx, sy, r * 1.65, 0, TWO_PI);
-            bctx.strokeStyle = rgba(rgb, t.isLight ? 0.36 : 0.34);
-            bctx.lineWidth = 0.75;
-            bctx.stroke();
-          }
-          bctx.beginPath();
-          bctx.arc(sx, sy, r * (t.isLight ? 0.34 : 0.40), 0, TWO_PI);
-          bctx.fillStyle = t.isLight ? (t.isArchivalIvory ? "rgba(249,246,240,0.92)" : "rgba(255,255,255,0.92)") : "rgba(252,250,244,0.90)";
-          bctx.fill();
-        }
-      }
-      for (let k = 0; k < pinnedDraws.length; k += 6) {
-        const sx = pinnedDraws[k + 1], sy = pinnedDraws[k + 2], r = pinnedDraws[k + 3];
-        const rgbKey = pinnedDraws[k + 4], rgb = pinnedDraws[k + 5];
-        if (useFourPointSpikes && st.perfTier !== "eco") {
-          const sp = getGlowSprite(String(rgbKey), rgb, false);
-          if (sp) {
-            const hr = r * 3.0;
-            bctx.save();
-            bctx.globalAlpha = t.starColorway === "obsidian_gold" ? 0.28 : 0.16;
-            bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2);
-            bctx.restore();
-          }
-        } else if (t.isLight) {
-          bctx.beginPath();
-          bctx.arc(sx, sy, r * 2.0, 0, TWO_PI);
-          bctx.fillStyle = rgba(rgb, 0.12);
-          bctx.fill();
-        }
-        if (useFourPointSpikes) {
-          drawFourPointGlint(bctx, sx, sy, r * 1.44);
-          bctx.fillStyle = rgba(mixRgb(rgb, [255, 250, 232], 0.45), 0.96);
-          bctx.fill();
-        } else {
-          bctx.beginPath();
-          bctx.arc(sx, sy, r * 1.12, 0, TWO_PI);
-          bctx.fillStyle = rgba(t.isLight ? rgb : mixRgb(rgb, [246, 242, 232], 0.28), 0.95);
-          bctx.fill();
-          bctx.beginPath();
-          bctx.arc(sx, sy, r * 1.85, 0, TWO_PI);
-          bctx.strokeStyle = rgba(rgb, t.isLight ? 0.50 : 0.48);
-          bctx.lineWidth = 0.9;
-          bctx.stroke();
+          let b = heroBuckets.get(rgbKey);
+          if (!b) { b = { rgb, pts: [] }; heroBuckets.set(rgbKey, b); }
+          b.pts.push(sx, sy, r);
+          heroCorePts.push(sx, sy, r * (t.isLight ? 0.34 : 0.40));
         }
         if (t.isLight) {
-          bctx.beginPath();
-          bctx.arc(sx, sy, r * 0.34, 0, TWO_PI);
+          for (const b of heroBuckets.values()) {
+            const pts = b.pts;
+            bctx.fillStyle = rgba(b.rgb, 0.10);
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const hr = pts[j + 2] * 1.85;
+              bctx.moveTo(pts[j] + hr, pts[j + 1]);
+              bctx.arc(pts[j], pts[j + 1], hr, 0, TWO_PI);
+            }
+            bctx.fill();
+          }
+        }
+        for (const b of heroBuckets.values()) {
+          const pts = b.pts;
+          if (useFourPointSpikes) {
+            bctx.fillStyle = rgba(mixRgb(b.rgb, [255, 250, 236], 0.35), 0.92);
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) appendFourPointGlintPath(bctx, pts[j], pts[j + 1], pts[j + 2] * 1.32);
+            bctx.fill();
+          } else {
+            bctx.fillStyle = rgba(t.isLight ? b.rgb : mixRgb(b.rgb, [242, 240, 234], 0.22), t.isLight ? 0.92 : 0.94);
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const rr = pts[j + 2] * 1.05;
+              bctx.moveTo(pts[j] + rr, pts[j + 1]);
+              bctx.arc(pts[j], pts[j + 1], rr, 0, TWO_PI);
+            }
+            bctx.fill();
+            bctx.strokeStyle = rgba(b.rgb, t.isLight ? 0.36 : 0.34);
+            bctx.lineWidth = 0.75;
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const rr = pts[j + 2] * 1.65;
+              bctx.moveTo(pts[j] + rr, pts[j + 1]);
+              bctx.arc(pts[j], pts[j + 1], rr, 0, TWO_PI);
+            }
+            bctx.stroke();
+          }
+        }
+        bctx.fillStyle = t.isLight ? (t.isArchivalIvory ? "rgba(249,246,240,0.92)" : "rgba(255,255,255,0.92)") : "rgba(252,250,244,0.90)";
+        bctx.beginPath();
+        for (let j = 0; j < heroCorePts.length; j += 3) {
+          bctx.moveTo(heroCorePts[j] + heroCorePts[j + 2], heroCorePts[j + 1]);
+          bctx.arc(heroCorePts[j], heroCorePts[j + 1], heroCorePts[j + 2], 0, TWO_PI);
+        }
+        bctx.fill();
+      }
+      if (pinnedDraws.length > 0) {
+        const pinBuckets = new Map();
+        const pinCores = [];
+        if (useFourPointSpikes && st.perfTier !== "eco") {
+          bctx.save();
+          bctx.globalAlpha = t.starColorway === "obsidian_gold" ? 0.28 : 0.16;
+          for (let k = 0; k < pinnedDraws.length; k += 6) {
+            const sx = pinnedDraws[k + 1], sy = pinnedDraws[k + 2], r = pinnedDraws[k + 3];
+            const sp = getGlowSprite(String(pinnedDraws[k + 4]), pinnedDraws[k + 5], false);
+            if (sp) { const hr = r * 3.0; bctx.drawImage(sp, sx - hr, sy - hr, hr * 2, hr * 2); }
+          }
+          bctx.restore();
+        }
+        for (let k = 0; k < pinnedDraws.length; k += 6) {
+          const sx = pinnedDraws[k + 1], sy = pinnedDraws[k + 2], r = pinnedDraws[k + 3];
+          const rgbKey = pinnedDraws[k + 4], rgb = pinnedDraws[k + 5];
+          let b = pinBuckets.get(rgbKey);
+          if (!b) { b = { rgb, pts: [] }; pinBuckets.set(rgbKey, b); }
+          b.pts.push(sx, sy, r);
+          if (t.isLight) pinCores.push(sx, sy, r * 0.34);
+        }
+        if (t.isLight) {
+          for (const b of pinBuckets.values()) {
+            const pts = b.pts;
+            bctx.fillStyle = rgba(b.rgb, 0.12);
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const hr = pts[j + 2] * 2.0;
+              bctx.moveTo(pts[j] + hr, pts[j + 1]);
+              bctx.arc(pts[j], pts[j + 1], hr, 0, TWO_PI);
+            }
+            bctx.fill();
+          }
+        }
+        for (const b of pinBuckets.values()) {
+          const pts = b.pts;
+          if (useFourPointSpikes) {
+            bctx.fillStyle = rgba(mixRgb(b.rgb, [255, 250, 232], 0.45), 0.96);
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) appendFourPointGlintPath(bctx, pts[j], pts[j + 1], pts[j + 2] * 1.44);
+            bctx.fill();
+          } else {
+            bctx.fillStyle = rgba(t.isLight ? b.rgb : mixRgb(b.rgb, [246, 242, 232], 0.28), 0.95);
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const rr = pts[j + 2] * 1.12;
+              bctx.moveTo(pts[j] + rr, pts[j + 1]);
+              bctx.arc(pts[j], pts[j + 1], rr, 0, TWO_PI);
+            }
+            bctx.fill();
+            bctx.strokeStyle = rgba(b.rgb, t.isLight ? 0.50 : 0.48);
+            bctx.lineWidth = 0.9;
+            bctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const rr = pts[j + 2] * 1.85;
+              bctx.moveTo(pts[j] + rr, pts[j + 1]);
+              bctx.arc(pts[j], pts[j + 1], rr, 0, TWO_PI);
+            }
+            bctx.stroke();
+          }
+        }
+        if (pinCores.length > 0) {
           bctx.fillStyle = t.isArchivalIvory ? "rgba(249,246,240,0.94)" : "rgba(255,255,255,0.94)";
+          bctx.beginPath();
+          for (let j = 0; j < pinCores.length; j += 3) {
+            bctx.moveTo(pinCores[j] + pinCores[j + 2], pinCores[j + 1]);
+            bctx.arc(pinCores[j], pinCores[j + 1], pinCores[j + 2], 0, TWO_PI);
+          }
           bctx.fill();
         }
       }
@@ -4400,6 +5128,35 @@
         ctx.strokeStyle = rgba(t.isLight ? t.accent : [255, 246, 214], 0.46);
         ctx.lineWidth = 1.0;
         ctx.stroke();
+      } else if (isHov) {
+        // Subtle 2D Voronoi magnetic capture halo ring (zero shadowBlur, precision observatory reticle)
+        const magPulse = reducedMotion ? 1 : 1 + 0.06 * Math.sin(nowMs * 0.006);
+        const magR = (drawR + 5.8) * magPulse;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, magR, 0, Math.PI * 2);
+        ctx.strokeStyle = rgba(t.isLight ? t.accent : t.gold, 0.72);
+        ctx.lineWidth = 1.15;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(sx, sy, magR + 3.2, 0, Math.PI * 2);
+        ctx.strokeStyle = rgba(t.isLight ? t.accent : rgb, 0.26);
+        ctx.lineWidth = 0.85;
+        ctx.stroke();
+        if (st.hovered && st.hovered.magnetic && Number.isFinite(st.hovered.sx) && Number.isFinite(st.hovered.sy)) {
+          const dist = Math.hypot(st.hovered.sx - sx, st.hovered.sy - sy);
+          if (dist > magR + 1.5 && dist <= 28) {
+            ctx.beginPath();
+            ctx.moveTo(st.hovered.sx, st.hovered.sy);
+            ctx.lineTo(sx, sy);
+            ctx.strokeStyle = rgba(t.isLight ? t.accent : t.gold, clamp(0.32 * (1 - dist / 28), 0.08, 0.30));
+            ctx.lineWidth = 0.75;
+            if (typeof ctx.setLineDash === "function") ctx.setLineDash([2.5, 2.5]);
+            ctx.stroke();
+            if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+          }
+        }
+        ctx.restore();
       } else if (isNbr) {
         ctx.beginPath();
         ctx.arc(sx, sy, drawR + 2.6, 0, Math.PI * 2);
@@ -4443,7 +5200,7 @@
         ctx.fillRect(0, 0, w, h);
       }
 
-      // Dynamic focused-territory elevation (0 baseCanvas rebakes on hover!)
+      // Dynamic focused-territory elevation via O(1) cached world-space organic hull (0ms per hover frame!)
       if (st.showHulls && clusters.length > 0) {
         const focVecCid =
           st.hoveredClusterId !== null && st.hoveredClusterId !== undefined
@@ -4455,15 +5212,21 @@
                 : null;
         if (focVecCid !== null && focVecCid !== undefined) {
           const fCl = clusters.find((c) => c && c.id === focVecCid);
-          if (fCl && Array.isArray(fCl.hull) && fCl.hull.length >= 3) {
-            drawTerritoryHulls2D(ctx, [{ id: fCl.id, cx: fCl.cx, cy: fCl.cy, radius: fCl.radius, hull: fCl.hull, focused: true }], (wx, wy) => worldToScreen(wx, wy, w, h), {
-              isLight: t.isLight,
-              palette: t.clusterPalette,
-              width: w,
-              height: h,
-              fade: 1,
-              focusedClusterId: fCl.id,
-            });
+          if (fCl) {
+            const hullCache = ensureVectorHullsCache2D(vs, st.vectorMask);
+            const cached = hullCache.get(fCl.id);
+            const sm = cached && cached.smoothHull;
+            const hasH = Array.isArray(fCl.hull) && fCl.hull.length >= 3;
+            if (sm || hasH) {
+              drawTerritoryHulls2D(ctx, [{ id: fCl.id, cx: fCl.cx, cy: fCl.cy, radius: fCl.radius, smoothHull: sm || undefined, hull: !sm && hasH ? fCl.hull : undefined, focused: true }], (wx, wy) => worldToScreen(wx, wy, w, h), {
+                isLight: t.isLight,
+                palette: t.clusterPalette,
+                width: w,
+                height: h,
+                fade: 1,
+                focusedClusterId: fCl.id,
+              });
+            }
           }
         }
       }
@@ -4846,10 +5609,13 @@
       }
 
       // Skip cluttered background sentences when a star is focused so the selected constellation breathes cleanly;
-      // at deep zoom (>4x), inspect every in-viewport star cleanly without stride skipping!
+      // Top-K pre-truncation (<= 128) prevents close-zoom measureText storms on 1,700+ in-viewport stars!
       if (!st.selected && zoom > 1.5) {
         const n = vs.count;
         const step = zoom >= 4.0 ? 1 : (n > 2500 ? Math.ceil(n / 1500) : 1);
+        const topK = 128;
+        const amb = [];
+        let minAmbPri = -1e9;
         for (let i = 0; i < n; i += step) {
           if (sc[i * 3 + 2] < 0) continue;
           const sx = sc[i * 3], sy = sc[i * 3 + 1];
@@ -4858,7 +5624,20 @@
           const imp = cols.w[i] || 0;
           if (zoom <= 2.5 && dur < 4 && imp < 82) continue;
           if (zoom <= 3.6 && dur < 4 && imp < 68) continue;
-          addMemLabel(i, 42 + imp * 0.4 + (dur === 4 ? 18 : 0), "normal");
+          const pri = 42 + imp * 0.4 + (dur === 4 ? 18 : 0) + (st.prevLabelIds.has("m:" + i) ? 6 : 0);
+          if (amb.length >= topK && pri < minAmbPri) continue;
+          amb.push({ idx: i, pri });
+          if (amb.length >= topK * 2) {
+            amb.sort((a, b) => b.pri - a.pri);
+            amb.length = topK;
+            minAmbPri = amb[topK - 1].pri;
+          }
+        }
+        if (amb.length > 1) amb.sort((a, b) => b.pri - a.pri);
+        const lim = Math.min(amb.length, topK);
+        for (let k = 0; k < lim; k += 1) {
+          const it = amb[k];
+          addMemLabel(it.idx, it.pri, "normal");
         }
       }
       return items;
@@ -5465,6 +6244,16 @@
           const isLegendMatch = Boolean(legendHover && node.node_type === legendHover);
           if (!(isSel || isHov || isNbr || isLegendMatch)) continue;
           drawGraphHubNode2D(ctx, entry, 1.0, t, nowMs, isSel, isHov, true);
+          if (isHov && !isSel) {
+            const hr = (entry.r || 6) + 5.5;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, hr, 0, Math.PI * 2);
+            ctx.strokeStyle = rgba(t.isLight ? t.accent : t.gold, 0.68);
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+            ctx.restore();
+          }
         }
       }
 
@@ -5524,6 +6313,27 @@
       drawLabelsWithCollision(ctx, w, h, t, labelItems);
     }
 
+    function measureText2DCached(ctx, fontStr, text) {
+      const s = String(text || "");
+      if (!s) return 0;
+      const cache = st.measure2dLru;
+      const key = fontStr + "|" + s;
+      const hit = cache.get(key);
+      if (hit !== undefined) {
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
+      if (ctx.font !== fontStr) ctx.font = fontStr;
+      const w = Number(ctx.measureText(s).width) || 0;
+      if (cache.size >= 2048) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(key, w);
+      return w;
+    }
+
     function drawLabelsWithCollision(ctx, w, h, t, candidates) {
       st.lastPlacedLabelBoxes = [];
       if (!candidates || !candidates.length) return;
@@ -5534,11 +6344,11 @@
 
       // Iterative 2D bounding-box anti-overlap relaxation for cluster pill labels!
       const clusterCands = [];
+      const clusterFont = "600 12px system-ui, -apple-system, sans-serif";
       for (let i = 0; i < candidates.length; i += 1) {
         const c = candidates[i];
         if (c.kind === "cluster" && c.text && c.alpha >= 0.14) {
-          ctx.font = "600 12px system-ui, -apple-system, sans-serif";
-          const tw = Math.min(148, ctx.measureText(c.text).width);
+          const tw = Math.min(148, measureText2DCached(ctx, clusterFont, c.text));
           const pX = !c.clusterPromoted ? 20 : 16;
           clusterCands.push({
             ref: c,
@@ -5571,29 +6381,33 @@
         }
       }
 
-      // Zoom-progressive LOD: show up to 22 clean non-overlapping cluster titles at 1x desktop zoom
+      // Zoom-progressive LOD scaled cleanly by user label_density preference (0.6x / 1.0x / 1.45x)
       const zoom = st.cam.zoom;
       const hasClusters = clusterCands.length > 0;
       const baseMax = zoom > 2.5 ? (w < 640 ? 18 : 32) : zoom > 1.5 ? (w < 640 ? 14 : 24) : (w < 640 ? 10 : (hasClusters ? 22 : 16));
-      const maxLabels = st.perfTier === "eco" ? Math.min(baseMax, 16) : baseMax;
+      const densityMul = LABEL_DENSITY_MULTIPLIERS[st.labelDensity] || 1.0;
+      const scaledMax = Math.max(4, Math.round(baseMax * densityMul));
+      const maxLabels = st.perfTier === "eco" ? Math.min(scaledMax, Math.max(6, Math.round(16 * densityMul))) : scaledMax;
+      const topCap = Math.min(candidates.length, Math.max(64, maxLabels * 4));
       const placed = [];
       const nextVisible = new Set();
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
-      for (let i = 0; i < candidates.length && placed.length < maxLabels; i += 1) {
+      for (let i = 0; i < topCap && placed.length < maxLabels; i += 1) {
         const c = candidates[i];
         if (!c.text || c.alpha < 0.14) continue;
         const isCluster = c.kind === "cluster";
         const isCartoCluster = isCluster && !c.clusterPromoted;
         const isFocus = c.kind === "focus";
         const isNbr = c.kind === "neighbor";
-        ctx.font =
+        const fontStr =
           (isCluster || isFocus ? "600 " : "500 ") +
           (isCluster ? "12px " : isFocus ? "11.5px " : "10.5px ") +
           "system-ui, -apple-system, sans-serif";
-        const textW = Math.min(148, ctx.measureText(c.text).width);
+        const textW = Math.min(148, measureText2DCached(ctx, fontStr, c.text));
+        if (ctx.font !== fontStr) ctx.font = fontStr;
         const padX = isCartoCluster ? 20 : isCluster || isFocus ? 16 : 12;
         const pillW = textW + padX;
         const pillH = isCluster ? 21 : isFocus ? 20 : 18;
@@ -5882,16 +6696,48 @@
       const c = els.canvas2d;
       if (!c || st.dimMode !== "2d") return;
       const sx = ph[0], sy = ph[1], pType = ph[2];
-      const tol = pType === "touch" ? 18 : 7;
-      const hitId = st.grid.pick(sx, sy, tol);
+      const magRadius = pType === "touch" ? 26 : 22;
+      const nearHit = st.grid.pickNearest(sx, sy, magRadius);
       let nextHover = null;
-      if (hitId !== null) {
-        if (st.viewMode === "vector") {
-          const mid = st.vectorData && st.vectorData.columns && st.vectorData.columns.id[hitId];
-          if (mid) nextHover = { kind: "memory", id: mid, index: hitId, sx, sy };
-        } else {
-          const node = st.graphNodeMap.get(hitId);
-          if (node) nextHover = { kind: "node", id: node.id, data: node, sx, sy };
+      if (nearHit !== null) {
+        if (st.viewMode === "graph" && nearHit.magnetic) {
+          const edge = pickGraphEdge(sx, sy);
+          if (edge && Math.hypot(sx - edge._mx, sy - edge._my) < nearHit.dist) {
+            nextHover = { kind: "edge", id: edge.id, data: edge, sx, sy };
+          }
+        }
+        if (!nextHover) {
+          if (st.viewMode === "vector") {
+            const mid = st.vectorData && st.vectorData.columns && st.vectorData.columns.id[nearHit.id];
+            if (mid) {
+              nextHover = {
+                kind: "memory",
+                id: mid,
+                index: nearHit.id,
+                sx,
+                sy,
+                starX: nearHit.x,
+                starY: nearHit.y,
+                magDist: nearHit.dist,
+                magnetic: nearHit.magnetic,
+              };
+            }
+          } else {
+            const node = st.graphNodeMap.get(nearHit.id);
+            if (node) {
+              nextHover = {
+                kind: "node",
+                id: node.id,
+                data: node,
+                sx,
+                sy,
+                starX: nearHit.x,
+                starY: nearHit.y,
+                magDist: nearHit.dist,
+                magnetic: nearHit.magnetic,
+              };
+            }
+          }
         }
       } else if (st.viewMode === "graph") {
         const edge = pickGraphEdge(sx, sy);
@@ -6004,10 +6850,48 @@
           !st.dirty && !st.tlPlaying && pace >= 33 &&
           eng && typeof eng.isIdleOrbiting === "function" && eng.isIdleOrbiting()
         );
+        const activeFrame = Boolean((st.dirty || st.tlPlaying || pace === 1) && !idleThrottle);
         if (st.dirty || st.tlPlaying || (pace > 0 && (!idleThrottle || nowMs - st.lastIdleRenderMs >= 32))) {
           st.dirty = false;
+          const prevIdleMs = st.lastIdleRenderMs;
           if (idleThrottle) st.lastIdleRenderMs = nowMs;
+          const rStart = typeof performance !== "undefined" ? performance.now() : nowMs;
           if (eng && typeof eng.render === "function") eng.render(nowMs);
+          const renderCpuMs = (typeof performance !== "undefined" ? performance.now() : nowMs) - rStart;
+          const idleDt = idleThrottle && prevIdleMs > 0 ? nowMs - prevIdleMs : 0;
+          const sampleDt = activeFrame
+            ? (st.prevActiveFrameMs > 0 ? nowMs - st.prevActiveFrameMs : 0)
+            : (idleDt > 42 || renderCpuMs > 34 ? Math.max(idleDt, renderCpuMs) : (idleThrottle ? 16.6 : 0));
+          st.prevActiveFrameMs = activeFrame ? nowMs : 0;
+          if (sampleDt > 0) {
+            const locked = Boolean(st.hasCustomPerfTier || SESSION_CACHE.userOverrodeQuality);
+            const stepState = {
+              perfTier: st.perfTier,
+              lowFpsStartMs: st.lowFpsStartMs,
+              lowFpsFrames: st.lowFpsFrames,
+              dtRing: st.perfRing,
+              dtIdx: st.perfRingIdx,
+              dtCount: st.perfRingCount,
+              winStartMs: st.perfWinStartMs,
+              locked,
+            };
+            const adapt = stepAdaptivePerfTier(stepState, sampleDt, nowMs);
+            st.lowFpsStartMs = stepState.lowFpsStartMs;
+            st.lowFpsFrames = stepState.lowFpsFrames;
+            st.perfRingIdx = stepState.dtIdx;
+            st.perfRingCount = stepState.dtCount;
+            st.perfWinStartMs = stepState.winStartMs;
+            if (adapt.downgraded) {
+              st.perfTier = adapt.nextTier;
+              if (st.perfTier === "eco") st.adaptiveEcoHud = true;
+              if (eng && typeof eng.setPerfTier === "function") eng.setPerfTier(st.perfTier);
+              syncControlButtons();
+              resizeCanvases();
+              announce("检测到持续掉帧，已自动切换至" + (st.perfTier === "eco" ? "省电模式" : "均衡画质"));
+            }
+          }
+        } else {
+          st.prevActiveFrameMs = 0;
         }
         const nextPace = eng && typeof eng.needsFrame === "function" ? eng.needsFrame() : 0;
         if (st.dirty || st.tlPlaying || nextPace > 0) {
@@ -6201,6 +7085,44 @@
       return true;
     }
 
+    function syncDrawerOpenState() {
+      const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      const isOpen = Boolean(drawer && drawer.classList && drawer.classList.contains("is-open"));
+      if (els.root && els.root.classList) {
+        els.root.classList.toggle("is-drawer-open", isOpen);
+        const rootStyle = els.root.style;
+        if (isOpen && drawer && typeof drawer.getBoundingClientRect === "function") {
+          const dRect = drawer.getBoundingClientRect();
+          if (dRect && dRect.width > 0 && rootStyle && typeof rootStyle.setProperty === "function") {
+            rootStyle.setProperty("--atlas-drawer-width", Math.round(dRect.width) + "px");
+          }
+          const measureHud = () => {
+            if (st.disposed || !els.root || !els.root.style || typeof els.root.style.setProperty !== "function") return;
+            const hud = typeof els.root.querySelector === "function" ? els.root.querySelector("#atlasHudTop") : null;
+            if (hud && typeof hud.getBoundingClientRect === "function") {
+              const hRect = hud.getBoundingClientRect();
+              if (hRect && hRect.height > 0) {
+                els.root.style.setProperty("--atlas-hud-top-h", Math.round(hRect.height) + "px");
+              }
+            }
+          };
+          measureHud();
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(measureHud);
+          }
+        } else if (!isOpen && rootStyle && typeof rootStyle.removeProperty === "function") {
+          rootStyle.removeProperty("--atlas-drawer-width");
+          rootStyle.removeProperty("--atlas-hud-top-h");
+        }
+      }
+      if (typeof document !== "undefined" && document.body && document.body.classList) {
+        document.body.classList.toggle("is-drawer-open", isOpen);
+      }
+      if (st.dimMode === "3d" && st.renderer3d) {
+        markDirty();
+      }
+    }
+
     function openPeekDrawer(title, eyebrow, html) {
       if (typeof host.openDrawer === "function") {
         host.openDrawer(title, eyebrow, html, { nonModal: true });
@@ -6211,6 +7133,7 @@
         drawer.dataset.atlasStage = st.stageTheme || "dark";
         drawer.dataset.atlasStarColorway = st.starColorway || "observatory";
       }
+      syncDrawerOpenState();
       st.drawerDirty = false;
     }
 
@@ -6223,6 +7146,7 @@
         delete drawer.dataset.atlasStarColorway;
       }
       if (typeof host.closeDrawer === "function") host.closeDrawer();
+      syncDrawerOpenState();
       st.selected = null;
       sync3DSelection();
       if (st.probeResult && st.probeReturnOpen && els.probePanel) {
@@ -7209,6 +8133,7 @@
       if (!vs) return;
       const { mask, visibleCount } = computeVisibleMask(vs, st.filters);
       st.vectorMask = mask;
+      st.maskRev += 1;
       st.vectorVisibleCount = visibleCount;
       invalidateBaseLayer();
       updateHudStats();
@@ -7720,15 +8645,18 @@
       }
     }
 
-    /* ---------- Museum-Grade Timeline Dock (Interactive Histogram Scrubbing) ---------- */
+    /* ---------- Museum-Grade Timeline Dock (36px Luminous Density Mini-Histogram + Bidirectional Brush) ---------- */
     function initTimelineFromVector(vs) {
-      const months = (vs && vs.timeline && vs.timeline.months) || [];
+      const agg = aggregateTimelineDensityBuckets(vs, null);
+      const months = agg.buckets;
       st.tlMonths = months;
       st.tlStartIdx = 0;
       st.tlEndIdx = Math.max(0, months.length - 1);
       st.tlMinNorm = 0;
       st.tlCursorNorm = 1;
       st.tlPlaying = false;
+      st.tlBrushMode = "";
+      st.tlLastRangeStats = null;
       if (els.tlPlay) els.tlPlay.innerHTML = atlasIcon("play");
       if (els.tlStart) {
         els.tlStart.min = "0";
@@ -7745,34 +8673,30 @@
       renderTimelineBars();
     }
 
+    function formatTimelineTopicSummary(stats) {
+      if (!stats || !Array.isArray(stats.topTopics) || !stats.topTopics.length) {
+        return "拖拉直方图双向刷选任意时段 · 双击还原全部";
+      }
+      const parts = stats.topTopics.map((tp) => truncateAtlasLabel(tp.label, 8) + " (" + tp.count + ")");
+      return "选中主题：" + parts.join(" · ") + " · 双击还原";
+    }
+
     function updateTimelineLitCounterContinuous() {
       const vs = st.vectorData;
       if (!vs || !vs.count) return;
       const total = vs.count;
-      const months = st.tlMonths || [];
-      let estVis = total;
-      if (months.length > 0 && (st.tlMinNorm > 0 || st.tlCursorNorm < 0.999)) {
-        const minTs = (vs.timeline && vs.timeline.min_ts) || 0;
-        const maxTs = (vs.timeline && vs.timeline.max_ts) || 0;
-        const span = maxTs > minTs ? (maxTs - minTs) : 0;
-        if (span > 0 && vs.columns && vs.columns.ts) {
-          const tsLo = minTs + st.tlMinNorm * span;
-          const tsHi = minTs + st.tlCursorNorm * span;
-          const tsArr = vs.columns.ts;
-          const mask = st.vectorMask;
-          let cnt = 0;
-          for (let i = 0; i < total; i += 1) {
-            if (mask && !mask[i]) continue;
-            const tv = tsArr[i] || 0;
-            if (tv <= 0 || (tv >= tsLo && tv <= tsHi)) cnt += 1;
-          }
-          estVis = cnt;
-        }
-      }
-      st.vectorVisibleCount = estVis;
+      const isFull = st.tlMinNorm <= 0.002 && st.tlCursorNorm >= 0.998;
+      const stats = computeTimelineRangeTopicStats(vs, st.vectorMask, st.tlMinNorm, st.tlCursorNorm);
+      st.tlLastRangeStats = stats;
+      st.vectorVisibleCount = stats.count;
       if (els.tlLitCount) {
         els.tlLitCount.textContent =
-          "已载入 " + estVis.toLocaleString("zh-CN") + " / " + total.toLocaleString("zh-CN") + " 条记忆";
+          "已载入 " + stats.count.toLocaleString("zh-CN") + " / " + total.toLocaleString("zh-CN") + " 条记忆";
+      }
+      if (els.tlHoverHint) {
+        els.tlHoverHint.textContent = isFull
+          ? "拖拉直方图双向刷选任意时段 · 双击还原全部"
+          : formatTimelineTopicSummary(stats);
       }
     }
 
@@ -7785,40 +8709,201 @@
       }
     }
 
+    function drawTimelineHistogramCanvas() {
+      const canvas = els.tlHistCanvas;
+      const wrap = els.tlBars;
+      const months = st.tlMonths || [];
+      const loN = clamp(Number.isFinite(st.tlMinNorm) ? st.tlMinNorm : 0, 0, 1);
+      const hiN = clamp(Number.isFinite(st.tlCursorNorm) ? st.tlCursorNorm : 1, loN, 1);
+      const isFull = loN <= 0.002 && hiN >= 0.998;
+
+      if (els.tlBrushWindow) {
+        els.tlBrushWindow.hidden = !months.length;
+        els.tlBrushWindow.classList.toggle("is-brushed", !isFull);
+        els.tlBrushWindow.style.left = (loN * 100).toFixed(3) + "%";
+        els.tlBrushWindow.style.width = (Math.max(0.015, hiN - loN) * 100).toFixed(3) + "%";
+      }
+      if (els.tlTrackFill) {
+        els.tlTrackFill.style.left = (loN * 100).toFixed(3) + "%";
+        els.tlTrackFill.style.width = (Math.max(0.01, hiN - loN) * 100).toFixed(3) + "%";
+      }
+      if (!canvas || typeof canvas.getContext !== "function") return;
+
+      const cssW = Math.max(120, Math.round((wrap && wrap.clientWidth) || canvas.clientWidth || 640));
+      const cssH = 36;
+      const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      const pw = Math.round(cssW * dpr);
+      const ph = Math.round(cssH * dpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+      if (!months.length) {
+        ctx.restore();
+        return;
+      }
+
+      const t = st.tokens || readThemeTokens(undefined, st.stageTheme, st.starColorway);
+      const isL = Boolean(t.isLight);
+      const accent = t.accent || [142, 198, 255];
+      const gold = t.gold || [244, 199, 107];
+      const count = months.length;
+      const maxC = Math.max(1, ...months.map((m) => m.count || 0));
+      const slotW = cssW / count;
+      const gap = count > 36 ? 1 : 2.5;
+      const barW = Math.max(2, slotW - gap);
+      const baseLineY = cssH - 1.5;
+
+      // 1. Soft translucent brush selection backdrop wash
+      const xLo = loN * cssW;
+      const xHi = hiN * cssW;
+      if (!isFull) {
+        ctx.fillStyle = rgba(accent, isL ? 0.08 : 0.11);
+        ctx.fillRect(xLo, 1, Math.max(2, xHi - xLo), cssH - 2);
+      }
+
+      // 2. Smooth luminous memory density wave curve beneath bars
+      if (count >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(slotW * 0.5, baseLineY);
+        for (let i = 0; i < count; i += 1) {
+          const cx = (i + 0.5) * slotW;
+          const hPx = Math.max(3, ((months[i].count || 0) / maxC) * (cssH - 7));
+          const cy = baseLineY - hPx;
+          if (i === 0) {
+            ctx.lineTo(cx, cy);
+          } else {
+            const px = (i - 0.5) * slotW;
+            const phPrev = Math.max(3, ((months[i - 1].count || 0) / maxC) * (cssH - 7));
+            const py = baseLineY - phPrev;
+            const mx = (px + cx) * 0.5;
+            ctx.quadraticCurveTo(px, py, mx, (py + cy) * 0.5);
+            if (i === count - 1) ctx.lineTo(cx, cy);
+          }
+        }
+        ctx.lineTo((count - 0.5) * slotW, baseLineY);
+        ctx.closePath();
+        const waveGrad = ctx.createLinearGradient(0, 2, 0, cssH);
+        waveGrad.addColorStop(0, rgba(isL ? accent : gold, isL ? 0.18 : 0.22));
+        waveGrad.addColorStop(1, rgba(accent, 0.02));
+        ctx.fillStyle = waveGrad;
+        ctx.fill();
+      }
+
+      // 3. Individual monthly density bars colored by active design tokens with glowing peak caps
+      for (let i = 0; i < count; i += 1) {
+        const m = months[i];
+        const ratioVal = (m.count || 0) / maxC;
+        const barH = Math.max(3, ratioVal * (cssH - 7));
+        const bx = i * slotW + gap * 0.5;
+        const by = baseLineY - barH;
+        const midNorm = (i + 0.5) / count;
+        const inRange = isFull || (midNorm >= loN - 0.004 && midNorm <= hiN + 0.004) || (i >= st.tlStartIdx && i <= st.tlEndIdx);
+        const isPeak = ratioVal >= 0.72;
+
+        if (inRange) {
+          const grad = ctx.createLinearGradient(0, by, 0, baseLineY);
+          const topCol = isPeak ? (isL ? mixRgb(accent, gold, 0.35) : mixRgb(accent, gold, 0.62)) : accent;
+          grad.addColorStop(0, rgba(topCol, isL ? 0.90 : 0.95));
+          grad.addColorStop(1, rgba(accent, isL ? 0.36 : 0.44));
+          ctx.fillStyle = grad;
+        } else {
+          ctx.fillStyle = rgba(accent, isL ? 0.16 : 0.18);
+        }
+        ctx.fillRect(bx, by, barW, barH);
+
+        // Luminous peak crest on active high-density months (zero shadowBlur!)
+        if (inRange && isPeak) {
+          ctx.fillStyle = rgba(isL ? accent : gold, 0.96);
+          ctx.fillRect(bx, Math.max(0.5, by - 1.2), barW, 1.8);
+        }
+      }
+
+      // 4. Crisp brushed range rails
+      if (!isFull) {
+        ctx.fillStyle = rgba(isL ? accent : gold, 0.92);
+        ctx.fillRect(clamp(xLo, 0, cssW - 1.5), 1, 1.5, cssH - 2);
+        ctx.fillRect(clamp(xHi - 1.5, 0, cssW - 1.5), 1, 1.5, cssH - 2);
+      }
+
+      ctx.restore();
+    }
+
     function renderTimelineBars() {
       if (!els.tlBars) return;
       const months = st.tlMonths;
       if (!months.length) {
-        els.tlBars.innerHTML = '<span class="section-note">暂无按月时间分布</span>';
+        if (els.tlBrushWindow) els.tlBrushWindow.hidden = true;
         if (els.tlRangeLabel) els.tlRangeLabel.textContent = "暂无时间轴";
         if (els.tlLitCount) els.tlLitCount.textContent = "";
+        if (els.tlHoverHint) els.tlHoverHint.textContent = "暂无按月时间分布";
+        drawTimelineHistogramCanvas();
         return;
       }
-      const maxC = Math.max(1, ...months.map((m) => m.count || 0));
-      els.tlBars.innerHTML = months
-        .map((m, idx) => {
-          const hPct = Math.max(14, Math.round(((m.count || 0) / maxC) * 100));
-          const inRange = idx >= st.tlStartIdx && idx <= st.tlEndIdx;
-          const isCur = idx === st.tlEndIdx;
-          return (
-            '<div class="atlas-timeline-bar ' +
-            (isCur ? "is-cursor" : inRange ? "is-in-range" : "is-outside") +
-            '" data-tl-month-idx="' + idx + '" style="height:' + hPct + '%"></div>'
-          );
-        })
-        .join("");
+      drawTimelineHistogramCanvas();
       if (els.tlRangeLabel) {
         const sM = months[st.tlStartIdx];
         const eM = months[st.tlEndIdx];
-        const isFull = st.tlStartIdx === 0 && st.tlEndIdx === months.length - 1;
+        const isFull = st.tlMinNorm <= 0.002 && st.tlCursorNorm >= 0.998;
         if (isFull && eM) {
           els.tlRangeLabel.textContent = formatYearMonthZh(eM.ym) + " · 全部记忆";
         } else if (sM && eM) {
           els.tlRangeLabel.textContent =
-            st.tlStartIdx === 0 ? "截至 " + formatYearMonthZh(eM.ym) : formatYearMonthZh(sM.ym) + " — " + formatYearMonthZh(eM.ym);
+            st.tlMinNorm <= 0.002 ? "截至 " + formatYearMonthZh(eM.ym) : formatYearMonthZh(sM.ym) + " — " + formatYearMonthZh(eM.ym);
         }
       }
       updateTimelineLitCounter();
+    }
+
+    function applyTimelineBrushNorm(minNorm, maxNorm, birthWindow) {
+      const months = st.tlMonths;
+      if (!months.length) return;
+      const lo = clamp(Number.isFinite(minNorm) ? minNorm : 0, 0, 1);
+      const hi = clamp(Number.isFinite(maxNorm) ? maxNorm : 1, lo, 1);
+      const isFull = lo <= 0.002 && hi >= 0.998;
+      st.tlMinNorm = isFull ? 0 : lo;
+      st.tlCursorNorm = isFull ? 1 : hi;
+      st.tlStartIdx = isFull ? 0 : clamp(Math.floor(st.tlMinNorm * months.length), 0, months.length - 1);
+      st.tlEndIdx = isFull ? months.length - 1 : clamp(Math.ceil(st.tlCursorNorm * months.length) - 1, st.tlStartIdx, months.length - 1);
+      if (els.tlStart) els.tlStart.value = String(st.tlStartIdx);
+      if (els.tlEnd) els.tlEnd.value = String(st.tlEndIdx);
+
+      if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setTimelineCutoff === "function") {
+        // Pure GPU uniform update: ZERO WebGL vertex buffer re-uploads during 60fps brush dragging!
+        st.filters.tsMin = 0;
+        st.filters.tsMax = 0;
+        const bw = isFull ? 0 : (Number.isFinite(birthWindow) ? birthWindow : 0.028);
+        st.renderer3d.setTimelineCutoff(isFull ? -1 : st.tlMinNorm, isFull ? 2.0 : st.tlCursorNorm, bw);
+        updateTimelineLitCounterContinuous();
+        renderTimelineBars();
+        markDirty();
+        return;
+      }
+
+      const vs = st.vectorData;
+      const agg = aggregateTimelineDensityBuckets(vs, null);
+      const span = agg.maxTs > agg.minTs ? (agg.maxTs - agg.minTs) : 0;
+      st.filters.tsMin = isFull ? 0 : (span > 0 ? agg.minTs + st.tlMinNorm * span : (months[st.tlStartIdx].start_ts || 0));
+      st.filters.tsMax = isFull ? 0 : (span > 0 ? agg.minTs + st.tlCursorNorm * span : (months[st.tlEndIdx].end_ts || 0));
+      applyVectorFilters();
+      updateTimelineLitCounterContinuous();
+      renderTimelineBars();
+    }
+
+    function resetTimelineBrush() {
+      if (!st.tlMonths.length) return;
+      st.tlPlaying = false;
+      if (els.tlPlay) els.tlPlay.innerHTML = atlasIcon("play");
+      st.tlStartIdx = 0;
+      st.tlEndIdx = st.tlMonths.length - 1;
+      applyTimelineBrushNorm(0, 1, 0);
+      announce("已还原全部时间段");
     }
 
     function seekTimelineToClientX(clientX) {
@@ -7827,21 +8912,8 @@
       const rect = els.tlBars.getBoundingClientRect();
       if (!rect.width) return;
       const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
-      const idx = clamp(Math.round(ratio * (months.length - 1)), 0, months.length - 1);
-      st.tlEndIdx = idx;
-      if (st.tlStartIdx > idx) st.tlStartIdx = 0;
-      st.tlMinNorm = months.length > 1 ? st.tlStartIdx / (months.length - 1) : 0;
-      st.tlCursorNorm = ratio;
-      if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setTimelineCutoff === "function") {
-        // GPU uniform scrub: ZERO WebGL buffer re-uploads!
-        const isFull = st.tlStartIdx === 0 && ratio >= 0.995;
-        st.renderer3d.setTimelineCutoff(isFull ? -1 : st.tlMinNorm, isFull ? 2.0 : st.tlCursorNorm, isFull ? 0 : 0.036);
-        updateTimelineLitCounterContinuous();
-        renderTimelineBars();
-        markDirty();
-        return;
-      }
-      applyTimelineRange();
+      const lo = st.tlStartIdx > 0 && ratio > st.tlMinNorm ? st.tlMinNorm : 0;
+      applyTimelineBrushNorm(lo, Math.max(lo + 0.015, ratio), 0.036);
     }
 
     function applyTimelineRange() {
@@ -7852,26 +8924,10 @@
         st.tlStartIdx = st.tlEndIdx;
         st.tlEndIdx = tmp;
       }
-      if (els.tlStart) els.tlStart.value = String(st.tlStartIdx);
-      if (els.tlEnd) els.tlEnd.value = String(st.tlEndIdx);
       const isFull = st.tlStartIdx === 0 && st.tlEndIdx === months.length - 1;
-      const denom = Math.max(1, months.length - 1);
-      st.tlMinNorm = isFull ? 0 : st.tlStartIdx / denom;
-      st.tlCursorNorm = isFull ? 1 : (st.tlEndIdx + 1) / months.length;
-      if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setTimelineCutoff === "function") {
-        // Keep full vector buffer on GPU and filter instantaneously via uTimeCutoff uniform (0 buffer re-uploads!)
-        st.filters.tsMin = 0;
-        st.filters.tsMax = 0;
-        st.renderer3d.setTimelineCutoff(isFull ? -1 : st.tlMinNorm, isFull ? 2.0 : st.tlCursorNorm, isFull ? 0 : 0.04);
-        updateTimelineLitCounterContinuous();
-        renderTimelineBars();
-        markDirty();
-        return;
-      }
-      st.filters.tsMin = isFull ? 0 : months[st.tlStartIdx].start_ts || 0;
-      st.filters.tsMax = isFull ? 0 : months[st.tlEndIdx].end_ts || 0;
-      renderTimelineBars();
-      applyVectorFilters();
+      const lo = isFull ? 0 : st.tlStartIdx / Math.max(1, months.length);
+      const hi = isFull ? 1 : (st.tlEndIdx + 1) / Math.max(1, months.length);
+      applyTimelineBrushNorm(lo, hi, isFull ? 0 : 0.04);
     }
 
     /* ---------- Semantic Probe (Real-Time Query Beam + Offline Fallback) ---------- */
@@ -8203,9 +9259,9 @@
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, baseW, baseH);
 
-      // Force synchronous 3D redraw right before snapshot capture so WebGL buffer is fresh
+      // Force synchronous 3D redraw right before snapshot capture (with calibrated radial backdrop!)
       if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.render === "function") {
-        st.renderer3d.render(performance.now());
+        st.renderer3d.render(performance.now(), { backdrop: true });
       }
       const srcCanvas = st.dimMode === "3d" && els.canvas3d && !els.canvas3d.hidden ? els.canvas3d : els.canvas2d;
       const pad = showFrame ? 24 : 0;
@@ -8337,9 +9393,74 @@
       ctx.restore();
     }
 
+    function getModalFocusables(modalEl) {
+      if (!modalEl || typeof modalEl.querySelectorAll !== "function") return [];
+      const selector = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+      return Array.from(modalEl.querySelectorAll(selector)).filter((el) => {
+        if (!el || el.hidden) return false;
+        if (typeof el.getBoundingClientRect === "function") {
+          const r = el.getBoundingClientRect();
+          if (r && r.width === 0 && r.height === 0 && typeof window !== "undefined") return false;
+        }
+        return true;
+      });
+    }
+
+    function getActiveAtlasModal() {
+      if (els.defaultsModal && !els.defaultsModal.hidden) return els.defaultsModal;
+      if (els.postcardModal && !els.postcardModal.hidden) return els.postcardModal;
+      if (els.shortcuts && !els.shortcuts.hidden) return els.shortcuts;
+      return null;
+    }
+
+    function openAtlasModal(modalEl) {
+      if (!modalEl) return;
+      modalEl._returnFocusEl = typeof document !== "undefined" ? document.activeElement : null;
+      const isNarrowViewport = typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && Number(window.innerWidth || 0) <= 768;
+      if (isNarrowViewport && typeof document !== "undefined") {
+        const openDrawer = document.getElementById("drawer");
+        if (openDrawer && openDrawer.classList && openDrawer.classList.contains("is-open")) {
+          if (typeof closePeekDrawer === "function") {
+            closePeekDrawer(false);
+          } else if (typeof host.closeDrawer === "function") {
+            host.closeDrawer();
+          } else {
+            openDrawer.classList.remove("is-open");
+          }
+        }
+      }
+      modalEl.hidden = false;
+      if (typeof document !== "undefined" && document.body && document.body.classList) {
+        document.body.classList.add("is-atlas-modal-open");
+      }
+      const focusFirst = () => {
+        if (st.disposed || modalEl.hidden) return;
+        const focusables = getModalFocusables(modalEl);
+        const first = focusables[0];
+        if (first && typeof first.focus === "function") {
+          try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+        }
+      };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusFirst);
+      else focusFirst();
+    }
+
+    function closeAtlasModal(modalEl) {
+      if (!modalEl) return;
+      modalEl.hidden = true;
+      if (typeof document !== "undefined" && document.body && document.body.classList && !getActiveAtlasModal()) {
+        document.body.classList.remove("is-atlas-modal-open");
+      }
+      const ret = modalEl._returnFocusEl;
+      modalEl._returnFocusEl = null;
+      if (ret && typeof ret.focus === "function" && (typeof document === "undefined" || !document.contains || document.contains(ret))) {
+        try { ret.focus({ preventScroll: true }); } catch (_) { ret.focus(); }
+      }
+    }
+
     function openPostcardStudio() {
       if (!els.postcardModal) return;
-      els.postcardModal.hidden = false;
+      openAtlasModal(els.postcardModal);
       renderPostcardToCanvas(els.pcPreview, 1);
     }
 
@@ -8470,6 +9591,7 @@
         const fresh = document.createElement("canvas");
         fresh.className = old.className || "atlas-canvas-3d";
         fresh.id = old.id || "atlasCanvas3d";
+        fresh.setAttribute("tabindex", "0");
         fresh.setAttribute("role", old.getAttribute("role") || "img");
         fresh.setAttribute("aria-label", old.getAttribute("aria-label") || "记忆星图三维空间画布");
         fresh.hidden = !visible;
@@ -8514,12 +9636,8 @@
         let engineFactory = root.MemoryAtlas3D;
         if (!engineFactory) {
           const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
-          const params = new URLSearchParams(search);
-          params.set("v", ATLAS_ASSET_VERSION);
-          const modUrl = new URL("./atlas-3d.js?" + params.toString(), location.href).href;
-          const mod = await import(modUrl);
+          engineFactory = await prewarmAtlas3DEngine(search);
           if (st.disposed) return;
-          engineFactory = mod && (mod.default || mod.MemoryAtlas3D || root.MemoryAtlas3D);
         }
         if (st.disposed) return;
         if (!engineFactory || typeof engineFactory.create !== "function") {
@@ -8536,12 +9654,14 @@
           stageTheme: st.stageTheme,
           starColorway: st.starColorway,
           dpr: effectiveDpr(),
+          hudDpr: effectiveHudDpr(),
           width: w,
           height: h,
           reducedMotion,
           motionEnabled: st.motionEnabled,
           showNebula: st.showNebula,
           showHulls: st.showHulls,
+          labelDensity: st.labelDensity,
           perfTier: st.perfTier,
           edgeStyle: st.edgeStyle,
           edgeBrightness: st.edgeBrightness,
@@ -8560,6 +9680,10 @@
             st.hovered = hit;
             scheduleHoverPreview(hit, sx, sy);
           },
+          onContextRestored: () => {
+            markDirty();
+            announce("WebGL2 三维上下文已自动恢复");
+          },
           onContextLost: () => {
             if (st.disposed) return;
             if (typeof host.toast === "function") {
@@ -8576,6 +9700,16 @@
         }
         st.renderer3d = instance;
         st.dimMode = "3d";
+        // Auto-detect software rasterizers (SwiftShader / llvmpipe / Basic Render Driver) and engage eco tier (DPR=1)
+        const rStats = typeof instance.getRenderStats === "function" ? instance.getRenderStats() : null;
+        if (rStats && rStats.isSoftwareRenderer) {
+          st.softwareRendererDetected = true;
+          if (!st.hasCustomPerfTier && !SESSION_CACHE.userOverrodeQuality && st.perfTier !== "eco") {
+            st.perfTier = "eco";
+            if (typeof instance.setPerfTier === "function") instance.setPerfTier("eco");
+            if (typeof instance.resize === "function") instance.resize(w, h, 1, effectiveHudDpr());
+          }
+        }
         if (els.canvas2d) els.canvas2d.hidden = true;
         if (els.canvas3d) els.canvas3d.hidden = false;
         if (els.hudCanvas3d) els.hudCanvas3d.hidden = false;
@@ -8599,46 +9733,53 @@
 
     function sync3DData() {
       if (!st.renderer3d) return;
-      if (typeof st.renderer3d.setPerfTier === "function") {
-        st.renderer3d.setPerfTier(st.perfTier);
-      }
-      if (typeof st.renderer3d.setEdgeDensity === "function") {
-        st.renderer3d.setEdgeDensity(st.edgeDensity);
-      }
-      if (typeof st.renderer3d.setEdgeStyle === "function") {
-        st.renderer3d.setEdgeStyle(st.edgeStyle);
-      }
-      if (typeof st.renderer3d.setEdgeBrightness === "function") {
-        st.renderer3d.setEdgeBrightness(st.edgeBrightness);
-      }
-      if (typeof st.renderer3d.setShowNebula === "function") {
-        st.renderer3d.setShowNebula(st.showNebula);
-      }
-      if (typeof st.renderer3d.setShowHulls === "function") {
-        st.renderer3d.setShowHulls(st.showHulls);
-      }
-      if (typeof st.renderer3d.setStarColorway === "function") {
-        st.renderer3d.setStarColorway(st.starColorway);
-      }
-      if (typeof st.renderer3d.setTokens === "function") {
-        st.renderer3d.setTokens(st.tokens, st.stageTheme);
-      }
-      if (st.viewMode === "vector" && st.vectorData && typeof st.renderer3d.setVectorData === "function") {
-        st.renderer3d.setVectorData(st.vectorData, st.vectorMask, st.filters.colorBy);
-        if (
-          st.tlMonths.length > 1 &&
-          (st.tlMinNorm > 0 || st.tlCursorNorm < 0.995) &&
-          typeof st.renderer3d.setTimelineCutoff === "function"
-        ) {
-          st.renderer3d.setTimelineCutoff(st.tlMinNorm, st.tlCursorNorm, 0);
+      const run = () => {
+        if (typeof st.renderer3d.setPerfTier === "function") {
+          st.renderer3d.setPerfTier(st.perfTier);
         }
-      } else if (st.viewMode === "graph" && st.graphData && typeof st.renderer3d.setGraphData === "function") {
-        st.renderer3d.setGraphData(st.graphData, st.visibleNodeIds);
-      }
-      if (st.probeResult && typeof st.renderer3d.setProbeResult === "function") {
-        st.renderer3d.setProbeResult(st.probeResult);
-      }
-      sync3DSelection();
+        if (typeof st.renderer3d.setEdgeDensity === "function") {
+          st.renderer3d.setEdgeDensity(st.edgeDensity);
+        }
+        if (typeof st.renderer3d.setEdgeStyle === "function") {
+          st.renderer3d.setEdgeStyle(st.edgeStyle);
+        }
+        if (typeof st.renderer3d.setEdgeBrightness === "function") {
+          st.renderer3d.setEdgeBrightness(st.edgeBrightness);
+        }
+        if (typeof st.renderer3d.setShowNebula === "function") {
+          st.renderer3d.setShowNebula(st.showNebula);
+        }
+        if (typeof st.renderer3d.setShowHulls === "function") {
+          st.renderer3d.setShowHulls(st.showHulls);
+        }
+        if (typeof st.renderer3d.setLabelDensity === "function") {
+          st.renderer3d.setLabelDensity(st.labelDensity);
+        }
+        if (typeof st.renderer3d.setStarColorway === "function") {
+          st.renderer3d.setStarColorway(st.starColorway);
+        }
+        if (typeof st.renderer3d.setTokens === "function") {
+          st.renderer3d.setTokens(st.tokens, st.stageTheme);
+        }
+        if (st.viewMode === "vector" && st.vectorData && typeof st.renderer3d.setVectorData === "function") {
+          st.renderer3d.setVectorData(st.vectorData, st.vectorMask, st.filters.colorBy);
+          if (
+            st.tlMonths.length > 1 &&
+            (st.tlMinNorm > 0 || st.tlCursorNorm < 0.995) &&
+            typeof st.renderer3d.setTimelineCutoff === "function"
+          ) {
+            st.renderer3d.setTimelineCutoff(st.tlMinNorm, st.tlCursorNorm, 0);
+          }
+        } else if (st.viewMode === "graph" && st.graphData && typeof st.renderer3d.setGraphData === "function") {
+          st.renderer3d.setGraphData(st.graphData, st.visibleNodeIds);
+        }
+        if (st.probeResult && typeof st.renderer3d.setProbeResult === "function") {
+          st.renderer3d.setProbeResult(st.probeResult);
+        }
+        sync3DSelection();
+      };
+      if (typeof st.renderer3d.batch === "function") st.renderer3d.batch(run);
+      else run();
     }
 
     /* ---------- Data Fetching Pipelines (Session Cache + IndexedDB + SWR + Perf-Tier Sync) ---------- */
@@ -8722,7 +9863,7 @@
       }
       SESSION_CACHE.perfTier = perfTier;
       let changed = false;
-      if (!SESSION_CACHE.userOverrodeQuality && PERF_TIER_ORDER.includes(perfTier.render_quality)) {
+      if (!SESSION_CACHE.userOverrodeQuality && !st.hasCustomPerfTier && PERF_TIER_ORDER.includes(perfTier.render_quality)) {
         if (st.perfTier !== perfTier.render_quality) {
           st.perfTier = perfTier.render_quality;
           changed = true;
@@ -8905,7 +10046,22 @@
           params.set("known_revision", String(knownRev));
           params.set("known_policy", knownPolicy);
         }
-        const vs = await host.apiGet("/atlas/vector-space?" + params.toString());
+        let vs = null;
+        const prefetch = root.__MC_ATLAS_PREFETCH__;
+        if (
+          !o.force &&
+          knownRev === null &&
+          prefetch &&
+          prefetch.key === reqKey &&
+          prefetch.promise &&
+          Date.now() - prefetch.startedAt < 15000
+        ) {
+          root.__MC_ATLAS_PREFETCH__ = null;
+          vs = await prefetch.promise;
+        }
+        if (!vs) {
+          vs = await host.apiGet("/atlas/vector-space?" + params.toString());
+        }
         if (st.disposed || gen !== st.generation) return;
 
         if (vs && vs.perf_tier) applyServerPerfTier(vs.perf_tier);
@@ -9484,13 +10640,20 @@
           st.pointer.lastTapMs = now;
         }
 
-        const tol = ev.pointerType === "touch" ? 18 : 7;
-        const hitId = st.grid.pick(sx, sy, tol);
-        if (hitId !== null) {
+        const magRadius = ev.pointerType === "touch" ? 26 : 22;
+        const nearHit = st.grid.pickNearest(sx, sy, magRadius);
+        if (nearHit !== null) {
+          if (st.viewMode === "graph" && nearHit.magnetic) {
+            const edge = pickGraphEdge(sx, sy);
+            if (edge && Math.hypot(sx - edge._mx, sy - edge._my) < nearHit.dist) {
+              selectGraphEdge(edge);
+              return;
+            }
+          }
           if (st.viewMode === "vector") {
-            selectMemoryByIdx(hitId);
+            selectMemoryByIdx(nearHit.id);
           } else {
-            const node = st.graphNodeMap.get(hitId);
+            const node = st.graphNodeMap.get(nearHit.id);
             if (node) selectGraphNode(node);
           }
           return;
@@ -9945,42 +11108,104 @@
         st.tlEndIdx = peakIdx;
         applyTimelineRange();
       });
-      on(els.tlReset, "click", () => {
-        st.tlPlaying = false;
-        if (els.tlPlay) els.tlPlay.innerHTML = atlasIcon("play");
-        st.tlStartIdx = 0;
-        st.tlEndIdx = Math.max(0, st.tlMonths.length - 1);
-        applyTimelineRange();
-      });
+      on(els.tlReset, "click", () => resetTimelineBrush());
+      const getTimelineRatio = (clientX) => {
+        if (!els.tlBars) return 0;
+        const rect = els.tlBars.getBoundingClientRect();
+        if (!rect || !rect.width) return 0;
+        return clamp((clientX - rect.left) / rect.width, 0, 1);
+      };
       on(els.tlBars, "pointerdown", (ev) => {
         if (!st.tlMonths.length) return;
+        const ratio = getTimelineRatio(ev.clientX);
         st.tlScrubbing = true;
+        st.tlBrushMoved = false;
+        st.tlBrushAnchorNorm = ratio;
+        st.tlDragStartMin = st.tlMinNorm;
+        st.tlDragStartMax = st.tlCursorNorm;
         st.tlPlaying = false;
         if (els.tlPlay) els.tlPlay.innerHTML = atlasIcon("play");
+
+        const handleEl = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("[data-tl-handle]") : null;
+        const isBrushed = !(st.tlMinNorm <= 0.002 && st.tlCursorNorm >= 0.998);
+        if (handleEl && handleEl.dataset.tlHandle === "start") {
+          st.tlBrushMode = "resize-start";
+        } else if (handleEl && handleEl.dataset.tlHandle === "end") {
+          st.tlBrushMode = "resize-end";
+        } else if (isBrushed && ratio > st.tlMinNorm + 0.02 && ratio < st.tlCursorNorm - 0.02) {
+          st.tlBrushMode = "move";
+        } else {
+          st.tlBrushMode = "brush";
+        }
         els.tlBars.setPointerCapture && els.tlBars.setPointerCapture(ev.pointerId);
-        seekTimelineToClientX(ev.clientX);
       });
       on(els.tlBars, "pointermove", (ev) => {
         if (!st.tlMonths.length) return;
-        const rect = els.tlBars.getBoundingClientRect();
-        if (rect.width) {
-          const ratio = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
-          const idx = clamp(Math.round(ratio * (st.tlMonths.length - 1)), 0, st.tlMonths.length - 1);
+        const ratio = getTimelineRatio(ev.clientX);
+        if (!st.tlScrubbing) {
+          const idx = clamp(Math.floor(ratio * st.tlMonths.length), 0, st.tlMonths.length - 1);
           const m = st.tlMonths[idx];
           if (m && els.tlHoverHint) {
-            els.tlHoverHint.textContent = formatYearMonthZh(m.ym) + " · 新增 " + (m.count || 0) + " 条记忆";
+            els.tlHoverHint.textContent = formatYearMonthZh(m.ym) + " · 新增 " + (m.count || 0) + " 条记忆（拖拉可刷选区间）";
           }
+          return;
         }
-        if (st.tlScrubbing) seekTimelineToClientX(ev.clientX);
+        const delta = ratio - st.tlBrushAnchorNorm;
+        if (Math.abs(delta) > 0.012) st.tlBrushMoved = true;
+        if (st.tlBrushMode === "resize-start") {
+          applyTimelineBrushNorm(clamp(ratio, 0, Math.max(0, st.tlCursorNorm - 0.02)), st.tlCursorNorm, 0.028);
+        } else if (st.tlBrushMode === "resize-end") {
+          applyTimelineBrushNorm(st.tlMinNorm, clamp(ratio, Math.min(1, st.tlMinNorm + 0.02), 1), 0.028);
+        } else if (st.tlBrushMode === "move") {
+          const span = Math.max(0.02, st.tlDragStartMax - st.tlDragStartMin);
+          const nextLo = clamp(st.tlDragStartMin + delta, 0, 1 - span);
+          applyTimelineBrushNorm(nextLo, nextLo + span, 0.024);
+        } else if (st.tlBrushMoved) {
+          const lo = Math.min(st.tlBrushAnchorNorm, ratio);
+          const hi = Math.max(st.tlBrushAnchorNorm, ratio);
+          applyTimelineBrushNorm(lo, Math.max(lo + 0.015, hi), 0.028);
+        }
       });
-      const endTlScrub = () => {
+      const endTlScrub = (ev) => {
+        if (!st.tlScrubbing) return;
+        const wasMoved = st.tlBrushMoved;
+        const mode = st.tlBrushMode;
         st.tlScrubbing = false;
+        st.tlBrushMode = "";
+        if (!wasMoved && mode === "brush" && ev && Number.isFinite(ev.clientX)) {
+          seekTimelineToClientX(ev.clientX);
+        }
       };
       on(els.tlBars, "pointerup", endTlScrub);
       on(els.tlBars, "pointercancel", endTlScrub);
+      on(els.tlBars, "dblclick", (ev) => {
+        ev.preventDefault();
+        resetTimelineBrush();
+      });
+      on(els.tlBars, "keydown", (ev) => {
+        if (!st.tlMonths.length) return;
+        const handleEl = ev.target && typeof ev.target.closest === "function" ? ev.target.closest("[data-tl-handle]") : null;
+        if (!handleEl) return;
+        const step = 1 / Math.max(2, st.tlMonths.length);
+        if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+          ev.preventDefault();
+          const dir = ev.key === "ArrowRight" ? 1 : -1;
+          if (handleEl.dataset.tlHandle === "start") {
+            applyTimelineBrushNorm(clamp(st.tlMinNorm + dir * step, 0, Math.max(0, st.tlCursorNorm - step)), st.tlCursorNorm, 0.025);
+          } else {
+            applyTimelineBrushNorm(st.tlMinNorm, clamp(st.tlCursorNorm + dir * step, Math.min(1, st.tlMinNorm + step), 1), 0.025);
+          }
+        } else if (ev.key === "Home" || ev.key === "End") {
+          ev.preventDefault();
+          resetTimelineBrush();
+        }
+      });
       on(els.tlBars, "pointerleave", () => {
         if (!st.tlScrubbing && els.tlHoverHint) {
-          els.tlHoverHint.textContent = "点击或拖动柱状图可随时跳转月份";
+          const isFull = st.tlMinNorm <= 0.002 && st.tlCursorNorm >= 0.998;
+          els.tlHoverHint.textContent = isFull
+            ? "拖拉直方图双向刷选任意时段 · 双击还原全部"
+            : formatTimelineTopicSummary(st.tlLastRangeStats);
         }
       });
       on(els.tlStart, "input", () => {
@@ -10017,6 +11242,7 @@
         }
         invalidateBaseLayer();
         renderInteractiveLegend();
+        if (els.timeline && !els.timeline.hidden) drawTimelineHistogramCanvas();
         markDirty();
       });
       const applyStarColorwayChoice = (nextColorway, persist) => {
@@ -10034,6 +11260,7 @@
         }
         invalidateBaseLayer();
         renderInteractiveLegend();
+        if (els.timeline && !els.timeline.hidden) drawTimelineHistogramCanvas();
         markDirty();
         announce("已切换画面风格：" + ((STAR_COLORWAY_META[clean] && STAR_COLORWAY_META[clean].short) || clean));
       };
@@ -10121,9 +11348,9 @@
         closeViewPopover();
         openPostcardStudio();
       });
-      on(els.pcClose, "click", () => { els.postcardModal.hidden = true; });
+      on(els.pcClose, "click", () => { closeAtlasModal(els.postcardModal); });
       on(els.postcardModal, "click", (ev) => {
-        if (ev.target === els.postcardModal) els.postcardModal.hidden = true;
+        if (ev.target === els.postcardModal) closeAtlasModal(els.postcardModal);
       });
       container.querySelectorAll("[data-pc-ratio]").forEach((btn) => {
         on(btn, "click", () => {
@@ -10149,14 +11376,222 @@
         exportSubgraphJson();
       });
 
+      /* ---------- Startup Display Defaults Modal (14 Persisted Controls + 1-Click Reset) ---------- */
+      function snapshotLiveDefaults() {
+        return normalizeAtlasDefaults({
+          dim_mode: st.dimMode,
+          view_mode: st.viewMode,
+          projection_mode: st.projectionMode,
+          graph_tier: st.graphTier === "full" ? "full" : "macro",
+          star_colorway: st.starColorway,
+          stage_theme: st.stageTheme,
+          show_nebula: st.showNebula,
+          show_hulls: st.showHulls,
+          motion_enabled: st.motionEnabled,
+          edge_style: st.edgeStyle,
+          edge_brightness: st.edgeBrightness,
+          label_density: st.labelDensity,
+          color_by: st.filters.colorBy,
+          perf_tier: st.hasCustomPerfTier ? st.perfTier : st.perfTierPref,
+        });
+      }
+
+      function populateDefaultsForm(rawDefaults) {
+        const d = normalizeAtlasDefaults(rawDefaults);
+        if (els.defDimMode) els.defDimMode.value = d.dim_mode;
+        if (els.defViewMode) els.defViewMode.value = d.view_mode;
+        if (els.defProjectionMode) els.defProjectionMode.value = d.projection_mode;
+        if (els.defGraphTier) els.defGraphTier.value = d.graph_tier;
+        if (els.defStarColorway) els.defStarColorway.value = d.star_colorway;
+        if (els.defStageTheme) els.defStageTheme.value = d.star_colorway === "archival_ivory" ? "light" : d.stage_theme;
+        if (els.defColorBy) els.defColorBy.value = d.color_by;
+        if (els.defShowNebula) els.defShowNebula.checked = Boolean(d.show_nebula);
+        if (els.defShowHulls) els.defShowHulls.checked = Boolean(d.show_hulls);
+        if (els.defMotionEnabled) els.defMotionEnabled.checked = Boolean(d.motion_enabled);
+        if (els.defEdgeStyle) els.defEdgeStyle.value = d.edge_style;
+        const briPct = Math.round(clamp(Number(d.edge_brightness) || 1.0, 0.4, 1.8) * 100);
+        if (els.defEdgeBrightness) els.defEdgeBrightness.value = String(briPct);
+        if (els.defEdgeBrightnessVal) els.defEdgeBrightnessVal.textContent = briPct + "%";
+        if (els.defLabelDensity) els.defLabelDensity.value = d.label_density;
+        if (els.defPerfTier) els.defPerfTier.value = d.perf_tier;
+      }
+
+      function readDefaultsForm() {
+        return normalizeAtlasDefaults({
+          dim_mode: els.defDimMode ? els.defDimMode.value : st.dimMode,
+          view_mode: els.defViewMode ? els.defViewMode.value : st.viewMode,
+          projection_mode: els.defProjectionMode ? els.defProjectionMode.value : st.projectionMode,
+          graph_tier: els.defGraphTier ? els.defGraphTier.value : st.graphTier,
+          star_colorway: els.defStarColorway ? els.defStarColorway.value : st.starColorway,
+          stage_theme: els.defStageTheme ? els.defStageTheme.value : st.stageTheme,
+          color_by: els.defColorBy ? els.defColorBy.value : st.filters.colorBy,
+          show_nebula: els.defShowNebula ? Boolean(els.defShowNebula.checked) : st.showNebula,
+          show_hulls: els.defShowHulls ? Boolean(els.defShowHulls.checked) : st.showHulls,
+          motion_enabled: els.defMotionEnabled ? Boolean(els.defMotionEnabled.checked) : st.motionEnabled,
+          edge_style: els.defEdgeStyle ? els.defEdgeStyle.value : st.edgeStyle,
+          edge_brightness: els.defEdgeBrightness ? Number(els.defEdgeBrightness.value || 100) / 100 : st.edgeBrightness,
+          label_density: els.defLabelDensity ? els.defLabelDensity.value : st.labelDensity,
+          perf_tier: els.defPerfTier ? els.defPerfTier.value : st.perfTierPref,
+        });
+      }
+
+      async function applyDisplayDefaultsLive(rawDefaults, applyOpts) {
+        const ao = applyOpts || {};
+        const d = normalizeAtlasDefaults(rawDefaults);
+        const prevView = st.viewMode;
+        const prevProj = st.projectionMode;
+        const prevTier = st.graphTier;
+        const prevDim = st.dimMode;
+
+        st.starColorway = d.star_colorway;
+        st.stageTheme = d.star_colorway === "archival_ivory" ? "light" : d.stage_theme;
+        st.tokens = readThemeTokens(undefined, st.stageTheme, st.starColorway);
+        st.showNebula = Boolean(d.show_nebula);
+        st.showHulls = Boolean(d.show_hulls);
+        st.motionEnabled = reducedMotion ? false : Boolean(d.motion_enabled);
+        st.edgeStyle = d.edge_style;
+        st.edgeDensity = EDGE_STYLE_TO_DENSITY[d.edge_style] || "backbone";
+        st.edgeBrightness = d.edge_brightness;
+        st.hasSavedEdgeStyle = !ao.isReset && d.edge_style !== ATLAS_DISPLAY_FACTORY_DEFAULTS.edge_style;
+        if (ao.isReset) {
+          SESSION_CACHE.userOverrodeQuality = false;
+          SESSION_CACHE.userOverrodeEdgeDensity = false;
+        }
+        st.labelDensity = d.label_density;
+        st.filters.colorBy = d.color_by;
+        if (els.fColor) els.fColor.value = d.color_by;
+        st.perfTierPref = d.perf_tier;
+        st.hasCustomPerfTier = d.perf_tier !== "auto";
+        if (d.perf_tier !== "auto") {
+          st.perfTier = d.perf_tier;
+          SESSION_CACHE.userOverrodeQuality = true;
+        } else if (SESSION_CACHE.perfTier && PERF_TIER_ORDER.includes(SESSION_CACHE.perfTier.render_quality)) {
+          st.perfTier = SESSION_CACHE.perfTier.render_quality;
+        } else {
+          st.perfTier = "high";
+        }
+        st.projectionMode = d.projection_mode;
+        st.graphTier = d.graph_tier;
+        st.baseKey = "";
+
+        if (ao.applyNavigation) {
+          st.viewMode = ao.respectExplicitOpts && explicitTabOpt ? explicitTabOpt : d.view_mode;
+          if (!ao.skipDataLoad) {
+            if (st.viewMode === "graph" && (prevView !== "graph" || prevTier !== st.graphTier)) {
+              await loadGraph(st.graphTier === "full" ? "full" : "macro", { confirmed: true });
+            } else if (st.viewMode === "vector" && (prevView !== "vector" || prevProj !== st.projectionMode)) {
+              await loadVectorSpace();
+            }
+          }
+          const targetDim = ao.respectExplicitOpts && explicitDimOpt ? explicitDimOpt : d.dim_mode;
+          if (ao.skipDataLoad) {
+            st.dimMode = targetDim;
+          } else if (targetDim !== prevDim || (targetDim === "3d" && !st.renderer3d)) {
+            await switchDimension(targetDim);
+          }
+        }
+
+        syncModeButtons();
+        syncControlButtons();
+        if (st.renderer3d) {
+          if (typeof st.renderer3d.setTokens === "function") st.renderer3d.setTokens(st.tokens, st.stageTheme);
+          if (typeof st.renderer3d.setStarColorway === "function") st.renderer3d.setStarColorway(st.starColorway);
+          if (typeof st.renderer3d.setShowNebula === "function") st.renderer3d.setShowNebula(st.showNebula);
+          if (typeof st.renderer3d.setShowHulls === "function") st.renderer3d.setShowHulls(st.showHulls);
+          if (typeof st.renderer3d.setMotionEnabled === "function") st.renderer3d.setMotionEnabled(st.motionEnabled);
+          if (typeof st.renderer3d.setEdgeDensity === "function") st.renderer3d.setEdgeDensity(st.edgeDensity);
+          if (typeof st.renderer3d.setEdgeStyle === "function") st.renderer3d.setEdgeStyle(st.edgeStyle);
+          if (typeof st.renderer3d.setEdgeBrightness === "function") st.renderer3d.setEdgeBrightness(st.edgeBrightness);
+          if (typeof st.renderer3d.setLabelDensity === "function") st.renderer3d.setLabelDensity(st.labelDensity);
+          if (typeof st.renderer3d.setPerfTier === "function") st.renderer3d.setPerfTier(st.perfTier);
+          if (st.viewMode === "vector" && st.vectorData && typeof st.renderer3d.updateFilterMask === "function") {
+            st.renderer3d.updateFilterMask(st.vectorMask, st.filters.colorBy);
+          }
+        }
+        invalidateBaseLayer();
+        renderInteractiveLegend();
+        resizeCanvases();
+        markDirty();
+      }
+
+      function syncCachedHostUiPrefs(nextDefaults, savedFlag, colorwayVal) {
+        if (!host || !host.state || typeof host.state !== "object") return;
+        const cur = (host.state.uiPreferences && typeof host.state.uiPreferences === "object")
+          ? Object.assign({}, host.state.uiPreferences)
+          : {};
+        cur.atlas_defaults = normalizeAtlasDefaults(nextDefaults);
+        cur.atlas_defaults_saved = Boolean(savedFlag);
+        cur.atlas_star_colorway = colorwayVal !== undefined ? String(colorwayVal) : (savedFlag ? cur.atlas_defaults.star_colorway : "");
+        host.state.uiPreferences = cur;
+      }
+
+      function openDefaultsModal() {
+        closeViewPopover();
+        populateDefaultsForm(st.savedDefaultsActive ? st.savedDefaults : snapshotLiveDefaults());
+        openAtlasModal(els.defaultsModal);
+      }
+
+      on(els.defaultsBtn, "click", () => openDefaultsModal());
+      on(els.defaultsClose, "click", () => { closeAtlasModal(els.defaultsModal); });
+      on(els.defaultsModal, "click", (ev) => {
+        if (ev.target === els.defaultsModal) closeAtlasModal(els.defaultsModal);
+      });
+      on(els.defStarColorway, "change", () => {
+        if (els.defStarColorway && els.defStageTheme && els.defStarColorway.value === "archival_ivory") {
+          els.defStageTheme.value = "light";
+        }
+      });
+      if (els.defEdgeBrightness) {
+        const syncDefBri = () => {
+          if (els.defEdgeBrightnessVal) els.defEdgeBrightnessVal.textContent = String(els.defEdgeBrightness.value || 100) + "%";
+        };
+        on(els.defEdgeBrightness, "input", syncDefBri);
+        on(els.defEdgeBrightness, "change", syncDefBri);
+      }
+      on(els.defaultsSyncCurrentBtn, "click", () => {
+        populateDefaultsForm(snapshotLiveDefaults());
+        if (typeof host.toast === "function") host.toast("已读取当前视图配置", "ok");
+      });
+      on(els.defaultsResetBtn, "click", async () => {
+        const factory = normalizeAtlasDefaults(ATLAS_DISPLAY_FACTORY_DEFAULTS);
+        st.savedDefaults = Object.assign({}, factory);
+        st.savedDefaultsActive = false;
+        populateDefaultsForm(factory);
+        clearAtlasDefaultsFallback();
+        syncCachedHostUiPrefs(factory, false, "");
+        await applyDisplayDefaultsLive(factory, { applyNavigation: true, isReset: true });
+        if (host && typeof host.apiPost === "function") {
+          try {
+            await host.apiPost("/ui-preferences/save", { atlas_defaults: null, atlas_star_colorway: "" });
+          } catch (_) { /* non-fatal in offline/mock host */ }
+        }
+        if (typeof host.toast === "function") host.toast("已恢复全部默认显示设置", "ok");
+      });
+      on(els.defaultsSaveBtn, "click", async () => {
+        const nextDef = readDefaultsForm();
+        st.savedDefaults = Object.assign({}, nextDef);
+        st.savedDefaultsActive = true;
+        saveAtlasDefaultsFallback(nextDef);
+        syncCachedHostUiPrefs(nextDef, true, nextDef.star_colorway);
+        if (host && typeof host.apiPost === "function") {
+          try {
+            await host.apiPost("/ui-preferences/save", { atlas_defaults: nextDef });
+          } catch (_) { /* non-fatal in offline/mock host */ }
+        }
+        await applyDisplayDefaultsLive(nextDef, { applyNavigation: true, isReset: false });
+        closeAtlasModal(els.defaultsModal);
+        if (typeof host.toast === "function") host.toast("已保存启动默认设置", "ok");
+      });
+
       on(els.helpBtn, "click", () => {
         closeViewPopover();
-        els.shortcuts.hidden = !els.shortcuts.hidden;
+        if (els.shortcuts.hidden) openAtlasModal(els.shortcuts);
+        else closeAtlasModal(els.shortcuts);
       });
-      on(els.shortcutsClose, "click", () => { els.shortcuts.hidden = true; });
-      on(els.shortcuts, "click", (ev) => { if (ev.target === els.shortcuts) els.shortcuts.hidden = true; });
+      on(els.shortcutsClose, "click", () => { closeAtlasModal(els.shortcuts); });
+      on(els.shortcuts, "click", (ev) => { if (ev.target === els.shortcuts) closeAtlasModal(els.shortcuts); });
 
-      // Global Keyboard Shortcuts (Layered Esc Stack & Input Auto-Yield + IME Guard)
+      // Global Keyboard Shortcuts (WCAG 2.1.2 Zero-Trap Tab + Modal Focus Containment + Layered Esc Stack + IME Guard)
       const atlasImeState = createImeState();
       on(document, "compositionstart", () => markImeCompositionStart(atlasImeState), true);
       on(document, "compositionend", () => markImeCompositionEnd(atlasImeState), true);
@@ -10165,8 +11600,33 @@
         if (isAtlasImeComposing(ev, atlasImeState)) return;
         const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
         const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ev.target && ev.target.isContentEditable);
+        const activeModal = getActiveAtlasModal();
+
+        // WCAG 2.1.2 compliant ARIA dialog focus containment ONLY while a modal dialog is open;
+        // outside modals, Tab is NEVER intercepted so users can freely traverse sidebar -> topbar -> canvas -> dock -> drawer!
+        if (ev.key === "Tab") {
+          if (activeModal) {
+            const focusables = getModalFocusables(activeModal);
+            if (focusables.length > 0) {
+              const first = focusables[0];
+              const last = focusables[focusables.length - 1];
+              const cur = typeof document !== "undefined" ? document.activeElement : null;
+              if (ev.shiftKey) {
+                if (!cur || cur === first || !activeModal.contains(cur)) {
+                  ev.preventDefault();
+                  last.focus();
+                }
+              } else if (!cur || cur === last || !activeModal.contains(cur)) {
+                ev.preventDefault();
+                first.focus();
+              }
+            }
+          }
+          return;
+        }
 
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+          if (activeModal) return;
           ev.preventDefault();
           if (els.probeInput) els.probeInput.focus();
           return;
@@ -10174,16 +11634,22 @@
 
         if (ev.key === "Escape") {
           if (document.querySelector(".inline-confirm-overlay")) return;
+          if (els.defaultsModal && !els.defaultsModal.hidden) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            closeAtlasModal(els.defaultsModal);
+            return;
+          }
           if (els.postcardModal && !els.postcardModal.hidden) {
             ev.preventDefault();
             ev.stopImmediatePropagation();
-            els.postcardModal.hidden = true;
+            closeAtlasModal(els.postcardModal);
             return;
           }
           if (!els.shortcuts.hidden) {
             ev.preventDefault();
             ev.stopImmediatePropagation();
-            els.shortcuts.hidden = true;
+            closeAtlasModal(els.shortcuts);
             return;
           }
           if (els.viewPopover && !els.viewPopover.hidden) {
@@ -10241,7 +11707,7 @@
           return;
         }
 
-        if (inInput) return;
+        if (inInput || activeModal) return;
 
         // Keyboard ↑ / ↓ / Enter stepping through Semantic Probe results
         if (
@@ -10290,14 +11756,15 @@
         if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
         const k = ev.key;
-        // Tab / Shift+Tab keyboard roaming across clusters or structural hubs (with aria-live focus readout!)
+        // J / K keyboard roaming across clusters or structural hubs (replaces WCAG-violating Tab trap!)
         if (
-          k === "Tab" &&
+          (k === "j" || k === "J" || k === "k" || k === "K") &&
           els.indexPanel.hidden &&
-          els.postcardModal.hidden &&
-          els.shortcuts.hidden &&
+          (!els.defaultsModal || els.defaultsModal.hidden) &&
+          (!els.postcardModal || els.postcardModal.hidden) &&
+          (!els.shortcuts || els.shortcuts.hidden) &&
           (!els.viewPopover || els.viewPopover.hidden) &&
-          (!els.filterDrawer || els.filterDrawer.hidden)
+          (!els.filters || els.filters.hidden)
         ) {
           const targets =
             st.viewMode === "vector" && st.vectorData && Array.isArray(st.vectorData.clusters) && st.vectorData.clusters.length
@@ -10326,7 +11793,7 @@
                 : [];
           if (targets.length > 0) {
             ev.preventDefault();
-            const delta = ev.shiftKey ? -1 : 1;
+            const delta = (k === "k" || k === "K") ? -1 : 1;
             st.kbCycleIdx = ((st.kbCycleIdx + delta) % targets.length + targets.length) % targets.length;
             const cur = targets[st.kbCycleIdx];
             if (cur.kind === "cluster") {
@@ -10387,6 +11854,7 @@
         } else if (k === "r" || k === "R") {
           resetCamera();
         } else if (k === " ") {
+          if (tag === "BUTTON" || tag === "A") return;
           ev.preventDefault();
           if (els.timeline && !els.timeline.hidden) toggleTimelinePlayback();
           else {
@@ -10418,7 +11886,8 @@
           syncControlButtons();
           announce(st.immersive ? "已进入全屏浏览" : "已退出全屏浏览");
         } else if (k === "?") {
-          els.shortcuts.hidden = !els.shortcuts.hidden;
+          if (els.shortcuts.hidden) openAtlasModal(els.shortcuts);
+          else closeAtlasModal(els.shortcuts);
         } else if (k === "[" && st.tlMonths.length) {
           st.tlEndIdx = Math.max(st.tlStartIdx, st.tlEndIdx - 1);
           applyTimelineRange();
@@ -10445,19 +11914,26 @@
           st.renderer3d.setTokens(st.tokens, st.stageTheme);
         }
         renderInteractiveLegend();
+        if (els.timeline && !els.timeline.hidden) drawTimelineHistogramCanvas();
         markDirty();
       };
       on(window, "mc:theme", refreshTokens);
       on(window, "mc:palette", refreshTokens);
       on(window, "mc:mode", refreshTokens);
-      on(window, "resize", resizeCanvases);
+      on(window, "resize", () => {
+        resizeCanvases();
+        syncDrawerOpenState();
+      });
       if (typeof ResizeObserver === "function" && els.stage) {
         let stageResizeRaf = 0;
         const stageResizeObs = new ResizeObserver(() => {
           if (st.disposed || stageResizeRaf) return;
           stageResizeRaf = requestAnimationFrame(() => {
             stageResizeRaf = 0;
-            if (!st.disposed) resizeCanvases();
+            if (!st.disposed) {
+              resizeCanvases();
+              syncDrawerOpenState();
+            }
           });
         });
         stageResizeObs.observe(els.stage);
@@ -10471,6 +11947,7 @@
       }
       on(document, "visibilitychange", () => {
         if (document.hidden) {
+          st.prevActiveFrameMs = 0;
           if (st.rafId) {
             cancelAnimationFrame(st.rafId);
             st.rafId = 0;
@@ -10484,6 +11961,33 @@
         }
       });
 
+      // Live prefers-reduced-motion media query listener (freezes 3D uTime & 2D shimmer immediately on OS toggle)
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        try {
+          const rmQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+          const onRmChange = (ev) => {
+            if (st.disposed) return;
+            reducedMotion = Boolean(ev && ev.matches);
+            if (reducedMotion) {
+              st.motionEnabled = false;
+            }
+            if (st.renderer3d) {
+              if (typeof st.renderer3d.setReducedMotion === "function") st.renderer3d.setReducedMotion(reducedMotion);
+              if (typeof st.renderer3d.setMotionEnabled === "function") st.renderer3d.setMotionEnabled(st.motionEnabled);
+            }
+            syncControlButtons();
+            markDirty();
+          };
+          if (typeof rmQuery.addEventListener === "function") {
+            rmQuery.addEventListener("change", onRmChange);
+            cleanupFns.push(() => rmQuery.removeEventListener("change", onRmChange));
+          } else if (typeof rmQuery.addListener === "function") {
+            rmQuery.addListener(onRmChange);
+            cleanupFns.push(() => rmQuery.removeListener(onRmChange));
+          }
+        } catch (_) { /* ignore */ }
+      }
+
       if (typeof MutationObserver === "function") {
         const obs = new MutationObserver(refreshTokens);
         obs.observe(document.documentElement, {
@@ -10491,7 +11995,14 @@
           attributeFilter: ["data-theme", "data-palette", "data-ui-mode"],
         });
         cleanupFns.push(() => obs.disconnect());
+        const drawerEl = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+        if (drawerEl) {
+          const drawerObs = new MutationObserver(syncDrawerOpenState);
+          drawerObs.observe(drawerEl, { attributes: true, attributeFilter: ["class"] });
+          cleanupFns.push(() => drawerObs.disconnect());
+        }
       }
+      syncDrawerOpenState();
     }
 
     function toggleTimelinePlayback() {
@@ -10518,6 +12029,18 @@
           topbarHint.textContent = "按语义相近度与人物关联排列的记忆图谱";
         }
       }
+      const hasExplicitBootFocus = Boolean(
+        st.pendingFocus.memoryId ||
+        st.pendingFocus.personId ||
+        st.pendingFocus.nodeId
+      );
+      if (!hasExplicitBootFocus && typeof document !== "undefined") {
+        const staleDrawer = document.getElementById("drawer");
+        if (staleDrawer && staleDrawer.classList && staleDrawer.classList.contains("is-open")) {
+          if (typeof host.closeDrawer === "function") host.closeDrawer();
+          else staleDrawer.classList.remove("is-open");
+        }
+      }
       if (SESSION_CACHE.perfTier) {
         applyServerPerfTier(SESSION_CACHE.perfTier);
       }
@@ -10540,30 +12063,64 @@
       bindControls();
       resizeCanvases();
       ensureHullsExportModule();
+      const pageSearch = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (typeof location !== "undefined" ? (location.search || "") : "");
+      // Parallel 3D prewarm: as soon as Atlas opens (and eagerly when 3D is targeted), overlap module graph fetch with backend APIs!
+      injectAtlas3DModulePreloads(pageSearch);
+      let prewarm3dTask = st.dimMode === "3d" ? prewarmAtlas3DEngine(pageSearch).catch(() => null) : null;
 
-      // Launch overview & optional UI preference colorway sync in parallel (never blocks first starfield paint)
-      const prefTask = host && typeof host.apiGet === "function"
-        ? host.apiGet("/ui-preferences")
-            .then((res) => {
-              if (st.disposed || !res) return;
-              const prefObj = (res && res.data && typeof res.data === "object") ? res.data : res;
-              const serverCw = prefObj && prefObj.atlas_star_colorway;
-              if (serverCw && normalizeStarColorway(serverCw) !== st.starColorway) {
-                st.starColorway = normalizeStarColorway(serverCw);
-                st.stageTheme = st.starColorway === "archival_ivory" ? "light" : "dark";
-                st.tokens = readThemeTokens(undefined, st.stageTheme, st.starColorway);
-                syncControlButtons();
-                if (st.renderer3d) {
-                  if (typeof st.renderer3d.setStarColorway === "function") st.renderer3d.setStarColorway(st.starColorway);
-                  if (typeof st.renderer3d.setTokens === "function") st.renderer3d.setTokens(st.tokens, st.stageTheme);
-                }
-                invalidateBaseLayer();
-                renderInteractiveLegend();
-                markDirty();
+      // Hydrate persisted startup defaults BEFORE first starfield fetch when host did not pre-cache /ui-preferences
+      if (!hostCachedPrefs && host && typeof host.apiGet === "function") {
+        try {
+          const prefRes = await Promise.resolve(host.apiGet("/ui-preferences")).catch(() => null);
+          if (st.disposed) return;
+          const extracted = extractPrefsDefaults(prefRes);
+          if (extracted) {
+            const prefBody = prefRes && prefRes.data && typeof prefRes.data === "object" ? prefRes.data : prefRes;
+            if (host.state && typeof host.state === "object" && prefBody) {
+              host.state.uiPreferences = prefBody;
+            }
+            if (extracted.saved) {
+              st.savedDefaults = Object.assign({}, extracted.defaults);
+              st.savedDefaultsActive = true;
+              st.starColorway = extracted.defaults.star_colorway;
+              st.stageTheme = extracted.defaults.star_colorway === "archival_ivory" ? "light" : extracted.defaults.stage_theme;
+              st.tokens = readThemeTokens(undefined, st.stageTheme, st.starColorway);
+              st.viewMode = explicitTabOpt || extracted.defaults.view_mode;
+              st.dimMode = explicitDimOpt || extracted.defaults.dim_mode;
+              st.projectionMode = extracted.defaults.projection_mode;
+              st.graphTier = extracted.defaults.graph_tier;
+              st.showNebula = Boolean(extracted.defaults.show_nebula);
+              st.showHulls = Boolean(extracted.defaults.show_hulls);
+              st.motionEnabled = reducedMotion ? false : Boolean(extracted.defaults.motion_enabled);
+              st.edgeStyle = extracted.defaults.edge_style;
+              st.edgeDensity = EDGE_STYLE_TO_DENSITY[extracted.defaults.edge_style] || "backbone";
+              st.edgeBrightness = extracted.defaults.edge_brightness;
+              st.hasSavedEdgeStyle = extracted.defaults.edge_style !== ATLAS_DISPLAY_FACTORY_DEFAULTS.edge_style;
+              st.labelDensity = extracted.defaults.label_density;
+              st.filters.colorBy = extracted.defaults.color_by;
+              if (els.fColor) els.fColor.value = extracted.defaults.color_by;
+              st.perfTierPref = extracted.defaults.perf_tier;
+              st.hasCustomPerfTier = extracted.defaults.perf_tier !== "auto";
+              if (extracted.defaults.perf_tier !== "auto") {
+                st.perfTier = extracted.defaults.perf_tier;
+                SESSION_CACHE.userOverrodeQuality = true;
               }
-            })
-            .catch(() => { /* non-fatal */ })
-        : Promise.resolve();
+              syncModeButtons();
+              syncControlButtons();
+            } else if (prefBody && prefBody.atlas_star_colorway && normalizeStarColorway(prefBody.atlas_star_colorway) !== st.starColorway) {
+              st.starColorway = normalizeStarColorway(prefBody.atlas_star_colorway);
+              st.stageTheme = st.starColorway === "archival_ivory" ? "light" : st.stageTheme;
+              st.tokens = readThemeTokens(undefined, st.stageTheme, st.starColorway);
+              syncControlButtons();
+            }
+          }
+        } catch (_) { /* non-fatal */ }
+      }
+      if (els.fColor && st.filters.colorBy) {
+        els.fColor.value = st.filters.colorBy;
+      }
+
+      // Launch overview in parallel so it NEVER blocks initial starfield hydration
       const overviewTask = host.apiGet("/atlas/overview")
         .then((ov) => {
           if (st.disposed || !ov) return;
@@ -10574,13 +12131,28 @@
         })
         .catch(() => { /* non-fatal */ });
 
-      if (st.viewMode === "graph") {
-        await loadGraph("macro");
-      } else {
-        await loadVectorSpace();
+      if (st.dimMode === "3d" && !prewarm3dTask) {
+        prewarm3dTask = prewarmAtlas3DEngine(pageSearch).catch(() => null);
       }
+
+      const dataTask = st.viewMode === "graph"
+        ? loadGraph(st.graphTier === "full" ? "full" : "macro", { confirmed: st.graphTier === "full" })
+        : loadVectorSpace();
+      if (prewarm3dTask) {
+        await Promise.all([dataTask, prewarm3dTask]);
+      } else {
+        await dataTask;
+      }
+      if (st.disposed) return;
       if (st.dimMode === "3d") {
         await switchDimension("3d");
+        if (st.disposed) {
+          if (st.renderer3d && typeof st.renderer3d.dispose === "function") {
+            try { st.renderer3d.dispose(); } catch (_) { /* ignore */ }
+            st.renderer3d = null;
+          }
+          return;
+        }
       }
       const focusAction = String(opts.focusAction || "").trim().toLowerCase();
       if (focusAction === "probe" && els.probeInput) {
@@ -10590,7 +12162,8 @@
       } else if (focusAction === "postcard") {
         openPostcardStudio();
       }
-      await Promise.all([overviewTask, prefTask]);
+      await overviewTask;
+      if (st.disposed) return;
     }
 
     function dispose() {
@@ -10625,8 +12198,17 @@
         delete drawer.dataset.atlasStage;
         delete drawer.dataset.atlasStarColorway;
       }
+      if (els.root && els.root.classList) {
+        els.root.classList.remove("is-drawer-open");
+        if (els.root.style && typeof els.root.style.removeProperty === "function") {
+          els.root.style.removeProperty("--atlas-drawer-width");
+          els.root.style.removeProperty("--atlas-hud-top-h");
+        }
+      }
       if (typeof document !== "undefined" && document.body) {
         document.body.classList.remove("is-atlas-active");
+        document.body.classList.remove("is-drawer-open");
+        document.body.classList.remove("is-atlas-modal-open");
         const topbarHint = document.querySelector(".topbar-hint");
         if (topbarHint && st._prevTopbarHint !== undefined && topbarHint.textContent === "按语义相近度与人物关联排列的记忆图谱") {
           topbarHint.textContent = st._prevTopbarHint;
@@ -10665,6 +12247,7 @@
     buildExportGexf,
     buildExportGraphML,
     computeConvexHull2D,
+    computeConcaveHull2D,
     trimRadialOutliers2D,
     expandHullPolygon,
     buildSmoothHullPath,
@@ -10693,6 +12276,9 @@
     ATLAS_EDGE_BRIGHTNESS_KEY,
     ATLAS_STAR_COLORWAY_KEY,
     ATLAS_ASSET_VERSION,
+    ATLAS_3D_MODULE_FILES,
+    injectAtlas3DModulePreloads,
+    prewarmAtlas3DEngine,
     STAR_COLORWAY_ORDER,
     STAR_COLORWAY_META,
     atlasIcon,
@@ -10704,6 +12290,13 @@
     clampEdgeBrightness,
     safeGetStorage,
     safeSetStorage,
+    safeRemoveStorage,
+    ATLAS_DISPLAY_FACTORY_DEFAULTS,
+    LABEL_DENSITY_MULTIPLIERS,
+    normalizeAtlasDefaults,
+    loadAtlasDefaultsFallback,
+    saveAtlasDefaultsFallback,
+    clearAtlasDefaultsFallback,
     loadAtlasEdgePrefs,
     saveAtlasEdgePrefs,
     loadAtlasStarColorway,
@@ -10723,6 +12316,9 @@
     createImeState,
     markImeCompositionStart,
     markImeCompositionEnd,
+    stepAdaptivePerfTier,
+    aggregateTimelineDensityBuckets,
+    computeTimelineRangeTopicStats,
   };
 
   root.MemoryAtlasView = MemoryAtlasView;

@@ -13,9 +13,9 @@ export const { POINT_VERT_SRC, POINT_FRAG_SRC, DUST_VERT_SRC, DUST_FRAG_SRC, SIL
 export const { perspectiveMatrix, lookAtMatrix, mulMat4, projectPoint3D, selectGraphEdges3D, SpatialPickGrid3D, resolveClusterFrames3D, buildSilkTemplateStrip, buildProceduralSpiralDust3D, buildVectorSilkEdges3D, resolveObsidianGoldColor, rotatePointByFrame, SILK_INSTANCE_STRIDE } = G3;
 export const { cleanDisplayLabel, ScreenLabelGrid } = H3;
 const { createHudLabelEngine, relaxLabelsContinuous, writeDomFallbackLabels } = H3;
-const { createDualKawaseBloom, BLOOM_SHADER_SOURCES } = B3;
+const { BLOOM_SHADER_SOURCES, detectSoftwareRenderer, createGpuPipelineResources, bindContextResilience, uploadFocusSilk3D, beginBloomOrRelease3D, drawNebulaPass3D, disposeGpuPipelineResources } = B3;
 const {
-  createInline3DLayoutWorker, computeBezierControl3D, pushSilkInstance,
+  createInline3DLayoutWorker, computeBezierControl3D, pushSilkInstance, packInterleavedPoints3D,
   buildVectorScene3D, buildGraphScene3D, buildVectorHoverFocus3D,
   appendProbeSilkInstances3D, updateClusterUniformBuffers3D, collectTerritoryHullItems3D,
 } = G3;
@@ -35,31 +35,6 @@ const shortAngleDelta = (from, to) => ((((to - from) % (PI * 2)) + PI * 3) % (PI
 const OBS_BG_CENTER = new F32([0.0431, 0.0588, 0.1059]), OBS_BG_EDGE = new F32([0.0196, 0.0275, 0.0510]);
 const OBSV_BG_CENTER = OBS_BG_CENTER, OBSV_BG_EDGE = OBS_BG_EDGE;
 
-function compileProgram(gl, vSrc, fSrc) {
-  const warn = (m, ...a) => typeof console !== "undefined" && console.warn && console.warn(m, ...a);
-  const mk = (tp, src) => {
-    const sh = gl.createShader(tp);
-    if (!sh) throw new Error("无法创建 WebGL2 着色器");
-    gl.shaderSource(sh, src); gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      const info = String(gl.getShaderInfoLog(sh) || "").trim(), lost = isFn(gl.isContextLost) && gl.isContextLost();
-      warn("[MemoryAtlas3D] shader compile failed:", tp === gl.VERTEX_SHADER ? "VERTEX" : "FRAGMENT", info || (lost ? "(context lost)" : "(empty log)"));
-      gl.deleteShader(sh);
-      throw new Error(lost ? "WebGL2 上下文已失效" : info || "shader compile error");
-    }
-    return sh;
-  };
-  const vs = mk(gl.VERTEX_SHADER, vSrc), fs = mk(gl.FRAGMENT_SHADER, fSrc), p = gl.createProgram();
-  gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p); gl.deleteShader(vs); gl.deleteShader(fs);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    const info = String(gl.getProgramInfoLog(p) || "").trim();
-    warn("[MemoryAtlas3D] program link failed:", info || "(empty log)");
-    gl.deleteProgram(p);
-    throw new Error(info || "program link error");
-  }
-  return p;
-}
-
 function appendRibbon(outInst, a, b, cA, cB, bowF, hw, seed, sA = -1, sB = -1) {
   pushSilkInstance(outInst, a, computeBezierControl3D(a, b, bowF || 0.16, 0), b, cA, cB, hw || 0.85, seed, sA, sB);
 }
@@ -68,7 +43,7 @@ export function create(options) {
   const opts = options || {}, canvas = opts.canvas;
   if (!canvas || !isFn(canvas.getContext)) throw new Error("WebGL2 画布不可用");
   const gl = canvas.getContext("webgl2", {
-    antialias: true, alpha: true, depth: true, premultipliedAlpha: true,
+    antialias: (opts.dpr || 1) < 1.5, alpha: true, depth: false, premultipliedAlpha: true,
     preserveDrawingBuffer: false, powerPreference: "high-performance",
   });
   if (!gl || (isFn(gl.isContextLost) && gl.isContextLost())) {
@@ -76,56 +51,27 @@ export function create(options) {
   }
 
   const hasInst = isFn(gl.drawArraysInstanced) && isFn(gl.vertexAttribDivisor);
-  const ptProg = compileProgram(gl, POINT_VERT_SRC, POINT_FRAG_SRC);
-  const dustProg = compileProgram(gl, DUST_VERT_SRC, DUST_FRAG_SRC);
-  const lnProg = compileProgram(gl, LINE_VERT_SRC, LINE_FRAG_SRC);
-  const silkProg = compileProgram(gl, SILK_VERT_SRC, SILK_FRAG_SRC);
-  const nbProg = compileProgram(gl, NEBULA_VERT_SRC, NEBULA_FRAG_SRC);
-  const bloom = createDualKawaseBloom(gl);
-
-  const uLoc = (p, ns) => Object.fromEntries(ns.map((n) => [n, gl.getUniformLocation(p, n)]));
-  const ptU = uLoc(ptProg, ["uMVP", "uDpr", "uTime", "uPointScale", "uViewportScale", "uIsLight", "uIsClassic", "uHdrScale", "uSpikeStrength", "uAccent", "uSurface", "uTimeMin", "uTimeCutoff", "uBirthWindow", "uFocalDist", "uSemanticLod", "uClusterCenter", "uClusterNormal", "uClusterPhase"]);
-  const dustU = uLoc(dustProg, ["uMVP", "uDpr", "uDustAlpha", "uViewportScale", "uTime", "uCamDist", "uClusterCenter", "uClusterNormal", "uClusterPhase"]);
-  const lnU = uLoc(lnProg, ["uMVP", "uCamPos", "uLodDist"]);
-  const silkU = uLoc(silkProg, ["uMVP", "uCamPos", "uViewport", "uLodDist", "uTime", "uIsLight", "uPulseOn", "uAlphaScale", "uWidthScale", "uUseFilamentFade", "uHdrBoost", "uHaloScale", "uClusterCenter", "uClusterNormal", "uClusterPhase"]);
-  const nbU = uLoc(nbProg, ["uProj", "uView", "uCamDist", "uIsLight", "uIsClassic", "uNebulaAlpha"]);
-
+  const gpuInfo = detectSoftwareRenderer(gl);
   const tpl36 = buildSilkTemplateStrip(36), tpl20 = buildSilkTemplateStrip(20), tpl48 = buildSilkTemplateStrip(48);
-  const bufs = Array.from({ length: 17 }, () => gl.createBuffer());
-  const [pBuf, cBuf, sBuf, aBuf, kBuf, tBuf, clSlotBuf, dustBuf, lpBuf, lcBuf, nbBuf, tpl36Buf, tpl20Buf, tpl48Buf, brInstBuf, filInstBuf, focInstBuf] = bufs;
-  const vaos = Array.from({ length: 7 }, () => gl.createVertexArray());
-  const [ptVao, dustVao, lnVao, nbVao, brSilkVao, filSilkVao, focSilkVao] = vaos;
   const bV = (v) => gl.bindVertexArray(v);
-  const bindA = (b, loc, sz, st = 0, of = 0, div = 0) => {
-    gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, st, of);
-    if (hasInst && div > 0) gl.vertexAttribDivisor(loc, div);
+  const mkGpu = () => {
+    try { return createGpuPipelineResources(gl, S3, [tpl36, tpl20, tpl48], SILK_INSTANCE_STRIDE, hasInst); }
+    catch (err) { if (typeof console !== "undefined" && console.warn) console.warn("[MemoryAtlas3D] GPU init error:", err); throw err; }
   };
-  const setupSilkVao = (vao, tB, tD, iB) => {
-    gl.bindBuffer(gl.ARRAY_BUFFER, tB); gl.bufferData(gl.ARRAY_BUFFER, tD, gl.STATIC_DRAW);
-    bV(vao); bindA(tB, 0, 2, 8, 0, 0);
-    const st = SILK_INSTANCE_STRIDE * 4;
-    bindA(iB, 1, 3, st, 0, 1); bindA(iB, 2, 3, st, 12, 1); bindA(iB, 3, 3, st, 24, 1);
-    bindA(iB, 4, 4, st, 36, 1); bindA(iB, 5, 4, st, 52, 1); bindA(iB, 6, 4, st, 68, 1);
-  };
-
-  bV(ptVao); bindA(pBuf, 0, 3); bindA(cBuf, 1, 3); bindA(sBuf, 2, 1); bindA(aBuf, 3, 1); bindA(kBuf, 4, 1); bindA(tBuf, 5, 1); bindA(clSlotBuf, 6, 1);
-  bV(dustVao); bindA(dustBuf, 0, 3, 36, 0); bindA(dustBuf, 1, 3, 36, 12); bindA(dustBuf, 2, 3, 36, 24);
-  bV(lnVao); bindA(lpBuf, 0, 3); bindA(lcBuf, 1, 4);
-  bV(nbVao); bindA(nbBuf, 0, 4, 44, 0); bindA(nbBuf, 1, 4, 44, 16); bindA(nbBuf, 2, 3, 44, 32);
-  setupSilkVao(brSilkVao, tpl36Buf, tpl36.data, brInstBuf);
-  setupSilkVao(filSilkVao, tpl20Buf, tpl20.data, filInstBuf);
-  setupSilkVao(focSilkVao, tpl48Buf, tpl48.data, focInstBuf);
-  bV(null);
+  let G = mkGpu();
+  let bloom = G.bloom;
+  const initGpu = () => { G = mkGpu(); bloom = G.bloom; };
 
   const worker = createInline3DLayoutWorker(), pickGrid = new SpatialPickGrid3D(28), hudEngine = createHudLabelEngine(cleanDisplayLabel, rotatePointByFrame), seenTxt = new Set();
   const S = {
-    disposed: false, w: max(200, opts.width || 800), h: max(200, opts.height || 560), dpr: opts.dpr || 1,
+    disposed: false, ctxLost: false, lostTimer: 0, lostSnap: null, restoreCnt: 0, gpuInfo,
+    w: max(200, opts.width || 800), h: max(200, opts.height || 560), dpr: opts.dpr || 1,
     stageTheme: opts.stageTheme || (opts.tokens && opts.tokens.isLight ? "light" : "dark"),
     starColorway: normColorway(opts.starColorway),
     tokens: opts.tokens || { isLight: false, accent: [188, 218, 245], gold: [244, 199, 107], surface: [15, 20, 34], space1: [5, 7, 13], clusterPalette: DEF_PAL },
     redM: !!opts.reducedMotion, mot: opts.motionEnabled !== false, nbOn: opts.showNebula !== false, nbA: opts.showNebula === false ? 0 : 1,
     hullsOn: opts.showHulls !== false, hullA: opts.showHulls === false ? 0 : 1, hullRen: null, hullMod: opts.hullsModule || E3 || null,
-    tier: opts.perfTier || "balanced", eDen: "backbone", eSty: normStyle(opts.edgeStyle), eBri: clamp(Number(opts.edgeBrightness) || 1, 0.4, 1.8),
+    tier: opts.perfTier || "balanced", eDen: "backbone", eSty: normStyle(opts.edgeStyle), eBri: clamp(Number(opts.edgeBrightness) || 1, 0.4, 1.8), lblDen: opts.labelDensity || "balanced",
     hCl: null, hovId: "", hovIdx: -1, mode: "vector", vData: null, vMask: null, colorBy: "cluster", gData: null, visIds: null, sel: null, probe: null, pHov: "", wGen: 0,
     yaw: 0.48, pitch: 0.34, dist: 3.15, tYaw: 0.48, tPitch: 0.34, tDist: 3.15, tgt: [0, 0, 0],
     savedCam: null, velYaw: 0, velPitch: 0, velPanX: 0, velPanY: 0, lastDragMs: 0, lastInteractMs: perfNow(),
@@ -139,6 +85,8 @@ export function create(options) {
     tlMin: -1, tlMax: 2.0, tlBirth: 0.0, focusWorldX: NaN, focusWorldY: NaN, focusWorldZ: NaN, focusClusterSlot: -1,
     pickMs: 0, lblPool: [], drag: false, hoveringHit: false, pan: false, moved: false,
     lx: 0, ly: 0, sx: 0, sy: 0, ptrs: new Map(), pDist: 0, lastCompYaw: NaN,
+    rect: null, pendHov: null, hovRaf: 0, focScratch: new F32(64 * SILK_INSTANCE_STRIDE),
+    bloomOffMs: 0, bloomMoveMs: 0, bloomSettle: false, bloomTimer: 0, batchD: 0, batchPend: 0,
   };
 
   const wake = () => { if (isFn(opts.onNeedFrame)) opts.onNeedFrame(); };
@@ -197,17 +145,20 @@ export function create(options) {
     else if (S.w < 768) S.tDrY = -((d.getBoundingClientRect().height || S.h * 0.5) / S.h) * 0.45;
     if (S.redM) { S.drX = S.tDrX; S.drY = S.tDrY; }
   }
-  function resize(w, h, dpr) {
+  function resize(w, h, dpr, hudDpr) {
     S.w = max(200, round(w || S.w)); S.h = max(200, round(h || S.h));
-    S.dpr = min(S.w < 768 ? 1.5 : 2, dpr || S.dpr || 1);
+    const cap = S.w < 768 ? 1.5 : 2;
+    S.dpr = min(cap, dpr || S.dpr || 1);
+    const rawWinDpr = typeof window !== "undefined" && isFin(window.devicePixelRatio) ? window.devicePixelRatio : 0;
+    S.hudDpr = min(cap, max(S.dpr, hudDpr || rawWinDpr || S.dpr || 1));
     const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr);
     canvas.width = bw; canvas.height = bh;
-    if (opts.hudCanvas) { opts.hudCanvas.width = bw; opts.hudCanvas.height = bh; }
+    if (opts.hudCanvas) { opts.hudCanvas.width = round(S.w * S.hudDpr); opts.hudCanvas.height = round(S.h * S.hudDpr); }
     S.vp3[0] = S.w; S.vp3[1] = S.h; S.vp3[2] = S.dpr;
     gl.viewport(0, 0, bw, bh); bloom.resize(bw, bh);
-    updateDrawerOff(); pickGrid.invalidate(); hudEngine.invalidate(); touchInteract(); wake();
+    S.rect = null; updateDrawerOff(); pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false }); touchInteract(); wake();
   }
-  resize(S.w, S.h, S.dpr);
+  resize(S.w, S.h, S.dpr, opts.hudDpr);
 
   function camEye() {
     const cp = cos(S.pitch);
@@ -236,28 +187,28 @@ export function create(options) {
   }
 
   const upBuf = (b, arr) => { S.bufUploads += 1; gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); };
+  const upFoc = (foc) => uploadFocusSilk3D(gl, G, S, foc, SILK_INSTANCE_STRIDE);
   const upPts = (pos, col, sz, al, kd, tm, slotArr, meta) => {
     S.ptCnt = meta.length; S.ptPos = new F32(pos); S.ptTime = new F32(tm); S.ptSlot = new F32(slotArr); S.ptMeta = meta; S.dataStamp += 1;
-    upBuf(pBuf, S.ptPos); upBuf(cBuf, new F32(col)); upBuf(sBuf, new F32(sz)); upBuf(aBuf, new F32(al)); upBuf(kBuf, new F32(kd)); upBuf(tBuf, S.ptTime); upBuf(clSlotBuf, S.ptSlot);
-    pickGrid.invalidate(); hudEngine.invalidate();
+    upBuf(G.ptBuf, packInterleavedPoints3D(S.ptPos, col, sz, al, kd, S.ptTime, S.ptSlot, S.ptCnt));
+    pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false });
   };
-  const upDust = (d) => { S.dustCnt = d.count; upBuf(dustBuf, d.data); };
-  const upLns = (lP, lC) => { S.lnCnt = (lP.length / 3) | 0; upBuf(lpBuf, new F32(lP)); upBuf(lcBuf, new F32(lC)); };
+  const upDust = (d) => { S.dustCnt = d.count; upBuf(G.dustBuf, d.data); };
+  const upLns = (lP, lC) => { S.lnCnt = (lP.length / 3) | 0; upBuf(G.lpBuf, new F32(lP)); upBuf(G.lcBuf, new F32(lC)); };
   const upSilk = (br, fil, foc) => {
-    S.brCnt = (br.length / SILK_INSTANCE_STRIDE) | 0; S.filCnt = (fil.length / SILK_INSTANCE_STRIDE) | 0; S.focCnt = (foc.length / SILK_INSTANCE_STRIDE) | 0;
-    upBuf(brInstBuf, new F32(br)); upBuf(filInstBuf, new F32(fil)); upBuf(focInstBuf, new F32(foc));
+    S.brCnt = (br.length / SILK_INSTANCE_STRIDE) | 0; S.filCnt = (fil.length / SILK_INSTANCE_STRIDE) | 0;
+    upBuf(G.brInstBuf, new F32(br)); upBuf(G.filInstBuf, new F32(fil)); upFoc(foc);
   };
   const upHoverFocus = () => {
     if (S.mode !== "vector" || !S.vData || S.sel || S.tlMin > -0.5 || S.tlMax < 1.5) return;
     const isL = !!S.tokens.isLight || S.starColorway === "archival_ivory", fInfo = { frames: S.clFrames, idToSlot: S.clIdToSlot };
     const foc = buildVectorHoverFocus3D(S.vData, S.vMask, fInfo, { isL, eco: S.tier === "eco", bri: S.eBri, hovI: S.hovIdx, colorway: S.starColorway }, { filCol, ptColor: (v, idx) => ptColor(v, idx, false, fInfo), rgba4 });
     appendProbeSilkInstances3D(foc, S.probe, S.vData, S.clIdToSlot, S.acc3, S.pHov);
-    S.focCnt = (foc.length / SILK_INSTANCE_STRIDE) | 0;
-    upBuf(focInstBuf, new F32(foc));
+    upFoc(foc);
   };
-  const upNb = (nV) => { S.nbCnt = (nV.length / 11) | 0; upBuf(nbBuf, new F32(nV)); };
+  const upNb = (nV) => { S.nbCnt = (nV.length / 11) | 0; upBuf(G.nbBuf, new F32(nV)); };
   const syncHulls = () => {
-    if (S.disposed || !S.hullMod || !isFn(S.hullMod.createTerritoryRingRenderer3D)) return;
+    if (S.disposed || S.ctxLost || !S.hullMod || !isFn(S.hullMod.createTerritoryRingRenderer3D)) return;
     if (!S.hullRen) S.hullRen = S.hullMod.createTerritoryRingRenderer3D(gl);
     const isL = !!(S.tokens && S.tokens.isLight) || S.starColorway === "archival_ivory";
     S.hullRen.update(collectTerritoryHullItems3D(S), { isLight: isL, palette: S.tokens.clusterPalette || DEF_PAL });
@@ -287,7 +238,7 @@ export function create(options) {
   const writeDomFallback = (visible) => writeDomFallbackLabels(opts.overlayLabels, S.lblPool, visible, _lblXf);
 
   function needsFrame() {
-    if (S.disposed) return 0;
+    if (S.disposed || S.ctxLost) return 0;
     const vel = abs(S.tYaw - S.yaw) + abs(S.tPitch - S.pitch) + abs(S.tDist - S.dist);
     const drVel = abs(S.tDrX - S.drX) + abs(S.tDrY - S.drY);
     const glide = abs(S.velYaw) + abs(S.velPitch) + abs(S.velPanX) + abs(S.velPanY);
@@ -305,15 +256,15 @@ export function create(options) {
   const drawVao = (v, mode, cnt) => { bV(v); gl.drawArrays(mode, 0, cnt); bV(null); };
   const drawSilk = (vao, vCnt, iCnt, filF, aSc, wSc, hdr) => {
     if (iCnt <= 0) return;
-    u1(silkU.uUseFilamentFade, filF ? 1 : 0); u1(silkU.uAlphaScale, aSc); u1(silkU.uWidthScale, wSc); u1(silkU.uHdrBoost, hdr);
+    u1(G.silkU.uUseFilamentFade, filF ? 1 : 0); u1(G.silkU.uAlphaScale, aSc); u1(G.silkU.uWidthScale, wSc); u1(G.silkU.uHdrBoost, hdr);
     bV(vao);
     const m = gl.TRIANGLE_STRIP !== undefined ? gl.TRIANGLE_STRIP : 5;
     if (hasInst) { gl.drawArraysInstanced(m, 0, vCnt, iCnt); S.instancedDrawCalls += 1; } else gl.drawArrays(m, 0, vCnt);
     bV(null);
   };
 
-  function render(nowMs) {
-    if (S.disposed) return;
+  function render(nowMs, rOpts) {
+    if (S.disposed || S.ctxLost) return;
     const dt = S.lastMs > 0 ? clamp((nowMs - S.lastMs) / 1000, 0, 0.05) : 0; S.lastMs = nowMs;
     const nbT = S.nbOn ? 1 : 0, hT = S.hullsOn ? 1 : 0;
     if (S.nbA !== nbT) { if (S.redM) S.nbA = nbT; else { const stp = max(dt, 0.016) / 0.26; S.nbA = nbT > S.nbA ? min(1, S.nbA + stp) : max(0, S.nbA - stp); } }
@@ -364,64 +315,61 @@ export function create(options) {
     const bgCen = isObsv ? S.bgC3 : OBS_BG_CENTER, bgEdg = isObsv ? S.bgE3 : OBS_BG_EDGE;
     S.lastBloomActive = useBloom; S.lastBloomStrength = useBloom ? bloomStr : 0; S.lastSpikeStrength = spikeStr;
     const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr);
-    if (useBloom) { bloom.resize(bw, bh); bloom.beginScene(); }
-    else {
+    if (!beginBloomOrRelease3D(bloom, S, nowMs, rOpts, useBloom, bw, bh, wake)) {
       gl.viewport(0, 0, bw, bh);
       if (isL) gl.clearColor(0, 0, 0, 0); else gl.clearColor(bgEdg[0], bgEdg[1], bgEdg[2], 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      if (!isL && isFn(bloom.drawBackdrop)) bloom.drawBackdrop(bgCen, bgEdg);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (!isL && rOpts && rOpts.backdrop && isFn(bloom.drawBackdrop)) bloom.drawBackdrop(bgCen, bgEdg);
     }
 
     gl.enable(gl.BLEND); if (isFn(gl.disable)) gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
     const setAlphaBlend = () => { if (isFn(gl.blendFuncSeparate) && gl.ONE !== undefined) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); };
     setAlphaBlend();
 
-    const triMode = gl.TRIANGLES !== undefined ? gl.TRIANGLES : 4, tSec = nowMs * 0.001, pulseOn = !isL && !isObsv && S.mot && !S.redM && S.tier !== "eco" ? 1 : 0;
-    if (S.nbCnt > 0 && S.nbA > 0.002) {
-      gl.useProgram(nbProg); uM(nbU.uProj, S.pMat); uM(nbU.uView, S.vMat); u1(nbU.uCamDist, S.dist); u1(nbU.uIsLight, isL ? 1 : 0); u1(nbU.uIsClassic, isObsv ? 1 : 0); u1(nbU.uNebulaAlpha, S.nbA * S.nbA * (3 - 2 * S.nbA));
-      drawVao(nbVao, triMode, S.nbCnt);
-    }
+    const triMode = gl.TRIANGLES !== undefined ? gl.TRIANGLES : 4, tSec = S.redM ? 0 : nowMs * 0.001, pulseOn = !isL && !isObsv && S.mot && !S.redM && S.tier !== "eco" ? 1 : 0;
+    drawNebulaPass3D(gl, G, S, isL, isObsv, bw, bh, useBloom, triMode);
     if (S.hullRen && S.hullA > 0.002) {
-      S.hullRen.draw(S.mvp, { opacity: S.hullA * S.hullA * (3 - 2 * S.hullA), isLight: isL });
+      S.hullRen.draw(S.mvp, { opacity: S.hullA * S.hullA * (3 - 2 * S.hullA), isLight: isL, clusterCenter: S.clCenterBuf, clusterNormal: S.clNormalBuf, clusterPhase: S.clPhases });
     }
     if (isL || isObsv) { S.lastBlendMode = "alpha"; }
     else { S.lastBlendMode = "additive"; gl.blendFunc(gl.SRC_ALPHA, gl.ONE); }
     if (S.lnCnt > 0) {
-      gl.useProgram(lnProg); uM(lnU.uMVP, S.mvp); u3(lnU.uCamPos, eye); u1(lnU.uLodDist, max(2.8, S.dist * 2.5));
-      drawVao(lnVao, gl.LINES, S.lnCnt);
+      gl.useProgram(G.lnProg); uM(G.lnU.uMVP, S.mvp); u3(G.lnU.uCamPos, eye); u1(G.lnU.uLodDist, max(2.8, S.dist * 2.5));
+      drawVao(G.lnVao, gl.LINES, S.lnCnt);
     }
     if (S.brCnt > 0 || S.filCnt > 0 || S.focCnt > 0) {
-      gl.useProgram(silkProg);
-      uM(silkU.uMVP, S.mvp); u3(silkU.uCamPos, eye); u3(silkU.uViewport, S.vp3);
-      u1(silkU.uLodDist, max(2.8, S.dist * 2.6)); u1(silkU.uTime, tSec); u1(silkU.uIsLight, isL ? 1 : 0); u1(silkU.uPulseOn, pulseOn); u1(silkU.uHaloScale, isL ? 0.15 : isObsv ? 0.32 : 1.0);
-      u4fv(silkU.uClusterCenter, S.clCenterBuf); u4fv(silkU.uClusterNormal, S.clNormalBuf); u1fv(silkU.uClusterPhase, S.clPhases);
+      gl.useProgram(G.silkProg);
+      uM(G.silkU.uMVP, S.mvp); u3(G.silkU.uCamPos, eye); u3(G.silkU.uViewport, S.vp3);
+      u1(G.silkU.uLodDist, max(2.8, S.dist * 2.6)); u1(G.silkU.uTime, tSec); u1(G.silkU.uIsLight, isL ? 1 : 0); u1(G.silkU.uPulseOn, pulseOn); u1(G.silkU.uHaloScale, isL ? 0.15 : isObsv ? 0.32 : 1.0);
+      u4fv(G.silkU.uClusterCenter, S.clCenterBuf); u4fv(G.silkU.uClusterNormal, S.clNormalBuf); u1fv(G.silkU.uClusterPhase, S.clPhases);
       const brProx = S.mode === "vector" ? clamp((S.dist - 0.55) / 1.45, 0.42, 1.0) : 1.0;
       const ambA = isObsv ? 0.88 : 1, ambW = isObsv ? 0.82 : 1;
-      if (S.filCnt > 0) drawSilk(filSilkVao, tpl20.vertexCount, S.filCnt, S.mode === "vector", ambA, ambW, 1);
-      if (S.brCnt > 0) drawSilk(brSilkVao, tpl36.vertexCount, S.brCnt, false, brProx * ambA, ambW, 1);
-      if (S.focCnt > 0) drawSilk(focSilkVao, tpl48.vertexCount, S.focCnt, false, 1, isObsv ? 0.88 : 1, useBloom ? 1.42 : 1);
+      if (S.filCnt > 0) drawSilk(G.filSilkVao, tpl20.vertexCount, S.filCnt, S.mode === "vector", ambA, ambW, 1);
+      if (S.brCnt > 0) drawSilk(G.brSilkVao, tpl36.vertexCount, S.brCnt, false, brProx * ambA, ambW, 1);
+      if (S.focCnt > 0) drawSilk(G.focSilkVao, tpl48.vertexCount, S.focCnt, false, 1, isObsv ? 0.88 : 1, useBloom ? 1.42 : 1);
     }
+    const ptDpr = useBloom && isFn(bloom.getInteractiveScale) ? S.dpr * bloom.getInteractiveScale() : S.dpr;
     if (!isL && S.dustCnt > 0 && S.nbA > 0.002) {
-      gl.useProgram(dustProg);
-      uM(dustU.uMVP, S.mvp); u1(dustU.uDpr, S.dpr); u1(dustU.uDustAlpha, S.nbA * S.nbA * (3 - 2 * S.nbA)); u1(dustU.uViewportScale, vpScale); u1(dustU.uTime, tSec); u1(dustU.uCamDist, S.dist);
-      u4fv(dustU.uClusterCenter, S.clCenterBuf); u4fv(dustU.uClusterNormal, S.clNormalBuf); u1fv(dustU.uClusterPhase, S.clPhases);
-      drawVao(dustVao, gl.POINTS, S.dustCnt);
+      gl.useProgram(G.dustProg);
+      uM(G.dustU.uMVP, S.mvp); u1(G.dustU.uDpr, ptDpr); u1(G.dustU.uDustAlpha, S.nbA * S.nbA * (3 - 2 * S.nbA)); u1(G.dustU.uViewportScale, vpScale); u1(G.dustU.uTime, tSec); u1(G.dustU.uCamDist, S.dist);
+      u4fv(G.dustU.uClusterCenter, S.clCenterBuf); u4fv(G.dustU.uClusterNormal, S.clNormalBuf); u1fv(G.dustU.uClusterPhase, S.clPhases);
+      drawVao(G.dustVao, gl.POINTS, S.dustCnt);
     }
     if (S.ptCnt > 0) {
       const semLod = S.mode === "graph" ? clamp((2.55 - S.dist) / 1.35, 0, 1) : 1.0;
-      gl.useProgram(ptProg);
-      uM(ptU.uMVP, S.mvp); u1(ptU.uDpr, S.dpr); u1(ptU.uTime, tSec); u1(ptU.uPointScale, isL ? 1.32 : 1.34); u1(ptU.uViewportScale, vpScale);
-      u1(ptU.uIsLight, isL ? 1 : 0); u1(ptU.uIsClassic, isObsv ? 1 : 0); u1(ptU.uHdrScale, useBloom ? (isSpec ? 1.16 : 1.24) : 1); u1(ptU.uSpikeStrength, spikeStr);
-      u3(ptU.uAccent, S.acc3); u3(ptU.uSurface, S.surf3);
-      u1(ptU.uTimeMin, S.mode === "vector" ? S.tlMin : -1); u1(ptU.uTimeCutoff, S.mode === "vector" ? S.tlMax : 2);
-      u1(ptU.uBirthWindow, S.mode === "vector" ? S.tlBirth : 0); u1(ptU.uFocalDist, S.dist); u1(ptU.uSemanticLod, semLod);
-      u4fv(ptU.uClusterCenter, S.clCenterBuf); u4fv(ptU.uClusterNormal, S.clNormalBuf); u1fv(ptU.uClusterPhase, S.clPhases);
-      drawVao(ptVao, gl.POINTS, S.ptCnt);
+      gl.useProgram(G.ptProg);
+      uM(G.ptU.uMVP, S.mvp); u1(G.ptU.uDpr, ptDpr); u1(G.ptU.uTime, tSec); u1(G.ptU.uPointScale, isL ? 1.32 : 1.34); u1(G.ptU.uViewportScale, vpScale);
+      u1(G.ptU.uIsLight, isL ? 1 : 0); u1(G.ptU.uIsClassic, isObsv ? 1 : 0); u1(G.ptU.uHdrScale, useBloom ? (isSpec ? 1.16 : 1.24) : 1); u1(G.ptU.uSpikeStrength, spikeStr);
+      u3(G.ptU.uAccent, S.acc3); u3(G.ptU.uSurface, S.surf3);
+      u1(G.ptU.uTimeMin, S.mode === "vector" ? S.tlMin : -1); u1(G.ptU.uTimeCutoff, S.mode === "vector" ? S.tlMax : 2);
+      u1(G.ptU.uBirthWindow, S.mode === "vector" ? S.tlBirth : 0); u1(G.ptU.uFocalDist, S.dist); u1(G.ptU.uSemanticLod, semLod);
+      u4fv(G.ptU.uClusterCenter, S.clCenterBuf); u4fv(G.ptU.uClusterNormal, S.clNormalBuf); u1fv(G.ptU.uClusterPhase, S.clPhases);
+      drawVao(G.ptVao, gl.POINTS, S.ptCnt);
     }
     if (useBloom) bloom.endAndComposite(bgCen, bgEdg, bloomStr);
     gl.depthMask(true);
 
-    S.hudSettle = !!hudEngine.update(S, nowMs, dt || 0.016, proj, palRgb255, nodeRgb255, opts.hudCanvas, writeDomFallback, { padX: S.mode === "graph" ? 10 : 8, seenTxt });
+    S.hudSettle = !!hudEngine.update(S, nowMs, dt || 0.016, proj, palRgb255, nodeRgb255, opts.hudCanvas, writeDomFallback, { padX: S.mode === "graph" ? 10 : 8, seenTxt, inlineProj: true });
     if (isFn(opts.onCompassChange) && (abs((S.lastCompYaw || 0) - S.yaw) > 1e-4 || Number.isNaN(S.lastCompYaw))) { S.lastCompYaw = S.yaw; opts.onCompassChange(S.yaw, S.pitch); }
   }
 
@@ -445,7 +393,25 @@ export function create(options) {
 
   const cleanup = [];
   const listen = (el, ev, fn, o) => { if (!el || !isFn(el.addEventListener)) return; el.addEventListener(ev, fn, o); cleanup.push(() => el.removeEventListener(ev, fn, o)); };
-  const relXY = (ev) => { const r = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 }; return [ev.clientX - r.left, ev.clientY - r.top]; };
+  const dropRect = () => { S.rect = null; };
+  if (typeof window !== "undefined") { listen(window, "resize", dropRect, { passive: true }); listen(window, "scroll", dropRect, { passive: true, capture: true }); }
+  const relXY = (ev) => {
+    if (!S.rect) S.rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+    return [ev.clientX - S.rect.left, ev.clientY - S.rect.top];
+  };
+  const runHoverPick = (sx, sy, pt) => {
+    const now = perfNow(); if (now - S.pickMs < 24) return; S.pickMs = now;
+    const hit = pickAt(sx, sy, pt === "touch" ? 18 : 11), was = S.hoveringHit; S.hoveringHit = !!hit;
+    if (S.hoveringHit && !was) S.tYaw = S.yaw; else if (!S.hoveringHit && was) wake();
+    const nextHov = hit && hit.id ? hit.id : "", nextHovIdx = hit && hit.kind === "memory" && isFin(hit.index) ? hit.index : -1;
+    if (S.hovId !== nextHov || S.hovIdx !== nextHovIdx) {
+      S.hovId = nextHov; S.hovIdx = nextHovIdx;
+      if (S.mode === "graph") uploadGraph(); else upHoverFocus();
+      hudEngine.invalidate({ fontDirty: false, soft: true }); touchInteract(); wake();
+    }
+    cls("is-hovering", S.hoveringHit); if (isFn(opts.onHover)) opts.onHover(hit, sx, sy);
+  };
+  const cancelHovRaf = () => { if (S.hovRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(S.hovRaf); S.hovRaf = 0; S.pendHov = null; };
   const pVals = () => [...S.ptrs.values()], tolOf = (ev, d) => (ev.pointerType === "touch" ? 18 : d);
   const resetCam = (animated) => {
     S.savedCam = null; S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0; touchInteract();
@@ -453,15 +419,23 @@ export function create(options) {
     S.fly = null; S.tgt = [0, 0, 0]; S.dist = S.tDist = 3.15; S.yaw = S.tYaw = 0.48; S.pitch = S.tPitch = 0.34; hudEngine.invalidate(); wake();
   };
 
-  listen(canvas, "webglcontextlost", (ev) => { ev.preventDefault(); if (isFn(opts.onContextLost)) opts.onContextLost(); });
+  bindContextResilience(canvas, S, opts, listen, () => {
+    initGpu();
+    const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr);
+    gl.viewport(0, 0, bw, bh); bloom.resize(bw, bh);
+    if (S.mode === "vector" && S.vData) uploadVector(); else if (S.mode === "graph" && S.gData) uploadGraph();
+    pickGrid.invalidate(); hudEngine.invalidate(); touchInteract(); wake();
+  });
   listen(canvas, "contextmenu", (ev) => ev.preventDefault());
   listen(canvas, "pointerleave", () => {
+    cancelHovRaf();
     let dirty = false;
     if (S.hoveringHit) { S.hoveringHit = false; cls("is-hovering", false); dirty = true; }
-    if (S.hovId || S.hovIdx >= 0) { S.hovId = ""; S.hovIdx = -1; if (S.mode === "graph") uploadGraph(); else upHoverFocus(); hudEngine.invalidate(); dirty = true; }
+    if (S.hovId || S.hovIdx >= 0) { S.hovId = ""; S.hovIdx = -1; if (S.mode === "graph") uploadGraph(); else upHoverFocus(); hudEngine.invalidate({ fontDirty: false, soft: true }); dirty = true; }
     if (dirty) wake();
   });
   listen(canvas, "pointerdown", (ev) => {
+    cancelHovRaf(); S.rect = null;
     canvas.setPointerCapture && canvas.setPointerCapture(ev.pointerId); S.fly = null; S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0; touchInteract();
     const [sx, sy] = relXY(ev); S.ptrs.set(ev.pointerId, { x: sx, y: sy });
     if (S.ptrs.size === 2) { const ps = pVals(); S.pDist = hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y); return; }
@@ -483,16 +457,12 @@ export function create(options) {
       }
       S.lx = sx; S.ly = sy; S.lastDragMs = now; touchInteract(); wake(); return;
     }
-    const now = perfNow(); if (now - S.pickMs < 24) return; S.pickMs = now;
-    const hit = pickAt(sx, sy, tolOf(ev, 11)), was = S.hoveringHit; S.hoveringHit = !!hit;
-    if (S.hoveringHit && !was) S.tYaw = S.yaw; else if (!S.hoveringHit && was) wake();
-    const nextHov = hit && hit.id ? hit.id : "", nextHovIdx = hit && hit.kind === "memory" && isFin(hit.index) ? hit.index : -1;
-    if (S.hovId !== nextHov || S.hovIdx !== nextHovIdx) {
-      S.hovId = nextHov; S.hovIdx = nextHovIdx;
-      if (S.mode === "graph") uploadGraph(); else upHoverFocus();
-      hudEngine.invalidate(); touchInteract(); wake();
+    if (typeof requestAnimationFrame === "function") {
+      S.pendHov = { x: sx, y: sy, pt: ev.pointerType };
+      if (!S.hovRaf) S.hovRaf = requestAnimationFrame(() => { S.hovRaf = 0; const p = S.pendHov; S.pendHov = null; if (p && !S.disposed && !S.drag) runHoverPick(p.x, p.y, p.pt); });
+    } else {
+      runHoverPick(sx, sy, ev.pointerType);
     }
-    cls("is-hovering", S.hoveringHit); if (isFn(opts.onHover)) opts.onHover(hit, sx, sy);
   });
   const endPtr = (ev) => {
     S.ptrs.delete(ev.pointerId); if (S.ptrs.size < 2) S.pDist = 0; if (!S.drag) return;
@@ -514,19 +484,28 @@ export function create(options) {
   }, { passive: false });
   listen(canvas, "dblclick", (ev) => { const [sx, sy] = relXY(ev), hit = pickAt(sx, sy, 18); if (hit && isFin(hit._wx)) setFly([hit._wx, hit._wy, hit._wz], S.mode === "graph" ? 0.62 : 0.36, 620, undefined, undefined, true); else if (!restoreCamVantage(true)) resetCam(true); });
 
-  const upActive = () => { if (S.mode === "vector") uploadVector(); else uploadGraph(); touchInteract(); wake(); };
-  const upVec = () => { if (S.mode === "vector") uploadVector(); touchInteract(); wake(); };
+  const upActive = () => { if (S.batchD > 0) { S.batchPend = 1; return; } if (S.mode === "vector") uploadVector(); else uploadGraph(); touchInteract(); wake(); };
+  const upVec = () => { if (S.batchD > 0) { S.batchPend = max(S.batchPend, 2); return; } if (S.mode === "vector") uploadVector(); touchInteract(); wake(); };
+  const batch = (fn) => {
+    S.batchD += 1;
+    try { if (isFn(fn)) fn(); } finally {
+      S.batchD -= 1;
+      if (S.batchD === 0 && S.batchPend) { const m = S.batchPend; S.batchPend = 0; if (m === 1) upActive(); else upVec(); }
+    }
+  };
   const safe = (f) => { try { f(); } catch (_) {} };
 
   return {
-    resize, render, needsFrame, resetCamera: resetCam, saveCameraVantage: saveCamVantage, restoreCameraVantage: restoreCamVantage,
+    resize, render, needsFrame, batch, resetCamera: resetCam, saveCameraVantage: saveCamVantage, restoreCameraVantage: restoreCamVantage,
     hasSavedCameraVantage: () => !!S.savedCam,
     isIdleOrbiting: () => { const now = S.lastMs > 0 ? S.lastMs : perfNow(); return S.mode === "vector" && !S.fly && !S.drag && abs(S.velYaw) < 1e-4 && abs(S.velPitch) < 1e-4 && (now - S.lastInteractMs > 1800); },
     nudgeOrbit(dyaw, dpitch, ddist) { S.fly = null; touchInteract(); if (isFin(dyaw)) S.tYaw += dyaw; if (isFin(dpitch)) S.tPitch = clamp(S.tPitch + dpitch, -1.42, 1.42); if (isFin(ddist)) S.tDist = clamp(S.tDist * ddist, 0.1, 12); wake(); },
     setMotionEnabled(on) { S.mot = !!on; if (!S.mot) { S.tYaw = S.yaw; S.velYaw = S.velPitch = 0; } touchInteract(); wake(); },
+    setReducedMotion(on) { S.redM = !!on; if (S.redM) { S.fly = null; S.tYaw = S.yaw; S.tPitch = S.pitch; S.tDist = S.dist; S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0; S.nbA = S.nbOn ? 1 : 0; S.hullA = S.hullsOn ? 1 : 0; S.drX = S.tDrX; S.drY = S.tDrY; } hudEngine.invalidate(); touchInteract(); wake(); },
     setShowNebula(on) { S.nbOn = !!on; if (S.redM) S.nbA = S.nbOn ? 1 : 0; touchInteract(); wake(); },
     setShowHulls(on) { S.hullsOn = !!on; if (S.redM) S.hullA = S.hullsOn ? 1 : 0; touchInteract(); wake(); },
     setPerfTier(t) { const nx = t || "balanced"; if (S.tier === nx) return; S.tier = nx; upActive(); },
+    setLabelDensity(d) { const nx = d === "sparse" || d === "dense" ? d : "balanced"; if (S.lblDen === nx) return; S.lblDen = nx; hudEngine.invalidate(); touchInteract(); wake(); },
     setStarColorway(cw) { const nx = normColorway(cw); if (S.starColorway === nx) return; S.starColorway = nx; hudEngine.invalidate(); upActive(); },
     setTimelineCutoff(minNorm, maxNorm, birthWindow) {
       const nMin = isFin(minNorm) ? minNorm : -1.0, nMax = isFin(maxNorm) ? maxNorm : 2.0, nB = isFin(birthWindow) ? max(0, birthWindow) : 0.0;
@@ -534,7 +513,7 @@ export function create(options) {
       S.tlMin = nMin; S.tlMax = nMax; S.tlBirth = nB; pickGrid.invalidate(); hudEngine.invalidate(); touchInteract(); wake();
     },
     getOrbitState() { return { yaw: S.yaw, pitch: S.pitch, distance: S.dist, target: S.tgt.slice(), hoveringHit: S.hoveringHit, motionEnabled: S.mot, showNebula: S.nbOn, nebulaAlpha: S.nbA, showHulls: S.hullsOn, hullAlpha: S.hullA, starColorway: S.starColorway, savedVantage: !!S.savedCam, frozenClusterSlot: S.frozenSlot }; },
-    getRenderStats() { return { drawMode: hasInst ? "instanced_bezier" : "strip_fallback", instancedDrawCalls: S.instancedDrawCalls, bridgeCount: S.brCnt, filamentCount: S.filCnt, focusCurveCount: S.focCnt, dustCount: S.dustCnt, pointCount: S.ptCnt, clusterFrameCount: S.clFrames.length, connectedClusterCount: S.connClCnt, isolatedClusterCount: S.isoClCnt, bloomAvailable: bloom.isAvailable(), bloomActive: S.lastBloomActive, bloomStrength: S.lastBloomStrength, spikeStrength: S.lastSpikeStrength, bloomFloatHdr: bloom.isFloatHdr(), blendMode: S.lastBlendMode, starColorway: S.starColorway, segments: { bridge: tpl36.segments, filament: tpl20.segments, focus: tpl48.segments }, savedVantage: !!S.savedCam, frozenClusterSlot: S.frozenSlot }; },
+    getRenderStats() { return { drawMode: hasInst ? "instanced_bezier" : "strip_fallback", instancedDrawCalls: S.instancedDrawCalls, bridgeCount: S.brCnt, filamentCount: S.filCnt, focusCurveCount: S.focCnt, dustCount: S.dustCnt, pointCount: S.ptCnt, clusterFrameCount: S.clFrames.length, connectedClusterCount: S.connClCnt, isolatedClusterCount: S.isoClCnt, bloomAvailable: bloom.isAvailable(), bloomActive: S.lastBloomActive, bloomStrength: S.lastBloomStrength, spikeStrength: S.lastSpikeStrength, bloomFloatHdr: bloom.isFloatHdr(), bloomMsaaActive: isFn(bloom.isMsaaActive) ? bloom.isMsaaActive() : false, bloomChainDims: isFn(bloom.getChainDims) ? bloom.getChainDims() : null, blendMode: S.lastBlendMode, starColorway: S.starColorway, segments: { bridge: tpl36.segments, filament: tpl20.segments, focus: tpl48.segments }, savedVantage: !!S.savedCam, frozenClusterSlot: S.frozenSlot, isSoftwareRenderer: !!S.gpuInfo.isSoftware, rendererName: S.gpuInfo.renderer, contextLost: !!S.ctxLost, restoreCount: S.restoreCnt }; },
     getVisibleLabels() { return hudEngine.getVisibleLabels(); },
     getBufferUploadCount() { return S.bufUploads; },
     getHudCanvas() { return opts.hudCanvas || null; },
@@ -543,10 +522,10 @@ export function create(options) {
     setEdgeStyle(s) { S.eSty = normStyle(s); S.eDen = S.eSty === "focus" ? "focus" : S.eSty === "crisp" ? "all" : "backbone"; upActive(); },
     setEdgeBrightness(v) { S.eBri = clamp(Number(v) || 1, 0.4, 1.8); upActive(); },
     setClusterHover(cid) { const nx = cid === null || cid === undefined || !isFin(Number(cid)) ? null : Number(cid); if (S.hCl === nx) return; S.hCl = nx; upVec(); },
-    setVectorData(vs, mask, cb) { S.mode = "vector"; S.vData = vs; S.vMask = mask; S.colorBy = cb || "cluster"; S.tlMin = -1; S.tlMax = 2; S.tlBirth = 0; S.clPhases.fill(0); hudEngine.clear(); uploadVector(); touchInteract(); wake(); },
+    setVectorData(vs, mask, cb) { S.mode = "vector"; S.vData = vs; S.vMask = mask; S.colorBy = cb || "cluster"; S.tlMin = -1; S.tlMax = 2; S.tlBirth = 0; S.clPhases.fill(0); hudEngine.clear(); if (S.batchD > 0) { S.batchPend = 1; return; } uploadVector(); touchInteract(); wake(); },
     updateFilterMask(mask, cb) { S.vMask = mask; if (cb) S.colorBy = cb; upVec(); },
     setGraphData(g, vis) {
-      S.mode = "graph"; S.gData = g; S.visIds = vis; S.hovId = ""; S.hovIdx = -1; hudEngine.clear(); uploadGraph(); touchInteract(); wake();
+      S.mode = "graph"; S.gData = g; S.visIds = vis; S.hovId = ""; S.hovIdx = -1; hudEngine.clear(); if (S.batchD > 0) S.batchPend = 1; else { uploadGraph(); touchInteract(); wake(); }
       if (worker && g && isA(g.nodes) && g.nodes.length >= 4 && g.nodes.length <= 2000) {
         const gen = ++S.wGen, n = g.nodes.length, pos = new F32(n * 3), idxM = new Map(), eI = [];
         for (let i = 0; i < n; i++) { pos[i * 3] = g.nodes[i].x || 0; pos[i * 3 + 1] = g.nodes[i].y || 0; pos[i * 3 + 2] = g.nodes[i].z || 0; idxM.set(g.nodes[i].id, i); }
@@ -567,12 +546,15 @@ export function create(options) {
     },
     dispose() {
       if (S.disposed) return; S.disposed = true;
+      cancelHovRaf();
+      if (S.lostTimer) { clearTimeout(S.lostTimer); S.lostTimer = 0; }
+      if (S.bloomTimer) { clearTimeout(S.bloomTimer); S.bloomTimer = 0; }
       while (cleanup.length) safe(cleanup.pop());
       if (worker) safe(() => worker.terminate());
       hudEngine.clear(); S.lblPool = [];
       if (opts.overlayLabels) opts.overlayLabels.innerHTML = "";
       if (opts.hudCanvas && isFn(opts.hudCanvas.getContext)) safe(() => { const hc = opts.hudCanvas.getContext("2d"); hc && hc.clearRect(0, 0, opts.hudCanvas.width, opts.hudCanvas.height); });
-      safe(() => { if (S.hullRen) { S.hullRen.dispose(); S.hullRen = null; } bloom.dispose(); bufs.forEach((b) => gl.deleteBuffer(b)); vaos.forEach((v) => gl.deleteVertexArray(v)); [ptProg, dustProg, lnProg, silkProg, nbProg].forEach((p) => gl.deleteProgram(p)); const ext = gl.getExtension("WEBGL_lose_context"); if (ext && isFn(ext.loseContext)) ext.loseContext(); });
+      safe(() => disposeGpuPipelineResources(gl, G, S));
       S.ptPos = new F32(0); S.ptTime = new F32(0); S.ptSlot = new F32(0); S.ptMeta = []; S.clFrames = []; S.vData = null; S.gData = null;
     },
   };
