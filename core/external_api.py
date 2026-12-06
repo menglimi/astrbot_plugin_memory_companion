@@ -726,6 +726,14 @@ def _row_to_key(row: Any) -> ExternalApiKey:
     )
 
 
+async def _run_store_sync(store: Any, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run synchronous MemoryStore operations through store._run_sync when available."""
+    runner = getattr(store, "_run_sync", None)
+    if callable(runner):
+        return await runner(operation, *args, **kwargs)
+    return await asyncio.to_thread(operation, *args, **kwargs)
+
+
 class ExternalApiStore:
     """SQLite-backed store for scoped external API keys, idempotency, and audit logs.
 
@@ -857,7 +865,7 @@ class ExternalApiStore:
         return _row_to_key(row), plaintext
 
     async def create_key(self, **kwargs: Any) -> tuple[ExternalApiKey, str]:
-        return await asyncio.to_thread(self.create_key_sync, **kwargs)
+        return await _run_store_sync(self._store, self.create_key_sync, **kwargs)
 
     def list_keys_sync(self, *, include_revoked: bool = True) -> list[dict[str, Any]]:
         with self._store._lock:
@@ -882,7 +890,7 @@ class ExternalApiStore:
         return out
 
     async def list_keys(self, *, include_revoked: bool = True) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.list_keys_sync, include_revoked=include_revoked)
+        return await _run_store_sync(self._store, self.list_keys_sync, include_revoked=include_revoked)
 
     def revoke_key_sync(self, key_id: str) -> bool:
         target = clean_text(key_id, 80)
@@ -902,7 +910,7 @@ class ExternalApiStore:
         return changed
 
     async def revoke_key(self, key_id: str) -> bool:
-        return await asyncio.to_thread(self.revoke_key_sync, key_id)
+        return await _run_store_sync(self._store, self.revoke_key_sync, key_id)
 
     def authenticate_key_sync(self, plaintext_key: str) -> ExternalApiKey | None:
         raw = str(plaintext_key or "").strip()
@@ -928,7 +936,7 @@ class ExternalApiStore:
         return key
 
     async def authenticate_key(self, plaintext_key: str) -> ExternalApiKey | None:
-        key = await asyncio.to_thread(self.authenticate_key_sync, plaintext_key)
+        key = await _run_store_sync(self._store, self.authenticate_key_sync, plaintext_key)
         if key is not None:
             now_mono = float(self._clock())
             with self._pending_lock:
@@ -986,7 +994,7 @@ class ExternalApiStore:
             if not immediate and AUDIT_FLUSH_DELAY_SECONDS > 0:
                 await asyncio.sleep(AUDIT_FLUSH_DELAY_SECONDS)
             while True:
-                flushed = await asyncio.to_thread(self.flush_pending_sync, force=False)
+                flushed = await _run_store_sync(self._store, self.flush_pending_sync, force=False)
                 with self._pending_lock:
                     more_audits = bool(self._pending_audits)
                 if not more_audits or (flushed["audits"] == 0 and flushed["last_used"] == 0):
@@ -1058,7 +1066,7 @@ class ExternalApiStore:
                 await task
             except Exception:
                 pass
-        return await asyncio.to_thread(self.flush_pending_sync, force=force)
+        return await _run_store_sync(self._store, self.flush_pending_sync, force=force)
 
     def record_audit_sync(
         self,
@@ -1089,7 +1097,7 @@ class ExternalApiStore:
         self.flush_pending_sync(force=False)
 
     async def record_audit(self, **kwargs: Any) -> None:
-        await asyncio.to_thread(self.record_audit_sync, **kwargs)
+        await _run_store_sync(self._store, self.record_audit_sync, **kwargs)
 
     def list_audit_logs_sync(self, *, limit: int = 50, key_id: str = "") -> list[dict[str, Any]]:
         # Always drain buffered audit rows before admin reads (without forcing debounced last_used_at).
@@ -1126,7 +1134,7 @@ class ExternalApiStore:
         ]
 
     async def list_audit_logs(self, *, limit: int = 50, key_id: str = "") -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.list_audit_logs_sync, limit=limit, key_id=key_id)
+        return await _run_store_sync(self._store, self.list_audit_logs_sync, limit=limit, key_id=key_id)
 
     def check_idempotency_sync(
         self,
@@ -1156,7 +1164,8 @@ class ExternalApiStore:
         idempotency_key: str,
         request_hash: str,
     ) -> tuple[str, dict[str, Any] | None]:
-        return await asyncio.to_thread(
+        return await _run_store_sync(
+            self._store,
             self.check_idempotency_sync,
             key_id=key_id,
             idempotency_key=idempotency_key,
@@ -1215,7 +1224,7 @@ class ExternalApiStore:
                 )
 
     async def save_idempotency(self, **kwargs: Any) -> None:
-        await asyncio.to_thread(self.save_idempotency_sync, **kwargs)
+        await _run_store_sync(self._store, self.save_idempotency_sync, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -3442,7 +3451,8 @@ async def execute_external_context(
     if params.get("include_open_loops", True):
         candidate_loops: list[Any] = []
         try:
-            direct_loops = await asyncio.to_thread(
+            direct_loops = await _run_store_sync(
+                service.store,
                 _query_open_loop_candidates_sync,
                 service.store,
                 scope=req_scope,
@@ -3613,7 +3623,12 @@ async def execute_external_scopes(
     """List authorized personas, scopes, users, and groups visible to this API key."""
     records: list[Any] = []
     try:
-        direct = await asyncio.to_thread(_fetch_active_memories_for_scopes_sync, service.store, limit=2000)
+        direct = await _run_store_sync(
+            service.store,
+            _fetch_active_memories_for_scopes_sync,
+            service.store,
+            limit=2000,
+        )
     except Exception:
         direct = None
     if direct is not None:
@@ -3944,7 +3959,13 @@ async def execute_external_memory_update(
             }
 
     if "tags" in updates:
-        await asyncio.to_thread(_update_memory_tags_sync, service.store, memory_id, list(updates["tags"]))
+        await _run_store_sync(
+            service.store,
+            _update_memory_tags_sync,
+            service.store,
+            memory_id,
+            list(updates["tags"]),
+        )
 
     updated_record = await service.store.get_memory(memory_id)
     if not archive and updated_record is not None and ("content" in updates or "tags" in updates):
@@ -4137,7 +4158,8 @@ async def execute_external_timeline(
     effective_scope = req_scope or (key.allowed_scopes[0] if len(key.allowed_scopes) == 1 else "")
     raw_rows: list[dict[str, Any]] = []
     try:
-        direct = await asyncio.to_thread(
+        direct = await _run_store_sync(
+            service.store,
             _query_timeline_rows_sync,
             service.store,
             scope=effective_scope,

@@ -135,6 +135,29 @@ _FORBIDDEN_POSIX_ROOT_DIRS = frozenset(
 )
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Detect symlinks and Windows NTFS directory junctions."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            if path.exists():
+                raw_abs = os.path.normcase(os.path.abspath(str(path)))
+                raw_real = os.path.normcase(os.path.realpath(str(path)))
+                if raw_real != raw_abs:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def _is_forbidden_system_dir(resolved: Path) -> bool:
     if resolved == resolved.parent:
         return True
@@ -194,9 +217,9 @@ def validate_custom_backup_dir(
         if ancestor == ancestor.parent:
             break
         try:
-            if ancestor.is_symlink():
+            if _is_reparse_or_symlink(ancestor):
                 if os.name == "nt" or str(ancestor) not in {"/tmp", "/var"}:
-                    raise ValueError("自动备份保存目录不能指向或经过符号链接")
+                    raise ValueError("自动备份保存目录不能指向或经过符号链接或目录联接")
         except OSError as exc:
             raise ValueError("无法校验该目录路径，请检查路径是否存在或权限是否正确") from exc
 
@@ -225,7 +248,7 @@ def validate_custom_backup_dir(
         try:
             resolved.mkdir(parents=True, exist_ok=True)
             _best_effort_chmod(resolved, 0o700)
-            if resolved.is_symlink() or not resolved.is_dir():
+            if _is_reparse_or_symlink(resolved) or not resolved.is_dir():
                 raise ValueError("备份目录不是有效的本地文件夹")
             probe = resolved / f".backup_write_probe_{secrets.token_hex(4)}.tmp"
             try:
@@ -362,6 +385,10 @@ def _integrity_check_file(path: Path) -> tuple[bool, str]:
     uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True, timeout=30.0)
     with closing(conn):
+        try:
+            conn.execute("PRAGMA mmap_size=0")
+        except sqlite3.OperationalError:
+            pass
         return _integrity_check_connection(conn)
 
 
@@ -863,27 +890,42 @@ class BackupManager:
             }
 
     def verify_backup(self, backup_id: str) -> dict[str, Any]:
-        """Run ``PRAGMA integrity_check`` and SHA-256 verification on one snapshot."""
+        """Run ``PRAGMA integrity_check`` and SHA-256 verification lock-free on one snapshot."""
+        # Phase 1: Briefly hold self._lock only to validate path and snapshot metadata.
         with self._lock:
             target = self.resolve_safe_path(backup_id)
             if not target.exists() or not target.is_file():
                 raise FileNotFoundError(backup_id)
             entries, _ = self._reconcile_entries_locked()
             stat = target.stat()
-            entry = entries.get(target.name) or self._normalize_entry(target.name, {}, file_stat=stat)
-            try:
-                ok, detail = _integrity_check_file(target)
-            except Exception as exc:
-                ok, detail = False, _sanitize_integrity_error(exc)
-            actual_sha256 = _file_sha256(target)
-            expected_sha256 = str(entry.get("sha256") or "").strip()
-            sha256_match = (not expected_sha256) or (actual_sha256 == expected_sha256)
-            if ok and not sha256_match:
-                ok = False
-                detail = "sha256_mismatch"
-            checked_at = _iso_utc()
-            entry["size_bytes"] = int(stat.st_size)
-            if not expected_sha256:
+            existing = entries.get(target.name) or self._normalize_entry(
+                target.name, {}, file_stat=stat
+            )
+            expected_sha256 = str(existing.get("sha256") or "").strip()
+
+        # Phase 2: Perform expensive integrity_check + SHA-256 completely outside self._lock.
+        try:
+            ok, detail = _integrity_check_file(target)
+        except Exception as exc:
+            ok, detail = False, _sanitize_integrity_error(exc)
+        actual_sha256 = _file_sha256(target)
+        sha256_match = (not expected_sha256) or (actual_sha256 == expected_sha256)
+        if ok and not sha256_match:
+            ok = False
+            detail = "sha256_mismatch"
+        checked_at = _iso_utc()
+
+        # Phase 3: Re-acquire self._lock briefly to persist updated manifest entry.
+        with self._lock:
+            if not target.exists() or not target.is_file():
+                raise FileNotFoundError(backup_id)
+            entries, _ = self._reconcile_entries_locked()
+            fresh_stat = target.stat()
+            entry = entries.get(target.name) or self._normalize_entry(
+                target.name, {}, file_stat=fresh_stat
+            )
+            entry["size_bytes"] = int(fresh_stat.st_size)
+            if not str(entry.get("sha256") or "").strip():
                 entry["sha256"] = actual_sha256
             entry["integrity_status"] = "ok" if ok else "corrupted"
             entry["integrity_mode"] = "integrity_check"

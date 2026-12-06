@@ -12,6 +12,7 @@ import gc
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,6 +27,7 @@ except ImportError:
 
 ROOT = bootstrap_package()
 
+from astrbot_plugin_memory_companion.core import atlas_service as atlas_mod
 from astrbot_plugin_memory_companion.core import backup_manager as backup_mod
 from astrbot_plugin_memory_companion.core.backup_manager import (
     BackupCancelledError,
@@ -40,7 +42,7 @@ from astrbot_plugin_memory_companion.core.performance_tuning import (
     detect_host_hardware,
     resolve_performance_plan,
 )
-from astrbot_plugin_memory_companion.core.scoped_store import ScopedStore
+from astrbot_plugin_memory_companion.core.scoped_store import ScopedStore, ScopedStoreError
 from astrbot_plugin_memory_companion.core import store as store_mod
 from astrbot_plugin_memory_companion.core.store import (
     LARGE_DB_FULL_VACUUM_THRESHOLD_BYTES,
@@ -1072,6 +1074,481 @@ class ScopedStoreGenerationAndClearAllTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             store.close()
+
+
+class RedTeamStorageHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_p0_11_maintenance_ro_barrier_blocks_all_readers_and_atlas(self) -> None:
+        db_path = self.tmp_dir / "ro_barrier.db"
+        store = MemoryStore(db_path)
+        store.initialize()
+        try:
+            old_rconn, _ = store._read_connection_for_bundle()
+            old_tconn, _ = store._timeline_read_connection()
+            old_vconn, _ = store._vector_read_connection()
+            old_pconn = store._acquire_pooled_read_conn_sync()
+            store._release_pooled_read_conn_sync(old_pconn)
+
+            atlas = atlas_mod.AtlasService(
+                service=None,
+                store=store,
+                cache_path=self.tmp_dir / "atlas_barrier.db",
+            )
+
+            with store._maintenance_ro_barrier_sync():
+                self.assertTrue(store._maintenance_ro_barrier)
+                for stale in (old_rconn, old_tconn, old_vconn, old_pconn):
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        stale.execute("SELECT 1")
+
+                with self.assertRaises(sqlite3.OperationalError):
+                    store._ensure_read_connection()
+                with self.assertRaises(sqlite3.OperationalError):
+                    store._ensure_timeline_read_connection()
+                with self.assertRaises(sqlite3.OperationalError):
+                    store._ensure_vector_read_connection()
+                with self.assertRaises(sqlite3.OperationalError):
+                    store._acquire_pooled_read_conn_sync()
+                with self.assertRaises(sqlite3.OperationalError):
+                    with store._read_conn_sync():
+                        pass
+                with self.assertRaises(sqlite3.OperationalError):
+                    atlas._open_ro_conn()
+
+                self.assertIsNone(store._read_conn)
+                self.assertIsNone(store._timeline_read_conn)
+                self.assertIsNone(store._vector_read_conn)
+                self.assertEqual(0, len(store._read_pool_all))
+
+            self.assertFalse(store._maintenance_ro_barrier)
+            with store._read_conn_sync() as fresh:
+                self.assertEqual(1, fresh.execute("SELECT 1").fetchone()[0])
+            fresh_rconn, _ = store._read_connection_for_bundle()
+            self.assertEqual(1, fresh_rconn.execute("SELECT 1").fetchone()[0])
+        finally:
+            store.close()
+
+    async def test_p0_11_fts_rebuild_failure_sets_flag_and_startup_self_heals(self) -> None:
+        db_path = self.tmp_dir / "fts_fail_recover.db"
+        store = MemoryStore(db_path)
+        store.initialize()
+        try:
+            await store.insert_memory(_make_record("m-fts-1", content="蓝山咖啡手冲笔记"))
+            nid = await store.upsert_knowledge_node(node_type="topic", label="蓝山手冲馆")
+            # Force knowledge_label_trgm misalignment so optimize_and_shrink attempts rebuild.
+            with store._lock, store._conn:
+                store._conn.execute("DELETE FROM knowledge_label_trgm")
+                store._conn.execute(
+                    "INSERT INTO knowledge_label_trgm(rowid, node_id, label) VALUES (8888, ?, '蓝山手冲馆')",
+                    (nid,),
+                )
+            self.assertTrue(store._knowledge_trgm_is_misaligned_sync())
+
+            with patch.object(
+                store,
+                "_rebuild_knowledge_label_trgm_sync",
+                side_effect=sqlite3.OperationalError("simulated disk full during FTS rebuild"),
+            ):
+                res = await store.optimize_and_shrink(transcode_limit=0, run_full_vacuum=True)
+
+            self.assertFalse(res["ok"])
+            self.assertEqual("fts_rebuild_failed", res["error_code"])
+            self.assertTrue(res["fts_needs_rebuild"])
+            self.assertIn("knowledge_label_trgm", res["fts_rebuild_errors"])
+
+            flag_row = store._conn.execute(
+                "SELECT value FROM schema_metadata WHERE key='fts_needs_rebuild'"
+            ).fetchone()
+            self.assertIsNotNone(flag_row)
+            self.assertEqual("1", flag_row["value"])
+        finally:
+            store.close()
+
+        # Reopening the store must detect fts_needs_rebuild=1, force rebuild, and clear flag.
+        reopened = MemoryStore(db_path)
+        reopened.initialize()
+        try:
+            flag_after = reopened._conn.execute(
+                "SELECT value FROM schema_metadata WHERE key='fts_needs_rebuild'"
+            ).fetchone()
+            self.assertIsNone(flag_after)
+            self.assertFalse(reopened._knowledge_trgm_is_misaligned_sync())
+            with reopened._read_conn_sync() as rconn:
+                hits = rconn.execute(
+                    """
+                    SELECT n.id, n.label FROM knowledge_nodes n
+                    WHERE n.rowid IN (
+                        SELECT rowid FROM knowledge_label_trgm WHERE knowledge_label_trgm MATCH '"蓝山手冲馆"'
+                    )
+                    """
+                ).fetchall()
+            self.assertEqual([(nid, "蓝山手冲馆")], [(r["id"], r["label"]) for r in hits])
+        finally:
+            reopened.close()
+
+    def test_p1_4_dedicated_read_connections_reject_while_closing(self) -> None:
+        store = MemoryStore(self.tmp_dir / "closing_ro.db")
+        store.initialize()
+        try:
+            store._close_all_read_connections_sync()
+            store._closing = True
+            with self.assertRaises(sqlite3.OperationalError):
+                store._ensure_read_connection()
+            with self.assertRaises(sqlite3.OperationalError):
+                store._ensure_timeline_read_connection()
+            with self.assertRaises(sqlite3.OperationalError):
+                store._ensure_vector_read_connection()
+            self.assertIsNone(store._read_conn)
+            self.assertIsNone(store._timeline_read_conn)
+            self.assertIsNone(store._vector_read_conn)
+        finally:
+            store._closing = False
+            store.close()
+
+    def test_p1_4_scoped_store_close_drains_inflight_and_blocks_new_ops(self) -> None:
+        db_path = self.tmp_dir / "scoped_drain.db"
+        scoped = ScopedStore(db_path)
+        entered = threading.Event()
+        release = threading.Event()
+        close_done = threading.Event()
+        worker_errors: list[BaseException] = []
+
+        def _inflight_worker() -> None:
+            try:
+                with scoped._connection() as conn:
+                    conn.execute("SELECT 1").fetchone()
+                    entered.set()
+                    release.wait(timeout=3.0)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        def _closer() -> None:
+            scoped.close()
+            close_done.set()
+
+        t_work = threading.Thread(target=_inflight_worker, daemon=True)
+        t_work.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        t_close = threading.Thread(target=_closer, daemon=True)
+        t_close.start()
+        # While _inflight_worker is inside _connection(), close() must wait rather than yanking handles.
+        self.assertFalse(close_done.wait(timeout=0.12))
+
+        # New operations arriving while closing must fail closed immediately.
+        with self.assertRaises(ScopedStoreError):
+            with scoped._connection():
+                pass
+
+        release.set()
+        t_work.join(timeout=3.0)
+        t_close.join(timeout=3.0)
+        self.assertEqual([], worker_errors)
+        self.assertTrue(close_done.is_set())
+        self.assertEqual(0, len(scoped._connections))
+
+        renamed = self.tmp_dir / "scoped_drain_renamed.db"
+        os.rename(db_path, renamed)
+        self.assertTrue(renamed.is_file())
+
+    async def test_p1_4_service_aclose_shuts_down_shadow_rebuilder_and_atlas(self) -> None:
+        from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
+
+        svc = MemoryCompanionService(
+            context=None,
+            config={},
+            plugin_root=Path(ROOT),
+            data_dir=self.tmp_dir / "svc_aclose_data",
+        )
+        svc.store.initialize()
+        try:
+            atlas = atlas_mod.AtlasService(
+                service=svc,
+                store=svc.store,
+                cache_path=self.tmp_dir / "svc_aclose_atlas.db",
+            )
+
+            task_cancelled = False
+
+            async def _forever() -> None:
+                nonlocal task_cancelled
+                try:
+                    await asyncio.sleep(60.0)
+                except asyncio.CancelledError:
+                    task_cancelled = True
+                    raise
+
+            bg_task = asyncio.create_task(_forever())
+            await asyncio.sleep(0)
+
+            class _FakeRebuilder:
+                def __init__(self) -> None:
+                    self.called = False
+
+                def shutdown(self) -> asyncio.Task:
+                    self.called = True
+                    bg_task.cancel()
+                    return bg_task
+
+            rebuilder = _FakeRebuilder()
+            svc.__dict__["_shadow_embedding_rebuilder_instance"] = rebuilder
+
+            await svc.aclose()
+
+            self.assertTrue(rebuilder.called)
+            self.assertTrue(bg_task.done())
+            self.assertTrue(task_cancelled)
+            self.assertTrue(atlas._cancel_event.is_set())
+            self.assertTrue(svc.store._closed)
+        finally:
+            if not svc.store._closed:
+                svc.store.close()
+
+    def test_p1_4_ast_zero_bare_to_thread_bypass_in_shadow_embedding_and_external_api(self) -> None:
+        allowed_by_file = {
+            "core/shadow_embedding.py": {"_run_store_sync"},
+            "core/external_api.py": {"_run_store_sync"},
+        }
+        for rel_path, allowed in allowed_by_file.items():
+            src = (ROOT / rel_path).read_text(encoding="utf-8")
+            tree = ast.parse(src)
+            bypasses: list[tuple[int, str]] = []
+
+            class _Visitor(ast.NodeVisitor):
+                def __init__(self) -> None:
+                    self.stack: list[str] = []
+
+                def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                    self.stack.append(node.name)
+                    self.generic_visit(node)
+                    self.stack.pop()
+
+                def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                    self.stack.append(node.name)
+                    self.generic_visit(node)
+                    self.stack.pop()
+
+                def visit_Call(self, node: ast.Call) -> None:
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == "to_thread":
+                        owner = self.stack[-1] if self.stack else "<module>"
+                        if owner not in allowed:
+                            bypasses.append((node.lineno, owner))
+                    self.generic_visit(node)
+
+            _Visitor().visit(tree)
+            self.assertEqual([], bypasses, f"Found bare asyncio.to_thread bypasses in {rel_path}: {bypasses}")
+
+    async def test_p1_10_store_backup_atomic_delete_journal_and_cancel_cleanup(self) -> None:
+        db_path = self.tmp_dir / "store_backup.db"
+        store = MemoryStore(db_path)
+        store.initialize()
+        try:
+            await store.insert_memory(_make_record("bk-1", content="原子备份验证记录"))
+
+            with self.assertRaises(BackupCancelledError):
+                store.backup(suffix=".cancelled", cancel_check=lambda: True)
+            cancelled_leftovers = [
+                p.name for p in self.tmp_dir.iterdir()
+                if ".tmp." in p.name or ".cancelled" in p.name
+            ]
+            self.assertEqual([], cancelled_leftovers)
+
+            target = store.backup(suffix=".ok")
+            self.assertTrue(target.is_file())
+            self.assertFalse(Path(f"{target}-wal").exists())
+            self.assertFalse(Path(f"{target}-shm").exists())
+            tmp_leftovers = [p.name for p in self.tmp_dir.iterdir() if ".tmp." in p.name]
+            self.assertEqual([], tmp_leftovers)
+
+            # Backup file must be in DELETE journal mode and readable via immutable=1.
+            check_conn = sqlite3.connect(
+                f"{target.resolve().as_uri()}?mode=ro&immutable=1",
+                uri=True,
+            )
+            try:
+                jmode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                self.assertEqual("delete", jmode)
+                cnt = check_conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE id='bk-1'"
+                ).fetchone()[0]
+                self.assertEqual(1, cnt)
+            finally:
+                check_conn.close()
+        finally:
+            store.close()
+
+    def test_p1_10_verify_backup_releases_lock_during_integrity_check(self) -> None:
+        db_path = self.tmp_dir / "verify_lockfree.db"
+        store = MemoryStore(db_path)
+        store.initialize()
+        try:
+            created = store.backup_manager.create_backup(
+                source_db_path=db_path,
+                trigger="manual",
+                note="verify-lockfree",
+            )
+            bid = created["id"]
+
+            entered = threading.Event()
+            release = threading.Event()
+            orig_check = backup_mod._integrity_check_file
+
+            def _slow_integrity_file(path: Path):
+                entered.set()
+                release.wait(timeout=3.0)
+                return orig_check(path)
+
+            verify_out: dict = {}
+            verify_err: list[BaseException] = []
+
+            def _run_verify() -> None:
+                try:
+                    verify_out["res"] = store.backup_manager.verify_backup(bid)
+                except BaseException as exc:
+                    verify_err.append(exc)
+
+            with patch.object(backup_mod, "_integrity_check_file", side_effect=_slow_integrity_file):
+                worker = threading.Thread(target=_run_verify, daemon=True)
+                worker.start()
+                self.assertTrue(entered.wait(timeout=3.0))
+
+                # While verify_backup is busy inside _integrity_check_file, BackupManager._lock MUST be free!
+                t0 = time.perf_counter()
+                listing = store.backup_manager.list_backups()
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 300.0, f"list_backups blocked on verify_backup: {elapsed_ms}ms")
+                self.assertGreaterEqual(len(listing["backups"]), 1)
+
+                release.set()
+                worker.join(timeout=5.0)
+
+            self.assertEqual([], verify_err)
+            self.assertTrue(verify_out["res"]["ok"])
+            self.assertTrue(verify_out["res"]["sha256_match"])
+        finally:
+            store.close()
+
+    async def test_p1_10_wal_checkpoint_skips_truncate_when_passive_busy(self) -> None:
+        db_path = self.tmp_dir / "wal_ckpt.db"
+        store = MemoryStore(db_path)
+        store.initialize()
+        try:
+            await store.insert_memory(_make_record("wal-1", content="WAL 初始数据"))
+
+            # Hold a read transaction open on a separate RO connection so PASSIVE checkpoint reports busy=1.
+            ro_holder = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+            )
+            try:
+                ro_holder.execute("BEGIN")
+                ro_holder.execute("SELECT COUNT(*) FROM memories").fetchone()
+                # Write new WAL frames while the RO reader holds the older snapshot.
+                await store.insert_memory(_make_record("wal-2", content="WAL 并发帧"))
+
+                t0 = time.perf_counter()
+                store._wal_checkpoint_truncate_sync(0)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                # Must not block waiting on busy_timeout for TRUNCATE while passive is busy.
+                self.assertLess(elapsed_ms, 500.0)
+            finally:
+                try:
+                    ro_holder.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                ro_holder.close()
+
+            # Once reader releases snapshot, checkpoint completes cleanly and restores busy_timeout.
+            store._wal_checkpoint_truncate_sync(0)
+            self.assertGreaterEqual(
+                int(store._conn.execute("PRAGMA busy_timeout").fetchone()[0]),
+                1000,
+            )
+        finally:
+            store.close()
+
+    def test_p2_1_validate_custom_backup_dir_rejects_windows_junction(self) -> None:
+        real_target = self.tmp_dir / "real_backup_target"
+        real_target.mkdir()
+        self.assertFalse(backup_mod._is_reparse_or_symlink(real_target))
+
+        if os.name == "nt":
+            junction = self.tmp_dir / "backup_junction"
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(real_target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, f"mklink /J failed: {proc.stdout} {proc.stderr}")
+            try:
+                self.assertTrue(backup_mod._is_reparse_or_symlink(junction))
+                with self.assertRaises(ValueError):
+                    backup_mod.validate_custom_backup_dir(str(junction), db_path=self.tmp_dir / "mc.db")
+                with self.assertRaises(ValueError):
+                    backup_mod.validate_custom_backup_dir(
+                        str(junction / "nested"),
+                        db_path=self.tmp_dir / "mc.db",
+                    )
+            finally:
+                try:
+                    os.rmdir(junction)
+                except OSError:
+                    pass
+        else:
+            symlink = self.tmp_dir / "backup_symlink"
+            symlink.symlink_to(real_target, target_is_directory=True)
+            self.assertTrue(backup_mod._is_reparse_or_symlink(symlink))
+            with self.assertRaises(ValueError):
+                backup_mod.validate_custom_backup_dir(str(symlink), db_path=self.tmp_dir / "mc.db")
+
+    def test_p1_6_legacy_partial_knowledge_edges_index_upgraded_to_full_index(self) -> None:
+        db_path = self.tmp_dir / "partial_idx_upgrade.db"
+        store = MemoryStore(db_path)
+        store.initialize()
+        try:
+            with store._lock, store._conn:
+                store._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+                store._conn.execute(
+                    "CREATE INDEX idx_knowledge_edges_source_memory "
+                    "ON knowledge_edges(source_memory_id) WHERE source_memory_id != ''"
+                )
+            before_sql = str(
+                store._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+                ).fetchone()["sql"]
+                or ""
+            )
+            self.assertIn("WHERE", before_sql.upper())
+        finally:
+            store.close()
+
+        reopened = MemoryStore(db_path)
+        reopened.initialize()
+        try:
+            after_sql = str(
+                reopened._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+                ).fetchone()["sql"]
+                or ""
+            )
+            self.assertNotIn("WHERE", after_sql.upper())
+            plan = _explain(
+                reopened._conn,
+                "SELECT id FROM knowledge_edges WHERE source_memory_id = ?",
+                ("mem-1",),
+            )
+            self.assertIn("idx_knowledge_edges_source_memory", plan)
+            self.assertNotIn("SCAN", plan.upper())
+        finally:
+            reopened.close()
 
 
 if __name__ == "__main__":

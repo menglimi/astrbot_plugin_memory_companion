@@ -88,11 +88,13 @@ from .sensitive_data import redact_sensitive_text, redact_sensitive_value
 from .source_query import SourceQuery, SourceQueryError, source_partition
 from .performance_tuning import MemoryPerformancePlan
 from .backup_manager import (
+    BackupCancelledError,
     BackupManager,
     DEFAULT_BACKUP_PAGES_PER_STEP,
     DEFAULT_BACKUP_SLEEP_SECONDS,
     DEFAULT_MAX_TOTAL_MB,
     DEFAULT_RETENTION_DAYS,
+    _cleanup_sqlite_sidecars,
     _open_readonly_backup_source,
     validate_custom_backup_dir,
 )
@@ -938,6 +940,7 @@ class MemoryStore(SummaryBatchStore):
         self._read_pool_generation: int = 0
         self._read_pool_creating: int = 0
         self._read_pool_draining: bool = False
+        self._maintenance_ro_barrier: bool = False
         self._read_pool_cond = threading.Condition()
         self._buckets_cache_lock = threading.Lock()
         self._buckets_cache: dict[tuple[str, bool, bool], list[dict[str, Any]]] = {}
@@ -1149,6 +1152,16 @@ class MemoryStore(SummaryBatchStore):
         self._apply_memory_pragmas(conn, role="read")
         return conn
 
+    def _assert_read_connection_open_allowed_sync(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._closing and not self._is_in_guarded_operation():
+            raise sqlite3.OperationalError("database is closing")
+        if self._maintenance_ro_barrier:
+            raise sqlite3.OperationalError("database is busy (maintenance barrier active)")
+        if self._read_pool_draining:
+            raise sqlite3.OperationalError("database is closing")
+
     def _ensure_read_connection(self) -> sqlite3.Connection:
         """Lazily open a dedicated read-only connection.
 
@@ -1160,24 +1173,39 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._assert_read_connection_open_allowed_sync()
         conn = self._read_conn
         if conn is None:
             with self._read_lock:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 conn = self._read_conn
                 if conn is None:
-                    conn = self._open_dedicated_read_connection()
-                    self._read_conn = conn
+                    new_conn = self._open_dedicated_read_connection()
+                    with self._read_pool_cond:
+                        if (
+                            self._closed
+                            or self._maintenance_ro_barrier
+                            or self._read_pool_draining
+                            or (self._closing and not self._is_in_guarded_operation())
+                        ):
+                            try:
+                                new_conn.close()
+                            except sqlite3.Error:
+                                pass
+                            self._assert_read_connection_open_allowed_sync()
+                        self._read_conn = new_conn
+                        conn = new_conn
         return conn
 
     def _read_connection_for_bundle(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn, self._lock
         return self._ensure_read_connection(), self._read_lock
 
@@ -1185,24 +1213,39 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._assert_read_connection_open_allowed_sync()
         conn = self._timeline_read_conn
         if conn is None:
             with self._timeline_read_lock:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 conn = self._timeline_read_conn
                 if conn is None:
-                    conn = self._open_dedicated_read_connection()
-                    self._timeline_read_conn = conn
+                    new_conn = self._open_dedicated_read_connection()
+                    with self._read_pool_cond:
+                        if (
+                            self._closed
+                            or self._maintenance_ro_barrier
+                            or self._read_pool_draining
+                            or (self._closing and not self._is_in_guarded_operation())
+                        ):
+                            try:
+                                new_conn.close()
+                            except sqlite3.Error:
+                                pass
+                            self._assert_read_connection_open_allowed_sync()
+                        self._timeline_read_conn = new_conn
+                        conn = new_conn
         return conn
 
     def _timeline_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn, self._lock
         return self._ensure_timeline_read_connection(), self._timeline_read_lock
 
@@ -1210,18 +1253,31 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._assert_read_connection_open_allowed_sync()
         conn = self._vector_read_conn
         if conn is None:
             with self._vector_read_lock:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 conn = self._vector_read_conn
                 if conn is None:
-                    conn = self._open_dedicated_read_connection()
-                    self._vector_read_conn = conn
+                    new_conn = self._open_dedicated_read_connection()
+                    with self._read_pool_cond:
+                        if (
+                            self._closed
+                            or self._maintenance_ro_barrier
+                            or self._read_pool_draining
+                            or (self._closing and not self._is_in_guarded_operation())
+                        ):
+                            try:
+                                new_conn.close()
+                            except sqlite3.Error:
+                                pass
+                            self._assert_read_connection_open_allowed_sync()
+                        self._vector_read_conn = new_conn
+                        conn = new_conn
         return conn
 
     def _vector_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
@@ -1237,6 +1293,8 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn, self._lock
         return self._ensure_vector_read_connection(), self._vector_read_lock
 
@@ -1247,10 +1305,7 @@ class MemoryStore(SummaryBatchStore):
             open_gen = 0
             stale_conn: sqlite3.Connection | None = None
             with self._read_pool_cond:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
-                if self._read_pool_draining:
-                    raise sqlite3.OperationalError("database is closing")
+                self._assert_read_connection_open_allowed_sync()
                 extra_cap = max(1, int(getattr(self, "_read_pool_max", 2) or 2) - 1)
                 if self._read_pool_idle:
                     candidate = self._read_pool_idle.pop()
@@ -1284,15 +1339,18 @@ class MemoryStore(SummaryBatchStore):
                 discard_stale = False
                 with self._read_pool_cond:
                     self._read_pool_creating = max(0, self._read_pool_creating - 1)
-                    if self._closed or self._read_pool_draining:
+                    if (
+                        self._closed
+                        or self._read_pool_draining
+                        or self._maintenance_ro_barrier
+                        or (self._closing and not self._is_in_guarded_operation())
+                    ):
                         self._read_pool_cond.notify_all()
                         try:
                             conn.close()
                         except sqlite3.Error:
                             pass
-                        if self._closed:
-                            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
-                        raise sqlite3.OperationalError("database is closing")
+                        self._assert_read_connection_open_allowed_sync()
                     if open_gen != self._read_pool_generation:
                         discard_stale = True
                         self._read_pool_cond.notify_all()
@@ -1320,6 +1378,7 @@ class MemoryStore(SummaryBatchStore):
             if (
                 self._closed
                 or self._read_pool_draining
+                or self._maintenance_ro_barrier
                 or broken
                 or conn_gen != self._read_pool_generation
             ):
@@ -1340,11 +1399,11 @@ class MemoryStore(SummaryBatchStore):
         *,
         drain_timeout: float = 5.0,
         force_interrupt: bool = False,
+        keep_draining: bool = False,
     ) -> None:
         with self._read_pool_cond:
             self._read_pool_generation += 1
-            if force_interrupt:
-                self._read_pool_draining = True
+            self._read_pool_draining = True
             to_close = list(self._read_pool_idle)
             self._read_pool_idle.clear()
             for conn in to_close:
@@ -1370,7 +1429,13 @@ class MemoryStore(SummaryBatchStore):
                     self._read_pool_checked_out.discard(conn)
                     self._read_pool_all.discard(conn)
                     self._read_pool_conn_gen.pop(conn, None)
-            if not force_interrupt:
+            if (
+                not force_interrupt
+                and not keep_draining
+                and not self._maintenance_ro_barrier
+                and not self._closing
+                and not self._closed
+            ):
                 self._read_pool_draining = False
             self._read_pool_cond.notify_all()
         for conn in stragglers:
@@ -1388,6 +1453,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         drain_timeout: float = 5.0,
         force_interrupt: bool = False,
+        keep_draining: bool = False,
     ) -> None:
         """Close the pooled reader set and all 3 dedicated read-only handles.
 
@@ -1400,6 +1466,7 @@ class MemoryStore(SummaryBatchStore):
             self._close_read_pool_sync(
                 drain_timeout=drain_timeout,
                 force_interrupt=force_interrupt,
+                keep_draining=keep_draining,
             )
         except Exception:
             logger.warning("[MemoryCompanion] 关闭只读连接池失败", exc_info=True)
@@ -1424,6 +1491,27 @@ class MemoryStore(SummaryBatchStore):
                     conn_attr,
                     exc_info=True,
                 )
+
+    @contextmanager
+    def _maintenance_ro_barrier_sync(self, *, drain_timeout: float = 5.0):
+        """Block reopening any read-only connection while VACUUM/truncation runs."""
+        with self._read_pool_cond:
+            self._maintenance_ro_barrier = True
+            self._read_pool_draining = True
+            self._read_pool_cond.notify_all()
+        try:
+            self._close_all_read_connections_sync(
+                drain_timeout=drain_timeout,
+                force_interrupt=False,
+                keep_draining=True,
+            )
+            yield
+        finally:
+            with self._read_pool_cond:
+                self._maintenance_ro_barrier = False
+                if not self._closing and not self._closed:
+                    self._read_pool_draining = False
+                self._read_pool_cond.notify_all()
 
     @contextmanager
     def _read_conn_sync(self):
@@ -1471,6 +1559,8 @@ class MemoryStore(SummaryBatchStore):
             raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
         if self._closing and not self._is_in_guarded_operation():
             raise sqlite3.OperationalError("database is closing")
+        if self._maintenance_ro_barrier:
+            raise sqlite3.OperationalError("database is busy (maintenance barrier active)")
         if self._lock.acquire(blocking=False):
             try:
                 if self._closed:
@@ -1916,12 +2006,36 @@ class MemoryStore(SummaryBatchStore):
                 result["skipped"] = "in_transaction"
                 return result
             try:
-                row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                passive_row = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 result["checkpoint_attempted"] = True
-                if row is not None and len(row) >= 3:
-                    result["checkpoint_busy"] = int(row[0] or 0)
-                    result["checkpoint_log_frames"] = int(row[1] or 0)
-                    result["checkpointed_frames"] = int(row[2] or 0)
+                result["checkpoint_mode"] = "passive"
+                passive_busy = int(passive_row[0] or 0) if passive_row and len(passive_row) >= 3 else 1
+                if passive_row is not None and len(passive_row) >= 3:
+                    result["checkpoint_busy"] = passive_busy
+                    result["checkpoint_log_frames"] = int(passive_row[1] or 0)
+                    result["checkpointed_frames"] = int(passive_row[2] or 0)
+                    result["passive_busy"] = passive_busy
+                if passive_busy == 0:
+                    prev_timeout = 3000
+                    try:
+                        to_row = self._conn.execute("PRAGMA busy_timeout").fetchone()
+                        if to_row is not None:
+                            prev_timeout = int(to_row[0] or 3000)
+                    except sqlite3.Error:
+                        prev_timeout = 3000
+                    try:
+                        self._conn.execute("PRAGMA busy_timeout=200")
+                        row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        result["checkpoint_mode"] = "truncate"
+                        if row is not None and len(row) >= 3:
+                            result["checkpoint_busy"] = int(row[0] or 0)
+                            result["checkpoint_log_frames"] = int(row[1] or 0)
+                            result["checkpointed_frames"] = int(row[2] or 0)
+                    finally:
+                        try:
+                            self._conn.execute(f"PRAGMA busy_timeout={max(0, int(prev_timeout))}")
+                        except sqlite3.Error:
+                            pass
             except sqlite3.Error as exc:
                 result["checkpoint_error"] = clean_text(exc, 200)
         result.update({f"after_{key}": value for key, value in self._database_file_snapshot().items()})
@@ -2711,6 +2825,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_retrieval_revision_sync()
             self._ensure_vector_corpus_delta_sync()
             self._ensure_source_query_indexes_sync()
+            self._reconcile_fts_needs_rebuild_sync()
             from .source_watches import initialize as initialize_life_source_watches
             initialize_life_source_watches(self._conn)
             from .source_capture import initialize as initialize_capture
@@ -2887,10 +3002,7 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_relationship_edges_source_memory "
                 "ON relationship_edges(source_memory_id)"
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
-                "ON knowledge_edges(source_memory_id)"
-            )
+            self._ensure_full_knowledge_edges_source_memory_index_sync()
             # c3: 仅按 session_id 过滤 emotion 事件时现有索引（前缀 bot_id）无法命中；
             #     修复与上方 idx_emotion_events_session 的重名碰撞。
             self._conn.execute(
@@ -4011,6 +4123,49 @@ class MemoryStore(SummaryBatchStore):
                 USING fts5(search_text, tokenize='unicode61')
                 """
             )
+
+    def _ensure_full_knowledge_edges_source_memory_index_sync(self) -> None:
+        """Ensure idx_knowledge_edges_source_memory is a full index (upgrade legacy partial index)."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+        ).fetchone()
+        if row is not None and "WHERE" in str(row["sql"] or "").upper():
+            self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
+            "ON knowledge_edges(source_memory_id)"
+        )
+
+    def _reconcile_fts_needs_rebuild_sync(self) -> None:
+        """Force rebuild all registered FTS5 tables if a previous VACUUM recorded ``fts_needs_rebuild=1``."""
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM schema_metadata WHERE key='fts_needs_rebuild'"
+            ).fetchone()
+        except sqlite3.Error:
+            return
+        if row is None or clean_text(row["value"], 16) != "1":
+            return
+        all_ok = True
+        for spec in _FTS_REBUILD_REGISTRY:
+            if not getattr(self, spec.enabled_attr, False):
+                continue
+            if spec.requires_rowid_flag and not getattr(self, spec.requires_rowid_flag, False):
+                continue
+            try:
+                getattr(self, spec.rebuild_method)()
+            except sqlite3.Error as exc:
+                all_ok = False
+                logger.error(
+                    "[MemoryCompanion] 启动补建 FTS5 表 %s 失败: %s",
+                    spec.fts_table,
+                    exc,
+                )
+        if all_ok:
+            try:
+                self._conn.execute("DELETE FROM schema_metadata WHERE key='fts_needs_rebuild'")
+            except sqlite3.Error:
+                pass
 
     def _ensure_memory_fts_sync(self) -> None:
         try:
@@ -5815,31 +5970,77 @@ class MemoryStore(SummaryBatchStore):
         except OSError:
             return 0
 
-    def backup(self, suffix: str = "") -> Path:
+    def backup(
+        self,
+        suffix: str = "",
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> Path:
         stamp = utc_now().replace(":", "").replace("-", "").replace("+", "_")
         target = self.db_path.with_name(f"{self.db_path.stem}.backup.{stamp}{suffix}.db")
-        if self.db_path.is_file():
-            with closing(_open_readonly_backup_source(self.db_path)) as src_conn:
-                with closing(sqlite3.connect(str(target), timeout=30.0)) as target_conn:
-                    try:
-                        target_conn.execute("PRAGMA mmap_size=0")
-                    except sqlite3.OperationalError:
-                        pass
-                    src_conn.backup(
-                        target_conn,
-                        pages=DEFAULT_BACKUP_PAGES_PER_STEP,
-                        sleep=DEFAULT_BACKUP_SLEEP_SECONDS,
-                    )
+        tmp_target = target.with_name(
+            f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        effective_cancel = cancel_check if cancel_check is not None else self._is_closing
+
+        def _progress(_status: int, _remaining: int, _total: int) -> None:
+            if effective_cancel is not None and effective_cancel():
+                raise BackupCancelledError("backup cancelled during shutdown")
+
+        if effective_cancel is not None and effective_cancel():
+            raise BackupCancelledError("backup cancelled during shutdown")
+
+        try:
+            if self.db_path.is_file():
+                with closing(_open_readonly_backup_source(self.db_path)) as src_conn:
+                    with closing(sqlite3.connect(str(tmp_target), timeout=30.0)) as target_conn:
+                        try:
+                            target_conn.execute("PRAGMA mmap_size=0")
+                        except sqlite3.OperationalError:
+                            pass
+                        src_conn.backup(
+                            target_conn,
+                            pages=DEFAULT_BACKUP_PAGES_PER_STEP,
+                            progress=_progress,
+                            sleep=DEFAULT_BACKUP_SLEEP_SECONDS,
+                        )
+                        try:
+                            target_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                            target_conn.commit()
+                        except sqlite3.Error:
+                            pass
+            else:
+                with self._lock:
+                    self._conn.commit()
+                    with closing(sqlite3.connect(str(tmp_target), timeout=30.0)) as target_conn:
+                        try:
+                            target_conn.execute("PRAGMA mmap_size=0")
+                        except sqlite3.OperationalError:
+                            pass
+                        self._conn.backup(
+                            target_conn,
+                            pages=DEFAULT_BACKUP_PAGES_PER_STEP,
+                            progress=_progress,
+                            sleep=DEFAULT_BACKUP_SLEEP_SECONDS,
+                        )
+                        try:
+                            target_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                            target_conn.commit()
+                        except sqlite3.Error:
+                            pass
+            if effective_cancel is not None and effective_cancel():
+                raise BackupCancelledError("backup cancelled during shutdown")
+            _cleanup_sqlite_sidecars(tmp_target)
+            os.replace(str(tmp_target), str(target))
             return target
-        with self._lock:
-            self._conn.commit()
-            with closing(sqlite3.connect(str(target), timeout=30.0)) as target_conn:
-                self._conn.backup(
-                    target_conn,
-                    pages=DEFAULT_BACKUP_PAGES_PER_STEP,
-                    sleep=DEFAULT_BACKUP_SLEEP_SECONDS,
-                )
-        return target
+        except BaseException:
+            _cleanup_sqlite_sidecars(tmp_target)
+            try:
+                if tmp_target.exists():
+                    tmp_target.unlink()
+            except OSError:
+                pass
+            raise
 
     async def backup_async(self, suffix: str = "") -> Path:
         """Copy the whole database lock-free off the event loop under the close barrier."""
@@ -23259,6 +23460,7 @@ class MemoryStore(SummaryBatchStore):
                 )
             vacuum_mode = "none"
             fts_rebuilt: list[str] = []
+            fts_rebuild_errors: dict[str, str] = {}
             blocked_after_transcode: dict[str, Any] | None = None
 
             with self._lock:
@@ -23277,126 +23479,156 @@ class MemoryStore(SummaryBatchStore):
                     vacuum_mode = f"full_vacuum_blocked_{preflight_code}"
                     blocked_after_transcode = disk_preflight
                 else:
-                    # Step 1: Drain & close ALL read-only connections before VACUUM so
-                    # Windows never hits ERROR_USER_MAPPED_FILE / WinError 1224 and
-                    # WAL truncation succeeds cleanly.
-                    self._close_all_read_connections_sync()
+                    # Step 1: Hold maintenance RO barrier & drain ALL read-only connections
+                    # throughout VACUUM + FTS rebuild + WAL truncation so concurrent readers
+                    # cannot reopen RO handles (prevents WinError 1224 / database locked).
+                    with self._maintenance_ro_barrier_sync():
+                        with self._lock:
+                            try:
+                                try:
+                                    self._conn.execute("PRAGMA mmap_size=0")
+                                except sqlite3.OperationalError:
+                                    pass
+                                try:
+                                    if self._conn.in_transaction:
+                                        self._conn.commit()
+                                except sqlite3.Error:
+                                    pass
+                                try:
+                                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                except sqlite3.OperationalError:
+                                    pass
+
+                                bounds_before: dict[str, tuple[int, int | None, int | None]] = {}
+                                for spec in _FTS_REBUILD_REGISTRY:
+                                    if not getattr(self, spec.enabled_attr, False):
+                                        continue
+                                    if spec.requires_rowid_flag and not getattr(
+                                        self, spec.requires_rowid_flag, False
+                                    ):
+                                        continue
+                                    try:
+                                        bounds_before[spec.fts_table] = self._table_rowid_bounds_sync(
+                                            spec.source_table
+                                        )
+                                    except sqlite3.OperationalError:
+                                        pass
+
+                                try:
+                                    if auto_vacuum != 2:
+                                        self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                                    self._conn.execute("VACUUM")
+                                    vacuum_mode = "full_vacuum_incremental_enabled"
+                                except sqlite3.OperationalError as exc:
+                                    vacuum_mode = f"full_vacuum_skipped:{clean_text(exc, 80)}"
+                                else:
+                                    # Rebuild every registered FTS5 table whose source implicit rowids
+                                    # compacted during VACUUM or whose rowid mapping is misaligned.
+                                    # NEVER swallow OperationalError: mark ok=False and persist
+                                    # fts_needs_rebuild=1 so next startup/retry heals rowids.
+                                    for spec in _FTS_REBUILD_REGISTRY:
+                                        if spec.fts_table not in bounds_before:
+                                            continue
+                                        try:
+                                            shifted = (
+                                                self._table_rowid_bounds_sync(spec.source_table)
+                                                != bounds_before[spec.fts_table]
+                                            )
+                                            misaligned = (
+                                                bool(getattr(self, spec.misalignment_method)())
+                                                if spec.misalignment_method
+                                                else False
+                                            )
+                                            if shifted or misaligned:
+                                                with self._transaction_sync():
+                                                    getattr(self, spec.rebuild_method)()
+                                                fts_rebuilt.append(spec.fts_table)
+                                        except sqlite3.Error as exc:
+                                            err_msg = clean_text(exc, 200) or type(exc).__name__
+                                            fts_rebuild_errors[spec.fts_table] = err_msg
+                                            logger.error(
+                                                "[MemoryCompanion] VACUUM 后重建 FTS5 表 %s 失败: %s",
+                                                spec.fts_table,
+                                                err_msg,
+                                            )
+                                    if fts_rebuild_errors:
+                                        try:
+                                            self._conn.execute(
+                                                """INSERT INTO schema_metadata(key, value, updated_at)
+                                                   VALUES('fts_needs_rebuild', '1', ?)
+                                                   ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at""",
+                                                (utc_now(),),
+                                            )
+                                            self._conn.commit()
+                                        except sqlite3.Error:
+                                            logger.error(
+                                                "[MemoryCompanion] 写入 fts_needs_rebuild=1 标记失败",
+                                                exc_info=True,
+                                            )
+                                    else:
+                                        try:
+                                            self._conn.execute(
+                                                "DELETE FROM schema_metadata WHERE key='fts_needs_rebuild'"
+                                            )
+                                            self._conn.commit()
+                                        except sqlite3.Error:
+                                            pass
+                                    try:
+                                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                    except sqlite3.OperationalError:
+                                        pass
+                                    _run_bounded_pragma_optimize(self._conn)
+                                    try:
+                                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                    except sqlite3.OperationalError:
+                                        pass
+                            finally:
+                                self._apply_memory_pragmas(self._conn, role="main")
+            elif auto_vacuum == 2 and vacuum_pages > 0:
+                # Hold maintenance RO barrier while incremental_vacuum + WAL truncation run
+                # so no sibling RO handle can reopen and trigger Windows WinError 1224.
+                with self._maintenance_ro_barrier_sync():
+                    step = max(1, min(2048, int(vacuum_pages)))
+                    budget = max(int(vacuum_pages), 16384)
+                    reclaimed_pages = 0
+                    vacuum_error = ""
                     with self._lock:
                         try:
-                            try:
-                                self._conn.execute("PRAGMA mmap_size=0")
-                            except sqlite3.OperationalError:
-                                pass
-                            try:
-                                if self._conn.in_transaction:
-                                    self._conn.commit()
-                            except sqlite3.Error:
-                                pass
+                            self._conn.execute("PRAGMA mmap_size=0")
+                        except sqlite3.OperationalError:
+                            pass
+                    try:
+                        while reclaimed_pages < budget and not self._is_closing():
+                            with self._lock:
+                                try:
+                                    before_free = int(
+                                        self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
+                                    )
+                                    if before_free <= 0:
+                                        break
+                                    take = min(step, budget - reclaimed_pages, before_free)
+                                    self._conn.execute(f"PRAGMA incremental_vacuum({take})")
+                                    after_free = int(
+                                        self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
+                                    )
+                                except sqlite3.OperationalError as exc:
+                                    vacuum_error = clean_text(exc, 80)
+                                    break
+                            freed_now = max(0, before_free - after_free)
+                            if freed_now <= 0:
+                                break
+                            reclaimed_pages += freed_now
+                            if reclaimed_pages < budget and after_free > 0 and not self._is_closing():
+                                # Yield self._lock briefly so foreground writers stay low-latency.
+                                time.sleep(0.005)
+                    finally:
+                        with self._lock:
+                            _run_bounded_pragma_optimize(self._conn)
                             try:
                                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                             except sqlite3.OperationalError:
                                 pass
-
-                            bounds_before: dict[str, tuple[int, int | None, int | None]] = {}
-                            for spec in _FTS_REBUILD_REGISTRY:
-                                if not getattr(self, spec.enabled_attr, False):
-                                    continue
-                                if spec.requires_rowid_flag and not getattr(
-                                    self, spec.requires_rowid_flag, False
-                                ):
-                                    continue
-                                try:
-                                    bounds_before[spec.fts_table] = self._table_rowid_bounds_sync(
-                                        spec.source_table
-                                    )
-                                except sqlite3.OperationalError:
-                                    pass
-
-                            try:
-                                if auto_vacuum != 2:
-                                    self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                                self._conn.execute("VACUUM")
-                                vacuum_mode = "full_vacuum_incremental_enabled"
-                            except sqlite3.OperationalError as exc:
-                                vacuum_mode = f"full_vacuum_skipped:{clean_text(exc, 80)}"
-                            else:
-                                # Rebuild every registered FTS5 table whose source implicit rowids
-                                # compacted during VACUUM or whose rowid mapping is misaligned.
-                                for spec in _FTS_REBUILD_REGISTRY:
-                                    if spec.fts_table not in bounds_before:
-                                        continue
-                                    try:
-                                        shifted = (
-                                            self._table_rowid_bounds_sync(spec.source_table)
-                                            != bounds_before[spec.fts_table]
-                                        )
-                                        misaligned = (
-                                            bool(getattr(self, spec.misalignment_method)())
-                                            if spec.misalignment_method
-                                            else False
-                                        )
-                                        if shifted or misaligned:
-                                            with self._transaction_sync():
-                                                getattr(self, spec.rebuild_method)()
-                                            fts_rebuilt.append(spec.fts_table)
-                                    except sqlite3.OperationalError:
-                                        pass
-                                try:
-                                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                                except sqlite3.OperationalError:
-                                    pass
-                                _run_bounded_pragma_optimize(self._conn)
-                                try:
-                                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                                except sqlite3.OperationalError:
-                                    pass
-                        finally:
                             self._apply_memory_pragmas(self._conn, role="main")
-            elif auto_vacuum == 2 and vacuum_pages > 0:
-                # Close read connections once before incremental page reclamation so
-                # Windows file truncation never clashes with open mapped handles.
-                self._close_all_read_connections_sync()
-                step = max(1, min(2048, int(vacuum_pages)))
-                budget = max(int(vacuum_pages), 16384)
-                reclaimed_pages = 0
-                vacuum_error = ""
-                with self._lock:
-                    try:
-                        self._conn.execute("PRAGMA mmap_size=0")
-                    except sqlite3.OperationalError:
-                        pass
-                try:
-                    while reclaimed_pages < budget and not self._is_closing():
-                        with self._lock:
-                            try:
-                                before_free = int(
-                                    self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
-                                )
-                                if before_free <= 0:
-                                    break
-                                take = min(step, budget - reclaimed_pages, before_free)
-                                self._conn.execute(f"PRAGMA incremental_vacuum({take})")
-                                after_free = int(
-                                    self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
-                                )
-                            except sqlite3.OperationalError as exc:
-                                vacuum_error = clean_text(exc, 80)
-                                break
-                        freed_now = max(0, before_free - after_free)
-                        if freed_now <= 0:
-                            break
-                        reclaimed_pages += freed_now
-                        if reclaimed_pages < budget and after_free > 0 and not self._is_closing():
-                            # Yield self._lock briefly so foreground writers stay low-latency.
-                            time.sleep(0.005)
-                finally:
-                    with self._lock:
-                        _run_bounded_pragma_optimize(self._conn)
-                        try:
-                            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                        except sqlite3.OperationalError:
-                            pass
-                        self._apply_memory_pragmas(self._conn, role="main")
                 if vacuum_error:
                     vacuum_mode = f"incremental_vacuum_skipped:{vacuum_error}"
                 elif large_db_downgraded:
@@ -23430,6 +23662,22 @@ class MemoryStore(SummaryBatchStore):
                     "vacuum_mode": vacuum_mode,
                     "large_db_downgraded": large_db_downgraded,
                     "fts_rebuilt": fts_rebuilt,
+                    "before_bytes": before_total,
+                    "after_bytes": after_total,
+                    "bytes_reclaimed": max(0, before_total - after_total),
+                }
+            if fts_rebuild_errors:
+                return {
+                    "ok": False,
+                    "error_code": "fts_rebuild_failed",
+                    "error": f"FTS5 rebuild failed after VACUUM: {', '.join(sorted(fts_rebuild_errors))}",
+                    "disk_preflight": disk_preflight,
+                    "transcode": transcode,
+                    "vacuum_mode": vacuum_mode,
+                    "large_db_downgraded": large_db_downgraded,
+                    "fts_rebuilt": fts_rebuilt,
+                    "fts_rebuild_errors": fts_rebuild_errors,
+                    "fts_needs_rebuild": True,
                     "before_bytes": before_total,
                     "after_bytes": after_total,
                     "bytes_reclaimed": max(0, before_total - after_total),
