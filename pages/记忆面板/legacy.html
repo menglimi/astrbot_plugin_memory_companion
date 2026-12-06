@@ -257,21 +257,29 @@
   <script>
     (() => {
       const KEY = "memory_companion_intro_shown";
-      let node = null;
+      const node = document.getElementById("intro");
+      const drop = () => { if (node && node.parentNode) node.parentNode.removeChild(node); };
       try {
-        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-        if (sessionStorage.getItem(KEY) === "1") return;
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          drop();
+          return;
+        }
+        if (sessionStorage.getItem(KEY) === "1") {
+          drop();
+          return;
+        }
         sessionStorage.setItem(KEY, "1");
-      } catch (_) { return; }
+      } catch (_) {
+        drop();
+        return;
+      }
       // 面板本体在幕布抬起时柔和现身（见 app.css 的 .intro-played .shell）。
       // 这个 class 必须在动画开始前就加上，而且只在真的开播时加——
       // 跳过开场的两种情况下面板必须立刻可用。
       document.body.classList.add("intro-played");
-      node = document.getElementById("intro");
       if (!node) return;
       // 动画自己会收尾，这里只是把节点摘干净；两条兜底防的是标签页被冻结时
       // animationend 不触发，节点就一直留在 DOM 里。
-      const drop = () => { if (node && node.parentNode) node.parentNode.removeChild(node); };
       node.addEventListener("animationend", drop, { once: true });
       window.setTimeout(drop, 4000);
     })();

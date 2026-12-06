@@ -156,17 +156,21 @@ class IntroAnimationTests(unittest.TestCase):
             out["normalTimeoutFallback"]["removed"],
             "animationend 没来时（后台标签页被冻结），超时兜底必须把节点摘掉",
         )
-        self.assertFalse(
+        self.assertTrue(
             out["reduceMotion"]["removed"],
-            "减少动效时脚本应直接返回，遮罩交给 CSS 的 display:none 处理",
+            "减少动效时应立即移除 #intro 节点，避免残留幕布或触发动画",
         )
         self.assertEqual(
             0, out["reduceMotion"]["timerCount"],
             "减少动效时不该再挂定时器",
         )
-        self.assertFalse(
+        self.assertTrue(
             out["alreadyShownThisSession"]["removed"],
-            "本会话已经播过就不该再摘一次（说明它提前返回了）",
+            "同会话 F5 刷新早返回时必须立即移除 #intro，避免重播 2 秒全屏遮罩",
+        )
+        self.assertEqual(
+            0, out["alreadyShownThisSession"]["timerCount"],
+            "同会话 F5 刷新早返回时不该再挂定时器",
         )
 
         # body.intro-played 驱动面板本体的现身动画。少了它面板就是被硬切出来的；

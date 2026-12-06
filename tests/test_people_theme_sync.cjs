@@ -142,13 +142,57 @@ test("theme-tokens.css stays 100% in sync with app.css across default dark/light
       assert.ok(contrastRatio(tokBlock["--text"], card) >= 4.5, `${id} text/card WCAG AA 失败`);
       assert.ok(contrastRatio(tokBlock["--text-2"], tokBlock["--bg"]) >= 4.5, `${id} dim/bg WCAG AA 失败`);
       assert.ok(contrastRatio(tokBlock["--text-2"], card) >= 4.5, `${id} dim/card WCAG AA 失败`);
+      for (const surfaceKey of ["--bg", "--surface", "--surface-2", "--surface-3"]) {
+        const ratio = contrastRatio(tokBlock["--text-3"], tokBlock[surfaceKey]);
+        assert.ok(
+          ratio >= 4.5,
+          `${id} --text-3(${tokBlock["--text-3"]}) on ${surfaceKey}(${tokBlock[surfaceKey]}) WCAG AA 失败: ${ratio.toFixed(2)}:1`
+        );
+      }
       assert.ok(contrastRatio(ink, tokBlock["--accent"]) >= 4.5, `${id} accent-ink/accent WCAG AA 失败`);
       assert.ok(contrastRatio(accentText, card) >= 4.5, `${id} accent-text/card WCAG AA 失败`);
       assert.ok(contrastRatio(tokBlock["--accent"], card) >= 3.0, `${id} accent/card UI WCAG AA 失败`);
     }
   }
 
-  // 2) Base default dark & light parity with app.css
+  // 2) Base default dark & light parity with app.css + strict WCAG AA contrast (>= 4.5:1)
+  function parsePropsFromBlock(cssText, selectorPattern) {
+    const match = selectorPattern.exec(cssText);
+    assert.ok(match, `missing block ${selectorPattern}`);
+    const props = {};
+    const propRe = /(--[a-z0-9-]+)\s*:\s*([^;]+);/g;
+    let pm;
+    while ((pm = propRe.exec(match[1])) !== null) {
+      props[pm[1]] = pm[2].trim();
+    }
+    return props;
+  }
+
+  const tokDark = parsePropsFromBlock(tokCss, /:root,\s*:root\[data-theme="dark"\]\s*\{([^}]*)\}/);
+  const appDark = parsePropsFromBlock(appCss, /:root,\s*\[data-theme="dark"\]\s*\{([^}]*)\}/);
+  const tokLight = parsePropsFromBlock(tokCss, /:root\[data-theme="light"\]\s*\{([^}]*)\}/);
+  const appLight = parsePropsFromBlock(appCss, /\[data-theme="light"\]\s*\{([^}]*)\}/);
+
+  for (const key of ["--bg", "--surface", "--surface-2", "--surface-3", "--text", "--text-2", "--text-3", "--accent", "--accent-2", "--ok", "--warn", "--danger"]) {
+    assert.equal(tokDark[key], appDark[key], `default dark ${key} must match between theme-tokens.css and app.css`);
+    assert.equal(tokLight[key], appLight[key], `default light ${key} must match between theme-tokens.css and app.css`);
+  }
+
+  for (const surfaceKey of ["--bg", "--surface", "--surface-2", "--surface-3"]) {
+    for (const fgKey of ["--text", "--text-2", "--text-3", "--accent-2", "--ok", "--warn"]) {
+      const darkRatio = contrastRatio(tokDark[fgKey], tokDark[surfaceKey]);
+      assert.ok(
+        darkRatio >= 4.5,
+        `default dark ${fgKey}(${tokDark[fgKey]}) on ${surfaceKey}(${tokDark[surfaceKey]}) WCAG AA 失败: ${darkRatio.toFixed(2)}:1`
+      );
+      const lightRatio = contrastRatio(tokLight[fgKey], tokLight[surfaceKey]);
+      assert.ok(
+        lightRatio >= 4.5,
+        `default light ${fgKey}(${tokLight[fgKey]}) on ${surfaceKey}(${tokLight[surfaceKey]}) WCAG AA 失败: ${lightRatio.toFixed(2)}:1`
+      );
+    }
+  }
+
   for (const expected of [
     "--bg: #0b0d12;",
     "--surface: #101319;",
