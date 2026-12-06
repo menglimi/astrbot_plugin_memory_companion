@@ -1999,6 +1999,209 @@ class RedTeamPrivacyHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("关联活跃话题", res)
         self.assertNotIn("批量检测过期节点", res)
 
+    async def test_bridge_active_gate_and_bot_self_defense_in_depth_zero_leak(self) -> None:
+        from astrbot_plugin_memory_companion.core.bridge import MemoryCompanionBridge
+
+        service = self.make_service(
+            {
+                "visibility": {
+                    "enable_acl_rules": True,
+                    "allow_self_timeline_everywhere": True,
+                    "allow_group_public_in_private": False,
+                }
+            }
+        )
+        await service.initialize_database()
+        bridge = MemoryCompanionBridge(service)
+
+        # 1) record_shared_experience & record_persona_life respect attribution and never hardcode bot_self
+        shared_id = await bridge.record_shared_experience(
+            content="SECRET_BRIDGE_SHARED_901 京都夜晚散步",
+            experience_type="journey",
+            owner_bot_id="bot-a",
+            user_id="u-owner",
+            persona_id="p-aria",
+            role_id="companion",
+            platform="onebot_qq",
+            session_id="onebot_qq:FriendMessage:u-owner",
+            scope="private",
+            source_plugin="astrbot_plugin_map_companion",
+        )
+        life_id = await bridge.record_persona_life(
+            content="SECRET_BRIDGE_LIFE_902 私聊备忘",
+            scope="private",
+            user_id="u-owner",
+            owner_bot_id="bot-a",
+            persona_id="p-aria",
+            role_id="companion",
+            platform="onebot_qq",
+            session_id="onebot_qq:FriendMessage:u-owner",
+            source_plugin="astrbot_plugin_map_companion",
+        )
+        shared_rec = await service.store.get_memory(shared_id)
+        life_rec = await service.store.get_memory(life_id)
+        assert shared_rec is not None and life_rec is not None
+        self.assertEqual("private_pair", shared_rec.visibility)
+        self.assertEqual("bot-a", shared_rec.owner_bot_id)
+        self.assertEqual("p-aria", shared_rec.metadata.get("persona_id"))
+        self.assertEqual("private_pair", life_rec.visibility)
+        self.assertEqual("bot-a", life_rec.owner_bot_id)
+        self.assertEqual("p-aria", life_rec.metadata.get("persona_id"))
+
+        # Owner private search sees both
+        owner_ctx = SessionContext(
+            session_id="onebot_qq:FriendMessage:u-owner",
+            scope="private",
+            platform="onebot_qq",
+            user_id="u-owner",
+            bot_id="bot-a",
+            persona_id="p-aria",
+        )
+        owner_hits = await service.search("SECRET_BRIDGE_SHARED_901 SECRET_BRIDGE_LIFE_902", owner_ctx, top_k=10)
+        self.assertEqual({shared_id, life_id}, {item.memory.id for item in owner_hits})
+
+        # Stranger group / other user / other bot / other persona -> 0 hits
+        for leak_ctx in (
+            SessionContext(
+                session_id="onebot_qq:GroupMessage:g-stranger",
+                scope="group",
+                platform="onebot_qq",
+                user_id="u-stranger",
+                group_id="g-stranger",
+                bot_id="bot-a",
+                persona_id="p-aria",
+            ),
+            SessionContext(
+                session_id="onebot_qq:FriendMessage:u-stranger",
+                scope="private",
+                platform="onebot_qq",
+                user_id="u-stranger",
+                bot_id="bot-a",
+                persona_id="p-aria",
+            ),
+            SessionContext(
+                session_id="onebot_qq:FriendMessage:u-owner",
+                scope="private",
+                platform="onebot_qq",
+                user_id="u-owner",
+                bot_id="bot-b",
+                persona_id="p-aria",
+            ),
+            SessionContext(
+                session_id="onebot_qq:FriendMessage:u-owner",
+                scope="private",
+                platform="onebot_qq",
+                user_id="u-owner",
+                bot_id="bot-a",
+                persona_id="p-other",
+            ),
+        ):
+            self.assertEqual(
+                [],
+                await service.search("SECRET_BRIDGE_SHARED_901 SECRET_BRIDGE_LIFE_902", leak_ctx, top_k=10),
+            )
+
+        # 2) VisibilityPolicy defense-in-depth blocks legacy bot_self with private scope/sensitivity/user object
+        policy = VisibilityPolicy(allow_self_timeline_everywhere=True)
+        group_ctx = SessionContext(
+            session_id="onebot_qq:GroupMessage:g-999",
+            scope="group",
+            platform="onebot_qq",
+            user_id="u-stranger",
+            group_id="g-999",
+            bot_id="bot-a",
+            persona_id="p-aria",
+        )
+        other_priv_ctx = SessionContext(
+            session_id="onebot_qq:FriendMessage:u-stranger",
+            scope="private",
+            platform="onebot_qq",
+            user_id="u-stranger",
+            bot_id="bot-a",
+            persona_id="p-aria",
+        )
+        legacy_priv_scope = MemoryRecord(
+            id="leg_bs_priv",
+            scope="private",
+            session_id="onebot_qq:FriendMessage:u-owner",
+            platform="onebot_qq",
+            subject=EntityRef.bot_self("bot-a"),
+            object=EntityRef.bot_self("bot-a"),
+            visibility="bot_self",
+            owner_bot_id="bot-a",
+            metadata={"owner_bot_id": "bot-a", "persona_id": "p-aria"},
+        )
+        legacy_user_obj = MemoryRecord(
+            id="leg_bs_user",
+            scope="unknown",
+            platform="onebot_qq",
+            subject=EntityRef.bot_self("bot-a"),
+            object=EntityRef(kind="user", id="u-owner"),
+            visibility="bot_self",
+            sensitivity="public",
+            owner_bot_id="bot-a",
+            metadata={"owner_bot_id": "bot-a", "persona_id": "p-aria"},
+        )
+        legacy_priv_sens = MemoryRecord(
+            id="leg_bs_sens",
+            scope="unknown",
+            session_id="",
+            platform="onebot_qq",
+            subject=EntityRef.bot_self("bot-a"),
+            object=EntityRef.bot_self("bot-a"),
+            visibility="bot_self",
+            sensitivity="private",
+            owner_bot_id="bot-a",
+            metadata={"owner_bot_id": "bot-a", "persona_id": "p-aria"},
+        )
+        legacy_meta_bound = MemoryRecord(
+            id="leg_bs_meta_bound",
+            scope="unknown",
+            session_id="onebot_qq:FriendMessage:u-owner",
+            platform="onebot_qq",
+            subject=EntityRef.bot_self("bot-a"),
+            object=EntityRef.bot_self("bot-a"),
+            visibility="bot_self",
+            sensitivity="internal",
+            owner_bot_id="bot-a",
+            metadata={"owner_bot_id": "bot-a", "persona_id": "p-aria", "user_id": "u-owner"},
+        )
+        self.assertFalse(policy.is_visible(legacy_priv_scope, group_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_priv_scope, other_priv_ctx)[0])
+        self.assertTrue(policy.is_visible(legacy_priv_scope, owner_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_user_obj, group_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_user_obj, other_priv_ctx)[0])
+        self.assertTrue(policy.is_visible(legacy_user_obj, owner_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_priv_sens, group_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_priv_sens, other_priv_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_meta_bound, group_ctx)[0])
+        self.assertFalse(policy.is_visible(legacy_meta_bound, other_priv_ctx)[0])
+        self.assertTrue(policy.is_visible(legacy_meta_bound, owner_ctx)[0])
+
+        # 3) deactivate() blocks all bridge writes and reads with zero DB penetration
+        bridge.deactivate()
+        self.assertEqual("", await bridge.record_event(content="AFTER_SHUTDOWN_EVENT"))
+        self.assertEqual("", await bridge.record_persona_life(content="AFTER_SHUTDOWN_LIFE", user_id="u-owner"))
+        self.assertEqual(
+            "",
+            await bridge.record_shared_experience(
+                content="AFTER_SHUTDOWN_SHARED", experience_type="journey", user_id="u-owner", bot_id="bot-a"
+            ),
+        )
+        self.assertEqual([], await bridge.search("SECRET_BRIDGE_SHARED_901", session_context=owner_ctx))
+        for res in (
+            await bridge.run_unified_profile_portrait_batch("p1"),
+            await bridge.read_unified_profile_portrait({"person_id": "p1"}),
+            await bridge.unified_profile_portrait_status("p1"),
+            await bridge.read_bot_personal_profile("q"),
+            await bridge.read_bot_profile("daily_schedule", "q"),
+        ):
+            self.assertFalse(res.get("ok"))
+            self.assertEqual("bridge_inactive", res.get("error_code"))
+        with service.store._lock:
+            row_count = service.store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        self.assertEqual(2, row_count)
+
 
 if __name__ == "__main__":
     unittest.main()
