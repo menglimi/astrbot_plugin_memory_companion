@@ -888,6 +888,99 @@ class SummaryBatchStore:
                 return True
         return await asyncio.to_thread(reserve)
 
+    async def acquire_summary_batch_lease(
+        self,
+        batch_id: str,
+        *,
+        lease_token: str,
+        lease_seconds: int = 60,
+        expected_session_revision: int | None = None,
+    ) -> bool:
+        """Atomically claim a short-lived ownership lease for pre-screen settlement.
+
+        Does NOT increment ``automatic_calls`` or consume hourly summarizer
+        budget, while enforcing exclusive lease ownership and session-revision
+        consistency so stale pre-screeners can never clobber another worker.
+        """
+        owner_token = clean_text(lease_token, 160)
+        if not owner_token:
+            return False
+
+        def claim() -> bool:
+            now = datetime.now(timezone.utc)
+            now_text = now.isoformat(timespec="seconds")
+            lease_deadline = (
+                now + timedelta(seconds=max(5, int(lease_seconds or 60)))
+            ).isoformat(timespec="seconds")
+            with self._lock, self._transaction_sync():
+                row = self._conn.execute(
+                    "SELECT * FROM summary_batches WHERE id=?", (batch_id,)
+                ).fetchone()
+                if not row or row["state"] not in {"pending", "retry_pending"}:
+                    return False
+                row_owner = clean_text(row["lease_token"], 160)
+                row_lease_expires = clean_text(row["lease_expires_at"], 40)
+                active_owner = bool(row_owner and row_lease_expires and row_lease_expires > now_text)
+                same_owner = bool(active_owner and owner_token == row_owner)
+                if active_owner and not same_owner:
+                    return False
+                current_session_rev = self._session_revision_for_summary_in_tx(row["session_id"])
+                if (
+                    expected_session_revision is not None
+                    and current_session_rev != int(expected_session_revision)
+                ):
+                    self._reconcile_aborted_summary_batch_in_tx(
+                        batch_id,
+                        current_revision=current_session_rev,
+                        refund_call=False,
+                    )
+                    return False
+                if not same_owner:
+                    due = self._conn.execute(
+                        f"SELECT 1 FROM summary_batches b WHERE b.id=? AND {self._due_clause('b')}",
+                        [batch_id, *self._due_params()],
+                    ).fetchone()
+                    if not due:
+                        return False
+                recorded_session_rev = (
+                    int(row["leased_session_revision"] or 0)
+                    if same_owner
+                    else (
+                        int(expected_session_revision)
+                        if expected_session_revision is not None
+                        else current_session_rev
+                    )
+                )
+                self._conn.execute(
+                    "UPDATE summary_batches SET lease_token=?,lease_expires_at=?,leased_session_revision=?,updated_at=? WHERE id=?",
+                    (owner_token, lease_deadline, recorded_session_rev, utc_now(), batch_id),
+                )
+                return True
+
+        return await asyncio.to_thread(claim)
+
+    async def release_summary_batch_lease(
+        self,
+        batch_id: str,
+        *,
+        lease_token: str,
+    ) -> bool:
+        """Release a pre-screen lease only when still owned by ``lease_token``."""
+        owner_token = clean_text(lease_token, 160)
+        if not owner_token:
+            return False
+
+        def release() -> bool:
+            with self._lock, self._transaction_sync():
+                cursor = self._conn.execute(
+                    "UPDATE summary_batches SET lease_token='',lease_expires_at=NULL,updated_at=? "
+                    "WHERE id=? AND lease_token=?",
+                    (utc_now(), batch_id, owner_token),
+                )
+                return bool(cursor.rowcount)
+
+        return await asyncio.to_thread(release)
+
     async def defer_summary_batch(
         self,
         batch_id,
