@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 from typing import Any, Iterator
@@ -112,11 +114,66 @@ _GROUP_SCOPE_ALIASES = frozenset({"group", "group_public", "channel"})
 @contextlib.contextmanager
 def open_external_sqlite(path: Path) -> Iterator[sqlite3.Connection]:
     """Open an external SQLite database read-only and guarantee handle closure."""
-    conn = sqlite3.connect(str(path))
+    resolved = Path(path).resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     with contextlib.closing(conn):
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA mmap_size = 0")
+        except sqlite3.OperationalError:
+            pass
         conn.execute("PRAGMA query_only = 1")
         yield conn
+
+
+def invalidate_store_caches(store: Any, *, reason: str) -> None:
+    """Invalidate vector/bucket/light/registered/Layer-2 caches after bulk mutations."""
+    invalidate_vec = getattr(store, "invalidate_vector_caches_sync", None)
+    if callable(invalidate_vec):
+        invalidate_vec()
+    else:
+        vec_lock = getattr(store, "_vector_search_lock", None)
+        if vec_lock is not None:
+            with vec_lock:
+                vec_cache = getattr(store, "_vector_search_cache", None)
+                if isinstance(vec_cache, dict):
+                    vec_cache.clear()
+                corpus_cache = getattr(store, "_vector_corpus_cache", None)
+                if isinstance(corpus_cache, dict):
+                    corpus_cache.clear()
+                if hasattr(store, "_vector_cache_sync_sig"):
+                    store._vector_cache_sync_sig = None
+                store._vector_cache_epoch = int(getattr(store, "_vector_cache_epoch", 0) or 0) + 1
+        else:
+            if hasattr(store, "_vector_cache_sync_sig"):
+                store._vector_cache_sync_sig = None
+            store._vector_cache_epoch = int(getattr(store, "_vector_cache_epoch", 0) or 0) + 1
+    buckets_lock = getattr(store, "_buckets_cache_lock", None)
+    if buckets_lock is not None:
+        with buckets_lock:
+            buckets_cache = getattr(store, "_buckets_cache", None)
+            if isinstance(buckets_cache, dict):
+                buckets_cache.clear()
+    light_lock = getattr(store, "_record_light_cache_lock", None)
+    light_cache = store.__dict__.get("_record_light_cache") if hasattr(store, "__dict__") else None
+    if light_cache is not None and light_lock is not None:
+        with light_lock:
+            light_cache.clear()
+    emb_cache = getattr(store, "_embedding_candidate_cache", None)
+    if isinstance(emb_cache, dict):
+        emb_cache.clear()
+    if hasattr(store, "_embedding_candidate_cache_revision"):
+        store._embedding_candidate_cache_revision = ""
+    invalidate = getattr(store, "invalidate_registered_caches", None)
+    if callable(invalidate):
+        invalidate(reason=reason)
+    notify_core = getattr(store, "_notify_core_memory_mutation_sync", None)
+    if callable(notify_core):
+        try:
+            notify_core(reason=reason)
+        except TypeError:
+            notify_core()
 
 
 def canonicalize_import_platform(raw_platform: Any) -> tuple[str, str]:
@@ -650,7 +707,7 @@ class LivingMemoryMigrator:
         binding_target: BindingTarget | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         resolved_binding = BindingTarget.from_mapping(binding_target)
-        preview = self.preview(configured_path)
+        preview = await asyncio.to_thread(self.preview, configured_path)
         if not preview["candidates"]:
             return {"imported": 0, "skipped": 0, "reason": "未找到可用 LivingMemory 数据库"}
 
@@ -688,7 +745,9 @@ class LivingMemoryMigrator:
                 continue
             before_table = imported
             remaining = max(0, limit - imported) if limit > 0 else int(table.get("count") or 0)
-            rows = self._read_rows(path, table["name"], table["columns"], limit=remaining)
+            rows = await asyncio.to_thread(
+                self._read_rows, path, table["name"], table["columns"], remaining
+            )
             for row in rows:
                 record, bind_state = self._row_to_record_with_state(
                     row,
@@ -742,32 +801,10 @@ class LivingMemoryMigrator:
         }
 
     def _invalidate_store_caches(self, reason: str) -> None:
-        vec_lock = getattr(self.store, "_vector_search_lock", None)
-        if vec_lock is not None:
-            with vec_lock:
-                vec_cache = getattr(self.store, "_vector_search_cache", None)
-                if isinstance(vec_cache, dict):
-                    vec_cache.clear()
-                corpus_cache = getattr(self.store, "_vector_corpus_cache", None)
-                if isinstance(corpus_cache, dict):
-                    corpus_cache.clear()
-        buckets_lock = getattr(self.store, "_buckets_cache_lock", None)
-        if buckets_lock is not None:
-            with buckets_lock:
-                buckets_cache = getattr(self.store, "_buckets_cache", None)
-                if isinstance(buckets_cache, dict):
-                    buckets_cache.clear()
-        light_lock = getattr(self.store, "_record_light_cache_lock", None)
-        light_cache = self.store.__dict__.get("_record_light_cache")
-        if light_cache is not None and light_lock is not None:
-            with light_lock:
-                light_cache.clear()
-        invalidate = getattr(self.store, "invalidate_registered_caches", None)
-        if callable(invalidate):
-            invalidate(reason=reason)
+        invalidate_store_caches(self.store, reason=reason)
 
     async def repair_imported_content(self, configured_path: str = "") -> dict[str, Any]:
-        preview = self.preview(configured_path)
+        preview = await asyncio.to_thread(self.preview, configured_path)
         if not preview["candidates"]:
             return {"updated": 0, "skipped": 0, "reason": "未找到可用 LivingMemory 数据库"}
         source = preview["candidates"][0]
@@ -783,19 +820,27 @@ class LivingMemoryMigrator:
         if not candidates:
             return {"updated": 0, "skipped": 0, "source_path": str(path)}
 
-        updated = 0
-        skipped = 0
-        try:
+        def _collect_repair_payloads() -> tuple[list[tuple[str, dict[str, Any]]], int]:
+            collected: list[tuple[str, dict[str, Any]]] = []
+            local_skipped = 0
             with open_external_sqlite(path) as conn:
                 for item in candidates:
                     payload = self._repair_payload(conn, item)
                     if not payload:
-                        skipped += 1
+                        local_skipped += 1
                         continue
-                    if await self.store.update_livingmemory_import_payload(item["id"], payload):
-                        updated += 1
-                    else:
-                        skipped += 1
+                    collected.append((item["id"], payload))
+            return collected, local_skipped
+
+        updated = 0
+        skipped = 0
+        try:
+            payloads, skipped = await asyncio.to_thread(_collect_repair_payloads)
+            for item_id, payload in payloads:
+                if await self.store.update_livingmemory_import_payload(item_id, payload):
+                    updated += 1
+                else:
+                    skipped += 1
         except Exception as exc:
             return {"updated": updated, "skipped": skipped, "source_path": str(path), "error": str(exc)}
         if updated > 0:
@@ -1354,19 +1399,30 @@ class LivingMemoryMigrator:
         return default
 
     def _normalize_time(self, value: Any) -> str:
-        if value in (None, ""):
+        if value in (None, "") or isinstance(value, bool):
             return ""
         if isinstance(value, (int, float)):
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                return ""
+            if abs(numeric) > 1e14:
+                numeric /= 1_000_000.0
+            elif abs(numeric) > 1e10:
+                numeric /= 1000.0
             try:
-                return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
-            except Exception:
+                return datetime.fromtimestamp(numeric, tz=timezone.utc).isoformat()
+            except (OSError, OverflowError, ValueError):
                 return clean_text(value, 80)
         text = clean_text(value, 80)
         try:
             numeric = float(text)
-            if numeric > 1000000000:
+            if math.isfinite(numeric) and numeric > 1_000_000_000:
+                if numeric > 1e14:
+                    numeric /= 1_000_000.0
+                elif numeric > 1e10:
+                    numeric /= 1000.0
                 return datetime.fromtimestamp(numeric, tz=timezone.utc).isoformat()
-        except Exception:
+        except (OSError, OverflowError, ValueError):
             pass
         return text
 
@@ -1394,6 +1450,7 @@ __all__ = [
     "SYNTHETIC_PLATFORMS",
     "TIME_COLUMNS",
     "canonicalize_import_platform",
+    "invalidate_store_caches",
     "open_external_sqlite",
     "parse_livingmemory_session",
 ]

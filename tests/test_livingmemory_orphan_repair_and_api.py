@@ -403,7 +403,15 @@ class LivingMemoryBindingAndRepairTests(unittest.IsolatedAsyncioTestCase):
                     tbl = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_claim_batches'"
                     ).fetchone()
-                    self.assertIsNone(tbl)
+                    self.assertIsNotNone(tbl)
+                    batch_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM livingmemory_claim_batches"
+                    ).fetchone()[0]
+                    item_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM livingmemory_claim_batch_items"
+                    ).fetchone()[0]
+                    self.assertEqual(0, batch_cnt)
+                    self.assertEqual(0, item_cnt)
 
                 class _FakeEmbeddingProvider:
                     async def get_embedding(self, _text: str) -> list[float]:
@@ -712,6 +720,341 @@ class LivingMemoryBindingAndRepairTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([], migrator._read_rows(empty_db, "nonexistent_table", [], 10))
                 os.unlink(empty_db)
                 self.assertFalse(empty_db.exists())
+            finally:
+                store.close()
+
+    async def test_apply_claim_survives_active_savepoint_and_legacy_missing_tables(self) -> None:
+        """[P0-10] _apply_claim_sync must never call executescript inside _transaction_sync."""
+        import threading
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = MemoryStore(root / "memory.db")
+            store.initialize()
+            try:
+                await store.insert_memory(
+                    MemoryRecord(
+                        id="orphan_sp_1",
+                        memory_type="conversation_summary",
+                        scope="unknown",
+                        visibility="internal",
+                        lifecycle="stable_memory",
+                        content="SAVEPOINT 事务回归测试记忆。",
+                        evidence="SAVEPOINT 事务回归测试记忆。",
+                        source_plugin="livingmemory",
+                    )
+                )
+                # Drop claim tables to simulate a legacy DB that has not run new initialize().
+                with store._lock:
+                    store._conn.execute("DROP TABLE IF EXISTS livingmemory_claim_batch_items")
+                    store._conn.execute("DROP TABLE IF EXISTS livingmemory_claim_batches")
+                    store._conn.commit()
+
+                repairer = LivingMemoryOrphanRepairer(store)
+                target = BindingTarget(
+                    scope="private",
+                    user_id="u_sp",
+                    platform="telegram",
+                    session_id="telegram:FriendMessage:u_sp",
+                ).normalized()
+
+                # dry_run=True on a legacy DB without claim tables must still perform zero DDL.
+                prev = await repairer.claim(target, dry_run=True)
+                self.assertEqual(1, prev["candidate_count"])
+                with store._read_conn_sync() as conn:
+                    self.assertIsNone(
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='livingmemory_claim_batches'"
+                        ).fetchone()
+                    )
+
+                # Run _apply_claim_sync inside an active outer transaction (forcing SAVEPOINT).
+                with store._lock:
+                    store._conn.execute("BEGIN IMMEDIATE")
+                    self.assertTrue(store._conn.in_transaction)
+                    applied = repairer._apply_claim_sync(
+                        target,
+                        candidate_ids=["orphan_sp_1"],
+                        backup_path="",
+                        backup_file="",
+                        sample_limit=5,
+                        note="savepoint_test",
+                    )
+                    self.assertEqual(1, applied["claimed"])
+                    # Outer transaction must remain intact (not implicitly committed by executescript).
+                    self.assertTrue(store._conn.in_transaction)
+                    # Rolling back the outer transaction must roll back the claim!
+                    store._conn.rollback()
+
+                with store._read_conn_sync() as conn:
+                    row = conn.execute(
+                        "SELECT scope, visibility FROM memories WHERE id='orphan_sp_1'"
+                    ).fetchone()
+                self.assertEqual("unknown", row["scope"])
+                self.assertEqual("internal", row["visibility"])
+
+                # Also test normal claim when _ensure_memory_fts_sync leaves an open transaction.
+                orig_ensure_fts = store._ensure_memory_fts_sync
+
+                def _ensure_fts_leaving_tx() -> None:
+                    orig_ensure_fts()
+                    store._conn.execute(
+                        "INSERT OR REPLACE INTO schema_metadata(key, value, updated_at) VALUES('sp_probe', '1', '')"
+                    )
+                    self.assertTrue(store._conn.in_transaction)
+
+                with patch.object(store, "_ensure_memory_fts_sync", side_effect=_ensure_fts_leaving_tx):
+                    applied2 = await repairer.claim(target, dry_run=False, create_backup=False)
+                self.assertEqual(1, applied2["claimed"])
+                self.assertFalse(store._conn.in_transaction)
+                self.assertIsNotNone(threading.get_ident())
+            finally:
+                store.close()
+
+    async def test_chunked_in_query_supports_1200_orphans_without_variable_limit_error(self) -> None:
+        """[P0-10] >999 candidate IDs must be chunked in both preview and apply."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = MemoryStore(root / "memory.db")
+            store.initialize()
+            try:
+                total = 1200
+                all_ids = [f"lm_bulk_{idx:04d}" for idx in range(total)]
+                now = "2026-02-01T00:00:00+00:00"
+                with store._lock:
+                    with store._transaction_sync():
+                        store._conn.executemany(
+                            """
+                            INSERT INTO memories(
+                                id, memory_type, scope, session_id, visibility,
+                                lifecycle, validity_status, content, evidence,
+                                source_plugin, created_at, updated_at, occurred_at
+                            )
+                            VALUES(?, 'conversation_summary', 'unknown', 'livingmemory:global', 'internal',
+                                   'stable_memory', 'active', ?, ?, 'livingmemory', ?, ?, ?)
+                            """,
+                            [(mid, f"批量孤儿记忆 {mid}", f"批量孤儿记忆 {mid}", now, now, now) for mid in all_ids],
+                        )
+
+                repairer = LivingMemoryOrphanRepairer(store)
+                target = BindingTarget(
+                    scope="private",
+                    user_id="u_bulk",
+                    platform="telegram",
+                    session_id="telegram:FriendMessage:u_bulk",
+                )
+                preview = await repairer.claim(target, dry_run=True, memory_ids=all_ids, sample_limit=3)
+                self.assertEqual(total, preview["candidate_count"])
+                self.assertEqual(3, len(preview["samples"]))
+
+                applied = await repairer.claim(
+                    target,
+                    dry_run=False,
+                    create_backup=False,
+                    memory_ids=all_ids,
+                    sample_limit=3,
+                )
+                self.assertEqual(total, applied["claimed"])
+                self.assertTrue(applied["batch_id"].startswith("lmclaim_"))
+
+                undone = await repairer.undo(applied["batch_id"])
+                self.assertEqual(total, undone["reverted"])
+            finally:
+                store.close()
+
+    async def test_cache_invalidation_epoch_layer2_callback_and_run_store_sync(self) -> None:
+        """[P1-4 & P1-11] Repairer routes through _run_store_sync and bumps vector epoch + Layer 2."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = MemoryStore(root / "memory.db")
+            store.initialize()
+            try:
+                await store.insert_memory(
+                    MemoryRecord(
+                        id="orphan_cache_1",
+                        memory_type="conversation_summary",
+                        scope="unknown",
+                        visibility="internal",
+                        lifecycle="stable_memory",
+                        content="缓存纪元验证记忆。",
+                        evidence="缓存纪元验证记忆。",
+                        source_plugin="livingmemory",
+                    )
+                )
+                repairer = LivingMemoryOrphanRepairer(store)
+                target = BindingTarget(
+                    scope="private",
+                    user_id="u_cache",
+                    platform="telegram",
+                    session_id="telegram:FriendMessage:u_cache",
+                )
+
+                # 1) Standalone store without invalidate_vector_caches_sync bumps _vector_cache_epoch.
+                store._vector_search_cache[("k",)] = "stale"
+                store._vector_corpus_cache[("c",)] = "stale"
+                store._vector_cache_sync_sig = "sig_old"
+                epoch_before = int(getattr(store, "_vector_cache_epoch", 0) or 0)
+
+                # Verify _run_recoverable_database_operation is used when _run_sync is absent.
+                orig_recoverable = store._run_recoverable_database_operation
+                recoverable_calls: list[str] = []
+
+                async def _spy_recoverable(op, *args, **kwargs):
+                    recoverable_calls.append(getattr(op, "__name__", "op"))
+                    return await orig_recoverable(op, *args, **kwargs)
+
+                with patch.object(store, "_run_recoverable_database_operation", side_effect=_spy_recoverable):
+                    res_inspect = await repairer.inspect()
+                    self.assertEqual(1, res_inspect["orphan_total"])
+                    res_claim = await repairer.claim(target, dry_run=False, create_backup=False)
+                self.assertIn("_inspect_sync", recoverable_calls)
+                self.assertIn("_plan_claim_sync", recoverable_calls)
+                self.assertIn("_apply_claim_sync", recoverable_calls)
+                self.assertEqual({}, store._vector_search_cache)
+                self.assertEqual({}, store._vector_corpus_cache)
+                self.assertIsNone(store._vector_cache_sync_sig)
+                self.assertEqual(epoch_before + 1, store._vector_cache_epoch)
+
+                # 2) When store exposes _run_sync, invalidate_vector_caches_sync, and Layer 2 hook,
+                #    all three must be preferred and invoked.
+                run_sync_calls: list[str] = []
+                vec_inv_calls: list[int] = []
+                core_notify_reasons: list[str] = []
+
+                async def _fake_run_sync(op, *args, **kwargs):
+                    run_sync_calls.append(getattr(op, "__name__", "op"))
+                    return await asyncio.to_thread(op, *args, **kwargs)
+
+                def _fake_invalidate_vec() -> int:
+                    store._vector_cache_epoch = int(getattr(store, "_vector_cache_epoch", 0) or 0) + 1
+                    vec_inv_calls.append(store._vector_cache_epoch)
+                    return store._vector_cache_epoch
+
+                def _fake_notify_core(*, reason: str = "") -> None:
+                    core_notify_reasons.append(reason)
+
+                store._run_sync = _fake_run_sync
+                store.invalidate_vector_caches_sync = _fake_invalidate_vec
+                store._notify_core_memory_mutation_sync = _fake_notify_core
+
+                batches = await repairer.list_batches()
+                self.assertEqual(1, len(batches))
+                undone = await repairer.undo(res_claim["batch_id"])
+                self.assertEqual(1, undone["reverted"])
+                self.assertGreaterEqual(len(run_sync_calls), 2)
+                self.assertEqual([epoch_before + 2], vec_inv_calls)
+                self.assertEqual(["livingmemory_orphan_undo"], core_notify_reasons)
+            finally:
+                store.close()
+
+    async def test_millisecond_timestamps_like_escape_mode_ro_and_worker_thread_reads(self) -> None:
+        """[P1-4, P1-11, P2-4] Verify ms timestamps, LIKE escaping, mode=ro URI, and off-loop reads."""
+        import stat
+        import threading
+        from astrbot_plugin_memory_companion.core.migration_livingmemory import open_external_sqlite
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = MemoryStore(root / "memory.db")
+            store.initialize()
+            try:
+                migrator = LivingMemoryMigrator(store, root, root)
+
+                # 1) 13-digit millisecond timestamps (int and str) must not raise OSError on Windows.
+                self.assertEqual("2023-11-14T22:13:20+00:00", migrator._normalize_time(1700000000000))
+                self.assertEqual("2023-11-14T22:13:20.123000+00:00", migrator._normalize_time("1700000000123"))
+                self.assertEqual("2023-11-14T22:13:20+00:00", migrator._normalize_time(1700000000))
+                self.assertEqual("", migrator._normalize_time(float("nan")))
+                self.assertEqual("", migrator._normalize_time(float("inf")))
+                self.assertEqual("", migrator._normalize_time(True))
+
+                # 2) open_external_sqlite uses mode=ro URI: missing file raises without creating file.
+                missing_db = root / "does_not_exist.db"
+                with self.assertRaises(sqlite3.OperationalError):
+                    with open_external_sqlite(missing_db):
+                        pass
+                self.assertFalse(missing_db.exists())
+
+                # Read-only DB in a path with Chinese chars, '#', and spaces opens read-only cleanly.
+                tricky_dir = root / "中文#dir with space"
+                tricky_dir.mkdir(parents=True, exist_ok=True)
+                ro_db = tricky_dir / "lm#1.db"
+                _create_synthetic_livingmemory_db(ro_db)
+                os.chmod(ro_db, stat.S_IREAD)
+                try:
+                    with open_external_sqlite(ro_db) as ext_conn:
+                        cnt = ext_conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+                        self.assertEqual(5, cnt)
+                        with self.assertRaises(sqlite3.OperationalError):
+                            ext_conn.execute("DELETE FROM documents")
+
+                    # Verify import_data executes preview() and _read_rows() off the event loop thread.
+                    loop_tid = threading.get_ident()
+                    seen_tids: dict[str, int] = {}
+                    orig_preview = migrator.preview
+                    orig_read_rows = migrator._read_rows
+
+                    def _spy_preview(*args, **kwargs):
+                        seen_tids["preview"] = threading.get_ident()
+                        return orig_preview(*args, **kwargs)
+
+                    def _spy_read_rows(*args, **kwargs):
+                        seen_tids["read_rows"] = threading.get_ident()
+                        return orig_read_rows(*args, **kwargs)
+
+                    with patch.object(migrator, "preview", side_effect=_spy_preview), patch.object(
+                        migrator, "_read_rows", side_effect=_spy_read_rows
+                    ):
+                        res_imp = await migrator.import_data(configured_path=str(ro_db))
+                    self.assertEqual(5, res_imp["imported"])
+                    self.assertNotEqual(loop_tid, seen_tids["preview"])
+                    self.assertNotEqual(loop_tid, seen_tids["read_rows"])
+                finally:
+                    os.chmod(ro_db, stat.S_IWRITE | stat.S_IREAD)
+
+                # 3) _enrich_target_sync LIKE must escape '_' and '%' so 'tg_1' never matches 'tgX1'.
+                await store.insert_memory(
+                    MemoryRecord(
+                        id="mem_like_other",
+                        memory_type="conversation_summary",
+                        scope="private",
+                        session_id="telegram:FriendMessage:tgX1",
+                        platform="telegram",
+                        visibility="private_pair",
+                        lifecycle="stable_memory",
+                        subject=EntityRef(kind="user", id="tgX1", role="user"),
+                        object=EntityRef(kind="user", id="tgX1", role="user"),
+                        content="tgX1 的私聊记忆。",
+                        evidence="tgX1 的私聊记忆。",
+                    )
+                )
+                repairer = LivingMemoryOrphanRepairer(store)
+                with store._read_conn_sync() as conn:
+                    enriched_miss = repairer._enrich_target_sync(
+                        conn, BindingTarget(scope="private", user_id="tg_1")
+                    )
+                self.assertNotEqual("telegram:FriendMessage:tgX1", enriched_miss.session_id)
+
+                await store.insert_memory(
+                    MemoryRecord(
+                        id="mem_like_exact",
+                        memory_type="conversation_summary",
+                        scope="private",
+                        session_id="telegram:FriendMessage:tg_1",
+                        platform="telegram",
+                        visibility="private_pair",
+                        lifecycle="stable_memory",
+                        subject=EntityRef(kind="user", id="tg_1", role="user"),
+                        object=EntityRef(kind="user", id="tg_1", role="user"),
+                        content="tg_1 的真实私聊记忆。",
+                        evidence="tg_1 的真实私聊记忆。",
+                    )
+                )
+                with store._read_conn_sync() as conn:
+                    enriched_hit = repairer._enrich_target_sync(
+                        conn, BindingTarget(scope="private", user_id="tg_1")
+                    )
+                self.assertEqual("telegram:FriendMessage:tg_1", enriched_hit.session_id)
             finally:
                 store.close()
 

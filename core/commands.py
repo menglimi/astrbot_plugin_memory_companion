@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from typing import Any
@@ -759,9 +760,13 @@ class MemoryCompanionCommandHandler:
         if action in {"help", "?", "usage"}:
             return self._livingmemory_usage()
         if action in {"preview", "dry", "check"}:
-            return self._format_livingmemory_preview(self.service.migrator.preview(configured))
+            return self._format_livingmemory_preview(
+                await asyncio.to_thread(self.service.migrator.preview, configured)
+            )
         if action in {"detail", "details", "scan"}:
-            return self._format_livingmemory_preview(self.service.migrator.preview(configured), verbose=True)
+            return self._format_livingmemory_preview(
+                await asyncio.to_thread(self.service.migrator.preview, configured), verbose=True
+            )
         if action in {"run", "import", "exec", "start"}:
             try:
                 binding_target = await self._resolve_cli_binding_target(parsed, event=event)

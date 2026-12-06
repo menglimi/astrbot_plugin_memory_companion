@@ -30,6 +30,7 @@ from .memory_atom import scoped_canonical_key, scoped_content_fingerprint
 from .migration_livingmemory import (
     BindingTarget,
     SYNTHETIC_PLATFORMS,
+    invalidate_store_caches,
     parse_livingmemory_session,
 )
 from .models import (
@@ -41,7 +42,7 @@ from .models import (
     new_id,
     utc_now,
 )
-from .store import MemoryStore
+from .store import MemoryStore, SQLITE_IN_CHUNK_SIZE, _chunk_sequence
 
 
 CLAIM_TABLE_BATCHES = "livingmemory_claim_batches"
@@ -96,7 +97,8 @@ _SYNTHETIC_SESSION_PREFIXES = (
 
 
 def _ensure_claim_tables_sync(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    """Idempotently ensure claim audit tables exist using individual executes (never executescript)."""
+    conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {CLAIM_TABLE_BATCHES} (
             batch_id TEXT PRIMARY KEY,
@@ -108,48 +110,46 @@ def _ensure_claim_tables_sync(conn: sqlite3.Connection) -> None:
             backup_path TEXT NOT NULL DEFAULT '',
             backup_file TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT ''
-        );
+        )
+        """
+    )
+    conn.execute(
+        f"""
         CREATE TABLE IF NOT EXISTS {CLAIM_TABLE_ITEMS} (
             batch_id TEXT NOT NULL,
             memory_id TEXT NOT NULL,
             before_json TEXT NOT NULL DEFAULT '{{}}',
             PRIMARY KEY (batch_id, memory_id)
-        );
+        )
+        """
+    )
+    conn.execute(
+        f"""
         CREATE INDEX IF NOT EXISTS idx_lm_claim_items_batch
-            ON {CLAIM_TABLE_ITEMS}(batch_id);
+            ON {CLAIM_TABLE_ITEMS}(batch_id)
         """
     )
 
 
+async def _run_store_sync(store: Any, operation: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a blocking store helper through the store's close/recovery barrier."""
+    run_sync = getattr(store, "_run_sync", None)
+    if callable(run_sync):
+        if args or kwargs:
+            def _bound() -> Any:
+                return operation(*args, **kwargs)
+
+            _bound.__name__ = getattr(operation, "__name__", "livingmemory_repair_op")
+            return await run_sync(_bound)
+        return await run_sync(operation)
+    run_recoverable = getattr(store, "_run_recoverable_database_operation", None)
+    if callable(run_recoverable):
+        return await run_recoverable(operation, *args, **kwargs)
+    return await asyncio.to_thread(operation, *args, **kwargs)
+
+
 def _invalidate_store_caches(store: MemoryStore, *, reason: str) -> None:
-    vec_lock = getattr(store, "_vector_search_lock", None)
-    if vec_lock is not None:
-        with vec_lock:
-            vec_cache = getattr(store, "_vector_search_cache", None)
-            if isinstance(vec_cache, dict):
-                vec_cache.clear()
-            corpus_cache = getattr(store, "_vector_corpus_cache", None)
-            if isinstance(corpus_cache, dict):
-                corpus_cache.clear()
-    buckets_lock = getattr(store, "_buckets_cache_lock", None)
-    if buckets_lock is not None:
-        with buckets_lock:
-            buckets_cache = getattr(store, "_buckets_cache", None)
-            if isinstance(buckets_cache, dict):
-                buckets_cache.clear()
-    light_lock = getattr(store, "_record_light_cache_lock", None)
-    light_cache = store.__dict__.get("_record_light_cache")
-    if light_cache is not None and light_lock is not None:
-        with light_lock:
-            light_cache.clear()
-    emb_cache = getattr(store, "_embedding_candidate_cache", None)
-    if isinstance(emb_cache, dict):
-        emb_cache.clear()
-    if hasattr(store, "_embedding_candidate_cache_revision"):
-        store._embedding_candidate_cache_revision = ""
-    invalidate = getattr(store, "invalidate_registered_caches", None)
-    if callable(invalidate):
-        invalidate(reason=reason)
+    invalidate_store_caches(store, reason=reason)
 
 
 def _row_origin_kind(row: Mapping[str, Any], meta: dict[str, Any]) -> tuple[str, str]:
@@ -279,14 +279,19 @@ class LivingMemoryOrphanRepairer:
                     identity_id = clean_text(identity_row["id"], 120) or user_id
 
             if not session_id and user_id:
-                like_tail = f"%{user_id}"
+                escaped_uid = (
+                    user_id.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                like_tail = f"%{escaped_uid}"
                 pref_rows = conn.execute(
                     """
                     SELECT session_id, COUNT(*) AS total_count,
                            MAX(COALESCE(NULLIF(occurred_at, ''), NULLIF(created_at, ''), '')) AS latest_at
                     FROM memories
                     WHERE scope='private' AND session_id!=''
-                      AND (subject_id=? OR object_id=? OR session_id LIKE ?)
+                      AND (subject_id=? OR object_id=? OR session_id LIKE ? ESCAPE '\\')
                     GROUP BY session_id
                     ORDER BY total_count DESC, latest_at DESC
                     LIMIT 32
@@ -370,12 +375,25 @@ class LivingMemoryOrphanRepairer:
             sql += " AND import_batch_id=?"
             params.append(cleaned_batch)
         if memory_ids:
-            cleaned_ids = [clean_text(mid, 120) for mid in memory_ids if clean_text(mid, 120)]
+            cleaned_ids = list(
+                dict.fromkeys(clean_text(mid, 120) for mid in memory_ids if clean_text(mid, 120))
+            )
             if not cleaned_ids:
                 return []
-            placeholders = ", ".join("?" for _ in cleaned_ids)
-            sql += f" AND id IN ({placeholders})"
-            params.extend(cleaned_ids)
+            fetched: list[dict[str, Any]] = []
+            for chunk in _chunk_sequence(cleaned_ids, SQLITE_IN_CHUNK_SIZE):
+                placeholders = ", ".join("?" for _ in chunk)
+                chunk_sql = f"{sql} AND id IN ({placeholders})"
+                fetched.extend(dict(row) for row in conn.execute(chunk_sql, [*params, *chunk]).fetchall())
+            fetched.sort(key=lambda r: str(r.get("id") or ""))
+            fetched.sort(
+                key=lambda r: (
+                    str(r.get("occurred_at") or ""),
+                    str(r.get("created_at") or ""),
+                ),
+                reverse=True,
+            )
+            return fetched
         sql += " ORDER BY occurred_at DESC, created_at DESC, id ASC"
         return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
@@ -529,7 +547,8 @@ class LivingMemoryOrphanRepairer:
         return update_fields, diff_sample
 
     async def inspect(self, *, sample_limit: int = 8, batch_limit: int = 12) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await _run_store_sync(
+            self.store,
             self._inspect_sync,
             sample_limit=sample_limit,
             batch_limit=batch_limit,
@@ -588,7 +607,7 @@ class LivingMemoryOrphanRepairer:
 
     async def list_binding_targets(self, *, limit: int = 100) -> dict[str, Any]:
         buckets = await self.store.list_memory_buckets(limit=200, include_raw_events=True)
-        return await asyncio.to_thread(self._assemble_binding_targets_sync, buckets, limit=limit)
+        return await _run_store_sync(self.store, self._assemble_binding_targets_sync, buckets, limit=limit)
 
     def _assemble_binding_targets_sync(
         self,
@@ -793,7 +812,8 @@ class LivingMemoryOrphanRepairer:
         if parsed_target is None:
             raise ValueError("请先选择要归属的目标私聊身份或会话，再执行预览或认领")
 
-        plan = await asyncio.to_thread(
+        plan = await _run_store_sync(
+            self.store,
             self._plan_claim_sync,
             parsed_target,
             import_batch_id=import_batch_id,
@@ -830,7 +850,8 @@ class LivingMemoryOrphanRepairer:
                 backup_path = str(backup_result)
                 backup_file = Path(backup_path).name
 
-        applied = await asyncio.to_thread(
+        applied = await _run_store_sync(
+            self.store,
             self._apply_claim_sync,
             resolved_target,
             candidate_ids=candidate_ids,
@@ -924,24 +945,29 @@ class LivingMemoryOrphanRepairer:
         by_before_visibility: dict[str, int] = {}
 
         with self.store._lock:
+            conn = self.store._conn
+            was_in_tx = bool(conn.in_transaction)
             self.store._ensure_memory_fts_sync()
+            _ensure_claim_tables_sync(conn)
+            if not was_in_tx and conn.in_transaction:
+                conn.commit()
             with self.store._transaction_sync():
-                conn = self.store._conn
-                _ensure_claim_tables_sync(conn)
                 total_living = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM memories WHERE source_plugin='livingmemory' AND lifecycle!='archived'"
                     ).fetchone()[0]
                     or 0
                 )
-                placeholders = ", ".join("?" for _ in candidate_ids)
-                fetched_rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        f"SELECT * FROM memories WHERE id IN ({placeholders})",
-                        candidate_ids,
-                    ).fetchall()
-                ]
+                fetched_rows: list[dict[str, Any]] = []
+                for chunk in _chunk_sequence(candidate_ids, SQLITE_IN_CHUNK_SIZE):
+                    placeholders = ", ".join("?" for _ in chunk)
+                    fetched_rows.extend(
+                        dict(r)
+                        for r in conn.execute(
+                            f"SELECT * FROM memories WHERE id IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                    )
                 by_id = {str(r["id"]): r for r in fetched_rows}
 
                 snapshot_inserts: list[tuple[str, str, str]] = []
@@ -1084,7 +1110,7 @@ class LivingMemoryOrphanRepairer:
         cleaned_batch = clean_text(batch_id, 120)
         if not cleaned_batch:
             raise ValueError("请提供要撤销的认领批次编号（batch_id）")
-        return await asyncio.to_thread(self._undo_sync, cleaned_batch)
+        return await _run_store_sync(self.store, self._undo_sync, cleaned_batch)
 
     async def revert(self, batch_id: str) -> dict[str, Any]:
         """Alias of ``undo(batch_id)``."""
@@ -1099,8 +1125,11 @@ class LivingMemoryOrphanRepairer:
         target_dict: dict[str, Any] = {}
 
         with self.store._lock:
-            self.store._ensure_memory_fts_sync()
             conn = self.store._conn
+            was_in_tx = bool(conn.in_transaction)
+            self.store._ensure_memory_fts_sync()
+            if not was_in_tx and conn.in_transaction:
+                conn.commit()
             try:
                 batch_row = conn.execute(
                     f"SELECT * FROM {CLAIM_TABLE_BATCHES} WHERE batch_id=?",
@@ -1218,7 +1247,7 @@ class LivingMemoryOrphanRepairer:
             with self.store._read_conn_sync() as conn:
                 return self._list_batches_sync(conn, limit=limit)
 
-        return await asyncio.to_thread(_read)
+        return await _run_store_sync(self.store, _read)
 
 
 __all__ = [

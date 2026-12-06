@@ -2276,6 +2276,28 @@ class MemoryStore(SummaryBatchStore):
                     created_at TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS livingmemory_claim_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'applied',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    reverted_at TEXT NOT NULL DEFAULT '',
+                    claimed_count INTEGER NOT NULL DEFAULT 0,
+                    target_json TEXT NOT NULL DEFAULT '{}',
+                    backup_path TEXT NOT NULL DEFAULT '',
+                    backup_file TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS livingmemory_claim_batch_items (
+                    batch_id TEXT NOT NULL,
+                    memory_id TEXT NOT NULL,
+                    before_json TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (batch_id, memory_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_lm_claim_items_batch
+                    ON livingmemory_claim_batch_items(batch_id);
+
                 CREATE TABLE IF NOT EXISTS memory_acl_rules (
                     id TEXT PRIMARY KEY,
                     owner_scope TEXT NOT NULL DEFAULT '',
