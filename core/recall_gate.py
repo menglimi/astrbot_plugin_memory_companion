@@ -513,7 +513,12 @@ def _resolve_astrbot_decision_target(context: Any) -> tuple[Any | None, Any | No
     """
     if context is None:
         return None, None
+    decision_service = getattr(context, "decision", None)
     pm = getattr(context, "provider_manager", None)
+    if pm is None and decision_service is not None:
+        pm = getattr(decision_service, "provider_manager", None) or getattr(
+            decision_service, "_provider_manager", None
+        )
     provider_inst: Any | None = None
     used_alt_provider = False
     if pm is not None:
@@ -530,19 +535,15 @@ def _resolve_astrbot_decision_target(context: Any) -> tuple[Any | None, Any | No
                         provider_inst = inst
                         break
             if provider_inst is None and insts:
-                for inst in insts:
-                    if not is_paid_decision_provider(inst):
-                        provider_inst = inst
-                        break
-                if provider_inst is None:
-                    provider_inst = insts[0]
+                provider_inst = insts[0]
         if provider_inst is None:
             # ProviderManager exists and explicitly has no decision provider configured.
             return None, None
         if is_paid_decision_provider(provider_inst):
             # Strictly block paid OpenAIDecisionProvider. Only fall back to an
             # explicitly registered non-paid decision provider (e.g. SystemOne)
-            # invoked directly so context.decision does not route back to curr.
+            # invoked directly so context.decision never routes back to a paid
+            # default provider.
             alt_inst: Any | None = None
             for inst in insts:
                 if inst is not provider_inst and not is_paid_decision_provider(inst):
@@ -555,7 +556,6 @@ def _resolve_astrbot_decision_target(context: Any) -> tuple[Any | None, Any | No
             used_alt_provider = True
     if used_alt_provider:
         return provider_inst, provider_inst
-    decision_service = getattr(context, "decision", None)
     if decision_service is not None and callable(getattr(decision_service, "ask", None)):
         if is_paid_decision_provider(decision_service):
             return None, None

@@ -1136,6 +1136,39 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, sys1_ask.await_count)
         self.assertEqual(0, decision_ask_mixed.await_count)
 
+        # Edge case 1: curr_decision_provider_inst is None and curr_decision_provider_id == ""
+        # while insts = [paid_openai, sys1_inst] -> must STILL invoke sys1_inst directly
+        # (never return context.decision which would route to insts[0] paid_openai).
+        pm_unset_curr = SimpleNamespace(
+            curr_decision_provider_inst=None,
+            curr_decision_provider_id="",
+            decision_provider_insts=[paid_by_cls, sys1_inst],
+        )
+        decision_unset = SimpleNamespace(
+            ask=AsyncMock(side_effect=AssertionError("context.decision must not be invoked when insts[0] is paid"))
+        )
+        ctx_unset = SimpleNamespace(provider_manager=pm_unset_curr, decision=decision_unset)
+        caller_unset, inst_unset = resolve_astrbot_decision_target(ctx_unset)
+        self.assertIs(sys1_inst, caller_unset)
+        self.assertIs(sys1_inst, inst_unset)
+
+        # Edge case 2: context.provider_manager is None, but context.decision.provider_manager holds paid provider.
+        pm_nested_paid = SimpleNamespace(
+            curr_decision_provider_inst=paid_by_cfg,
+            decision_provider_insts=[paid_by_cfg],
+        )
+        decision_nested = SimpleNamespace(
+            provider_manager=pm_nested_paid,
+            ask=AsyncMock(side_effect=AssertionError("nested paid provider must be blocked")),
+        )
+        ctx_nested = SimpleNamespace(provider_manager=None, decision=decision_nested)
+        self.assertEqual((None, None), resolve_astrbot_decision_target(ctx_nested))
+        gate_nested = HybridRecallGate(ConfigView({"recall_gate": {"mode": "auto"}}), context=ctx_nested)
+        v_nested = await gate_nested.evaluate("哈哈")
+        self.assertFalse(v_nested.needs_recall)
+        self.assertEqual("local_rules", v_nested.source)
+        self.assertEqual(0, decision_nested.ask.await_count)
+
     async def test_priority3_astrbot_circuit_breaker_trips_and_recovers(self) -> None:
         # P1-12: Priority 3 lightweight circuit breaker prevents repeated 1.2s timeouts on dead backend.
         calls = 0
@@ -1193,11 +1226,26 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cascade_tier2_to_tier3_propagates_remaining_timeout_budget(self) -> None:
         # P1-12: Tier 2 elapsed time must be deducted before invoking Tier 3 so timeouts do not multiply.
+        # Pre-warm question class lookup outside timed window so cold astrbot imports never skew latency.
+        from astrbot_plugin_memory_companion.core import recall_gate as rg_mod
+
+        rg_mod._resolve_decision_boolean_question_cls()
+
+        clock = [100.0]
+
         async def slow_skip_port(_q, _i, _s, **_kw):
-            await asyncio.sleep(0.28)
+            # Deterministically simulate Tier 2 spending 0.35s of a 0.50s budget before skipping.
+            clock[0] += 0.35
             return {"status": "skipped", "answer": None, "reason": "laya_unavailable"}
 
         tier3_calls = 0
+        captured_tier3_timeouts: list[float] = []
+        orig_wait_for = asyncio.wait_for
+
+        async def _spy_wait_for(aw, timeout=None):
+            if timeout is not None:
+                captured_tier3_timeouts.append(float(timeout))
+            return await orig_wait_for(aw, timeout=timeout)
 
         async def slow_tier3(_q, _s):
             nonlocal tier3_calls
@@ -1218,22 +1266,31 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
             decision=SimpleNamespace(ask=slow_tier3),
         )
         gate = HybridRecallGate(
-            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.45}}),
+            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.5}}),
             context=ctx,
         )
         t0 = time.perf_counter()
-        v = await gate.evaluate("周末安排")
+        with (
+            patch("astrbot_plugin_memory_companion.core.recall_gate.time.perf_counter", side_effect=lambda: clock[0]),
+            patch("astrbot_plugin_memory_companion.core.recall_gate.asyncio.wait_for", side_effect=_spy_wait_for),
+        ):
+            v = await gate.evaluate("周末安排")
         elapsed = time.perf_counter() - t0
         self.assertTrue(v.needs_recall)
         self.assertEqual("astrbot_decision_fallback", v.source)
         self.assertEqual("astrbot_decision_timeout", v.fallback_reason)
         self.assertEqual(1, tier3_calls)
-        # Without budget deduction this would take ~0.28 + 0.45 = 0.73s+; with deduction ~0.45s.
-        self.assertLess(elapsed, 0.65)
+        # First wait_for is Tier 2 outer_timeout (0.55s); second is Tier 3 deducted remaining budget (~0.15s).
+        self.assertGreaterEqual(len(captured_tier3_timeouts), 2)
+        self.assertAlmostEqual(0.15, captured_tier3_timeouts[-1], places=2)
+        self.assertLess(elapsed, 0.45)
 
-        # If Tier 2 exhausts the full budget, Tier 3 is skipped completely with budget_exhausted.
+        # If Tier 2 exhausts the full budget (remaining < 0.05s), Tier 3 is skipped with budget_exhausted
+        # without racing Windows timer jitter against outer_timeout.
+        clock2 = [200.0]
+
         async def exhausting_skip_port(_q, _i, _s, **_kw):
-            await asyncio.sleep(0.32)
+            clock2[0] += 0.38
             return {"status": "skipped", "answer": None, "reason": "laya_unavailable"}
 
         tier3_never = AsyncMock(side_effect=AssertionError("Tier 3 must not run when budget is exhausted"))
@@ -1249,10 +1306,11 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
             decision=SimpleNamespace(ask=tier3_never),
         )
         gate_tight = HybridRecallGate(
-            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.3}}),
+            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.4}}),
             context=ctx_exhausted,
         )
-        v_exhausted = await gate_tight.evaluate("周末安排")
+        with patch("astrbot_plugin_memory_companion.core.recall_gate.time.perf_counter", side_effect=lambda: clock2[0]):
+            v_exhausted = await gate_tight.evaluate("周末安排")
         self.assertTrue(v_exhausted.needs_recall)
         self.assertEqual("recall_gate_budget_exhausted", v_exhausted.fallback_reason)
         self.assertEqual(0, tier3_never.await_count)
