@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import gzip
 import json
 import hashlib
 import inspect
@@ -54,6 +55,74 @@ except Exception:  # pragma: no cover - optional in stubbed or quart-free enviro
     QuartResponse = None
 
 _ORIGINAL_QUART_RESPONSE = QuartResponse
+_GZIP_JSON_MIN_BYTES = 16 * 1024
+
+
+def _get_active_web_request() -> Any:
+    web_req = astrbot_web_request
+    if web_req is None:
+        return None
+    getter = getattr(web_req, "_get_current", None)
+    if callable(getter):
+        try:
+            return getter()
+        except (RuntimeError, LookupError):
+            return None
+    if any(hasattr(web_req, attr) for attr in ("query", "args", "method", "headers")):
+        return web_req
+    return None
+
+
+def _get_active_quart_request() -> Any:
+    q_req = _quart_request
+    if q_req is None:
+        return None
+    getter = getattr(q_req, "_get_current_object", None)
+    if callable(getter):
+        try:
+            return getter()
+        except (RuntimeError, LookupError):
+            return None
+    return q_req
+
+
+def _is_quart_request_obj(obj: Any) -> bool:
+    if obj is None or obj is _EMPTY_REQUEST:
+        return False
+    mod = str(getattr(type(obj), "__module__", "") or "")
+    return mod == "quart" or mod.startswith("quart.")
+
+
+def _is_starlette_request_obj(obj: Any) -> bool:
+    if obj is None or obj is _EMPTY_REQUEST:
+        return False
+    mod = str(getattr(type(obj), "__module__", "") or "")
+    if mod.startswith(("starlette.", "fastapi.", "astrbot.api.web")):
+        return True
+    raw = getattr(obj, "_request", None) or getattr(obj, "raw", None)
+    if raw is not None and raw is not obj:
+        raw_mod = str(getattr(type(raw), "__module__", "") or "")
+        if raw_mod.startswith(("starlette.", "fastapi.")):
+            return True
+    return False
+
+
+def _is_fastapi_host() -> bool:
+    """Return True only when the active host/request is FastAPI/Starlette rather than Quart.
+
+    Never relies on bare ``StarletteResponse is not None``, because AstrBot 4.2x Quart hosts
+    commonly have ``starlette`` installed alongside ``quart`` in the same virtual environment.
+    """
+    active = request._active() if isinstance(request, _WebRequestProxy) else request
+    if _is_quart_request_obj(active):
+        return False
+    if _is_starlette_request_obj(active):
+        return True
+    if _get_active_quart_request() is not None:
+        return False
+    if _get_active_web_request() is not None:
+        return True
+    return astrbot_json_response is not None
 
 
 class _FallbackWebResponse:
@@ -109,20 +178,12 @@ class _WebRequestProxy:
 
     @staticmethod
     def _active() -> Any:
-        web_req = astrbot_web_request
-        if web_req is not None:
-            getter = getattr(web_req, "_get_current", None)
-            if callable(getter):
-                try:
-                    current = getter()
-                    if current is not None:
-                        return current
-                except RuntimeError:
-                    pass
-            elif any(hasattr(web_req, attr) for attr in ("query", "args", "method", "headers")):
-                return web_req
-        if _quart_request is not None:
-            return _quart_request
+        current_web = _get_active_web_request()
+        if current_web is not None:
+            return current_web
+        current_quart = _get_active_quart_request()
+        if current_quart is not None:
+            return current_quart
         return _EMPTY_REQUEST
 
     @property
@@ -202,56 +263,156 @@ request: Any = _WebRequestProxy()
 
 
 def jsonify(payload: Any = None, **kwargs: Any) -> Any:
-    """Create a JSON response preferring astrbot.api.web.json_response over legacy quart.jsonify."""
+    """Create a JSON response matching the active host (FastAPI/Starlette vs legacy Quart)."""
     data = payload if payload is not None else kwargs
-    if astrbot_json_response is not None:
+    if _is_fastapi_host() and astrbot_json_response is not None:
         return astrbot_json_response(data)
     if _quart_jsonify is not None:
         return _quart_jsonify(data)
+    if astrbot_json_response is not None:
+        return astrbot_json_response(data)
     raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
     return _FallbackWebResponse(raw, status_code=200, media_type="application/json", json_data=data)
 
 
 async def send_file(file_or_path: Any, mimetype: str | None = None, **kwargs: Any) -> Any:
-    """Send bytes/file preferring astrbot.api.web / Starlette responses over legacy quart.send_file."""
-    if isinstance(file_or_path, (str, Path)) and astrbot_file_response is not None:
+    """Send bytes/file using the active host backend (FastAPI/Starlette vs legacy Quart)."""
+    fastapi_host = _is_fastapi_host()
+    if isinstance(file_or_path, (str, Path)) and fastapi_host and astrbot_file_response is not None:
         return astrbot_file_response(file_or_path, content_type=mimetype)
     if isinstance(file_or_path, (bytes, bytearray)) or hasattr(file_or_path, "read"):
         raw = bytes(file_or_path) if isinstance(file_or_path, (bytes, bytearray)) else file_or_path.read()
+        if fastapi_host:
+            if StarletteResponse is not None:
+                return StarletteResponse(
+                    content=raw,
+                    status_code=200,
+                    media_type=mimetype or "application/octet-stream",
+                )
+            return _FallbackWebResponse(
+                raw,
+                status_code=200,
+                media_type=mimetype or "application/octet-stream",
+            )
+        if _quart_send_file is not None:
+            return await _quart_send_file(BytesIO(raw), mimetype=mimetype, **kwargs)
+        if QuartResponse is not None:
+            return QuartResponse(raw, status=200, mimetype=mimetype or "application/octet-stream")
         if StarletteResponse is not None:
             return StarletteResponse(
                 content=raw,
                 status_code=200,
                 media_type=mimetype or "application/octet-stream",
             )
-        if _quart_send_file is not None:
-            return await _quart_send_file(BytesIO(raw), mimetype=mimetype, **kwargs)
         return _FallbackWebResponse(
             raw,
             status_code=200,
             media_type=mimetype or "application/octet-stream",
         )
+    if not fastapi_host and _quart_send_file is not None:
+        return await _quart_send_file(file_or_path, mimetype=mimetype, **kwargs)
+    if isinstance(file_or_path, (str, Path)) and astrbot_file_response is not None:
+        return astrbot_file_response(file_or_path, content_type=mimetype)
     if _quart_send_file is not None:
         return await _quart_send_file(file_or_path, mimetype=mimetype, **kwargs)
     raise RuntimeError("No file response backend is available")
 
 
-def _build_binary_response(data: bytes, *, status: int = 200, mimetype: str | None = None) -> Any:
-    """Build a binary/304 response using Starlette first, honoring test patches on QuartResponse."""
+def _build_binary_response(
+    data: bytes,
+    *,
+    status: int = 200,
+    mimetype: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    """Build a binary/304/gzip response matching the active host, honoring test patches on QuartResponse."""
+
+    def _attach_headers(resp: Any) -> Any:
+        if headers and hasattr(resp, "headers"):
+            for hdr_name, hdr_val in headers.items():
+                resp.headers[hdr_name] = hdr_val
+        return resp
+
+    def _make_quart() -> Any:
+        if status == 304:
+            return _attach_headers(QuartResponse(b"", status=304))
+        if mimetype and ";" in mimetype:
+            try:
+                return _attach_headers(QuartResponse(data, status=status, content_type=mimetype))
+            except TypeError:
+                pass
+        return _attach_headers(QuartResponse(data, status=status, mimetype=mimetype))
+
+    def _make_starlette() -> Any:
+        return _attach_headers(
+            StarletteResponse(content=data, status_code=status, media_type=mimetype)
+        )
+
     if QuartResponse is not None and QuartResponse is not _ORIGINAL_QUART_RESPONSE:
-        if status == 304:
-            return QuartResponse(b"", status=304)
-        return QuartResponse(data, status=status, mimetype=mimetype)
-    if StarletteResponse is not None:
-        return StarletteResponse(content=data, status_code=status, media_type=mimetype)
+        return _make_quart()
+    if _is_fastapi_host():
+        if StarletteResponse is not None:
+            return _make_starlette()
+        return _attach_headers(
+            _FallbackWebResponse(
+                data,
+                status_code=status,
+                media_type=mimetype or "application/octet-stream",
+            )
+        )
     if QuartResponse is not None:
-        if status == 304:
-            return QuartResponse(b"", status=304)
-        return QuartResponse(data, status=status, mimetype=mimetype)
-    return _FallbackWebResponse(
-        data,
-        status_code=status,
-        media_type=mimetype or "application/octet-stream",
+        return _make_quart()
+    if StarletteResponse is not None:
+        return _make_starlette()
+    return _attach_headers(
+        _FallbackWebResponse(
+            data,
+            status_code=status,
+            media_type=mimetype or "application/octet-stream",
+        )
+    )
+
+
+def _client_accepts_gzip() -> bool:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    try:
+        raw = headers.get("Accept-Encoding")
+        if not raw:
+            raw = headers.get("accept-encoding")
+    except Exception:
+        return False
+    return "gzip" in str(raw or "").lower()
+
+
+def _gzip_json_response(
+    payload: Any = None,
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+    precompressed: bytes | None = None,
+) -> Any:
+    """Build a gzip-compressed JSON response using the active host's Response implementation."""
+    if precompressed is not None:
+        gz_bytes = bytes(precompressed)
+    else:
+        if isinstance(payload, (bytes, bytearray)):
+            raw = bytes(payload)
+        else:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw, compresslevel=6)
+    merged_headers = {
+        "Content-Encoding": "gzip",
+        "Vary": "Accept-Encoding",
+    }
+    if headers:
+        merged_headers.update(headers)
+    return _build_binary_response(
+        gz_bytes,
+        status=status,
+        mimetype="application/json",
+        headers=merged_headers,
     )
 
 from .core.astrbot_compat import logger
@@ -906,6 +1067,21 @@ UI_READ_ENDPOINTS = frozenset(
     }
 )
 
+# 敏感只读端点：虽不修改持久数据，但会导出全库、读取本地路径预览或暴露拦截明细，
+# 仍归属于 UI_READ_ENDPOINTS，在 _wrap_route 中强制执行面板管理员鉴权。
+UI_SENSITIVE_READ_ENDPOINTS = frozenset(
+    {
+        "/data/export",
+        "/search/blocked-items",
+        "/data/import/preview",
+        "/conversation-import/qq/preview",
+        "/maintenance/audit/preview",
+        "/maintenance/summary_orphans/preview",
+        "/import/livingmemory/preview",
+        "/atlas/preview",
+    }
+)
+
 # 会改数据的端点（危险端点之外）。GET 一律不允许出现在这些路由上。
 UI_WRITE_ENDPOINTS = frozenset(
     {
@@ -989,9 +1165,11 @@ def _get_audit_file_lock(log_path: Path) -> threading.Lock:
 # P13：写操作要求 CSRF 令牌。会话建立时由 GET /ui/csrf 下发，服务端内存校验，短 TTL。
 UI_CSRF_HEADER = "X-CSRF-Token"
 UI_CSRF_TTL_SECONDS = 900
+UI_CSRF_MAX_TOKENS = 1024
 # P9：危险操作的确认串改为一次性 nonce（服务端签发、短 TTL、用后作废）。
 UI_CONFIRM_NONCE_TTL_SECONDS = 120
 UI_CONFIRM_NONCE_HEX_CHARS = 24
+UI_CONFIRM_NONCE_MAX_ENTRIES = 1024
 
 # P8：安全键白名单。这些键决定谁能看到什么、外部插件能不能写进来，
 # 面板的 /config/module/update 一律不允许修改——要改只能手工编辑插件配置，
@@ -1375,6 +1553,9 @@ class PluginPageApi:
 
     def _issue_csrf_token(self) -> tuple[str, int]:
         self._prune_csrf_tokens()
+        while len(self._csrf_tokens) >= UI_CSRF_MAX_TOKENS:
+            oldest = next(iter(self._csrf_tokens))
+            self._csrf_tokens.pop(oldest, None)
         token = secrets.token_urlsafe(24)
         self._csrf_tokens[token] = time.monotonic() + UI_CSRF_TTL_SECONDS
         return token, UI_CSRF_TTL_SECONDS
@@ -1488,6 +1669,9 @@ class PluginPageApi:
         if not expected:
             return None
         self._prune_confirm_nonces()
+        while len(self._confirm_nonces) >= UI_CONFIRM_NONCE_MAX_ENTRIES:
+            oldest = next(iter(self._confirm_nonces))
+            self._confirm_nonces.pop(oldest, None)
         nonce = secrets.token_hex(UI_CONFIRM_NONCE_HEX_CHARS // 2)
         self._confirm_nonces[nonce] = (
             route,
@@ -1727,12 +1911,15 @@ class PluginPageApi:
             payload: dict[str, Any] = {}
             target = ""
             is_external_api = route in UI_EXTERNAL_API_ENDPOINTS
+            is_sensitive_read = not is_external_api and route in UI_SENSITIVE_READ_ENDPOINTS
             mutating = (
                 not is_external_api
                 and method != "GET"
                 and policy["policy"] in {"write", "dangerous"}
             )
-            if mutating or (not is_external_api and policy["policy"] == "dangerous"):
+            requires_csrf = not is_external_api and (method == "POST" or mutating)
+            requires_admin = mutating or is_sensitive_read
+            if requires_csrf or (not is_external_api and policy["policy"] == "dangerous"):
                 try:
                     payload = await self._json()
                 except Exception:
@@ -1740,8 +1927,8 @@ class PluginPageApi:
                 if not isinstance(payload, dict):
                     payload = {}
                 target = self._audit_target(payload)
-            if mutating:
-                # P13：写档先过 CSRF；P7/P9/P10：再过管理员身份。
+            if requires_csrf:
+                # P13：所有面板 POST 与写/危险路由统一先过 CSRF。
                 rejected = self._require_csrf(payload)
                 if rejected is not None:
                     self._audit_page_access(
@@ -1749,6 +1936,8 @@ class PluginPageApi:
                     )
                     await self._flush_audit_after_request(route, policy["policy"], "csrf_required")
                     return rejected
+            if requires_admin:
+                # P7/P9/P10 + 敏感只读（导出/预览/受阻检索）统一过面板管理员身份。
                 rejected = self._require_dashboard_admin(route, method)
                 if rejected is not None:
                     self._audit_page_access(
@@ -7192,6 +7381,13 @@ class PluginPageApi:
         body = {"success": True}
         if data:
             body.update(data)
+        if _client_accepts_gzip():
+            try:
+                raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError):
+                raw = b""
+            if len(raw) >= _GZIP_JSON_MIN_BYTES:
+                return _gzip_json_response(raw)
         return jsonify(body)
 
     @staticmethod

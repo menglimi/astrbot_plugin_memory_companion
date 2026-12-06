@@ -680,10 +680,14 @@ async function waitForBridge() {
 
 function unwrap(payload) {
   if (payload && typeof payload === "object" && payload.status === "error") {
-    throw new Error(payload.message || payload.error || "请求失败");
+    const err = new Error(payload.message || payload.error || "请求失败");
+    if (payload.error) err.code = payload.error;
+    throw err;
   }
   if (payload && typeof payload === "object" && payload.success === false) {
-    throw new Error(payload.error || "请求失败");
+    const err = new Error(payload.error || "请求失败");
+    if (payload.error) err.code = payload.error;
+    throw err;
   }
   if (payload && typeof payload === "object" && payload.data !== undefined && payload.data !== null && typeof payload.data === "object") {
     return payload.data;
@@ -712,9 +716,19 @@ const WRITE_CONFIRM_ROUTES = new Set([
 
 let csrfTokenCache = { token: "", expiresAt: 0 };
 
-async function ensureCsrfToken() {
+function invalidateCsrfTokenCache() {
+  csrfTokenCache = { token: "", expiresAt: 0 };
+}
+
+function isCsrfRequiredError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.code === "csrf_required" || error.error === "csrf_required") return true;
+  return typeof error.message === "string" && error.message.includes("csrf_required");
+}
+
+async function ensureCsrfToken(force) {
   const now = Date.now();
-  if (csrfTokenCache.token && csrfTokenCache.expiresAt > now + 5000) {
+  if (!force && csrfTokenCache.token && csrfTokenCache.expiresAt > now + 5000) {
     return csrfTokenCache.token;
   }
   try {
@@ -730,32 +744,58 @@ async function ensureCsrfToken() {
   return "";
 }
 
-async function requestNonce(route, payload, token) {
-  try {
-    const body = { route: "/" + route, payload: payload || {} };
-    if (token) body.csrf_token = token;
-    const data = await rawRequest("POST", "ui/confirm-nonce", null, body);
-    return data && typeof data.confirm === "string" ? data.confirm : "";
-  } catch (error) {
-    return "";
+async function requestNonce(route, payload, token, forceRefresh) {
+  let currentToken = token || "";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (attempt > 0 || forceRefresh) {
+        currentToken = await ensureCsrfToken(true);
+      }
+      const body = { route: "/" + route, payload: payload || {} };
+      if (currentToken) body.csrf_token = currentToken;
+      const data = await rawRequest("POST", "ui/confirm-nonce", null, body);
+      return data && typeof data.confirm === "string" ? data.confirm : "";
+    } catch (error) {
+      if (attempt === 0 && isCsrfRequiredError(error)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      return "";
+    }
   }
+  return "";
 }
 
-async function secureWriteBody(path, body) {
+async function secureWriteBody(path, body, forceRefresh) {
   const route = String(path || "").replace(/^\/+/, "");
   const payload = Object.assign({}, body || {});
-  const token = await ensureCsrfToken();
+  const token = await ensureCsrfToken(Boolean(forceRefresh));
   if (token) payload.csrf_token = token;
   if (WRITE_CONFIRM_ROUTES.has(route)) {
-    const nonce = await requestNonce(route, payload, token);
+    const nonce = await requestNonce(route, payload, token, forceRefresh);
+    if (csrfTokenCache.token) payload.csrf_token = csrfTokenCache.token;
     if (nonce) payload.confirm = nonce;
   }
   return payload;
 }
 
 async function request(method, path, params, body) {
-  const payload = method === "GET" ? body : await secureWriteBody(path, body);
-  return rawRequest(method, path, params, payload);
+  const verb = String(method || "GET").toUpperCase();
+  if (verb === "GET") {
+    return rawRequest(verb, path, params, body);
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const payload = await secureWriteBody(path, body, attempt > 0);
+    try {
+      return await rawRequest(verb, path, params, payload);
+    } catch (error) {
+      if (attempt === 0 && isCsrfRequiredError(error)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      throw error;
+    }
+  }
 }
 
 async function rawRequest(method, path, params, body) {
@@ -780,8 +820,22 @@ async function rawRequest(method, path, params, body) {
     headers: method === "GET" ? undefined : { "Content-Type": "application/json" },
     body: method === "GET" ? undefined : JSON.stringify(body || {}),
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return unwrap(await response.json());
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = null;
+  }
+  if (!response.ok) {
+    const errCode = data && typeof data === "object" && typeof data.error === "string" ? data.error : "";
+    const errMsg =
+      (data && typeof data === "object" && (data.message || data.error)) || `HTTP ${response.status}`;
+    const err = new Error(errMsg);
+    err.status = response.status;
+    if (errCode) err.code = errCode;
+    throw err;
+  }
+  return unwrap(data);
 }
 
 function isBotFiltered() {

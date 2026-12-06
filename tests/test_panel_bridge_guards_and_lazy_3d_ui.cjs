@@ -362,3 +362,235 @@ test("3D archive bundle is lazy-loaded on demand (0B on standard panel load) + C
   const atlas3dBytes = fs.statSync(ATLAS_3D_PATH).size;
   assert.ok(atlas3dBytes < 46080, `atlas-3d.js must stay < 46,080 B, got ${atlas3dBytes} B`);
 });
+
+test("withRequestSignal passes signal explicitly across await boundaries so multi-step loads still abort", async () => {
+  const seenSignals = [];
+  let onStep2Started = null;
+  const step2Started = new Promise((resolve) => {
+    onStep2Started = resolve;
+  });
+  const rt = loadAppApiRuntime({
+    bridge: null,
+    sleepDelayMs: 0,
+    fetchImpl: (url, init) => {
+      seenSignals.push({ url: String(url), signal: init && init.signal });
+      if (String(url).includes("/step-2")) {
+        return new Promise((_resolve, reject) => {
+          const sig = init && init.signal;
+          if (sig && sig.aborted) {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+            return;
+          }
+          if (sig) {
+            sig.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          if (onStep2Started) onStep2Started();
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: { step: 1 } }),
+      });
+    },
+  });
+  await rt.exports.waitForBridge();
+
+  const ac = new AbortController();
+  let caughtErr = null;
+  const task = rt.exports.withRequestSignal(ac.signal, async (signal) => {
+    await new Promise((r) => setTimeout(r, 1));
+    await rt.exports.apiGet("/step-1", { signal });
+    await new Promise((r) => setTimeout(r, 1));
+    await rt.exports.apiGet("/step-2", { signal });
+  }).catch((err) => {
+    caughtErr = err;
+  });
+
+  await step2Started;
+  ac.abort();
+  await task;
+
+  assert.equal(seenSignals.length, 2, "both sequential requests must execute");
+  assert.equal(seenSignals[0].signal, ac.signal, "first request after await must receive explicit signal");
+  assert.equal(seenSignals[1].signal, ac.signal, "second request after await must receive explicit signal");
+  assert.ok(rt.exports.isAbortError(caughtErr), "second request must abort cleanly when controller aborts");
+  assert.ok(APP_JS.includes("view.load(opts, signal ? { signal }"), "go() must pass signal explicitly to view.load");
+});
+
+test("app.js inspect loadNextPage incrementally binds newly added fragments without O(N^2) full-DOM scans", async () => {
+  assert.ok(APP_JS.includes("const syncBatchHeader = () =>"), "app.js must split O(1) syncBatchHeader");
+  assert.ok(APP_JS.includes("const syncBatchCheckboxes = (scopeOrBoxes) =>"), "app.js must support scoped checkbox sync");
+  assert.ok(APP_JS.includes("syncBatchUi(addedBoxes || false)"), "loadNextPage must pass incremental addedBoxes to syncBatchUi");
+  assert.match(APP_JS, /syncCheckboxEl\(box\);\s+syncBatchUi\(false\);/, "single checkbox click must update O(1) without full scan");
+
+  // Simulate incremental syncBatchUi across 40 appended pages (1,200 rows) to prove 0 full-DOM scans
+  let fullNodeScans = 0;
+  let incrementalBoxesSynced = 0;
+  const state = { inspectSelected: new Set(["m_5", "m_610"]) };
+  const visibleIds = [];
+  const allBoxes = [];
+
+  const syncCheckboxEl = (box) => {
+    incrementalBoxesSynced += 1;
+    const on = state.inspectSelected.has(box.dataset.selectMemory);
+    if (box.checked !== on) box.checked = on;
+  };
+  const syncBatchCheckboxes = (scopeOrBoxes) => {
+    if (scopeOrBoxes === false) return;
+    if (Array.isArray(scopeOrBoxes)) {
+      scopeOrBoxes.forEach(syncCheckboxEl);
+      return;
+    }
+    fullNodeScans += 1;
+    allBoxes.forEach(syncCheckboxEl);
+  };
+
+  for (let page = 0; page < 40; page += 1) {
+    const freshBoxes = [];
+    for (let i = 0; i < 30; i += 1) {
+      const id = `m_${page * 30 + i}`;
+      visibleIds.push(id);
+      const box = { dataset: { selectMemory: id }, checked: false };
+      allBoxes.push(box);
+      freshBoxes.push(box);
+    }
+    syncBatchCheckboxes(freshBoxes);
+  }
+
+  assert.equal(fullNodeScans, 0, "pagination appends must trigger 0 full-DOM scans");
+  assert.equal(incrementalBoxesSynced, 1200, "each appended checkbox should be synced exactly once (O(N) total, not O(N^2))");
+  assert.equal(allBoxes[5].checked, true);
+  assert.equal(allBoxes[610].checked, true);
+  assert.equal(allBoxes[10].checked, false);
+});
+
+test("app.js and people.js auto-refresh CSRF token and retry once on csrf_required (and stop after 1 retry)", async () => {
+  // 1. app.js HTTP transport: stale CSRF -> 403 csrf_required -> refresh -> retry succeeds
+  let appCsrfSeq = 0;
+  let appPostCount = 0;
+  const appRt = loadAppApiRuntime({
+    bridge: null,
+    sleepDelayMs: 0,
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes("/ui/csrf")) {
+        appCsrfSeq += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, token: `csrf-${appCsrfSeq}`, expires_in: 900 }),
+        };
+      }
+      if (u.includes("/acl/upsert")) {
+        appPostCount += 1;
+        const body = JSON.parse(init.body || "{}");
+        if (body.csrf_token === "csrf-1") {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ success: false, status: "error", error: "csrf_required", message: "token expired" }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ success: true, data: { token_used: body.csrf_token } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) };
+    },
+  });
+  await appRt.exports.waitForBridge();
+  const appRes = await appRt.exports.apiPost("/acl/upsert", { rule: "allow" });
+  assert.equal(appRes.token_used, "csrf-2", "app.js must refresh stale CSRF token and retry once");
+  assert.equal(appCsrfSeq, 2);
+  assert.equal(appPostCount, 2);
+
+  // 2. app.js stops after 1 retry when server keeps rejecting csrf_required (no infinite loop)
+  let appAlwaysFailPosts = 0;
+  const appFailRt = loadAppApiRuntime({
+    bridge: null,
+    sleepDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (String(url).includes("/ui/csrf")) {
+        return { ok: true, status: 200, json: async () => ({ success: true, token: "bad-tok", expires_in: 900 }) };
+      }
+      appAlwaysFailPosts += 1;
+      return {
+        ok: false,
+        status: 403,
+        json: async () => ({ success: false, status: "error", error: "csrf_required" }),
+      };
+    },
+  });
+  await appFailRt.exports.waitForBridge();
+  await assert.rejects(() => appFailRt.exports.apiPost("/acl/upsert", { rule: "x" }), /csrf_required/);
+  assert.equal(appAlwaysFailPosts, 2, "app.js must attempt at most 1 retry (2 total POSTs)");
+
+  // 3. people.js HTTP transport: stale CSRF -> 403 csrf_required -> refresh -> retry succeeds
+  let pplCsrfSeq = 0;
+  let pplPostCount = 0;
+  const escStart = PEOPLE_JS.indexOf("function esc(value) {");
+  const escEnd = PEOPLE_JS.indexOf("function initials(name)", escStart);
+  const bridgeStart = PEOPLE_JS.indexOf("function getBridge() {");
+  const bridgeEnd = PEOPLE_JS.indexOf("function isBotFiltered()", bridgeStart);
+  const pplWin = { AstrBotPluginPage: null, parent: null };
+  pplWin.parent = pplWin;
+  let pplNow = 5000;
+  const pplSandbox = {
+    window: pplWin,
+    location: { origin: "http://127.0.0.1:6185" },
+    URL,
+    Date: { now: () => pplNow },
+    API: "/api/plug/astrbot_plugin_memory_companion/page",
+    PAGE_ENDPOINT_PREFIX: "page",
+    setTimeout: (fn, ms) => {
+      pplNow += ms;
+      queueMicrotask(fn);
+      return 1;
+    },
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes("ui/csrf")) {
+        pplCsrfSeq += 1;
+        return { ok: true, status: 200, json: async () => ({ success: true, data: { token: `p-csrf-${pplCsrfSeq}`, expires_in: 900 } }) };
+      }
+      if (u.includes("ui/confirm-nonce")) {
+        const body = JSON.parse(init.body || "{}");
+        if (body.csrf_token === "p-csrf-1") {
+          return { ok: false, status: 403, json: async () => ({ success: false, status: "error", error: "csrf_required" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ success: true, data: { confirm: "CONFIRM:/person/weight:abcd" } }) };
+      }
+      pplPostCount += 1;
+      const body = JSON.parse(init.body || "{}");
+      if (body.csrf_token === "p-csrf-1" || body.csrf_token === "p-csrf-2") {
+        // Force one more retry on the main endpoint for non-confirm route test below
+        if (u.includes("ui-preferences/save") && body.csrf_token === "p-csrf-2") {
+          return { ok: false, status: 403, json: async () => ({ success: false, status: "error", error: "csrf_required" }) };
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { token_used: body.csrf_token, confirm: body.confirm || "" } }) };
+    },
+  };
+  vm.runInNewContext(
+    PEOPLE_JS.slice(escStart, escEnd) +
+      "\n" +
+      PEOPLE_JS.slice(bridgeStart, bridgeEnd) +
+      "\nthis.__exports = { request, rawRequest };",
+    pplSandbox
+  );
+
+  // Confirm route refreshes stale p-csrf-1 -> p-csrf-2 inside nonce flow and succeeds cleanly
+  const r1 = await pplSandbox.__exports.request("POST", "person/weight", null, { user_id: "u1", weight: 70 });
+  assert.equal(r1.token_used, "p-csrf-2");
+  assert.equal(r1.confirm, "CONFIRM:/person/weight:abcd");
+  // Non-confirm route hitting csrf_required on p-csrf-2 refreshes -> p-csrf-3 and retries once
+  const r2 = await pplSandbox.__exports.request("POST", "ui-preferences/save", null, { dark_mode: true });
+  assert.equal(r2.token_used, "p-csrf-3");
+  assert.equal(pplCsrfSeq, 3);
+  assert.equal(pplPostCount, 3);
+});

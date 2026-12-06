@@ -804,5 +804,249 @@ class SchemaAndAstrBot430FallbackTests(unittest.TestCase):
         self.assertEqual(["p-new"], svc_both._host_fallback_provider_ids(ctx))
 
 
+class HostCoexistenceAndSecurityGuardTests(unittest.IsolatedAsyncioTestCase):
+    def test_quart_starlette_coexistence_large_json_gzip_binary_and_proxy_guard(self) -> None:
+        script = r"""
+import asyncio, gzip, importlib, json, sys
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from tests.package_bootstrap import bootstrap_package
+bootstrap_package()
+
+from quart import Quart, Response as RealQuartResponse
+from starlette.responses import Response as RealStarletteResponse
+
+page_api_mod = importlib.import_module("astrbot_plugin_memory_companion.page_api")
+PluginPageApi = page_api_mod.PluginPageApi
+
+async def _run():
+    app = Quart(__name__)
+
+    # 1. Outside any Quart or Starlette request context: _WebRequestProxy must NOT raise RuntimeError
+    with (
+        patch.object(page_api_mod, "astrbot_web_request", None),
+        patch.object(page_api_mod, "astrbot_json_response", None),
+    ):
+        assert page_api_mod.request.method == "GET"
+        assert dict(page_api_mod.request.args) == {}
+        assert dict(page_api_mod.request.headers) == {}
+        assert page_api_mod._is_fastapi_host() is False
+
+    # 2. Quart host + Starlette ALSO installed in venv (AstrBot 4.2x coexistence):
+    #    >16KB JSON auto-gzip, _build_binary_response, and send_file(BytesIO) must all
+    #    return Quart-compatible responses (NOT StarletteResponse -> HTTP 500).
+    big_items = [{"id": f"m_{i}", "content": "记忆内容测试" * 16} for i in range(400)]
+    async with app.test_request_context(
+        "/api/plug/astrbot_plugin_memory_companion/page/memories",
+        headers={"Accept-Encoding": "gzip, deflate"},
+    ):
+        with (
+            patch.object(page_api_mod, "astrbot_web_request", None),
+            patch.object(page_api_mod, "astrbot_json_response", None),
+        ):
+            assert page_api_mod._is_fastapi_host() is False
+
+            gz_resp = PluginPageApi._ok({"memories": big_items})
+            assert isinstance(gz_resp, RealQuartResponse), type(gz_resp)
+            assert not isinstance(gz_resp, RealStarletteResponse)
+            assert gz_resp.headers.get("Content-Encoding") == "gzip"
+            assert gz_resp.headers.get("Vary") == "Accept-Encoding"
+            made_gz = await app.make_response(gz_resp)
+            assert made_gz.status_code == 200
+            decoded = json.loads(gzip.decompress(await made_gz.get_data()).decode("utf-8"))
+            assert decoded["success"] is True and len(decoded["memories"]) == 400
+
+            bin_resp = page_api_mod._build_binary_response(
+                b"\x89PNG\r\n\x1a\n1234", status=200, mimetype="image/png"
+            )
+            assert isinstance(bin_resp, RealQuartResponse), type(bin_resp)
+            made_bin = await app.make_response(bin_resp)
+            assert made_bin.status_code == 200
+            assert await made_bin.get_data() == b"\x89PNG\r\n\x1a\n1234"
+
+            file_resp = await page_api_mod.send_file(BytesIO(b"photo-bytes"), mimetype="image/png")
+            assert not isinstance(file_resp, RealStarletteResponse)
+            made_file = await app.make_response(file_resp)
+            assert made_file.status_code == 200
+            assert await made_file.get_data() == b"photo-bytes"
+
+    # 3. Even when astrbot.api.web IS present in the same venv, an active Quart request
+    #    must still select Quart responses (not StarletteResponse).
+    async with app.test_request_context(
+        "/api/plug/astrbot_plugin_memory_companion/page/stats",
+        headers={"Accept-Encoding": "gzip"},
+    ):
+        assert page_api_mod._is_fastapi_host() is False
+        gz_resp2 = PluginPageApi._ok({"memories": big_items})
+        assert isinstance(gz_resp2, RealQuartResponse), type(gz_resp2)
+
+    # 4. Active Starlette / FastAPI request (AstrBot 4.30+ with quart installed):
+    #    _is_fastapi_host() returns True and >16KB JSON / binary return StarletteResponse.
+    try:
+        import astrbot.api.web as web_mod
+        from starlette.requests import Request as StarletteRequest
+    except Exception:
+        web_mod = None
+        StarletteRequest = None
+
+    if web_mod is not None and StarletteRequest is not None:
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/plug/astrbot_plugin_memory_companion/page/memories",
+            "query_string": b"",
+            "headers": [(b"accept-encoding", b"gzip")],
+            "client": ("127.0.0.1", 12345),
+        }
+        plugin_req = web_mod.PluginRequest(StarletteRequest(scope), username="admin")
+        with web_mod.bind_request_context(plugin_req):
+            assert page_api_mod._is_fastapi_host() is True
+            star_gz = PluginPageApi._ok({"memories": big_items})
+            assert isinstance(star_gz, RealStarletteResponse), type(star_gz)
+            assert star_gz.headers.get("content-encoding") == "gzip"
+            decoded_star = json.loads(gzip.decompress(star_gz.body).decode("utf-8"))
+            assert len(decoded_star["memories"]) == 400
+
+            star_bin = page_api_mod._build_binary_response(
+                b"icon-bytes", status=200, mimetype="image/png"
+            )
+            assert isinstance(star_bin, RealStarletteResponse), type(star_bin)
+
+            star_file = await page_api_mod.send_file(BytesIO(b"star-bytes"), mimetype="image/png")
+            assert isinstance(star_file, RealStarletteResponse), type(star_file)
+
+asyncio.run(_run())
+print("QUART_STARLETTE_COEXIST_OK")
+"""
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(ROOT)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=60,
+        )
+        self.assertEqual(0, proc.returncode, proc.stdout + "\n" + proc.stderr)
+        self.assertIn("QUART_STARLETTE_COEXIST_OK", proc.stdout)
+
+    async def test_sensitive_read_endpoints_admin_gate_and_all_post_csrf_guard(self) -> None:
+        store = SimpleNamespace(
+            export_portable_data=AsyncMock(return_value={"memories": []}),
+            list_memories=AsyncMock(return_value=[]),
+        )
+        service = SimpleNamespace(
+            store=store,
+            data_dir="",
+            config=SimpleNamespace(raw={}, bool=lambda k, d=False: d, get=lambda k, d=None: d),
+            export_portable_data=AsyncMock(return_value={"memories": [], "people": []}),
+            preview_portable_data=lambda path: {"path": path, "count": 0},
+            preview_qq_historical_chat=AsyncMock(return_value={"messages": []}),
+            audit_preview=AsyncMock(return_value={"items": []}),
+            migrator=SimpleNamespace(preview=lambda path="": {"records": 0}),
+        )
+        api = PluginPageApi(SimpleNamespace(service=service))
+        route_map = {path: (handler, methods) for path, handler, methods, _desc in api._route_specs()}
+
+        # Every */preview route plus /data/export and /search/blocked-items must be in UI_SENSITIVE_READ_ENDPOINTS
+        self.assertIn("/data/export", page_api_module.UI_SENSITIVE_READ_ENDPOINTS)
+        self.assertIn("/search/blocked-items", page_api_module.UI_SENSITIVE_READ_ENDPOINTS)
+        for route in route_map:
+            if route.endswith("/preview"):
+                self.assertIn(route, page_api_module.UI_SENSITIVE_READ_ENDPOINTS, route)
+
+        browser_headers = {"Origin": "http://127.0.0.1:6185"}
+
+        async def _invoke(route: str, method: str, *, headers=None, payload=None, args=None):
+            handler, _methods = route_map[route]
+            wrapped = api._wrap_route(route, handler)
+            req = SimpleNamespace(
+                args=args or {},
+                method=method,
+                headers=headers or {},
+                get_json=AsyncMock(return_value=payload if payload is not None else {}),
+            )
+            with patch.object(page_api_module, "request", req), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                return await wrapped()
+
+        # 1. Browser POST to read-classified routes (/data/export, /search/blocked-items, /search,
+        #    /conversation-import/qq/preview, /maintenance/audit/preview) MUST fail 403 csrf_required without CSRF.
+        for post_route in (
+            "/data/export",
+            "/search/blocked-items",
+            "/search",
+            "/conversation-import/qq/preview",
+            "/maintenance/audit/preview",
+        ):
+            with self.subTest(csrf_route=post_route):
+                resp = await _invoke(post_route, "POST", headers=browser_headers, payload={})
+                self.assertEqual(403, resp.status_code)
+                self.assertEqual("csrf_required", resp.payload["error"])
+
+        # 2. With valid CSRF token, non-admin MUST be rejected with 403 admin_required on
+        #    /data/export, /search/blocked-items, and */preview routes (both POST and GET).
+        csrf_resp = await _invoke("/ui/csrf", "GET")
+        valid_csrf = csrf_resp.payload["token"]
+        authed_headers = {**browser_headers, "X-CSRF-Token": valid_csrf}
+
+        with patch.object(api, "_dashboard_admin_state", return_value="denied"):
+            for route, method in (
+                ("/data/export", "POST"),
+                ("/search/blocked-items", "POST"),
+                ("/conversation-import/qq/preview", "POST"),
+                ("/maintenance/audit/preview", "POST"),
+                ("/data/import/preview", "GET"),
+                ("/import/livingmemory/preview", "GET"),
+                ("/maintenance/summary_orphans/preview", "GET"),
+                ("/atlas/preview", "GET"),
+            ):
+                with self.subTest(admin_route=route, method=method):
+                    hdrs = authed_headers if method == "POST" else {}
+                    resp = await _invoke(route, method, headers=hdrs, payload={}, args={"path": "x.jsonl"})
+                    self.assertEqual(403, resp.status_code)
+                    self.assertEqual("admin_required", resp.payload["error"])
+
+        # 3. Admin with valid CSRF token succeeds on /data/export and /search/blocked-items.
+        with patch.object(api, "_dashboard_admin_state", return_value="allowed"):
+            exp_ok = await _invoke("/data/export", "POST", headers=authed_headers, payload={})
+            self.assertEqual(200, exp_ok.status_code)
+            self.assertTrue(exp_ok.payload["success"])
+
+            blk_ok = await _invoke(
+                "/search/blocked-items",
+                "POST",
+                headers=authed_headers,
+                payload={"search_id": "ms_missing", "rule_code": "acl_denied"},
+            )
+            self.assertEqual(200, blk_ok.status_code)
+            self.assertTrue(blk_ok.payload["success"])
+
+    def test_csrf_tokens_and_confirm_nonces_enforce_1024_capacity_cap(self) -> None:
+        api = PluginPageApi(SimpleNamespace(service=SimpleNamespace(store=SimpleNamespace(), data_dir="")))
+        issued_tokens = []
+        for _ in range(1200):
+            tok, _ttl = api._issue_csrf_token()
+            issued_tokens.append(tok)
+        self.assertEqual(page_api_module.UI_CSRF_MAX_TOKENS, 1024)
+        self.assertEqual(1024, len(api._csrf_tokens))
+        self.assertNotIn(issued_tokens[0], api._csrf_tokens)
+        self.assertNotIn(issued_tokens[175], api._csrf_tokens)
+        self.assertIn(issued_tokens[176], api._csrf_tokens)
+        self.assertIn(issued_tokens[-1], api._csrf_tokens)
+
+        for idx in range(1200):
+            api._issue_confirmation_nonce("/memory/delete", {"id": f"m_{idx}"})
+        self.assertEqual(page_api_module.UI_CONFIRM_NONCE_MAX_ENTRIES, 1024)
+        self.assertEqual(1024, len(api._confirm_nonces))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -248,14 +248,42 @@ const viewNavigationGuard = createLatestRequestGuard();
 
 let activeScopedRequestSignal = null;
 
+function makeAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function createScopedApiGet(signal) {
+  if (!signal) return apiGet;
+  return (path, reqOptions) => apiGet(path, Object.assign({ signal }, reqOptions || {}));
+}
+
 function withRequestSignal(signal, fn) {
+  const activeSignal = signal || undefined;
+  const scopedGet = createScopedApiGet(activeSignal);
   const prev = activeScopedRequestSignal;
-  activeScopedRequestSignal = signal || null;
+  activeScopedRequestSignal = activeSignal || null;
   try {
-    return fn();
+    return fn(activeSignal, scopedGet);
   } finally {
     activeScopedRequestSignal = prev;
   }
+}
+
+function invalidateCsrfTokenCache() {
+  csrfTokenCache = { token: "", expiresAt: 0 };
+}
+
+function isCsrfRequiredError(error, data) {
+  if (data && typeof data === "object") {
+    if (data.error === "csrf_required" || data.code === "csrf_required") return true;
+  }
+  if (error && typeof error === "object") {
+    if (error.code === "csrf_required" || error.error === "csrf_required") return true;
+    if (typeof error.message === "string" && error.message.includes("csrf_required")) return true;
+  }
+  return false;
 }
 
 async function apiGet(path, reqOptions) {
@@ -267,35 +295,55 @@ async function apiPost(path, payload, reqOptions) {
 }
 
 async function apiRequest(path, options) {
-  const signal = (options && options.signal) || activeScopedRequestSignal || undefined;
+  options = options || {};
+  const signal = options.signal || activeScopedRequestSignal || undefined;
   const method = (options.method || "GET").toUpperCase();
-  // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
-  if (method !== "GET") {
-    options.body = await withCsrfToken(options.body);
-    options.body = await withConfirmation(path, options.body);
-  }
-  const httpAvailable = canUseHttpFallback();
-  const bridge = getBridge() || await waitForBridge();
-  let data;
-  if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
-    data = await bridgeRequest(bridge, path, method, options.body);
-  } else if (httpAvailable) {
-    data = await httpRequest(path, method, options.body, signal);
-  } else {
-    throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
-  }
-  if (typeof data === "string") {
-    try {
-      data = JSON.parse(data);
-    } catch (error) {
-      throw new Error(data);
+  const baseBody = method !== "GET" ? Object.assign({}, options.body || {}) : options.body;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const forceCsrfRefresh = attempt > 0;
+    if (signal && signal.aborted) throw makeAbortError();
+    // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
+    if (method !== "GET") {
+      options.body = await withCsrfToken(baseBody, forceCsrfRefresh);
+      options.body = await withConfirmation(path, options.body, forceCsrfRefresh);
     }
+    if (signal && signal.aborted) throw makeAbortError();
+    const httpAvailable = canUseHttpFallback();
+    const bridge = getBridge() || await waitForBridge();
+    if (signal && signal.aborted) throw makeAbortError();
+    let data;
+    try {
+      if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
+        data = await bridgeRequest(bridge, path, method, options.body);
+      } else if (httpAvailable) {
+        data = await httpRequest(path, method, options.body, signal);
+      } else {
+        throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
+      }
+    } catch (error) {
+      if (method !== "GET" && attempt === 0 && isCsrfRequiredError(error)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      throw error;
+    }
+    if (typeof data === "string") {
+      try {
+        data = JSON.parse(data);
+      } catch (error) {
+        throw new Error(data);
+      }
+    }
+    if (method !== "GET" && attempt === 0 && isCsrfRequiredError(null, data)) {
+      invalidateCsrfTokenCache();
+      continue;
+    }
+    if (data && data.status === "error") {
+      throw new Error(data.message || data.error || "请求失败");
+    }
+    if (!data || data.success === false) throw new Error(data && data.error ? data.error : "请求失败");
+    return guardPayload(data.data !== undefined ? data.data : data, path);
   }
-  if (data && data.status === "error") {
-    throw new Error(data.message || data.error || "请求失败");
-  }
-  if (!data || data.success === false) throw new Error(data && data.error ? data.error : "请求失败");
-  return guardPayload(data.data !== undefined ? data.data : data, path);
 }
 
 // 与后端 _wrap_route 的确认口径一一对应：
@@ -372,35 +420,47 @@ async function ensureCsrfToken(force) {
   return token;
 }
 
-async function withCsrfToken(body) {
+async function withCsrfToken(body, forceRefresh) {
   const payload = Object.assign({}, body || {});
-  const token = await ensureCsrfToken(false);
+  const token = await ensureCsrfToken(Boolean(forceRefresh));
   if (token) payload.csrf_token = token;
   return payload;
 }
 
-async function requestConfirmationNonce(route, payload) {
-  let data = null;
-  try {
-    const token = await ensureCsrfToken(false);
-    const requestBody = { route: route, payload: payload || {} };
-    if (token) requestBody.csrf_token = token;
-    data = await rawApiRequest("/ui/confirm-nonce", "POST", requestBody);
-  } catch (error) {
-    return "";
+async function requestConfirmationNonce(route, payload, forceRefresh) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let data = null;
+    try {
+      const token = await ensureCsrfToken(Boolean(forceRefresh) || attempt > 0);
+      const requestBody = { route: route, payload: payload || {} };
+      if (token) requestBody.csrf_token = token;
+      data = await rawApiRequest("/ui/confirm-nonce", "POST", requestBody);
+    } catch (error) {
+      if (attempt === 0 && isCsrfRequiredError(error)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      return "";
+    }
+    if (attempt === 0 && isCsrfRequiredError(null, data)) {
+      invalidateCsrfTokenCache();
+      continue;
+    }
+    const body = payloadOf(data);
+    return body && typeof body.confirm === "string" ? body.confirm : "";
   }
-  const body = payloadOf(data);
-  return body && typeof body.confirm === "string" ? body.confirm : "";
+  return "";
 }
 
 // P9：确认串改为一次性 nonce——先向服务端要 "<canonical>:<nonce>"，取不到时
 // 回退到固定串（非浏览器上下文仍然接受，便于本地脚本与排查）。
-async function withConfirmation(path, body) {
+async function withConfirmation(path, body, forceRefresh) {
   const route = String(path || "").split("?")[0];
   if (!CONFIRMATION_ROUTES.has(route)) return body;
   const payload = Object.assign({}, body || {});
   const canonical = canonicalConfirmation(route, payload);
-  const nonce = await requestConfirmationNonce(route, payload);
+  const nonce = await requestConfirmationNonce(route, payload, forceRefresh);
+  if (csrfTokenCache.token) payload.csrf_token = csrfTokenCache.token;
   payload.confirm = nonce || canonical;
   return payload;
 }
@@ -436,6 +496,7 @@ async function httpRequest(path, method, body, signal) {
   if (!response.ok || (data && data.success === false)) {
     const error = new Error((data && data.error) || "请求失败（HTTP " + response.status + "）");
     error.status = response.status;
+    if (data && typeof data.error === "string") error.code = data.error;
     throw error;
   }
   return data;
@@ -445,6 +506,7 @@ async function apiTry(fn, fallback) {
   try {
     return await fn();
   } catch (error) {
+    if (typeof isAbortError === "function" && isAbortError(error)) throw error;
     return fallback;
   }
 }
@@ -1333,11 +1395,12 @@ async function go(viewId, options) {
   }
 
   try {
-    const runLoad = () => view.load(opts);
+    const loadSignal = navTicket ? navTicket.signal : undefined;
+    const runLoad = (signal) => view.load(opts, signal ? { signal } : (loadSignal ? { signal: loadSignal } : {}));
     const payload = await (
       typeof withRequestSignal === "function" && navTicket
-        ? withRequestSignal(navTicket.signal, runLoad)
-        : runLoad()
+        ? withRequestSignal(loadSignal, runLoad)
+        : runLoad(loadSignal)
     );
     if (token !== renderToken || (navGuard && !navGuard.isCurrent(navTicket))) return;
     runActiveViewCleanups();
@@ -2213,7 +2276,8 @@ async function openMemory(memoryId) {
   await withBusy("正在读取记忆…", async () => {
     let response;
     try {
-      response = await withRequestSignal(ticket.signal, () => {
+      response = await withRequestSignal(ticket.signal, (_scopedSignal, scopedApiGet) => {
+        const apiGet = scopedApiGet;
         const req = (async () => {
           const response = await apiGet("/memory?id=" + encodeURIComponent(memoryId));
           return response;
@@ -2576,19 +2640,20 @@ defineView("overview", {
   navLabel: "总览",
   eyebrow: "Overview",
   hint: "记忆库规模、范围分布与联动状态的整体快照",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const [statsPayload, buckets, core, caps, coord, memories, personal, injectionLogs, botsPayload, recoveryPayload] = await Promise.all([
-      apiGet("/stats"),
-      apiTry(() => apiGet("/buckets?limit=160"), { buckets: [] }),
-      apiTry(() => apiGet("/core-memory"), { blocks: [] }),
-      apiTry(() => apiGet("/capabilities/bot-personal"), {}),
-      apiTry(() => apiGet("/coordination/status"), { status: {} }),
+      apiGet("/stats", reqOpts),
+      apiTry(() => apiGet("/buckets?limit=160", reqOpts), { buckets: [] }),
+      apiTry(() => apiGet("/core-memory", reqOpts), { blocks: [] }),
+      apiTry(() => apiGet("/capabilities/bot-personal", reqOpts), {}),
+      apiTry(() => apiGet("/coordination/status", reqOpts), { status: {} }),
       // 列表接口必须带范围；总览用显式的 scope=all 表示“所有范围”。
-      apiTry(() => apiGet("/memories?scope=all&limit=80"), { memories: [] }),
-      apiTry(() => apiGet("/companion/personal-memory?limit=1"), null),
-      apiTry(() => apiGet("/logs?limit=12"), { items: [] }),
-      apiTry(() => apiGet("/bots"), { bots: [] }),
-      apiTry(() => apiGet("/maintenance/summary_status"), null),
+      apiTry(() => apiGet("/memories?scope=all&limit=80", reqOpts), { memories: [] }),
+      apiTry(() => apiGet("/companion/personal-memory?limit=1", reqOpts), null),
+      apiTry(() => apiGet("/logs?limit=12", reqOpts), { items: [] }),
+      apiTry(() => apiGet("/bots", reqOpts), { bots: [] }),
+      apiTry(() => apiGet("/maintenance/summary_status", reqOpts), null),
     ]);
     const stats = (statsPayload && statsPayload.stats) || {};
     state.stats = stats;
@@ -2961,9 +3026,9 @@ defineView("overview", {
 /* ============================================================
    视图：记忆导航
    ============================================================ */
-async function loadPool() {
+async function loadPool(reqOptions) {
   if (state.pool) return state.pool;
-  const result = await apiGet("/memories?scope=all&limit=200");
+  const result = await apiGet("/memories?scope=all&limit=200", reqOptions);
   state.pool = Array.isArray(result.memories) ? result.memories : [];
   return state.pool;
 }
@@ -2977,13 +3042,14 @@ defineView("navigate", {
   navLabel: "记忆导航",
   eyebrow: "Library · Navigate",
   hint: "按记忆归属进入：私聊、群聊、用户档案、Bot 个人、核心记忆与外部接口",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     await withBusy("正在读取记忆分布…", async () => {});
     const [statsPayload, core, pool, buckets] = await Promise.all([
-      apiGet("/stats"),
-      apiTry(() => apiGet("/core-memory"), { blocks: [] }),
-      apiTry(loadPool, []),
-      apiTry(() => apiGet("/buckets?limit=160"), { buckets: [] }),
+      apiGet("/stats", reqOpts),
+      apiTry(() => apiGet("/core-memory", reqOpts), { blocks: [] }),
+      apiTry(() => loadPool(reqOpts), []),
+      apiTry(() => apiGet("/buckets?limit=160", reqOpts), { buckets: [] }),
     ]);
     const statsData = (statsPayload && statsPayload.stats) || {};
     const byScope = statsData.by_scope || {};
@@ -3152,14 +3218,15 @@ defineView("inspect", {
   navLabel: "记忆检视",
   eyebrow: "Library · Inspect",
   hint: "按范围、类型、可见性和生命周期筛选，逐条核对 46 项记忆参数",
-  async load(options) {
+  async load(options, reqCtx) {
     const opts = options || {};
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     if (opts.scope) state.filters.scope = opts.scope;
     if (opts.target) state.filters.target = opts.target;
     const filters = Object.assign({}, state.filters);
     const [botsPayload, result] = await Promise.all([
-      apiTry(() => apiGet("/bots"), { bots: [], persona: "" }),
-      apiGet("/memories?" + buildInspectParams(filters, 0, INSPECT_PAGE_SIZE)),
+      apiTry(() => apiGet("/bots", reqOpts), { bots: [], persona: "" }),
+      apiGet("/memories?" + buildInspectParams(filters, 0, INSPECT_PAGE_SIZE), reqOpts),
     ]);
     const rawList = Array.isArray(result.memories) ? result.memories : [];
     const memories = filterInspectMemories(rawList, filters);
@@ -3365,7 +3432,16 @@ defineView("inspect", {
     }
     const barScope = batchBarEl || node;
 
-    const syncBatchUi = () => {
+    const syncCheckboxEl = (box) => {
+      if (!box || !box.dataset) return;
+      const mid = compact(box.dataset.selectMemory);
+      const on = state.inspectSelected.has(mid);
+      if (box.checked !== on) box.checked = on;
+      const wrap = typeof box.closest === "function" ? box.closest("[data-row-wrap]") : null;
+      if (wrap && wrap.classList) wrap.classList.toggle("is-selected", on);
+    };
+
+    const syncBatchHeader = () => {
       const count = state.inspectSelected.size;
       const total = visibleIds.length;
       const selectAll = $("#inspectSelectAll", node);
@@ -3381,19 +3457,28 @@ defineView("inspect", {
       const countNode = $("#batchSelectedCount", barScope);
       if (countNode) countNode.textContent = fmtInt(count);
       if (bar) bar.classList.toggle("is-open", count > 0);
-      const listEl = $("#inspectList", node);
-      if (listEl) listEl.classList.toggle("inspect-list-has-bar", count > 0);
+      const listElRef = $("#inspectList", node);
+      if (listElRef) listElRef.classList.toggle("inspect-list-has-bar", count > 0);
       if (count === 0) {
         const tune = $("#batchTunePanel", barScope);
         if (tune) tune.hidden = true;
       }
-      $$("[data-select-memory]", node).forEach((box) => {
-        const mid = compact(box.dataset.selectMemory);
-        const on = state.inspectSelected.has(mid);
-        if (box.checked !== on) box.checked = on;
-        const wrap = box.closest("[data-row-wrap]");
-        if (wrap) wrap.classList.toggle("is-selected", on);
-      });
+    };
+
+    const syncBatchCheckboxes = (scopeOrBoxes) => {
+      if (scopeOrBoxes === false) return;
+      if (Array.isArray(scopeOrBoxes)) {
+        scopeOrBoxes.forEach(syncCheckboxEl);
+        return;
+      }
+      const rootScope = scopeOrBoxes && typeof scopeOrBoxes.querySelectorAll === "function" ? scopeOrBoxes : node;
+      $$("[data-select-memory]", rootScope).forEach(syncCheckboxEl);
+    };
+
+    const syncBatchUi = (incrementalScope) => {
+      syncBatchHeader();
+      if (incrementalScope === false) return;
+      syncBatchCheckboxes(incrementalScope);
     };
 
     $$("[data-filter-key]", node).forEach((button) => {
@@ -3463,14 +3548,43 @@ defineView("inspect", {
         if (fresh.length && listEl) {
           const startIndex = loadedCount;
           const html = fresh.map((memory, idx) => inspectSelectableRow(memory, startIndex + idx)).join("");
-          if (typeof listEl.insertAdjacentHTML === "function") {
+          let addedBoxes = null;
+          if (
+            typeof document !== "undefined"
+            && typeof document.createElement === "function"
+            && typeof listEl.appendChild === "function"
+          ) {
+            const tpl = document.createElement("template");
+            if (tpl && tpl.content && typeof tpl.content.querySelectorAll === "function") {
+              tpl.innerHTML = html;
+              addedBoxes = Array.from(tpl.content.querySelectorAll("[data-select-memory]"));
+              listEl.appendChild(tpl.content);
+            } else {
+              const tmp = document.createElement("div");
+              tmp.innerHTML = html;
+              addedBoxes = typeof tmp.querySelectorAll === "function"
+                ? Array.from(tmp.querySelectorAll("[data-select-memory]"))
+                : [];
+              while (tmp.firstChild) listEl.appendChild(tmp.firstChild);
+            }
+          } else if (typeof listEl.insertAdjacentHTML === "function") {
+            const prevLen = listEl.children ? listEl.children.length : 0;
             listEl.insertAdjacentHTML("beforeend", html);
+            if (listEl.children) {
+              addedBoxes = [];
+              for (let i = prevLen; i < listEl.children.length; i += 1) {
+                const child = listEl.children[i];
+                if (child && typeof child.querySelectorAll === "function") {
+                  addedBoxes.push(...child.querySelectorAll("[data-select-memory]"));
+                }
+              }
+            }
           } else {
             listEl.innerHTML += html;
           }
           loadedCount += fresh.length;
           visibleIds.push(...fresh.map((item) => compact(item.id)).filter(Boolean));
-          syncBatchUi();
+          syncBatchUi(addedBoxes || false);
         }
         const apiHasMore = typeof result.has_more === "boolean"
           ? result.has_more
@@ -3545,7 +3659,8 @@ defineView("inspect", {
       const mid = compact(box.dataset.selectMemory);
       const idx = Number(box.dataset.selectIndex);
       const want = Boolean(box.checked);
-      if (event.shiftKey && state.inspectLastIndex >= 0 && Number.isInteger(idx)) {
+      const isRangeToggle = Boolean(event.shiftKey && state.inspectLastIndex >= 0 && Number.isInteger(idx));
+      if (isRangeToggle) {
         const lo = Math.min(state.inspectLastIndex, idx);
         const hi = Math.max(state.inspectLastIndex, idx);
         for (let i = lo; i <= hi; i += 1) {
@@ -3559,7 +3674,12 @@ defineView("inspect", {
         else state.inspectSelected.delete(mid);
       }
       if (Number.isInteger(idx)) state.inspectLastIndex = idx;
-      syncBatchUi();
+      if (isRangeToggle) {
+        syncBatchUi();
+      } else {
+        syncCheckboxEl(box);
+        syncBatchUi(false);
+      }
     });
 
     $$("[data-batch-imp-preset]", barScope).forEach((pill) => {
@@ -3735,8 +3855,9 @@ defineView("prompts", {
   navLabel: "提示词模板",
   eyebrow: "Settings · Prompts",
   hint: "可视化微调总结与提取提示词，覆盖内容独立保存在插件数据目录，升级插件不丢失",
-  async load() {
-    const result = await apiPost("/maintenance/prompt-templates", { action: "list" });
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
+    const result = await apiPost("/maintenance/prompt-templates", { action: "list" }, reqOpts);
     return {
       templates: Array.isArray(result.templates) ? result.templates : [],
       overriddenCount: int(result.overridden_count),
@@ -3961,8 +4082,9 @@ defineView("core", {
   navLabel: "核心记忆",
   eyebrow: "Library · Core",
   hint: "始终参与注入的稳定事实、规则与边界，按作用域与优先级排序",
-  async load() {
-    const result = await apiTry(() => apiGet("/core-memory"), { blocks: [] });
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
+    const result = await apiTry(() => apiGet("/core-memory", reqOpts), { blocks: [] });
     const blocks = Array.isArray(result.blocks) ? result.blocks : [];
     blocks.sort((a, b) => int(b.priority) - int(a.priority));
     return { blocks };
@@ -4193,8 +4315,9 @@ defineView("botlife", {
   navLabel: "Bot 日程与相册",
   eyebrow: "Library · Bot Self",
   hint: "Bot 自己的一天：日程安排、每日状态、相册、主观记忆与细化片段",
-  async load(options) {
+  async load(options, reqCtx) {
     const opts = options || {};
+    const apiGet = createScopedApiGet(reqCtx && reqCtx.signal);
     if (opts.date) botLifeDate = opts.date;
     const params = botLifeDate ? "?date=" + encodeURIComponent(botLifeDate) + "&limit=80" : "?limit=80";
     const result = await apiTry(() => apiGet("/companion/personal-memory" + params), { available: false });
@@ -5767,9 +5890,10 @@ defineView("microscope", {
   navLabel: "记忆显微镜",
   eyebrow: "Insight · Microscope",
   hint: "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     if (!Array.isArray(state.bots) && typeof apiTry === "function" && typeof apiGet === "function") {
-      const botPayload = await apiTry(() => apiGet("/bots"), { bots: [], persona: "" });
+      const botPayload = await apiTry(() => apiGet("/bots", reqOpts), { bots: [], persona: "" });
       state.bots = Array.isArray(botPayload && botPayload.bots) ? botPayload.bots : [];
       if (botPayload && compact(botPayload.persona)) {
         state.activePersona = compact(botPayload.persona);
@@ -6623,10 +6747,11 @@ defineView("synergy", {
   navLabel: "互动协同",
   eyebrow: "Insight · Synergy",
   hint: "表达权威归属、记忆触动趋势与情绪连续性 —— 只读，由陪伴插件主导",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const [persona, coord] = await Promise.all([
-      apiTry(() => apiGet("/persona-state"), null),
-      apiTry(() => apiGet("/coordination/status"), { status: {} }),
+      apiTry(() => apiGet("/persona-state", reqOpts), null),
+      apiTry(() => apiGet("/coordination/status", reqOpts), { status: {} }),
     ]);
     return { persona, coord: (coord && coord.status) || {} };
   },
@@ -6769,11 +6894,12 @@ defineView("companion", {
   navLabel: "陪伴插件",
   eyebrow: "Bridge · Companion",
   hint: "主动陪伴插件的桥接状态、能力开关与个人记忆产出",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const [caps, coord, personal] = await Promise.all([
-      apiTry(() => apiGet("/capabilities/bot-personal"), null),
-      apiTry(() => apiGet("/coordination/status"), { status: {} }),
-      apiTry(() => apiGet("/companion/personal-memory?limit=40"), null),
+      apiTry(() => apiGet("/capabilities/bot-personal", reqOpts), null),
+      apiTry(() => apiGet("/coordination/status", reqOpts), { status: {} }),
+      apiTry(() => apiGet("/companion/personal-memory?limit=40", reqOpts), null),
     ]);
     return { caps, coord: (coord && coord.status) || {}, personal };
   },
@@ -7778,12 +7904,13 @@ defineView("external", {
   navLabel: "外部接口",
   eyebrow: "Bridge · External & MCP",
   hint: "管理本机受限外部记忆 API Key / MCP 桥接，并按来源查看外部写入的记忆",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     let externalApi = null;
     let externalApiError = "";
     const [pool] = await Promise.all([
-      loadPool(),
-      apiPost("/maintenance/external-api-keys", { action: "list", audit_limit: 25 })
+      loadPool(reqOpts),
+      apiPost("/maintenance/external-api-keys", { action: "list", audit_limit: 25 }, reqOpts)
         .then((res) => {
           externalApi = res;
         })
@@ -7946,7 +8073,8 @@ defineView("chatimport", {
   navLabel: "历史聊天",
   eyebrow: "Import · Chat",
   hint: "从当前 QQ 连接读取时段记录，或导入已有聊天文件，确认身份后再生成记忆",
-  async load() {
+  async load(_opts, reqCtx) {
+    const apiGet = createScopedApiGet(reqCtx && reqCtx.signal);
     if (importState.tab === "qq" && !importState.caps) {
       importState.caps = await apiTry(() => apiGet("/conversation-import/qq/capabilities"), null);
     }
@@ -8379,7 +8507,7 @@ function renderDbHealthCard(dbHealthRes, shrinkReport) {
 }
 
 function fetchDbHealthSnapshot() {
-  return apiGet("/maintenance/db_health")
+  return apiGet("/maintenance/db_health", arguments[0])
     .then((res) => ({ ok: true, health: (res && res.health) || res || null }))
     .catch((err) => ({ ok: false, error: (err && err.message) || "数据库体检读取失败" }));
 }
@@ -8436,7 +8564,7 @@ function computeBackupQuotaPresets(referenceBytes, currentMaxMb) {
 }
 
 function fetchBackupsSnapshot() {
-  return apiPost("/maintenance/backups", { action: "list" })
+  return apiPost("/maintenance/backups", { action: "list" }, arguments[0])
     .then((res) => ({ ok: true, data: (res && res.data) || res || { backups: [], summary: {} } }))
     .catch((err) => ({ ok: false, error: (err && err.message) || "备份列表读取失败" }));
 }
@@ -8903,7 +9031,7 @@ function renderShadowEmbeddingCard(shadowRes, draftInputs) {
 }
 
 function fetchShadowEmbeddingSnapshot() {
-  return apiPost("/maintenance/shadow-embedding", { action: "status" })
+  return apiPost("/maintenance/shadow-embedding", { action: "status" }, arguments[0])
     .then((res) => ({ ok: true, data: (res && res.data) || res || {} }))
     .catch((err) => ({ ok: false, error: (err && err.message) || "影子索引状态读取失败" }));
 }
@@ -8963,12 +9091,13 @@ defineView("migrate", {
   navLabel: "维护与迁移",
   eyebrow: "Import · Maintenance",
   hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const [preset, dbHealth, backups, shadowEmbed] = await Promise.all([
-      apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
-      fetchDbHealthSnapshot(),
-      fetchBackupsSnapshot(),
-      fetchShadowEmbeddingSnapshot(),
+      apiTry(() => apiGet("/operations/preset", reqOpts), { preset: {}, allowed_import_roots: {} }),
+      fetchDbHealthSnapshot(reqOpts),
+      fetchBackupsSnapshot(reqOpts),
+      fetchShadowEmbeddingSnapshot(reqOpts),
     ]);
     return {
       preset: preset.preset || {},
@@ -9837,13 +9966,14 @@ const batchesView = (fixedTab, viewId) => {
     navLabel: meta.title,
     eyebrow: meta.eyebrow,
     hint: meta.hint,
-    async load() {
+    async load(_opts, reqCtx) {
+      const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
       const [batches, recovery] = await Promise.all([
         apiTry(
-          () => apiGet("/maintenance/summary_batches?state=" + fixedTab + "&limit=" + QUARANTINE_PAGE_SIZE + "&offset=0"),
+          () => apiGet("/maintenance/summary_batches?state=" + fixedTab + "&limit=" + QUARANTINE_PAGE_SIZE + "&offset=0", reqOpts),
           { total: 0, legacy_failures: 0, batches: [] }
         ),
-        fixedTab === "pending" ? apiTry(() => apiGet("/maintenance/summary_status"), null) : null,
+        fixedTab === "pending" ? apiTry(() => apiGet("/maintenance/summary_status", reqOpts), null) : null,
       ]);
       return { ...batches, recovery: recovery && recovery.status };
     },
@@ -10378,11 +10508,12 @@ defineView("config", {
   navLabel: "模块配置",
   eyebrow: "Settings · Config",
   hint: "按模块调整检索、注入、编排与维护策略，保存后立即写入插件配置",
-  async load(opts) {
+  async load(opts, reqCtx) {
     if (opts && opts.useCachedSchema && state.configSchema && state.configSchema.schema) {
       return state.configSchema;
     }
-    const result = await apiGet("/config/schema");
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
+    const result = await apiGet("/config/schema", reqOpts);
     state.configSchema = result;
     return result;
   },
@@ -12479,8 +12610,9 @@ defineView("acl", {
   navLabel: "权限拓扑",
   eyebrow: "Settings · ACL",
   hint: "决定在某个窗口聊天时，她能否想起其他窗口的事 —— 所见即实际生效结果",
-  async load() {
-    const result = await apiTry(() => apiGet("/acl/matrix"), null);
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
+    const result = await apiTry(() => apiGet("/acl/matrix", reqOpts), null);
     if (!result) return { error: "权限矩阵读取失败" };
     return result;
   },
@@ -12583,10 +12715,11 @@ defineView("performance", {
   navLabel: "性能调优",
   eyebrow: "Settings · Performance",
   hint: "按机器配置选择 5 档统一性能策略，也可展开微调数据库与检索底层参数",
-  async load() {
+  async load(_opts, reqCtx) {
+    const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     perfUiState.draftProfile = "";
     perfUiState.preserveOnSwitch = false;
-    const res = await apiGet("/performance/tuning");
+    const res = await apiGet("/performance/tuning", reqOpts);
     return (res && res.tuning) || res || {};
   },
   render(data) {
