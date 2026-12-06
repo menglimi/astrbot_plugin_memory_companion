@@ -117,6 +117,10 @@ class VisibilityPolicy:
                 return False, "strict_session_mismatch"
         if self.admin_read_all:
             return True, "admin_search"
+        record_env = ScopeEnvelope.from_record(memory)
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
+            return False, "attribution_conflict"
         if not self.platform_identity_allows(memory, ctx):
             return False, "other_platform"
         if self.is_legacy_together_memory(memory):
@@ -193,6 +197,14 @@ class VisibilityPolicy:
     @staticmethod
     def explicit_person_link_matches(memory: MemoryRecord, ctx: SessionContext) -> bool:
         if memory.visibility != "private_pair" or memory.scope != "private" or ctx.scope != "private":
+            return False
+        record_env = ScopeEnvelope.from_record(memory)
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
+            return False
+        if not record_env.owner_bot_id or not ctx_env.owner_bot_id:
+            return False
+        if record_env.persona_id != ctx_env.persona_id:
             return False
         memory_person_id, memory_assurance = normalize_explicit_person_binding(
             memory.subject_person_id,
@@ -356,7 +368,14 @@ class VisibilityPolicy:
 
     def _bot_owner_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
         """Keep bot-perspective group memories tied to the bot that produced them."""
+        if (
+            ScopeEnvelope.from_record(memory).has_attribution_conflict
+            or ScopeEnvelope.from_context(ctx).has_attribution_conflict
+        ):
+            return False, "attribution_conflict"
         specific_bot_ids = _specific_bot_ids(memory)
+        if len(specific_bot_ids) > 1:
+            return False, "attribution_conflict"
         if not specific_bot_ids:
             if self._is_legacy_group_conversation_summary(memory) and _clean_id(ctx.bot_id):
                 return False, "ambiguous_bot_owner"

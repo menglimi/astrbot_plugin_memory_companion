@@ -248,6 +248,7 @@ class ScopeEnvelope:
     session_id: str = ""
     strict_session_only: bool = False
     visibility_ceiling: str = "internal"
+    has_attribution_conflict: bool = False
 
     def __post_init__(self) -> None:
         raw_platform = _clean_token(self.platform_family, 80)
@@ -267,6 +268,11 @@ class ScopeEnvelope:
             self,
             "visibility_ceiling",
             normalize_visibility(self.visibility_ceiling),
+        )
+        object.__setattr__(
+            self,
+            "has_attribution_conflict",
+            bool(self.has_attribution_conflict),
         )
 
     @classmethod
@@ -291,6 +297,7 @@ class ScopeEnvelope:
                 session_id=ctx.session_id,
                 strict_session_only=ctx.strict_session_only,
                 visibility_ceiling=visibility_ceiling,
+                has_attribution_conflict=ctx.has_attribution_conflict,
             )
         raw_platform = (
             _clean_token(_read_field(ctx, "platform", ""), 80)
@@ -302,14 +309,17 @@ class ScopeEnvelope:
         bot_from_owner = normalize_owner_bot_id(
             _read_field(ctx, "owner_bot_id", ""), platform=raw_platform
         )
-        owner_bot_id = (
-            ""
-            if (bot_from_ctx and bot_from_owner and bot_from_ctx != bot_from_owner)
-            else (bot_from_ctx or bot_from_owner)
+        bot_conflict = bool(
+            bot_from_ctx and bot_from_owner and bot_from_ctx != bot_from_owner
         )
+        owner_bot_id = "" if bot_conflict else (bot_from_ctx or bot_from_owner)
+        explicit_conflict = bool(_read_field(ctx, "has_attribution_conflict", False))
+        has_conflict = bool(explicit_conflict or bot_conflict)
         scope = normalize_scope(_read_field(ctx, "scope", ""))
         group_id = _clean_token(_read_field(ctx, "group_id", ""), 160) if scope == "group" else ""
-        if visibility_ceiling is not None:
+        if has_conflict:
+            ceiling = ""
+        elif visibility_ceiling is not None:
             ceiling = normalize_visibility(visibility_ceiling)
         else:
             explicit_ceiling = _clean_token(_read_field(ctx, "visibility_ceiling", ""), 32)
@@ -330,6 +340,7 @@ class ScopeEnvelope:
             session_id=_read_field(ctx, "session_id", ""),
             strict_session_only=bool(_read_field(ctx, "strict_session_only", False)),
             visibility_ceiling=ceiling,
+            has_attribution_conflict=has_conflict,
         )
 
     @classmethod
@@ -367,10 +378,12 @@ class ScopeEnvelope:
                     if visibility_ceiling is None
                     else visibility_ceiling
                 ),
+                has_attribution_conflict=record.has_attribution_conflict,
             )
         metadata = _extract_metadata(record)
         raw_platform = _extract_raw_platform(record, metadata)
         bot_ids = extract_specific_bot_ids(record, include_metadata_bot_id=True)
+        bot_conflict = len(bot_ids) > 1
         owner_bot_id = next(iter(bot_ids)) if len(bot_ids) == 1 else ""
 
         direct_persona = normalize_persona_id(_read_field(record, "persona_id", ""))
@@ -380,9 +393,18 @@ class ScopeEnvelope:
         )
         persona_id = "" if persona_conflict else (direct_persona or meta_persona)
 
-        scope = normalize_scope(
-            _read_field(record, "scope", "") or metadata.get("scope", "")
+        direct_scope = normalize_scope(_read_field(record, "scope", ""))
+        meta_scope = normalize_scope(metadata.get("scope", ""))
+        scope_conflict = bool(
+            direct_scope and meta_scope and direct_scope != meta_scope
         )
+        scope = "" if scope_conflict else (direct_scope or meta_scope)
+
+        explicit_conflict = bool(_read_field(record, "has_attribution_conflict", False))
+        has_conflict = bool(
+            explicit_conflict or bot_conflict or persona_conflict or scope_conflict
+        )
+
         group_id = (
             _clean_token(_read_field(record, "group_id", ""), 160)
             or _clean_token(metadata.get("group_id"), 160)
@@ -399,7 +421,7 @@ class ScopeEnvelope:
                 raw_strict = metadata.get("strict_session_only", False)
             strict_flag = bool(raw_strict)
 
-        if persona_conflict:
+        if has_conflict:
             ceiling = ""
         elif visibility_ceiling is not None:
             ceiling = normalize_visibility(visibility_ceiling)
@@ -421,6 +443,7 @@ class ScopeEnvelope:
             session_id=session_id,
             strict_session_only=strict_flag,
             visibility_ceiling=ceiling,
+            has_attribution_conflict=has_conflict,
         )
 
     def check_bot_and_persona(
@@ -432,6 +455,8 @@ class ScopeEnvelope:
         """Fail-closed bot and persona identity check with a structured reason."""
         if not isinstance(other, ScopeEnvelope):
             return ScopeDecision(False, "envelope_missing")
+        if self.has_attribution_conflict or other.has_attribution_conflict:
+            return ScopeDecision(False, "attribution_conflict")
         if not self.owner_bot_id or not other.owner_bot_id:
             return ScopeDecision(False, "owner_bot_missing")
         if self.owner_bot_id != other.owner_bot_id:
@@ -455,6 +480,52 @@ class ScopeEnvelope:
         """Return True only when bot ownership and persona strictly align."""
         return self.check_bot_and_persona(
             other, require_persona=require_persona
+        ).allowed
+
+    def allows_memory(
+        self,
+        record: Any,
+        *,
+        record_sensitivity: str | None = None,
+        record_validity: str | None = None,
+        allow_group_public_in_private: bool = False,
+        allow_bot_self_everywhere: bool = True,
+        allow_same_person_cross_group: bool = False,
+        is_same_person: bool = False,
+        explicit_person_linked: bool = False,
+        is_private_relation: bool = False,
+        require_persona: bool = False,
+    ) -> bool:
+        """Fail-closed check whether ``record`` may be projected into ``self``."""
+        if self.has_attribution_conflict:
+            return False
+        record_env = (
+            record if isinstance(record, ScopeEnvelope) else ScopeEnvelope.from_record(record)
+        )
+        if record_env.has_attribution_conflict:
+            return False
+        sensitivity = (
+            record_sensitivity
+            if record_sensitivity is not None
+            else _clean_token(_read_field(record, "sensitivity", "internal"), 32) or "internal"
+        )
+        validity = (
+            record_validity
+            if record_validity is not None
+            else _clean_token(_read_field(record, "validity_status", "active"), 32) or "active"
+        )
+        return can_project_to_scope(
+            record_env,
+            self,
+            record_sensitivity=sensitivity,
+            record_validity=validity,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_bot_self_everywhere=allow_bot_self_everywhere,
+            allow_same_person_cross_group=allow_same_person_cross_group,
+            is_same_person=is_same_person,
+            explicit_person_linked=explicit_person_linked,
+            is_private_relation=is_private_relation,
+            require_persona=require_persona,
         ).allowed
 
     def cache_key_tuple(self) -> tuple[str, str, str, str, str, str, bool, str]:
@@ -547,6 +618,8 @@ def can_dedup_merge(
         incoming_env, ScopeEnvelope
     ):
         return ScopeDecision(False, "envelope_missing")
+    if existing_env.has_attribution_conflict or incoming_env.has_attribution_conflict:
+        return ScopeDecision(False, "attribution_conflict")
 
     norm_existing_validity = _normalize_validity(existing_validity)
     if norm_existing_validity not in ACTIVE_VALIDITY_STATUSES:
@@ -631,6 +704,8 @@ def can_project_to_scope(
         target_env, ScopeEnvelope
     ):
         return ScopeDecision(False, "envelope_missing")
+    if record_env.has_attribution_conflict or target_env.has_attribution_conflict:
+        return ScopeDecision(False, "attribution_conflict")
 
     norm_validity = _normalize_validity(record_validity)
     if norm_validity not in ACTIVE_VALIDITY_STATUSES:
@@ -760,6 +835,8 @@ def can_traverse_graph_edge(
         query_env, ScopeEnvelope
     ):
         return ScopeDecision(False, "envelope_missing")
+    if edge_env.has_attribution_conflict or query_env.has_attribution_conflict:
+        return ScopeDecision(False, "attribution_conflict")
 
     norm_validity = _normalize_validity(source_validity)
     if norm_validity not in ACTIVE_VALIDITY_STATUSES:

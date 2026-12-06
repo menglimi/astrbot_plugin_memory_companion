@@ -192,12 +192,15 @@ class NormalizationAndFactoryTests(unittest.TestCase):
             {"scope": "private", "platform": "qq", "bot_id": "b1", "owner_bot_id": "b2"}
         )
         self.assertEqual("", conflict.owner_bot_id)
+        self.assertTrue(conflict.has_attribution_conflict)
+        self.assertEqual("", conflict.visibility_ceiling)
 
         # None / unknown context fails closed
         empty = ScopeEnvelope.from_context(None)
         self.assertEqual("", empty.owner_bot_id)
         self.assertEqual("", empty.scope)
         self.assertEqual("internal", empty.visibility_ceiling)
+        self.assertFalse(empty.has_attribution_conflict)
 
     def test_from_record_supports_memory_record_sqlite_row_and_rejects_conflicts(self) -> None:
         record = MemoryRecord(
@@ -251,7 +254,10 @@ class NormalizationAndFactoryTests(unittest.TestCase):
             metadata={"owner_bot_id": "bot-1"},
         )
         self.assertEqual(frozenset({"bot-1", "bot-2"}), extract_specific_bot_ids(conflicting_bot))
-        self.assertEqual("", ScopeEnvelope.from_record(conflicting_bot).owner_bot_id)
+        conflict_bot_env = ScopeEnvelope.from_record(conflicting_bot)
+        self.assertEqual("", conflict_bot_env.owner_bot_id)
+        self.assertTrue(conflict_bot_env.has_attribution_conflict)
+        self.assertEqual("", conflict_bot_env.visibility_ceiling)
 
         # Conflicting column vs metadata explicit owner fails closed
         conflicting_explicit = MemoryRecord(
@@ -260,6 +266,7 @@ class NormalizationAndFactoryTests(unittest.TestCase):
             metadata={"owner_bot_id": "bot-2"},
         )
         self.assertEqual("", extract_explicit_owner_bot_id(conflicting_explicit))
+        self.assertTrue(ScopeEnvelope.from_record(conflicting_explicit).has_attribution_conflict)
 
         # Conflicting direct vs metadata persona fails closed
         conflicting_persona = {
@@ -273,6 +280,23 @@ class NormalizationAndFactoryTests(unittest.TestCase):
         bad_env = ScopeEnvelope.from_record(conflicting_persona)
         self.assertEqual("", bad_env.persona_id)
         self.assertEqual("", bad_env.visibility_ceiling)
+        self.assertTrue(bad_env.has_attribution_conflict)
+
+        # Conflicting direct vs metadata scope fails closed
+        conflicting_scope = {
+            "owner_bot_id": "bot-1",
+            "persona_id": "p1",
+            "scope": "private",
+            "platform": "qq",
+            "visibility": "private_pair",
+            "metadata": {"scope": "group"},
+        }
+        bad_scope_env = ScopeEnvelope.from_record(conflicting_scope)
+        self.assertEqual("", bad_scope_env.scope)
+        self.assertEqual("", bad_scope_env.visibility_ceiling)
+        self.assertTrue(bad_scope_env.has_attribution_conflict)
+        self.assertFalse(env.has_attribution_conflict)
+        self.assertFalse(row_env.has_attribution_conflict)
 
 
 class BotAndPersonaIdentityTests(unittest.TestCase):
@@ -760,6 +784,127 @@ class VisibilityPolicyDelegationTests(unittest.TestCase):
         )
         self.assertIsInstance(decision, ScopeDecision)
         self.assertTrue(decision)
+
+    def test_attribution_conflict_fails_closed_at_every_guard_and_visibility_boundary(self) -> None:
+        clean_priv = _private_env()
+        conflict_priv = _private_env(has_attribution_conflict=True)
+        conflict_group = _group_env(has_attribution_conflict=True)
+
+        # Every ScopeEnvelope guard rejects conflict on either side as its first check
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            clean_priv.check_bot_and_persona(conflict_priv).as_tuple(),
+        )
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            conflict_priv.check_bot_and_persona(clean_priv).as_tuple(),
+        )
+        self.assertFalse(clean_priv.is_same_bot_and_persona(conflict_priv))
+        self.assertFalse(clean_priv.allows_memory(conflict_priv))
+        self.assertFalse(conflict_priv.allows_memory(clean_priv))
+        self.assertTrue(clean_priv.allows_memory(clean_priv))
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            can_dedup_merge(conflict_priv, clean_priv).as_tuple(),
+        )
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            can_dedup_merge(clean_priv, conflict_priv).as_tuple(),
+        )
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            can_project_to_scope(conflict_priv, clean_priv).as_tuple(),
+        )
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            can_project_to_scope(clean_priv, conflict_priv).as_tuple(),
+        )
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            can_traverse_graph_edge(conflict_group, _group_env()).as_tuple(),
+        )
+        self.assertEqual(
+            (False, "attribution_conflict"),
+            can_traverse_graph_edge(_group_env(), conflict_group).as_tuple(),
+        )
+
+        # VisibilityPolicy blocks conflicting bot/scope records and tightens explicit person links
+        policy = VisibilityPolicy()
+        person_id = "person_" + "a" * 24
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u1",
+            scope="private",
+            platform="qq",
+            user_id="u1",
+            bot_id="bot-a",
+            persona_id="p1",
+            subject_person_id=person_id,
+            identity_assurance="explicit_linked",
+        )
+        conflict_rec = MemoryRecord(
+            id="conflict-1",
+            scope="private",
+            platform="qq",
+            session_id="qq:FriendMessage:u1",
+            visibility="private_pair",
+            owner_bot_id="bot-a",
+            subject_person_id=person_id,
+            identity_assurance="explicit_linked",
+            metadata={"owner_bot_id": "bot-b", "persona_id": "p1"},
+        )
+        self.assertEqual((False, "attribution_conflict"), policy.is_visible(conflict_rec, ctx))
+        self.assertFalse(policy.explicit_person_link_matches(conflict_rec, ctx))
+
+        scope_conflict_rec = MemoryRecord(
+            id="conflict-scope",
+            scope="private",
+            platform="qq",
+            session_id="qq:FriendMessage:u1",
+            visibility="private_pair",
+            owner_bot_id="bot-a",
+            metadata={"scope": "group", "persona_id": "p1"},
+        )
+        self.assertEqual((False, "attribution_conflict"), policy.is_visible(scope_conflict_rec, ctx))
+
+        # explicit_person_link_matches enforces non-empty owner_bot_id and exact persona_id
+        unattributed_linked = MemoryRecord(
+            id="linked-no-bot",
+            scope="private",
+            platform="web",
+            session_id="web:FriendMessage:u2",
+            visibility="private_pair",
+            subject_person_id=person_id,
+            identity_assurance="explicit_linked",
+            metadata={"persona_id": "p1"},
+        )
+        self.assertFalse(policy.explicit_person_link_matches(unattributed_linked, ctx))
+
+        other_persona_linked = MemoryRecord(
+            id="linked-other-persona",
+            scope="private",
+            platform="web",
+            session_id="web:FriendMessage:u2",
+            visibility="private_pair",
+            owner_bot_id="bot-b",
+            subject_person_id=person_id,
+            identity_assurance="explicit_linked",
+            metadata={"owner_bot_id": "bot-b", "persona_id": "p2"},
+        )
+        self.assertFalse(policy.explicit_person_link_matches(other_persona_linked, ctx))
+
+        valid_linked = MemoryRecord(
+            id="linked-valid",
+            scope="private",
+            platform="web",
+            session_id="web:FriendMessage:u2",
+            visibility="private_pair",
+            owner_bot_id="bot-b",
+            subject_person_id=person_id,
+            identity_assurance="explicit_linked",
+            metadata={"owner_bot_id": "bot-b", "persona_id": "p1"},
+        )
+        self.assertTrue(policy.explicit_person_link_matches(valid_linked, ctx))
+        self.assertEqual((True, "explicit_linked_person"), policy.is_visible(valid_linked, ctx))
 
 
 if __name__ == "__main__":
