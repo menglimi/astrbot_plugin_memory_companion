@@ -1005,6 +1005,23 @@ class MemoryStore(SummaryBatchStore):
         with self._core_memory_invalidation_lock:
             self._core_memory_invalidation_callbacks[key] = callback
 
+    @staticmethod
+    def _row_is_core_memory(row: Any) -> bool:
+        if row is None:
+            return False
+        mtype = clean_text(row_value(row, "memory_type", ""), 80).lower()
+        if mtype == "core_memory":
+            return True
+        meta_raw = row_value(row, "metadata", "")
+        if isinstance(meta_raw, dict):
+            return bool(meta_raw.get("core_memory"))
+        if isinstance(meta_raw, str) and "core_memory" in meta_raw:
+            parsed = json_loads(meta_raw, {})
+            if isinstance(parsed, dict):
+                return bool(parsed.get("core_memory"))
+            return True
+        return False
+
     def _notify_core_memory_mutation_sync(self, *, reason: str = "", memory_id: str = "") -> None:
         with self._core_memory_invalidation_lock:
             callbacks = list(self._core_memory_invalidation_callbacks.items())
@@ -1988,6 +2005,12 @@ class MemoryStore(SummaryBatchStore):
                 self._source_fts_enabled = bool(self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_source_fts'"
                 ).fetchone())
+                self._knowledge_trgm_enabled = bool(self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_label_trgm'"
+                ).fetchone())
+                self._knowledge_cjk_fts_enabled = bool(self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_label_cjk_fts'"
+                ).fetchone())
                 self._reload_context_checkpoint_sessions_locked()
                 self._schema_ready = True
                 self._memory_archive_ref_available_sync()
@@ -2723,6 +2746,15 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_relationship_edges_source_memory "
                 "ON relationship_edges(source_memory_id)"
             )
+            existing_ke_sm_idx = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+            ).fetchone()
+            if existing_ke_sm_idx is not None and re.search(
+                r"\bwhere\b",
+                str(existing_ke_sm_idx["sql"] or ""),
+                re.IGNORECASE,
+            ):
+                self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
                 "ON knowledge_edges(source_memory_id)"
@@ -3887,6 +3919,30 @@ class MemoryStore(SummaryBatchStore):
         except sqlite3.Error:
             self._fts_enabled = False
 
+    def _knowledge_trgm_is_misaligned_sync(self) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM knowledge_label_trgm t
+            LEFT JOIN knowledge_nodes n ON n.rowid = t.rowid
+            WHERE n.id IS NULL OR n.id != t.node_id
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
+
+    def _knowledge_cjk_fts_is_misaligned_sync(self) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM knowledge_label_cjk_fts c
+            LEFT JOIN knowledge_nodes n ON n.rowid = c.rowid
+            WHERE n.id IS NULL OR n.id != c.node_id
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
+
     def _rebuild_knowledge_cjk_fts_sync(self) -> None:
         self._conn.execute("DELETE FROM knowledge_label_cjk_fts")
         self._conn.execute(
@@ -3961,7 +4017,9 @@ class MemoryStore(SummaryBatchStore):
             )
             node_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] or 0)
             trgm_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_label_trgm").fetchone()[0] or 0)
-            if node_count != trgm_count:
+            if node_count != trgm_count or (
+                trgm_count > 0 and self._knowledge_trgm_is_misaligned_sync()
+            ):
                 self._conn.execute("DELETE FROM knowledge_label_trgm")
                 self._conn.execute(
                     """
@@ -4052,7 +4110,9 @@ class MemoryStore(SummaryBatchStore):
             )
             node_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] or 0)
             cjk_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_label_cjk_fts").fetchone()[0] or 0)
-            if node_count != cjk_count:
+            if node_count != cjk_count or (
+                cjk_count > 0 and self._knowledge_cjk_fts_is_misaligned_sync()
+            ):
                 self._rebuild_knowledge_cjk_fts_sync()
             self._knowledge_cjk_fts_enabled = True
         except sqlite3.Error:
@@ -4073,8 +4133,10 @@ class MemoryStore(SummaryBatchStore):
             batch: list[tuple[int, str]] = []
             for row in rows:
                 search_text = self._memory_fts_text(row)
-                if search_text:
-                    batch.append((int(row["_fts_rowid"]), search_text))
+                # Always write an FTS row (empty string for empty/symbol-only/placeholder
+                # records) so COUNT(*) stays equal to indexable memories and never loops
+                # full-table rebuilds on cold startup.
+                batch.append((int(row["_fts_rowid"]), search_text))
             if batch:
                 self._conn.executemany(
                     "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
@@ -4120,20 +4182,27 @@ class MemoryStore(SummaryBatchStore):
         if rowid is None:
             return
         # Do not index archived rows or storage-only Bot Personal archive references.
-        # This also removes stale entries when a row is archived or superseded.
+        # Keep the exclusion predicate aligned with _fts_indexable_memory_sql() so
+        # COUNT(*) never drifts on empty-text or symbol-only rows.
+        source_plugin = clean_text(row_value(row, "source_plugin", ""), 80).lower()
+        raw_content_lower = str(row_value(row, "content", "") or "").strip().lower()
+        is_archive_ref_row = bool(
+            row_value(row, "is_archive_ref", 0)
+            or raw_content_lower.startswith("bot personal archive reference [")
+        )
         if (
             clean_text(row_value(row, "lifecycle", ""), 40).lower() == "archived"
-            or is_memory_placeholder(MemoryRecord.from_row_light(row))
+            or source_plugin == "bot_personal_bridge"
+            or is_archive_ref_row
         ):
             self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (rowid,))
             return
         search_text = self._memory_fts_text(row)
         self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (rowid,))
-        if search_text:
-            self._conn.execute(
-                "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
-                (rowid, search_text),
-            )
+        self._conn.execute(
+            "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
+            (rowid, search_text),
+        )
 
     def _delete_memory_fts_row(self, memory_id: str, *, rowid: int | None = None) -> None:
         if not self._fts_enabled:
@@ -9308,21 +9377,35 @@ class MemoryStore(SummaryBatchStore):
                 )
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (duplicate["id"],)).fetchone()
                 self._upsert_memory_fts_row(row)
+                merged_is_core = self._row_is_core_memory(row)
                 if _commit:
                     self._conn.commit()
-                return str(duplicate["id"])
-            self._conn.execute(
-                f"INSERT INTO memories ({columns}) VALUES ({placeholders}) "
-                f"ON CONFLICT(id) DO UPDATE SET {updates}",
-                data,
-            )
-            if record.review_status == "pending" or review_reason:
-                self._upsert_review_sync(record.id, review_reason or "待人工确认")
-            row = self._conn.execute("SELECT * FROM memories WHERE id=?", (record.id,)).fetchone()
-            self._upsert_memory_fts_row(row)
-            if _commit:
-                self._conn.commit()
-        return record.id
+                result_id = str(duplicate["id"])
+                if _commit and merged_is_core and clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+                    notify_core_reason = "insert_memory_merge_core"
+                else:
+                    notify_core_reason = ""
+            else:
+                self._conn.execute(
+                    f"INSERT INTO memories ({columns}) VALUES ({placeholders}) "
+                    f"ON CONFLICT(id) DO UPDATE SET {updates}",
+                    data,
+                )
+                if record.review_status == "pending" or review_reason:
+                    self._upsert_review_sync(record.id, review_reason or "待人工确认")
+                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (record.id,)).fetchone()
+                self._upsert_memory_fts_row(row)
+                inserted_is_core = self._row_is_core_memory(row)
+                if _commit:
+                    self._conn.commit()
+                result_id = record.id
+                if _commit and inserted_is_core and clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+                    notify_core_reason = "insert_core_memory"
+                else:
+                    notify_core_reason = ""
+        if notify_core_reason:
+            self._notify_core_memory_mutation_sync(reason=notify_core_reason)
+        return result_id
 
     def _person_duplicate_sync(self, record: MemoryRecord) -> Any:
         """跨会话去重（P0-4）。
@@ -10108,6 +10191,149 @@ class MemoryStore(SummaryBatchStore):
             if user_id in result and row_bot != bot_id:
                 continue
             result[user_id] = weight
+        return result
+
+    async def person_weights_batch(
+        self, subjects: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], float]:
+        """批量读取多个 (bot_id, platform, user_id) 的权重，缺失项单次聚合估算，消除 N+1 查表。"""
+        return await self._run_recoverable_database_operation(
+            self._person_weights_batch_sync, list(subjects or [])
+        )
+
+    def _person_weights_batch_sync(
+        self, subjects: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], float]:
+        normalized_subjects: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for raw_bot, raw_plat, raw_uid in subjects or []:
+            uid = clean_text(raw_uid, 120)
+            if not uid:
+                continue
+            key = (clean_text(raw_bot, 120), clean_text(raw_plat, 40), uid)
+            if key not in seen:
+                seen.add(key)
+                normalized_subjects.append(key)
+        if not normalized_subjects:
+            return {}
+        unique_user_ids = list(dict.fromkeys(uid for _, _, uid in normalized_subjects))
+        cached_rows: list[Any] = []
+        with self._read_conn_sync() as conn:
+            for offset in range(0, len(unique_user_ids), 400):
+                chunk = unique_user_ids[offset : offset + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                cached_rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT bot_id, platform, user_id, weight
+                        FROM person_weights
+                        WHERE user_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
+            rows_by_uid: dict[str, list[tuple[str, str, float]]] = {}
+            for row in cached_rows:
+                uid = str(row["user_id"])
+                rows_by_uid.setdefault(uid, []).append(
+                    (
+                        clean_text(row["bot_id"], 120),
+                        clean_text(row["platform"], 40),
+                        float(row["weight"] or 0.0),
+                    )
+                )
+            result: dict[tuple[str, str, str], float] = {}
+            missing_subjects: list[tuple[str, str, str]] = []
+            for key in normalized_subjects:
+                bot_id, platform, uid = key
+                best_weight: float | None = None
+                best_rank = -1
+                for row_bot, row_plat, weight in rows_by_uid.get(uid, ()):
+                    if platform and row_plat not in {"", platform}:
+                        continue
+                    if row_bot not in {"", bot_id}:
+                        continue
+                    rank = (2 if row_bot == bot_id else 0) + (1 if row_plat == platform else 0)
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_weight = weight
+                if best_weight is not None:
+                    result[key] = best_weight
+                else:
+                    missing_subjects.append(key)
+            if missing_subjects:
+                missing_uids = list(dict.fromkeys(uid for _, _, uid in missing_subjects))
+                agg_rows: list[Any] = []
+                for offset in range(0, len(missing_uids), 400):
+                    chunk = missing_uids[offset : offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    agg_rows.extend(
+                        conn.execute(
+                            f"""
+                            SELECT owner_bot_id, platform, subject_id,
+                                   COUNT(*) AS total,
+                                   SUM(CASE WHEN durability='pinned' THEN 1 ELSE 0 END) AS imprint,
+                                   SUM(CASE WHEN durability='durable' THEN 1 ELSE 0 END) AS important,
+                                   COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''),
+                                                                  NULLIF(created_at, ''), updated_at), 1, 10)) AS active_days,
+                                   MIN(COALESCE(NULLIF(occurred_at, ''),
+                                                NULLIF(created_at, ''), updated_at)) AS first_at,
+                                   MAX(COALESCE(NULLIF(occurred_at, ''),
+                                                NULLIF(created_at, ''), updated_at)) AS last_at
+                            FROM memories
+                            WHERE subject_kind='user'
+                              AND subject_id IN ({placeholders})
+                              AND lifecycle!='archived'
+                              AND COALESCE(validity_status, 'active') NOT IN
+                                  ('archived', 'deleted', 'superseded', 'quarantined')
+                            GROUP BY owner_bot_id, platform, subject_id
+                            """,
+                            chunk,
+                        ).fetchall()
+                    )
+                stats_by_uid: dict[str, list[dict[str, Any]]] = {}
+                for row in agg_rows:
+                    item = dict(row)
+                    stats_by_uid.setdefault(str(item.get("subject_id") or ""), []).append(item)
+                for key in missing_subjects:
+                    bot_id, platform, uid = key
+                    total = 0
+                    imprint = 0
+                    important = 0
+                    active_days = 0
+                    first_at = ""
+                    last_at = ""
+                    for item in stats_by_uid.get(uid, ()):
+                        item_bot = clean_text(item.get("owner_bot_id"), 120)
+                        item_plat = clean_text(item.get("platform"), 40)
+                        if platform and item_plat not in {"", platform}:
+                            continue
+                        if bot_id and item_bot not in {"", "self", bot_id}:
+                            continue
+                        total += int(item.get("total") or 0)
+                        imprint += int(item.get("imprint") or 0)
+                        important += int(item.get("important") or 0)
+                        active_days += int(item.get("active_days") or 0)
+                        cand_first = clean_text(item.get("first_at"), 80)
+                        cand_last = clean_text(item.get("last_at"), 80)
+                        if cand_first and (not first_at or cand_first < first_at):
+                            first_at = cand_first
+                        if cand_last and (not last_at or cand_last > last_at):
+                            last_at = cand_last
+                    if total > 0:
+                        computed = compute_person_weight(
+                            memory_count=total,
+                            imprint_count=imprint,
+                            important_count=important,
+                            active_days=active_days,
+                            days_since_first=self._days_since(first_at),
+                            days_since_last=self._days_since(last_at),
+                        )
+                        result[key] = float(
+                            self._person_weight_total(computed.get("weight", 0.0), 0, total)
+                        )
+                    else:
+                        result[key] = 0.0
         return result
 
     @staticmethod
@@ -16616,6 +16842,8 @@ class MemoryStore(SummaryBatchStore):
                     (record.id,),
                 ).fetchone()
                 self._upsert_memory_fts_row(row)
+        if clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+            self._notify_core_memory_mutation_sync(reason="save_core_memory")
         return {"ok": True, "id": record.id, "revision": next_revision}
 
     async def delete_automatic_core_memory(self, memory_id: str, *, expected_revision: int) -> dict[str, Any]:
@@ -16641,7 +16869,11 @@ class MemoryStore(SummaryBatchStore):
                 ):
                     return {"ok": False, "code": "revision_conflict"}
                 self._delete_memory_cascade_sync([memory_id])
-                return {"ok": True}
+        self._notify_core_memory_mutation_sync(
+            reason="delete_automatic_core_memory",
+            memory_id=memory_id,
+        )
+        return {"ok": True}
 
     async def list_schedule_context_memories(
         self,
@@ -17538,7 +17770,21 @@ class MemoryStore(SummaryBatchStore):
                 clean_text(current_window.get("subject_person_id", ""), 80),
                 clean_text(current_window.get("identity_assurance", ""), 40),
             )
-            fts_rows = self._fts_candidate_rows(conn, fts_terms, fts_limit, include_pending)
+            cw_admin = bool(current_window.get("admin_read_all", False))
+            fts_rows = self._fts_candidate_rows(
+                conn,
+                fts_terms,
+                fts_limit,
+                include_pending,
+                owner_bot_id="" if cw_admin else clean_text(current_window.get("bot_id", ""), 120),
+                scope="" if cw_admin else clean_text(current_window.get("scope", ""), 40),
+                group_id="" if cw_admin else clean_text(current_window.get("group_id", ""), 120),
+                session_id="" if cw_admin else clean_text(current_window.get("session_id", ""), 200),
+                user_id="" if cw_admin else clean_text(current_window.get("user_id", ""), 120),
+                subject_person_id="" if cw_admin else clean_text(current_window.get("subject_person_id", ""), 80),
+                strict_session_only=bool(current_window.get("strict_session_only", False)),
+                allow_cross_window=bool(current_window.get("allow_cross_window", False) or cw_admin),
+            )
             keyword_fallback_used = len(fts_rows) < max(0, int(keyword_fallback_min_fts or 0))
             keyword_rows = (
                 self._keyword_candidate_rows(conn, keyword_terms, keyword_limit, include_pending)
@@ -17589,12 +17835,29 @@ class MemoryStore(SummaryBatchStore):
         terms: list[str],
         limit: int = 800,
         include_pending: bool = False,
+        *,
+        owner_bot_id: str = "",
+        scope: str = "",
+        group_id: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        subject_person_id: str = "",
+        strict_session_only: bool = False,
+        allow_cross_window: bool = False,
     ) -> list[MemoryRecord]:
         return await self._run_recoverable_database_operation(
             self._list_fts_candidate_memories_sync,
             terms,
             limit,
             include_pending,
+            owner_bot_id,
+            scope,
+            group_id,
+            session_id,
+            user_id,
+            subject_person_id,
+            strict_session_only,
+            allow_cross_window,
         )
 
     def _list_fts_candidate_memories_sync(
@@ -17602,9 +17865,30 @@ class MemoryStore(SummaryBatchStore):
         terms: list[str],
         limit: int,
         include_pending: bool,
+        owner_bot_id: str = "",
+        scope: str = "",
+        group_id: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        subject_person_id: str = "",
+        strict_session_only: bool = False,
+        allow_cross_window: bool = False,
     ) -> list[MemoryRecord]:
         with self._read_conn_sync() as conn:
-            rows = self._fts_candidate_rows(conn, terms, limit, include_pending)
+            rows = self._fts_candidate_rows(
+                conn,
+                terms,
+                limit,
+                include_pending,
+                owner_bot_id=owner_bot_id,
+                scope=scope,
+                group_id=group_id,
+                session_id=session_id,
+                user_id=user_id,
+                subject_person_id=subject_person_id,
+                strict_session_only=strict_session_only,
+                allow_cross_window=allow_cross_window,
+            )
         return [self._cached_from_row_light(row) for row in rows]
 
     def _fts_candidate_rows(
@@ -17613,6 +17897,15 @@ class MemoryStore(SummaryBatchStore):
         terms: list[str],
         limit: int,
         include_pending: bool,
+        *,
+        owner_bot_id: str = "",
+        scope: str = "",
+        group_id: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        subject_person_id: str = "",
+        strict_session_only: bool = False,
+        allow_cross_window: bool = False,
     ) -> list[Any]:
         if not self._fts_enabled:
             return []
@@ -17623,6 +17916,50 @@ class MemoryStore(SummaryBatchStore):
         params: list[Any] = [query]
         if not include_pending:
             where += " AND m.review_status != 'pending'"
+        norm_bot = clean_text(owner_bot_id, 120)
+        if norm_bot and norm_bot.casefold() not in {"self", "bot", "bot_self"}:
+            where += " AND COALESCE(m.owner_bot_id, '') IN ('', 'self', ?)"
+            params.append(norm_bot)
+        norm_session = clean_text(session_id, 200)
+        norm_scope = clean_text(scope, 40).lower()
+        norm_group = clean_text(group_id, 120)
+        norm_user = clean_text(user_id, 120)
+        norm_person = clean_text(subject_person_id, 80)
+        if strict_session_only and norm_session:
+            where += " AND m.session_id = ?"
+            params.append(norm_session)
+        elif not allow_cross_window and norm_scope:
+            if norm_scope == "group" and norm_group:
+                group_parts = [
+                    "m.group_id = ?",
+                    "COALESCE(m.visibility, '') IN ('shareable', 'bot_self', '')",
+                    "COALESCE(m.scope, '') = ''",
+                ]
+                params.append(norm_group)
+                if norm_user:
+                    group_parts.append("m.subject_id = ?")
+                    group_parts.append("m.object_id = ?")
+                    params.extend([norm_user, norm_user])
+                if norm_person:
+                    group_parts.append("m.subject_person_id = ?")
+                    params.append(norm_person)
+                where += f" AND ({' OR '.join(group_parts)})"
+            elif norm_scope == "private" and (norm_session or norm_user or norm_person):
+                priv_parts = [
+                    "COALESCE(m.visibility, '') IN ('shareable', 'bot_self', '')",
+                    "COALESCE(m.scope, '') = ''",
+                ]
+                if norm_session:
+                    priv_parts.append("m.session_id = ?")
+                    params.append(norm_session)
+                if norm_user:
+                    priv_parts.append("m.subject_id = ?")
+                    priv_parts.append("m.object_id = ?")
+                    params.extend([norm_user, norm_user])
+                if norm_person:
+                    priv_parts.append("m.subject_person_id = ?")
+                    params.append(norm_person)
+                where += f" AND ({' OR '.join(priv_parts)})"
         join_clause = (
             "JOIN memories m ON m.rowid = memory_fts.rowid"
             if self._fts_uses_rowid
@@ -19568,11 +19905,14 @@ class MemoryStore(SummaryBatchStore):
         owner_bot_id = clean_text(owner_bot_id, 120)
         if not memory_id or not owner_bot_id or owner_bot_id.casefold() in {"self", "bot", "bot_self"}:
             return False
+        updated = False
+        was_core = False
         with self._lock:
             with self._transaction_sync():
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 if not row:
                     return False
+                was_core = self._row_is_core_memory(row)
                 metadata = json_loads(row["metadata"], {})
                 if not isinstance(metadata, dict):
                     metadata = {}
@@ -19599,7 +19939,10 @@ class MemoryStore(SummaryBatchStore):
                 )
                 refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 self._upsert_memory_fts_row(refreshed)
-                return cur.rowcount > 0
+                updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(reason="update_memory_owner_bot")
+        return updated
 
     async def correct_user_memory(self, ctx, *, action="correct", memory_id="", expected_version="",
                                   correction_id="", content="", profile_value="", profile_polarity="", trace_id=""):
@@ -19656,7 +19999,13 @@ class MemoryStore(SummaryBatchStore):
                 "INSERT INTO memory_correction_receipts(scope_ref, correction_id, request_hash, receipt) VALUES(?,?,?,?)",
                 (scope_ref, correction_id, request_hash, json_dumps(receipt)),
             )
-            return receipt
+            corrected_core = (
+                clean_text(old.memory_type, 80).lower() == "core_memory"
+                or bool((old.metadata if isinstance(old.metadata, dict) else {}).get("core_memory"))
+            )
+        if corrected_core:
+            self._notify_core_memory_mutation_sync(reason="correct_user_memory")
+        return receipt
 
     async def update_memory_payload(
         self,
@@ -19721,11 +20070,18 @@ class MemoryStore(SummaryBatchStore):
         sayability: str | None = None,
     ) -> bool:
         memory_id = clean_text(memory_id, 120)
+        updated = False
+        notify_core = False
+        notify_memory_id = ""
         with self._lock:
             with self._transaction_sync():
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 if not row:
                     return False
+                was_core = self._row_is_core_memory(row)
+                old_visibility = clean_text(row["visibility"], 40)
+                old_lifecycle = clean_text(row["lifecycle"], 40)
+                old_review_status = clean_text(row["review_status"], 40)
                 next_type = clean_text(memory_type if memory_type is not None else row["memory_type"], 80) or row["memory_type"]
                 next_content = clean_text(
                     redact_sensitive_text(content if content is not None else row["content"]),
@@ -19872,9 +20228,26 @@ class MemoryStore(SummaryBatchStore):
                         memory_id,
                     ),
                 )
-                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
-                self._upsert_memory_fts_row(row)
-                return cur.rowcount > 0
+                refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                updated = cur.rowcount > 0
+                is_core = self._row_is_core_memory(refreshed)
+                if updated and (was_core or is_core):
+                    notify_core = True
+                    scope_or_state_changed = (
+                        not was_core
+                        or not is_core
+                        or next_visibility != old_visibility
+                        or next_lifecycle != old_lifecycle
+                        or next_review_status != old_review_status
+                    )
+                    notify_memory_id = "" if scope_or_state_changed else memory_id
+        if notify_core:
+            self._notify_core_memory_mutation_sync(
+                reason="update_memory_payload",
+                memory_id=notify_memory_id,
+            )
+        return updated
 
     async def update_memory_reaction_feedback(
         self,
@@ -19911,10 +20284,13 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         reaction = clean_text(reaction, 60)
         evidence = clean_text(redact_sensitive_text(evidence), 500)
+        updated = False
+        was_core = False
         with self._lock:
-            row = self._conn.execute("SELECT metadata, confidence FROM memories WHERE id=?", (memory_id,)).fetchone()
+            row = self._conn.execute("SELECT memory_type, metadata, confidence FROM memories WHERE id=?", (memory_id,)).fetchone()
             if not row:
                 return False
+            was_core = self._row_is_core_memory(row)
             metadata = json_loads(row["metadata"], {})
             if not isinstance(metadata, dict):
                 metadata = {}
@@ -19980,7 +20356,13 @@ class MemoryStore(SummaryBatchStore):
             row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
             self._upsert_memory_fts_row(row)
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(
+                reason="update_memory_reaction_feedback",
+                memory_id=memory_id,
+            )
+        return updated
 
     async def delete_memory(self, memory_id: str, *, purge_sources: bool = False) -> bool:
         return await self._run_recoverable_database_operation(
@@ -20608,6 +20990,7 @@ class MemoryStore(SummaryBatchStore):
             else "rejected"
         )
         lifecycle = "archived" if review_status == "rejected" else "stable_memory"
+        was_core = False
         with self._lock:  # noqa: SIM117
             with self._transaction_sync():
                 row = self._conn.execute(
@@ -20615,6 +20998,7 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchone()
                 if row is None:
                     return False
+                was_core = self._row_is_core_memory(row)
 
                 record = MemoryRecord.from_row(row)
                 metadata = (
@@ -20643,30 +21027,54 @@ class MemoryStore(SummaryBatchStore):
                         "UPDATE review_queue SET status=?, updated_at=? WHERE memory_id=?",
                         (review_status, now, memory_id),
                     )
-                    return True
-
-                if review_status == "rejected":
-                    metadata["profile_state"] = "rejected"
-                    metadata["profile_status"] = "rejected"
-                    metadata["profile_archive_reason"] = "manual_rejected"
-                    metadata["profile_status_updated_at"] = now
-                    metadata["quality_gate_passed"] = False
-                    record.metadata = metadata
-                    record.lifecycle = "archived"
-                    record.validity_status = "archived"
-                    record.review_status = "rejected"
-                    record.updated_at = now
-                    self._write_memory_record_sync(record)
-                    self._conn.execute(
-                        "DELETE FROM memory_embeddings WHERE memory_id=?", (record.id,)
-                    )
-                    self._conn.execute(
-                        "UPDATE review_queue SET status='rejected', updated_at=? WHERE memory_id=?",
-                        (now, record.id),
-                    )
-                    self._embedding_candidate_cache.clear()
-                    self._embedding_candidate_cache_revision = ""
-                    return True
+                    refreshed_non_rule = self._conn.execute(
+                        "SELECT * FROM memories WHERE id=?", (memory_id,)
+                    ).fetchone()
+                    self._upsert_memory_fts_row(refreshed_non_rule)
+                    non_rule_done = True
+                else:
+                    non_rule_done = False
+                if not non_rule_done:
+                    if review_status == "rejected":
+                        metadata["profile_state"] = "rejected"
+                        metadata["profile_status"] = "rejected"
+                        metadata["profile_archive_reason"] = "manual_rejected"
+                        metadata["profile_status_updated_at"] = now
+                        metadata["quality_gate_passed"] = False
+                        record.metadata = metadata
+                        record.lifecycle = "archived"
+                        record.validity_status = "archived"
+                        record.review_status = "rejected"
+                        record.updated_at = now
+                        self._write_memory_record_sync(record)
+                        self._conn.execute(
+                            "DELETE FROM memory_embeddings WHERE memory_id=?", (record.id,)
+                        )
+                        self._conn.execute(
+                            "UPDATE review_queue SET status='rejected', updated_at=? WHERE memory_id=?",
+                            (now, record.id),
+                        )
+                        self._embedding_candidate_cache.clear()
+                        self._embedding_candidate_cache_revision = ""
+                        return True
+        if non_rule_done:
+            if was_core:
+                self._notify_core_memory_mutation_sync(reason="update_review_status")
+            return True
+        with self._lock:  # noqa: SIM117
+            with self._transaction_sync():
+                row = self._conn.execute(
+                    "SELECT * FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                if row is None:
+                    return False
+                record = MemoryRecord.from_row(row)
+                metadata = (
+                    dict(record.metadata) if isinstance(record.metadata, dict) else {}
+                )
+                dimension = clean_text(
+                    metadata.get("profile_dimension"), 80
+                ).lower()
 
                 profile_value = clean_text(metadata.get("profile_value"), 240)
                 normalized_value = normalize_profile_value(
@@ -20872,6 +21280,8 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         visibility = clean_text(visibility, 40)
         now = utc_now()
+        updated = False
+        was_core = False
         with self._lock:  # noqa: SIM117
             with self._transaction_sync():
                 row = self._conn.execute(
@@ -20879,6 +21289,7 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchone()
                 if row is None:
                     return False
+                was_core = self._row_is_core_memory(row)
                 record = MemoryRecord.from_row(row)
                 target = deepcopy(record)
                 target.visibility = visibility
@@ -20891,7 +21302,10 @@ class MemoryStore(SummaryBatchStore):
                 if cur.rowcount:
                     self._embedding_candidate_cache.clear()
                     self._embedding_candidate_cache_revision = ""
-                return cur.rowcount > 0
+                updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(reason="update_memory_visibility")
+        return updated
 
     async def update_memory_lifecycle(self, memory_id: str, lifecycle: str) -> bool:
         return await self._run_recoverable_database_operation(
@@ -20899,19 +21313,40 @@ class MemoryStore(SummaryBatchStore):
         )
 
     def _update_memory_lifecycle_sync(self, memory_id: str, lifecycle: str) -> bool:
+        memory_id = clean_text(memory_id, 120)
         lifecycle = clean_text(lifecycle, 40)
+        updated = False
+        was_core = False
         with self._lock:
+            row = self._conn.execute(
+                "SELECT memory_type, metadata FROM memories WHERE id=?",
+                (memory_id,),
+            ).fetchone()
+            was_core = self._row_is_core_memory(row)
             cur = self._conn.execute(
                 "UPDATE memories SET lifecycle=?, validity_status=?, updated_at=? WHERE id=?",
                 (
                     lifecycle,
                     "archived" if lifecycle == "archived" else "active",
                     utc_now(),
-                    clean_text(memory_id, 120),
+                    memory_id,
                 ),
             )
+            if cur.rowcount:
+                refreshed = self._conn.execute(
+                    "SELECT * FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                self._embedding_candidate_cache.clear()
+                self._embedding_candidate_cache_revision = ""
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(
+                reason="update_memory_lifecycle",
+                memory_id=memory_id if lifecycle == "archived" else "",
+            )
+        return updated
 
     async def maintenance_repair(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._maintenance_repair_sync)
@@ -21078,13 +21513,26 @@ class MemoryStore(SummaryBatchStore):
         ]
         params: list[Any] = []
         if exclude_since:
+            fade_level_expr = (
+                "COALESCE("
+                "CAST(json_extract(metadata, '$.fade_level') AS INTEGER), "
+                "CAST(json_extract(metadata, '$.decay_fade.fade_level') AS INTEGER), "
+                "0)"
+            )
+            faded_at_expr = (
+                "COALESCE("
+                "NULLIF(json_extract(metadata, '$.faded_at'), ''), "
+                "NULLIF(json_extract(metadata, '$.decay_fade.faded_at'), ''), "
+                "'')"
+            )
             where_parts.append(
                 "NOT ("
                 "json_valid(metadata) "
-                "AND COALESCE(CAST(json_extract(metadata, '$.decay_fade.fade_level') AS INTEGER), 0) > 0 "
+                f"AND {fade_level_expr} > 0 "
                 "AND COALESCE(salience, importance, 0) > (? + 1e-6) "
-                "AND COALESCE(NULLIF(json_extract(metadata, '$.decay_fade.faded_at'), ''), '') != '' "
-                "AND julianday(json_extract(metadata, '$.decay_fade.faded_at')) > julianday(?)"
+                f"AND {faded_at_expr} != '' "
+                f"AND julianday({faded_at_expr}) IS NOT NULL "
+                f"AND julianday({faded_at_expr}) > julianday(?)"
                 ")"
             )
             params.extend([floor_val, exclude_since])
@@ -21633,15 +22081,25 @@ class MemoryStore(SummaryBatchStore):
         source_memory_ids: list[str],
         reason: str,
     ) -> tuple[str, int]:
+        archived_core_ids: list[str] = []
         with self._lock, self._transaction_sync():
             summary_id = self._insert_memory_sync(summary_record, _commit=False)
             archived = self._archive_memories_in_tx_sync(
                 source_memory_ids,
                 reason=reason,
                 superseded_by=summary_id,
+                archived_core_ids=archived_core_ids,
             )
             self._embedding_candidate_cache.clear()
             self._embedding_candidate_cache_revision = ""
+        if clean_text(summary_record.memory_type, 80).lower() == "core_memory":
+            self._notify_core_memory_mutation_sync(reason="commit_decay_compression")
+        else:
+            for core_id in archived_core_ids:
+                self._notify_core_memory_mutation_sync(
+                    reason="commit_decay_compression",
+                    memory_id=core_id,
+                )
         return summary_id, archived
 
     async def archive_memories(
@@ -21664,6 +22122,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         reason: str,
         superseded_by: str,
+        archived_core_ids: list[str] | None = None,
     ) -> int:
         ids = [clean_text(memory_id, 120) for memory_id in memory_ids if clean_text(memory_id, 120)]
         if not ids:
@@ -21673,12 +22132,13 @@ class MemoryStore(SummaryBatchStore):
         superseded_by = clean_text(superseded_by, 120)
         placeholders = ",".join("?" for _ in ids)
         rows = self._conn.execute(
-            f"SELECT rowid AS _mem_rowid, id, metadata, valid_to FROM memories WHERE id IN ({placeholders})",
+            f"SELECT rowid AS _mem_rowid, id, memory_type, metadata, valid_to FROM memories WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
         archived = 0
         archived_ids: list[tuple[str, int]] = []
         for row in rows:
+            was_core = self._row_is_core_memory(row)
             metadata = json_loads(row["metadata"], {})
             if not isinstance(metadata, dict):
                 metadata = {}
@@ -21707,6 +22167,8 @@ class MemoryStore(SummaryBatchStore):
             if int(cur.rowcount or 0) > 0:
                 archived += int(cur.rowcount or 0)
                 archived_ids.append((str(row["id"]), int(row["_mem_rowid"])))
+                if was_core and archived_core_ids is not None:
+                    archived_core_ids.append(str(row["id"]))
         if archived_ids:
             id_list = [mid for mid, _rid in archived_ids]
             emb_ph = ",".join("?" for _ in id_list)
@@ -21719,15 +22181,22 @@ class MemoryStore(SummaryBatchStore):
         return archived
 
     def _archive_memories_sync(self, memory_ids: list[str], reason: str, supersedes_id: str) -> int:
+        archived_core_ids: list[str] = []
         with self._lock, self._transaction_sync():
             archived = self._archive_memories_in_tx_sync(
                 memory_ids,
                 reason=reason,
                 superseded_by=supersedes_id,
+                archived_core_ids=archived_core_ids,
             )
             if archived > 0:
                 self._embedding_candidate_cache.clear()
                 self._embedding_candidate_cache_revision = ""
+        for core_id in archived_core_ids:
+            self._notify_core_memory_mutation_sync(
+                reason="archive_memories",
+                memory_id=core_id,
+            )
         return archived
 
     async def list_review_queue(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -23375,16 +23844,19 @@ class MemoryStore(SummaryBatchStore):
                                 pass
                         if kn_bounds_before is not None:
                             try:
-                                if self._table_rowid_bounds_sync("knowledge_nodes") != kn_bounds_before:
+                                bounds_changed = self._table_rowid_bounds_sync("knowledge_nodes") != kn_bounds_before
+                                trgm_misaligned = self._knowledge_trgm_enabled and self._knowledge_trgm_is_misaligned_sync()
+                                cjk_misaligned = self._knowledge_cjk_fts_enabled and self._knowledge_cjk_fts_is_misaligned_sync()
+                                if bounds_changed or trgm_misaligned or cjk_misaligned:
                                     with self._transaction_sync():
-                                        if self._knowledge_trgm_enabled:
+                                        if self._knowledge_trgm_enabled and (bounds_changed or trgm_misaligned):
                                             self._conn.execute("DELETE FROM knowledge_label_trgm")
                                             self._conn.execute(
                                                 "INSERT INTO knowledge_label_trgm(rowid, node_id, label) "
                                                 "SELECT rowid, id, label FROM knowledge_nodes"
                                             )
                                             fts_rebuilt.append("knowledge_label_trgm")
-                                        if self._knowledge_cjk_fts_enabled:
+                                        if self._knowledge_cjk_fts_enabled and (bounds_changed or cjk_misaligned):
                                             self._rebuild_knowledge_cjk_fts_sync()
                                             fts_rebuilt.append("knowledge_label_cjk_fts")
                             except sqlite3.OperationalError:

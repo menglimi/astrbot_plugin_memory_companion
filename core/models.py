@@ -41,6 +41,7 @@ def new_id(prefix: str) -> str:
 
 _PERSON_ID_RE = re.compile(r"person_[0-9a-f]{24}")
 _ARCHIVE_REF_RE = re.compile(r"bot personal archive reference \[[^\]]+\]")
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def clean_text(value: Any, limit: int = 2000) -> str:
@@ -51,6 +52,10 @@ def clean_text(value: Any, limit: int = 2000) -> str:
         return ""
     if len(text) <= limit and text.isascii() and " " not in text and text.isprintable():
         return text
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    if _LONE_SURROGATE_RE.search(text):
+        text = _LONE_SURROGATE_RE.sub("", text)
     text = " ".join(text.split())
     if len(text) > limit:
         return text[: max(0, limit - 1)].rstrip() + "…"

@@ -1948,6 +1948,20 @@ class RetrievalEngine:
             nonlocal bundle_error_type, fts_ms
             fts_started = time.perf_counter()
             try:
+                acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                has_acl_allow = bool(
+                    (acl_state.get("allow") if isinstance(acl_state, dict) else None)
+                    or any(
+                        isinstance(pol, dict)
+                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
+                    )
+                )
+                allow_cross_window = bool(
+                    has_acl_allow
+                    or self.policy.allow_group_public_in_private
+                    or self.policy.admin_read_all
+                )
                 bundle_kwargs: dict[str, Any] = {
                     "materialize_limit": self.DEFAULT_MATERIALIZE_LIMIT,
                     "current_window": {
@@ -1955,8 +1969,12 @@ class RetrievalEngine:
                         "session_id": ctx.session_id,
                         "user_id": ctx.user_id,
                         "group_id": ctx.group_id,
+                        "bot_id": ctx.bot_id,
                         "subject_person_id": ctx.subject_person_id,
                         "identity_assurance": ctx.identity_assurance,
+                        "strict_session_only": bool(ctx.strict_session_only),
+                        "admin_read_all": bool(self.policy.admin_read_all),
+                        "allow_cross_window": allow_cross_window,
                         "limit": self.current_window_candidate_limit,
                     },
                     "fts_terms": keyword_terms,
@@ -2038,6 +2056,42 @@ class RetrievalEngine:
                     target_spec,
                     include_pending=include_pending,
                 )
+            async def _load_fts_fallback() -> list[MemoryRecord]:
+                acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                has_acl_allow = bool(
+                    (acl_state.get("allow") if isinstance(acl_state, dict) else None)
+                    or any(
+                        isinstance(pol, dict)
+                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
+                    )
+                )
+                allow_cross = bool(
+                    has_acl_allow
+                    or self.policy.allow_group_public_in_private
+                    or self.policy.admin_read_all
+                )
+                try:
+                    return await self.store.list_fts_candidate_memories(
+                        keyword_terms,
+                        limit=1200,
+                        include_pending=include_pending,
+                        owner_bot_id="" if self.policy.admin_read_all else ctx.bot_id,
+                        scope="" if self.policy.admin_read_all else ctx.scope,
+                        group_id="" if self.policy.admin_read_all else ctx.group_id,
+                        session_id="" if self.policy.admin_read_all else ctx.session_id,
+                        user_id="" if self.policy.admin_read_all else ctx.user_id,
+                        subject_person_id="" if self.policy.admin_read_all else ctx.subject_person_id,
+                        strict_session_only=bool(ctx.strict_session_only),
+                        allow_cross_window=allow_cross,
+                    )
+                except TypeError:
+                    return await self.store.list_fts_candidate_memories(
+                        keyword_terms,
+                        limit=1200,
+                        include_pending=include_pending,
+                    )
+
             (
                 ranked_candidates,
                 current_window_candidates,
@@ -2059,11 +2113,7 @@ class RetrievalEngine:
                     subject_person_id=ctx.subject_person_id,
                     identity_assurance=ctx.identity_assurance,
                 ),
-                self.store.list_fts_candidate_memories(
-                    keyword_terms,
-                    limit=1200,
-                    include_pending=include_pending,
-                ),
+                _load_fts_fallback(),
                 time_window_task if time_window_task is not None else asyncio.sleep(0, result=[]),
                 target_person_task if target_person_task is not None else asyncio.sleep(0, result=[]),
             )

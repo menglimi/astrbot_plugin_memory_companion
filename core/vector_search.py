@@ -80,8 +80,26 @@ _ITEMSIZE_TO_DTYPE: dict[int, str] = {
 # Only keep lightweight scalar metadata fields needed for visibility, ACL,
 # profile-quality, and lifecycle checks inside long-lived VectorCorpus entries.
 _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
+    "bot_id",
     "owner_bot_id",
+    "participant_user_id",
+    "user_id",
+    "target_id",
+    "group_id",
+    "session_id",
+    "scope",
+    "visibility",
+    "visibility_ceiling",
+    "strict_session_only",
+    "platform",
+    "platform_family",
     "persona_id",
+    "private_companion_persona_id",
+    "subject_person_id",
+    "identity_assurance",
+    "source_plugin",
+    "allowed_readers",
+    "acl_scope",
     "core_memory",
     "valid_from",
     "valid_to",
@@ -97,6 +115,8 @@ _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
     "emotional_debt_weight",
     "start_at",
     "end_at",
+    "source_start_at",
+    "source_end_at",
     "time_range_start",
     "time_range_end",
     "summarizer",
@@ -220,9 +240,27 @@ def put_shared_query_embedding(
         provider_ref: Any = weakref.ref(provider)
     except TypeError:
         provider_ref = None
-    values = tuple(float(v) for v in vector)
-    if not values:
+    try:
+        raw_items = list(vector)
+    except TypeError:
         return
+    values_list: list[float] = []
+    for item in raw_items:
+        if isinstance(item, bool):
+            return
+        try:
+            num = float(item)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(num):
+            return
+        values_list.append(num)
+    if not values_list:
+        return
+    norm = math.hypot(*values_list)
+    if not math.isfinite(norm) or norm <= 0.0:
+        return
+    values = tuple(values_list)
     cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), text)
     now = time.monotonic()
     with _SHARED_QUERY_VECTOR_CACHE_LOCK:
@@ -2258,7 +2296,39 @@ def search_embeddings_sync(
     post_filter: Callable[[MemoryRecord], bool] | None = None,
 ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
     started = time.perf_counter()
-    dimension = len(query)
+    counts = {
+        "embedding_candidates": 0,
+        "embedding_scanned_rows": 0,
+        "embedding_stale": 0,
+        "embedding_dim_mismatch": 0,
+        "embedding_invalid": 0,
+        "embedding_unauthorized_or_inactive": 0,
+    }
+    query_values: list[float] = []
+    query_valid = query is not None
+    if query_valid:
+        try:
+            for item in query:
+                if isinstance(item, bool):
+                    query_valid = False
+                    break
+                num = float(item)
+                if not math.isfinite(num):
+                    query_valid = False
+                    break
+                query_values.append(num)
+        except (TypeError, ValueError):
+            query_valid = False
+    dimension = len(query_values)
+    if not query_valid or dimension <= 0:
+        return [], {}, {
+            "embedding_reason": "empty_or_invalid_query",
+            "embedding_dimension": 0,
+            "embedding_elapsed_ms": int((time.perf_counter() - started) * 1000),
+            "embedding_cache_hit": False,
+            **counts,
+        }
+    query = query_values
     target_precision = _target_corpus_precision(store)
     target_dtype = _precision_to_dtype(target_precision)
     itemsize = _dtype_itemsize(target_dtype)
@@ -2268,14 +2338,6 @@ def search_embeddings_sync(
     budget = cache_budget_bytes(store)
     excluded_types = frozenset(excluded_memory_types) if excluded_memory_types else frozenset()
     selected: list[tuple[float, VectorRef]] = []
-    counts = {
-        "embedding_candidates": 0,
-        "embedding_scanned_rows": 0,
-        "embedding_stale": 0,
-        "embedding_dim_mismatch": 0,
-        "embedding_invalid": 0,
-        "embedding_unauthorized_or_inactive": 0,
-    }
 
     def check_cancelled() -> None:
         if cancelled.is_set() or store._closing or store._closed:

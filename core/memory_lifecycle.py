@@ -151,13 +151,16 @@ def _is_dedicated_open_loop(memory: MemoryRecord) -> bool:
 
 
 def _moment(value: Any) -> datetime | None:
-    text = clean_text(value, 96)
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = clean_text(value, 96)
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -192,22 +195,26 @@ def evaluate_memory_lifecycle(
     admin_read_all: bool = False,
     historical_window: tuple[datetime, datetime] | None = None,
 ) -> LifecycleScore:
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    current = _moment(now) if now is not None else datetime.now(timezone.utc)
+    if current is None:
+        current = datetime.now(timezone.utc)
     status = clean_text(_field(memory, "validity_status", "active"), 32).lower() or "active"
     valid_from = _moment(_field(memory, "valid_from", ""))
     valid_to = _moment(_field(memory, "valid_to", ""))
     historical_superseded = False
     if status == "superseded" and historical_window is not None:
         raw_start, raw_end = historical_window
-        win_start = raw_start if isinstance(raw_start, datetime) else _moment(raw_start)
-        win_end = raw_end if isinstance(raw_end, datetime) else _moment(raw_end)
+        win_start = _moment(raw_start)
+        win_end = _moment(raw_end)
         eff_start = valid_from or _moment(getattr(memory, "occurred_at", "")) or _moment(getattr(memory, "created_at", ""))
         eff_end = valid_to
         if (
             win_start is not None
             and win_end is not None
+            and win_start <= win_end
             and eff_start is not None
             and eff_end is not None
+            and eff_start <= eff_end
             and eff_start < win_end
             and eff_end > win_start
         ):

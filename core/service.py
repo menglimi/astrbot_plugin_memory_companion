@@ -1111,7 +1111,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.store.register_invalidation("injection", self._injection_cache.clear)
         self._person_card_cache: dict[tuple[Any, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
+        self._frozen_core_memory_lock = threading.RLock()
         self._frozen_core_memory_cache: OrderedDict[tuple[Any, ...], _FrozenCoreMemorySnapshot] = OrderedDict()
+        self._frozen_core_session_personas: dict[str, set[str]] = {}
         register_core_inv = getattr(self.store, "register_core_memory_invalidation", None)
         if callable(register_core_inv):
             register_core_inv("frozen_core_memory", self._on_store_core_memory_mutation)
@@ -5804,11 +5806,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             occurred = clean_text(memory.occurred_at or memory.created_at, 40)
             age_days = None
             if occurred:
-                try:
-                    dt = datetime.fromisoformat(occurred.replace("Z", "+00:00"))
-                    age_days = (now - dt.timestamp()) / 86400.0
-                except Exception:
-                    pass
+                dt = self._parse_iso(occurred)
+                if dt is not None:
+                    age_days = (
+                        datetime.fromtimestamp(now, tz=timezone.utc) - dt
+                    ).total_seconds() / 86400.0
             if age_days is not None and age_days < 0.5:
                 return False
             seen_ids.add(memory.id)
@@ -8169,7 +8171,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             instant = float(source.get("source_sort_time"))
         except (TypeError, ValueError):
             parsed = datetime.fromisoformat(str(source.get("occurred_at", "")).replace("Z", "+00:00"))
-            instant = parsed.timestamp()
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            else:
+                parsed = parsed.astimezone(timezone.utc)
+            instant = (parsed - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds()
         return instant, str(source.get("created_at") or ""), str(source.get("source_id") or "")
 
     async def _finish_source_semantic_source(
@@ -8552,10 +8558,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return []
         vector: list[float] = []
         for item in value:
+            if isinstance(item, bool):
+                return []
             try:
-                vector.append(float(item))
+                num = float(item)
             except Exception:
                 return MemoryCompanionService._coerce_embedding_vector(value[0]) if value else []
+            if not math.isfinite(num):
+                return []
+            vector.append(num)
         return vector
 
     def _first_embedding_vector(self, payload: Any) -> list[float]:
@@ -8589,10 +8600,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         values = MemoryCompanionService._coerce_embedding_vector(vector)
         if not values:
             return []
-        norm = sum(value * value for value in values) ** 0.5
-        if norm <= 0:
+        norm = math.hypot(*values)
+        if not math.isfinite(norm) or norm <= 0.0:
             return []
-        return [value / norm for value in values]
+        normalized = [value / norm for value in values]
+        if not all(math.isfinite(value) for value in normalized):
+            return []
+        return normalized
 
     def _memory_embedding_text(self, record: MemoryRecord) -> str:
         return memory_embedding_text(
@@ -9907,10 +9921,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     # never became eligible for cleanup either.  Retry until the
                     # call budget is spent, then keep the body as a candidate.
                     provider_failed = False
+                    has_usable_body = bool(payload and self.summarizer.compose_memory_content(payload))
+                    retry_in_round = (
+                        not exhausted
+                        and round_calls < max_calls
+                        and total_attempts < max_total_attempts
+                        and time.monotonic() < run_deadline
+                    )
                     await self.store.defer_summary_batch(
-                        batch_id, "repair:" + feedback, quarantine=False,
-                        delay=self._summary_retry_backoff_seconds(current["automatic_calls"]),
+                        batch_id,
+                        "repair:" + feedback,
+                        quarantine=exhausted and not has_usable_body,
+                        delay=0 if retry_in_round else self._summary_retry_backoff_seconds(current["automatic_calls"]),
                         lease_token=lease_token if not force else "",
+                        preserve_lease=(not exhausted and retry_in_round) or has_usable_body,
                     )
                     if exhausted:
                         break
@@ -12462,7 +12486,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             clean_text(getattr(ctx, "platform", ""), 40),
             clean_text(getattr(ctx, "persona_id", ""), 96),
             int(max_chars),
+            bool(getattr(ctx, "strict_session_only", False)),
         )
+
+    def _frozen_core_lock(self) -> threading.RLock:
+        lock = getattr(self, "_frozen_core_memory_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._frozen_core_memory_lock = lock
+        return lock
+
+    def _has_multiple_host_personas(self) -> bool:
+        persona_manager = getattr(getattr(self, "context", None), "persona_manager", None)
+        if persona_manager is None:
+            return False
+        for attr in ("personas", "personas_v3"):
+            collection = getattr(persona_manager, attr, None)
+            if isinstance(collection, (list, tuple, set, dict)) and len(collection) > 1:
+                return True
+        return False
 
     def _window_reset_wall_ts_for_session(self, session_id: str) -> float:
         boundaries = getattr(self, "_window_reset_boundaries", None)
@@ -12491,21 +12533,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         session_id: str = "",
         memory_id: str = "",
     ) -> None:
-        cache = getattr(self, "_frozen_core_memory_cache", None)
-        if not isinstance(cache, OrderedDict):
-            return
-        if session_id:
-            norm_sid = clean_text(session_id, 200)
-            for key in [k for k in cache.keys() if k[0] == norm_sid]:
-                cache.pop(key, None)
-            return
-        if memory_id:
-            norm_mid = clean_text(memory_id, 120)
-            for key, snap in list(cache.items()):
-                if norm_mid in snap.core_ids:
+        with self._frozen_core_lock():
+            cache = getattr(self, "_frozen_core_memory_cache", None)
+            if not isinstance(cache, OrderedDict):
+                return
+            session_personas = getattr(self, "_frozen_core_session_personas", None)
+            if session_id:
+                norm_sid = clean_text(session_id, 200)
+                for key in [k for k in list(cache.keys()) if k[0] == norm_sid]:
                     cache.pop(key, None)
-            return
-        cache.clear()
+                if isinstance(session_personas, dict):
+                    session_personas.pop(norm_sid, None)
+                return
+            if memory_id:
+                norm_mid = clean_text(memory_id, 120)
+                for key, snap in list(cache.items()):
+                    if norm_mid in snap.core_ids:
+                        cache.pop(key, None)
+                return
+            cache.clear()
+            if isinstance(session_personas, dict):
+                session_personas.clear()
 
     def _get_frozen_core_memory_snapshot(
         self,
@@ -12518,50 +12566,80 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     ) -> _FrozenCoreMemorySnapshot | None:
         if not self.config.bool("core_memory.enabled", True):
             return None
-        cache = getattr(self, "_frozen_core_memory_cache", None)
-        if not isinstance(cache, OrderedDict):
-            return None
         key = self._frozen_core_memory_key(ctx, max_chars=max_chars)
-        snap = cache.get(key)
-        matched_key = key
-        if snap is None and allow_fallback_persona and key[0] and not key[5]:
-            # Sync timeout fallback runs before async persona resolution; reuse the
-            # most recently active frozen snapshot for this exact session/scope/target.
-            for cand_key, cand_snap in reversed(cache.items()):
+        with self._frozen_core_lock():
+            cache = getattr(self, "_frozen_core_memory_cache", None)
+            if not isinstance(cache, OrderedDict):
+                return None
+            session_personas = getattr(self, "_frozen_core_session_personas", None)
+            if not isinstance(session_personas, dict):
+                session_personas = {}
+                self._frozen_core_session_personas = session_personas
+            if key[0] and key[5]:
+                session_personas.setdefault(key[0], set()).add(key[5])
+            snap = cache.get(key)
+            matched_key = key
+            if snap is None and allow_fallback_persona and key[0] and not key[5]:
+                # Sync timeout fallback runs before async persona resolution.
+                # Strictly forbid cross-Bot or cross-Persona reuse when bot_id is
+                # unknown/empty or when multiple personas exist in this session/host.
+                bot_id_known = bool(
+                    key[3]
+                    and key[3].casefold() not in {"self", "bot", "bot_self", "unknown", "default"}
+                )
+                seen_personas = session_personas.get(key[0], set())
                 if (
-                    cand_key[0] == key[0]
-                    and cand_key[6] == key[6]
-                    and (not key[1] or cand_key[1] == key[1])
-                    and (not key[2] or cand_key[2] == key[2])
-                    and (not key[3] or key[3] == "self" or cand_key[3] == key[3])
+                    bot_id_known
+                    and len(seen_personas) <= 1
+                    and not self._has_multiple_host_personas()
                 ):
-                    snap = cand_snap
-                    matched_key = cand_key
-                    break
-        if snap is None:
-            return None
-        current_reset_ts = self._window_reset_wall_ts_for_session(matched_key[0])
-        if abs(snap.window_reset_wall_ts - current_reset_ts) > 1e-6:
-            cache.pop(matched_key, None)
-            return None
-        now = time.monotonic() if now_mono is None else float(now_mono)
-        idle_limit = self._core_memory_freeze_idle_seconds()
-        if (now - snap.last_active_at) >= idle_limit:
-            cache.pop(matched_key, None)
-            return None
-        if touch:
-            updated = _FrozenCoreMemorySnapshot(
-                prefix_text=snap.prefix_text,
-                core_ids=snap.core_ids,
-                core_refs=snap.core_refs,
-                frozen_at=snap.frozen_at,
-                last_active_at=now,
-                window_reset_wall_ts=snap.window_reset_wall_ts,
-            )
-            cache[matched_key] = updated
-            cache.move_to_end(matched_key)
-            return updated
-        return snap
+                    cached_personas_for_session = {
+                        cand_key[5]
+                        for cand_key in list(cache.keys())
+                        if len(cand_key) >= 8
+                        and cand_key[0] == key[0]
+                        and cand_key[3] == key[3]
+                        and cand_key[5]
+                    }
+                    if len(cached_personas_for_session) <= 1:
+                        matches = [
+                            (cand_key, cand_snap)
+                            for cand_key, cand_snap in list(cache.items())
+                            if len(cand_key) >= 8
+                            and cand_key[0] == key[0]
+                            and cand_key[1] == key[1]
+                            and cand_key[2] == key[2]
+                            and cand_key[3] == key[3]
+                            and (not key[4] or not cand_key[4] or cand_key[4] == key[4])
+                            and cand_key[6] == key[6]
+                            and cand_key[7] == key[7]
+                        ]
+                        if len(matches) == 1:
+                            matched_key, snap = matches[0]
+            if snap is None:
+                return None
+            current_reset_ts = self._window_reset_wall_ts_for_session(matched_key[0])
+            if abs(snap.window_reset_wall_ts - current_reset_ts) > 1e-6:
+                cache.pop(matched_key, None)
+                return None
+            now = time.monotonic() if now_mono is None else float(now_mono)
+            idle_limit = self._core_memory_freeze_idle_seconds()
+            if (now - snap.last_active_at) >= idle_limit:
+                cache.pop(matched_key, None)
+                return None
+            if touch:
+                updated = _FrozenCoreMemorySnapshot(
+                    prefix_text=snap.prefix_text,
+                    core_ids=snap.core_ids,
+                    core_refs=snap.core_refs,
+                    frozen_at=snap.frozen_at,
+                    last_active_at=now,
+                    window_reset_wall_ts=snap.window_reset_wall_ts,
+                )
+                cache[matched_key] = updated
+                cache.move_to_end(matched_key)
+                return updated
+            return snap
 
     def _store_frozen_core_memory_snapshot(
         self,
@@ -12573,10 +12651,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_refs: list[dict[str, str]],
         now_mono: float | None = None,
     ) -> _FrozenCoreMemorySnapshot:
-        cache = getattr(self, "_frozen_core_memory_cache", None)
-        if not isinstance(cache, OrderedDict):
-            cache = OrderedDict()
-            self._frozen_core_memory_cache = cache
         key = self._frozen_core_memory_key(ctx, max_chars=max_chars)
         now = time.monotonic() if now_mono is None else float(now_mono)
         snap = _FrozenCoreMemorySnapshot(
@@ -12587,11 +12661,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             last_active_at=now,
             window_reset_wall_ts=self._window_reset_wall_ts_for_session(key[0]),
         )
-        cache[key] = snap
-        cache.move_to_end(key)
-        max_entries = max(16, int(getattr(self, "_FROZEN_CORE_MEMORY_MAX", 512)))
-        while len(cache) > max_entries:
-            cache.popitem(last=False)
+        with self._frozen_core_lock():
+            cache = getattr(self, "_frozen_core_memory_cache", None)
+            if not isinstance(cache, OrderedDict):
+                cache = OrderedDict()
+                self._frozen_core_memory_cache = cache
+            session_personas = getattr(self, "_frozen_core_session_personas", None)
+            if not isinstance(session_personas, dict):
+                session_personas = {}
+                self._frozen_core_session_personas = session_personas
+            if key[0] and key[5]:
+                session_personas.setdefault(key[0], set()).add(key[5])
+            cache[key] = snap
+            cache.move_to_end(key)
+            max_entries = max(16, int(getattr(self, "_FROZEN_CORE_MEMORY_MAX", 512)))
+            while len(cache) > max_entries:
+                cache.popitem(last=False)
         return snap
 
     def ensure_request_prefix_contracts_on_fallback(self, event: Any, req: Any) -> None:
@@ -12606,6 +12691,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             try:
                 ctx = self._fallback_session_context_sync(event)
+                if not ctx.persona_id:
+                    req_persona = clean_text(
+                        getattr(getattr(req, "conversation", None), "persona_id", ""),
+                        96,
+                    )
+                    if req_persona and req_persona != "[%None]":
+                        ctx = replace(ctx, persona_id=req_persona)
             except Exception:
                 self._apply_core_memory_prefix_text(req, "")
                 logger.debug("[MemoryCompanion] fallback context unavailable", exc_info=True)
@@ -15285,7 +15377,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     continue
                 try:
                     result = await self._summarize_decay_group(group)
-                    if (
+                    if result.get("reason") == "provider_failed":
+                        skipped_groups += 1
+                        err_text = clean_text(result.get("error"), 180)
+                        if err_text:
+                            errors.append(err_text)
+                    elif (
                         not result.get("summary_id")
                         and result.get("reason") in {"no_summary_provider", "empty_summary"}
                         and self.config.bool("maintenance.memory_decay_archive_without_summary", True)
@@ -15354,19 +15451,35 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 salience = max(0.0, min(1.0, float(raw_salience or 0.0)))
             except (TypeError, ValueError):
                 salience = 0.0
-            fade_level = max(0, int(metadata.get("fade_level") or 0))
+            raw_fade_level = metadata.get("fade_level")
+            raw_faded_at = metadata.get("faded_at")
+            nested_fade = metadata.get("decay_fade")
+            if isinstance(nested_fade, dict):
+                if raw_fade_level in (None, ""):
+                    raw_fade_level = nested_fade.get("fade_level")
+                if not raw_faded_at:
+                    raw_faded_at = nested_fade.get("faded_at")
+            try:
+                fade_level = max(0, int(raw_fade_level or 0))
+            except (TypeError, ValueError):
+                fade_level = 0
             if salience <= floor:
                 archive_items.append(item)
                 continue
-            faded_at = self._parse_iso(metadata.get("faded_at"))
+            faded_at = self._parse_iso(raw_faded_at)
             if fade_level > 0 and faded_at is not None and interval_days:
                 if (now - faded_at).total_seconds() < interval_days * 86400:
                     held += 1
                     continue
+            next_salience = max(0.0, salience * ratio)
+            if floor <= 0.0 and next_salience < 0.01:
+                next_salience = 0.0
+            elif next_salience < 1e-6:
+                next_salience = 0.0
             fade_updates.append(
                 {
                     "id": record.id,
-                    "salience": max(0.02, salience * ratio),
+                    "salience": round(next_salience, 6),
                     "fade_level": fade_level + 1,
                 }
             )
@@ -15381,7 +15494,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """
         if not self.config.bool("persona_memory.weight_enabled", True):
             return {}
-        subjects: set[tuple[str, str, str]] = set()
+        subjects: list[tuple[str, str, str]] = []
+        seen_subjects: set[tuple[str, str, str]] = set()
         for record in pool:
             subject = getattr(record, "subject", None)
             if subject is None or clean_text(getattr(subject, "kind", ""), 20) != "user":
@@ -15389,15 +15503,29 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             user_id = clean_text(getattr(subject, "id", ""), 120)
             if not user_id:
                 continue
-            subjects.add(
-                (
-                    clean_text(getattr(record, "owner_bot_id", ""), 120),
-                    clean_text(getattr(record, "platform", ""), 40),
-                    user_id,
-                )
+            key = (
+                clean_text(getattr(record, "owner_bot_id", ""), 120),
+                clean_text(getattr(record, "platform", ""), 40),
+                user_id,
             )
+            if key not in seen_subjects:
+                seen_subjects.add(key)
+                subjects.append(key)
             if len(subjects) >= 200:
                 break
+        if not subjects:
+            return {}
+        batch_fn = getattr(self.store, "person_weights_batch", None)
+        if callable(batch_fn):
+            try:
+                batch_weights = await batch_fn(subjects)
+            except Exception:
+                batch_weights = None
+            if isinstance(batch_weights, dict):
+                return {
+                    key: decay_factor(batch_weights.get(key, 0.0))
+                    for key in subjects
+                }
         factors: dict[tuple[str, str, str], float] = {}
         grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
         for bot_id, platform, user_id in subjects:
@@ -15410,20 +15538,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
             except Exception:
                 cached_weights = {}
-            missing_users: list[str] = []
             for user_id in user_ids:
-                if user_id in cached_weights:
-                    factors[(bot_id, platform, user_id)] = decay_factor(cached_weights[user_id])
-                else:
-                    missing_users.append(user_id)
-            for user_id in missing_users:
-                try:
-                    info = await self.store.person_weight(
-                        user_id=user_id, platform=platform, bot_id=bot_id
-                    )
-                except Exception:
-                    continue
-                factors[(bot_id, platform, user_id)] = decay_factor(info.get("weight"))
+                factors[(bot_id, platform, user_id)] = decay_factor(
+                    cached_weights.get(user_id, 0.0)
+                )
         return factors
 
     def _decay_candidate(
@@ -15644,6 +15762,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         decay_payload: dict[str, Any] = {}
         summary = ""
         used_attempt: dict[str, Any] = {}
+        provider_errors: list[str] = []
         for attempt in attempts:
             try:
                 decay_payload = await self._summarize_decay_records_structured(
@@ -15656,6 +15775,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     used_attempt = attempt
                     break
             except Exception as exc:
+                provider_errors.append(self._describe_exception(exc))
                 logger.warning(
                     "[MemoryCompanion] 睡眠衰减候选模型失败，尝试下一个: bucket=%s provider=%s error=%s",
                     group.get("bucket"),
@@ -15663,14 +15783,51 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     exc,
                 )
         if not summary:
+            if provider_errors:
+                return {
+                    "bucket": group.get("bucket"),
+                    "summary_id": "",
+                    "archived": 0,
+                    "reason": "provider_failed",
+                    "error": clean_text("; ".join(provider_errors), 240),
+                }
             return {"bucket": group.get("bucket"), "summary_id": "", "archived": 0, "reason": "empty_summary"}
 
-        first_at = clean_text(min((record.occurred_at or record.created_at for record in records if record.occurred_at or record.created_at), default=""), 80)
-        last_at = clean_text(max((record.occurred_at or record.created_at for record in records if record.occurred_at or record.created_at), default=""), 80)
-        evidence = "\n".join(clean_text(record.content, 220) for record in records[:8] if clean_text(record.content, 220))
+        raw_consumed_ids = decay_payload.get("consumed_ids")
+        if isinstance(raw_consumed_ids, (list, tuple, set)):
+            consumed_id_set = {clean_text(mid, 120) for mid in raw_consumed_ids if clean_text(mid, 120)}
+            consumed_records = [record for record in records if record.id in consumed_id_set]
+        else:
+            consumed_records = list(records)
+        if not consumed_records:
+            return {
+                "bucket": group.get("bucket"),
+                "summary_id": "",
+                "archived": 0,
+                "reason": "empty_consumed_records",
+            }
+
+        dated_values = [
+            clean_text(record.occurred_at or record.created_at, 80)
+            for record in consumed_records
+            if clean_text(record.occurred_at or record.created_at, 80)
+        ]
+        parsed_dates = [
+            (dt, ts)
+            for ts in dated_values
+            if (dt := self._parse_iso(ts)) is not None
+        ]
+        if parsed_dates:
+            parsed_dates.sort(key=lambda pair: pair[0])
+            first_at = parsed_dates[0][1]
+            last_at = parsed_dates[-1][1]
+        else:
+            first_at = clean_text(min(dated_values, default=""), 80)
+            last_at = clean_text(max(dated_values, default=""), 80)
+        evidence = "\n".join(clean_text(record.content, 220) for record in consumed_records[:8] if clean_text(record.content, 220))
         final_sensitivity = self._max_sensitivity(
             decay_payload.get("sensitivity"),
-            *(record.sensitivity for record in records),
+            *(record.sensitivity for record in consumed_records),
         )
         decay_tier = clean_text(decay_payload.get("memory_tier"), 24).lower()
         if decay_tier == "imprint":
@@ -15687,8 +15844,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 (sample.metadata if isinstance(sample.metadata, dict) else {}).get("persona_id"),
                 96,
             ),
-            "source_memory_ids": [record.id for record in records],
-            "source_memory_count": len(records),
+            "source_memory_ids": [record.id for record in consumed_records],
+            "source_memory_count": len(consumed_records),
             "start_at": first_at,
             "end_at": last_at,
             "time_range_start": first_at,
@@ -15708,7 +15865,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if decay_open_loops:
             summary_metadata["open_loops"] = decay_open_loops
         src_importances = [
-            max(0.0, min(1.0, float(record.importance or 0.0))) for record in records
+            max(0.0, min(1.0, float(record.importance or 0.0))) for record in consumed_records
         ]
         avg_src_importance = sum(src_importances) / max(1, len(src_importances))
         max_src_importance = max(src_importances) if src_importances else 0.45
@@ -15736,7 +15893,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             confidence=0.7,
             importance=controlled_importance,
             occurred_at=last_at or first_at,
-            supersedes_id=records[0].id if records else "",
+            supersedes_id=consumed_records[0].id if consumed_records else "",
             subject_person_id=sample.subject_person_id,
             identity_assurance=sample.identity_assurance,
             review_status="auto",
@@ -15755,17 +15912,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # Never let a compressed old decay summary rejuvenate above its source records' controlled weight.
         summary_record.importance = min(float(summary_record.importance or controlled_importance), controlled_importance)
         summary_record.salience = min(float(summary_record.salience or controlled_importance), controlled_importance)
+        consumed_record_ids = [record.id for record in consumed_records]
         commit_fn = getattr(self.store, "commit_decay_compression", None)
         if callable(commit_fn):
             summary_id, archived = await commit_fn(
                 summary_record,
-                [record.id for record in records],
+                consumed_record_ids,
                 reason="sleep_decay_consolidated",
             )
         else:
             summary_id = await self.store.insert_memory(summary_record)
             archived = await self.store.archive_memories(
-                [record.id for record in records],
+                consumed_record_ids,
                 reason="sleep_decay_consolidated",
                 supersedes_id=summary_id,
             )
@@ -15780,7 +15938,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "bucket": group.get("bucket"),
             "summary_id": summary_id,
             "archived": archived,
-            "source_count": len(records),
+            "source_count": len(consumed_records),
+            "consumed_ids": consumed_record_ids,
         }
 
     def _decay_context(self, sample: MemoryRecord) -> SessionContext:
@@ -15859,6 +16018,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         items: list[dict[str, Any]],
     ) -> dict[str, Any]:
         lines: list[str] = []
+        consumed_ids: list[str] = []
         total = 0
         max_input_chars = self.config.int("maintenance.memory_decay_summary_input_chars", 6000)
         for item in items:
@@ -15882,9 +16042,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if lines and total + cost > max_input_chars:
                 break
             lines.append(line)
+            consumed_ids.append(record.id)
             total += cost
         if not lines:
-            return {"summary": "", "sensitivity": "", "memory_tier": "", "open_loops": []}
+            return {"summary": "", "sensitivity": "", "memory_tier": "", "open_loops": [], "consumed_ids": []}
         max_chars = self.config.int("maintenance.memory_decay_summary_chars", 900)
         prompt = (
             "请把下面这些即将衰减的长期记忆碎片合并成一条更高层、可检索、可长期保留的记忆摘要。\n"
@@ -15979,7 +16140,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             elapsed_ms=int((time.monotonic() - started) * 1000),
             error="",
         )
-        return self._parse_decay_summary_payload(text, max_chars)
+        parsed_payload = self._parse_decay_summary_payload(text, max_chars)
+        parsed_payload["consumed_ids"] = consumed_ids
+        return parsed_payload
 
     def _parse_decay_summary_payload(self, text: str, max_chars: int) -> dict[str, Any]:
         """Parse structured decay JSON with seamless fallback to _plain_decay_summary."""
@@ -16695,7 +16858,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ctx,
             max_chars=core_memory_max_chars,
             touch=True,
-            allow_fallback_persona=True,
+            allow_fallback_persona=False,
         )
         static_core_revision = ""
         if skip_long_memory:
@@ -20908,10 +21071,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             updated_at = clean_text(state.get("updated_at"), 80)
             timestamp = 0.0
             if updated_at:
-                try:
-                    timestamp = datetime.fromisoformat(updated_at.replace("Z", "+00:00")).timestamp()
-                except (TypeError, ValueError, OverflowError):
-                    timestamp = 0.0
+                dt = self._parse_iso(updated_at)
+                if dt is not None:
+                    timestamp = (dt - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds()
             if timestamp and now - timestamp > self._RELATIONSHIP_PHASE_STATE_TTL:
                 stale_keys.append(key)
             else:
