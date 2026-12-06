@@ -641,6 +641,54 @@ class SqlQueryPlanGuardTests(unittest.TestCase):
                 expected_indexes=("idx_timeline_source_page",),
             ),
             QueryPlanCase(
+                "timeline_session_event_time",
+                f"SELECT id FROM timeline WHERE session_id=? AND scope=? "
+                f"ORDER BY {tt} DESC, created_at DESC, id DESC LIMIT 50",
+                ("qq:GroupMessage:g0", "group"),
+                expected_indexes=("idx_timeline_session_event_time",),
+            ),
+            QueryPlanCase(
+                "timeline_scope_event_time",
+                f"SELECT id FROM timeline WHERE scope=? "
+                f"ORDER BY {tt} DESC, created_at DESC, id DESC LIMIT 50",
+                ("group",),
+                expected_indexes=("idx_timeline_scope_event_time",),
+            ),
+            QueryPlanCase(
+                "timeline_subject_event_time",
+                f"SELECT id FROM timeline WHERE scope=? AND session_id=? AND subject_id=? "
+                f"ORDER BY {tt} DESC, created_at DESC, id DESC LIMIT 50",
+                ("group", "qq:GroupMessage:g0", "u0"),
+                expected_indexes=("idx_timeline_subject_event_time",),
+            ),
+            QueryPlanCase(
+                "timeline_object_event_time",
+                f"SELECT id FROM timeline WHERE scope=? AND session_id=? AND object_id=? "
+                f"ORDER BY {tt} DESC, created_at DESC, id DESC LIMIT 50",
+                ("group", "qq:GroupMessage:g0", "g0"),
+                expected_indexes=("idx_timeline_object_event_time",),
+            ),
+            QueryPlanCase(
+                "timeline_cross_window_subject",
+                f"SELECT id FROM timeline WHERE scope=? AND subject_id=? AND event_type=? "
+                f"ORDER BY {tt} DESC, created_at DESC, id DESC LIMIT 50",
+                ("group", "u0", "user_message"),
+                expected_indexes=("idx_timeline_cross_window_subject",),
+            ),
+            QueryPlanCase(
+                "timeline_retention_partial",
+                "SELECT id FROM timeline WHERE summarized_at!='' "
+                "ORDER BY occurred_at ASC, created_at ASC LIMIT 50",
+                expected_indexes=("idx_timeline_retention",),
+            ),
+            QueryPlanCase(
+                "timeline_summary_lookup",
+                "SELECT id FROM timeline WHERE session_id=? AND summarized_at=? "
+                "ORDER BY occurred_at ASC LIMIT 50",
+                ("qq:GroupMessage:g0", "2026-11-29T00:00:00Z"),
+                expected_indexes=("idx_timeline_summary",),
+            ),
+            QueryPlanCase(
                 "timeline_source_fts_trigram",
                 "SELECT rowid FROM timeline_source_fts WHERE timeline_source_fts MATCH ? LIMIT 20",
                 ('"预约体检"',),
@@ -873,6 +921,84 @@ class SqlQueryPlanGuardTests(unittest.TestCase):
             steps = explain_query_plan(self.store._conn, sql)
             raw_scans = find_unindexed_table_scans(steps)
             self.assertEqual([], raw_scans, f"Live SQL degraded to full SCAN:\nSQL: {sql}\nPLAN: {steps}")
+
+    def test_live_timeline_hot_methods_emit_indexed_sql(self) -> None:
+        """Trace live MemoryStore timeline reader paths and confirm zero full table SCANs."""
+        traced_selects: list[str] = []
+
+        def _capture(sql: str) -> None:
+            stripped = sql.strip()
+            if stripped.upper().startswith("SELECT ") and "sqlite_master" not in stripped.lower():
+                traced_selects.append(stripped)
+
+        tconn, tlock = self.store._timeline_read_connection()
+        with tlock:
+            tconn.set_trace_callback(_capture)
+            try:
+                self.store._recent_timeline_sync(20, "group", "qq:GroupMessage:g0", "", 0)
+                self.store._recent_timeline_sync(20, "group", "qq:GroupMessage:g0", "u0", 0)
+            finally:
+                tconn.set_trace_callback(None)
+
+        self.assertGreaterEqual(len(traced_selects), 3)
+        for sql in traced_selects:
+            steps = explain_query_plan(self.store._conn, sql)
+            raw_scans = find_unindexed_table_scans(steps)
+            self.assertEqual([], raw_scans, f"Live timeline SQL degraded to full SCAN:\nSQL: {sql}\nPLAN: {steps}")
+
+    def test_legacy_partial_idx_knowledge_edges_source_memory_upgrades_and_stays_indexed(self) -> None:
+        """Old DBs holding a partial idx_knowledge_edges_source_memory (WHERE ...) must upgrade to full index."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = Path(tmp) / "legacy_partial_ke_idx.db"
+            store = MemoryStore(db_path)
+            store.initialize()
+            try:
+                _seed_large_synthetic_store(store)
+                with store._lock, store._conn:
+                    store._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+                    store._conn.execute(
+                        "CREATE INDEX idx_knowledge_edges_source_memory "
+                        "ON knowledge_edges(source_memory_id) WHERE source_memory_id != ''"
+                    )
+                    store._conn.execute("ANALYZE")
+                    legacy_sql = store._conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='index' "
+                        "AND name='idx_knowledge_edges_source_memory'"
+                    ).fetchone()[0]
+                    self.assertIn("WHERE", str(legacy_sql).upper())
+                    before_plan = explain_query_plan(
+                        store._conn,
+                        "SELECT id FROM knowledge_edges WHERE source_memory_id=?",
+                        ("mem-00010",),
+                    )
+                    self.assertTrue(
+                        find_unindexed_table_scans(before_plan),
+                        f"Expected partial index to fail matching parameterized equality: {before_plan}",
+                    )
+            finally:
+                store.close()
+
+            reopened = MemoryStore(db_path)
+            try:
+                reopened.initialize()
+                with reopened._lock, reopened._conn:
+                    reopened._conn.execute("ANALYZE")
+                upgraded_sql = reopened._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' "
+                    "AND name='idx_knowledge_edges_source_memory'"
+                ).fetchone()[0]
+                self.assertNotIn("WHERE", str(upgraded_sql).upper())
+                after_plan = explain_query_plan(
+                    reopened._conn,
+                    "SELECT id FROM knowledge_edges WHERE source_memory_id=?",
+                    ("mem-00010",),
+                )
+                self.assertEqual([], find_unindexed_table_scans(after_plan), after_plan)
+                joined = " | ".join(after_plan)
+                self.assertIn("idx_knowledge_edges_source_memory", joined)
+                self.assertNotIn("TEMP B-TREE", joined.upper())
+            finally:
+                reopened.close()
 
 
 if __name__ == "__main__":

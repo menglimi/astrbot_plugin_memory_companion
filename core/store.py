@@ -2712,6 +2712,15 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_relationship_edges_source_memory "
                 "ON relationship_edges(source_memory_id)"
             )
+            existing_ke_sm_idx = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+            ).fetchone()
+            if existing_ke_sm_idx is not None and re.search(
+                r"\bwhere\b",
+                str(existing_ke_sm_idx["sql"] or ""),
+                re.IGNORECASE,
+            ):
+                self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
                 "ON knowledge_edges(source_memory_id)"
