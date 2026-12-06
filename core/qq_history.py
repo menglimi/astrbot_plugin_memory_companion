@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -445,7 +446,7 @@ class QQHistoryReader:
         exhausted = False
         cursor_stalled = False
         message_limit_hit = False
-        previous_cursor: int | None = None
+        seen_cursors: set[int] = {cursor}
         start_ts = start.timestamp()
         end_ts = end.timestamp()
 
@@ -486,16 +487,26 @@ class QQHistoryReader:
             if len(page) < limits["page_size"]:
                 exhausted = True
                 break
-            sequences = [self._sequence(item) for item in page]
-            sequences = [value for value in sequences if value != 0]
-            if not sequences:
+            cursor_candidates: list[tuple[float, int, int]] = []
+            for idx, item in enumerate(page):
+                seq = self._sequence(item)
+                if seq == 0:
+                    continue
+                ts = self._timestamp(item)
+                ts_key = ts if ts > 0 else float("inf")
+                cursor_candidates.append((ts_key, seq, idx))
+            if not cursor_candidates:
                 cursor_stalled = True
                 break
-            next_cursor = min(sequences)
-            if next_cursor == cursor or next_cursor == previous_cursor:
+            if any(math.isfinite(entry[0]) for entry in cursor_candidates):
+                next_cursor = min(cursor_candidates, key=lambda entry: (entry[0], entry[1], entry[2]))[1]
+            else:
+                next_cursor = min(entry[1] for entry in cursor_candidates)
+            if next_cursor in seen_cursors:
                 cursor_stalled = True
                 break
-            previous_cursor, cursor = cursor, next_cursor
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
 
         max_pages_hit = pages >= limits["max_pages"] and not (reached_start or exhausted)
         truncated = message_limit_hit or max_pages_hit or cursor_stalled

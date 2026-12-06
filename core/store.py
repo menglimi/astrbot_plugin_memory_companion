@@ -2691,6 +2691,10 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_timeline_session_recent "
                 "ON timeline(session_id, occurred_at DESC, created_at DESC)"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_session_message_id "
+                "ON timeline(session_id, message_id)"
+            )
             event_time_sql = _timeline_time_sql()
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_unsummarized_event_time "
@@ -15357,8 +15361,8 @@ class MemoryStore(SummaryBatchStore):
         scope: str = "",
         recent_limit: int = 50,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        runner = getattr(self, "_run_sync", None) or self._run_recoverable_database_operation
+        return await runner(
             self._withdraw_timeline_message_sync,
             session_id,
             message_id,
@@ -15392,48 +15396,98 @@ class MemoryStore(SummaryBatchStore):
                 "reason": "missing_session_or_message_id",
             }
         safe_limit = max(1, min(200, int(recent_limit or 50)))
+        recent_scan_limit = max(safe_limit * 8, 400)
         base_where, base_params = self._checkpoint_scope_filter(
             normalized_session, scope=scope, bot_id=bot_id,
         )
-        msg_match_sql = (
-            "(message_id=? OR ("
-            "json_valid(metadata) AND "
-            "CAST(COALESCE(json_extract(metadata, '$.message_id'), '') AS TEXT)=?"
-            "))"
-        )
+        # Phase 1: locate candidate timeline IDs on a read-only connection without
+        # holding self._lock or full-scanning json_extract(metadata, ...).
+        candidate_ids: list[str] = []
+        already_withdrawn = False
+        with self._read_conn_sync() as rconn:
+            # Step 1A: fast O(log N) indexed lookup on (session_id, message_id).
+            direct_rows = rconn.execute(
+                f"""
+                SELECT id, checkpoint_discarded_at
+                FROM timeline
+                WHERE {base_where}
+                  AND message_id=?
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                [*base_params, normalized_message_id, safe_limit * 2],
+            ).fetchall()
+            for row in direct_rows:
+                row_id = clean_text(row["id"], 160)
+                if not row_id:
+                    continue
+                if clean_text(row["checkpoint_discarded_at"], 40):
+                    already_withdrawn = True
+                elif len(candidate_ids) < safe_limit:
+                    candidate_ids.append(row_id)
+            # Step 1B: bounded recent-window fallback for legacy rows whose
+            # message_id column is empty and only metadata.message_id was written.
+            if not candidate_ids and not already_withdrawn:
+                recent_rows = rconn.execute(
+                    f"""
+                    SELECT id, metadata, checkpoint_discarded_at
+                    FROM timeline
+                    WHERE {base_where}
+                      AND message_id=''
+                    ORDER BY occurred_at DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    [*base_params, recent_scan_limit],
+                ).fetchall()
+                for row in recent_rows:
+                    meta = json_loads(row["metadata"], {})
+                    if not isinstance(meta, dict):
+                        continue
+                    if clean_text(meta.get("message_id"), 120) != normalized_message_id:
+                        continue
+                    row_id = clean_text(row["id"], 160)
+                    if not row_id:
+                        continue
+                    if clean_text(row["checkpoint_discarded_at"], 40):
+                        already_withdrawn = True
+                    elif len(candidate_ids) < safe_limit:
+                        candidate_ids.append(row_id)
+                        if len(candidate_ids) >= safe_limit:
+                            break
+        if not candidate_ids:
+            return {
+                "ok": True,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": already_withdrawn,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": clean_reason if already_withdrawn else "not_found",
+            }
+        # Phase 2: hold the write lock strictly for PK lookup + mutation.
+        id_placeholders = ",".join("?" for _ in candidate_ids)
         with self._lock, self._transaction_sync():
             rows = self._conn.execute(
                 f"""
                 SELECT id, metadata, summarized_at
                 FROM timeline
-                WHERE {base_where}
+                WHERE id IN ({id_placeholders})
                   AND COALESCE(checkpoint_discarded_at,'')=''
-                  AND {msg_match_sql}
                 ORDER BY rowid DESC
-                LIMIT ?
                 """,
-                [*base_params, normalized_message_id, normalized_message_id, safe_limit],
+                candidate_ids,
             ).fetchall()
             if not rows:
-                already = self._conn.execute(
-                    f"""
-                    SELECT 1 FROM timeline
-                    WHERE {base_where}
-                      AND COALESCE(checkpoint_discarded_at,'')!=''
-                      AND {msg_match_sql}
-                    LIMIT 1
-                    """,
-                    [*base_params, normalized_message_id, normalized_message_id],
-                ).fetchone()
                 return {
                     "ok": True,
                     "withdrawn": False,
                     "withdrawn_count": 0,
                     "withdrawn_ids": [],
-                    "already_withdrawn": already is not None,
+                    "already_withdrawn": True,
                     "detached_batch_ids": [],
                     "closed_batch_ids": [],
-                    "reason": clean_reason if already is not None else "not_found",
+                    "reason": clean_reason,
                 }
             now = utc_now()
             prev_rev = self._get_session_revision_in_tx(normalized_session)

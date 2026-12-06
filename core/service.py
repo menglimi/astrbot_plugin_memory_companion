@@ -4404,7 +4404,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             "",
         ),
-        (re.compile(r"</?(?:think|thinking|reasoning)\b[^>]*>", re.IGNORECASE), ""),
+        (re.compile(r"<(?:think|thinking|reasoning)\b[^>]*/>", re.IGNORECASE), ""),
+        # Truncated/unclosed CoT blocks (e.g. max_tokens cutoff mid-<think> or <reasoning>):
+        # drop everything from the unclosed opening tag to the end so internal reasoning never leaks.
+        (
+            re.compile(
+                r"<(?:think|thinking|reasoning)\b[^>]*>.*$",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            "",
+        ),
+        (re.compile(r"</(?:think|thinking|reasoning)\b[^>]*>", re.IGNORECASE), ""),
         (
             re.compile(r"<(pc_[a-z0-9_]+)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL),
             "",

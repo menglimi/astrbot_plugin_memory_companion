@@ -587,6 +587,236 @@ class SuppressedTurnAndSanitizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(inactive_res["ok"])
         self.assertEqual("bridge_inactive", inactive_res["error_code"])
 
+    async def test_withdraw_timeline_message_routes_through_run_sync_or_recoverable_runner(self) -> None:
+        service = self._make_service()
+        store = service.store
+
+        # Without _run_sync, withdraw_timeline_message must delegate to _run_recoverable_database_operation
+        # (never bare asyncio.to_thread).
+        recoverable_calls: list[tuple] = []
+        orig_recoverable = store._run_recoverable_database_operation
+
+        async def _tracked_recoverable(op, *args, **kwargs):
+            recoverable_calls.append((op, args, kwargs))
+            return await orig_recoverable(op, *args, **kwargs)
+
+        store._run_recoverable_database_operation = _tracked_recoverable  # type: ignore[method-assign]
+        res1 = await store.withdraw_timeline_message("qq:FriendMessage:u999", "missing-id")
+        self.assertTrue(res1["ok"])
+        self.assertFalse(res1["withdrawn"])
+        self.assertEqual(1, len(recoverable_calls))
+
+        # When _run_sync is present (e.g. merged with #200), it is preferred automatically.
+        run_sync_calls: list[tuple] = []
+
+        async def _fake_run_sync(op, *args, **kwargs):
+            run_sync_calls.append((op, args, kwargs))
+            return op(*args, **kwargs)
+
+        store._run_sync = _fake_run_sync  # type: ignore[attr-defined]
+        res2 = await store.withdraw_timeline_message("qq:FriendMessage:u999", "missing-id")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(1, len(run_sync_calls))
+        self.assertEqual(1, len(recoverable_calls))
+
+    async def test_withdraw_timeline_message_uses_indexed_ro_lookup_and_recent_fallback(self) -> None:
+        service = self._make_service()
+        store = service.store
+        session_id = "qq:FriendMessage:u300"
+
+        # Verify direct lookup query plan uses idx_timeline_session_message_id (no full table scan).
+        plan_rows = store._conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT id, checkpoint_discarded_at FROM timeline "
+            "WHERE session_id=? AND message_id=? ORDER BY rowid DESC LIMIT 50",
+            (session_id, "msg-1"),
+        ).fetchall()
+        plan_text = " | ".join(str(r[3]) for r in plan_rows)
+        self.assertIn("idx_timeline_session_message_id", plan_text)
+        self.assertNotIn("SCAN timeline", plan_text)
+
+        # Verify a legacy row whose message_id column is empty but metadata.message_id is set
+        # is still found via the bounded recent-window read-only fallback.
+        legacy_id = await store.add_timeline_event(
+            event_type="user_message",
+            session_id=session_id,
+            scope="private",
+            subject_id="u300",
+            object_id="u300",
+            content="旧版仅 metadata 存 message_id 的消息",
+            metadata={"message_id": "legacy-meta-42", "platform": "qq", "owner_bot_id": "b100"},
+        )
+        with store._lock, store._conn:
+            store._conn.execute("UPDATE timeline SET message_id='' WHERE id=?", (legacy_id,))
+
+        res = await store.withdraw_timeline_message(session_id, "legacy-meta-42", reason="onebot_recall")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["withdrawn"])
+        self.assertEqual([legacy_id], res["withdrawn_ids"])
+
+        # Missing message lookup completes on the read-only pool even while self._lock is held
+        # by a concurrent writer, without ever blocking on or acquiring the write lock.
+        class _HeldWriteLock:
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                if not blocking:
+                    return False
+                raise AssertionError("blocking write lock must not be acquired for not_found withdraw lookup")
+
+            def release(self) -> None:
+                return None
+
+            def __enter__(self):
+                raise AssertionError("write lock must not be acquired for not_found withdraw lookup")
+
+            def __exit__(self, *args):
+                return False
+
+        orig_lock = store._lock
+        store._lock = _HeldWriteLock()  # type: ignore[assignment]
+        try:
+            miss = store._withdraw_timeline_message_sync(session_id, "definitely-absent-id")
+            self.assertTrue(miss["ok"])
+            self.assertFalse(miss["withdrawn"])
+            self.assertEqual("not_found", miss["reason"])
+        finally:
+            store._lock = orig_lock
+
+    async def test_qq_history_handles_signed_int32_wraparound_and_breaks_multi_step_cursor_cycle(self) -> None:
+        # 1) Signed int32 wraparound: newest message wrapped to -2147483648, older messages at +2147483647/+2147483646.
+        wrap_cursors: list[int] = []
+
+        class _WraparoundBot:
+            async def call_action(self, action: str, **kwargs):
+                if action == "get_login_info":
+                    return {"status": "ok", "retcode": 0, "data": {"user_id": 12345, "nickname": "助手"}}
+                if action == "get_stranger_info":
+                    return {"user_id": 23456, "nickname": "好友"}
+                cursor = int(kwargs.get("message_seq") or 0)
+                wrap_cursors.append(cursor)
+                pages = {
+                    0: [
+                        self._msg("-2147483648", -2147483648, "2026-07-15T11:20:00", 23456, "回绕后的最新消息"),
+                        self._msg("2147483647", 2147483647, "2026-07-15T11:00:00", 12345, "回绕边界消息"),
+                    ],
+                    2147483647: [
+                        self._msg("2147483647", 2147483647, "2026-07-15T11:00:00", 12345, "回绕边界消息"),
+                        self._msg("2147483646", 2147483646, "2026-07-15T10:30:00", 23456, "回绕前的较早消息"),
+                    ],
+                    2147483646: [
+                        self._msg("2147483645", 2147483645, "2026-07-15T09:50:00", 12345, "早于起点"),
+                    ],
+                }
+                return {"status": "ok", "retcode": 0, "data": {"messages": pages.get(cursor, [])}}
+
+            @staticmethod
+            def _msg(msg_id: str, seq: int, local_time: str, sender_id: int, text: str):
+                return {
+                    "message_id": msg_id,
+                    "message_seq": seq,
+                    "time": _local_ts(local_time),
+                    "self_id": 12345,
+                    "user_id": 23456,
+                    "sender": {"user_id": sender_id, "nickname": "助手" if sender_id == 12345 else "好友"},
+                    "message": [{"type": "text", "data": {"text": text}}],
+                }
+
+        class _Config:
+            def int(self, key: str, default: int) -> int:
+                return {
+                    "historical_chat_import.qq_page_size": 2,
+                    "historical_chat_import.qq_max_pages": 10,
+                    "historical_chat_import.qq_request_timeout_seconds": 5,
+                }.get(key, default)
+
+        platform = SimpleNamespace(
+            bot=_WraparoundBot(),
+            meta=lambda: SimpleNamespace(id="default", name="aiocqhttp"),
+        )
+        service = SimpleNamespace(
+            context=SimpleNamespace(platform_manager=SimpleNamespace(platform_insts=[platform])),
+            config=_Config(),
+        )
+        result = await QQHistoryReader(service).read(
+            platform_id="default",
+            user_id="23456",
+            start_at="2026-07-15T10:00",
+            end_at="2026-07-15T11:30",
+        )
+        self.assertEqual([0, 2147483647, 2147483646], wrap_cursors)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(
+            ["2147483646", "2147483647", "-2147483648"],
+            [m["source_message_id"] for m in result["messages"]],
+        )
+
+        # 2) 3-step cursor cycle (0 -> 100 -> 200 -> 300 -> 100) must be broken immediately by seen_cursors.
+        cycle_cursors: list[int] = []
+
+        class _CycleBot:
+            async def call_action(self, action: str, **kwargs):
+                if action == "get_login_info":
+                    return {"status": "ok", "retcode": 0, "data": {"user_id": 12345, "nickname": "助手"}}
+                if action == "get_stranger_info":
+                    return {"user_id": 23456, "nickname": "好友"}
+                cursor = int(kwargs.get("message_seq") or 0)
+                cycle_cursors.append(cursor)
+                next_map = {0: 100, 100: 200, 200: 300, 300: 100}
+                nxt = next_map[cursor]
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {
+                        "messages": [
+                            _WraparoundBot._msg(f"m-{cursor}-a", cursor or 999, "2026-07-15T11:20:00", 23456, "循环A"),
+                            _WraparoundBot._msg(f"m-{cursor}-b", nxt, "2026-07-15T11:10:00", 12345, "循环B"),
+                        ]
+                    },
+                }
+
+        cycle_platform = SimpleNamespace(
+            bot=_CycleBot(),
+            meta=lambda: SimpleNamespace(id="default", name="aiocqhttp"),
+        )
+        cycle_service = SimpleNamespace(
+            context=SimpleNamespace(platform_manager=SimpleNamespace(platform_insts=[cycle_platform])),
+            config=_Config(),
+        )
+        cycle_res = await QQHistoryReader(cycle_service).read(
+            platform_id="default",
+            user_id="23456",
+            start_at="2026-07-15T10:00",
+            end_at="2026-07-15T11:30",
+        )
+        self.assertEqual([0, 100, 200, 300], cycle_cursors)
+        self.assertTrue(cycle_res["truncated"])
+
+    def test_sanitize_visible_timeline_text_truncates_unclosed_think_and_reasoning_tags(self) -> None:
+        service = self._make_service()
+        # Unclosed <think> from start -> drops entire CoT to empty string.
+        self.assertEqual(
+            "",
+            service._sanitize_visible_timeline_text("<think>内部推理：用户刚才问了秘密，因为 max_tokens 截断"),
+        )
+        # Visible prefix followed by unclosed <reasoning> -> keeps prefix only, zero CoT leaked.
+        self.assertEqual(
+            "晚安，明天见！",
+            service._sanitize_visible_timeline_text(
+                "晚安，明天见！<reasoning>接下来内部评估用户的关系权重与隐私边界..."
+            ),
+        )
+        # Closed <think> + visible body + trailing unclosed <thinking> -> keeps only visible body.
+        self.assertEqual(
+            "正常回复内容",
+            service._sanitize_visible_timeline_text(
+                "<think>第一段内部思考</think>正常回复内容<thinking>第二段被截断的内部推演"
+            ),
+        )
+        # Self-closing <think/> does not swallow visible text after it.
+        self.assertEqual(
+            "可见正文",
+            service._sanitize_visible_timeline_text("<think/>可见正文"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
