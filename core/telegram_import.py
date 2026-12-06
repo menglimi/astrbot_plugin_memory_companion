@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator, TextIO
 
 from .local_time import local_tz
-from .models import clean_text, stable_fingerprint
+from .models import clean_text, sanitize_utf8_text, stable_fingerprint
 
 
 TELEGRAM_PRIVATE_CHAT_TYPES = frozenset({"", "personal_chat", "bot_chat", "saved_messages"})
@@ -39,10 +39,76 @@ TELEGRAM_CHAT_TYPES = (TELEGRAM_PRIVATE_CHAT_TYPES | TELEGRAM_NON_PRIVATE_CHAT_T
 # Safety guard preventing runaway memory allocation on pathological inputs while
 # comfortably covering multi-year 128 MiB private chat histories.
 MAX_UPLOAD_MESSAGES_GUARD = 200_000
+MAX_JSON_DEPTH = 128
 _REPLY_SNIPPET_CACHE_LIMIT = 50_000
 _STREAM_CHUNK_CHARS = 262_144
 _STREAM_COMPACT_THRESHOLD = 131_072
-_MAX_SINGLE_JSON_ELEMENT_CHARS = 16 * 1024 * 1024
+_MAX_SINGLE_JSON_ELEMENT_CHARS = 2 * 1024 * 1024
+
+
+class _HashingBinaryStream(io.BufferedIOBase):
+    """Streaming binary proxy that updates a SHA-256 hasher as TextIOWrapper reads."""
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+        self._hasher = hashlib.sha256()
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def read(self, size: int | None = -1) -> bytes:
+        data = self._raw.read(-1 if size is None else size)
+        if data:
+            self._hasher.update(data)
+        return data
+
+    def read1(self, size: int = -1) -> bytes:
+        reader = getattr(self._raw, "read1", self._raw.read)
+        data = reader(size)
+        if data:
+            self._hasher.update(data)
+        return data
+
+    def drain_and_hexdigest(self) -> str:
+        while True:
+            chunk = self._raw.read(65536)
+            if not chunk:
+                break
+            self._hasher.update(chunk)
+        return self._hasher.hexdigest()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._raw.closed)
+
+    def close(self) -> None:
+        self._raw.close()
+
+
+def _assert_max_json_depth(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively verify a decoded JSON container does not exceed ``max_depth``."""
+    if not isinstance(value, (dict, list)):
+        return
+    limit = max(1, int(max_depth))
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            raise ValueError(f"JSON 嵌套深度超过安全上限（{limit} 层）")
+        if isinstance(node, dict):
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            for child in node:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
 
 
 @dataclass(slots=True)
@@ -153,13 +219,15 @@ class _StreamingJsonReader:
             raise ValueError(f"JSON 格式无效：预期 {expected!r}，实际读取到 {ch or 'EOF'!r}")
         self._pos += 1
 
-    def read_value(self, *, max_chars: int = _MAX_SINGLE_JSON_ELEMENT_CHARS) -> Any:
+    def read_value(self, *, max_chars: int = _MAX_SINGLE_JSON_ELEMENT_CHARS, max_depth: int = MAX_JSON_DEPTH) -> Any:
         self.skip_ws()
         if self._pos >= len(self._buf):
             raise ValueError("JSON 解析失败：文件意外提前结束")
         while True:
             try:
                 value, next_pos = self._decoder.raw_decode(self._buf, self._pos)
+            except RecursionError as exc:
+                raise ValueError(f"JSON 嵌套深度超过安全上限（{max_depth} 层）") from exc
             except json.JSONDecodeError as exc:
                 if self._eof:
                     raise ValueError(f"JSON 解析失败：{exc.msg}") from exc
@@ -175,6 +243,7 @@ class _StreamingJsonReader:
             if next_pos >= len(self._buf) and not self._eof:
                 if len(self._buf) - self._pos < max_chars and self._read_more():
                     continue
+            _assert_max_json_depth(value, max_depth=max_depth)
             self._pos = next_pos
             self._compact()
             return value
@@ -207,8 +276,10 @@ class _StreamingJsonReader:
             if not self._read_more():
                 raise ValueError("JSON 解析失败：字符串未闭合")
 
-    def skip_value(self) -> None:
+    def skip_value(self, *, max_depth: int = MAX_JSON_DEPTH) -> None:
         """Skip any JSON value iteratively without allocating Python containers."""
+        depth_limit = max(1, int(max_depth))
+        depth = 0
         stack: list[str] = ["value"]
         while stack:
             state = stack.pop()
@@ -220,15 +291,23 @@ class _StreamingJsonReader:
                     self._skip_string()
                 elif ch == "{":
                     self._pos += 1
+                    depth += 1
+                    if depth > depth_limit:
+                        raise ValueError(f"JSON 嵌套深度超过安全上限（{depth_limit} 层）")
                     if self.peek_char() == "}":
                         self._pos += 1
+                        depth -= 1
                     else:
                         stack.append("obj_next")
                         stack.append("obj_entry")
                 elif ch == "[":
                     self._pos += 1
+                    depth += 1
+                    if depth > depth_limit:
+                        raise ValueError(f"JSON 嵌套深度超过安全上限（{depth_limit} 层）")
                     if self.peek_char() == "]":
                         self._pos += 1
+                        depth -= 1
                     else:
                         stack.append("arr_next")
                         stack.append("value")
@@ -246,6 +325,7 @@ class _StreamingJsonReader:
                     stack.append("obj_entry")
                 elif ch == "}":
                     self._pos += 1
+                    depth -= 1
                 else:
                     raise ValueError(f"JSON 对象格式无效：预期 ',' 或 '}}'，实际为 {ch or 'EOF'!r}")
             elif state == "arr_next":
@@ -256,6 +336,7 @@ class _StreamingJsonReader:
                     stack.append("value")
                 elif ch == "]":
                     self._pos += 1
+                    depth -= 1
                 else:
                     raise ValueError(f"JSON 数组格式无效：预期 ',' 或 ']'，实际为 {ch or 'EOF'!r}")
 
@@ -397,7 +478,7 @@ def _extract_rich_text(raw_text: Any, raw_entities: Any = None) -> str:
         rendered = raw_text
     else:
         rendered = ""
-    return rendered.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return sanitize_utf8_text(rendered).replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def _extract_media_placeholder(raw: dict[str, Any]) -> str:
@@ -625,6 +706,18 @@ class TelegramExportParser:
         with path.open("r", encoding="utf-8-sig", errors="strict") as handle:
             return self.inspect_stream(handle)
 
+    def inspect_file_with_hash(self, path: Path) -> tuple[TelegramInspectionResult, str]:
+        """Inspect a JSON file and compute its full-file SHA-256 in a single disk pass."""
+        with path.open("rb") as raw_handle:
+            proxy = _HashingBinaryStream(raw_handle)
+            wrapper = io.TextIOWrapper(proxy, encoding="utf-8-sig", errors="strict")
+            try:
+                inspection = self.inspect_stream(wrapper)
+            finally:
+                wrapper.detach()
+            digest = proxy.drain_and_hexdigest()
+            return inspection, digest
+
     def inspect_text(self, text: str) -> TelegramInspectionResult:
         return self.inspect_stream(io.StringIO(text.lstrip("\ufeff")))
 
@@ -718,11 +811,16 @@ class TelegramExportParser:
         source_hash: str = "",
         chat_id: str = "",
         max_messages: int = MAX_UPLOAD_MESSAGES_GUARD,
+        inspection: TelegramInspectionResult | None = None,
     ) -> TelegramParseResult:
         """Stream-parse a Telegram Desktop ``result.json`` file from disk."""
-        if not source_hash:
+        if inspection is None:
+            if not source_hash:
+                inspection, source_hash = self.inspect_file_with_hash(path)
+            else:
+                inspection = self.inspect_file(path)
+        elif not source_hash:
             source_hash = self._sha256_file(path)
-        inspection = self.inspect_file(path)
         return self._dispatch_parse(
             inspection=inspection,
             open_stream=lambda: path.open("r", encoding="utf-8-sig", errors="strict"),
@@ -738,12 +836,14 @@ class TelegramExportParser:
         source_hash: str = "",
         chat_id: str = "",
         max_messages: int = MAX_UPLOAD_MESSAGES_GUARD,
+        inspection: TelegramInspectionResult | None = None,
     ) -> TelegramParseResult:
         """Parse a Telegram Desktop ``result.json`` text string."""
-        cleaned = str(text or "").lstrip("\ufeff")
+        cleaned = sanitize_utf8_text(text).lstrip("\ufeff")
         if not source_hash:
             source_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-        inspection = self.inspect_text(cleaned)
+        if inspection is None:
+            inspection = self.inspect_text(cleaned)
         return self._dispatch_parse(
             inspection=inspection,
             open_stream=lambda: io.StringIO(cleaned),
@@ -1055,6 +1155,10 @@ class TelegramExportParser:
                 prefixes.append(f"[转发自 {forwarded_from}]")
 
             content = (" ".join(prefixes) + " " + core_content).strip() if prefixes else core_content
+            content = sanitize_utf8_text(content).strip()
+            if not content:
+                skipped_empty += 1
+                continue
             if len(content) > 16000:
                 content = content[:15999].rstrip() + "…"
 

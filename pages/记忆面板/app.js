@@ -7912,7 +7912,7 @@ defineView("chatimport", {
       '<div class="import-error-box" id="fileUploadError"' + (data.uploadError ? "" : " hidden") + ">" + esc(data.uploadError) + "</div>" +
       '<hr class="import-local-divider" />' +
       '<details class="import-local-block tool-block" id="localDirectBlock">' +
-        '<summary><span>服务器本地白名单直读（推荐用于超大文件，零浏览器内存）</span><span class="badge">data/ 白名单</span></summary>' +
+        '<summary><span>服务器本地白名单直读（推荐用于超大文件，零浏览器内存）</span><span class="badge">inbox 白名单</span></summary>' +
         '<div class="import-local-body">' +
           localDirHint +
           '<label class="field"><span>相对文件路径</span><input id="localImportPath" type="text" placeholder="例如：result.json 或 telegram/result.json" autocomplete="off" /></label>' +

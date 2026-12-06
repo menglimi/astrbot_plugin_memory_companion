@@ -728,6 +728,18 @@ class ChunkedUpload16MiBHost413Tests(unittest.IsolatedAsyncioTestCase):
                 {"session_id": sid2, "file_sha256": "f" * 64},
             )
             self.assertEqual(400, bad_complete.status_code)
+            # [P1-11] SHA-256 failure must preserve uploaded chunks while removing broken assembled file.
+            sid2_dir = session_root / sid2
+            self.assertTrue(sid2_dir.is_dir())
+            self.assertFalse((sid2_dir / "assembled.json").exists())
+            self.assertEqual(total_chunks, len(list((sid2_dir / "chunks").glob("*.part"))))
+
+            # Retrying complete with the true SHA-256 succeeds without re-uploading chunks and cleans up!
+            ok_retry = await host.post_json(
+                "/conversation-import/upload/complete",
+                {"session_id": sid2, "file_sha256": hashlib.sha256(sample).hexdigest()},
+            )
+            self.assertEqual(200, ok_retry.status_code, ok_retry.payload)
             self.assertEqual([], list(session_root.iterdir()))
 
             # Expired session TTL GC
@@ -786,14 +798,33 @@ class LocalWhitelistDirectReadSecurityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("telegram_export", res_ok.payload["data"]["source_kind"])
             self.assertEqual(1, res_ok.payload["data"]["stats"]["message_count"])
 
-            # 2) Valid file inside data_dir subdirectory
-            sub_dir = data_dir / "telegram_exports"
+            # 2) Valid file inside inbox subdirectory (and explicit historical_chat_imports/inbox/... alias)
+            sub_dir = data_dir / "historical_chat_imports" / "inbox" / "telegram_exports"
             sub_dir.mkdir(parents=True)
             (sub_dir / "chat.json").write_text(tg_doc, encoding="utf-8")
             res_sub = await host.post_json(
                 "/conversation-import/local/preview", {"path": "telegram_exports/chat.json"}
             )
             self.assertEqual(200, res_sub.status_code, res_sub.payload)
+            res_alias = await host.post_json(
+                "/conversation-import/local/preview",
+                {"path": "historical_chat_imports/inbox/result.json"},
+            )
+            self.assertEqual(200, res_alias.status_code, res_alias.payload)
+
+            # 2b) Internal data_dir files outside inbox (e.g. backups/manifest.json) MUST be blocked!
+            backups_dir = data_dir / "backups"
+            backups_dir.mkdir(parents=True)
+            (backups_dir / "manifest.json").write_text('{"backups": []}', encoding="utf-8")
+            (data_dir / "outside_data_file.json").write_text(tg_doc, encoding="utf-8")
+            res_backup = await host.post_json(
+                "/conversation-import/local/preview", {"path": "backups/manifest.json"}
+            )
+            self.assertEqual(403, res_backup.status_code, res_backup.payload)
+            res_outside = await host.post_json(
+                "/conversation-import/local/preview", {"path": "outside_data_file.json"}
+            )
+            self.assertEqual(400, res_outside.status_code, res_outside.payload)
 
             # 3) Path traversal & absolute path attacks -> 403
             attacks = [
@@ -807,6 +838,7 @@ class LocalWhitelistDirectReadSecurityTests(unittest.IsolatedAsyncioTestCase):
                 r"C:\Windows\win.ini",
                 "file:///etc/passwd",
                 "~/secret.json",
+                "backups/manifest.json",
                 "historical_chat_imports/uploads/manifest.json",
                 "result.json\x00.txt",
             ]
@@ -815,8 +847,8 @@ class LocalWhitelistDirectReadSecurityTests(unittest.IsolatedAsyncioTestCase):
                     res = await host.post_json("/conversation-import/local/preview", {"path": attack})
                     self.assertEqual(403, res.status_code, f"attack {attack!r} was not 403: {res.payload}")
 
-            # 4) Disallowed file extension -> 400
-            (data_dir / "memory.db").write_bytes(b"sqlite")
+            # 4) Disallowed file extension inside inbox -> 400
+            (data_dir / "historical_chat_imports" / "inbox" / "memory.db").write_bytes(b"sqlite")
             res_ext = await host.post_json("/conversation-import/local/preview", {"path": "memory.db"})
             self.assertEqual(400, res_ext.status_code)
 
@@ -870,6 +902,474 @@ class LocalWhitelistDirectReadSecurityTests(unittest.IsolatedAsyncioTestCase):
                     guard.resolve_file("simulated_link.json", max_upload_bytes=32 * 1024 * 1024)
 
             self.assertTrue(escape_created or True)
+
+
+class WaveDHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """Regression suite covering Wave D P0-13, P1-11, P1-5, P1-14, and P2-5 hardening."""
+
+    def test_streaming_json_depth_bomb_rejected_at_max_json_depth(self) -> None:
+        from astrbot_plugin_memory_companion.core.telegram_import import MAX_JSON_DEPTH
+
+        self.assertEqual(128, MAX_JSON_DEPTH)
+
+        # 1) skip_value rejects 129-deep array/object nesting immediately
+        deep_arr = "[" * (MAX_JSON_DEPTH + 1) + "1" + "]" * (MAX_JSON_DEPTH + 1)
+        reader_arr = _StreamingJsonReader(io.StringIO(deep_arr))
+        with self.assertRaisesRegex(ValueError, "128"):
+            reader_arr.skip_value()
+
+        deep_obj = '{"a":' * (MAX_JSON_DEPTH + 1) + "1" + "}" * (MAX_JSON_DEPTH + 1)
+        reader_obj = _StreamingJsonReader(io.StringIO(deep_obj))
+        with self.assertRaisesRegex(ValueError, "128"):
+            reader_obj.skip_value()
+
+        # 2) inspect_text rejects deep nested payload inside skipped key AND inside read key
+        bomb_skipped = '{"name":"x","type":"personal_chat","id":1,"extra":' + deep_arr + ',"messages":[]}'
+        with self.assertRaisesRegex(ValueError, "128"):
+            TelegramExportParser().inspect_text(bomb_skipped)
+
+        bomb_read = '{"personal_information":' + deep_obj + ',"messages":[]}'
+        with self.assertRaisesRegex(ValueError, "128"):
+            TelegramExportParser().inspect_text(bomb_read)
+
+        # Normal moderate depth succeeds
+        ok_arr = "[" * 10 + "1" + "]" * 10
+        ok_reader = _StreamingJsonReader(io.StringIO(ok_arr))
+        ok_reader.skip_value()
+
+    def test_lone_surrogates_and_nul_sanitized_without_unicode_encode_error(self) -> None:
+        from astrbot_plugin_memory_companion.core.models import clean_text, json_dumps, sanitize_utf8_text
+
+        self.assertEqual("abc", clean_text("a\x00b\ud800c"))
+        self.assertEqual("hi😀ok", sanitize_utf8_text("hi\ud800😀\udfff\x00ok"))
+        serialized = json_dumps({"text": "bad\ud800\udfffpair😀"})
+        self.assertNotIn("\ud800", serialized)
+        self.assertIn("😀", serialized)
+        serialized.encode("utf-8")
+
+        # Raw Telegram result.json with UTF-16 truncated emoji (\ud800) + NUL (\u0000) + valid emoji (\ud83d\ude00)
+        raw_json = (
+            '{"name":"小星\\ud800","type":"personal_chat","id":4242,"messages":['
+            '{"id":1,"type":"message","date":"2026-03-01T12:00:00","date_unixtime":"1772337600",'
+            '"from":"用户\\ud800","from_id":"user1","forwarded_from":"频道\\udfff",'
+            '"text":["你好\\ud800世界\\u0000",{"type":"bold","text":"\\ud83d\\ude00开心\\udc00"}]}'
+            "]}"
+        )
+        raw_bytes = raw_json.encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            importer = svc.chat_importer
+
+            # 1) stage_upload writes source.txt, parsed.jsonl, manifest.json cleanly without UnicodeEncodeError
+            staged = importer.stage_upload(filename="result.json", content=raw_bytes)
+            self.assertEqual(1, staged["stats"]["message_count"])
+            upload_dir = importer._upload_dir(staged["upload_id"])
+            parsed_line = (upload_dir / "parsed.jsonl").read_text(encoding="utf-8")
+            self.assertIn("😀开心", parsed_line)
+            self.assertNotIn("\ud800", parsed_line)
+            self.assertNotIn("\x00", parsed_line)
+
+            # 2) stage_file_path also handles lone surrogates cleanly
+            inbox_file = Path(temp) / "historical_chat_imports" / "inbox" / "surrogate.json"
+            inbox_file.write_bytes(raw_bytes)
+            staged2 = importer.stage_local_file(relative_path="surrogate.json")
+            self.assertEqual(1, staged2["stats"]["message_count"])
+
+    async def test_page_api_content_length_and_streaming_body_cap_before_decode(self) -> None:
+        from astrbot_plugin_memory_companion.core.chat_import_upload import MAX_CHUNK_BYTES
+
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp), {"historical_chat_import": {"max_upload_mb": 8}})
+            api = PluginPageApi(SimpleNamespace(service=svc))
+
+            # 1) Octet-stream with Content-Length > MAX_CHUNK_BYTES rejected 413 without reading body!
+            get_data_spy = AsyncMock(side_effect=AssertionError("must not read body when Content-Length exceeds cap"))
+            fake_req_octet = SimpleNamespace(
+                args={"session_id": "chunkup_" + "a" * 24, "chunk_index": "0"},
+                method="POST",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(MAX_CHUNK_BYTES + 1),
+                },
+                get_data=get_data_spy,
+                get_json=AsyncMock(return_value={}),
+            )
+            with patch.object(page_api_module, "request", fake_req_octet), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res1 = await api.conversation_import_upload_chunk()
+            self.assertEqual(413, res1.status_code)
+            get_data_spy.assert_not_called()
+
+            # 2) Chunked streaming body without Content-Length aborts mid-stream with 413
+            chunks_yielded = 0
+
+            async def _infinite_stream():
+                nonlocal chunks_yielded
+                for _ in range(20):
+                    chunks_yielded += 1
+                    yield b"x" * (1024 * 1024)
+
+            fake_req_stream = SimpleNamespace(
+                args={"session_id": "chunkup_" + "a" * 24, "chunk_index": "0"},
+                method="POST",
+                headers={"Content-Type": "application/octet-stream"},
+                stream=_infinite_stream,
+                get_json=AsyncMock(return_value={}),
+            )
+            with patch.object(page_api_module, "request", fake_req_stream), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res2 = await api.conversation_import_upload_chunk()
+            self.assertEqual(413, res2.status_code)
+            self.assertLessEqual(chunks_yielded, 5)
+
+            # 3) JSON single-shot upload with oversized Content-Length rejected 413 before get_json!
+            get_json_spy = AsyncMock(side_effect=AssertionError("must not parse JSON when Content-Length exceeds cap"))
+            fake_req_json = SimpleNamespace(
+                args={},
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(20 * 1024 * 1024),  # exceeds 8 MiB * 4/3 + 256 KiB
+                },
+                get_json=get_json_spy,
+            )
+            with patch.object(page_api_module, "request", fake_req_json), patch.object(
+                page_api_module, "jsonify", side_effect=_fake_jsonify
+            ):
+                res3 = await api.conversation_import_upload()
+            self.assertEqual(413, res3.status_code)
+            get_json_spy.assert_not_called()
+
+    def test_finalize_session_concurrency_guard_blocks_ttl_abort_and_duplicate_finalize(self) -> None:
+        sample = (b'{"name":"A","type":"personal_chat","id":1,"messages":[]}' + b" " * 2048)
+        full_sha = hashlib.sha256(sample).hexdigest()
+
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            mgr = svc.chat_importer.chunk_uploads
+            init = mgr.init_session(
+                filename="result.json",
+                total_bytes=len(sample),
+                max_upload_bytes=32 * 1024 * 1024,
+                chunk_size=1024,
+            )
+            sid = init["session_id"]
+            for idx in range(init["total_chunks"]):
+                part = sample[idx * 1024 : (idx + 1) * 1024]
+                mgr.write_chunk(session_id=sid, chunk_index=idx, chunk_bytes=part)
+
+            # Pause inside finalize_session while holding the finalizing lock membership
+            with mgr.finalize_session(session_id=sid, file_sha256=full_sha) as assembled:
+                self.assertIn(sid, mgr._finalizing_sessions)
+                self.assertTrue(assembled.path.is_file())
+
+                # Backdate expires_at to simulate TTL expiring mid-finalize!
+                meta_file = mgr.session_root / sid / "session.json"
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                meta["expires_at"] = (datetime.now(tz=timezone.utc) - timedelta(hours=2)).isoformat()
+                meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+                # TTL cleanup MUST skip the active finalizing session (prevents WinError 32!)
+                self.assertEqual(0, mgr.cleanup_expired_sessions())
+                self.assertTrue(assembled.path.is_file())
+
+                # Concurrent duplicate finalize / abort / write_chunk MUST be rejected!
+                with self.assertRaisesRegex(ValueError, "正在合并"):
+                    with mgr.finalize_session(session_id=sid, file_sha256=full_sha):
+                        pass
+                with self.assertRaisesRegex(ValueError, "正在合并"):
+                    mgr.abort_session(sid)
+                with self.assertRaisesRegex(ValueError, "正在合并"):
+                    mgr.write_chunk(session_id=sid, chunk_index=0, chunk_bytes=sample[:1024])
+
+            # After successful exit, finalizing set is cleared and session dir is removed!
+            self.assertNotIn(sid, mgr._finalizing_sessions)
+            self.assertEqual([], list(mgr.session_root.iterdir()))
+
+    def test_tgselect_dir_cap_4_and_orphan_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            importer = svc.chat_importer
+
+            # 1) Create an orphaned tgselect_* directory missing selection.json, older than 1 hour
+            orphan_dir = importer.upload_root / ("tgselect_" + "0" * 24)
+            orphan_dir.mkdir(parents=True)
+            orphan_src = orphan_dir / "source.json"
+            orphan_src.write_text("{}", encoding="utf-8")
+            old_ts = (datetime.now(tz=timezone.utc) - timedelta(hours=2)).timestamp()
+            os.utime(orphan_src, (old_ts, old_ts))
+            os.utime(orphan_dir, (old_ts, old_ts))
+
+            importer._cleanup_staged_uploads()
+            self.assertFalse(orphan_dir.exists())
+
+            # 2) Upload 6 distinct multi-chat Telegram exports -> cap strictly <= 4 tgselect_* dirs
+            for idx in range(6):
+                multi_doc = json.dumps(
+                    {
+                        "chats": {
+                            "list": [
+                                {
+                                    "name": f"ChatA_{idx}",
+                                    "type": "personal_chat",
+                                    "id": 100 + idx,
+                                    "messages": [
+                                        {
+                                            "id": 1,
+                                            "type": "message",
+                                            "date": "2026-03-01T10:00:00",
+                                            "date_unixtime": str(1772330400 + idx),
+                                            "from": "A",
+                                            "from_id": "user1",
+                                            "text": f"msg {idx}",
+                                        }
+                                    ],
+                                },
+                                {
+                                    "name": f"ChatB_{idx}",
+                                    "type": "personal_chat",
+                                    "id": 200 + idx,
+                                    "messages": [
+                                        {
+                                            "id": 2,
+                                            "type": "message",
+                                            "date": "2026-03-01T10:01:00",
+                                            "date_unixtime": str(1772330460 + idx),
+                                            "from": "B",
+                                            "from_id": "user2",
+                                            "text": f"reply {idx}",
+                                        }
+                                    ],
+                                },
+                            ]
+                        }
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                res = importer.stage_upload(filename=f"multi_{idx}.json", content=multi_doc)
+                self.assertTrue(res["needs_chat_selection"])
+
+            tgselect_dirs = [p for p in importer.upload_root.iterdir() if p.is_dir() and p.name.startswith("tgselect_")]
+            self.assertLessEqual(len(tgselect_dirs), 4)
+
+    def test_stage_file_path_avoids_read_bytes_and_reuses_single_pass_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            importer = svc.chat_importer
+            inbox = Path(temp) / "historical_chat_imports" / "inbox"
+
+            # 1) Telegram JSON via stage_file_path: 0 read_bytes, 0 _sha256_file, 0 duplicate inspect_file!
+            tg_file = inbox / "tg.json"
+            tg_bytes = json.dumps(
+                {
+                    "name": "星缘",
+                    "type": "personal_chat",
+                    "id": 55,
+                    "messages": [
+                        {
+                            "id": 1,
+                            "type": "message",
+                            "date": "2026-03-01T10:00:00",
+                            "date_unixtime": "1772330400",
+                            "from": "星缘",
+                            "from_id": "user55",
+                            "text": "单遍哈希复用测试",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            tg_file.write_bytes(tg_bytes)
+            expected_tg_sha = hashlib.sha256(tg_bytes).hexdigest()
+
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("stage_file_path must not call read_bytes")), patch.object(
+                importer.telegram_parser, "_sha256_file", side_effect=AssertionError("must reuse pass-1 SHA-256")
+            ), patch.object(
+                importer.telegram_parser, "inspect_file", side_effect=AssertionError("must not re-inspect file")
+            ):
+                staged_tg = importer.stage_file_path(file_path=tg_file)
+            self.assertEqual(expected_tg_sha, staged_tg["source_hash"])
+            self.assertEqual(1, staged_tg["stats"]["message_count"])
+
+            # 2) QQChatExporter JSON via stage_file_path: 0 read_bytes!
+            qq_file = inbox / "qq.json"
+            qq_doc = {
+                "metadata": {"name": "QQChatExporter", "version": "1.0"},
+                "chatInfo": {"type": "private", "selfUin": "100", "selfName": "Bot", "peerUin": "200", "name": "小明"},
+                "messages": [
+                    {
+                        "id": "m1",
+                        "seq": 1,
+                        "timestamp": 1772330400,
+                        "sender": {"uin": "200", "name": "小明"},
+                        "content": {"text": "QQ流式导入测试"},
+                    }
+                ],
+            }
+            qq_file.write_text(json.dumps(qq_doc, ensure_ascii=False), encoding="utf-8")
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("stage_file_path must not call read_bytes")):
+                staged_qq = importer.stage_file_path(file_path=qq_file)
+            self.assertEqual("qq_chat_exporter", staged_qq["source_kind"])
+            self.assertEqual(1, staged_qq["stats"]["message_count"])
+
+            # 3) Plain .txt via stage_file_path: 0 read_bytes and exact hash parity with stage_upload!
+            txt_content = ("小明: 2026-03-01 10:00:00\r\n" + ("第一行\r\n" * 4000) + "\r\nBot: 2026-03-01 10:01:00\r\n收到\r\n").encode("utf-8")
+            txt_file = inbox / "chat.txt"
+            txt_file.write_bytes(txt_content)
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("stage_file_path must not call read_bytes")):
+                staged_txt = importer.stage_file_path(file_path=txt_file)
+            expected_txt_hash = hashlib.sha256(
+                txt_content.decode("utf-8").replace("\r\n", "\n").encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(expected_txt_hash, staged_txt["source_hash"])
+            self.assertEqual(2, staged_txt["stats"]["message_count"])
+
+    def test_telegram_html_export_guidance_in_chinese(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            importer = svc.chat_importer
+
+            # Direct upload .html
+            with self.assertRaisesRegex(ValueError, r"Telegram Desktop.*JSON.*result\.json"):
+                importer.stage_upload(filename="messages.html", content=b"<html></html>")
+
+            # Chunk init .htm
+            with self.assertRaisesRegex(ValueError, r"Telegram Desktop.*JSON.*result\.json"):
+                importer.init_chunked_upload(filename="messages.htm", total_bytes=1024)
+
+            # Local direct read .html
+            with self.assertRaisesRegex(ValueError, r"Telegram Desktop.*JSON.*result\.json"):
+                importer.stage_local_file(relative_path="messages.html")
+
+            # HTML renamed to .txt
+            tg_html = b'<!DOCTYPE html><html><body class="history"><div class="message default">Telegram</div></body></html>'
+            with self.assertRaisesRegex(ValueError, r"Telegram Desktop.*JSON.*result\.json"):
+                importer.stage_upload(filename="messages.txt", content=tg_html)
+
+    async def test_reconciled_memories_local_tz_and_dirty_importance_and_source_ids(self) -> None:
+        from astrbot_plugin_memory_companion.core import chat_import as chat_import_module
+
+        inserted: list = []
+
+        async def _capture_insert(rec):
+            inserted.append(rec)
+            return rec.id
+
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            svc.store.insert_memory = _capture_insert
+            importer = svc.chat_importer
+            batch = {
+                "id": "batch_dirty_1",
+                "user_id": "u1",
+                "user_name": "小月",
+                "bot_id": "b1",
+                "bot_name": "星缘",
+                "session_id": "telegram:FriendMessage:u1",
+                "platform": "telegram",
+                "stats": {},
+            }
+            est_tz = timezone(timedelta(hours=-5))
+            output = {
+                "daily_digests": [
+                    {
+                        "date": "2026-02-14",
+                        "summary": "情人节一起规划旅行。",
+                        "importance": "high",  # string label instead of float!
+                        "source_message_ids": [101, None, "msg_a", {"id": "msg_b"}],
+                        "segment_ids": "seg_1",
+                    },
+                    {
+                        "date": "2026-02-15",
+                        "summary": "第二天继续确认机票。",
+                        "importance": "not_a_number",
+                        "source_message_ids": "single_msg",
+                    },
+                ],
+                "stable_facts": [
+                    {
+                        "content": "小月喜欢抹茶甜点。",
+                        "confidence": "high",
+                        "source_message_ids": [202, "msg_c"],
+                    }
+                ],
+            }
+            with patch.object(chat_import_module, "local_tz", return_value=est_tz):
+                await importer._insert_reconciled_memories(batch, output)
+
+            self.assertEqual(3, len(inserted))
+            d1, d2, f1 = inserted
+            # 2026-02-14 00:00:00 EST (-05:00) == 2026-02-14T05:00:00+00:00 UTC (NOT +08:00!)
+            self.assertEqual("2026-02-14T05:00:00+00:00", d1.occurred_at)
+            self.assertAlmostEqual(0.85, d1.importance)
+            self.assertEqual("101；msg_a；msg_b", d1.evidence)
+            self.assertEqual(["seg_1"], d1.metadata["segment_ids"])
+            self.assertAlmostEqual(0.58, d2.importance)
+            self.assertEqual("single_msg", d2.evidence)
+            self.assertAlmostEqual(0.85, f1.confidence)
+            self.assertEqual("202；msg_c", f1.evidence)
+
+    async def test_saw_truncation_preserved_across_fallback_and_triggers_package_halving(self) -> None:
+        from astrbot_plugin_memory_companion.core.chat_import import _ProviderTruncationError
+
+        with tempfile.TemporaryDirectory() as temp:
+            svc = _make_service(Path(temp))
+            svc._record_token_usage = lambda **_kw: None
+            importer = svc.chat_importer
+            batch = {"id": "b_trunc", "session_id": "telegram:FriendMessage:u1", "user_id": "u1", "bot_id": "b1", "platform": "telegram"}
+
+            # 1) Primary returns truncated JSON, fallback raises TimeoutError -> saw_truncation preserved!
+            class _TruncatedPrimary:
+                async def text_chat(self, **_kw):
+                    return SimpleNamespace(
+                        completion_text='{"segments":[{"segment_id":"s1","summary":"截断未闭合',
+                        finish_reason="length",
+                    )
+
+            class _FailingFallback:
+                async def text_chat(self, **_kw):
+                    raise TimeoutError("fallback provider timed out")
+
+            svc._summary_provider_attempts = AsyncMock(
+                return_value=[
+                    {"provider": _TruncatedPrimary(), "provider_id": "primary"},
+                    {"provider": _FailingFallback(), "provider_id": "fallback"},
+                ]
+            )
+            with self.assertRaises(_ProviderTruncationError) as ctx_err:
+                await importer._call_json_provider(batch, prompt="test", task="historical_chat_summary")
+            self.assertTrue(getattr(ctx_err.exception, "saw_truncation", False))
+
+            # 2) _process_package halves a 2-segment package when truncation occurs
+            processed_calls: list[list[str]] = []
+
+            async def _fake_call_json(b, *, prompt, task):
+                if '"s1"' in prompt and '"s2"' in prompt:
+                    processed_calls.append(["s1", "s2"])
+                    raise _ProviderTruncationError("truncated batch")
+                if '"s1"' in prompt:
+                    processed_calls.append(["s1"])
+                    return {"segments": [{"segment_id": "s1", "worth_long_term": False, "archive_note": "ok1"}]}
+                processed_calls.append(["s2"])
+                return {"segments": [{"segment_id": "s2", "worth_long_term": False, "archive_note": "ok2"}]}
+
+            svc.store.update_chat_import_segment = AsyncMock()
+            svc.store.mark_timeline_summarized = AsyncMock()
+            svc.store.chat_import_segments = AsyncMock(return_value=[])
+            svc.store.chat_import_memory_counts = AsyncMock(return_value={})
+            svc.store.update_chat_import_batch = AsyncMock()
+
+            segs = [
+                {"id": "s1", "segment_index": 0, "start_at": "2026-01-01T00:00:00", "end_at": "2026-01-01T00:05:00", "transcript": "a", "message_ids": ["m1"], "attempts": 0},
+                {"id": "s2", "segment_index": 1, "start_at": "2026-01-01T01:00:00", "end_at": "2026-01-01T01:05:00", "transcript": "b", "message_ids": ["m2"], "attempts": 0},
+            ]
+            with patch.object(importer, "_call_json_provider", side_effect=_fake_call_json):
+                await importer._process_package(batch, segs)
+
+            self.assertEqual([["s1", "s2"], ["s1"], ["s2"]], processed_calls)
 
 
 if __name__ == "__main__":

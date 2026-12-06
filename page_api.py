@@ -40,7 +40,11 @@ from .core.brand_icon import (
 )
 from .core.bridge import serialize_memory
 from .core.capability_probe import CAPABILITY_SNAPSHOT_FIELDS
-from .core.chat_import_upload import LocalImportSecurityError, validate_max_upload_mb
+from .core.chat_import_upload import (
+    MAX_CHUNK_BYTES,
+    LocalImportSecurityError,
+    validate_max_upload_mb,
+)
 from .core.coordination_status import build_coordination_status, project_p6_status
 from .core.external_api import (
     DEFAULT_MAX_RESULTS_CAP,
@@ -2286,14 +2290,134 @@ class PluginPageApi:
             logger.exception("读取历史聊天导入能力失败")
             return self._err(f"读取历史聊天导入能力失败: {exc}", 500)
 
+    def _check_request_content_length(self, max_bytes: int) -> tuple[bool, Any]:
+        """Reject oversized HTTP bodies via Content-Length before reading any payload bytes."""
+        raw_cl = self._request_header("Content-Length")
+        if not raw_cl:
+            cl_attr = getattr(request, "content_length", None)
+            if cl_attr is not None:
+                raw_cl = str(cl_attr)
+        if not raw_cl:
+            return True, None
+        try:
+            length = int(str(raw_cl).strip())
+        except (TypeError, ValueError):
+            return False, self._err("Content-Length 请求头无效", 400)
+        if length < 0:
+            return False, self._err("Content-Length 请求头无效", 400)
+        if length > max_bytes:
+            limit_mib = max(1, round(max_bytes / (1024 * 1024)))
+            return False, self._err(f"请求体过大，超过当前接口上限（约 {limit_mib} MiB）", 413)
+        return True, None
+
+    async def _read_bounded_request_bytes(self, max_bytes: int) -> bytes:
+        """Stream-read request bytes up to ``max_bytes`` and abort immediately on overflow."""
+        stream_fn = getattr(request, "stream", None)
+        if callable(stream_fn):
+            buf = bytearray()
+            async for piece in stream_fn():
+                if not piece:
+                    continue
+                buf.extend(piece)
+                if len(buf) > max_bytes:
+                    raise OverflowError("request_body_too_large")
+            return bytes(buf)
+        body_obj = getattr(request, "body", None)
+        if body_obj is not None and hasattr(body_obj, "__aiter__"):
+            buf = bytearray()
+            async for piece in body_obj:
+                if not piece:
+                    continue
+                buf.extend(piece)
+                if len(buf) > max_bytes:
+                    raise OverflowError("request_body_too_large")
+            return bytes(buf)
+        get_data = getattr(request, "get_data", None)
+        if callable(get_data):
+            raw = await get_data()
+            data = bytes(raw or b"")
+            if len(data) > max_bytes:
+                raise OverflowError("request_body_too_large")
+            return data
+        return b""
+
+    async def _read_bounded_uploaded_file(self, uploaded: Any, max_bytes: int) -> bytes:
+        """Read a multipart uploaded file object in 64 KiB chunks up to ``max_bytes``."""
+        read_fn = getattr(uploaded, "read", None)
+        if not callable(read_fn):
+            return b""
+        buf = bytearray()
+        try:
+            sig = inspect.signature(read_fn)
+            accepts_size = any(
+                p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_size = False
+        if accepts_size:
+            while True:
+                piece = read_fn(65536)
+                if inspect.isawaitable(piece):
+                    piece = await piece
+                if not piece:
+                    break
+                buf.extend(piece)
+                if len(buf) > max_bytes:
+                    raise OverflowError("request_body_too_large")
+            return bytes(buf)
+        raw_part = read_fn()
+        if inspect.isawaitable(raw_part):
+            raw_part = await raw_part
+        data = bytes(raw_part or b"")
+        if len(data) > max_bytes:
+            raise OverflowError("request_body_too_large")
+        return data
+
+    async def _read_bounded_json(self, max_bytes: int) -> tuple[dict[str, Any] | None, Any]:
+        ok, err_resp = self._check_request_content_length(max_bytes)
+        if not ok:
+            return None, err_resp
+        stream_fn = getattr(request, "stream", None)
+        body_obj = getattr(request, "body", None)
+        if callable(stream_fn) or (body_obj is not None and hasattr(body_obj, "__aiter__")):
+            try:
+                raw = await self._read_bounded_request_bytes(max_bytes)
+            except OverflowError:
+                limit_mib = max(1, round(max_bytes / (1024 * 1024)))
+                return None, self._err(f"请求体过大，超过当前接口上限（约 {limit_mib} MiB）", 413)
+            if not raw:
+                return {}, None
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return {}, None
+            return (parsed if isinstance(parsed, dict) else {}), None
+        return await self._json(), None
+
     async def conversation_import_upload(self):
-        payload = await self._json()
+        importer = getattr(self.plugin.service, "chat_importer", None)
+        max_raw_bytes = (
+            int(importer.max_upload_bytes())
+            if importer is not None and callable(getattr(importer, "max_upload_bytes", None))
+            else 32 * 1024 * 1024
+        )
+        max_json_body = (max_raw_bytes * 4 // 3) + 256 * 1024
+        payload, err_resp = await self._read_bounded_json(max_json_body)
+        if err_resp is not None:
+            return err_resp
+        assert payload is not None
         filename = clean_text(payload.get("filename"), 240) or "conversation.txt"
         encoded = str(payload.get("content_base64") or "").strip()
         if not encoded:
             return self._err("content_base64 is required", 400)
         if "," in encoded and encoded.lower().startswith("data:"):
             encoded = encoded.split(",", 1)[1]
+        if len(encoded) > math.ceil(max_raw_bytes * 4 / 3) + 16:
+            return self._err(
+                f"对话文件超过当前上限 {max(1, round(max_raw_bytes / (1024 * 1024)))} MiB，已拒绝解码",
+                413,
+            )
         try:
             content = base64.b64decode(encoded, validate=True)
             result = await asyncio.to_thread(
@@ -2332,6 +2456,9 @@ class PluginPageApi:
         chunk_bytes: bytes = b""
         try:
             if "application/octet-stream" in content_type:
+                ok, err_resp = self._check_request_content_length(MAX_CHUNK_BYTES)
+                if not ok:
+                    return err_resp
                 session_id = clean_text(
                     self._request_header("X-Upload-Session-Id") or request.args.get("session_id", ""),
                     120,
@@ -2339,10 +2466,11 @@ class PluginPageApi:
                 chunk_index_raw = (
                     self._request_header("X-Chunk-Index") or request.args.get("chunk_index", "")
                 )
-                get_data = getattr(request, "get_data", None)
-                if callable(get_data):
-                    chunk_bytes = await get_data()
+                chunk_bytes = await self._read_bounded_request_bytes(MAX_CHUNK_BYTES)
             elif "multipart/form-data" in content_type:
+                ok, err_resp = self._check_request_content_length(MAX_CHUNK_BYTES + 256 * 1024)
+                if not ok:
+                    return err_resp
                 form = getattr(request, "form", None)
                 if inspect.isawaitable(form):
                     form = await form
@@ -2360,13 +2488,13 @@ class PluginPageApi:
                 chunk_sha256 = clean_text(form_map.get("chunk_sha256") or chunk_sha256, 128)
                 uploaded = files.get("chunk") or files.get("file") if hasattr(files, "get") else None
                 if uploaded is not None:
-                    read_fn = getattr(uploaded, "read", None)
-                    raw_part = read_fn() if callable(read_fn) else b""
-                    if inspect.isawaitable(raw_part):
-                        raw_part = await raw_part
-                    chunk_bytes = bytes(raw_part or b"")
+                    chunk_bytes = await self._read_bounded_uploaded_file(uploaded, MAX_CHUNK_BYTES)
             else:
-                payload = await self._json()
+                max_json_chunk = (MAX_CHUNK_BYTES * 4 // 3) + 256 * 1024
+                payload, err_resp = await self._read_bounded_json(max_json_chunk)
+                if err_resp is not None:
+                    return err_resp
+                assert payload is not None
                 session_id = clean_text(payload.get("session_id"), 120)
                 chunk_index_raw = payload.get("chunk_index")
                 chunk_sha256 = clean_text(payload.get("chunk_sha256") or chunk_sha256, 128)
@@ -2375,6 +2503,11 @@ class PluginPageApi:
                     return self._err("chunk_base64 is required", 400)
                 if "," in encoded and encoded.lower().startswith("data:"):
                     encoded = encoded.split(",", 1)[1]
+                if len(encoded) > math.ceil(MAX_CHUNK_BYTES * 4 / 3) + 16:
+                    return self._err(
+                        f"单片大小超出上限（最大 {MAX_CHUNK_BYTES // (1024 * 1024)} MiB）",
+                        413,
+                    )
                 chunk_bytes = base64.b64decode(encoded, validate=True)
 
             if not session_id:
@@ -2389,6 +2522,11 @@ class PluginPageApi:
                 chunk_sha256=chunk_sha256,
             )
             return self._ok({"data": result})
+        except OverflowError:
+            return self._err(
+                f"单片大小超出上限（最大 {MAX_CHUNK_BYTES // (1024 * 1024)} MiB）",
+                413,
+            )
         except (ValueError, OSError) as exc:
             return self._err(str(exc), 400)
         except Exception as exc:

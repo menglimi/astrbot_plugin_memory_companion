@@ -44,6 +44,24 @@ MAX_ACTIVE_SESSIONS = 16
 STREAM_COPY_BLOCK_BYTES = 65_536
 
 SUPPORTED_IMPORT_EXTENSIONS = frozenset({".txt", ".log", ".md", ".json"})
+TELEGRAM_HTML_EXPORT_HINT = (
+    "检测到 HTML 文件（Telegram Desktop 默认导出格式为 HTML，暂不支持直接解析）；"
+    "请在 Telegram Desktop 导出聊天记录时将「格式 (Format)」切换为「机读 JSON (Machine-readable JSON)」，"
+    "然后导入生成的 result.json 文件"
+)
+_BLOCKED_NON_INBOX_PREFIXES = frozenset(
+    {
+        "backups",
+        "backup",
+        "audit",
+        "portable_exports",
+        "exports",
+        "logs",
+        "cache",
+        "tmp",
+        "temp",
+    }
+)
 
 _SESSION_ID_RE = re.compile(r"^chunkup_[0-9a-f]{24}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -150,13 +168,20 @@ def _normalize_sha256(raw: Any, *, field_name: str = "sha256") -> str:
     return text
 
 
+def validate_import_extension(suffix: str) -> None:
+    """Validate an import file extension, giving actionable Chinese guidance for Telegram HTML."""
+    lowered = str(suffix or "").lower()
+    if lowered in {".html", ".htm"}:
+        raise ValueError(TELEGRAM_HTML_EXPORT_HINT)
+    if lowered not in SUPPORTED_IMPORT_EXTENSIONS:
+        raise ValueError("仅支持 TXT、LOG、Markdown、QQChatExporter JSON 或 Telegram Desktop result.json 文件")
+
+
 def _validate_filename(filename: str) -> str:
     safe_name = Path(str(filename or "conversation.txt")).name
     if not safe_name or safe_name in {".", ".."}:
         raise ValueError("文件名无效")
-    suffix = Path(safe_name).suffix.lower()
-    if suffix not in SUPPORTED_IMPORT_EXTENSIONS:
-        raise ValueError("仅支持 TXT、LOG、Markdown、QQChatExporter JSON 或 Telegram Desktop result.json 文件")
+    validate_import_extension(Path(safe_name).suffix.lower())
     return safe_name
 
 
@@ -171,23 +196,18 @@ def _validate_base_year(raw: Any) -> int:
 
 
 class LocalImportPathGuard:
-    """Enforces ``data/`` whitelist direct-read security using ``resolve()`` + ``is_relative_to()``."""
+    """Enforces ``historical_chat_imports/inbox`` whitelist direct-read security."""
 
     def __init__(self, allowed_root: Path, *, inbox_subdir: str = "historical_chat_imports/inbox") -> None:
-        self.allowed_root = Path(allowed_root).expanduser()
-        self.inbox_dir = self.allowed_root / Path(*inbox_subdir.split("/"))
+        base_dir = Path(allowed_root).expanduser()
+        sub_parts = [part for part in str(inbox_subdir or "").replace("\\", "/").split("/") if part and part != "."]
+        self.data_root = base_dir
+        self.inbox_dir = base_dir.joinpath(*sub_parts) if sub_parts else base_dir
+        self.allowed_root = self.inbox_dir
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolved_allowed_root(self) -> Path:
-        return self.allowed_root.resolve(strict=False)
-
-    def _blocked_internal_dirs(self, root_resolved: Path) -> tuple[Path, ...]:
-        base = root_resolved / "historical_chat_imports"
-        return (
-            base / "uploads",
-            base / "batches",
-            base / "chunk_sessions",
-        )
+        return self.inbox_dir.resolve(strict=False)
 
     @staticmethod
     def _clean_relative_input(raw_path: Any) -> str:
@@ -199,7 +219,7 @@ class LocalImportPathGuard:
         ):
             raw = raw[1:-1].strip()
         if not raw:
-            raise ValueError("请填写白名单数据目录内的相对文件路径")
+            raise ValueError("请填写白名单导入目录（historical_chat_imports/inbox）内的相对文件路径")
         if "\x00" in raw or any(ord(ch) < 32 for ch in raw):
             raise LocalImportSecurityError("路径包含非法控制字符，已拒绝访问")
         lower = raw.lower()
@@ -215,7 +235,7 @@ class LocalImportPathGuard:
         posix = PurePosixPath(normalized)
         parts = [part for part in posix.parts if part not in {"", "."}]
         if not parts:
-            raise ValueError("请填写白名单数据目录内的相对文件路径")
+            raise ValueError("请填写白名单导入目录（historical_chat_imports/inbox）内的相对文件路径")
         if any(part == ".." for part in parts):
             raise LocalImportSecurityError("检测到路径穿越（..），已拒绝访问白名单目录之外的文件")
         if any(_WINDOWS_DRIVE_RE.match(part) or ":" in part for part in parts):
@@ -223,60 +243,54 @@ class LocalImportPathGuard:
         return "/".join(parts)
 
     def resolve_file(self, raw_path: Any, *, max_upload_bytes: int) -> Path:
-        """Resolve a user-supplied relative path strictly within ``allowed_root``."""
+        """Resolve a user-supplied relative path strictly within ``historical_chat_imports/inbox``."""
         rel_posix = self._clean_relative_input(raw_path)
         parts = rel_posix.split("/")
-        root_resolved = self._resolved_allowed_root()
-        inbox_resolved = self.inbox_dir.resolve(strict=False)
+        inbox_resolved = self._resolved_allowed_root()
+        first_lower = parts[0].lower()
 
-        # Prefer inbox/<rel_path> when present (or symlinked) unless caller explicitly
-        # qualified historical_chat_imports/...; otherwise fall back to data_dir/<rel_path>.
-        candidate: Path
-        if parts[0] != "historical_chat_imports":
-            in_inbox = inbox_resolved.joinpath(*parts)
-            if in_inbox.is_symlink() or in_inbox.exists():
-                candidate = in_inbox
+        if first_lower == "historical_chat_imports":
+            if len(parts) >= 3 and parts[1].lower() == "inbox":
+                parts = parts[2:]
             else:
-                candidate = root_resolved.joinpath(*parts)
-        else:
-            candidate = root_resolved.joinpath(*parts)
+                raise LocalImportSecurityError(
+                    "禁止直接读取插件内部暂存目录；请将导出文件放入专用目录 historical_chat_imports/inbox 后填写相对路径"
+                )
+        elif first_lower in _BLOCKED_NON_INBOX_PREFIXES:
+            raise LocalImportSecurityError(
+                "本地直读白名单仅限专用导入目录 historical_chat_imports/inbox，禁止访问备份、日志或其他数据目录"
+            )
 
-        # First non-strict resolve catches even dangling symlinks pointing outside root.
+        candidate = inbox_resolved.joinpath(*parts)
+
+        # First non-strict resolve catches even dangling symlinks / junctions pointing outside inbox.
         try:
             resolved_probe = candidate.resolve(strict=False)
         except OSError as exc:
             raise LocalImportSecurityError(f"路径无法安全解析：{clean_text(exc, 120)}") from exc
-        if not resolved_probe.is_relative_to(root_resolved):
-            raise LocalImportSecurityError("禁止访问白名单数据目录之外的路径（符号链接逃逸已拦截）")
+        if not resolved_probe.is_relative_to(inbox_resolved):
+            raise LocalImportSecurityError("禁止访问白名单导入目录之外的路径（符号链接逃逸已拦截）")
 
-        for internal_dir in self._blocked_internal_dirs(root_resolved):
-            if resolved_probe.is_relative_to(internal_dir):
-                raise LocalImportSecurityError("禁止直接读取插件内部暂存目录")
+        suffix_hint = Path(parts[-1]).suffix.lower()
+        if suffix_hint in {".html", ".htm"}:
+            raise ValueError(TELEGRAM_HTML_EXPORT_HINT)
 
         if not candidate.exists():
             raise ValueError(
-                f"白名单目录内未找到文件“{rel_posix}”；请将导出文件放到 {self.inbox_dir} 或插件数据目录后填写相对路径"
+                f"白名单导入目录内未找到文件“{rel_posix}”；请将导出文件放到专用目录 {self.inbox_dir} 后填写相对路径"
             )
 
         try:
             resolved = candidate.resolve(strict=True)
         except OSError as exc:
             raise LocalImportSecurityError(f"路径解析失败：{clean_text(exc, 120)}") from exc
-        if not resolved.is_relative_to(root_resolved):
-            raise LocalImportSecurityError("禁止访问白名单数据目录之外的路径（符号链接越权已拦截）")
+        if not resolved.is_relative_to(inbox_resolved):
+            raise LocalImportSecurityError("禁止访问白名单导入目录之外的路径（符号链接越权已拦截）")
 
-        for internal_dir in self._blocked_internal_dirs(root_resolved):
-            if resolved.is_relative_to(internal_dir):
-                raise LocalImportSecurityError("禁止直接读取插件内部暂存目录")
-
-        if resolved == root_resolved or not resolved.is_file():
+        if resolved == inbox_resolved or not resolved.is_file():
             raise ValueError("本地直读路径必须指向具体文件，不能是目录")
 
-        suffix = resolved.suffix.lower()
-        if suffix not in SUPPORTED_IMPORT_EXTENSIONS:
-            raise ValueError(
-                "仅支持读取 TXT、LOG、Markdown、QQChatExporter JSON 或 Telegram Desktop result.json 文件"
-            )
+        validate_import_extension(resolved.suffix.lower())
 
         size = resolved.stat().st_size
         if size <= 0:
@@ -299,7 +313,8 @@ class ChunkedUploadManager:
         self.session_root = Path(session_root)
         self.session_root.mkdir(parents=True, exist_ok=True)
         self.ttl_seconds = max(60, int(ttl_seconds))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._finalizing_sessions: set[str] = set()
 
     def _session_dir(self, session_id: str) -> Path:
         normalized = clean_text(session_id, 64)
@@ -321,40 +336,42 @@ class ChunkedUploadManager:
         return dt.astimezone(timezone.utc)
 
     def cleanup_expired_sessions(self) -> int:
-        """Delete expired or orphaned chunk sessions and return removed count."""
+        """Delete expired or orphaned chunk sessions (skipping active finalizations)."""
         removed = 0
         if not self.session_root.is_dir():
             return 0
         now = datetime.now(tz=timezone.utc)
-        for child in list(self.session_root.iterdir()):
-            if not child.is_dir():
-                continue
-            meta_path = child / "session.json"
-            expired = False
-            if meta_path.is_file():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    expires_at = self._parse_iso_utc(meta.get("expires_at"))
-                    if expires_at is not None and expires_at <= now:
-                        expired = True
-                except Exception:
+        with self._lock:
+            children = list(self.session_root.iterdir())
+            for child in children:
+                if not child.is_dir() or child.name in self._finalizing_sessions:
+                    continue
+                meta_path = child / "session.json"
+                expired = False
+                if meta_path.is_file():
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        expires_at = self._parse_iso_utc(meta.get("expires_at"))
+                        if expires_at is not None and expires_at <= now:
+                            expired = True
+                    except Exception:
+                        try:
+                            age = time.time() - child.stat().st_mtime
+                            expired = age >= self.ttl_seconds
+                        except OSError:
+                            expired = False
+                else:
                     try:
                         age = time.time() - child.stat().st_mtime
                         expired = age >= self.ttl_seconds
                     except OSError:
                         expired = False
-            else:
-                try:
-                    age = time.time() - child.stat().st_mtime
-                    expired = age >= self.ttl_seconds
-                except OSError:
-                    expired = False
-            if expired:
-                try:
-                    if rmtree_win_safe(child):
-                        removed += 1
-                except OSError:
-                    continue
+                if expired:
+                    try:
+                        if rmtree_win_safe(child):
+                            removed += 1
+                    except OSError:
+                        continue
         return removed
 
     def _read_session_meta(self, session_dir: Path) -> dict[str, Any]:
@@ -505,6 +522,8 @@ class ChunkedUploadManager:
             raise ValueError("chunk_index 必须是整数") from exc
 
         with self._lock:
+            if session_dir.name in self._finalizing_sessions:
+                raise ValueError("该分片上传会话正在合并校验中，请稍候")
             meta = self._read_session_meta(session_dir)
             total_bytes = int(meta["total_bytes"])
             chunk_size = int(meta["chunk_size"])
@@ -564,41 +583,47 @@ class ChunkedUploadManager:
         base_year: int | None = None,
         chat_id: str | None = None,
     ) -> Iterator[AssembledUpload]:
-        """Assemble chunks in order, verify SHA-256, yield file path, and ALWAYS clean up temp dir."""
+        """Assemble chunks in order, verify SHA-256, yield path, and clean up chunks only after success."""
         session_dir = self._session_dir(session_id)
+        session_key = session_dir.name
         provided_sha = _normalize_sha256(file_sha256, field_name="file_sha256")
         with self._lock:
+            if session_key in self._finalizing_sessions:
+                raise ValueError("该分片上传会话正在合并解析中，请勿重复提交")
             meta = self._read_session_meta(session_dir)
+            self._finalizing_sessions.add(session_key)
 
-        total_bytes = int(meta["total_bytes"])
-        chunk_size = int(meta["chunk_size"])
-        total_chunks = int(meta["total_chunks"])
-        effective_max = int(max_upload_bytes) if max_upload_bytes is not None else int(meta["max_upload_bytes"])
-        if total_bytes > effective_max:
-            rmtree_win_safe(session_dir)
-            limit_mb = max(1, round(effective_max / (1024 * 1024)))
-            raise ValueError(f"上传文件超出当前上限（{limit_mb} MiB），已清理临时分片")
-
-        init_sha = clean_text(meta.get("file_sha256"), 128).lower()
-        if init_sha and provided_sha and init_sha != provided_sha:
-            raise ValueError("初始化与完成阶段提供的文件 SHA-256 不一致")
-        expected_sha = provided_sha or init_sha
-
-        chunks_dir = session_dir / "chunks"
-        missing = [
-            idx for idx in range(total_chunks) if not (chunks_dir / f"{idx:06d}.part").is_file()
-        ]
-        if missing:
-            sample = "、".join(str(idx) for idx in missing[:5])
-            raise ValueError(f"仍有 {len(missing)} 个分片未上传完成（缺失分片：{sample}）")
-
-        safe_name = str(meta["filename"])
-        suffix = Path(safe_name).suffix.lower()
-        assembled_path = session_dir / f"assembled{suffix}"
-        hasher = hashlib.sha256()
-        written_total = 0
-
+        cleanup_session_dir = False
+        assembled_path: Path | None = None
         try:
+            total_bytes = int(meta["total_bytes"])
+            chunk_size = int(meta["chunk_size"])
+            total_chunks = int(meta["total_chunks"])
+            effective_max = int(max_upload_bytes) if max_upload_bytes is not None else int(meta["max_upload_bytes"])
+            if total_bytes > effective_max:
+                cleanup_session_dir = True
+                limit_mb = max(1, round(effective_max / (1024 * 1024)))
+                raise ValueError(f"上传文件超出当前上限（{limit_mb} MiB），已清理临时分片")
+
+            init_sha = clean_text(meta.get("file_sha256"), 128).lower()
+            if init_sha and provided_sha and init_sha != provided_sha:
+                raise ValueError("初始化与完成阶段提供的文件 SHA-256 不一致")
+            expected_sha = provided_sha or init_sha
+
+            chunks_dir = session_dir / "chunks"
+            missing = [
+                idx for idx in range(total_chunks) if not (chunks_dir / f"{idx:06d}.part").is_file()
+            ]
+            if missing:
+                sample = "、".join(str(idx) for idx in missing[:5])
+                raise ValueError(f"仍有 {len(missing)} 个分片未上传完成（缺失分片：{sample}）")
+
+            safe_name = str(meta["filename"])
+            suffix = Path(safe_name).suffix.lower()
+            assembled_path = session_dir / f"assembled{suffix}"
+            hasher = hashlib.sha256()
+            written_total = 0
+
             with assembled_path.open("wb") as out_handle:
                 for idx in range(total_chunks):
                     part_path = chunks_dir / f"{idx:06d}.part"
@@ -619,7 +644,6 @@ class ChunkedUploadManager:
                         raise ValueError(
                             f"分片 {idx} 完整性校验失败：预期 {expected_len} 字节，实际 {part_written} 字节"
                         )
-                    part_path.unlink(missing_ok=True)
 
             if written_total != total_bytes:
                 raise ValueError(
@@ -627,7 +651,7 @@ class ChunkedUploadManager:
                 )
             actual_sha = hasher.hexdigest()
             if expected_sha and actual_sha != expected_sha:
-                raise ValueError("完整文件 SHA-256 校验失败，文件在传输过程中可能受损，请重新上传")
+                raise ValueError("完整文件 SHA-256 校验失败，已保留已上传分片以便校验重试或重传")
 
             resolved_year = _validate_base_year(base_year) if base_year is not None else int(meta.get("base_year") or 0)
             resolved_chat_id = (
@@ -642,12 +666,25 @@ class ChunkedUploadManager:
                 base_year=resolved_year,
                 chat_id=resolved_chat_id,
             )
+            cleanup_session_dir = True
         finally:
-            rmtree_win_safe(session_dir)
+            try:
+                if cleanup_session_dir:
+                    rmtree_win_safe(session_dir)
+                elif assembled_path is not None:
+                    try:
+                        assembled_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            finally:
+                with self._lock:
+                    self._finalizing_sessions.discard(session_key)
 
     def abort_session(self, session_id: str) -> dict[str, Any]:
         session_dir = self._session_dir(session_id)
         with self._lock:
+            if session_dir.name in self._finalizing_sessions:
+                raise ValueError("该分片上传会话正在合并解析中，请稍候再取消")
             existed = rmtree_win_safe(session_dir)
             self.cleanup_expired_sessions()
         return {
