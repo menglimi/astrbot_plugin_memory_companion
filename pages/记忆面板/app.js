@@ -380,6 +380,7 @@ const CONFIRMATION_ROUTES = new Set([
   "/core-memory/delete",
   "/person/erase",
   "/person/weight",
+  "/people/merge-legacy-bots",
   "/portrait/govern",
   "/maintenance/audit/apply",
   "/maintenance/audit/rollback",
@@ -664,7 +665,7 @@ const state = {
   ready: false,
   stats: null,
   buckets: [],
-  filters: { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", ownerBot: "" },
+  filters: { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", ownerBot: "", sourcePlugin: "" },
   inspectSelected: new Set(),
   inspectLastIndex: -1,
   inspectItems: [],
@@ -1024,21 +1025,28 @@ function currentPageSearch() {
   return "";
 }
 
-function peopleHref() {
+function peopleHref(extraParams) {
   const search = currentPageSearch();
-  if (!search) return "./people.html";
+  const hasExtra = Boolean(extraParams && typeof extraParams === "object" && Object.keys(extraParams).length > 0);
+  if (!search && !hasExtra) return "./people.html";
   try {
     if (typeof URLSearchParams === "function") {
-      const params = new URLSearchParams(search);
-      ["view", "module", "field", "focus", "tab", "dim", "focus_person", "focus_memory", "focus_node", "probe", "bot_id"].forEach((k) => params.delete(k));
+      const params = new URLSearchParams(search || "");
+      ["view", "module", "field", "focus", "tab", "submode", "dim", "action", "setting", "focus_person", "focus_memory", "focus_node", "probe", "bot_id", "source_plugin"].forEach((k) => params.delete(k));
       if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
         params.set("theme", state.theme);
+      }
+      if (hasExtra) {
+        Object.keys(extraParams).forEach((k) => {
+          const val = compact(extraParams[k]);
+          if (val) params.set(k, val);
+        });
       }
       const serialized = params.toString();
       return "./people.html" + (serialized ? "?" + serialized : "");
     }
   } catch (error) { /* 忽略非法查询串 */ }
-  return "./people.html" + search;
+  return "./people.html" + (search || "");
 }
 
 function syncPeopleLinks() {
@@ -3004,14 +3012,14 @@ defineView("overview", {
       });
       if (resultCount) resultCount.textContent = visible + " RECORDS";
     };
-    let terminalSearchComposing = false;
-    search?.addEventListener("compositionstart", () => { terminalSearchComposing = true; });
+    const terminalSearchIme = createAppImeState();
+    search?.addEventListener("compositionstart", () => markAppImeStart(terminalSearchIme));
     search?.addEventListener("compositionend", () => {
-      terminalSearchComposing = false;
+      markAppImeEnd(terminalSearchIme);
       applySearch();
     });
     search?.addEventListener("input", (event) => {
-      if (terminalSearchComposing || (event && event.isComposing)) return;
+      if (isImeComposing(event, terminalSearchIme)) return;
       applySearch();
     });
     records.forEach((record, index) => record.addEventListener("click", () => {
@@ -3201,6 +3209,7 @@ function buildInspectParams(filters, offset, limit, cursor) {
   if (f.memoryType) params.push("memory_type=" + encodeURIComponent(f.memoryType));
   if (f.q) params.push("q=" + encodeURIComponent(f.q));
   if (f.ownerBot) params.push("owner_bot=" + encodeURIComponent(f.ownerBot));
+  if (f.sourcePlugin) params.push("source_plugin=" + encodeURIComponent(f.sourcePlugin));
   if (f.target) {
     if (f.scope === "group") params.push("group_id=" + encodeURIComponent(f.target));
     else params.push("entity_id=" + encodeURIComponent(f.target));
@@ -3412,7 +3421,12 @@ defineView("inspect", {
     if (filters.q) activeChips.push("关键词：" + filters.q);
     if (filters.target) activeChips.push("目标：" + filters.target);
     if (filters.ownerBot) activeChips.push("Bot：" + (filters.ownerBot === "__empty__" ? "未标记归属" : filters.ownerBot));
+    if (filters.sourcePlugin) activeChips.push("来源插件：" + filters.sourcePlugin);
     const chipSuffix = activeChips.length ? " · " + activeChips.join(" · ") : "";
+    const topGlobalSearch = $("#globalSearch");
+    if (topGlobalSearch && typeof filters.q === "string" && topGlobalSearch.value !== filters.q) {
+      topGlobalSearch.value = filters.q;
+    }
 
     const listEl = $("#inspectList", node);
     const countEl = $("#inspectCount", node);
@@ -3517,11 +3531,11 @@ defineView("inspect", {
       });
       const inspectInput = $("#inspectQuery", node);
       if (inspectInput) {
-        let inspectComposing = false;
-        inspectInput.addEventListener("compositionstart", () => { inspectComposing = true; });
-        inspectInput.addEventListener("compositionend", () => { inspectComposing = false; });
+        const inspectIme = createAppImeState();
+        inspectInput.addEventListener("compositionstart", () => markAppImeStart(inspectIme));
+        inspectInput.addEventListener("compositionend", () => markAppImeEnd(inspectIme));
         inspectInput.addEventListener("keydown", (event) => {
-          if (inspectComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+          if (isImeComposing(event, inspectIme)) return;
           if (event.key === "Enter") applyBtn.click();
         });
       }
@@ -3529,7 +3543,9 @@ defineView("inspect", {
     const clearBtn = $("#clearFiltersBtn", node);
     if (clearBtn) {
       clearBtn.addEventListener("click", () => {
-        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "" };
+        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
+        const topGlobalSearch = $("#globalSearch");
+        if (topGlobalSearch) topGlobalSearch.value = "";
         go("inspect");
       });
     }
@@ -4678,6 +4694,7 @@ function ensureAtlasHostBridge() {
     peopleHref,
     microState,
     openMicroscopeWithContext: microHandoff,
+    __handlesCompanionNavigateMessage: true,
   };
 }
 
@@ -4715,6 +4732,67 @@ function ensureAtlasAssets() {
     document.head.appendChild(script);
   });
   return atlasAssetsPromise;
+}
+
+let activeAtlasController = null;
+
+function disposeActiveAtlasController() {
+  if (activeAtlasController && typeof activeAtlasController.dispose === "function") {
+    try { activeAtlasController.dispose(); } catch (error) { /* 忽略卸载异常 */ }
+  }
+  activeAtlasController = null;
+  if (typeof window !== "undefined" && window.MemoryAtlasView && typeof window.MemoryAtlasView.unmount === "function") {
+    try { window.MemoryAtlasView.unmount(); } catch (error) { /* 忽略兼容卸载异常 */ }
+  }
+}
+
+function buildAtlasMountOptions(opts) {
+  const mergedOpts = Object.assign({}, opts || {});
+  let rawPendingTarget = "";
+  let rawPendingIntent = null;
+  if (state.pendingViewFocus && state.pendingViewFocus.viewId === "atlas") {
+    rawPendingTarget = compact(state.pendingViewFocus.target);
+    rawPendingIntent = state.pendingViewFocus.intent || null;
+    state.pendingViewFocus = null;
+  }
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const intentInput = Object.assign(
+    { view: "atlas", focus: rawPendingTarget },
+    rawPendingIntent && typeof rawPendingIntent === "object" ? rawPendingIntent : {},
+    mergedOpts
+  );
+  if (engine && typeof engine.normalizeRouteIntent === "function") {
+    const intent = engine.normalizeRouteIntent(intentInput);
+    if (intent.submode === "vector" || intent.submode === "graph") mergedOpts.tab = intent.submode;
+    if (intent.dim === "2d" || intent.dim === "3d") mergedOpts.dim = intent.dim;
+    if (intent.action) mergedOpts.focusAction = intent.action;
+    if (intent.target.atlasDefaultKey) {
+      mergedOpts.atlasDefaultKey = intent.target.atlasDefaultKey;
+      mergedOpts.focusAction = "defaults";
+    }
+    if (intent.target.memoryId) mergedOpts.focusMemory = intent.target.memoryId;
+    if (intent.target.geoPlaceId) mergedOpts.geoPlaceId = intent.target.geoPlaceId;
+    if (intent.target.userId) mergedOpts.focusPerson = intent.target.userId;
+    if (intent.target.nodeId) mergedOpts.focusNode = intent.target.nodeId;
+    if (intent.target.probeQuery) mergedOpts.probeQuery = intent.target.probeQuery;
+  } else {
+    const target = rawPendingTarget || compact(mergedOpts.focusAction);
+    if (target === "tab:graph") mergedOpts.tab = "graph";
+    else if (target === "tab:vector") mergedOpts.tab = "vector";
+    else if (target === "dim:3d") { mergedOpts.tab = "vector"; mergedOpts.dim = "3d"; }
+    else if (target === "focus:probe" || target === "probe") mergedOpts.focusAction = "probe";
+    else if (target === "focus:timeline" || target === "timeline") { mergedOpts.tab = "vector"; mergedOpts.focusAction = "timeline"; }
+    else if (target === "focus:postcard" || target === "postcard") mergedOpts.focusAction = "postcard";
+    else if (target === "focus:defaults" || target === "defaults" || target.startsWith("atlasDef")) {
+      mergedOpts.focusAction = "defaults";
+      if (target.startsWith("atlasDef")) mergedOpts.atlasDefaultKey = target;
+    }
+  }
+  if (rawPendingTarget && rawPendingTarget.startsWith("atlasDef") && !mergedOpts.atlasDefaultKey) {
+    mergedOpts.atlasDefaultKey = rawPendingTarget;
+    mergedOpts.focusAction = "defaults";
+  }
+  return mergedOpts;
 }
 
 defineView("atlas", {
@@ -4756,29 +4834,22 @@ defineView("atlas", {
   },
   mount(node, payload, opts) {
     ensureAtlasHostBridge();
-    const mergedOpts = Object.assign({}, opts || {});
-    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "atlas") {
-      const target = compact(state.pendingViewFocus.target);
-      state.pendingViewFocus = null;
-      if (target === "tab:graph") mergedOpts.tab = "graph";
-      else if (target === "tab:vector") mergedOpts.tab = "vector";
-      else if (target === "dim:3d") {
-        mergedOpts.tab = "vector";
-        mergedOpts.dim = "3d";
-      } else if (target === "focus:probe") mergedOpts.focusAction = "probe";
-      else if (target === "focus:timeline") {
-        mergedOpts.tab = "vector";
-        mergedOpts.focusAction = "timeline";
-      } else if (target === "focus:postcard") mergedOpts.focusAction = "postcard";
-    }
+    disposeActiveAtlasController();
+    const mergedOpts = buildAtlasMountOptions(opts);
     if (typeof window !== "undefined" && window.MemoryAtlasView) {
-      window.MemoryAtlasView.mount(node, payload, mergedOpts);
+      const ctrl = window.MemoryAtlasView.mount(node, payload, mergedOpts);
+      activeAtlasController = ctrl || null;
+      return () => {
+        if (ctrl && typeof ctrl.dispose === "function") {
+          try { ctrl.dispose(); } catch (error) { /* 忽略卸载异常 */ }
+        }
+        if (activeAtlasController === ctrl) activeAtlasController = null;
+      };
     }
+    return undefined;
   },
   unmount() {
-    if (typeof window !== "undefined" && window.MemoryAtlasView) {
-      window.MemoryAtlasView.unmount();
-    }
+    disposeActiveAtlasController();
   },
 });
 
@@ -6496,9 +6567,22 @@ defineView("microscope", {
       go("microscope", { inPlace: true });
     });
 
+    const _microImeCreate = () => (typeof createAppImeState === "function" ? createAppImeState() : { composing: false, lastCompositionEndAt: 0 });
+    const _microImeStart = (s) => (typeof markAppImeStart === "function" ? markAppImeStart(s) : (s && (s.composing = true)));
+    const _microImeEnd = (s) => (typeof markAppImeEnd === "function" ? markAppImeEnd(s) : (s && ((s.composing = false), (s.lastCompositionEndAt = Date.now()))));
+    const _microImeCheck = (ev, s) => (
+      typeof isImeComposing === "function"
+        ? isImeComposing(ev, s)
+        : Boolean(ev && (ev.isComposing || ev.keyCode === 229 || ev.key === "Process")) || Boolean(s && s.composing)
+    );
+
     const queryInput = $("#microQuery", node);
     if (queryInput) {
+      const microQueryIme = _microImeCreate();
+      queryInput.addEventListener("compositionstart", () => _microImeStart(microQueryIme));
+      queryInput.addEventListener("compositionend", () => _microImeEnd(microQueryIme));
       queryInput.addEventListener("keydown", (event) => {
+        if (_microImeCheck(event, microQueryIme)) return;
         if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
           event.preventDefault();
           run();
@@ -6583,11 +6667,24 @@ defineView("microscope", {
       const filterInput = drillEl.querySelector(".micro-drill-filter");
       if (filterInput) {
         let timer = null;
-        filterInput.addEventListener("input", () => {
+        const drillIme = _microImeCreate();
+        const scheduleDrill = (delay) => {
           if (timer) clearTimeout(timer);
           timer = setTimeout(() => {
             loadDrillPage(drillEl, { offset: 0, append: false, q: filterInput.value });
-          }, 220);
+          }, delay);
+        };
+        filterInput.addEventListener("compositionstart", () => {
+          _microImeStart(drillIme);
+          if (timer) clearTimeout(timer);
+        });
+        filterInput.addEventListener("compositionend", () => {
+          _microImeEnd(drillIme);
+          scheduleDrill(0);
+        });
+        filterInput.addEventListener("input", (event) => {
+          if (_microImeCheck(event, drillIme)) return;
+          scheduleDrill(220);
         });
       }
     });
@@ -8146,8 +8243,17 @@ defineView("chatimport", {
   navLabel: "历史聊天",
   eyebrow: "Import · Chat",
   hint: "从当前 QQ 连接读取时段记录，或导入已有聊天文件，确认身份后再生成记忆",
-  async load(_opts, reqCtx) {
+  async load(options, reqCtx) {
     const apiGet = createScopedApiGet(reqCtx && reqCtx.signal);
+    const opts = options || {};
+    const pendingTarget = state.pendingViewFocus && state.pendingViewFocus.viewId === "chatimport"
+      ? compact(state.pendingViewFocus.target)
+      : "";
+    if (opts.submode === "file" || opts.tab === "file" || pendingTarget === "fileDrop") {
+      importState.tab = "file";
+    } else if (opts.submode === "qq" || opts.tab === "qq") {
+      importState.tab = "qq";
+    }
     if (importState.tab === "qq" && !importState.caps) {
       importState.caps = await apiTry(() => apiGet("/conversation-import/qq/capabilities"), null);
     }
@@ -8335,6 +8441,19 @@ defineView("chatimport", {
       });
     }
 
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "chatimport") {
+      const focusId = compact(state.pendingViewFocus.target);
+      state.pendingViewFocus = null;
+      const focusEl = focusId ? $("#" + focusId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null;
+      if (focusEl) {
+        requestAnimationFrame(() => {
+          if (!focusEl.isConnected) return;
+          try { focusEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (_) {}
+          focusEl.classList.add("is-search-hit");
+          window.setTimeout(() => focusEl.classList.remove("is-search-hit"), 2200);
+        });
+      }
+    }
     const recentRefresh = $("#recentRefreshBtn", node);
     if (recentRefresh) {
       recentRefresh.addEventListener("click", async () => {
@@ -10742,7 +10861,8 @@ defineView("config", {
 
     if (state.pendingViewFocus && state.pendingViewFocus.target === "brand-icon") {
       state.pendingViewFocus = null;
-      if (window.MemoryBrandIcon && typeof window.MemoryBrandIcon.openStudio === "function") {
+      const overlayOpen = Boolean(typeof document !== "undefined" && document.querySelector && document.querySelector("#mcBiOverlay:not([hidden])"));
+      if (!overlayOpen && window.MemoryBrandIcon && typeof window.MemoryBrandIcon.openStudio === "function") {
         window.MemoryBrandIcon.openStudio();
       }
     }
@@ -11316,6 +11436,7 @@ function bindSmoothDetails(rootNode) {
 const configSearchState = {
   open: false,
   query: "",
+  scope: "all", // "all" | "config" | "memory" | "person" | "atlas"
   selectedIndex: 0,
   loading: false,
   error: "",
@@ -11331,8 +11452,17 @@ const configSearchState = {
   hitTimer: 0,
   closeTimer: 0,
   debounceTimer: 0,
+  federatedTimer: 0,
+  federatedLoading: false,
+  federatedQuery: "",
+  federatedError: "",
+  federatedGuard: null,
+  federated: { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false },
+  serverCatalog: null,
+  serverCatalogPromise: null,
   renderPending: false,
   composing: false,
+  imeState: { composing: false, lastCompositionEndAt: 0 },
   lastPointerX: null,
   lastPointerY: null,
   lastKeyboardNavAt: 0,
@@ -11342,10 +11472,23 @@ const configSearchState = {
   initialized: false,
 };
 
+const CONFIG_SEARCH_SCOPES = [
+  { id: "all", label: "全部" },
+  { id: "config", label: "配置与设置" },
+  { id: "memory", label: "记忆内容" },
+  { id: "person", label: "人物" },
+  { id: "atlas", label: "星图节点" },
+];
+
 const CONFIG_SEARCH_QUICK_CHIPS = [
   "记忆星图",
   "性能调优",
   "一键瘦身",
+  "闲聊跳过",
+  "私聊画像敏感度",
+  "星图默认设置",
+  "深色模式",
+  "合并历史来源",
   "提示词模板管理",
   "批量操作",
   "外观工坊",
@@ -11358,6 +11501,41 @@ const CONFIG_SEARCH_QUICK_CHIPS = [
   "待复核",
   "旧版记忆迁移",
 ];
+
+const ATLAS_CONTEXT_QUICK_CHIPS = [
+  "星图默认设置",
+  "星图默认配色",
+  "星图默认维度",
+  "星云底雾",
+  "时光轴回放",
+  "记忆明信片",
+  "星图性能",
+  "深色模式",
+];
+
+function getConfigSearchFederatedGuard() {
+  if (configSearchState.federatedGuard) return configSearchState.federatedGuard;
+  if (typeof createLatestRequestGuard === "function") {
+    configSearchState.federatedGuard = createLatestRequestGuard();
+    return configSearchState.federatedGuard;
+  }
+  let seq = 0;
+  let ctrl = null;
+  configSearchState.federatedGuard = {
+    next() {
+      seq += 1;
+      if (ctrl) { try { ctrl.abort(); } catch (_) {} }
+      ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      return { seq, signal: ctrl ? ctrl.signal : undefined };
+    },
+    isCurrent(ticket) { return Boolean(ticket && ticket.seq === seq); },
+    abort() {
+      seq += 1;
+      if (ctrl) { try { ctrl.abort(); } catch (_) {} ctrl = null; }
+    },
+  };
+  return configSearchState.federatedGuard;
+}
 
 // 与 search-engine.js 共用单一性能调优参数别名表
 const PERFORMANCE_TUNING_PARAM_ALIASES =
@@ -11420,146 +11598,14 @@ function collectLiveNavViewSignature() {
   return navPart + "##" + viewPart;
 }
 
-const ATLAS_SEARCH_ENTRIES = [
-  {
-    key: "atlas.overview",
-    view: "atlas",
-    viewId: "atlas",
-    focusTarget: "",
-    href: "./legacy.html#atlas",
-    title: "记忆星图",
-    group: "快捷入口 · 洞察",
-    desc: "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片。",
-    aliases: [
-      "记忆星图",
-      "星图",
-      "知识图谱",
-      "向量空间",
-      "atlas",
-      "memory atlas",
-      "jyxt",
-      "xt",
-      "zstp",
-      "xlkj",
-    ],
-    priority: 110,
-  },
-  {
-    key: "atlas.vector_space",
-    view: "atlas",
-    viewId: "atlas",
-    focusTarget: "dim:3d",
-    href: "./legacy.html?view=atlas&tab=vector&dim=3d#atlas",
-    title: "记忆星图 · 语义星海与立体 3D",
-    group: "记忆星图 · 洞察",
-    desc: "在真实嵌入向量空间中探索记忆星团与聚类轮廓，支持 2D 与 WebGL2 立体 3D 无缝切换。",
-    aliases: [
-      "语义星海",
-      "立体 3D",
-      "立体3D",
-      "3D 星图",
-      "3D",
-      "向量空间",
-      "星海",
-      "星团",
-      "WebGL2",
-      "yyxh",
-      "lt3d",
-      "vector",
-      "3d",
-      "atlas",
-    ],
-    priority: 18,
-  },
-  {
-    key: "atlas.graph",
-    view: "atlas",
-    viewId: "atlas",
-    focusTarget: "tab:graph",
-    href: "./legacy.html?view=atlas&tab=graph#atlas",
-    title: "记忆星图 · 脉络图谱",
-    group: "记忆星图 · 洞察",
-    desc: "按人物、话题、群聊与 Bot 展开三层渐进式知识关系图谱与 1–2 跳星轨子图。",
-    aliases: [
-      "脉络图谱",
-      "知识图谱",
-      "关系图谱",
-      "人物脉络",
-      "星轨",
-      "mltp",
-      "zstp",
-      "graph",
-      "ego",
-      "atlas",
-    ],
-    priority: 18,
-  },
-  {
-    key: "atlas.probe",
-    view: "atlas",
-    viewId: "atlas",
-    focusTarget: "focus:probe",
-    href: "./legacy.html?view=atlas&focus=probe#atlas",
-    title: "记忆星图 · 语义探针",
-    group: "记忆星图 · 洞察",
-    desc: "输入自然语言实时发射语义射线，在向量星海中点亮最相近的 Top-K 记忆并查看相似度。",
-    aliases: [
-      "语义探针",
-      "探针",
-      "语义射线",
-      "向量探针",
-      "相似检索",
-      "yytz",
-      "probe",
-      "atlas",
-    ],
-    priority: 18,
-  },
-  {
-    key: "atlas.timeline",
-    view: "atlas",
-    viewId: "atlas",
-    focusTarget: "focus:timeline",
-    href: "./legacy.html?view=atlas&focus=timeline#atlas",
-    title: "记忆星图 · 时光轴回放",
-    group: "记忆星图 · 洞察",
-    desc: "沿月份直方图拖动或播放记忆成长轨迹，回看记忆星空逐渐点亮的过程。",
-    aliases: [
-      "时光轴",
-      "时光胶片",
-      "时间轴",
-      "时光回放",
-      "记忆轨迹",
-      "sgz",
-      "timeline",
-      "atlas",
-    ],
-    priority: 18,
-  },
-  {
-    key: "atlas.postcard",
-    view: "atlas",
-    viewId: "atlas",
-    focusTarget: "focus:postcard",
-    href: "./legacy.html?view=atlas&focus=postcard#atlas",
-    title: "记忆星图 · 记忆明信片与导出",
-    group: "记忆星图 · 洞察",
-    desc: "将当前星图视角定制为 2× 高清记忆明信片 PNG，或导出子图 JSON。",
-    aliases: [
-      "记忆明信片",
-      "明信片",
-      "星图快照",
-      "导出星图",
-      "导出明信片",
-      "jymxp",
-      "mxp",
-      "postcard",
-      "snapshot",
-      "atlas",
-    ],
-    priority: 18,
-  },
-];
+// 单一真相源：从 search-engine.js 读取核心星图条目，零重复硬编码
+const ATLAS_SEARCH_ENTRIES =
+  typeof window !== "undefined" &&
+  window &&
+  window.MemorySearchEngine &&
+  typeof window.MemorySearchEngine.getAtlasSearchEntries === "function"
+    ? window.MemorySearchEngine.getAtlasSearchEntries({ includePerf: false })
+    : [];
 
 function registerAtlasPanelSearchEntries(entries) {
   if (typeof window === "undefined" || !Array.isArray(entries) || !entries.length) return;
@@ -11609,8 +11655,54 @@ function isEditableElement(target) {
   return false;
 }
 
-function isImeComposing(event, composingFlag) {
-  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+function appImeNowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function createAppImeState() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.createImeState === "function") return engine.createImeState();
+  return { composing: false, lastCompositionEndAt: 0 };
+}
+
+function markAppImeStart(imeState) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.markImeCompositionStart === "function") return engine.markImeCompositionStart(imeState);
+  if (imeState && typeof imeState === "object") imeState.composing = true;
+}
+
+function markAppImeEnd(imeState) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.markImeCompositionEnd === "function") return engine.markImeCompositionEnd(imeState);
+  if (imeState && typeof imeState === "object") {
+    imeState.composing = false;
+    imeState.lastCompositionEndAt = appImeNowMs();
+  }
+}
+
+function isImeComposing(event, stateOrFlag) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.isImeComposing === "function") {
+    return engine.isImeComposing(event, stateOrFlag);
+  }
+  if (event && (event.isComposing || event.keyCode === 229 || event.key === "Process")) return true;
+  if (!stateOrFlag) return false;
+  if (typeof stateOrFlag === "boolean") return stateOrFlag;
+  if (stateOrFlag.composing) return true;
+  if (stateOrFlag.lastCompositionEndAt > 0) {
+    const key = String((event && event.key) || "");
+    if (key === "Enter" || key === "Escape") {
+      if (appImeNowMs() - stateOrFlag.lastCompositionEndAt <= 80) {
+        return true;
+      }
+      stateOrFlag.lastCompositionEndAt = 0;
+    } else if (key) {
+      stateOrFlag.lastCompositionEndAt = 0;
+    }
+  }
+  return false;
 }
 
 function stopEventPropagation(event, immediate) {
@@ -11877,22 +11969,211 @@ function ensureConfigSearchIndex() {
   return configSearchState.index;
 }
 
-function runConfigSearchQuery(rawQuery) {
-  const query = compact(rawQuery);
+function runConfigSearchQuery(rawQuery, options) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const parsed =
+    engine && typeof engine.parseQueryPrefix === "function"
+      ? engine.parseQueryPrefix(rawQuery)
+      : { scope: "all", prefix: "", term: compact(rawQuery), raw: compact(rawQuery) };
+  const query = compact(parsed.term);
   const index = ensureConfigSearchIndex();
   if (!query || !index) return [];
-  const engine = window.MemorySearchEngine;
+  let rawHits = [];
   if (engine && typeof engine.search === "function" && !index.fallback) {
-    return engine.search(index, query, { limit: 36 });
+    rawHits = engine.search(index, query, { limit: 36 });
+  } else {
+    const lower = query.toLowerCase();
+    rawHits = (index.items || [])
+      .filter((it) => {
+        const hay = [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase();
+        return hay.includes(lower);
+      })
+      .slice(0, 36)
+      .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
   }
-  const lower = query.toLowerCase();
-  return (index.items || [])
-    .filter((it) => {
-      const hay = [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase();
-      return hay.includes(lower);
-    })
-    .slice(0, 36)
-    .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
+  if (engine && typeof engine.deduplicateSearchHits === "function") {
+    rawHits = engine.deduplicateSearchHits(rawHits, query);
+  }
+  const activeScope = (options && options.scope) || parsed.scope || "all";
+  if (parsed.prefix === ">") {
+    return rawHits.filter((h) => h.item && (h.item.kind === "action" || h.item.kind === "view" || h.item.kind === "page"));
+  }
+  if (parsed.prefix === "?" || activeScope === "config") {
+    return rawHits.filter((h) => h.item && (h.item.kind === "field" || h.item.kind === "module" || h.item.atlasDefaultKey || h.item.perfParamKey || h.item.inlineControl));
+  }
+  if (activeScope === "atlas") {
+    return rawHits.filter((h) => h.item && (h.item.viewId === "atlas" || h.item.moduleId === "atlas" || String(h.item.key || "").startsWith("atlas")));
+  }
+  return rawHits;
+}
+
+function resolveEffectiveSearchContext(rawQuery) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const parsed =
+    engine && typeof engine.parseQueryPrefix === "function"
+      ? engine.parseQueryPrefix(rawQuery)
+      : { scope: "all", prefix: "", term: compact(rawQuery), raw: compact(rawQuery) };
+  let effectiveScope = configSearchState.scope || "all";
+  if (parsed.prefix === "#") effectiveScope = "memory";
+  else if (parsed.prefix === "@") effectiveScope = "person";
+  else if (parsed.prefix === ">" || parsed.prefix === "?") effectiveScope = "config";
+  return {
+    prefix: parsed.prefix,
+    term: compact(parsed.term),
+    raw: compact(rawQuery),
+    scope: effectiveScope,
+  };
+}
+
+function resetFederatedSearchState() {
+  window.clearTimeout(configSearchState.federatedTimer);
+  configSearchState.federatedTimer = 0;
+  getConfigSearchFederatedGuard().abort();
+  configSearchState.federatedLoading = false;
+  configSearchState.federatedQuery = "";
+  configSearchState.federatedError = "";
+  configSearchState.federated = { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false };
+}
+
+function scheduleFederatedSearch(rawQuery) {
+  const ctx = resolveEffectiveSearchContext(rawQuery);
+  window.clearTimeout(configSearchState.federatedTimer);
+  configSearchState.federatedTimer = 0;
+  if (!ctx.term || ctx.scope === "config" || ctx.prefix === ">" || ctx.prefix === "?") {
+    resetFederatedSearchState();
+    return;
+  }
+  const typesList =
+    ctx.scope === "memory"
+      ? "memory"
+      : ctx.scope === "person"
+      ? "person"
+      : ctx.scope === "atlas"
+      ? "node,memory"
+      : "memory,person,node";
+  const reqSig = typesList + "::" + ctx.raw;
+  if (configSearchState.federatedQuery === reqSig && !configSearchState.federatedLoading) return;
+
+  configSearchState.federatedLoading = true;
+  configSearchState.federatedTimer = window.setTimeout(async () => {
+    configSearchState.federatedTimer = 0;
+    if (!configSearchState.open) return;
+    const guard = getConfigSearchFederatedGuard();
+    const ticket = guard.next();
+    try {
+      const qParam = ctx.prefix === "#" ? "#" + ctx.term : ctx.term;
+      const res = await apiGet(
+        "/search/unified?q=" + encodeURIComponent(qParam) + "&types=" + encodeURIComponent(typesList) + "&limit=6",
+        { signal: ticket.signal }
+      );
+      if (!guard.isCurrent(ticket) || !configSearchState.open) return;
+      let people = Array.isArray(res && res.people) ? res.people.slice() : [];
+      const pinyinPool = Array.isArray(res && res.people_pinyin_candidates) ? res.people_pinyin_candidates : [];
+      const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+      if (people.length < 6 && pinyinPool.length && engine && typeof engine.prepare === "function" && typeof engine.search === "function") {
+        try {
+          const pIdx = engine.prepare(pinyinPool, {
+            getTitle: (p) => p.display_name || p.user_id || "",
+            getDesc: (p) => [p.address, p.relation_label, p.relation_note].filter(Boolean).join(" "),
+            getKey: (p) => p.user_id || "",
+            getAliases: (p) => [p.address, p.relation_label].concat(Array.isArray(p.aliases) ? p.aliases : []).filter(Boolean),
+          });
+          const pHits = engine.search(pIdx, ctx.term, { limit: 6 - people.length });
+          const seenUids = new Set(people.map((p) => p.user_id));
+          for (let i = 0; i < pHits.length; i += 1) {
+            const p = pHits[i].item;
+            if (p && !seenUids.has(p.user_id)) {
+              seenUids.add(p.user_id);
+              people.push(p);
+            }
+          }
+        } catch (_) { /* ignore pinyin fallback errors */ }
+      }
+      configSearchState.federated = {
+        memories: Array.isArray(res && res.memories) ? res.memories : [],
+        people,
+        nodes: Array.isArray(res && res.nodes) ? res.nodes : [],
+        mode: compact(res && res.mode),
+        exact_id_hit: Boolean(res && res.exact_id_hit),
+      };
+      configSearchState.federatedQuery = reqSig;
+      configSearchState.federatedError = "";
+      configSearchState.federatedLoading = false;
+      renderConfigSearchResults();
+    } catch (error) {
+      if (isAbortError(error) || !guard.isCurrent(ticket)) return;
+      configSearchState.federated = { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false };
+      configSearchState.federatedQuery = "";
+      configSearchState.federatedError = compact(error && error.message) || "联邦搜索暂不可用";
+      configSearchState.federatedLoading = false;
+      if (configSearchState.open) renderConfigSearchResults();
+    }
+  }, 180);
+}
+
+function getInlineControlLabel(controlId) {
+  if (controlId === "dark_mode") {
+    return state.theme === "dark" ? "切至浅色" : "切至深色";
+  }
+  if (controlId === "density") {
+    return state.density === "compact" ? "切至舒展" : "切至紧凑";
+  }
+  if (controlId === "readiness_bar") {
+    return state.readinessBarDismissed ? "恢复显示" : "已显示";
+  }
+  if (controlId === "atlas_dim_mode") {
+    const curDim =
+      (state.uiPreferences && state.uiPreferences.atlas_defaults && state.uiPreferences.atlas_defaults.dim_mode) || "2d";
+    return curDim === "3d" ? "默认改 2D" : "默认改 3D";
+  }
+  return "";
+}
+
+async function runInlineQuickControl(controlId) {
+  if (controlId === "dark_mode") {
+    const nextTheme = state.theme === "dark" ? "light" : "dark";
+    if (typeof applyTheme === "function") applyTheme(nextTheme, { persist: true });
+    else state.theme = nextTheme;
+    toast("已切换为" + (nextTheme === "dark" ? "深色模式" : "护眼浅色模式"), "ok");
+    renderConfigSearchResults();
+    return;
+  }
+  if (controlId === "density") {
+    const nextDensity = state.density === "compact" ? "comfortable" : "compact";
+    if (typeof applyDensity === "function") applyDensity(nextDensity, { persist: true });
+    else state.density = nextDensity;
+    toast("已切换为" + (nextDensity === "compact" ? "紧凑密度" : "舒展密度"), "ok");
+    renderConfigSearchResults();
+    return;
+  }
+  if (controlId === "readiness_bar") {
+    if (typeof applyReadinessBarDismissed === "function") {
+      await Promise.resolve(applyReadinessBarDismissed(false, { persist: true })).catch(() => {});
+    } else {
+      state.readinessBarDismissed = false;
+    }
+    toast("总览就绪状态条已恢复显示", "ok");
+    renderConfigSearchResults();
+    return;
+  }
+  if (controlId === "atlas_dim_mode") {
+    const curDim =
+      (state.uiPreferences && state.uiPreferences.atlas_defaults && state.uiPreferences.atlas_defaults.dim_mode) || "2d";
+    const nextDim = curDim === "3d" ? "2d" : "3d";
+    try {
+      const res = await apiPost("/ui-preferences/save", { atlas_defaults: { dim_mode: nextDim } });
+      if (state.uiPreferences && typeof state.uiPreferences === "object") {
+        state.uiPreferences.atlas_defaults = (res && res.atlas_defaults) || Object.assign({}, state.uiPreferences.atlas_defaults, { dim_mode: nextDim });
+      }
+      if (state.view === "atlas" && typeof activeAtlasController !== "undefined" && activeAtlasController && typeof activeAtlasController.applyIntent === "function") {
+        activeAtlasController.applyIntent({ view: "atlas", dim: nextDim });
+      }
+      toast("已将星图启动默认维度设为 " + nextDim.toUpperCase(), "ok");
+    } catch (error) {
+      toast("保存星图默认维度失败：" + ((error && error.message) || error), "error");
+    }
+    renderConfigSearchResults();
+  }
 }
 
 function highlightConfigText(text, matchedTerms) {
@@ -11904,6 +12185,17 @@ function highlightConfigText(text, matchedTerms) {
 }
 
 async function ensureConfigSchemaLoaded() {
+  if (!configSearchState.serverCatalog && !configSearchState.serverCatalogPromise) {
+    configSearchState.serverCatalogPromise = apiGet("/ui-search-catalog")
+      .then((cat) => {
+        if (cat && typeof cat === "object") configSearchState.serverCatalog = cat;
+        return cat;
+      })
+      .catch(() => null)
+      .finally(() => {
+        configSearchState.serverCatalogPromise = null;
+      });
+  }
   if (state.configSchema && state.configSchema.schema) return state.configSchema;
   if (!configSearchState.fetchPromise) {
     configSearchState.loading = true;
@@ -11960,6 +12252,10 @@ function ensureConfigSearchModal() {
   modal.id = "configSearchModal";
   modal.className = "cfg-search-overlay";
   modal.hidden = true;
+  const scopePillsHtml = CONFIG_SEARCH_SCOPES.map(
+    (sc) =>
+      '<button type="button" class="cfg-search-scope-pill' + (sc.id === "all" ? " is-active" : "") + '" data-search-scope="' + esc(sc.id) + '" role="tab" aria-selected="' + (sc.id === "all" ? "true" : "false") + '">' + esc(sc.label) + "</button>"
+  ).join("");
   modal.innerHTML =
     '<div class="cfg-search-dialog" role="dialog" aria-modal="true" aria-labelledby="cfgSearchTitle">' +
       '<div class="cfg-search-head">' +
@@ -11968,24 +12264,58 @@ function ensureConfigSearchModal() {
             '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
           "</svg>" +
         "</span>" +
-        '<input id="configSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="configSearchBody" placeholder="搜索全部配置项：中文、简称、拼音、英文键或别名（如 向量精度 / xljd / float16 / 跨群）" autocomplete="off" spellcheck="false" aria-label="全局配置搜索" />' +
+        '<input id="configSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="configSearchBody" placeholder="搜配置、星图设置、页面，或直接搜记忆 / #ID / @人名（支持拼音与同义词）" autocomplete="off" spellcheck="false" aria-label="全站统一双模态搜索" />' +
         '<button type="button" class="cfg-search-clear" id="configSearchClear" aria-label="清空搜索" hidden>×</button>' +
         '<span class="cfg-search-count" id="configSearchCount"></span>' +
-        '<button type="button" class="cfg-search-esc" id="configSearchClose" aria-label="关闭配置搜索">Esc</button>' +
+        '<button type="button" class="cfg-search-esc" id="configSearchClose" aria-label="关闭搜索">Esc</button>' +
       "</div>" +
-      '<span id="cfgSearchTitle" class="sr-only">全局配置搜索</span>' +
-      '<div class="cfg-search-body" id="configSearchBody" role="listbox" aria-label="配置搜索结果"></div>' +
+      '<div class="cfg-search-scopes" id="configSearchScopes" role="tablist" aria-label="搜索范围">' +
+        scopePillsHtml +
+        '<span class="cfg-search-prefix-hint">#ID · @人名 · &gt;动作 · ?配置</span>' +
+      "</div>" +
+      '<span id="cfgSearchTitle" class="sr-only">全站统一双模态搜索</span>' +
+      '<div class="cfg-search-body" id="configSearchBody" role="listbox" aria-label="搜索结果"></div>' +
       '<div class="cfg-search-foot">' +
         '<span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>' +
-        '<span><kbd>Enter</kbd> 直达并定位</span>' +
-        '<span><kbd>Esc</kbd> 关闭</span>' +
-        '<span class="cfg-search-foot-right">支持同义词 · 拼音首字母 · 错字容错</span>' +
+        '<span><kbd>Tab</kbd> 切范围</span>' +
+        '<span><kbd>Enter</kbd> 执行/详情</span>' +
+        '<span><kbd>Alt+Enter</kbd> 星图飞镜</span>' +
+        '<span class="cfg-search-foot-right">双模态：0ms 配置 + 实时记忆/人物/星图</span>' +
       "</div>" +
     "</div>";
 
   modal.addEventListener("click", (event) => {
     if (event.target === modal) {
       closeConfigSearch();
+      return;
+    }
+    const inlineBtn = event.target.closest("[data-inline-control]");
+    if (inlineBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      runInlineQuickControl(inlineBtn.dataset.inlineControl);
+      return;
+    }
+    const flyBtn = event.target.closest("[data-search-atlas-fly]");
+    if (flyBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      const idx = Number(flyBtn.dataset.searchAtlasFly);
+      if (Number.isFinite(idx) && configSearchState.hits[idx]) {
+        activateConfigSearchHit(configSearchState.hits[idx], { atlasFly: true });
+      }
+      return;
+    }
+    const scopeBtn = event.target.closest("[data-search-scope]");
+    if (scopeBtn) {
+      const nextScope = scopeBtn.dataset.searchScope || "all";
+      configSearchState.scope = nextScope;
+      configSearchState.selectedIndex = 0;
+      syncConfigSearchScopeTabs(modal);
+      scheduleConfigSearchRender(0);
+      scheduleFederatedSearch(configSearchState.query);
+      const inputEl = $("#configSearchInput", modal);
+      if (inputEl) inputEl.focus();
       return;
     }
     const chip = event.target.closest("[data-search-chip]");
@@ -11996,6 +12326,7 @@ function ensureConfigSearchModal() {
         configSearchState.query = input.value;
         configSearchState.selectedIndex = 0;
         scheduleConfigSearchRender(0);
+        scheduleFederatedSearch(configSearchState.query);
         input.focus();
       }
       return;
@@ -12009,7 +12340,7 @@ function ensureConfigSearchModal() {
     if (row) {
       const idx = Number(row.dataset.searchHit);
       if (Number.isFinite(idx) && configSearchState.hits[idx]) {
-        activateConfigSearchHit(configSearchState.hits[idx]);
+        activateConfigSearchHit(configSearchState.hits[idx], { atlasFly: Boolean(event.altKey) });
       }
       return;
     }
@@ -12051,28 +12382,45 @@ function ensureConfigSearchModal() {
   if (input) {
     input.addEventListener("compositionstart", () => {
       configSearchState.composing = true;
+      markAppImeStart(configSearchState.imeState);
       window.clearTimeout(configSearchState.debounceTimer);
       configSearchState.debounceTimer = 0;
     });
 
     input.addEventListener("compositionend", () => {
       configSearchState.composing = false;
+      markAppImeEnd(configSearchState.imeState);
       configSearchState.query = input.value;
       configSearchState.selectedIndex = 0;
       scheduleConfigSearchRender(0);
+      scheduleFederatedSearch(configSearchState.query);
     });
 
     input.addEventListener("input", (event) => {
       configSearchState.query = input.value;
       configSearchState.selectedIndex = 0;
       if (clearBtn) clearBtn.hidden = !input.value;
-      if (isImeComposing(event, configSearchState.composing)) return;
+      if (isImeComposing(event, configSearchState.imeState)) return;
       scheduleConfigSearchRender(90);
+      scheduleFederatedSearch(configSearchState.query);
     });
 
     input.addEventListener("keydown", (event) => {
-      if (isImeComposing(event, configSearchState.composing)) return;
+      if (isImeComposing(event, configSearchState.imeState)) return;
       const key = String(event.key || "");
+      if (key === "Tab") {
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        const curIdx = CONFIG_SEARCH_SCOPES.findIndex((s) => s.id === configSearchState.scope);
+        const delta = event.shiftKey ? -1 : 1;
+        const nextIdx = (Math.max(0, curIdx) + delta + CONFIG_SEARCH_SCOPES.length) % CONFIG_SEARCH_SCOPES.length;
+        configSearchState.scope = CONFIG_SEARCH_SCOPES[nextIdx].id;
+        configSearchState.selectedIndex = 0;
+        syncConfigSearchScopeTabs(modal);
+        scheduleConfigSearchRender(0);
+        scheduleFederatedSearch(configSearchState.query);
+        return;
+      }
       if (key === "ArrowDown") {
         flushConfigSearchRender();
         if (!configSearchState.hits.length) return;
@@ -12128,7 +12476,7 @@ function ensureConfigSearchModal() {
         if (hit) {
           event.preventDefault();
           stopEventPropagation(event, false);
-          activateConfigSearchHit(hit);
+          activateConfigSearchHit(hit, { atlasFly: Boolean(event.altKey) });
         }
       } else if (key === "Escape") {
         event.preventDefault();
@@ -12145,6 +12493,7 @@ function ensureConfigSearchModal() {
       if (input) input.value = "";
       configSearchState.query = "";
       configSearchState.selectedIndex = 0;
+      resetFederatedSearchState();
       scheduleConfigSearchRender(0);
       if (input) input.focus();
     });
@@ -12156,6 +12505,16 @@ function ensureConfigSearchModal() {
 
   document.body.appendChild(modal);
   return modal;
+}
+
+function syncConfigSearchScopeTabs(modal) {
+  if (!modal) return;
+  const ctx = resolveEffectiveSearchContext(configSearchState.query);
+  $$("[data-search-scope]", modal).forEach((btn) => {
+    const active = btn.dataset.searchScope === ctx.scope;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
 }
 
 function syncConfigSearchSelection(modal, shouldScroll) {
@@ -12188,14 +12547,15 @@ function renderConfigSearchResults() {
   const input = $("#configSearchInput", modal);
   const query = compact(configSearchState.query);
   if (clearBtn) clearBtn.hidden = !configSearchState.query;
+  syncConfigSearchScopeTabs(modal);
 
   ensureConfigSearchIndex();
   const hasSchema = Boolean(state.configSchema && state.configSchema.schema);
   const statusBanner =
     !hasSchema && configSearchState.loading
-      ? '<div class="cfg-search-status-banner" role="status"><span>正在后台载入模块配置项… 快捷入口与面板视图已可直接搜索</span></div>'
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在后台载入模块配置项… 快捷入口与面板视图已可直接搜索，并支持实时记忆联邦检索</span></div>'
       : !hasSchema && configSearchState.error
-      ? '<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（' + esc(configSearchState.error) + '），仍可搜索快捷入口与面板视图</span><button type="button" class="btn is-sm" data-search-retry>重试加载</button></div>'
+      ? '<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（' + esc(configSearchState.error) + '），仍可搜索快捷入口与记忆</span><button type="button" class="btn is-sm" data-search-retry>重试加载</button></div>'
       : "";
 
   if (!query) {
@@ -12212,18 +12572,30 @@ function renderConfigSearchResults() {
         countEl.textContent = "快捷入口 · " + configSearchState.catalog.length + " 项";
       }
     }
-    const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS
+    const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+    const recentItems =
+      engine && typeof engine.getRecentSearches === "function" ? engine.getRecentSearches() : [];
+    const recentHtml = recentItems.length
+      ? '<div class="cfg-search-sec-label">最近访问</div><div class="cfg-search-chips">' +
+        recentItems
+          .map((r) => '<button type="button" class="cfg-search-chip is-recent" data-search-chip="' + esc(r.query || r.title) + '">' + esc(r.title) + "</button>")
+          .join("") +
+        "</div>"
+      : "";
+    const contextChips = state.view === "atlas" ? ATLAS_CONTEXT_QUICK_CHIPS : CONFIG_SEARCH_QUICK_CHIPS;
+    const contextTitle = state.view === "atlas" ? "当前在记忆星图 · 推荐直达" : "快捷直达";
+    const chipsHtml = contextChips
       .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
       .join("");
     const schema = (state.configSchema && state.configSchema.schema) || {};
     const featuredIds = [
       "retrieval_advanced",
+      "recall_gate",
       "conversation_memory_advanced",
       "memory_humanization",
       "persona_memory",
       "appearance",
-      "memory_summary",
-      "identity",
+      "portrait",
       "livingmemory_migration",
     ].filter((id) => Object.prototype.hasOwnProperty.call(schema, id));
     const modGrid = featuredIds
@@ -12242,19 +12614,101 @@ function renderConfigSearchResults() {
     body.innerHTML =
       statusBanner +
       '<div class="cfg-search-welcome">' +
-        '<div class="cfg-search-sec-label">快捷直达</div>' +
+        recentHtml +
+        '<div class="cfg-search-sec-label"' + (recentHtml ? ' style="margin-top:12px"' : "") + ">" + esc(contextTitle) + "</div>" +
         '<div class="cfg-search-chips">' + chipsHtml + "</div>" +
         (modGrid ? '<div class="cfg-search-sec-label" style="margin-top:14px">常用配置模块</div><div class="cfg-search-modgrid">' + modGrid + "</div>" : "") +
       "</div>";
     return;
   }
 
-  const hits = runConfigSearchQuery(query);
-  configSearchState.hits = hits;
-  if (configSearchState.selectedIndex >= hits.length) configSearchState.selectedIndex = 0;
-  if (countEl) countEl.textContent = "命中 " + hits.length + " 项";
+  const ctx = resolveEffectiveSearchContext(query);
+  const showLocalZone = ctx.scope !== "memory" && ctx.scope !== "person";
+  const localHits = showLocalZone && ctx.term ? runConfigSearchQuery(query, { scope: ctx.scope }) : [];
+  const showFedZone = ctx.scope !== "config" && ctx.prefix !== ">" && ctx.prefix !== "?" && Boolean(ctx.term);
+  const fed = showFedZone ? configSearchState.federated : { memories: [], people: [], nodes: [] };
+  const fedPeople = ctx.scope === "all" || ctx.scope === "person" ? (fed.people || []) : [];
+  const fedMemories = ctx.scope === "all" || ctx.scope === "memory" || ctx.scope === "atlas" ? (fed.memories || []) : [];
+  const fedNodes = ctx.scope === "all" || ctx.scope === "atlas" ? (fed.nodes || []) : [];
 
-  if (!hits.length) {
+  const combinedHits = [];
+  const localCap = showFedZone && (fedPeople.length || fedMemories.length || fedNodes.length) ? 14 : 36;
+  const shownLocal = localHits.slice(0, localCap);
+  for (let i = 0; i < shownLocal.length; i += 1) combinedHits.push(shownLocal[i]);
+
+  for (let i = 0; i < fedPeople.length; i += 1) {
+    const p = fedPeople[i];
+    combinedHits.push({
+      item: {
+        kind: "person_hit",
+        userId: p.user_id,
+        platform: p.platform || "",
+        botId: p.bot_id || "",
+        title: p.display_name || p.user_id,
+        group: "实时联邦 · 人物",
+        desc: [p.band_label ? "分量 " + (p.weight || 0) + "（" + p.band_label + "）" : "", p.memory_count ? p.memory_count + " 条记忆" : "", p.relation_label || "", p.address ? "称呼「" + p.address + "」" : ""].filter(Boolean).join(" · "),
+        key: ["person", p.user_id].join("."),
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "federated",
+    });
+  }
+  for (let i = 0; i < fedMemories.length; i += 1) {
+    const m = fedMemories[i];
+    combinedHits.push({
+      item: {
+        kind: "memory_hit",
+        memoryId: m.id,
+        inAtlasVector: Boolean(m.in_atlas_vector),
+        title: m.snippet || m.id,
+        group: "实时联邦 · 记忆",
+        desc: [m.scope === "private" ? "私聊" : m.scope === "group" ? "群聊" : m.scope || "", m.durability === "pinned" ? "刻骨" : "", m.subject_name || "", m.occurred_at ? String(m.occurred_at).slice(0, 10) : ""].filter(Boolean).join(" · "),
+        key: m.id,
+        matchSource: m.match_source || "",
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "federated",
+    });
+  }
+  for (let i = 0; i < fedNodes.length; i += 1) {
+    const nd = fedNodes[i];
+    combinedHits.push({
+      item: {
+        kind: "node_hit",
+        nodeId: nd.node_id,
+        nodeType: nd.node_type || "topic",
+        title: nd.label || nd.node_id,
+        group: "实时联邦 · 星图节点",
+        desc: [nd.node_type || "", nd.degree ? "关联度 " + nd.degree : ""].filter(Boolean).join(" · "),
+        key: ["node", nd.node_id].join("."),
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "federated",
+    });
+  }
+  if (showFedZone && ctx.term && (ctx.scope === "all" || ctx.scope === "memory")) {
+    combinedHits.push({
+      item: {
+        kind: "inspect_all",
+        query: ctx.prefix === "#" ? "#" + ctx.term : ctx.term,
+        title: "在记忆检视页查看「" + ctx.term + "」的全部匹配",
+        group: "记忆库 · 全量检索",
+        desc: "前往记忆检视页按多词分词与标签筛选完整记忆列表",
+        key: "inspect.q=" + ctx.term,
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "action",
+    });
+  }
+
+  configSearchState.hits = combinedHits;
+  if (configSearchState.selectedIndex >= combinedHits.length) configSearchState.selectedIndex = 0;
+  if (countEl) {
+    const totalShown = combinedHits.length - (combinedHits.some((h) => h.item.kind === "inspect_all") ? 1 : 0);
+    countEl.textContent = configSearchState.federatedLoading ? "命中 " + totalShown + " 项 · 检索记忆中…" : "命中 " + totalShown + " 项";
+  }
+
+  if (!combinedHits.length) {
     if (input && typeof input.removeAttribute === "function") {
       input.removeAttribute("aria-activedescendant");
     }
@@ -12264,64 +12718,107 @@ function renderConfigSearchResults() {
     body.innerHTML =
       statusBanner +
       '<div class="cfg-search-empty">' +
-        '<b>未找到与「' + esc(query) + '」匹配的配置</b>' +
-        "<span>可以尝试简称、同义词（如 省内存 / 小黑屋 / 跨群）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
+        '<b>未找到与「' + esc(query) + '」匹配的配置或记忆</b>' +
+        "<span>可以尝试简称、同义词（如 闲聊跳过 / 省内存 / 星图默认配色）、拼音首字母（如 xljd / nrh）或 #记忆ID / @人名</span>" +
         '<div class="cfg-search-chips" style="justify-content:center;margin-top:12px">' + chipsHtml + "</div>" +
       "</div>";
     return;
   }
 
-  body.innerHTML =
-    statusBanner +
-    hits
-      .map((hit, idx) => {
-        const it = hit.item;
-        const selected = idx === configSearchState.selectedIndex;
-        const tags = [];
-        if (hit.matchKind === "alias" && hit.reason) {
-          tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
-        } else if (hit.matchKind === "pinyin") {
-          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
-        } else if (hit.matchKind === "fuzzy") {
-          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
-        }
-        if (it.kind === "module") {
-          tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
-        } else if (it.kind === "page") {
-          tags.push('<span class="cfg-search-tag is-mod">页面</span>');
-        } else if (it.kind === "action") {
-          tags.push('<span class="cfg-search-tag is-mod">直达</span>');
-        } else if (it.kind === "view") {
-          tags.push('<span class="cfg-search-tag is-mod">视图</span>');
-        } else {
-          if (it.perfParamKey) tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
-          else if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
-          if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
-        }
+  let htmlParts = [statusBanner];
+  let renderedFedHeader = false;
+  for (let idx = 0; idx < combinedHits.length; idx += 1) {
+    const hit = combinedHits[idx];
+    const it = hit.item;
+    const isFed = it.kind === "person_hit" || it.kind === "memory_hit" || it.kind === "node_hit" || it.kind === "inspect_all";
+    if (idx === 0 && !isFed && showFedZone) {
+      htmlParts.push('<div class="cfg-search-zone-label">瞬时直达 · 配置 / 星图默认 / 页面</div>');
+    }
+    if (isFed && !renderedFedHeader) {
+      renderedFedHeader = true;
+      htmlParts.push(
+        '<div class="cfg-search-zone-label">实时记忆联邦检索' +
+        (configSearchState.federatedLoading ? ' <span class="cfg-search-zone-spin">同步中…</span>' : "") +
+        "</div>"
+      );
+    }
+    const selected = idx === configSearchState.selectedIndex;
+    const tags = [];
+    if (hit.matchKind === "alias" && hit.reason) {
+      tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
+    } else if (hit.matchKind === "pinyin") {
+      tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+    } else if (hit.matchKind === "fuzzy") {
+      tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+    }
+    if (it.kind === "person_hit") {
+      tags.push('<span class="cfg-search-tag is-mod">人物</span>');
+    } else if (it.kind === "memory_hit") {
+      if (it.matchSource === "exact_id") tags.push('<span class="cfg-search-tag is-alias">精确 ID</span>');
+      tags.push('<span class="cfg-search-tag is-mod">记忆</span>');
+    } else if (it.kind === "node_hit") {
+      tags.push('<span class="cfg-search-tag is-perf">星图节点</span>');
+    } else if (it.kind === "inspect_all") {
+      tags.push('<span class="cfg-search-tag is-mod">全量列表</span>');
+    } else if (it.kind === "module") {
+      tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
+    } else if (it.kind === "page") {
+      tags.push('<span class="cfg-search-tag is-mod">页面</span>');
+    } else if (it.kind === "action") {
+      tags.push('<span class="cfg-search-tag is-mod">' + (it.atlasDefaultKey ? "星图默认" : "直达") + "</span>");
+    } else if (it.kind === "view") {
+      tags.push('<span class="cfg-search-tag is-mod">视图</span>');
+    } else {
+      if (it.perfParamKey || it.redirectView === "performance") tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+      else if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
+      if (it.locked) {
+        tags.push('<span class="cfg-search-tag is-lock">🔒 配置文件只读</span>');
+      } else if (it.hotReload === false) {
+        tags.push('<span class="cfg-search-tag is-restart">需重启</span>');
+      } else if (it.kind === "field") {
+        tags.push('<span class="cfg-search-tag is-hot">热生效</span>');
+      }
+    }
 
-        const crumb =
-          it.kind === "field"
-            ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
-              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
-            : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
-              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
+    let quickActionHtml = "";
+    if (it.inlineControl) {
+      quickActionHtml =
+        '<span class="cfg-search-inline-btn" role="button" tabindex="-1" data-inline-control="' + esc(it.inlineControl) + '">⚡ ' + esc(getInlineControlLabel(it.inlineControl)) + "</span>";
+    } else if (it.kind === "memory_hit") {
+      quickActionHtml =
+        '<span class="cfg-search-inline-btn" role="button" tabindex="-1" data-search-atlas-fly="' + idx + '" title="Alt+Enter 直接在记忆星图飞镜定位">✦ 星图飞镜</span>';
+    } else if (it.kind === "person_hit") {
+      quickActionHtml =
+        '<span class="cfg-search-inline-btn" role="button" tabindex="-1" data-search-atlas-fly="' + idx + '" title="Alt+Enter 在星图脉络中查看此人">✦ 星图脉络</span>';
+    }
 
-        return (
-          '<button type="button" id="cfgSearchOpt-' + idx + '" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
-          ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
-          ' data-search-hit="' + idx + '">' +
-          '<div class="cfg-search-row-top">' +
-            '<div class="cfg-search-crumb">' + crumb + "</div>" +
-            (tags.length ? '<div class="cfg-search-tags">' + tags.join("") + "</div>" : "") +
-          "</div>" +
-          (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
-          '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
-          "</button>"
-        );
-      })
-      .join("");
+    const crumb =
+      it.kind === "field"
+        ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
+          '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+          '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
+        : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
+          '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+          '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
+
+    htmlParts.push(
+      '<button type="button" id="cfgSearchOpt-' + idx + '" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
+      ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
+      ' data-search-hit="' + idx + '">' +
+      '<div class="cfg-search-row-top">' +
+        '<div class="cfg-search-crumb">' + crumb + "</div>" +
+        '<div class="cfg-search-tags">' + quickActionHtml + tags.join("") + "</div>" +
+      "</div>" +
+      (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
+      '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
+      "</button>"
+    );
+  }
+  if (showFedZone && !renderedFedHeader && configSearchState.federatedLoading) {
+    htmlParts.push('<div class="cfg-search-zone-label">实时记忆联邦检索 <span class="cfg-search-zone-spin">同步中…</span></div>');
+  }
+
+  body.innerHTML = htmlParts.join("");
 
   if (input && typeof input.setAttribute === "function") {
     input.setAttribute("aria-activedescendant", "cfgSearchOpt-" + configSearchState.selectedIndex);
@@ -12364,6 +12861,9 @@ function openConfigSearch(initialQuery) {
   }
   configSearchState.selectedIndex = 0;
   renderConfigSearchResults();
+  if (compact(configSearchState.query)) {
+    scheduleFederatedSearch(configSearchState.query);
+  }
   if (!state.configSchema || !state.configSchema.schema) {
     ensureConfigSchemaLoaded();
   }
@@ -12380,6 +12880,7 @@ function closeConfigSearch(options) {
   configSearchState.composing = false;
   window.clearTimeout(configSearchState.debounceTimer);
   configSearchState.debounceTimer = 0;
+  resetFederatedSearchState();
   configSearchState.renderPending = false;
   window.clearTimeout(configSearchState.closeTimer);
   configSearchState.closeTimer = 0;
@@ -12407,13 +12908,93 @@ function closeConfigSearch(options) {
   }
 }
 
-async function activateConfigSearchHit(hit) {
+async function activateConfigSearchHit(hit, options) {
   const item = hit && hit.item;
   if (!item) return;
+  const actOpts = options && typeof options === "object" ? options : {};
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.recordRecentSearch === "function") {
+    engine.recordRecentSearch({
+      key: item.key,
+      kind: item.kind,
+      title: item.title,
+      query: compact(configSearchState.query) || item.title,
+      group: item.group,
+    });
+  }
   configSearchState.jumpToken += 1;
   closeConfigSearch({ restoreFocus: false });
+
+  if (item.kind === "memory_hit" && item.memoryId) {
+    if (actOpts.atlasFly) {
+      const flyIntent = { view: "atlas", submode: "vector", dim: "3d", target: { memoryId: item.memoryId } };
+      if (state.view === "atlas" && typeof activeAtlasController !== "undefined" && activeAtlasController && typeof activeAtlasController.applyIntent === "function") {
+        await activeAtlasController.applyIntent(flyIntent);
+        return;
+      }
+      await go("atlas", { tab: "vector", dim: "3d", focusMemory: item.memoryId });
+      return;
+    }
+    if (typeof openMemory === "function") {
+      openMemory(item.memoryId);
+      return;
+    }
+    state.filters = { scope: "", q: item.memoryId, visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
+    await go("inspect");
+    return;
+  }
+
+  if (item.kind === "person_hit" && item.userId) {
+    if (actOpts.atlasFly) {
+      const egoIntent = { view: "atlas", submode: "graph", target: { userId: item.userId, label: item.title } };
+      if (state.view === "atlas" && typeof activeAtlasController !== "undefined" && activeAtlasController && typeof activeAtlasController.applyIntent === "function") {
+        await activeAtlasController.applyIntent(egoIntent);
+        return;
+      }
+      await go("atlas", { tab: "graph", focusPerson: item.userId });
+      return;
+    }
+    const dest = typeof peopleHref === "function" ? peopleHref({ user_id: item.userId }) : "./people.html?user_id=" + encodeURIComponent(item.userId);
+    if (typeof location !== "undefined" && location) {
+      if (typeof location.assign === "function") location.assign(dest);
+      else location.href = dest;
+    }
+    return;
+  }
+
+  if (item.kind === "node_hit" && item.nodeId) {
+    const nodeIntent = { view: "atlas", submode: "graph", target: { nodeId: item.nodeId, label: item.title } };
+    if (state.view === "atlas" && typeof activeAtlasController !== "undefined" && activeAtlasController && typeof activeAtlasController.applyIntent === "function") {
+      await activeAtlasController.applyIntent(nodeIntent);
+      return;
+    }
+    await go("atlas", { tab: "graph", focusNode: item.nodeId });
+    return;
+  }
+
+  if (item.kind === "inspect_all") {
+    if (typeof closeDrawer === "function") closeDrawer();
+    state.filters = { scope: "", q: compact(item.query), visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
+    const topSearch = $("#globalSearch");
+    if (topSearch) topSearch.value = state.filters.q;
+    await go("inspect");
+    return;
+  }
+
   if (item.kind === "page" && item.href) {
-    const dest = item.href === "./people.html" && typeof peopleHref === "function" ? peopleHref() : item.href;
+    let dest = item.href;
+    if (typeof peopleHref === "function") {
+      if (item.href === "./people.html") {
+        dest = peopleHref();
+      } else if (item.href.startsWith("./people.html?")) {
+        try {
+          const sp = new URLSearchParams(item.href.slice("./people.html?".length));
+          const extra = {};
+          sp.forEach((v, k) => { extra[k] = v; });
+          dest = peopleHref(extra);
+        } catch (_) { dest = item.href; }
+      }
+    }
     if (typeof location !== "undefined" && location) {
       if (typeof location.assign === "function") location.assign(dest);
       else location.href = dest;
@@ -12433,15 +13014,60 @@ async function activateConfigSearchHit(hit) {
     await go("performance");
     return;
   }
+  if (item.redirectView === "performance") {
+    state.pendingViewFocus = { viewId: "performance", target: item.focusTarget || "perfTierGrid" };
+    if (state.view === "performance" && typeof applyPendingPerformanceFocus === "function") {
+      applyPendingPerformanceFocus($("#content"));
+      return;
+    }
+    await go("performance");
+    return;
+  }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    const targetView = compact(item.viewId);
     if (item.moduleId) {
       state.configModule = item.moduleId;
     }
-    if (item.focusTarget) {
-      state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
+    // Already mounted in Atlas -> apply orthogonal RouteIntent in place without tearing down WebGL canvas
+    if (
+      targetView === "atlas" &&
+      state.view === "atlas" &&
+      typeof activeAtlasController !== "undefined" &&
+      activeAtlasController &&
+      typeof activeAtlasController.applyIntent === "function"
+    ) {
+      const normalized =
+        engine && typeof engine.normalizeRouteIntent === "function"
+          ? engine.normalizeRouteIntent(Object.assign({ view: "atlas", focus: item.focusTarget, atlasDefaultKey: item.atlasDefaultKey }, item.intent || {}))
+          : { view: "atlas", action: item.atlasDefaultKey ? "defaults" : "", target: { atlasDefaultKey: item.atlasDefaultKey || "" } };
+      await activeAtlasController.applyIntent(normalized);
+      return;
     }
-    const targetView = compact(item.viewId);
+    // Already mounted in ACL -> switch mode in place and focus target search box
+    if (targetView === "acl" && state.view === "acl" && window.MemoryAclView && typeof window.MemoryAclView.setMode === "function") {
+      const wantMatrix = item.focusTarget === "aclMxSearch" || (item.intent && item.intent.submode === "matrix");
+      window.MemoryAclView.setMode(wantMatrix ? "matrix" : "window");
+      state.pendingViewFocus = { viewId: "acl", target: item.focusTarget || (wantMatrix ? "aclMxSearch" : "aclPickerSearch") };
+      await go("acl", { inPlace: true, submode: wantMatrix ? "matrix" : "window" });
+      return;
+    }
+    if (item.focusTarget || item.atlasDefaultKey || item.intent) {
+      state.pendingViewFocus = {
+        viewId: item.viewId,
+        target: item.focusTarget || (item.atlasDefaultKey ? "focus:defaults" : ""),
+        intent: item.intent || (item.atlasDefaultKey ? { view: "atlas", action: "defaults", target: { atlasDefaultKey: item.atlasDefaultKey } } : null),
+      };
+    }
     const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : {};
+    if (item.atlasDefaultKey) {
+      goOpts.focusAction = "defaults";
+      goOpts.atlasDefaultKey = item.atlasDefaultKey;
+    }
+    if (item.intent && item.intent.submode) {
+      goOpts.submode = item.intent.submode;
+      if (targetView === "atlas") goOpts.tab = item.intent.submode;
+    }
+    if (item.intent && item.intent.dim) goOpts.dim = item.intent.dim;
     if (targetView === "config" && state.configSchema && state.configSchema.schema) {
       goOpts.useCachedSchema = true;
     }
@@ -12558,14 +13184,26 @@ function mountConfigSearchTrigger() {
   }
 }
 
+function isTopLayerL0ModalOpen() {
+  if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") return false;
+  try {
+    if (document.querySelector(".inline-confirm-overlay")) return true;
+    if (document.querySelector("#mcBiOverlay:not([hidden])")) return true;
+    if (document.querySelector("#assemblyViewer:not([hidden])")) return true;
+  } catch (_) {}
+  return false;
+}
+
 function initConfigSearch() {
   if (configSearchState.initialized) return;
   configSearchState.initialized = true;
   mountConfigSearchTrigger();
 
+  // ShortcutCoordinator: L0 Modals > L1 Palette (Ctrl+K global sovereign) > L2 Canvas Local (/) > L3 Page
   document.addEventListener("keydown", (event) => {
     const key = String(event.key || "");
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key.toLowerCase() === "k") {
+      if (isTopLayerL0ModalOpen()) return;
       event.preventDefault();
       stopEventPropagation(event, true);
       if (configSearchState.open) {
@@ -12581,7 +13219,8 @@ function initConfigSearch() {
     }
 
     if (key === "Escape" && configSearchState.open) {
-      if (isImeComposing(event, configSearchState.composing)) return;
+      if (isImeComposing(event, configSearchState.imeState)) return;
+      if (isTopLayerL0ModalOpen()) return;
       event.preventDefault();
       stopEventPropagation(event, true);
       closeConfigSearch();
@@ -12595,7 +13234,9 @@ function initConfigSearch() {
       !event.metaKey &&
       !event.altKey &&
       !configSearchState.open &&
+      !isTopLayerL0ModalOpen() &&
       !isEditableElement(event.target) &&
+      state.view !== "atlas" &&
       !(state.mode === "cinema" && state.view === "overview")
     ) {
       event.preventDefault();
@@ -12689,11 +13330,20 @@ defineView("acl", {
     if (!result) return { error: "权限矩阵读取失败" };
     return result;
   },
-  render(data) {
+  render(data, opts) {
     if (data.error) return card("权限拓扑", "", emptyState("读取失败", data.error));
     const aclMod = window.MemoryAclView;
     if (!aclMod || typeof aclMod.render !== "function") {
       return card("权限拓扑", "", emptyState("模块未加载", "请刷新页面后重试。"));
+    }
+    const pendingTarget = state.pendingViewFocus?.viewId === "acl" ? compact(state.pendingViewFocus.target) : "";
+    const wantSubmode = compact(opts && (opts.submode || opts.tab)).toLowerCase();
+    if (typeof aclMod.setMode === "function") {
+      if (wantSubmode === "matrix" || pendingTarget === "aclMxSearch" || pendingTarget === "matrix") {
+        aclMod.setMode("matrix");
+      } else if (wantSubmode === "window" || pendingTarget === "aclPickerSearch") {
+        aclMod.setMode("window");
+      }
     }
     return aclMod.render(data, createAclViewHost({ current: null }));
   },
@@ -12703,11 +13353,16 @@ defineView("acl", {
     if (!aclMod || typeof aclMod.mount !== "function") return;
     aclMod.mount(node, data, createAclViewHost({ current: node }));
     if (state.pendingViewFocus?.viewId === "acl") {
-      const targetId = state.pendingViewFocus.target;
+      const targetId = compact(state.pendingViewFocus.target);
       state.pendingViewFocus = null;
-      const target = targetId === "aclQuery" || targetId === "aclPickerSearch"
-        ? $("#aclPickerSearch", node) || $("#aclMxSearch", node)
-        : targetId === "aclScopeSave" ? $("#aclScopeSave", node) : null;
+      const target =
+        targetId === "aclMxSearch" || targetId === "matrix"
+          ? $("#aclMxSearch", node) || $("#aclPickerSearch", node)
+          : targetId === "aclQuery" || targetId === "aclPickerSearch"
+          ? $("#aclPickerSearch", node) || $("#aclMxSearch", node)
+          : targetId === "aclScopeSave"
+          ? $("#aclScopeSave", node)
+          : null;
       if (target) {
         requestAnimationFrame(() => {
           if (!target.isConnected) return;
@@ -13053,7 +13708,7 @@ defineView("performance", {
         card(
           "选择性能档位",
           "点选最贴合你机器配置的档位；不确定时直接选「智能自动」即可",
-          '<div class="perf-tier-grid" role="radiogroup" aria-label="性能档位选择">' + tierCards + "</div>" +
+          '<div class="perf-tier-grid" id="perfTierGrid" role="radiogroup" aria-label="性能档位选择">' + tierCards + "</div>" +
             switchBar +
             advancedDetails +
             saveBar,
@@ -13354,6 +14009,20 @@ function applyPendingPerformanceFocus(rootNode, opts) {
   const scope = rootNode || $("#content");
   if (!scope || !target) return;
 
+  if (target === "perfTierGrid") {
+    const gridEl = $("#perfTierGrid", scope);
+    if (gridEl) {
+      requestAnimationFrame(() => {
+        try { gridEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        gridEl.classList.remove("is-search-hit");
+        void gridEl.offsetWidth;
+        gridEl.classList.add("is-search-hit");
+        window.setTimeout(() => gridEl.classList.remove("is-search-hit"), 2200);
+      });
+    }
+    return;
+  }
+
   if (target.startsWith("tier:")) {
     const tierId = target.slice(5);
     const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', scope);
@@ -13463,18 +14132,35 @@ function bindShell() {
   }
 
   const search = $("#globalSearch");
-  let globalSearchComposing = false;
-  search.addEventListener("compositionstart", () => { globalSearchComposing = true; });
-  search.addEventListener("compositionend", () => { globalSearchComposing = false; });
+  const globalSearchIme = createAppImeState();
+  search.addEventListener("compositionstart", () => markAppImeStart(globalSearchIme));
+  search.addEventListener("compositionend", () => markAppImeEnd(globalSearchIme));
+  search.addEventListener("click", () => {
+    openConfigSearch(search.value || "");
+  });
+  search.addEventListener("input", (event) => {
+    if (isImeComposing(event, globalSearchIme)) return;
+    if (search.value.trim()) {
+      openConfigSearch(search.value);
+    }
+  });
   search.addEventListener("keydown", (event) => {
-    if (globalSearchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+    if (isImeComposing(event, globalSearchIme)) return;
     if (event.key !== "Enter") return;
     const value = search.value.trim();
-    if (!value) return;
+    if (!value) {
+      if (state.view === "inspect") {
+        state.filters.q = "";
+        go("inspect");
+      } else {
+        openConfigSearch("");
+      }
+      return;
+    }
     if (state.view === "inspect") {
       state.filters.q = value;
     } else {
-      state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+      state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
     }
     go("inspect");
   });
@@ -13535,16 +14221,17 @@ function bindShell() {
     if (compact(target.dataset.target)) options.target = target.dataset.target;
     const ownerBot = compact(target.dataset.ownerBot);
     if (ownerBot) {
-      state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: ownerBot };
+      state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: ownerBot, sourcePlugin: "" };
     } else if (filter === "all") {
-      state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+      state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
     } else if (filter) {
       if (filter.indexOf("scope:") === 0) {
-        state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+        state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
       } else if (filter === "profile") {
-        state.filters = { scope: "profile", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+        state.filters = { scope: "profile", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
       } else if (filter.indexOf("external:") === 0) {
-        state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };
+        const srcPlugin = compact(filter.slice(9));
+        state.filters = { scope: "external", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: srcPlugin };
       } else if (filter.indexOf("tab:") === 0) {
         go(filter.slice(4) === "pending" ? "queue" : "quarantine", options);
         return;
@@ -13686,7 +14373,8 @@ function applyDeepLinkState(deepLink) {
   return deepLink.view;
 }
 
-function parseUrlViewTarget() {
+function parseUrlViewTarget(options) {
+  const preferHash = Boolean(options && options.preferHash);
   let urlView = "";
   const urlOptions = {};
   try {
@@ -13695,23 +14383,224 @@ function parseUrlViewTarget() {
     const hashParts = rawHash.split("?");
     const hashView = compact(hashParts[0]);
     const hashSp = hashParts[1] ? new URLSearchParams(hashParts[1]) : null;
-    const pick = (key) => compact(sp.get(key)) || (hashSp ? compact(hashSp.get(key)) : "");
-    const vParam = compact(sp.get("view")) || hashView;
+    const pick = (key) =>
+      preferHash
+        ? (hashSp ? compact(hashSp.get(key)) : "") || compact(sp.get(key))
+        : compact(sp.get(key)) || (hashSp ? compact(hashSp.get(key)) : "");
+    const vParam = preferHash ? (hashView || compact(sp.get("view"))) : (compact(sp.get("view")) || hashView);
     if (vParam && VIEWS[vParam]) urlView = vParam;
-    if (pick("tab")) urlOptions.tab = pick("tab");
+    const sub = pick("submode") || pick("tab");
+    if (sub) {
+      urlOptions.tab = sub;
+      urlOptions.submode = sub;
+    }
     if (pick("dim")) urlOptions.dim = pick("dim");
-    if (pick("focus")) urlOptions.focusAction = pick("focus");
+    const act = pick("action") || pick("focus");
+    if (act) {
+      urlOptions.focusAction = act;
+      if (pick("action")) urlOptions.action = pick("action");
+    }
+    if (pick("setting")) urlOptions.atlasDefaultKey = pick("setting");
     if (pick("focus_person")) urlOptions.focusPerson = pick("focus_person");
-    if (pick("focus_memory")) urlOptions.focusMemory = pick("focus_memory");
+    const memParam = pick("focus_memory") || pick("memory_id");
+    if (memParam) urlOptions.focusMemory = memParam;
+    const geoPlaceParam = pick("geo_place_id") || pick("geoPlaceId");
+    if (geoPlaceParam) urlOptions.geoPlaceId = geoPlaceParam;
+    if (!urlView && (memParam || geoPlaceParam) && VIEWS.atlas && !VIEWS.atlas.hidden) {
+      urlView = "atlas";
+      if (!urlOptions.tab) {
+        urlOptions.tab = "vector";
+        urlOptions.submode = "vector";
+      }
+    }
     if (pick("focus_node")) urlOptions.focusNode = pick("focus_node");
     if (pick("probe")) urlOptions.probeQuery = pick("probe");
     if (pick("bot_id")) urlOptions.botId = pick("bot_id");
+    if (pick("source_plugin")) urlOptions.sourcePlugin = pick("source_plugin");
   } catch (error) { /* 忽略非法查询串或锚点 */ }
   return { view: urlView, options: urlOptions };
 }
 
+function cleanConsumedDeepLinkQuery() {
+  try {
+    if (typeof window === "undefined" || !window.history || typeof window.history.replaceState !== "function") return;
+    if (typeof location === "undefined" || !location || !location.search || typeof URLSearchParams !== "function") return;
+    const sp = new URLSearchParams(location.search);
+    const transientKeys = [
+      "view",
+      "module",
+      "field",
+      "focus",
+      "tab",
+      "submode",
+      "dim",
+      "action",
+      "setting",
+      "focus_person",
+      "focus_memory",
+      "memory_id",
+      "geo_place_id",
+      "focus_node",
+      "probe",
+      "source_plugin",
+    ];
+    let changed = false;
+    for (let i = 0; i < transientKeys.length; i += 1) {
+      if (sp.has(transientKeys[i])) {
+        sp.delete(transientKeys[i]);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const qs = sp.toString();
+    const nextUrl = (location.pathname || "") + (qs ? "?" + qs : "") + (location.hash || "");
+    window.history.replaceState(null, "", nextUrl);
+  } catch (error) { /* 忽略沙箱 history 限制 */ }
+}
+
+function normalizeCompanionOrigin(raw) {
+  const text = compact(raw);
+  if (!text || text === "null" || text === "*") return "";
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch (error) {
+    return "";
+  }
+}
+
+function isLoopbackCompanionOrigin(origin) {
+  const norm = normalizeCompanionOrigin(origin);
+  if (!norm) return false;
+  try {
+    const parsed = new URL(norm);
+    const host = String(parsed.hostname || "").toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch (error) {
+    return false;
+  }
+}
+
+function isTrustedCompanionOrigin(origin, options) {
+  const candidate = normalizeCompanionOrigin(origin);
+  if (!candidate) return false;
+
+  const opts = options && typeof options === "object" ? options : {};
+  const currentOrigin = normalizeCompanionOrigin(
+    opts.currentOrigin !== undefined
+      ? opts.currentOrigin
+      : typeof window !== "undefined" && window && window.location
+        ? window.location.origin
+        : ""
+  );
+  if (currentOrigin && candidate === currentOrigin) return true;
+
+  const extras = [];
+  if (Array.isArray(opts.trustedOrigins)) {
+    for (let i = 0; i < opts.trustedOrigins.length; i += 1) extras.push(opts.trustedOrigins[i]);
+  }
+  if (opts.dashboardOrigin) extras.push(opts.dashboardOrigin);
+  if (typeof window !== "undefined" && window) {
+    if (Array.isArray(window.__MC_TRUSTED_ORIGINS__)) {
+      for (let i = 0; i < window.__MC_TRUSTED_ORIGINS__.length; i += 1) {
+        extras.push(window.__MC_TRUSTED_ORIGINS__[i]);
+      }
+    }
+    if (typeof window.__MC_DASHBOARD_ORIGIN__ === "string") {
+      extras.push(window.__MC_DASHBOARD_ORIGIN__);
+    }
+  }
+  for (let i = 0; i < extras.length; i += 1) {
+    const allowed = normalizeCompanionOrigin(extras[i]);
+    if (allowed && candidate === allowed) return true;
+  }
+
+  return isLoopbackCompanionOrigin(candidate);
+}
+
+async function handleCompanionNavigateMessage(event, options) {
+  if (!event || !event.data || typeof event.data !== "object") return false;
+  const data = event.data;
+  if (data.type !== "companion:navigate-memory") return false;
+  const verifiedOrigin = normalizeCompanionOrigin(event.origin);
+  if (!verifiedOrigin || !isTrustedCompanionOrigin(verifiedOrigin, options)) {
+    return false;
+  }
+  const memoryId = compact(data.memory_id !== undefined ? data.memory_id : data.memoryId);
+  const geoPlaceId = compact(data.geo_place_id !== undefined ? data.geo_place_id : data.geoPlaceId);
+  if (!memoryId && !geoPlaceId) return false;
+
+  const navOpts = {
+    tab: "vector",
+    submode: "vector",
+  };
+  if (memoryId) navOpts.focusMemory = memoryId;
+  if (geoPlaceId) navOpts.geoPlaceId = geoPlaceId;
+
+  let ok = true;
+  try {
+    if (state.view === "atlas" && activeAtlasController && typeof activeAtlasController.applyIntent === "function") {
+      await activeAtlasController.applyIntent({
+        view: "atlas",
+        submode: "vector",
+        target: { memoryId, geoPlaceId },
+      });
+    } else if (VIEWS && VIEWS.atlas && !VIEWS.atlas.hidden && typeof go === "function") {
+      await go("atlas", navOpts);
+    } else if (memoryId && typeof openMemory === "function") {
+      await openMemory(memoryId);
+    } else {
+      ok = false;
+    }
+  } catch (error) {
+    ok = false;
+  }
+
+  const replyTarget = event.source && typeof event.source.postMessage === "function" ? event.source : null;
+  if (replyTarget) {
+    try {
+      replyTarget.postMessage(
+        {
+          type: "companion:navigate-memory-ack",
+          ok,
+          memory_id: memoryId,
+          geo_place_id: geoPlaceId,
+        },
+        verifiedOrigin
+      );
+    } catch (error) { /* 忽略跨窗口回执异常 */ }
+  }
+  return ok;
+}
+
+let companionNavigateBridgeBound = false;
+
+function bindCompanionNavigateBridge() {
+  if (companionNavigateBridgeBound) return;
+  if (typeof window === "undefined" || !window || typeof window.addEventListener !== "function") return;
+  companionNavigateBridgeBound = true;
+  const listener = (event) => {
+    void handleCompanionNavigateMessage(event);
+  };
+  window.addEventListener("message", listener);
+  window.__MC_COMPANION_NAV__ = {
+    normalizeCompanionOrigin,
+    isLoopbackCompanionOrigin,
+    isTrustedCompanionOrigin,
+    handleCompanionNavigateMessage,
+    dispose: () => {
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener("message", listener);
+      }
+      companionNavigateBridgeBound = false;
+    },
+  };
+}
+
 async function boot() {
   bindShell();
+  bindCompanionNavigateBridge();
   applyTheme(state.theme, { persist: false });
   applyMode(state.mode);
   const cachedDensity = safeStorageGet(DENSITY_KEY);
@@ -13738,7 +14627,7 @@ async function boot() {
       if (!state.ready) return;
       const nextDeep = parseDeepLinkParams({ preferHash: true });
       const nextView = applyDeepLinkState(nextDeep);
-      const nextUrl = parseUrlViewTarget();
+      const nextUrl = parseUrlViewTarget({ preferHash: true });
       const chosenView = nextView || (nextUrl.view && VIEWS[nextUrl.view] ? nextUrl.view : "");
       if (chosenView && (chosenView !== state.view || nextDeep.focus || nextDeep.field || Object.keys(nextUrl.options || {}).length > 0)) {
         go(chosenView, nextUrl.view === chosenView ? nextUrl.options : undefined);
@@ -13771,7 +14660,15 @@ async function boot() {
   }
 
   state.ready = true;
+  if (urlOptions && urlOptions.sourcePlugin && target === "inspect") {
+    state.filters.scope = "external";
+    state.filters.sourcePlugin = urlOptions.sourcePlugin;
+  }
   await go(target, urlView ? urlOptions : undefined);
+  if (urlOptions && urlOptions.focusMemory && target === "inspect" && typeof openMemory === "function") {
+    openMemory(urlOptions.focusMemory);
+  }
+  cleanConsumedDeepLinkQuery();
   // 配色放最后：不阻塞首屏，失败也不影响面板可用
   if (!prefsLoaded) syncPalette();
 }

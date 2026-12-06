@@ -612,7 +612,7 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
                     dead_targets.append(f"{entry_key}->{target}")
                 continue
             if target.startswith("focus:"):
-                if target.split(":", 1)[1] not in {"probe", "timeline", "postcard", "perf", "quality", "advanced"}:
+                if target.split(":", 1)[1] not in {"probe", "timeline", "postcard", "perf", "quality", "advanced", "defaults"}:
                     dead_targets.append(f"{entry_key}->{target}")
                 continue
             if target in {"batch", "brand-icon"}:

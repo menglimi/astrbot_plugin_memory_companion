@@ -3491,7 +3491,8 @@
           '<div class="atlas-shortcuts-card">' +
             '<div class="atlas-index-title-row"><h3>快捷键参考</h3><button class="atlas-search-clear" type="button" id="atlasShortcutsClose" aria-label="关闭">×</button></div>' +
             '<div class="atlas-shortcuts-grid">' +
-              '<div class="atlas-shortcut-row"><span>聚焦语义检索框</span><span><kbd>/</kbd> <kbd>Ctrl+K</kbd></span></div>' +
+              '<div class="atlas-shortcut-row"><span>聚焦星图语义探针</span><kbd>/</kbd></div>' +
+              '<div class="atlas-shortcut-row"><span>全站统一搜索面板</span><kbd>Ctrl+K</kbd></div>' +
               '<div class="atlas-shortcut-row"><span>语义分布 / 关系图谱</span><span><kbd>V</kbd> / <kbd>G</kbd></span></div>' +
               '<div class="atlas-shortcut-row"><span>平面 2D / 立体 3D</span><span><kbd>2</kbd> / <kbd>3</kbd></span></div>' +
               '<div class="atlas-shortcut-row"><span>回到全景默认视角</span><kbd>R</kbd></div>' +
@@ -3529,16 +3530,23 @@
     imeState.lastCompositionEndAt = imeNowMs();
   }
   function isAtlasImeComposing(ev, imeState) {
+    const eng = root && root.MemorySearchEngine;
+    if (eng && typeof eng.isImeComposing === "function") {
+      return eng.isImeComposing(ev, imeState);
+    }
     if (ev && (ev.isComposing || ev.keyCode === 229 || ev.key === "Process")) return true;
     if (!imeState) return false;
     if (typeof imeState === "boolean") return imeState;
     if (imeState.composing) return true;
     if (imeState.lastCompositionEndAt > 0) {
       const key = String((ev && ev.key) || "");
-      if (key === "Enter" || key === "Escape" || !key) {
+      if (key === "Enter" || key === "Escape") {
         if (imeNowMs() - imeState.lastCompositionEndAt <= IME_POST_COMPOSITION_GRACE_MS) {
           return true;
         }
+        imeState.lastCompositionEndAt = 0;
+      } else if (key) {
+        imeState.lastCompositionEndAt = 0;
       }
     }
     return false;
@@ -3580,10 +3588,46 @@
     return Boolean(error && (error.name === "AbortError" || error.code === 20));
   }
 
+  let activeAtlasController = null;
+
+  const ATLAS_DEFAULT_CONTROL_IDS = Object.freeze({
+    dim_mode: "atlasDefDimMode",
+    view_mode: "atlasDefViewMode",
+    projection_mode: "atlasDefProjectionMode",
+    graph_tier: "atlasDefGraphTier",
+    star_colorway: "atlasDefStarColorway",
+    stage_theme: "atlasDefStageTheme",
+    color_by: "atlasDefColorBy",
+    show_nebula: "atlasDefShowNebula",
+    show_hulls: "atlasDefShowHulls",
+    motion_enabled: "atlasDefMotionEnabled",
+    edge_style: "atlasDefEdgeStyle",
+    edge_brightness: "atlasDefEdgeBrightness",
+    label_density: "atlasDefLabelDensity",
+    perf_tier: "atlasDefPerfTier",
+  });
+
+  function isGlobalOverlayBlockingAtlas() {
+    if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") return false;
+    try {
+      if (document.querySelector("#configSearchModal:not([hidden])")) return true;
+      if (document.querySelector("#mcBiOverlay:not([hidden])")) return true;
+      if (document.querySelector(".inline-confirm-overlay")) return true;
+      if (document.querySelector("#drawer.is-open")) return true;
+      if (document.querySelector("#assemblyViewer:not([hidden])")) return true;
+      if (document.querySelector("#mobileMoreSheet:not([hidden])")) return true;
+    } catch (_) { /* ignore minimal DOM */ }
+    return false;
+  }
+
   /* ============================================================
      Atlas Controller (State, Canvas 2D Engine, Interaction, Studios)
      ============================================================ */
   function createController(container, initialOptionsOrPayload, maybeOptions) {
+    if (activeAtlasController && typeof activeAtlasController.dispose === "function") {
+      try { activeAtlasController.dispose(); } catch (_) { /* ignore */ }
+      activeAtlasController = null;
+    }
     const host = getHost();
     const opts = (maybeOptions && typeof maybeOptions === "object")
       ? maybeOptions
@@ -3958,12 +4002,19 @@
       lastFittedViewKey: "",
       swrPollTimer: 0,
       swrPollAttempts: 0,
-      pendingFocus: {
-        personId: opts.focusPerson || "",
-        memoryId: opts.focusMemory || "",
-        nodeId: opts.focusNode || "",
-        query: opts.probeQuery || "",
-      },
+      pendingFocus: (() => {
+        const urlGeo = parseGeoDeepLink(
+          typeof window !== "undefined" && window && window.location ? window.location.search : "",
+          typeof window !== "undefined" && window && window.location ? window.location.hash : ""
+        );
+        return {
+          personId: opts.focusPerson || "",
+          memoryId: String(opts.focusMemory || opts.memory_id || opts.memoryId || urlGeo.memoryId || "").trim(),
+          geoPlaceId: String(opts.geoPlaceId || opts.geo_place_id || urlGeo.geoPlaceId || "").trim(),
+          nodeId: opts.focusNode || "",
+          query: opts.probeQuery || "",
+        };
+      })(),
     };
 
     const cleanupFns = [];
@@ -7798,6 +7849,13 @@
       const initW = clamp(Number(node.person_weight || 0), 0, 100);
       let personBlock = "";
       if (isPerson) {
+        const targetUid = String(node.node_key || node.id || "").trim();
+        const peopleDest =
+          typeof host.peopleHref === "function"
+            ? host.peopleHref(targetUid ? { user_id: targetUid } : undefined)
+            : targetUid
+              ? "./people.html?user_id=" + encodeURIComponent(targetUid)
+              : "./people.html";
         personBlock =
           '<div class="drawer-section" id="atlasPersonCardSlot"><h4>人物分量</h4>' +
             '<div class="atlas-ins-weight-card">' +
@@ -7808,7 +7866,7 @@
               '<input class="atlas-ins-range" id="atlasPersonWeightRange" type="range" min="0" max="100" step="1" value="' + esc(initW) + '" style="--slider-pct:' + initW + '%" />' +
               '<div class="pill-row">' +
                 '<button class="btn is-sm is-primary" type="button" id="atlasSaveWeightBtn">保存分量调整</button>' +
-                '<a class="btn is-sm" href="' + esc(typeof host.peopleHref === "function" ? host.peopleHref() : "./people.html") + '">去「她记得的人」↗</a>' +
+                '<a class="btn is-sm" href="' + esc(peopleDest) + '">去「她记得的人」↗</a>' +
               "</div>" +
             "</div>" +
           "</div>";
@@ -8541,23 +8599,62 @@
 
     /* ---------- Virtualized Full Searchable Index (NO 300-node cap!) ---------- */
     const ROW_H = 44;
+    let indexSearchDebounceTimer = 0;
+    let indexNormalizedVecRef = null;
+    let indexNormalizedVecNames = null;
+    let indexNormalizedVecTexts = null;
+
+    function ensureNormalizedVectorIndexCache(vs) {
+      if (!vs || !vs.columns) return;
+      if (indexNormalizedVecRef === vs && indexNormalizedVecNames && indexNormalizedVecTexts) return;
+      const cols = vs.columns;
+      const count = Number(vs.count || 0);
+      const typeDict = vs.type_dict || [];
+      const names = new Array(count);
+      const texts = new Array(count);
+      for (let i = 0; i < count; i += 1) {
+        const cleanName = stripRedundantFactPrefix((cols.lbl && cols.lbl[i]) || (cols.id && cols.id[i]) || "");
+        const mtype = cols.t ? (typeDict[cols.t[i]] || "") : "";
+        names[i] = cleanName;
+        texts[i] = (cleanName + " " + String((cols.id && cols.id[i]) || "") + " " + String(mtype)).toLowerCase();
+      }
+      indexNormalizedVecRef = vs;
+      indexNormalizedVecNames = names;
+      indexNormalizedVecTexts = texts;
+    }
+
+    function ensureIndexRowVisible(idx) {
+      if (!els.indexViewport) return;
+      const vpH = els.indexViewport.clientHeight || 360;
+      const top = idx * ROW_H;
+      const bottom = top + ROW_H;
+      const curTop = els.indexViewport.scrollTop || 0;
+      if (top < curTop) {
+        els.indexViewport.scrollTop = top;
+      } else if (bottom > curTop + vpH) {
+        els.indexViewport.scrollTop = Math.max(0, bottom - vpH);
+      }
+    }
 
     function rebuildIndexRows() {
       const qStr = (els.indexSearch && els.indexSearch.value ? els.indexSearch.value : "").trim().toLowerCase();
+      const qTokens = qStr ? qStr.split(/\s+/).filter(Boolean) : [];
       const sortBy = (els.indexSort && els.indexSort.value) || "weight";
       const rows = [];
 
       if (st.viewMode === "vector" && st.vectorData) {
         const vs = st.vectorData;
         const cols = vs.columns;
+        ensureNormalizedVectorIndexCache(vs);
         for (let i = 0; i < vs.count; i += 1) {
           if (st.vectorMask && !st.vectorMask[i]) continue;
-          const name = stripRedundantFactPrefix((cols.lbl && cols.lbl[i]) || cols.id[i]);
-          const scope = (vs.scope_dict || [])[cols.s[i]] || "";
-          const mtype = (vs.type_dict || [])[cols.t[i]] || "";
-          if (qStr && !name.toLowerCase().includes(qStr) && !cols.id[i].toLowerCase().includes(qStr) && !mtype.toLowerCase().includes(qStr)) {
+          const normText = indexNormalizedVecTexts ? indexNormalizedVecTexts[i] : "";
+          if (qTokens.length && !qTokens.every((t) => normText.includes(t))) {
             continue;
           }
+          const name = indexNormalizedVecNames ? indexNormalizedVecNames[i] : stripRedundantFactPrefix((cols.lbl && cols.lbl[i]) || cols.id[i]);
+          const scope = (vs.scope_dict || [])[cols.s[i]] || "";
+          const mtype = (vs.type_dict || [])[cols.t[i]] || "";
           rows.push({
             kind: "memory",
             idx: i,
@@ -8575,7 +8672,10 @@
         for (const n of st.graphData.nodes || []) {
           if (!st.visibleNodeIds.has(n.id)) continue;
           const name = n.full_label || n.label || n.id;
-          if (qStr && !name.toLowerCase().includes(qStr) && !n.node_type.toLowerCase().includes(qStr) && !(n.node_key || "").toLowerCase().includes(qStr)) continue;
+          if (!n._normSearchText) {
+            n._normSearchText = (name + " " + String(n.node_type || "") + " " + String(n.node_key || "")).toLowerCase();
+          }
+          if (qTokens.length && !qTokens.every((t) => n._normSearchText.includes(t))) continue;
           rows.push({
             kind: "node",
             id: n.id,
@@ -8941,16 +9041,70 @@
       if (els.probeClear) els.probeClear.hidden = false;
 
       if (st.viewMode === "graph") {
-        const qLow = query.toLowerCase();
-        const matches = (st.graphData && st.graphData.nodes || []).filter((n) =>
-          (n.full_label || n.label || "").toLowerCase().includes(qLow) ||
-          (n.node_key || "").toLowerCase().includes(qLow)
-        );
+        const allNodes = (st.graphData && Array.isArray(st.graphData.nodes) ? st.graphData.nodes : []);
+        let matches = [];
+        const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+        if (engine && typeof engine.prepare === "function" && typeof engine.search === "function" && allNodes.length) {
+          try {
+            if (!st._graphSearchIdx || st._graphSearchRef !== st.graphData) {
+              st._graphSearchRef = st.graphData;
+              st._graphSearchIdx = engine.prepare(allNodes, {
+                getTitle: (n) => n.full_label || n.label || n.id || "",
+                getDesc: (n) => ((NODE_TYPE_META[n.node_type] || {}).label || n.node_type || "") + " " + (n.band_label || ""),
+                getKey: (n) => n.node_key || n.id || "",
+                getAliases: (n) => [n.label, n.full_label, n.node_key, n.id].filter(Boolean),
+                getPriority: (n) => (n.person_weight || 0) * 0.2 + (n.degree || 0) * 0.5,
+              });
+            }
+            const engineHits = engine.search(st._graphSearchIdx, query, { limit: 12 });
+            matches = engineHits.map((h) => h.item);
+          } catch (_) {
+            matches = [];
+          }
+        }
+        if (!matches.length) {
+          const qLow = query.toLowerCase();
+          matches = allNodes.filter((n) =>
+            (n.full_label || n.label || "").toLowerCase().includes(qLow) ||
+            (n.node_key || "").toLowerCase().includes(qLow)
+          ).slice(0, 12);
+        }
         if (matches.length) {
-          selectGraphNode(matches[0]);
-          host.toast("已定位到节点「" + matches[0].label + "」（共找到 " + matches.length + " 个）", "ok");
+          const graphHits = matches.map((nd, idxPos) => ({
+            rank: idxPos + 1,
+            kind: "graph_node",
+            memory_id: nd.id,
+            node: nd,
+            score: Math.max(0.25, Math.min(0.99, (matches.length - idxPos) / Math.max(1, matches.length))),
+            snippet: nd.full_label || nd.label || nd.id,
+            scope: nd.scope || "",
+            memory_type: nd.node_type || "topic",
+            in_canvas: true,
+          }));
+          st.probeResult = {
+            query,
+            mode: "graph",
+            dimension: 0,
+            fallback_reason: "",
+            probe_point: null,
+            hits: graphHits,
+            hitSet: new Set(graphHits.map((h) => h.memory_id)),
+          };
+          st.probeActiveIdx = 0;
+          st.probeHoverId = graphHits[0].memory_id;
+          renderProbePanel();
+          if (matches.length === 1) {
+            selectGraphNode(matches[0]);
+          } else {
+            flyToWorld(matches[0].x || 0, matches[0].y || 0, 2.2, { wz: matches[0].z || 0, savePrev: true, durationMs: 520 });
+            if (typeof host.toast === "function") {
+              host.toast("找到 " + matches.length + " 个图谱节点，点击候选可查看或展开 1-hop 关系", "ok");
+            }
+          }
         } else {
-          host.toast("当前图谱中未找到「" + query + "」，可切换「完整关系网」或「语义分布」检索", "error");
+          if (typeof host.toast === "function") {
+            host.toast("当前图谱中未找到「" + query + "」，可切换「完整关系网」或「语义分布」检索", "error");
+          }
         }
         return;
       }
@@ -9093,16 +9247,111 @@
       markDirty();
     }
 
+    function ensureStarVisibleByIdx(idx) {
+      if (!st.vectorMask || idx < 0 || idx >= st.vectorMask.length) return false;
+      if (st.vectorMask[idx]) return false;
+      // Target star is hidden by active filters/legend/timeline — relax blocking filters automatically
+      st.filters.scope = "";
+      st.filters.bot = "";
+      st.filters.person = "";
+      st.filters.session = "";
+      st.filters.type = "";
+      st.filters.durabilityMin = 0;
+      st.filters.minImportance = 0;
+      st.filters.emotion = "";
+      st.filters.legendIsolated = "";
+      st.filters.legendMuted.clear();
+      [els.fScope, els.fBot, els.fPerson, els.fSession, els.fType, els.fEmotion].forEach((e) => { if (e) e.value = ""; });
+      if (els.fDur) els.fDur.value = "0";
+      if (els.fImp) els.fImp.value = "0";
+      if (els.fImpVal) els.fImpVal.textContent = "0%";
+      if (st.tlMonths && st.tlMonths.length) {
+        st.tlStartIdx = 0;
+        st.tlEndIdx = st.tlMonths.length - 1;
+        if (els.tlStart) els.tlStart.value = "0";
+        if (els.tlEnd) els.tlEnd.value = String(st.tlEndIdx);
+      }
+      applyVectorFilters();
+      return true;
+    }
+
+    async function focusMemorySelfHealing(memoryId, options) {
+      const mid = String(memoryId || "").trim();
+      if (!mid) return false;
+      const idx = st.vectorIdToIdx.get(mid);
+      if (idx === undefined) {
+        if (typeof host.openMemory === "function") {
+          host.openMemory(mid);
+        }
+        if (typeof host.toast === "function") {
+          host.toast("该记忆当前未投影在星海点数内，已直接打开详情", "info");
+        }
+        return false;
+      }
+      const relaxed = ensureStarVisibleByIdx(idx);
+      if (relaxed && typeof host.toast === "function") {
+        host.toast("该记忆原本被筛选条件隐藏，已自动放宽筛选并定位", "info");
+      }
+      await selectMemoryByIdx(idx, options);
+      return true;
+    }
+
+    async function focusGeoPlaceSelfHealing(geoPlaceId, options) {
+      const gid = String(geoPlaceId || "").trim();
+      if (!gid) return false;
+      const geoIndex = st.vectorData && st.vectorData.geo_index && typeof st.vectorData.geo_index === "object"
+        ? st.vectorData.geo_index
+        : null;
+      if (geoIndex && Array.isArray(geoIndex[gid]) && geoIndex[gid].length > 0) {
+        const firstMid = String(geoIndex[gid][0] || "").trim();
+        if (firstMid) return focusMemorySelfHealing(firstMid, options);
+      }
+      if (host && typeof host.apiGet === "function") {
+        try {
+          const res = await host.apiGet(
+            "/search/unified?q=" + encodeURIComponent(gid) + "&types=memory&limit=6"
+          );
+          const payload = res && res.data && typeof res.data === "object" ? res.data : res;
+          const mems = payload && Array.isArray(payload.memories) ? payload.memories : [];
+          if (mems.length > 0 && mems[0] && mems[0].id) {
+            return focusMemorySelfHealing(String(mems[0].id), options);
+          }
+        } catch (_) { /* 回退至语义探针 */ }
+      }
+      await runSemanticProbe(gid);
+      return true;
+    }
+
     function openProbeHitAt(hitIdx) {
       const pr = st.probeResult;
       if (!pr || !Array.isArray(pr.hits) || hitIdx < 0 || hitIdx >= pr.hits.length) return;
       const hit = pr.hits[hitIdx];
+      if (hit.kind === "graph_node" && hit.node) {
+        st.probeActiveIdx = hitIdx;
+        st.probeHoverId = hit.memory_id;
+        selectGraphNode(hit.node);
+        return;
+      }
       const idx = st.vectorIdToIdx.get(hit.memory_id);
-      if (idx === undefined) return;
+      if (idx === undefined || hit.in_canvas === false) {
+        st.probeActiveIdx = hitIdx;
+        st.probeHoverId = hit.memory_id;
+        if (typeof host.openMemory === "function") {
+          host.openMemory(hit.memory_id);
+        }
+        if (typeof host.toast === "function") {
+          host.toast("该记忆当前未投影在星海点数内，已直接打开详情", "info");
+        }
+        return;
+      }
       st.probeActiveIdx = hitIdx;
       st.probeHoverId = hit.memory_id;
       st.probeReturnOpen = true;
       if (els.probePanel) els.probePanel.hidden = true;
+      const relaxed = ensureStarVisibleByIdx(idx);
+      if (relaxed && typeof host.toast === "function") {
+        host.toast("该记忆原本被筛选条件隐藏，已自动放宽筛选并定位", "info");
+      }
       selectMemoryByIdx(idx);
     }
 
@@ -9120,9 +9369,12 @@
       }
       if (els.probeMetaRow) {
         const isVec = pr.mode === "vector";
-        const engineText = isVec
-          ? "语义向量" + (pr.dimension > 0 ? " · " + pr.dimension + "D" : "")
-          : "关键词回退";
+        const isGraph = pr.mode === "graph";
+        const engineText = isGraph
+          ? "关系网匹配"
+          : isVec
+            ? "语义向量" + (pr.dimension > 0 ? " · " + pr.dimension + "D" : "")
+            : "关键词回退";
         els.probeMetaRow.innerHTML =
           '<span class="atlas-probe-engine-pill ' + (isVec ? "is-vector" : "is-fallback") + '">' + esc(engineText) + "</span>" +
           '<span class="atlas-probe-count-pill">命中 ' + hits.length + " 条</span>" +
@@ -9166,11 +9418,14 @@
               const mTypeLbl =
                 (host.TYPE_LABEL && host.TYPE_LABEL[h.memory_type]) ||
                 (h.memory_type ? String(h.memory_type) : "");
+              const offCanvas = hitIsOffCanvas(h, vIdx);
               const tagHtml = isPin
                 ? '<span class="atlas-probe-tag is-pin">' + atlasIcon("pinFilled", "is-xs") + "<span>置顶</span></span>"
-                : mTypeLbl
-                  ? '<span class="atlas-probe-tag">' + esc(mTypeLbl) + "</span>"
-                  : "";
+                : offCanvas
+                  ? '<span class="atlas-probe-tag">未投影 · 直看详情</span>'
+                  : mTypeLbl
+                    ? '<span class="atlas-probe-tag">' + esc(mTypeLbl) + "</span>"
+                    : "";
               const routeChipsHtml = renderProbeRouteChipsHtml(h);
               const isAct = i === st.probeActiveIdx;
               return (
@@ -9204,6 +9459,11 @@
         btn.addEventListener("focus", () => setProbeHover(memId, hitIdx));
         btn.addEventListener("click", () => openProbeHitAt(hitIdx));
       });
+    }
+
+    function hitIsOffCanvas(hit, vIdx) {
+      if (!hit || hit.kind === "graph_node") return false;
+      return hit.in_canvas === false || vIdx === undefined;
     }
 
     function clearProbe() {
@@ -9959,8 +10219,11 @@
       if (st.pendingFocus.memoryId) {
         const targetId = st.pendingFocus.memoryId;
         st.pendingFocus.memoryId = "";
-        const idx = st.vectorIdToIdx.get(targetId);
-        if (idx !== undefined) await selectMemoryByIdx(idx);
+        await focusMemorySelfHealing(targetId);
+      } else if (st.pendingFocus.geoPlaceId) {
+        const placeId = st.pendingFocus.geoPlaceId;
+        st.pendingFocus.geoPlaceId = "";
+        await focusGeoPlaceSelfHealing(placeId);
       }
       if (st.pendingFocus.query) {
         const qText = st.pendingFocus.query;
@@ -10741,6 +11004,15 @@
     }
 
     /* ---------- Controls & Keyboard Shortcuts ---------- */
+    let defaultsHitTimer = 0;
+    let openDefaultsModalImpl = null;
+
+    function openDefaultsModal(settingKey) {
+      if (typeof openDefaultsModalImpl === "function") {
+        openDefaultsModalImpl(settingKey);
+      }
+    }
+
     function closeViewPopover() {
       if (els.viewPopover) els.viewPopover.hidden = true;
       if (els.viewMenuToggle) {
@@ -10757,6 +11029,7 @@
           const next = btn.dataset.atlasMode;
           if (next === st.viewMode) return;
           if (!(await confirmDiscardDirty())) return;
+          clearProbe();
           st.viewMode = next;
           st.filters.legendIsolated = "";
           st.filters.legendMuted.clear();
@@ -11036,16 +11309,32 @@
         }
       };
       const indexIme = createImeState();
+      const scheduleIndexRebuild = (delayMs) => {
+        window.clearTimeout(indexSearchDebounceTimer);
+        indexSearchDebounceTimer = 0;
+        if (!delayMs) {
+          rebuildIndexRows();
+          return;
+        }
+        indexSearchDebounceTimer = window.setTimeout(() => {
+          indexSearchDebounceTimer = 0;
+          if (!st.disposed) rebuildIndexRows();
+        }, delayMs);
+      };
       on(els.indexToggle, "click", () => toggleIndex());
       on(els.indexClose, "click", () => toggleIndex(false));
-      on(els.indexSearch, "compositionstart", () => markImeCompositionStart(indexIme));
+      on(els.indexSearch, "compositionstart", () => {
+        markImeCompositionStart(indexIme);
+        window.clearTimeout(indexSearchDebounceTimer);
+        indexSearchDebounceTimer = 0;
+      });
       on(els.indexSearch, "compositionend", () => {
         markImeCompositionEnd(indexIme);
-        rebuildIndexRows();
+        scheduleIndexRebuild(0);
       });
       on(els.indexSearch, "input", (ev) => {
         if (isAtlasImeComposing(ev, indexIme)) return;
-        rebuildIndexRows();
+        scheduleIndexRebuild(120);
       });
       on(els.indexSort, "change", () => rebuildIndexRows());
       on(els.indexViewport, "scroll", () => renderVirtualIndexSlice());
@@ -11053,11 +11342,15 @@
         if (isAtlasImeComposing(ev, indexIme)) return;
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
+          if (!st.indexRows.length) return;
           st.indexActiveIdx = Math.min(st.indexRows.length - 1, st.indexActiveIdx + 1);
+          ensureIndexRowVisible(st.indexActiveIdx);
           renderVirtualIndexSlice();
         } else if (ev.key === "ArrowUp") {
           ev.preventDefault();
+          if (!st.indexRows.length) return;
           st.indexActiveIdx = Math.max(0, st.indexActiveIdx - 1);
+          ensureIndexRowVisible(st.indexActiveIdx);
           renderVirtualIndexSlice();
         } else if (ev.key === "Enter") {
           ev.preventDefault();
@@ -11525,11 +11818,36 @@
         host.state.uiPreferences = cur;
       }
 
-      function openDefaultsModal() {
+      openDefaultsModalImpl = (settingKey) => {
         closeViewPopover();
         populateDefaultsForm(st.savedDefaultsActive ? st.savedDefaults : snapshotLiveDefaults());
         openAtlasModal(els.defaultsModal);
-      }
+        const rawKey = String(settingKey || "").trim().replace(/^atlas_defaults\./, "");
+        const controlId = ATLAS_DEFAULT_CONTROL_IDS[rawKey] || (rawKey && rawKey.startsWith("atlasDef") ? rawKey : "");
+        if (controlId && els.defaultsModal) {
+          const highlight = () => {
+            if (st.disposed || !els.defaultsModal || els.defaultsModal.hidden) return;
+            const ctrl = els.defaultsModal.querySelector("#" + controlId);
+            if (!ctrl) return;
+            const fieldWrap = ctrl.closest ? ctrl.closest(".atlas-defaults-field, .atlas-check") : null;
+            const targetEl = fieldWrap || ctrl;
+            if (typeof targetEl.scrollIntoView === "function") {
+              try { targetEl.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) { targetEl.scrollIntoView(); }
+            }
+            els.defaultsModal.querySelectorAll(".is-search-hit").forEach((el) => el.classList.remove("is-search-hit"));
+            targetEl.classList.add("is-search-hit");
+            window.clearTimeout(defaultsHitTimer);
+            defaultsHitTimer = window.setTimeout(() => {
+              targetEl.classList.remove("is-search-hit");
+            }, 2200);
+            if (typeof ctrl.focus === "function") {
+              try { ctrl.focus({ preventScroll: true }); } catch (_) { ctrl.focus(); }
+            }
+          };
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(highlight);
+          else highlight();
+        }
+      };
 
       on(els.defaultsBtn, "click", () => openDefaultsModal());
       on(els.defaultsClose, "click", () => { closeAtlasModal(els.defaultsModal); });
@@ -11596,7 +11914,7 @@
       on(document, "compositionstart", () => markImeCompositionStart(atlasImeState), true);
       on(document, "compositionend", () => markImeCompositionEnd(atlasImeState), true);
       on(document, "keydown", async (ev) => {
-        if (st.disposed) return;
+        if (st.disposed || isGlobalOverlayBlockingAtlas()) return;
         if (isAtlasImeComposing(ev, atlasImeState)) return;
         const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
         const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ev.target && ev.target.isContentEditable);
@@ -11625,10 +11943,8 @@
           return;
         }
 
-        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
-          if (activeModal) return;
-          ev.preventDefault();
-          if (els.probeInput) els.probeInput.focus();
+        // Ctrl/Cmd+K is exclusively owned by the site-wide unified command palette; Atlas never intercepts it.
+        if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "k") {
           return;
         }
 
@@ -11832,6 +12148,8 @@
 
         if (k === "/") {
           ev.preventDefault();
+          if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+          else if (typeof ev.stopPropagation === "function") ev.stopPropagation();
           if (els.probeInput) els.probeInput.focus();
         } else if (k === "2") {
           switchDimension("2d");
@@ -11841,12 +12159,14 @@
           announce("已切换至立体 3D 星图");
         } else if (k === "v" || k === "V") {
           if (st.viewMode !== "vector") {
+            clearProbe();
             st.viewMode = "vector";
             syncModeButtons();
             loadVectorSpace();
           }
         } else if (k === "g" || k === "G") {
           if (st.viewMode !== "graph") {
+            clearProbe();
             st.viewMode = "graph";
             syncModeButtons();
             loadGraph("macro");
@@ -12031,6 +12351,7 @@
       }
       const hasExplicitBootFocus = Boolean(
         st.pendingFocus.memoryId ||
+        st.pendingFocus.geoPlaceId ||
         st.pendingFocus.personId ||
         st.pendingFocus.nodeId
       );
@@ -12154,16 +12475,103 @@
           return;
         }
       }
-      const focusAction = String(opts.focusAction || "").trim().toLowerCase();
+      const focusAction = String(opts.focusAction || opts.action || "").trim().toLowerCase();
+      const defaultSetting = String(opts.atlasDefaultKey || opts.setting || "").trim();
       if (focusAction === "probe" && els.probeInput) {
         try { els.probeInput.focus({ preventScroll: true }); } catch (_) { els.probeInput.focus(); }
       } else if (focusAction === "timeline" && st.viewMode === "vector" && els.timeline && els.timeline.hidden && els.timelineToggle) {
         els.timelineToggle.click();
       } else if (focusAction === "postcard") {
         openPostcardStudio();
+      } else if (focusAction === "defaults" || defaultSetting) {
+        openDefaultsModal(defaultSetting);
+      } else if (focusAction === "index" && els.indexToggle && els.indexPanel && els.indexPanel.hidden) {
+        els.indexToggle.click();
       }
       await overviewTask;
       if (st.disposed) return;
+    }
+
+    async function applyIntent(intent) {
+      if (st.disposed || !intent || typeof intent !== "object") return false;
+      const target = intent.target && typeof intent.target === "object" ? intent.target : {};
+      const wantSubmode = String(intent.submode || intent.tab || "").trim().toLowerCase();
+      const wantDim = String(intent.dim || "").trim().toLowerCase();
+      const wantAction = String(intent.action || intent.focusAction || "").trim().toLowerCase();
+      const settingKey = String(target.atlasDefaultKey || intent.setting || "").trim();
+      const targetGeoPlaceId = String(
+        target.geoPlaceId || target.geo_place_id || intent.geoPlaceId || intent.geo_place_id || ""
+      ).trim();
+
+      const resolvedSubmode =
+        wantSubmode === "vector" || wantSubmode === "graph"
+          ? wantSubmode
+          : wantAction === "timeline" || target.memoryId || targetGeoPlaceId
+            ? "vector"
+            : "";
+
+      if (resolvedSubmode && resolvedSubmode !== st.viewMode) {
+        clearProbe();
+        st.viewMode = resolvedSubmode;
+        st.selected = null;
+        syncModeButtons();
+        if (resolvedSubmode === "graph") {
+          await loadGraph(st.graphTier === "full" ? "full" : "macro", { confirmed: st.graphTier === "full" });
+        } else {
+          await loadVectorSpace();
+        }
+      }
+
+      if ((wantDim === "2d" || wantDim === "3d") && wantDim !== st.dimMode) {
+        await switchDimension(wantDim);
+      }
+
+      if (target.memoryId) {
+        if (st.viewMode !== "vector") {
+          clearProbe();
+          st.viewMode = "vector";
+          syncModeButtons();
+          await loadVectorSpace();
+        }
+        await focusMemorySelfHealing(target.memoryId);
+      } else if (targetGeoPlaceId) {
+        if (st.viewMode !== "vector") {
+          clearProbe();
+          st.viewMode = "vector";
+          syncModeButtons();
+          await loadVectorSpace();
+        }
+        await focusGeoPlaceSelfHealing(targetGeoPlaceId);
+      } else if (target.userId) {
+        await openEgoSubgraph({ person_id: target.userId, hops: 2, label: target.label || target.userId });
+      } else if (target.nodeId) {
+        if (st.viewMode !== "graph") {
+          clearProbe();
+          st.viewMode = "graph";
+          syncModeButtons();
+          await loadGraph(st.graphTier === "full" ? "full" : "macro", { confirmed: st.graphTier === "full" });
+        }
+        const matchedNode = (st.graphData && Array.isArray(st.graphData.nodes) ? st.graphData.nodes : []).find(
+          (n) => n.id === target.nodeId || n.node_key === target.nodeId
+        );
+        if (matchedNode) selectGraphNode(matchedNode);
+        else await openEgoSubgraph({ node_id: target.nodeId, hops: 1, label: target.label || target.nodeId });
+      } else if (target.probeQuery) {
+        await runSemanticProbe(target.probeQuery);
+      }
+
+      if (wantAction === "probe" && els.probeInput) {
+        try { els.probeInput.focus({ preventScroll: true }); } catch (_) { els.probeInput.focus(); }
+      } else if (wantAction === "timeline") {
+        if (els.timeline && els.timeline.hidden && els.timelineToggle) els.timelineToggle.click();
+      } else if (wantAction === "postcard") {
+        openPostcardStudio();
+      } else if (wantAction === "defaults" || settingKey) {
+        openDefaultsModal(settingKey);
+      } else if (wantAction === "index") {
+        if (els.indexPanel && els.indexPanel.hidden && els.indexToggle) els.indexToggle.click();
+      }
+      return true;
     }
 
     function dispose() {
@@ -12183,6 +12591,10 @@
         clearTimeout(st.paceTimer);
         st.paceTimer = 0;
       }
+      window.clearTimeout(indexSearchDebounceTimer);
+      indexSearchDebounceTimer = 0;
+      window.clearTimeout(defaultsHitTimer);
+      defaultsHitTimer = 0;
       st.baseCanvas = null;
       st.baseCtx = null;
       st.spriteCache.clear();
@@ -12218,29 +12630,188 @@
         const fn = cleanupFns.pop();
         try { fn(); } catch (_) { /* ignore */ }
       }
+      if (activeAtlasController === controller) {
+        activeAtlasController = null;
+      }
     }
 
-    boot();
+    on(window, "message", async (event) => {
+      if (st.disposed) return;
+      if (host && host.__handlesCompanionNavigateMessage && !opts.forceAtlasMessageListener) return;
+      if (!event || !event.data || typeof event.data !== "object") return;
+      const data = event.data;
+      if (data.type !== "companion:navigate-memory") return;
+      if (!isTrustedCompanionOrigin(event.origin, opts)) return;
+      const memoryId = String(data.memory_id !== undefined ? data.memory_id : data.memoryId || "").trim();
+      const geoPlaceId = String(data.geo_place_id !== undefined ? data.geo_place_id : data.geoPlaceId || "").trim();
+      if (!memoryId && !geoPlaceId) return;
+      let ok = true;
+      try {
+        await applyIntent({
+          submode: "vector",
+          target: { memoryId, geoPlaceId },
+        });
+      } catch (_) {
+        ok = false;
+      }
+      safePostTrustedMessage(
+        event.source,
+        {
+          type: "companion:navigate-memory-ack",
+          ok,
+          memory_id: memoryId,
+          geo_place_id: geoPlaceId,
+        },
+        event.origin,
+        opts
+      );
+    });
 
-    return {
+    const controller = {
       dispose,
+      applyIntent,
+      openDefaultsModal,
       focusMemory: (memoryId) => {
         const idx = st.vectorIdToIdx.get(memoryId);
-        if (idx !== undefined) selectMemoryByIdx(idx);
-        else {
+        if (idx !== undefined) {
+          focusMemorySelfHealing(memoryId);
+        } else if (st.vectorData && st.vectorData.columns) {
+          focusMemorySelfHealing(memoryId);
+        } else {
           st.pendingFocus.memoryId = memoryId;
           loadVectorSpace();
         }
+      },
+      focusGeoPlace: (geoPlaceId) => {
+        if (st.vectorData && st.vectorData.columns) {
+          return focusGeoPlaceSelfHealing(geoPlaceId);
+        }
+        st.pendingFocus.geoPlaceId = geoPlaceId;
+        return loadVectorSpace();
       },
       focusPerson: (personId) => openEgoSubgraph({ person_id: personId, hops: 2, label: personId }),
       runProbe: (queryText) => runSemanticProbe(queryText),
       getState: () => st,
     };
+
+    activeAtlasController = controller;
+    boot();
+
+    return controller;
+  }
+
+  function normalizeCompanionOrigin(raw) {
+    const text = String(raw || "").trim();
+    if (!text || text === "null" || text === "*") return "";
+    try {
+      const parsed = new URL(text);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      return parsed.origin;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isLoopbackOrigin(origin) {
+    const norm = normalizeCompanionOrigin(origin);
+    if (!norm) return false;
+    try {
+      const parsed = new URL(norm);
+      const host = String(parsed.hostname || "").toLowerCase();
+      return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isTrustedCompanionOrigin(origin, options) {
+    const candidate = normalizeCompanionOrigin(origin);
+    if (!candidate) return false;
+
+    const opts = options && typeof options === "object" ? options : {};
+    const currentOrigin = normalizeCompanionOrigin(
+      opts.currentOrigin !== undefined
+        ? opts.currentOrigin
+        : typeof window !== "undefined" && window && window.location
+          ? window.location.origin
+          : ""
+    );
+    if (currentOrigin && candidate === currentOrigin) return true;
+
+    const extras = [];
+    if (Array.isArray(opts.trustedOrigins)) {
+      for (let i = 0; i < opts.trustedOrigins.length; i += 1) extras.push(opts.trustedOrigins[i]);
+    }
+    if (opts.dashboardOrigin) extras.push(opts.dashboardOrigin);
+    if (typeof window !== "undefined" && window) {
+      if (Array.isArray(window.__MC_TRUSTED_ORIGINS__)) {
+        for (let i = 0; i < window.__MC_TRUSTED_ORIGINS__.length; i += 1) {
+          extras.push(window.__MC_TRUSTED_ORIGINS__[i]);
+        }
+      }
+      if (typeof window.__MC_DASHBOARD_ORIGIN__ === "string") {
+        extras.push(window.__MC_DASHBOARD_ORIGIN__);
+      }
+    }
+    for (let i = 0; i < extras.length; i += 1) {
+      const allowed = normalizeCompanionOrigin(extras[i]);
+      if (allowed && candidate === allowed) return true;
+    }
+
+    return isLoopbackOrigin(candidate);
+  }
+
+  function parseGeoDeepLink(searchStr, hashStr) {
+    const out = { memoryId: "", geoPlaceId: "" };
+    const readParams = (raw) => {
+      if (!raw || typeof URLSearchParams !== "function") return null;
+      try {
+        return new URLSearchParams(raw);
+      } catch (_) {
+        return null;
+      }
+    };
+    const sp = readParams(String(searchStr || ""));
+    if (sp) {
+      out.memoryId = String(sp.get("memory_id") || sp.get("focus_memory") || "").trim();
+      out.geoPlaceId = String(sp.get("geo_place_id") || sp.get("geoPlaceId") || "").trim();
+    }
+    const rawHash = String(hashStr || "").replace(/^#\/?/, "");
+    const qIdx = rawHash.indexOf("?");
+    if (qIdx >= 0) {
+      const hp = readParams(rawHash.slice(qIdx + 1));
+      if (hp) {
+        if (!out.memoryId) out.memoryId = String(hp.get("memory_id") || hp.get("focus_memory") || "").trim();
+        if (!out.geoPlaceId) out.geoPlaceId = String(hp.get("geo_place_id") || hp.get("geoPlaceId") || "").trim();
+      }
+    }
+    return out;
+  }
+
+  function safePostTrustedMessage(targetWin, payload, targetOrigin, options) {
+    if (!targetWin || typeof targetWin.postMessage !== "function") return false;
+    const verifiedOrigin = normalizeCompanionOrigin(targetOrigin);
+    if (!verifiedOrigin || !isTrustedCompanionOrigin(verifiedOrigin, options)) return false;
+    try {
+      targetWin.postMessage(payload, verifiedOrigin);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function unmountActiveController() {
+    if (activeAtlasController && typeof activeAtlasController.dispose === "function") {
+      try { activeAtlasController.dispose(); } catch (_) { /* ignore */ }
+      activeAtlasController = null;
+    }
   }
 
   const MemoryAtlasView = {
     render: renderAtlasMarkup,
     mount: createController,
+    unmount: unmountActiveController,
+    ATLAS_DEFAULT_CONTROL_IDS,
     SpatialGrid,
     computeVisibleMask,
     buildExportSubgraph,
@@ -12319,6 +12890,11 @@
     stepAdaptivePerfTier,
     aggregateTimelineDensityBuckets,
     computeTimelineRangeTopicStats,
+    normalizeCompanionOrigin,
+    isLoopbackOrigin,
+    isTrustedCompanionOrigin,
+    parseGeoDeepLink,
+    safePostTrustedMessage,
   };
 
   root.MemoryAtlasView = MemoryAtlasView;

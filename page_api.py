@@ -547,6 +547,367 @@ _ATLAS_DEFAULTS_ENUMS: dict[str, frozenset[str]] = {
 _ATLAS_DEFAULTS_BOOLS = frozenset({"show_nebula", "show_hulls", "motion_enabled"})
 _ATLAS_DEFAULTS_KEYS = frozenset(ATLAS_DISPLAY_FACTORY_DEFAULTS.keys())
 
+UI_SEARCH_CATALOG_VERSION = "mc.search.catalog.v3"
+
+# 聚合层将 maintenance 与 maintenance_decay 重复的 2 个衰减键逻辑去重并指向主模块 maintenance_decay，
+# 绝不修改 _conf_schema.json，100% 兼容老配置文件。
+SCHEMA_DUPLICATE_KEY_CANONICAL_MAP: dict[str, str] = {
+    "maintenance.memory_decay_scan_limit": "maintenance_decay.memory_decay_scan_limit",
+    "maintenance.memory_decay_include_bot_self": "maintenance_decay.memory_decay_include_bot_self",
+}
+
+UI_SEARCH_MODULE_LABELS: dict[str, str] = {
+    "appearance": "外观",
+    "atlas": "记忆星图",
+    "memory_capture": "记忆捕获",
+    "scope_control": "范围控制",
+    "portrait": "统一画像",
+    "memory_assertions": "记忆断言",
+    "memory_summary": "记忆摘要",
+    "historical_chat_import": "历史聊天导入",
+    "retrieval": "检索",
+    "retrieval_advanced": "检索进阶",
+    "source_semantic": "原文语义",
+    "memory_injection": "记忆注入",
+    "memory_humanization": "拟人化记忆",
+    "conversation_memory": "对话记忆",
+    "conversation_memory_advanced": "对话记忆进阶",
+    "core_memory": "核心记忆",
+    "context_orchestration": "上下文编排",
+    "context_orchestration_advanced": "上下文编排进阶",
+    "persona_memory": "记得这个人",
+    "private_companion_bridge": "陪伴桥接",
+    "visibility": "可见性",
+    "memory_tools": "记忆工具",
+    "memory_reconstruction": "记忆重建",
+    "knowledge_graph": "知识图谱",
+    "livingmemory_migration": "旧版记忆迁移",
+    "maintenance": "维护",
+    "maintenance_audit": "记忆审计",
+    "maintenance_decay": "记忆衰减",
+    "startup": "启动",
+    "performance": "性能调优",
+    "identity": "跨平台身份",
+    "external_api": "外部记忆接口",
+    "recall_gate": "语义召回门控",
+}
+
+UI_SEARCH_RESTART_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "external_api.enabled",
+        "external_api.listen_host",
+        "external_api.listen_port",
+        "external_api.allow_remote",
+        "startup.background_grace_seconds",
+    }
+)
+
+UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
+    "recall_gate.mode": (
+        "语义召回门控模式",
+        "闲聊跳过",
+        "短消息跳过",
+        "寒暄跳过",
+        "寒暄",
+        "Laya 门控",
+        "laya_only",
+        "rules_only",
+        "省 token 跳过",
+        "召回门控",
+        "语义门控",
+    ),
+    "recall_gate.timeout_seconds": (
+        "语义召回门控超时",
+        "门控超时",
+        "闲聊跳过超时",
+        "Laya 门控超时",
+    ),
+    "portrait.portrait_allow_owner_sensitivity_override": (
+        "私聊画像敏感度",
+        "放宽画像",
+        "放宽画像敏感度",
+        "过敏",
+        "过敏不能记",
+        "医疗",
+        "地址",
+        "行程",
+        "个人敏感信息",
+        "画像敏感度放宽",
+        "sensitivity_override",
+    ),
+    "performance.profile": (
+        "性能档位",
+        "5档性能策略",
+        "5档一键配置",
+        "智能自动",
+        "省资源",
+        "均衡推荐",
+        "高性能",
+        "慢盘兼容",
+        "0跟随档位",
+        "自动预算",
+    ),
+}
+
+# 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）
+ATLAS_DEFAULTS_CATALOG_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "setting": "dim_mode",
+        "dom_id": "atlasDefDimMode",
+        "group": "启动视图与维度",
+        "title": "星图默认维度（平面 2D / 立体 3D）",
+        "desc": "配置每次进入记忆星图时的默认维度（2D 平面星图或 WebGL2 立体 3D 星海）。",
+        "aliases": ("星图默认维度", "默认维度", "默认2D", "默认3D", "星图默认2D/3D", "立体3D默认", "dim_mode", "atlas_defaults.dim_mode"),
+        "inline_control": True,
+    },
+    {
+        "setting": "view_mode",
+        "dom_id": "atlasDefViewMode",
+        "group": "启动视图与维度",
+        "title": "星图默认视图（语义分布 / 关系图谱）",
+        "desc": "配置每次打开记忆星图时优先进入向量语义星海还是人物脉络关系图谱。",
+        "aliases": ("星图默认视图", "默认视图", "星图启动视图", "默认语义星海", "默认关系图谱", "view_mode", "atlas_defaults.view_mode"),
+    },
+    {
+        "setting": "projection_mode",
+        "dom_id": "atlasDefProjectionMode",
+        "group": "启动视图与维度",
+        "title": "星图默认语义投影方式（语义聚类 / 正交坐标）",
+        "desc": "配置语义星海启动默认采用流形聚类布局（manifold）还是正交主成分坐标（pca）。",
+        "aliases": ("语义投影方式", "默认投影", "流形投影", "PCA坐标", "正交语义坐标", "projection_mode", "atlas_defaults.projection_mode"),
+    },
+    {
+        "setting": "graph_tier",
+        "dom_id": "atlasDefGraphTier",
+        "group": "启动视图与维度",
+        "title": "星图默认图谱展开层级（宏观关系 / 完整图谱）",
+        "desc": "配置关系图谱默认显示核心宏观关系网还是完整知识图谱层级。",
+        "aliases": ("图谱展开层级", "关系网层级", "宏观关系", "完整图谱", "默认图谱层级", "graph_tier", "atlas_defaults.graph_tier"),
+    },
+    {
+        "setting": "star_colorway",
+        "dom_id": "atlasDefStarColorway",
+        "group": "星图视觉与图层",
+        "title": "星图默认配色与画面风格",
+        "desc": "配置星图启动默认画面风格：天文星表、宣纸图版、语义星彩或鎏金星河。",
+        "aliases": ("星图默认配色", "星图配色", "星图画面风格", "天文星表", "宣纸图版", "语义星彩", "鎏金星河", "star_colorway", "atlas_defaults.star_colorway"),
+    },
+    {
+        "setting": "stage_theme",
+        "dom_id": "atlasDefStageTheme",
+        "group": "星图视觉与图层",
+        "title": "星图默认画布明暗（深空 / 浅色）",
+        "desc": "配置星图舞台默认使用深色深空画布或浅色画布背景。",
+        "aliases": ("背景深空", "星图背景深空", "画布明暗", "星图深色画布", "星图浅色画布", "stage_theme", "atlas_defaults.stage_theme"),
+    },
+    {
+        "setting": "color_by",
+        "dom_id": "atlasDefColorBy",
+        "group": "星图视觉与图层",
+        "title": "星图默认着色维度（主题 / 范围 / 类型 / 时间 / 情绪）",
+        "desc": "配置星点默认按主题星团、私聊/群聊、记忆类型、时间远近或情绪印记着色。",
+        "aliases": ("默认着色维度", "星图着色", "按主题分组", "按情绪印记", "按时间远近", "color_by", "atlas_defaults.color_by"),
+    },
+    {
+        "setting": "show_nebula",
+        "dom_id": "atlasDefShowNebula",
+        "group": "星图视觉与图层",
+        "title": "星图默认显示星团底雾（星云底雾）",
+        "desc": "控制进入星图时是否默认渲染柔和的星团底雾与星云光晕背景。",
+        "aliases": ("星云底雾", "星团底雾", "星云光晕", "底雾开关", "show_nebula", "atlas_defaults.show_nebula"),
+    },
+    {
+        "setting": "show_hulls",
+        "dom_id": "atlasDefShowHulls",
+        "group": "星图视觉与图层",
+        "title": "星图默认显示社群疆域（星团轮廓）",
+        "desc": "控制进入星图时是否默认显示各主题星团的社群疆域边界轮廓。",
+        "aliases": ("社群疆域", "星团轮廓", "聚类轮廓", "边界轮廓", "show_hulls", "atlas_defaults.show_hulls"),
+    },
+    {
+        "setting": "motion_enabled",
+        "dom_id": "atlasDefMotionEnabled",
+        "group": "星图视觉与图层",
+        "title": "星图默认启用缓慢漂移（自动旋转 / 星系流光）",
+        "desc": "控制星图打开后是否默认开启柔和星海漂移与缓慢旋转动效。",
+        "aliases": ("自动旋转", "缓慢漂移", "星系流光", "星图漂移", "星图旋转", "motion_enabled", "atlas_defaults.motion_enabled"),
+    },
+    {
+        "setting": "edge_style",
+        "dom_id": "atlasDefEdgeStyle",
+        "group": "连线、标签与画质",
+        "title": "星图默认连线风格与密度",
+        "desc": "配置默认连线密度样式：主题连线、完整骨架或仅聚焦连线。",
+        "aliases": ("连线密度", "连线风格", "主题连线", "完整骨架", "仅聚焦连线", "edge_style", "atlas_defaults.edge_style"),
+    },
+    {
+        "setting": "edge_brightness",
+        "dom_id": "atlasDefEdgeBrightness",
+        "group": "连线、标签与画质",
+        "title": "星图默认连线与星光亮度",
+        "desc": "调节记忆星图连线与星系流光的默认亮度比例（40%–180%）。",
+        "aliases": ("星光亮度", "连线亮度", "星图亮度", "星点亮度", "edge_brightness", "atlas_defaults.edge_brightness"),
+    },
+    {
+        "setting": "label_density",
+        "dom_id": "atlasDefLabelDensity",
+        "group": "连线、标签与画质",
+        "title": "星图默认聚类标签密度（精简 / 均衡 / 丰富）",
+        "desc": "调节星海聚类标签与星团名称的默认显示密度，兼顾视野清爽与信息量。",
+        "aliases": ("聚类标签", "标签密度", "星团标签", "星点标签", "label_density", "atlas_defaults.label_density"),
+    },
+    {
+        "setting": "perf_tier",
+        "dom_id": "atlasDefPerfTier",
+        "group": "连线、标签与画质",
+        "title": "星图默认画质与星点渲染档位",
+        "desc": "配置星图启动默认渲染画质档位：跟随性能调优、高清画质、均衡画质或省电模式。",
+        "aliases": ("星图默认画质", "星点大小", "星点渲染画质", "画质档位", "省电模式", "高清画质", "atlas_defaults.perf_tier"),
+    },
+)
+
+UI_SEARCH_VIEWS_SPEC: tuple[dict[str, Any], ...] = (
+    {"id": "overview", "title": "总览", "group": "面板视图 · 总览", "desc": "记忆库规模、范围分布与联动状态的整体快照"},
+    {"id": "navigate", "title": "记忆导航", "group": "面板视图 · 记忆库", "desc": "按记忆归属进入：私聊、群聊、用户档案、Bot 个人、核心记忆与外部接口"},
+    {"id": "inspect", "title": "记忆检视", "group": "面板视图 · 记忆库", "desc": "按范围、类型、可见性和生命周期筛选，逐条核对记忆参数、用原文重新总结与批量操作"},
+    {"id": "core", "title": "核心记忆", "group": "面板视图 · 记忆库", "desc": "始终参与注入的稳定事实、规则与边界，按作用域与优先级排序"},
+    {"id": "botlife", "title": "Bot 日程与相册", "group": "面板视图 · 记忆库", "desc": "Bot 自己的一天：日程安排、每日状态、相册、主观记忆与细化片段"},
+    {"id": "atlas", "title": "记忆星图", "group": "快捷入口 · 洞察", "desc": "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片"},
+    {"id": "microscope", "title": "记忆显微镜", "group": "面板视图 · 洞察", "desc": "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉"},
+    {"id": "synergy", "title": "互动协同", "group": "面板视图 · 洞察", "desc": "表达权威归属、记忆触动趋势与情绪连续性 —— 只读，由陪伴插件主导"},
+    {"id": "companion", "title": "陪伴插件联动", "group": "面板视图 · 联动", "desc": "主动陪伴插件的桥接状态、能力开关与个人记忆产出"},
+    {"id": "external", "title": "外部接口与 MCP 桥接", "group": "面板视图 · 联动", "desc": "管理本机受限 API Key、Streamable HTTP / Stdio MCP 桥接与外部插件写入记忆"},
+    {"id": "chatimport", "title": "历史聊天导入", "group": "面板视图 · 导入", "desc": "从 QQ 历史、Telegram 导出文件或本地聊天文件导入并生成长期记忆"},
+    {"id": "migrate", "title": "维护与迁移", "group": "面板视图 · 导入", "desc": "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计"},
+    {"id": "queue", "title": "排队处理", "group": "面板视图 · 导入", "desc": "排队等待整理的批次，只读；总结失败的会进入「待修复」"},
+    {"id": "quarantine", "title": "待修复批次", "group": "面板视图 · 导入", "desc": "被隔离的总结批次：原文事件已冻结，需人工复核后重新排队或放弃"},
+    {"id": "processed", "title": "已处理批次", "group": "面板视图 · 导入", "desc": "已经总结完的批次：产出记忆或确认没有新增，只读"},
+    {"id": "config", "title": "模块配置", "group": "面板视图 · 设置", "desc": "按模块调整检索、注入、编排与维护策略，保存后立即写入插件配置"},
+    {"id": "prompts", "title": "提示词模板", "group": "面板视图 · 设置", "desc": "可视化微调总结与提取提示词，覆盖内容独立保存在插件数据目录，升级插件不丢失"},
+    {"id": "performance", "title": "性能调优", "group": "面板视图 · 设置", "desc": "按机器配置选择 5 档统一性能策略，也可展开微调 19 项底层参数"},
+    {"id": "acl", "title": "权限拓扑", "group": "面板视图 · 设置", "desc": "谁可以读到哪个窗口的记忆 —— 授权矩阵、单个窗口策略与全局范围开关"},
+)
+
+UI_SEARCH_CORE_ACTIONS_SPEC: tuple[dict[str, Any], ...] = (
+    {
+        "key": "appearance.dark_mode",
+        "title": "深色 / 浅色主题模式切换",
+        "group": "快捷入口 · 外观",
+        "desc": "在深色模式与护眼浅色模式间即时切换，跨控制台与「她记得的人」人物页同步生效。",
+        "view_id": "config",
+        "module_id": "appearance",
+        "focus_target": "themeToggle",
+        "inline_control": "dark_mode",
+        "intent": {"page": "legacy", "view": "config", "action": "toggle-theme", "target": {"moduleId": "appearance"}},
+        "aliases": ("深色模式", "浅色模式", "深浅色切换", "暗黑模式", "护眼浅色", "夜间模式", "日间模式", "dark mode", "light mode", "theme"),
+    },
+    {
+        "key": "appearance.density",
+        "title": "界面密度切换（舒展 / 紧凑）",
+        "group": "外观工坊",
+        "desc": "在舒展（默认）与紧凑密度模式间即时切换，跨控制台与人物页同步持久化。",
+        "view_id": "config",
+        "module_id": "appearance",
+        "focus_target": "density",
+        "inline_control": "density",
+        "intent": {"page": "legacy", "view": "config", "action": "toggle-density", "target": {"moduleId": "appearance"}},
+        "aliases": ("紧凑密度", "舒展密度", "密度切换", "紧凑模式", "舒展模式", "density", "compact", "comfortable"),
+    },
+    {
+        "key": "people.merge_legacy_bots",
+        "title": "合并历史 Bot 来源 / 清理幽灵人物与空来源",
+        "group": "快捷入口 · 她记得的人",
+        "desc": "前往人物页将历史空来源或旧版 self 归属安全合并到当前机器人，并自动清理无记忆幽灵人物记录。",
+        "view_id": "",
+        "href": "./people.html?action=merge-legacy-bots",
+        "focus_target": "mergeLegacyBotsBtn",
+        "intent": {"page": "people", "view": "people", "action": "merge-legacy-bots", "target": {}},
+        "aliases": ("合并历史来源", "合并空来源", "清理空来源", "幽灵人物", "幽灵人物清理", "归并旧版来源", "self来源", "未归属历史记录", "merge_legacy_bots"),
+    },
+    {
+        "key": "brand-icon.customize",
+        "title": "品牌图标定制工坊（自定义左上角图标）",
+        "group": "快捷入口 · 外观",
+        "desc": "上传、裁剪并预览自定义左上角品牌图标（支持 PNG/JPG/WebP/GIF），跨控制台与人物页即时生效。",
+        "view_id": "config",
+        "module_id": "appearance",
+        "focus_target": "brand-icon",
+        "intent": {"page": "legacy", "view": "config", "action": "brand-icon", "target": {"moduleId": "appearance"}},
+        "aliases": ("品牌图标", "自定义图标", "左上角图标", "图标工坊", "更换Logo", "logo", "brand-icon"),
+    },
+    {
+        "key": "overview.readiness",
+        "title": "3 步就绪自检与就绪状态条（显示 / 恢复）",
+        "group": "快捷入口 · 总览",
+        "desc": "恢复并展开总览顶部「记忆系统已就绪」自检状态条，检查总结模型、向量检索与陪伴联动状态。",
+        "view_id": "overview",
+        "focus_target": "mcReadinessBar",
+        "inline_control": "readiness_bar",
+        "intent": {"page": "legacy", "view": "overview", "action": "restore-readiness", "target": {}},
+        "aliases": ("恢复状态条", "就绪条恢复", "就绪状态条", "3 步就绪自检", "记忆系统已就绪", "显示就绪状态条"),
+    },
+    {
+        "key": "overview.tour",
+        "title": "重新开启 30 秒界面导览",
+        "group": "快捷入口 · 总览",
+        "desc": "跳转到总览并重新启动 30 秒交互式界面导览。",
+        "view_id": "overview",
+        "focus_target": "mcStartTourBtn",
+        "intent": {"page": "legacy", "view": "overview", "action": "restart-tour", "target": {}},
+        "aliases": ("30 秒导览", "30 秒界面导览", "重新开启导览", "界面导览", "新手引导"),
+    },
+    {
+        "key": "acl.window",
+        "title": "权限拓扑 · 单窗口策略配置",
+        "group": "快捷入口 · 权限拓扑",
+        "desc": "按单个私聊或群聊窗口管理可读来源、分享范围与快捷隔离策略。",
+        "view_id": "acl",
+        "focus_target": "aclPickerSearch",
+        "intent": {"page": "legacy", "view": "acl", "submode": "window", "target": {}},
+        "aliases": ("单窗口策略", "窗口策略", "群聊隔离", "单窗口权限", "acl.window"),
+    },
+    {
+        "key": "acl.matrix",
+        "title": "权限拓扑 · 跨窗口授权矩阵",
+        "group": "快捷入口 · 权限拓扑",
+        "desc": "直接切到全局跨窗口授权矩阵并聚焦矩阵搜索框，一目了然排查任意两窗口读写权限。",
+        "view_id": "acl",
+        "focus_target": "aclMxSearch",
+        "intent": {"page": "legacy", "view": "acl", "submode": "matrix", "target": {}},
+        "aliases": ("授权矩阵", "跨窗口授权矩阵", "ACL 矩阵", "权限矩阵", "全局矩阵", "acl.matrix"),
+    },
+    {
+        "key": "chatimport.telegram",
+        "title": "Telegram 聊天记录文件导入（result.json 分片上传）",
+        "group": "快捷入口 · 导入",
+        "desc": "直达历史聊天导入的文件上传页，支持 Telegram Desktop result.json 分片上传与多会话选择。",
+        "view_id": "chatimport",
+        "focus_target": "fileDrop",
+        "intent": {"page": "legacy", "view": "chatimport", "submode": "file", "target": {}},
+        "aliases": ("Telegram 导入", "Telegram 文件导入", "result.json", "tg导入", "分片上传", "文件导入"),
+    },
+    {
+        "key": "atlas.defaults",
+        "title": "记忆星图 · 14 项启动默认显示设置",
+        "group": "记忆星图 · 默认设置",
+        "desc": "打开星图启动默认显示设置弹窗，统一配置默认 2D/3D、配色、星云底雾、连线亮度与画质档位等 14 项偏好。",
+        "view_id": "atlas",
+        "focus_target": "focus:defaults",
+        "intent": {"page": "legacy", "view": "atlas", "action": "defaults", "target": {}},
+        "aliases": ("星图默认设置", "星图14项默认设置", "星图启动默认", "星图显示偏好", "默认显示设置", "atlas_defaults"),
+    },
+    {
+        "key": "migrate.livingmemory",
+        "title": "LivingMemory 旧库预览与迁移",
+        "group": "快捷入口 · 维护与迁移",
+        "desc": "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
+        "view_id": "migrate",
+        "focus_target": "lmPath",
+        "intent": {"page": "legacy", "view": "migrate", "target": {"focusTarget": "lmPath"}},
+        "aliases": ("livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"),
+    },
+)
+
 
 def normalize_atlas_defaults(
     raw: Any,
@@ -1131,6 +1492,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/ui/capabilities",
         "/ui/csrf",
         "/ui-preferences",
+        "/ui-search-catalog",
         "/stats",
         "/bots",
         "/people",
@@ -1143,6 +1505,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/acl/matrix",
         "/acl/explain",
         "/search",
+        "/search/unified",
         "/search/blocked-items",
         "/timeline",
         "/relations",
@@ -1369,11 +1732,13 @@ class PluginPageApi:
         self._audit_queue: list[tuple[Path, str, int]] = []
         self._audit_queue_lock = threading.Lock()
         self._audit_flush_task: asyncio.Task[Any] | None = None
+        self._search_catalog_cache: tuple[Any, dict[str, Any]] | None = None
 
     def _route_specs(self) -> list[tuple[str, Any, list[str], str]]:
         return [
             ("/ui/capabilities", self.ui_capabilities, ["GET"], "MemoryCompanion UI capability contract"),
             ("/ui-preferences", self.ui_preferences, ["GET"], "MemoryCompanion UI preferences"),
+            ("/ui-search-catalog", self.ui_search_catalog, ["GET"], "MemoryCompanion unified search catalog SSOT"),
             (
                 "/ui-preferences/save",
                 self.ui_preferences_save,
@@ -1413,6 +1778,7 @@ class PluginPageApi:
             ("/acl/delete", self.acl_delete, ["POST"], "MemoryCompanion Page memory ACL delete"),
             ("/acl/batch", self.acl_batch, ["POST"], "MemoryCompanion Page memory ACL batch dry-run and apply"),
             ("/search", self.search, ["POST"], "MemoryCompanion Page search"),
+            ("/search/unified", self.search_unified, ["GET"], "MemoryCompanion unified read-only dual-modal search"),
             ("/search/blocked-items", self.search_blocked_items, ["POST"], "MemoryCompanion Microscope blocked items drill-down"),
             ("/timeline", self.timeline, ["GET"], "MemoryCompanion Page timeline"),
             ("/relations", self.relations, ["GET"], "MemoryCompanion Page relations"),
@@ -2332,6 +2698,7 @@ class PluginPageApi:
             )
 
         self._write_ui_preferences(prefs)
+        self._search_catalog_cache = None
         if "dark_mode" not in result and isinstance(prefs.get("dark_mode"), bool):
             result["dark_mode"] = prefs["dark_mode"]
         if "density" not in result:
@@ -2348,6 +2715,270 @@ class PluginPageApi:
             saved_cw = str(prefs.get("atlas_star_colorway") or "").strip().lower()
             result["atlas_star_colorway"] = saved_cw if saved_cw in UI_ATLAS_COLORWAY_VALUES else ""
         return self._ok(result)
+
+    def _search_catalog_cache_key(self) -> tuple[Any, ...]:
+        """Compute lightweight cache key for GET /ui-search-catalog (<0.1ms, zero write lock)."""
+        cfg = getattr(getattr(self.plugin, "service", None), "config", None)
+        raw_cfg = getattr(cfg, "raw", None) if cfg is not None else None
+        prefs_mtime = 0
+        prefs_path = self._ui_preferences_path()
+        if prefs_path is not None:
+            try:
+                prefs_mtime = prefs_path.stat().st_mtime_ns
+            except OSError:
+                prefs_mtime = 0
+        schema_path = Path(__file__).resolve().parent / "_conf_schema.json"
+        try:
+            schema_mtime = schema_path.stat().st_mtime_ns
+        except OSError:
+            schema_mtime = 0
+        return (id(raw_cfg), schema_mtime, prefs_mtime)
+
+    @classmethod
+    def _walk_schema_leaves_with_depth(
+        cls,
+        items_obj: dict[str, Any],
+        prefix: str = "",
+        depth: int = 1,
+    ) -> list[tuple[str, str, dict[str, Any], int]]:
+        leaves: list[tuple[str, str, dict[str, Any], int]] = []
+        for key, val in (items_obj or {}).items():
+            if not isinstance(val, dict):
+                continue
+            rel = f"{prefix}.{key}" if prefix else str(key)
+            if val.get("type") == "object" and isinstance(val.get("items"), dict):
+                leaves.extend(cls._walk_schema_leaves_with_depth(val["items"], rel, depth + 1))
+            else:
+                leaves.append((rel, str(key), val, depth))
+        return leaves
+
+    def _build_ui_search_catalog_payload(self) -> dict[str, Any]:
+        from .core.performance_tuning import PERFORMANCE_GROUPS, PERFORMANCE_PARAM_BY_KEY, PERFORMANCE_PARAMS
+
+        schema = self._load_config_schema()
+        raw_prefs = self._read_ui_preferences()
+        current_atlas_defaults, _ = normalize_atlas_defaults(raw_prefs.get("atlas_defaults"), strict=False)
+
+        schema_modules: list[dict[str, Any]] = []
+        canonical_fields: dict[str, dict[str, Any]] = {}
+        canonical_field_order: list[str] = []
+        deduplicated_aliases: dict[str, str] = {}
+        raw_leaf_count = 0
+        max_depth = 1
+
+        # First pass: build all modules and record non-shadow canonical leaves
+        shadow_leaves: list[tuple[str, str, str, dict[str, Any], int]] = []
+        for mod_id, mod_schema in schema.items():
+            if not isinstance(mod_schema, dict):
+                continue
+            mod_label = UI_SEARCH_MODULE_LABELS.get(mod_id) or clean_text(mod_schema.get("description"), 80) or mod_id
+            mod_hint = clean_text(mod_schema.get("hint") or mod_schema.get("description"), 220)
+            items = mod_schema.get("items") if isinstance(mod_schema.get("items"), dict) else {}
+            leaves = self._walk_schema_leaves_with_depth(items, "", 1)
+            schema_modules.append(
+                {
+                    "id": mod_id,
+                    "label": mod_label,
+                    "desc": mod_hint or f"包含 {len(leaves)} 个配置项",
+                    "field_count": len(leaves),
+                    "protected": mod_id in UI_PROTECTED_CONFIG_MODULES,
+                }
+            )
+            for field_key, leaf_name, meta, depth in leaves:
+                raw_leaf_count += 1
+                if depth > max_depth:
+                    max_depth = depth
+                full_key = f"{mod_id}.{field_key}"
+                target_canonical = SCHEMA_DUPLICATE_KEY_CANONICAL_MAP.get(full_key)
+                if target_canonical and target_canonical != full_key:
+                    shadow_leaves.append((full_key, target_canonical, mod_id, meta, depth))
+                    continue
+                perf_spec = PERFORMANCE_PARAM_BY_KEY.get(full_key)
+                protected = self._is_protected_config_key(mod_id, field_key)
+                hot_reload = (
+                    bool(perf_spec.hot_reload)
+                    if perf_spec is not None
+                    else (full_key not in UI_SEARCH_RESTART_REQUIRED_KEYS)
+                )
+                raw_opts = meta.get("options") if isinstance(meta.get("options"), list) else (
+                    meta.get("enum") if isinstance(meta.get("enum"), list) else []
+                )
+                aliases: list[str] = [mod_id, field_key, full_key]
+                if leaf_name != field_key:
+                    aliases.append(leaf_name)
+                if perf_spec is not None:
+                    aliases.extend(str(a) for a in perf_spec.search_aliases if str(a).strip())
+                extra_al = UI_SEARCH_FIELD_EXTRA_ALIASES.get(full_key)
+                if extra_al:
+                    aliases.extend(extra_al)
+                # Deduplicate aliases case-insensitively while preserving order
+                seen_al: set[str] = set()
+                clean_aliases: list[str] = []
+                for al in aliases:
+                    s = clean_text(al, 120)
+                    if s and s.lower() not in seen_al:
+                        seen_al.add(s.lower())
+                        clean_aliases.append(s)
+
+                redirect_view = "performance" if full_key == "performance.profile" else (
+                    "performance" if perf_spec is not None else ""
+                )
+                focus_target = (
+                    "perfTierGrid"
+                    if full_key == "performance.profile"
+                    else (f"param:{full_key}" if perf_spec is not None else "")
+                )
+                entry: dict[str, Any] = {
+                    "key": full_key,
+                    "module_id": mod_id,
+                    "module_label": mod_label,
+                    "field_key": field_key,
+                    "title": clean_text(meta.get("description"), 160) or field_key,
+                    "desc": clean_text(meta.get("hint"), 320),
+                    "type": clean_text(meta.get("type"), 40) or "string",
+                    "default": meta.get("default"),
+                    "options": [str(o) for o in raw_opts[:24]],
+                    "aliases": clean_aliases,
+                    "protected": protected,
+                    "hot_reload": hot_reload,
+                    "perf_param_key": full_key if perf_spec is not None else "",
+                    "redirect_view": redirect_view,
+                    "focus_target": focus_target,
+                    "alias_keys": [],
+                    "depth": depth,
+                }
+                canonical_fields[full_key] = entry
+                canonical_field_order.append(full_key)
+
+        # Second pass: merge shadowed duplicate decay keys into their primary maintenance_decay entry
+        for shadow_key, target_canonical, shadow_mod, _meta, _depth in shadow_leaves:
+            primary = canonical_fields.get(target_canonical)
+            if primary is not None:
+                if shadow_key not in primary["alias_keys"]:
+                    primary["alias_keys"].append(shadow_key)
+                if shadow_key not in primary["aliases"]:
+                    primary["aliases"].append(shadow_key)
+                deduplicated_aliases[shadow_key] = target_canonical
+            else:
+                # Fallback if primary module was somehow removed
+                deduplicated_aliases[shadow_key] = shadow_key
+
+        schema_fields = [canonical_fields[k] for k in canonical_field_order]
+
+        perf_params_out: list[dict[str, Any]] = []
+        for spec in PERFORMANCE_PARAMS:
+            zero_means_auto = bool(getattr(spec, "zero_means_auto", False))
+            perf_params_out.append(
+                {
+                    "key": spec.key,
+                    "module_id": spec.module,
+                    "field_key": spec.field,
+                    "group": spec.group,
+                    "group_label": spec.group_label,
+                    "title": spec.label,
+                    "desc": spec.summary,
+                    "aliases": list(spec.search_aliases) + (["0 跟随档位", "自动预算"] if zero_means_auto else []),
+                    "hot_reload": bool(spec.hot_reload),
+                    "zero_means_auto": zero_means_auto,
+                    "view_id": "performance",
+                    "focus_target": f"param:{spec.key}",
+                }
+            )
+        perf_profile_entry = {
+            "key": "performance.profile",
+            "module_id": "performance",
+            "field_key": "profile",
+            "group": "profile",
+            "group_label": "性能档位",
+            "title": "性能档位（5 档一键配置）",
+            "desc": "在智能自动、省资源、均衡推荐、高性能、慢盘兼容 5 档间一键切换，可展开微调 19 项底层参数。",
+            "aliases": list(UI_SEARCH_FIELD_EXTRA_ALIASES["performance.profile"]),
+            "hot_reload": True,
+            "view_id": "performance",
+            "focus_target": "perfTierGrid",
+        }
+
+        atlas_defaults_out: list[dict[str, Any]] = []
+        for spec in ATLAS_DEFAULTS_CATALOG_SPECS:
+            setting = spec["setting"]
+            atlas_defaults_out.append(
+                {
+                    "key": f"atlas_defaults.{setting}",
+                    "setting": setting,
+                    "dom_id": spec["dom_id"],
+                    "group": f"记忆星图 · {spec['group']}",
+                    "section": spec["group"],
+                    "title": spec["title"],
+                    "desc": spec["desc"],
+                    "factory_default": ATLAS_DISPLAY_FACTORY_DEFAULTS[setting],
+                    "current_value": current_atlas_defaults.get(setting, ATLAS_DISPLAY_FACTORY_DEFAULTS[setting]),
+                    "aliases": list(spec["aliases"]),
+                    "view_id": "atlas",
+                    "focus_target": spec["dom_id"],
+                    "inline_control": "atlas_dim_mode" if spec.get("inline_control") else "",
+                    "intent": {
+                        "page": "legacy",
+                        "view": "atlas",
+                        "action": "defaults",
+                        "target": {"atlasDefaultKey": setting, "domId": spec["dom_id"]},
+                    },
+                }
+            )
+
+        has_readiness_tour = (
+            Path(__file__).resolve().parent / "pages" / "记忆面板" / "companion-tour.js"
+        ).is_file()
+        actions_out = [
+            action
+            for action in UI_SEARCH_CORE_ACTIONS_SPEC
+            if has_readiness_tour or action.get("key") not in {"overview.readiness", "overview.tour"}
+        ]
+        inline_controls_out = [
+            {"id": "dark_mode", "key": "appearance.dark_mode", "label": "深浅色切换", "safe_ui_only": True},
+            {"id": "density", "key": "appearance.density", "label": "舒展 / 紧凑密度", "safe_ui_only": True},
+            *(
+                [{"id": "readiness_bar", "key": "overview.readiness", "label": "恢复就绪状态条", "safe_ui_only": True}]
+                if has_readiness_tour
+                else []
+            ),
+            {"id": "atlas_dim_mode", "key": "atlas_defaults.dim_mode", "label": "星图默认 2D / 3D", "safe_ui_only": True},
+        ]
+
+        return {
+            "catalog_version": UI_SEARCH_CATALOG_VERSION,
+            "schema_module_count": len(schema_modules),
+            "schema_leaf_count": raw_leaf_count,
+            "schema_canonical_count": len(schema_fields),
+            "schema_max_depth": max_depth,
+            "deduplicated_aliases": deduplicated_aliases,
+            "protected_keys": sorted(UI_PROTECTED_CONFIG_KEYS),
+            "protected_modules": sorted(UI_PROTECTED_CONFIG_MODULES),
+            "schema_modules": schema_modules,
+            "schema_fields": schema_fields,
+            "performance_groups": list(PERFORMANCE_GROUPS),
+            "performance_param_count": len(perf_params_out),
+            "performance_params": perf_params_out,
+            "performance_profile": perf_profile_entry,
+            "atlas_defaults_count": len(atlas_defaults_out),
+            "atlas_defaults": atlas_defaults_out,
+            "views": list(UI_SEARCH_VIEWS_SPEC),
+            "actions": actions_out,
+            "inline_controls": inline_controls_out,
+        }
+
+    async def ui_search_catalog(self):
+        """SSOT 只读缓存接口：统一返回 Schema 全部叶子键（逻辑去重）、19 项性能参数、14 项星图默认设置、全站视图与动作。"""
+        cache_key = self._search_catalog_cache_key()
+        cached = self._search_catalog_cache
+        if cached is not None and cached[0] == cache_key:
+            return self._ok(cached[1])
+        try:
+            payload = self._build_ui_search_catalog_payload()
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] /ui-search-catalog 构建失败: %s", exc)
+            return self._err(f"搜索目录构建失败: {exc}", 500)
+        self._search_catalog_cache = (cache_key, payload)
+        return self._ok(payload)
 
     def _ui_preferences_path(self) -> Path | None:
         data_dir = getattr(self.plugin.service, "data_dir", None)
@@ -3485,6 +4116,7 @@ class PluginPageApi:
             scope = ""
         extra_excludes = (PLUGIN_NAME,) if scope == "external" else None
         cursor_kwargs: dict[str, Any] = {"cursor": parsed_cursor} if parsed_cursor is not None else {}
+        source_plugin = clean_text(args.get("source_plugin", ""), 120)
         records = await self.plugin.service.store.list_memories(
             limit=limit + 1,
             include_pending=False,
@@ -3494,6 +4126,7 @@ class PluginPageApi:
             scope="" if scope in {"profile", "external"} else scope,
             visibility="" if visibility_values else visibility,
             visibility_values=visibility_values,
+            source_plugin=source_plugin,
             source_plugin_exclude="bot_personal_bridge",
             source_plugin_excludes=extra_excludes,
             review_status="",
@@ -4485,6 +5118,74 @@ class PluginPageApi:
         preview["applied"] = True
         preview["result"] = applied
         return self._ok(preview)
+
+    async def search_unified(self):
+        """只读轻联邦实时搜索（零写锁）：精确 #ID 快查 + FTS5 BM25/多词分词 LIKE + 全量人物（突破 48 人上限）+ 星图节点。"""
+        args = self._request_args()
+        query = clean_text(args.get("q") or args.get("query") or "", 200)
+        scope = clean_text(args.get("scope", ""), 40).lower()
+        if scope not in {"", "all", "private", "group"}:
+            scope = ""
+        bot_id = clean_text(args.get("bot_id", ""), 120)
+        raw_types = clean_text(args.get("types", "memory,person,node"), 80).lower()
+        allowed_types = {"memory", "person", "node"}
+        parsed_types = tuple(
+            t.strip() for t in raw_types.split(",") if t.strip() in allowed_types
+        ) or ("memory", "person", "node")
+        limit = max(1, min(20, self._query_int("limit", 8)))
+        if not query:
+            return self._ok(
+                {
+                    "query": "",
+                    "mode": "empty",
+                    "exact_id_hit": False,
+                    "memories": [],
+                    "people": [],
+                    "people_pinyin_candidates": [],
+                    "nodes": [],
+                    "elapsed_ms": 0.0,
+                }
+            )
+        store = getattr(getattr(self.plugin, "service", None), "store", None)
+        searcher = getattr(store, "unified_search", None)
+        if not callable(searcher):
+            return self._ok(
+                {
+                    "query": query,
+                    "mode": "unavailable",
+                    "exact_id_hit": False,
+                    "memories": [],
+                    "people": [],
+                    "people_pinyin_candidates": [],
+                    "nodes": [],
+                    "elapsed_ms": 0.0,
+                }
+            )
+        try:
+            data = await searcher(
+                query=query,
+                scope=scope,
+                bot_id=bot_id,
+                types=parsed_types,
+                limit=limit,
+            )
+            return self._no_store(self._ok(data))
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] /search/unified 查询异常: %s", exc)
+            return self._no_store(
+                self._ok(
+                    {
+                        "query": query,
+                        "mode": "degraded",
+                        "exact_id_hit": False,
+                        "memories": [],
+                        "people": [],
+                        "people_pinyin_candidates": [],
+                        "nodes": [],
+                        "elapsed_ms": 0.0,
+                    }
+                )
+            )
 
     async def search(self):
         payload = await self._json()
@@ -5965,6 +6666,7 @@ class PluginPageApi:
             await self._write_plugin_config_async(changed_sections)
         else:
             await self._write_plugin_config_async({module: target})
+        self._search_catalog_cache = None
         if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):

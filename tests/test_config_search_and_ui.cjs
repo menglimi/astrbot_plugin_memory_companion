@@ -2198,7 +2198,7 @@ test("people.js: IME guard, local pinyin person search, Ctrl+K config search mod
   );
 });
 
-test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link boot parsing, and clean peopleHref back-link", () => {
+test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link boot parsing, and clean peopleHref back-link", async () => {
   const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
   const docListeners = {};
   const nodeMap = {};
@@ -2295,12 +2295,15 @@ test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link
   const backHref = vm.runInContext("peopleHref()", ctx);
   assert.equal(backHref, "./people.html?theme=dark&asset_token=tok9", "返回人物页链接应剥离 view/focus 等瞬态深链参数");
 
-  // 2) #globalSearch IME 保护：isComposing Enter 不触发跳转
+  // 2) #globalSearch IME 保护：isComposing Enter 以及 compositionend 后 80ms 宽限窗内 Enter 均不触发跳转
   nodeMap.globalSearch.value = "向量";
   nodeMap.globalSearch.fire("compositionstart");
   nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: true, keyCode: 229 });
   assert.equal(goCalls.length, 0, "globalSearch IME 组词回车不得误跳转");
   nodeMap.globalSearch.fire("compositionend");
+  nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: false });
+  assert.equal(goCalls.length, 0, "Safari compositionend 后 80ms 宽限窗内 Enter 不得误跳转");
+  await new Promise((r) => setTimeout(r, 95));
   nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: false });
   assert.equal(goCalls.length, 1);
   assert.equal(goCalls[0].v, "inspect");

@@ -74,8 +74,37 @@ const state = {
   lastHostIsDark: null,
   explicitTheme: "",
   manualThemeToggled: false,
+  atlasDefaults: null,
+  readinessBarDismissed: false,
 };
 let peopleAutoScroll = null;
+
+function createPeopleLatestRequestGuard() {
+  let seq = 0;
+  let controller = null;
+  return {
+    next() {
+      seq += 1;
+      if (controller) {
+        try { controller.abort(); } catch (_) {}
+      }
+      controller = typeof AbortController === "function" ? new AbortController() : null;
+      return { seq, signal: controller ? controller.signal : undefined };
+    },
+    isCurrent(ticket) {
+      return Boolean(ticket && ticket.seq === seq);
+    },
+    abort() {
+      seq += 1;
+      if (controller) {
+        try { controller.abort(); } catch (_) {}
+        controller = null;
+      }
+    },
+  };
+}
+const peopleLoadGuard = createPeopleLatestRequestGuard();
+const peopleFederatedGuard = createPeopleLatestRequestGuard();
 
 const el = (id) => document.getElementById(id);
 const grid = el("grid");
@@ -191,200 +220,41 @@ function buildAtlasSearchEntries() {
   const overviewHref = atlasViewHref();
   const vectorHref = atlasViewHref({ tab: "vector", dim: "3d" });
   const graphHref = atlasViewHref({ tab: "graph" });
-  const probeHref = atlasViewHref({ focus: "probe" });
-  const timelineHref = atlasViewHref({ focus: "timeline" });
-  const postcardHref = atlasViewHref({ focus: "postcard" });
+  const probeHref = atlasViewHref({ focus: "probe", action: "probe" });
+  const timelineHref = atlasViewHref({ tab: "vector", focus: "timeline", action: "timeline" });
+  const postcardHref = atlasViewHref({ focus: "postcard", action: "postcard" });
   const perfTuningHref = legacyViewHref("performance", { view: "performance", focus: "group:atlas" });
+  const hrefByKey = {
+    "atlas.overview": { href: overviewHref, hash: "#atlas", view: "atlas", viewId: "atlas" },
+    "atlas.vector_space": { href: vectorHref, hash: "#atlas", view: "atlas", viewId: "atlas" },
+    "atlas.graph": { href: graphHref, hash: "#atlas", view: "atlas", viewId: "atlas" },
+    "atlas.probe": { href: probeHref, hash: "#atlas", view: "atlas", viewId: "atlas" },
+    "atlas.timeline": { href: timelineHref, hash: "#atlas", view: "atlas", viewId: "atlas" },
+    "atlas.postcard": { href: postcardHref, hash: "#atlas", view: "atlas", viewId: "atlas" },
+    "atlas.perf_tuning": { href: perfTuningHref, hash: "#performance", view: "performance", viewId: "performance" },
+  };
+  const engine =
+    typeof window !== "undefined" && window && window.MemorySearchEngine ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getAtlasSearchEntries === "function") {
+    return engine.getAtlasSearchEntries({ includePerf: true }).map((entry) => {
+      const route = hrefByKey[entry.key] || { href: overviewHref, hash: "#atlas", view: "atlas", viewId: "atlas" };
+      return Object.assign({}, entry, {
+        view: route.view,
+        viewId: route.viewId,
+        hash: route.hash,
+        href: route.href,
+        url: route.href,
+      });
+    });
+  }
   return [
-    {
-      key: "atlas.overview",
-      kind: "view",
-      view: "atlas",
-      viewId: "atlas",
-      hash: "#atlas",
-      href: overviewHref,
-      url: overviewHref,
-      focusTarget: "",
-      title: "记忆星图",
-      group: "快捷入口 · 洞察",
-      desc: "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片。",
-      aliases: [
-        "记忆星图",
-        "星图",
-        "知识图谱",
-        "向量空间",
-        "atlas",
-        "memory atlas",
-        "jyxt",
-        "xt",
-        "zstp",
-        "xlkj",
-      ],
-      priority: 110,
-    },
-    {
-      key: "atlas.vector_space",
-      kind: "action",
-      view: "atlas",
-      viewId: "atlas",
-      hash: "#atlas",
-      href: vectorHref,
-      url: vectorHref,
-      focusTarget: "dim:3d",
-      title: "记忆星图 · 语义星海与立体 3D",
-      group: "记忆星图 · 洞察",
-      desc: "在真实嵌入向量空间中探索记忆星团与聚类轮廓，支持 2D 与 WebGL2 立体 3D 无缝切换。",
-      aliases: [
-        "语义星海",
-        "立体 3D",
-        "立体3D",
-        "3D 星图",
-        "3D",
-        "向量空间",
-        "星海",
-        "星团",
-        "WebGL2",
-        "yyxh",
-        "lt3d",
-        "vector",
-        "3d",
-        "atlas",
-      ],
-      priority: 18,
-    },
-    {
-      key: "atlas.graph",
-      kind: "action",
-      view: "atlas",
-      viewId: "atlas",
-      hash: "#atlas",
-      href: graphHref,
-      url: graphHref,
-      focusTarget: "tab:graph",
-      title: "记忆星图 · 脉络图谱",
-      group: "记忆星图 · 洞察",
-      desc: "按人物、话题、群聊与 Bot 展开三层渐进式知识关系图谱与 1–2 跳星轨子图。",
-      aliases: [
-        "脉络图谱",
-        "知识图谱",
-        "关系图谱",
-        "人物脉络",
-        "星轨",
-        "mltp",
-        "zstp",
-        "graph",
-        "ego",
-        "atlas",
-      ],
-      priority: 18,
-    },
-    {
-      key: "atlas.probe",
-      kind: "action",
-      view: "atlas",
-      viewId: "atlas",
-      hash: "#atlas",
-      href: probeHref,
-      url: probeHref,
-      focusTarget: "focus:probe",
-      title: "记忆星图 · 语义探针",
-      group: "记忆星图 · 洞察",
-      desc: "输入自然语言实时发射语义射线，在向量星海中点亮最相近的 Top-K 记忆并查看相似度。",
-      aliases: [
-        "语义探针",
-        "探针",
-        "语义射线",
-        "向量探针",
-        "相似检索",
-        "yytz",
-        "probe",
-        "atlas",
-      ],
-      priority: 18,
-    },
-    {
-      key: "atlas.timeline",
-      kind: "action",
-      view: "atlas",
-      viewId: "atlas",
-      hash: "#atlas",
-      href: timelineHref,
-      url: timelineHref,
-      focusTarget: "focus:timeline",
-      title: "记忆星图 · 时光轴回放",
-      group: "记忆星图 · 洞察",
-      desc: "沿月份直方图拖动或播放记忆成长轨迹，回看记忆星空逐渐点亮的过程。",
-      aliases: [
-        "时光轴",
-        "时光胶片",
-        "时间轴",
-        "时光回放",
-        "记忆轨迹",
-        "sgz",
-        "timeline",
-        "atlas",
-      ],
-      priority: 18,
-    },
-    {
-      key: "atlas.postcard",
-      kind: "action",
-      view: "atlas",
-      viewId: "atlas",
-      hash: "#atlas",
-      href: postcardHref,
-      url: postcardHref,
-      focusTarget: "focus:postcard",
-      title: "记忆星图 · 记忆明信片与导出",
-      group: "记忆星图 · 洞察",
-      desc: "将当前星图视角定制为 2× 高清记忆明信片 PNG，或导出子图 JSON。",
-      aliases: [
-        "记忆明信片",
-        "明信片",
-        "星图快照",
-        "导出星图",
-        "导出明信片",
-        "jymxp",
-        "mxp",
-        "postcard",
-        "snapshot",
-        "atlas",
-      ],
-      priority: 18,
-    },
-    {
-      key: "atlas.perf_tuning",
-      kind: "action",
-      view: "performance",
-      viewId: "performance",
-      hash: "#performance",
-      href: perfTuningHref,
-      url: perfTuningHref,
-      focusTarget: "group:atlas",
-      title: "记忆星图 · 性能与画质调优",
-      group: "性能调优 · 高级设置",
-      desc: "独立调整记忆星图性能档位、星海点数上限、星团聚类数、核心/完整关系网节点上限、缓存有效期与后台自动预热。",
-      aliases: [
-        "记忆星图性能档位",
-        "记忆星图性能与画质调优",
-        "星图性能",
-        "星图档位",
-        "星海点数上限",
-        "星团数量上限",
-        "核心关系网节点上限",
-        "完整关系网节点上限",
-        "星图缓存有效期",
-        "星图后台预热",
-        "atlas.perf_tier",
-        "atlas.max_vector_points",
-        "atlas.max_clusters",
-        "atlas.core_graph_max_nodes",
-        "atlas.full_graph_max_nodes",
-        "atlas.cache_ttl_seconds",
-        "atlas.background_prewarm_enabled",
-      ],
-      priority: 22,
-    },
+    { key: "atlas.overview", kind: "view", view: "atlas", viewId: "atlas", hash: "#atlas", href: overviewHref, url: overviewHref, focusTarget: "", title: "记忆星图", group: "快捷入口 · 洞察", desc: "在向量语义星海与脉络图谱中漫游记忆。", aliases: ["记忆星图", "星图", "atlas"], priority: 110 },
+    { key: "atlas.vector_space", kind: "action", view: "atlas", viewId: "atlas", hash: "#atlas", href: vectorHref, url: vectorHref, focusTarget: "dim:3d", title: "记忆星图 · 语义星海与立体 3D", group: "记忆星图 · 洞察", desc: "2D 与 WebGL2 立体 3D 语义星海。", aliases: ["语义星海", "立体3D", "3D", "atlas"], priority: 18 },
+    { key: "atlas.graph", kind: "action", view: "atlas", viewId: "atlas", hash: "#atlas", href: graphHref, url: graphHref, focusTarget: "tab:graph", title: "记忆星图 · 脉络图谱", group: "记忆星图 · 洞察", desc: "人物、话题与关系脉络图谱。", aliases: ["脉络图谱", "知识图谱", "graph", "atlas"], priority: 18 },
+    { key: "atlas.probe", kind: "action", view: "atlas", viewId: "atlas", hash: "#atlas", href: probeHref, url: probeHref, focusTarget: "focus:probe", title: "记忆星图 · 语义探针", group: "记忆星图 · 洞察", desc: "在向量星海中发射语义探针。", aliases: ["语义探针", "探针", "probe", "atlas"], priority: 18 },
+    { key: "atlas.timeline", kind: "action", view: "atlas", viewId: "atlas", hash: "#atlas", href: timelineHref, url: timelineHref, focusTarget: "focus:timeline", title: "记忆星图 · 时光轴回放", group: "记忆星图 · 洞察", desc: "按时间回放记忆星空成长轨迹。", aliases: ["时光轴", "时间轴", "timeline", "atlas"], priority: 18 },
+    { key: "atlas.postcard", kind: "action", view: "atlas", viewId: "atlas", hash: "#atlas", href: postcardHref, url: postcardHref, focusTarget: "focus:postcard", title: "记忆星图 · 记忆明信片与导出", group: "记忆星图 · 洞察", desc: "导出高清记忆明信片 PNG 或子图 JSON。", aliases: ["记忆明信片", "明信片", "postcard", "atlas"], priority: 18 },
+    { key: "atlas.perf_tuning", kind: "action", view: "performance", viewId: "performance", hash: "#performance", href: perfTuningHref, url: perfTuningHref, focusTarget: "group:atlas", title: "记忆星图 · 性能与画质调优", group: "性能调优 · 高级设置", desc: "调整星图性能档位、点数与预热参数。", aliases: ["星图性能", "星图档位", "atlas.perf_tier"], priority: 22 },
   ];
 }
 
@@ -557,12 +427,22 @@ function sanitizeCustomCss(raw) {
   return cleaned.trim().slice(0, 16384);
 }
 
-function applyDensity(density) {
+function applyDensity(density, options) {
+  const opts = options && typeof options === "object" ? options : {};
   const next = String(density || "").trim().toLowerCase() === "compact" ? "compact" : "comfortable";
   state.density = next;
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
   if (root && root.dataset) root.dataset.density = next;
   else if (root && typeof root.setAttribute === "function") root.setAttribute("data-density", next);
+  if (opts.syncStorage !== false) {
+    const boot = typeof window !== "undefined" && window && window.MemoryThemeBoot ? window.MemoryThemeBoot : null;
+    if (boot && typeof boot.writeDensity === "function") {
+      boot.writeDensity(next);
+    }
+  }
+  if (opts.persist === true) {
+    request("POST", "ui-preferences/save", null, { density: next }).catch(() => {});
+  }
   return next;
 }
 
@@ -596,6 +476,12 @@ async function loadPreferences() {
     }
     if (typeof prefs.custom_css === "string") {
       applyCustomCss(prefs.custom_css);
+    }
+    if (prefs.atlas_defaults && typeof prefs.atlas_defaults === "object") {
+      state.atlasDefaults = Object.assign({}, prefs.atlas_defaults);
+    }
+    if (typeof prefs.readiness_bar_dismissed === "boolean") {
+      state.readinessBarDismissed = prefs.readiness_bar_dismissed;
     }
     if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
       const want = prefs.dark_mode ? "dark" : "light";
@@ -702,9 +588,11 @@ const WRITE_CONFIRM_ROUTES = new Set([
   "person/erase",
   "people/merge-legacy-bots",
   "memory/delete",
+  "memories/batch",
   "core-memory/delete",
   "maintenance/clear_all",
   "maintenance/clear_scope",
+  "maintenance/summary_orphans/resolve",
   "import/livingmemory/run",
   "data/import/run",
   "portrait/govern",
@@ -779,15 +667,19 @@ async function secureWriteBody(path, body, forceRefresh) {
   return payload;
 }
 
-async function request(method, path, params, body) {
+function isAbortError(error) {
+  return Boolean(error && (error.name === "AbortError" || error.code === "ABORT_ERR"));
+}
+
+async function request(method, path, params, body, options) {
   const verb = String(method || "GET").toUpperCase();
   if (verb === "GET") {
-    return rawRequest(verb, path, params, body);
+    return rawRequest(verb, path, params, body, options);
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const payload = await secureWriteBody(path, body, attempt > 0);
     try {
-      return await rawRequest(verb, path, params, payload);
+      return await rawRequest(verb, path, params, payload, options);
     } catch (error) {
       if (attempt === 0 && isCsrfRequiredError(error)) {
         invalidateCsrfTokenCache();
@@ -798,12 +690,28 @@ async function request(method, path, params, body) {
   }
 }
 
-async function rawRequest(method, path, params, body) {
+async function rawRequest(method, path, params, body, options) {
+  const signal = options && options.signal ? options.signal : undefined;
+  if (signal && signal.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
   const bridge = getBridge() || (await waitForBridge());
+  if (signal && signal.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
   if (bridge && typeof bridge.apiGet === "function") {
     if (method === "GET") {
       const query = params && Object.keys(params).length ? params : undefined;
       const data = await bridge.apiGet(`${PAGE_ENDPOINT_PREFIX}/${path}`, query);
+      if (signal && signal.aborted) {
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
       return unwrap(data);
     }
     const data = await bridge.apiPost(`${PAGE_ENDPOINT_PREFIX}/${path}`, body || {});
@@ -813,13 +721,15 @@ async function rawRequest(method, path, params, body) {
   Object.entries(params || {}).forEach(([key, value]) => {
     if (value !== "" && value != null) url.searchParams.set(key, value);
   });
-  const response = await fetch(url.toString(), {
+  const fetchOpts = {
     method,
     credentials: "same-origin",
     cache: "no-store",
     headers: method === "GET" ? undefined : { "Content-Type": "application/json" },
     body: method === "GET" ? undefined : JSON.stringify(body || {}),
-  });
+  };
+  if (signal) fetchOpts.signal = signal;
+  const response = await fetch(url.toString(), fetchOpts);
   let data = null;
   try {
     data = await response.json();
@@ -1003,18 +913,25 @@ function resetPeopleAutoScroll() {
   }
 }
 
-async function fetchPeopleSlice(limit, offset, queryOverride) {
-  return request("GET", "people", personParams({
-    q: queryOverride !== undefined ? queryOverride : state.query,
-    sort: state.sort,
-    limit,
-    offset,
-  }));
+async function fetchPeopleSlice(limit, offset, queryOverride, signal) {
+  return request(
+    "GET",
+    "people",
+    personParams({
+      q: queryOverride !== undefined ? queryOverride : state.query,
+      sort: state.sort,
+      limit,
+      offset,
+    }),
+    null,
+    signal ? { signal } : undefined
+  );
 }
 
 async function load(options) {
   const silent = Boolean(options && options.silent);
   if (state.loading && silent) return;
+  const ticket = peopleLoadGuard.next();
   const epoch = ++state.loadEpoch;
   state.loading = true;
   state.loadingMore = false;
@@ -1037,8 +954,8 @@ async function load(options) {
     let bots = state.bots;
     while (fetchedRaw < targetCount) {
       const chunkLimit = Math.min(120, targetCount - fetchedRaw);
-      const data = await fetchPeopleSlice(chunkLimit, fetchedRaw, activeQuery);
-      if (epoch !== state.loadEpoch) return;
+      const data = await fetchPeopleSlice(chunkLimit, fetchedRaw, activeQuery, ticket.signal);
+      if (epoch !== state.loadEpoch || !peopleLoadGuard.isCurrent(ticket)) return;
       const batch = Array.isArray(data.items) ? data.items : [];
       if (fetchedRaw === 0) {
         total = Number(data.total || batch.length);
@@ -1055,7 +972,7 @@ async function load(options) {
       fetchedRaw += batch.length;
       if (batch.length < chunkLimit || fetchedRaw >= total) break;
     }
-    if (epoch !== state.loadEpoch) return;
+    if (epoch !== state.loadEpoch || !peopleLoadGuard.isCurrent(ticket)) return;
     let items = collected;
     let resolvedTotal = Math.max(collected.length, total);
     let resolvedOffset = fetchedRaw;
@@ -1080,20 +997,34 @@ async function load(options) {
     state.bots = bots;
     state.offset = resolvedOffset;
     state.hasMore = hasMore;
+    state.loadError = "";
+    state.loading = false;
     renderSummary();
     renderBotFilter();
     renderGrid();
     refreshPeopleAutoScroll();
   } catch (error) {
-    if (epoch !== state.loadEpoch) return;
+    if (isAbortError(error) || epoch !== state.loadEpoch || !peopleLoadGuard.isCurrent(ticket)) return;
     loading.hidden = true;
+    state.loadError = String((error && error.message) || error || "无法连接到记忆服务");
     if (!silent || !state.items.length) {
-      subtitle.textContent = "没连上她…";
+      subtitle.textContent = "暂时连不上记忆服务，数据没有丢失。";
+      grid.innerHTML = "";
       empty.hidden = false;
+      empty.innerHTML =
+        `<h2>暂时连不上记忆服务</h2>` +
+        `<p>当前页面未能连接到 AstrBot 后端或页面桥接（${esc(state.loadError)}），并不是记忆被清空。</p>` +
+        `<p><button id="retryPeopleLoadBtn" class="btn is-primary" type="button">重新连接</button></p>`;
+      if (typeof empty.querySelector === "function") {
+        const retryBtn = empty.querySelector("#retryPeopleLoadBtn");
+        if (retryBtn && typeof retryBtn.addEventListener === "function") {
+          retryBtn.addEventListener("click", () => load());
+        }
+      }
     }
     toast(`翻记忆失败：${error.message || error}`);
   } finally {
-    if (epoch === state.loadEpoch) {
+    if (epoch === state.loadEpoch && peopleLoadGuard.isCurrent(ticket)) {
       state.loading = false;
       loading.hidden = true;
       refreshPeopleAutoScroll();
@@ -1281,7 +1212,9 @@ function renderSummary() {
       btn.addEventListener("click", () => mergeLegacyBots(btn));
     }
   }
-  subtitle.textContent = state.total ? "点开任何一个人，都能改她怎么叫、怎么想这个人。" : "正在想…";
+  subtitle.textContent = state.total
+    ? "点开任何一个人，都能改她怎么叫、怎么想这个人。"
+    : (state.loading ? "正在想…" : "聊得越多，记住的人会自动出现在这里。");
 }
 
 function renderBotFilter() {
@@ -1325,6 +1258,7 @@ function appendGridCards(items) {
 
 function renderGrid() {
   if (!state.items.length) {
+    grid.innerHTML = "";
     const hasQuery = Boolean(state.query || isBotFiltered());
     empty.hidden = false;
     empty.innerHTML = hasQuery
@@ -1630,6 +1564,10 @@ let searchComposing = false;
 function applyPeopleSearch() {
   state.query = search.value.trim();
   if (!state.query && state.allBotId === state.botId && state.allItems.length > 0) {
+    peopleLoadGuard.abort();
+    state.loadEpoch += 1;
+    state.loading = false;
+    loading.hidden = true;
     state.items = state.allItems.slice();
     state.total = state.allTotal;
     state.offset = Math.max(state.allItems.length, state.allOffset || 0);
@@ -1641,6 +1579,10 @@ function applyPeopleSearch() {
     return;
   }
   if (state.query && canUseLocalPeopleSearch()) {
+    peopleLoadGuard.abort();
+    state.loadEpoch += 1;
+    state.loading = false;
+    loading.hidden = true;
     const matched = searchPeopleLocally(state.query);
     state.items = matched;
     state.total = matched.length;
@@ -1659,20 +1601,23 @@ function schedulePeopleSearch() {
   const delay = canUseLocalPeopleSearch() ? 90 : 260;
   searchTimer = setTimeout(applyPeopleSearch, delay);
 }
+const peopleSearchIme = createPeopleImeState();
 search.addEventListener("compositionstart", () => {
   searchComposing = true;
+  markPeopleImeStart(peopleSearchIme);
   clearTimeout(searchTimer);
 });
 search.addEventListener("compositionend", () => {
   searchComposing = false;
+  markPeopleImeEnd(peopleSearchIme);
   schedulePeopleSearch();
 });
 search.addEventListener("input", (event) => {
-  if (searchComposing || (event && event.isComposing)) return;
+  if (isPeopleImeEvent(event, peopleSearchIme)) return;
   schedulePeopleSearch();
 });
 search.addEventListener("keydown", (event) => {
-  if (searchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+  if (isPeopleImeEvent(event, peopleSearchIme)) return;
   if (event && event.key === "Enter") {
     clearTimeout(searchTimer);
     applyPeopleSearch();
@@ -1680,21 +1625,30 @@ search.addEventListener("keydown", (event) => {
 });
 
 /* ============================================================
-   全局配置与视图快搜（Ctrl+K / Cmd+K / / 快捷键 + 顶栏入口）
-   与 legacy.html 共用 search-engine.js 单一真相源（PANEL_MODULE_LABELS /
-   PANEL_FIELD_ALIASES / PANEL_NAV_ENTRIES / buildUnifiedSearchCatalog）
+   全站统一双模态命令面板（Ctrl+K / Cmd+K / / 快捷键 + 顶栏入口）
+   与 legacy.html 共用 search-engine.js 单一真相源 + /search/unified 实时联邦检索
    ============================================================ */
+const PEOPLE_SEARCH_SCOPES = [
+  { id: "all", label: "全部" },
+  { id: "config", label: "配置与设置" },
+  { id: "memory", label: "记忆内容" },
+  { id: "person", label: "人物" },
+  { id: "atlas", label: "星图节点" },
+];
+
 const PEOPLE_QUICK_CHIPS = [
+  "合并历史来源",
+  "记忆星图",
+  "星图默认设置",
+  "闲聊跳过",
+  "私聊画像敏感度",
+  "深色模式",
   "性能调优",
   "一键瘦身",
   "向量存储精度",
   "跨群衔接",
   "拟人化记忆",
-  "记得这个人",
   "配色主题",
-  "总结模型",
-  "待复核",
-  "旧版记忆迁移",
 ];
 
 function getPeoplePerfParamAliases() {
@@ -1724,6 +1678,7 @@ function getPeopleSearchRegistryVersion() {
 const configSearch = {
   open: false,
   query: "",
+  scope: "all",
   selectedIndex: 0,
   loading: false,
   error: "",
@@ -1737,7 +1692,15 @@ const configSearch = {
   index: null,
   hits: [],
   composing: false,
+  imeState: { composing: false, lastCompositionEndAt: 0 },
   debounceTimer: 0,
+  federatedTimer: 0,
+  federatedLoading: false,
+  federatedQuery: "",
+  federatedError: "",
+  federated: { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false },
+  serverCatalog: null,
+  serverCatalogPromise: null,
   renderPending: false,
   closeTimer: 0,
   lastPointerX: null,
@@ -1768,8 +1731,69 @@ function isPeopleEditableTarget(target) {
   return false;
 }
 
-function isPeopleImeEvent(event, composingFlag) {
-  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+function peopleImeNowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function createPeopleImeState() {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.createImeState === "function") return engine.createImeState();
+  return { composing: false, lastCompositionEndAt: 0 };
+}
+
+function markPeopleImeStart(imeState) {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.markImeCompositionStart === "function") return engine.markImeCompositionStart(imeState);
+  if (imeState && typeof imeState === "object") imeState.composing = true;
+}
+
+function markPeopleImeEnd(imeState) {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.markImeCompositionEnd === "function") return engine.markImeCompositionEnd(imeState);
+  if (imeState && typeof imeState === "object") {
+    imeState.composing = false;
+    imeState.lastCompositionEndAt = peopleImeNowMs();
+  }
+}
+
+function isPeopleImeEvent(event, stateOrFlag) {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.isImeComposing === "function") {
+    return engine.isImeComposing(event, stateOrFlag);
+  }
+  if (event && (event.isComposing || event.keyCode === 229 || event.key === "Process")) return true;
+  if (!stateOrFlag) return false;
+  if (typeof stateOrFlag === "boolean") return stateOrFlag;
+  if (stateOrFlag.composing) return true;
+  if (stateOrFlag.lastCompositionEndAt > 0) {
+    const key = String((event && event.key) || "");
+    if (key === "Enter" || key === "Escape") {
+      if (peopleImeNowMs() - stateOrFlag.lastCompositionEndAt <= 80) {
+        return true;
+      }
+      stateOrFlag.lastCompositionEndAt = 0;
+    } else if (key) {
+      stateOrFlag.lastCompositionEndAt = 0;
+    }
+  }
+  return false;
+}
+
+function isPeopleTopLayerL0ModalOpen() {
+  if (typeof document === "undefined" || !document) return false;
+  try {
+    const confirmDialog = el("personConfirm");
+    if (confirmDialog && confirmDialog.open) return true;
+    if (typeof document.querySelector === "function") {
+      if (document.querySelector(".inline-confirm-overlay")) return true;
+      if (document.querySelector("#mcBiOverlay:not([hidden])")) return true;
+      if (document.querySelector(".mc-bi-overlay.is-open")) return true;
+      if (document.querySelector("#assemblyViewer:not([hidden])")) return true;
+    }
+  } catch (_) {}
+  return false;
 }
 
 function prefersReducedMotionPeople() {
@@ -1933,19 +1957,202 @@ function ensurePeopleConfigIndex() {
   return configSearch.index;
 }
 
-function runPeopleConfigSearch(rawQuery) {
-  const query = String(rawQuery || "").trim();
+function resolvePeopleSearchContext(rawQuery) {
+  const engine = getSearchEngine();
+  const parsed =
+    engine && typeof engine.parseQueryPrefix === "function"
+      ? engine.parseQueryPrefix(rawQuery)
+      : { scope: "all", prefix: "", term: String(rawQuery || "").trim(), raw: String(rawQuery || "").trim() };
+  const effectiveScope = parsed.prefix
+    ? parsed.scope === "action"
+      ? "config"
+      : parsed.scope
+    : configSearch.scope || "all";
+  return {
+    raw: parsed.raw,
+    prefix: parsed.prefix,
+    term: parsed.term,
+    scope: effectiveScope,
+  };
+}
+
+function runPeopleConfigSearch(rawQuery, options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const ctx = resolvePeopleSearchContext(rawQuery);
+  const query = ctx.term;
   const index = ensurePeopleConfigIndex();
   if (!query || !index) return [];
   const engine = getSearchEngine();
+  let hits = [];
   if (engine && typeof engine.search === "function" && !index.fallback) {
-    return engine.search(index, query, { limit: 36 });
+    hits = engine.search(index, query, { limit: 48 });
+  } else {
+    const lower = query.toLowerCase();
+    hits = (index.items || [])
+      .filter((it) => [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase().includes(lower))
+      .slice(0, 48)
+      .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
   }
-  const lower = query.toLowerCase();
-  return (index.items || [])
-    .filter((it) => [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase().includes(lower))
-    .slice(0, 36)
-    .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
+  if (engine && typeof engine.deduplicateSearchHits === "function") {
+    hits = engine.deduplicateSearchHits(hits, query);
+  }
+  const scope = opts.scope || ctx.scope;
+  if (ctx.prefix === ">") {
+    hits = hits.filter((h) => h.item && (h.item.kind === "action" || h.item.kind === "view" || h.item.kind === "page"));
+  } else if (ctx.prefix === "?") {
+    hits = hits.filter((h) => h.item && (h.item.kind === "field" || h.item.kind === "module"));
+  } else if (scope === "config") {
+    hits = hits.filter((h) => h.item && h.item.kind !== "person");
+  } else if (scope === "person") {
+    hits = hits.filter((h) => h.item && h.item.kind === "person");
+  } else if (scope === "atlas") {
+    hits = hits.filter((h) => {
+      const it = h.item;
+      if (!it) return false;
+      const k = String(it.key || "");
+      return it.viewId === "atlas" || k.startsWith("atlas.") || k.startsWith("atlas_defaults.");
+    });
+  }
+  return hits.slice(0, 36);
+}
+
+function resetPeopleFederatedSearchState() {
+  clearTimeout(configSearch.federatedTimer);
+  configSearch.federatedTimer = 0;
+  peopleFederatedGuard.abort();
+  configSearch.federatedLoading = false;
+  configSearch.federatedQuery = "";
+  configSearch.federated = { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false };
+}
+
+function schedulePeopleFederatedSearch(rawQuery) {
+  const ctx = resolvePeopleSearchContext(rawQuery);
+  clearTimeout(configSearch.federatedTimer);
+  configSearch.federatedTimer = 0;
+  if (!ctx.term || ctx.scope === "config" || ctx.prefix === ">" || ctx.prefix === "?") {
+    resetPeopleFederatedSearchState();
+    return;
+  }
+  const typesList =
+    ctx.scope === "memory"
+      ? "memory"
+      : ctx.scope === "person"
+      ? "person"
+      : ctx.scope === "atlas"
+      ? "node,memory"
+      : "memory,person,node";
+  const reqSig = `${typesList}::${ctx.raw}`;
+  if (configSearch.federatedQuery === reqSig && !configSearch.federatedLoading) return;
+
+  configSearch.federatedLoading = true;
+  configSearch.federatedTimer = setTimeout(async () => {
+    configSearch.federatedTimer = 0;
+    if (!configSearch.open) return;
+    const ticket = peopleFederatedGuard.next();
+    try {
+      const qParam = ctx.prefix === "#" ? `#${ctx.term}` : ctx.term;
+      const res = await request(
+        "GET",
+        "search/unified",
+        { q: qParam, types: typesList, limit: 6 },
+        null,
+        { signal: ticket.signal }
+      );
+      if (!peopleFederatedGuard.isCurrent(ticket) || !configSearch.open) return;
+      let people = Array.isArray(res && res.people) ? res.people.slice() : [];
+      const pinyinPool = Array.isArray(res && res.people_pinyin_candidates) ? res.people_pinyin_candidates : [];
+      const engine = getSearchEngine();
+      if (people.length < 6 && pinyinPool.length && engine && typeof engine.prepare === "function" && typeof engine.search === "function") {
+        try {
+          const pIdx = engine.prepare(pinyinPool, {
+            getTitle: (p) => p.display_name || p.user_id || "",
+            getDesc: (p) => [p.address, p.relation_label, p.relation_note].filter(Boolean).join(" "),
+            getKey: (p) => p.user_id || "",
+            getAliases: (p) => [p.address, p.relation_label].concat(Array.isArray(p.aliases) ? p.aliases : []).filter(Boolean),
+          });
+          const pHits = engine.search(pIdx, ctx.term, { limit: 6 - people.length });
+          const seenUids = new Set(people.map((p) => p.user_id));
+          for (let i = 0; i < pHits.length; i += 1) {
+            const p = pHits[i].item;
+            if (p && !seenUids.has(p.user_id)) {
+              seenUids.add(p.user_id);
+              people.push(p);
+            }
+          }
+        } catch (_) {}
+      }
+      configSearch.federated = {
+        memories: Array.isArray(res && res.memories) ? res.memories : [],
+        people,
+        nodes: Array.isArray(res && res.nodes) ? res.nodes : [],
+        mode: String((res && res.mode) || ""),
+        exact_id_hit: Boolean(res && res.exact_id_hit),
+      };
+      configSearch.federatedQuery = reqSig;
+      configSearch.federatedError = "";
+      configSearch.federatedLoading = false;
+      renderPeopleConfigSearchResults();
+    } catch (error) {
+      if (isAbortError(error) || !peopleFederatedGuard.isCurrent(ticket)) return;
+      configSearch.federated = { memories: [], people: [], nodes: [], mode: "", exact_id_hit: false };
+      configSearch.federatedQuery = "";
+      configSearch.federatedError = String((error && error.message) || error || "联邦搜索暂不可用");
+      configSearch.federatedLoading = false;
+      if (configSearch.open) renderPeopleConfigSearchResults();
+    }
+  }, 180);
+}
+
+function getPeopleInlineControlLabel(controlId) {
+  if (controlId === "dark_mode") return state.theme === "dark" ? "切至浅色" : "切至深色";
+  if (controlId === "density") return state.density === "compact" ? "切至舒展" : "切至紧凑";
+  if (controlId === "readiness_bar") return state.readinessBarDismissed ? "恢复显示" : "已显示";
+  if (controlId === "atlas_dim_mode") {
+    const curDim = (state.atlasDefaults && state.atlasDefaults.dim_mode) || "2d";
+    return curDim === "3d" ? "默认改 2D" : "默认改 3D";
+  }
+  return "";
+}
+
+async function runPeopleInlineQuickControl(controlId) {
+  if (controlId === "dark_mode") {
+    const nextTheme = state.theme === "dark" ? "light" : "dark";
+    applyTheme(nextTheme, { persist: true });
+    toast(`已切换为${nextTheme === "dark" ? "深色模式" : "护眼浅色模式"}`);
+    renderPeopleConfigSearchResults();
+    return;
+  }
+  if (controlId === "density") {
+    const nextDensity = state.density === "compact" ? "comfortable" : "compact";
+    applyDensity(nextDensity, { persist: true });
+    toast(`已切换为${nextDensity === "compact" ? "紧凑密度" : "舒展密度"}`);
+    renderPeopleConfigSearchResults();
+    return;
+  }
+  if (controlId === "readiness_bar") {
+    state.readinessBarDismissed = false;
+    try {
+      await request("POST", "ui-preferences/save", null, { readiness_bar_dismissed: false });
+      toast("总览就绪状态条已恢复显示");
+    } catch (error) {
+      toast(`恢复失败：${(error && error.message) || error}`);
+    }
+    renderPeopleConfigSearchResults();
+    return;
+  }
+  if (controlId === "atlas_dim_mode") {
+    const curDim = (state.atlasDefaults && state.atlasDefaults.dim_mode) || "2d";
+    const nextDim = curDim === "3d" ? "2d" : "3d";
+    try {
+      const res = await request("POST", "ui-preferences/save", null, { atlas_defaults: { dim_mode: nextDim } });
+      state.atlasDefaults =
+        (res && res.atlas_defaults) || Object.assign({}, state.atlasDefaults, { dim_mode: nextDim });
+      toast(`已将星图启动默认维度设为 ${nextDim.toUpperCase()}`);
+    } catch (error) {
+      toast(`保存星图默认维度失败：${(error && error.message) || error}`);
+    }
+    renderPeopleConfigSearchResults();
+  }
 }
 
 function highlightPeopleSearchText(text, matchedTerms) {
@@ -1957,6 +2164,17 @@ function highlightPeopleSearchText(text, matchedTerms) {
 }
 
 async function ensurePeopleConfigSchemaLoaded() {
+  if (!configSearch.serverCatalog && !configSearch.serverCatalogPromise) {
+    configSearch.serverCatalogPromise = request("GET", "ui-search-catalog")
+      .then((cat) => {
+        if (cat && typeof cat === "object") configSearch.serverCatalog = cat;
+        return cat;
+      })
+      .catch(() => null)
+      .finally(() => {
+        configSearch.serverCatalogPromise = null;
+      });
+  }
   if (configSearch.schema && configSearch.schema.schema) return configSearch.schema;
   if (!configSearch.fetchPromise) {
     configSearch.loading = true;
@@ -2006,6 +2224,16 @@ function flushPeopleConfigRender() {
   renderPeopleConfigSearchResults();
 }
 
+function syncPeopleConfigSearchScopeTabs(modal) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return;
+  const ctx = resolvePeopleSearchContext(configSearch.query);
+  modal.querySelectorAll("[data-search-scope]").forEach((btn) => {
+    const active = btn.dataset && btn.dataset.searchScope === ctx.scope;
+    if (btn.classList) btn.classList.toggle("is-active", active);
+    if (typeof btn.setAttribute === "function") btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
 function ensurePeopleConfigSearchModal() {
   if (typeof document === "undefined" || !document || typeof document.createElement !== "function" || !document.body) {
     return null;
@@ -2016,6 +2244,10 @@ function ensurePeopleConfigSearchModal() {
   modal.id = "peopleConfigSearchModal";
   modal.className = "cfg-search-overlay";
   modal.hidden = true;
+  const scopePillsHtml = PEOPLE_SEARCH_SCOPES.map(
+    (sc) =>
+      `<button type="button" class="cfg-search-scope-pill${sc.id === "all" ? " is-active" : ""}" data-search-scope="${esc(sc.id)}" role="tab" aria-selected="${sc.id === "all" ? "true" : "false"}">${esc(sc.label)}</button>`
+  ).join("");
   modal.innerHTML =
     '<div class="cfg-search-dialog" role="dialog" aria-modal="true" aria-labelledby="peopleCfgSearchTitle">' +
       '<div class="cfg-search-head">' +
@@ -2024,24 +2256,57 @@ function ensurePeopleConfigSearchModal() {
             '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
           "</svg>" +
         "</span>" +
-        '<input id="peopleConfigSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="peopleConfigSearchBody" placeholder="搜索全部配置项、性能调优、面板视图或人物（如 向量精度 / xljd / 一键瘦身）" autocomplete="off" spellcheck="false" aria-label="全局配置与视图搜索" />' +
+        '<input id="peopleConfigSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="peopleConfigSearchBody" placeholder="搜配置、星图设置、人物，或直接搜记忆 / #ID / @人名（支持拼音与同义词）" autocomplete="off" spellcheck="false" aria-label="全站统一双模态搜索" />' +
         '<button type="button" class="cfg-search-clear" id="peopleConfigSearchClear" aria-label="清空搜索" hidden>×</button>' +
         '<span class="cfg-search-count" id="peopleConfigSearchCount"></span>' +
         '<button type="button" class="cfg-search-esc" id="peopleConfigSearchClose" aria-label="关闭搜索">Esc</button>' +
       "</div>" +
-      '<span id="peopleCfgSearchTitle" class="sr-only">全局配置与视图搜索</span>' +
-      '<div class="cfg-search-body" id="peopleConfigSearchBody" role="listbox" aria-label="配置搜索结果"></div>' +
+      '<div class="cfg-search-scopes" id="peopleConfigSearchScopes" role="tablist" aria-label="搜索范围">' +
+        scopePillsHtml +
+        '<span class="cfg-search-prefix-hint">#ID · @人名 · &gt;动作 · ?配置</span>' +
+      "</div>" +
+      '<span id="peopleCfgSearchTitle" class="sr-only">全站统一双模态搜索</span>' +
+      '<div class="cfg-search-body" id="peopleConfigSearchBody" role="listbox" aria-label="搜索结果"></div>' +
       '<div class="cfg-search-foot">' +
         '<span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>' +
-        '<span><kbd>Enter</kbd> 直达控制台对应项</span>' +
-        '<span><kbd>Esc</kbd> 关闭</span>' +
-        '<span class="cfg-search-foot-right">支持同义词 · 拼音首字母 · 错字容错</span>' +
+        '<span><kbd>Tab</kbd> 切范围</span>' +
+        '<span><kbd>Enter</kbd> 执行/详情</span>' +
+        '<span><kbd>Alt+Enter</kbd> 星图飞镜</span>' +
+        '<span class="cfg-search-foot-right">双模态：0ms 配置 + 实时全量人物与记忆</span>' +
       "</div>" +
     "</div>";
 
   modal.addEventListener("click", (event) => {
     if (event.target === modal) {
       closePeopleConfigSearch();
+      return;
+    }
+    const inlineBtn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-inline-control]") : null;
+    if (inlineBtn) {
+      event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      runPeopleInlineQuickControl(inlineBtn.dataset.inlineControl);
+      return;
+    }
+    const flyBtn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-atlas-fly]") : null;
+    if (flyBtn) {
+      event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      const idx = Number(flyBtn.dataset.searchAtlasFly);
+      if (Number.isFinite(idx) && configSearch.hits[idx]) {
+        activatePeopleConfigSearchHit(configSearch.hits[idx], { atlasFly: true });
+      }
+      return;
+    }
+    const scopeBtn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-scope]") : null;
+    if (scopeBtn) {
+      configSearch.scope = scopeBtn.dataset.searchScope || "all";
+      configSearch.selectedIndex = 0;
+      syncPeopleConfigSearchScopeTabs(modal);
+      schedulePeopleConfigRender(0);
+      schedulePeopleFederatedSearch(configSearch.query);
+      const input = el("peopleConfigSearchInput");
+      if (input && typeof input.focus === "function") input.focus();
       return;
     }
     const chip = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-chip]") : null;
@@ -2052,6 +2317,7 @@ function ensurePeopleConfigSearchModal() {
         configSearch.query = input.value;
         configSearch.selectedIndex = 0;
         schedulePeopleConfigRender(0);
+        schedulePeopleFederatedSearch(configSearch.query);
         input.focus();
       }
       return;
@@ -2065,7 +2331,7 @@ function ensurePeopleConfigSearchModal() {
     if (row) {
       const idx = Number(row.dataset.searchHit);
       if (Number.isFinite(idx) && configSearch.hits[idx]) {
-        activatePeopleConfigSearchHit(configSearch.hits[idx]);
+        activatePeopleConfigSearchHit(configSearch.hits[idx], { atlasFly: Boolean(event.altKey) });
       }
       return;
     }
@@ -2104,25 +2370,42 @@ function ensurePeopleConfigSearchModal() {
   if (input) {
     input.addEventListener("compositionstart", () => {
       configSearch.composing = true;
+      markPeopleImeStart(configSearch.imeState);
       clearTimeout(configSearch.debounceTimer);
       configSearch.debounceTimer = 0;
     });
     input.addEventListener("compositionend", () => {
       configSearch.composing = false;
+      markPeopleImeEnd(configSearch.imeState);
       configSearch.query = input.value;
       configSearch.selectedIndex = 0;
       schedulePeopleConfigRender(0);
+      schedulePeopleFederatedSearch(configSearch.query);
     });
     input.addEventListener("input", (event) => {
       configSearch.query = input.value;
       configSearch.selectedIndex = 0;
       if (clearBtn) clearBtn.hidden = !input.value;
-      if (isPeopleImeEvent(event, configSearch.composing)) return;
+      if (isPeopleImeEvent(event, configSearch.imeState)) return;
       schedulePeopleConfigRender(90);
+      schedulePeopleFederatedSearch(configSearch.query);
     });
     input.addEventListener("keydown", (event) => {
-      if (isPeopleImeEvent(event, configSearch.composing)) return;
+      if (isPeopleImeEvent(event, configSearch.imeState)) return;
       const key = String(event.key || "");
+      if (key === "Tab") {
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        const curIdx = PEOPLE_SEARCH_SCOPES.findIndex((s) => s.id === configSearch.scope);
+        const delta = event.shiftKey ? -1 : 1;
+        const nextIdx = (Math.max(0, curIdx) + delta + PEOPLE_SEARCH_SCOPES.length) % PEOPLE_SEARCH_SCOPES.length;
+        configSearch.scope = PEOPLE_SEARCH_SCOPES[nextIdx].id;
+        configSearch.selectedIndex = 0;
+        syncPeopleConfigSearchScopeTabs(modal);
+        schedulePeopleConfigRender(0);
+        schedulePeopleFederatedSearch(configSearch.query);
+        return;
+      }
       if (key === "ArrowDown") {
         flushPeopleConfigRender();
         if (!configSearch.hits.length) return;
@@ -2161,7 +2444,7 @@ function ensurePeopleConfigSearchModal() {
         if (hit) {
           event.preventDefault();
           if (typeof event.stopPropagation === "function") event.stopPropagation();
-          activatePeopleConfigSearchHit(hit);
+          activatePeopleConfigSearchHit(hit, { atlasFly: Boolean(event.altKey) });
         }
       } else if (key === "Escape") {
         event.preventDefault();
@@ -2176,6 +2459,7 @@ function ensurePeopleConfigSearchModal() {
       if (input) input.value = "";
       configSearch.query = "";
       configSearch.selectedIndex = 0;
+      resetPeopleFederatedSearchState();
       schedulePeopleConfigRender(0);
       if (input) input.focus();
     });
@@ -2218,14 +2502,15 @@ function renderPeopleConfigSearchResults() {
   if (!body) return;
   const query = String(configSearch.query || "").trim();
   if (clearBtn) clearBtn.hidden = !configSearch.query;
+  syncPeopleConfigSearchScopeTabs(modal);
 
   ensurePeopleConfigIndex();
   const hasSchema = Boolean(configSearch.schema && configSearch.schema.schema);
   const statusBanner =
     !hasSchema && configSearch.loading
-      ? '<div class="cfg-search-status-banner" role="status"><span>正在载入全部模块配置项… 快捷入口、面板视图与人物已可搜索</span></div>'
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在载入全部模块配置项… 快捷入口、面板视图与全量人物/记忆已可搜索</span></div>'
       : !hasSchema && configSearch.error
-      ? `<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（${esc(configSearch.error)}），仍可搜索快捷入口与视图</span><button type="button" class="cfg-search-retry" data-search-retry>重试</button></div>`
+      ? `<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（${esc(configSearch.error)}），仍可搜索快捷入口、人物与记忆</span><button type="button" class="cfg-search-retry" data-search-retry>重试</button></div>`
       : "";
 
   if (!query) {
@@ -2238,18 +2523,27 @@ function renderPeopleConfigSearchResults() {
         ? "快捷入口可用 · 索引中…"
         : `快捷入口 · ${configSearch.catalog.length} 项`;
     }
+    const engine = getSearchEngine();
+    const recentItems = engine && typeof engine.getRecentSearches === "function" ? engine.getRecentSearches() : [];
+    const recentHtml = recentItems.length
+      ? '<div class="cfg-search-sec-label">最近访问</div><div class="cfg-search-chips">' +
+        recentItems
+          .map((r) => `<button type="button" class="cfg-search-chip is-recent" data-search-chip="${esc(r.query || r.title)}">${esc(r.title)}</button>`)
+          .join("") +
+        "</div>"
+      : "";
     const chipsHtml = PEOPLE_QUICK_CHIPS
       .map((label) => `<button type="button" class="cfg-search-chip" data-search-chip="${esc(label)}">${esc(label)}</button>`)
       .join("");
     const schema = (configSearch.schema && configSearch.schema.schema) || {};
     const featuredIds = [
       "retrieval_advanced",
+      "recall_gate",
       "conversation_memory_advanced",
       "memory_humanization",
       "persona_memory",
       "appearance",
-      "memory_summary",
-      "identity",
+      "portrait",
       "livingmemory_migration",
     ].filter((id) => Object.prototype.hasOwnProperty.call(schema, id));
     const modGrid = featuredIds
@@ -2263,19 +2557,106 @@ function renderPeopleConfigSearchResults() {
     body.innerHTML =
       statusBanner +
       '<div class="cfg-search-welcome">' +
-        '<div class="cfg-search-sec-label">快捷直达</div>' +
+        recentHtml +
+        `<div class="cfg-search-sec-label"${recentHtml ? ' style="margin-top:12px"' : ""}>人物页推荐 · 快捷直达</div>` +
         `<div class="cfg-search-chips">${chipsHtml}</div>` +
         (modGrid ? `<div class="cfg-search-sec-label" style="margin-top:14px">常用配置模块</div><div class="cfg-search-modgrid">${modGrid}</div>` : "") +
       "</div>";
     return;
   }
 
-  const hits = runPeopleConfigSearch(query);
-  configSearch.hits = hits;
-  if (configSearch.selectedIndex >= hits.length) configSearch.selectedIndex = 0;
-  if (countEl) countEl.textContent = `命中 ${hits.length} 项`;
+  const ctx = resolvePeopleSearchContext(query);
+  const showLocalZone = ctx.scope !== "memory";
+  const localHits = showLocalZone && ctx.term ? runPeopleConfigSearch(query, { scope: ctx.scope }) : [];
+  const showFedZone = ctx.scope !== "config" && ctx.prefix !== ">" && ctx.prefix !== "?" && Boolean(ctx.term);
+  const fed = showFedZone ? configSearch.federated : { memories: [], people: [], nodes: [] };
+  const localPersonUids = new Set(
+    localHits.filter((h) => h.item && h.item.kind === "person" && h.item.userId).map((h) => String(h.item.userId))
+  );
+  const fedPeople = (ctx.scope === "all" || ctx.scope === "person" ? (fed.people || []) : []).filter(
+    (p) => p && !localPersonUids.has(String(p.user_id || ""))
+  );
+  const fedMemories = ctx.scope === "all" || ctx.scope === "memory" || ctx.scope === "atlas" ? (fed.memories || []) : [];
+  const fedNodes = ctx.scope === "all" || ctx.scope === "atlas" ? (fed.nodes || []) : [];
 
-  if (!hits.length) {
+  const combinedHits = [];
+  const localCap = showFedZone && (fedPeople.length || fedMemories.length || fedNodes.length) ? 14 : 36;
+  const shownLocal = localHits.slice(0, localCap);
+  for (let i = 0; i < shownLocal.length; i += 1) combinedHits.push(shownLocal[i]);
+
+  for (let i = 0; i < fedPeople.length; i += 1) {
+    const p = fedPeople[i];
+    combinedHits.push({
+      item: {
+        kind: "person_hit",
+        userId: p.user_id,
+        platform: p.platform || "",
+        botId: p.bot_id || "",
+        title: p.display_name || p.user_id,
+        group: "实时联邦 · 全量人物",
+        desc: [p.band_label ? `分量 ${p.weight || 0}（${p.band_label}）` : "", p.memory_count ? `${p.memory_count} 条记忆` : "", p.relation_label || "", p.address ? `称呼「${p.address}」` : ""].filter(Boolean).join(" · "),
+        key: `person.${p.user_id}`,
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "federated",
+    });
+  }
+  for (let i = 0; i < fedMemories.length; i += 1) {
+    const m = fedMemories[i];
+    combinedHits.push({
+      item: {
+        kind: "memory_hit",
+        memoryId: m.id,
+        inAtlasVector: Boolean(m.in_atlas_vector),
+        title: m.snippet || m.id,
+        group: "实时联邦 · 记忆",
+        desc: [m.scope === "private" ? "私聊" : m.scope === "group" ? "群聊" : m.scope || "", m.durability === "pinned" ? "刻骨" : "", m.subject_name || "", m.occurred_at ? String(m.occurred_at).slice(0, 10) : ""].filter(Boolean).join(" · "),
+        key: m.id,
+        matchSource: m.match_source || "",
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "federated",
+    });
+  }
+  for (let i = 0; i < fedNodes.length; i += 1) {
+    const nd = fedNodes[i];
+    combinedHits.push({
+      item: {
+        kind: "node_hit",
+        nodeId: nd.node_id,
+        nodeType: nd.node_type || "topic",
+        title: nd.label || nd.node_id,
+        group: "实时联邦 · 星图节点",
+        desc: [nd.node_type || "", nd.degree ? `关联度 ${nd.degree}` : ""].filter(Boolean).join(" · "),
+        key: `node.${nd.node_id}`,
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "federated",
+    });
+  }
+  if (showFedZone && ctx.term && (ctx.scope === "all" || ctx.scope === "memory")) {
+    combinedHits.push({
+      item: {
+        kind: "inspect_all",
+        query: ctx.prefix === "#" ? `#${ctx.term}` : ctx.term,
+        title: `在控制台记忆检视页查看「${ctx.term}」的全部匹配`,
+        group: "记忆库 · 全量检索",
+        desc: "前往记忆检视页按多词分词与标签筛选完整记忆列表",
+        key: `inspect.q=${ctx.term}`,
+      },
+      matchedTerms: [ctx.term],
+      matchKind: "action",
+    });
+  }
+
+  configSearch.hits = combinedHits;
+  if (configSearch.selectedIndex >= combinedHits.length) configSearch.selectedIndex = 0;
+  if (countEl) {
+    const totalShown = combinedHits.length - (combinedHits.some((h) => h.item.kind === "inspect_all") ? 1 : 0);
+    countEl.textContent = configSearch.federatedLoading ? `命中 ${totalShown} 项 · 检索记忆中…` : `命中 ${totalShown} 项`;
+  }
+
+  if (!combinedHits.length) {
     if (input && typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
     const chipsHtml = PEOPLE_QUICK_CHIPS.slice(0, 5)
       .map((label) => `<button type="button" class="cfg-search-chip" data-search-chip="${esc(label)}">${esc(label)}</button>`)
@@ -2283,53 +2664,89 @@ function renderPeopleConfigSearchResults() {
     body.innerHTML =
       statusBanner +
       '<div class="cfg-search-empty">' +
-        `<b>未找到与「${esc(query)}」匹配的设置或人物</b>` +
-        "<span>可以尝试中文简称、同义词（如 省内存 / 跨群 / 一键瘦身）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
+        `<b>未找到与「${esc(query)}」匹配的设置、人物或记忆</b>` +
+        "<span>可以尝试中文简称、同义词（如 闲聊跳过 / 星图默认配色 / 合并历史来源）、拼音首字母（如 xljd / nrh）或 #记忆ID / @人名</span>" +
         `<div class="cfg-search-chips" style="justify-content:center;margin-top:10px">${chipsHtml}</div>` +
       "</div>";
     return;
   }
 
-  body.innerHTML =
-    statusBanner +
-    hits
-      .map((hit, idx) => {
-        const it = hit.item;
-        const selected = idx === configSearch.selectedIndex;
-        const tags = [];
-        if (hit.matchKind === "alias" && hit.reason) {
-          tags.push(`<span class="cfg-search-tag is-alias">${esc(hit.reason)}</span>`);
-        } else if (hit.matchKind === "pinyin") {
-          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
-        } else if (hit.matchKind === "fuzzy") {
-          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
-        }
-        if (it.perfParamKey) {
-          tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
-        } else if (it.kind === "person") {
-          tags.push('<span class="cfg-search-tag">人物</span>');
-        } else if (it.kind === "module") {
-          tags.push(`<span class="cfg-search-tag">模块 · ${esc(it.fieldCount)} 项</span>`);
-        } else if (it.kind === "page") {
-          tags.push('<span class="cfg-search-tag">页面</span>');
-        } else if (it.kind === "action") {
-          tags.push('<span class="cfg-search-tag">直达</span>');
-        } else if (it.kind === "view") {
-          tags.push('<span class="cfg-search-tag">视图</span>');
-        }
-        const crumb =
-          `<span class="cfg-search-mod">${highlightPeopleSearchText(it.kind === "field" ? it.moduleLabel : it.group, hit.matchedTerms)}</span>` +
-          '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
-          `<strong class="cfg-search-title">${highlightPeopleSearchText(it.title, hit.matchedTerms)}</strong>`;
-        return (
-          `<button type="button" id="peopleCfgOpt-${idx}" class="cfg-search-item${selected ? " is-selected" : ""}" role="option" aria-selected="${selected ? "true" : "false"}" data-search-hit="${idx}">` +
-          `<div class="cfg-search-row-top"><div class="cfg-search-crumb">${crumb}</div>${tags.length ? `<div class="cfg-search-tags">${tags.join("")}</div>` : ""}</div>` +
-          (it.desc ? `<div class="cfg-search-desc">${highlightPeopleSearchText(it.desc, hit.matchedTerms)}</div>` : "") +
-          `<div class="cfg-search-key">${highlightPeopleSearchText(it.key, hit.matchedTerms)}</div>` +
-          "</button>"
-        );
-      })
-      .join("");
+  const htmlParts = [statusBanner];
+  let renderedFedHeader = false;
+  for (let idx = 0; idx < combinedHits.length; idx += 1) {
+    const hit = combinedHits[idx];
+    const it = hit.item;
+    const isFed = it.kind === "person_hit" || it.kind === "memory_hit" || it.kind === "node_hit" || it.kind === "inspect_all";
+    if (idx === 0 && !isFed && showFedZone) {
+      htmlParts.push('<div class="cfg-search-zone-label">瞬时直达 · 配置 / 星图默认 / 本页人物</div>');
+    }
+    if (isFed && !renderedFedHeader) {
+      renderedFedHeader = true;
+      htmlParts.push(
+        `<div class="cfg-search-zone-label">实时全量联邦检索${configSearch.federatedLoading ? ' <span class="cfg-search-zone-spin">同步中…</span>' : ""}</div>`
+      );
+    }
+    const selected = idx === configSearch.selectedIndex;
+    const tags = [];
+    if (hit.matchKind === "alias" && hit.reason) {
+      tags.push(`<span class="cfg-search-tag is-alias">${esc(hit.reason)}</span>`);
+    } else if (hit.matchKind === "pinyin") {
+      tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+    } else if (hit.matchKind === "fuzzy") {
+      tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+    }
+    if (it.kind === "person" || it.kind === "person_hit") {
+      tags.push('<span class="cfg-search-tag">人物</span>');
+    } else if (it.kind === "memory_hit") {
+      if (it.matchSource === "exact_id") tags.push('<span class="cfg-search-tag is-alias">精确 ID</span>');
+      tags.push('<span class="cfg-search-tag">记忆</span>');
+    } else if (it.kind === "node_hit") {
+      tags.push('<span class="cfg-search-tag is-perf">星图节点</span>');
+    } else if (it.kind === "inspect_all") {
+      tags.push('<span class="cfg-search-tag">全量列表</span>');
+    } else if (it.kind === "module") {
+      tags.push(`<span class="cfg-search-tag">模块 · ${esc(it.fieldCount)} 项</span>`);
+    } else if (it.kind === "page") {
+      tags.push('<span class="cfg-search-tag">页面</span>');
+    } else if (it.kind === "action") {
+      tags.push(`<span class="cfg-search-tag">${it.atlasDefaultKey ? "星图默认" : "直达"}</span>`);
+    } else if (it.kind === "view") {
+      tags.push('<span class="cfg-search-tag">视图</span>');
+    } else {
+      if (it.perfParamKey || it.redirectView === "performance") {
+        tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+      }
+      if (it.locked) {
+        tags.push('<span class="cfg-search-tag is-lock">🔒 配置文件只读</span>');
+      } else if (it.hotReload === false) {
+        tags.push('<span class="cfg-search-tag is-restart">需重启</span>');
+      } else if (it.kind === "field") {
+        tags.push('<span class="cfg-search-tag is-hot">热生效</span>');
+      }
+    }
+
+    let quickActionHtml = "";
+    if (it.inlineControl) {
+      quickActionHtml = `<span class="cfg-search-inline-btn" role="button" tabindex="-1" data-inline-control="${esc(it.inlineControl)}">⚡ ${esc(getPeopleInlineControlLabel(it.inlineControl))}</span>`;
+    } else if (it.kind === "memory_hit") {
+      quickActionHtml = `<span class="cfg-search-inline-btn" role="button" tabindex="-1" data-search-atlas-fly="${idx}" title="Alt+Enter 直接在星图飞镜定位">✦ 星图飞镜</span>`;
+    } else if (it.kind === "person" || it.kind === "person_hit") {
+      quickActionHtml = `<span class="cfg-search-inline-btn" role="button" tabindex="-1" data-search-atlas-fly="${idx}" title="Alt+Enter 在星图脉络中查看 TA">✦ 星图脉络</span>`;
+    }
+
+    const crumb =
+      `<span class="cfg-search-mod">${highlightPeopleSearchText(it.kind === "field" ? it.moduleLabel : it.group, hit.matchedTerms)}</span>` +
+      '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+      `<strong class="cfg-search-title">${highlightPeopleSearchText(it.title, hit.matchedTerms)}</strong>`;
+    htmlParts.push(
+      `<button type="button" id="peopleCfgOpt-${idx}" class="cfg-search-item${selected ? " is-selected" : ""}" role="option" aria-selected="${selected ? "true" : "false"}" data-search-hit="${idx}">` +
+      `<div class="cfg-search-row-top"><div class="cfg-search-crumb">${crumb}</div><div class="cfg-search-tags">${quickActionHtml}${tags.join("")}</div></div>` +
+      (it.desc ? `<div class="cfg-search-desc">${highlightPeopleSearchText(it.desc, hit.matchedTerms)}</div>` : "") +
+      `<div class="cfg-search-key">${highlightPeopleSearchText(it.key, hit.matchedTerms)}</div>` +
+      "</button>"
+    );
+  }
+  body.innerHTML = htmlParts.join("");
 
   if (input && typeof input.setAttribute === "function") {
     input.setAttribute("aria-activedescendant", `peopleCfgOpt-${configSearch.selectedIndex}`);
@@ -2373,6 +2790,9 @@ function openPeopleConfigSearch(initialQuery) {
   if (input && typeof input.setAttribute === "function") input.setAttribute("aria-expanded", "true");
   configSearch.selectedIndex = 0;
   renderPeopleConfigSearchResults();
+  if (String(configSearch.query || "").trim()) {
+    schedulePeopleFederatedSearch(configSearch.query);
+  }
   if (!configSearch.schema || !configSearch.schema.schema) {
     ensurePeopleConfigSchemaLoaded();
   }
@@ -2390,6 +2810,7 @@ function closePeopleConfigSearch(options) {
   clearTimeout(configSearch.debounceTimer);
   configSearch.debounceTimer = 0;
   configSearch.renderPending = false;
+  resetPeopleFederatedSearchState();
   clearTimeout(configSearch.closeTimer);
   configSearch.closeTimer = 0;
   if (modal.classList) modal.classList.remove("is-open");
@@ -2414,10 +2835,32 @@ function closePeopleConfigSearch(options) {
   }
 }
 
-function resolvePeopleConfigHitHref(item) {
+function resolvePeopleConfigHitHref(item, options) {
   if (!item || typeof item !== "object") return "";
+  const opts = options && typeof options === "object" ? options : {};
+  if (item.kind === "memory_hit" && item.memoryId) {
+    if (opts.atlasFly) {
+      return consoleTargetHref({ view: "atlas", tab: "vector", dim: "3d", focus_memory: item.memoryId }, { hash: "atlas" });
+    }
+    return consoleTargetHref({ view: "inspect", focus_memory: item.memoryId }, { hash: "inspect" });
+  }
+  if (item.kind === "node_hit" && item.nodeId) {
+    return consoleTargetHref({ view: "atlas", tab: "graph", focus_node: item.nodeId }, { hash: "atlas" });
+  }
+  if (item.kind === "inspect_all" && item.query) {
+    return consoleTargetHref({ view: "inspect", q: item.query }, { hash: "inspect" });
+  }
+  if (item.atlasDefaultKey) {
+    return consoleTargetHref(
+      { view: "atlas", action: "defaults", focus: "defaults", setting: item.atlasDefaultKey },
+      { hash: "atlas" }
+    );
+  }
   if (item.perfParamKey) {
     return consoleTargetHref({ view: "performance", focus: `param:${item.perfParamKey}` });
+  }
+  if (item.redirectView === "performance") {
+    return consoleTargetHref({ view: "performance", focus: item.focusTarget || "perfTierGrid" }, { hash: "performance" });
   }
   if (item.kind === "page" && item.href) {
     return item.href === "./people.html" ? "" : pageHref(item.href);
@@ -2441,6 +2884,11 @@ function resolvePeopleConfigHitHref(item) {
     }
     if (item.moduleId && !params.module) params.module = item.moduleId;
     if (item.focusTarget && !params.focus) params.focus = item.focusTarget;
+    if (item.intent && typeof item.intent === "object") {
+      if (item.intent.submode && !params.tab) params.tab = item.intent.submode;
+      if (item.intent.dim && !params.dim) params.dim = item.intent.dim;
+      if (item.intent.action && !params.action) params.action = item.intent.action;
+    }
     return consoleTargetHref(params, { hash: item.viewId });
   }
   if (item.moduleId) {
@@ -2449,12 +2897,37 @@ function resolvePeopleConfigHitHref(item) {
   return "";
 }
 
-function activatePeopleConfigSearchHit(hit) {
+function activatePeopleConfigSearchHit(hit, options) {
   const item = hit && hit.item;
   if (!item) return;
+  const opts = options && typeof options === "object" ? options : {};
+  const engine = getSearchEngine();
+  if (engine && typeof engine.recordRecentSearch === "function") {
+    engine.recordRecentSearch({ query: configSearch.query, title: item.title || item.key || "", key: item.key || "" });
+  }
   closePeopleConfigSearch({ restoreFocus: false, immediate: true });
-  if (item.kind === "person" && item.userId) {
+  if ((item.kind === "person" || item.kind === "person_hit") && item.userId) {
+    if (opts.atlasFly) {
+      const targetHref = atlasPersonHref(item.userId, item.botId || "");
+      if (typeof location !== "undefined" && location) {
+        if (typeof location.assign === "function") location.assign(targetHref);
+        else location.href = targetHref;
+      }
+      return;
+    }
     openPerson(item.userId, item.platform || "", item.botId || "");
+    return;
+  }
+  if (item.key === "people.merge_legacy_bots") {
+    if (findLegacyMergeCandidate()) {
+      mergeLegacyBots();
+    } else {
+      toast("当前没有需要归并的历史空来源或旧版记录");
+    }
+    return;
+  }
+  if (item.key === "brand-icon.customize" && typeof window !== "undefined" && window.MemoryBrandIcon && typeof window.MemoryBrandIcon.openStudio === "function") {
+    window.MemoryBrandIcon.openStudio();
     return;
   }
   if (item.kind === "page" && item.href === "./people.html") {
@@ -2464,7 +2937,7 @@ function activatePeopleConfigSearchHit(hit) {
     }
     return;
   }
-  const href = resolvePeopleConfigHitHref(item);
+  const href = resolvePeopleConfigHitHref(item, opts);
   if (!href) return;
   if (typeof location !== "undefined" && location) {
     if (typeof location.assign === "function") location.assign(href);
@@ -2511,6 +2984,7 @@ scrim.addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (event) => {
   const key = String((event && event.key) || "");
   if ((event && (event.ctrlKey || event.metaKey)) && !event.altKey && key.toLowerCase() === "k") {
+    if (isPeopleTopLayerL0ModalOpen()) return;
     event.preventDefault();
     if (typeof event.stopPropagation === "function") event.stopPropagation();
     if (configSearch.open) {
@@ -2525,7 +2999,8 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (key === "Escape" && configSearch.open) {
-    if (isPeopleImeEvent(event, configSearch.composing)) return;
+    if (isPeopleImeEvent(event, configSearch.imeState)) return;
+    if (isPeopleTopLayerL0ModalOpen()) return;
     event.preventDefault();
     if (typeof event.stopPropagation === "function") event.stopPropagation();
     if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
@@ -2540,14 +3015,14 @@ document.addEventListener("keydown", (event) => {
     !event.altKey &&
     !configSearch.open &&
     drawer.hidden &&
-    !(el("personConfirm") && el("personConfirm").open) &&
+    !isPeopleTopLayerL0ModalOpen() &&
     !isPeopleEditableTarget(event.target)
   ) {
     event.preventDefault();
     openPeopleConfigSearch();
     return;
   }
-  if (key === "Escape" && !isPeopleImeEvent(event, false) && !(el("personConfirm") && el("personConfirm").open)) {
+  if (key === "Escape" && !isPeopleImeEvent(event, false) && !isPeopleTopLayerL0ModalOpen()) {
     closeDrawer();
   }
 });
@@ -2572,9 +3047,51 @@ function initPeopleAutoScroll() {
   });
 }
 
+function parsePeopleBootDeepLink() {
+  const out = { userId: "", platform: "", botId: "", action: "" };
+  try {
+    const searchText = currentSearch();
+    if (!searchText || typeof URLSearchParams !== "function") return out;
+    const sp = new URLSearchParams(searchText);
+    out.userId = String(sp.get("user_id") || "").trim();
+    out.platform = String(sp.get("platform") || "").trim();
+    out.botId = String(sp.get("bot_id") || "").trim();
+    out.action = String(sp.get("action") || "").trim();
+    const transient = ["user_id", "platform", "bot_id", "action"];
+    let removed = false;
+    for (let i = 0; i < transient.length; i += 1) {
+      if (sp.has(transient[i])) {
+        sp.delete(transient[i]);
+        removed = true;
+      }
+    }
+    if (
+      removed &&
+      typeof window !== "undefined" &&
+      window.history &&
+      typeof window.history.replaceState === "function" &&
+      typeof location !== "undefined" &&
+      location
+    ) {
+      const qs = sp.toString();
+      const nextUrl = `${location.pathname || "./people.html"}${qs ? `?${qs}` : ""}${location.hash || ""}`;
+      window.history.replaceState(null, "", nextUrl);
+    }
+  } catch (_) {}
+  return out;
+}
+
+const initialPeopleDeepLink = parsePeopleBootDeepLink();
 applyTheme(state.theme, { persist: false });
 bindBridgeContext();
 loadPreferences();
 initPeopleAutoScroll();
-load();
+load().then(() => {
+  if (initialPeopleDeepLink.userId) {
+    openPerson(initialPeopleDeepLink.userId, initialPeopleDeepLink.platform, initialPeopleDeepLink.botId);
+  } else if (initialPeopleDeepLink.action === "merge-legacy-bots") {
+    if (findLegacyMergeCandidate()) mergeLegacyBots();
+    else toast("当前没有需要归并的历史空来源或旧版记录");
+  }
+});
 loadRecoveryStatus();

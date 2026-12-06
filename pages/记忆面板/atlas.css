@@ -3977,6 +3977,14 @@ body:has(.atlas-root) .toast,
   }
 }
 
+.atlas-defaults-field.is-search-hit,
+.atlas-check.is-search-hit {
+  border-radius: var(--r-sm, 8px);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  background: var(--accent-soft);
+  transition: box-shadow 0.24s var(--ease), background 0.24s var(--ease);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .atlas-orbit-spinner {
     animation: none;

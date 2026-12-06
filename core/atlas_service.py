@@ -7682,6 +7682,7 @@ class AtlasService:
                             "memory_type": snip.get("memory_type") or "",
                             "durability": snip.get("durability") or "normal",
                             "occurred_at": snip.get("occurred_at") or "",
+                            "in_canvas": True,
                         }
                     )
 
@@ -7876,6 +7877,61 @@ class AtlasService:
             }
         return out
 
+    @staticmethod
+    def _build_safe_fts5_query(query: str) -> str:
+        """Build an injection-safe FTS5 MATCH query from mixed CJK+ASCII text."""
+        lowered = clean_text(query, 200).lower()
+        if not lowered:
+            return ""
+        raw_terms = [t for t in lowered.split() if t][:8]
+        if not raw_terms:
+            raw_terms = [lowered]
+        clauses: list[str] = []
+        seen_clauses: set[str] = set()
+        total_tokens = 0
+        for term in raw_terms:
+            segments = re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", term)
+            toks: list[str] = []
+            seen_tok: set[str] = set()
+            for seg in segments:
+                if "\u4e00" <= seg[0] <= "\u9fff":
+                    if len(seg) <= 2:
+                        if seg not in seen_tok:
+                            seen_tok.add(seg)
+                            toks.append(seg)
+                    else:
+                        for i in range(len(seg) - 1):
+                            bg = seg[i : i + 2]
+                            if bg not in seen_tok:
+                                seen_tok.add(bg)
+                                toks.append(bg)
+                                if len(toks) >= 12:
+                                    break
+                else:
+                    if seg not in seen_tok:
+                        seen_tok.add(seg)
+                        toks.append(seg)
+                if len(toks) >= 12:
+                    break
+            if not toks:
+                continue
+            if total_tokens + len(toks) > 40:
+                toks = toks[: max(0, 40 - total_tokens)]
+            if not toks:
+                break
+            quoted = ['"' + t.replace('"', '""') + '"' for t in toks]
+            clause = quoted[0] if len(quoted) == 1 else "(" + " AND ".join(quoted) + ")"
+            if clause not in seen_clauses:
+                seen_clauses.add(clause)
+                clauses.append(clause)
+                total_tokens += len(toks)
+        return " OR ".join(clauses)
+
+    @staticmethod
+    def _escape_like_pattern(term: str) -> str:
+        escaped = clean_text(term, 120).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
     def _probe_fts_fallback_sync(
         self,
         *,
@@ -7890,10 +7946,11 @@ class AtlasService:
         ids: list[str] = cols.get("id") or []
         id_to_pos = {mid: idx for idx, mid in enumerate(ids)}
 
-        tokens = [t.lower() for t in _extract_tokens(query)]
-        q_lower = query.lower()
-        # Also include 2-char bigrams for CJK substring recall
-        cjk_only = "".join(ch for ch in query if "\u4e00" <= ch <= "\u9fff")
+        clean_q = clean_text(query, 240)
+        q_stripped_id = clean_q.lstrip("#").strip()
+        q_lower = clean_q.lower()
+        tokens = [t.lower() for t in _extract_tokens(clean_q)]
+        cjk_only = "".join(ch for ch in clean_q if "\u4e00" <= ch <= "\u9fff")
         for i in range(max(0, len(cjk_only) - 1)):
             bg = cjk_only[i : i + 2]
             if bg not in tokens:
@@ -7904,35 +7961,176 @@ class AtlasService:
         conn, release_conn = self._open_ro_conn_guarded()
         try:
             where = [
-                "validity_status = 'active'",
-                "lifecycle != 'archived'",
-                "COALESCE(LOWER(review_status), 'auto') != 'pending'",
-                "COALESCE(LOWER(visibility), 'public') != 'internal'",
-                self._recallable_memory_sql(conn),
+                "m.validity_status = 'active'",
+                "m.lifecycle != 'archived'",
+                "COALESCE(LOWER(m.review_status), 'auto') != 'pending'",
+                "COALESCE(LOWER(m.visibility), 'public') != 'internal'",
+                self._recallable_memory_sql(conn, alias="m"),
+                "COALESCE(LOWER(m.sensitivity), 'internal') != 'restricted'",
             ]
             bot_filter = self._normalize_bot_filter(bot_id)
             params: list[Any] = []
             if scope:
-                sc_clause, sc_params = self._scope_where(scope)
+                sc_clause, sc_params = self._scope_where(scope, alias="m")
                 where.append(sc_clause)
                 params.extend(sc_params)
             if bot_filter:
-                bot_clause, bot_params = self._bot_ownership_where(bot_filter)
+                bot_clause, bot_params = self._bot_ownership_where(bot_filter, alias="m")
                 where.append(bot_clause)
                 params.extend(bot_params)
+            where_sql = " AND ".join(where)
+
+            candidate_rows: dict[str, tuple[float, Any]] = {}
+            total_searched = 0
+
+            # 1) Exact / prefix #ID match fast path
+            looks_like_id = bool(
+                q_stripped_id
+                and (
+                    clean_q.startswith("#")
+                    or re.match(r"^(?:mem_|cap_|core_|rel_|lm_|evt_|m_)[A-Za-z0-9_-]{2,}$", q_stripped_id, re.I)
+                    or (re.match(r"^[0-9a-f_-]{6,}$", q_stripped_id, re.I) and " " not in q_stripped_id)
+                )
+            )
+            if looks_like_id:
+                id_prefix = (
+                    clean_text(q_stripped_id, 120)
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                    + "%"
+                )
+                try:
+                    for row in conn.execute(
+                        f"""
+                        SELECT m.id, m.content, m.evidence, m.tags, m.scope, m.memory_type,
+                               m.durability, m.importance, m.occurred_at, m.subject_id, m.metadata
+                        FROM memories m
+                        WHERE (m.id = ? OR m.id LIKE ? ESCAPE '\\')
+                          AND {where_sql}
+                        ORDER BY CASE WHEN m.id = ? THEN 0 ELSE 1 END,
+                                 COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+                        LIMIT ?
+                        """,
+                        [q_stripped_id, id_prefix, *params, q_stripped_id, max(5, top_k)],
+                    ):
+                        total_searched += 1
+                        mid = str(row["id"])
+                        boost = 0.99 if mid.lower() == q_stripped_id.lower() else 0.94
+                        candidate_rows[mid] = (boost, row)
+                except sqlite3.Error:
+                    pass
+
+            # 2) True memory_fts BM25 path (no 20k truncation, safe FTS5 quoting)
+            if self._table_exists(conn, "memory_fts"):
+                fts_match = self._build_safe_fts5_query(q_stripped_id if clean_q.startswith("#") else clean_q)
+                if fts_match:
+                    try:
+                        fts_cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(memory_fts)")}
+                        fts_join = (
+                            "JOIN memories m ON m.id = memory_fts.memory_id"
+                            if "memory_id" in fts_cols
+                            else "JOIN memories m ON m.rowid = memory_fts.rowid"
+                        )
+                        fts_limit = max(top_k * 6, 48)
+                        for idx_pos, row in enumerate(
+                            conn.execute(
+                                f"""
+                                SELECT m.id, m.content, m.evidence, m.tags, m.scope, m.memory_type,
+                                       m.durability, m.importance, m.occurred_at, m.subject_id, m.metadata
+                                FROM memory_fts
+                                {fts_join}
+                                WHERE memory_fts MATCH ?
+                                  AND {where_sql}
+                                ORDER BY bm25(memory_fts), m.importance DESC,
+                                         COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+                                LIMIT ?
+                                """,
+                                [fts_match, *params, fts_limit],
+                            )
+                        ):
+                            total_searched += 1
+                            mid = str(row["id"])
+                            if mid not in candidate_rows:
+                                # Rank-decaying base score combined with lexical coverage below
+                                rank_prior = max(0.35, 0.86 - 0.012 * idx_pos)
+                                candidate_rows[mid] = (rank_prior, row)
+                    except sqlite3.Error:
+                        pass
+
+            # 3) Parameterized multi-term AND LIKE fallback (covers evidence, tags, geo metadata, id, and non-FTS DBs)
+            if len(candidate_rows) < top_k:
+                raw_terms = [t for t in (q_stripped_id if clean_q.startswith("#") else clean_q).split() if t][:6]
+                if not raw_terms and clean_q:
+                    raw_terms = [clean_q]
+                if raw_terms:
+                    like_where = [where_sql]
+                    like_params: list[Any] = list(params)
+                    for tok in raw_terms:
+                        pat = self._escape_like_pattern(tok)
+                        like_where.append(
+                            "(m.id LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR m.evidence LIKE ? ESCAPE '\\'"
+                            " OR m.tags LIKE ? ESCAPE '\\' OR m.subject_name LIKE ? ESCAPE '\\'"
+                            " OR (json_valid(m.metadata) AND ("
+                            "CAST(COALESCE(json_extract(m.metadata, '$.geo_city'), '') AS TEXT) LIKE ? ESCAPE '\\'"
+                            " OR CAST(COALESCE(json_extract(m.metadata, '$.geo_place_name'), '') AS TEXT) LIKE ? ESCAPE '\\'"
+                            " OR CAST(COALESCE(json_extract(m.metadata, '$.geo_room_name'), '') AS TEXT) LIKE ? ESCAPE '\\'"
+                            " OR CAST(COALESCE(json_extract(m.metadata, '$.geo_place_id'), '') AS TEXT) LIKE ? ESCAPE '\\')))"
+                        )
+                        like_params.extend([pat] * 9)
+                    try:
+                        for row in conn.execute(
+                            f"""
+                            SELECT m.id, m.content, m.evidence, m.tags, m.scope, m.memory_type,
+                                   m.durability, m.importance, m.occurred_at, m.subject_id, m.metadata
+                            FROM memories m
+                            WHERE {' AND '.join(like_where)}
+                            ORDER BY m.importance DESC, COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+                            LIMIT ?
+                            """,
+                            like_params + [max(top_k * 4, 40)],
+                        ):
+                            total_searched += 1
+                            mid = str(row["id"])
+                            if mid not in candidate_rows:
+                                candidate_rows[mid] = (0.55, row)
+                    except sqlite3.Error:
+                        pass
+
+            # 4) CJK-bigram bounded fallback only when both FTS and LIKE yielded 0 candidates
+            if not candidate_rows and tokens:
+                for row in conn.execute(
+                    f"""
+                    SELECT m.id, m.content, m.evidence, m.tags, m.scope, m.memory_type,
+                           m.durability, m.importance, m.occurred_at, m.subject_id, m.metadata
+                    FROM memories m
+                    WHERE {where_sql}
+                    ORDER BY COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+                    LIMIT ?
+                    """,
+                    [*params, 4000],
+                ):
+                    total_searched += 1
+                    content = redact_sensitive_text(str(row["content"] or ""))
+                    raw_tags = redact_sensitive_text(str(row["tags"] or ""))
+                    geo_hay = ""
+                    raw_meta_s = row["metadata"]
+                    if raw_meta_s and "geo_" in str(raw_meta_s):
+                        parsed_m = json_loads(raw_meta_s, {})
+                        if isinstance(parsed_m, dict):
+                            geo_hay = " ".join(
+                                clean_text(parsed_m.get(k), 64)
+                                for k in ("geo_city", "geo_place_name", "geo_room_name", "geo_place_id")
+                                if parsed_m.get(k)
+                            )
+                    hay = (content + " " + raw_tags + " " + geo_hay).lower()
+                    if any(tok in hay for tok in tokens):
+                        candidate_rows[str(row["id"])] = (0.35, row)
 
             scored: list[tuple[float, dict[str, Any]]] = []
-            total_searched = 0
-            for row in conn.execute(
-                f"""
-                SELECT id, content, tags, scope, memory_type, durability, importance, occurred_at, subject_id, metadata
-                FROM memories
-                WHERE {' AND '.join(where)}
-                """,
-                params,
-            ):
-                total_searched += 1
+            for mid, (prior, row) in candidate_rows.items():
                 content = redact_sensitive_text(str(row["content"] or ""))
+                evidence = redact_sensitive_text(str(row["evidence"] or ""))
                 raw_tags = redact_sensitive_text(str(row["tags"] or ""))
                 geo_hay = ""
                 raw_meta_s = row["metadata"]
@@ -7940,27 +8138,31 @@ class AtlasService:
                     parsed_m = json_loads(raw_meta_s, {})
                     if isinstance(parsed_m, dict):
                         geo_hay = " ".join(
-                            clean_text(parsed_m.get(k), 48)
-                            for k in ("geo_city", "geo_place_name", "geo_room_name")
+                            clean_text(parsed_m.get(k), 64)
+                            for k in ("geo_city", "geo_place_name", "geo_room_name", "geo_place_id")
                             if parsed_m.get(k)
                         )
-                hay = (content + " " + raw_tags + " " + geo_hay).lower()
+                hay = (mid + " " + content + " " + raw_tags + " " + evidence + " " + geo_hay).lower()
                 raw_lex = 0.0
-                if q_lower in hay:
-                    raw_lex += 0.65
-                matched = sum(1 for tok in tokens if tok in hay)
-                if matched:
-                    raw_lex += 0.35 * (matched / max(1, len(tokens)))
-                if raw_lex > 0.0:
-                    score = min(0.99, raw_lex + 0.05 * float(row["importance"] or 0.3))
+                if mid.lower() == q_stripped_id.lower() and q_stripped_id:
+                    raw_lex = 1.0
+                else:
+                    if q_lower and q_lower in hay:
+                        raw_lex += 0.65
+                    matched = sum(1 for tok in tokens if tok in hay)
+                    if matched:
+                        raw_lex += 0.35 * (matched / max(1, len(tokens)))
+                effective_lex = max(raw_lex, prior * 0.72)
+                if effective_lex > 0.0:
+                    score = min(0.99, max(prior, raw_lex) + 0.05 * float(row["importance"] or 0.3))
                     scored.append(
                         (
                             score,
                             {
-                                "id": str(row["id"]),
+                                "id": mid,
                                 "raw_text": content,
                                 "tags": raw_tags,
-                                "raw_lex": min(1.0, raw_lex),
+                                "raw_lex": min(1.0, effective_lex),
                                 "subject_id": clean_text(row["subject_id"], 120),
                                 "snippet": clean_text(content, 140),
                                 "scope": clean_text(row["scope"], 40).lower(),
@@ -7990,7 +8192,8 @@ class AtlasService:
         for rank, (sc, info) in enumerate(top_rows, start=1):
             mid = info["id"]
             pos = id_to_pos.get(mid)
-            if pos is not None:
+            in_canvas = pos is not None
+            if in_canvas:
                 x, y, z = cols["x"][pos], cols["y"][pos], cols["z"][pos]
                 px, py, pz = cols["px"][pos], cols["py"][pos], cols["pz"][pos]
                 pts.append((x, y, z, sc))
@@ -8030,6 +8233,7 @@ class AtlasService:
                     "memory_type": info["memory_type"],
                     "durability": info["durability"],
                     "occurred_at": info["occurred_at"],
+                    "in_canvas": in_canvas,
                 }
             )
 
