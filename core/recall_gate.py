@@ -27,6 +27,7 @@ import math
 import numbers
 import re
 import sys
+import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -59,6 +60,14 @@ LAYA_DECISION_PORT_ATTR = "_companion_v2_laya_decision_port"
 _VALID_RECALL_NEEDS = frozenset({"none", "light", "deep"})
 _SYSTEM_ONE_ERROR_PREFIX = "system one endpoint returned an invalid "
 _SYSTEM_ONE_PROVIDER_TYPES = frozenset({"system_one_decision", "systemone", "system_one"})
+_BLOCKED_PAID_DECISION_PROVIDER_TYPES = frozenset({
+    "openai_decision",
+    "openai_decisions",
+    "openai",
+})
+_ASTRBOT_BREAKER_DEFAULT_THRESHOLD = 3
+_ASTRBOT_BREAKER_DEFAULT_COOLDOWN_SECONDS = 60.0
+_MIN_CASCADE_REMAINING_TIMEOUT_SECONDS = 0.05
 _FLOAT32_PROB_REL_TOL = 1e-3
 _FLOAT32_PROB_ABS_TOL = 1e-3
 _MAX_HTTP_RESPONSE_BYTES = 512 * 1024
@@ -358,26 +367,44 @@ def extract_turn_intent_recall_need(event: Any) -> str | None:
     return None
 
 
-def _validate_bundle_recall_need(bundle: Any) -> str | None:
+def validate_authoritative_laya_bundle(bundle: Any) -> bool:
+    """Return True strictly when ``bundle`` is an authoritative Laya turn bundle.
+
+    Rejects non-authoritative sources such as ``"rules_only"``, ``"fallback"``,
+    ``"heuristic"``, or ``"degraded"`` across both dict and object payloads so
+    ``#196`` / ``#197`` / ``#192-lite`` share one consistent contract.
+    """
     if bundle is None:
+        return False
+    if isinstance(bundle, Mapping):
+        if bundle.get("is_laya_bundle") is False:
+            return False
+        raw_source = bundle.get("source")
+        if not isinstance(raw_source, str):
+            return False
+        return raw_source.strip().lower() == "laya_bundle"
+
+    is_laya_attr = getattr(bundle, "is_laya_bundle", None)
+    if is_laya_attr is not None and not bool(is_laya_attr):
+        return False
+    raw_source = getattr(bundle, "source", None)
+    if raw_source is not None:
+        if not isinstance(raw_source, str):
+            return False
+        return raw_source.strip().lower() == "laya_bundle"
+    return bool(is_laya_attr)
+
+
+def _validate_bundle_recall_need(bundle: Any) -> str | None:
+    if not validate_authoritative_laya_bundle(bundle):
         return None
     if isinstance(bundle, Mapping):
-        if bundle.get("source") != "laya_bundle":
-            return None
         raw_heads = bundle.get("evaluated_heads")
         if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
             if "memory_recall_need" not in raw_heads:
                 return None
         need = str(bundle.get("memory_recall_need") or "").strip().lower()
         return need if need in _VALID_RECALL_NEEDS else None
-
-    is_laya_attr = getattr(bundle, "is_laya_bundle", None)
-    if is_laya_attr is not None:
-        if not bool(is_laya_attr):
-            return None
-    else:
-        if getattr(bundle, "source", None) != "laya_bundle":
-            return None
 
     has_head = getattr(bundle, "has_head", None)
     if callable(has_head):
@@ -435,19 +462,67 @@ def _resolve_decision_boolean_question_cls() -> type:
         return _FallbackDecisionBooleanQuestion
 
 
+def is_paid_decision_provider(provider: Any) -> bool:
+    """Return True for paid LLM decision adapters (e.g. ``OpenAIDecisionProvider``).
+
+    Hot-path recall gating in ``mode="auto"`` / ``"laya_only"`` must NEVER
+    silently invoke paid OpenAI decision models on every short casual turn.
+    """
+    if provider is None:
+        return False
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        for key in ("type", "provider", "provider_type"):
+            raw = cfg.get(key)
+            if isinstance(raw, str):
+                norm = raw.strip().lower()
+                if norm in _BLOCKED_PAID_DECISION_PROVIDER_TYPES or "openai_decision" in norm:
+                    return True
+    meta_fn = getattr(provider, "meta", None)
+    if callable(meta_fn):
+        try:
+            meta = meta_fn()
+            for attr in ("type", "provider"):
+                raw = getattr(meta, attr, None)
+                if isinstance(raw, str):
+                    norm = raw.strip().lower()
+                    if norm in _BLOCKED_PAID_DECISION_PROVIDER_TYPES or "openai_decision" in norm:
+                        return True
+        except Exception:
+            pass
+    cls_name = type(provider).__name__
+    mod_name = getattr(type(provider), "__module__", "") or ""
+    if (
+        cls_name == "OpenAIDecisionProvider"
+        or "openai_decision" in cls_name.lower()
+        or "openai_decision" in mod_name.lower()
+    ):
+        return True
+    for nested_attr in ("provider", "_provider"):
+        nested = getattr(provider, nested_attr, None)
+        if nested is not None and nested is not provider and is_paid_decision_provider(nested):
+            return True
+    return False
+
+
 def _resolve_astrbot_decision_target(context: Any) -> tuple[Any | None, Any | None]:
-    """Return ``(decision_service_or_provider, provider_inst)`` without triggering warnings."""
+    """Return ``(decision_service_or_provider, provider_inst)`` without triggering warnings.
+
+    Strictly excludes paid ``OpenAIDecisionProvider`` (``openai_decision``) so
+    short casual turns never silently incur paid LLM calls.
+    """
     if context is None:
         return None, None
     pm = getattr(context, "provider_manager", None)
     provider_inst: Any | None = None
+    used_alt_provider = False
     if pm is not None:
+        try:
+            insts = list(getattr(pm, "decision_provider_insts", None) or ())
+        except Exception:
+            insts = []
         provider_inst = getattr(pm, "curr_decision_provider_inst", None)
         if provider_inst is None:
-            try:
-                insts = list(getattr(pm, "decision_provider_insts", None) or ())
-            except Exception:
-                insts = []
             curr_id = str(getattr(pm, "curr_decision_provider_id", "") or "").strip()
             if curr_id:
                 for inst in insts:
@@ -455,16 +530,42 @@ def _resolve_astrbot_decision_target(context: Any) -> tuple[Any | None, Any | No
                         provider_inst = inst
                         break
             if provider_inst is None and insts:
-                provider_inst = insts[0]
+                for inst in insts:
+                    if not is_paid_decision_provider(inst):
+                        provider_inst = inst
+                        break
+                if provider_inst is None:
+                    provider_inst = insts[0]
         if provider_inst is None:
             # ProviderManager exists and explicitly has no decision provider configured.
             return None, None
+        if is_paid_decision_provider(provider_inst):
+            # Strictly block paid OpenAIDecisionProvider. Only fall back to an
+            # explicitly registered non-paid decision provider (e.g. SystemOne)
+            # invoked directly so context.decision does not route back to curr.
+            alt_inst: Any | None = None
+            for inst in insts:
+                if inst is not provider_inst and not is_paid_decision_provider(inst):
+                    if callable(getattr(inst, "ask", None)):
+                        alt_inst = inst
+                        break
+            if alt_inst is None:
+                return None, None
+            provider_inst = alt_inst
+            used_alt_provider = True
+    if used_alt_provider:
+        return provider_inst, provider_inst
     decision_service = getattr(context, "decision", None)
     if decision_service is not None and callable(getattr(decision_service, "ask", None)):
+        if is_paid_decision_provider(decision_service):
+            return None, None
         return decision_service, provider_inst
     if provider_inst is not None and callable(getattr(provider_inst, "ask", None)):
         return provider_inst, provider_inst
     return None, None
+
+
+resolve_astrbot_decision_target = _resolve_astrbot_decision_target
 
 
 def _provider_id_of(inst: Any) -> str:
@@ -746,6 +847,99 @@ def _invoke_port_ask_boolean(
     return ask_fn(question_name, instructions, state_text, **kwargs)
 
 
+@dataclass(slots=True)
+class _AstrBotBreakerEntry:
+    consecutive_failures: int = 0
+    open_until: float = 0.0
+    half_open_in_flight: bool = False
+
+
+class _AstrBotDecisionCircuitBreaker:
+    """Lightweight thread-safe circuit breaker for standalone Priority 3 calls."""
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = _ASTRBOT_BREAKER_DEFAULT_THRESHOLD,
+        cooldown_seconds: float = _ASTRBOT_BREAKER_DEFAULT_COOLDOWN_SECONDS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.failure_threshold = max(0, int(failure_threshold))
+        self.cooldown_seconds = (
+            float(cooldown_seconds)
+            if math.isfinite(float(cooldown_seconds)) and float(cooldown_seconds) > 0.0
+            else 0.0
+        )
+        self._entries: dict[str, _AstrBotBreakerEntry] = {}
+
+    def allow_request(self, key: str, *, now: float | None = None) -> tuple[bool, bool]:
+        if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
+            return True, False
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.open_until <= 0.0:
+                return True, False
+            if current < entry.open_until:
+                return False, False
+            if entry.half_open_in_flight:
+                return False, False
+            entry.half_open_in_flight = True
+            return True, True
+
+    def record_success(self, key: str) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def record_failure(
+        self,
+        key: str,
+        *,
+        is_probe: bool = False,
+        now: float | None = None,
+    ) -> None:
+        if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
+            return
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _AstrBotBreakerEntry()
+                self._entries[key] = entry
+            entry.half_open_in_flight = False
+            entry.consecutive_failures += 1
+            if is_probe or entry.consecutive_failures >= self.failure_threshold:
+                entry.open_until = current + self.cooldown_seconds
+
+    def release_probe(self, key: str) -> None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.half_open_in_flight = False
+
+    def state(self, key: str, *, now: float | None = None) -> dict[str, Any]:
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.open_until <= 0.0:
+                return {
+                    "state": "closed",
+                    "consecutive_failures": 0 if entry is None else entry.consecutive_failures,
+                    "cooldown_remaining_seconds": 0.0,
+                }
+            if current < entry.open_until:
+                return {
+                    "state": "open",
+                    "consecutive_failures": entry.consecutive_failures,
+                    "cooldown_remaining_seconds": round(entry.open_until - current, 3),
+                }
+            return {
+                "state": "half_open",
+                "consecutive_failures": entry.consecutive_failures,
+                "cooldown_remaining_seconds": 0.0,
+            }
+
+
 class HybridRecallGate:
     """Four-tier fail-open semantic recall gate for short casual turns."""
 
@@ -755,10 +949,19 @@ class HybridRecallGate:
         *,
         context: Any = None,
         short_turn_max_chars: int = SHORT_CASUAL_MAX_CHARS,
+        astrbot_breaker_threshold: int = _ASTRBOT_BREAKER_DEFAULT_THRESHOLD,
+        astrbot_breaker_cooldown_seconds: float = _ASTRBOT_BREAKER_DEFAULT_COOLDOWN_SECONDS,
     ) -> None:
         self.config = config
         self.context = context
         self.short_turn_max_chars = max(1, int(short_turn_max_chars))
+        self._astrbot_breaker = _AstrBotDecisionCircuitBreaker(
+            failure_threshold=astrbot_breaker_threshold,
+            cooldown_seconds=astrbot_breaker_cooldown_seconds,
+        )
+
+    def astrbot_breaker_state(self, provider_key: str) -> dict[str, Any]:
+        return self._astrbot_breaker.state(provider_key)
 
     def mode(self) -> str:
         return resolve_recall_gate_mode(self.config)
@@ -894,6 +1097,7 @@ class HybridRecallGate:
 
         state_dict = _build_gate_state(text, scope=scope, recent_messages=recent_messages)
         state_json = json.dumps(state_dict, ensure_ascii=False, separators=(",", ":"))
+        deadline = started + timeout
 
         # Priority 2: Cross-plugin shared LayaDecisionPort bus (zero duplicate config).
         if active_mode in {"auto", "laya_only"}:
@@ -910,13 +1114,17 @@ class HybridRecallGate:
                 return port_verdict
 
         # Priority 3: Standalone AstrBot DecisionProvider (folded instructions + float32 compat).
+        # Propagate strictly the remaining timeout budget so cascading from Tier 2
+        # never multiplies total turn latency.
         if active_mode in {"auto", "laya_only"}:
+            remaining_timeout = max(0.0, deadline - time.perf_counter())
             astrbot_verdict = await self._try_astrbot_decision_provider(
                 host_context=host_context,
                 text=text,
                 state_dict=state_dict,
                 active_mode=active_mode,
                 timeout=timeout,
+                call_timeout=remaining_timeout,
                 elapsed_ms_fn=_elapsed_ms,
             )
             if astrbot_verdict is not None:
@@ -1179,11 +1387,41 @@ class HybridRecallGate:
         state_dict: dict[str, Any],
         active_mode: str,
         timeout: float,
+        call_timeout: float | None = None,
         elapsed_ms_fn: Any,
     ) -> RecallGateDecision | None:
         caller, provider_inst = _resolve_astrbot_decision_target(host_context)
         if caller is None:
             return None
+
+        breaker_key = (
+            _provider_id_of(provider_inst)
+            or _provider_id_of(caller)
+            or f"astrbot:{id(provider_inst or caller)}"
+        )
+        allowed, is_probe = self._astrbot_breaker.allow_request(breaker_key)
+        if not allowed:
+            return self._fallback_decision(
+                text=text,
+                active_mode=active_mode,
+                timeout=timeout,
+                elapsed_ms_fn=elapsed_ms_fn,
+                source="astrbot_decision_fallback",
+                reason="astrbot_circuit_open",
+            )
+
+        effective_timeout = timeout if call_timeout is None else max(0.0, float(call_timeout))
+        if effective_timeout < _MIN_CASCADE_REMAINING_TIMEOUT_SECONDS:
+            if is_probe:
+                self._astrbot_breaker.release_probe(breaker_key)
+            return self._fallback_decision(
+                text=text,
+                active_mode=active_mode,
+                timeout=timeout,
+                elapsed_ms_fn=elapsed_ms_fn,
+                source="astrbot_decision_fallback",
+                reason="recall_gate_budget_exhausted",
+            )
 
         question_cls = _resolve_decision_boolean_question_cls()
         # Fold criteria into instructions and NEVER pass unsupported criteria= kwarg.
@@ -1193,82 +1431,100 @@ class HybridRecallGate:
         started = time.perf_counter()
         probability: float | None = None
         compat_used = False
+        probe_settled = False
 
         try:
-            async with exclude_model_call_wait():
-                answers = await asyncio.wait_for(
-                    caller.ask(questions_map, state_dict),
-                    timeout=timeout,
-                )
-            if isinstance(answers, Mapping):
-                probability = _extract_boolean_probability(answers.get(_QUESTION_NAME))
-        except asyncio.TimeoutError:
-            return self._fallback_decision(
-                text=text,
-                active_mode=active_mode,
-                timeout=timeout,
-                elapsed_ms_fn=elapsed_ms_fn,
-                source="astrbot_decision_fallback",
-                reason="astrbot_decision_timeout",
-            )
-        except Exception as exc:
-            recovered, needs_http_retry = _recover_float32_error_probability(exc)
-            if recovered is not None:
-                probability = recovered
-                compat_used = True
-            elif needs_http_retry and provider_inst is not None:
-                remaining = max(0.05, timeout - (time.perf_counter() - started))
-                try:
-                    async with exclude_model_call_wait():
-                        probability = await _ask_system_one_boolean_tolerant(
-                            provider_inst,
-                            question_name=_QUESTION_NAME,
-                            instructions=_FOLDED_BOOLEAN_INSTRUCTIONS,
-                            state=state_dict,
-                            timeout_seconds=remaining,
-                        )
-                    compat_used = probability is not None
-                except asyncio.TimeoutError:
-                    return self._fallback_decision(
-                        text=text,
-                        active_mode=active_mode,
-                        timeout=timeout,
-                        elapsed_ms_fn=elapsed_ms_fn,
-                        source="astrbot_decision_fallback",
-                        reason="astrbot_decision_timeout",
+            try:
+                async with exclude_model_call_wait():
+                    answers = await asyncio.wait_for(
+                        caller.ask(questions_map, state_dict),
+                        timeout=effective_timeout,
                     )
-                except Exception as retry_exc:
-                    return self._fallback_decision(
-                        text=text,
-                        active_mode=active_mode,
-                        timeout=timeout,
-                        elapsed_ms_fn=elapsed_ms_fn,
-                        source="astrbot_decision_fallback",
-                        reason=f"astrbot_decision_error:{type(retry_exc).__name__}",
-                    )
-            else:
-                # If context.decision had no configured provider at all, cascade cleanly.
-                lowered = str(exc or "").lower()
-                if "is not configured" in lowered:
-                    return None
+                if isinstance(answers, Mapping):
+                    probability = _extract_boolean_probability(answers.get(_QUESTION_NAME))
+            except asyncio.TimeoutError:
+                self._astrbot_breaker.record_failure(breaker_key, is_probe=is_probe)
+                probe_settled = True
                 return self._fallback_decision(
                     text=text,
                     active_mode=active_mode,
                     timeout=timeout,
                     elapsed_ms_fn=elapsed_ms_fn,
                     source="astrbot_decision_fallback",
-                    reason=f"astrbot_decision_error:{type(exc).__name__}",
+                    reason="astrbot_decision_timeout",
+                )
+            except Exception as exc:
+                recovered, needs_http_retry = _recover_float32_error_probability(exc)
+                if recovered is not None:
+                    probability = recovered
+                    compat_used = True
+                elif needs_http_retry and provider_inst is not None:
+                    remaining = max(0.05, effective_timeout - (time.perf_counter() - started))
+                    try:
+                        async with exclude_model_call_wait():
+                            probability = await _ask_system_one_boolean_tolerant(
+                                provider_inst,
+                                question_name=_QUESTION_NAME,
+                                instructions=_FOLDED_BOOLEAN_INSTRUCTIONS,
+                                state=state_dict,
+                                timeout_seconds=remaining,
+                            )
+                        compat_used = probability is not None
+                    except asyncio.TimeoutError:
+                        self._astrbot_breaker.record_failure(breaker_key, is_probe=is_probe)
+                        probe_settled = True
+                        return self._fallback_decision(
+                            text=text,
+                            active_mode=active_mode,
+                            timeout=timeout,
+                            elapsed_ms_fn=elapsed_ms_fn,
+                            source="astrbot_decision_fallback",
+                            reason="astrbot_decision_timeout",
+                        )
+                    except Exception as retry_exc:
+                        self._astrbot_breaker.record_failure(breaker_key, is_probe=is_probe)
+                        probe_settled = True
+                        return self._fallback_decision(
+                            text=text,
+                            active_mode=active_mode,
+                            timeout=timeout,
+                            elapsed_ms_fn=elapsed_ms_fn,
+                            source="astrbot_decision_fallback",
+                            reason=f"astrbot_decision_error:{type(retry_exc).__name__}",
+                        )
+                else:
+                    # If context.decision had no configured provider at all, cascade cleanly.
+                    lowered = str(exc or "").lower()
+                    if "is not configured" in lowered:
+                        return None
+                    self._astrbot_breaker.record_failure(breaker_key, is_probe=is_probe)
+                    probe_settled = True
+                    return self._fallback_decision(
+                        text=text,
+                        active_mode=active_mode,
+                        timeout=timeout,
+                        elapsed_ms_fn=elapsed_ms_fn,
+                        source="astrbot_decision_fallback",
+                        reason=f"astrbot_decision_error:{type(exc).__name__}",
+                    )
+
+            if probability is None:
+                self._astrbot_breaker.record_failure(breaker_key, is_probe=is_probe)
+                probe_settled = True
+                return self._fallback_decision(
+                    text=text,
+                    active_mode=active_mode,
+                    timeout=timeout,
+                    elapsed_ms_fn=elapsed_ms_fn,
+                    source="astrbot_decision_fallback",
+                    reason="astrbot_decision_invalid_answer",
                 )
 
-        if probability is None:
-            return self._fallback_decision(
-                text=text,
-                active_mode=active_mode,
-                timeout=timeout,
-                elapsed_ms_fn=elapsed_ms_fn,
-                source="astrbot_decision_fallback",
-                reason="astrbot_decision_invalid_answer",
-            )
+            self._astrbot_breaker.record_success(breaker_key)
+            probe_settled = True
+        finally:
+            if is_probe and not probe_settled:
+                self._astrbot_breaker.release_probe(breaker_key)
 
         needs = probability >= 0.5
         reason = "astrbot_recall_needed" if needs else "astrbot_skip_heavy_recall"

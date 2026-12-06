@@ -35,8 +35,11 @@ from astrbot_plugin_memory_companion.core.recall_gate import (
     HybridRecallGate,
     extract_turn_intent_recall_need,
     is_obvious_phatic_turn,
+    is_paid_decision_provider,
+    resolve_astrbot_decision_target,
     resolve_recall_gate_mode,
     resolve_recall_gate_timeout,
+    validate_authoritative_laya_bundle,
 )
 
 
@@ -1073,6 +1076,218 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(deep_top_k, 8)
         self.assertLessEqual(deep_top_k, 20)
         self.assertTrue(deep_graph)
+
+    async def test_paid_openai_decision_provider_strictly_blocked_in_auto_and_laya_only(self) -> None:
+        # P1-12: paid OpenAIDecisionProvider must never be invoked silently on short turns.
+        class OpenAIDecisionProvider:
+            id = "paid-openai"
+            provider_config = {"type": "openai_decision"}
+
+            async def ask(self, _q, _s):
+                raise AssertionError("Paid OpenAIDecisionProvider must never be called")
+
+        paid_by_cls = OpenAIDecisionProvider()
+        paid_by_cfg = SimpleNamespace(
+            id="paid-cfg",
+            provider_config={"type": "openai_decision"},
+            ask=AsyncMock(side_effect=AssertionError("Paid openai_decision must never be called")),
+        )
+        self.assertTrue(is_paid_decision_provider(paid_by_cls))
+        self.assertTrue(is_paid_decision_provider(paid_by_cfg))
+
+        for paid_inst in (paid_by_cls, paid_by_cfg):
+            decision_ask = AsyncMock(side_effect=AssertionError("context.decision must not run paid provider"))
+            pm = SimpleNamespace(curr_decision_provider_inst=paid_inst, decision_provider_insts=[paid_inst])
+            ctx = SimpleNamespace(provider_manager=pm, decision=SimpleNamespace(ask=decision_ask))
+            self.assertEqual((None, None), resolve_astrbot_decision_target(ctx))
+
+            gate = HybridRecallGate(ConfigView({"recall_gate": {"mode": "auto"}}), context=ctx)
+            v_phatic = await gate.evaluate("哈哈")
+            self.assertFalse(v_phatic.needs_recall)
+            self.assertEqual("local_rules", v_phatic.source)
+            v_sub = await gate.evaluate("周末吃啥")
+            self.assertTrue(v_sub.needs_recall)
+            self.assertEqual("local_rules", v_sub.source)
+            self.assertEqual(0, decision_ask.await_count)
+
+            v_laya_only = await gate.evaluate("哈哈", mode_override="laya_only")
+            self.assertTrue(v_laya_only.needs_recall)
+            self.assertEqual("laya_only_fallback", v_laya_only.source)
+            self.assertEqual(0, decision_ask.await_count)
+
+        # If a non-paid SystemOne provider is also registered alongside a paid current provider,
+        # invoke the non-paid provider directly rather than routing through context.decision.
+        sys1_ask = AsyncMock(return_value={"needs_long_term_recall": SimpleNamespace(probability=0.08)})
+        sys1_inst = SimpleNamespace(
+            id="sys1-fast",
+            provider_config={"type": "system_one_decision"},
+            ask=sys1_ask,
+        )
+        decision_ask_mixed = AsyncMock(side_effect=AssertionError("context.decision must not be called"))
+        pm_mixed = SimpleNamespace(
+            curr_decision_provider_inst=paid_by_cls,
+            decision_provider_insts=[paid_by_cls, sys1_inst],
+        )
+        ctx_mixed = SimpleNamespace(provider_manager=pm_mixed, decision=SimpleNamespace(ask=decision_ask_mixed))
+        gate_mixed = HybridRecallGate(ConfigView({"recall_gate": {"mode": "auto"}}), context=ctx_mixed)
+        v_mixed = await gate_mixed.evaluate("好的呀")
+        self.assertFalse(v_mixed.needs_recall)
+        self.assertEqual("astrbot_decision_provider", v_mixed.source)
+        self.assertEqual(1, sys1_ask.await_count)
+        self.assertEqual(0, decision_ask_mixed.await_count)
+
+    async def test_priority3_astrbot_circuit_breaker_trips_and_recovers(self) -> None:
+        # P1-12: Priority 3 lightweight circuit breaker prevents repeated 1.2s timeouts on dead backend.
+        calls = 0
+        fail_mode = True
+
+        async def flaky_ask(_q, _s):
+            nonlocal calls
+            calls += 1
+            if fail_mode:
+                await asyncio.sleep(2.0)
+            return {"needs_long_term_recall": SimpleNamespace(probability=0.12)}
+
+        provider = SimpleNamespace(id="sys1-flaky", provider_config={"type": "system_one_decision"})
+        pm = SimpleNamespace(curr_decision_provider_inst=provider, decision_provider_insts=[provider])
+        ctx = SimpleNamespace(provider_manager=pm, decision=SimpleNamespace(ask=flaky_ask))
+        gate = HybridRecallGate(
+            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.3}}),
+            context=ctx,
+            astrbot_breaker_threshold=2,
+            astrbot_breaker_cooldown_seconds=0.15,
+        )
+
+        # 2 consecutive timeouts trip the breaker.
+        for _ in range(2):
+            v = await gate.evaluate("今天忙啥")
+            self.assertTrue(v.needs_recall)
+            self.assertEqual("astrbot_decision_timeout", v.fallback_reason)
+        self.assertEqual(2, calls)
+        self.assertEqual("open", gate.astrbot_breaker_state("sys1-flaky")["state"])
+
+        # 3rd call while breaker is open returns immediately (< 50ms) with ZERO remote calls.
+        t0 = time.perf_counter()
+        v_open = await gate.evaluate("今天忙啥")
+        elapsed_open = time.perf_counter() - t0
+        self.assertTrue(v_open.needs_recall)
+        self.assertEqual("astrbot_circuit_open", v_open.fallback_reason)
+        self.assertEqual(2, calls)
+        self.assertLess(elapsed_open, 0.08)
+
+        # Phatic message while open uses 0ms local rules.
+        v_open_phatic = await gate.evaluate("晚安")
+        self.assertFalse(v_open_phatic.needs_recall)
+        self.assertEqual("local_rules", v_open_phatic.source)
+        self.assertEqual("astrbot_circuit_open_local_phatic", v_open_phatic.fallback_reason)
+        self.assertEqual(2, calls)
+
+        # After cooldown expires, half-open probe succeeds and closes the breaker.
+        await asyncio.sleep(0.18)
+        fail_mode = False
+        v_recovered = await gate.evaluate("好滴")
+        self.assertFalse(v_recovered.needs_recall)
+        self.assertEqual("astrbot_decision_provider", v_recovered.source)
+        self.assertEqual(3, calls)
+        self.assertEqual("closed", gate.astrbot_breaker_state("sys1-flaky")["state"])
+
+    async def test_cascade_tier2_to_tier3_propagates_remaining_timeout_budget(self) -> None:
+        # P1-12: Tier 2 elapsed time must be deducted before invoking Tier 3 so timeouts do not multiply.
+        async def slow_skip_port(_q, _i, _s, **_kw):
+            await asyncio.sleep(0.28)
+            return {"status": "skipped", "answer": None, "reason": "laya_unavailable"}
+
+        tier3_calls = 0
+
+        async def slow_tier3(_q, _s):
+            nonlocal tier3_calls
+            tier3_calls += 1
+            await asyncio.sleep(2.0)
+            return {}
+
+        port = SimpleNamespace(
+            is_ready=lambda: True,
+            breaker_state=lambda: {"state": "closed"},
+            ask_boolean=slow_skip_port,
+        )
+        provider = SimpleNamespace(id="sys1-cascade", provider_config={"type": "system_one_decision"})
+        pm = SimpleNamespace(curr_decision_provider_inst=provider, decision_provider_insts=[provider])
+        ctx = SimpleNamespace(
+            **{LAYA_DECISION_PORT_ATTR: port},
+            provider_manager=pm,
+            decision=SimpleNamespace(ask=slow_tier3),
+        )
+        gate = HybridRecallGate(
+            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.45}}),
+            context=ctx,
+        )
+        t0 = time.perf_counter()
+        v = await gate.evaluate("周末安排")
+        elapsed = time.perf_counter() - t0
+        self.assertTrue(v.needs_recall)
+        self.assertEqual("astrbot_decision_fallback", v.source)
+        self.assertEqual("astrbot_decision_timeout", v.fallback_reason)
+        self.assertEqual(1, tier3_calls)
+        # Without budget deduction this would take ~0.28 + 0.45 = 0.73s+; with deduction ~0.45s.
+        self.assertLess(elapsed, 0.65)
+
+        # If Tier 2 exhausts the full budget, Tier 3 is skipped completely with budget_exhausted.
+        async def exhausting_skip_port(_q, _i, _s, **_kw):
+            await asyncio.sleep(0.32)
+            return {"status": "skipped", "answer": None, "reason": "laya_unavailable"}
+
+        tier3_never = AsyncMock(side_effect=AssertionError("Tier 3 must not run when budget is exhausted"))
+        ctx_exhausted = SimpleNamespace(
+            **{
+                LAYA_DECISION_PORT_ATTR: SimpleNamespace(
+                    is_ready=lambda: True,
+                    breaker_state=lambda: {"state": "closed"},
+                    ask_boolean=exhausting_skip_port,
+                )
+            },
+            provider_manager=pm,
+            decision=SimpleNamespace(ask=tier3_never),
+        )
+        gate_tight = HybridRecallGate(
+            ConfigView({"recall_gate": {"mode": "auto", "timeout_seconds": 0.3}}),
+            context=ctx_exhausted,
+        )
+        v_exhausted = await gate_tight.evaluate("周末安排")
+        self.assertTrue(v_exhausted.needs_recall)
+        self.assertEqual("recall_gate_budget_exhausted", v_exhausted.fallback_reason)
+        self.assertEqual(0, tier3_never.await_count)
+
+    async def test_rules_only_and_non_authoritative_bundles_strictly_rejected(self) -> None:
+        # P0-3/P1-13: reject source="rules_only" for both dict and object bundles (even if is_laya_bundle=True).
+        for bad_source in ("rules_only", "fallback", "heuristic", "degraded"):
+            with self.subTest(source=bad_source):
+                dict_bundle = {"source": bad_source, "memory_recall_need": "none"}
+                obj_bundle = SimpleNamespace(
+                    is_laya_bundle=True,
+                    source=bad_source,
+                    memory_recall_need="none",
+                )
+                self.assertFalse(validate_authoritative_laya_bundle(dict_bundle))
+                self.assertFalse(validate_authoritative_laya_bundle(obj_bundle))
+                self.assertIsNone(
+                    extract_turn_intent_recall_need(_EventWithExtras({TURN_INTENT_BUNDLE_EXTRA: dict_bundle}))
+                )
+                self.assertIsNone(
+                    extract_turn_intent_recall_need(_EventWithExtras({TURN_INTENT_BUNDLE_EXTRA: obj_bundle}))
+                )
+
+                gate = HybridRecallGate(ConfigView({"recall_gate": {"mode": "auto"}}))
+                v = await gate.evaluate(
+                    "今天想聊聊设计",
+                    event=_EventWithExtras({TURN_INTENT_BUNDLE_EXTRA: obj_bundle}),
+                )
+                self.assertTrue(v.needs_recall)
+                self.assertEqual("local_rules", v.source)
+
+        self.assertTrue(validate_authoritative_laya_bundle({"source": "laya_bundle"}))
+        self.assertTrue(
+            validate_authoritative_laya_bundle(SimpleNamespace(is_laya_bundle=True, source="laya_bundle"))
+        )
 
 
 if __name__ == "__main__":
