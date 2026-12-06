@@ -1315,6 +1315,847 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(g_ok["not_modified"])
 
+    async def test_global_unique_cluster_naming_true_ctfidf_and_clean_cjk_tokens(self) -> None:
+        """True c-TF-IDF suppresses ubiquitous terms/bots/stopwords and allocates globally unique cluster titles."""
+        # 1. Verify _extract_tokens produces zero broken 2-char edge-slicing artifacts or filler noise
+        toks = atlas_service._extract_tokens(
+            "群里进行了一阵热闹的互动，整体氛围轻松，讨论了白色相簿剧情和抹茶巴斯克蛋糕店"
+        )
+        for bad_frag in ("色相", "克蛋", "了一", "喜欢", "轻松", "整体", "互动", "氛围"):
+            self.assertNotIn(bad_frag, toks, f"noisy/sliced token leaked: {toks}")
+
+        # 2. Seed 6 distinct clusters where a ubiquitous person & bot name appear in 100% of clusters,
+        #    and clusters 0 & 1 intentionally share top-2 tags ("音乐", "吉他") to test global collision resolution.
+        dim = 48
+        cluster_specs = [
+            (0, ["音乐", "吉他", "民谣"], "整体轻松互动，和林清远以及小助手一起聊民谣吉他弹唱"),
+            (1, ["音乐", "吉他", "摇滚"], "喜欢轻松氛围，林清远与小助手复盘摇滚吉他演出"),
+            (2, ["海龟汤", "推理"], "整体互动热闹，林清远和小助手通宵玩海龟汤推理"),
+            (3, ["手冲咖啡", "烘焙"], "喜欢轻松聊天，林清远与小助手品鉴手冲咖啡烘焙豆"),
+            (4, ["胶片摄影", "暗房"], "整体氛围自然，林清远和小助手研究胶片摄影暗房冲洗"),
+            (5, ["天文观星", "望远镜"], "喜欢户外互动，林清远和小助手用望远镜记录天文观星"),
+        ]
+        with self.store._lock, self.store._conn:
+            for c_idx, tags, text in cluster_specs:
+                base = [1.0 if c_idx * 8 <= d < (c_idx + 1) * 8 else 0.01 for d in range(dim)]
+                for j in range(6):
+                    mid = f"mem_dedup_{c_idx}_{j}"
+                    vec = [v + 0.015 * math.sin((j + 1) * (d + 1)) for d, v in enumerate(base)]
+                    rec = self._make_record(
+                        mid,
+                        content=f"{text} 第{j}回",
+                        tags=tags,
+                        subject_id="u_ubiq",
+                        subject_name="林清远",
+                        owner_bot_id="bot_helper",
+                    )
+                    self.store._insert_memory_sync(rec, _commit=False)
+                    self.store._conn.execute(
+                        "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (mid, "test_embed", memory_embedding_text_hash(rec), dim, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                    )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        self.addCleanup(atlas.shutdown)
+        vs = await atlas.get_vector_space(force_rebuild=True)
+        labels = [str(c["label"]) for c in vs["clusters"]]
+        self.assertGreaterEqual(len(labels), 6)
+        self.assertEqual(len(labels), len(set(labels)), f"duplicate cluster titles found: {labels}")
+
+        # Ubiquitous person ("林清远"), bot ("小助手"), and generic stopwords must NOT dominate cluster labels
+        joined = " ".join(labels)
+        for bad in ("喜欢", "轻松", "整体", "互动", "小助手"):
+            self.assertNotIn(bad, joined, f"stopword/bot leaked into cluster labels: {labels}")
+        ubiq_hits = sum(1 for lbl in labels if "林清远" in lbl)
+        self.assertLessEqual(ubiq_hits, 1, f"ubiquitous person dominated too many clusters: {labels}")
+
+        # Even if a cached snapshot carries duplicate titles, _format_vector_response disambiguates cleanly
+        dup_payload = dict(vs)
+        dup_payload["clusters"] = [
+            dict(vs["clusters"][0], label="音乐 · 吉他", keywords=["音乐", "吉他", "民谣"]),
+            dict(vs["clusters"][1], label="音乐 · 吉他", keywords=["音乐", "吉他", "摇滚"]),
+            *vs["clusters"][2:],
+        ]
+        formatted = atlas._format_vector_response(dup_payload, mode="manifold", cache_hit=True)
+        fmt_labels = [str(c["label"]) for c in formatted["clusters"]]
+        self.assertEqual(len(fmt_labels), len(set(fmt_labels)), f"cached duplicate titles not deduplicated: {fmt_labels}")
+
+    async def test_balanced_clustering_subdivides_giant_component_and_routes_orphans_by_centroid(self) -> None:
+        """Balanced clustering breaks oversized high-variance blobs (>18%) and routes orphans to nearest 24D centroid."""
+        np = atlas_service._numpy()
+        self.assertIsNotNone(np)
+        rng = np.random.default_rng(19)
+
+        # Part A: Giant Component stress test (3 loosely bridged sub-themes = ~42% + 5 separate clusters)
+        dim = 48
+        bg = np.zeros(dim, dtype=np.float32)
+        bg[:6] = 0.62
+        centers = []
+        for k in range(3):
+            v = bg.copy()
+            v[6 + k * 5 : 6 + (k + 1) * 5] = 0.78
+            centers.append(v / np.linalg.norm(v))
+        for k in range(5):
+            v = np.zeros(dim, dtype=np.float32)
+            v[21 + k * 5 : 21 + (k + 1) * 5] = 1.0
+            centers.append(v / np.linalg.norm(v))
+
+        blocks = []
+        for k, cnt in [(0, 42), (1, 42), (2, 42), (3, 35), (4, 35), (5, 35), (6, 35), (7, 34)]:
+            pts = centers[k] + rng.normal(0.0, 0.22, size=(cnt, dim)).astype(np.float32)
+            pts /= np.linalg.norm(pts, axis=1, keepdims=True)
+            blocks.append(pts)
+        mat = np.vstack(blocks).astype(np.float32)
+        _pca, z_proj, _mean, _vb, _sc = AtlasService._randomized_svd_projection(mat, power_iters=1)
+        knn_i, knn_s = AtlasService._compute_24d_knn(z_proj, k=10)
+        cids = AtlasService._label_propagation_clusters(len(mat), knn_i, knn_s, z_proj=z_proj)
+        from collections import Counter
+
+        dist = Counter(cids)
+        max_share = dist.most_common(1)[0][1] / float(len(mat))
+        self.assertGreaterEqual(len(dist), 6)
+        self.assertLessEqual(max_share, 0.24, f"giant component collapsed: max_share={max_share:.2%}, dist={dist}")
+
+        # Part B: Disconnected orphans whose 24D vectors sit right next to cluster 2 (smallest) must route to cluster 2,
+        #         NOT be dumped into cluster 0 (largest)!
+        rank = 12
+        c0_dir = np.zeros(rank, dtype=np.float32); c0_dir[0:4] = 1.0; c0_dir /= np.linalg.norm(c0_dir)
+        c1_dir = np.zeros(rank, dtype=np.float32); c1_dir[4:8] = 1.0; c1_dir /= np.linalg.norm(c1_dir)
+        c2_dir = np.zeros(rank, dtype=np.float32); c2_dir[8:12] = 1.0; c2_dir /= np.linalg.norm(c2_dir)
+
+        z_rows = []
+        # 40 points in cluster 0 (largest), 18 in cluster 1, 16 in cluster 2, plus 6 isolated orphans near cluster 2
+        for base_v, cnt in ((c0_dir, 40), (c1_dir, 18), (c2_dir, 16)):
+            blk = base_v + rng.normal(0.0, 0.04, size=(cnt, rank)).astype(np.float32)
+            blk /= np.linalg.norm(blk, axis=1, keepdims=True)
+            z_rows.append(blk)
+        orphans = c2_dir + rng.normal(0.0, 0.05, size=(6, rank)).astype(np.float32)
+        orphans /= np.linalg.norm(orphans, axis=1, keepdims=True)
+        z_rows.append(orphans)
+        z_all = np.vstack(z_rows).astype(np.float32)
+        n_tot = len(z_all)
+        o_knn_i, o_knn_s = AtlasService._compute_24d_knn(z_all, k=8)
+        # Artificially disconnect the 6 orphans in the kNN graph (sim = 0.05) so LPA leaves them as isolated singletons
+        o_knn_s[74:, :] = 0.05
+        o_knn_s[:, :] = np.where(o_knn_i >= 74, 0.05, o_knn_s)
+        out_cids = AtlasService._label_propagation_clusters(n_tot, o_knn_i, o_knn_s, z_proj=z_all)
+        c0_id = Counter(out_cids[0:40]).most_common(1)[0][0]
+        c2_id = Counter(out_cids[58:74]).most_common(1)[0][0]
+        self.assertNotEqual(c0_id, c2_id)
+        for orphan_idx in range(74, 80):
+            self.assertEqual(
+                c2_id,
+                out_cids[orphan_idx],
+                f"orphan {orphan_idx} should route to nearest 24D centroid cluster {c2_id}, got {out_cids[orphan_idx]} (largest={c0_id})",
+            )
+
+    async def test_full_graph_structured_entity_priority_quota_hub_backbone_and_compact_preview(self) -> None:
+        """Full graph prioritizes structured entities over memory dust, caps super-hub backbone edges, and supports compact + lazy preview."""
+        with self.store._lock, self.store._conn:
+            # 1 super-hub bot + 10 persons + 12 topics + 8 facts + 4 groups = 35 structured entities
+            self.store._conn.execute(
+                "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                "VALUES('n_bot', 'bot', 'bot:main', '助手', 'private', 's0', '', 1.0)"
+            )
+            e_idx = 0
+            for i in range(10):
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'person', ?, ?, 'private', 's0', '', 0.92)",
+                    (f"n_p_{i}", f"uid_{i}", f"人物{i}"),
+                )
+                e_idx += 1
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                    "VALUES(?, 'n_bot', ?, 'knows', 'private', 's0', '', '', ?, ?)",
+                    (f"ke_{e_idx}", f"n_p_{i}", f"强结构关系证据{i}", 0.96 - i * 0.005),
+                )
+            for i in range(12):
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'topic', ?, ?, 'private', 's0', '', 0.88)",
+                    (f"n_t_{i}", f"top_{i}", f"主题{i}"),
+                )
+                for p in (i % 10, (i + 1) % 10):
+                    e_idx += 1
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                        "VALUES(?, ?, ?, 'about_topic', 'private', 's0', '', '', ?, 0.88)",
+                        (f"ke_{e_idx}", f"n_p_{p}", f"n_t_{i}", f"主题证据{i}"),
+                    )
+            for i in range(8):
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'fact', ?, ?, 'private', 's0', '', 0.85)",
+                    (f"n_f_{i}", f"fact_{i}", f"事实{i}"),
+                )
+                for t in (i % 12, (i + 1) % 12):
+                    e_idx += 1
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                        "VALUES(?, ?, ?, 'has_fact', 'private', 's0', '', '', ?, 0.84)",
+                        (f"ke_{e_idx}", f"n_t_{t}", f"n_f_{i}", f"事实证据{i}"),
+                    )
+            for i in range(4):
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'group', ?, ?, 'group', 'g0', ?, 0.90)",
+                    (f"n_g_{i}", f"grp_{i}", f"群聊{i}", f"grp_{i}"),
+                )
+                for p in (i % 10, (i + 2) % 10):
+                    e_idx += 1
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                        "VALUES(?, ?, ?, 'member_of_group', 'group', 'g0', ?, '', ?, 0.89)",
+                        (f"ke_{e_idx}", f"n_p_{p}", f"n_g_{i}", f"grp_{i}", f"群成员证据{i}"),
+                    )
+            # 60 high-degree memory dust nodes (degree=5 each, higher than topics/facts!) all wired to n_bot
+            for i in range(60):
+                mid = f"n_m_{i}"
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence) "
+                    "VALUES(?, 'memory', ?, ?, 'private', 's0', '', 0.75)",
+                    (mid, mid, f"记忆尘埃{i}"),
+                )
+                e_idx += 1
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                    "VALUES(?, 'n_bot', ?, 'mentions', 'private', 's0', '', ?, ?, 0.72)",
+                    (f"ke_{e_idx}", mid, f"mem_{i}", f"记忆证据片段{i}"),
+                )
+                for k in range(4):
+                    e_idx += 1
+                    self.store._conn.execute(
+                        "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence) "
+                        "VALUES(?, ?, ?, 'mentions', 'private', 's0', '', ?, ?, 0.70)",
+                        (f"ke_{e_idx}", mid, f"n_p_{(i + k) % 10}", f"mem_{i}", f"记忆关联{i}_{k}"),
+                    )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        self.addCleanup(atlas.shutdown)
+
+        # Cap max_nodes=50 -> ALL 35 structured entities must survive priority quota, with 15 memories filling remainder
+        full = await atlas.get_graph(tier="full", max_nodes=50, min_degree=2, force_rebuild=True)
+        self.assertEqual(50, len(full["nodes"]))
+        types = [n["node_type"] for n in full["nodes"]]
+        self.assertEqual(1, types.count("bot"))
+        self.assertEqual(10, types.count("person"))
+        self.assertEqual(12, types.count("topic"))
+        self.assertEqual(8, types.count("fact"))
+        self.assertEqual(4, types.count("group"))
+        self.assertEqual(15, types.count("memory"))
+
+        # Verify hub backbone ranking: super-hub n_bot has <= 12 is_backbone edges and prefers structured edges
+        edges = full["edges"]
+        self.assertTrue(all(isinstance(e.get("is_backbone"), bool) for e in edges))
+        bot_edges = [e for e in edges if e["source"] == "n_bot" or e["target"] == "n_bot"]
+        bot_bb = [e for e in bot_edges if e["is_backbone"]]
+        self.assertGreater(len(bot_edges), 12)
+        self.assertLessEqual(len(bot_bb), atlas_service._GRAPH_BACKBONE_PER_HUB_CAP)
+        bot_bb_targets = {e["target"] if e["source"] == "n_bot" else e["source"] for e in bot_bb}
+        self.assertTrue(any(tid.startswith("n_p_") for tid in bot_bb_targets))
+
+        # Verify optional compact=True columnar graph wire schema (omits inline evidence, smaller payload)
+        compact = await atlas.get_graph(tier="full", max_nodes=50, min_degree=2, compact=True)
+        self.assertTrue(compact["compact"])
+        self.assertNotIn("nodes", compact)
+        self.assertNotIn("edges", compact)
+        self.assertEqual(50, len(compact["node_columns"]["id"]))
+        self.assertEqual(len(edges), len(compact["edge_columns"]["id"]))
+        self.assertEqual(
+            sum(1 for e in edges if e["is_backbone"]),
+            sum(compact["edge_columns"]["bb"]),
+        )
+        raw_std = json.dumps(full, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw_cmp = json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertLess(len(raw_cmp), len(raw_std) * 0.65)
+
+        # Verify lazy /atlas/preview edge evidence fetch
+        sample_eids = [edges[0]["id"], edges[1]["id"]]
+        prev = await atlas.get_preview([], edge_ids=sample_eids)
+        self.assertIn("edges", prev)
+        self.assertEqual(set(sample_eids), set(prev["edges"].keys()))
+        self.assertTrue(bool(prev["edges"][sample_eids[0]]["evidence"]))
+
+    async def test_true_incremental_projection_stability_speed_sidecar_reuse_and_probe_tanh_parity(self) -> None:
+        """True incremental projection preserves coordinates/clusters (<30ms, zero kNN rebuild), reuses sidecar conn, and aligns probe tanh."""
+        import concurrent.futures
+        import time
+
+        base_a, base_b, base_c = self._seed_clustered_vectors(dim=64, per_cluster=40)  # 120 memories
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        self.addCleanup(atlas.shutdown)
+
+        # 1. Verify sidecar SQLite connection reuse (opened once, reused across calls & worker threads)
+        connect_calls = 0
+        orig_connect = atlas._sidecar._connect
+
+        def _counting_connect():
+            nonlocal connect_calls
+            connect_calls += 1
+            return orig_connect()
+
+        with patch.object(atlas._sidecar, "_connect", side_effect=_counting_connect):
+            cold = await atlas.get_vector_space(mode="manifold")
+            self.assertEqual(120, cold["count"])
+            self.assertFalse(cold["cache_hit"])
+            # Concurrent sidecar reads reuse the same thread-safe SQLite connection
+            default_key = AtlasService._vector_cache_key(
+                scope="", bot_id="", provider_id="", include_archived=False, max_stars=atlas.tier_policy().max_stars
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(atlas._sidecar.peek_vector_meta, default_key) for _ in range(12)]
+                for f in futs:
+                    self.assertIsNotNone(f.result())
+            self.assertEqual(1, connect_calls, f"sidecar connection should be reused once, got {connect_calls}")
+
+        # 2. Verify probe PCA coordinates match cold SVD 1.22*tanh(x/(scale*1.15)) with zero drift
+        cols_cold = cold["columns"]
+        target_mid = "mem_piano_00"
+        target_pos = cols_cold["id"].index(target_mid)
+        with self.store._lock:
+            row = self.store._conn.execute(
+                "SELECT vector FROM memory_embeddings WHERE memory_id=?", (target_mid,)
+            ).fetchone()
+        exact_vec = atlas_service._unpack_embedding_vector(row[0])
+
+        async def _exact_embed(_q: str) -> list[float]:
+            return list(exact_vec)
+
+        atlas._embed_query_fn = _exact_embed
+        probe_res = await atlas.probe("钢琴精确探针", top_k=5, mode="pca")
+        self.assertEqual("vector", probe_res["mode"])
+        pp = probe_res["probe_point"]
+        self.assertAlmostEqual(cols_cold["px"][target_pos], pp["px"], delta=2e-3)
+        self.assertAlmostEqual(cols_cold["py"][target_pos], pp["py"], delta=2e-3)
+        self.assertAlmostEqual(cols_cold["pz"][target_pos], pp["pz"], delta=2e-3)
+
+        # Snapshot original coordinates & cluster IDs for all 120 memories
+        orig_coords = {
+            mid: (
+                cols_cold["x"][i], cols_cold["y"][i], cols_cold["z"][i],
+                cols_cold["px"][i], cols_cold["py"][i], cols_cold["pz"][i],
+                cols_cold["c"][i],
+            )
+            for i, mid in enumerate(cols_cold["id"])
+        }
+        piano_cid = orig_coords["mem_piano_00"][6]
+        coffee_cid = orig_coords["mem_coffee_00"][6]
+        algo_cid = orig_coords["mem_coding_00"][6]
+
+        # 3. Add 3 new memories (<=5% delta): verify TRUE incremental projection (NO kNN / LPA rebuild!)
+        new_items = [
+            ("mem_inc_piano", base_a, "新增钢琴练习曲目", ["钢琴"], piano_cid),
+            ("mem_inc_coffee", base_b, "新增手冲咖啡豆笔记", ["咖啡"], coffee_cid),
+            ("mem_inc_algo", base_c, "新增算法动态规划笔记", ["算法"], algo_cid),
+        ]
+        with self.store._lock, self.store._conn:
+            for mid, vec, txt, tags, _cid in new_items:
+                rec = self._make_record(mid, content=txt, tags=tags)
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), 64, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+
+        with (
+            patch.object(AtlasService, "_compute_24d_knn", side_effect=AssertionError("true incremental must NOT rebuild kNN")),
+            patch.object(AtlasService, "_label_propagation_clusters", side_effect=AssertionError("true incremental must NOT rerun LPA")),
+        ):
+            t0 = time.perf_counter()
+            inc = await atlas.get_vector_space(mode="manifold")
+            inc_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertFalse(inc["cache_hit"])
+        self.assertTrue(inc["incremental_basis"])
+        self.assertEqual(123, inc["count"])
+        self.assertLess(inc_ms, 150.0)
+        # Verify ALL 120 original stars retained exact coordinates and stable cluster IDs
+        cols_inc = inc["columns"]
+        inc_pos = {mid: i for i, mid in enumerate(cols_inc["id"])}
+        for mid, expected in orig_coords.items():
+            idx = inc_pos[mid]
+            actual = (
+                cols_inc["x"][idx], cols_inc["y"][idx], cols_inc["z"][idx],
+                cols_inc["px"][idx], cols_inc["py"][idx], cols_inc["pz"][idx],
+                cols_inc["c"][idx],
+            )
+            self.assertEqual(expected, actual, f"existing star {mid} drifted during incremental projection")
+
+        # Verify each new memory attached to its true nearest semantic cluster centroid and used tanh PCA scaling
+        for mid, _vec, _txt, _tags, expected_cid in new_items:
+            idx = inc_pos[mid]
+            self.assertEqual(expected_cid, cols_inc["c"][idx], f"new star {mid} attached to wrong cluster")
+            self.assertLess(abs(cols_inc["px"][idx]), 1.221)
+            self.assertLess(abs(cols_inc["py"][idx]), 1.221)
+            self.assertLess(abs(cols_inc["pz"][idx]), 1.221)
+
+    def test_http_wire_cache_closed_guard_and_edge_evidence_redaction(self) -> None:
+        # 1. _AtlasSidecarCache._closed guard blocks late get_http_wire / put_http_wire and lets Windows unlink succeed
+        sidecar = atlas_service._AtlasSidecarCache(self.cache_path)
+        sidecar.put_http_wire("vec:default", 1, b"\x1f\x8btest", 20480)
+        self.assertEqual((b"\x1f\x8btest", 20480), sidecar.get_http_wire("vec:default", 1))
+
+        sidecar.close(permanent=True)
+        self.assertTrue(sidecar._closed)
+        self.assertIsNone(sidecar._conn)
+        sidecar.put_http_wire("vec:late", 2, b"\x1f\x8blate", 20480)
+        self.assertIsNone(sidecar.get_http_wire("vec:default", 1))
+        self.assertIsNone(sidecar.get_http_wire("vec:late", 2))
+        self.assertIsNone(sidecar._conn)
+        if self.cache_path.exists():
+            self.cache_path.unlink()
+        self.assertFalse(self.cache_path.exists())
+
+        # 2. _fetch_edge_evidence_sync redacts sensitive tokens on both knowledge_edges and relationship_edges
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute(
+                "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, confidence) "
+                "VALUES('kn_sec_a', 'person', 'u_sec_a', '用户甲', 'private', 0.9)"
+            )
+            self.store._conn.execute(
+                "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, confidence) "
+                "VALUES('kn_sec_b', 'topic', 't_sec_b', '配置测试', 'private', 0.9)"
+            )
+            self.store._conn.execute(
+                "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, source_memory_id, evidence, confidence) "
+                "VALUES('ke_sec_1', 'kn_sec_a', 'kn_sec_b', 'about_topic', 'private', 'm_sec_1', "
+                "'接口密钥 sk-1234567890abcdef1234567890abcdef 不可泄露', 0.9)"
+            )
+            self.store._conn.execute(
+                "INSERT INTO relationship_edges(id, subject_kind, subject_id, subject_name, object_kind, object_id, object_name, relation_type, scope, evidence, confidence, source_memory_id) "
+                "VALUES('re_sec_1', 'user', 'u_sec_a', '用户甲', 'user', 'u_sec_b', '用户乙', 'friend', 'private', "
+                "'聊天里误发了 sk-abcdef1234567890abcdef1234567890 令牌', 0.85, 'm_sec_2')"
+            )
+
+        with self.store._read_conn_sync() as conn:
+            ev_map = AtlasService._fetch_edge_evidence_sync(conn, ["ke_sec_1", "re:re_sec_1"])
+        self.assertIn("ke_sec_1", ev_map)
+        self.assertIn("re:re_sec_1", ev_map)
+        self.assertNotIn("sk-1234567890abcdef", ev_map["ke_sec_1"]["evidence"])
+        self.assertNotIn("sk-abcdef1234567890", ev_map["re:re_sec_1"]["evidence"])
+
+    async def test_include_archived_never_leaks_internal_or_pending_and_preview_blocks_them(self) -> None:
+        """P0-16: include_archived=True must still exclude visibility='internal' and review_status='pending'."""
+        vec = [1.0 if i < 8 else 0.05 for i in range(16)]
+        with self.store._lock, self.store._conn:
+            for mid, content, vis, validity, lifecycle, review in [
+                ("m_act_pub", "正常活跃记忆", "private_pair", "active", "stable_memory", "auto"),
+                ("m_arch_pub", "正常归档记忆", "private_pair", "archived", "archived", "auto"),
+                ("m_arch_int", "系统内部归档秘密", "internal", "archived", "archived", "auto"),
+                ("m_act_int", "系统内部活跃秘密", "INTERNAL", "active", "stable_memory", "auto"),
+                ("m_arch_pend", "待审归档候选记忆", "private_pair", "archived", "archived", "pending"),
+                ("m_act_pend", "待审活跃候选记忆", "private_pair", "active", "stable_memory", "PENDING"),
+            ]:
+                rec = self._make_record(
+                    mid,
+                    content=content,
+                    visibility=vis,
+                    validity_status=validity,
+                    lifecycle=lifecycle,
+                )
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "UPDATE memories SET review_status=? WHERE id=?",
+                    (review, mid),
+                )
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), 16, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        self.addCleanup(atlas.shutdown)
+
+        active_only = await atlas.get_vector_space(include_archived=False, force_rebuild=True)
+        self.assertEqual(["m_act_pub"], active_only["columns"]["id"])
+
+        with_archived = await atlas.get_vector_space(include_archived=True, force_rebuild=True)
+        ids = set(with_archived["columns"]["id"])
+        self.assertEqual({"m_act_pub", "m_arch_pub"}, ids)
+        self.assertNotIn("m_arch_int", ids)
+        self.assertNotIn("m_act_int", ids)
+        self.assertNotIn("m_arch_pend", ids)
+        self.assertNotIn("m_act_pend", ids)
+
+        preview = await atlas.get_preview(["m_act_pub", "m_arch_pub", "m_act_int", "m_arch_int", "m_act_pend"])
+        self.assertEqual({"m_act_pub", "m_arch_pub"}, set(preview["items"].keys()))
+
+    async def test_wire_key_policy_invalidation_entity_revisions_lru_caps_and_close_callback(self) -> None:
+        """P1-16 & P1-4: wire key policy/max_clusters, entity revisions, LRU <=8 RAM / <=24 disk, close callback."""
+        self._seed_clustered_vectors(dim=16, per_cluster=4)
+        self._seed_knowledge_graph()
+
+        close_callbacks = []
+        self.store.register_close_callback = close_callbacks.append
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        self.addCleanup(atlas.shutdown)
+        self.assertEqual(1, len(close_callbacks), "AtlasService must register weakref close callback on store")
+
+        # 1. _vector_wire_key incorporates max_clusters & policy_fingerprint; invalidate_policy_cache clears disk wire cache
+        base_policy = atlas.tier_policy()
+        alt_policy = atlas_service.AtlasTierPolicy(
+            **{
+                **base_policy.__dict__,
+                "max_clusters": 12,
+                "policy_fingerprint": base_policy.policy_fingerprint.replace(
+                    f":k={base_policy.max_clusters}:", ":k=12:"
+                ),
+            }
+        )
+        wk1 = atlas._vector_wire_key(
+            mode="manifold", scope="", bot_id="", provider_id="", include_archived=False, compact=True, policy=base_policy
+        )
+        wk2 = atlas._vector_wire_key(
+            mode="manifold", scope="", bot_id="", provider_id="", include_archived=False, compact=True, policy=alt_policy
+        )
+        self.assertNotEqual(wk1, wk2)
+        self.assertIn(base_policy.policy_fingerprint, wk1)
+        self.assertIn("k=12", wk2)
+
+        vs0 = await atlas.get_vector_space(compact=True)
+        await atlas.put_vector_space_wire_gzip(
+            mode="manifold",
+            scope="",
+            bot_id="",
+            provider_id="",
+            include_archived=False,
+            compact=True,
+            revision=int(vs0["revision"]),
+            gz_bytes=b"\x1f\x8bwire",
+            raw_size=20480,
+        )
+        self.assertIsNotNone(await atlas.try_get_vector_space_wire_gzip(compact=True))
+        atlas.invalidate_policy_cache()
+        self.assertIsNone(await atlas.try_get_vector_space_wire_gzip(compact=True))
+
+        # 2. Entity mutations (identities rename, person_weights update, relationship_edges delete) immediately invalidate graph + wire cache
+        g0 = await atlas.get_graph(tier="macro", allow_stale=True)
+        g0_rev = int(g0["revision"])
+        await atlas.put_graph_wire_gzip(
+            tier="macro",
+            scope="",
+            bot_id="",
+            min_degree=2,
+            include_cues=False,
+            max_nodes=None,
+            max_edges=None,
+            compact=False,
+            revision=g0_rev,
+            gz_bytes=b"\x1f\x8bgraph",
+            raw_size=20480,
+        )
+        self.assertIsNotNone(await atlas.try_get_graph_wire_gzip(tier="macro"))
+
+        # 2a. Rename person in identities
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute("UPDATE identities SET display_name='阿哲新名' WHERE entity_id='u1'")
+        self.assertIsNone(await atlas.try_get_graph_wire_gzip(tier="macro"))
+        g1 = await atlas.get_graph(tier="macro", allow_stale=True, known_revision=g0_rev)
+        self.assertFalse(g1.get("not_modified", False))
+        self.assertFalse(g1["cache_hit"])
+        p1_after_rename = next(n for n in g1["nodes"] if n["id"] == "n_p1")
+        self.assertEqual("阿哲新名", p1_after_rename["full_label"])
+
+        # 2b. Update person_weights
+        g1_rev = int(g1["revision"])
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute(
+                "UPDATE person_weights SET weight=35, band='known', updated_at='2026-07-01T00:00:00+00:00' WHERE user_id='u1'"
+            )
+        g2 = await atlas.get_graph(tier="macro", allow_stale=True, known_revision=g1_rev)
+        self.assertFalse(g2.get("not_modified", False))
+        self.assertFalse(g2["cache_hit"])
+        p1_after_weight = next(n for n in g2["nodes"] if n["id"] == "n_p1")
+        self.assertEqual(35, p1_after_weight["person_weight"])
+        self.assertEqual("known", p1_after_weight["band"])
+
+        # 2c. Delete relationship_edges
+        g2_rev = int(g2["revision"])
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute("DELETE FROM relationship_edges WHERE id='re1'")
+        g3 = await atlas.get_graph(tier="macro", allow_stale=True, known_revision=g2_rev)
+        self.assertFalse(g3.get("not_modified", False))
+        self.assertFalse(any(e["relation_type"] == "member_of_group" for e in g3["edges"]))
+
+        # 3. RAM LRU <= 8 entries & Disk sidecar tables <= 24 rows & custom max_nodes not persisted to disk
+        for idx in range(12):
+            atlas._vector_mem_put(f"vk_{idx}", (idx, {}, None, float(idx)))
+            atlas._graph_mem_put(f"gk_{idx}", (idx, {}, float(idx)))
+            atlas._wire_mem_put(f"wk_{idx}", idx, b"gz", 100)
+        self.assertLessEqual(len(atlas._vector_mem), 8)
+        self.assertLessEqual(len(atlas._graph_mem), 8)
+        self.assertLessEqual(len(atlas._wire_mem), 8)
+
+        for idx in range(30):
+            atlas._sidecar.put_http_wire(f"disk_wk_{idx}", idx, b"\x1f\x8bx", 20480)
+            atlas._sidecar.put_vector(f"disk_vk_{idx}", idx, "p", {"i": idx}, b"")
+            atlas._sidecar.put_graph(f"disk_gk_{idx}", idx, {"i": idx})
+        with sqlite3.connect(str(self.cache_path)) as sconn:
+            self.assertLessEqual(sconn.execute("SELECT COUNT(*) FROM http_wire_cache").fetchone()[0], 24)
+            self.assertLessEqual(sconn.execute("SELECT COUNT(*) FROM vector_projections").fetchone()[0], 24)
+            self.assertLessEqual(sconn.execute("SELECT COUNT(*) FROM graph_snapshots").fetchone()[0], 24)
+
+        # Custom non-standard max_nodes should NOT persist to disk http_wire_cache
+        atlas._sidecar.clear()
+        await atlas.put_graph_wire_gzip(
+            tier="macro",
+            scope="",
+            bot_id="",
+            min_degree=2,
+            include_cues=False,
+            max_nodes=123,
+            max_edges=456,
+            compact=False,
+            revision=int(g3["revision"]),
+            gz_bytes=b"\x1f\x8bcustom",
+            raw_size=20480,
+        )
+        with sqlite3.connect(str(self.cache_path)) as sconn:
+            self.assertEqual(0, sconn.execute("SELECT COUNT(*) FROM http_wire_cache").fetchone()[0])
+
+        # 4. Invoking registered store close callback shuts down sidecar handle cleanly
+        close_callbacks[0]()
+        self.assertTrue(atlas._sidecar._closed)
+        self.assertIsNone(atlas._sidecar._conn)
+
+    async def test_owner_bot_attribution_unembedded_capsules_and_cross_bot_isolation(self) -> None:
+        """P1-3: attributed bridge/map capsules & pending-embedding memories stay visible for owner Bot with strict cross-Bot isolation."""
+        dim = 32
+        base_a = [1.0 if i < 16 else 0.03 for i in range(dim)]
+        base_b = [0.03 if i < 16 else 1.0 for i in range(dim)]
+        bot_a = "38890001"
+        bot_b = "99990002"
+
+        with self.store._lock, self.store._conn:
+            # 1. Seed 12 embedded memories for Bot A across 2 semantic clusters + 4 embedded memories for Bot B
+            for idx in range(6):
+                mid = f"mem_a_kyoto_{idx}"
+                vec = [v + 0.02 * math.sin((idx + 1) * (j + 1)) for j, v in enumerate(base_a)]
+                rec = self._make_record(
+                    mid,
+                    content=f"京都清水寺傍晚散步记录 {idx}",
+                    tags=["京都", "旅行"],
+                    scope="private",
+                    owner_bot_id=bot_a,
+                )
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), dim, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+            for idx in range(6):
+                mid = f"mem_a_music_{idx}"
+                vec = [v + 0.02 * math.cos((idx + 1) * (j + 1)) for j, v in enumerate(base_b)]
+                rec = self._make_record(
+                    mid,
+                    content=f"周末练琴与手冲咖啡笔记 {idx}",
+                    tags=["钢琴", "咖啡"],
+                    scope="private",
+                    owner_bot_id=bot_a,
+                )
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), dim, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+            # Embedded bridge capsule for Bot A whose owner_bot_id column is empty but metadata.bot_id == bot_a & scope fallback in metadata
+            rec_meta_emb = self._make_record(
+                "cap_a_meta_emb",
+                content="在鸭川边一起放烟花",
+                tags=["旅行"],
+                scope="unknown",
+                owner_bot_id="",
+            )
+            rec_meta_emb.metadata = {"bot_id": bot_a, "scope": "private", "geo_city": "京都", "geo_place_name": "鸭川"}
+            self.store._insert_memory_sync(rec_meta_emb, _commit=False)
+            self.store._conn.execute(
+                "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("cap_a_meta_emb", "test_embed", memory_embedding_text_hash(rec_meta_emb), dim, _pack_embedding_vector(base_a), rec_meta_emb.created_at, rec_meta_emb.created_at),
+            )
+
+            # Bot B embedded memories + spoofed metadata.bot_id pointing to Bot A (must stay isolated to Bot B!)
+            for idx in range(4):
+                mid = f"mem_b_chat_{idx}"
+                vec = [v + 0.03 * math.sin((idx + 2) * (j + 1)) for j, v in enumerate(base_b)]
+                rec = self._make_record(
+                    mid,
+                    content=f"Bot B 专属私密记录 {idx}",
+                    tags=["秘密B"],
+                    scope="private",
+                    owner_bot_id=bot_b,
+                )
+                if idx == 0:
+                    rec.metadata = {"bot_id": bot_a, "owner_bot_id": bot_a}
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), dim, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+
+            # Truly unattributed orphan memory (empty owner_bot_id & empty metadata)
+            rec_orphan = self._make_record(
+                "mem_orphan_unemb",
+                content="无归属孤儿记忆",
+                tags=["孤儿"],
+                scope="private",
+                owner_bot_id="",
+            )
+            self.store._insert_memory_sync(rec_orphan, _commit=False)
+
+            # Knowledge graph nodes/edges for Bot A and Bot B
+            kg_nodes = [
+                ("nb_a", "bot", bot_a, "主人小助手A", "private", "s_a", "", 1.0, "{}"),
+                ("nb_b", "bot", bot_b, "他人小助手B", "private", "s_b", "", 1.0, "{}"),
+                ("np_a", "person", "u_a", "主人A", "private", "s_a", "", 0.95, "{}"),
+                ("np_b", "person", "u_b", "陌生人B", "private", "s_b", "", 0.95, "{}"),
+                ("nt_a", "topic", "kyoto", "京都之旅", "private", "s_a", "", 0.9, "{}"),
+                ("nt_b", "topic", "secret_b", "BotB密谈", "private", "s_b", "", 0.9, "{}"),
+                ("nm_a", "memory", "cap_a_meta_emb", "鸭川烟花", "unknown", "s_a", "", 0.9, json.dumps({"scope": "private", "bot_id": bot_a})),
+                ("nm_b", "memory", "mem_b_chat_0", "BotB记忆", "private", "s_b", "", 0.9, "{}"),
+            ]
+            for row in kg_nodes:
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_nodes(id, node_type, node_key, label, scope, session_id, group_id, confidence, metadata) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    row,
+                )
+            kg_edges = [
+                ("ke_a1", "nb_a", "np_a", "knows", "private", "s_a", "", "mem_a_kyoto_0", "主人陪伴", 0.95, "{}"),
+                ("ke_a2", "np_a", "nm_a", "participated_in", "unknown", "s_a", "", "cap_a_meta_emb", "鸭川烟花", 0.92, json.dumps({"scope": "private"})),
+                ("ke_a3", "nm_a", "nt_a", "has_topic", "unknown", "s_a", "", "cap_a_meta_emb", "京都之旅", 0.90, json.dumps({"scope": "private"})),
+                ("ke_b1", "nb_b", "np_b", "knows", "private", "s_b", "", "mem_b_chat_0", "他人陪伴", 0.95, "{}"),
+                ("ke_b2", "np_b", "nt_b", "about_topic", "private", "s_b", "", "mem_b_chat_0", "BotB密谈", 0.90, "{}"),
+            ]
+            for row in kg_edges:
+                self.store._conn.execute(
+                    "INSERT INTO knowledge_edges(id, source_node_id, target_node_id, relation_type, scope, session_id, group_id, source_memory_id, evidence, confidence, metadata) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    row,
+                )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        self.addCleanup(atlas.shutdown)
+
+        # 2. Cold build for Bot A (13 embedded memories, including metadata.bot_id attributed capsule)
+        cold_a = await atlas.get_vector_space(mode="manifold", scope="private", bot_id=bot_a)
+        self.assertEqual("embeddings", cold_a["layout_source"])
+        self.assertEqual(13, cold_a["count"])
+        cold_ids = set(cold_a["columns"]["id"])
+        self.assertIn("cap_a_meta_emb", cold_ids)
+        self.assertFalse(any(mid.startswith("mem_b_") for mid in cold_ids))
+        self.assertNotIn("mem_orphan_unemb", cold_ids)
+        # Effective owner_bot_id should resolve to bot_a for metadata-attributed capsule
+        meta_idx = cold_a["columns"]["id"].index("cap_a_meta_emb")
+        self.assertEqual(bot_a, cold_a["bot_dict"][cold_a["columns"]["b"][meta_idx]])
+
+        # 3. Insert brand-new unembedded capsules (no rows in memory_embeddings!) into existing vector store
+        with self.store._lock, self.store._conn:
+            cap_unemb_col = self._make_record(
+                "cap_a_unemb_col",
+                content="刚打卡的清水寺许愿胶囊",
+                tags=["京都"],
+                scope="private",
+                owner_bot_id=bot_a,
+            )
+            cap_unemb_col.metadata = {"geo_city": "京都", "geo_place_name": "清水寺"}
+            self.store._insert_memory_sync(cap_unemb_col, _commit=False)
+
+            cap_unemb_meta = self._make_record(
+                "cap_a_unemb_meta",
+                content="刚封存的奈良公园黄昏胶囊",
+                tags=["旅行"],
+                scope="unknown",
+                owner_bot_id="",
+            )
+            cap_unemb_meta.metadata = {"owner_bot_id": bot_a, "scope": "private", "geo_city": "奈良"}
+            self.store._insert_memory_sync(cap_unemb_meta, _commit=False)
+
+            cap_b_unemb = self._make_record(
+                "cap_b_unemb_1",
+                content="Bot B 刚写入的未向量化胶囊",
+                tags=["秘密B"],
+                scope="private",
+                owner_bot_id=bot_b,
+            )
+            self.store._insert_memory_sync(cap_b_unemb, _commit=False)
+
+        # 3a. Incremental update attaches Bot A's 2 unembedded capsules WITHOUT rebuilding kNN/LPA
+        with (
+            patch.object(AtlasService, "_compute_24d_knn", side_effect=AssertionError("incremental must NOT rebuild kNN")),
+            patch.object(AtlasService, "_label_propagation_clusters", side_effect=AssertionError("incremental must NOT rerun LPA")),
+        ):
+            inc_a = await atlas.get_vector_space(mode="manifold", scope="private", bot_id=bot_a)
+        self.assertTrue(inc_a["incremental_basis"])
+        self.assertEqual("embeddings", inc_a["layout_source"])
+        self.assertEqual(15, inc_a["count"])
+        inc_ids = set(inc_a["columns"]["id"])
+        self.assertIn("cap_a_unemb_col", inc_ids)
+        self.assertIn("cap_a_unemb_meta", inc_ids)
+        self.assertNotIn("cap_b_unemb_1", inc_ids)
+        self.assertNotIn("mem_orphan_unemb", inc_ids)
+        self.assertEqual(inc_a["count"], sum(int(c["count"]) for c in inc_a["clusters"]))
+
+        # 3b. Full rebuild also includes both unembedded capsules cleanly with valid coordinates
+        full_a = await atlas.get_vector_space(mode="manifold", scope="private", bot_id=bot_a, force_rebuild=True)
+        self.assertEqual("embeddings", full_a["layout_source"])
+        self.assertEqual(15, full_a["count"])
+        full_ids = full_a["columns"]["id"]
+        self.assertIn("cap_a_unemb_col", full_ids)
+        self.assertIn("cap_a_unemb_meta", full_ids)
+        self.assertNotIn("cap_b_unemb_1", full_ids)
+        self.assertNotIn("mem_orphan_unemb", full_ids)
+        self.assertEqual(full_a["count"], sum(int(c["count"]) for c in full_a["clusters"]))
+        for cap_id in ("cap_a_unemb_col", "cap_a_unemb_meta"):
+            idx = full_ids.index(cap_id)
+            for axis in ("x", "y", "z", "px", "py", "pz"):
+                val = full_a["columns"][axis][idx]
+                self.assertTrue(math.isfinite(val) and abs(val) <= 1.25, f"{cap_id}.{axis}={val}")
+
+        # 4. Cross-Bot strict isolation: Bot B sees ONLY Bot B (4 embedded + 1 unembedded), __empty__ sees ONLY orphan, __all__ sees all
+        vs_b = await atlas.get_vector_space(mode="manifold", bot_id=bot_b, force_rebuild=True)
+        b_ids = set(vs_b["columns"]["id"])
+        self.assertEqual({"mem_b_chat_0", "mem_b_chat_1", "mem_b_chat_2", "mem_b_chat_3", "cap_b_unemb_1"}, b_ids)
+
+        vs_empty = await atlas.get_vector_space(mode="manifold", bot_id="__empty__", force_rebuild=True)
+        self.assertEqual(["mem_orphan_unemb"], vs_empty["columns"]["id"])
+        self.assertEqual("metadata_fallback", vs_empty["layout_source"])
+        self.assertEqual("no_embeddings", vs_empty["fallback_reason"])
+
+        vs_all = await atlas.get_vector_space(mode="manifold", bot_id="__all__", force_rebuild=True)
+        self.assertEqual(21, vs_all["count"])
+
+        # 5. Knowledge Graph (macro + full) filters cleanly by owner Bot & scope
+        g_macro_a = await atlas.get_graph(tier="macro", scope="private", bot_id=bot_a, force_rebuild=True)
+        macro_a_ids = {n["id"] for n in g_macro_a["nodes"]}
+        self.assertIn("nb_a", macro_a_ids)
+        self.assertIn("np_a", macro_a_ids)
+        self.assertIn("nt_a", macro_a_ids)
+        self.assertNotIn("nb_b", macro_a_ids)
+        self.assertNotIn("np_b", macro_a_ids)
+        self.assertNotIn("nt_b", macro_a_ids)
+
+        g_full_a = await atlas.get_graph(tier="full", scope="private", bot_id=bot_a, min_degree=0, force_rebuild=True)
+        full_a_nids = {n["id"] for n in g_full_a["nodes"]}
+        self.assertIn("nm_a", full_a_nids)
+        self.assertNotIn("nm_b", full_a_nids)
+        self.assertNotIn("nb_b", full_a_nids)
+
+        # 6. Offline probe honors Bot isolation + geo metadata
+        probe_a = await atlas.probe("京都", scope="private", bot_id=bot_a)
+        self.assertGreaterEqual(len(probe_a["hits"]), 1)
+        self.assertTrue(all(not h["memory_id"].startswith("mem_b_") for h in probe_a["hits"]))
+        probe_b = await atlas.probe("京都", scope="private", bot_id=bot_b)
+        self.assertEqual([], probe_b["hits"])
+
 
 if __name__ == "__main__":
     unittest.main()
