@@ -437,3 +437,195 @@ test("Mobile chrome bloat, toast circle-explosion, and AI sparkle icon eradicati
   assert.ok(APP_JS.includes('icon: "compass"'), "洞察导航图标应改用几何罗盘/星象线框图标");
   assert.ok(!APP_JS.includes("M8 1.8l1.6 4.1 4.1 1.6"), "ICON_PATHS 不得残留四角 AI 星芒路径");
 });
+
+test("375px narrow viewport .mc-tip-pop prevents right overflow and light readiness bar meets WCAG AA >= 4.5:1", () => {
+  // 1. Mobile <=640px .mc-tip-pop spans cleanly within .mc-glossary-row (no right viewport overflow)
+  const readinessTail = APP_CSS.slice(APP_CSS.indexOf(".mc-readiness-bar"));
+  const mobileTipMatch = readinessTail.match(/@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)\r?\n\}/);
+  assert.ok(mobileTipMatch, "app.css must define @media (max-width: 640px) guard for .mc-tip-pop");
+  const mobileTipCss = mobileTipMatch[1];
+  assert.ok(mobileTipCss.includes(".mc-tip-wrap") && mobileTipCss.includes("position: static;"), ".mc-tip-wrap must become position: static on narrow screens");
+  assert.ok(mobileTipCss.includes(".mc-tip-pop") && mobileTipCss.includes("left: 0;") && mobileTipCss.includes("right: 0;") && mobileTipCss.includes("max-width: 100%;"), ".mc-tip-pop must span full width inside .mc-glossary-row without overflowing 375px viewport");
+
+  // 2. WCAG 2.1 contrast calculation on light & dark default tokens used by readiness bar
+  function relativeLuminance(hex) {
+    const clean = hex.replace(/^#/, "");
+    const lin = [0, 2, 4].map((i) => {
+      const c = parseInt(clean.slice(i, i + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  }
+  function contrastRatio(a, b) {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+  function parseBlock(pattern) {
+    const m = pattern.exec(APP_CSS);
+    assert.ok(m, `missing token block ${pattern}`);
+    const out = {};
+    const re = /(--[a-z0-9-]+)\s*:\s*([^;]+);/g;
+    let pm;
+    while ((pm = re.exec(m[1])) !== null) out[pm[1]] = pm[2].trim();
+    return out;
+  }
+
+  const light = parseBlock(/\[data-theme="light"\]\s*\{([^}]*)\}/);
+  const dark = parseBlock(/:root,\s*\[data-theme="dark"\]\s*\{([^}]*)\}/);
+  for (const bgKey of ["--bg", "--surface", "--surface-2", "--surface-3"]) {
+    for (const fgKey of ["--text", "--text-2", "--text-3", "--accent-2", "--ok", "--warn"]) {
+      const lr = contrastRatio(light[fgKey], light[bgKey]);
+      assert.ok(lr >= 4.5, `light ${fgKey}(${light[fgKey]}) on ${bgKey}(${light[bgKey]}) = ${lr.toFixed(2)} < 4.5`);
+      const dr = contrastRatio(dark[fgKey], dark[bgKey]);
+      assert.ok(dr >= 4.5, `dark ${fgKey}(${dark[fgKey]}) on ${bgKey}(${dark[bgKey]}) = ${dr.toFixed(2)} < 4.5`);
+    }
+  }
+});
+
+test("CompanionTour capture keydown guards Chinese IME composition, keyCode 229, Process, and 80ms Safari compositionend grace window", () => {
+  let fakeNow = 1000;
+  const docListeners = [];
+  const winListeners = [];
+
+  function makeDomNode(tag = "div") {
+    const children = [];
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      innerHTML: "",
+      style: {},
+      offsetHeight: 160,
+      parentNode: null,
+      children,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      setAttribute() {},
+      appendChild(child) {
+        child.parentNode = el;
+        children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      querySelector(sel) {
+        if (!el._childrenBySel) el._childrenBySel = {};
+        if (!el._childrenBySel[sel]) el._childrenBySel[sel] = makeDomNode("div");
+        return el._childrenBySel[sel];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    return el;
+  }
+
+  const fakeBody = makeDomNode("body");
+  const fakeDoc = {
+    body: fakeBody,
+    createElement: (tag) => makeDomNode(tag),
+    querySelector: (sel) => ({ hidden: false, selector: sel, getBoundingClientRect: () => ({ left: 12, top: 20, width: 120, height: 40 }) }),
+    addEventListener(type, fn, capture) {
+      docListeners.push({ type, fn, capture: Boolean(capture) });
+    },
+    removeEventListener(type, fn, capture) {
+      const idx = docListeners.findIndex((item) => item.type === type && item.fn === fn && item.capture === Boolean(capture));
+      if (idx >= 0) docListeners.splice(idx, 1);
+    },
+    dispatch(type, ev) {
+      docListeners.filter((item) => item.type === type).forEach((item) => item.fn(ev));
+    },
+  };
+
+  const sandboxRoot = {
+    innerWidth: 375,
+    innerHeight: 667,
+    document: fakeDoc,
+    performance: { now: () => fakeNow },
+    addEventListener(type, fn) { winListeners.push({ type, fn }); },
+    removeEventListener(type, fn) {
+      const idx = winListeners.findIndex((item) => item.type === type && item.fn === fn);
+      if (idx >= 0) winListeners.splice(idx, 1);
+    },
+  };
+
+  const ctx = vm.createContext({ window: sandboxRoot, globalThis: sandboxRoot, module: { exports: {} }, Date });
+  vm.runInContext(TOUR_JS, ctx);
+  const tour = sandboxRoot.CompanionTour;
+  assert.equal(tour.IME_POST_COMPOSITION_GRACE_MS, 80);
+
+  const started = tour.start([
+    { selector: "#s1", title: "Step 1", body: "Body 1" },
+    { selector: "#s2", title: "Step 2", body: "Body 2" },
+    { selector: "#s3", title: "Step 3", body: "Body 3" },
+  ]);
+  assert.equal(started, true);
+  assert.equal(tour.isActive(), true);
+  assert.equal(docListeners.filter((l) => l.capture).length, 3, "must attach capture listeners for keydown, compositionstart, compositionend");
+
+  const makeKeyEv = (props) => {
+    let prevented = false;
+    return Object.assign({ preventDefault() { prevented = true; }, get prevented() { return prevented; } }, props);
+  };
+
+  // 1. isComposing=true -> Escape/Enter ignored
+  const evCompEsc = makeKeyEv({ key: "Escape", isComposing: true });
+  fakeDoc.dispatch("keydown", evCompEsc);
+  assert.equal(tour.isActive(), true, "Escape with isComposing=true must NOT stop tour");
+  assert.equal(evCompEsc.prevented, false);
+
+  // 2. keyCode===229 -> Enter ignored
+  const ev229 = makeKeyEv({ key: "Enter", keyCode: 229 });
+  fakeDoc.dispatch("keydown", ev229);
+  assert.equal(ev229.prevented, false, "Enter with keyCode=229 must NOT advance tour");
+
+  // 3. key==="Process" -> ignored
+  const evProcess = makeKeyEv({ key: "Process" });
+  fakeDoc.dispatch("keydown", evProcess);
+  assert.equal(evProcess.prevented, false);
+
+  // 4. compositionstart -> Escape while composing ignored
+  fakeDoc.dispatch("compositionstart", {});
+  const evDuringComp = makeKeyEv({ key: "Escape", isComposing: false });
+  fakeDoc.dispatch("keydown", evDuringComp);
+  assert.equal(tour.isActive(), true, "Escape between compositionstart and compositionend must NOT stop tour");
+  assert.equal(evDuringComp.prevented, false);
+
+  // 5. Safari compositionend -> keydown(Enter/Escape) within 80ms grace window MUST be ignored
+  fakeNow = 2000;
+  fakeDoc.dispatch("compositionend", {});
+  fakeNow = 2045;
+  const evSafariEnter = makeKeyEv({ key: "Enter", isComposing: false, keyCode: 13 });
+  fakeDoc.dispatch("keydown", evSafariEnter);
+  assert.equal(evSafariEnter.prevented, false, "Enter within 80ms after compositionend must NOT advance tour");
+
+  fakeNow = 2080;
+  const evSafariEsc = makeKeyEv({ key: "Escape", isComposing: false, keyCode: 27 });
+  fakeDoc.dispatch("keydown", evSafariEsc);
+  assert.equal(tour.isActive(), true, "Escape at 80ms boundary after compositionend must NOT stop tour");
+  assert.equal(evSafariEsc.prevented, false);
+
+  // 6. After 80ms grace window expires (>80ms), Enter advances and Escape stops + cleans all listeners
+  fakeNow = 2085;
+  const evNormalEnter = makeKeyEv({ key: "Enter", isComposing: false, keyCode: 13 });
+  fakeDoc.dispatch("keydown", evNormalEnter);
+  assert.equal(evNormalEnter.prevented, true, "normal Enter after 80ms grace window must advance tour");
+  assert.equal(tour.isActive(), true);
+
+  fakeNow = 2200;
+  const evNormalEsc = makeKeyEv({ key: "Escape", isComposing: false, keyCode: 27 });
+  fakeDoc.dispatch("keydown", evNormalEsc);
+  assert.equal(evNormalEsc.prevented, true, "normal Escape after grace window must stop tour");
+  assert.equal(tour.isActive(), false);
+  assert.equal(docListeners.length, 0, "stop() must remove all capture document listeners without leaks");
+  assert.equal(winListeners.length, 0, "stop() must remove resize listener without leaks");
+});

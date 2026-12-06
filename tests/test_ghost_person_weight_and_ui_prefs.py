@@ -340,6 +340,44 @@ class GhostPersonWeightStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("", {b["bot_id"] for b in listed["bots"]})
         self.assertEqual([], self._weight_rows("u-ghost-2"))
 
+    async def test_prune_ghost_person_weights_uses_run_sync_or_recoverable_op(self) -> None:
+        import inspect
+
+        src = inspect.getsource(MemoryStore.prune_ghost_person_weights)
+        self.assertNotIn("asyncio.to_thread", src)
+        self.assertIn("_run_sync", src)
+        self.assertIn("_run_recoverable_database_operation", src)
+
+        # 1. Without _run_sync (standalone), routes through _run_recoverable_database_operation
+        called_recoverable = []
+        orig_recoverable = self.store._run_recoverable_database_operation
+
+        async def _spy_recoverable(fn, *args, **kwargs):
+            called_recoverable.append((fn, args, kwargs))
+            return await orig_recoverable(fn, *args, **kwargs)
+
+        with patch.object(self.store, "_run_recoverable_database_operation", side_effect=_spy_recoverable):
+            res = await self.store.prune_ghost_person_weights(bot_ids=["bot-main"], dry_run=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(1, len(called_recoverable))
+        self.assertEqual(self.store._prune_ghost_person_weights_sync, called_recoverable[0][0])
+
+        # 2. When _run_sync barrier exists (e.g. merged with #200), prefers _run_sync
+        called_run_sync = []
+
+        async def _spy_run_sync(fn, *args, **kwargs):
+            called_run_sync.append((fn, args, kwargs))
+            return fn(*args, **kwargs)
+
+        self.store._run_sync = _spy_run_sync
+        try:
+            res2 = await self.store.prune_ghost_person_weights(dry_run=True)
+        finally:
+            delattr(self.store, "_run_sync")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(1, len(called_run_sync))
+        self.assertEqual(self.store._prune_ghost_person_weights_sync, called_run_sync[0][0])
+
 
 class UiPreferencesExtendedValidationTests(unittest.IsolatedAsyncioTestCase):
     def _build_api(self, tmp_dir: Path) -> PluginPageApi:

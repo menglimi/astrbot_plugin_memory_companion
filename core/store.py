@@ -10547,7 +10547,8 @@ class MemoryStore(SummaryBatchStore):
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """幂等清理 0 记忆、0 分量、0 修正且 source='auto' 的幽灵人物分量行。"""
-        return await asyncio.to_thread(
+        runner = getattr(self, "_run_sync", None) or self._run_recoverable_database_operation
+        return await runner(
             self._prune_ghost_person_weights_sync,
             tuple(bot_ids) if bot_ids is not None else None,
             bool(dry_run),

@@ -17,6 +17,7 @@
 
   const STORAGE_KEY = "memory_companion_tour_seen_v1";
   const PAD = 8;
+  const IME_POST_COMPOSITION_GRACE_MS = 80;
   const DEFAULT_STEPS = [
     {
       selector: "#mcReadinessBar",
@@ -53,10 +54,36 @@
   let ringEl = null;
   let popover = null;
   let onKeyDown = null;
+  let onCompositionStart = null;
+  let onCompositionEnd = null;
+  let imeComposing = false;
+  let lastCompositionEndAt = 0;
   let onViewportChange = null;
   let onFinishCallback = null;
   let seenMemoryState = null;
   let persistSeenHandler = null;
+
+  function nowMs() {
+    if (globalRoot && globalRoot.performance && typeof globalRoot.performance.now === "function") {
+      return globalRoot.performance.now();
+    }
+    return Date.now();
+  }
+
+  function isImeComposingEvent(ev) {
+    if (!ev) return false;
+    if (imeComposing || ev.isComposing || ev.keyCode === 229 || ev.which === 229 || ev.key === "Process") {
+      return true;
+    }
+    if (
+      lastCompositionEndAt > 0 &&
+      (ev.key === "Enter" || ev.key === "Escape") &&
+      nowMs() - lastCompositionEndAt <= IME_POST_COMPOSITION_GRACE_MS
+    ) {
+      return true;
+    }
+    return false;
+  }
 
   function doc() {
     return globalRoot && globalRoot.document ? globalRoot.document : null;
@@ -288,9 +315,25 @@
     node.classList.add("is-open");
 
     const d = doc();
+    imeComposing = false;
+    lastCompositionEndAt = 0;
+    if (!onCompositionStart && d) {
+      onCompositionStart = () => {
+        imeComposing = true;
+      };
+      d.addEventListener("compositionstart", onCompositionStart, true);
+    }
+    if (!onCompositionEnd && d) {
+      onCompositionEnd = () => {
+        imeComposing = false;
+        lastCompositionEndAt = nowMs();
+      };
+      d.addEventListener("compositionend", onCompositionEnd, true);
+    }
     if (!onKeyDown && d) {
       onKeyDown = (ev) => {
         if (!active) return;
+        if (isImeComposingEvent(ev)) return;
         if (ev.key === "Escape") {
           ev.preventDefault();
           stop(true);
@@ -337,6 +380,16 @@
       d.removeEventListener("keydown", onKeyDown, true);
       onKeyDown = null;
     }
+    if (onCompositionStart && d) {
+      d.removeEventListener("compositionstart", onCompositionStart, true);
+      onCompositionStart = null;
+    }
+    if (onCompositionEnd && d) {
+      d.removeEventListener("compositionend", onCompositionEnd, true);
+      onCompositionEnd = null;
+    }
+    imeComposing = false;
+    lastCompositionEndAt = 0;
     if (onViewportChange && globalRoot && typeof globalRoot.removeEventListener === "function") {
       globalRoot.removeEventListener("resize", onViewportChange);
       onViewportChange = null;
@@ -356,6 +409,8 @@
   return {
     DEFAULT_STEPS,
     STORAGE_KEY,
+    IME_POST_COMPOSITION_GRACE_MS,
+    isImeComposingEvent,
     configure,
     start,
     stop,
