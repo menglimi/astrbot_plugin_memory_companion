@@ -492,7 +492,14 @@ class PeoplePanelAssetsTests(unittest.TestCase):
             r'PLUGIN_VERSION\s*=\s*"([^"]+)"', (ROOT / "main.py").read_text(encoding="utf-8")
         ).group(1)
         self.assertIn(f"./people.js?v={version}", html)
+        self.assertIn(f"./theme-tokens.css?v={version}", html)
         self.assertIn(f"./people.css?v={version}", html)
+        self.assertIn(f"./brand-icon-boot.js?v={version}", html)
+        self.assertLess(
+            html.index(f"./theme-tokens.css?v={version}"),
+            html.index(f"./people.css?v={version}"),
+            "共享色盘令牌 theme-tokens.css 必须在 people.css 之前加载",
+        )
         script = (PAGES / "people.js").read_text(encoding="utf-8")
         self.assertIn('const API = "/api/plug/astrbot_plugin_memory_companion/page";', script)
         self.assertIn('"people"', script)
@@ -584,8 +591,8 @@ class PeoplePanelAssetsTests(unittest.TestCase):
         ):
             with self.subTest(location=label):
                 badge_base, badge_hover = matched_bodies(badge_chain)
-                self.assertIn("#9fe1bd", badge_base)
-                self.assertIn("#0e1a12", badge_base)
+                self.assertIn("var(--band-close-bg)", badge_base)
+                self.assertIn("var(--band-close-text)", badge_base)
                 self.assertIn("border-radius: 999px", badge_base)
                 self.assertNotIn("position: absolute", badge_base)
                 self.assertNotIn("border-radius: 50%", badge_base)
@@ -601,37 +608,51 @@ class PeoplePanelAssetsTests(unittest.TestCase):
 
     def test_people_css_is_tokenized_for_light_theme_palettes_and_danger_zone(self) -> None:
         css = (PAGES / "people.css").read_text(encoding="utf-8")
+        tokens_css = (PAGES / "theme-tokens.css").read_text(encoding="utf-8")
         rules = _extract_css_rules(css)
+        token_rules = _extract_css_rules(tokens_css)
 
-        # 1) 必须声明完整的浅色主题变量，并与完整控制台浅色质感对齐。
-        light_bodies = [body for selector, body in rules if selector == ':root[data-theme="light"]']
-        self.assertTrue(light_bodies, "people.css 缺少 :root[data-theme=\"light\"] 浅色色阶")
+        # 0) people.css 本身零硬编码十六进制 / rgba 颜色（全部消费 theme-tokens.css 共享令牌）。
+        self.assertEqual([], re.findall(r"#[0-9a-fA-F]{3,8}\b", css), "people.css 不得残留硬编码十六进制颜色")
+        self.assertEqual([], re.findall(r"rgba?\(", css), "people.css 不得残留硬编码 rgb/rgba 颜色")
+
+        # 1) 共享令牌表必须声明与主控制台完全一致的深/浅基准变量。
+        dark_token_block = "\n".join(
+            body for selector, body in token_rules if selector in {":root", ':root[data-theme="dark"]'}
+        )
+        for expected_dark in (
+            "color-scheme: dark",
+            "--bg: #0b0d12",
+            "--surface: #101319",
+            "--accent: #7c6cf0",
+            "--band-close-bg: #9fe1bd",
+            "--band-close-text: #0e1a12",
+        ):
+            self.assertIn(expected_dark, dark_token_block)
+
+        light_bodies = [body for selector, body in token_rules if selector == ':root[data-theme="light"]']
+        self.assertTrue(light_bodies, 'theme-tokens.css 缺少 :root[data-theme="light"] 浅色色阶')
         light_block = "\n".join(light_bodies)
         for expected_token in (
             "color-scheme: light",
             "--bg: #f6f7fa",
-            "--card: #ffffff",
-            "--text: #1b2430",
+            "--surface: #ffffff",
+            "--text: #101319",
+            "--accent: #6a58e8",
             "--danger: #dc2626",
         ):
             self.assertIn(expected_token, light_block)
 
-        # 2) 非令牌组件规则里不允许残留硬编码十六进制/rgba 颜色（var() 语义兜底除外）。
-        hardcoded: list[str] = []
-        for selector, body in rules:
-            if ":root" in selector or "[data-palette=" in selector or "[data-theme=" in selector:
-                continue
-            without_var_fallbacks = re.sub(r"var\([^)]*\)", "", body)
-            if re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", without_var_fallbacks):
-                hardcoded.append(selector)
-        self.assertEqual([], hardcoded, f"people.css 组件规则仍含硬编码颜色：{hardcoded}")
+        people_light_bodies = [body for selector, body in rules if selector == ':root[data-theme="light"]']
+        self.assertTrue(people_light_bodies, 'people.css 缺少 :root[data-theme="light"] 浅色映射')
+        self.assertIn("--card: var(--surface)", "\n".join(people_light_bodies))
 
-        # 3) 14 套传统色在深/浅两态均已定义，且浅色块完整覆盖深色块全部变量避免泄漏。
+        # 2) 14 套传统色在深/浅两态均已定义在 theme-tokens.css，且浅色块完整覆盖深色块全部变量避免泄漏。
         palettes = list(page_api_module.THEME_NAME_TO_KEY.values())
         self.assertEqual(14, len(palettes))
         dark_props: dict[str, set[str]] = {}
         light_props: dict[str, set[str]] = {}
-        for selector, body in rules:
+        for selector, body in token_rules:
             props = set(re.findall(r"(--[a-z0-9-]+)\s*:", body))
             m_light = re.fullmatch(r':root\[data-palette="([a-z]+)"\]\[data-theme="light"\]', selector)
             m_dark = re.fullmatch(r':root\[data-palette="([a-z]+)"\]', selector)
@@ -641,13 +662,13 @@ class PeoplePanelAssetsTests(unittest.TestCase):
                 dark_props[m_dark.group(1)] = props
         people_js = (PAGES / "people.js").read_text(encoding="utf-8")
         for key in palettes:
-            self.assertIn(key, dark_props, f"people.css 缺少深色色板 {key}")
-            self.assertIn(key, light_props, f"people.css 缺少浅色色板 {key}")
+            self.assertIn(key, dark_props, f"theme-tokens.css 缺少深色色板 {key}")
+            self.assertIn(key, light_props, f"theme-tokens.css 缺少浅色色板 {key}")
             leaked = dark_props[key] - light_props[key]
-            self.assertEqual(set(), leaked, f"people.css 色板 {key} 浅色块漏覆盖变量：{leaked}")
+            self.assertEqual(set(), leaked, f"theme-tokens.css 色板 {key} 浅色块漏覆盖变量：{leaked}")
             self.assertRegex(people_js, rf'"{key}"', f"people.js 的色板白名单缺少 {key}")
 
-        # 4) 补齐危险区（.block.danger / button.danger）与主题切换按钮样式。
+        # 3) 补齐危险区（.block.danger / button.danger）与主题切换按钮样式。
         selectors = {selector for selector, _body in rules}
         self.assertIn(".block.danger", selectors)
         self.assertTrue(any("button.danger" in selector for selector in selectors))
@@ -683,7 +704,7 @@ if (!m) throw new Error("missing inline head script");
 const script = m[1];
 function run({ search = "", preset = "", preferLight = false }) {
   const root = { dataset: preset ? { theme: preset } : {} };
-  let metaContent = "#0f1218";
+  let metaContent = "#0b0d12";
   const ctx = vm.createContext({
     location: { search },
     URLSearchParams,
@@ -719,9 +740,9 @@ process.stdout.write(JSON.stringify({
         ).stdout
         out = json.loads(raw)
         self.assertEqual({"theme": "light", "metaContent": "#f6f7fa"}, out["queryLight"])
-        self.assertEqual({"theme": "dark", "metaContent": "#0f1218"}, out["queryDark"])
+        self.assertEqual({"theme": "dark", "metaContent": "#0b0d12"}, out["queryDark"])
         self.assertEqual({"theme": "light", "metaContent": "#f6f7fa"}, out["preferLight"])
-        self.assertEqual({"theme": "dark", "metaContent": "#0f1218"}, out["fallbackDark"])
+        self.assertEqual({"theme": "dark", "metaContent": "#0b0d12"}, out["fallbackDark"])
         self.assertEqual({"theme": "light", "metaContent": "#f6f7fa"}, out["presetLight"])
 
     def test_people_js_preferences_bridge_sync_and_search_passthrough(self) -> None:
@@ -760,7 +781,7 @@ async function runScenario({ search, prefs, initialHostIsDark }) {
   nodes.consoleLink = topLink;
 
   const root = { dataset: {} };
-  let metaColor = "#0f1218";
+  let metaColor = "#0b0d12";
   const posts = [];
   let contextCb = null;
   const bridge = {

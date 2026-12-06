@@ -11,7 +11,30 @@ const PALETTE_KEYS = new Set([
   "huangbaiyou", "tianpiao", "haitianxia", "yingying", "oubi", "qingming",
   "zipu", "shanlan", "qielan", "tuihong", "congqing", "yuebai", "mocan", "gupiao",
 ]);
-const THEME_META_COLORS = { dark: "#0f1218", light: "#f6f7fa" };
+const THEME_META_COLORS = { dark: "#0b0d12", light: "#f6f7fa" };
+
+function getThemeBoot() {
+  if (typeof window !== "undefined" && window && window.MemoryThemeBoot) {
+    return window.MemoryThemeBoot;
+  }
+  return null;
+}
+
+function resolveInitialPalette() {
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  const preset = root && root.dataset && typeof root.dataset.palette === "string"
+    ? root.dataset.palette.trim().toLowerCase()
+    : "";
+  return PALETTE_KEYS.has(preset) ? preset : "";
+}
+
+function resolveInitialDensity() {
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  const preset = root && root.dataset && typeof root.dataset.density === "string"
+    ? root.dataset.density.trim().toLowerCase()
+    : "";
+  return preset === "compact" ? "compact" : "comfortable";
+}
 
 function currentSearch() {
   return typeof location !== "undefined" && location && typeof location.search === "string"
@@ -67,8 +90,8 @@ const state = {
   selectedScope: { platform: "", bot_id: "" },
   loading: false,
   theme: resolveInitialTheme(),
-  palette: "",
-  density: "comfortable",
+  palette: resolveInitialPalette(),
+  density: resolveInitialDensity(),
   customCss: "",
   hasHostTheme: Boolean(readUrlTheme()),
   lastHostIsDark: null,
@@ -461,19 +484,27 @@ function syncThemeChrome(theme) {
   syncConsoleLinks();
 }
 
-function applyPalette(key) {
+function applyPalette(key, options) {
+  const opts = options && typeof options === "object" ? options : {};
   const value = String(key || "").trim().toLowerCase();
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  const boot = getThemeBoot();
   if (PALETTE_KEYS.has(value)) {
     state.palette = value;
     if (root && root.dataset) root.dataset.palette = value;
     else if (root && typeof root.setAttribute === "function") root.setAttribute("data-palette", value);
+    if (opts.syncStorage !== false && boot && typeof boot.writePalette === "function") {
+      boot.writePalette(value);
+    }
     syncThemeChrome(state.theme);
     return value;
   }
   state.palette = "";
   if (root && root.dataset) delete root.dataset.palette;
   else if (root && typeof root.removeAttribute === "function") root.removeAttribute("data-palette");
+  if (opts.syncStorage !== false && boot && typeof boot.writePalette === "function") {
+    boot.writePalette("");
+  }
   syncThemeChrome(state.theme);
   return "";
 }
@@ -485,6 +516,13 @@ function applyTheme(theme, options) {
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
   if (root && root.dataset) root.dataset.theme = next;
   else if (root && typeof root.setAttribute === "function") root.setAttribute("data-theme", next);
+  if (root && root.style) root.style.colorScheme = next;
+  if (opts.persist === true || opts.syncStorage === true) {
+    const boot = getThemeBoot();
+    if (boot && typeof boot.writeTheme === "function") {
+      boot.writeTheme(next);
+    }
+  }
   syncThemeChrome(next);
   if (opts.persist === true) {
     state.manualThemeToggled = true;
@@ -557,12 +595,19 @@ function sanitizeCustomCss(raw) {
   return cleaned.trim().slice(0, 16384);
 }
 
-function applyDensity(density) {
+function applyDensity(density, options) {
+  const opts = options && typeof options === "object" ? options : {};
   const next = String(density || "").trim().toLowerCase() === "compact" ? "compact" : "comfortable";
   state.density = next;
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
   if (root && root.dataset) root.dataset.density = next;
   else if (root && typeof root.setAttribute === "function") root.setAttribute("data-density", next);
+  if (opts.syncStorage !== false) {
+    const boot = typeof window !== "undefined" && window && window.MemoryThemeBoot ? window.MemoryThemeBoot : null;
+    if (boot && typeof boot.writeDensity === "function") {
+      boot.writeDensity(next);
+    }
+  }
   return next;
 }
 
@@ -601,7 +646,7 @@ async function loadPreferences() {
       const want = prefs.dark_mode ? "dark" : "light";
       state.explicitTheme = want;
       if (!state.manualThemeToggled) {
-        applyTheme(want, { persist: false });
+        applyTheme(want, { persist: false, syncStorage: true });
       }
     }
   } catch (_) {}
