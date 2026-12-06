@@ -8041,6 +8041,7 @@ defineView("chatimport", {
 const PRESET_LABELS = { light: "轻量", standard: "标准", companion: "陪伴" };
 let migrateOutput = null;
 let migrateDbShrinkReport = null;
+let migrateHealthClinicRepair = null;
 
 function describeAutoVacuum(mode) {
   const n = Number(mode);
@@ -8205,6 +8206,336 @@ function fetchDbHealthSnapshot() {
     .then((res) => ({ ok: true, health: (res && res.health) || res || null }))
     .catch((err) => ({ ok: false, error: (err && err.message) || "数据库体检读取失败" }));
 }
+
+/* ---------- 记忆健康诊所 ---------- */
+const HEALTH_CLINIC_SEVERITY_META = {
+  ok: { label: "健康", tone: "ok" },
+  warn: { label: "建议处理", tone: "warn" },
+  high: { label: "建议优先处理", tone: "danger" },
+};
+
+const HEALTH_CLINIC_IME_GRACE_MS = 80;
+
+function isHealthClinicImeEvent(event, imeState) {
+  if (!event) return false;
+  if (event.isComposing || event.keyCode === 229 || event.key === "Process") {
+    return true;
+  }
+  if (imeState) {
+    if (imeState.composing) return true;
+    const endedAt = Number(imeState.lastEndAt || 0);
+    if (endedAt > 0 && Date.now() - endedAt < HEALTH_CLINIC_IME_GRACE_MS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function fetchHealthClinicScan() {
+  return apiGet("/maintenance/health-clinic/scan")
+    .then((res) => ({ ok: true, scan: (res && (res.scan || res.data)) || res || null }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "记忆健康诊所诊断失败" }));
+}
+
+function previewHealthClinicProbe(probeId) {
+  return apiPost("/maintenance/health-clinic/preview", { probe_id: compact(probeId) });
+}
+
+function repairHealthClinicProbe(probeId) {
+  return apiPost("/maintenance/health-clinic/repair", { probe_id: compact(probeId) });
+}
+
+function renderHealthClinicPreviewHtml(preview) {
+  const data = preview && typeof preview === "object" ? preview : {};
+  const actions = Array.isArray(data.planned_actions_zh) ? data.planned_actions_zh : [];
+  const items = Array.isArray(data.affected_items) ? data.affected_items : [];
+  const alreadyHealthy = Boolean(data.already_healthy);
+  const affectedCount = Math.max(0, int(data.affected_count));
+
+  const badgeHtml = alreadyHealthy
+    ? '<span class="health-clinic-pill is-ok"><i class="health-clinic-dot"></i>当前已健康 · 无需修改</span>'
+    : '<span class="health-clinic-pill is-' +
+      esc((HEALTH_CLINIC_SEVERITY_META[compact(data.severity)] || HEALTH_CLINIC_SEVERITY_META.warn).tone) +
+      '"><i class="health-clinic-dot"></i>待处理 ' + esc(fmtInt(affectedCount)) + " 项</span>";
+
+  const planHtml = actions.length
+    ? '<div class="health-clinic-preview-section">' +
+        '<h4 class="health-clinic-preview-heading">预计执行动作</h4>' +
+        '<ul class="health-clinic-preview-list">' +
+          actions.map((line) => "<li>" + esc(line) + "</li>").join("") +
+        "</ul>" +
+      "</div>"
+    : "";
+
+  const backupNoticeHtml =
+    '<div class="health-clinic-backup-guard">' +
+      "<b>自动冷备前置保护</b>" +
+      "<span>" + esc(compact(data.backup_plan_zh) || "修复前会自动生成并校验 SQLite 冷备份，备份失败将自动中止且不改动数据库。") + "</span>" +
+    "</div>";
+
+  const itemsHtml = items.length
+    ? '<div class="health-clinic-preview-section">' +
+        '<h4 class="health-clinic-preview-heading">受影响明细（展示前 ' + esc(fmtInt(items.length)) + " 条）</h4>" +
+        '<ul class="health-clinic-affected-list">' +
+          items
+            .map((item) => {
+              const title = compact(
+                item && (item.label || item.session_id || item.memory_id || item.index_name || item.user_id || item.kind)
+              );
+              const detail = compact(item && item.detail_zh);
+              return (
+                '<li class="health-clinic-affected-row">' +
+                  (title ? '<code class="health-clinic-code">' + esc(title) + "</code>" : "") +
+                  (detail ? '<span class="health-clinic-affected-detail">' + esc(detail) + "</span>" : "") +
+                "</li>"
+              );
+            })
+            .join("") +
+        "</ul>" +
+      "</div>"
+    : '<div class="health-clinic-preview-empty">' +
+        esc(alreadyHealthy ? "当前数据库在此项检查下完全健康，没有需要修改的记录或索引。" : "暂无逐条明细。") +
+      "</div>";
+
+  return (
+    '<div class="health-clinic-preview-top">' +
+      '<span class="health-clinic-pill is-neutral">纯只读干跑预览 · 未修改数据库</span>' +
+      badgeHtml +
+    "</div>" +
+    '<p class="health-clinic-preview-summary">' + esc(compact(data.summary_zh) || "已完成干跑影响评估。") + "</p>" +
+    planHtml +
+    backupNoticeHtml +
+    itemsHtml
+  );
+}
+
+function showHealthClinicPreviewModal(preview) {
+  const data = preview && typeof preview === "object" ? preview : {};
+  const canRepair = !Boolean(data.already_healthy);
+  return new Promise((resolve) => {
+    const prevFocus = document.activeElement;
+    const overlay = document.createElement("div");
+    overlay.className = "health-clinic-modal-overlay";
+    overlay.innerHTML =
+      '<section class="health-clinic-modal" role="dialog" aria-modal="true" aria-labelledby="healthClinicPreviewTitle">' +
+        '<header class="health-clinic-modal-head">' +
+          '<div class="health-clinic-modal-title-group">' +
+            '<span class="health-clinic-modal-eyebrow">记忆健康诊所 · 影响预览</span>' +
+            '<h2 id="healthClinicPreviewTitle" class="health-clinic-modal-title">' + esc(compact(data.title_zh) || "干跑影响预览") + "</h2>" +
+          "</div>" +
+          '<button class="btn is-sm" type="button" data-clinic-modal-close aria-label="关闭预览">关闭</button>' +
+        "</header>" +
+        '<div class="health-clinic-modal-body">' +
+          renderHealthClinicPreviewHtml(data) +
+        "</div>" +
+        '<footer class="health-clinic-modal-foot">' +
+          '<button class="btn is-sm" type="button" data-clinic-modal-close>暂不处理</button>' +
+          (canRepair
+            ? '<button class="btn is-sm is-primary" type="button" data-clinic-modal-repair>自动备份并一键修复</button>'
+            : "") +
+        "</footer>" +
+      "</section>";
+
+    let settled = false;
+    const imeState = { composing: false, lastEndAt: 0 };
+    const onCompositionStart = () => {
+      imeState.composing = true;
+    };
+    const onCompositionEnd = () => {
+      imeState.composing = false;
+      imeState.lastEndAt = Date.now();
+    };
+    const onKeyDown = (event) => {
+      if (isHealthClinicImeEvent(event, imeState)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+        finish("close");
+      }
+    };
+    const finish = (choice) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKeyDown);
+      overlay.removeEventListener("compositionstart", onCompositionStart);
+      overlay.removeEventListener("compositionend", onCompositionEnd);
+      overlay.classList.remove("is-open");
+      if (typeof prefersReducedMotion === "function" && prefersReducedMotion()) {
+        overlay.remove();
+      } else {
+        window.setTimeout(() => overlay.remove(), 180);
+      }
+      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
+        try {
+          prevFocus.focus({ preventScroll: true });
+        } catch (error) {
+          /* 忽略 */
+        }
+      }
+      resolve(choice);
+    };
+    overlay.addEventListener("compositionstart", onCompositionStart);
+    overlay.addEventListener("compositionend", onCompositionEnd);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay || (event.target && event.target.closest && event.target.closest("[data-clinic-modal-close]"))) {
+        finish("close");
+      } else if (event.target && event.target.closest && event.target.closest("[data-clinic-modal-repair]")) {
+        finish("repair");
+      }
+    });
+    document.addEventListener("keydown", onKeyDown);
+    document.body.appendChild(overlay);
+    if (typeof prefersReducedMotion === "function" && prefersReducedMotion()) {
+      overlay.classList.add("is-open");
+    } else {
+      void overlay.offsetWidth;
+      requestAnimationFrame(() => {
+        if (!settled) overlay.classList.add("is-open");
+      });
+    }
+    const focusBtn = overlay.querySelector(canRepair ? "[data-clinic-modal-repair]" : "[data-clinic-modal-close]");
+    if (focusBtn && typeof focusBtn.focus === "function") {
+      try {
+        focusBtn.focus({ preventScroll: true });
+      } catch (error) {
+        focusBtn.focus();
+      }
+    }
+  });
+}
+
+function renderHealthClinicCard(scanRes, lastRepair) {
+  const actions =
+    '<button class="btn is-sm" type="button" id="healthClinicRefreshBtn">重新诊断</button>';
+
+  if (!scanRes || !scanRes.ok) {
+    const errText = compact(scanRes && scanRes.error) || "暂无法读取记忆健康诊所诊断结果";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="health-clinic-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到健康诊断结果") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看记忆健康诊所诊断并执行自动备份自愈。" : errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="healthClinicCard" class="health-clinic-wrap">' +
+      card(
+        "记忆健康诊所",
+        "开箱毫秒级自检隐性数据债务，干跑预览、自动冷备后一键幂等自愈",
+        body,
+        actions,
+        "health-clinic-card"
+      ) +
+      "</div>"
+    );
+  }
+
+  const scan = scanRes.scan || {};
+  const probes = Array.isArray(scan.probes) ? scan.probes : [];
+  const totalProbes = Math.max(probes.length, int(scan.total_probes || 5));
+  const issueCount = Math.max(0, int(scan.issue_count));
+  const healthyCount = Math.max(0, int(scan.healthy_count != null ? scan.healthy_count : totalProbes - issueCount));
+  const totalAffected = Math.max(0, int(scan.total_affected));
+  const durationMs = Number(scan.duration_ms);
+  const durationText = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs.toFixed(1) + " ms" : "";
+
+  const overallTone = issueCount === 0 ? "ok" : (probes.some((p) => !p.healthy && p.severity === "high") ? "danger" : "warn");
+  const overallText =
+    issueCount === 0
+      ? healthyCount + "/" + totalProbes + " 项全部健康"
+      : "发现 " + issueCount + " 项待处理（共 " + fmtInt(totalAffected) + " 处）";
+
+  const summaryBar =
+    '<div class="health-clinic-summary">' +
+      '<div class="health-clinic-summary-main">' +
+        '<span class="health-clinic-pill is-' + esc(overallTone) + '"><i class="health-clinic-dot"></i>' + esc(overallText) + "</span>" +
+        '<span class="health-clinic-summary-meta">已通过 ' + esc(fmtInt(healthyCount)) + "/" + esc(fmtInt(totalProbes)) + " 项检查" +
+        (durationText ? " · 只读扫描 " + esc(durationText) : "") + "</span>" +
+      "</div>" +
+      '<span class="health-clinic-summary-guard">所有修复均强制先自动冷备，重复执行严格幂等</span>' +
+    "</div>";
+
+  let repairBanner = "";
+  if (lastRepair && lastRepair.ok) {
+    const backup = lastRepair.backup && typeof lastRepair.backup === "object" ? lastRepair.backup : null;
+    const backupLabel = backup ? compact(backup.filename || backup.id) : "";
+    repairBanner =
+      '<div class="health-clinic-repair-banner">' +
+        "<b>" + esc(compact(lastRepair.summary_zh) || "已完成自愈并重新复检") + "</b>" +
+        (backupLabel ? '<span class="health-clinic-repair-meta">前置冷备快照：<code class="health-clinic-code">' + esc(backupLabel) + "</code></span>" : "") +
+      "</div>";
+  }
+
+  const listHtml = probes.length
+    ? '<div class="health-clinic-list">' +
+      probes
+        .map((probe) => {
+          const probeId = compact(probe && probe.probe_id);
+          const healthy = Boolean(probe && probe.healthy);
+          const affected = Math.max(0, int(probe && probe.affected_count));
+          const sevKey = healthy ? "ok" : compact(probe && probe.severity, "warn");
+          const sevMeta = HEALTH_CLINIC_SEVERITY_META[sevKey] || HEALTH_CLINIC_SEVERITY_META.warn;
+          const statusLabel = healthy ? "健康" : ("待处理 " + fmtInt(affected) + " 处");
+          const samples = Array.isArray(probe && probe.sample_items) ? probe.sample_items.slice(0, 3) : [];
+          const samplesHtml = !healthy && samples.length
+            ? '<ul class="health-clinic-samples">' +
+              samples
+                .map((sample) => {
+                  const sLabel = compact(sample && sample.label);
+                  const sDetail = compact(sample && sample.detail_zh);
+                  return (
+                    '<li class="health-clinic-sample-row">' +
+                      (sLabel ? '<code class="health-clinic-code">' + esc(sLabel) + "</code>" : "") +
+                      (sDetail ? "<span>" + esc(sDetail) + "</span>" : "") +
+                    "</li>"
+                  );
+                })
+                .join("") +
+              "</ul>"
+            : "";
+
+          const repairBtn = !healthy && probe && probe.fixable !== false
+            ? '<button class="btn is-sm is-primary" type="button" data-clinic-repair="' + esc(probeId) + '">自动备份并一键修复</button>'
+            : '<button class="btn is-sm" type="button" disabled>当前健康</button>';
+
+          return (
+            '<article class="health-clinic-item is-' + esc(sevMeta.tone) + '" data-clinic-probe="' + esc(probeId) + '">' +
+              '<div class="health-clinic-item-head">' +
+                '<div class="health-clinic-item-title-wrap">' +
+                  '<span class="health-clinic-pill is-' + esc(sevMeta.tone) + '"><i class="health-clinic-dot"></i>' + esc(statusLabel) + "</span>" +
+                  '<h4 class="health-clinic-item-title">' + esc(compact(probe && probe.title_zh) || probeId) + "</h4>" +
+                "</div>" +
+                '<div class="health-clinic-actions">' +
+                  '<button class="btn is-sm" type="button" data-clinic-preview="' + esc(probeId) + '">预览影响</button>' +
+                  repairBtn +
+                "</div>" +
+              "</div>" +
+              '<p class="health-clinic-item-summary">' + esc(compact(probe && probe.summary_zh)) + "</p>" +
+              (compact(probe && probe.description_zh)
+                ? '<p class="health-clinic-item-desc">' + esc(compact(probe && probe.description_zh)) + "</p>"
+                : "") +
+              samplesHtml +
+            "</article>"
+          );
+        })
+        .join("") +
+      "</div>"
+    : emptyState("暂无诊断项", "点击右上角「重新诊断」触发健康自检。");
+
+  return (
+    '<div id="healthClinicCard" class="health-clinic-wrap">' +
+    card(
+      "记忆健康诊所",
+      "5 项纯只读毫秒级诊断探针：先干跑预览、再自动冷备并一键幂等自愈",
+      summaryBar + repairBanner + listHtml,
+      actions,
+      "health-clinic-card"
+    ) +
+    "</div>"
+  );
+}
+
+/* ---------- 自动备份与滚动快照 ---------- */
 
 const BACKUP_QUOTA_MIN_MB = 64;
 const BACKUP_QUOTA_MAX_MB = 51200;
@@ -8786,14 +9117,17 @@ defineView("migrate", {
   eyebrow: "Import · Maintenance",
   hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const [preset, dbHealth, backups, shadowEmbed] = await Promise.all([
+    const [preset, healthClinic, dbHealth, backups, shadowEmbed] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
+      fetchHealthClinicScan(),
       fetchDbHealthSnapshot(),
       fetchBackupsSnapshot(),
       fetchShadowEmbeddingSnapshot(),
     ]);
     return {
       preset: preset.preset || {},
+      healthClinic,
+      clinicLastRepair: migrateHealthClinicRepair,
       dbHealth,
       backups,
       shadowEmbed,
@@ -8807,6 +9141,7 @@ defineView("migrate", {
     const allowedRoots = data.allowedRoots || {};
     const current = compact(preset.preset) || compact(preset.current) || "-";
 
+    const healthClinicCard = renderHealthClinicCard(data.healthClinic, data.clinicLastRepair);
     const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
     const backupCard = renderBackupManagerCard(data.backups);
     const shadowEmbedCard = renderShadowEmbeddingCard(data.shadowEmbed, null);
@@ -8930,6 +9265,7 @@ defineView("migrate", {
       .join("");
 
     return (
+      '<div id="healthClinicSlot">' + healthClinicCard + "</div>" +
       '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
       '<div id="backupManagerSlot">' + backupCard + "</div>" +
       '<div id="shadowEmbeddingSlot">' + shadowEmbedCard + "</div>" +
@@ -8944,6 +9280,7 @@ defineView("migrate", {
     );
   },
   mount(node, data) {
+    let healthClinicBusy = false;
     let dbHealthRefreshBusy = false;
     let backupBusy = false;
     let shadowRefreshBusy = false;
@@ -9429,6 +9766,7 @@ defineView("migrate", {
           }
         }
         if (/导入|迁移|修复|维护|清空/.test(label)) {
+          await refreshHealthClinicInPlace({ showToast: false });
           await refreshDbHealthInPlace({ showToast: false });
           await refreshBackupsInPlace({ showToast: false });
           await refreshShadowEmbedInPlace({ showToast: false, silent: true });
@@ -9436,6 +9774,125 @@ defineView("migrate", {
       });
     };
 
+    const renderHealthClinicSlot = (scanRes, lastRepair) => {
+      const slot = $("#healthClinicSlot", node);
+      if (!slot) return;
+      slot.innerHTML = renderHealthClinicCard(scanRes, lastRepair);
+      bindHealthClinicControls();
+    };
+
+    const refreshHealthClinicInPlace = async (opts) => {
+      if (healthClinicBusy) return;
+      healthClinicBusy = true;
+      const slot = $("#healthClinicSlot", node);
+      const refreshBtn = $("#healthClinicRefreshBtn", slot || node);
+      const prevBtnText = refreshBtn ? refreshBtn.textContent : "";
+      if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "诊断中…";
+      }
+      try {
+        const nextScan = await fetchHealthClinicScan();
+        if (node.isConnected === false || state.view !== "migrate") return;
+        renderHealthClinicSlot(nextScan, migrateHealthClinicRepair);
+        if (opts && opts.showToast) {
+          toast(
+            nextScan.ok ? "记忆健康诊所已完成复检" : ("健康诊断失败：" + (nextScan.error || "未知错误")),
+            nextScan.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        healthClinicBusy = false;
+        const currentBtn = $("#healthClinicRefreshBtn", slot || node);
+        if (currentBtn && currentBtn === refreshBtn) {
+          currentBtn.disabled = false;
+          currentBtn.textContent = prevBtnText || "重新诊断";
+        }
+      }
+    };
+
+    const runHealthClinicRepair = async (probeId) => {
+      const id = compact(probeId);
+      if (!id || healthClinicBusy) return;
+      healthClinicBusy = true;
+      try {
+        await withBusy("正在自动冷备并一键修复…", async () => {
+          try {
+            const res = await repairHealthClinicProbe(id);
+            const payload = (res && (res.result || res.data)) || res || {};
+            migrateHealthClinicRepair = payload;
+            migrateOutput = payload;
+            if (payload.scan) {
+              if (node.isConnected !== false && state.view === "migrate") {
+                renderHealthClinicSlot({ ok: true, scan: payload.scan }, migrateHealthClinicRepair);
+              }
+            } else {
+              healthClinicBusy = false;
+              await refreshHealthClinicInPlace({ showToast: false });
+              healthClinicBusy = true;
+            }
+            toast(
+              payload.already_healthy
+                ? "该项已处于健康状态，无需重复修复"
+                : (compact(payload.summary_zh) || "已完成自动备份与一键自愈"),
+              "ok"
+            );
+            invalidatePool();
+            await refreshBackupsInPlace({ showToast: false });
+            await refreshDbHealthInPlace({ showToast: false });
+          } catch (error) {
+            migrateOutput = { error: error.message };
+            toast("自愈未执行：" + error.message, "error");
+          }
+          syncMigrateOutputSlot();
+        });
+      } finally {
+        healthClinicBusy = false;
+      }
+    };
+
+    const runHealthClinicPreview = async (probeId) => {
+      const id = compact(probeId);
+      if (!id || healthClinicBusy) return;
+      healthClinicBusy = true;
+      let previewData = null;
+      try {
+        await withBusy("正在干跑评估影响范围…", async () => {
+          try {
+            const res = await previewHealthClinicProbe(id);
+            previewData = (res && (res.preview || res.data)) || res || null;
+            migrateOutput = previewData;
+          } catch (error) {
+            migrateOutput = { error: error.message };
+            toast("影响预览失败：" + error.message, "error");
+          }
+          syncMigrateOutputSlot();
+        });
+      } finally {
+        healthClinicBusy = false;
+      }
+      if (!previewData || node.isConnected === false || state.view !== "migrate") return;
+      const choice = await showHealthClinicPreviewModal(previewData);
+      if (choice === "repair" && node.isConnected !== false && state.view === "migrate") {
+        await runHealthClinicRepair(id);
+      }
+    };
+
+    const bindHealthClinicControls = () => {
+      const slot = $("#healthClinicSlot", node) || node;
+      const refreshBtn = $("#healthClinicRefreshBtn", slot);
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => refreshHealthClinicInPlace({ showToast: true }));
+      }
+      $$("[data-clinic-preview]", slot).forEach((btn) => {
+        btn.addEventListener("click", () => runHealthClinicPreview(btn.dataset.clinicPreview));
+      });
+      $$("[data-clinic-repair]", slot).forEach((btn) => {
+        btn.addEventListener("click", () => runHealthClinicRepair(btn.dataset.clinicRepair));
+      });
+    };
+
+    bindHealthClinicControls();
     bindDbHealthControls();
     bindBackupControls();
     bindShadowEmbedControls();
@@ -9449,11 +9906,11 @@ defineView("migrate", {
         requestAnimationFrame(() => {
           const scrollTarget =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".health-clinic-wrap, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
               : targetEl;
           const highlightEl =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".health-clinic-wrap, .backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
               : targetEl;
           const isBackupTarget =
             typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));

@@ -54,6 +54,11 @@ from .core.external_api import (
     read_plugin_version,
     run_external_api_self_test,
 )
+from .core.health_clinic import (
+    apply_health_clinic_fix,
+    preview_health_clinic_fix,
+    run_health_clinic_scan,
+)
 from .core.identity import normalize_session_context_fields, parse_scope_from_session
 from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
@@ -422,6 +427,9 @@ UI_VIEW_ENDPOINTS = {
         "/maintenance",
         "/maintenance/db_health",
         "/maintenance/db_optimize",
+        "/maintenance/health-clinic/scan",
+        "/maintenance/health-clinic/preview",
+        "/maintenance/health-clinic/repair",
         "/maintenance/summary_orphans/preview",
         "/maintenance/summary_orphans/resolve",
         "/maintenance/backups",
@@ -494,6 +502,9 @@ UI_ENDPOINT_EXPOSURE = {
     "/maintenance/summary_admission": {"exposure": "advanced", "reason": "管理员通过受保护的维护入口暂停、限量试跑或恢复记忆整理"},
     "/maintenance/db_health": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看数据库体积、向量精度分布与索引体检状态"},
     "/maintenance/db_optimize": {"exposure": "visible", "reason": "管理员在维护与迁移面板执行一键数据库瘦身、旧向量精度转码与回收"},
+    "/maintenance/health-clinic/scan": {"exposure": "visible", "reason": "管理员在维护与迁移面板的记忆健康诊所执行纯只读毫秒级健康诊断扫描"},
+    "/maintenance/health-clinic/preview": {"exposure": "visible", "reason": "管理员在记忆健康诊所干跑预览单项修复的影响范围，不修改数据库"},
+    "/maintenance/health-clinic/repair": {"exposure": "visible", "reason": "管理员在记忆健康诊所执行自动冷备前置保护与幂等一键自愈"},
     "/maintenance/repair-proactive-identity": {"exposure": "visible", "reason": "管理员在维护与迁移面板预览、无损修复或回滚主动消息身份与 unknown 记忆"},
     "/maintenance/backups": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看自动版本快照与每日滚动备份，并执行手动备份、完整性校验与删除"},
     "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
@@ -660,6 +671,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/summary_status",
         "/maintenance/summary_orphans/preview",
         "/maintenance/db_health",
+        "/maintenance/health-clinic/scan",
         "/import/livingmemory/preview",
         "/persona-state",
         "/external/v1/health",
@@ -712,6 +724,8 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
         "/maintenance/db_optimize",
+        "/maintenance/health-clinic/preview",
+        "/maintenance/health-clinic/repair",
         "/atlas/rebuild",
         "/maintenance/backups",
         "/maintenance/shadow-embedding",
@@ -924,6 +938,9 @@ class PluginPageApi:
             ("/maintenance/summary_admission", self.summary_admission, ["POST"], "MemoryCompanion Page control summary admission"),
             ("/maintenance/db_health", self.db_health, ["GET"], "MemoryCompanion Page database health snapshot"),
             ("/maintenance/db_optimize", self.db_optimize, ["POST"], "MemoryCompanion Page database shrink and optimize"),
+            ("/maintenance/health-clinic/scan", self.health_clinic_scan, ["GET"], "MemoryCompanion Page health clinic read-only scan"),
+            ("/maintenance/health-clinic/preview", self.health_clinic_preview, ["POST"], "MemoryCompanion Page health clinic dry-run preview"),
+            ("/maintenance/health-clinic/repair", self.health_clinic_repair, ["POST"], "MemoryCompanion Page health clinic backup-first idempotent repair"),
             ("/maintenance/backups", self.maintenance_backups, ["POST"], "MemoryCompanion Page managed SQLite backups"),
             (
                 "/maintenance/shadow-embedding",
@@ -6354,6 +6371,62 @@ class PluginPageApi:
                 },
             )
         return self._ok({"data": result})
+
+    async def health_clinic_scan(self):
+        """Run fast read-only Memory Health Clinic diagnostic scan across all 5 probes."""
+        if not self._is_bound_dashboard_admin():
+            return self._admin_required_response()
+        service = self.plugin.service
+        try:
+            scan = await run_health_clinic_scan(service.store, service=service)
+        except Exception as exc:
+            logger.warning("健康诊所扫描失败: %s", exc, exc_info=True)
+            return self._err("健康诊所扫描失败，请查看服务端日志", 500)
+        return self._ok({"scan": scan, "data": scan})
+
+    async def health_clinic_preview(self):
+        """Admin + CSRF guarded pure read-only dry-run preview for a health clinic probe."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        probe_id = clean_text(payload.get("probe_id"), 80)
+        if not probe_id:
+            return self._err("probe_id 不能为空", 400)
+        service = self.plugin.service
+        try:
+            preview = await preview_health_clinic_fix(service.store, probe_id, service=service)
+        except ValueError as exc:
+            return self._err(clean_text(exc, 240), 400)
+        except Exception as exc:
+            logger.warning("健康诊所预览失败: probe=%s error=%s", probe_id, exc, exc_info=True)
+            return self._err("健康诊所预览失败，请查看服务端日志", 500)
+        return self._ok({"preview": preview, "data": preview})
+
+    async def health_clinic_repair(self):
+        """Admin + CSRF guarded automatic cold-backup + idempotent one-click repair."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        probe_id = clean_text(payload.get("probe_id"), 80)
+        if not probe_id:
+            return self._err("probe_id 不能为空", 400)
+        service = self.plugin.service
+        try:
+            result = await apply_health_clinic_fix(service.store, service, probe_id)
+        except ValueError as exc:
+            return self._err(clean_text(exc, 240), 400)
+        except Exception as exc:
+            logger.warning("健康诊所自愈失败: probe=%s error=%s", probe_id, exc, exc_info=True)
+            return self._err("健康诊所自愈未能完成，请查看服务端日志", 500)
+        if isinstance(result, dict) and result.get("ok") is False:
+            error_code = str(result.get("error_code") or "health_clinic_repair_failed")
+            status = 409 if error_code in {"health_clinic_in_progress", "backup_in_progress"} else 500
+            return self._err(
+                clean_text(result.get("error") or "健康诊所自愈未能完成", 240),
+                status,
+                extra={"error_code": error_code, "data": result},
+            )
+        return self._ok({"result": result, "data": result})
 
     async def maintenance_backups(self):
         """Manage consistent SQLite snapshots inside <data_dir>/backups/ (list/create/verify/delete)."""

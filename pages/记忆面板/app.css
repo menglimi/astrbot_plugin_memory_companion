@@ -9783,6 +9783,487 @@ html[data-density="compact"] .kpi {
   }
 }
 
+/* ============================================================
+   记忆健康诊所卡片与干跑预览弹窗（维护与迁移）
+   纯 CSS 设计令牌变量，使用 color-mix 保障深浅色 WCAG AA 对比度与窄屏零溢出
+   ============================================================ */
+.health-clinic-wrap {
+  margin-bottom: 14px;
+  border-radius: var(--r-md);
+  scroll-margin-top: 76px;
+  transition: box-shadow 0.22s var(--ease-out);
+}
+
+.health-clinic-wrap:focus {
+  outline: none;
+}
+
+.health-clinic-wrap.is-search-hit {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+}
+
+.health-clinic-notice {
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.health-clinic-notice b {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.health-clinic-notice p {
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.health-clinic-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.health-clinic-summary-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.health-clinic-summary-meta,
+.health-clinic-summary-guard {
+  font-size: 12px;
+  color: var(--text-2);
+  min-width: 0;
+}
+
+.health-clinic-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.health-clinic-pill.is-ok {
+  background: color-mix(in srgb, var(--ok) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  color: color-mix(in srgb, var(--ok) 40%, var(--text));
+}
+
+.health-clinic-pill.is-warn {
+  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+  color: color-mix(in srgb, var(--warn) 38%, var(--text));
+}
+
+.health-clinic-pill.is-danger {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  color: color-mix(in srgb, var(--danger) 40%, var(--text));
+}
+
+.health-clinic-pill.is-neutral {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.health-clinic-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--text-2);
+}
+
+.health-clinic-pill.is-ok .health-clinic-dot {
+  background: var(--ok);
+}
+
+.health-clinic-pill.is-warn .health-clinic-dot {
+  background: var(--warn);
+}
+
+.health-clinic-pill.is-danger .health-clinic-dot {
+  background: var(--danger);
+}
+
+.health-clinic-repair-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--ok) 42%, var(--border));
+  background: color-mix(in srgb, var(--ok) 10%, var(--surface));
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.health-clinic-repair-meta {
+  font-size: 12px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.health-clinic-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.health-clinic-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+  transition: border-color 0.16s var(--ease);
+}
+
+.health-clinic-item.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--border));
+}
+
+.health-clinic-item.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
+.health-clinic-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.health-clinic-item-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.health-clinic-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.health-clinic-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.health-clinic-item-summary {
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.health-clinic-item-desc {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.health-clinic-samples {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  list-style: none;
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.health-clinic-sample-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.health-clinic-code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  background: var(--surface-3);
+  color: var(--text);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.health-clinic-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  opacity: 0;
+  transition: opacity 0.16s var(--ease);
+}
+
+.health-clinic-modal-overlay.is-open {
+  opacity: 1;
+}
+
+.health-clinic-modal {
+  width: min(620px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  transform: translateY(6px);
+  transition: transform 0.16s var(--ease-out);
+}
+
+.health-clinic-modal-overlay.is-open .health-clinic-modal {
+  transform: translateY(0);
+}
+
+.health-clinic-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.health-clinic-modal-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.health-clinic-modal-eyebrow {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.health-clinic-modal-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.health-clinic-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.health-clinic-preview-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.health-clinic-preview-summary {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.health-clinic-preview-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.health-clinic-preview-heading {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.health-clinic-preview-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.health-clinic-backup-guard {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: color-mix(in srgb, var(--ok) 10%, var(--surface));
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.health-clinic-backup-guard b {
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.health-clinic-affected-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.health-clinic-affected-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.health-clinic-affected-detail {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.health-clinic-preview-empty {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.health-clinic-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+@media (max-width: 640px) {
+  .health-clinic-summary {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .health-clinic-item {
+    padding: 11px 12px;
+  }
+  .health-clinic-item-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .health-clinic-item-title-wrap {
+    flex: 1 1 auto;
+  }
+  .health-clinic-actions {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .health-clinic-actions .btn {
+    width: 100%;
+    text-align: center;
+  }
+  .health-clinic-modal-overlay {
+    padding: 10px;
+  }
+  .health-clinic-modal {
+    width: calc(100vw - 20px);
+    max-width: calc(100vw - 20px);
+  }
+  .health-clinic-modal-foot {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .health-clinic-modal-foot .btn {
+    width: 100%;
+    text-align: center;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mc-as-dots i { animation: none; opacity: 0.7; }
   .mc-as-bar, .mc-as-btn, .mc-as-toggle, .mc-as-switch, .mc-as-knob,
@@ -9816,6 +10297,10 @@ html[data-density="compact"] .kpi {
   .backup-cap-fill,
   .backup-policy-bar,
   .backup-preset-chip,
+  .health-clinic-wrap,
+  .health-clinic-item,
+  .health-clinic-modal-overlay,
+  .health-clinic-modal,
   .shadow-embed-wrap,
   .shadow-progress-fill,
   .batch-bar,
@@ -9828,6 +10313,7 @@ html[data-density="compact"] .kpi {
   }
   .cfg-search-dialog,
   .inline-confirm,
+  .health-clinic-modal,
   .lightbox img {
     transform: none;
   }
