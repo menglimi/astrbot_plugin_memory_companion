@@ -16,7 +16,8 @@ from .core.bridge import MemoryCompanionBridge
 from .core.commands import MemoryCompanionCommandHandler
 from .core.companion_linkage import CompanionMemoryLinkage
 from .core.external_http_server import ExternalApiHttpServer
-from .core.models import json_dumps
+from .core.identity import maybe_await
+from .core.models import clean_text, json_dumps
 from .core.event_query import bind_event_tool_schema
 from .core.latency import (
     MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
@@ -39,6 +40,29 @@ def get_memory_companion_bridge() -> MemoryCompanionBridge | None:
 
 def get_active_bridge() -> MemoryCompanionBridge | None:
     return get_memory_companion_bridge()
+
+
+async def _is_cron_event(service: Any, event: Any) -> bool:
+    platform_getter = getattr(service, "_event_platform_name", None)
+    if callable(platform_getter):
+        try:
+            name = clean_text(await maybe_await(platform_getter(event)), 80).casefold()
+            if name:
+                return name == "cron"
+        except Exception:
+            pass
+    getter = getattr(event, "get_platform_name", None)
+    if callable(getter):
+        try:
+            name = clean_text(await maybe_await(getter()), 80).casefold()
+            if name:
+                return name == "cron"
+        except Exception:
+            pass
+    umo = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
+    if ":" in umo:
+        return clean_text(umo.split(":", 1)[0], 80).casefold() == "cron"
+    return False
 
 
 def _prepare_data_dir() -> Path:
@@ -311,8 +335,7 @@ class MemoryCompanionPlugin(Star):
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
-        platform_getter = getattr(self.service, "_event_platform_name", None)
-        if callable(platform_getter) and await platform_getter(event) == "cron":
+        if await _is_cron_event(getattr(self, "service", None), event):
             return
         budget = bounded_memory_hook_budget_seconds(self._hook_request_budget_seconds())
         stage = "database_init"
@@ -400,6 +423,8 @@ class MemoryCompanionPlugin(Star):
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
+        if await _is_cron_event(getattr(self, "service", None), event):
+            return
         if not await self.service.initialize_database():
             return
         await self.service.handle_group_message(event)
@@ -407,6 +432,8 @@ class MemoryCompanionPlugin(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return
+        if await _is_cron_event(getattr(self, "service", None), event):
             return
         if not await self.service.initialize_database():
             return

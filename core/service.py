@@ -1277,14 +1277,30 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return clean_text(getattr(conversation, "persona_id", None), 96) or None
 
     @staticmethod
-    async def _event_platform_name(event: Any) -> str:
+    def _platform_name_from_umo(event: Any) -> str:
+        umo = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
+        if ":" in umo:
+            return clean_text(umo.split(":", 1)[0], 80).casefold()
+        return ""
+
+    @classmethod
+    def _event_platform_name_sync(cls, event: Any) -> str:
+        raw = clean_text(cls._call_event_sync(event, "get_platform_name"), 80).casefold()
+        if raw:
+            return raw
+        return cls._platform_name_from_umo(event)
+
+    @classmethod
+    async def _event_platform_name(cls, event: Any) -> str:
         getter = getattr(event, "get_platform_name", None)
-        if not callable(getter):
-            return ""
-        try:
-            return clean_text(await maybe_await(getter()), 80)
-        except Exception:
-            return ""
+        if callable(getter):
+            try:
+                raw = clean_text(await maybe_await(getter()), 80).casefold()
+                if raw:
+                    return raw
+            except Exception:
+                pass
+        return cls._platform_name_from_umo(event)
 
     async def _fallback_persona_id(
         self,
@@ -2424,6 +2440,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         落库前统一用 message_id + 3 秒同文本去重（_timeline_already_has_message），
         因此私聊不会被「观察入口」和 on_llm_request 采集链各写一条。
         """
+        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
+            return
         observed_at = event_capture_observed_at(event)
         self._ensure_lifecycle_maintenance_dispatcher()
         self._ensure_wal_checkpoint_loop()
@@ -2431,8 +2449,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not self.config.bool("memory_capture.enabled", True):
             return
         if not self.config.bool("conversation_memory.enabled", True):
-            return
-        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
         # 宿主人格回退可能读取整段会话，等消息通过采集门槛再解析。
         ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
@@ -12008,6 +12024,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if self._private_companion_internal_generation_event(event):
             return
+        if self._event_platform_name_sync(event) == "cron":
+            return
         self._apply_core_memory_prefix_text(req, "")
         resolved = getattr(req, "_memory_companion_fallback_context", None)
         if resolved is not None and resolved[0] == id(event):
@@ -12018,6 +12036,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 logger.debug("[MemoryCompanion] fallback context unavailable", exc_info=True)
                 return
+        if clean_text(getattr(ctx, "platform", ""), 80).casefold() == "cron":
+            return
         if not getattr(req, "_memory_companion_static_prefix_applied", False):
             try:
                 self._apply_remember_tool_contract(req)
