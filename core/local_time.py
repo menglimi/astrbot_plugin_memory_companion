@@ -14,19 +14,28 @@ just asks :func:`local_tz` / :func:`timezone_name`.
 from __future__ import annotations
 
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Fallback used before the host provider is bound and whenever the host value is
 # missing or not a valid IANA name.  Kept equal to AstrBot's own default so the
 # plugin behaves the same on a host that never touched the setting.
 DEFAULT_TIMEZONE_NAME = "Asia/Shanghai"
+_DEFAULT_FALLBACK_TZ = timezone(timedelta(hours=8), name=DEFAULT_TIMEZONE_NAME)
 
 _REFRESH_SECONDS = 30.0
 
+
+def _resolve_default_tz() -> tzinfo:
+    try:
+        return ZoneInfo(DEFAULT_TIMEZONE_NAME)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return _DEFAULT_FALLBACK_TZ
+
+
 _provider = None
 _cached_name = DEFAULT_TIMEZONE_NAME
-_cached_tz = ZoneInfo(DEFAULT_TIMEZONE_NAME)
+_cached_tz: tzinfo = _resolve_default_tz()
 _refreshed_at = 0.0
 
 
@@ -67,7 +76,7 @@ def timezone_name() -> str:
     return _cached_name
 
 
-def local_tz() -> ZoneInfo:
+def local_tz() -> tzinfo:
     refresh()
     return _cached_tz
 

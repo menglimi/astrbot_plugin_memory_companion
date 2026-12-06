@@ -1162,6 +1162,56 @@ class MemoryCompanionBridge:
         kwargs.setdefault("source_plugin", kwargs.get("source_plugin", "external"))
         return await self.record_event(content=content, **kwargs)
 
+    _RECORD_EVENT_ALLOWED_KWARGS = frozenset(
+        {
+            "memory_type",
+            "scope",
+            "session_id",
+            "platform",
+            "message_id",
+            "group_id",
+            "subject",
+            "object",
+            "visibility",
+            "sayability",
+            "reality_level",
+            "lifecycle",
+            "confidence",
+            "importance",
+            "review_status",
+            "tags",
+            "metadata",
+            "source_plugin",
+            "memory_id",
+            "occurred_at",
+        }
+    )
+
+    @classmethod
+    def _absorb_extra_event_kwargs(
+        cls,
+        kwargs: dict[str, Any],
+        meta: dict[str, Any],
+        *,
+        string_keys: tuple[str, ...],
+    ) -> None:
+        for extra_key in string_keys:
+            if extra_key in kwargs:
+                extra_val = clean_text(kwargs.pop(extra_key), 120)
+                if extra_val:
+                    meta.setdefault(extra_key, extra_val)
+        unknown_keys = [key for key in list(kwargs.keys()) if key not in cls._RECORD_EVENT_ALLOWED_KWARGS]
+        for extra_key in unknown_keys:
+            raw_val = kwargs.pop(extra_key)
+            if raw_val is None:
+                continue
+            if isinstance(raw_val, str):
+                cleaned = clean_text(raw_val, 240)
+                if cleaned:
+                    meta.setdefault(extra_key, cleaned)
+            else:
+                meta.setdefault(extra_key, raw_val)
+
     async def record_persona_life(self, *, content: str, **kwargs: Any) -> str:
         kwargs.setdefault("memory_type", "persona_life")
         kwargs.setdefault("visibility", "bot_self")
@@ -1169,11 +1219,11 @@ class MemoryCompanionBridge:
         kwargs.setdefault("sayability", "indirect")
         raw_meta = kwargs.get("metadata")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-        for extra_key in ("owner_bot_id", "bot_id", "persona_id", "bot_name"):
-            if extra_key in kwargs:
-                extra_val = clean_text(kwargs.pop(extra_key), 120)
-                if extra_val:
-                    meta.setdefault(extra_key, extra_val)
+        self._absorb_extra_event_kwargs(
+            kwargs,
+            meta,
+            string_keys=("role_id", "owner_bot_id", "bot_id", "persona_id", "bot_name"),
+        )
         if meta:
             kwargs["metadata"] = meta
         return await self.record_event(content=content, **kwargs)
@@ -1185,11 +1235,11 @@ class MemoryCompanionBridge:
         kwargs.setdefault("importance", 0.55)
         raw_meta = kwargs.get("metadata")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-        for extra_key in ("user_id", "user_name", "owner_bot_id", "bot_id", "persona_id", "bot_name"):
-            if extra_key in kwargs:
-                extra_val = clean_text(kwargs.pop(extra_key), 120)
-                if extra_val:
-                    meta.setdefault(extra_key, extra_val)
+        self._absorb_extra_event_kwargs(
+            kwargs,
+            meta,
+            string_keys=("role_id", "user_id", "user_name", "owner_bot_id", "bot_id", "persona_id", "bot_name"),
+        )
         session_id = clean_text(kwargs.get("session_id"), 200)
         platform = clean_text(kwargs.get("platform"), 80)
         scope = clean_text(kwargs.get("scope"), 40) or "unknown"
