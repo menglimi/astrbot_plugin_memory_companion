@@ -132,7 +132,7 @@ def normalize_platform_family(value: Any) -> str:
     return platform
 
 
-def normalize_owner_bot_id(value: Any, *, platform: Any = None) -> str:
+def normalize_owner_bot_id(value: Any, platform: Any = None) -> str:
     """Normalize a concrete bot owner id; reject placeholders and platform echoes."""
     bot_id = _clean_token(value, 160)
     lowered = bot_id.casefold()

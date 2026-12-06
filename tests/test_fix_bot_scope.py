@@ -52,10 +52,16 @@ async def seed(store: MemoryStore) -> None:
     await store.insert_memory(record("mem-legacy", owner_bot_id="", content="老数据。"))
 
 
-def test_bot_scope_clause_is_a_no_op_without_a_bot() -> None:
+def test_bot_scope_clause_is_fail_closed_without_a_bot() -> None:
     clause, params = MemoryStore._bot_scope_clause("owner_bot_id", "")
-    assert clause == ""
+    assert clause == " AND COALESCE(owner_bot_id, '')=''"
     assert params == []
+    # 显式声明 allow_all_when_empty=True（如管理面板全量浏览）才放开不过滤。
+    clause_all, params_all = MemoryStore._bot_scope_clause(
+        "owner_bot_id", "", allow_all_when_empty=True
+    )
+    assert clause_all == ""
+    assert params_all == []
 
 
 def test_bot_scope_clause_is_parameterised() -> None:
@@ -85,10 +91,17 @@ async def test_list_memories_without_bot_filter_still_sees_everything(store):
 @pytest.mark.asyncio
 async def test_person_snapshot_hides_other_bots_rows(store):
     await seed(store)
-    snapshot = await store.person_snapshot(user_id="user", bot_id=BOT_A, scope="private")
+    snapshot = await store.person_snapshot(
+        user_id="user", platform="qq", bot_id=BOT_A, scope="private"
+    )
     ids = {row["id"] for row in snapshot["memories"]}
     assert ids == {"mem-own", "mem-legacy"}
     assert snapshot["total"] == 2
+    # 空 bot_id 必须 fail-closed，仅可读无归属旧行，绝不放通其他 Bot 的行。
+    empty_bot_snapshot = await store.person_snapshot(
+        user_id="user", platform="qq", bot_id="", scope="private"
+    )
+    assert {row["id"] for row in empty_bot_snapshot["memories"]} == {"mem-legacy"}
 
 
 @pytest.mark.asyncio

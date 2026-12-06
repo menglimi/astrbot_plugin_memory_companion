@@ -23,6 +23,7 @@ from .portrait import (
     portrait_access_decision,
 )
 from .portrait_namespace import portrait_namespace_decision
+from .scope_envelope import ScopeEnvelope
 
 
 class PortraitService:
@@ -58,6 +59,7 @@ class PortraitService:
         if not hasattr(self.store, "person_snapshot"):
             return []
         try:
+            envelope = ScopeEnvelope.from_context(ctx)
             snapshot = await self.store.person_snapshot(
                 user_id=clean_text(ctx.user_id, 120),
                 platform=platform,
@@ -70,6 +72,7 @@ class PortraitService:
                 persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
                 session_id=clean_text(getattr(ctx, "session_id", ""), 200),
                 strict_session_only=bool(getattr(ctx, "strict_session_only", False)),
+                envelope=envelope,
             )
         except Exception:
             return []
@@ -102,8 +105,15 @@ class PortraitService:
         if not platform or not user_id:
             return None
         entity = EntityRef(kind="user", id=user_id, name=clean_text(ctx.user_name, 80))
+        envelope = ScopeEnvelope.from_context(ctx)
+        if envelope.has_attribution_conflict:
+            return None
         try:
-            profile = await self.store.identity_profile(platform=platform, entity=entity)
+            profile = await self.store.identity_profile(
+                platform=platform,
+                entity=entity,
+                envelope=envelope,
+            )
         except Exception:
             return None
         if not isinstance(profile, dict) or not profile:

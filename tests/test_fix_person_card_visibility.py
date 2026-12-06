@@ -66,7 +66,9 @@ def test_person_card_visibility_uses_the_shared_rule() -> None:
 @pytest.mark.asyncio
 async def test_private_card_hides_group_public_memories_by_default(store):
     await seed(store)
-    snapshot = await store.person_snapshot(user_id="user", scope="private")
+    snapshot = await store.person_snapshot(
+        user_id="user", platform="qq", bot_id="bot", scope="private"
+    )
     assert ids(snapshot) == {"mem-private", "mem-shareable"}
 
 
@@ -74,7 +76,11 @@ async def test_private_card_hides_group_public_memories_by_default(store):
 async def test_private_card_can_opt_into_group_public_memories(store):
     await seed(store)
     snapshot = await store.person_snapshot(
-        user_id="user", scope="private", allow_group_public_in_private=True
+        user_id="user",
+        platform="qq",
+        bot_id="bot",
+        scope="private",
+        allow_group_public_in_private=True,
     )
     assert ids(snapshot) == {"mem-private", "mem-shareable", "mem-g1-public", "mem-g2-public"}
 
@@ -84,5 +90,7 @@ async def test_group_card_shows_same_person_across_groups(store):
     # 2.6.3：一个人的记忆跟着人走——记忆主体就是当前用户时，别的群的 group_public 也可见；
     # 别人的群公开记忆仍然不进来。
     await seed(store)
-    snapshot = await store.person_snapshot(user_id="user", scope="group", group_id="g1")
+    snapshot = await store.person_snapshot(
+        user_id="user", platform="qq", bot_id="bot", scope="group", group_id="g1"
+    )
     assert ids(snapshot) == {"mem-shareable", "mem-g1-public", "mem-g2-public"}

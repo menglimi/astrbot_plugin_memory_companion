@@ -17060,8 +17060,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         reader_id=reader_id,
                         enabled_only=True,
                     )
-                except Exception:
-                    acl_rules = []
+                except Exception as exc:
+                    logger.warning(
+                        "[memory_companion] cross-window ACL lookup failed (%s); failing closed for %s:%s",
+                        exc,
+                        reader_scope,
+                        reader_id,
+                    )
+                    return ""
                 for rule in acl_rules or []:
                     if clean_text(rule.get("effect"), 20).lower() != "deny":
                         continue
@@ -17209,6 +17215,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not rows:
             return ""
 
+        envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
+        if envelope.has_attribution_conflict:
+            return ""
         cutoff = datetime.now(timezone.utc) - timedelta(hours=ttl_hours)
         reset_at = self.get_window_reset_at(ctx.session_id)
         events: list[dict[str, Any]] = []
@@ -17217,6 +17226,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if event_type not in {"user_message", "bot_response"}:
                 continue
             if event_type == "user_message" and clean_text(row.get("subject_id"), 120) != ctx.user_id:
+                continue
+            raw_metadata = row.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else json_loads(raw_metadata, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            row_persona_id = normalize_persona_id(metadata.get("persona_id"))
+            if not envelope.persona_matches(row_persona_id, allow_legacy_empty=False):
                 continue
             if ctx.message_id and clean_text(row.get("message_id"), 120) == clean_text(ctx.message_id, 120):
                 continue

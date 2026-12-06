@@ -1407,5 +1407,598 @@ class CrossWindowVisibilityAndCacheKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SCAN knowledge_edges", plan_text)
 
 
+class RedTeamPrivacyHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """P0-7, P0-8, P1-7, P1-9, P1-6 regression suite for PR #199."""
+
+    def make_service(self, config: dict | None = None) -> MemoryCompanionService:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        merged = {
+            "retrieval": {"embedding_enabled": False},
+            "conversation_memory_advanced": {
+                "cross_window_recent_continuity_enabled": True,
+                "cross_window_recent_minutes": 30,
+                "cross_window_recent_event_limit": 6,
+                "cross_window_group_to_private_enabled": True,
+            },
+        }
+        if config:
+            merged.update(config)
+        service = MemoryCompanionService(
+            context=None,
+            config=merged,
+            plugin_root=ROOT,
+            data_dir=Path(tmp.name),
+        )
+        self.addCleanup(service.close)
+        return service
+
+    async def test_p0_7_graph_conflict_unattributed_and_empty_private_session_fail_closed(self) -> None:
+        service = self.make_service()
+        await service.initialize_database()
+
+        seed = await service.store.upsert_knowledge_node(
+            node_type="person", label="阿林", scope="", session_id="", group_id="",
+        )
+        # 1. Conflicting multi-bot metadata on edge/node must never fail-open
+        conflict_node = await service.store.upsert_knowledge_node(
+            node_type="fact",
+            label="冲突归属秘密词",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-a",
+            persona_id="p1",
+            visibility="private_pair",
+            metadata={"owner_bot_id": "bot-b"},
+        )
+        await service.store.upsert_knowledge_edge(
+            source_node_id=seed,
+            target_node_id=conflict_node,
+            relation_type="mentioned_fact",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-a",
+            persona_id="p1",
+            visibility="private_pair",
+            metadata={"owner_bot_id": "bot-b"},
+        )
+        # 2. Unattributed node/edge (owner_bot_id='') must never fail-open in scoped lookup
+        unattr_node = await service.store.upsert_knowledge_node(
+            node_type="fact",
+            label="无归属漂浮秘密词",
+            scope="group",
+            group_id="g1",
+            owner_bot_id="",
+            persona_id="",
+            visibility="group_public",
+        )
+        await service.store.upsert_knowledge_edge(
+            source_node_id=seed,
+            target_node_id=unattr_node,
+            relation_type="mentioned_fact",
+            scope="group",
+            group_id="g1",
+            owner_bot_id="",
+            persona_id="",
+            visibility="group_public",
+        )
+        # 3. Private node/edge with empty session_id must never leak to any private user
+        empty_sess_node = await service.store.upsert_knowledge_node(
+            node_type="fact",
+            label="空会话私聊秘密词",
+            scope="private",
+            session_id="",
+            owner_bot_id="bot-a",
+            persona_id="p1",
+            visibility="private_pair",
+        )
+        await service.store.upsert_knowledge_edge(
+            source_node_id=seed,
+            target_node_id=empty_sess_node,
+            relation_type="mentioned_fact",
+            scope="private",
+            session_id="",
+            owner_bot_id="bot-a",
+            persona_id="p1",
+            visibility="private_pair",
+        )
+
+        priv_res = await service.store.related_knowledge_terms(
+            ["阿林"],
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-a",
+            persona_id="p1",
+        )
+        self.assertNotIn("冲突归属秘密词", priv_res)
+        self.assertNotIn("空会话私聊秘密词", priv_res)
+
+        grp_res = await service.store.related_knowledge_terms(
+            ["阿林"],
+            scope="group",
+            session_id="qq:GroupMessage:g1",
+            group_id="g1",
+            owner_bot_id="bot-a",
+            persona_id="p1",
+        )
+        self.assertNotIn("冲突归属秘密词", grp_res)
+        self.assertNotIn("无归属漂浮秘密词", grp_res)
+        self.assertNotIn("空会话私聊秘密词", grp_res)
+
+    async def test_p0_7_visibility_explicit_person_link_enforces_owner_bot_and_persona(self) -> None:
+        policy = VisibilityPolicy()
+        person_id = "person_" + "d" * 24
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u1",
+            scope="private",
+            platform="qq",
+            user_id="u1",
+            bot_id="bot-new",
+            persona_id="p1",
+            subject_person_id=person_id,
+            identity_assurance="explicit_linked",
+        )
+        # Different persona must fail closed (both cross-platform and same-platform)
+        other_persona = _make_memory(
+            "exp-other-persona",
+            scope="private",
+            platform="web",
+            session_id="web:FriendMessage:u2",
+            bot_id="bot-old",
+            persona_id="p2",
+        )
+        other_persona.subject_person_id = person_id
+        other_persona.identity_assurance = "explicit_linked"
+        self.assertFalse(policy.explicit_person_link_matches(other_persona, ctx))
+        self.assertFalse(policy.is_visible(other_persona, ctx)[0])
+        same_plat_other_persona = _make_memory(
+            "exp-same-plat-other-persona",
+            scope="private",
+            platform="qq",
+            session_id="qq:FriendMessage:u2",
+            bot_id="bot-old",
+            persona_id="p2",
+        )
+        same_plat_other_persona.subject_person_id = person_id
+        same_plat_other_persona.identity_assurance = "explicit_linked"
+        self.assertEqual((False, "persona_mismatch"), policy.is_visible(same_plat_other_persona, ctx))
+
+        # Empty owner_bot_id must never pass explicit_person_link_matches
+        empty_owner = _make_memory(
+            "exp-empty-owner",
+            scope="private",
+            platform="web",
+            session_id="web:FriendMessage:u2",
+            bot_id="",
+            persona_id="p1",
+        )
+        empty_owner.object = EntityRef(kind="user", id="u2")
+        empty_owner.subject_person_id = person_id
+        empty_owner.identity_assurance = "explicit_linked"
+        self.assertFalse(policy.explicit_person_link_matches(empty_owner, ctx))
+        self.assertFalse(policy.is_visible(empty_owner, ctx)[0])
+
+        # Valid explicit link (non-empty bot IDs + matching persona) succeeds
+        valid = _make_memory(
+            "exp-valid",
+            scope="private",
+            platform="web",
+            session_id="web:FriendMessage:u2",
+            bot_id="bot-old",
+            persona_id="p1",
+        )
+        valid.subject_person_id = person_id
+        valid.identity_assurance = "explicit_linked"
+        self.assertEqual((True, "explicit_linked_person"), policy.is_visible(valid, ctx))
+
+    async def test_p0_8_person_snapshot_platform_family_private_session_empty_bot_and_portrait_envelope(self) -> None:
+        from astrbot_plugin_memory_companion.core.portrait_service import PortraitService
+
+        service = self.make_service()
+        await service.initialize_database()
+        # Same user_id across Telegram vs QQ and across two private sessions
+        await service.store.insert_memory(
+            _make_memory(
+                "tg-priv",
+                user_id="10001",
+                platform="telegram",
+                session_id="telegram:FriendMessage:10001",
+                scope="private",
+                visibility="private_pair",
+                bot_id="bot-1",
+                content="Telegram 专属秘密",
+            )
+        )
+        await service.store.insert_memory(
+            _make_memory(
+                "qq-priv-s1",
+                user_id="10001",
+                platform="aiocqhttp",
+                session_id="onebot_qq:FriendMessage:10001",
+                scope="private",
+                visibility="private_pair",
+                bot_id="bot-1",
+                content="QQ 会话1秘密",
+            )
+        )
+        await service.store.insert_memory(
+            _make_memory(
+                "qq-priv-s2",
+                user_id="10001",
+                platform="qq",
+                session_id="onebot_qq:FriendMessage:10001-alt",
+                scope="private",
+                visibility="private_pair",
+                bot_id="bot-1",
+                content="QQ 另一私聊会话秘密",
+            )
+        )
+        await service.store.insert_memory(
+            _make_memory(
+                "qq-unattributed",
+                user_id="10001",
+                platform="qq",
+                session_id="onebot_qq:FriendMessage:10001",
+                scope="private",
+                visibility="private_pair",
+                bot_id="",
+                content="无归属旧行",
+            )
+        )
+
+        # QQ snapshot blocks Telegram AND blocks other private session, while unifying QQ family aliases
+        qq_snap = await service.store.person_snapshot(
+            user_id="10001",
+            platform="onebot_qq",
+            bot_id="bot-1",
+            scope="private",
+            session_id="onebot_qq:FriendMessage:10001",
+        )
+        qq_ids = {row["id"] for row in qq_snap["memories"]}
+        self.assertIn("qq-priv-s1", qq_ids)
+        self.assertNotIn("tg-priv", qq_ids)
+        self.assertNotIn("qq-priv-s2", qq_ids)
+
+        # Empty bot_id must NEVER expose bot-1's rows
+        empty_bot_snap = await service.store.person_snapshot(
+            user_id="10001",
+            platform="onebot_qq",
+            bot_id="",
+            scope="private",
+            session_id="onebot_qq:FriendMessage:10001",
+        )
+        empty_bot_ids = {row["id"] for row in empty_bot_snap["memories"]}
+        self.assertEqual({"qq-unattributed"}, empty_bot_ids)
+
+        # PortraitService._self_built_profile_dto passes ScopeEnvelope to identity_profile
+        entity = EntityRef(kind="user", id="10001", name="阿哲")
+        await service.store.upsert_identity(
+            platform="qq", entity=entity, aliases=[], profile={"display_name": "阿哲"}, confidence=0.9
+        )
+        await service.store.upsert_identity_relation(
+            platform="qq",
+            entity=entity,
+            envelope=ScopeEnvelope.from_fields(owner_bot_id="bot-1", persona_id="p1", scope="private", platform="qq"),
+            profile={"relation_label": "挚友", "relation_address": "小哲", "relation_source": "user"},
+        )
+        await service.store.upsert_identity_relation(
+            platform="qq",
+            entity=entity,
+            envelope=ScopeEnvelope.from_fields(owner_bot_id="bot-1", persona_id="p2", scope="private", platform="qq"),
+            profile={"relation_label": "同事", "relation_address": "哲哥", "relation_source": "user"},
+        )
+        portrait = PortraitService(service.store, service.config)
+        ctx_p1 = SessionContext(
+            session_id="onebot_qq:FriendMessage:10001",
+            scope="private",
+            platform="qq",
+            user_id="10001",
+            user_name="阿哲",
+            bot_id="bot-1",
+            persona_id="p1",
+        )
+        ctx_p2 = SessionContext(
+            session_id="onebot_qq:FriendMessage:10001",
+            scope="private",
+            platform="qq",
+            user_id="10001",
+            user_name="阿哲",
+            bot_id="bot-1",
+            persona_id="p2",
+        )
+        built_p1 = await portrait._self_built_profile_dto(ctx_p1, legacy_scope="private")
+        built_p2 = await portrait._self_built_profile_dto(ctx_p2, legacy_scope="private")
+        self.assertIsNotNone(built_p1)
+        self.assertIsNotNone(built_p2)
+        self.assertEqual("挚友", built_p1["dto"]["identity_summary"]["relation_label"])
+        self.assertEqual("同事", built_p2["dto"]["identity_summary"]["relation_label"])
+
+    async def test_p1_7_dedup_strict_session_and_acl_fail_closed_and_recent_fact_persona_and_backfill_retry(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        service = self.make_service()
+        await service.initialize_database()
+
+        # 1. Dedup rejects strict_session_only cross-session merge and unattributed/conflict merges
+        text = "用户喜欢清晨去江边骑行锻炼身体。"
+        m1 = await service.store.insert_memory(
+            _make_memory(
+                "dedup-strict-1",
+                content=text,
+                evidence="会话1证据",
+                session_id="qq:FriendMessage:u1-a",
+                metadata={"strict_session_only": True},
+            )
+        )
+        m2 = await service.store.insert_memory(
+            _make_memory(
+                "dedup-strict-2",
+                content=text,
+                evidence="会话2证据",
+                session_id="qq:FriendMessage:u1-b",
+                metadata={"strict_session_only": True},
+            )
+        )
+        self.assertNotEqual(m1, m2)
+
+        unattr_1 = await service.store.insert_memory(
+            _make_memory("dedup-unattr-1", content=text, bot_id="", metadata={})
+        )
+        unattr_2 = await service.store.insert_memory(
+            _make_memory("dedup-unattr-2", content=text, bot_id="", metadata={})
+        )
+        self.assertNotEqual(unattr_1, unattr_2)
+
+        # 2. _recent_cross_window_context fails closed when list_acl_rules raises
+        now = datetime.now(timezone.utc)
+        await service.store.add_timeline_event(
+            event_type="user_message",
+            session_id="qq:GroupMessage:g1",
+            scope="group",
+            subject_id="u1",
+            object_id="g1",
+            content="绝不能在 ACL 异常时泄露的群聊内容。",
+            metadata={"owner_bot_id": "b1", "persona_id": "p1", "platform": "qq", "participant_user_id": "u1"},
+            occurred_at=(now - timedelta(minutes=1)).isoformat(timespec="seconds"),
+        )
+        ctx = SessionContext(
+            session_id="qq:FriendMessage:u1",
+            scope="private",
+            platform="qq",
+            user_id="u1",
+            bot_id="b1",
+            persona_id="p1",
+            message_text="继续",
+        )
+        with patch.object(
+            service.store, "list_acl_rules", AsyncMock(side_effect=sqlite3.OperationalError("database is locked"))
+        ):
+            self.assertEqual("", await service._recent_cross_window_context(ctx))
+
+        # 3. _recent_fact_guard_context enforces persona_id isolation
+        await service.store.add_timeline_event(
+            event_type="user_message",
+            session_id="qq:FriendMessage:u1",
+            scope="private",
+            subject_id="u1",
+            object_id="b1",
+            content="我刚吃完火锅，今天特别开心。",
+            metadata={"owner_bot_id": "b1", "persona_id": "p1", "platform": "qq"},
+            occurred_at=(now - timedelta(minutes=2)).isoformat(timespec="seconds"),
+        )
+        ctx_p2 = SessionContext(
+            session_id="qq:FriendMessage:u1",
+            scope="private",
+            platform="qq",
+            user_id="u1",
+            bot_id="b1",
+            persona_id="p2",
+            message_text="聊点别的",
+        )
+        self.assertIn("火锅", await service._recent_fact_guard_context(ctx))
+        self.assertEqual("", await service._recent_fact_guard_context(ctx_p2))
+
+        # 4. knowledge_nodes backfill failure withholds completion marker so next initialize retries
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        retry_store = MemoryStore(Path(tmp.name) / "backfill_retry.db")
+        retry_store.initialize()
+        self.addCleanup(retry_store.close)
+        with retry_store._lock:
+            retry_store._conn.execute(
+                "DELETE FROM schema_metadata WHERE key='knowledge_graph_scope_backfill_v1'"
+            )
+            retry_store._conn.commit()
+        real_conn = retry_store._conn
+
+        class _FailingNodesConn:
+            def execute(self, sql, params=()):
+                if "UPDATE knowledge_nodes" in str(sql) and "json_valid(metadata)" in str(sql):
+                    raise sqlite3.OperationalError("simulated lock timeout")
+                return real_conn.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+        retry_store._conn = _FailingNodesConn()  # type: ignore[assignment]
+        try:
+            retry_store._ensure_knowledge_graph_columns_sync()
+        finally:
+            retry_store._conn = real_conn
+        marker = retry_store._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='knowledge_graph_scope_backfill_v1'"
+        ).fetchone()
+        self.assertIsNone(marker)
+        # Subsequent clean run succeeds and records completion marker
+        retry_store._ensure_knowledge_graph_columns_sync()
+        marker_after = retry_store._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key='knowledge_graph_scope_backfill_v1'"
+        ).fetchone()
+        self.assertIsNotNone(marker_after)
+
+    async def test_p1_9_and_p1_6_read_conn_snapshot_batch_graph_and_partial_index_upgrade(self) -> None:
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = Path(tmp.name) / "legacy_partial_idx.db"
+
+        # Seed a legacy partial index with WHERE clause and verify initialize() upgrades it
+        init_store = MemoryStore(db_path)
+        init_store.initialize()
+        with init_store._lock:
+            init_store._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+            init_store._conn.execute(
+                "CREATE INDEX idx_knowledge_edges_source_memory "
+                "ON knowledge_edges(source_memory_id) WHERE source_memory_id != ''"
+            )
+            init_store._conn.commit()
+        init_store.close()
+
+        upgraded = MemoryStore(db_path)
+        upgraded.initialize()
+        self.addCleanup(upgraded.close)
+        idx_row = upgraded._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+        ).fetchone()
+        self.assertIsNotNone(idx_row)
+        self.assertNotIn("WHERE", str(idx_row["sql"] or "").upper())
+        plan = "\n".join(
+            str(r["detail"])
+            for r in upgraded._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM knowledge_edges WHERE source_memory_id = ?",
+                ("m-1",),
+            ).fetchall()
+        )
+        self.assertIn("idx_knowledge_edges_source_memory", plan)
+        self.assertNotIn("SCAN knowledge_edges", plan)
+
+        # Verify _person_snapshot_sync uses _read_conn_sync() rather than holding self._lock
+        await upgraded.insert_memory(
+            _make_memory(
+                "ro-snap-1",
+                user_id="u1",
+                platform="qq",
+                session_id="qq:FriendMessage:u1",
+                bot_id="bot-1",
+                content="只读快照测试记忆",
+            )
+        )
+        read_conn_calls = 0
+        orig_read_conn = upgraded._read_conn_sync
+
+        def spy_read_conn():
+            nonlocal read_conn_calls
+            read_conn_calls += 1
+            return orig_read_conn()
+
+        with patch.object(upgraded, "_read_conn_sync", side_effect=spy_read_conn):
+            snap = await upgraded.person_snapshot(
+                user_id="u1",
+                platform="qq",
+                bot_id="bot-1",
+                scope="private",
+                session_id="qq:FriendMessage:u1",
+            )
+        self.assertEqual(1, len(snap["memories"]))
+        self.assertGreaterEqual(read_conn_calls, 1)
+
+        # Verify batched fallback live-edge check respects expired valid_to and eliminates N+1
+        past = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(timespec="seconds")
+        await upgraded.insert_memory(
+            _make_memory(
+                "m-stale-src",
+                content="旧源记忆已归档",
+                lifecycle="archived",
+                scope="private",
+                session_id="qq:FriendMessage:u1",
+                bot_id="bot-1",
+                persona_id="p1",
+            )
+        )
+        await upgraded.insert_memory(
+            _make_memory(
+                "m-expired-edge",
+                content="已过期有效期的边源记忆",
+                valid_to=past,
+                scope="private",
+                session_id="qq:FriendMessage:u1",
+                bot_id="bot-1",
+                persona_id="p1",
+            )
+        )
+        await upgraded.insert_memory(
+            _make_memory(
+                "m-live-edge",
+                content="有效活跃的边源记忆",
+                scope="private",
+                session_id="qq:FriendMessage:u1",
+                bot_id="bot-1",
+                persona_id="p1",
+            )
+        )
+        n_exp = await upgraded.upsert_knowledge_node(
+            node_type="fact",
+            label="批量检测过期节点",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-1",
+            persona_id="p1",
+            visibility="private_pair",
+            metadata={"source_memory_id": "m-stale-src"},
+        )
+        n_live = await upgraded.upsert_knowledge_node(
+            node_type="fact",
+            label="批量检测活跃节点",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-1",
+            persona_id="p1",
+            visibility="private_pair",
+            metadata={"source_memory_id": "m-stale-src"},
+        )
+        n_peer = await upgraded.upsert_knowledge_node(
+            node_type="topic",
+            label="关联活跃话题",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-1",
+            persona_id="p1",
+            visibility="private_pair",
+        )
+        await upgraded.upsert_knowledge_edge(
+            source_node_id=n_exp,
+            target_node_id=n_peer,
+            relation_type="about_topic",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-1",
+            persona_id="p1",
+            visibility="private_pair",
+            source_memory_id="m-expired-edge",
+        )
+        await upgraded.upsert_knowledge_edge(
+            source_node_id=n_live,
+            target_node_id=n_peer,
+            relation_type="about_topic",
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-1",
+            persona_id="p1",
+            visibility="private_pair",
+            source_memory_id="m-live-edge",
+        )
+        res = await upgraded.related_knowledge_terms(
+            ["批量检测"],
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            owner_bot_id="bot-1",
+            persona_id="p1",
+        )
+        self.assertIn("批量检测活跃节点", res)
+        self.assertIn("关联活跃话题", res)
+        self.assertNotIn("批量检测过期节点", res)
+
+
 if __name__ == "__main__":
     unittest.main()
