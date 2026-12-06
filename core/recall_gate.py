@@ -32,6 +32,11 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from .laya_turn_bundle import (
+    is_authoritative_laya_bundle as _is_authoritative_laya_bundle_shared,
+    normalize_laya_turn_bundle as _normalize_laya_turn_bundle_shared,
+)
+
 try:
     from .latency import exclude_model_call_wait
 except ImportError:  # pragma: no cover - direct script execution fallback
@@ -370,57 +375,18 @@ def extract_turn_intent_recall_need(event: Any) -> str | None:
 def validate_authoritative_laya_bundle(bundle: Any) -> bool:
     """Return True strictly when ``bundle`` is an authoritative Laya turn bundle.
 
-    Rejects non-authoritative sources such as ``"rules_only"``, ``"fallback"``,
-    ``"heuristic"``, or ``"degraded"`` across both dict and object payloads so
-    ``#196`` / ``#197`` / ``#192-lite`` share one consistent contract.
+    Delegates to the single shared ``core/laya_turn_bundle.py`` contract with
+    strict explicit-source verification so ``#196`` / ``#197`` / ``#192-lite``
+    never diverge.
     """
-    if bundle is None:
-        return False
-    if isinstance(bundle, Mapping):
-        if bundle.get("is_laya_bundle") is False:
-            return False
-        raw_source = bundle.get("source")
-        if not isinstance(raw_source, str):
-            return False
-        return raw_source.strip().lower() == "laya_bundle"
-
-    is_laya_attr = getattr(bundle, "is_laya_bundle", None)
-    if is_laya_attr is not None and not bool(is_laya_attr):
-        return False
-    raw_source = getattr(bundle, "source", None)
-    if raw_source is not None:
-        if not isinstance(raw_source, str):
-            return False
-        return raw_source.strip().lower() == "laya_bundle"
-    return bool(is_laya_attr)
+    return _is_authoritative_laya_bundle_shared(bundle, require_explicit_source=True)
 
 
 def _validate_bundle_recall_need(bundle: Any) -> str | None:
-    if not validate_authoritative_laya_bundle(bundle):
+    normalized = _normalize_laya_turn_bundle_shared(bundle, require_explicit_source=True)
+    if normalized is None or not normalized.has_recall_decision:
         return None
-    if isinstance(bundle, Mapping):
-        raw_heads = bundle.get("evaluated_heads")
-        if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
-            if "memory_recall_need" not in raw_heads:
-                return None
-        need = str(bundle.get("memory_recall_need") or "").strip().lower()
-        return need if need in _VALID_RECALL_NEEDS else None
-
-    has_head = getattr(bundle, "has_head", None)
-    if callable(has_head):
-        try:
-            if not has_head("memory_recall_need"):
-                return None
-        except Exception:
-            return None
-    else:
-        raw_heads = getattr(bundle, "evaluated_heads", None)
-        if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
-            if "memory_recall_need" not in raw_heads:
-                return None
-
-    need = str(getattr(bundle, "memory_recall_need", "") or "").strip().lower()
-    return need if need in _VALID_RECALL_NEEDS else None
+    return normalized.memory_recall_need
 
 
 def resolve_laya_decision_port(context: Any = None, event: Any = None) -> Any | None:

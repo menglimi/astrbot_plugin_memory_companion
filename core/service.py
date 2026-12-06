@@ -226,8 +226,16 @@ from .query_session import (
     query_context,
     track_query,
 )
+from .laya_turn_bundle import (
+    evaluate_shared_recall_bundle,
+    extract_raw_laya_turn_bundle,
+)
 from .scoped_store import ScopedStore
-from .summarizer import MemorySummarizer, SummaryFormatError
+from .summarizer import (
+    MemorySummarizer,
+    SummaryFormatError,
+    normalize_weight_adjustment,
+)
 from .summary_admission import SummaryAdmission, SummaryAdmissionMethods
 from .summary_batches import SummarySessionRevisionMismatchError
 from .summary_status import SummaryStatusMethods
@@ -2706,90 +2714,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     @staticmethod
     def _extract_optional_laya_turn_bundle(event: Any = None, req: Any = None) -> Any:
-        def _usable_bundle(candidate: Any) -> Any:
-            if candidate is None or candidate == "":
-                return None
-            if getattr(candidate, "is_laya_bundle", None) is False:
-                return None
-            if isinstance(candidate, Mapping):
-                if not candidate:
-                    return None
-                if candidate.get("is_laya_bundle") is False:
-                    return None
-                raw_source = candidate.get("source", "")
-                if raw_source is not None and not isinstance(raw_source, str):
-                    return None
-                norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
-                if norm_source and norm_source != "laya_bundle":
-                    return None
-                if any(
-                    isinstance(candidate.get(field), str) and candidate.get(field).strip()
-                    for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
-                ):
-                    return candidate
-                return None
-            raw_source = getattr(candidate, "source", "")
-            if raw_source is not None and not isinstance(raw_source, str):
-                return None
-            norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
-            if norm_source and norm_source != "laya_bundle":
-                return None
-            if any(
-                isinstance(getattr(candidate, field, None), str)
-                and getattr(candidate, field).strip()
-                for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
-            ):
-                return candidate
-            return None
-
-        def _from_core_context(core_ctx: Any) -> Any:
-            if not isinstance(core_ctx, Mapping):
-                return None
-            prepared = core_ctx.get("prepared")
-            if isinstance(prepared, Mapping):
-                for key in ("laya_turn_bundle", "turn_intent_bundle"):
-                    found = _usable_bundle(prepared.get(key))
-                    if found is not None:
-                        return found
-            for key in ("laya_turn_bundle", "turn_intent_bundle"):
-                found = _usable_bundle(core_ctx.get(key))
-                if found is not None:
-                    return found
-            return None
-
-        bundle_keys = (
-            "_companion_v2_laya_turn_bundle",
-            "laya_turn_bundle",
-            "private_companion_laya_turn_bundle",
-            "private_companion_turn_intent_bundle",
-            "turn_intent_bundle",
-        )
-        for source in (event, req):
-            if source is None:
-                continue
-            for extra_key in bundle_keys:
-                found = _usable_bundle(_read_event_extra(source, extra_key))
-                if found is not None:
-                    return found
-            found = _from_core_context(_read_event_extra(source, "_companion_v2_core_reply_context"))
-            if found is not None:
-                return found
-            if isinstance(source, Mapping):
-                for map_key in bundle_keys:
-                    found = _usable_bundle(source.get(map_key))
-                    if found is not None:
-                        return found
-                found = _from_core_context(source.get("_companion_v2_core_reply_context"))
-                if found is not None:
-                    return found
-            for attr in bundle_keys:
-                found = _usable_bundle(getattr(source, attr, None))
-                if found is not None:
-                    return found
-            found = _from_core_context(getattr(source, "_companion_v2_core_reply_context", None))
-            if found is not None:
-                return found
-        return None
+        """Extract an authoritative shared Laya turn bundle via the single shared contract."""
+        return extract_raw_laya_turn_bundle(event, req)
 
     @staticmethod
     def _is_canonical_chat_umo(session_id: str, scope: str, platform: str) -> bool:
@@ -5437,6 +5363,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         companion_bot_energy: float = 0.0,
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
         _p5_gate_passed: bool = False,
     ) -> str:
         if not _p5_gate_passed:
@@ -5451,10 +5379,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         query_text = clean_text(query or ctx.message_text, 1400)
         if not query_text:
             return ""
+        bundle_eval = evaluate_shared_recall_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            sources=(session_context,),
+            text=query_text,
+            config=self.config,
+        )
+        if bundle_eval.handled and not bundle_eval.allow:
+            return ""
+        effective_top_k = top_k or self.config.int("memory_injection.top_k", 4)
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "light":
+                effective_top_k = max(1, min(effective_top_k, max(2, int(round(effective_top_k * 0.6)))))
+            elif bundle_eval.recall_need == "deep":
+                effective_top_k = max(effective_top_k, int(round(effective_top_k * 1.25)))
         return await self._compose_memory_injection(
             ctx,
             explicit_query=query_text,
-            top_k=top_k or self.config.int("memory_injection.top_k", 4),
+            top_k=effective_top_k,
             max_chars=max_chars or self.config.int("memory_injection.max_chars", MAX_INJECTION_CHARS),
             note="bridge_injection",
             write_log=False,
@@ -5474,6 +5417,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         retrieval_profile: str = "",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> str:
         gate = await self._p5_gate(
             sink="bridge_serialization",
@@ -5510,6 +5455,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_chars=max_chars,
             companion_bot_mood=companion_bot_mood,
             companion_bot_energy=companion_bot_energy,
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
             _p5_gate_passed=True,
         )
 
@@ -10302,6 +10249,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             await self._persist_summary_interaction_events(ctx, payload or {}, batch_id, rows)
             await self._apply_summary_memory_feedback(ctx, payload or {}, batch_id, rows)
+            await self._apply_summary_weight_adjustment(
+                ctx,
+                payload or {},
+                batch_id,
+                rows,
+                evidence_gate_passed=evidence_gate_passed,
+            )
             await self._record_verified_group_bot_self_facts(ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(ctx, record, payload or {}, memory_id)
@@ -10404,6 +10358,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
             elif isinstance(payload.get("open_loops"), list) and payload.get("open_loops"):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
+            wa = normalize_weight_adjustment(payload.get("weight_adjustment"))
+            if wa["action"] != "none":
+                extra["weight_adjustment"] = wa
+            elif payload.get("_weight_adjustment_structured") is True:
+                extra["weight_adjustment_structured"] = True
+            if payload.get("_llm_structured_authoritative") is True:
+                extra["llm_structured_authoritative"] = True
+            if payload.get("_llm_importance_explicit") is True:
+                extra["llm_importance"] = payload.get("importance")
         participant_ids: list[str] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -10600,6 +10563,103 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx.session_id, memory_id, self._describe_exception(exc),
                 )
         return updated
+
+    async def _apply_summary_weight_adjustment(
+        self,
+        ctx: SessionContext,
+        payload: dict[str, Any],
+        batch_id: str,
+        rows: list[dict[str, Any]],
+        *,
+        evidence_gate_passed: bool = True,
+    ) -> dict[str, Any]:
+        """Apply LLM-verified Rule 29 ``weight_adjustment`` under H6 & group target-person guards."""
+        if not evidence_gate_passed or not self.config.bool("persona_memory.weight_enabled", True):
+            return {"applied": False, "action": "none"}
+        wa = normalize_weight_adjustment((payload or {}).get("weight_adjustment"))
+        action = wa["action"]
+        if action == "none":
+            return {"applied": False, "action": "none"}
+
+        scope = clean_text(getattr(ctx, "scope", ""), 24).lower()
+        user_id = clean_text(getattr(ctx, "user_id", ""), 120)
+        if scope == "group":
+            row_user_ids = {
+                clean_text(row.get("subject_id"), 120)
+                for row in (rows or [])
+                if isinstance(row, dict)
+                and clean_text(row.get("event_type"), 40).lower() == "user_message"
+                and clean_text(row.get("subject_id"), 120) not in {"", "self"}
+            }
+            candidate_target = clean_text(wa.get("target"), 120)
+            if candidate_target and candidate_target in row_user_ids:
+                user_id = candidate_target
+            elif len(row_user_ids) == 1 and candidate_target.lower() in {"", "speaker"}:
+                user_id = next(iter(row_user_ids))
+            else:
+                return {
+                    "applied": False,
+                    "action": action,
+                    "code": "group_target_ambiguous_or_not_speaker",
+                }
+        if not user_id:
+            return {"applied": False, "action": action, "code": "user_required"}
+
+        platform = clean_text(getattr(ctx, "platform", ""), 40)
+        bot_id = self._bot_subject_id(ctx)
+        current = await self.store.person_weight(
+            user_id=user_id,
+            platform=platform,
+            bot_id=bot_id,
+        )
+        try:
+            current_weight = int(current.get("weight") or 0)
+        except (TypeError, ValueError):
+            current_weight = 0
+        if action == "boost":
+            target_weight = min(95, max(current_weight + 8, 25))
+        elif action == "demote":
+            target_weight = max(1, current_weight - 15) if current_weight > 1 else current_weight
+        else:  # forget
+            target_weight = max(1, min(current_weight, 10)) if current_weight > 1 else current_weight
+        decision = can_change_person_weight(
+            ctx,
+            self.config,
+            action="set",
+            target_weight=target_weight,
+            current_weight=current_weight,
+            weight_adjustment=wa,
+        )
+        if not decision.allowed:
+            return {
+                "applied": False,
+                "action": action,
+                "code": decision.code,
+                "weight": current_weight,
+            }
+        info = await self.store.set_person_weight(
+            user_id=user_id,
+            weight=target_weight,
+            platform=platform,
+            bot_id=bot_id,
+        )
+        logger.info(
+            "[MemoryCompanion] 总结结构化分量调整已应用: session=%s batch=%s user=%s action=%s %s->%s",
+            ctx.session_id,
+            clean_text(batch_id, 80),
+            user_id,
+            action,
+            current_weight,
+            int((info or {}).get("weight") or target_weight),
+        )
+        return {
+            "applied": True,
+            "action": action,
+            "before": current_weight,
+            "after": int((info or {}).get("weight") or target_weight),
+            "target": user_id,
+            "reason": wa.get("reason", ""),
+        }
 
     async def _store_summary_evidence_candidate(
         self,
@@ -12252,12 +12312,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             current_weight = int(current.get("weight") or 0)
         except (TypeError, ValueError):
             current_weight = 0
+        structured_weight_adjustment = (
+            getattr(event, "summary_weight_adjustment", None)
+            or _read_event_extra(event, "summary_weight_adjustment")
+            or getattr(event, "weight_adjustment", None)
+            or _read_event_extra(event, "weight_adjustment")
+        )
         decision = can_change_person_weight(
             ctx,
             self.config,
             action=normalized,
             target_weight=weight,
             current_weight=current_weight,
+            weight_adjustment=structured_weight_adjustment,
         )
         if not decision.allowed:
             return {
@@ -13086,6 +13153,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         target_scope: str = "auto",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> dict[str, Any]:
         from .target_resolver import (
             normalize_target_scope,
@@ -13119,6 +13188,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "state": p5_gate.get("state", "degraded"),
                 "error": p5_gate.get("error_code", "p5_attestation_required"),
                 "memories": [],
+            }
+
+        bundle_eval = evaluate_shared_recall_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            sources=(event,),
+            text=query,
+            config=self.config,
+        )
+        if bundle_eval.handled and not bundle_eval.allow:
+            return {
+                "ok": True,
+                "state": p5_gate.get("state", "legacy"),
+                "usage": "",
+                "memories": [],
+                "skipped": True,
+                "reason": bundle_eval.reason,
+                "recall_source": bundle_eval.source,
+                "memory_recall_need": "none",
             }
 
         target_filter = None
@@ -13166,6 +13254,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             target_filter = resolution.target
 
         limit = max(1, min(10, int(top_k or 5)))
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "light":
+                limit = max(1, min(limit, max(2, int(round(limit * 0.6)))))
+            elif bundle_eval.recall_need == "deep":
+                limit = min(10, max(limit, int(round(limit * 1.25))))
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,

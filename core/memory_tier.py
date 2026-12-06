@@ -153,6 +153,8 @@ def classify_tier(
     #   * 群聊摘要最高封顶 important（绝不自动 imprint/pinned）；
     #   * 自动 imprint 必须满足 summary_quality == "normal" 且 confidence >= 0.7。
     llm_tier = normalize_llm_tier(meta.get("llm_memory_tier"))
+    if not llm_tier and bool(meta.get("llm_structured_authoritative")):
+        llm_tier = normalize_llm_tier(meta.get("memory_tier"))
     if llm_tier:
         effective_quality = str(summary_quality or meta.get("summary_quality") or "").strip().lower()
         evidence_ok = (
@@ -316,6 +318,21 @@ def apply_tier_to_record(record: Any) -> str:
     if tier == TIER_IMPRINT and (tag_set & PROTECTED_TAGS):
         metadata["memory_tier_manual"] = True
         protected = True
+    if (
+        protected
+        or str(metadata.get("managed_by") or "").strip().lower() in {"memory_panel", "panel", "user"}
+        or str(getattr(record, "memory_type", "") or "").strip().lower() == "core_memory"
+    ):
+        metadata["memory_tier_source"] = "manual"
+    elif metadata.get("hybrid_regex_demoted"):
+        metadata["memory_tier_source"] = "hybrid_regex_demoted"
+    elif normalize_llm_tier(metadata.get("llm_memory_tier")) or (
+        bool(metadata.get("llm_structured_authoritative"))
+        and normalize_llm_tier(metadata.get("memory_tier"))
+    ):
+        metadata["memory_tier_source"] = "llm_authoritative"
+    else:
+        metadata["memory_tier_source"] = "lexicon_fallback"
 
     current = str(getattr(record, "durability", "normal") or "normal").strip().lower()
     if (

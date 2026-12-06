@@ -5,6 +5,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .laya_turn_bundle import (
+    TONE_DEFAULT_INTIMACY as _TONE_DEFAULT_INTIMACY,
+    map_bundle_tone_and_intimacy,
+    normalize_laya_turn_bundle,
+)
 from .models import clean_text
 
 
@@ -371,80 +376,22 @@ _VALID_TONES = frozenset({
     "upset",
     "distant",
 })
-_TONE_DEFAULT_INTIMACY = {
-    "vulnerable": 0.65,
-    "warm": 0.55,
-    "nostalgic": 0.45,
-    "playful": 0.35,
-    "distressed": 0.3,
-    "upset": 0.3,
-    "stressed": 0.25,
-    "serious": 0.15,
-    "distant": 0.0,
-    "neutral": 0.0,
-}
-
-
 def _extract_bundle_fields(raw_bundle: Any) -> dict[str, Any] | None:
-    """Normalize an optional shared Laya/turn-intent bundle without extra module coupling."""
-    if raw_bundle is None:
+    """Delegate bundle normalization to the single shared ``laya_turn_bundle`` contract."""
+    normalized = normalize_laya_turn_bundle(raw_bundle)
+    if normalized is None:
         return None
-    if getattr(raw_bundle, "is_laya_bundle", None) is False:
-        return None
-    if isinstance(raw_bundle, Mapping):
-        if raw_bundle.get("is_laya_bundle") is False:
-            return None
-        getter = raw_bundle.get
-    else:
-        getter = lambda key, default="": getattr(raw_bundle, key, default)
-    raw_source = getter("source", "")
-    if raw_source is not None and not isinstance(raw_source, str):
-        return None
-    source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
-    # Align strictly with #197 HybridRecallGate: reject non-authoritative sources
-    # such as "rules_only", "fallback", "heuristic", "degraded", etc.
-    if source and source != "laya_bundle":
-        return None
-    source = "laya_bundle"
-
-    raw_recall = getter("memory_recall_need", "")
-    recall_need = clean_text(raw_recall, 24).lower() if isinstance(raw_recall, str) else ""
-    if recall_need not in _VALID_RECALL_NEEDS:
-        recall_need = ""
-    if recall_need:
-        has_head = getattr(raw_bundle, "has_head", None) if not isinstance(raw_bundle, Mapping) else None
-        if callable(has_head):
-            try:
-                if not has_head("memory_recall_need"):
-                    recall_need = ""
-            except Exception:
-                recall_need = ""
-        else:
-            raw_heads = getter("evaluated_heads", None)
-            if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
-                if "memory_recall_need" not in raw_heads:
-                    recall_need = ""
-    raw_tone = getter("turn_tone", "")
-    if not (isinstance(raw_tone, str) and raw_tone.strip()):
-        raw_tone = getter("emotional_tone", "")
-    turn_tone = clean_text(raw_tone, 24).lower() if isinstance(raw_tone, str) else ""
-    if turn_tone not in _VALID_TONES:
-        turn_tone = ""
-    raw_posture = getter("turn_posture", "")
-    turn_posture = clean_text(raw_posture, 32).lower() if isinstance(raw_posture, str) else ""
-    if not (recall_need or turn_tone or turn_posture):
-        return None
-    raw_intimacy = getter("intimacy_level", None)
-    try:
-        intimacy = max(0.0, min(1.0, float(raw_intimacy))) if raw_intimacy is not None else None
-    except (TypeError, ValueError):
-        intimacy = None
+    mapped_tone, mapped_intimacy = map_bundle_tone_and_intimacy(normalized)
     return {
-        "memory_recall_need": recall_need,
-        "turn_tone": turn_tone,
-        "turn_posture": turn_posture,
-        "intimacy_level": intimacy,
-        "source": source,
+        "memory_recall_need": normalized.memory_recall_need,
+        "turn_tone": normalized.turn_tone or (mapped_tone if normalized.turn_posture else ""),
+        "turn_posture": normalized.turn_posture,
+        "intimacy_level": (
+            normalized.intimacy_level
+            if normalized.intimacy_level is not None
+            else (mapped_intimacy if (normalized.turn_tone or normalized.turn_posture) else None)
+        ),
+        "source": normalized.source,
     }
 
 
