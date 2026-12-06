@@ -3368,5 +3368,37 @@
         "default": true
       }
     }
+  },
+  "recall_gate": {
+    "type": "object",
+    "description": "语义召回门控",
+    "hint": "在短闲聊（20 字以内，如「嗯嗯」「哈哈」「晚安」）不需要查旧账时自动跳过重型长期记忆检索，降低回复延迟并减少无关旧事打断。开启后优先复用陪伴插件的意图汇总或共享 Laya 决策总线（无需重复配置 Laya），独立使用时自动尝试 AstrBot 决策提供商并安全降级到 0ms 本地规则。",
+    "items": {
+      "mode": {
+        "type": "string",
+        "description": "语义召回门控模式",
+        "hint": "对 20 字以内的简短日常寒暄判断是否需要触发长期记忆重检索：auto（默认）优先零开销复用陪伴插件的 TurnIntentBundle 与共享 Laya 决策总线，未安装时自动回退到 AstrBot 决策提供商，最终安全降级到 0ms 本地规则；laya_only 仅使用共享 Laya 总线或 AstrBot 决策提供商，不可用或熔断时默认放行召回；rules_only 仅使用 0ms 本地确定性规则，不发起网络调用；off 关闭门控，所有对话按原流程检索。",
+        "default": "auto",
+        "options": [
+          "auto",
+          "laya_only",
+          "rules_only",
+          "off"
+        ]
+      },
+      "timeout_seconds": {
+        "type": "float",
+        "description": "语义召回门控超时（秒）",
+        "hint": "调用共享 Laya 决策总线或 AstrBot 决策提供商时的单次等待上限（0.3–5.0 秒，默认 1.2 秒）。默认 1.2 秒可兼顾远程 Laya 服务网络往返，并由熔断器保护；任何超时或异常一律安全放行召回，绝不丢失真实记忆。",
+        "default": 1.2,
+        "min": 0.3,
+        "max": 5.0,
+        "slider": {
+          "min": 0.3,
+          "max": 5.0,
+          "step": 0.1
+        }
+      }
+    }
   }
 }
