@@ -291,6 +291,136 @@ class LiveHotfixRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("evening_checkin", meta2["trigger_kind"])
         self.assertEqual("u100", meta2["user_id"])
 
+        # Private persona_life & shared_experience MUST default to private_pair (never bot_self)
+        mid3 = await bridge.record_persona_life(
+            content="私下写给你的备忘",
+            scope="private",
+            user_id="u100",
+            owner_bot_id="b1",
+            persona_id="p1",
+            platform="onebot_qq",
+            role_id="role-laya",
+        )
+        self.assertEqual("mem-3", mid3)
+        self.assertEqual("private", recorded[2]["scope"])
+        self.assertEqual("private_pair", recorded[2]["visibility"])
+        self.assertEqual("onebot_qq", recorded[2]["platform"])
+        self.assertEqual("b1", recorded[2]["metadata"]["owner_bot_id"])
+        self.assertEqual("p1", recorded[2]["metadata"]["persona_id"])
+        self.assertEqual("u100", recorded[2]["object"].id)
+
+        mid4 = await bridge.record_shared_experience(
+            content="一起听完一首歌",
+            experience_type="journey",
+            owner_bot_id="b1",
+            user_id="u100",
+            persona_id="p1",
+            role_id="role-laya",
+            platform="onebot_qq",
+            session_id="onebot_qq:FriendMessage:u100",
+            scope="private",
+        )
+        self.assertEqual("mem-4", mid4)
+        self.assertEqual("private_pair", recorded[3]["visibility"])
+        self.assertEqual("b1", recorded[3]["metadata"]["owner_bot_id"])
+        self.assertEqual("p1", recorded[3]["metadata"]["persona_id"])
+        self.assertEqual("role-laya", recorded[3]["metadata"]["role_id"])
+
+        # Group shared_experience keeps group_public when group_id is present, fails closed without group_id
+        mid5 = await bridge.record_shared_experience(
+            content="群聊广场活动",
+            experience_type="journey",
+            owner_bot_id="b1",
+            group_id="g100",
+            scope="group",
+            visibility="public",
+            platform="onebot_qq",
+        )
+        self.assertEqual("mem-5", mid5)
+        self.assertEqual("group_public", recorded[4]["visibility"])
+        self.assertEqual("g100", recorded[4]["group_id"])
+
+        mid6 = await bridge.record_shared_experience(
+            content="缺群号降级保护",
+            experience_type="journey",
+            owner_bot_id="b1",
+            group_id="",
+            scope="group",
+            visibility="public",
+        )
+        self.assertEqual("mem-6", mid6)
+        self.assertEqual("internal", recorded[5]["visibility"])
+
+    async def test_bridge_deactivate_blocks_all_write_and_read_entries(self) -> None:
+        calls: list[str] = []
+
+        class _FakePlugin:
+            async def record_external_event(self, **kwargs):
+                calls.append("record_external_event")
+                return "mem-x"
+
+            async def bridge_search(self, *args, **kwargs):
+                calls.append("bridge_search")
+                return [{"id": "m1"}]
+
+            async def bridge_compose_injection(self, *args, **kwargs):
+                calls.append("bridge_compose_injection")
+                return "ctx"
+
+            async def bridge_compose_context(self, *args, **kwargs):
+                calls.append("bridge_compose_context")
+                return "ctx"
+
+            async def bridge_search_open_loops(self, *args, **kwargs):
+                calls.append("bridge_search_open_loops")
+                return [{"id": "ol1"}]
+
+            async def run_unified_profile_portrait_batch(self, *args, **kwargs):
+                calls.append("run_unified_profile_portrait_batch")
+                return {"ok": True}
+
+            async def read_unified_profile_portrait(self, *args, **kwargs):
+                calls.append("read_unified_profile_portrait")
+                return {"ok": True, "items": []}
+
+            async def unified_profile_portrait_status(self, *args, **kwargs):
+                calls.append("unified_profile_portrait_status")
+                return {"ok": True}
+
+            async def read_bot_personal_profile(self, *args, **kwargs):
+                calls.append("read_bot_personal_profile")
+                return {"ok": True, "items": []}
+
+            async def read_bot_profile(self, *args, **kwargs):
+                calls.append("read_bot_profile")
+                return {"ok": True, "items": []}
+
+        bridge = MemoryCompanionBridge(_FakePlugin())
+        bridge.deactivate()
+
+        self.assertEqual("", await bridge.record_event(content="blocked"))
+        self.assertEqual("", await bridge.record_persona_life(content="blocked", user_id="u1"))
+        self.assertEqual(
+            "",
+            await bridge.record_shared_experience(
+                content="blocked", experience_type="watch", user_id="u1", bot_id="b1"
+            ),
+        )
+        self.assertEqual("", await bridge.record_proactive_message(content="blocked"))
+        self.assertEqual([], await bridge.search("blocked"))
+        self.assertEqual("", await bridge.compose_injection("blocked"))
+        self.assertEqual("", await bridge.compose_context(query="blocked"))
+        self.assertEqual([], await bridge.search_open_loops(session_id="s1"))
+        r_batch = await bridge.run_unified_profile_portrait_batch("p1")
+        r_read_p = await bridge.read_unified_profile_portrait({"person_id": "p1"})
+        r_stat_p = await bridge.unified_profile_portrait_status("p1")
+        r_bp = await bridge.read_bot_personal_profile("q")
+        r_prof = await bridge.read_bot_profile("daily_schedule", "q")
+        for res in (r_batch, r_read_p, r_stat_p, r_bp, r_prof):
+            self.assertFalse(res.get("ok"))
+            self.assertEqual("bridge_inactive", res.get("error_code"))
+        self.assertEqual([], calls)
+
     def test_p1_5_local_time_import_falls_back_to_utc_plus_8_without_tzdata(self) -> None:
         # Simulate bare Windows environment missing tzdata where ZoneInfo raises ZoneInfoNotFoundError.
         with patch("zoneinfo.ZoneInfo", side_effect=ZoneInfoNotFoundError("Asia/Shanghai")):

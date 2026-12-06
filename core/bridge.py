@@ -31,6 +31,22 @@ _PRIVATE_COMPANION_NAMES = {"PrivateCompanion", "private_companion"}
 _EMOTION_INGRESS_ORIGINS = {"interaction", "system_condition"}
 _EMOTION_DELIVERY_CONSUMER = "private_companion.daily_state"
 _COMPANION_PROJECTION_SECRET = secrets.token_bytes(32)
+_IDENTITY_PLACEHOLDERS = frozenset(
+    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+)
+
+
+def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "") -> str:
+    cleaned = clean_text(value, max_len)
+    if not cleaned:
+        return ""
+    lowered = cleaned.casefold()
+    if lowered in _IDENTITY_PLACEHOLDERS:
+        return ""
+    plat_lower = clean_text(platform, 80).casefold()
+    if plat_lower and lowered == plat_lower:
+        return ""
+    return cleaned
 
 
 class _AuthenticatedCompanionProjection(dict):
@@ -1062,6 +1078,8 @@ class MemoryCompanionBridge:
         memory_id: str = "",
         occurred_at: str = "",
     ) -> str:
+        if not self._active:
+            return ""
         return await self._plugin.record_external_event(
             content=content,
             memory_type=memory_type,
@@ -1156,6 +1174,8 @@ class MemoryCompanionBridge:
         }
 
     async def record_bot_action(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "self_action")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "bot_action")
@@ -1212,9 +1232,51 @@ class MemoryCompanionBridge:
             else:
                 meta.setdefault(extra_key, raw_val)
 
-    async def record_persona_life(self, *, content: str, **kwargs: Any) -> str:
+    @staticmethod
+    def _resolve_bridge_visibility(
+        requested_visibility: str,
+        *,
+        scope: str,
+        user_id: str,
+        group_id: str,
+        allow_bot_self_default: bool,
+    ) -> str:
+        req = clean_text(requested_visibility, 32).lower()
+        if req == "public":
+            req = "group_public" if scope == "group" else ""
+        if req in {"private_pair", "group_public", "shareable", "bot_self", "internal"}:
+            if req == "group_public" and (scope != "group" or not group_id):
+                return "private_pair" if (scope == "private" or user_id) else "internal"
+            if req == "bot_self" and (scope == "private" or user_id):
+                return "private_pair"
+            return req
+        if scope == "private" or user_id:
+            return "private_pair"
+        if scope == "group":
+            return "group_public" if group_id else "internal"
+        return "bot_self" if allow_bot_self_default else "internal"
+
+    async def record_persona_life(
+        self,
+        *,
+        content: str,
+        scope: str = "",
+        visibility: str = "",
+        user_id: str = "",
+        user_name: str = "",
+        bot_id: str = "",
+        owner_bot_id: str = "",
+        bot_name: str = "",
+        persona_id: str = "",
+        platform: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        role_id: str = "",
+        **kwargs: Any,
+    ) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "persona_life")
-        kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "persona_life")
         kwargs.setdefault("sayability", "indirect")
         raw_meta = kwargs.get("metadata")
@@ -1222,13 +1284,89 @@ class MemoryCompanionBridge:
         self._absorb_extra_event_kwargs(
             kwargs,
             meta,
-            string_keys=("role_id", "owner_bot_id", "bot_id", "persona_id", "bot_name"),
+            string_keys=("role_id", "user_id", "user_name", "owner_bot_id", "bot_id", "persona_id", "bot_name"),
         )
+        resolved_platform = clean_text(platform or meta.get("platform"), 80)
+        resolved_owner_bot = _clean_identity_token(
+            owner_bot_id or bot_id or meta.get("owner_bot_id") or meta.get("bot_id"),
+            platform=resolved_platform,
+        )
+        resolved_bot_name = clean_text(bot_name or meta.get("bot_name"), 80)
+        resolved_persona = _clean_identity_token(persona_id or meta.get("persona_id"))
+        resolved_role = clean_text(role_id or meta.get("role_id"), 120)
+        resolved_user = _clean_identity_token(user_id or meta.get("user_id"))
+        resolved_user_name = clean_text(user_name or meta.get("user_name"), 80)
+        resolved_group = _clean_identity_token(group_id or meta.get("group_id"))
+        resolved_session = clean_text(session_id or meta.get("session_id"), 200)
+        resolved_scope = clean_text(scope or meta.get("scope"), 40).lower()
+        if not resolved_scope:
+            if resolved_user:
+                resolved_scope = "private"
+            elif resolved_group:
+                resolved_scope = "group"
+            else:
+                resolved_scope = "unknown"
+        if resolved_scope == "private" and not resolved_session and resolved_user:
+            resolved_session = f"{resolved_platform or 'external'}:FriendMessage:{resolved_user}"
+        elif resolved_scope == "group" and not resolved_session and resolved_group:
+            resolved_session = f"{resolved_platform or 'external'}:GroupMessage:{resolved_group}"
+        resolved_vis = self._resolve_bridge_visibility(
+            visibility,
+            scope=resolved_scope,
+            user_id=resolved_user,
+            group_id=resolved_group,
+            allow_bot_self_default=True,
+        )
+        if resolved_owner_bot:
+            meta["owner_bot_id"] = resolved_owner_bot
+            meta.setdefault("bot_id", resolved_owner_bot)
+            if not kwargs.get("subject"):
+                subject_ref = EntityRef.bot_self(bot_id=resolved_owner_bot, bot_name=resolved_bot_name)
+                kwargs["subject"] = {
+                    "kind": subject_ref.kind,
+                    "id": subject_ref.id,
+                    "name": subject_ref.name,
+                    "role": subject_ref.role,
+                }
+        if resolved_persona:
+            meta["persona_id"] = resolved_persona
+        if resolved_role:
+            meta["role_id"] = resolved_role
+        if resolved_platform:
+            meta.setdefault("platform", resolved_platform)
+        if resolved_user:
+            meta["user_id"] = resolved_user
+            if not kwargs.get("object"):
+                kwargs["object"] = {
+                    "kind": "user",
+                    "id": resolved_user,
+                    "name": resolved_user_name,
+                    "role": "companion_partner",
+                }
+        elif resolved_scope == "group" and resolved_group:
+            meta.setdefault("group_id", resolved_group)
+            if not kwargs.get("object"):
+                kwargs["object"] = {
+                    "kind": "group",
+                    "id": resolved_group,
+                    "name": "",
+                    "role": "target_group",
+                }
         if meta:
             kwargs["metadata"] = meta
+        kwargs["scope"] = resolved_scope
+        kwargs["visibility"] = resolved_vis
+        if resolved_platform:
+            kwargs["platform"] = resolved_platform
+        if resolved_session:
+            kwargs["session_id"] = resolved_session
+        if resolved_group:
+            kwargs["group_id"] = resolved_group
         return await self.record_event(content=content, **kwargs)
 
     async def record_proactive_message(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "proactive_message")
         kwargs.setdefault("reality_level", "bot_action")
         kwargs.setdefault("tags", ["proactive", "bot_action"])
@@ -1328,6 +1466,8 @@ class MemoryCompanionBridge:
 
     async def record_visible_turn(self, *, role: str, content: str, **kwargs: Any) -> str:
         """Record a real visible chat turn into the short-term timeline only."""
+        if not self._active:
+            return ""
         return await self._plugin.record_visible_turn(role=role, content=content, **kwargs)
 
     async def record_shared_experience(
@@ -1336,10 +1476,15 @@ class MemoryCompanionBridge:
         content: str,
         experience_type: str,
         bot_id: str = "",
+        owner_bot_id: str = "",
         bot_name: str = "",
         user_id: str = "",
         user_name: str = "",
+        persona_id: str = "",
+        role_id: str = "",
         scope: str = "private",
+        visibility: str = "",
+        group_id: str = "",
         session_id: str = "",
         platform: str = "",
         source_plugin: str = "external",
@@ -1348,7 +1493,9 @@ class MemoryCompanionBridge:
         importance: float = 0.7,
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        """Record one distilled call/watch experience with explicit ownership."""
+        """Record one distilled call/watch/journey experience with explicit ownership and privacy."""
+        if not self._active:
+            return ""
         normalized_type = clean_text(experience_type, 40).lower()
         if normalized_type in {"watch", "shared_watch", "video"}:
             memory_type = "shared_watch"
@@ -1359,19 +1506,68 @@ class MemoryCompanionBridge:
         else:
             memory_type = "shared_experience"
             experience_tag = normalized_type or "shared"
-        subject = EntityRef.bot_self(bot_id=bot_id, bot_name=bot_name)
-        target = EntityRef(
-            kind="user",
-            id=clean_text(user_id, 120),
-            name=clean_text(user_name, 80),
-            role="shared_experience_partner",
+        meta = dict(metadata) if isinstance(metadata, dict) else {}
+        resolved_platform = clean_text(platform or meta.get("platform"), 80)
+        resolved_owner_bot = _clean_identity_token(
+            owner_bot_id or bot_id or meta.get("owner_bot_id") or meta.get("bot_id"),
+            platform=resolved_platform,
         )
+        resolved_persona = _clean_identity_token(persona_id or meta.get("persona_id"))
+        resolved_role = clean_text(role_id or meta.get("role_id"), 120)
+        resolved_user = _clean_identity_token(user_id or meta.get("user_id"))
+        resolved_group = _clean_identity_token(group_id or meta.get("group_id"))
+        resolved_scope = clean_text(scope or meta.get("scope"), 40).lower()
+        if not resolved_scope:
+            resolved_scope = "group" if (resolved_group and not resolved_user) else "private"
+        resolved_session = clean_text(session_id or meta.get("session_id"), 200)
+        if not resolved_session:
+            if resolved_scope == "private" and resolved_user:
+                resolved_session = f"{resolved_platform or 'external'}:FriendMessage:{resolved_user}"
+            elif resolved_scope == "group" and resolved_group:
+                resolved_session = f"{resolved_platform or 'external'}:GroupMessage:{resolved_group}"
+        resolved_vis = self._resolve_bridge_visibility(
+            visibility,
+            scope=resolved_scope,
+            user_id=resolved_user,
+            group_id=resolved_group,
+            allow_bot_self_default=False,
+        )
+        if resolved_owner_bot:
+            meta["owner_bot_id"] = resolved_owner_bot
+            meta.setdefault("bot_id", resolved_owner_bot)
+        if resolved_persona:
+            meta["persona_id"] = resolved_persona
+        if resolved_role:
+            meta["role_id"] = resolved_role
+        if resolved_user:
+            meta["user_id"] = resolved_user
+        if resolved_group:
+            meta.setdefault("group_id", resolved_group)
+        if resolved_platform:
+            meta.setdefault("platform", resolved_platform)
+        subject = EntityRef.bot_self(bot_id=resolved_owner_bot, bot_name=bot_name)
+        if resolved_scope == "group" and resolved_group and not resolved_user:
+            target = EntityRef(kind="group", id=resolved_group, role="shared_experience_group")
+        elif resolved_user:
+            target = EntityRef(
+                kind="user",
+                id=resolved_user,
+                name=clean_text(user_name, 80),
+                role="shared_experience_partner",
+            )
+        else:
+            target = EntityRef(
+                kind="session",
+                id=resolved_session,
+                role="shared_experience_partner",
+            )
         return await self.record_event(
             content=content,
             memory_type=memory_type,
-            scope=scope,
-            session_id=session_id,
-            platform=platform,
+            scope=resolved_scope,
+            session_id=resolved_session,
+            platform=resolved_platform,
+            group_id=resolved_group,
             subject={
                 "kind": subject.kind,
                 "id": subject.id,
@@ -1384,7 +1580,7 @@ class MemoryCompanionBridge:
                 "name": target.name,
                 "role": target.role,
             },
-            visibility="bot_self",
+            visibility=resolved_vis,
             sayability="direct",
             reality_level="bot_action",
             lifecycle="stable_memory",
@@ -1392,12 +1588,14 @@ class MemoryCompanionBridge:
             importance=importance,
             review_status="auto",
             tags=["shared_experience", experience_tag, "bot_action"],
-            metadata=metadata or {},
+            metadata=meta,
             source_plugin=source_plugin,
             memory_id=memory_id,
         )
 
     async def record_search_action(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "search_action")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "bot_action")
@@ -1406,6 +1604,8 @@ class MemoryCompanionBridge:
         return await self.record_event(content=content, **kwargs)
 
     async def record_creative_work(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "creative_work")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "fictional_content")
@@ -1415,6 +1615,8 @@ class MemoryCompanionBridge:
         return await self.record_event(content=content, **kwargs)
 
     async def record_image_action(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "image_action")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "bot_action")
@@ -1423,6 +1625,8 @@ class MemoryCompanionBridge:
         return await self.record_event(content=content, **kwargs)
 
     async def record_qzone_action(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "qzone_action")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "bot_action")
@@ -1431,6 +1635,8 @@ class MemoryCompanionBridge:
         return await self.record_event(content=content, **kwargs)
 
     async def record_reading(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "reading_memory")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "bot_action")
@@ -1439,6 +1645,8 @@ class MemoryCompanionBridge:
         return await self.record_event(content=content, **kwargs)
 
     async def record_schedule_fragment(self, *, content: str, **kwargs: Any) -> str:
+        if not self._active:
+            return ""
         kwargs.setdefault("memory_type", "schedule_fragment")
         kwargs.setdefault("visibility", "bot_self")
         kwargs.setdefault("reality_level", "persona_life")
@@ -1570,6 +1778,8 @@ class MemoryCompanionBridge:
     ) -> dict[str, Any]:
         """Read only safe Bot Personal summaries; never return archive payloads."""
         base = {"ok": False, "read_only": True, "state": "degraded", "degraded": True, "pending": True, "items": []}
+        if not self._active:
+            return {**base, "error_code": "bridge_inactive"}
         owner_bot_id = ""
         persona_id = ""
         if producer_capability is not None:
@@ -1740,6 +1950,8 @@ class MemoryCompanionBridge:
             "code": "bridge_unavailable",
             "items": [],
         }
+        if not self._active:
+            return {**base, "code": "bridge_inactive", "error_code": "bridge_inactive"}
         getter = getattr(self._plugin, "read_unified_profile_portrait", None)
         if not callable(getter):
             return base
@@ -1775,6 +1987,15 @@ class MemoryCompanionBridge:
 
     async def unified_profile_portrait_status(self, person_id: str) -> dict[str, Any]:
         """Return only bridge synchronization metadata, never portrait text."""
+        if not self._active:
+            return {
+                "ok": False,
+                "read_only": True,
+                "code": "bridge_inactive",
+                "error_code": "bridge_inactive",
+                "last_synced_at": "",
+                "portrait_revision": 0,
+            }
         getter = getattr(self._plugin, "unified_profile_portrait_status", None)
         if not callable(getter):
             return {"ok": False, "read_only": True, "code": "bridge_unavailable", "last_synced_at": "", "portrait_revision": 0}
@@ -1793,6 +2014,8 @@ class MemoryCompanionBridge:
         }
 
     async def run_unified_profile_portrait_batch(self, person_id: str, *, run_day: str = "") -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "code": "bridge_inactive", "error_code": "bridge_inactive"}
         getter = getattr(self._plugin, "run_unified_profile_portrait_batch", None)
         if not callable(getter):
             return {"ok": False, "code": "bridge_unavailable"}
@@ -1839,6 +2062,8 @@ class MemoryCompanionBridge:
             "items": [],
             "warnings": [],
         }
+        if not self._active:
+            return {**base, "error_code": "bridge_inactive"}
         authority = producer_capability if producer_capability is not None else producer_context
         locked_authorized = self._is_valid_private_companion_capability(authority)
         if base["profile"] == "locked_frame_personal" and not locked_authorized:
@@ -1906,6 +2131,8 @@ class MemoryCompanionBridge:
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
     ) -> list[dict[str, Any]]:
+        if not self._active:
+            return []
         return await self._plugin.bridge_search(
             query,
             session_context=session_context,
@@ -1926,6 +2153,8 @@ class MemoryCompanionBridge:
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
     ) -> str:
+        if not self._active:
+            return ""
         return await self._plugin.bridge_compose_injection(
             query,
             session_context=session_context,
@@ -1950,6 +2179,8 @@ class MemoryCompanionBridge:
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
     ) -> str:
+        if not self._active:
+            return ""
         return await self._plugin.bridge_compose_context(
             query=query,
             session_context=session_context,
@@ -1963,9 +2194,13 @@ class MemoryCompanionBridge:
         )
 
     async def correct_user_memory(self, *, event: Any, **kwargs: Any) -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "error": "bridge_inactive"}
         return await self._plugin.correct_user_memory(event=event, **kwargs)
 
     async def check_memory_dependencies(self, *, event: Any, refs: list[dict[str, str]]) -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "error": "bridge_inactive"}
         return await self._plugin.check_memory_dependencies(event=event, refs=refs)
 
     async def open_role_input_sources(self, *, event, producer_capability, context, identity):
@@ -2088,6 +2323,8 @@ class MemoryCompanionBridge:
         return await manage(self._plugin, event, authorize=lambda: self._is_valid_private_companion_capability(producer_capability), **request)
 
     async def remember(self, *, event: Any, content: str, note_type: str = "memory") -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "error": "bridge_inactive"}
         return await self._plugin.tool_remember(event, content, note_type=note_type)
 
     async def recall(
@@ -2099,6 +2336,8 @@ class MemoryCompanionBridge:
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
     ) -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "items": [], "error": "bridge_inactive"}
         return await self._plugin.tool_recall(
             event,
             query,
@@ -2178,12 +2417,18 @@ class MemoryCompanionBridge:
         return dict(result) if isinstance(result, dict) else {"ok": False, "state": "degraded", "error_code": "invalid_result"}
 
     async def create_note(self, *, event: Any, title: str, content: str = "") -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "error": "bridge_inactive"}
         return await self._plugin.tool_note_create(event, title, content)
 
     async def read_notes(self, *, event: Any, query: str = "", limit: int = 5) -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "items": [], "error": "bridge_inactive"}
         return await self._plugin.tool_note_read(event, query, limit=limit)
 
     async def delete_note(self, *, event: Any, memory_id: str = "", title: str = "") -> dict[str, Any]:
+        if not self._active:
+            return {"ok": False, "error": "bridge_inactive"}
         return await self._plugin.tool_note_delete(event, memory_id, title=title)
 
     def coordination_status(self) -> dict[str, Any]:
@@ -2888,6 +3133,8 @@ class MemoryCompanionBridge:
         visibility: str = "shareable",
         metadata: dict[str, Any] | None = None,
     ) -> str:
+        if not self._active:
+            return ""
         return await self._plugin.store.create_cross_window_thread(
             from_session=from_session,
             to_session=to_session,
@@ -2900,12 +3147,16 @@ class MemoryCompanionBridge:
     async def mark_visibility(
         self, memory_id: str, visibility: str, *, producer_capability: Any = None
     ) -> bool:
+        if not self._active:
+            return False
         if self._authorize_write_capability(producer_capability) is not None:
             return False
         return await self._plugin.store.update_memory_visibility(memory_id, visibility)
 
     def get_emotional_events(self, *, session_id: str = "", limit: int = 5) -> list[dict[str, Any]]:
         """Temporary exact-window compatibility path for pre-capability callers."""
+        if not self._active:
+            return []
 
         safe_session = clean_text(session_id, 220)
         if not safe_session or ":" not in safe_session:
@@ -3099,6 +3350,8 @@ class MemoryCompanionBridge:
 
     async def search_open_loops(self, *, session_id: str = "", limit: int = 3) -> list[dict[str, Any]]:
         """Search for unresolved open-loop / promise memories for proactive companionship."""
+        if not self._active:
+            return []
         return await self._plugin.bridge_search_open_loops(session_id=session_id, limit=limit)
 
     def get_relationship_phase(
@@ -3112,6 +3365,8 @@ class MemoryCompanionBridge:
         bot_id: str = "",
     ) -> dict[str, Any]:
         """Return current relationship phase state for a session."""
+        if not self._active:
+            return {"phase": "unknown", "momentum": 0.0}
         getter = getattr(self._plugin, "_get_relationship_phase", None)
         if not callable(getter):
             return {"phase": "unknown", "momentum": 0.0}
@@ -3139,6 +3394,8 @@ class MemoryCompanionBridge:
     ) -> dict[str, Any]:
         """Read an existing phase projection without creating default state."""
         fallback = {"observed": False, "phase": "unknown", "momentum_band": "unknown"}
+        if not self._active:
+            return fallback
         payload = {
             "session_id": session_id,
             "scope": scope,
