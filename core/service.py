@@ -2696,8 +2696,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if isinstance(candidate, Mapping):
                 if not candidate:
                     return None
+                if candidate.get("is_laya_bundle") is False:
+                    return None
                 raw_source = candidate.get("source", "")
-                if isinstance(raw_source, str) and clean_text(raw_source, 32).lower() == "fallback":
+                if raw_source is not None and not isinstance(raw_source, str):
+                    return None
+                norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
+                if norm_source and norm_source != "laya_bundle":
                     return None
                 if any(
                     isinstance(candidate.get(field), str) and candidate.get(field).strip()
@@ -2706,7 +2711,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     return candidate
                 return None
             raw_source = getattr(candidate, "source", "")
-            if isinstance(raw_source, str) and clean_text(raw_source, 32).lower() == "fallback":
+            if raw_source is not None and not isinstance(raw_source, str):
+                return None
+            norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
+            if norm_source and norm_source != "laya_bundle":
                 return None
             if any(
                 isinstance(getattr(candidate, field, None), str)

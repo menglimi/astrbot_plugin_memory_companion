@@ -1104,6 +1104,116 @@ class ProactiveMessageSummaryVisibilityTests(unittest.IsolatedAsyncioTestCase):
             _mode2, allow_regex2, _hp2 = await service._hot_path_regex_extraction_policy(probe_ctx)
             self.assertTrue(allow_regex2)
 
+    def test_quoted_passphrase_with_spaces_redacted_and_portrait_checks_2000_chars(self) -> None:
+        # P1-14: structured quoted assignments with internal spaces must be redacted.
+        quoted_secrets = (
+            'password="correct horse battery"',
+            "password='correct horse battery staple'",
+            'passwd="my secret phrase 2026"',
+            'api_key="secret multi word token"',
+            '密码："hello world 123"',
+            '密码="中文 秘密 口令"',
+            '密码是 "correct horse battery"',
+        )
+        for sample in quoted_secrets:
+            with self.subTest(secret=sample):
+                scrubbed = redact_sensitive_text(sample)
+                self.assertIn(REDACTED, scrubbed)
+                self.assertNotIn("correct horse battery", scrubbed)
+                self.assertNotIn("hello world 123", scrubbed)
+                self.assertNotIn("中文 秘密 口令", scrubbed)
+
+        # Quoted prose definitions / placeholders remain preserved.
+        for prose in (
+            'api_key: "用于调用模型接口的认证字段"',
+            '密码："一种常见的身份验证方式"',
+            'password="placeholder"',
+        ):
+            with self.subTest(prose=prose):
+                self.assertEqual(prose, redact_sensitive_text(prose))
+
+        # P1-14: portrait sensitivity check must inspect up to 2000 chars (not truncate at 160).
+        filler = "今天在咖啡馆整理笔记，记录了一些日常习惯和天气感受。" * 10  # > 220 chars
+        self.assertGreater(len(filler), 200)
+        long_redline = filler + " 后面提到了密码=secret12345"
+        self.assertEqual(
+            "high",
+            classify_sensitivity(
+                long_redline,
+                scope="private",
+                portrait_allow_owner_sensitivity_override=True,
+            ),
+        )
+        long_crisis = filler + " 他曾经说过有自杀念头"
+        self.assertEqual(
+            "high",
+            classify_sensitivity(
+                long_crisis,
+                scope="private",
+                portrait_allow_owner_sensitivity_override=True,
+            ),
+        )
+        long_redacted_token = filler + " token是[REDACTED]"
+        self.assertEqual(
+            "high",
+            classify_sensitivity(
+                long_redacted_token,
+                scope="private",
+                portrait_allow_owner_sensitivity_override=True,
+            ),
+        )
+        self.assertFalse(
+            cross_scene_whitelisted_fact(
+                dimension="preference",
+                claim_summary=long_redline,
+                sensitivity="low",
+                source_scope="private",
+                target_scope="private",
+                llm_cross_scene_safe=True,
+                portrait_allow_owner_sensitivity_override=True,
+            )
+        )
+
+    def test_laya_turn_bundle_rejects_rules_only_and_non_authoritative_sources(self) -> None:
+        # P1-13: align with #197 HybridRecallGate — reject source="rules_only" / heuristic / degraded.
+        for bad_source in ("rules_only", "fallback", "heuristic", "degraded", "local_rules"):
+            with self.subTest(source=bad_source):
+                dict_bundle = {
+                    "source": bad_source,
+                    "memory_recall_need": "none",
+                    "turn_tone": "distant",
+                    "turn_posture": "casual",
+                }
+                obj_bundle = SimpleNamespace(
+                    is_laya_bundle=True,
+                    source=bad_source,
+                    memory_recall_need="none",
+                    turn_tone="distant",
+                    turn_posture="casual",
+                )
+                ev_dict = SimpleNamespace(extra={"_companion_v2_laya_turn_bundle": dict_bundle})
+                ev_obj = SimpleNamespace(extra={"_companion_v2_laya_turn_bundle": obj_bundle})
+                self.assertIsNone(MemoryCompanionService._extract_optional_laya_turn_bundle(ev_dict))
+                self.assertIsNone(MemoryCompanionService._extract_optional_laya_turn_bundle(ev_obj))
+
+                sig_dict = analyze_turn_signal("今天天气不错", laya_turn_bundle=dict_bundle)
+                sig_obj = analyze_turn_signal("今天天气不错", laya_turn_bundle=obj_bundle)
+                self.assertEqual("", sig_dict.memory_recall_need)
+                self.assertEqual("", sig_obj.memory_recall_need)
+                self.assertNotEqual("laya_bundle", sig_dict.signal_source)
+                self.assertNotEqual("laya_bundle", sig_obj.signal_source)
+
+        # Authoritative source="laya_bundle" with evaluated_heads omitting memory_recall_need drops recall_need.
+        partial_bundle = {
+            "source": "laya_bundle",
+            "evaluated_heads": ["turn_tone"],
+            "memory_recall_need": "deep",
+            "turn_tone": "stressed",
+        }
+        sig_partial = analyze_turn_signal("嗯", laya_turn_bundle=partial_bundle)
+        self.assertEqual("", sig_partial.memory_recall_need)
+        self.assertEqual("stressed", sig_partial.emotional_tone)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -392,18 +392,38 @@ def _extract_bundle_fields(raw_bundle: Any) -> dict[str, Any] | None:
     if getattr(raw_bundle, "is_laya_bundle", None) is False:
         return None
     if isinstance(raw_bundle, Mapping):
+        if raw_bundle.get("is_laya_bundle") is False:
+            return None
         getter = raw_bundle.get
     else:
         getter = lambda key, default="": getattr(raw_bundle, key, default)
     raw_source = getter("source", "")
-    source = clean_text(raw_source, 48) if isinstance(raw_source, str) else ""
-    if source.lower() == "fallback":
+    if raw_source is not None and not isinstance(raw_source, str):
         return None
-    source = source or "laya_bundle"
+    source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
+    # Align strictly with #197 HybridRecallGate: reject non-authoritative sources
+    # such as "rules_only", "fallback", "heuristic", "degraded", etc.
+    if source and source != "laya_bundle":
+        return None
+    source = "laya_bundle"
+
     raw_recall = getter("memory_recall_need", "")
     recall_need = clean_text(raw_recall, 24).lower() if isinstance(raw_recall, str) else ""
     if recall_need not in _VALID_RECALL_NEEDS:
         recall_need = ""
+    if recall_need:
+        has_head = getattr(raw_bundle, "has_head", None) if not isinstance(raw_bundle, Mapping) else None
+        if callable(has_head):
+            try:
+                if not has_head("memory_recall_need"):
+                    recall_need = ""
+            except Exception:
+                recall_need = ""
+        else:
+            raw_heads = getter("evaluated_heads", None)
+            if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
+                if "memory_recall_need" not in raw_heads:
+                    recall_need = ""
     raw_tone = getter("turn_tone", "")
     if not (isinstance(raw_tone, str) and raw_tone.strip()):
         raw_tone = getter("emotional_tone", "")

@@ -130,13 +130,34 @@ def _looks_like_secret_value(
     password_keyword: bool = False,
 ) -> bool:
     """Return True only when ``raw_value`` resembles a real credential/token, never natural prose."""
-    val = str(raw_value or "").strip()
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'", "`"}:
-        val = val[1:-1].strip()
+    raw_stripped = str(raw_value or "").strip()
+    is_quoted = (
+        len(raw_stripped) >= 2
+        and raw_stripped[0] == raw_stripped[-1]
+        and raw_stripped[0] in {'"', "'", "`"}
+    )
+    val = raw_stripped[1:-1].strip() if is_quoted else raw_stripped
     if not val or val == REDACTED or len(val) < 4:
         return False
     if any(ch.isspace() for ch in val):
-        return False
+        # Allow quoted multi-word passphrases / secrets on structured assignments
+        # (e.g. password="correct horse battery", 密码："hello world 123") while
+        # rejecting unquoted prose sentences and Chinese definition prose.
+        if not (is_quoted and (structured_assignment or password_keyword)):
+            return False
+        if any(ch in "\r\n" for ch in val) or len(val) > 80:
+            return False
+        if _CJK_CHAR_RE.search(val) or not val.isascii():
+            if (
+                password_keyword
+                and 4 <= len(val) <= 64
+                and not val.startswith(_CJK_PROSE_DEFINITION_PREFIXES)
+            ):
+                return True
+            return False
+        if val.lower() in _PLACEHOLDER_NON_SECRETS:
+            return False
+        return True
     if _CJK_CHAR_RE.search(val) or not val.isascii():
         if (
             structured_assignment

@@ -41,7 +41,8 @@ PORTRAIT_OWNER_SENSITIVITY_OVERRIDE_CONFIG_KEY = (
 )
 _ALWAYS_HARD_SENSITIVE_TOKENS = (
     "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
-    "密码", "身份证",
+    "密码", "身份证", "[redacted]", "password", "passwd", "api_key", "api-key",
+    "access_token", "refresh_token", "private_key", "client_secret", "密钥", "秘钥",
 )
 _OWNER_OVERRIDE_ALLOWED_DIMENSIONS = frozenset(
     {
@@ -177,7 +178,7 @@ def classify_sensitivity(
     scope: str = "",
     portrait_allow_owner_sensitivity_override: bool = False,
 ) -> str:
-    raw = _text(claim, 160)
+    raw = _text(claim, 2000)
     if not raw:
         return LOW_SENSITIVITY
     if portrait_allow_owner_sensitivity_override and is_private_portrait_scope(scope):
@@ -309,7 +310,7 @@ def cross_scene_whitelisted_fact(
 
     normalized_sensitivity = _text(sensitivity, 24).lower()
     normalized_dimension = _text(dimension, 80).lower()
-    raw_summary = _text(claim_summary, 180)
+    raw_summary = _text(claim_summary, 2000)
     summary = raw_summary.lower()
     if not summary:
         return False
