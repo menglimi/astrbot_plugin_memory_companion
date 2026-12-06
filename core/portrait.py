@@ -181,9 +181,9 @@ def classify_sensitivity(
     raw = _text(claim, 2000)
     if not raw:
         return LOW_SENSITIVITY
+    if _has_hard_safety_or_credential_redline(raw):
+        return "high"
     if portrait_allow_owner_sensitivity_override and is_private_portrait_scope(scope):
-        if _has_hard_safety_or_credential_redline(raw):
-            return "high"
         return LOW_SENSITIVITY
     text = raw.lower()
     if any(token.lower() in text for token in _SENSITIVE_TOKENS):
@@ -237,12 +237,10 @@ def deterministic_memory_sensitivity(
     lowered = raw.lower()
     if any(token in lowered for token in _HARD_RESTRICTED_TOKENS):
         return "restricted"
-    if redact_sensitive_text(raw) != raw:
+    if _has_hard_safety_or_credential_redline(raw):
         return "private"
     if is_private_portrait_scope(scope):
         if portrait_allow_owner_sensitivity_override:
-            if any(token in lowered for token in _ALWAYS_HARD_SENSITIVE_TOKENS):
-                return "private"
             return "internal"
         if any(token.lower() in lowered for token in _SENSITIVE_TOKENS):
             return "private"
@@ -314,10 +312,10 @@ def cross_scene_whitelisted_fact(
     summary = raw_summary.lower()
     if not summary:
         return False
+    if _has_hard_safety_or_credential_redline(raw_summary):
+        return False
 
     if effective_override:
-        if _has_hard_safety_or_credential_redline(raw_summary):
-            return False
         if normalized_sensitivity not in {LOW_SENSITIVITY, "sensitive"}:
             return False
         if llm_cross_scene_safe is True:

@@ -1174,6 +1174,62 @@ class ProactiveMessageSummaryVisibilityTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        # Monotonic fail-closed invariant: override=False and group scopes must NEVER be weaker
+        # than override=True on hard credential / [REDACTED] redlines.
+        for redline_sample in ("api_key=[REDACTED]", "token是[REDACTED]", 'password="my pass phrase"'):
+            with self.subTest(redline_sample=redline_sample):
+                self.assertEqual(
+                    "high",
+                    classify_sensitivity(
+                        redline_sample,
+                        scope="private",
+                        portrait_allow_owner_sensitivity_override=False,
+                    ),
+                )
+                self.assertEqual(
+                    "high",
+                    classify_sensitivity(
+                        redline_sample,
+                        scope="group",
+                        portrait_allow_owner_sensitivity_override=False,
+                    ),
+                )
+                self.assertEqual(
+                    "high",
+                    classify_sensitivity(
+                        redline_sample,
+                        scope="private",
+                        portrait_allow_owner_sensitivity_override=True,
+                    ),
+                )
+                self.assertEqual(
+                    "private",
+                    deterministic_memory_sensitivity(
+                        redline_sample,
+                        scope="private",
+                        portrait_allow_owner_sensitivity_override=False,
+                    ),
+                )
+                self.assertEqual(
+                    "private",
+                    deterministic_memory_sensitivity(
+                        redline_sample,
+                        scope="group",
+                        portrait_allow_owner_sensitivity_override=False,
+                    ),
+                )
+                self.assertFalse(
+                    cross_scene_whitelisted_fact(
+                        dimension="preference",
+                        claim_summary=f"喜欢咖啡 {redline_sample}",
+                        sensitivity="low",
+                        source_scope="private",
+                        target_scope="group",
+                        llm_cross_scene_safe=True,
+                        portrait_allow_owner_sensitivity_override=False,
+                    )
+                )
+
     def test_laya_turn_bundle_rejects_rules_only_and_non_authoritative_sources(self) -> None:
         # P1-13: align with #197 HybridRecallGate — reject source="rules_only" / heuristic / degraded.
         for bad_source in ("rules_only", "fallback", "heuristic", "degraded", "local_rules"):
