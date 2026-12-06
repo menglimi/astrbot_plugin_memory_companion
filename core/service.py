@@ -7994,9 +7994,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def _background_backfill_embeddings(self, provider: Any, provider_id: str) -> None:
         provider_id = clean_text(provider_id, 160)
+        resolved_provider_id = provider_id or self._provider_runtime_id(provider) or "<auto>"
         self._sync_store_vector_precision()
         indexed = 0
         try:
+            emb_breaker = self._configured_embedding_circuit_breaker()
+            if emb_breaker.is_open(resolved_provider_id):
+                logger.warning(
+                    "[MemoryCompanion] 记忆向量后台补齐跳过: provider=%s reason=embedding_circuit_open",
+                    provider_id,
+                )
+                return
             batch_size = max(
                 1,
                 min(200, self.config.int("retrieval.embedding_backfill_batch_size", 50)),
@@ -8011,10 +8019,70 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 ),
                 offset=offset,
             )
-            self._embedding_backfill_offsets[provider_id] = 0 if exhausted else next_offset
-            for record in records:
-                if await self._embed_memory_record(provider, provider_id, record):
+            completed_records = 0
+            failed_count = 0
+            first_failure_pos: int | None = None
+            aborted_reason = ""
+            last_error = ""
+            for idx, record in enumerate(records):
+                if emb_breaker.is_open(resolved_provider_id):
+                    if first_failure_pos is None:
+                        first_failure_pos = idx
+                    aborted_reason = "embedding_circuit_open"
+                    break
+                try:
+                    ok = await self._embed_memory_record(
+                        provider,
+                        provider_id,
+                        record,
+                        raise_on_error=True,
+                        suppress_error_log=True,
+                    )
+                except Exception as error:
+                    failed_count += 1
+                    if first_failure_pos is None:
+                        first_failure_pos = idx
+                    last_error = self._describe_exception(error)
+                    is_circuit_open = (
+                        (isinstance(error, RuntimeError) and str(error) == "embedding_circuit_open")
+                        or emb_breaker.is_open(resolved_provider_id)
+                    )
+                    is_timeout = isinstance(error, (asyncio.TimeoutError, TimeoutError))
+                    if is_circuit_open or is_timeout:
+                        aborted_reason = "embedding_circuit_open" if is_circuit_open else "timeout"
+                        break
+                    continue
+                if ok:
                     indexed += 1
+                    completed_records += 1
+                else:
+                    if emb_breaker.is_open(resolved_provider_id):
+                        failed_count += 1
+                        if first_failure_pos is None:
+                            first_failure_pos = idx
+                        aborted_reason = "embedding_circuit_open"
+                        last_error = last_error or "invalid_embedding_vector"
+                        break
+                    completed_records += 1
+            if not aborted_reason and failed_count == 0:
+                self._embedding_backfill_offsets[provider_id] = 0 if exhausted else next_offset
+            else:
+                advance = first_failure_pos if first_failure_pos is not None else completed_records
+                self._embedding_backfill_offsets[provider_id] = min(
+                    next_offset,
+                    max(0, offset + max(0, advance)),
+                )
+            if failed_count or aborted_reason:
+                remaining = max(0, len(records) - completed_records)
+                logger.warning(
+                    "[MemoryCompanion] 记忆向量后台补齐中止/部分失败: provider=%s indexed=%s failed=%s remaining=%s reason=%s last_error=%s",
+                    provider_id,
+                    indexed,
+                    failed_count,
+                    remaining,
+                    aborted_reason or "batch_errors",
+                    last_error or aborted_reason or "unknown",
+                )
             if indexed:
                 logger.info(
                     "[MemoryCompanion] 已补齐记忆向量索引: provider=%s count=%s",
@@ -8024,7 +8092,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         finally:
             self._embedding_backfill_inflight.discard(provider_id)
 
-    async def _embed_memory_record(self, provider: Any, provider_id: str, record: MemoryRecord) -> bool:
+    async def _embed_memory_record(
+        self,
+        provider: Any,
+        provider_id: str,
+        record: MemoryRecord,
+        *,
+        raise_on_error: bool = False,
+        suppress_error_log: bool = False,
+    ) -> bool:
         self._sync_store_vector_precision()
         if record.lifecycle == "archived":
             return False
@@ -8099,12 +8175,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     )
                 return True
             except Exception as error:
-                logger.warning(
-                    "[MemoryCompanion] 记忆向量索引失败: provider=%s memory=%s error=%s",
-                    provider_id,
-                    record.id,
-                    self._describe_exception(error),
-                )
+                if not suppress_error_log:
+                    logger.warning(
+                        "[MemoryCompanion] 记忆向量索引失败: provider=%s memory=%s error=%s",
+                        provider_id,
+                        record.id,
+                        self._describe_exception(error),
+                    )
+                if raise_on_error:
+                    raise
                 return False
         finally:
             sem.release()
@@ -8179,36 +8258,43 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         success = False
         error = ""
         called_provider = False
+        def finalize_vector(raw_vec: list[float]) -> list[float]:
+            nonlocal success, error, emb_probe_settled
+            normalized_vec = self._normalize_embedding_vector(raw_vec)
+            if not normalized_vec:
+                success = False
+                error = "invalid_embedding_vector"
+                if emb_breaker is not None:
+                    emb_breaker.record_failure(resolved_provider_id, is_probe=emb_is_probe)
+                    emb_probe_settled = True
+                return []
+            success = True
+            if emb_breaker is not None:
+                emb_breaker.record_success(resolved_provider_id)
+                emb_probe_settled = True
+            if query_cache_ttl > 0.0:
+                put_shared_query_embedding(provider, resolved_provider_id, text, normalized_vec)
+                return normalized_vec
+            return raw_vec
+
         try:
             if callable(get_embedding):
                 called_provider = True
                 payload = await wait_result(get_embedding, text)
-                success = True
                 result_vec = (
                     self._coerce_single_embedding_response(payload)
                     if strict_input else self._coerce_embedding_vector(payload)
                 )
-                if emb_breaker is not None and result_vec:
-                    emb_breaker.record_success(resolved_provider_id)
-                    emb_probe_settled = True
-                if query_cache_ttl > 0.0 and result_vec:
-                    put_shared_query_embedding(provider, resolved_provider_id, text, result_vec)
-                return result_vec
+                return finalize_vector(result_vec)
 
             if callable(get_embeddings):
                 called_provider = True
                 payload = await wait_result(get_embeddings, [text])
-                success = True
                 result_vec = (
                     self._coerce_single_embedding_response(payload)
                     if strict_input else self._first_embedding_vector(payload)
                 )
-                if emb_breaker is not None and result_vec:
-                    emb_breaker.record_success(resolved_provider_id)
-                    emb_probe_settled = True
-                if query_cache_ttl > 0.0 and result_vec:
-                    put_shared_query_embedding(provider, resolved_provider_id, text, result_vec)
-                return result_vec
+                return finalize_vector(result_vec)
 
             if callable(get_embeddings_batch):
                 called_provider = True
@@ -8225,17 +8311,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         )
                     except TypeError:
                         payload = await wait_result(get_embeddings_batch, [text])
-                success = True
                 result_vec = (
                     self._coerce_single_embedding_response(payload)
                     if strict_input else self._first_embedding_vector(payload)
                 )
-                if emb_breaker is not None and result_vec:
-                    emb_breaker.record_success(resolved_provider_id)
-                    emb_probe_settled = True
-                if query_cache_ttl > 0.0 and result_vec:
-                    put_shared_query_embedding(provider, resolved_provider_id, text, result_vec)
-                return result_vec
+                return finalize_vector(result_vec)
             return []
         except asyncio.CancelledError as exc:
             error = self._describe_exception(exc)
@@ -8297,13 +8377,50 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return []
         vector: list[float] = []
         for item in value:
+            if isinstance(item, bool):
+                return []
             try:
-                vector.append(float(item))
+                numeric = float(item)
             except Exception:
-                return MemoryCompanionService._coerce_embedding_vector(value[0]) if value else []
+                return MemoryCompanionService._coerce_embedding_vector(value[0]) if value and not vector else []
+            if not math.isfinite(numeric):
+                return []
+            vector.append(numeric)
         return vector
 
     def _first_embedding_vector(self, payload: Any) -> list[float]:
+        if payload is None:
+            return []
+        if isinstance(payload, Mapping):
+            for key in ("embedding", "vector"):
+                if key in payload:
+                    return self._coerce_embedding_vector(payload.get(key))
+            for key in ("data", "embeddings", "vectors"):
+                if key in payload:
+                    return self._first_embedding_vector(payload.get(key))
+            return []
+        for attr in ("embedding", "vector"):
+            if hasattr(payload, attr):
+                return self._coerce_embedding_vector(getattr(payload, attr, None))
+        for attr in ("data", "embeddings", "vectors"):
+            if hasattr(payload, attr):
+                return self._first_embedding_vector(getattr(payload, attr, None))
+        if isinstance(payload, (list, tuple)):
+            if not payload:
+                return []
+            if all(
+                not isinstance(item, (bool, list, tuple, Mapping))
+                and not any(hasattr(item, a) for a in ("embedding", "vector", "data", "embeddings", "vectors"))
+                for item in payload
+            ):
+                return self._coerce_embedding_vector(payload)
+            if len(payload) != 1:
+                logger.warning(
+                    "[MemoryCompanion] Embedding 批量返回条数与单条请求不匹配: expected=1 actual=%s",
+                    len(payload),
+                )
+                return []
+            return self._first_embedding_vector(payload[0])
         return self._coerce_embedding_vector(payload)
 
     @classmethod
@@ -8332,12 +8449,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     @staticmethod
     def _normalize_embedding_vector(vector: Any) -> list[float]:
         values = MemoryCompanionService._coerce_embedding_vector(vector)
-        if not values:
+        if not values or not all(math.isfinite(value) for value in values):
             return []
-        norm = sum(value * value for value in values) ** 0.5
-        if norm <= 0:
+        norm = math.hypot(*values)
+        if not math.isfinite(norm) or norm <= 0.0:
             return []
-        return [value / norm for value in values]
+        normalized = [value / norm for value in values]
+        if not all(math.isfinite(value) for value in normalized):
+            return []
+        return normalized
 
     def _memory_embedding_text(self, record: MemoryRecord) -> str:
         return memory_embedding_text(

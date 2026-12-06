@@ -187,6 +187,18 @@ class RerankCircuitBreaker:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 self._states.clear()
 
+    def is_open(self, provider_id: str, *, now: float | None = None) -> bool:
+        """Return True when ``provider_id`` is currently inside an open cooldown window."""
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
+                return False
+            state = self._states.get(key)
+            if state is None or state.open_until <= 0.0:
+                return False
+            return current < state.open_until
+
     def allow_request(self, provider_id: str, *, now: float | None = None) -> tuple[bool, bool]:
         """Return ``(allowed, is_half_open_probe)`` for ``provider_id``."""
         key = clean_text(provider_id, 160) or "<auto>"
@@ -3366,10 +3378,15 @@ class RetrievalEngine:
             return []
         vector: list[float] = []
         for item in value:
+            if isinstance(item, bool):
+                return []
             try:
-                vector.append(float(item))
+                numeric = float(item)
             except Exception:
-                return RetrievalEngine._coerce_vector(value[0]) if value else []
+                return RetrievalEngine._coerce_vector(value[0]) if value and not vector else []
+            if not math.isfinite(numeric):
+                return []
+            vector.append(numeric)
         return vector
 
     def _first_vector(self, payload: Any) -> list[float]:

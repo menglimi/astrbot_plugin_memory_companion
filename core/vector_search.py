@@ -223,9 +223,23 @@ def put_shared_query_embedding(
         provider_ref: Any = weakref.ref(provider)
     except TypeError:
         provider_ref = None
-    values = tuple(float(v) for v in vector)
-    if not values:
+    values_list: list[float] = []
+    for v in vector:
+        if isinstance(v, bool):
+            return
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(fv):
+            return
+        values_list.append(fv)
+    if not values_list:
         return
+    norm = math.hypot(*values_list)
+    if not math.isfinite(norm) or norm <= 0.0:
+        return
+    values = tuple(values_list)
     cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), norm_text)
     now = time.monotonic()
     with _SHARED_QUERY_VECTOR_CACHE_LOCK:

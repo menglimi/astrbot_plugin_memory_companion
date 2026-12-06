@@ -1529,6 +1529,238 @@ class CacheCircuitBreakerRerankAndToolHygieneTests(unittest.IsolatedAsyncioTestC
         finally:
             await svc.aclose()
 
+    async def test_embedding_normalization_rejects_nan_inf_bool_zero_and_prevents_cache_poisoning(
+        self,
+    ) -> None:
+        # P0-12: _normalize_embedding_vector uses math.hypot + isfinite + rejects bool/zero/overflow.
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([float("nan"), 0.5]))
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([float("inf"), 0.5]))
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([float("-inf"), 0.5]))
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([0.0, 0.0, 0.0]))
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([True, 0.5]))
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([0.5, False]))
+        self.assertEqual([], MemoryCompanionService._normalize_embedding_vector([1.5e308, 1.5e308]))
+        # [1e308, 1e308] previously overflowed sum(v*v)**0.5 to inf -> [0.0, 0.0]; math.hypot normalizes cleanly.
+        large_norm = MemoryCompanionService._normalize_embedding_vector([1e308, 1e308])
+        self.assertEqual(2, len(large_norm))
+        self.assertTrue(all(math.isfinite(x) for x in large_norm))
+        self.assertAlmostEqual(math.sqrt(0.5), large_norm[0], places=6)
+        self.assertAlmostEqual(math.sqrt(0.5), large_norm[1], places=6)
+
+        # RetrievalEngine._coerce_vector also rejects bool/non-finite.
+        self.assertEqual([], RetrievalEngine._normalize_vector([True, 1.0]))
+        self.assertEqual([], RetrievalEngine._normalize_vector([float("nan"), 1.0]))
+
+        vector_search.clear_shared_query_embedding_cache()
+        svc = MemoryCompanionService(
+            context=None,
+            config={
+                "retrieval_advanced": {
+                    "query_vector_cache_ttl_seconds": 30.0,
+                    "embedding_failure_cooldown_threshold": 2,
+                    "embedding_failure_cooldown_seconds": 30.0,
+                }
+            },
+            plugin_root=ROOT,
+            data_dir=self.tmp_dir / "p0_12_poison",
+        )
+        try:
+
+            class _BadProvider:
+                def __init__(self, payload):
+                    self.payload = payload
+
+                async def get_embedding(self, _text: str):
+                    return self.payload
+
+            class _MismatchBatchProvider:
+                async def get_embeddings(self, _texts: list[str]):
+                    return [[0.3, 0.4], [0.5, 0.6]]
+
+            breaker = svc._configured_embedding_circuit_breaker()
+            for idx, bad_payload in enumerate(
+                ([0.0, 0.0], [float("nan"), 0.5], [True, 0.5], [1.5e308, 1.5e308])
+            ):
+                prov = _BadProvider(bad_payload)
+                pid = f"bad-emb-{idx}"
+                vec = await svc._embed_text_with_provider(
+                    prov,
+                    f"poison-query-{idx}",
+                    provider_id=pid,
+                    usage_task="memory_embedding_query",
+                )
+                self.assertEqual([], vec)
+                # Shared 30s query cache must NOT be poisoned.
+                self.assertEqual(
+                    [],
+                    vector_search.get_shared_query_embedding(prov, pid, f"poison-query-{idx}", 30.0),
+                )
+                # Repeating a second bad response must trip the breaker instead of marking it healthy.
+                vec2 = await svc._embed_text_with_provider(
+                    prov,
+                    f"poison-query-{idx}",
+                    provider_id=pid,
+                    usage_task="memory_embedding_query",
+                )
+                self.assertEqual([], vec2)
+                self.assertTrue(breaker.is_open(pid))
+
+            # Batch length mismatch (2 vectors for 1 text) must be rejected & not cached.
+            mismatch_prov = _MismatchBatchProvider()
+            self.assertEqual(
+                [],
+                await svc._embed_text_with_provider(
+                    mismatch_prov,
+                    "batch-mismatch",
+                    provider_id="mismatch-emb",
+                    usage_task="memory_embedding_query",
+                ),
+            )
+            self.assertEqual(
+                [],
+                vector_search.get_shared_query_embedding(mismatch_prov, "mismatch-emb", "batch-mismatch", 30.0),
+            )
+
+            # Poisoned vector must NOT be written into SQLite memory_embeddings.
+            rec = _make_record("mem-poison-1", content="这条不应写入 NaN 向量")
+            await svc.store.insert_memory(rec)
+            wrote = await svc._embed_memory_record(_BadProvider([float("nan"), 0.5]), "bad-db-emb", rec)
+            self.assertFalse(wrote)
+            row = svc.store._conn.execute(
+                "SELECT COUNT(*) FROM memory_embeddings WHERE memory_id=?",
+                ("mem-poison-1",),
+            ).fetchone()
+            self.assertEqual(0, int(row[0]))
+
+            # Valid query embedding is normalized, cached, and resets breaker.
+            class _GoodProvider:
+                async def get_embedding(self, _text: str):
+                    return [3.0, 4.0]
+
+            good_prov = _GoodProvider()
+            good_vec = await svc._embed_text_with_provider(
+                good_prov,
+                "healthy query",
+                provider_id="good-emb",
+                usage_task="memory_embedding_query",
+            )
+            self.assertEqual(2, len(good_vec))
+            self.assertAlmostEqual(0.6, good_vec[0], places=6)
+            self.assertAlmostEqual(0.8, good_vec[1], places=6)
+            cached = vector_search.get_shared_query_embedding(good_prov, "good-emb", "healthy query", 30.0)
+            self.assertEqual(good_vec, cached)
+            self.assertFalse(breaker.is_open("good-emb"))
+        finally:
+            vector_search.clear_shared_query_embedding_cache()
+            await svc.aclose()
+
+    async def test_background_backfill_breaks_on_timeout_or_circuit_open_and_preserves_offset(
+        self,
+    ) -> None:
+        # P1-2: break immediately on TimeoutError / embedding_circuit_open, preserve offset, single summary WARN.
+        svc = MemoryCompanionService(
+            context=None,
+            config={
+                "retrieval": {
+                    "embedding_enabled": True,
+                    "embedding_backfill_batch_size": 10,
+                },
+                "retrieval_advanced": {
+                    "embedding_failure_cooldown_threshold": 2,
+                    "embedding_failure_cooldown_seconds": 60.0,
+                },
+            },
+            plugin_root=ROOT,
+            data_dir=self.tmp_dir / "p1_2_backfill",
+        )
+        try:
+            for i in range(6):
+                await svc.store.insert_memory(
+                    _make_record(f"mem-bf-{i}", content=f"待补索引记忆条目 {i}")
+                )
+
+            # Scenario 1: 2 succeed, 3rd raises TimeoutError -> immediate break, offset advances to 2, 1 WARN.
+            timeout_calls = 0
+
+            class _TimeoutOnThirdProvider:
+                async def get_embedding(self, _text: str):
+                    nonlocal timeout_calls
+                    timeout_calls += 1
+                    if timeout_calls == 3:
+                        raise asyncio.TimeoutError("simulated timeout")
+                    return [1.0, 0.0]
+
+            with patch("astrbot_plugin_memory_companion.core.service.logger") as mock_logger:
+                await svc._background_backfill_embeddings(_TimeoutOnThirdProvider(), "emb-timeout")
+            self.assertEqual(3, timeout_calls)
+            self.assertEqual(2, svc._embedding_backfill_offsets.get("emb-timeout"))
+            self.assertEqual(1, mock_logger.warning.call_count)
+
+            # Scenario 2: 503 trips circuit breaker (threshold=2) -> breaks after 2 calls, offset stays 0, 1 WARN.
+            fail_calls = 0
+
+            class _Always503Provider:
+                async def get_embedding(self, _text: str):
+                    nonlocal fail_calls
+                    fail_calls += 1
+                    raise RuntimeError("HTTP 503 Service Unavailable")
+
+            with patch("astrbot_plugin_memory_companion.core.service.logger") as mock_logger:
+                await svc._background_backfill_embeddings(_Always503Provider(), "emb-503")
+            self.assertEqual(2, fail_calls)
+            self.assertEqual(0, svc._embedding_backfill_offsets.get("emb-503"))
+            self.assertEqual(1, mock_logger.warning.call_count)
+            self.assertTrue(svc._configured_embedding_circuit_breaker().is_open("emb-503"))
+
+            # Subsequent backfill call while circuit is open skips immediately without touching provider/offset.
+            with patch("astrbot_plugin_memory_companion.core.service.logger") as mock_logger:
+                await svc._background_backfill_embeddings(_Always503Provider(), "emb-503")
+            self.assertEqual(2, fail_calls)
+            self.assertEqual(0, svc._embedding_backfill_offsets.get("emb-503"))
+            self.assertEqual(1, mock_logger.warning.call_count)
+        finally:
+            await svc.aclose()
+
+    def test_legacy_partial_knowledge_edges_source_memory_index_upgraded_to_full(self) -> None:
+        # P1-6: legacy partial index with WHERE must be dropped and recreated as full index on initialize().
+        db_path = self.tmp_dir / "legacy_partial_edge_idx.db"
+        store1 = MemoryStore(db_path)
+        store1.initialize()
+        store1._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+        store1._conn.execute(
+            "CREATE INDEX idx_knowledge_edges_source_memory "
+            "ON knowledge_edges(source_memory_id) WHERE source_memory_id != ''"
+        )
+        store1._conn.commit()
+        legacy_sql = store1._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+        ).fetchone()[0]
+        self.assertIn("WHERE", legacy_sql.upper())
+        legacy_plan = _explain(
+            store1._conn,
+            "SELECT id FROM knowledge_edges WHERE source_memory_id = ?",
+            ("m-1",),
+        )
+        self.assertIn("SCAN knowledge_edges", legacy_plan)
+        store1.close()
+
+        store2 = MemoryStore(db_path)
+        try:
+            store2.initialize()
+            upgraded_sql = store2._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+            ).fetchone()[0]
+            self.assertNotIn("WHERE", upgraded_sql.upper())
+            upgraded_plan = _explain(
+                store2._conn,
+                "SELECT id FROM knowledge_edges WHERE source_memory_id = ?",
+                ("m-1",),
+            )
+            self.assertIn("idx_knowledge_edges_source_memory", upgraded_plan)
+            self.assertNotIn("SCAN knowledge_edges", upgraded_plan)
+        finally:
+            store2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
