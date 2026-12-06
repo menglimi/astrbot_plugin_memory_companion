@@ -236,6 +236,7 @@ const CONFIRMATION_ROUTES = new Set([
   "/portrait/govern",
   "/maintenance/audit/apply",
   "/maintenance/audit/rollback",
+  "/maintenance/mutation-ledger/rollback",
   "/data/import/run",
   "/conversation-import/rollback",
   "/maintenance/clear_all",
@@ -8780,22 +8781,268 @@ function renderAllowedPathHint(label, dirPath) {
   );
 }
 
+/* ---------- 记忆时光机 ---------- */
+const MUTATION_LEDGER_OP_META = {
+  decay_archive: { label: "睡眠衰减归档", shortLabel: "衰减归档", tone: "sleep" },
+  orphan_claim: { label: "孤儿记忆认领", shortLabel: "孤儿认领", tone: "claim" },
+  dedup_merge: { label: "记忆去重合并", shortLabel: "去重合并", tone: "merge" },
+  resummarize: { label: "一键重总结", shortLabel: "重总结", tone: "resummarize" },
+};
+
+const MUTATION_LEDGER_STATUS_META = {
+  active: { label: "可放回", tone: "active" },
+  rolled_back: { label: "已放回记忆", tone: "restored" },
+  expired: { label: "已过保留期", tone: "expired" },
+};
+
+function fetchMutationLedgerSnapshot(limit) {
+  const safeLimit = Math.max(1, Math.min(200, int(limit) || 50));
+  return apiGet("/maintenance/mutation-ledger?limit=" + encodeURIComponent(String(safeLimit)))
+    .then((res) => ({ ok: true, data: (res && res.data) || res || { items: [], total: 0, ttl_days: 30 } }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "时光机账本读取失败" }));
+}
+
+function formatLedgerDateGroup(iso, nowDate) {
+  const raw = compact(iso);
+  if (!raw) return { key: "unknown", label: "较早记录", clock: "-" };
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    const fallbackDay = raw.slice(0, 10) || "unknown";
+    return { key: fallbackDay, label: fallbackDay, clock: raw.slice(11, 16) || raw };
+  }
+  const pad2 = (n) => (n < 10 ? "0" + n : String(n));
+  const y = parsed.getFullYear();
+  const m = pad2(parsed.getMonth() + 1);
+  const d = pad2(parsed.getDate());
+  const hh = pad2(parsed.getHours());
+  const mm = pad2(parsed.getMinutes());
+  const key = y + "-" + m + "-" + d;
+  const ref =
+    nowDate && typeof nowDate.getTime === "function" && !Number.isNaN(nowDate.getTime())
+      ? nowDate
+      : new Date();
+  const todayKey = ref.getFullYear() + "-" + pad2(ref.getMonth() + 1) + "-" + pad2(ref.getDate());
+  const yestDate = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - 1);
+  const yestKey = yestDate.getFullYear() + "-" + pad2(yestDate.getMonth() + 1) + "-" + pad2(yestDate.getDate());
+  let label = y + "年" + m + "月" + d + "日";
+  if (key === todayKey) label = "今天 · " + m + "月" + d + "日";
+  else if (key === yestKey) label = "昨天 · " + m + "月" + d + "日";
+  return { key, label, clock: hh + ":" + mm };
+}
+
+function groupMutationLedgerByDate(items, nowDate) {
+  const groups = [];
+  const byKey = new Map();
+  (Array.isArray(items) ? items : []).forEach((item) => {
+    if (!item || typeof item !== "object") return;
+    const info = formatLedgerDateGroup(item.created_at, nowDate);
+    let group = byKey.get(info.key);
+    if (!group) {
+      group = { key: info.key, label: info.label, items: [] };
+      byKey.set(info.key, group);
+      groups.push(group);
+    }
+    group.items.push(Object.assign({}, item, { _clock: info.clock }));
+  });
+  return groups;
+}
+
+function renderMutationLedgerCard(ledgerRes, activeFilter, nowDate) {
+  const currentFilter = compact(activeFilter) || "all";
+  const actions =
+    '<button class="btn is-sm" type="button" id="mutationLedgerRefreshBtn">刷新时间轴</button>';
+
+  if (!ledgerRes || !ledgerRes.ok) {
+    const errText = compact(ledgerRes && ledgerRes.error) || "无法读取记忆时光机账本";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到记忆时光机记录") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看近 30 天的记忆整理时间轴与执行放回操作。" : errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="mutationLedgerCard" class="ledger-card-wrap">' +
+      card(
+        "记忆时光机",
+        "近 30 天内归档整理、去重合并、孤儿认领与重总结均有完整快照，随时可一键放回记忆里",
+        body,
+        actions,
+        "mutation-ledger-card"
+      ) +
+      "</div>"
+    );
+  }
+
+  const payload = ledgerRes.data || {};
+  const allItems = Array.isArray(payload.items) ? payload.items : [];
+  const ttlDays = Math.max(1, int(payload.ttl_days) || 30);
+  const activeCount = allItems.filter((it) => it && it.can_rollback).length;
+  const restoredCount = allItems.filter((it) => it && it.status === "rolled_back").length;
+  const filteredItems =
+    currentFilter === "all"
+      ? allItems
+      : allItems.filter((it) => it && compact(it.op_kind) === currentFilter);
+
+  const countByKind = { all: allItems.length };
+  Object.keys(MUTATION_LEDGER_OP_META).forEach((k) => {
+    countByKind[k] = 0;
+  });
+  allItems.forEach((it) => {
+    const k = compact(it && it.op_kind);
+    if (k && Object.prototype.hasOwnProperty.call(countByKind, k)) {
+      countByKind[k] += 1;
+    }
+  });
+
+  const filterChips = [
+    { key: "all", label: "全部" },
+    { key: "decay_archive", label: MUTATION_LEDGER_OP_META.decay_archive.shortLabel },
+    { key: "dedup_merge", label: MUTATION_LEDGER_OP_META.dedup_merge.shortLabel },
+    { key: "resummarize", label: MUTATION_LEDGER_OP_META.resummarize.shortLabel },
+    { key: "orphan_claim", label: MUTATION_LEDGER_OP_META.orphan_claim.shortLabel },
+  ]
+    .map((chip) => {
+      const isActive = currentFilter === chip.key;
+      const chipCount = int(countByKind[chip.key]);
+      return (
+        '<button type="button" class="ledger-filter-chip' + (isActive ? " is-active" : "") + '"' +
+        ' data-ledger-filter="' + esc(chip.key) + '"' +
+        ' aria-pressed="' + (isActive ? "true" : "false") + '">' +
+        '<span>' + esc(chip.label) + "</span>" +
+        '<span class="ledger-filter-count">' + esc(fmtInt(chipCount)) + "</span>" +
+        "</button>"
+      );
+    })
+    .join("");
+
+  const overviewBar =
+    '<div class="ledger-overview-bar">' +
+      '<div class="ledger-stats-row">' +
+        '<span class="ledger-stat-pill">近 ' + esc(fmtInt(ttlDays)) + ' 天共 <strong>' + esc(fmtInt(allItems.length)) + "</strong> 次变动</span>" +
+        '<span class="ledger-stat-pill is-active">可放回 <strong>' + esc(fmtInt(activeCount)) + "</strong> 次</span>" +
+        '<span class="ledger-stat-pill is-restored">已放回 <strong>' + esc(fmtInt(restoredCount)) + "</strong> 次</span>" +
+      "</div>" +
+      '<div class="ledger-filter-bar" role="group" aria-label="按变动类型筛选">' +
+        filterChips +
+      "</div>" +
+    "</div>";
+
+  const groups = groupMutationLedgerByDate(filteredItems, nowDate);
+  const timelineHtml = groups.length
+    ? '<div class="ledger-timeline">' +
+      groups
+        .map((group) => {
+          const rowsHtml = group.items
+            .map((item) => {
+              const opKind = compact(item.op_kind);
+              const opMeta = MUTATION_LEDGER_OP_META[opKind] || {
+                label: compact(item.op_label) || opKind || "记忆变动",
+                shortLabel: compact(item.op_short_label) || "变动",
+                tone: "default",
+              };
+              const statusCode = compact(item.status) || (item.rolled_back_at ? "rolled_back" : "active");
+              const statusMeta = MUTATION_LEDGER_STATUS_META[statusCode] || {
+                label: compact(item.status_label) || statusCode,
+                tone: "default",
+              };
+              const batchId = compact(item.batch_id);
+              const summaryText = compact(item.summary_text) || "记录了一次记忆整理变动";
+              const affectedCount = Math.max(0, int(item.affected_count));
+              const canRollback = Boolean(item.can_rollback) && statusCode === "active";
+              const safeTone = /^(sleep|claim|merge|resummarize|default)$/.test(opMeta.tone)
+                ? opMeta.tone
+                : "default";
+              const safeStatusTone = /^(active|restored|expired|default)$/.test(statusMeta.tone)
+                ? statusMeta.tone
+                : "default";
+              const actionHtml = canRollback
+                ? '<button class="btn is-sm ledger-rewind-btn" type="button" data-ledger-rollback="' +
+                  esc(batchId) +
+                  '" data-ledger-summary="' +
+                  esc(summaryText) +
+                  '">放回记忆里</button>'
+                : '<span class="ledger-done-note">' +
+                  esc(
+                    statusCode === "rolled_back"
+                      ? (item.rolled_back_at ? "已放回 · " + fmtTime(item.rolled_back_at) : "已放回记忆")
+                      : "已过 30 天保留期"
+                  ) +
+                  "</span>";
+
+              return (
+                '<article class="ledger-row is-' + safeStatusTone + '" data-ledger-batch="' + esc(batchId) + '">' +
+                  '<div class="ledger-row-main">' +
+                    '<div class="ledger-row-head">' +
+                      '<span class="ledger-row-clock">' + esc(item._clock || fmtTime(item.created_at)) + "</span>" +
+                      '<span class="ledger-pill is-kind-' + safeTone + '">' + esc(compact(item.op_label) || opMeta.label) + "</span>" +
+                      '<span class="ledger-pill">影响 ' + esc(fmtInt(affectedCount)) + " 条</span>" +
+                      '<span class="ledger-pill is-status-' + safeStatusTone + '">' + esc(compact(item.status_label) || statusMeta.label) + "</span>" +
+                    "</div>" +
+                    '<p class="ledger-row-summary">' + esc(summaryText) + "</p>" +
+                    '<div class="ledger-row-meta">' +
+                      '<code class="ledger-batch-code">' + esc(batchId) + "</code>" +
+                      (compact(item.actor) ? '<span>· 触发：' + esc(item.actor) + "</span>" : "") +
+                    "</div>" +
+                  "</div>" +
+                  '<div class="ledger-row-actions">' +
+                    actionHtml +
+                  "</div>" +
+                "</article>"
+              );
+            })
+            .join("");
+
+          return (
+            '<section class="ledger-date-group" data-ledger-date="' + esc(group.key) + '">' +
+              '<header class="ledger-date-head">' +
+                '<span class="ledger-date-dot" aria-hidden="true"></span>' +
+                '<h4 class="ledger-date-title">' + esc(group.label) + "</h4>" +
+                '<span class="ledger-date-count">' + esc(fmtInt(group.items.length)) + " 条记录</span>" +
+              "</header>" +
+              '<div class="ledger-date-items">' + rowsHtml + "</div>" +
+            "</section>"
+          );
+        })
+        .join("") +
+      "</div>"
+    : emptyState(
+        currentFilter === "all" ? "近 30 天还没有记忆整理变动" : "当前分类下暂无变动记录",
+        currentFilter === "all"
+          ? "当她夜间归档旧琐事、去重合并、认领记忆或重新总结后，这里会自动留存可随时一键放回的完整快照。"
+          : "切换回「全部」可查看其他类型的记忆变动时间轴。"
+      );
+
+  return (
+    '<div id="mutationLedgerCard" class="ledger-card-wrap">' +
+    card(
+      "记忆时光机",
+      "近 " + fmtInt(ttlDays) + " 天内归档整理、去重合并、孤儿认领与重总结均有完整快照，随时可一键安稳放回记忆里",
+      overviewBar + timelineHtml,
+      actions,
+      "mutation-ledger-card"
+    ) +
+    "</div>"
+  );
+}
+
 defineView("migrate", {
   title: "维护与迁移",
   navLabel: "维护与迁移",
   eyebrow: "Import · Maintenance",
   hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const [preset, dbHealth, backups, shadowEmbed] = await Promise.all([
+    const [preset, dbHealth, backups, mutationLedger, shadowEmbed] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
       fetchDbHealthSnapshot(),
       fetchBackupsSnapshot(),
+      fetchMutationLedgerSnapshot(50),
       fetchShadowEmbeddingSnapshot(),
     ]);
     return {
       preset: preset.preset || {},
       dbHealth,
       backups,
+      mutationLedger,
       shadowEmbed,
       dbShrinkReport: migrateDbShrinkReport,
       allowedRoots: preset.allowed_import_roots || {},
@@ -8809,6 +9056,7 @@ defineView("migrate", {
 
     const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
     const backupCard = renderBackupManagerCard(data.backups);
+    const mutationLedgerCard = renderMutationLedgerCard(data.mutationLedger, "all");
     const shadowEmbedCard = renderShadowEmbeddingCard(data.shadowEmbed, null);
 
     const presets =
@@ -8932,6 +9180,7 @@ defineView("migrate", {
     return (
       '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
       '<div id="backupManagerSlot">' + backupCard + "</div>" +
+      '<div id="mutationLedgerSlot">' + mutationLedgerCard + "</div>" +
       '<div id="shadowEmbeddingSlot">' + shadowEmbedCard + "</div>" +
       '<div class="grid split-2">' +
       card("维护工具", "按顺序执行更稳妥", presets + tools) +
@@ -8946,6 +9195,9 @@ defineView("migrate", {
   mount(node, data) {
     let dbHealthRefreshBusy = false;
     let backupBusy = false;
+    let ledgerBusy = false;
+    let ledgerFilter = "all";
+    let latestLedgerRes = data && data.mutationLedger ? data.mutationLedger : null;
     let shadowRefreshBusy = false;
     let shadowPollTimer = 0;
     const shadowDraft = { batchSize: "", batchDelayMs: "" };
@@ -9099,6 +9351,97 @@ defineView("migrate", {
       if (!slot || node.isConnected === false || state.view !== "migrate") return;
       slot.innerHTML = renderBackupManagerCard(nextRes);
       bindBackupControls();
+    };
+
+    const renderMutationLedgerSlot = (nextRes) => {
+      latestLedgerRes = nextRes;
+      const slot = $("#mutationLedgerSlot", node);
+      if (!slot || node.isConnected === false || state.view !== "migrate") return;
+      slot.innerHTML = renderMutationLedgerCard(nextRes, ledgerFilter);
+      bindMutationLedgerControls();
+    };
+
+    const refreshMutationLedgerInPlace = async (opts) => {
+      if (ledgerBusy) return;
+      ledgerBusy = true;
+      const slot = $("#mutationLedgerSlot", node);
+      const refreshBtn = $("#mutationLedgerRefreshBtn", slot || node);
+      if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "刷新中…";
+      }
+      try {
+        const nextRes = await fetchMutationLedgerSnapshot(50);
+        renderMutationLedgerSlot(nextRes);
+        if (opts && opts.showToast) {
+          toast(
+            nextRes.ok ? "记忆时光机时间轴已刷新" : ("时间轴刷新失败：" + (nextRes.error || "未知错误")),
+            nextRes.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        ledgerBusy = false;
+      }
+    };
+
+    const bindMutationLedgerControls = () => {
+      const slot = $("#mutationLedgerSlot", node) || node;
+      const refreshBtn = $("#mutationLedgerRefreshBtn", slot);
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => refreshMutationLedgerInPlace({ showToast: true }));
+      }
+      $$("[data-ledger-filter]", slot).forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const nextFilter = compact(chip.dataset.ledgerFilter) || "all";
+          if (nextFilter === ledgerFilter) return;
+          ledgerFilter = nextFilter;
+          renderMutationLedgerSlot(latestLedgerRes);
+        });
+      });
+      $$("[data-ledger-rollback]", slot).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const batchId = compact(btn.dataset.ledgerRollback);
+          const summaryText = compact(btn.dataset.ledgerSummary) || "这条记忆变动";
+          if (!batchId || ledgerBusy) return;
+          const confirmed = await showInlineConfirmation(
+            "放回记忆里",
+            "确定把「" + summaryText + "」恢复到变动前的样子吗？原记忆会完整回到记忆库，本次新生成的派生条目也会安全收起。",
+            "放回记忆里"
+          );
+          if (!confirmed) return;
+          ledgerBusy = true;
+          let shouldRefresh = false;
+          try {
+            await withBusy("正在将记忆安稳放回原地…", async () => {
+              try {
+                const res = await apiPost("/maintenance/mutation-ledger/rollback", { batch_id: batchId });
+                const payload = (res && res.data) || res || {};
+                migrateOutput = payload;
+                invalidatePool();
+                shouldRefresh = true;
+                if (payload.already_rolled_back) {
+                  toast(payload.message || "这条记忆变动之前已经放回过啦", "ok");
+                } else {
+                  const restored = Math.max(0, int(payload.restored_count));
+                  toast(
+                    payload.message || ("已将 " + restored + " 条记忆安稳放回原地"),
+                    "ok"
+                  );
+                }
+              } catch (error) {
+                migrateOutput = { error: error.message };
+                toast("放回记忆失败：" + error.message, "error");
+              }
+              syncMigrateOutputSlot();
+            });
+          } finally {
+            ledgerBusy = false;
+          }
+          if (shouldRefresh) {
+            await refreshMutationLedgerInPlace({ showToast: false });
+          }
+        });
+      });
     };
 
     const refreshBackupsInPlace = async (opts) => {
@@ -9431,6 +9774,7 @@ defineView("migrate", {
         if (/导入|迁移|修复|维护|清空/.test(label)) {
           await refreshDbHealthInPlace({ showToast: false });
           await refreshBackupsInPlace({ showToast: false });
+          await refreshMutationLedgerInPlace({ showToast: false });
           await refreshShadowEmbedInPlace({ showToast: false, silent: true });
         }
       });
@@ -9438,6 +9782,7 @@ defineView("migrate", {
 
     bindDbHealthControls();
     bindBackupControls();
+    bindMutationLedgerControls();
     bindShadowEmbedControls();
     scheduleShadowPollIfActive(data && data.shadowEmbed);
 

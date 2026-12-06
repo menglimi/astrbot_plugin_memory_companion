@@ -2833,6 +2833,9 @@ class MemoryStore(SummaryBatchStore):
                 )
             self._initialize_summary_batches()
             self._initialize_recallable_memory_view()
+            from .mutation_ledger import ensure_mutation_ledger_schema_sync
+
+            ensure_mutation_ledger_schema_sync(self._conn)
             self._conn.commit()
             try:
                 from .proactive_identity_repair import run_startup_auto_heal_sync
@@ -8955,6 +8958,10 @@ class MemoryStore(SummaryBatchStore):
             if duplicate is None and record.subject and record.memory_type:
                 duplicate = self._person_duplicate_sync(record)
             if duplicate:
+                dup_before_row = self._conn.execute(
+                    "SELECT * FROM memories WHERE id=?",
+                    (duplicate["id"],),
+                ).fetchone()
                 duplicate_person_id, duplicate_assurance = normalize_explicit_person_binding(
                     duplicate["subject_person_id"],
                     duplicate["identity_assurance"],
@@ -9058,6 +9065,57 @@ class MemoryStore(SummaryBatchStore):
                 )
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (duplicate["id"],)).fetchone()
                 self._upsert_memory_fts_row(row)
+                if dup_before_row is not None:
+                    try:
+                        from .mutation_ledger import (
+                            OP_KIND_DEDUP_MERGE,
+                            record_mutation_batch_sync,
+                            serialize_memory_row_sync,
+                        )
+
+                        dup_snap = serialize_memory_row_sync(self._conn, dup_before_row)
+                        if dup_snap:
+                            dup_id_str = str(duplicate["id"])
+                            if self._conn.in_transaction:
+                                with self._transaction_sync():
+                                    record_mutation_batch_sync(
+                                        self,
+                                        op_kind=OP_KIND_DEDUP_MERGE,
+                                        actor="auto_dedup",
+                                        before_rows=[dup_snap],
+                                        after_ids=[dup_id_str],
+                                        affected_count=1,
+                                        summary_text="去重合并了 1 条重复记忆",
+                                        metadata={
+                                            "kept_id": dup_id_str,
+                                            "merged_from_id": str(record.id),
+                                            "duplicates_archived": 1,
+                                            "kept_count": 1,
+                                        },
+                                        _conn=self._conn,
+                                    )
+                            else:
+                                record_mutation_batch_sync(
+                                    self,
+                                    op_kind=OP_KIND_DEDUP_MERGE,
+                                    actor="auto_dedup",
+                                    before_rows=[dup_snap],
+                                    after_ids=[dup_id_str],
+                                    affected_count=1,
+                                    summary_text="去重合并了 1 条重复记忆",
+                                    metadata={
+                                        "kept_id": dup_id_str,
+                                        "merged_from_id": str(record.id),
+                                        "duplicates_archived": 1,
+                                        "kept_count": 1,
+                                    },
+                                    _conn=self._conn,
+                                )
+                    except Exception as exc:
+                        logger.warning(
+                            "[MemoryCompanion] 记录去重合并时光机账本失败，不影响主写入: %s",
+                            exc,
+                        )
                 if _commit:
                     self._conn.commit()
                 return str(duplicate["id"])
@@ -14411,11 +14469,19 @@ class MemoryStore(SummaryBatchStore):
         now = utc_now()
         revision_id = new_id("rsum")
 
+        ledger_batch_id = ""
         with self._lock:
             with self._transaction_sync():
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
                 if not row:
                     raise LookupError("memory not found")
+                from .mutation_ledger import (
+                    OP_KIND_RESUMMARIZE,
+                    record_mutation_batch_sync,
+                    serialize_memory_row_sync,
+                )
+
+                resummarize_before_snap = serialize_memory_row_sync(self._conn, row)
                 record = MemoryRecord.from_row(row)
                 if expected_memory_version and memory_ref(record)["version"] != expected_memory_version:
                     raise MemoryRevisionError("记忆在总结期间已更新，请刷新后重试")
@@ -14547,6 +14613,30 @@ class MemoryStore(SummaryBatchStore):
                 refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
                 self._upsert_memory_fts_row(refreshed)
                 updated_record = MemoryRecord.from_row(refreshed)
+                if resummarize_before_snap:
+                    try:
+                        with self._transaction_sync():
+                            ledger_entry = record_mutation_batch_sync(
+                                self,
+                                op_kind=OP_KIND_RESUMMARIZE,
+                                actor="panel_resummarize",
+                                before_rows=[resummarize_before_snap],
+                                after_ids=[mid],
+                                affected_count=1,
+                                metadata={
+                                    "memory_id": mid,
+                                    "revision_id": revision_id,
+                                    "source_event_count": len(source_event_ids),
+                                    "provider_id": clean_text(provider_id, 120),
+                                },
+                                _conn=self._conn,
+                            )
+                            ledger_batch_id = str(ledger_entry.get("batch_id") or "")
+                    except Exception as exc:
+                        logger.warning(
+                            "[MemoryCompanion] 记录重总结时光机账本失败，不影响主业务: %s",
+                            exc,
+                        )
 
         haystack_cache = getattr(self, "haystack_cache", None)
         if haystack_cache is not None and hasattr(haystack_cache, "clear"):
@@ -14562,6 +14652,7 @@ class MemoryStore(SummaryBatchStore):
             "can_revert_resummarize": True,
             "history_count": len(history[-10:]),
             "memory_record": updated_record,
+            "ledger_batch_id": ledger_batch_id,
         }
 
     async def revert_memory_resummarize(self, memory_id: str) -> dict[str, Any]:
@@ -20440,6 +20531,9 @@ class MemoryStore(SummaryBatchStore):
                 """
             ).fetchall()
             merged = 0
+            dedup_before_ids: list[str] = []
+            dedup_kept_ids: list[str] = []
+            dedup_groups: list[tuple[sqlite3.Row, list[sqlite3.Row]]] = []
             for dup in duplicates:
                 rows = self._conn.execute(
                     """
@@ -20450,8 +20544,22 @@ class MemoryStore(SummaryBatchStore):
                     """,
                     (dup["content_fingerprint"],),
                 ).fetchall()
+                if len(rows) < 2:
+                    continue
                 keep = rows[0]
-                for row in rows[1:]:
+                dedup_groups.append((keep, list(rows[1:])))
+                dedup_kept_ids.append(str(keep["id"]))
+                dedup_before_ids.append(str(keep["id"]))
+                dedup_before_ids.extend(str(r["id"]) for r in rows[1:])
+
+            dedup_before_rows: list[dict[str, Any]] = []
+            if dedup_before_ids:
+                from .mutation_ledger import snapshot_memory_rows_sync
+
+                dedup_before_rows = snapshot_memory_rows_sync(self._conn, dedup_before_ids)
+
+            for keep, dup_rows in dedup_groups:
+                for row in dup_rows:
                     self._conn.execute(
                         """
                         UPDATE memories
@@ -20480,6 +20588,32 @@ class MemoryStore(SummaryBatchStore):
                     if self._fts_enabled:
                         self._delete_memory_fts_row(row["id"], rowid=int(row["_dup_rowid"]))
                     merged += 1
+
+            dedup_ledger_batch_id = ""
+            if merged > 0 and dedup_before_rows:
+                try:
+                    from .mutation_ledger import OP_KIND_DEDUP_MERGE, record_mutation_batch_sync
+
+                    with self._transaction_sync():
+                        ledger_entry = record_mutation_batch_sync(
+                            self,
+                            op_kind=OP_KIND_DEDUP_MERGE,
+                            actor="maintenance_dedup",
+                            before_rows=dedup_before_rows,
+                            after_ids=dedup_kept_ids,
+                            affected_count=merged,
+                            metadata={
+                                "duplicates_archived": merged,
+                                "kept_count": len(dedup_kept_ids),
+                            },
+                            _conn=self._conn,
+                        )
+                        dedup_ledger_batch_id = str(ledger_entry.get("batch_id") or "")
+                except Exception as exc:
+                    logger.warning(
+                        "[MemoryCompanion] 记录维护去重时光机账本失败，不影响主维护: %s",
+                        exc,
+                    )
             if full_fingerprint_audit:
                 self._conn.execute(
                     """
@@ -20510,6 +20644,7 @@ class MemoryStore(SummaryBatchStore):
             "fingerprint_fixed": fingerprint_fixed,
             "duplicates_archived": merged,
             "fts_rebuilt": fts_rebuilt,
+            "dedup_ledger_batch_id": dedup_ledger_batch_id,
         }
 
     async def list_decay_candidate_pool(self, limit: int = 2000) -> list[MemoryRecord]:
@@ -21092,6 +21227,234 @@ class MemoryStore(SummaryBatchStore):
                 archived += int(cur.rowcount or 0)
             self._conn.commit()
         return archived
+
+    async def commit_decay_compression(
+        self,
+        source_memory_ids: list[str],
+        *,
+        summary_record: MemoryRecord | None = None,
+        reason: str = "sleep_decay_consolidated",
+        actor: str = "sleep_decay",
+        summary_text: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically persist a decay summary, archive source rows, and record a ledger batch."""
+        from .mutation_ledger import run_store_sync
+
+        return await run_store_sync(
+            self,
+            self._commit_decay_compression_sync,
+            source_memory_ids,
+            summary_record,
+            reason,
+            actor,
+            summary_text,
+            metadata or {},
+        )
+
+    def _commit_decay_compression_sync(
+        self,
+        source_memory_ids: list[str],
+        summary_record: MemoryRecord | None,
+        reason: str,
+        actor: str,
+        summary_text: str,
+        metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        from .mutation_ledger import (
+            OP_KIND_DECAY_ARCHIVE,
+            record_mutation_batch_sync,
+            snapshot_memory_rows_sync,
+        )
+
+        ids = list(
+            dict.fromkeys(
+                clean_text(memory_id, 120)
+                for memory_id in (source_memory_ids or [])
+                if clean_text(memory_id, 120)
+            )
+        )
+        if not ids and summary_record is None:
+            return {"summary_id": "", "archived": 0, "ledger_batch_id": ""}
+
+        now = utc_now()
+        clean_reason = clean_text(reason, 120)
+        summary_id = ""
+        archived = 0
+        ledger_batch_id = ""
+
+        with self._lock, self._transaction_sync():
+            before_rows = snapshot_memory_rows_sync(
+                self._conn,
+                ids,
+                exclude_archived=True,
+            )
+            if summary_record is not None:
+                summary_id = self._insert_memory_sync(summary_record, _commit=False)
+
+            archived_ids: list[str] = []
+            for snap in before_rows:
+                mid = str(snap["id"])
+                row_meta = json_loads(snap.get("metadata"), {})
+                if not isinstance(row_meta, dict):
+                    row_meta = {}
+                row_meta["decay_archived"] = {
+                    "reason": clean_reason,
+                    "supersedes_id": summary_id,
+                    "archived_at": now,
+                }
+                cur = self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET lifecycle='archived',
+                        validity_status='archived',
+                        supersedes_id=?,
+                        metadata=?,
+                        updated_at=?
+                    WHERE id=? AND lifecycle!='archived'
+                    """,
+                    (summary_id, json_dumps(row_meta), now, mid),
+                )
+                if cur.rowcount:
+                    archived += int(cur.rowcount)
+                    archived_ids.append(mid)
+                    if self._fts_enabled:
+                        self._delete_memory_fts_row(mid)
+
+            if archived > 0 or summary_id:
+                self._embedding_candidate_cache.clear()
+                self._embedding_candidate_cache_revision = ""
+
+            if archived_ids:
+                archived_set = set(archived_ids)
+                touched_before = [row for row in before_rows if str(row["id"]) in archived_set]
+                after_ids = [summary_id] if summary_id else []
+                ledger_meta = dict(metadata) if isinstance(metadata, dict) else {}
+                ledger_meta.update(
+                    {
+                        "reason": clean_reason,
+                        "summary_id": summary_id,
+                        "archived_count": len(archived_ids),
+                    }
+                )
+                try:
+                    with self._transaction_sync():
+                        entry = record_mutation_batch_sync(
+                            self,
+                            op_kind=OP_KIND_DECAY_ARCHIVE,
+                            actor=clean_text(actor, 80) or "sleep_decay",
+                            before_rows=touched_before,
+                            after_ids=after_ids,
+                            affected_count=len(archived_ids),
+                            summary_text=summary_text,
+                            metadata=ledger_meta,
+                            _conn=self._conn,
+                        )
+                        ledger_batch_id = str(entry.get("batch_id") or "")
+                except Exception as exc:
+                    logger.warning(
+                        "[MemoryCompanion] 记录睡眠衰减时光机账本失败，不影响衰减归档: %s",
+                        exc,
+                    )
+
+        if archived > 0 or summary_id:
+            haystack_cache = getattr(self, "haystack_cache", None)
+            if haystack_cache is not None and hasattr(haystack_cache, "clear"):
+                haystack_cache.clear()
+            self.invalidate_registered_caches(reason="decay_archive")
+
+        return {
+            "summary_id": summary_id,
+            "archived": archived,
+            "ledger_batch_id": ledger_batch_id,
+        }
+
+    def record_mutation_batch_sync(self, **kwargs: Any) -> dict[str, Any]:
+        from .mutation_ledger import record_mutation_batch_sync as _record
+
+        return _record(self, **kwargs)
+
+    async def record_mutation_batch(self, **kwargs: Any) -> dict[str, Any]:
+        from .mutation_ledger import record_mutation_batch as _record_async
+
+        return await _record_async(self, **kwargs)
+
+    def list_mutation_batches_sync(self, **kwargs: Any) -> list[dict[str, Any]]:
+        from .mutation_ledger import list_mutation_batches_sync as _list
+
+        return _list(self, **kwargs)
+
+    async def list_mutation_ledger(self, **kwargs: Any) -> list[dict[str, Any]]:
+        from .mutation_ledger import list_mutation_batches as _list_async
+
+        return await _list_async(self, **kwargs)
+
+    def rollback_mutation_batch_sync(
+        self,
+        batch_id: str,
+        *,
+        actor: str = "operator",
+        now: str = "",
+    ) -> dict[str, Any]:
+        from .mutation_ledger import rollback_mutation_batch_sync as _rollback
+
+        return _rollback(self, batch_id, actor=actor, now=now)
+
+    async def rollback_mutation_batch(
+        self,
+        batch_id: str,
+        *,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        from .mutation_ledger import rollback_mutation_batch as _rollback_async
+
+        return await _rollback_async(self, batch_id, actor=actor)
+
+    def prune_mutation_ledger_sync(self, *, now: str = "") -> int:
+        from .mutation_ledger import prune_expired_mutation_batches_sync as _prune
+
+        return _prune(self, now=now)
+
+    async def prune_mutation_ledger(self, *, now: str = "") -> int:
+        from .mutation_ledger import prune_expired_mutation_batches as _prune_async
+
+        return await _prune_async(self, now=now)
+
+    def apply_orphan_claim_batch_sync(
+        self,
+        updates: list[dict[str, Any]],
+        *,
+        actor: str = "orphan_claim",
+        summary_text: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from .mutation_ledger import apply_orphan_claim_batch_sync as _apply
+
+        return _apply(
+            self,
+            updates,
+            actor=actor,
+            summary_text=summary_text,
+            metadata=metadata,
+        )
+
+    async def apply_orphan_claim_batch(
+        self,
+        updates: list[dict[str, Any]],
+        *,
+        actor: str = "orphan_claim",
+        summary_text: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from .mutation_ledger import apply_orphan_claim_batch as _apply_async
+
+        return await _apply_async(
+            self,
+            updates,
+            actor=actor,
+            summary_text=summary_text,
+            metadata=metadata,
+        )
 
     async def list_review_queue(self, limit: int = 20) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._list_review_queue_sync, limit)

@@ -1539,6 +1539,7 @@ test("migrate view displays allowed server directories with one-click copy butto
     apiGet: async (url) => {
       loadedRoutes.push(url);
       if (url === "/maintenance/db_health") return { health: {} };
+      if (url.startsWith("/maintenance/mutation-ledger")) return { data: { items: [], total: 0, ttl_days: 30 } };
       assert.equal(url, "/operations/preset");
       return {
         preset: { preset: "standard" },
@@ -1581,7 +1582,11 @@ test("migrate view displays allowed server directories with one-click copy butto
   vm.runInNewContext(appSource.slice(start, sliceEnd), sandbox);
 
   const loaded = await views.migrate.load();
-  assert.deepEqual(loadedRoutes.sort(), ["/maintenance/db_health", "/operations/preset"]);
+  assert.deepEqual(loadedRoutes.sort(), [
+    "/maintenance/db_health",
+    "/maintenance/mutation-ledger?limit=50",
+    "/operations/preset",
+  ]);
   const html = views.migrate.render(loaded);
   assert.ok(html.includes("主库总占用"));
   assert.ok(html.includes("/AstrBot/data/plugin_data/astrbot_plugin_memory_companion/exports"));
