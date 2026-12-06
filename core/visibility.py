@@ -22,10 +22,13 @@ def _specific_bot_ids(memory: MemoryRecord) -> set[str]:
     is not an attribution.
     """
     metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
-    owner_bot_id = _clean_id(metadata.get("owner_bot_id"))
     platform_id = _clean_id(memory.platform)
+    owner_bot_id = _clean_id(metadata.get("owner_bot_id"))
     if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold():
         owner_bot_id = ""
+    col_owner_bot_id = _clean_id(getattr(memory, "owner_bot_id", ""))
+    if col_owner_bot_id and platform_id and col_owner_bot_id.casefold() == platform_id.casefold():
+        col_owner_bot_id = ""
     bot_entity_ids = {
         _clean_id(entity.id)
         for entity in (memory.subject, memory.object)
@@ -34,6 +37,8 @@ def _specific_bot_ids(memory: MemoryRecord) -> set[str]:
     specific_bot_ids = {bot_id for bot_id in bot_entity_ids if bot_id != "self"}
     if owner_bot_id and owner_bot_id != "self":
         specific_bot_ids.add(owner_bot_id)
+    if col_owner_bot_id and col_owner_bot_id != "self":
+        specific_bot_ids.add(col_owner_bot_id)
     return specific_bot_ids
 
 
@@ -143,7 +148,9 @@ class VisibilityPolicy:
             owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
             if not owner_ok:
                 return False, owner_reason
-            return (self.allow_self_timeline_everywhere, "bot_self")
+            if not self.allow_self_timeline_everywhere:
+                return False, "bot_self"
+            return self._bot_self_privacy_visible(memory, ctx)
         if memory.visibility == "shareable":
             return True, "shareable"
         if memory.visibility == "private_pair":
@@ -199,6 +206,110 @@ class VisibilityPolicy:
                 return True, "group_public_allowed_in_private"
             return False, "other_group_public"
         return False, f"unknown_visibility:{memory.visibility}"
+
+    _BOT_SELF_PLACEHOLDER_IDS = frozenset(
+        {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+    )
+    _BOT_SELF_GLOBAL_PRIVATE_SESSIONS = frozenset(
+        {"private_companion:daily_outfit"}
+    )
+
+    @classmethod
+    def _clean_real_user_id(cls, value: Any) -> str:
+        cleaned = _clean_id(value if isinstance(value, str) else str(value or ""))
+        if cleaned.casefold() in cls._BOT_SELF_PLACEHOLDER_IDS:
+            return ""
+        return cleaned
+
+    def _bot_self_privacy_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
+        """Defense-in-depth for ``visibility == 'bot_self'`` records.
+
+        Private-scoped, private-sensitivity, or user-targeted ``bot_self`` rows
+        must never bypass isolation via ``allow_self_timeline_everywhere`` into
+        group chats or another user's private conversation.
+        """
+        mem_scope = _clean_id(memory.scope).casefold()
+        mem_sensitivity = _clean_id(getattr(memory, "sensitivity", "")).casefold()
+        obj_user_id = (
+            self._clean_real_user_id(getattr(memory.object, "id", ""))
+            if _clean_id(getattr(memory.object, "kind", "")).casefold() == "user"
+            else ""
+        )
+        subj_user_id = (
+            self._clean_real_user_id(getattr(memory.subject, "id", ""))
+            if _clean_id(getattr(memory.subject, "kind", "")).casefold() == "user"
+            else ""
+        )
+        meta = memory.metadata if isinstance(memory.metadata, dict) else {}
+        meta_user_id = self._clean_real_user_id(
+            meta.get("user_id") or meta.get("participant_user_id")
+        )
+        session_user_id = self._clean_real_user_id(
+            session_target_id(memory.session_id, "private")
+        )
+        bound_user_ids = {
+            uid for uid in (obj_user_id, subj_user_id, meta_user_id, session_user_id) if uid
+        }
+        is_private_record = (
+            mem_scope == "private"
+            or mem_sensitivity in {"private", "restricted"}
+            or bool(obj_user_id)
+            or bool(subj_user_id)
+            or bool(bound_user_ids)
+        )
+        if not is_private_record:
+            return True, "bot_self"
+
+        ctx_scope = _clean_id(ctx.scope).casefold()
+        if ctx_scope == "group":
+            if (
+                mem_scope == "group"
+                and not bound_user_ids
+                and mem_sensitivity != "restricted"
+                and _clean_id(memory.group_id)
+                and _clean_id(memory.group_id) == _clean_id(ctx.group_id)
+            ):
+                return True, "bot_self"
+            return False, "bot_self_private_not_allowed_in_group"
+
+        if ctx_scope != "private":
+            return False, "bot_self_private_not_current_private"
+
+        memory_person_id, _ = normalize_explicit_person_binding(
+            memory.subject_person_id,
+            memory.identity_assurance,
+        )
+        context_person_id, _ = normalize_explicit_person_binding(
+            ctx.subject_person_id,
+            ctx.identity_assurance,
+        )
+        if memory_person_id and context_person_id and memory_person_id != context_person_id:
+            return False, "other_person"
+
+        ctx_user_id = self._clean_real_user_id(ctx.user_id)
+        if bound_user_ids:
+            if ctx_user_id and ctx_user_id in bound_user_ids:
+                return True, "bot_self"
+            if not ctx_user_id and memory.session_id and memory.session_id == ctx.session_id:
+                return True, "bot_self"
+            return False, "bot_self_other_private_pair"
+
+        if mem_scope == "private":
+            if memory.session_id and memory.session_id == ctx.session_id:
+                return True, "bot_self"
+            return False, "bot_self_other_private_session"
+
+        if mem_sensitivity in {"private", "restricted"}:
+            if memory.session_id and memory.session_id == ctx.session_id:
+                return True, "bot_self"
+            if (
+                mem_sensitivity == "private"
+                and _clean_id(memory.session_id) in self._BOT_SELF_GLOBAL_PRIVATE_SESSIONS
+            ):
+                return True, "bot_self"
+            return False, "bot_self_private_sensitivity_blocked"
+
+        return True, "bot_self"
 
     @staticmethod
     def explicit_person_link_matches(memory: MemoryRecord, ctx: SessionContext) -> bool:
