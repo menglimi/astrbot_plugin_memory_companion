@@ -1154,5 +1154,196 @@ class P18P22P16FtsSanitizeAndPartialIndexTests(unittest.IsolatedAsyncioTestCase)
                 reopened.close()
 
 
+class P12DecayProtectionRoleBucketAndGeoMetadataTests(unittest.IsolatedAsyncioTestCase):
+    """P1-2: 300d durable/milestone protection, role_id decay bucketing, and geo_* metadata preservation."""
+
+    async def test_p1_2_300d_durable_and_memorable_geo_capsules_not_archived(self) -> None:
+        from astrbot_plugin_memory_companion.core.memory_tier import (
+            TIER_IMPORTANT,
+            classify_tier,
+            is_protected_from_retention,
+        )
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            # Aggressive low decay thresholds to prove durable & memorable markers stay protected
+            service = _make_service(
+                Path(tmp),
+                {
+                    "maintenance": {
+                        "memory_decay_enabled": True,
+                        "memory_decay_gradual_enabled": False,
+                        "memory_decay_after_days": 30,
+                        "memory_decay_idle_days": 15,
+                        "memory_decay_score_threshold_percent": 50,
+                        "memory_decay_archive_without_summary": True,
+                    }
+                },
+            )
+            try:
+                old_300d = (datetime.now(timezone.utc) - timedelta(days=300)).isoformat(timespec="seconds")
+                protected_cases = [
+                    ("dur_explicit", "durable", {"geo_city": "京都", "role_id": "companion"}),
+                    ("dur_milestone", "normal", {"geo_event_kind": "journey_milestone", "geo_city": "京都"}),
+                    ("dur_cobuild", "normal", {"geo_event_kind": "co_build_milestone", "geo_city": "京都"}),
+                    ("dur_manual_pin", "normal", {"geo_event_kind": "manual_pin", "geo_city": "京都"}),
+                    ("dur_wishlist", "normal", {"wishlist_status": "visited", "geo_city": "京都"}),
+                    ("dur_memorable", "normal", {"memorable": True, "geo_city": "京都"}),
+                ]
+                for rec_id, dur, meta in protected_cases:
+                    self.assertTrue(is_protected_from_retention(durability=dur, metadata=meta))
+                    self.assertEqual(
+                        TIER_IMPORTANT,
+                        classify_tier("普通游记正文", durability=dur, metadata=meta),
+                    )
+                    rec = _make_record(
+                        rec_id,
+                        content=f"300天前纪念胶囊 {rec_id}",
+                        occurred_at=old_300d,
+                        importance=0.45,
+                        salience=0.45,
+                        metadata=dict(meta),
+                    )
+                    rec.durability = dur
+                    await service.store.insert_memory(rec)
+                    self.assertIsNone(service._decay_candidate(rec, person_factor=0.3))
+
+                # Ordinary non-durable 300d footprint remains eligible as control
+                ordinary = _make_record(
+                    "ordinary_footprint_300d",
+                    content="300天前路过便利店",
+                    occurred_at=old_300d,
+                    importance=0.35,
+                    salience=0.35,
+                    metadata={"geo_event_kind": "footprint", "geo_city": "京都"},
+                )
+                ordinary.durability = "normal"
+                await service.store.insert_memory(ordinary)
+                self.assertIsNotNone(service._decay_candidate(ordinary))
+
+                report = await service._run_memory_decay()
+                self.assertEqual(1, report["candidates"])
+                for rec_id, _, _ in protected_cases:
+                    stored = await service.store.get_memory(rec_id)
+                    assert stored is not None
+                    self.assertEqual("stable_memory", stored.lifecycle)
+                    self.assertEqual("durable", stored.durability)
+                stored_ord = await service.store.get_memory("ordinary_footprint_300d")
+                assert stored_ord is not None
+                self.assertEqual("archived", stored_ord.lifecycle)
+            finally:
+                await service.aclose()
+
+    def test_p1_2_decay_groups_separate_different_role_ids(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            service = _make_service(Path(tmp))
+            try:
+                old_ts = (datetime.now(timezone.utc) - timedelta(days=260)).isoformat(timespec="seconds")
+                rec_a1 = _make_record(
+                    "role_a_1",
+                    content="角色A京都散步1",
+                    occurred_at=old_ts,
+                    metadata={"owner_bot_id": "bot-1", "persona_id": "p1", "role_id": "Role_Alpha"},
+                )
+                rec_a2 = _make_record(
+                    "role_a_2",
+                    content="角色A京都散步2",
+                    occurred_at=old_ts,
+                    metadata={"owner_bot_id": "bot-1", "persona_id": "p1", "role_id": "role_alpha"},
+                )
+                rec_b1 = _make_record(
+                    "role_b_1",
+                    content="角色B京都散步1",
+                    occurred_at=old_ts,
+                    metadata={"owner_bot_id": "bot-1", "persona_id": "p1", "role_id": "role_beta"},
+                )
+                groups = service._decay_groups(
+                    [
+                        {"record": rec_a1, "score": 0.9},
+                        {"record": rec_a2, "score": 0.85},
+                        {"record": rec_b1, "score": 0.88},
+                    ]
+                )
+                self.assertEqual(2, len(groups))
+                by_ids = [
+                    {item["record"].id for item in grp["items"]}
+                    for grp in groups
+                ]
+                self.assertIn({"role_a_1", "role_a_2"}, by_ids)
+                self.assertIn({"role_b_1"}, by_ids)
+                for grp in groups:
+                    roles = {
+                        str(item["record"].metadata.get("role_id") or "").lower()
+                        for item in grp["items"]
+                    }
+                    self.assertEqual(1, len(roles))
+            finally:
+                service.close()
+
+    async def test_p1_2_decay_summary_preserves_consistent_geo_metadata_and_role_id(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            service = _make_service(Path(tmp))
+            try:
+                old_ts = (datetime.now(timezone.utc) - timedelta(days=260)).isoformat(timespec="seconds")
+                records: list[MemoryRecord] = []
+                for idx in range(4):
+                    rec = _make_record(
+                        f"geo_sum_{idx}",
+                        content=f"在京都塔展望台聊天的第{idx}段日常回忆",
+                        occurred_at=old_ts,
+                        importance=0.38,
+                        salience=0.20,
+                        metadata={
+                            "owner_bot_id": "bot-1",
+                            "persona_id": "p1",
+                            "role_id": "companion_aria",
+                            "source_surface": "map_companion",
+                            "geo_world_id": "world_jp",
+                            "geo_city": "京都",
+                            "geo_place_id": "place_kyoto_tower",
+                            "geo_place_name": "京都塔",
+                            "geo_room_name": "展望台",
+                        },
+                    )
+                    await service.store.insert_memory(rec)
+                    records.append(rec)
+
+                class _GeoSummaryProvider:
+                    async def text_chat(self, *args, **kwargs):
+                        return SimpleNamespace(
+                            completion_text=json.dumps(
+                                {
+                                    "summary": "压缩摘要：在京都塔展望台的几次轻松聊天回忆。",
+                                    "sensitivity": "private",
+                                    "memory_tier": "normal",
+                                    "open_loops": [],
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+
+                async def _attempts(_ctx):
+                    return [{"provider": _GeoSummaryProvider(), "provider_id": "p_geo", "source": "primary"}]
+
+                service._summary_provider_attempts = _attempts  # type: ignore[method-assign]
+                groups = service._decay_groups([{"record": r, "score": 0.9} for r in records])
+                self.assertEqual(1, len(groups))
+                result = await service._summarize_decay_group(groups[0])
+                summary_id = str(result.get("summary_id") or "")
+                self.assertTrue(summary_id)
+
+                summary_rec = await service.store.get_memory(summary_id)
+                assert summary_rec is not None
+                meta = summary_rec.metadata
+                self.assertEqual("companion_aria", meta.get("role_id"))
+                self.assertEqual("world_jp", meta.get("geo_world_id"))
+                self.assertEqual("京都", meta.get("geo_city"))
+                self.assertEqual("place_kyoto_tower", meta.get("geo_place_id"))
+                self.assertEqual("京都塔", meta.get("geo_place_name"))
+                self.assertEqual("展望台", meta.get("geo_room_name"))
+                self.assertEqual("map_companion", meta.get("source_surface"))
+            finally:
+                await service.aclose()
+
+
 if __name__ == "__main__":
     unittest.main()

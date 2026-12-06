@@ -34,6 +34,27 @@ TIER_BY_DURABILITY = {
 
 PROTECTED_TAGS = frozenset({"manual", "protected", "keep", "no_decay"})
 
+MEMORABLE_GEO_EVENT_KINDS = frozenset(
+    {"journey_milestone", "co_build_milestone", "milestone", "manual_pin"}
+)
+
+
+def is_memorable_metadata(metadata: Any) -> bool:
+    """Return True when metadata carries durable milestone / visited-wishlist / memorable markers."""
+    if not isinstance(metadata, Mapping):
+        return False
+    geo_kind = str(metadata.get("geo_event_kind") or "").strip().lower()
+    if geo_kind in MEMORABLE_GEO_EVENT_KINDS:
+        return True
+    capsule_kind = str(metadata.get("capsule_kind") or "").strip().lower()
+    if capsule_kind in MEMORABLE_GEO_EVENT_KINDS:
+        return True
+    if str(metadata.get("wishlist_status") or "").strip().lower() == "visited":
+        return True
+    if metadata.get("memorable") is True:
+        return True
+    return False
+
 # 亲密 / 身体 —— 用户要的是"这种话保留原文"：原话怎么说的，就怎么留着。
 # 注意：不收单字「胸/床/裸/脱」。它们会把「胸牌」「胸闷」「脱发」「裸色」
 # 「硬床」这类日常话误判成刻骨记忆，而一旦判错就被钉成永不归档（S9/S10）。
@@ -148,6 +169,8 @@ def classify_tier(
     if meta.get("hybrid_regex_demoted"):
         return TIER_NORMAL
 
+    memorable_floor = is_memorable_metadata(meta) and not bool(meta.get("degraded_summary"))
+
     # 优先采信总结 LLM 顺路给出的语义档位，并叠加确定性护栏：
     #   * 未通过证据门禁或已降级的候选摘要（含 degraded_summary）一律封死在 normal；
     #   * 群聊摘要最高封顶 important（绝不自动 imprint/pinned）；
@@ -161,7 +184,7 @@ def classify_tier(
             and (not effective_quality or effective_quality == "normal")
         )
         if not evidence_ok:
-            return TIER_NORMAL
+            return TIER_IMPORTANT if memorable_floor else TIER_NORMAL
         conf_ok = True
         if confidence is not None:
             try:
@@ -172,11 +195,13 @@ def classify_tier(
             llm_tier = TIER_IMPORTANT
         if llm_tier == TIER_IMPRINT and not conf_ok:
             llm_tier = TIER_IMPORTANT
+        if memorable_floor and llm_tier == TIER_NORMAL:
+            return TIER_IMPORTANT
         return llm_tier
 
     text = compact(content)
     if not text:
-        return TIER_NORMAL
+        return TIER_IMPORTANT if memorable_floor else TIER_NORMAL
 
     strong_type = str(memory_type or "").strip().lower() in STRONG_MEMORY_TYPES
     intimate = marker_hits(text, INTIMATE_MARKERS)
@@ -222,6 +247,8 @@ def classify_tier(
         inferred_tier = TIER_IMPORTANT
 
     if scope_key == "group" and memory_type_key == "conversation_summary" and inferred_tier == TIER_IMPRINT:
+        return TIER_IMPORTANT
+    if memorable_floor and inferred_tier == TIER_NORMAL:
         return TIER_IMPORTANT
     return inferred_tier
 
@@ -271,6 +298,8 @@ def is_protected_from_retention(
         if tier in {TIER_IMPRINT, TIER_IMPORTANT}:
             return True
         if metadata.get("keep_forever"):
+            return True
+        if is_memorable_metadata(metadata):
             return True
     return False
 

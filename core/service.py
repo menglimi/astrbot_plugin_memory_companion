@@ -15564,6 +15564,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
         decay_mode = clean_text(metadata.get("decay_mode"), 80).lower()
         phase = clean_text(metadata.get("relationship_phase"), 80).lower()
+        from .memory_tier import is_memorable_metadata
+
+        memorable_protected = is_memorable_metadata(metadata)
         durable_weight = max(
             self._metadata_weight(metadata, "promise_weight"),
             self._metadata_weight(metadata, "open_loop_weight"),
@@ -15576,6 +15579,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         semantic_slow_decay = (
             decay_mode in {"scar_slow_decay", "creative_milestone"}
             or phase in {"conflict", "repair", "comfort"}
+            or memorable_protected
         )
         if memory_type in protected_types or tags & protected_tags:
             return None
@@ -15599,18 +15603,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         durability = clean_text(getattr(record, "durability", "normal"), 24).lower() or "normal"
         if durability == "pinned":
             return None
+        effective_durability = "durable" if (durability == "durable" or memorable_protected) else durability
+        is_durable_protected = effective_durability == "durable" or memorable_protected
+        if is_durable_protected:
+            durable_weight = max(durable_weight, 0.75 if memorable_protected else 0.5)
         durability_age_multiplier = {
             "ephemeral": 0.05,
             "short": 0.35,
             "normal": 1.0,
-            "durable": 4.0,
-        }.get(durability, 1.0)
+            "durable": 6.0 if memorable_protected else 4.0,
+        }.get(effective_durability, 1.0)
         durability_idle_multiplier = {
             "ephemeral": 0.05,
             "short": 0.35,
             "normal": 1.0,
-            "durable": 3.0,
-        }.get(durability, 1.0)
+            "durable": 4.5 if memorable_protected else 3.0,
+        }.get(effective_durability, 1.0)
         importance_soft_threshold = self._config_percent(
             "maintenance.memory_decay_max_importance_percent",
             74,
@@ -15632,6 +15640,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             factor = max(0.2, min(4.0, float(person_factor or 1.0)))
         except (TypeError, ValueError):
             factor = 1.0
+        if is_durable_protected:
+            factor = max(1.0, factor)
         durability_age_multiplier *= factor
         durability_idle_multiplier *= factor
         min_age = max(
@@ -15642,6 +15652,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             1,
             int(self.config.int("maintenance.memory_decay_idle_days", 90) * durability_idle_multiplier),
         )
+        if is_durable_protected:
+            min_age = max(min_age, 720 if memorable_protected else 540)
+            min_idle = max(min_idle, 360 if memorable_protected else 300)
         if age_days < min_age or idle_days < min_idle:
             return None
 
@@ -15653,7 +15666,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             + (1.0 - max(0.0, min(1.0, record.importance))) * 0.2
             + (1.0 - max(0.0, min(1.0, record.confidence))) * 0.1
         )
-        if decay_mode == "slow_decay":
+        if decay_mode == "slow_decay" or is_durable_protected:
             decay_score *= 0.72
         elif decay_mode == "summary_decay":
             decay_score *= 0.86
@@ -15700,6 +15713,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             record = item["record"]
             owner = self._decay_owner_id(record)
             metadata = record.metadata if isinstance(record.metadata, dict) else {}
+            role_bucket = clean_text(metadata.get("role_id"), 96).lower() or "default_role"
             key = "|".join(
                 [
                     clean_text(record.platform, 80) or "unknown_platform",
@@ -15709,6 +15723,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         160,
                     ) or "legacy_bot_owner",
                     clean_text(metadata.get("persona_id"), 96) or "legacy_persona",
+                    role_bucket,
                     clean_text(record.scope, 40) or "unknown",
                     clean_text(owner, 160),
                     clean_text(record.visibility, 40),
@@ -15864,6 +15879,51 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         }
         if decay_open_loops:
             summary_metadata["open_loops"] = decay_open_loops
+        # Preserve group-consistent role_id and structured metadata.geo_* fields
+        shared_role_ids = {
+            clean_text(
+                (rec.metadata if isinstance(rec.metadata, dict) else {}).get("role_id"),
+                120,
+            )
+            for rec in consumed_records
+        }
+        if len(shared_role_ids) == 1:
+            only_role_id = next(iter(shared_role_ids))
+            if only_role_id:
+                summary_metadata["role_id"] = only_role_id
+        geo_preserved = False
+        for geo_key in (
+            "geo_world_id",
+            "geo_city",
+            "geo_place_id",
+            "geo_place_name",
+            "geo_room_id",
+            "geo_room_name",
+        ):
+            geo_values = {
+                clean_text(
+                    (rec.metadata if isinstance(rec.metadata, dict) else {}).get(geo_key),
+                    120,
+                )
+                for rec in consumed_records
+            }
+            if len(geo_values) == 1:
+                only_val = next(iter(geo_values))
+                if only_val:
+                    summary_metadata[geo_key] = only_val
+                    geo_preserved = True
+        if geo_preserved:
+            shared_surfaces = {
+                clean_text(
+                    (rec.metadata if isinstance(rec.metadata, dict) else {}).get("source_surface"),
+                    40,
+                ).lower()
+                for rec in consumed_records
+            }
+            if len(shared_surfaces) == 1:
+                only_surface = next(iter(shared_surfaces))
+                if only_surface:
+                    summary_metadata["source_surface"] = only_surface
         src_importances = [
             max(0.0, min(1.0, float(record.importance or 0.0))) for record in consumed_records
         ]
