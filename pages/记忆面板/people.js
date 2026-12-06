@@ -958,16 +958,18 @@ function personCardHtml(item) {
     : state.botId === BOT_FILTER_EMPTY && !item.bot_id
       ? BOT_FILTER_EMPTY
       : item.bot_id || "";
-  return `<button class="card" type="button" data-user="${esc(item.user_id)}" data-platform="${esc(platform)}" data-bot="${esc(botId)}">
+  const cardAtlasUrl = atlasPersonHref(item.user_id, botId);
+  return `<div class="card" role="button" tabindex="0" data-user="${esc(item.user_id)}" data-platform="${esc(platform)}" data-bot="${esc(botId)}">
     <div class="card-head">
       <span class="avatar">${esc(initials(item.display_name))}</span>
       <div class="who"><div class="name">${esc(item.display_name)}</div><div class="sub">${esc(fmtDays(item.days_since_last))}</div></div>
+      <a class="atlas-link atlas-card-jump" data-atlas-link="1" data-atlas-person="${esc(item.user_id)}" data-atlas-bot="${esc(botId)}" href="${esc(cardAtlasUrl)}" title="在记忆星图中定位 TA">✦ 在星图中定位</a>
     </div>
     <div class="chips">${chips.join("")}</div>
     <div class="bar" title="分量 ${esc(item.weight)}"><span style="width:${Math.max(3, Math.min(100, Number(item.weight) || 0))}%"></span></div>
     <div class="meta">${item.memory_count} 件事${item.imprint_count ? ` · ${item.imprint_count} 件刻骨` : ""}</div>
     ${top.length ? `<ul class="memories">${top.map((entry) => `<li>${esc(entry.content)}</li>`).join("")}</ul>` : ""}
-  </button>`;
+  </div>`;
 }
 
 function bindCardElements(cards) {
@@ -975,7 +977,17 @@ function bindCardElements(cards) {
   cards.forEach((card) => {
     if (!card || card._mcCardBound) return;
     card._mcCardBound = true;
-    card.addEventListener("click", () => openPerson(card.dataset.user, card.dataset.platform, card.dataset.bot));
+    card.addEventListener("click", (ev) => {
+      if (ev && ev.target && typeof ev.target.closest === "function" && ev.target.closest("[data-atlas-link]")) return;
+      openPerson(card.dataset.user, card.dataset.platform, card.dataset.bot);
+    });
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("[data-atlas-link]")) return;
+        ev.preventDefault();
+        openPerson(card.dataset.user, card.dataset.platform, card.dataset.bot);
+      }
+    });
   });
 }
 

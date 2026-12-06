@@ -238,6 +238,9 @@ function createLatestRequestGuard() {
     },
   };
 }
+if (typeof window !== "undefined") {
+  window.__MC_CREATE_LATEST_REQUEST_GUARD__ = createLatestRequestGuard;
+}
 
 function isAbortError(error) {
   return Boolean(error && (error.name === "AbortError" || error.code === 20));
@@ -3209,6 +3212,7 @@ function inspectSelectableRow(memory, index) {
         '<input type="checkbox" class="inspect-check" data-select-memory="' + esc(mid) + '" data-select-index="' + index + '"' + (checked ? " checked" : "") + ' aria-label="勾选此条记忆" />' +
       "</label>" +
       memoryRow(memory, index) +
+      '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点">✦ 在星图中定位</button>' +
     "</div>"
   );
 }
@@ -3516,6 +3520,14 @@ defineView("inspect", {
     }
     if (listEl) {
       listEl.addEventListener("click", (event) => {
+        const jumpBtn = event && event.target && typeof event.target.closest === "function"
+          ? event.target.closest("[data-locate-atlas-memory]")
+          : null;
+        if (jumpBtn && jumpBtn.dataset && jumpBtn.dataset.locateAtlasMemory) {
+          event.stopPropagation();
+          go("atlas", { tab: "vector", dim: "3d", focusMemory: jumpBtn.dataset.locateAtlasMemory });
+          return;
+        }
         const row = event && event.target && typeof event.target.closest === "function"
           ? event.target.closest("[data-memory]")
           : null;
@@ -4559,7 +4571,7 @@ function typeLabel(memory) {
    ============================================================ */
 let atlasAssetsPromise = null;
 
-const ATLAS_ASSET_VERSION = "2.6.10-atlas10";
+const ATLAS_ASSET_VERSION = "2.6.15-atlas15";
 
 function buildAtlasAssetUrl(relPath) {
   const search = currentPageSearch();

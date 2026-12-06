@@ -152,7 +152,7 @@ input, select, textarea { font: inherit; color: inherit; }
 .shell {
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
-  height: 100vh;
+  height: 100%;
   width: 100%;
 }
 
@@ -9216,10 +9216,21 @@ html[data-density="compact"] .kpi {
 }
 .inspect-row-wrap {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: stretch;
   gap: 8px;
   min-width: 0;
+}
+.inspect-atlas-jump-btn {
+  align-self: center;
+  white-space: nowrap;
+  flex: none;
+  border-color: var(--border);
+  color: var(--text-2);
+}
+.inspect-atlas-jump-btn:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
 }
 .inspect-check-label {
   display: flex;

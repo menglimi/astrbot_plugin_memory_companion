@@ -1942,6 +1942,12 @@ html, body {
   background: color-mix(in srgb, var(--accent) 22%, var(--card));
   border-color: var(--accent);
 }
+.atlas-card-jump {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
 
 /* 紧凑密度模式（与控制台的外观工坊实时联动，零硬编码色值） */
 :root[data-density="compact"] {

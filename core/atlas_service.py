@@ -829,8 +829,56 @@ def _classify_emotion_flag(event_type: str) -> int:
     return 4
 
 
+_NARRATIVE_BOILERPLATE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "Bot 主动向 XX 发送：" / "Bot 主动给 XX 说："
+    re.compile(
+        r"^(?:bot|机器人|助手)\s*主动(?:向|给|对)\s*[^:：，,\n]{1,32}?\s*(?:发送|发消息|发去|说|留言|表示|汇报|分享)(?:了|说|道)?\s*[:：]?\s*",
+        re.IGNORECASE,
+    ),
+    # "Bot 主动联系对方时说：" / "Bot 主动联系 XX 时说："
+    re.compile(
+        r"^(?:bot|机器人|助手)\s*主动(?:联系|私聊|找|问候)\s*[^:：，,\n]{0,24}?(?:时|后)?(?:说|表示|提到|写道|发消息说)?\s*[:：]\s*",
+        re.IGNORECASE,
+    ),
+    # "Bot 在 2026-08-02 ...：" / "Bot 在 2026年8月2日...："
+    re.compile(
+        r"^(?:bot|机器人|助手)\s*在\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?|\d{1,2}[-/.月]\d{1,2}[日号]?)[^:：\n]{0,48}[:：]\s*",
+        re.IGNORECASE,
+    ),
+    # "用户本轮图片视觉摘要：图片类型：" / "图片视觉摘要：" / "图片类型："
+    re.compile(
+        r"^(?:用户本轮)?(?:图片|图像|照片)?视觉摘要\s*[:：]\s*(?:图片类型\s*[:：]\s*)?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^图片类型\s*[:：]\s*", re.IGNORECASE),
+    # "我在 XX 群里看到/观察到/旁观了..."
+    re.compile(
+        r"^我在\s*[^:：，,\n]{1,32}?(?:群里|群聊里|群聊中|群中|频道里|房间里)\s*(?:看到|观察到|旁观了|注意到|听到|见到了|发现)(?:了)?\s*[:：，,]?\s*",
+        re.IGNORECASE,
+    ),
+    # Generic fact/summary wrappers
+    re.compile(r"^(?:事实|摘要|记录|对话摘要)\s*[:：]\s*", re.IGNORECASE),
+)
+
+
+def _strip_narrative_boilerplate(text: str) -> str:
+    """Strip repetitive Bot/vision/group-observer boilerplate prefixes before truncation."""
+    original = clean_text(text, 240)
+    current = original
+    for _ in range(3):
+        prev = current
+        current = _strip_leading_datetime(current)
+        for pat in _NARRATIVE_BOILERPLATE_PATTERNS:
+            candidate = pat.sub("", current, count=1).strip()
+            if candidate:
+                current = candidate
+        if current == prev:
+            break
+    return current or original
+
+
 def _compact_label(text: str, max_chars: int = 28) -> str:
-    cleaned = _strip_leading_datetime(text)
+    cleaned = _strip_narrative_boilerplate(text)
     cleaned = clean_text(cleaned, max_chars * 2)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) <= max_chars:
