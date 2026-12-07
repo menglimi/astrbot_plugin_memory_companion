@@ -372,9 +372,18 @@ test("search-engine.js 收录记忆健康诊所快捷入口且不抢占数据库
   assert.equal("healthClinicCard", clinicEntry.focusTarget);
 
   const index = engine.prepare(entries);
-  const clinicHit = engine.search(index, "记忆健康诊所", { limit: 3 });
-  assert.equal("maintenance.health_clinic", clinicHit[0].item.key);
+  for (const query of ["记忆健康诊所", "健康诊所", "jkzs"]) {
+    const clinicHit = engine.search(index, query, { limit: 3 });
+    assert.equal("maintenance.health_clinic", clinicHit[0].item.key, `搜「${query}」应首条命中 maintenance.health_clinic`);
+  }
 
   const dbHit = engine.search(index, "数据库体检", { limit: 3 });
   assert.equal("maintenance.db_optimize", dbHit[0].item.key, "不得破坏数据库体检首命中排序");
+
+  // Repair flow refreshes shadow embedding card alongside backups & DB health
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const repairIdx = appSource.indexOf("const runHealthClinicRepair =");
+  const repairEnd = appSource.indexOf("const runHealthClinicPreview =", repairIdx);
+  assert.ok(repairIdx > 0 && repairEnd > repairIdx);
+  assert.match(appSource.slice(repairIdx, repairEnd), /refreshShadowEmbedInPlace\(/);
 });

@@ -39,6 +39,7 @@ from astrbot_plugin_memory_companion.core.health_clinic import (
     PROBE_GHOST_PERSON_WEIGHT_ROWS,
     PROBE_LEGACY_PARTIAL_EDGE_INDEX,
     PROBE_ONEBOT_ALIAS_CONFLICT,
+    _classify_embedding_row,
     apply_health_clinic_fix,
     preview_health_clinic_fix,
     preview_health_clinic_fix_sync,
@@ -709,6 +710,218 @@ class HealthClinicCoreTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT COUNT(*) FROM person_weights WHERE user_id = 'u_ghost_guard'"
             ).fetchone()[0],
         )
+
+    async def test_probe3_excludes_archived_memories_and_cleans_archived_orphan_fts(self) -> None:
+        with self.store._lock:
+            _insert_memory(self.store._conn, "m_active_1", content="喜欢在雨天看书", store=self.store)
+            # Archived memories WITHOUT FTS rows must NEVER be flagged as missing FTS.
+            _insert_memory(
+                self.store._conn,
+                "m_archived_clean_1",
+                content="旧归档记忆一",
+                lifecycle="archived",
+                validity_status="archived",
+                sync_fts=False,
+                store=self.store,
+            )
+            _insert_memory(
+                self.store._conn,
+                "m_archived_clean_2",
+                content="   ",
+                evidence="",
+                lifecycle="archived",
+                validity_status="archived",
+                sync_fts=False,
+                store=self.store,
+            )
+            self.store._conn.commit()
+
+        scan_clean = run_health_clinic_scan_sync(self.store)
+        probe_clean = _probe_by_id(scan_clean, PROBE_EMPTY_TEXT_FTS_DRIFT)
+        self.assertTrue(probe_clean["healthy"])
+        self.assertEqual(0, probe_clean["affected_count"])
+
+        # Now inject 1 archived memory that still has a stale orphan FTS row (simulating archive path leak).
+        with self.store._lock:
+            archived_rid = _insert_memory(
+                self.store._conn,
+                "m_archived_orphan_fts",
+                content="本该退出 FTS 的归档记忆",
+                lifecycle="archived",
+                validity_status="archived",
+                sync_fts=False,
+                store=self.store,
+            )
+            self.store._conn.execute(
+                "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
+                (archived_rid, "本该退出 FTS 的归档记忆"),
+            )
+            self.store._conn.commit()
+
+        scan_dirty = run_health_clinic_scan_sync(self.store)
+        probe_dirty = _probe_by_id(scan_dirty, PROBE_EMPTY_TEXT_FTS_DRIFT)
+        self.assertFalse(probe_dirty["healthy"])
+        self.assertEqual(1, probe_dirty["affected_count"])
+        self.assertIn("发现 1 条悬空 FTS 残留行", probe_dirty["summary_zh"])
+
+        preview = preview_health_clinic_fix_sync(self.store, PROBE_EMPTY_TEXT_FTS_DRIFT)
+        self.assertEqual(0, preview["counts"]["empty_memories"])
+        self.assertEqual(0, preview["counts"]["missing_fts_rows"])
+        self.assertEqual(1, preview["counts"]["orphan_fts_rowids"])
+
+        service = self._service_stub()
+        res = await apply_health_clinic_fix(self.store, service, PROBE_EMPTY_TEXT_FTS_DRIFT)
+        self.assertTrue(res["ok"])
+        self.assertEqual(1, res["affected"])
+        self.assertEqual(1, res["details"]["orphan_fts_removed"])
+        self.assertEqual(0, res["details"]["missing_fts_inserted"])
+        self.assertEqual(0, res["details"]["empty_memories_removed"])
+        self.assertTrue(_probe_by_id(res["scan"], PROBE_EMPTY_TEXT_FTS_DRIFT)["healthy"])
+
+        # Archived memory itself stays intact, while FTS contains ONLY the 1 active memory.
+        self.assertEqual(4, self.store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+        self.assertEqual(1, self.store._conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()[0])
+        # Second scan hits cache and remains healthy; idempotent repair does nothing.
+        again = await apply_health_clinic_fix(self.store, service, PROBE_EMPTY_TEXT_FTS_DRIFT)
+        self.assertTrue(again["already_healthy"])
+        self.assertEqual(0, again["affected"])
+
+    async def test_probe1_skips_terminal_no_memory_batches_and_avoids_false_positive(self) -> None:
+        now = utc_now()
+        clean_sid = "onebot_qq:GroupMessage:200001001"
+        mixed_sid = "onebot_qq:GroupMessage:1538054427"
+        with self.store._lock:
+            # Single-platform unsummarized timeline + terminal no_memory batch with another alias -> NOT a conflict.
+            _insert_timeline(self.store._conn, "tl_single_1", session_id=clean_sid, scope="group", platform="aiocqhttp")
+            _insert_timeline(self.store._conn, "tl_single_2", session_id=clean_sid, scope="group", platform="aiocqhttp")
+            self.store._conn.execute(
+                """
+                INSERT INTO summary_batches(
+                    id, session_id, scope, state, automatic_calls, repair_used,
+                    next_retry_at, retry_reason, last_error, metadata, created_at, updated_at
+                ) VALUES('sb_nomem_1', ?, 'group', 'no_memory', 0, 0, '', '', '', ?, ?, ?)
+                """,
+                (clean_sid, json.dumps({"platform": "onebot_qq"}), now, now),
+            )
+            # Real mixed session + terminal no_memory batch -> only timeline rows updated, no_memory batch untouched.
+            _insert_timeline(self.store._conn, "tl_mix_1", session_id=mixed_sid, scope="group", platform="aiocqhttp")
+            _insert_timeline(self.store._conn, "tl_mix_2", session_id=mixed_sid, scope="group", platform="onebot_qq")
+            self.store._conn.execute(
+                """
+                INSERT INTO summary_batches(
+                    id, session_id, scope, state, automatic_calls, repair_used,
+                    next_retry_at, retry_reason, last_error, metadata, created_at, updated_at
+                ) VALUES('sb_nomem_2', ?, 'group', 'no_memory', 0, 0, '', '', '', ?, ?, ?)
+                """,
+                (mixed_sid, json.dumps({"platform": "aiocqhttp"}), now, now),
+            )
+            self.store._conn.commit()
+
+        scan = run_health_clinic_scan_sync(self.store)
+        probe = _probe_by_id(scan, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertFalse(probe["healthy"])
+        self.assertEqual(1, probe["affected_count"])
+        self.assertEqual(mixed_sid, probe["sample_items"][0]["session_id"])
+
+        preview = preview_health_clinic_fix_sync(self.store, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertEqual(1, preview["counts"]["sessions"])
+        self.assertEqual(1, preview["counts"]["timeline_rows"])
+        self.assertEqual(0, preview["counts"]["batches"])
+
+        service = self._service_stub()
+        res = await apply_health_clinic_fix(self.store, service, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertTrue(res["ok"])
+        self.assertEqual(1, res["details"]["sessions_fixed"])
+        self.assertEqual(1, res["details"]["timeline_rows_updated"])
+        self.assertEqual(0, res["details"]["batches_updated"])
+        # Terminal no_memory batch metadata must remain untouched.
+        nm_meta = json.loads(
+            self.store._conn.execute(
+                "SELECT metadata FROM summary_batches WHERE id = 'sb_nomem_2'"
+            ).fetchone()[0]
+        )
+        self.assertEqual("aiocqhttp", nm_meta["platform"])
+
+    async def test_probe4_numpy_parity_and_vector_corpus_revision_cache(self) -> None:
+        # 1) Verify numpy vectorized classification matches pure-Python fallback across all edge cases.
+        cases = [
+            (_pack_embedding_vector([0.6, 0.8, 0.0, 0.0], precision="float32"), 4, ""),
+            (_pack_embedding_vector([0.6, 0.8, 0.0, 0.0], precision="float16"), 4, ""),
+            (_pack_embedding_vector([0.6, 0.8, 0.0, 0.0], precision="float64"), 4, ""),
+            (struct.pack("<4f", float("nan"), 1.0, 0.0, 0.0), 4, "non_finite_vector"),
+            (struct.pack("<4f", float("inf"), 1.0, 0.0, 0.0), 4, "non_finite_vector"),
+            (struct.pack("<4f", float("-inf"), 1.0, 0.0, 0.0), 4, "non_finite_vector"),
+            (struct.pack("<4e", float("nan"), 1.0, 0.0, 0.0), 4, "non_finite_vector"),
+            (struct.pack("<4f", 0.0, 0.0, 0.0, 0.0), 4, "zero_vector"),
+            (struct.pack("<4f", 1e-13, 0.0, 0.0, 0.0), 4, "zero_vector"),
+            (struct.pack("<4f", 1e-11, 0.0, 0.0, 0.0), 4, ""),
+            (struct.pack("<4f", 1e25, 1e25, 0.0, 0.0), 4, ""),
+            (b"", 4, "corrupt_or_empty_vector"),
+            (b"bad", 4, "corrupt_or_empty_vector"),
+            (struct.pack("<4f", 1.0, 0.0, 0.0, 0.0), 0, "invalid_dimension"),
+            (json.dumps([0.5, 0.5, 0.5, 0.5]), 4, ""),
+            (json.dumps([0.0, 0.0, 0.0, 0.0]), 4, "zero_vector"),
+        ]
+        for raw_vec, dim, expected in cases:
+            py_res = _classify_embedding_row(raw_vec, dim, use_numpy=False)
+            np_res = _classify_embedding_row(raw_vec, dim, use_numpy=True)
+            self.assertEqual(expected, py_res)
+            self.assertEqual(py_res, np_res)
+
+        # 2) Verify vector_corpus_revision read-only cache hit & automatic invalidation on mutation.
+        now = utc_now()
+        set_active_embedding_fingerprint_sync(
+            self.store, build_embedding_fingerprint("prov_a", "model-a", 4)
+        )
+        valid_blob = _pack_embedding_vector([0.5, 0.5, 0.5, 0.5])
+        with self.store._lock:
+            _insert_memory(self.store._conn, "m_vec_1", content="向量缓存测试一", store=self.store)
+            _insert_memory(self.store._conn, "m_vec_2", content="向量缓存测试二", store=self.store)
+            self.store._conn.execute(
+                """
+                INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at)
+                VALUES('m_vec_1', 'prov_a', 'h1', 4, ?, ?, ?)
+                """,
+                (valid_blob, now, now),
+            )
+            self.store._conn.commit()
+
+        # First scan populates cache.
+        scan1 = run_health_clinic_scan_sync(self.store)
+        self.assertTrue(_probe_by_id(scan1, PROBE_EMBEDDING_FINGERPRINT_MISMATCH)["healthy"])
+        self.assertIsNotNone(getattr(self.store, "_health_clinic_probe4_cache", None))
+
+        # Second scan with unchanged vector_corpus_revision hits cache without invoking _classify_embedding_row.
+        with patch(
+            "astrbot_plugin_memory_companion.core.health_clinic._classify_embedding_row",
+            side_effect=AssertionError("Probe 4 warm scan should hit revision cache"),
+        ):
+            scan2 = run_health_clinic_scan_sync(self.store)
+        self.assertTrue(_probe_by_id(scan2, PROBE_EMBEDDING_FINGERPRINT_MISMATCH)["healthy"])
+
+        # Inserting a NaN vector bumps vector_corpus_revision via trigger -> cache misses and detects immediately.
+        nan_blob = struct.pack("<4f", float("nan"), 1.0, 0.0, 0.0)
+        with self.store._lock:
+            self.store._conn.execute(
+                """
+                INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at)
+                VALUES('m_vec_2', 'prov_a', 'h2', 4, ?, ?, ?)
+                """,
+                (nan_blob, now, now),
+            )
+            self.store._conn.commit()
+
+        scan3 = run_health_clinic_scan_sync(self.store)
+        p4_after = _probe_by_id(scan3, PROBE_EMBEDDING_FINGERPRINT_MISMATCH)
+        self.assertFalse(p4_after["healthy"])
+        self.assertEqual(1, p4_after["affected_count"])
+
+        # Switching configured provider in service also misses cache without DB changes.
+        svc_other = self._service_stub(
+            {"retrieval": {"embedding_enabled": True, "embedding_provider_id": "prov_other"}}
+        )
+        scan4 = run_health_clinic_scan_sync(self.store, service=svc_other)
+        self.assertEqual(2, _probe_by_id(scan4, PROBE_EMBEDDING_FINGERPRINT_MISMATCH)["affected_count"])
 
 
 class HealthClinicPageApiTests(unittest.IsolatedAsyncioTestCase):

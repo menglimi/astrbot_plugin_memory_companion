@@ -9840,6 +9840,7 @@ defineView("migrate", {
             invalidatePool();
             await refreshBackupsInPlace({ showToast: false });
             await refreshDbHealthInPlace({ showToast: false });
+            await refreshShadowEmbedInPlace({ showToast: false, silent: true });
           } catch (error) {
             migrateOutput = { error: error.message };
             toast("自愈未执行：" + error.message, "error");
@@ -9906,11 +9907,11 @@ defineView("migrate", {
         requestAnimationFrame(() => {
           const scrollTarget =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".health-clinic-wrap, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".health-clinic-wrap, .backup-panel-wrap, .db-health-wrap, .shadow-embed-wrap, .tool-block") || targetEl
               : targetEl;
           const highlightEl =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".health-clinic-wrap, .backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".health-clinic-wrap, .backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .shadow-embed-wrap, .tool-block") || targetEl
               : targetEl;
           const isBackupTarget =
             typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
