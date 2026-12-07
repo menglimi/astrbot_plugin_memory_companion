@@ -156,17 +156,40 @@ _COMPACT_STRIP_KEYS = frozenset(
 )
 
 
-def _compact_node(node: dict[str, Any], *, strip_descriptions: bool) -> dict[str, Any]:
+def _compact_node(node: Any, *, strip_descriptions: bool) -> Any:
+    if not isinstance(node, dict):
+        return node
     out = {key: value for key, value in node.items() if key not in _COMPACT_STRIP_KEYS}
     if strip_descriptions:
         out.pop("description", None)
-    if "properties" in out:
+    properties = out.get("properties")
+    if isinstance(properties, dict):
         out["properties"] = {
             name: _compact_node(child, strip_descriptions=strip_descriptions)
-            for name, child in out["properties"].items()
+            for name, child in properties.items()
         }
     if "items" in out:
-        out["items"] = _compact_node(out["items"], strip_descriptions=strip_descriptions)
+        items = out["items"]
+        if isinstance(items, dict):
+            out["items"] = _compact_node(items, strip_descriptions=strip_descriptions)
+        elif isinstance(items, list):
+            out["items"] = [
+                _compact_node(item, strip_descriptions=strip_descriptions)
+                for item in items
+            ]
+    for union_key in ("anyOf", "oneOf", "allOf"):
+        branches = out.get(union_key)
+        if isinstance(branches, list):
+            out[union_key] = [
+                _compact_node(branch, strip_descriptions=strip_descriptions)
+                for branch in branches
+            ]
+    defs = out.get("$defs")
+    if isinstance(defs, dict):
+        out["$defs"] = {
+            name: _compact_node(defn, strip_descriptions=strip_descriptions)
+            for name, defn in defs.items()
+        }
     return out
 
 

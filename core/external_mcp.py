@@ -514,6 +514,42 @@ def _is_dispatch_error(status: int, body: Mapping[str, Any]) -> bool:
     return status >= 400 or body.get("success") is False or body.get("ok") is False
 
 
+_MCP_TOOL_ROUTES: dict[str, tuple[str, str]] = {
+    "memory_health": ("GET", "/external/v1/health"),
+    "memory_scopes": ("GET", "/external/v1/scopes"),
+    "memory_context": ("POST", "/external/v1/context"),
+    "memory_recall": ("POST", "/external/v1/recall"),
+    "memory_timeline": ("POST", "/external/v1/timeline"),
+    "memory_get": ("POST", "/external/v1/memory/get"),
+    "memory_people": ("POST", "/external/v1/people"),
+    "memory_core_blocks": ("POST", "/external/v1/core-memory"),
+    "memory_remember": ("POST", "/external/v1/remember"),
+    "memory_update": ("POST", "/external/v1/memory/update"),
+}
+
+
+def mcp_message_uses_external_dispatch(message: Any) -> bool:
+    """Return True only when ``handle_mcp_http_message`` will delegate to ``dispatch_external_api_request``."""
+    if not isinstance(message, Mapping) or "id" not in message:
+        return False
+    method = message.get("method")
+    params = message.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping):
+        return False
+    if method == "resources/read":
+        uri = str(params.get("uri") or "").strip()
+        return resolve_resource_uri(uri) is not None
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "").strip()
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, Mapping):
+            return False
+        return tool_name in _MCP_TOOL_ROUTES
+    return False
+
+
 async def handle_mcp_http_message(
     service: Any,
     api_store: ExternalApiStore,
@@ -524,11 +560,32 @@ async def handle_mcp_http_message(
     remote_addr: str,
     plugin_name: str = "astrbot_plugin_memory_companion",
     server_origin: str = "",
+    enforce_control_rate_limit: bool = True,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message over Streamable HTTP POST /mcp.
 
     Returns ``None`` for JSON-RPC notifications (HTTP 202 Accepted).
     """
+    if enforce_control_rate_limit and not mcp_message_uses_external_dispatch(message):
+        allowed, _remaining, retry_after = api_store.limiter.consume(
+            authenticated_key.id,
+            authenticated_key.rate_limit_rpm,
+        )
+        if not allowed:
+            if isinstance(message, Mapping) and "id" not in message:
+                return None
+            req_id = message.get("id") if isinstance(message, Mapping) else None
+            return _jsonrpc_error(
+                req_id,
+                -32029,
+                "请求过于频繁，已触发该 API Key 的令牌桶限流。",
+                data={
+                    "http_status": 429,
+                    "code": "rate_limited",
+                    "retry_after": retry_after,
+                    "bucket": "read",
+                },
+            )
     if not isinstance(message, Mapping):
         return _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object")
 
@@ -670,19 +727,7 @@ async def handle_mcp_http_message(
         if not isinstance(arguments, Mapping):
             return _jsonrpc_error(req_id, -32602, "Invalid params: tool arguments must be an object")
 
-        tool_routes: dict[str, tuple[str, str]] = {
-            "memory_health": ("GET", "/external/v1/health"),
-            "memory_scopes": ("GET", "/external/v1/scopes"),
-            "memory_context": ("POST", "/external/v1/context"),
-            "memory_recall": ("POST", "/external/v1/recall"),
-            "memory_timeline": ("POST", "/external/v1/timeline"),
-            "memory_get": ("POST", "/external/v1/memory/get"),
-            "memory_people": ("POST", "/external/v1/people"),
-            "memory_core_blocks": ("POST", "/external/v1/core-memory"),
-            "memory_remember": ("POST", "/external/v1/remember"),
-            "memory_update": ("POST", "/external/v1/memory/update"),
-        }
-        route = tool_routes.get(tool_name)
+        route = _MCP_TOOL_ROUTES.get(tool_name)
         if route is None:
             return _jsonrpc_error(req_id, -32601, f"Unknown tool: {tool_name}")
 
@@ -725,6 +770,7 @@ __all__ = [
     "build_mcp_tools",
     "format_mcp_tool_result",
     "handle_mcp_http_message",
+    "mcp_message_uses_external_dispatch",
     "render_mcp_prompt",
     "resolve_resource_uri",
 ]
