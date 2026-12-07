@@ -50,7 +50,8 @@ class SharedExperienceBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("bot_self", service.payload["subject"].role)
         self.assertEqual("87654321", service.payload["object"].id)
         self.assertEqual("shared_experience_partner", service.payload["object"].role)
-        self.assertEqual("bot_self", service.payload["visibility"])
+        self.assertEqual("private_pair", service.payload["visibility"])
+        self.assertEqual("12345678", service.payload["metadata"]["owner_bot_id"])
         self.assertIn("shared_experience", service.payload["tags"])
 
 

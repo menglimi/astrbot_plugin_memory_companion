@@ -8775,6 +8775,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         self._summary_recovery_status.update(state="running", last_error="")
         unassigned_retry_at: dict[tuple[str, str], float] = {}
+        unassigned_conflict_counts: dict[tuple[str, str], int] = {}
         transient_unfrozen = False
         try:
             if startup_delay:
@@ -8873,7 +8874,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                     quarantine=True, delay=0, only_if_due=True,
                                 )
                             else:
-                                unassigned_retry_at[window_key] = time.monotonic() + retry_delay
+                                conflict_count = unassigned_conflict_counts.get(window_key, 0) + 1
+                                unassigned_conflict_counts[window_key] = conflict_count
+                                backoff_multiplier = min(24, 2 ** min(conflict_count - 1, 5))
+                                effective_delay = min(86400, retry_delay * backoff_multiplier)
+                                unassigned_retry_at[window_key] = time.monotonic() + effective_delay
                             self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
                             logger.warning(
                                 "[MemoryCompanion] 摘要恢复因身份校验失败而跳过: session=%s batch=%s reason=%s",
@@ -8882,6 +8887,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                 reason,
                             )
                             continue
+                        unassigned_conflict_counts.pop(window_key, None)
                         if not self._scope_feature_enabled(context, "capture"):
                             skipped += 1
                             delay = max(
@@ -8895,6 +8901,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                     batch_id, "recovery_capture_disabled",
                                     delay=delay, only_if_due=True,
                                 )
+                            else:
+                                unassigned_retry_at[window_key] = time.monotonic() + delay
                             continue
                         worker = self._summary_workers.get(session_id)
                         if worker is not None and not worker.done():
@@ -9050,10 +9058,28 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         metadata_sources = [without_cron_transport(source) for source in sources]
 
         def platform_type(value: str) -> str:
-            # Historic OneBot sessions used either the NapCat name or the
-            # AstrBot adapter type. The persisted session and target still have
-            # to agree before using any of the events.
-            return "aiocqhttp" if value.casefold() in {"napcat", "aiocqhttp"} else value
+            # Normalize case and map historic/adapter OneBot aliases to the
+            # canonical AstrBot adapter type so mixed rows (e.g. onebot_qq vs
+            # aiocqhttp / napcat / llonebot / lagrange) do not deadlock recovery.
+            lowered = clean_text(value, 160).casefold()
+            if not lowered:
+                return ""
+            if lowered in {
+                "aiocqhttp",
+                "napcat",
+                "onebot",
+                "onebot_qq",
+                "onebot11",
+                "onebot_v11",
+                "qq_onebot",
+                "llonebot",
+                "lagrange",
+                "gocq",
+                "go-cqhttp",
+                "go_cqhttp",
+            } or lowered.startswith(("onebot", "napcat", "llonebot", "lagrange")):
+                return "aiocqhttp"
+            return lowered
 
         def identity_value(
             keys: tuple[str, ...], *, required: bool = True, normalize=None
@@ -9073,6 +9099,36 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return values[0], ""
 
         platform, error = identity_value(("platform",), normalize=platform_type)
+        if error == "conflict":
+            # Compatibility fallback for custom-named OneBot UMO adapters:
+            # if the session UMO is `<adapter>:FriendMessage:<id>` or
+            # `<adapter>:GroupMessage:<id>` and the only observed platform
+            # values are the UMO's own primary adapter prefix and `aiocqhttp`,
+            # reconcile to `aiocqhttp` instead of permanently deadlocking.
+            umo_parts = batch_session.split(":")
+            umo_prefix = clean_text(umo_parts[0], 160).casefold() if len(umo_parts) >= 3 else ""
+            umo_msg_kind = clean_text(umo_parts[1], 80).casefold() if len(umo_parts) >= 3 else ""
+            raw_platforms = [
+                platform_type(clean_text(source.get("platform"), 160))
+                for source in metadata_sources
+                if clean_text(source.get("platform"), 160)
+            ]
+            synthetic_prefixes = {
+                "",
+                "cron",
+                "private",
+                "group",
+                "private_companion",
+                "private_companion_v2",
+                "together_companion",
+                "external",
+            }
+            if (
+                umo_prefix not in synthetic_prefixes
+                and umo_msg_kind in {"friendmessage", "groupmessage"}
+                and set(raw_platforms) == {platform_type(umo_prefix), "aiocqhttp"}
+            ):
+                platform, error = "aiocqhttp", ""
         if error or platform == "cron":
             return None, f"platform_{error or 'synthetic'}"
         bot_id, error = identity_value(("bot_id", "owner_bot_id"))
