@@ -4227,18 +4227,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
         return re.sub(r"\s+", " ", cleaned).strip().casefold()
 
+    def _outgoing_capture_dedupe_store(self) -> OrderedDict[tuple[str, str, str, str], float]:
+        store = getattr(self, "_recent_outgoing_dedupe", None)
+        if store is None:
+            store = OrderedDict()
+            self._recent_outgoing_dedupe = store
+        return store
+
     def _purge_expired_outgoing_dedupe(self, now_mono: float) -> None:
+        store = self._outgoing_capture_dedupe_store()
         ttl = float(getattr(self, "_OUTGOING_CAPTURE_DEDUPE_TTL", 10.0))
         max_entries = max(32, int(getattr(self, "_OUTGOING_CAPTURE_DEDUPE_MAX", 1024)))
         expired = [
             key
-            for key, seen_mono in self._recent_outgoing_dedupe.items()
+            for key, seen_mono in store.items()
             if (now_mono - seen_mono) >= ttl
         ]
         for key in expired:
-            self._recent_outgoing_dedupe.pop(key, None)
-        while len(self._recent_outgoing_dedupe) > max_entries:
-            self._recent_outgoing_dedupe.popitem(last=False)
+            store.pop(key, None)
+        while len(store) > max_entries:
+            store.popitem(last=False)
 
     def _claim_outgoing_capture_dedupe(
         self,
@@ -4254,14 +4262,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return None
         normalized_target = clean_text(target_sender_id, 120)
         mono = time.monotonic() if now_mono is None else float(now_mono)
+        store = self._outgoing_capture_dedupe_store()
         self._purge_expired_outgoing_dedupe(mono)
         key = (normalized_session, "assistant", normalized_target, normalized_text)
-        if key in self._recent_outgoing_dedupe:
+        if key in store:
             return None
-        if normalized_target and (normalized_session, "assistant", "", normalized_text) in self._recent_outgoing_dedupe:
+        if normalized_target and (normalized_session, "assistant", "", normalized_text) in store:
             return None
-        self._recent_outgoing_dedupe[key] = mono
-        self._recent_outgoing_dedupe.move_to_end(key)
+        store[key] = mono
+        store.move_to_end(key)
         self._purge_expired_outgoing_dedupe(mono)
         return key
 
@@ -4279,19 +4288,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         normalized_target = clean_text(target_sender_id, 120)
         mono = time.monotonic() if now_mono is None else float(now_mono)
+        store = self._outgoing_capture_dedupe_store()
         self._purge_expired_outgoing_dedupe(mono)
         key = (normalized_session, "assistant", normalized_target, normalized_text)
-        self._recent_outgoing_dedupe[key] = mono
-        self._recent_outgoing_dedupe.move_to_end(key)
+        store[key] = mono
+        store.move_to_end(key)
         self._purge_expired_outgoing_dedupe(mono)
 
     def _clear_outgoing_capture_dedupe_for_session(self, session_id: str) -> None:
         normalized_session = clean_text(session_id, 200)
         if not normalized_session:
             return
-        to_remove = [key for key in self._recent_outgoing_dedupe if key[0] == normalized_session]
+        store = self._outgoing_capture_dedupe_store()
+        to_remove = [key for key in store if key[0] == normalized_session]
         for key in to_remove:
-            self._recent_outgoing_dedupe.pop(key, None)
+            store.pop(key, None)
 
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
         response_dt = datetime.now(timezone.utc)
@@ -4473,13 +4484,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     metadata=response_metadata,
                 )
             except Exception:
-                self._recent_outgoing_dedupe.pop(dedupe_key, None)
+                self._outgoing_capture_dedupe_store().pop(dedupe_key, None)
                 raise
             if captured_id:
                 captured_ids.append(captured_id)
                 self._schedule_source_semantic_maintenance(ctx, captured_id)
             else:
-                self._recent_outgoing_dedupe.pop(dedupe_key, None)
+                self._outgoing_capture_dedupe_store().pop(dedupe_key, None)
 
         if captured_ids:
             self._schedule_session_summary(ctx, reason="after_bot_response")
