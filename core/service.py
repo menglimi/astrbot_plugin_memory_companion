@@ -258,6 +258,10 @@ from .summarizer import (
 from .summary_admission import SummaryAdmission, SummaryAdmissionMethods
 from .summary_batches import SummarySessionRevisionMismatchError
 from .summary_status import SummaryStatusMethods
+from .summary_worthiness_gate import (
+    SummaryWorthinessGate,
+    assess_summary_batch_worthiness,
+)
 from .time_intent import TimeIntent, parse_time_intent
 from .turn_signal import analyze_turn_signal, message_terms
 from .visibility import (
@@ -10377,11 +10381,82 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 await self.store.finish_already_summarized_batch(batch_id)
                 return ""
             summary_ctx, prompt_rows = await self._resolve_summary_speaker_context(ctx, rows)
+            lease_token = secrets.token_urlsafe(24)
+            leased_for_prescreen = False
+            if (
+                not force
+                and total >= 2
+                and self.config.bool("memory_summary.worthiness_gate_enabled", True)
+            ):
+                worthiness = assess_summary_batch_worthiness(rows)
+                if worthiness.tier in {"skip_chatter", "borderline"}:
+                    leased_for_prescreen = await self.store.acquire_summary_batch_lease(
+                        batch_id,
+                        lease_token=lease_token,
+                        lease_seconds=60,
+                        expected_session_revision=expected_session_revision,
+                    )
+                    if not leased_for_prescreen:
+                        return ""
+                    short_circuit_reason = ""
+                    if worthiness.tier == "skip_chatter":
+                        short_circuit_reason = f"lexical_gate:{worthiness.reason}"
+                    else:
+                        gate = self.__dict__.get("_summary_worthiness_gate_inst")
+                        if not isinstance(gate, SummaryWorthinessGate):
+                            gate = SummaryWorthinessGate()
+                            self._summary_worthiness_gate_inst = gate
+                        gate_verdict = await gate.judge_summary_batch_worthy(
+                            context=getattr(self, "context", None),
+                            config=self.config,
+                            rows=rows,
+                            session_label=ctx.label,
+                        )
+                        if not gate_verdict.allow:
+                            short_circuit_reason = f"{gate_verdict.source}:{gate_verdict.reason}"
+                    if short_circuit_reason:
+                        try:
+                            await self.store.finish_summary_batch(
+                                batch_id,
+                                [str(row["id"]) for row in rows],
+                                no_memory=True,
+                                reason=short_circuit_reason,
+                                lease_token=lease_token,
+                                expected_session_revision=expected_session_revision,
+                            )
+                        except SummarySessionRevisionMismatchError as exc:
+                            logger.info(
+                                "[MemoryCompanion] 会话检查点已回滚，放弃过期预筛无记忆批次提交: session=%s batch=%s expected_rev=%s current_rev=%s",
+                                ctx.session_id,
+                                batch_id,
+                                exc.expected_revision,
+                                exc.current_revision,
+                            )
+                            return ""
+                        except RuntimeError as exc:
+                            logger.info(
+                                "[MemoryCompanion] 摘要预筛结算前租约所有权已变更，放弃覆盖: session=%s batch=%s error=%s",
+                                ctx.session_id,
+                                batch_id,
+                                exc,
+                            )
+                            return ""
+                        logger.info(
+                            "[MemoryCompanion] 摘要价值预筛短路无记忆批次: session=%s batch=%s reason=%s",
+                            ctx.session_id,
+                            batch_id,
+                            short_circuit_reason,
+                        )
+                        return ""
             summary_attempts = await self._summary_provider_attempts(ctx)
             if not summary_attempts:
+                if leased_for_prescreen:
+                    await self.store.release_summary_batch_lease(batch_id, lease_token=lease_token)
                 return ""
             slot_held = await self._acquire_summary_call_slot(force=force)
             if not slot_held:
+                if leased_for_prescreen:
+                    await self.store.release_summary_batch_lease(batch_id, lease_token=lease_token)
                 return ""
             payload = None
             content = ""
@@ -10397,7 +10472,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             transient_failures = self._parse_transient_retry_count(batch.get("retry_reason"))
             best_valid_payload: dict[str, Any] | None = None
             best_valid_attempt: dict[str, Any] = {}
-            lease_token = secrets.token_urlsafe(24)
             owner_bot_id = self._bot_subject_id(ctx)
             active_open_loops: list[dict[str, Any]] = []
             if ctx.scope == "private":
