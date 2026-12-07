@@ -421,7 +421,7 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
 .toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
   width: max-content; max-width: min(360px, calc(100vw - 24px)); text-align: left; line-height: 1.48;
-  padding: 10px 16px; border-radius: 12px; z-index: 60;
+  padding: 10px 16px; border-radius: 12px; z-index: 180;
   background: var(--toast-bg); border: 1px solid var(--toast-line); color: var(--toast-text); font-size: 13px;
   box-shadow: var(--toast-shadow);
 }

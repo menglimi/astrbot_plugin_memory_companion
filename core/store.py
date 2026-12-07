@@ -7068,7 +7068,27 @@ class MemoryStore(SummaryBatchStore):
     async def clear_all_memory_data(self) -> dict[str, Any]:
         return await self._run_sync(self._clear_all_memory_data_sync)
 
+    def _check_clear_backup_disk_space_sync(self) -> None:
+        """Fail fast before copying a large SQLite DB if free disk space is insufficient."""
+        try:
+            if not self.db_path.is_file():
+                return
+            db_size = int(self.db_path.stat().st_size)
+            if db_size <= 0:
+                return
+            free_bytes = int(shutil.disk_usage(self.db_path.parent).free)
+        except OSError:
+            return
+        required_bytes = max(int(db_size * 1.15) + 4 * 1024 * 1024, 16 * 1024 * 1024)
+        if free_bytes < required_bytes:
+            req_mb = max(1, (required_bytes + 1024 * 1024 - 1) // (1024 * 1024))
+            free_mb = free_bytes // (1024 * 1024)
+            raise ValueError(
+                f"磁盘剩余空间不足，无法安全创建清空前备份（约需 {req_mb} MB，当前可用 {free_mb} MB），已中止清空以保护数据。"
+            )
+
     def _clear_all_memory_data_sync(self) -> dict[str, Any]:
+        self._check_clear_backup_disk_space_sync()
         backup = self.backup(".before_clear_all")
         deleted: dict[str, int] = {}
         with self._lock:
