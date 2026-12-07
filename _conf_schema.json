@@ -262,6 +262,12 @@
           "max": 500,
           "step": 1
         }
+      },
+      "portrait_allow_owner_sensitivity_override": {
+        "description": "私聊允许用户放开敏感画像召回",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭（保守隔离）。开启后仅在私聊本人范围内放开过敏/医疗/地址/行程等个人事实的敏感度硬锁，群聊隐私隔离与凭证/安全红线始终保持默认拦截。"
       }
     }
   },

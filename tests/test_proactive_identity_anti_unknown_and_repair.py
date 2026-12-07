@@ -132,14 +132,17 @@ class Pillar1IngestionContractTests(unittest.IsolatedAsyncioTestCase):
                     ("demo_platform:FriendMessage:user_alpha",),
                 ).fetchone()
                 self.assertIsNotNone(tl_row)
-                self.assertEqual(f"external:{mem_id}", tl_row["summarized_at"])
+                # Verified chat-window proactive messages with valid platform + owner_bot_id +
+                # persona_id + canonical UMO stay unsummarized so conversation_summary batches
+                # include the proactive opener once the user replies.
+                self.assertEqual("", tl_row["summarized_at"])
                 self.assertEqual("bot_primary", tl_row["bot_id"])
                 self.assertEqual("user_alpha", tl_row["object_id"])
                 tl_meta = json_loads(tl_row["metadata"], {})
                 self.assertEqual("persona_main", tl_meta.get("persona_id"))
                 self.assertEqual("阿禾", tl_meta.get("user_name"))
 
-                # Pre-settled proactive timeline must NEVER appear in summary backlog.
+                # Standalone proactive timeline rows must still NEVER trigger orphan summary backlog drains.
                 backlog = await service.store.list_summary_backlog_sessions(limit=10)
                 self.assertEqual([], backlog)
             finally:

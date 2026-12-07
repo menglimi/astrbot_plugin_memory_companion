@@ -81,12 +81,21 @@ class MemoryClassifier:
             metadata={"response_text": text, "owner_bot_id": clean_text(ctx.bot_id, 120) or "self"},
         )
 
-    def derived_user_memories(self, ctx: SessionContext, source_memory_id: str = "") -> list[MemoryRecord]:
+    def derived_user_memories(
+        self,
+        ctx: SessionContext,
+        source_memory_id: str = "",
+        *,
+        llm_summarizer_active: bool = False,
+        rules_only: bool = True,
+        high_precision_only: bool = False,
+    ) -> list[MemoryRecord]:
         own_raw = strip_forward_digest_segments(ctx.message_text)
         text = clean_text(own_raw, 1800)
         if len(text) < self.capture_min_chars or looks_like_command(text):
             return []
 
+        explicit_fastpath_only = bool(llm_summarizer_active and not rules_only)
         records: list[MemoryRecord] = []
         visibility = "group_public" if ctx.scope == "group" else "private_pair"
         base = {
@@ -103,13 +112,29 @@ class MemoryClassifier:
             "source_plugin": "memory_companion",
         }
 
-        profile_facts = self._extract_profile_facts(ctx, own_raw)
-        facts = profile_facts or [self._extract_non_profile_memory(ctx, text)]
+        if explicit_fastpath_only:
+            explicit_fact = self._extract_non_profile_memory(
+                ctx, text, high_precision_only=True
+            )
+            facts = [explicit_fact] if explicit_fact else []
+        else:
+            profile_facts = self._extract_profile_facts(
+                ctx,
+                own_raw,
+                llm_summarizer_active=llm_summarizer_active,
+                rules_only=rules_only,
+                high_precision_only=high_precision_only,
+            )
+            facts = profile_facts or [
+                self._extract_non_profile_memory(
+                    ctx, text, high_precision_only=high_precision_only
+                )
+            ]
         for fact in (item for item in facts if item):
             metadata = {
                 "source_memory_id": source_memory_id,
                 "extractor": "rule_v2",
-                "proposal_stage": "collected",
+                "proposal_stage": "explicit_fastpath" if explicit_fastpath_only else "collected",
                 "proposal_protocol": "memory_proposal_v1",
                 "attribution": "user",
                 "owner_bot_id": clean_text(ctx.bot_id, 120),
@@ -271,11 +296,22 @@ class MemoryClassifier:
         return self._extract_non_profile_memory(ctx, text)
 
     def _extract_profile_facts(
-        self, ctx: SessionContext, text: str
+        self,
+        ctx: SessionContext,
+        text: str,
+        *,
+        llm_summarizer_active: bool = False,
+        rules_only: bool = True,
+        high_precision_only: bool = False,
     ) -> list[dict[str, Any]]:
         name = ctx.user_name or ctx.user_id or "当前用户"
         facts: list[dict[str, Any]] = []
-        for candidate in extract_profile_candidates(text):
+        for candidate in extract_profile_candidates(
+            text,
+            llm_summarizer_active=llm_summarizer_active,
+            rules_only=rules_only,
+            high_precision_only=high_precision_only,
+        ):
             label = clean_text(candidate.get("label"), 40)
             value = clean_text(candidate.get("profile_value"), 80)
             claim_summary = clean_text(candidate.get("claim_summary"), 120)
@@ -299,45 +335,54 @@ class MemoryClassifier:
         return facts
 
     def _extract_non_profile_memory(
-        self, ctx: SessionContext, text: str
+        self,
+        ctx: SessionContext,
+        text: str,
+        *,
+        high_precision_only: bool = False,
     ) -> dict[str, Any] | None:
         """Keep non-profile legacy facts while requiring a direct full statement."""
         name = ctx.user_name or ctx.user_id or "当前用户"
         patterns = [
-            # 明确要求记住
+            # 明确要求记住 (retained even in high_precision_only mode)
             (
                 r"^(?:请)?(?:记住|别忘了?|你要记得|务必记得|一定记得)(.{2,80})$",
                 "explicit_memory",
                 "明确要求",
                 "{name}要求记住：{value}",
             ),
-            # 承诺/约定
-            (
-                r"^(?:我|咱|俺)(?:保证|发誓|答应你|跟你约定|说好了)(.{2,60})$",
-                "explicit_memory",
-                "承诺/约定",
-                "{name}承诺约定：{value}",
-            ),
-            (
-                r"^(?:下次|以后|明天|回头|之后)(?:一定|肯定会|一定会|保证)(.{2,40})$",
-                "explicit_memory",
-                "承诺",
-                "{name}承诺：{value}",
-            ),
-            # 关系表达
-            (
-                r"^(?:你|你呀)(?:是我|是咱)(?:最|特别|很)?(.{2,20})(?:朋友|伙伴|重要的人|信任的人)$",
-                "relationship_claim",
-                "关系定位",
-                "{name}表示关系定位：{value}",
-            ),
-            (
-                r"^(?:我|咱|俺)(?:很|特别|真的|最)?(?:信任|依赖|在意|在乎|珍惜)(.{2,30})$",
-                "relationship_claim",
-                "关系表达",
-                "{name}表达过：{value}",
-            ),
         ]
+        if not high_precision_only:
+            patterns.extend(
+                [
+                    # 承诺/约定
+                    (
+                        r"^(?:我|咱|俺)(?:保证|发誓|答应你|跟你约定|说好了)(.{2,60})$",
+                        "explicit_memory",
+                        "承诺/约定",
+                        "{name}承诺约定：{value}",
+                    ),
+                    (
+                        r"^(?:下次|以后|明天|回头|之后)(?:一定|肯定会|一定会|保证)(.{2,40})$",
+                        "explicit_memory",
+                        "承诺",
+                        "{name}承诺：{value}",
+                    ),
+                    # 关系表达
+                    (
+                        r"^(?:你|你呀)(?:是我|是咱)(?:最|特别|很)?(.{2,20})(?:朋友|伙伴|重要的人|信任的人)$",
+                        "relationship_claim",
+                        "关系定位",
+                        "{name}表示关系定位：{value}",
+                    ),
+                    (
+                        r"^(?:我|咱|俺)(?:很|特别|真的|最)?(?:信任|依赖|在意|在乎|珍惜)(.{2,30})$",
+                        "relationship_claim",
+                        "关系表达",
+                        "{name}表达过：{value}",
+                    ),
+                ]
+            )
         for pattern, memory_type, label, template in patterns:
             match = re.fullmatch(pattern, text)
             if not match:

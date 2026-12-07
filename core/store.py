@@ -80,7 +80,13 @@ from .models import memory_embedding_text_hash
 from .memory_revision import (
     MemoryRevisionError, correction_owner, correction_scope, current_memory, digest, memory_ref, revised_memory,
 )
-from .portrait import cross_scene_whitelisted_fact, escalate_memory_sensitivity
+from .portrait import (
+    _has_hard_safety_or_credential_redline,
+    classify_sensitivity,
+    cross_scene_whitelisted_fact,
+    escalate_memory_sensitivity,
+    escalate_portrait_sensitivity,
+)
 from .profile_quality import normalize_profile_value, profile_quality_decision
 from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
@@ -4698,10 +4704,16 @@ class MemoryStore(SummaryBatchStore):
                     and clean_text(fact.get("producer_kind"), 40) == "summary_assertion"
                 ):
                     llm_cross_scene_safe = True
+                strict_sensitivity = escalate_portrait_sensitivity(
+                    sensitivity,
+                    fact.get("claim_summary"),
+                    scope=source_scope,
+                    portrait_allow_owner_sensitivity_override=False,
+                )
                 if usable_scope == "self_low_global" and cross_scene_whitelisted_fact(
                     dimension=dimension,
                     claim_summary=fact.get("claim_summary"),
-                    sensitivity=sensitivity,
+                    sensitivity=strict_sensitivity,
                     source_scope=source_scope,
                     llm_cross_scene_safe=llm_cross_scene_safe,
                 ):
@@ -5078,6 +5090,8 @@ class MemoryStore(SummaryBatchStore):
             params: list[Any] = [person_id]
             if low_only:
                 query += " AND sensitivity='low'"
+            else:
+                query += " AND sensitivity IN ('low', 'sensitive')"
             # Read a bounded superset before filtering scope, suppression,
             # confidence and freshness.  The bridge never sees rejected rows.
             query += " ORDER BY confidence DESC, updated_at DESC LIMIT ?"
@@ -5086,6 +5100,32 @@ class MemoryStore(SummaryBatchStore):
             items: list[dict[str, Any]] = []
             for row in rows:
                 if not self._portrait_scope_allows_row(row, scope, legacy_scope):
+                    continue
+                claim_summary = clean_text(row["claim_summary"], 240)
+                if low_only:
+                    if classify_sensitivity(claim_summary) != "low":
+                        continue
+                    row_source_scope = clean_text(row["source_scope"], 80)
+                    if (
+                        clean_text(row["usable_scope"], 80) == "self_low_global"
+                        and row_source_scope not in {scope, legacy_scope}
+                        and not cross_scene_whitelisted_fact(
+                            dimension=row["dimension"],
+                            claim_summary=claim_summary,
+                            sensitivity=row["sensitivity"],
+                            source_scope=row_source_scope,
+                            llm_cross_scene_safe=(
+                                True
+                                if clean_text(row["producer_kind"], 40) == "summary_assertion"
+                                else None
+                            ),
+                        )
+                    ):
+                        continue
+                elif (
+                    clean_text(row["sensitivity"], 24).lower() not in {"low", "sensitive"}
+                    or _has_hard_safety_or_credential_redline(claim_summary)
+                ):
                     continue
                 if self._portrait_suppressed_sync(person_id, row["dimension"], row["normalized_claim_hash"], row["source_scope"]):
                     continue

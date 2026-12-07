@@ -96,6 +96,7 @@ from .portrait import (
     cross_scene_whitelisted_fact,
     escalate_memory_sensitivity,
     escalate_portrait_sensitivity,
+    portrait_owner_sensitivity_override_enabled,
 )
 from .identity import (
     IdentityResolver,
@@ -2310,19 +2311,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             },
                         }
                     )
-            capture_mode = clean_text(
-                self.config.get("memory_capture.proposal_mode", "hybrid"), 32
-            ).lower()
-            if capture_mode not in {"hybrid", "summary_first", "explicit_only"}:
-                capture_mode = "hybrid"
-            if self.config.bool("memory_capture.extract_stable_facts", True) and capture_mode == "hybrid":
-                # Hybrid remains backward compatible. summary_first leaves
-                # semantic extraction to the summary provider; explicit_only
-                # keeps timeline capture while requiring the remember tool for
-                # durable user initiated writes.
+            capture_mode, allow_regex_profile_extraction, high_precision_regex_only = (
+                await self._hot_path_regex_extraction_policy(ctx)
+            )
+            if self.config.bool("memory_capture.extract_stable_facts", True) and (
+                allow_regex_profile_extraction or capture_mode == "hybrid"
+            ):
+                # Noisy regex profile/fact extraction runs only in rules_only or
+                # offline/summarizer-disabled fallback; when the LLM summarizer
+                # is enabled and healthy in hybrid mode, classifier skips profile
+                # regexes and only allows the explicit "请记住..." fast-path.
                 derived_memories = self.classifier.derived_user_memories(
                     ctx,
                     source_memory_id=memory_id,
+                    llm_summarizer_active=not allow_regex_profile_extraction,
+                    rules_only=(capture_mode == "rules_only"),
+                    high_precision_only=high_precision_regex_only,
                 )
             else:
                 derived_memories = []
@@ -2426,8 +2430,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         continue
                     derived_id = clean_text(result.get("memory_id"), 120)
                     self._schedule_memory_embedding(derived_id, derived)
-            if capture_mode != "explicit_only":
-                await self.portraits.capture_user_message(ctx, event=event, req=req)
+            if capture_mode != "explicit_only" and allow_regex_profile_extraction:
+                if high_precision_regex_only:
+                    await self.portraits.capture_user_message(
+                        ctx, event=event, req=req, high_precision_only=True
+                    )
+                else:
+                    await self.portraits.capture_user_message(ctx, event=event, req=req)
+                self._ensure_portrait_daily_dispatcher()
+            elif capture_mode != "explicit_only":
                 self._ensure_portrait_daily_dispatcher()
             if not self.config.bool("memory_capture.capture_bot_responses", True):
                 self._schedule_session_summary(ctx, reason="after_user_message")
@@ -2554,8 +2565,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._schedule_source_semantic_maintenance(ctx, captured_id)
         if self.config.bool("memory_capture.record_relationship_edges", True):
             await self.note_relationships(ctx)
-        await self.portraits.capture_user_message(ctx, event=event)
-        self._ensure_portrait_daily_dispatcher()
+        _obs_mode, allow_obs_regex, obs_hp = await self._hot_path_regex_extraction_policy(ctx)
+        if _obs_mode != "explicit_only" and allow_obs_regex:
+            if obs_hp:
+                await self.portraits.capture_user_message(
+                    ctx, event=event, high_precision_only=True
+                )
+            else:
+                await self.portraits.capture_user_message(ctx, event=event)
+        if _obs_mode != "explicit_only":
+            self._ensure_portrait_daily_dispatcher()
         self._schedule_session_summary(ctx, reason="group_conversation")
 
     def _message_capture_allowed(self, ctx: SessionContext, event: Any) -> bool:
@@ -2654,6 +2673,230 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if text and text not in keywords:
                 keywords.append(text)
         return keywords
+
+    def _active_role_aliases(
+        self,
+        ctx: SessionContext | None = None,
+        *,
+        event: Any = None,
+        req: Any = None,
+    ) -> tuple[str, ...]:
+        """Collect dynamic active role aliases (wake prefixes, group capture keywords, host metadata)."""
+        generic = {"bot", "self", "assistant", "ai", "unknown", "none", "null"}
+        aliases: list[str] = []
+
+        def _add(raw_val: Any) -> None:
+            if isinstance(raw_val, str):
+                items: Any = [raw_val]
+            elif isinstance(raw_val, (list, tuple, set)):
+                items = raw_val
+            else:
+                return
+            for item in items:
+                cleaned = clean_text(item, 40)
+                if cleaned and cleaned.casefold() not in generic and cleaned not in aliases:
+                    aliases.append(cleaned)
+
+        _add(self._wake_prefixes())
+        _add(self._group_capture_keywords())
+        if ctx is not None:
+            _add(getattr(ctx, "bot_name", ""))
+        for source in (event, req):
+            if source is None:
+                continue
+            _add(getattr(source, "private_companion_role_aliases", None))
+            _add(getattr(source, "role_aliases", None))
+        return tuple(aliases[:16])
+
+    def _portrait_owner_sensitivity_override(self, scope: Any) -> bool:
+        return portrait_owner_sensitivity_override_enabled(self.config, scope=scope)
+
+    @staticmethod
+    def _extract_optional_laya_turn_bundle(event: Any = None, req: Any = None) -> Any:
+        def _usable_bundle(candidate: Any) -> Any:
+            if candidate is None or candidate == "":
+                return None
+            if getattr(candidate, "is_laya_bundle", None) is False:
+                return None
+            if isinstance(candidate, Mapping):
+                if not candidate:
+                    return None
+                if candidate.get("is_laya_bundle") is False:
+                    return None
+                raw_source = candidate.get("source", "")
+                if raw_source is not None and not isinstance(raw_source, str):
+                    return None
+                norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
+                if norm_source and norm_source != "laya_bundle":
+                    return None
+                if any(
+                    isinstance(candidate.get(field), str) and candidate.get(field).strip()
+                    for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
+                ):
+                    return candidate
+                return None
+            raw_source = getattr(candidate, "source", "")
+            if raw_source is not None and not isinstance(raw_source, str):
+                return None
+            norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
+            if norm_source and norm_source != "laya_bundle":
+                return None
+            if any(
+                isinstance(getattr(candidate, field, None), str)
+                and getattr(candidate, field).strip()
+                for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
+            ):
+                return candidate
+            return None
+
+        def _from_core_context(core_ctx: Any) -> Any:
+            if not isinstance(core_ctx, Mapping):
+                return None
+            prepared = core_ctx.get("prepared")
+            if isinstance(prepared, Mapping):
+                for key in ("laya_turn_bundle", "turn_intent_bundle"):
+                    found = _usable_bundle(prepared.get(key))
+                    if found is not None:
+                        return found
+            for key in ("laya_turn_bundle", "turn_intent_bundle"):
+                found = _usable_bundle(core_ctx.get(key))
+                if found is not None:
+                    return found
+            return None
+
+        bundle_keys = (
+            "_companion_v2_laya_turn_bundle",
+            "laya_turn_bundle",
+            "private_companion_laya_turn_bundle",
+            "private_companion_turn_intent_bundle",
+            "turn_intent_bundle",
+        )
+        for source in (event, req):
+            if source is None:
+                continue
+            for extra_key in bundle_keys:
+                found = _usable_bundle(_read_event_extra(source, extra_key))
+                if found is not None:
+                    return found
+            found = _from_core_context(_read_event_extra(source, "_companion_v2_core_reply_context"))
+            if found is not None:
+                return found
+            if isinstance(source, Mapping):
+                for map_key in bundle_keys:
+                    found = _usable_bundle(source.get(map_key))
+                    if found is not None:
+                        return found
+                found = _from_core_context(source.get("_companion_v2_core_reply_context"))
+                if found is not None:
+                    return found
+            for attr in bundle_keys:
+                found = _usable_bundle(getattr(source, attr, None))
+                if found is not None:
+                    return found
+            found = _from_core_context(getattr(source, "_companion_v2_core_reply_context", None))
+            if found is not None:
+                return found
+        return None
+
+    @staticmethod
+    def _is_canonical_chat_umo(session_id: str, scope: str, platform: str) -> bool:
+        """Return True iff ``session_id`` is a canonical chat-window UMO matching ``scope`` and ``platform``."""
+        sess = clean_text(session_id, 200)
+        plat = clean_text(platform, 80)
+        norm_scope = clean_text(scope, 40).lower()
+        if not sess or not plat or norm_scope not in {"private", "group"}:
+            return False
+        sess_lower = sess.casefold()
+        if sess_lower.startswith(
+            ("private_companion:", "private_companion_v2:", "together_companion:", "external:")
+        ):
+            return False
+        parts = sess.split(":", 2)
+        if len(parts) != 3:
+            return False
+        umo_platform = parts[0].strip()
+        umo_kind = parts[1].strip().casefold()
+        umo_target = parts[2].strip()
+        if not umo_platform or umo_platform.casefold() != plat.casefold():
+            return False
+        if not umo_kind or umo_kind in {"proactive", "synthetic", "journal", "internal", "unknown"}:
+            return False
+        if norm_scope == "private" and umo_kind == "groupmessage":
+            return False
+        if norm_scope == "group" and umo_kind == "friendmessage":
+            return False
+        placeholders = {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+        if not umo_target or umo_target.casefold() in placeholders:
+            return False
+        return True
+
+    async def _hot_path_regex_extraction_policy(self, ctx: SessionContext) -> tuple[str, bool, bool]:
+        """Return ``(capture_mode, allow_regex_extraction, high_precision_only)``.
+
+        When the LLM summarizer is active and healthy, hot-path regex profile and
+        promise extraction is bypassed so Summarizer structured assertions and the
+        ``remember`` tool remain authoritative. When the summarizer is explicitly
+        disabled (outside ``rules_only``), only the high-precision subset runs.
+        """
+        capture_mode = clean_text(
+            self.config.get("memory_capture.proposal_mode", "hybrid"), 32
+        ).lower()
+        if capture_mode not in {"hybrid", "summary_first", "explicit_only", "rules_only"}:
+            capture_mode = "hybrid"
+        if capture_mode in {"summary_first", "explicit_only"}:
+            return capture_mode, False, False
+        if capture_mode == "rules_only":
+            return capture_mode, True, False
+        llm_summarizer_healthy = await self._llm_summarizer_active_and_healthy(ctx)
+        if llm_summarizer_healthy:
+            return capture_mode, False, False
+        summarizer_disabled = not self.config.bool("memory_summary.enabled", True)
+        return capture_mode, True, summarizer_disabled
+
+    async def _llm_summarizer_active_and_healthy(self, ctx: SessionContext) -> bool:
+        """Return True when LLM summarization is enabled, healthy, and not in rules_only mode."""
+        capture_mode = clean_text(
+            self.config.get("memory_capture.proposal_mode", "hybrid"), 32
+        ).lower()
+        if capture_mode == "rules_only":
+            return False
+        if not self.config.bool("memory_summary.enabled", True):
+            return False
+        admission = getattr(self, "_summary_admission", None)
+        if admission is not None and not admission.allows("", force=False):
+            return False
+        if bool(getattr(self, "_summary_provider_unhealthy", False)):
+            return False
+        raw_fallbacks = self.config.get("memory_summary.fallback_provider_ids")
+        fallback_sig = (
+            tuple(str(item) for item in raw_fallbacks)
+            if isinstance(raw_fallbacks, (list, tuple))
+            else str(raw_fallbacks or "")
+        )
+        cache_key = (
+            clean_text(self.config.get("memory_summary.provider_id", ""), 160),
+            fallback_sig,
+            clean_text(ctx.session_id, 160),
+            id(getattr(self, "context", None)),
+        )
+        cache = self.__dict__.get("_summary_provider_probe_cache")
+        if not isinstance(cache, dict):
+            cache = {}
+            self._summary_provider_probe_cache = cache
+        now = time.monotonic()
+        cached = cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < 30.0:
+            return cached[1]
+        try:
+            attempts = await self._summary_provider_attempts(ctx)
+        except Exception:
+            return False
+        available = bool(attempts)
+        if len(cache) >= 128:
+            oldest_key = min(cache.items(), key=lambda entry: entry[1][0])[0]
+            cache.pop(oldest_key, None)
+        cache[cache_key] = (now, available)
+        return available
 
     async def read_unified_profile_portrait(self, request: dict[str, Any], *, limit: int = 8) -> dict[str, Any]:
         """Read a pre-authorized low-sensitivity summary through the Bridge."""
@@ -4229,8 +4472,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self.config.bool("memory_capture.record_relationship_edges", True):
             await self.note_relationships(ctx)
         if own_text:
-            await self.portraits.capture_user_message(ctx, event=event)
-            self._ensure_portrait_daily_dispatcher()
+            _fwd_mode, allow_fwd_regex, fwd_hp = await self._hot_path_regex_extraction_policy(ctx)
+            if _fwd_mode != "explicit_only" and allow_fwd_regex:
+                if fwd_hp:
+                    await self.portraits.capture_user_message(
+                        ctx, event=event, high_precision_only=True
+                    )
+                else:
+                    await self.portraits.capture_user_message(ctx, event=event)
+            if _fwd_mode != "explicit_only":
+                self._ensure_portrait_daily_dispatcher()
         self._schedule_session_summary(ctx, reason="group_conversation")
 
     @staticmethod
@@ -4643,6 +4894,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memory_id": memory_id,
                 "source_plugin": record.source_plugin,
             }
+            bot_display_name = clean_text(
+                (record.subject.name if record.subject.kind == "bot" else "")
+                or rec_meta.get("bot_name")
+                or rec_meta.get("sender_name"),
+                80,
+            )
+            if bot_display_name and bot_display_name.casefold() not in placeholders:
+                timeline_meta["sender_name"] = bot_display_name
+                timeline_meta["bot_name"] = bot_display_name
+            external_msg_id = clean_text(
+                rec_meta.get("message_id")
+                or rec_meta.get("contact_id")
+                or rec_meta.get("delivery_id")
+                or f"external:{memory_id}",
+                120,
+            )
+            if external_msg_id:
+                timeline_meta["message_id"] = external_msg_id
             if platform_val:
                 timeline_meta["platform"] = platform_val
             if owner_bot_id:
@@ -4660,18 +4929,30 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 val = clean_text(rec_meta.get(key), 120)
                 if val:
                     timeline_meta[key] = val
+            mem_type_lower = clean_text(record.memory_type, 80).lower()
             session_lower = clean_text(record.session_id, 200).casefold()
+            is_verified_chat_proactive = (
+                mem_type_lower == "proactive_message"
+                and record.scope in {"private", "group"}
+                and self._is_canonical_chat_umo(record.session_id, record.scope, platform_val)
+                and bool(
+                    platform_val
+                    and platform_val.casefold() != "cron"
+                    and owner_bot_id
+                    and persona_id
+                )
+            )
             is_settled_external_mirror = (
-                clean_text(record.memory_type, 80).lower()
-                in {"proactive_message", "persona_life", "qzone_action", "schedule_fragment"}
+                mem_type_lower in {"persona_life", "qzone_action", "schedule_fragment"}
+                or (mem_type_lower == "proactive_message" and not is_verified_chat_proactive)
                 or session_lower.startswith(
-                    ("private_companion:", "private_companion_v2:", "together_companion:")
+                    ("private_companion:", "private_companion_v2:", "together_companion:", "external:")
                 )
                 or record.scope not in {"private", "group"}
             )
             has_valid_summary_identity = bool(
                 platform_val
-                and platform_val != "cron"
+                and platform_val.casefold() != "cron"
                 and owner_bot_id
                 and persona_id
                 and not is_settled_external_mirror
@@ -4685,6 +4966,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 object_id=target_user_id or record.object.id,
                 content=timeline_content or record.content,
                 metadata=timeline_meta,
+                occurred_at=record.occurred_at,
                 summarized_at=timeline_summarized,
             )
         return memory_id
@@ -10330,6 +10612,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 (payload or {}).get("sensitivity"),
                 f"{content}\n{evidence}",
                 scope=ctx.scope,
+                portrait_allow_owner_sensitivity_override=self._portrait_owner_sensitivity_override(
+                    ctx.scope
+                ),
             )
             record = MemoryRecord(
                 id=self.stable_id("summary_batch", batch_id),
@@ -10901,6 +11186,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             (payload or {}).get("sensitivity"),
             f"{body}\n{candidate_evidence}",
             scope=ctx.scope,
+            portrait_allow_owner_sensitivity_override=self._portrait_owner_sensitivity_override(
+                ctx.scope
+            ),
         )
         record = MemoryRecord(
             id=self.stable_id("summary_batch", batch_id),
@@ -11208,14 +11496,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         value = assertion["value"]
         qualifier = assertion["qualifier"]
         content = f"{qualifier}：{value}" if qualifier else value
+        owner_sensitivity_override = self._portrait_owner_sensitivity_override(ctx.scope)
         portrait_sensitivity = escalate_portrait_sensitivity(
             assertion.get("sensitivity"),
             f"{value} {content}",
+            scope=ctx.scope,
+            portrait_allow_owner_sensitivity_override=owner_sensitivity_override,
+        )
+        strict_portrait_sensitivity = escalate_portrait_sensitivity(
+            assertion.get("sensitivity"),
+            f"{value} {content}",
+            scope=ctx.scope,
+            portrait_allow_owner_sensitivity_override=False,
         )
         llm_cross_scene = assertion.get("cross_scene_safe")
         if not isinstance(llm_cross_scene, bool):
             llm_cross_scene = None
-        if ctx.scope == "group" or portrait_sensitivity != "low" or llm_cross_scene is False:
+        if ctx.scope == "group" or strict_portrait_sensitivity != "low" or llm_cross_scene is False:
             cross_scene = False
         elif dimension in CROSS_SCENE_DIMENSIONS:
             cross_scene = True
@@ -11223,9 +11520,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             cross_scene = cross_scene_whitelisted_fact(
                 dimension=dimension,
                 claim_summary=content,
-                sensitivity=portrait_sensitivity,
+                sensitivity=strict_portrait_sensitivity,
                 source_scope="private",
-                llm_cross_scene_safe=True,
+                llm_cross_scene_safe=llm_cross_scene,
             )
         else:
             cross_scene = False
@@ -11235,6 +11532,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             f"{content}\n" + "\n".join(evidence[:3]),
             scope=ctx.scope,
             floor=assertion_memory_floor,
+            portrait_allow_owner_sensitivity_override=owner_sensitivity_override,
         )
         short_term_auto = (not promotable) and bool(short_term_visible)
         visible_auto = promotable or short_term_auto
@@ -16381,7 +16679,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         recent_fact_context = await self._recent_fact_guard_context(ctx)
         recent_cross_window_context = await self._recent_cross_window_context(ctx)
-        turn_signal = analyze_turn_signal(explicit_query or ctx.message_text)
+        shared_bundle = self._extract_optional_laya_turn_bundle(event, req)
+        turn_signal = analyze_turn_signal(
+            explicit_query or ctx.message_text,
+            laya_turn_bundle=shared_bundle,
+            role_aliases=self._active_role_aliases(ctx, event=event, req=req),
+        )
         time_intent = parse_time_intent(explicit_query or ctx.message_text)
         route_text = explicit_query or ctx.message_text
         directed_at_bot = ctx.scope == "group" and self._message_is_directed_at_bot(ctx, event)
@@ -16774,7 +17077,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return
         self._sanitize_request_history_for_companion(ctx, req)
-        turn_signal = analyze_turn_signal(ctx.message_text)
+        shared_bundle = self._extract_optional_laya_turn_bundle(event, req)
+        turn_signal = analyze_turn_signal(
+            ctx.message_text,
+            laya_turn_bundle=shared_bundle,
+            role_aliases=self._active_role_aliases(ctx, event=event, req=req),
+        )
         low_guard_enabled = self._context_bool(ctx, "low_information_guard_enabled", True)
         skip_long_memory = bool(
             low_guard_enabled

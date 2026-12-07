@@ -21,6 +21,7 @@ from .portrait import (
     extract_explicit_candidates,
     normalized_claim_hash,
     portrait_access_decision,
+    portrait_owner_sensitivity_override_enabled,
 )
 from .portrait_namespace import portrait_namespace_decision
 
@@ -206,6 +207,9 @@ class PortraitService:
             "seed_memories": list((self_built or {}).get("memories") or []),
         }
 
+    def _owner_sensitivity_override(self, scope: Any) -> bool:
+        return portrait_owner_sensitivity_override_enabled(self.config, scope=scope)
+
     async def _record_candidates(
         self,
         *,
@@ -214,9 +218,16 @@ class PortraitService:
         session_id: str,
         message_id: str,
         text: str,
+        high_precision_only: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Turn one piece of the person's own text into portrait facts."""
-        candidates = extract_explicit_candidates(text)
+        override = self._owner_sensitivity_override(scope)
+        candidates = extract_explicit_candidates(
+            text,
+            scope=scope,
+            high_precision_only=high_precision_only,
+            portrait_allow_owner_sensitivity_override=override,
+        )
         if not candidates:
             return 0, {}
         evidence = build_evidence(
@@ -232,6 +243,12 @@ class PortraitService:
             return 0, evidence_result
         created = 0
         for candidate in candidates:
+            strict_sensitivity = escalate_portrait_sensitivity(
+                candidate.get("sensitivity"),
+                candidate["claim_summary"],
+                scope=scope,
+                portrait_allow_owner_sensitivity_override=False,
+            )
             fact = {
                 **candidate,
                 "person_id": person_ref["person_id"],
@@ -241,7 +258,7 @@ class PortraitService:
                 if cross_scene_whitelisted_fact(
                     dimension=candidate["dimension"],
                     claim_summary=candidate["claim_summary"],
-                    sensitivity=candidate["sensitivity"],
+                    sensitivity=strict_sensitivity,
                     source_scope=scope,
                 )
                 else "source_only",
@@ -261,7 +278,14 @@ class PortraitService:
                 )
         return created, {}
 
-    async def capture_user_message(self, ctx: SessionContext, *, event: Any = None, req: Any = None) -> dict[str, Any]:
+    async def capture_user_message(
+        self,
+        ctx: SessionContext,
+        *,
+        event: Any = None,
+        req: Any = None,
+        high_precision_only: bool = False,
+    ) -> dict[str, Any]:
         """Capture only a sender's own message as portrait evidence.
 
         The raw message is used transiently to derive a hash and deterministic
@@ -284,7 +308,16 @@ class PortraitService:
             }
         source_scope = str(synced.get("source_scope") or "")
         seeds = list(synced.get("seed_memories") or [])
-        has_current = bool(extract_explicit_candidates(ctx.message_text))
+        has_current = bool(
+            extract_explicit_candidates(
+                ctx.message_text,
+                scope=source_scope,
+                high_precision_only=high_precision_only,
+                portrait_allow_owner_sensitivity_override=self._owner_sensitivity_override(
+                    source_scope
+                ),
+            )
+        )
         if not has_current and not seeds:
             return {
                 "ok": True,
@@ -298,6 +331,7 @@ class PortraitService:
             session_id=ctx.session_id,
             message_id=ctx.message_id,
             text=ctx.message_text,
+            high_precision_only=high_precision_only,
         )
         for memory in seeds:
             if not isinstance(memory, dict):
@@ -312,6 +346,7 @@ class PortraitService:
                 session_id=ctx.session_id,
                 message_id=f"memory:{memory_id}",
                 text=content,
+                high_precision_only=high_precision_only,
             )
             created += more
         if created == 0 and evidence_result:
@@ -391,9 +426,18 @@ class PortraitService:
             evidence_result = await self.store.add_portrait_evidence(evidence)
             if not evidence_result.get("ok"):
                 continue
+            override = self._owner_sensitivity_override(source_scope)
             sensitivity = escalate_portrait_sensitivity(
                 assertion.get("sensitivity"),
                 f"{value} {claim_summary}",
+                scope=source_scope,
+                portrait_allow_owner_sensitivity_override=override,
+            )
+            strict_sensitivity = escalate_portrait_sensitivity(
+                assertion.get("sensitivity"),
+                f"{value} {claim_summary}",
+                scope=source_scope,
+                portrait_allow_owner_sensitivity_override=False,
             )
             llm_cross_scene = assertion.get("cross_scene_safe")
             if not isinstance(llm_cross_scene, bool):
@@ -403,7 +447,7 @@ class PortraitService:
                 if cross_scene_whitelisted_fact(
                     dimension=dimension,
                     claim_summary=claim_summary,
-                    sensitivity=sensitivity,
+                    sensitivity=strict_sensitivity,
                     source_scope=source_scope,
                     llm_cross_scene_safe=llm_cross_scene,
                 )
@@ -451,7 +495,14 @@ class PortraitService:
         }
 
     async def read_summary(self, request: dict[str, Any], *, limit: int = 8) -> dict[str, Any]:
-        decision = portrait_access_decision(request)
+        req_scope = request.get("scope") if isinstance(request, dict) else ""
+        if isinstance(request, dict) and isinstance(request.get("namespace_context"), dict):
+            req_scope = request["namespace_context"].get("source_scope") or req_scope
+        initial_override = self._owner_sensitivity_override(req_scope)
+        decision = portrait_access_decision(
+            request,
+            portrait_allow_owner_sensitivity_override=initial_override,
+        )
         if not decision["candidates_allowed"]:
             return {"ok": False, "code": decision["code"], "items": [], "decision": decision}
         person_ref = request.get("person_ref") if isinstance(request.get("person_ref"), dict) else {}
@@ -469,6 +520,13 @@ class PortraitService:
                 "items": [],
                 "decision": decision,
             }
+        resolved_scope = str(namespace.get("source_scope") or "")
+        effective_override = self._owner_sensitivity_override(resolved_scope)
+        if effective_override != initial_override:
+            decision = portrait_access_decision(
+                {**request, "scope": resolved_scope},
+                portrait_allow_owner_sensitivity_override=effective_override,
+            )
         projection = await self.store.portrait_projection_decision(person_ref)
         if not projection.get("ok"):
             return {
@@ -480,10 +538,10 @@ class PortraitService:
         target = clean_text(request.get("target_person_id"), 80)
         result = await self.store.portrait_summary(
             target,
-            scope=str(namespace.get("source_scope") or ""),
+            scope=resolved_scope,
             legacy_scope=str(namespace.get("legacy_scope") or ""),
             limit=max(1, min(16, int(limit))),
-            low_only=True,
+            low_only=not effective_override,
             usage_min_confidence=self.config.float("portrait.usage_min_confidence", 0.75),
             inferred_freshness_days=self.config.int("portrait.inferred_freshness_days", 90),
         )

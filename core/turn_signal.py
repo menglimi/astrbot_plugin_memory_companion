@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from .models import clean_text
 
@@ -16,6 +18,9 @@ class TurnSignal:
     standalone_request: bool = False
     emotional_tone: str = "neutral"
     intimacy_level: float = 0.0
+    turn_posture: str = ""
+    memory_recall_need: str = ""
+    signal_source: str = "rules"
 
 
 AFFECTION_CHARS = "摸贴抱蹭亲揉拍戳"
@@ -34,11 +39,6 @@ AFFECTION_TARGETS = {
     "你",
     "你呀",
     "你哦",
-    "星缘",
-    "缘缘",
-    "诺星缘",
-    "小星缘",
-    "小缘",
     "宝宝",
     "宝贝",
     "老婆",
@@ -358,9 +358,205 @@ INTIMACY_MARKERS = (
 )
 
 
-def analyze_turn_signal(text: str) -> TurnSignal:
+_VALID_RECALL_NEEDS = frozenset({"none", "light", "deep"})
+_VALID_TONES = frozenset({
+    "neutral",
+    "warm",
+    "playful",
+    "serious",
+    "vulnerable",
+    "distressed",
+    "nostalgic",
+    "stressed",
+    "upset",
+    "distant",
+})
+_TONE_DEFAULT_INTIMACY = {
+    "vulnerable": 0.65,
+    "warm": 0.55,
+    "nostalgic": 0.45,
+    "playful": 0.35,
+    "distressed": 0.3,
+    "upset": 0.3,
+    "stressed": 0.25,
+    "serious": 0.15,
+    "distant": 0.0,
+    "neutral": 0.0,
+}
+
+
+def _extract_bundle_fields(raw_bundle: Any) -> dict[str, Any] | None:
+    """Normalize an optional shared Laya/turn-intent bundle without extra module coupling."""
+    if raw_bundle is None:
+        return None
+    if getattr(raw_bundle, "is_laya_bundle", None) is False:
+        return None
+    if isinstance(raw_bundle, Mapping):
+        if raw_bundle.get("is_laya_bundle") is False:
+            return None
+        getter = raw_bundle.get
+    else:
+        getter = lambda key, default="": getattr(raw_bundle, key, default)
+    raw_source = getter("source", "")
+    if raw_source is not None and not isinstance(raw_source, str):
+        return None
+    source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
+    # Align strictly with #197 HybridRecallGate: reject non-authoritative sources
+    # such as "rules_only", "fallback", "heuristic", "degraded", etc.
+    if source and source != "laya_bundle":
+        return None
+    source = "laya_bundle"
+
+    raw_recall = getter("memory_recall_need", "")
+    recall_need = clean_text(raw_recall, 24).lower() if isinstance(raw_recall, str) else ""
+    if recall_need not in _VALID_RECALL_NEEDS:
+        recall_need = ""
+    if recall_need:
+        has_head = getattr(raw_bundle, "has_head", None) if not isinstance(raw_bundle, Mapping) else None
+        if callable(has_head):
+            try:
+                if not has_head("memory_recall_need"):
+                    recall_need = ""
+            except Exception:
+                recall_need = ""
+        else:
+            raw_heads = getter("evaluated_heads", None)
+            if isinstance(raw_heads, (list, tuple, set, frozenset)) and raw_heads:
+                if "memory_recall_need" not in raw_heads:
+                    recall_need = ""
+    raw_tone = getter("turn_tone", "")
+    if not (isinstance(raw_tone, str) and raw_tone.strip()):
+        raw_tone = getter("emotional_tone", "")
+    turn_tone = clean_text(raw_tone, 24).lower() if isinstance(raw_tone, str) else ""
+    if turn_tone not in _VALID_TONES:
+        turn_tone = ""
+    raw_posture = getter("turn_posture", "")
+    turn_posture = clean_text(raw_posture, 32).lower() if isinstance(raw_posture, str) else ""
+    if not (recall_need or turn_tone or turn_posture):
+        return None
+    raw_intimacy = getter("intimacy_level", None)
+    try:
+        intimacy = max(0.0, min(1.0, float(raw_intimacy))) if raw_intimacy is not None else None
+    except (TypeError, ValueError):
+        intimacy = None
+    return {
+        "memory_recall_need": recall_need,
+        "turn_tone": turn_tone,
+        "turn_posture": turn_posture,
+        "intimacy_level": intimacy,
+        "source": source,
+    }
+
+
+def analyze_turn_signal(
+    text: str,
+    *,
+    laya_turn_bundle: Any = None,
+    turn_intent_bundle: Any = None,
+    role_aliases: Iterable[str] | None = None,
+) -> TurnSignal:
     compact = _compact_message(text)
     terms = message_terms(text)
+    normalized_role_aliases = _normalize_role_aliases(role_aliases)
+    bundle = _extract_bundle_fields(
+        laya_turn_bundle if laya_turn_bundle is not None else turn_intent_bundle
+    )
+    if bundle is not None:
+        emotional_tone = bundle["turn_tone"] or _detect_emotional_tone(compact)
+        intimacy_level = (
+            bundle["intimacy_level"]
+            if bundle["intimacy_level"] is not None
+            else (
+                _TONE_DEFAULT_INTIMACY.get(bundle["turn_tone"], 0.0)
+                if bundle["turn_tone"]
+                else _detect_intimacy_level(compact)
+            )
+        )
+        recall_need = bundle["memory_recall_need"]
+        turn_posture = bundle["turn_posture"]
+        signal_source = bundle["source"]
+        if not compact:
+            return TurnSignal(
+                kind="empty",
+                low_information=True,
+                reason="empty_message",
+                terms=terms,
+                emotional_tone="neutral",
+                intimacy_level=0.0,
+                turn_posture=turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=signal_source,
+            )
+        # Do NOT fold recall_need == "none" into low_information=True here:
+        # TurnSignal only passes through the Laya recall hint alongside local
+        # linguistic signals so downstream configurable recall_gate.mode
+        # (off / rules_only / laya_only / auto) retains sole gating authority.
+        context_dependent = (
+            False if recall_need == "deep" else _has_context_dependent_marker(compact)
+        )
+        standalone_request = _has_standalone_request_marker(compact)
+        if recall_need in {"light", "deep"}:
+            return TurnSignal(
+                kind="normal",
+                low_information=False,
+                reason=f"laya_bundle:memory_recall_need={recall_need}",
+                terms=terms,
+                context_dependent=context_dependent,
+                standalone_request=standalone_request,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=signal_source,
+            )
+        if _is_reaction_only(compact):
+            return TurnSignal(
+                kind="reaction",
+                low_information=True,
+                reason="reaction_only",
+                terms=terms,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=signal_source,
+            )
+        if _is_affection_only(compact, role_aliases=normalized_role_aliases):
+            return TurnSignal(
+                kind="affection",
+                low_information=True,
+                reason="affection_only",
+                terms=terms,
+                emotional_tone=emotional_tone,
+                intimacy_level=max(intimacy_level, 0.72),
+                turn_posture=turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=signal_source,
+            )
+        if _is_correction_only(compact):
+            return TurnSignal(
+                kind="correction",
+                low_information=True,
+                context_dependent=True,
+                reason="correction_only",
+                terms=terms,
+                emotional_tone=emotional_tone,
+                intimacy_level=intimacy_level,
+                turn_posture=turn_posture,
+                memory_recall_need=recall_need,
+                signal_source=signal_source,
+            )
+        return TurnSignal(
+            terms=terms,
+            context_dependent=context_dependent,
+            standalone_request=standalone_request,
+            emotional_tone=emotional_tone,
+            intimacy_level=intimacy_level,
+            turn_posture=turn_posture,
+            memory_recall_need=recall_need,
+            signal_source=signal_source,
+        )
+
     context_dependent = _has_context_dependent_marker(compact)
     standalone_request = _has_standalone_request_marker(compact)
     emotional_tone = _detect_emotional_tone(compact)
@@ -383,7 +579,7 @@ def analyze_turn_signal(text: str) -> TurnSignal:
             emotional_tone="playful" if any(m in compact for m in ("哈", "嘻", "嘿", "草", "乐")) else "neutral",
             intimacy_level=intimacy_level,
         )
-    if _is_affection_only(compact):
+    if _is_affection_only(compact, role_aliases=normalized_role_aliases):
         return TurnSignal(
             kind="affection",
             low_information=True,
@@ -419,7 +615,22 @@ def _compact_message(text: str) -> str:
     return value.lower()
 
 
-def _is_affection_only(compact: str) -> bool:
+def _normalize_role_aliases(role_aliases: Iterable[str] | None) -> frozenset[str]:
+    if not role_aliases:
+        return frozenset()
+    if isinstance(role_aliases, str):
+        items: Iterable[str] = (role_aliases,)
+    else:
+        items = role_aliases
+    normalized: set[str] = set()
+    for item in items:
+        compact = _compact_message(clean_text(item, 40))
+        if compact and len(compact) <= 16:
+            normalized.add(compact)
+    return frozenset(normalized)
+
+
+def _is_affection_only(compact: str, *, role_aliases: frozenset[str] = frozenset()) -> bool:
     if not compact:
         return False
     rest = compact
@@ -427,17 +638,17 @@ def _is_affection_only(compact: str) -> bool:
         rest = rest.replace(unit, "")
     if not rest:
         return True
-    if _is_affection_target(rest):
+    if _is_affection_target(rest, role_aliases=role_aliases):
         return True
     if len(compact) >= 2 and all(ch in AFFECTION_CHARS for ch in compact):
         return True
     return False
 
 
-def _is_affection_target(rest: str) -> bool:
+def _is_affection_target(rest: str, *, role_aliases: frozenset[str] = frozenset()) -> bool:
     if not rest:
         return True
-    if rest in AFFECTION_TARGETS:
+    if rest in AFFECTION_TARGETS or (role_aliases and rest in role_aliases):
         return True
     if len(rest) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", rest):
         if len(rest) == 2 and rest[0] == rest[1]:

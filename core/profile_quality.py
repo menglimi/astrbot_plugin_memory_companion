@@ -15,6 +15,18 @@ from typing import Any
 RULE_EXTRACTOR = "rule_v2"
 PROFILE_MEMORY_TYPES = frozenset({"user_profile", "user_preference", "user_habit"})
 PROFILE_STATES = frozenset({"candidate", "active", "rejected", "superseded"})
+HIGH_PRECISION_PROFILE_DIMENSIONS = frozenset(
+    {
+        "preferred_address",
+        "dietary_restriction",
+        "birthday",
+        "boundary",
+        "preference",
+        "occupation",
+        "education",
+    }
+)
+HIGH_PRECISION_MIN_SCORE = 0.88
 
 _TRIM_CHARS = " \t\r\n，,。！？!?；;：:、"
 _QUOTE_PAIRS = (
@@ -840,12 +852,41 @@ def _non_address_candidates(clause: str) -> list[dict[str, Any]]:
     return results
 
 
-def extract_profile_candidates(text: Any) -> list[dict[str, Any]]:
+def _is_high_precision_candidate(candidate: dict[str, Any]) -> bool:
+    if str(candidate.get("profile_dimension") or "") not in HIGH_PRECISION_PROFILE_DIMENSIONS:
+        return False
+    if str(candidate.get("extraction_quality") or "").lower() != "explicit":
+        return False
+    if str(candidate.get("evidence_strength") or "").lower() != "direct_statement":
+        return False
+    if str(candidate.get("profile_state") or "").lower() != "active":
+        return False
+    try:
+        score = float(candidate.get("extraction_quality_score") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return score >= HIGH_PRECISION_MIN_SCORE
+
+
+def extract_profile_candidates(
+    text: Any,
+    *,
+    llm_summarizer_active: bool = False,
+    rules_only: bool = True,
+    high_precision_only: bool = False,
+) -> list[dict[str, Any]]:
     """Extract explicit, self-attributed stable profile candidates.
 
     Rejected, reported, quoted, temporary, and interrogative statements are not
     returned.  Their source message remains available to the ordinary timeline.
+    When ``llm_summarizer_active=True`` and ``rules_only`` is False, hot-path
+    regex profile extraction is bypassed so contextual LLM summarization owns
+    profile assertions without regex pollution.  When ``high_precision_only=True``
+    (used when the summarizer is disabled), only high-precision explicit direct
+    statements are retained.
     """
+    if llm_summarizer_active and not rules_only:
+        return []
     source = _source_text(text)
     if not source:
         return []
@@ -865,6 +906,8 @@ def extract_profile_candidates(text: Any) -> list[dict[str, Any]]:
         else:
             candidates.extend(_non_address_candidates(clause))
         for candidate in candidates:
+            if high_precision_only and not _is_high_precision_candidate(candidate):
+                continue
             key = (
                 str(candidate["profile_dimension"]),
                 str(candidate["kind"]),
@@ -875,6 +918,22 @@ def extract_profile_candidates(text: Any) -> list[dict[str, Any]]:
             seen.add(key)
             results.append(candidate)
     return results
+
+
+def extract_profile_candidates_gated(
+    text: Any,
+    *,
+    llm_summarizer_active: bool = False,
+    rules_only: bool = False,
+    high_precision_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Hot-path gated wrapper: only runs regex extraction when summarizer is inactive."""
+    return extract_profile_candidates(
+        text,
+        llm_summarizer_active=llm_summarizer_active,
+        rules_only=rules_only,
+        high_precision_only=high_precision_only,
+    )
 
 
 def profile_rejection_reason(text: Any) -> str:
@@ -1134,11 +1193,14 @@ def profile_quality_gate_passed(
 
 
 __all__ = [
+    "HIGH_PRECISION_MIN_SCORE",
+    "HIGH_PRECISION_PROFILE_DIMENSIONS",
     "PROFILE_MEMORY_TYPES",
     "PROFILE_STATES",
     "RULE_EXTRACTOR",
     "extract_preferred_address",
     "extract_profile_candidates",
+    "extract_profile_candidates_gated",
     "normalize_profile_value",
     "profile_candidate_metadata",
     "profile_quality_activation_check",
