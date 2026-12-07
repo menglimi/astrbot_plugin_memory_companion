@@ -1072,6 +1072,8 @@ def _profile_payload_checks(
         return False, "profile_normalized_value_mismatch"
     if _has_profile_conflict(metadata):
         return False, "profile_conflict"
+    if metadata.get("write_salience_rejected") is True:
+        return False, "profile_write_salience_rejected"
     try:
         score = float(metadata.get("extraction_quality_score"))
     except (TypeError, ValueError):
@@ -1192,12 +1194,52 @@ def profile_quality_gate_passed(
     return bool(passed)
 
 
+def apply_write_salience_gate(
+    metadata: dict[str, Any],
+    *,
+    salience_score: float | None,
+    allow: bool,
+    source: str = "jev",
+    reason: str = "",
+    min_active_score: float = 0.35,
+    reject_below_score: float = 0.20,
+) -> tuple[dict[str, Any], str]:
+    """Optionally annotate/demote rule-profile metadata using a fast write-salience gate.
+
+    When ``source != "jev"`` (e.g. Laya/Decision unavailable or ``rules_only``),
+    returns ``(metadata, "passthrough")`` untouched so deterministic behavior is
+    100% preserved.
+    """
+    updated = dict(metadata) if isinstance(metadata, dict) else {}
+    if source != "jev" or salience_score is None:
+        return updated, "passthrough"
+    try:
+        score = max(0.0, min(1.0, float(salience_score)))
+    except (TypeError, ValueError):
+        return updated, "passthrough"
+    updated["write_salience_score"] = round(score, 4)
+    updated["write_salience_source"] = source
+    if not allow and score < float(reject_below_score):
+        updated["write_salience_rejected"] = True
+        updated["rejection_reason"] = _clean_text(reason, 80) or "profile_write_salience_rejected"
+        return updated, "rejected"
+    if (not allow) or score < float(min_active_score):
+        updated["write_salience_demoted"] = True
+        if _clean_text(updated.get("profile_state"), 32).lower() == "active":
+            updated["profile_state"] = "candidate"
+        if _clean_text(updated.get("profile_status"), 32).lower() == "active":
+            updated["profile_status"] = "candidate"
+        return updated, "demoted"
+    return updated, "allowed"
+
+
 __all__ = [
     "HIGH_PRECISION_MIN_SCORE",
     "HIGH_PRECISION_PROFILE_DIMENSIONS",
     "PROFILE_MEMORY_TYPES",
     "PROFILE_STATES",
     "RULE_EXTRACTOR",
+    "apply_write_salience_gate",
     "extract_preferred_address",
     "extract_profile_candidates",
     "extract_profile_candidates_gated",

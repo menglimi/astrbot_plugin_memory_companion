@@ -129,9 +129,27 @@ PROMPT_TEMPLATE_MAP: dict[str, PromptTemplateSpec] = {
     spec.id: spec for spec in PROMPT_TEMPLATE_SPECS
 }
 
-_JSON_HINT_RE = re.compile(r"\bjson\b", re.IGNORECASE)
+_JSON_HINT_RE = re.compile(r"(?<![A-Za-z0-9_])json(?![A-Za-z0-9_])", re.IGNORECASE)
 _PLAIN_TEXT_OVERRIDE_RE = re.compile(r"(?:不要|禁止|无需|不用)\s*json", re.IGNORECASE)
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+JSON_ANCHOR_SUFFIX = "请严格输出单个标准 JSON 对象。"
+
+
+def ensure_json_prompt_anchor(system_prompt: str, user_prompt: str = "") -> tuple[str, str]:
+    """Guarantee a minimal non-removable ``json`` anchor when ``json_object`` mode is active.
+
+    OpenAI-compatible endpoints reject ``response_format={"type": "json_object"}``
+    with HTTP 400 unless ``messages`` contain the word ``json``. Custom user
+    ``summary_system`` or ``decay_summary_system`` overrides may omit it; this
+    helper appends the minimal anchor only when absent so default prompts incur
+    zero extra tokens and custom prompts never trigger a 400.
+    """
+    sys_text = str(system_prompt or "")
+    usr_text = str(user_prompt or "")
+    if _JSON_HINT_RE.search(sys_text) or _JSON_HINT_RE.search(usr_text):
+        return sys_text, usr_text
+    anchored = f"{sys_text.rstrip()}\n{JSON_ANCHOR_SUFFIX}" if sys_text.strip() else JSON_ANCHOR_SUFFIX
+    return anchored, usr_text
 
 
 def _extract_placeholders(text: str) -> list[str]:
@@ -188,7 +206,7 @@ def validate_prompt_template(template_id: str, content: Any) -> dict[str, Any]:
     if spec.requires_json:
         if _PLAIN_TEXT_OVERRIDE_RE.search(normalized):
             raise ValueError("该模板要求模型输出严格 JSON，不能包含「不要 JSON / 禁止 JSON」等冲突指令。")
-        if spec.id == "summary_system" and not _JSON_HINT_RE.search(normalized):
+        if spec.id in {"summary_system", "decay_summary_system"} and not _JSON_HINT_RE.search(normalized):
             warnings.append("建议在系统提示词中保留明确的 JSON 输出约束，避免模型返回 Markdown 或解释文本导致解析失败。")
     if len(normalized) < 20:
         warnings.append("提示词较短，可能削弱长期记忆整理质量与边界约束。")

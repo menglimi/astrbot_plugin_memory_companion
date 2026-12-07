@@ -47,6 +47,12 @@ from .core.chat_import_upload import (
     validate_max_upload_mb,
 )
 from .core.coordination_status import build_coordination_status, project_p6_status
+from .core.structured_llm import (
+    DEFAULT_CAPABILITY_CACHE,
+    normalize_structured_output_mode,
+    tier_label_zh,
+)
+from .core.write_gates import normalize_write_gate_engine
 from .core.external_api import (
     DEFAULT_MAX_RESULTS_CAP,
     DEFAULT_WRITE_LIMIT_RPM,
@@ -5175,6 +5181,14 @@ class PluginPageApi:
                     "transient_retry_cooldown_minutes": config.int(
                         "memory_summary.transient_retry_cooldown_minutes", 10
                     ),
+                    "structured_output_mode": normalize_structured_output_mode(
+                        config.get("memory_summary.structured_output_mode", "auto")
+                    ),
+                },
+                "memory_capture": {
+                    "write_gate_engine": normalize_write_gate_engine(
+                        config.get("memory_capture.write_gate_engine", "auto_jev")
+                    ),
                 },
                 "memory_tools": {
                     "enable_recall_tool": config.bool("memory_tools.enable_recall_tool", True),
@@ -5240,7 +5254,12 @@ class PluginPageApi:
                         "maintenance.memory_decay_max_items_per_summary",
                         24,
                     ),
+                    "memory_decay_timeout_seconds": config.int(
+                        "maintenance.memory_decay_timeout_seconds",
+                        120,
+                    ),
                 },
+                "structured_output_status": self._structured_output_status_snapshot(),
                 "sleep_maintenance": self.plugin.service.sleep_status(),
             }
         )
@@ -5347,6 +5366,68 @@ class PluginPageApi:
             }
         )
 
+    def _structured_output_status_snapshot(self) -> dict[str, Any]:
+        """Build a secret-free live per-provider structured-output tier snapshot."""
+        service = getattr(self.plugin, "service", None)
+        config = getattr(service, "config", None)
+        getter = getattr(config, "get", None)
+        mode = (
+            normalize_structured_output_mode(getter("memory_summary.structured_output_mode", "auto"))
+            if callable(getter)
+            else "auto"
+        )
+        cached = DEFAULT_CAPABILITY_CACHE.snapshot()
+        by_pid: dict[str, dict[str, Any]] = {}
+        for row in cached:
+            pid = clean_text(row.get("provider_id"), 160)
+            if pid and pid not in by_pid:
+                by_pid[pid] = dict(row)
+
+        configured_ids: list[str] = []
+        if callable(getter):
+            for key in (
+                "memory_summary.provider_id",
+                "memory_summary.fallback_provider_id",
+                "memory_summary.private_provider_id",
+                "memory_summary.private_fallback_provider_id",
+                "memory_summary.group_provider_id",
+                "memory_summary.group_fallback_provider_id",
+            ):
+                pid = clean_text(getter(key, ""), 160)
+                if pid and pid not in configured_ids:
+                    configured_ids.append(pid)
+
+        providers: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for pid in configured_ids:
+            seen.add(pid)
+            if pid in by_pid:
+                providers.append(by_pid[pid])
+            else:
+                providers.append(
+                    {
+                        "provider_id": pid,
+                        "model": "",
+                        "dialect": "compat",
+                        "resolved_tier": "pending",
+                        "tier_label": tier_label_zh("pending"),
+                        "downgraded": False,
+                        "downgraded_tiers": [],
+                        "last_error": "",
+                        "updated_at": 0.0,
+                    }
+                )
+        for row in cached:
+            pid = clean_text(row.get("provider_id"), 160)
+            if pid and pid not in seen:
+                seen.add(pid)
+                providers.append(row)
+
+        return {
+            "mode": mode,
+            "providers": providers[:16],
+        }
+
     async def config_schema(self):
         try:
             schema = self._load_config_schema()
@@ -5360,6 +5441,7 @@ class PluginPageApi:
                     "provider_options": self._provider_options(),
                     "rerank_provider_options": await self._rerank_provider_options(),
                     "embedding_provider_options": await self._embedding_provider_options(),
+                    "structured_output_status": self._structured_output_status_snapshot(),
                 }
             )
         except Exception as exc:
@@ -5406,6 +5488,16 @@ class PluginPageApi:
                 target["max_upload_mb"] = validate_max_upload_mb(values.get("max_upload_mb"))
             except ValueError as exc:
                 return self._err(str(exc), 400)
+        if module == "memory_summary":
+            if "structured_output_mode" in target:
+                target["structured_output_mode"] = normalize_structured_output_mode(
+                    target.get("structured_output_mode")
+                )
+        if module == "memory_capture":
+            if "write_gate_engine" in target:
+                target["write_gate_engine"] = normalize_write_gate_engine(
+                    target.get("write_gate_engine")
+                )
         if module == "maintenance":
             from .core.backup_manager import (
                 clamp_backup_max_total_mb,
@@ -5503,10 +5595,13 @@ class PluginPageApi:
                     policy_sync()
                 except Exception:
                     pass
+        if module == "memory_summary" and "structured_output_mode" in values:
+            DEFAULT_CAPABILITY_CACHE.clear()
         return self._ok(
             {
                 "module": module,
                 "values": self._schema_config_values(schema).get(module, {}),
+                "structured_output_status": self._structured_output_status_snapshot(),
             }
         )
 
@@ -6728,7 +6823,12 @@ class PluginPageApi:
     async def summary_status(self):
         if not self._is_bound_dashboard_admin():
             return self._admin_required_response()
-        return self._ok({"status": await self.plugin.service.summary_recovery_status()})
+        return self._ok(
+            {
+                "status": await self.plugin.service.summary_recovery_status(),
+                "structured_output_status": self._structured_output_status_snapshot(),
+            }
+        )
 
     async def summary_orphans_preview(self):
         if not self._is_bound_dashboard_admin():
