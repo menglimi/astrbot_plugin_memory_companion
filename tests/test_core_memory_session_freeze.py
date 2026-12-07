@@ -139,6 +139,7 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         block1_id = saved1["id"]
 
         baseline_hash = ""
+        block2_id = ""
         tail_delta_seen_add = False
         tail_delta_seen_remove = False
 
@@ -186,11 +187,25 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 self.assertTrue(saved2["ok"])
+                block2_id = str(saved2["id"])
 
-            # Mid-session turn 40: delete original block
+            # Mid-session turn 40: disable original block (non-destructive -> stays frozen, delta removes)
             if turn == 40:
-                deleted = await service.delete_core_memory_block(block1_id)
-                self.assertTrue(deleted["ok"])
+                disabled = await service.save_core_memory_block(
+                    {
+                        "id": block1_id,
+                        "label": "用户称呼",
+                        "content": "称呼对方为阿明，喜欢黑咖啡。",
+                        "scope": "private",
+                        "target_id": "u1",
+                        "bot_id": "b1",
+                        "platform": "qq",
+                        "persona_id": "p1",
+                        "session_id": "qq:FriendMessage:u1",
+                        "enabled": False,
+                    }
+                )
+                self.assertTrue(disabled["ok"])
 
             msg = "抱抱" if turn == 30 else f"第 {turn} 轮聊聊日常与周末安排"
             ctx = self.private_ctx(msg)
@@ -227,6 +242,13 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(baseline_hash, _sha256(req_new.system_prompt))
         self.assertIn("周五晚上八点一起看新番", req_new.system_prompt)
         self.assertNotIn("用户称呼", req_new.system_prompt)
+
+        # Explicit deletion hard-invalidates Layer 2 immediately (zero privacy residue)
+        deleted_hard = await service.delete_core_memory_block(block2_id)
+        self.assertTrue(deleted_hard["ok"])
+        req_after_del = self.make_req(prompt="删除后下一轮")
+        await service.inject_memories(self.private_ctx("删除后下一轮"), req_after_del, event=SimpleNamespace())
+        self.assertNotIn("周五晚上八点一起看新番", req_after_del.system_prompt)
 
     async def test_empty_sentinel_freezes_layer2_when_session_starts_without_core_memory(self) -> None:
         service = self.make_service()

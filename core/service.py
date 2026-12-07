@@ -1071,7 +1071,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._decay_lock = asyncio.Lock()
         self._core_distill_lock = asyncio.Lock()
         self._core_memory_mutation_seq: int = 0
-        self._suppress_core_freeze_invalidation_ids: set[str] = set()
         self._core_distill_dirty_lock = threading.RLock()
         self._core_distill_dirty_queue: set[str] = set()
         self._core_distill_last_revision: str = ""
@@ -3600,7 +3599,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 or int(result.get("updated", 0) or 0)
                 or int(result.get("removed", 0) or 0)
             ):
-                self._bump_core_memory_mutation_seq()
+                bump = getattr(self, "_bump_core_memory_mutation_seq", None)
+                if callable(bump):
+                    bump()
             return result
 
     async def _auto_distill_core_memory_locked(self) -> dict[str, Any]:
@@ -13650,7 +13651,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             expected_revision=expected_revision,
         )
         if isinstance(saved, dict) and saved.get("ok"):
-            self._bump_core_memory_mutation_seq()
+            bump = getattr(self, "_bump_core_memory_mutation_seq", None)
+            if callable(bump):
+                bump()
         return saved
 
     async def delete_core_memory_block(self, memory_id: str) -> dict[str, Any]:
@@ -13660,24 +13663,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return {"ok": False, "code": "not_found"}
         if record.memory_type != "core_memory":
             return {"ok": False, "code": "memory_type_conflict"}
-        # Keep active session Layer-2 KV-Cache byte-frozen for managed core-memory deletes:
-        # suppress hard invalidation during this store call and surface removal via Zone C
-        # <core_memory_delta>, while direct store.delete_memory calls still hard-invalidate.
-        with self._frozen_core_lock():
-            suppress_ids = getattr(self, "_suppress_core_freeze_invalidation_ids", None)
-            if not isinstance(suppress_ids, set):
-                suppress_ids = set()
-                self._suppress_core_freeze_invalidation_ids = suppress_ids
-            suppress_ids.add(memory_id)
-        try:
-            deleted = bool(await self.store.delete_memory(memory_id))
-        finally:
-            with self._frozen_core_lock():
-                suppress_ids = getattr(self, "_suppress_core_freeze_invalidation_ids", None)
-                if isinstance(suppress_ids, set):
-                    suppress_ids.discard(memory_id)
+        # Explicit deletion hard-invalidates matching frozen Layer-2 snapshots via
+        # store.delete_memory -> _on_store_core_memory_mutation so erased secrets
+        # never linger in system_prompt on the next turn.
+        deleted = bool(await self.store.delete_memory(memory_id))
         if deleted:
-            self._bump_core_memory_mutation_seq()
+            bump = getattr(self, "_bump_core_memory_mutation_seq", None)
+            if callable(bump):
+                bump()
         return {"ok": deleted}
 
     @staticmethod
@@ -14116,14 +14109,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         norm_reason = clean_text(reason, 80)
         norm_mid = clean_text(memory_id, 120)
         if norm_reason == "save_core_memory":
-            self._bump_core_memory_mutation_seq()
+            bump = getattr(self, "_bump_core_memory_mutation_seq", None)
+            if callable(bump):
+                bump()
             return
-        if norm_reason == "delete_memory" and norm_mid:
-            with self._frozen_core_lock():
-                suppress_ids = getattr(self, "_suppress_core_freeze_invalidation_ids", None)
-                if isinstance(suppress_ids, set) and norm_mid in suppress_ids:
-                    self._bump_core_memory_mutation_seq()
-                    return
         invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
         if not callable(invalidate):
             return
