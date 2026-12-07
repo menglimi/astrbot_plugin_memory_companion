@@ -6,7 +6,12 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
 
-from astrbot.api import logger
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - bare Python without AstrBot installed
+    import logging
+
+    logger = logging.getLogger("astrbot_plugin_memory_companion")
 
 
 # TextPart 统一在这里解析，插件其它模块只从本模块取（A14）。

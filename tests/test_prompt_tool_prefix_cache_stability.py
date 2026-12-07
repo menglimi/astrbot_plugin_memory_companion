@@ -227,7 +227,9 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
         # Bare @ / quoted media turn must enter normal memory injection path
         # rather than aborting at the slash-command short-circuit.
         service.inject_memories.assert_awaited_once()
-        self.assertIn("<MemoryCompanion-Remember-Tool-Contract>", req.system_prompt)
+        # Group scope with default allow_group_remember=False omits remember tool & contract cleanly.
+        self.assertNotIn("memory_companion_remember", req.func_tool.names())
+        self.assertNotIn("<MemoryCompanion-Remember-Tool-Contract>", req.system_prompt)
         self.assertIn("<MemoryCompanion-Core-Memory-Tool-Contract>", req.system_prompt)
         self.assertIn("<MemoryCompanion-Recall-Guidance>", req.system_prompt)
         projected = req.func_tool.get_tool("memory_companion_query")
@@ -315,8 +317,10 @@ class PromptAndToolPrefixCacheStabilityTests(unittest.IsolatedAsyncioTestCase):
         baseline_sys_hash = _sha256_text(normal_req.system_prompt)
         baseline_tools_hash = _tools_schema_hash(normal_req.func_tool)
 
-        # Verify static contracts are present and reconstruction contract never toggles in system_prompt.
-        self.assertIn("<MemoryCompanion-Remember-Tool-Contract>", normal_req.system_prompt)
+        # Verify static contracts are present (with remember cleanly omitted in group when allow_group_remember=False)
+        # and reconstruction contract never toggles in system_prompt.
+        self.assertNotIn("memory_companion_remember", normal_req.func_tool.names())
+        self.assertNotIn("<MemoryCompanion-Remember-Tool-Contract>", normal_req.system_prompt)
         self.assertIn("<MemoryCompanion-Core-Memory-Tool-Contract>", normal_req.system_prompt)
         self.assertIn("<MemoryCompanion-Recall-Guidance>", normal_req.system_prompt)
         self.assertNotIn("<MemoryCompanion-Reconstruction-Contract>", normal_req.system_prompt)

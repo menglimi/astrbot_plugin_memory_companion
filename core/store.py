@@ -725,10 +725,7 @@ class MemoryStore(SummaryBatchStore):
                 # 并发/旧 schema 缓存导致的重复列不算失败，索引照样补。
                 if "duplicate column name" not in str(exc).lower():
                     raise
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_memories_archive_ref "
-            "ON memories(is_archive_ref, source_plugin)"
-        )
+        self._conn.execute("DROP INDEX IF EXISTS idx_memories_archive_ref")
         time_no_updated_sql = _memory_time_sql(include_updated=False)
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_archive_time_order_nullif "
@@ -910,6 +907,8 @@ class MemoryStore(SummaryBatchStore):
         self._timeline_ref_column_available: bool | None = None
         self._operation_condition = threading.Condition()
         self._active_tracked_operations = 0
+        self._close_callbacks_lock = threading.Lock()
+        self._close_callbacks: list[Callable[[], Any]] = []
         self._operation_waiters = 0
         self._operation_owner_stack = ""
         self._record_operation_stacks = False
@@ -942,6 +941,8 @@ class MemoryStore(SummaryBatchStore):
         ] = {}
         self._acl_projection_lock = threading.Lock()
         self._acl_projection_revision = ""
+        # Lock-free monotonic write counter for turn-local revision memoization.
+        self._mem_rev_base: int = 0
         self._cache_invalidation_lock = threading.Lock()
         self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
         self.haystack_cache = SharedTextCache(4096)
@@ -956,6 +957,20 @@ class MemoryStore(SummaryBatchStore):
         self._schema_ready = False
         self.last_schema_backup_path = ""
         self._context_checkpoint_sessions: set[str] = set()
+
+    @property
+    def _mem_rev_counter(self) -> int:
+        """Lock-free monotonic write counter for turn-local revision memoization."""
+        base = int(getattr(self, "_mem_rev_base", 0) or 0)
+        if getattr(self, "_closed", False):
+            return base
+        conn = getattr(self, "_conn", None)
+        if conn is None:
+            return base
+        try:
+            return base + int(conn.total_changes)
+        except sqlite3.Error:
+            return base
 
     def _effective_sqlite_pragmas(self, *, role: str) -> dict[str, Any]:
         plan = getattr(self, "_performance_plan", None)
@@ -1501,6 +1516,10 @@ class MemoryStore(SummaryBatchStore):
             else:  # pragma: no cover - the loop always breaks or raises
                 raise self._database_unavailable_error(last_error)
             previous = self._conn
+            try:
+                self._mem_rev_base += int(previous.total_changes) + 1
+            except sqlite3.Error:
+                self._mem_rev_base += 1
             self._conn = replacement
             try:
                 previous.close()
@@ -1786,6 +1805,7 @@ class MemoryStore(SummaryBatchStore):
 
     def invalidate_registered_caches(self, *, reason: str = "") -> list[str]:
         """Broadcast an invalidation to every registered cache."""
+        self._mem_rev_base += 1
         with self._cache_invalidation_lock:
             callbacks = list(self._cache_invalidation_callbacks.items())
         cleared: list[str] = []
@@ -2028,16 +2048,10 @@ class MemoryStore(SummaryBatchStore):
                     ) VIRTUAL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_memories_scope_session
-                    ON memories(scope, session_id, group_id, subject_id, object_id);
-                CREATE INDEX IF NOT EXISTS idx_memories_visibility
-                    ON memories(visibility, review_status, lifecycle);
                 -- is_archive_ref / has_timeline_ref 的索引不在这里建：老库的
                 -- memories 表还没有这两个生成列，executescript 里建索引会直接
                 -- "no such column"。它们由 _ensure_memory_archive_ref_column_sync /
                 -- _ensure_memory_timeline_ref_column_sync 在补列之后建（见 initialize）。
-                CREATE INDEX IF NOT EXISTS idx_memories_reality
-                    ON memories(reality_level, memory_type, occurred_at);
 
                 CREATE TABLE IF NOT EXISTS identities (
                     id TEXT PRIMARY KEY,
@@ -2491,6 +2505,8 @@ class MemoryStore(SummaryBatchStore):
             pre_memory_indexes = self._table_index_names_sync("memories")
             pre_timeline_indexes = self._table_index_names_sync("timeline")
             pre_knowledge_indexes = self._table_index_names_sync("knowledge_nodes")
+            pre_embedding_indexes = self._table_index_names_sync("memory_embeddings")
+            pre_injection_log_indexes = self._table_index_names_sync("injection_logs")
             self._ensure_memory_columns_sync()
             try:
                 # 旧库第一次启动时补一次"轻重"；失败也只警告，不能挡住她开机。
@@ -2555,10 +2571,6 @@ class MemoryStore(SummaryBatchStore):
                 "ON memories(canonical_key)"
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_candidate "
-                "ON memories(importance DESC, occurred_at DESC, id)"
-            )
-            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_summary ON timeline(session_id, summarized_at, occurred_at)"
             )
             self._conn.execute(
@@ -2573,11 +2585,24 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_timeline_checkpoint_discarded "
                 "ON timeline(id) WHERE checkpoint_discarded_at!=''"
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_timeline_scope_recent ON timeline(scope, occurred_at DESC)"
-            )
             self._conn.execute("DROP INDEX IF EXISTS idx_timeline_subject_recent")
             self._conn.execute("DROP INDEX IF EXISTS idx_timeline_object_recent")
+            self._conn.execute("DROP INDEX IF EXISTS idx_timeline_scope_recent")
+            self._conn.execute("DROP INDEX IF EXISTS idx_timeline_session_recent")
+            self._conn.execute("DROP INDEX IF EXISTS idx_timeline_retention")
+            try:
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_timeline_retention_prune "
+                    "ON timeline(COALESCE(julianday(NULLIF(occurred_at, '')), "
+                    "julianday(NULLIF(created_at, '')), 0)) "
+                    "WHERE summarized_at!='' AND retention_class!='historical_archive'"
+                )
+            except sqlite3.OperationalError:
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_timeline_retention_prune "
+                    "ON timeline(occurred_at, created_at) "
+                    "WHERE summarized_at!='' AND retention_class!='historical_archive'"
+                )
             self._conn.execute("DROP INDEX IF EXISTS idx_memories_content")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_type_lifecycle "
@@ -2592,13 +2617,14 @@ class MemoryStore(SummaryBatchStore):
                 "ON knowledge_nodes(scope, session_id, updated_at DESC, id DESC, label)"
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_timeline_retention ON timeline(occurred_at, created_at) WHERE summarized_at!=''"
-            )
-            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_import_batch ON timeline(import_batch_id, source_sequence)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_injection_logs_created ON injection_logs(created_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_injection_logs_session_created "
+                "ON injection_logs(session_id, created_at DESC)"
             )
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_timeline_dedupe_key ON timeline(dedupe_key) WHERE dedupe_key!=''"
@@ -2626,6 +2652,10 @@ class MemoryStore(SummaryBatchStore):
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_provider ON memory_embeddings(provider_id, updated_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_provider_dim "
+                "ON memory_embeddings(provider_id, dimension)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_emotion_events_trace ON emotion_events(trace_id, revision)"
@@ -2660,11 +2690,6 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_portrait_learning_queue_person ON portrait_learning_queue(person_id, state, updated_at)"
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_profile_domain "
-                "ON memories(platform, subject_kind, subject_id, object_kind, "
-                "object_id, scope, group_id, visibility, memory_type, lifecycle)"
-            )
             # c1: 画像治理/修复按 fact_id 逐条查询，原无索引导致逐 fact 全表扫描
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_portrait_learning_queue_fact "
@@ -2675,6 +2700,13 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_relationship_edges_source_memory "
                 "ON relationship_edges(source_memory_id)"
             )
+            existing_edge_src_idx = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+            ).fetchone()
+            if existing_edge_src_idx is not None:
+                existing_idx_sql = str(existing_edge_src_idx[0] or "")
+                if re.search(r"\bWHERE\b", existing_idx_sql, re.IGNORECASE):
+                    self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
                 "ON knowledge_edges(source_memory_id)"
@@ -2684,12 +2716,6 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_emotion_events_session_only "
                 "ON emotion_events(session_id, occurred_at DESC)"
-            )
-            # c4: timeline 仅按 session_id（无 scope）过滤时无索引命中；
-            #     memories 时间窗口查询的 created_at/updated_at 无索引
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_timeline_session_recent "
-                "ON timeline(session_id, occurred_at DESC, created_at DESC)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_session_message_id "
@@ -2729,9 +2755,6 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at)"
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at)"
-            )
             # #47: 时间窗候选查询把列包进 julianday()，普通列索引对表达式无效，
             #      只能全表扫描。给三列各建一个表达式索引，谓词才能走索引。
             self._conn.execute(
@@ -2746,13 +2769,33 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_memories_jd_updated "
                 "ON memories(julianday(updated_at))"
             )
-            # 清理 3 个已实证严格冗余或已废弃的 memories 索引，降低写放大：
+            # 清理已实证严格冗余或已废弃的 memories 索引，降低写放大：
             # - idx_memories_session_id：被 idx_memories_session_order 严格左前缀覆盖；
             # - idx_memories_time_order_nullif：被 idx_memories_list_order 严格左前缀覆盖；
-            # - idx_memories_time_order：旧的无 NULLIF 表达式僵尸索引，已无任何查询使用。
-            self._conn.execute("DROP INDEX IF EXISTS idx_memories_session_id")
-            self._conn.execute("DROP INDEX IF EXISTS idx_memories_time_order_nullif")
-            self._conn.execute("DROP INDEX IF EXISTS idx_memories_time_order")
+            # - idx_memories_time_order：旧的无 NULLIF 表达式僵尸索引，已无任何查询使用；
+            # - idx_memories_reality / idx_memories_visibility / idx_memories_candidate /
+            #   idx_memories_updated_at：无热路径查询使用（分别由 idx_memories_type_lifecycle、
+            #   idx_memories_archive_importance_time_nullif、idx_memories_session_order 等覆盖）；
+            # - idx_memories_scope_session / idx_memories_profile_domain：被
+            #   idx_memories_session_order + idx_memories_scope_{group,subject,object,list}_order 覆盖；
+            # - idx_memories_subject_person：被 idx_memories_scope_person_order 覆盖；
+            # - idx_memories_type_review_created：被 idx_memories_type_lifecycle 覆盖；
+            # - idx_memories_archive_ref：被 idx_memories_archive_{time,importance_time}_order_nullif 覆盖。
+            for redundant_idx in (
+                "idx_memories_session_id",
+                "idx_memories_time_order_nullif",
+                "idx_memories_time_order",
+                "idx_memories_reality",
+                "idx_memories_visibility",
+                "idx_memories_candidate",
+                "idx_memories_scope_session",
+                "idx_memories_updated_at",
+                "idx_memories_archive_ref",
+                "idx_memories_subject_person",
+                "idx_memories_type_review_created",
+                "idx_memories_profile_domain",
+            ):
+                self._conn.execute(f"DROP INDEX IF EXISTS {redundant_idx}")
             time_no_updated_sql = _memory_time_sql(include_updated=False)
             time_with_updated_sql = _memory_time_sql(include_updated=True)
             self._conn.execute(
@@ -2766,10 +2809,6 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_scope_list_order "
                 f"ON memories(scope, {time_no_updated_sql} DESC, created_at DESC, id DESC)"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_type_review_created "
-                "ON memories(memory_type, review_status, created_at DESC)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_user_subject_active "
@@ -2821,6 +2860,16 @@ class MemoryStore(SummaryBatchStore):
             self._refresh_memories_stats_if_needed_sync(pre_memory_indexes)
             self._refresh_timeline_stats_if_needed_sync(pre_timeline_indexes)
             self._refresh_knowledge_nodes_stats_if_needed_sync(pre_knowledge_indexes)
+            self._refresh_table_stats_if_needed_sync(
+                "memory_embeddings",
+                pre_embedding_indexes,
+                {"idx_memory_embeddings_provider_dim"},
+            )
+            self._refresh_table_stats_if_needed_sync(
+                "injection_logs",
+                pre_injection_log_indexes,
+                {"idx_injection_logs_session_created"},
+            )
             _run_bounded_pragma_optimize(self._conn)
             self._redact_existing_sensitive_rows_sync()
             self._cleanup_placeholder_memory_indexes_sync()
@@ -2880,7 +2929,13 @@ class MemoryStore(SummaryBatchStore):
         required_stats: set[str],
     ) -> None:
         """Run ANALYZE on a table only when indexes were newly added or stats are missing."""
-        if table_name not in {"memories", "timeline", "knowledge_nodes"}:
+        if table_name not in {
+            "memories",
+            "timeline",
+            "knowledge_nodes",
+            "memory_embeddings",
+            "injection_logs",
+        }:
             raise ValueError(f"Unsupported stats refresh table: {table_name}")
         post_indexes = self._table_index_names_sync(table_name)
         needs_analyze = bool(post_indexes - pre_indexes)
@@ -4083,10 +4138,7 @@ class MemoryStore(SummaryBatchStore):
                 if name not in {"subject_person_id", "identity_assurance"}:
                     atom_columns_added = True
 
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_memories_subject_person "
-            "ON memories(subject_person_id, identity_assurance, visibility, lifecycle)"
-        )
+        self._conn.execute("DROP INDEX IF EXISTS idx_memories_subject_person")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_active_reinforcement "
             "ON memories(id) WHERE lifecycle != 'archived' AND reinforcement_score > 0"
@@ -5402,6 +5454,10 @@ class MemoryStore(SummaryBatchStore):
             return
         with self._lock:
             try:
+                self._mem_rev_base += int(self._conn.total_changes) + 1
+            except sqlite3.Error:
+                self._mem_rev_base += 1
+            try:
                 self._conn.close()
             except sqlite3.Error:
                 pass
@@ -5458,6 +5514,12 @@ class MemoryStore(SummaryBatchStore):
             if self._closed:
                 return
             self._conn.commit()
+            if not self._read_only and not self._conn.in_transaction:
+                _run_bounded_pragma_optimize(self._conn)
+            try:
+                self._mem_rev_base += int(self._conn.total_changes) + 1
+            except sqlite3.Error:
+                self._mem_rev_base += 1
             self._conn.close()
             self._closed = True
             self._vector_search_cache.clear()
@@ -5492,6 +5554,34 @@ class MemoryStore(SummaryBatchStore):
                 except sqlite3.Error:
                     pass
                 self._vector_read_conn = None
+        close_lock = getattr(self, "_close_callbacks_lock", None)
+        if close_lock is not None:
+            with close_lock:
+                callbacks = list(getattr(self, "_close_callbacks", ()))
+                self._close_callbacks.clear()
+        else:
+            callbacks = []
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def register_close_callback(self, callback: Callable[[], Any]) -> None:
+        """Register a dependent cleanup callback invoked when the store closes."""
+        if not callable(callback):
+            return
+        run_now = False
+        with self._close_callbacks_lock:
+            if self._closed:
+                run_now = True
+            else:
+                self._close_callbacks.append(callback)
+        if run_now:
+            try:
+                callback()
+            except Exception:
+                pass
 
     async def aclose(self) -> None:
         """Cancel active vector warmup tasks, drain tracked operations, and close handles."""
@@ -9916,6 +10006,71 @@ class MemoryStore(SummaryBatchStore):
         return await asyncio.to_thread(
             self._person_weight_map_sync, list(user_ids or []), platform, bot_id
         )
+
+    async def all_person_weights_map(
+        self, *, platform: str = "", bot_id: str = ""
+    ) -> dict[str, float]:
+        """Return all stored person weights for ``(platform, bot_id)`` so retrieval can fetch concurrently."""
+        return await asyncio.to_thread(
+            self._guard_operation_sync,
+            self._all_person_weights_map_sync,
+            platform,
+            bot_id,
+        )
+
+    def _all_person_weights_map_sync(
+        self, platform: str = "", bot_id: str = ""
+    ) -> dict[str, float]:
+        from .visibility import _platform_family, _platform_family_sql_values
+
+        platform = clean_text(platform, 40)
+        bot_id = clean_text(bot_id, 120)
+        caller_family = _platform_family(platform)
+        bot_values = ("", bot_id) if bot_id else ("",)
+        bot_placeholders = ",".join("?" for _ in bot_values)
+        params: list[Any] = list(bot_values)
+        where_parts = [f"bot_id IN ({bot_placeholders})"]
+        if platform:
+            platform_values = _platform_family_sql_values(platform)
+            plat_placeholders = ",".join("?" for _ in platform_values)
+            where_parts.append(f"platform IN ({plat_placeholders})")
+            params.extend(platform_values)
+        sql = (
+            "SELECT user_id, bot_id, platform, weight "
+            "FROM person_weights "
+            f"WHERE {' AND '.join(where_parts)}"
+        )
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        result: dict[str, float] = {}
+        best_rank: dict[str, tuple[int, int]] = {}
+        platform_cf = platform.casefold()
+        for row in rows:
+            row_bot = clean_text(row["bot_id"], 120)
+            if row_bot not in {"", bot_id}:
+                continue
+            row_platform = clean_text(row["platform"], 40)
+            row_family = _platform_family(row_platform)
+            if platform:
+                if row_platform.casefold() == platform_cf:
+                    plat_spec = 2
+                elif caller_family and row_family == caller_family:
+                    plat_spec = 1
+                elif row_platform == "" or row_family == "":
+                    plat_spec = 0
+                else:
+                    continue
+            else:
+                plat_spec = 2 if (row_platform == "" or row_family == "") else 0
+            bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
+            rank = (bot_spec, plat_spec)
+            user_id = str(row["user_id"])
+            prev = best_rank.get(user_id)
+            if prev is not None and prev >= rank:
+                continue
+            best_rank[user_id] = rank
+            result[user_id] = float(row["weight"] or 0.0)
+        return result
 
     def _person_weight_map_sync(
         self, user_ids: list[str], platform: str = "", bot_id: str = ""

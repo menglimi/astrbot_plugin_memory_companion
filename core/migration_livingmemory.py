@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import json
 from datetime import datetime, timezone
@@ -206,7 +207,7 @@ class LivingMemoryMigrator:
         }
 
     async def repair_imported_content(self, configured_path: str = "") -> dict[str, Any]:
-        preview = self.preview(configured_path)
+        preview = await asyncio.to_thread(self.preview, configured_path)
         if not preview["candidates"]:
             return {"updated": 0, "skipped": 0, "reason": "未找到可用 LivingMemory 数据库"}
         path = Path(preview["candidates"][0]["path"])
@@ -217,21 +218,30 @@ class LivingMemoryMigrator:
         updated = 0
         skipped = 0
         try:
-            conn = sqlite3.connect(str(path))
-            conn.row_factory = sqlite3.Row
-            for item in candidates:
-                payload = self._repair_payload(conn, item)
+            payloads = await asyncio.to_thread(self._collect_repair_payloads_sync, path, candidates)
+            for item_id, payload in payloads:
                 if not payload:
                     skipped += 1
                     continue
-                if await self.store.update_livingmemory_import_payload(item["id"], payload):
+                if await self.store.update_livingmemory_import_payload(item_id, payload):
                     updated += 1
                 else:
                     skipped += 1
-            conn.close()
         except Exception as exc:
             return {"updated": updated, "skipped": skipped, "source_path": str(path), "error": str(exc)}
         return {"updated": updated, "skipped": skipped, "source_path": str(path)}
+
+    def _collect_repair_payloads_sync(
+        self,
+        path: Path,
+        candidates: list[dict[str, Any]],
+    ) -> list[tuple[str, dict[str, Any] | None]]:
+        conn = sqlite3.connect(str(path), timeout=3.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            return [(str(item["id"]), self._repair_payload(conn, item)) for item in candidates]
+        finally:
+            conn.close()
 
     def _inspect_db(self, path: Path) -> dict[str, Any] | None:
         try:
