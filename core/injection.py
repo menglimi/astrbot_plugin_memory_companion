@@ -359,6 +359,7 @@ class InjectionComposer:
         address_hint: str = "",
         recent_fact_context: str = "",
         recent_cross_window_context: str = "",
+        core_memory_delta: str = "",
         included_memory_ids: list[str] | None = None,
         core_memories: list[MemoryRecord] | None = None,
         core_memory_max_chars: int = DEFAULT_CORE_MEMORY_CHARS,
@@ -385,6 +386,7 @@ class InjectionComposer:
             and not intent_context
             and not recent_fact_context
             and not recent_cross_window_context
+            and not core_memory_delta
             # A2：整轮只剩模糊印象时不提前返回空包，否则模糊印象永远无法注入。
             and not self.humanize_pending
             # 诊断开关打开时要能看见「这轮什么都没检索到」，否则这个开关等于没有。
@@ -527,6 +529,7 @@ class InjectionComposer:
                     return
 
         add_priority_section("recent_cross_window_context", recent_cross_window_context, 900, is_fact_content=True)
+        add_optional_section("core_memory_delta", core_memory_delta, 600, is_fact_content=True)
         add_optional_section("recent_fact_context", recent_fact_context, 700, is_fact_content=True)
         add_optional_section("retrieval_intent", intent_context, 240, is_fact_content=True)
         if time_context:

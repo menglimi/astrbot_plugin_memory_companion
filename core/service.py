@@ -722,6 +722,23 @@ class _HookStageTimer:
         return int(round((time.perf_counter_ns() - self._started) / 1_000_000))
 
 
+@dataclass(frozen=True, slots=True)
+class _FrozenCoreMemorySnapshot:
+    """Session-level frozen Layer 2 <core_memory> snapshot for KV-Cache stability."""
+
+    prefix_text: str
+    core_ids: tuple[str, ...]
+    core_refs: tuple[dict[str, str], ...]
+    frozen_at: float
+    last_active_at: float
+    window_reset_wall_ts: float
+    core_fingerprints: tuple[tuple[str, str, str], ...] = ()
+    frozen_local_date: str = ""
+    mutation_seq_seen: int = 0
+    expires_at: float = math.inf
+    source_revision: int | None = None
+
+
 _TURN_TIMELINE_CACHE: ContextVar[
     dict[tuple[str, str, str, str], tuple[int, list[dict[str, Any]]]] | None
 ] = ContextVar("_mc_turn_timeline_cache", default=None)
@@ -731,18 +748,6 @@ _HOOK_STAGE_TIMER: ContextVar[_HookStageTimer | None] = ContextVar(
 _TURN_RETRIEVAL_PATH_INFO: ContextVar[dict[str, Any] | None] = ContextVar(
     "_mc_turn_retrieval_path_info", default=None
 )
-
-
-@dataclass(frozen=True)
-class _FrozenCoreMemorySnapshot:
-    prefix_text: str
-    core_ids: tuple[str, ...]
-    core_refs: tuple[dict[str, str], ...]
-    frozen_at: float
-    last_active_at: float
-    window_reset_wall_ts: float
-    expires_at: float = math.inf
-    source_revision: int | None = None
 
 
 @dataclass
@@ -1065,6 +1070,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._SUMMARY_LOCK_TTL: float = 600.0  # 10 minutes
         self._decay_lock = asyncio.Lock()
         self._core_distill_lock = asyncio.Lock()
+        self._core_memory_mutation_seq: int = 0
+        self._suppress_core_freeze_invalidation_ids: set[str] = set()
+        self._core_distill_dirty_lock = threading.RLock()
+        self._core_distill_dirty_queue: set[str] = set()
+        self._core_distill_last_revision: str = ""
+        self._core_distill_startup_revision: str = (
+            self.store._memory_revision_sync() if self._database_initialized else "0"
+        )
         self._db_optimize_lock = asyncio.Lock()
         self._backup_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -2024,7 +2037,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # not inherit the previous turn's _last_retrieval_path_info.
         self._last_retrieval_path_info = None
         self._last_recall_gate_trace = {}
-        remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
+        remove_temp_text(
+            req,
+            MEMORY_COMPANION_INJECTION_HEADER,
+            MEMORY_COMPANION_INJECTION_FOOTER,
+            touch_contexts=False,
+        )
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         if bool(getattr(event, "private_companion_req036_denied", False)):
             # Companion owns the fixed-reply branch. Do not resolve identity,
@@ -2212,8 +2230,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._mark_request_static_prefix_applied(req, True)
         if is_command_event or event_looks_like_command(event, ctx.message_text):
             self._apply_core_memory_prefix_text(req, "")
-            remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
-            remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
+            remove_temp_text(
+                req,
+                MEMORY_COMPANION_INJECTION_HEADER,
+                MEMORY_COMPANION_INJECTION_FOOTER,
+                touch_contexts=False,
+            )
+            remove_temp_text(
+                req,
+                _RECONSTRUCTION_DYNAMIC_HEADER,
+                _RECONSTRUCTION_DYNAMIC_FOOTER,
+                touch_contexts=False,
+            )
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
             if self.config.bool("memory_injection.debug_log_injection_enabled", False):
                 logger.info(
@@ -3493,12 +3521,63 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             clean_text(block.session_id, 220),
         )
 
-    async def auto_distill_core_memory(self) -> dict[str, Any]:
-        """按原始可见边界将长期记忆沉淀为核心块，不改写手工块。"""
+    def mark_core_distill_dirty(self, session_id: str = "", *, reason: str = "") -> None:
+        """Mark core-memory auto-distillation queue dirty on real memory write events."""
+        token = clean_text(session_id, 200) or "*"
+        lock = getattr(self, "_core_distill_dirty_lock", None)
+        queue = getattr(self, "_core_distill_dirty_queue", None)
+        if lock is None or queue is None:
+            return
+        with lock:
+            queue.add(token)
+
+    def _bump_core_memory_mutation_seq(self) -> int:
+        with self._frozen_core_lock():
+            self._core_memory_mutation_seq = int(getattr(self, "_core_memory_mutation_seq", 0)) + 1
+            return self._core_memory_mutation_seq
+
+    async def auto_distill_core_memory(self, *, only_if_dirty: bool = False) -> dict[str, Any]:
+        """按原始可见边界将长期记忆沉淀为核心块，不改写手工块。
+
+        后台周期任务传入 ``only_if_dirty=True`` 时走事件脏队列 + revision 检查：
+        无新记忆写入时 0ms 跳过，彻底杜绝每 10 分钟空跑扫描与打破缓存。
+        """
+        if only_if_dirty:
+            lock = getattr(self, "_core_distill_dirty_lock", None)
+            queue = getattr(self, "_core_distill_dirty_queue", None)
+            has_dirty = False
+            if lock is not None and queue is not None:
+                with lock:
+                    has_dirty = bool(queue)
+            if not has_dirty:
+                try:
+                    current_rev = await self.store.memory_revision()
+                except Exception:
+                    current_rev = ""
+                last_rev = getattr(self, "_core_distill_last_revision", "")
+                startup_rev = getattr(self, "_core_distill_startup_revision", "")
+                if current_rev and (
+                    (last_rev and current_rev == last_rev)
+                    or (not last_rev and current_rev in {"0", startup_rev})
+                ):
+                    if not last_rev:
+                        self._core_distill_last_revision = current_rev
+                    return {
+                        "ok": True,
+                        "code": "skipped_clean_idle",
+                        "created": 0,
+                        "updated": 0,
+                        "removed": 0,
+                    }
         async with self._core_distill_lock:
+            lock = getattr(self, "_core_distill_dirty_lock", None)
+            queue = getattr(self, "_core_distill_dirty_queue", None)
+            if lock is not None and queue is not None:
+                with lock:
+                    queue.clear()
             task = asyncio.create_task(self._auto_distill_core_memory_locked())
             try:
-                return await asyncio.shield(task)
+                result = await asyncio.shield(task)
             except asyncio.CancelledError:
                 # A cancelled database await may still be writing in its worker
                 # thread. Keep the lock until this run has actually finished.
@@ -3512,6 +3591,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if not task.cancelled():
                     task.exception()
                 raise
+            try:
+                self._core_distill_last_revision = await self.store.memory_revision()
+            except Exception:
+                pass
+            if isinstance(result, dict) and (
+                int(result.get("created", 0) or 0)
+                or int(result.get("updated", 0) or 0)
+                or int(result.get("removed", 0) or 0)
+            ):
+                self._bump_core_memory_mutation_seq()
+            return result
 
     async def _auto_distill_core_memory_locked(self) -> dict[str, Any]:
         if not self.config.bool("core_memory.enabled", True):
@@ -3639,7 +3729,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self._maintenance_dispatch_status["state"] = "running"
                 result = await self.sleep_maintenance(reason="scheduled_natural_forgetting")
                 try:
-                    await self.auto_distill_core_memory()
+                    await self.auto_distill_core_memory(only_if_dirty=True)
                 except Exception as exc:
                     logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
                 try:
@@ -3706,7 +3796,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         logger.warning("[MemoryCompanion] 清理无原文批次失败: %s", exc)
                     orphan_cleaned = True
                 try:
-                    distilled = await self.auto_distill_core_memory()
+                    distilled = await self.auto_distill_core_memory(only_if_dirty=True)
                     if distilled and distilled.get("created"):
                         logger.info(
                             "[MemoryCompanion] 核心记忆自动沉淀: %s 块", distilled.get("created")
@@ -8464,6 +8554,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             await self.store.add_injection_log(**injection_log_kwargs)
 
     def _schedule_memory_embedding(self, memory_id: str, record: MemoryRecord | None = None) -> None:
+        if record is None or clean_text(record.memory_type, 80) != "core_memory":
+            self.mark_core_distill_dirty(
+                clean_text(getattr(record, "session_id", ""), 200) if record is not None else "",
+                reason="memory_written",
+            )
         if not self.config.bool("retrieval.embedding_enabled", False):
             return
         # Bot Personal archive rows are served by their dedicated bridge. The
@@ -13550,15 +13645,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return {"ok": False, "code": "invalid_expected_revision"}
         elif not payload.get("id"):
             expected_revision = 0
-        result = await self.store.save_core_memory(
+        saved = await self.store.save_core_memory(
             record,
             expected_revision=expected_revision,
         )
-        if result.get("ok") and not auto_distilled:
-            invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
-            if callable(invalidate):
-                invalidate()
-        return result
+        if isinstance(saved, dict) and saved.get("ok"):
+            self._bump_core_memory_mutation_seq()
+        return saved
 
     async def delete_core_memory_block(self, memory_id: str) -> dict[str, Any]:
         memory_id = clean_text(memory_id, 120)
@@ -13567,11 +13660,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return {"ok": False, "code": "not_found"}
         if record.memory_type != "core_memory":
             return {"ok": False, "code": "memory_type_conflict"}
-        deleted = bool(await self.store.delete_memory(memory_id))
+        # Keep active session Layer-2 KV-Cache byte-frozen for managed core-memory deletes:
+        # suppress hard invalidation during this store call and surface removal via Zone C
+        # <core_memory_delta>, while direct store.delete_memory calls still hard-invalidate.
+        with self._frozen_core_lock():
+            suppress_ids = getattr(self, "_suppress_core_freeze_invalidation_ids", None)
+            if not isinstance(suppress_ids, set):
+                suppress_ids = set()
+                self._suppress_core_freeze_invalidation_ids = suppress_ids
+            suppress_ids.add(memory_id)
+        try:
+            deleted = bool(await self.store.delete_memory(memory_id))
+        finally:
+            with self._frozen_core_lock():
+                suppress_ids = getattr(self, "_suppress_core_freeze_invalidation_ids", None)
+                if isinstance(suppress_ids, set):
+                    suppress_ids.discard(memory_id)
         if deleted:
-            invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
-            if callable(invalidate):
-                invalidate(memory_id=memory_id)
+            self._bump_core_memory_mutation_seq()
         return {"ok": deleted}
 
     @staticmethod
@@ -13932,6 +14038,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         return max(60.0, float(configured)) if configured > 0 else 1800.0
 
+    @staticmethod
+    def _current_local_date_str() -> str:
+        return datetime.now(local_tz()).date().isoformat()
+
     def _frozen_core_memory_key(self, ctx: SessionContext, *, max_chars: int) -> tuple[Any, ...]:
         policy = self.visibility_policy()
         return (
@@ -14003,13 +14113,82 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return 0.0
 
     def _on_store_core_memory_mutation(self, *, reason: str = "", memory_id: str = "") -> None:
+        norm_reason = clean_text(reason, 80)
+        norm_mid = clean_text(memory_id, 120)
+        if norm_reason == "save_core_memory":
+            self._bump_core_memory_mutation_seq()
+            return
+        if norm_reason == "delete_memory" and norm_mid:
+            with self._frozen_core_lock():
+                suppress_ids = getattr(self, "_suppress_core_freeze_invalidation_ids", None)
+                if isinstance(suppress_ids, set) and norm_mid in suppress_ids:
+                    self._bump_core_memory_mutation_seq()
+                    return
         invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
         if not callable(invalidate):
             return
-        if memory_id:
-            invalidate(memory_id=memory_id)
+        if norm_mid:
+            invalidate(memory_id=norm_mid)
         else:
             invalidate()
+
+    @staticmethod
+    def _core_memory_fingerprints(
+        core_memories: list[MemoryRecord],
+    ) -> tuple[tuple[str, str, str], ...]:
+        out: list[tuple[str, str, str]] = []
+        for record in core_memories or []:
+            mid = clean_text(getattr(record, "id", ""), 120)
+            if not mid:
+                continue
+            meta = getattr(record, "metadata", None)
+            label = clean_text(meta.get("core_label") if isinstance(meta, dict) else "", 120) or mid
+            content = clean_text(getattr(record, "content", ""), 2000)
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+            out.append((mid, label, digest))
+        return tuple(out)
+
+    @staticmethod
+    def _compose_core_memory_tail_delta(
+        frozen_snapshot: _FrozenCoreMemorySnapshot,
+        live_core_memories: list[MemoryRecord],
+        *,
+        max_chars: int = 600,
+    ) -> str:
+        """Build a lightweight Zone C tail delta when core memory changes mid-session.
+
+        Keeps Layer 2 <core_memory> in system_prompt 100% byte-frozen so KV-Cache
+        prefix never invalidates, while still surfacing mid-session additions/updates/removals.
+        """
+        frozen_map: dict[str, tuple[str, str]] = {
+            mid: (label, digest) for mid, label, digest in frozen_snapshot.core_fingerprints
+        }
+        live_map: dict[str, tuple[str, str, str]] = {}
+        for record in live_core_memories or []:
+            mid = clean_text(getattr(record, "id", ""), 120)
+            if not mid:
+                continue
+            meta = getattr(record, "metadata", None)
+            label = clean_text(meta.get("core_label") if isinstance(meta, dict) else "", 120) or mid
+            content = clean_text(getattr(record, "content", ""), 400)
+            digest = hashlib.sha256(clean_text(getattr(record, "content", ""), 2000).encode("utf-8")).hexdigest()[:16]
+            live_map[mid] = (label, digest, content)
+
+        lines: list[str] = []
+        for mid, (label, digest, content) in live_map.items():
+            prev = frozen_map.get(mid)
+            if prev is None or prev[1] != digest or prev[0] != label:
+                tag = "新增" if prev is None else "更新"
+                lines.append(f"- [{tag}] {label}：{content}")
+        for mid, (label, _digest) in frozen_map.items():
+            if mid not in live_map:
+                lines.append(f"- [移除] {label}（以本轮最新状态为准，忽略旧前缀中该项）")
+        if not lines:
+            return ""
+        body = "\n".join(lines)
+        if len(body) > max_chars:
+            body = body[: max(64, max_chars - 1)].rstrip() + "…"
+        return body
 
     def _invalidate_frozen_core_memory_cache(
         self,
@@ -14047,11 +14226,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         max_chars: int,
         touch: bool = True,
         now_mono: float | None = None,
+        local_date: str | None = None,
         allow_fallback_persona: bool = False,
     ) -> _FrozenCoreMemorySnapshot | None:
         if not self.config.bool("core_memory.enabled", True):
             return None
         key = self._frozen_core_memory_key(ctx, max_chars=max_chars)
+        today_str = local_date or self._current_local_date_str()
         with self._frozen_core_lock():
             cache = getattr(self, "_frozen_core_memory_cache", None)
             if not isinstance(cache, OrderedDict):
@@ -14098,12 +14279,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if abs(snap.window_reset_wall_ts - current_reset_ts) > 1e-6:
                 cache.pop(matched_key, None)
                 return None
+            if snap.frozen_local_date and snap.frozen_local_date != today_str:
+                cache.pop(matched_key, None)
+                return None
             now = time.monotonic() if now_mono is None else float(now_mono)
             idle_limit = self._core_memory_freeze_idle_seconds()
+            # Keep Layer-2 prefix byte-frozen across unrelated SQLite writes:
+            # source_revision != _memory_change_counter() drives Zone C <core_memory_delta>
+            # rather than busting the active frozen prefix.
             if (
                 now - snap.last_active_at >= idle_limit
                 or time.time() >= snap.expires_at
-                or (snap.source_revision is not None and snap.source_revision != self._memory_change_counter())
             ):
                 cache.pop(matched_key, None)
                 return None
@@ -14122,26 +14308,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         prefix_text: str,
         core_ids: list[str],
         core_refs: list[dict[str, str]],
+        core_memories: list[MemoryRecord] | None = None,
         now_mono: float | None = None,
+        local_date: str | None = None,
         expires_at: float = math.inf,
         source_revision: int | None = None,
         expected_generation: int | None = None,
     ) -> _FrozenCoreMemorySnapshot | None:
         key = self._frozen_core_memory_key(ctx, max_chars=max_chars)
         now = time.monotonic() if now_mono is None else float(now_mono)
-        snap = _FrozenCoreMemorySnapshot(
-            prefix_text=str(prefix_text or ""),
-            core_ids=tuple(clean_text(mid, 120) for mid in core_ids if clean_text(mid, 120)),
-            core_refs=tuple(dict(ref) for ref in core_refs if isinstance(ref, dict)),
-            frozen_at=now,
-            last_active_at=now,
-            window_reset_wall_ts=self._window_reset_wall_ts_for_session(key[0]),
-            expires_at=expires_at,
-            source_revision=source_revision,
-        )
+        today_str = local_date or self._current_local_date_str()
         with self._frozen_core_lock():
             if expected_generation is not None and expected_generation != self._frozen_core_generation:
                 return None
+            seq = int(getattr(self, "_core_memory_mutation_seq", 0))
+            snap = _FrozenCoreMemorySnapshot(
+                prefix_text=str(prefix_text or ""),
+                core_ids=tuple(clean_text(mid, 120) for mid in core_ids if clean_text(mid, 120)),
+                core_refs=tuple(dict(ref) for ref in core_refs if isinstance(ref, dict)),
+                core_fingerprints=self._core_memory_fingerprints(core_memories or []),
+                frozen_at=now,
+                last_active_at=now,
+                frozen_local_date=today_str,
+                window_reset_wall_ts=self._window_reset_wall_ts_for_session(key[0]),
+                mutation_seq_seen=seq,
+                expires_at=expires_at,
+                source_revision=source_revision,
+            )
             cache = getattr(self, "_frozen_core_memory_cache", None)
             if not isinstance(cache, OrderedDict):
                 cache = OrderedDict()
@@ -14164,7 +14357,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if self._event_platform_name_sync(event) == "cron":
             return
-        self._apply_core_memory_prefix_text(req, "")
         resolved = getattr(req, "_memory_companion_fallback_context", None)
         if resolved is not None and resolved[0] == id(event):
             ctx = resolved[1]
@@ -14270,7 +14462,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         frozen_snapshot: _FrozenCoreMemorySnapshot | None = None,
         freeze_generation: int | None = None,
     ) -> tuple[list[str], list[dict[str, str]], bool, int]:
-        """Validate and hoist window-stable <core_memory> blocks into Layer 2 system_prompt."""
+        """Validate and hoist session-frozen <core_memory> blocks into Layer 2 system_prompt."""
         with self._frozen_core_lock():
             if frozen_snapshot is not None:
                 frozen_snapshot = self._get_frozen_core_memory_snapshot(
@@ -14286,6 +14478,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     True,
                     len(prefix),
                 )
+        if not core_memories:
+            self._store_frozen_core_memory_snapshot(
+                ctx,
+                max_chars=core_memory_max_chars,
+                prefix_text="",
+                core_ids=[],
+                core_refs=[],
+                core_memories=[],
+                expected_generation=freeze_generation,
+            )
+            self._apply_core_memory_prefix_text(req, "")
+            return [], [], False, 0
         prefix_text, core_ids, core_refs = self.injection.compose_core_memory_prefix(
             core_memories,
             max_chars=core_memory_max_chars,
@@ -14297,6 +14501,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 prefix_text="",
                 core_ids=[],
                 core_refs=[],
+                core_memories=[],
                 expected_generation=freeze_generation,
             )
             self._apply_core_memory_prefix_text(req, "")
@@ -14352,6 +14557,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 prefix_text=prefix_text,
                 core_ids=core_ids,
                 core_refs=core_refs,
+                core_memories=core_memories,
                 expires_at=expires_at,
                 source_revision=source_revision,
                 expected_generation=freeze_generation,
@@ -14499,7 +14705,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         event: Any = None,
     ) -> None:
         """Attach per-turn dynamic recall guidance and retrieval counts at the prompt tail."""
-        remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
+        remove_temp_text(
+            req,
+            _RECONSTRUCTION_DYNAMIC_HEADER,
+            _RECONSTRUCTION_DYNAMIC_FOOTER,
+            touch_contexts=False,
+        )
         names = self._active_request_tool_names(req)
         if not self._should_offer_memory_reconstruction(ctx):
             if self._memory_reconstruction_enabled(ctx) and names and names.intersection(_RECONSTRUCTION_TOOL_NAMES):
@@ -18648,7 +18859,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         stage_timer = _HOOK_STAGE_TIMER.get() or getattr(self, "_hook_stage_timer", None)
         self._apply_core_memory_prefix_text(req, "")
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
-        removed = remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
+        removed = remove_temp_text(
+            req,
+            MEMORY_COMPANION_INJECTION_HEADER,
+            MEMORY_COMPANION_INJECTION_FOOTER,
+            touch_contexts=False,
+        )
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)
         if not self.config.bool("memory_injection.enabled", True):
@@ -18704,11 +18920,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         freeze_generation = getattr(self, "_frozen_core_generation", 0)
-        frozen_core = self._get_frozen_core_memory_snapshot(
+        frozen_core_snapshot = self._get_frozen_core_memory_snapshot(
             ctx,
             max_chars=core_memory_max_chars,
             touch=True,
             allow_fallback_persona=False,
+        )
+        core_memory_tail_delta = ""
+        current_core_mutation_seq = int(getattr(self, "_core_memory_mutation_seq", 0))
+        need_live_core_for_delta = (
+            frozen_core_snapshot is not None
+            and (
+                frozen_core_snapshot.mutation_seq_seen != current_core_mutation_seq
+                or (
+                    frozen_core_snapshot.source_revision is not None
+                    and frozen_core_snapshot.source_revision != self._memory_change_counter()
+                )
+            )
         )
         static_core_revision = ""
         if skip_long_memory:
@@ -18716,7 +18944,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # while Layer 2 <core_memory> stays frozen for the session to keep KV-Cache stable.
             recent_fact_context = ""
             recent_cross_window_context = ""
-            if frozen_core is not None:
+            if frozen_core_snapshot is not None:
                 core_memories = []
                 if stage_timer:
                     stage_timer.mark("core_memories")
@@ -18738,7 +18966,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     stage_timer.mark("recent_fact")
                     stage_timer.mark("cross_window")
         else:
-            if frozen_core is None:
+            skip_core_query = frozen_core_snapshot is not None and not need_live_core_for_delta
+            if not skip_core_query:
                 static_core_revision, static_context = await asyncio.gather(
                     self._turn_memory_revision(),
                     self._load_static_memory_context(ctx, stage_timer),
@@ -18748,6 +18977,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx, stage_timer, skip_core_memories=True
                 )
             core_memories, recent_fact_context, recent_cross_window_context = static_context
+            if need_live_core_for_delta and frozen_core_snapshot is not None:
+                core_memory_tail_delta = self._compose_core_memory_tail_delta(
+                    frozen_core_snapshot,
+                    core_memories,
+                )
         isolate_low_information = False
         isolate_topic_shift = False
         topic_shift_reason = ""
@@ -18839,7 +19073,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             _msg_snippet = clean_text(ctx.message_text, 280)
             _include_current_msg = bool(_msg_snippet and _msg_snippet not in _req_prompt_text)
             _static_rules_hoisted = MEMORY_CONTEXT_RULES_HEADER in str(getattr(req, "system_prompt", "") or "")
-            if recent_fact_context or recent_cross_window_context:
+            if recent_fact_context or recent_cross_window_context or core_memory_tail_delta:
                 injection = self.injection.compose(
                     ctx,
                     [],
@@ -18852,6 +19086,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     time_of_day=self._compute_time_of_day(),
                     recent_fact_context=recent_fact_context,
                     recent_cross_window_context=recent_cross_window_context,
+                    core_memory_delta=core_memory_tail_delta,
                     core_memories=[],
                     core_memory_max_chars=core_memory_max_chars,
                     included_memory_ids=actual_injected_memory_ids,
@@ -18885,7 +19120,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
                 ctx, req, core_memories, core_memory_max_chars,
                 preloaded_core_revision=static_core_revision,
-                frozen_snapshot=frozen_core, freeze_generation=freeze_generation,
+                frozen_snapshot=frozen_core_snapshot, freeze_generation=freeze_generation,
             )
             if core_published:
                 await self._merge_core_memory_publication(
@@ -19128,6 +19363,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             address_hint=effective_address_hint,
             recent_fact_context=recent_fact_context,
             recent_cross_window_context=recent_cross_window_context,
+            core_memory_delta=core_memory_tail_delta,
             included_memory_ids=actual_injected_memory_ids,
             core_memories=[],
             core_memory_max_chars=core_memory_max_chars,
@@ -19190,7 +19426,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
             ctx, req, core_memories, core_memory_max_chars,
             preloaded_core_revision=static_core_revision,
-            frozen_snapshot=frozen_core, freeze_generation=freeze_generation,
+            frozen_snapshot=frozen_core_snapshot, freeze_generation=freeze_generation,
         )
         if core_published:
             await self._merge_core_memory_publication(
@@ -19424,7 +19660,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         preloaded_core_memories: list[MemoryRecord] | None = None,
         preloaded_core_revision: str = "",
     ) -> bool:
-        remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
+        remove_temp_text(
+            req,
+            MEMORY_COMPANION_INJECTION_HEADER,
+            MEMORY_COMPANION_INJECTION_FOOTER,
+            touch_contexts=False,
+        )
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
         rendered = getattr(injection, "continuity_snapshot", None)
         refs = getattr(injection, "memory_refs", None)
@@ -19496,7 +19737,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 prompt = str(getattr(req, "prompt", "") or "")
                 req.prompt = f"{prompt}\n\n{injection}" if prompt else str(injection)
         except Exception:
-            remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
+            remove_temp_text(
+                req,
+                MEMORY_COMPANION_INJECTION_HEADER,
+                MEMORY_COMPANION_INJECTION_FOOTER,
+                touch_contexts=False,
+            )
             self._mark_memory_companion_injection_state(
                 event, req, injected=False, conversation_memory=False, slot_map=slot_map,
                 reason_code="memory_append_failed",
@@ -21668,6 +21914,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         sanitized = sanitize_request_history(
             req,
             clean_proactive_guidance=self.config.bool("private_companion_bridge.clean_proactive_history", False),
+            mutate_contexts=False,
         )
         if int(sanitized.get("removed", 0) or 0) or int(sanitized.get("cleaned", 0) or 0):
             logger.info(
