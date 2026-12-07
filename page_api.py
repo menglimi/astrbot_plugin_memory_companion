@@ -9518,32 +9518,54 @@ class PluginPageApi:
             if not enabled:
                 label = f"{label} - 未启用"
             options.append({"id": provider_id, "label": label})
-        providers: list[Any] = []
-        for getter_name in ("get_all_rerank_providers", "get_all_providers"):
-            getter = getattr(context, getter_name, None)
-            if not callable(getter):
-                continue
+        service = getattr(self.plugin, "service", None)
+        catalog_fn = getattr(service, "_live_providers_catalog", None)
+        live_entries: list[tuple[str, Any]] = []
+        if callable(catalog_fn):
             try:
-                result = getter()
-                if inspect.isawaitable(result):
-                    result = await result
+                live_entries = list(await catalog_fn(kind="rerank"))
             except Exception:
-                continue
-            for provider in result or []:
-                if hasattr(provider, "rerank"):
-                    providers.append(provider)
-        for provider in getattr(manager, "rerank_provider_insts", []) or []:
-            if hasattr(provider, "rerank"):
-                providers.append(provider)
-        for provider in getattr(manager, "inst_map", {}).values() if manager is not None else []:
-            if hasattr(provider, "rerank"):
-                providers.append(provider)
-        for provider in providers:
+                live_entries = []
+        else:
+            inst_map = getattr(manager, "inst_map", None) if manager is not None else None
+            has_non_empty_map = isinstance(inst_map, dict) and len(inst_map) > 0
+            live_ids = {id(v) for v in inst_map.values()} if isinstance(inst_map, dict) else set()
+            seen_objs: set[int] = set()
+            if isinstance(inst_map, dict):
+                for map_id, provider in inst_map.items():
+                    if callable(getattr(provider, "rerank", None)) and id(provider) not in seen_objs:
+                        seen_objs.add(id(provider))
+                        live_entries.append((clean_text(map_id, 160), provider))
+            for getter_name in ("get_all_rerank_providers", "get_all_providers"):
+                getter = getattr(context, getter_name, None)
+                if not callable(getter):
+                    continue
+                try:
+                    result = getter()
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception:
+                    continue
+                for provider in result or []:
+                    if not callable(getattr(provider, "rerank", None)) or id(provider) in seen_objs:
+                        continue
+                    if has_non_empty_map and id(provider) not in live_ids:
+                        continue
+                    seen_objs.add(id(provider))
+                    live_entries.append(("", provider))
+            for provider in getattr(manager, "rerank_provider_insts", []) or []:
+                if not callable(getattr(provider, "rerank", None)) or id(provider) in seen_objs:
+                    continue
+                if has_non_empty_map and id(provider) not in live_ids:
+                    continue
+                seen_objs.add(id(provider))
+                live_entries.append(("", provider))
+        for mapped_id, provider in live_entries:
             try:
                 meta = provider.meta()
             except Exception:
                 meta = None
-            provider_id = clean_text(getattr(meta, "id", ""), 160)
+            provider_id = clean_text(mapped_id, 160) or clean_text(getattr(meta, "id", ""), 160)
             if not provider_id:
                 provider_id = clean_text(getattr(provider, "id", "") or getattr(provider, "provider_id", ""), 160)
             if not provider_id or provider_id in seen:
@@ -9586,29 +9608,52 @@ class PluginPageApi:
                 label = f"{label} - 未启用"
             options.append({"id": provider_id, "label": label})
 
-        providers: list[Any] = []
-        for getter_name in ("get_all_embedding_providers", "get_all_providers"):
-            getter = getattr(context, getter_name, None)
-            if not callable(getter):
-                continue
+        service = getattr(self.plugin, "service", None)
+        catalog_fn = getattr(service, "_live_providers_catalog", None)
+        live_entries: list[tuple[str, Any]] = []
+        if callable(catalog_fn):
             try:
-                result = getter()
-                if inspect.isawaitable(result):
-                    result = await result
+                live_entries = list(await catalog_fn(kind="embedding"))
             except Exception:
-                continue
-            for provider in result or []:
-                if self._is_embedding_provider(provider):
-                    providers.append(provider)
-        for provider in getattr(manager, "embedding_provider_insts", []) or []:
-            if self._is_embedding_provider(provider):
-                providers.append(provider)
-        for provider in getattr(manager, "inst_map", {}).values() if manager is not None else []:
-            if self._is_embedding_provider(provider):
-                providers.append(provider)
+                live_entries = []
+        else:
+            inst_map = getattr(manager, "inst_map", None) if manager is not None else None
+            has_non_empty_map = isinstance(inst_map, dict) and len(inst_map) > 0
+            live_ids = {id(v) for v in inst_map.values()} if isinstance(inst_map, dict) else set()
+            seen_objs: set[int] = set()
+            if isinstance(inst_map, dict):
+                for map_id, provider in inst_map.items():
+                    if self._is_embedding_provider(provider) and id(provider) not in seen_objs:
+                        seen_objs.add(id(provider))
+                        live_entries.append((clean_text(map_id, 160), provider))
+            for getter_name in ("get_all_embedding_providers", "get_all_providers"):
+                getter = getattr(context, getter_name, None)
+                if not callable(getter):
+                    continue
+                try:
+                    result = getter()
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception:
+                    continue
+                for provider in result or []:
+                    if not self._is_embedding_provider(provider) or id(provider) in seen_objs:
+                        continue
+                    if has_non_empty_map and id(provider) not in live_ids:
+                        continue
+                    seen_objs.add(id(provider))
+                    live_entries.append(("", provider))
+            for provider in getattr(manager, "embedding_provider_insts", []) or []:
+                if not self._is_embedding_provider(provider) or id(provider) in seen_objs:
+                    continue
+                if has_non_empty_map and id(provider) not in live_ids:
+                    continue
+                seen_objs.add(id(provider))
+                live_entries.append(("", provider))
 
-        for provider in providers:
+        for mapped_id, provider in live_entries:
             provider_id, label = self._provider_option_identity(provider)
+            provider_id = clean_text(mapped_id, 160) or provider_id
             if not provider_id or provider_id in seen:
                 continue
             seen.add(provider_id)

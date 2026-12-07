@@ -1241,9 +1241,17 @@ def _provider_health_snapshot(service: Any) -> dict[str, Any]:
         or _config_str(cfg, "embedding.provider_id", "")
         or _config_str(cfg, "embedding.api_base", "")
     )
-    rerank_enabled = _config_bool(cfg, "retrieval.rerank_enabled", False) or _config_bool(
-        cfg, "rerank.enabled", False
-    )
+    raw_retrieval_mode = _config_str(cfg, "retrieval.mode", "").lower()
+    rerank_provider = _config_str(cfg, "retrieval.rerank_provider_id", "")
+    if raw_retrieval_mode in {"basic", "auto", "rerank"}:
+        rerank_mode = raw_retrieval_mode
+        rerank_enabled = raw_retrieval_mode in {"auto", "rerank"}
+    else:
+        legacy_rerank = _config_bool(cfg, "retrieval.rerank_enabled", False) or _config_bool(
+            cfg, "rerank.enabled", False
+        )
+        rerank_enabled = legacy_rerank
+        rerank_mode = "auto" if legacy_rerank else "basic"
     summary_enabled = _config_bool(cfg, "summary.enabled", True)
     store = getattr(service, "store", None)
     store_ready = getattr(store, "_conn", None) is not None
@@ -1252,6 +1260,8 @@ def _provider_health_snapshot(service: Any) -> dict[str, Any]:
         "embedding_enabled": embedding_enabled,
         "embedding_configured": bool(embedding_enabled and embedding_provider),
         "rerank_enabled": rerank_enabled,
+        "rerank_mode": rerank_mode,
+        "rerank_provider_configured": bool(rerank_provider),
         "summary_enabled": summary_enabled,
     }
 

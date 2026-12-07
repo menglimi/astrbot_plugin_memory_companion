@@ -7496,19 +7496,247 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             source_surface_names=self._source_surface_names(),
         )
 
+    @staticmethod
+    def _is_provider_session_alive(provider: Any) -> bool:
+        """Return False for terminated/closed zombie providers left in AstrBot lists after reload."""
+        if provider is None:
+            return False
+        if getattr(provider, "_terminated", False) is True or getattr(provider, "_closed", False) is True:
+            return False
+        sentinel = object()
+        client = getattr(provider, "client", sentinel)
+        if client is not sentinel:
+            if getattr(client, "closed", None) is True:
+                return False
+            if client is None:
+                # Lazy-init providers (e.g. NvidiaRerankProvider) keep client=None before first call
+                # and expose _get_client() to construct the session on demand.
+                if not callable(getattr(provider, "_get_client", None)):
+                    return False
+        for attr in ("session", "_session"):
+            sess = getattr(provider, attr, sentinel)
+            if sess is not sentinel and getattr(sess, "closed", None) is True:
+                return False
+        return True
+
+    @staticmethod
+    def _provider_model_names(provider: Any) -> tuple[str, ...]:
+        """Collect candidate model names exposed by a provider instance or its config."""
+        names: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw: Any) -> None:
+            val = clean_text(raw, 200)
+            if not val:
+                return
+            key = val.casefold()
+            if key not in seen:
+                seen.add(key)
+                names.append(val)
+
+        try:
+            meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
+        except Exception:
+            meta = None
+        if isinstance(meta, dict):
+            _add(meta.get("model"))
+        elif meta is not None:
+            _add(getattr(meta, "model", ""))
+
+        for attr in ("model", "model_name", "rerank_model", "embedding_model"):
+            _add(getattr(provider, attr, ""))
+
+        cfg = getattr(provider, "provider_config", None)
+        if isinstance(cfg, dict):
+            for key in ("rerank_model", "embedding_model", "model", "model_name"):
+                _add(cfg.get(key))
+        elif cfg is not None:
+            for attr in ("rerank_model", "embedding_model", "model", "model_name"):
+                _add(getattr(cfg, attr, ""))
+        return tuple(names)
+
+    def _configured_provider_entries(self, *, kind: str) -> list[dict[str, Any]]:
+        manager = getattr(self.context, "provider_manager", None) if self.context is not None else None
+        if manager is None:
+            return []
+        raw_list = getattr(manager, "providers_config", None) or []
+        merged_getter = getattr(manager, "get_merged_provider_config", None)
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        suffix = f"_{kind}"
+        for entry in raw_list:
+            cfg = entry
+            if callable(merged_getter):
+                try:
+                    merged = merged_getter(entry)
+                    if isinstance(merged, dict):
+                        cfg = merged
+                except Exception:
+                    pass
+            if not isinstance(cfg, dict):
+                continue
+            pid = clean_text(cfg.get("id"), 160)
+            if not pid or pid in seen:
+                continue
+            ptype = clean_text(cfg.get("type"), 80).lower()
+            ptask = clean_text(cfg.get("provider_type"), 80).lower()
+            if ptask != kind and not ptype.endswith(suffix):
+                continue
+            seen.add(pid)
+            rows.append(dict(cfg))
+        return rows
+
+    def _is_provider_disabled_in_config(self, provider_id: str, *, kind: str) -> bool:
+        if not provider_id:
+            return False
+        target = provider_id.casefold()
+        for cfg in self._configured_provider_entries(kind=kind):
+            if clean_text(cfg.get("id"), 160).casefold() == target:
+                return cfg.get("enable", True) is False
+        return False
+
+    async def _live_providers_catalog(
+        self,
+        *,
+        kind: str,
+        collect_zombies: list[str] | None = None,
+    ) -> list[tuple[str, Any]]:
+        """Discover live rerank/embedding providers with authoritative inst_map priority.
+
+        AstrBot's ProviderManager.terminate_provider() removes reloaded/disabled providers
+        from ``inst_map`` and closes their HTTP client, but may leave zombie references in
+        ``rerank_provider_insts`` / ``embedding_provider_insts``. Scanning ``inst_map`` first
+        and discarding instances absent from ``inst_map`` (or with closed/None eager clients)
+        keeps resolution resilient across AstrBot 4.27–4.30+.
+        """
+        if self.context is None:
+            return []
+        predicate = (
+            (lambda p: callable(getattr(p, "rerank", None)))
+            if kind == "rerank"
+            else self._is_embedding_provider
+        )
+        manager = getattr(self.context, "provider_manager", None)
+        inst_map = getattr(manager, "inst_map", None) if manager is not None else None
+        has_inst_map_dict = isinstance(inst_map, dict)
+        has_non_empty_inst_map = has_inst_map_dict and len(inst_map) > 0
+        live_inst_ids = {id(v) for v in inst_map.values()} if has_inst_map_dict else set()
+        configured_entries = self._configured_provider_entries(kind=kind)
+        disabled_ids = {
+            clean_text(cfg.get("id"), 160).casefold()
+            for cfg in configured_entries
+            if cfg.get("enable", True) is False and clean_text(cfg.get("id"), 160)
+        }
+
+        catalog: list[tuple[str, Any]] = []
+        seen_obj_ids: set[int] = set()
+
+        def _try_add(provider: Any, *, explicit_id: str = "", from_inst_map: bool = False) -> None:
+            if provider is None or not predicate(provider):
+                return
+            obj_id = id(provider)
+            if obj_id in seen_obj_ids:
+                return
+            pid = clean_text(explicit_id, 160) or self._provider_runtime_id(provider, fallback_type=False)
+            if not from_inst_map and has_non_empty_inst_map and obj_id not in live_inst_ids:
+                if collect_zombies is not None:
+                    collect_zombies.append(pid or "<stale>")
+                return
+            if pid and pid.casefold() in disabled_ids and not from_inst_map:
+                if collect_zombies is not None:
+                    collect_zombies.append(pid)
+                return
+            if not self._is_provider_session_alive(provider):
+                if collect_zombies is not None:
+                    collect_zombies.append(pid or "<terminated>")
+                return
+            seen_obj_ids.add(obj_id)
+            catalog.append((pid or "<auto>", provider))
+
+        # 1) Authoritative live registry: manager.inst_map
+        if has_inst_map_dict:
+            for map_id, provider in inst_map.items():
+                _try_add(provider, explicit_id=str(map_id or ""), from_inst_map=True)
+
+        # 2) Context getters (supports AstrBot versions exposing get_all_rerank_providers and test mocks)
+        getters = (
+            ("get_all_rerank_providers", "get_all_providers")
+            if kind == "rerank"
+            else ("get_all_embedding_providers", "get_all_providers")
+        )
+        for getter_name in getters:
+            getter = getattr(self.context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                providers = await maybe_await(getter())
+            except Exception as error:
+                logger.warning(
+                    "[MemoryCompanion] 扫描记忆 %s Provider 失败: getter=%s error=%s",
+                    kind,
+                    getter_name,
+                    error,
+                )
+                continue
+            for provider in providers or []:
+                _try_add(provider)
+
+        # 3) ProviderManager typed lists (filtered against inst_map & session liveness)
+        list_attr = "rerank_provider_insts" if kind == "rerank" else "embedding_provider_insts"
+        if manager is not None:
+            for provider in getattr(manager, list_attr, None) or []:
+                _try_add(provider)
+
+        return catalog
+
     async def _resolve_rerank_provider(self, ctx: SessionContext, *, mode: str) -> tuple[Any, str]:
+        normalized_mode = clean_text(mode, 32).lower() or "auto"
+        if normalized_mode == "basic":
+            return None, ""
         provider_id = clean_text(self.config.get("retrieval.rerank_provider_id", ""), 160)
         if provider_id:
             provider = await self._rerank_provider_by_id(provider_id)
             if provider is not None:
                 return provider, provider_id
+
+            # Safe unique model-name fallback when users paste the model name instead of Provider ID
+            catalog = await self._live_providers_catalog(kind="rerank")
+            target_cf = provider_id.casefold()
+            model_matches = [
+                (pid, prov)
+                for pid, prov in catalog
+                if any(name.casefold() == target_cf for name in self._provider_model_names(prov))
+            ]
+            if len(model_matches) == 1:
+                matched_id, matched_provider = model_matches[0]
+                warn_set = self.__dict__.setdefault("_rerank_provider_hinted", set())
+                hint_key = f"model_fallback:{provider_id}->{matched_id}"
+                if hint_key not in warn_set:
+                    warn_set.add(hint_key)
+                    logger.info(
+                        "[MemoryCompanion] rerank_provider_id=%s 按模型名唯一匹配到存活 Provider id=%s，建议将配置改为正式 Provider ID",
+                        provider_id,
+                        matched_id,
+                    )
+                return matched_provider, matched_id
+
+            if len(model_matches) >= 2:
+                logger.warning(
+                    "[MemoryCompanion] rerank_provider_id=%s 匹配到多个重排 Provider (%s)，拒绝猜测并降级本地检索: session=%s",
+                    provider_id,
+                    ", ".join(pid for pid, _ in model_matches),
+                    ctx.session_id,
+                )
+                return None, provider_id
+
             logger.warning(
                 "[MemoryCompanion] 记忆重排 Provider 不可用，自动降级本地检索: provider_id=%s session=%s",
                 provider_id,
                 ctx.session_id,
             )
             return None, provider_id
-        if mode != "auto":
+
+        if normalized_mode not in {"auto", "rerank"}:
             return None, ""
         provider, detected_id = await self._first_rerank_provider()
         return provider, detected_id
@@ -7522,7 +7750,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         inst_map = getattr(manager, "inst_map", None)
         return inst_map if isinstance(inst_map, Mapping) else None
 
-    async def _live_providers_catalog(
+    async def _live_host_provider_entries(
         self,
         list_getters: tuple[str, ...],
         *,
@@ -7662,7 +7890,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             candidate = inst_map.get(target)
             if candidate is not None and (predicate is None or predicate(candidate)):
                 return candidate
-        catalog_available, live_providers = await self._live_providers_catalog(
+        catalog_available, live_providers = await self._live_host_provider_entries(
             list_getters,
             manager_list_attrs=manager_list_attrs,
             supplemental_list_getters=supplemental_list_getters,
@@ -7712,31 +7940,189 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     def _is_rerank_provider(provider: Any) -> bool:
         return callable(getattr(provider, "rerank", None))
 
+    def _has_authoritative_provider_catalog(
+        self,
+        list_getters: tuple[str, ...],
+        manager_list_attrs: tuple[str, ...],
+    ) -> bool:
+        if self.context is None:
+            return False
+        if self._provider_manager_inst_map() is not None:
+            return True
+        for getter_name in list_getters:
+            if callable(getattr(self.context, getter_name, None)):
+                return True
+        manager = getattr(self.context, "provider_manager", None)
+        if manager is not None:
+            for attr_name in manager_list_attrs:
+                if isinstance(getattr(manager, attr_name, None), (list, tuple, set, frozenset)):
+                    return True
+        return False
+
     async def _rerank_provider_by_id(self, provider_id: str) -> Any:
-        return await self._safe_get_provider_by_id(
-            provider_id,
-            list_getters=("get_all_rerank_providers",),
-            manager_list_attrs=("rerank_provider_insts", "rerank_providers"),
-            supplemental_list_getters=("get_all_providers",),
-            id_getters=("get_rerank_provider_by_id", "get_provider_by_id"),
-            predicate=self._is_rerank_provider,
-            log_label="记忆重排 Provider",
-        )
+        if self.context is None:
+            return None
+        target = clean_text(provider_id, 160)
+        if not target:
+            return None
+
+        # 1) Authoritative inst_map direct lookup first (session-alive verified)
+        inst_map = self._provider_manager_inst_map()
+        if inst_map is not None:
+            direct = inst_map.get(target)
+            if (
+                direct is not None
+                and self._is_rerank_provider(direct)
+                and self._is_provider_session_alive(direct)
+            ):
+                return direct
+
+        # 2) Live catalog lookup (strictly excludes terminated/disabled reload zombies)
+        target_cf = target.casefold()
+        for pid, provider in await self._live_providers_catalog(kind="rerank"):
+            if pid.casefold() == target_cf or self._provider_matches_id(provider, target):
+                return provider
+
+        # 3) Skip context.get_provider_by_id() when an authoritative catalog is present
+        #    so missing/deleted IDs do not trigger AstrBot Core warning spam (#187).
+        if self._has_authoritative_provider_catalog(
+            ("get_all_rerank_providers",),
+            ("rerank_provider_insts", "rerank_providers"),
+        ):
+            return None
+
+        # 4) Legacy host fallback without live catalog getters
+        for getter_name in ("get_rerank_provider_by_id", "get_provider_by_id"):
+            getter = getattr(self.context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                provider = await maybe_await(getter(target))
+            except Exception as error:
+                logger.warning(
+                    "[MemoryCompanion] 获取记忆重排 Provider 失败: getter=%s provider_id=%s error=%s",
+                    getter_name,
+                    target,
+                    error,
+                )
+                continue
+            if (
+                provider is not None
+                and self._is_rerank_provider(provider)
+                and self._is_provider_session_alive(provider)
+            ):
+                return provider
+        return None
 
     async def _first_rerank_provider(self) -> tuple[Any, str]:
-        if self.context is None:
-            return None, ""
-        _, live_providers = await self._live_providers_catalog(
-            ("get_all_rerank_providers",),
-            manager_list_attrs=("rerank_provider_insts", "rerank_providers"),
-            supplemental_list_getters=("get_all_providers",),
-            include_inst_map=True,
-        )
-        inst_map = self._provider_manager_inst_map()
-        for provider in live_providers:
-            if self._is_rerank_provider(provider):
-                return provider, self._detected_provider_id(provider, inst_map)
+        catalog = await self._live_providers_catalog(kind="rerank")
+        if catalog:
+            pid, provider = catalog[0]
+            return provider, pid or "<auto>"
         return None, ""
+
+    async def diagnose_rerank_provider_status(self) -> dict[str, Any]:
+        """Classify Rerank Provider readiness for operations diagnostics and health endpoints."""
+        mode = clean_text(self.config.get("retrieval.mode", "auto"), 32).lower() or "auto"
+        configured_id = clean_text(self.config.get("retrieval.rerank_provider_id", ""), 160)
+        effective_enabled = mode in {"auto", "rerank"}
+        zombies: list[str] = []
+        catalog = await self._live_providers_catalog(kind="rerank", collect_zombies=zombies)
+        configured_rows = self._configured_provider_entries(kind="rerank")
+        enabled_cfg_rows = [row for row in configured_rows if row.get("enable", True) is not False]
+
+        if not effective_enabled:
+            return {
+                "mode": mode,
+                "effective_enabled": False,
+                "configured_provider_id": configured_id,
+                "resolved_provider_id": "",
+                "live_count": len(catalog),
+                "zombie_count": len(zombies),
+                "reason": "mode_basic",
+            }
+
+        if configured_id:
+            direct = await self._rerank_provider_by_id(configured_id)
+            if direct is not None:
+                return {
+                    "mode": mode,
+                    "effective_enabled": True,
+                    "configured_provider_id": configured_id,
+                    "resolved_provider_id": self._provider_runtime_id(direct, fallback_type=False) or configured_id,
+                    "live_count": len(catalog),
+                    "zombie_count": len(zombies),
+                    "reason": "ready",
+                }
+            target_cf = configured_id.casefold()
+            model_matches = [
+                (pid, prov)
+                for pid, prov in catalog
+                if any(name.casefold() == target_cf for name in self._provider_model_names(prov))
+            ]
+            if len(model_matches) == 1:
+                return {
+                    "mode": mode,
+                    "effective_enabled": True,
+                    "configured_provider_id": configured_id,
+                    "resolved_provider_id": model_matches[0][0],
+                    "live_count": len(catalog),
+                    "zombie_count": len(zombies),
+                    "reason": "ready_via_model_name",
+                }
+            if len(model_matches) >= 2:
+                return {
+                    "mode": mode,
+                    "effective_enabled": True,
+                    "configured_provider_id": configured_id,
+                    "resolved_provider_id": "",
+                    "live_count": len(catalog),
+                    "zombie_count": len(zombies),
+                    "reason": "rerank_model_ambiguous",
+                }
+            if self._is_provider_disabled_in_config(configured_id, kind="rerank"):
+                reason = "rerank_disabled_in_astrbot"
+            elif any(z.casefold() == target_cf for z in zombies):
+                reason = "rerank_session_terminated"
+            elif not catalog and not configured_rows:
+                reason = "no_rerank_configured"
+            else:
+                reason = "rerank_id_not_found"
+            return {
+                "mode": mode,
+                "effective_enabled": True,
+                "configured_provider_id": configured_id,
+                "resolved_provider_id": "",
+                "live_count": len(catalog),
+                "zombie_count": len(zombies),
+                "reason": reason,
+            }
+
+        if catalog:
+            return {
+                "mode": mode,
+                "effective_enabled": True,
+                "configured_provider_id": "",
+                "resolved_provider_id": catalog[0][0],
+                "live_count": len(catalog),
+                "zombie_count": len(zombies),
+                "reason": "ready",
+            }
+        if zombies:
+            reason = "rerank_session_terminated"
+        elif configured_rows and not enabled_cfg_rows:
+            reason = "rerank_disabled_in_astrbot"
+        else:
+            reason = "no_rerank_configured"
+        return {
+            "mode": mode,
+            "effective_enabled": True,
+            "configured_provider_id": "",
+            "resolved_provider_id": "",
+            "live_count": 0,
+            "zombie_count": len(zombies),
+            "reason": reason,
+        }
 
     async def _resolve_embedding_provider(self, ctx: SessionContext) -> tuple[Any, str]:
         provider_id = clean_text(self.config.get("retrieval.embedding_provider_id", ""), 160)
@@ -7763,29 +8149,56 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return provider, detected_id
 
     async def _embedding_provider_by_id(self, provider_id: str) -> Any:
-        return await self._safe_get_provider_by_id(
-            provider_id,
-            list_getters=("get_all_embedding_providers",),
-            manager_list_attrs=("embedding_provider_insts", "embedding_providers"),
-            supplemental_list_getters=("get_all_providers",),
-            id_getters=("get_embedding_provider_by_id", "get_provider_by_id"),
-            predicate=self._is_embedding_provider,
-            log_label="记忆嵌入 Provider",
-        )
+        if self.context is None:
+            return None
+        target = clean_text(provider_id, 160)
+        if not target:
+            return None
+        inst_map = self._provider_manager_inst_map()
+        if inst_map is not None:
+            direct = inst_map.get(target)
+            if (
+                direct is not None
+                and self._is_embedding_provider(direct)
+                and self._is_provider_session_alive(direct)
+            ):
+                return direct
+        target_cf = target.casefold()
+        for pid, provider in await self._live_providers_catalog(kind="embedding"):
+            if pid.casefold() == target_cf or self._provider_matches_id(provider, target):
+                return provider
+        if self._has_authoritative_provider_catalog(
+            ("get_all_embedding_providers",),
+            ("embedding_provider_insts", "embedding_providers"),
+        ):
+            return None
+        for getter_name in ("get_embedding_provider_by_id", "get_provider_by_id"):
+            getter = getattr(self.context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                provider = await maybe_await(getter(target))
+            except Exception as error:
+                logger.warning(
+                    "[MemoryCompanion] 获取记忆嵌入 Provider 失败: getter=%s provider_id=%s error=%s",
+                    getter_name,
+                    target,
+                    error,
+                )
+                continue
+            if (
+                provider is not None
+                and self._is_embedding_provider(provider)
+                and self._is_provider_session_alive(provider)
+            ):
+                return provider
+        return None
 
     async def _first_embedding_provider(self) -> tuple[Any, str]:
-        if self.context is None:
-            return None, ""
-        _, live_providers = await self._live_providers_catalog(
-            ("get_all_embedding_providers",),
-            manager_list_attrs=("embedding_provider_insts", "embedding_providers"),
-            supplemental_list_getters=("get_all_providers",),
-            include_inst_map=True,
-        )
-        inst_map = self._provider_manager_inst_map()
-        for provider in live_providers:
-            if self._is_embedding_provider(provider):
-                return provider, self._detected_provider_id(provider, inst_map)
+        catalog = await self._live_providers_catalog(kind="embedding")
+        if catalog:
+            pid, provider = catalog[0]
+            return provider, pid or "<auto>"
         return None, ""
 
     @staticmethod
