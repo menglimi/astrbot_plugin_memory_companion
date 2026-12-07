@@ -64,6 +64,13 @@ from .bridge import (
     consume_authenticated_companion_projection,
     serialize_memory,
 )
+from .capture_runtime import (
+    clear_incoming_capture_receipt,
+    extract_outgoing_capture_segments,
+    get_incoming_capture_receipt,
+    get_incoming_capture_receipts,
+    has_outgoing_capture_receipt,
+)
 from .bot_personal_dto import (
     BotPersonalArchiveDTO,
     BotPersonalValidationError,
@@ -1195,6 +1202,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._window_reset_boundaries: OrderedDict[str, tuple[datetime, float, float]] = OrderedDict()
         self._WINDOW_RESET_BOUNDARY_MAX = 2048
         self._WINDOW_RESET_BOUNDARY_TTL = 24 * 3600.0
+        # Bounded short-window idempotent dedupe guard for outbound assistant captures.
+        # Maps (session_id, "assistant", target_sender_id, normalized_text) -> monotonic_ts.
+        self._recent_outgoing_dedupe: OrderedDict[tuple[str, str, str, str], float] = OrderedDict()
+        self._OUTGOING_CAPTURE_DEDUPE_TTL = 10.0
+        self._OUTGOING_CAPTURE_DEDUPE_MAX = 1024
         self._memory_recall_emotion_cooldown: dict[tuple[str, str, str], float] = {}
         self._relationship_phase_state: dict[str, dict[str, Any]] = {}
         self._RELATIONSHIP_PHASE_FILE = self.data_dir / "memory_companion_relationship_phase.json"
@@ -2123,7 +2135,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             source_receipt = await await_hook_stage(
                 capture_runtime.incoming(event, ctx), "capture_incoming"
             )
-            raw_receipts = getattr(event, "_memory_capture_receipts", None)
+            raw_receipts = get_incoming_capture_receipts(event)
             receipt_list = (
                 list(raw_receipts)
                 if isinstance(raw_receipts, list) and raw_receipts
@@ -2149,9 +2161,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 # clear the conflict receipt so _capture_async persists the edited turn under
                 # the new llm_checkpoint_id instead of silently dropping it.
                 try:
-                    setattr(event, "_memory_capture_receipt", None)
-                    if getattr(event, "_memory_capture_receipts", None) is not None:
-                        setattr(event, "_memory_capture_receipts", None)
+                    clear_incoming_capture_receipt(event)
                 except Exception:
                     pass
                 receipt_list = []
@@ -2427,8 +2437,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return
             record = self.classifier.from_user_message(ctx)
             parsed_forwards = await self._extract_event_forwards(event)
-            raw_receipts = getattr(event, "_memory_capture_receipts", None)
-            capture_receipt = getattr(event, "_memory_capture_receipt", None)
+            raw_receipts = get_incoming_capture_receipts(event)
+            capture_receipt = get_incoming_capture_receipt(event)
             if not record:
                 if parsed_forwards is None:
                     return
@@ -4210,12 +4220,85 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 result = reconciled
         return result
 
+    @staticmethod
+    def _normalize_outgoing_dedupe_text(text: Any) -> str:
+        cleaned = clean_text(text, 2000)
+        if not cleaned:
+            return ""
+        return re.sub(r"\s+", " ", cleaned).strip().casefold()
+
+    def _purge_expired_outgoing_dedupe(self, now_mono: float) -> None:
+        ttl = float(getattr(self, "_OUTGOING_CAPTURE_DEDUPE_TTL", 10.0))
+        max_entries = max(32, int(getattr(self, "_OUTGOING_CAPTURE_DEDUPE_MAX", 1024)))
+        expired = [
+            key
+            for key, seen_mono in self._recent_outgoing_dedupe.items()
+            if (now_mono - seen_mono) >= ttl
+        ]
+        for key in expired:
+            self._recent_outgoing_dedupe.pop(key, None)
+        while len(self._recent_outgoing_dedupe) > max_entries:
+            self._recent_outgoing_dedupe.popitem(last=False)
+
+    def _claim_outgoing_capture_dedupe(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        target_sender_id: str = "",
+        now_mono: float | None = None,
+    ) -> tuple[str, str, str, str] | None:
+        normalized_session = clean_text(session_id, 200)
+        normalized_text = self._normalize_outgoing_dedupe_text(text)
+        if not normalized_session or not normalized_text:
+            return None
+        normalized_target = clean_text(target_sender_id, 120)
+        mono = time.monotonic() if now_mono is None else float(now_mono)
+        self._purge_expired_outgoing_dedupe(mono)
+        key = (normalized_session, "assistant", normalized_target, normalized_text)
+        if key in self._recent_outgoing_dedupe:
+            return None
+        if normalized_target and (normalized_session, "assistant", "", normalized_text) in self._recent_outgoing_dedupe:
+            return None
+        self._recent_outgoing_dedupe[key] = mono
+        self._recent_outgoing_dedupe.move_to_end(key)
+        self._purge_expired_outgoing_dedupe(mono)
+        return key
+
+    def _remember_outgoing_capture_dedupe(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        target_sender_id: str = "",
+        now_mono: float | None = None,
+    ) -> None:
+        normalized_session = clean_text(session_id, 200)
+        normalized_text = self._normalize_outgoing_dedupe_text(text)
+        if not normalized_session or not normalized_text:
+            return
+        normalized_target = clean_text(target_sender_id, 120)
+        mono = time.monotonic() if now_mono is None else float(now_mono)
+        self._purge_expired_outgoing_dedupe(mono)
+        key = (normalized_session, "assistant", normalized_target, normalized_text)
+        self._recent_outgoing_dedupe[key] = mono
+        self._recent_outgoing_dedupe.move_to_end(key)
+        self._purge_expired_outgoing_dedupe(mono)
+
+    def _clear_outgoing_capture_dedupe_for_session(self, session_id: str) -> None:
+        normalized_session = clean_text(session_id, 200)
+        if not normalized_session:
+            return
+        to_remove = [key for key in self._recent_outgoing_dedupe if key[0] == normalized_session]
+        for key in to_remove:
+            self._recent_outgoing_dedupe.pop(key, None)
+
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
-        response_at = datetime.now(timezone.utc).isoformat()
+        response_dt = datetime.now(timezone.utc)
         if self._event_turn_is_suppressed(event):
             return
-        if getattr(event, "_memory_capture_receipt", None) is not None:
-            return  # Outgoing originals are supplied only by the delivery owner.
+        if has_outgoing_capture_receipt(event):
+            return  # Outgoing originals were already recorded by the delivery owner.
         if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
         if not self.config.bool("memory_capture.enabled", True):
@@ -4227,11 +4310,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if getattr(resp, "tools_call_name", None) or getattr(resp, "tools_call_extra_content", None):
             return
 
-        text = self._sanitize_visible_timeline_text(
+        outgoing_segments = []
+        for seg in extract_outgoing_capture_segments(event):
+            sanitized_seg_text = self._sanitize_visible_timeline_text(seg["text"], limit=2000)
+            if sanitized_seg_text:
+                outgoing_segments.append({**seg, "text": sanitized_seg_text})
+        is_segmented = bool(outgoing_segments)
+        raw_text = self._sanitize_visible_timeline_text(
             getattr(resp, "completion_text", "") or "",
             limit=2000,
         )
-        if not text:
+        if not is_segmented and not raw_text:
             return
 
         ctx = await self.identity.resolve_event_context(event)
@@ -4241,50 +4330,158 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if event_looks_like_command(event, ctx.message_text):
             return
-        record = self.classifier.from_bot_response(ctx, text)
-        if not record:
+
+        if is_segmented:
+            pending_segments = [
+                seg
+                for seg in outgoing_segments
+                if self.classifier.from_bot_response(ctx, seg["text"]) is not None
+            ]
+        else:
+            if not self.classifier.from_bot_response(ctx, raw_text):
+                return
+            pending_segments = [
+                {
+                    "target_sender_id": "",
+                    "target_sender_name": "",
+                    "quote_msg_id": "",
+                    "text": raw_text,
+                }
+            ]
+        if not pending_segments:
             return
 
         checkpoint_id = extract_llm_checkpoint_id(event)
         rollback_hint = extract_explicit_rollback_directive(event)
         if checkpoint_id or rollback_hint:
-            await self._reconcile_turn_checkpoints(
+            reconciled = await self._reconcile_turn_checkpoints(
                 ctx,
                 event=event,
                 req=None,
                 event_type="bot_response",
-                content=text,
+                content="\n".join(seg["text"] for seg in pending_segments) if is_segmented else raw_text,
                 checkpoint_id=checkpoint_id,
                 context_checkpoints=None,
                 rollback_hint=rollback_hint,
             )
+            if isinstance(reconciled, dict) and reconciled.get("rolled_back"):
+                self._clear_outgoing_capture_dedupe_for_session(ctx.session_id)
 
-        if await self._timeline_already_has_message(ctx, "bot_response", content=text):
-            return
-
-        memory_id = ""
         injection_state = self._memory_companion_injection_payload(event)
-        response_metadata = {
-            "memory_id": memory_id,
-            "message_id": clean_text(ctx.message_id, 120),
-            "memory_companion_injection_state": injection_state,
-            **source_surface_metadata(ctx.message_id, ctx.platform, **self._source_surface_rules()),
-            **self._cross_window_event_metadata(ctx),
-        }
-        if checkpoint_id:
-            response_metadata["llm_checkpoint_id"] = checkpoint_id
-        captured_id = await self.store.add_timeline_event(
-            event_type="bot_response",
-            session_id=ctx.session_id,
-            scope=ctx.scope,
-            subject_id=self._bot_subject_id(ctx),
-            object_id=ctx.current_target_id,
-            content=text,
-            occurred_at=response_at,
-            metadata=response_metadata,
-        )
-        if captured_id:
-            self._schedule_source_semantic_maintenance(ctx, captured_id)
+        base_cross_meta = self._cross_window_event_metadata(ctx)
+        surface_rules = self._source_surface_rules()
+        bot_subject_id = self._bot_subject_id(ctx)
+        dedupe_ttl = float(getattr(self, "_OUTGOING_CAPTURE_DEDUPE_TTL", 10.0))
+        base_message_id = clean_text(ctx.message_id, 90)
+        segment_count = len(pending_segments)
+        captured_ids: list[str] = []
+
+        for seg_idx, seg in enumerate(pending_segments):
+            seg_text = seg["text"]
+            target_sender_id = seg["target_sender_id"]
+            target_sender_name = seg["target_sender_name"]
+            quote_msg_id = seg["quote_msg_id"]
+
+            if is_segmented:
+                if base_message_id:
+                    seg_message_id = (
+                        clean_text(f"{base_message_id}#seg:{seg_idx}", 120)
+                        if segment_count > 1
+                        else clean_text(ctx.message_id, 120)
+                    )
+                elif quote_msg_id:
+                    seg_message_id = (
+                        clean_text(f"{quote_msg_id}#seg:{seg_idx}", 120)
+                        if segment_count > 1
+                        else quote_msg_id
+                    )
+                else:
+                    seg_message_id = ""
+            else:
+                seg_message_id = clean_text(ctx.message_id, 120)
+
+            dedupe_target = target_sender_id if (is_segmented and ctx.scope == "group") else ""
+            dedupe_key = self._claim_outgoing_capture_dedupe(
+                ctx.session_id,
+                seg_text,
+                target_sender_id=dedupe_target,
+            )
+            if dedupe_key is None:
+                continue
+
+            if await self._timeline_already_has_message(
+                ctx,
+                "bot_response",
+                content=seg_text,
+                message_id=seg_message_id,
+                dedupe_window_seconds=dedupe_ttl,
+                target_sender_id=dedupe_target,
+            ):
+                continue
+
+            seg_cross_meta = dict(base_cross_meta)
+            if is_segmented and ctx.scope == "group":
+                if target_sender_id:
+                    seg_cross_meta["participant_user_id"] = target_sender_id
+                    if target_sender_name:
+                        seg_cross_meta["participant_user_name"] = target_sender_name
+                    elif target_sender_id == ctx.user_id and ctx.user_name:
+                        seg_cross_meta["participant_user_name"] = clean_text(ctx.user_name, 80)
+                    else:
+                        seg_cross_meta["participant_user_name"] = ""
+                elif segment_count > 1:
+                    seg_cross_meta["participant_user_id"] = ""
+                    seg_cross_meta["participant_user_name"] = ""
+
+            response_metadata: dict[str, Any] = {
+                "memory_id": "",
+                "message_id": seg_message_id,
+                "memory_companion_injection_state": injection_state,
+                **source_surface_metadata(seg_message_id, ctx.platform, **surface_rules),
+                **seg_cross_meta,
+            }
+            if is_segmented:
+                response_metadata["multi_target_reply"] = segment_count > 1
+                response_metadata["reply_segment_index"] = seg_idx
+                response_metadata["reply_segment_count"] = segment_count
+                if target_sender_id:
+                    response_metadata["reply_to_user_id"] = target_sender_id
+                    effective_target_name = target_sender_name or (
+                        clean_text(ctx.user_name, 80) if target_sender_id == ctx.user_id else ""
+                    )
+                    if effective_target_name:
+                        response_metadata["reply_to_user_name"] = effective_target_name
+                if quote_msg_id:
+                    response_metadata["reply_to_message_id"] = quote_msg_id
+            if checkpoint_id:
+                response_metadata["llm_checkpoint_id"] = checkpoint_id
+
+            seg_occurred_at = (
+                (response_dt + timedelta(milliseconds=seg_idx)).isoformat()
+                if seg_idx > 0
+                else response_dt.isoformat()
+            )
+            try:
+                captured_id = await self.store.add_timeline_event(
+                    event_type="bot_response",
+                    session_id=ctx.session_id,
+                    scope=ctx.scope,
+                    subject_id=bot_subject_id,
+                    object_id=ctx.current_target_id,
+                    content=seg_text,
+                    occurred_at=seg_occurred_at,
+                    metadata=response_metadata,
+                )
+            except Exception:
+                self._recent_outgoing_dedupe.pop(dedupe_key, None)
+                raise
+            if captured_id:
+                captured_ids.append(captured_id)
+                self._schedule_source_semantic_maintenance(ctx, captured_id)
+            else:
+                self._recent_outgoing_dedupe.pop(dedupe_key, None)
+
+        if captured_ids:
             self._schedule_session_summary(ctx, reason="after_bot_response")
 
     async def handle_decorating_result(self, event: Any) -> bool:
@@ -4380,6 +4577,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._injection_cache.clear()
         self._invalidate_person_card_cache()
         self._retrieval_result_cache.clear()
+        self._clear_outgoing_capture_dedupe_for_session(normalized_session)
         return reset_dt
 
     def _window_reset_entry(
@@ -4469,6 +4667,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         content: str = "",
         recent_rows: list[dict[str, Any]] | None = None,
+        message_id: str | None = None,
+        dedupe_window_seconds: float = 3.0,
+        target_sender_id: str = "",
     ) -> bool:
         return bool(
             await self._existing_timeline_message_id(
@@ -4476,6 +4677,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 event_type,
                 content=content,
                 recent_rows=recent_rows,
+                message_id=message_id,
+                dedupe_window_seconds=dedupe_window_seconds,
+                target_sender_id=target_sender_id,
             )
         )
 
@@ -4486,8 +4690,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         content: str = "",
         recent_rows: list[dict[str, Any]] | None = None,
+        message_id: str | None = None,
+        dedupe_window_seconds: float = 3.0,
+        target_sender_id: str = "",
     ) -> str:
-        message_id = clean_text(ctx.message_id, 120)
+        resolved_message_id = clean_text(
+            ctx.message_id if message_id is None else message_id,
+            120,
+        )
         rows = recent_rows
         if rows is None:
             rows = await self.store.recent_timeline(
@@ -4496,7 +4706,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 session_id=ctx.session_id,
                 entity_id=ctx.current_target_id,
             )
+            if event_type == "bot_response":
+                rows = self._filter_rows_after_window_reset(ctx.session_id, rows)
         text = clean_text(content or ctx.message_text, 1000)
+        normalized_text = self._normalize_outgoing_dedupe_text(text) if event_type == "bot_response" else ""
+        normalized_target = clean_text(target_sender_id, 120)
         subject_id = clean_text(
             self._bot_subject_id(ctx) if event_type == "bot_response" else ctx.user_id,
             120,
@@ -4507,12 +4721,32 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if subject_id and clean_text(row.get("subject_id"), 120) != subject_id:
                 continue
             metadata = json_loads(row.get("metadata"), {})
+            metadata = metadata if isinstance(metadata, dict) else {}
             existing_message_id = clean_text(
                 row.get("message_id") or metadata.get("message_id") or "", 120
             )
-            if message_id and existing_message_id and message_id == existing_message_id:
+            if resolved_message_id and existing_message_id and resolved_message_id == existing_message_id:
                 return clean_text(row.get("id"), 160)
-            if text and clean_text(row.get("content"), 1000) == text:
+            row_text = clean_text(row.get("content"), 1000)
+            text_matches = bool(
+                text
+                and (
+                    row_text == text
+                    or (
+                        normalized_text
+                        and self._normalize_outgoing_dedupe_text(row_text) == normalized_text
+                    )
+                )
+            )
+            if text_matches:
+                if normalized_target:
+                    existing_target = clean_text(
+                        metadata.get("reply_to_user_id")
+                        or (metadata.get("participant_user_id") if metadata.get("multi_target_reply") else ""),
+                        120,
+                    )
+                    if existing_target and existing_target != normalized_target:
+                        continue
                 previous_at = self._parse_utc_datetime(
                     str(row.get("occurred_at") or row.get("created_at") or "")
                 )
@@ -4520,7 +4754,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     gap_seconds = max(
                         0.0, (datetime.now(timezone.utc) - previous_at).total_seconds()
                     )
-                    if gap_seconds <= 3:
+                    if gap_seconds <= max(0.0, float(dedupe_window_seconds)):
                         return clean_text(row.get("id"), 160)
         return ""
 
@@ -5181,6 +5415,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             occurred_at=occurred_at,
         )
         if event_id and normalized_session_id and event_type == "bot_response":
+            self._remember_outgoing_capture_dedupe(
+                normalized_session_id,
+                text,
+                target_sender_id=clean_text(event_metadata.get("reply_to_user_id"), 120),
+            )
             summary_ctx = SessionContext(
                 session_id=normalized_session_id,
                 scope=normalized_scope,

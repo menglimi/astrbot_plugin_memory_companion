@@ -608,6 +608,15 @@ class MemorySummarizer:
                 injected_ids = self._extract_bot_feedback_target_ids(row, metadata)
                 if injected_ids:
                     item["injected_memory_ids"] = injected_ids[:3]
+                reply_to_user_id = clean_text(metadata.get("reply_to_user_id"), 80)
+                reply_to_user_name = clean_text(metadata.get("reply_to_user_name"), 80)
+                reply_to_message_id = clean_text(metadata.get("reply_to_message_id"), 120)
+                if reply_to_user_id:
+                    item["reply_to_user_id"] = reply_to_user_id
+                if reply_to_user_name:
+                    item["reply_to_user_name"] = reply_to_user_name
+                if reply_to_message_id:
+                    item["reply_to_message_id"] = reply_to_message_id
             if has_forward:
                 item["has_forward"] = True
             if forward_only:
