@@ -821,7 +821,9 @@ class MemoryStore(SummaryBatchStore):
 
     # Keep storage-only archive references out of every recall index while
     # retaining the rows for the dedicated Bot Personal profile bridge.
-    def _recallable_memory_sql(self, alias: str = "") -> str:
+    def _recallable_memory_sql(
+        self, alias: str = "", *, conn: sqlite3.Connection | None = None
+    ) -> str:
         """可索引的召回判定（S4）。
 
         以前这里是 `lower(content) NOT LIKE 'bot personal archive reference [%]'`：
@@ -834,7 +836,7 @@ class MemoryStore(SummaryBatchStore):
         """
         normalized_alias = clean_text(alias, 40)
         prefix = f"{normalized_alias}." if normalized_alias else ""
-        if self._memory_archive_ref_available_sync():
+        if self._memory_archive_ref_available_sync(conn):
             return (
                 f"{prefix}source_plugin != 'bot_personal_bridge' AND "
                 f"{prefix}is_archive_ref = 0"
@@ -844,7 +846,7 @@ class MemoryStore(SummaryBatchStore):
             f"lower({prefix}content) NOT LIKE 'bot personal archive reference [%]'"
         )
 
-    def _memory_archive_ref_available_sync(self) -> bool:
+    def _memory_archive_ref_available_sync(self, conn: sqlite3.Connection | None = None) -> bool:
         """探测一次 `memories.is_archive_ref` 是否存在，结果缓存。"""
         available = self._archive_ref_column_available
         if available is not None:
@@ -852,7 +854,7 @@ class MemoryStore(SummaryBatchStore):
         try:
             # 必须用 table_xinfo：table_info 不返回 VIRTUAL 生成列（hidden=2）。
             available = bool(
-                self._conn.execute(
+                (conn if conn is not None else self._conn).execute(
                     "SELECT 1 FROM pragma_table_xinfo('memories') "
                     "WHERE name='is_archive_ref'"
                 ).fetchone()
@@ -861,6 +863,13 @@ class MemoryStore(SummaryBatchStore):
             available = False
         self._archive_ref_column_available = available
         return available
+
+    def _fts_indexable_memory_sql(
+        self, alias: str = "", *, conn: sqlite3.Connection | None = None
+    ) -> str:
+        normalized_alias = clean_text(alias, 40)
+        prefix = f"{normalized_alias}." if normalized_alias else ""
+        return f"{prefix}lifecycle != 'archived' AND {self._recallable_memory_sql(alias, conn=conn)}"
 
     RECALLABLE_MEMORY_VIEW = "recallable_memories"
 
@@ -4510,7 +4519,7 @@ class MemoryStore(SummaryBatchStore):
             return 0
         self._conn.execute("DELETE FROM memory_fts")
         cursor = self._conn.execute(
-            f"SELECT rowid AS _fts_rowid, * FROM memories WHERE {self._recallable_memory_sql()}"
+            f"SELECT rowid AS _fts_rowid, * FROM memories WHERE {self._fts_indexable_memory_sql()}"
         )
         count = 0
         while True:
@@ -4568,7 +4577,9 @@ class MemoryStore(SummaryBatchStore):
             return
         # Do not index storage-only Bot Personal archive references.  This
         # also removes stale entries when an existing row changes source.
-        if is_memory_placeholder(MemoryRecord.from_row_light(row)):
+        if row_value(row, "lifecycle", "") == "archived" or is_memory_placeholder(
+            MemoryRecord.from_row_light(row)
+        ):
             self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (rowid,))
             return
         search_text = self._memory_fts_text(row)

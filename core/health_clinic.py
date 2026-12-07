@@ -1,0 +1,2602 @@
+"""Memory Health & Identity Clinic: millisecond read-only probes, dry-run previews, and idempotent self-healing.
+
+This module surfaces silent historical data debt that can otherwise stall summary
+recovery, degrade graph queries, trigger cold-start FTS rebuild loops, poison
+semantic vector recall, or clutter person tables:
+
+1. ``onebot_platform_alias_conflict``: Mixed OneBot adapter aliases
+   (``onebot_qq`` / ``aiocqhttp`` / ``napcat`` / ``llonebot`` / ``lagrange``)
+   inside active timeline windows or summary batches causing ``platform_conflict``.
+2. ``legacy_partial_edge_index``: Legacy partial ``idx_knowledge_edges_source_memory``
+   (with a ``WHERE`` predicate) or missing index forcing full scans on ``knowledge_edges``.
+3. ``empty_text_fts_drift``: Empty / symbol-only recallable memories or
+   ``memory_fts`` row count / rowid drift causing repeated full FTS rebuilds.
+4. ``embedding_fingerprint_mismatch``: Conflicting embedding provider/dimension
+   fingerprints or non-finite (``NaN``/``Inf``) / all-zero / malformed vectors.
+5. ``ghost_person_weight_rows``: Auto-generated ``person_weights`` rows with
+   ``memory_count == 0`` and no manual edits (``source == 'auto'``, ``correction == 0``).
+
+All repair operations enforce a fail-closed cold SQLite backup prior to any write,
+avoid ``executescript()`` inside transactions, chunk ``IN (?)`` queries to <= 450
+parameters, invalidate affected caches, and remain strictly idempotent on repeats.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timezone
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import time
+from typing import Any, Iterable, Sequence
+import unicodedata
+
+from .backup_manager import BackupError, BackupIntegrityError
+from .models import clean_text, json_dumps, json_loads, utc_now
+from .shadow_embedding import (
+    ACTIVE_FINGERPRINT_METADATA_KEY,
+    EmbeddingFingerprint,
+)
+from .store import _unpack_embedding_vector
+
+try:
+    import numpy as _np
+except Exception:  # pragma: no cover - optional runtime dependency fallback
+    _np = None
+
+_NP_F16 = _np.dtype("<f2") if _np is not None else None
+_NP_F32 = _np.dtype("<f4") if _np is not None else None
+_NP_F64 = _np.dtype("<f8") if _np is not None else None
+
+logger = logging.getLogger(__name__)
+
+# Maximum bind parameters per IN (...) statement (strictly <= 450).
+IN_CLAUSE_CHUNK_SIZE = 450
+MAX_SCAN_SAMPLES = 8
+MAX_PREVIEW_ITEMS = 50
+
+PROBE_ONEBOT_ALIAS_CONFLICT = "onebot_platform_alias_conflict"
+PROBE_LEGACY_PARTIAL_EDGE_INDEX = "legacy_partial_edge_index"
+PROBE_EMPTY_TEXT_FTS_DRIFT = "empty_text_fts_drift"
+PROBE_EMBEDDING_FINGERPRINT_MISMATCH = "embedding_fingerprint_mismatch"
+PROBE_GHOST_PERSON_WEIGHT_ROWS = "ghost_person_weight_rows"
+
+HEALTH_CLINIC_PROBES: tuple[str, ...] = (
+    PROBE_ONEBOT_ALIAS_CONFLICT,
+    PROBE_LEGACY_PARTIAL_EDGE_INDEX,
+    PROBE_EMPTY_TEXT_FTS_DRIFT,
+    PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
+    PROBE_GHOST_PERSON_WEIGHT_ROWS,
+)
+
+HEALTH_CLINIC_PROBE_SET: frozenset[str] = frozenset(HEALTH_CLINIC_PROBES)
+
+EMBEDDING_REBUILD_HINT_KEY = "health_clinic_embedding_rebuild_ready"
+
+_ONEBOT_EXACT_ALIASES: frozenset[str] = frozenset(
+    {
+        "onebot",
+        "onebot_qq",
+        "onebot_v11",
+        "onebot11",
+        "aiocqhttp",
+        "napcat",
+        "napcatqq",
+        "llonebot",
+        "lagrange",
+        "gocqhttp",
+        "go-cqhttp",
+    }
+)
+_ONEBOT_PREFIX_ALIASES: tuple[str, ...] = (
+    "onebot",
+    "napcat",
+    "llonebot",
+    "lagrange",
+    "aiocqhttp",
+)
+_TERMINAL_BATCH_STATES: frozenset[str] = frozenset(
+    {"done", "completed", "discarded", "abandoned", "skipped", "no_memory", "summarized"}
+)
+_MEMORIES_CORPUS_TRIGGERS: tuple[str, ...] = (
+    "trg_memories_vector_corpus_insert",
+    "trg_memories_vector_corpus_update",
+    "trg_memories_vector_corpus_delete",
+)
+_EMBEDDINGS_CORPUS_TRIGGERS: tuple[str, ...] = (
+    "trg_embeddings_vector_corpus_insert",
+    "trg_embeddings_vector_corpus_update",
+    "trg_embeddings_vector_corpus_delete",
+)
+_PARTIAL_INDEX_WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
+_MEANINGFUL_TEXT_FAST_RE = re.compile(
+    r"[0-9A-Za-z\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+)
+_SUMMARY_META_TEXT_KEYS: tuple[str, ...] = (
+    "canonical_summary",
+    "persona_summary",
+    "title",
+    "topic",
+    "memory_reason",
+)
+_SAFE_BACKUP_FIELDS: tuple[str, ...] = (
+    "id",
+    "filename",
+    "trigger",
+    "created_at",
+    "plugin_version",
+    "schema_version",
+    "size_bytes",
+    "sha256",
+    "integrity_status",
+    "integrity_detail",
+    "pinned",
+    "note",
+)
+
+
+class HealthClinicError(RuntimeError):
+    """Base error raised by Memory Health Clinic operations."""
+
+
+class HealthClinicBackupError(HealthClinicError):
+    """Raised when the mandatory pre-repair cold backup fails."""
+
+
+def _chunked(items: Sequence[Any], size: int = IN_CLAUSE_CHUNK_SIZE) -> Iterable[Sequence[Any]]:
+    step = max(1, min(int(size), IN_CLAUSE_CHUNK_SIZE))
+    for start in range(0, len(items), step):
+        yield items[start : start + step]
+
+
+def _normalize_probe_id(probe_id: Any) -> str:
+    cleaned = clean_text(probe_id, 80)
+    if cleaned not in HEALTH_CLINIC_PROBE_SET:
+        raise ValueError(
+            f"未知的诊断项：{cleaned or '(空)'}。仅支持：{', '.join(HEALTH_CLINIC_PROBES)}"
+        )
+    return cleaned
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _is_onebot_platform_alias(value: Any) -> bool:
+    low = clean_text(value, 80).casefold()
+    if not low:
+        return False
+    return low in _ONEBOT_EXACT_ALIASES or low.startswith(_ONEBOT_PREFIX_ALIASES)
+
+
+def _extract_umo_onebot_platform(session_id: str) -> str:
+    raw = clean_text(session_id, 240)
+    if ":" not in raw:
+        return ""
+    head = raw.split(":", 1)[0].strip()
+    if _is_onebot_platform_alias(head):
+        return head
+    return ""
+
+
+def _choose_canonical_onebot_platform(session_id: str, counts: Counter[str]) -> str:
+    umo_platform = _extract_umo_onebot_platform(session_id)
+    if umo_platform:
+        return umo_platform
+    if "aiocqhttp" in counts:
+        return "aiocqhttp"
+    if not counts:
+        return "aiocqhttp"
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
+def _is_cron_transport_meta(meta: dict[str, Any]) -> bool:
+    platform = clean_text(meta.get("platform"), 80).casefold()
+    if platform != "cron":
+        return False
+    owners = {
+        clean_text(meta.get(key), 120).casefold()
+        for key in ("bot_id", "owner_bot_id")
+        if clean_text(meta.get(key), 120)
+    }
+    return not owners or owners == {"astrbot"}
+
+
+def _has_meaningful_text(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if _MEANINGFUL_TEXT_FAST_RE.search(text):
+        return True
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("L", "N"):
+            return True
+    return False
+
+
+def _meta_has_meaningful_summary(raw_meta: Any) -> bool:
+    meta = json_loads(raw_meta, {}) if isinstance(raw_meta, str) else raw_meta
+    if not isinstance(meta, dict):
+        return False
+    for key in _SUMMARY_META_TEXT_KEYS:
+        val = meta.get(key)
+        if isinstance(val, dict):
+            val = json_dumps(val)
+        if _has_meaningful_text(val):
+            return True
+    key_facts = meta.get("key_facts")
+    if isinstance(key_facts, list) and any(_has_meaningful_text(item) for item in key_facts):
+        return True
+    return False
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0, parsed)
+
+
+def _read_vector_corpus_revision(conn: sqlite3.Connection) -> int | None:
+    if not _table_exists(conn, "vector_corpus_revision"):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT revision FROM vector_corpus_revision WHERE singleton = 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return int(row[0] or 0)
+
+
+def _has_all_triggers(conn: sqlite3.Connection, trigger_names: Sequence[str]) -> bool:
+    if not trigger_names:
+        return False
+    marks = ",".join("?" for _ in trigger_names)
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ({marks})",
+            tuple(trigger_names),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None and int(row[0] or 0) == len(trigger_names)
+
+
+def _clear_store_clinic_caches(store: Any) -> None:
+    if store is None:
+        return
+    for attr in ("_health_clinic_probe3_cache", "_health_clinic_probe4_cache"):
+        if hasattr(store, attr):
+            try:
+                setattr(store, attr, None)
+            except Exception:
+                pass
+
+
+def _read_active_fingerprint(conn: sqlite3.Connection) -> EmbeddingFingerprint | None:
+    if not _table_exists(conn, "schema_metadata"):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT value FROM schema_metadata WHERE key = ?",
+            (ACTIVE_FINGERPRINT_METADATA_KEY,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    raw = row["value"] if isinstance(row, sqlite3.Row) else row[0]
+    return EmbeddingFingerprint.from_json(raw)
+
+
+def _configured_embedding_provider(service: Any) -> str:
+    cfg = getattr(service, "config", None)
+    if cfg is None:
+        return ""
+    enabled_getter = getattr(cfg, "bool", None)
+    if callable(enabled_getter):
+        try:
+            if not enabled_getter("retrieval.embedding_enabled", True):
+                return ""
+        except Exception:
+            pass
+    getter = getattr(cfg, "get", None)
+    if callable(getter):
+        try:
+            return clean_text(getter("retrieval.embedding_provider_id", ""), 160)
+        except Exception:
+            return ""
+    return ""
+
+
+def _sanitize_backup_info(info: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(info, dict):
+        return None
+    sanitized = {key: info[key] for key in _SAFE_BACKUP_FIELDS if key in info}
+    if not sanitized.get("id") and info.get("filename"):
+        sanitized["id"] = str(info["filename"])
+    return sanitized
+
+
+def _display_session_label(session_id: str, scope: str) -> str:
+    clean_sid = clean_text(session_id, 160)
+    scope_zh = {"private": "私聊", "group": "群聊"}.get(clean_text(scope, 24).lower(), scope or "会话")
+    return f"{scope_zh} · {clean_sid or '(未命名会话)'}"
+
+
+def _build_probe_item(
+    *,
+    probe_id: str,
+    title_zh: str,
+    description_zh: str,
+    action_hint_zh: str,
+    healthy_summary_zh: str,
+    issue_summary_zh: str,
+    issue_severity: str,
+    affected_count: int,
+    sample_items: list[dict[str, Any]],
+    fixable: bool = True,
+) -> dict[str, Any]:
+    count = max(0, int(affected_count))
+    healthy = count == 0
+    return {
+        "probe_id": probe_id,
+        "status": "healthy" if healthy else "issue",
+        "healthy": healthy,
+        "severity": "ok" if healthy else issue_severity,
+        "title_zh": title_zh,
+        "summary_zh": healthy_summary_zh if healthy else issue_summary_zh,
+        "description_zh": description_zh,
+        "action_hint_zh": action_hint_zh,
+        "affected_count": count,
+        "sample_items": sample_items[:MAX_SCAN_SAMPLES],
+        "fixable": bool(not healthy and fixable),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Probe 1: OneBot platform alias conflicts
+# ---------------------------------------------------------------------------
+
+def _inspect_onebot_platform_alias_conflict(
+    conn: sqlite3.Connection,
+    *,
+    include_payload: bool = True,
+) -> dict[str, Any]:
+    has_timeline = _table_exists(conn, "timeline")
+    has_batches = _table_exists(conn, "summary_batches")
+    has_batch_events = _table_exists(conn, "summary_batch_events")
+
+    if not has_timeline and not has_batches:
+        return {
+            "sessions": [],
+            "timeline_row_updates": [],
+            "batch_updates": [],
+            "timeline_row_update_count": 0,
+            "batch_update_count": 0,
+            "conflict_session_ids": [],
+        }
+
+    # Group observations by (session_id, scope).
+    session_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def bucket_for(session_id: str, scope: str) -> dict[str, Any]:
+        key = (clean_text(session_id, 240), clean_text(scope, 40).lower())
+        bucket = session_buckets.get(key)
+        if bucket is None:
+            bucket = {
+                "session_id": key[0],
+                "scope": key[1],
+                "platform_counts": Counter(),
+                "timeline_platform_counts": Counter(),
+                "timeline_rows": {},  # id -> (raw_platform, parsed_meta)
+                "batches": {},  # batch_id -> (raw_platform, state, last_error, parsed_meta)
+                "has_conflict_error": False,
+            }
+            session_buckets[key] = bucket
+        return bucket
+
+    batch_rows: list[Any] = []
+    if has_batches:
+        placeholders = ",".join("?" for _ in _TERMINAL_BATCH_STATES)
+        batch_rows = conn.execute(
+            f"""
+            SELECT id, session_id, scope, state, last_error, metadata
+            FROM summary_batches
+            WHERE LOWER(COALESCE(state, 'pending')) NOT IN ({placeholders})
+            """,
+            tuple(sorted(_TERMINAL_BATCH_STATES)),
+        ).fetchall()
+
+    used_fast_sql = False
+    if has_timeline and not include_payload and not batch_rows:
+        try:
+            agg_rows = conn.execute(
+                """
+                SELECT
+                    session_id,
+                    LOWER(COALESCE(scope, '')) AS norm_scope,
+                    CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata, '$.platform'), '') ELSE '' END AS plat,
+                    COUNT(*) AS cnt
+                FROM timeline
+                WHERE summarized_at = ''
+                  AND COALESCE(checkpoint_discarded_at, '') = ''
+                  AND NOT (
+                      json_valid(metadata)
+                      AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.platform'), ''))) = 'cron'
+                      AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.bot_id'), ''))) IN ('', 'astrbot')
+                      AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.owner_bot_id'), ''))) IN ('', 'astrbot')
+                  )
+                GROUP BY session_id, norm_scope, plat
+                """
+            ).fetchall()
+            for row in agg_rows:
+                sid = clean_text(row[0], 240)
+                if not sid:
+                    continue
+                platform = clean_text(row[2], 80)
+                if not platform:
+                    continue
+                cnt = int(row[3] or 0)
+                if cnt <= 0:
+                    continue
+                b = bucket_for(sid, str(row[1] or ""))
+                b["platform_counts"][platform] += cnt
+                b["timeline_platform_counts"][platform] += cnt
+            used_fast_sql = True
+        except sqlite3.OperationalError:
+            used_fast_sql = False
+
+    if has_timeline and not used_fast_sql:
+        rows = conn.execute(
+            """
+            SELECT id, session_id, scope, metadata
+            FROM timeline
+            WHERE summarized_at = '' AND COALESCE(checkpoint_discarded_at, '') = ''
+            """
+        ).fetchall()
+        for row in rows:
+            sid = clean_text(row["session_id"], 240)
+            if not sid:
+                continue
+            scope = clean_text(row["scope"], 40).lower()
+            meta = json_loads(row["metadata"], {})
+            if not isinstance(meta, dict) or _is_cron_transport_meta(meta):
+                continue
+            platform = clean_text(meta.get("platform"), 80)
+            if not platform:
+                continue
+            b = bucket_for(sid, scope)
+            b["platform_counts"][platform] += 1
+            b["timeline_platform_counts"][platform] += 1
+            b["timeline_rows"][str(row["id"])] = (platform, meta)
+
+    if has_batches and batch_rows:
+        placeholders = ",".join("?" for _ in _TERMINAL_BATCH_STATES)
+        for row in batch_rows:
+            sid = clean_text(row["session_id"], 240)
+            if not sid:
+                continue
+            scope = clean_text(row["scope"], 40).lower()
+            state = clean_text(row["state"], 40).lower()
+            last_error = clean_text(row["last_error"], 120)
+            meta = json_loads(row["metadata"], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            b = bucket_for(sid, scope)
+            platform = "" if _is_cron_transport_meta(meta) else clean_text(meta.get("platform"), 80)
+            if platform:
+                b["platform_counts"][platform] += 1
+            if last_error == "platform_conflict":
+                b["has_conflict_error"] = True
+            b["batches"][str(row["id"])] = (platform, state, last_error, meta)
+
+        if has_timeline and has_batch_events:
+            linked_rows = conn.execute(
+                f"""
+                SELECT t.id, t.session_id, t.scope, t.metadata
+                FROM summary_batch_events sbe
+                JOIN summary_batches b ON b.id = sbe.batch_id
+                JOIN timeline t ON t.id = sbe.event_id
+                WHERE LOWER(COALESCE(b.state, 'pending')) NOT IN ({placeholders})
+                  AND COALESCE(t.checkpoint_discarded_at, '') = ''
+                """,
+                tuple(sorted(_TERMINAL_BATCH_STATES)),
+            ).fetchall()
+            for row in linked_rows:
+                sid = clean_text(row["session_id"], 240)
+                if not sid:
+                    continue
+                scope = clean_text(row["scope"], 40).lower()
+                tid = str(row["id"])
+                b = bucket_for(sid, scope)
+                if tid in b["timeline_rows"]:
+                    continue
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict) or _is_cron_transport_meta(meta):
+                    continue
+                platform = clean_text(meta.get("platform"), 80)
+                if not platform:
+                    continue
+                b["platform_counts"][platform] += 1
+                b["timeline_platform_counts"][platform] += 1
+                b["timeline_rows"][tid] = (platform, meta)
+
+    conflicted_sessions: list[dict[str, Any]] = []
+    timeline_row_updates: list[tuple[str, str, dict[str, Any]]] = []
+    batch_updates: list[tuple[str, str, str, str, dict[str, Any]]] = []
+    timeline_row_update_count = 0
+    batch_update_count = 0
+    conflict_session_ids: list[str] = []
+
+    for (_sid, _scope), b in sorted(session_buckets.items()):
+        counts: Counter[str] = b["platform_counts"]
+        if not counts:
+            continue
+        observed = sorted(counts.keys())
+        # Safety: only unify when every observed platform in this window belongs to
+        # the OneBot alias family; never auto-merge genuinely distinct platforms.
+        if not all(_is_onebot_platform_alias(p) for p in observed):
+            continue
+        canonical = _choose_canonical_onebot_platform(b["session_id"], counts)
+        is_mixed = len(observed) >= 2
+        has_conflict_err_mismatch = b["has_conflict_error"] and any(p != canonical for p in observed)
+        if not is_mixed and not has_conflict_err_mismatch:
+            continue
+
+        if used_fast_sql:
+            n_rows_to_fix = sum(
+                cnt for plat, cnt in b["timeline_platform_counts"].items() if plat != canonical
+            )
+            rows_to_fix = []
+        else:
+            rows_to_fix = [
+                (tid, canonical, meta)
+                for tid, (plat, meta) in b["timeline_rows"].items()
+                if plat != canonical
+            ]
+            n_rows_to_fix = len(rows_to_fix)
+        batches_to_fix = [
+            (bid, canonical, state, last_error, meta)
+            for bid, (plat, state, last_error, meta) in b["batches"].items()
+            if (plat and plat != canonical) or last_error == "platform_conflict"
+        ]
+        n_batches_to_fix = len(batches_to_fix)
+        if n_rows_to_fix == 0 and n_batches_to_fix == 0:
+            continue
+
+        timeline_row_updates.extend(rows_to_fix)
+        batch_updates.extend(batches_to_fix)
+        timeline_row_update_count += n_rows_to_fix
+        batch_update_count += n_batches_to_fix
+        conflict_session_ids.append(b["session_id"])
+        conflicted_sessions.append(
+            {
+                "session_id": b["session_id"],
+                "scope": b["scope"] or "unknown",
+                "label": _display_session_label(b["session_id"], b["scope"]),
+                "observed_platforms": observed,
+                "canonical_platform": canonical,
+                "timeline_rows_to_update": n_rows_to_fix,
+                "batches_to_update": n_batches_to_fix,
+                "has_conflict_error": bool(b["has_conflict_error"]),
+            }
+        )
+
+    return {
+        "sessions": conflicted_sessions,
+        "timeline_row_updates": timeline_row_updates,
+        "batch_updates": batch_updates,
+        "timeline_row_update_count": timeline_row_update_count,
+        "batch_update_count": batch_update_count,
+        "conflict_session_ids": sorted(set(conflict_session_ids)),
+    }
+
+
+def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=False)
+    sessions = raw["sessions"]
+    n_sessions = len(sessions)
+    n_rows = int(raw.get("timeline_row_update_count", len(raw["timeline_row_updates"])))
+    n_batches = int(raw.get("batch_update_count", len(raw["batch_updates"])))
+    samples = [
+        {
+            "label": item["label"],
+            "session_id": item["session_id"],
+            "observed_platforms": item["observed_platforms"],
+            "canonical_platform": item["canonical_platform"],
+            "timeline_rows": item["timeline_rows_to_update"],
+            "batches": item["batches_to_update"],
+            "detail_zh": (
+                f"混用 {', '.join(item['observed_platforms'])} → 统一为 {item['canonical_platform']}"
+                f"（涉及 {item['timeline_rows_to_update']} 条时间线"
+                + (f"、{item['batches_to_update']} 个摘要批次" if item["batches_to_update"] else "")
+                + "）"
+            ),
+        }
+        for item in sessions[:MAX_SCAN_SAMPLES]
+    ]
+    issue_summary = (
+        f"发现 {n_sessions} 个会话混用了多种 OneBot 平台别名"
+        f"（共 {n_rows} 条待整理时间线"
+        + (f"、{n_batches} 个摘要批次" if n_batches else "")
+        + "），会触发 platform_conflict 卡住记忆整理。"
+    )
+    probe = _build_probe_item(
+        probe_id=PROBE_ONEBOT_ALIAS_CONFLICT,
+        title_zh="OneBot 平台别名冲突（摘要恢复卡死）",
+        description_zh="检查未总结时间线与活跃摘要批次中是否混杂 onebot_qq / aiocqhttp / napcat / llonebot / lagrange 等历史别名。",
+        action_hint_zh="按各会话 UMO 主平台规范统一平台标识，并解除因 platform_conflict 卡住的摘要重试状态。",
+        healthy_summary_zh="未发现 OneBot 平台别名冲突，摘要恢复窗口平台标识一致。",
+        issue_summary_zh=issue_summary,
+        issue_severity="high",
+        affected_count=n_sessions,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
+def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            raw = _inspect_onebot_platform_alias_conflict(conn)
+            sessions = raw["sessions"]
+            if not sessions:
+                return {
+                    "affected": 0,
+                    "already_healthy": True,
+                    "details": {
+                        "sessions_fixed": 0,
+                        "timeline_rows_updated": 0,
+                        "batches_updated": 0,
+                        "failures_cleared": 0,
+                    },
+                }
+            now = utc_now()
+            timeline_params: list[tuple[str, str]] = []
+            for tid, canonical, meta in raw["timeline_row_updates"]:
+                updated_meta = dict(meta)
+                updated_meta["platform"] = canonical
+                timeline_params.append((json_dumps(updated_meta), tid))
+            if timeline_params:
+                conn.executemany(
+                    "UPDATE timeline SET metadata = ? WHERE id = ?",
+                    timeline_params,
+                )
+
+            batches_updated = 0
+            for bid, canonical, state, last_error, meta in raw["batch_updates"]:
+                updated_meta = dict(meta)
+                if updated_meta.get("platform") or not _is_cron_transport_meta(updated_meta):
+                    updated_meta["platform"] = canonical
+                if last_error == "platform_conflict":
+                    if state == "quarantined":
+                        conn.execute(
+                            """
+                            UPDATE summary_batches
+                            SET metadata = ?,
+                                state = 'pending',
+                                automatic_calls = 0,
+                                repair_used = 0,
+                                last_error = '',
+                                next_retry_at = NULL,
+                                retry_reason = '',
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (json_dumps(updated_meta), now, bid),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE summary_batches
+                            SET metadata = ?,
+                                last_error = '',
+                                next_retry_at = NULL,
+                                retry_reason = '',
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (json_dumps(updated_meta), now, bid),
+                        )
+                else:
+                    conn.execute(
+                        "UPDATE summary_batches SET metadata = ?, updated_at = ? WHERE id = ?",
+                        (json_dumps(updated_meta), now, bid),
+                    )
+                batches_updated += 1
+
+            failures_cleared = 0
+            if raw["conflict_session_ids"] and _table_exists(conn, "summary_failures"):
+                for chunk in _chunked(raw["conflict_session_ids"]):
+                    marks = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"DELETE FROM summary_failures WHERE session_id IN ({marks}) AND last_error = 'platform_conflict'",
+                        tuple(chunk),
+                    )
+                    failures_cleared += max(0, int(cur.rowcount or 0))
+
+            return {
+                "affected": len(sessions),
+                "already_healthy": False,
+                "details": {
+                    "sessions_fixed": len(sessions),
+                    "timeline_rows_updated": len(timeline_params),
+                    "batches_updated": batches_updated,
+                    "failures_cleared": failures_cleared,
+                    "sessions": [
+                        {
+                            "session_id": item["session_id"],
+                            "canonical_platform": item["canonical_platform"],
+                            "timeline_rows_updated": item["timeline_rows_to_update"],
+                            "batches_updated": item["batches_to_update"],
+                        }
+                        for item in sessions[:MAX_PREVIEW_ITEMS]
+                    ],
+                },
+            }
+
+
+# ---------------------------------------------------------------------------
+# Probe 2: Legacy partial edge index on knowledge_edges(source_memory_id)
+# ---------------------------------------------------------------------------
+
+def _inspect_legacy_partial_edge_index(
+    conn: sqlite3.Connection,
+    *,
+    include_edge_count: bool = False,
+) -> dict[str, Any]:
+    if not _table_exists(conn, "knowledge_edges"):
+        return {"table_exists": False, "issue": "", "index_sql": "", "edge_count": 0}
+    row = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_edges_source_memory'"
+    ).fetchone()
+    if row is None:
+        edge_count = int(conn.execute("SELECT COUNT(*) FROM knowledge_edges").fetchone()[0] or 0)
+        return {
+            "table_exists": True,
+            "issue": "missing_index",
+            "index_sql": "",
+            "edge_count": edge_count,
+        }
+    index_sql = clean_text(row["sql"] if isinstance(row, sqlite3.Row) else row[1], 1000)
+    if _PARTIAL_INDEX_WHERE_RE.search(index_sql):
+        edge_count = int(conn.execute("SELECT COUNT(*) FROM knowledge_edges").fetchone()[0] or 0)
+        return {
+            "table_exists": True,
+            "issue": "partial_index",
+            "index_sql": index_sql,
+            "edge_count": edge_count,
+        }
+    edge_count = (
+        int(conn.execute("SELECT COUNT(*) FROM knowledge_edges").fetchone()[0] or 0)
+        if include_edge_count
+        else 0
+    )
+    return {
+        "table_exists": True,
+        "issue": "",
+        "index_sql": index_sql,
+        "edge_count": edge_count,
+    }
+
+
+def _scan_legacy_partial_edge_index(
+    conn: sqlite3.Connection,
+    *,
+    include_edge_count: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_legacy_partial_edge_index(conn, include_edge_count=include_edge_count)
+    issue = raw["issue"]
+    affected = 1 if issue else 0
+    samples: list[dict[str, Any]] = []
+    if issue == "partial_index":
+        samples.append(
+            {
+                "label": "idx_knowledge_edges_source_memory",
+                "issue": "partial_index",
+                "current_sql": raw["index_sql"],
+                "edge_count": raw["edge_count"],
+                "detail_zh": (
+                    f"当前为带 WHERE 条件的旧版局部索引（knowledge_edges 共 {raw['edge_count']} 条边），"
+                    "按 source_memory_id 查询会退化为全表扫描。"
+                ),
+            }
+        )
+        issue_summary = (
+            f"检测到旧版局部索引 idx_knowledge_edges_source_memory（含 WHERE 条件，"
+            f"当前图谱边 {raw['edge_count']} 条），升级为全量索引可显著提速。"
+        )
+    elif issue == "missing_index":
+        samples.append(
+            {
+                "label": "idx_knowledge_edges_source_memory",
+                "issue": "missing_index",
+                "current_sql": "",
+                "edge_count": raw["edge_count"],
+                "detail_zh": (
+                    f"缺少 idx_knowledge_edges_source_memory 索引（knowledge_edges 共 {raw['edge_count']} 条边），"
+                    "按来源记忆检索或删除图谱边会触发全表扫描。"
+                ),
+            }
+        )
+        issue_summary = (
+            f"缺少图谱边索引 idx_knowledge_edges_source_memory（当前图谱边 {raw['edge_count']} 条），"
+            "重建全量索引可避免全表扫描。"
+        )
+    else:
+        issue_summary = ""
+
+    probe = _build_probe_item(
+        probe_id=PROBE_LEGACY_PARTIAL_EDGE_INDEX,
+        title_zh="知识图谱边索引退化检查",
+        description_zh="检查 knowledge_edges(source_memory_id) 索引是否为旧版带 WHERE 条件的局部索引或缺失。",
+        action_hint_zh="删除旧版局部索引并重建全量索引 idx_knowledge_edges_source_memory，不改动任何业务数据。",
+        healthy_summary_zh="索引 idx_knowledge_edges_source_memory 已为全量索引，查询计划正常。",
+        issue_summary_zh=issue_summary,
+        issue_severity="warn",
+        affected_count=affected,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
+def _apply_legacy_partial_edge_index_sync(store: Any) -> dict[str, Any]:
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            raw = _inspect_legacy_partial_edge_index(conn)
+            if not raw["issue"]:
+                return {
+                    "affected": 0,
+                    "already_healthy": True,
+                    "details": {"index_rebuilt": False, "previous_issue": ""},
+                }
+            # Transactional DDL without executescript() to preserve SAVEPOINT safety.
+            conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
+                "ON knowledge_edges(source_memory_id)"
+            )
+            return {
+                "affected": 1,
+                "already_healthy": False,
+                "details": {
+                    "index_rebuilt": True,
+                    "previous_issue": raw["issue"],
+                    "previous_sql": raw["index_sql"],
+                    "edge_count": raw["edge_count"],
+                },
+            }
+
+
+# ---------------------------------------------------------------------------
+# Probe 3: Empty / symbol-only memories & memory_fts count/rowid drift
+# ---------------------------------------------------------------------------
+
+def _copy_probe3_raw(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "empty_memories": [dict(item) for item in raw["empty_memories"]],
+        "missing_fts_rows": [dict(item) for item in raw["missing_fts_rows"]],
+        "orphan_fts_rowids": list(raw["orphan_fts_rowids"]),
+        "fts_table_missing": bool(raw["fts_table_missing"]),
+        "recallable_count": int(raw["recallable_count"]),
+        "fts_count": int(raw["fts_count"]),
+    }
+
+
+def _inspect_empty_text_fts_drift(
+    store: Any,
+    conn: sqlite3.Connection,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    if not _table_exists(conn, "memories"):
+        return {
+            "empty_memories": [],
+            "missing_fts_rows": [],
+            "orphan_fts_rowids": [],
+            "fts_table_missing": False,
+            "recallable_count": 0,
+            "fts_count": 0,
+        }
+
+    fts_indexable = store._fts_indexable_memory_sql(conn=conn)
+    fts_exists = _table_exists(conn, "memory_fts")
+    fts_sig: tuple[int, int, int, int] | None = None
+    fts_table_missing = False
+    if fts_exists:
+        try:
+            srow = conn.execute(
+                "SELECT COUNT(*), COALESCE(MIN(rowid), 0), COALESCE(MAX(rowid), 0), COALESCE(SUM(rowid), 0) FROM memory_fts"
+            ).fetchone()
+            fts_sig = (
+                int(srow[0] or 0),
+                int(srow[1] or 0),
+                int(srow[2] or 0),
+                int(srow[3] or 0),
+            )
+        except sqlite3.Error:
+            fts_table_missing = True
+            fts_sig = None
+
+    cache_key: tuple[Any, ...] | None = None
+    if use_cache and store is not None and not fts_table_missing:
+        corpus_rev = _read_vector_corpus_revision(conn)
+        if corpus_rev is not None and _has_all_triggers(conn, _MEMORIES_CORPUS_TRIGGERS):
+            cache_key = (
+                corpus_rev,
+                bool(fts_exists),
+                fts_sig,
+                fts_indexable,
+                bool(getattr(store, "_fts_enabled", False)),
+            )
+            cached = getattr(store, "_health_clinic_probe3_cache", None)
+            if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+                return _copy_probe3_raw(cached[1])
+
+    # 1) Detect empty / pure-symbol FTS-indexable memories.
+    # Pre-filter in SQL: any row containing ASCII alphanumeric or CJK Unified
+    # Ideographs is guaranteed meaningful, so Python only inspects rare edge cases.
+    empty_memories: list[dict[str, Any]] = []
+    empty_rowids: set[int] = set()
+    cursor = conn.execute(
+        f"""
+        SELECT rowid AS _rid, id, memory_type, content, evidence
+        FROM memories
+        WHERE ({fts_indexable})
+          AND NOT (
+              COALESCE(content, '') GLOB '*[0-9A-Za-z\u3400-\u9fff]*'
+              OR COALESCE(evidence, '') GLOB '*[0-9A-Za-z\u3400-\u9fff]*'
+          )
+        """
+    )
+    candidate_empty: list[tuple[int, str, str, str]] = []
+    while True:
+        batch = cursor.fetchmany(500)
+        if not batch:
+            break
+        for row in batch:
+            content = row["content"] or ""
+            evidence = row["evidence"] or ""
+            if _has_meaningful_text(content) or _has_meaningful_text(evidence):
+                continue
+            candidate_empty.append(
+                (int(row["_rid"]), str(row["id"]), clean_text(row["memory_type"], 48), str(content))
+            )
+
+    if candidate_empty:
+        meta_by_id: dict[str, Any] = {}
+        candidate_ids = [item[1] for item in candidate_empty]
+        for chunk in _chunked(candidate_ids):
+            marks = ",".join("?" for _ in chunk)
+            for mrow in conn.execute(
+                f"SELECT id, metadata FROM memories WHERE id IN ({marks})",
+                tuple(chunk),
+            ).fetchall():
+                meta_by_id[str(mrow["id"])] = mrow["metadata"]
+        for rid, mid, mtype, raw_content in candidate_empty:
+            if _meta_has_meaningful_summary(meta_by_id.get(mid)):
+                continue
+            empty_rowids.add(rid)
+            snippet = clean_text(raw_content, 40)
+            empty_memories.append(
+                {
+                    "rowid": rid,
+                    "memory_id": mid,
+                    "memory_type": mtype,
+                    "reason": "empty_content" if not snippet else "symbol_only_content",
+                    "snippet": snippet,
+                }
+            )
+
+    # 2) Detect memory_fts table presence and rowid/count drift via O(N) set diff
+    #    (avoids costly per-row FTS5 virtual table LEFT JOIN lookups).
+    fts_count = fts_sig[0] if fts_sig is not None else 0
+    missing_fts_rows: list[dict[str, Any]] = []
+    orphan_fts_rowids: list[int] = []
+
+    indexable_rowids = {
+        int(r[0])
+        for r in conn.execute(f"SELECT rowid FROM memories WHERE {fts_indexable}").fetchall()
+    }
+    recallable_count = len(indexable_rowids)
+
+    if not fts_exists:
+        if recallable_count > 0 or getattr(store, "_fts_enabled", False):
+            fts_table_missing = True
+    elif not fts_table_missing:
+        try:
+            fts_rowids = {
+                int(r[0]) for r in conn.execute("SELECT rowid FROM memory_fts").fetchall()
+            }
+            fts_count = len(fts_rowids)
+            missing_rids = sorted(
+                rid for rid in (indexable_rowids - fts_rowids) if rid not in empty_rowids
+            )
+            if missing_rids:
+                for chunk in _chunked(missing_rids):
+                    marks = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT rowid AS _rid, id FROM memories WHERE rowid IN ({marks}) ORDER BY rowid ASC",
+                        tuple(chunk),
+                    ).fetchall():
+                        missing_fts_rows.append(
+                            {"rowid": int(row["_rid"]), "memory_id": str(row["id"])}
+                        )
+            orphan_fts_rowids = sorted(fts_rowids - indexable_rowids)
+        except sqlite3.Error:
+            fts_table_missing = True
+
+    result = {
+        "empty_memories": empty_memories,
+        "missing_fts_rows": missing_fts_rows,
+        "orphan_fts_rowids": orphan_fts_rowids,
+        "fts_table_missing": fts_table_missing,
+        "recallable_count": recallable_count,
+        "fts_count": fts_count,
+    }
+    if cache_key is not None and not fts_table_missing:
+        try:
+            setattr(store, "_health_clinic_probe3_cache", (cache_key, _copy_probe3_raw(result)))
+        except Exception:
+            pass
+    return result
+
+
+def _scan_empty_text_fts_drift(store: Any, conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_empty_text_fts_drift(store, conn)
+    empty_count = len(raw["empty_memories"])
+    missing_count = len(raw["missing_fts_rows"])
+    orphan_count = len(raw["orphan_fts_rowids"])
+    fts_missing_flag = 1 if raw["fts_table_missing"] else 0
+
+    affected = empty_count + missing_count + orphan_count
+    if affected == 0 and fts_missing_flag:
+        affected = 1
+
+    parts: list[str] = []
+    if empty_count:
+        parts.append(f"{empty_count} 条空内容/纯符号记忆")
+    if raw["fts_table_missing"]:
+        parts.append("全文索引表 memory_fts 缺失或异常")
+    if missing_count:
+        parts.append(f"{missing_count} 条记忆缺失 FTS 索引行")
+    if orphan_count:
+        parts.append(f"{orphan_count} 条悬空 FTS 残留行")
+
+    samples: list[dict[str, Any]] = []
+    for item in raw["empty_memories"][:4]:
+        samples.append(
+            {
+                "label": item["memory_id"],
+                "kind": item["reason"],
+                "detail_zh": (
+                    f"记忆 {item['memory_id']}（类型 {item['memory_type'] or '未分类'}）正文为空或仅含符号，将清理以免触发 FTS 漂移。"
+                ),
+            }
+        )
+    if raw["fts_table_missing"]:
+        samples.append(
+            {
+                "label": "memory_fts",
+                "kind": "fts_table_missing",
+                "detail_zh": "缺少 memory_fts 虚拟表，需要重建并补齐所有可召回记忆的索引行。",
+            }
+        )
+    for item in raw["missing_fts_rows"][:3]:
+        samples.append(
+            {
+                "label": item["memory_id"],
+                "kind": "missing_fts_rowid",
+                "detail_zh": f"记忆 {item['memory_id']}（rowid={item['rowid']}）缺少 memory_fts 索引行，将自动补齐。",
+            }
+        )
+    for rid in raw["orphan_fts_rowids"][:3]:
+        samples.append(
+            {
+                "label": f"fts_rowid:{rid}",
+                "kind": "orphan_fts_rowid",
+                "detail_zh": f"memory_fts 残留无效 rowid={rid}（主表无对应可召回记忆），将清理以对齐行数。",
+            }
+        )
+
+    probe = _build_probe_item(
+        probe_id=PROBE_EMPTY_TEXT_FTS_DRIFT,
+        title_zh="空文本记忆与全文索引（FTS）一致性",
+        description_zh="检查是否存在空内容/纯符号记忆，或 memory_fts 与主表行数、rowid 错位导致的每次冷启动全表重建。",
+        action_hint_zh="清理空内容/纯符号噪声记录及悬空 FTS 行，并按 rowid 补齐缺失的全文索引，消除冷启动反复重建。",
+        healthy_summary_zh="全文检索索引（memory_fts）与记忆表完全对齐，未发现空文本噪声或漂移。",
+        issue_summary_zh=f"发现 {'、'.join(parts)}，可能导致冷启动反复全表重建全文索引或关键词检索漏召回。",
+        issue_severity="warn",
+        affected_count=affected,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
+def _apply_empty_text_fts_drift_sync(store: Any) -> dict[str, Any]:
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            raw = _inspect_empty_text_fts_drift(store, conn, use_cache=False)
+            empty_items = raw["empty_memories"]
+            missing_rows = raw["missing_fts_rows"]
+            orphan_rowids = raw["orphan_fts_rowids"]
+            fts_table_missing = raw["fts_table_missing"]
+
+            if not empty_items and not missing_rows and not orphan_rowids and not fts_table_missing:
+                return {
+                    "affected": 0,
+                    "already_healthy": True,
+                    "details": {
+                        "empty_memories_removed": 0,
+                        "orphan_fts_removed": 0,
+                        "missing_fts_inserted": 0,
+                        "fts_table_recreated": False,
+                    },
+                }
+
+            fts_table_recreated = False
+            if fts_table_missing:
+                conn.execute("DROP TABLE IF EXISTS memory_fts")
+                store._create_memory_fts_table_sync()
+                store._fts_enabled = True
+                store._fts_uses_rowid = True
+                if _table_exists(conn, "schema_metadata"):
+                    conn.execute(
+                        """
+                        INSERT INTO schema_metadata(key, value, updated_at)
+                        VALUES('memory_fts_schema_version', ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                        """,
+                        (getattr(store, "MEMORY_FTS_SCHEMA_VERSION", "contentless-rowid-v2"), utc_now()),
+                    )
+                fts_table_recreated = True
+
+            empty_removed = 0
+            if empty_items:
+                empty_ids = [item["memory_id"] for item in empty_items]
+                empty_rids = [item["rowid"] for item in empty_items]
+                if _table_exists(conn, "memory_fts"):
+                    for chunk in _chunked(empty_rids):
+                        marks = ",".join("?" for _ in chunk)
+                        conn.execute(f"DELETE FROM memory_fts WHERE rowid IN ({marks})", tuple(chunk))
+                for dep_table, dep_col in (
+                    ("memory_embeddings", "memory_id"),
+                    ("review_queue", "memory_id"),
+                    ("relationship_edges", "source_memory_id"),
+                    ("knowledge_edges", "source_memory_id"),
+                ):
+                    if _table_exists(conn, dep_table):
+                        for chunk in _chunked(empty_ids):
+                            marks = ",".join("?" for _ in chunk)
+                            conn.execute(
+                                f"DELETE FROM {dep_table} WHERE {dep_col} IN ({marks})",
+                                tuple(chunk),
+                            )
+                for chunk in _chunked(empty_ids):
+                    marks = ",".join("?" for _ in chunk)
+                    cur = conn.execute(f"DELETE FROM memories WHERE id IN ({marks})", tuple(chunk))
+                    empty_removed += max(0, int(cur.rowcount or 0))
+
+            orphan_removed = 0
+            if orphan_rowids and _table_exists(conn, "memory_fts"):
+                for chunk in _chunked(orphan_rowids):
+                    marks = ",".join("?" for _ in chunk)
+                    cur = conn.execute(f"DELETE FROM memory_fts WHERE rowid IN ({marks})", tuple(chunk))
+                    orphan_removed += max(0, int(cur.rowcount or 0))
+
+            # Re-query missing FTS rowids inside transaction so table recreation and deletions stay exact.
+            missing_inserted = 0
+            if _table_exists(conn, "memory_fts"):
+                fts_indexable_m = store._fts_indexable_memory_sql("m", conn=conn)
+                still_missing = [
+                    int(r[0])
+                    for r in conn.execute(
+                        f"""
+                        SELECT m.rowid
+                        FROM memories m
+                        LEFT JOIN memory_fts f ON f.rowid = m.rowid
+                        WHERE ({fts_indexable_m}) AND f.rowid IS NULL
+                        """
+                    ).fetchall()
+                ]
+                for chunk in _chunked(still_missing):
+                    marks = ",".join("?" for _ in chunk)
+                    mem_rows = conn.execute(
+                        f"SELECT rowid AS _fts_rowid, * FROM memories WHERE rowid IN ({marks})",
+                        tuple(chunk),
+                    ).fetchall()
+                    insert_batch: list[tuple[int, str]] = []
+                    for mrow in mem_rows:
+                        search_text = store._memory_fts_text(mrow)
+                        # Insert even empty search_text so COUNT(*) and rowid parity
+                        # hold deterministically without false MATCH hits.
+                        insert_batch.append((int(mrow["_fts_rowid"]), search_text))
+                    if insert_batch:
+                        conn.executemany(
+                            "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
+                            insert_batch,
+                        )
+                        missing_inserted += len(insert_batch)
+
+            total_fixed = empty_removed + orphan_removed + missing_inserted
+            if total_fixed == 0 and fts_table_recreated:
+                total_fixed = 1
+
+            _clear_store_clinic_caches(store)
+            return {
+                "affected": total_fixed,
+                "already_healthy": total_fixed == 0,
+                "details": {
+                    "empty_memories_removed": empty_removed,
+                    "orphan_fts_removed": orphan_removed,
+                    "missing_fts_inserted": missing_inserted,
+                    "fts_table_recreated": fts_table_recreated,
+                },
+            }
+
+
+# ---------------------------------------------------------------------------
+# Probe 4: Embedding model/dimension fingerprint mismatch & invalid vectors
+# ---------------------------------------------------------------------------
+
+def _classify_embedding_row_python(raw_vector: Any, declared_dim: int) -> str:
+    """Pure-Python vector integrity classifier (also used as fallback when numpy is absent)."""
+    dim = int(declared_dim or 0)
+    if dim <= 0:
+        return "invalid_dimension"
+    vec = _unpack_embedding_vector(raw_vector, dimension=dim)
+    if not vec:
+        return "corrupt_or_empty_vector"
+    if len(vec) != dim:
+        return "dimension_payload_mismatch"
+    for val in vec:
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+            return "non_finite_vector"
+    norm = math.hypot(*vec)
+    if not math.isfinite(norm):
+        return "non_finite_vector"
+    if norm <= 1e-12:
+        return "zero_vector"
+    return ""
+
+
+def _classify_embedding_row(
+    raw_vector: Any,
+    declared_dim: int,
+    *,
+    use_numpy: bool = True,
+) -> str:
+    """Return empty string when vector is valid, else a machine reason code."""
+    dim = int(declared_dim or 0)
+    if dim <= 0:
+        return "invalid_dimension"
+    if use_numpy and _np is not None and isinstance(raw_vector, (bytes, bytearray, memoryview)):
+        nbytes = len(raw_vector)
+        if nbytes == 0:
+            return "corrupt_or_empty_vector"
+        if nbytes == dim * 4:
+            arr = _np.frombuffer(raw_vector, dtype=_NP_F32)
+            work = arr
+        elif nbytes == dim * 2:
+            arr = _np.frombuffer(raw_vector, dtype=_NP_F16)
+            work = arr.astype(_NP_F32)
+        elif nbytes == dim * 8:
+            arr = _np.frombuffer(raw_vector, dtype=_NP_F64)
+            work = arr
+        else:
+            return "corrupt_or_empty_vector"
+        if not bool(_np.isfinite(arr).all()):
+            return "non_finite_vector"
+        sq_norm = float(_np.dot(work, work))
+        if not math.isfinite(sq_norm):
+            # Overflow on very large finite entries: scale by max_abs in float64 to match math.hypot.
+            arr64 = arr.astype(_NP_F64)
+            max_abs = float(_np.max(_np.abs(arr64)))
+            if not math.isfinite(max_abs):
+                return "non_finite_vector"
+            if max_abs <= 0.0:
+                return "zero_vector"
+            scaled = arr64 / max_abs
+            norm = max_abs * math.sqrt(float(_np.dot(scaled, scaled)))
+            if not math.isfinite(norm):
+                return "non_finite_vector"
+            if norm <= 1e-12:
+                return "zero_vector"
+            return ""
+        if sq_norm == 0.0:
+            return "zero_vector"
+        if sq_norm <= 1e-22:
+            arr64 = arr.astype(_NP_F64)
+            if math.sqrt(float(_np.dot(arr64, arr64))) <= 1e-12:
+                return "zero_vector"
+        return ""
+    return _classify_embedding_row_python(raw_vector, dim)
+
+
+def _copy_probe4_raw(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "stored_fp": raw["stored_fp"],
+        "configured_provider": raw["configured_provider"],
+        "invalid_rows": [dict(item) for item in raw["invalid_rows"]],
+        "conflicting_rows": [dict(item) for item in raw["conflicting_rows"]],
+        "stale_stored_fp": bool(raw["stale_stored_fp"]),
+        "group_summary": [dict(item) for item in raw["group_summary"]],
+        "total_rows": int(raw["total_rows"]),
+    }
+
+
+def _inspect_embedding_fingerprint_mismatch(
+    conn: sqlite3.Connection,
+    *,
+    service: Any = None,
+    store: Any = None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    stored_fp = _read_active_fingerprint(conn)
+    configured_provider = _configured_embedding_provider(service)
+
+    if not _table_exists(conn, "memory_embeddings"):
+        stale_fp = bool(
+            stored_fp is not None
+            and configured_provider
+            and stored_fp.provider_id
+            and stored_fp.provider_id != configured_provider
+        )
+        return {
+            "stored_fp": stored_fp,
+            "configured_provider": configured_provider,
+            "invalid_rows": [],
+            "conflicting_rows": [],
+            "stale_stored_fp": stale_fp,
+            "group_summary": [],
+            "total_rows": 0,
+        }
+
+    cache_key: tuple[Any, ...] | None = None
+    if use_cache and store is not None:
+        corpus_rev = _read_vector_corpus_revision(conn)
+        if corpus_rev is not None and _has_all_triggers(conn, _EMBEDDINGS_CORPUS_TRIGGERS):
+            try:
+                emb_stat = conn.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM memory_embeddings"
+                ).fetchone()
+                emb_sig = (int(emb_stat[0] or 0), int(emb_stat[1] or 0))
+            except sqlite3.Error:
+                emb_sig = None
+            if emb_sig is not None:
+                fp_key = (
+                    (stored_fp.provider_id, stored_fp.model_name, stored_fp.dim, stored_fp.normalized_key)
+                    if stored_fp is not None
+                    else None
+                )
+                cache_key = (corpus_rev, emb_sig, fp_key, configured_provider)
+                cached = getattr(store, "_health_clinic_probe4_cache", None)
+                if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+                    return _copy_probe4_raw(cached[1])
+
+    invalid_rows: list[dict[str, Any]] = []
+    valid_rows_by_group: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    group_latest_ts: dict[tuple[str, int], str] = {}
+    total_rows = 0
+
+    cursor = conn.execute(
+        "SELECT memory_id, provider_id, dimension, vector, updated_at FROM memory_embeddings"
+    )
+    err_ctx = _np.errstate(over="ignore", under="ignore") if _np is not None else None
+    if err_ctx is not None:
+        err_ctx.__enter__()
+    try:
+        while True:
+            batch = cursor.fetchmany(500)
+            if not batch:
+                break
+            for row in batch:
+                total_rows += 1
+                mid = str(row[0])
+                pid = clean_text(row[1], 160)
+                dim = int(row[2] or 0)
+                reason = _classify_embedding_row(row[3], dim)
+                if reason:
+                    invalid_rows.append(
+                        {
+                            "memory_id": mid,
+                            "provider_id": pid,
+                            "dimension": dim,
+                            "reason": reason,
+                        }
+                    )
+                    continue
+                group_key = (pid, dim)
+                valid_rows_by_group.setdefault(group_key, []).append((mid, pid))
+                ts = clean_text(row[4], 64)
+                if ts > group_latest_ts.get(group_key, ""):
+                    group_latest_ts[group_key] = ts
+    finally:
+        if err_ctx is not None:
+            err_ctx.__exit__(None, None, None)
+
+    conflicting_rows: list[dict[str, Any]] = []
+    stale_stored_fp = False
+
+    def pick_dominant_by_count_and_recency(
+        groups: dict[tuple[str, int], list[tuple[str, str]]]
+    ) -> tuple[str, int]:
+        # Highest count first, then newest updated_at, then deterministic (provider_id, dim).
+        return max(
+            groups.keys(),
+            key=lambda g: (len(groups[g]), group_latest_ts.get(g, ""), g[0], g[1]),
+        )
+
+    if configured_provider:
+        if stored_fp is not None and stored_fp.provider_id and stored_fp.provider_id != configured_provider:
+            stale_stored_fp = True
+        matching_provider_groups: dict[tuple[str, int], list[tuple[str, str]]] = {}
+        for (pid, dim), pairs in valid_rows_by_group.items():
+            if pid != configured_provider:
+                for mid, row_pid in pairs:
+                    conflicting_rows.append(
+                        {
+                            "memory_id": mid,
+                            "provider_id": row_pid,
+                            "dimension": dim,
+                            "reason": "provider_mismatch_config",
+                        }
+                    )
+            else:
+                matching_provider_groups[(pid, dim)] = pairs
+
+        if len(matching_provider_groups) > 1:
+            target_dim = 0
+            if stored_fp is not None and stored_fp.provider_id == configured_provider and stored_fp.dim > 0:
+                target_dim = stored_fp.dim
+            else:
+                target_dim = pick_dominant_by_count_and_recency(matching_provider_groups)[1]
+            for (pid, dim), pairs in matching_provider_groups.items():
+                if dim != target_dim:
+                    for mid, row_pid in pairs:
+                        conflicting_rows.append(
+                            {
+                                "memory_id": mid,
+                                "provider_id": row_pid,
+                                "dimension": dim,
+                                "reason": "dimension_mismatch",
+                            }
+                        )
+        elif (
+            len(matching_provider_groups) == 1
+            and stored_fp is not None
+            and stored_fp.provider_id == configured_provider
+            and stored_fp.dim > 0
+        ):
+            (only_pid, only_dim), pairs = next(iter(matching_provider_groups.items()))
+            if only_dim != stored_fp.dim:
+                for mid, row_pid in pairs:
+                    conflicting_rows.append(
+                        {
+                            "memory_id": mid,
+                            "provider_id": row_pid,
+                            "dimension": only_dim,
+                            "reason": "dimension_mismatch_fingerprint",
+                        }
+                    )
+                stale_stored_fp = True
+    elif stored_fp is not None:
+        matched_groups: dict[tuple[str, int], list[tuple[str, str]]] = {}
+        for (pid, dim), pairs in valid_rows_by_group.items():
+            provider_ok = not stored_fp.provider_id or pid == stored_fp.provider_id
+            dim_ok = stored_fp.dim <= 0 or dim == stored_fp.dim
+            if not provider_ok or not dim_ok:
+                reason = "provider_mismatch_fingerprint" if not provider_ok else "dimension_mismatch_fingerprint"
+                for mid, row_pid in pairs:
+                    conflicting_rows.append(
+                        {
+                            "memory_id": mid,
+                            "provider_id": row_pid,
+                            "dimension": dim,
+                            "reason": reason,
+                        }
+                    )
+            else:
+                matched_groups[(pid, dim)] = pairs
+        if len(matched_groups) > 1:
+            dominant = pick_dominant_by_count_and_recency(matched_groups)
+            for group_key, pairs in matched_groups.items():
+                if group_key != dominant:
+                    for mid, row_pid in pairs:
+                        conflicting_rows.append(
+                            {
+                                "memory_id": mid,
+                                "provider_id": row_pid,
+                                "dimension": group_key[1],
+                                "reason": "mixed_embedding_space",
+                            }
+                        )
+        if not matched_groups and conflicting_rows:
+            stale_stored_fp = True
+    else:
+        if len(valid_rows_by_group) > 1:
+            dominant = pick_dominant_by_count_and_recency(valid_rows_by_group)
+            for group_key, pairs in valid_rows_by_group.items():
+                if group_key != dominant:
+                    for mid, row_pid in pairs:
+                        conflicting_rows.append(
+                            {
+                                "memory_id": mid,
+                                "provider_id": row_pid,
+                                "dimension": group_key[1],
+                                "reason": "mixed_embedding_space",
+                            }
+                        )
+
+    group_summary = [
+        {"provider_id": pid or "(未标记)", "dimension": dim, "count": len(pairs)}
+        for (pid, dim), pairs in sorted(
+            valid_rows_by_group.items(),
+            key=lambda item: (-len(item[1]), item[0][0], item[0][1]),
+        )
+    ]
+
+    result = {
+        "stored_fp": stored_fp,
+        "configured_provider": configured_provider,
+        "invalid_rows": invalid_rows,
+        "conflicting_rows": conflicting_rows,
+        "stale_stored_fp": stale_stored_fp,
+        "group_summary": group_summary,
+        "total_rows": total_rows,
+    }
+    if cache_key is not None:
+        try:
+            setattr(store, "_health_clinic_probe4_cache", (cache_key, _copy_probe4_raw(result)))
+        except Exception:
+            pass
+    return result
+
+
+def _scan_embedding_fingerprint_mismatch(
+    conn: sqlite3.Connection,
+    *,
+    service: Any = None,
+    store: Any = None,
+    use_cache: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_embedding_fingerprint_mismatch(
+        conn,
+        service=service,
+        store=store,
+        use_cache=use_cache,
+    )
+    invalid_count = len(raw["invalid_rows"])
+    conflict_count = len(raw["conflicting_rows"])
+    stale_fp = bool(raw["stale_stored_fp"])
+    affected = invalid_count + conflict_count + (1 if stale_fp and invalid_count == 0 and conflict_count == 0 else 0)
+
+    parts: list[str] = []
+    if invalid_count:
+        parts.append(f"{invalid_count} 条非有限（NaN/Inf）、全零或损坏向量")
+    if conflict_count:
+        parts.append(f"{conflict_count} 条模型/维度指纹冲突向量")
+    if stale_fp:
+        parts.append("已落盘的活跃向量指纹与当前配置不一致")
+
+    reason_labels = {
+        "non_finite_vector": "含 NaN/Inf 非有限数值",
+        "zero_vector": "全零向量（模长为 0）",
+        "corrupt_or_empty_vector": "空向量或损坏数据",
+        "invalid_dimension": "声明维度 <= 0",
+        "dimension_payload_mismatch": "向量长度与声明维度不符",
+        "provider_mismatch_config": "与当前配置的嵌入提供方不一致",
+        "provider_mismatch_fingerprint": "与活跃向量指纹的提供方不一致",
+        "dimension_mismatch": "同提供方下混杂不同向量维度",
+        "dimension_mismatch_fingerprint": "与活跃向量指纹维度不一致",
+        "mixed_embedding_space": "混杂多套向量空间（模型或维度冲突）",
+    }
+
+    samples: list[dict[str, Any]] = []
+    for item in raw["invalid_rows"][:4]:
+        samples.append(
+            {
+                "label": f"{item['memory_id']} ({item['provider_id'] or '未标记'})",
+                "memory_id": item["memory_id"],
+                "provider_id": item["provider_id"],
+                "dimension": item["dimension"],
+                "reason": item["reason"],
+                "detail_zh": f"异常向量：{reason_labels.get(item['reason'], item['reason'])}（维度 {item['dimension']}）",
+            }
+        )
+    for item in raw["conflicting_rows"][:4]:
+        samples.append(
+            {
+                "label": f"{item['memory_id']} ({item['provider_id'] or '未标记'})",
+                "memory_id": item["memory_id"],
+                "provider_id": item["provider_id"],
+                "dimension": item["dimension"],
+                "reason": item["reason"],
+                "detail_zh": f"冲突向量：{reason_labels.get(item['reason'], item['reason'])}（维度 {item['dimension']}）",
+            }
+        )
+    if stale_fp and len(samples) < MAX_SCAN_SAMPLES:
+        fp = raw["stored_fp"]
+        samples.append(
+            {
+                "label": ACTIVE_FINGERPRINT_METADATA_KEY,
+                "reason": "stale_stored_fingerprint",
+                "detail_zh": (
+                    f"记录的活跃指纹为 {fp.provider_id or '(空)'}/{fp.dim}D，"
+                    f"与当前配置（{raw['configured_provider'] or '未指定'}）或表内有效向量不匹配。"
+                ),
+            }
+        )
+
+    probe = _build_probe_item(
+        probe_id=PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
+        title_zh="向量指纹冲突与异常向量检测",
+        description_zh="检查 memory_embeddings 是否混杂不同模型/维度指纹，或存在 NaN/Inf、全零及损坏向量。",
+        action_hint_zh="清理异常与冲突的无效向量、重置过期指纹并标记可安全重建，不删除任何记忆正文。",
+        healthy_summary_zh="向量表模型/维度指纹一致，未发现非有限（NaN/Inf）或全零异常向量。",
+        issue_summary_zh=f"发现 {'、'.join(parts)}，会干扰语义召回并可能引发向量检索异常。",
+        issue_severity="high",
+        affected_count=affected,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
+def _apply_embedding_fingerprint_mismatch_sync(store: Any, *, service: Any = None) -> dict[str, Any]:
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            raw = _inspect_embedding_fingerprint_mismatch(
+                conn,
+                service=service,
+                store=store,
+                use_cache=False,
+            )
+            invalid_rows = raw["invalid_rows"]
+            conflicting_rows = raw["conflicting_rows"]
+            stale_fp = bool(raw["stale_stored_fp"])
+
+            if not invalid_rows and not conflicting_rows and not stale_fp:
+                return {
+                    "affected": 0,
+                    "already_healthy": True,
+                    "details": {
+                        "invalid_vectors_removed": 0,
+                        "conflicting_vectors_removed": 0,
+                        "fingerprint_cleared": False,
+                        "rebuild_recommended": False,
+                    },
+                }
+
+            delete_pairs: list[tuple[str, str]] = []
+            seen_pairs: set[tuple[str, str]] = set()
+            for item in (*invalid_rows, *conflicting_rows):
+                pair = (item["memory_id"], item["provider_id"])
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    delete_pairs.append(pair)
+
+            removed_rows = 0
+            if delete_pairs and _table_exists(conn, "memory_embeddings"):
+                for chunk in _chunked(delete_pairs, 200):
+                    cur = conn.executemany(
+                        "DELETE FROM memory_embeddings WHERE memory_id = ? AND provider_id = ?",
+                        chunk,
+                    )
+                    removed_rows += max(0, int(cur.rowcount or 0))
+
+            remaining_rows = 0
+            if _table_exists(conn, "memory_embeddings"):
+                remaining_rows = int(
+                    conn.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0] or 0
+                )
+
+            fingerprint_cleared = False
+            if _table_exists(conn, "schema_metadata"):
+                if stale_fp or (remaining_rows == 0 and raw["stored_fp"] is not None and removed_rows > 0):
+                    cur = conn.execute(
+                        "DELETE FROM schema_metadata WHERE key = ?",
+                        (ACTIVE_FINGERPRINT_METADATA_KEY,),
+                    )
+                    fingerprint_cleared = int(cur.rowcount or 0) > 0
+                now = utc_now()
+                hint_payload = json_dumps(
+                    {
+                        "marked_at": now,
+                        "probe_id": PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
+                        "invalid_vectors_removed": len(invalid_rows),
+                        "conflicting_vectors_removed": len(conflicting_rows),
+                        "fingerprint_cleared": fingerprint_cleared,
+                        "remaining_vectors": remaining_rows,
+                        "safe_to_rebuild": True,
+                    }
+                )
+                conn.execute(
+                    """
+                    INSERT INTO schema_metadata(key, value, updated_at)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (EMBEDDING_REBUILD_HINT_KEY, hint_payload, now),
+                )
+
+            _clear_store_clinic_caches(store)
+            affected = removed_rows + (1 if fingerprint_cleared and removed_rows == 0 else 0)
+            return {
+                "affected": affected,
+                "already_healthy": affected == 0,
+                "details": {
+                    "invalid_vectors_removed": len(invalid_rows),
+                    "conflicting_vectors_removed": len(conflicting_rows),
+                    "total_vectors_removed": removed_rows,
+                    "remaining_vectors": remaining_rows,
+                    "fingerprint_cleared": fingerprint_cleared,
+                    "rebuild_recommended": True,
+                },
+            }
+
+
+# ---------------------------------------------------------------------------
+# Probe 5: Ghost person_weights rows (memory_count=0 & source='auto')
+# ---------------------------------------------------------------------------
+
+def _active_user_memory_index(
+    conn: sqlite3.Connection,
+    user_ids: Sequence[str] | None = None,
+) -> dict[str, list[tuple[str, str, int]]]:
+    """Build in-memory ``user_id -> [(owner_bot_id, platform, count), ...]``."""
+    if not _table_exists(conn, "memories"):
+        return {}
+    index: dict[str, list[tuple[str, str, int]]] = {}
+    if user_ids is not None:
+        cleaned_ids = sorted({clean_text(uid, 120) for uid in user_ids if clean_text(uid, 120)})
+        if not cleaned_ids:
+            return {}
+        for chunk in _chunked(cleaned_ids):
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT owner_bot_id, platform, subject_id, COUNT(*) AS cnt
+                FROM memories
+                WHERE subject_kind = 'user'
+                  AND subject_id IN ({marks})
+                  AND lifecycle != 'archived'
+                  AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+                GROUP BY owner_bot_id, platform, subject_id
+                """,
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                uid = clean_text(row["subject_id"], 120)
+                if not uid:
+                    continue
+                index.setdefault(uid, []).append(
+                    (
+                        clean_text(row["owner_bot_id"], 120),
+                        clean_text(row["platform"], 40),
+                        int(row["cnt"] or 0),
+                    )
+                )
+        return index
+
+    rows = conn.execute(
+        """
+        SELECT owner_bot_id, platform, subject_id, COUNT(*) AS cnt
+        FROM memories
+        WHERE subject_kind = 'user'
+          AND lifecycle != 'archived'
+          AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+        GROUP BY owner_bot_id, platform, subject_id
+        """
+    ).fetchall()
+    for row in rows:
+        uid = clean_text(row["subject_id"], 120)
+        if not uid:
+            continue
+        index.setdefault(uid, []).append(
+            (
+                clean_text(row["owner_bot_id"], 120),
+                clean_text(row["platform"], 40),
+                int(row["cnt"] or 0),
+            )
+        )
+    return index
+
+
+def _actual_memory_count_for_person(
+    memory_index: dict[str, list[tuple[str, str, int]]],
+    *,
+    bot_id: str,
+    platform: str,
+    user_id: str,
+) -> int:
+    entries = memory_index.get(user_id)
+    if not entries:
+        return 0
+    total = 0
+    for owner_bot, row_plat, cnt in entries:
+        if platform and row_plat != platform:
+            continue
+        if bot_id and owner_bot not in {"", bot_id}:
+            continue
+        total += cnt
+    return total
+
+
+def _inspect_ghost_person_weight_rows(conn: sqlite3.Connection) -> dict[str, Any]:
+    if not _table_exists(conn, "person_weights"):
+        return {"ghost_rows": []}
+    rows = conn.execute(
+        """
+        SELECT bot_id, platform, user_id, weight, base, correction, band, source, components, updated_at
+        FROM person_weights
+        WHERE LOWER(COALESCE(NULLIF(TRIM(source), ''), 'auto')) = 'auto'
+          AND COALESCE(correction, 0) = 0
+        """
+    ).fetchall()
+    candidates: list[dict[str, Any]] = []
+    candidate_user_ids: set[str] = set()
+    for row in rows:
+        source = clean_text(row["source"], 40).lower() or "auto"
+        correction = int(row["correction"] or 0)
+        if source != "auto" or correction != 0:
+            continue
+        bot_id = clean_text(row["bot_id"], 120)
+        platform = clean_text(row["platform"], 40)
+        user_id = clean_text(row["user_id"], 120)
+        components = json_loads(row["components"], {})
+        if not isinstance(components, dict):
+            components = {}
+        comp_mem_count = _safe_nonneg_int(components.get("memory_count"))
+        weight = int(row["weight"] or 0)
+        base = float(row["base"] or 0.0)
+        is_ghost_candidate = (
+            not user_id
+            or comp_mem_count == 0
+            or (comp_mem_count is None and weight == 0 and base <= 0.0)
+        )
+        if not is_ghost_candidate:
+            continue
+        if user_id:
+            candidate_user_ids.add(user_id)
+        candidates.append(
+            {
+                "row": row,
+                "bot_id": bot_id,
+                "platform": platform,
+                "user_id": user_id,
+                "source": source,
+                "weight": weight,
+                "comp_mem_count": comp_mem_count,
+            }
+        )
+
+    if not candidates:
+        return {"ghost_rows": []}
+
+    memory_index = _active_user_memory_index(conn, user_ids=sorted(candidate_user_ids))
+    ghost_rows: list[dict[str, Any]] = []
+    for cand in candidates:
+        user_id = cand["user_id"]
+        actual_count = (
+            _actual_memory_count_for_person(
+                memory_index,
+                bot_id=cand["bot_id"],
+                platform=cand["platform"],
+                user_id=user_id,
+            )
+            if user_id
+            else 0
+        )
+        if actual_count > 0:
+            continue
+        row = cand["row"]
+        comp_mem_count = cand["comp_mem_count"]
+        ghost_rows.append(
+            {
+                "bot_id": str(row["bot_id"] or ""),
+                "platform": str(row["platform"] or ""),
+                "user_id": str(row["user_id"] or ""),
+                "weight": cand["weight"],
+                "band": clean_text(row["band"], 40) or "stranger",
+                "source": cand["source"],
+                "components_memory_count": 0 if comp_mem_count is None else comp_mem_count,
+                "actual_memory_count": actual_count,
+                "updated_at": clean_text(row["updated_at"], 64),
+            }
+        )
+
+    ghost_rows.sort(key=lambda item: (item["bot_id"], item["platform"], item["user_id"]))
+    return {"ghost_rows": ghost_rows}
+
+
+def _scan_ghost_person_weight_rows(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_ghost_person_weight_rows(conn)
+    ghosts = raw["ghost_rows"]
+    count = len(ghosts)
+    samples = [
+        {
+            "label": item["user_id"] or "(空用户 ID)",
+            "bot_id": item["bot_id"],
+            "platform": item["platform"],
+            "user_id": item["user_id"],
+            "weight": item["weight"],
+            "source": item["source"],
+            "detail_zh": (
+                f"用户 {item['user_id'] or '(空)'}"
+                + (f"（平台 {item['platform']}）" if item["platform"] else "")
+                + "：实际有效记忆 0 条、source='auto' 且无人工修正。"
+            ),
+        }
+        for item in ghosts[:MAX_SCAN_SAMPLES]
+    ]
+    probe = _build_probe_item(
+        probe_id=PROBE_GHOST_PERSON_WEIGHT_ROWS,
+        title_zh="零记忆自动幽灵人物权重行",
+        description_zh="检查 person_weights 表中是否存在 memory_count=0、source='auto' 且未经人工修改的空壳人物残留。",
+        action_hint_zh="仅清理无实际记忆且无人工修正的自动幽灵行，严格保留所有有记忆或人工改口的人物权重。",
+        healthy_summary_zh="人物权重表干净，未发现无记忆支撑的自动幽灵人物行。",
+        issue_summary_zh=f"发现 {count} 条记忆数为 0 且无人工修改的自动人物权重残留行，会导致人物列表出现空壳卡片。",
+        issue_severity="warn",
+        affected_count=count,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
+def _apply_ghost_person_weight_rows_sync(store: Any) -> dict[str, Any]:
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            raw = _inspect_ghost_person_weight_rows(conn)
+            ghosts = raw["ghost_rows"]
+            if not ghosts:
+                return {
+                    "affected": 0,
+                    "already_healthy": True,
+                    "details": {"ghost_rows_removed": 0},
+                }
+            keys = [(item["bot_id"], item["platform"], item["user_id"]) for item in ghosts]
+            removed = 0
+            for chunk in _chunked(keys, 150):
+                cur = conn.executemany(
+                    "DELETE FROM person_weights WHERE bot_id = ? AND platform = ? AND user_id = ?",
+                    chunk,
+                )
+                removed += max(0, int(cur.rowcount or 0))
+            return {
+                "affected": removed,
+                "already_healthy": removed == 0,
+                "details": {"ghost_rows_removed": removed},
+            }
+
+
+# ---------------------------------------------------------------------------
+# Public Read-Only Scan & Dry-Run Preview
+# ---------------------------------------------------------------------------
+
+def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str, Any]:
+    """Execute all 5 read-only health clinic probes on a non-blocking read connection."""
+    started = time.perf_counter()
+    with store._read_conn_sync() as conn:
+        p1, _ = _scan_onebot_platform_alias_conflict(conn)
+        p2, _ = _scan_legacy_partial_edge_index(conn)
+        p3, _ = _scan_empty_text_fts_drift(store, conn)
+        p4, _ = _scan_embedding_fingerprint_mismatch(conn, service=service, store=store)
+        p5, _ = _scan_ghost_person_weight_rows(conn)
+    probes = [p1, p2, p3, p4, p5]
+    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    issue_count = sum(1 for item in probes if not item["healthy"])
+    healthy_count = len(probes) - issue_count
+    total_affected = sum(int(item["affected_count"] or 0) for item in probes)
+    return {
+        "ok": True,
+        "scanned_at": utc_now(),
+        "duration_ms": duration_ms,
+        "overall_status": "healthy" if issue_count == 0 else "needs_attention",
+        "healthy_count": healthy_count,
+        "issue_count": issue_count,
+        "total_probes": len(probes),
+        "total_affected": total_affected,
+        "probes": probes,
+    }
+
+
+def preview_health_clinic_fix_sync(
+    store: Any,
+    probe_id: str,
+    *,
+    service: Any = None,
+) -> dict[str, Any]:
+    """Pure read-only dry-run preview describing exactly what repair would touch."""
+    normalized = _normalize_probe_id(probe_id)
+    backup_plan_zh = (
+        "正式执行修复前会先自动创建并校验一份完整的 SQLite 冷备份；"
+        "若备份失败将立即中止操作，确保零数据写入。"
+    )
+    with store._read_conn_sync() as conn:
+        if normalized == PROBE_ONEBOT_ALIAS_CONFLICT:
+            probe, raw = _scan_onebot_platform_alias_conflict(conn)
+            sessions = raw["sessions"]
+            affected_items = [
+                {
+                    "session_id": item["session_id"],
+                    "scope": item["scope"],
+                    "label": item["label"],
+                    "observed_platforms": item["observed_platforms"],
+                    "canonical_platform": item["canonical_platform"],
+                    "timeline_rows_to_update": item["timeline_rows_to_update"],
+                    "batches_to_update": item["batches_to_update"],
+                    "detail_zh": (
+                        f"{item['label']}：将 {item['timeline_rows_to_update']} 条时间线"
+                        + (f"与 {item['batches_to_update']} 个摘要批次" if item["batches_to_update"] else "")
+                        + f"的平台标识统一为 {item['canonical_platform']}"
+                    ),
+                }
+                for item in sessions[:MAX_PREVIEW_ITEMS]
+            ]
+            n_rows = int(raw.get("timeline_row_update_count", len(raw["timeline_row_updates"])))
+            n_batches = int(raw.get("batch_update_count", len(raw["batch_updates"])))
+            planned = (
+                [
+                    f"将 {len(sessions)} 个冲突会话中的 {n_rows} 条时间线 metadata.platform 按各会话 UMO 主平台规范统一。",
+                    f"同步规范 {n_batches} 个活跃摘要批次的平台标识，并解除因 platform_conflict 卡住的重试/隔离状态。",
+                    "保留所有原始聊天内容与其他元数据字段不变。",
+                ]
+                if sessions
+                else ["当前无平台别名冲突，无需修改任何数据。"]
+            )
+            counts = {
+                "sessions": len(sessions),
+                "timeline_rows": n_rows,
+                "batches": n_batches,
+            }
+        elif normalized == PROBE_LEGACY_PARTIAL_EDGE_INDEX:
+            probe, raw = _scan_legacy_partial_edge_index(conn, include_edge_count=True)
+            affected_items = (
+                [
+                    {
+                        "index_name": "idx_knowledge_edges_source_memory",
+                        "issue": raw["issue"],
+                        "current_sql": raw["index_sql"],
+                        "target_sql": "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory ON knowledge_edges(source_memory_id)",
+                        "edge_count": raw["edge_count"],
+                        "detail_zh": (
+                            f"重建索引 idx_knowledge_edges_source_memory（表内共 {raw['edge_count']} 条图谱边），移除旧版 WHERE 局部条件。"
+                        ),
+                    }
+                ]
+                if raw["issue"]
+                else []
+            )
+            planned = (
+                [
+                    "删除旧版局部索引 idx_knowledge_edges_source_memory（若存在）。",
+                    "按全量字段 knowledge_edges(source_memory_id) 重建标准 B-Tree 索引，不增删任何图谱数据。",
+                ]
+                if raw["issue"]
+                else ["索引已为全量形态，无需修改。"]
+            )
+            counts = {"indexes": 1 if raw["issue"] else 0, "edge_count": raw["edge_count"]}
+        elif normalized == PROBE_EMPTY_TEXT_FTS_DRIFT:
+            probe, raw = _scan_empty_text_fts_drift(store, conn)
+            affected_items = []
+            for item in raw["empty_memories"][:25]:
+                affected_items.append(
+                    {
+                        "kind": "empty_memory",
+                        "memory_id": item["memory_id"],
+                        "rowid": item["rowid"],
+                        "memory_type": item["memory_type"],
+                        "detail_zh": f"清理空内容/纯符号记忆 {item['memory_id']}（类型 {item['memory_type'] or '未分类'}）及其关联残留索引。",
+                    }
+                )
+            for item in raw["missing_fts_rows"][:15]:
+                affected_items.append(
+                    {
+                        "kind": "missing_fts",
+                        "memory_id": item["memory_id"],
+                        "rowid": item["rowid"],
+                        "detail_zh": f"为记忆 {item['memory_id']}（rowid={item['rowid']}）补建 memory_fts 全文索引行。",
+                    }
+                )
+            for rid in raw["orphan_fts_rowids"][:10]:
+                affected_items.append(
+                    {
+                        "kind": "orphan_fts",
+                        "rowid": rid,
+                        "detail_zh": f"清理 memory_fts 中无主残留 rowid={rid}。",
+                    }
+                )
+            if raw["fts_table_missing"]:
+                affected_items.insert(
+                    0,
+                    {
+                        "kind": "fts_table_missing",
+                        "detail_zh": "重建 memory_fts 虚拟表并按主表 rowid 完整回填。",
+                    },
+                )
+            planned = []
+            if raw["empty_memories"]:
+                planned.append(
+                    f"清理 {len(raw['empty_memories'])} 条空内容/纯符号记忆（不触碰含有效正文的正常记忆与占位归档引用）。"
+                )
+            if raw["fts_table_missing"]:
+                planned.append("重建 memory_fts 全文索引虚拟表并写入 schema_metadata 版本标记。")
+            if raw["orphan_fts_rowids"]:
+                planned.append(f"清理 {len(raw['orphan_fts_rowids'])} 条主表已不存在的悬空 memory_fts 行。")
+            if raw["missing_fts_rows"] or raw["fts_table_missing"]:
+                planned.append("按主表 rowid 补齐缺失的 memory_fts 行，使冷启动计数 100% 对齐。")
+            if not planned:
+                planned.append("全文索引与记忆表已完全一致，无需修改。")
+            counts = {
+                "empty_memories": len(raw["empty_memories"]),
+                "missing_fts_rows": len(raw["missing_fts_rows"]),
+                "orphan_fts_rowids": len(raw["orphan_fts_rowids"]),
+                "fts_table_missing": bool(raw["fts_table_missing"]),
+                "recallable_count": raw["recallable_count"],
+                "fts_count": raw["fts_count"],
+            }
+        elif normalized == PROBE_EMBEDDING_FINGERPRINT_MISMATCH:
+            probe, raw = _scan_embedding_fingerprint_mismatch(conn, service=service, store=store)
+            affected_items = []
+            for item in raw["invalid_rows"][:25]:
+                affected_items.append(
+                    {
+                        "kind": "invalid_vector",
+                        "memory_id": item["memory_id"],
+                        "provider_id": item["provider_id"],
+                        "dimension": item["dimension"],
+                        "reason": item["reason"],
+                        "detail_zh": f"清理异常向量 {item['memory_id']}（提供方 {item['provider_id'] or '未标记'}，原因：{item['reason']}）。",
+                    }
+                )
+            for item in raw["conflicting_rows"][:25]:
+                affected_items.append(
+                    {
+                        "kind": "conflicting_vector",
+                        "memory_id": item["memory_id"],
+                        "provider_id": item["provider_id"],
+                        "dimension": item["dimension"],
+                        "reason": item["reason"],
+                        "detail_zh": f"清理指纹冲突向量 {item['memory_id']}（提供方 {item['provider_id'] or '未标记'}，{item['dimension']}D）。",
+                    }
+                )
+            if raw["stale_stored_fp"]:
+                fp = raw["stored_fp"]
+                affected_items.append(
+                    {
+                        "kind": "stale_fingerprint",
+                        "detail_zh": f"重置过期的活跃向量指纹（原记录：{fp.provider_id}/{fp.dim}D），允许按当前模型安全重建。",
+                    }
+                )
+            planned = []
+            if raw["invalid_rows"]:
+                planned.append(f"清理 {len(raw['invalid_rows'])} 条非有限（NaN/Inf）、全零或损坏向量行。")
+            if raw["conflicting_rows"]:
+                planned.append(f"清理 {len(raw['conflicting_rows'])} 条模型或维度指纹冲突的旧向量行。")
+            if raw["stale_stored_fp"]:
+                planned.append("清除 schema_metadata 中过期的 active_embedding_fingerprint 记录。")
+            if planned:
+                planned.append("写入可安全重建标记并刷新内存向量缓存，记忆正文 100% 保留。")
+            else:
+                planned.append("向量表与指纹完全一致，无需修改。")
+            counts = {
+                "invalid_vectors": len(raw["invalid_rows"]),
+                "conflicting_vectors": len(raw["conflicting_rows"]),
+                "stale_stored_fp": bool(raw["stale_stored_fp"]),
+                "total_vectors": raw["total_rows"],
+                "groups": raw["group_summary"],
+            }
+        else:  # PROBE_GHOST_PERSON_WEIGHT_ROWS
+            probe, raw = _scan_ghost_person_weight_rows(conn)
+            ghosts = raw["ghost_rows"]
+            affected_items = [
+                {
+                    "bot_id": item["bot_id"],
+                    "platform": item["platform"],
+                    "user_id": item["user_id"],
+                    "weight": item["weight"],
+                    "source": item["source"],
+                    "detail_zh": (
+                        f"清理幽灵人物权重行：{item['user_id'] or '(空)'}"
+                        + (f"（平台 {item['platform']}）" if item["platform"] else "")
+                        + "（实际记忆 0 条、source='auto'、无人工修正）。"
+                    ),
+                }
+                for item in ghosts[:MAX_PREVIEW_ITEMS]
+            ]
+            planned = (
+                [
+                    f"清理 {len(ghosts)} 条 memory_count=0 且 source='auto'、correction=0 的自动幽灵人物权重行。",
+                    "所有存在有效记忆或经过人工调整（source!='auto' 或 correction!=0）的人物行将原样保留。",
+                ]
+                if ghosts
+                else ["未发现幽灵人物权重行，无需修改。"]
+            )
+            counts = {"ghost_rows": len(ghosts)}
+
+    return {
+        "ok": True,
+        "dry_run": True,
+        "probe_id": normalized,
+        "title_zh": probe["title_zh"],
+        "severity": probe["severity"],
+        "already_healthy": bool(probe["healthy"]),
+        "affected_count": int(probe["affected_count"]),
+        "summary_zh": probe["summary_zh"],
+        "planned_actions_zh": planned,
+        "backup_plan_zh": backup_plan_zh,
+        "affected_items": affected_items[:MAX_PREVIEW_ITEMS],
+        "counts": counts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fail-Closed Automatic Cold Backup & Cache Invalidation
+# ---------------------------------------------------------------------------
+
+def _atomic_fallback_cold_backup_sync(store: Any, probe_id: str) -> dict[str, Any]:
+    """Atomic ``.tmp -> DELETE journal -> integrity_check -> os.replace`` fallback backup."""
+    db_path = Path(getattr(store, "db_path", ""))
+    if not str(db_path) or not db_path.parent:
+        raise HealthClinicBackupError("无法确定主库路径，已拒绝执行修复")
+    backups_dir = db_path.parent / "backups"
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    filename = f"{db_path.stem}.pre_migration.{stamp}.{secrets.token_hex(2)}.db"
+    final_path = backups_dir / filename
+    temp_path = backups_dir / f".{filename}.tmp"
+    try:
+        with store._lock:
+            try:
+                store._conn.commit()
+            except sqlite3.Error:
+                pass
+            with closing(sqlite3.connect(str(temp_path), timeout=30.0)) as dest_conn:
+                store._conn.backup(dest_conn)
+                dest_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                row = dest_conn.execute("PRAGMA integrity_check").fetchone()
+                ok = row is not None and str(row[0]).strip().lower() == "ok"
+                if not ok:
+                    raise BackupIntegrityError("fallback backup integrity_check failed")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(temp_path) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.unlink()
+                except OSError:
+                    pass
+        os.replace(temp_path, final_path)
+    except Exception as exc:
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise HealthClinicBackupError(f"自动冷备失败: {type(exc).__name__}") from exc
+    stat = final_path.stat()
+    return {
+        "id": filename,
+        "filename": filename,
+        "trigger": "pre_migration",
+        "created_at": utc_now(),
+        "size_bytes": stat.st_size,
+        "integrity_status": "ok",
+        "integrity_detail": "ok",
+        "pinned": False,
+        "note": f"health_clinic:{probe_id}",
+    }
+
+
+async def _run_store_op(store: Any, operation: Any, *args: Any, **kwargs: Any) -> Any:
+    """Route sync SQLite operations through ``store._run_sync`` or recoverable barrier."""
+    runner = getattr(store, "_run_sync", None) or store._run_recoverable_database_operation
+    return await runner(operation, *args, **kwargs)
+
+
+async def _create_pre_repair_backup(
+    store: Any,
+    service: Any,
+    probe_id: str,
+) -> dict[str, Any]:
+    """Create a verified cold backup before any repair; raises HealthClinicBackupError on failure."""
+    note = f"health_clinic:{probe_id}"
+    try:
+        create_via_service = getattr(service, "create_backup", None) if service is not None else None
+        if callable(create_via_service):
+            created = await create_via_service(trigger="pre_migration", note=note, pinned=False)
+        elif callable(getattr(store, "create_managed_backup_sync", None)) and getattr(
+            store, "backup_manager", None
+        ) is not None:
+            created = await _run_store_op(
+                store,
+                store.create_managed_backup_sync,
+                trigger="pre_migration",
+                note=note,
+                pinned=False,
+                auto_prune=True,
+            )
+        else:
+            created = await _run_store_op(store, _atomic_fallback_cold_backup_sync, store, probe_id)
+    except HealthClinicBackupError:
+        raise
+    except (BackupIntegrityError, BackupError, RuntimeError, OSError, sqlite3.Error) as exc:
+        logger.warning(
+            "[MemoryCompanion] 健康诊所修复前自动冷备失败（已 Fail-Closed 中止）: probe=%s error=%s",
+            probe_id,
+            exc,
+        )
+        raise HealthClinicBackupError(str(exc) or type(exc).__name__) from exc
+    except Exception as exc:
+        logger.warning(
+            "[MemoryCompanion] 健康诊所修复前自动冷备异常（已 Fail-Closed 中止）: probe=%s error=%s",
+            probe_id,
+            exc,
+        )
+        raise HealthClinicBackupError(type(exc).__name__) from exc
+
+    sanitized = _sanitize_backup_info(created)
+    if (
+        not sanitized
+        or not sanitized.get("id")
+        or str(sanitized.get("integrity_status") or "").lower() not in {"ok", ""}
+    ):
+        raise HealthClinicBackupError("自动冷备返回结果无效或完整性未通过")
+    return sanitized
+
+
+def _invalidate_caches_after_repair(store: Any, service: Any, probe_id: str) -> list[str]:
+    invalidated: list[str] = []
+    if probe_id in {PROBE_EMBEDDING_FINGERPRINT_MISMATCH, PROBE_EMPTY_TEXT_FTS_DRIFT}:
+        with store._lock:
+            cache = getattr(store, "_embedding_candidate_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+                invalidated.append("store._embedding_candidate_cache")
+            if hasattr(store, "_embedding_candidate_cache_revision"):
+                store._embedding_candidate_cache_revision = ""
+            if hasattr(store, "_vector_cache_sync_sig"):
+                store._vector_cache_sync_sig = None
+            _clear_store_clinic_caches(store)
+
+    invalidate_fn = getattr(store, "invalidate_registered_caches", None)
+    if callable(invalidate_fn):
+        try:
+            cleared = invalidate_fn(reason=f"health_clinic:{probe_id}")
+            if isinstance(cleared, list):
+                invalidated.extend(str(name) for name in cleared)
+        except Exception:
+            logger.warning("[MemoryCompanion] 健康诊所缓存广播异常: probe=%s", probe_id, exc_info=True)
+
+    if service is not None:
+        if probe_id == PROBE_EMBEDDING_FINGERPRINT_MISMATCH:
+            emb_cache = getattr(service, "_embedding_cache", None)
+            if isinstance(emb_cache, dict):
+                emb_cache.clear()
+                invalidated.append("service._embedding_cache")
+        atlas = getattr(service, "atlas_service", None)
+        if atlas is not None:
+            for attr in ("invalidate_policy_cache", "invalidate_cache", "clear_cache"):
+                fn = getattr(atlas, attr, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        invalidated.append(f"atlas.{attr}")
+                    except Exception:
+                        pass
+                    break
+    return list(dict.fromkeys(invalidated))
+
+
+def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> dict[str, Any]:
+    if probe_id == PROBE_ONEBOT_ALIAS_CONFLICT:
+        return _apply_onebot_platform_alias_conflict_sync(store)
+    if probe_id == PROBE_LEGACY_PARTIAL_EDGE_INDEX:
+        return _apply_legacy_partial_edge_index_sync(store)
+    if probe_id == PROBE_EMPTY_TEXT_FTS_DRIFT:
+        return _apply_empty_text_fts_drift_sync(store)
+    if probe_id == PROBE_EMBEDDING_FINGERPRINT_MISMATCH:
+        return _apply_embedding_fingerprint_mismatch_sync(store, service=service)
+    if probe_id == PROBE_GHOST_PERSON_WEIGHT_ROWS:
+        return _apply_ghost_person_weight_rows_sync(store)
+    raise ValueError(f"未知的诊断项：{probe_id}")
+
+
+def _get_clinic_lock(store: Any, service: Any) -> asyncio.Lock:
+    holder = service if service is not None else store
+    lock = getattr(holder, "_health_clinic_repair_lock", None)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        try:
+            setattr(holder, "_health_clinic_repair_lock", lock)
+        except Exception:
+            pass
+    return lock
+
+
+# ---------------------------------------------------------------------------
+# Async Public API
+# ---------------------------------------------------------------------------
+
+async def run_health_clinic_scan(store: Any, *, service: Any = None) -> dict[str, Any]:
+    """Run all 5 read-only health clinic probes asynchronously off the event loop."""
+    return await _run_store_op(store, run_health_clinic_scan_sync, store, service=service)
+
+
+async def preview_health_clinic_fix(
+    store: Any,
+    probe_id: str,
+    *,
+    service: Any = None,
+) -> dict[str, Any]:
+    """Run a pure read-only dry-run preview for one probe asynchronously."""
+    normalized = _normalize_probe_id(probe_id)
+    return await _run_store_op(
+        store,
+        preview_health_clinic_fix_sync,
+        store,
+        normalized,
+        service=service,
+    )
+
+
+async def apply_health_clinic_fix(
+    store: Any,
+    service: Any,
+    probe_id: str,
+) -> dict[str, Any]:
+    """Execute fail-closed cold backup + idempotent one-click repair for ``probe_id``."""
+    normalized = _normalize_probe_id(probe_id)
+    lock = _get_clinic_lock(store, service)
+    if lock.locked():
+        return {
+            "ok": False,
+            "error_code": "health_clinic_in_progress",
+            "error": "另一项健康诊所修复正在进行中，请稍候完成后重试。",
+            "probe_id": normalized,
+            "affected": 0,
+            "already_healthy": False,
+            "backup": None,
+        }
+
+    async with lock:
+        pre_preview = await _run_store_op(
+            store,
+            preview_health_clinic_fix_sync,
+            store,
+            normalized,
+            service=service,
+        )
+        if pre_preview["already_healthy"]:
+            post_scan = await _run_store_op(
+                store,
+                run_health_clinic_scan_sync,
+                store,
+                service=service,
+            )
+            post_probe = next(
+                (item for item in post_scan["probes"] if item["probe_id"] == normalized),
+                None,
+            )
+            return {
+                "ok": True,
+                "probe_id": normalized,
+                "title_zh": pre_preview["title_zh"],
+                "affected": 0,
+                "already_healthy": True,
+                "summary_zh": "该项检查已经处于健康状态，无需重复修复。",
+                "backup": None,
+                "details": {},
+                "caches_invalidated": [],
+                "post_probe": post_probe,
+                "scan": post_scan,
+            }
+
+        # Mandatory fail-closed cold backup before touching a single row.
+        try:
+            backup_info = await _create_pre_repair_backup(store, service, normalized)
+        except HealthClinicBackupError as exc:
+            err_text = str(exc)
+            is_busy = "backup_in_progress" in err_text.lower()
+            return {
+                "ok": False,
+                "error_code": "backup_in_progress" if is_busy else "backup_failed",
+                "error": (
+                    "当前有其他备份任务正在执行，请稍后再试；为保护数据安全本次修复未执行。"
+                    if is_busy
+                    else "修复前自动冷备失败，已安全中止改动以保护数据，请查看服务端日志与磁盘空间。"
+                ),
+                "probe_id": normalized,
+                "title_zh": pre_preview["title_zh"],
+                "affected": 0,
+                "already_healthy": False,
+                "backup": None,
+            }
+
+        outcome = await _run_store_op(
+            store,
+            _apply_probe_repair_sync,
+            store,
+            normalized,
+            service,
+        )
+        affected = max(0, int(outcome.get("affected") or 0))
+        already_healthy = bool(outcome.get("already_healthy", affected == 0))
+        caches_invalidated = (
+            _invalidate_caches_after_repair(store, service, normalized)
+            if not already_healthy
+            else []
+        )
+        post_scan = await _run_store_op(
+            store,
+            run_health_clinic_scan_sync,
+            store,
+            service=service,
+        )
+        post_probe = next(
+            (item for item in post_scan["probes"] if item["probe_id"] == normalized),
+            None,
+        )
+        if already_healthy:
+            summary_zh = "该项检查已经处于健康状态，无需重复修复。"
+        else:
+            summary_zh = (
+                f"已完成「{pre_preview['title_zh']}」自愈，处理 {affected} 项，并已自动生成冷备快照 "
+                f"{backup_info.get('filename') or backup_info.get('id')}。"
+            )
+        return {
+            "ok": True,
+            "probe_id": normalized,
+            "title_zh": pre_preview["title_zh"],
+            "affected": affected,
+            "already_healthy": already_healthy,
+            "summary_zh": summary_zh,
+            "backup": backup_info,
+            "details": outcome.get("details") or {},
+            "caches_invalidated": caches_invalidated,
+            "post_probe": post_probe,
+            "scan": post_scan,
+        }
+
+
+__all__ = [
+    "EMBEDDING_REBUILD_HINT_KEY",
+    "HEALTH_CLINIC_PROBES",
+    "HEALTH_CLINIC_PROBE_SET",
+    "HealthClinicBackupError",
+    "HealthClinicError",
+    "IN_CLAUSE_CHUNK_SIZE",
+    "PROBE_EMBEDDING_FINGERPRINT_MISMATCH",
+    "PROBE_EMPTY_TEXT_FTS_DRIFT",
+    "PROBE_GHOST_PERSON_WEIGHT_ROWS",
+    "PROBE_LEGACY_PARTIAL_EDGE_INDEX",
+    "PROBE_ONEBOT_ALIAS_CONFLICT",
+    "apply_health_clinic_fix",
+    "preview_health_clinic_fix",
+    "preview_health_clinic_fix_sync",
+    "run_health_clinic_scan",
+    "run_health_clinic_scan_sync",
+]

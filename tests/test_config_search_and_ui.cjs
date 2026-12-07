@@ -1603,6 +1603,9 @@ test("migrate view displays allowed server directories with one-click copy butto
         return { ok: true, orphan_status: { total_livingmemory: 0, orphan_total: 0 }, binding_targets: [] };
       }
       if (url.startsWith("/maintenance/mutation-ledger")) return { data: { items: [], total: 0, ttl_days: 30 } };
+      if (url === "/maintenance/health-clinic/scan") {
+        return { scan: { probes: [], healthy_count: 5, issue_count: 0, total_probes: 5 } };
+      }
       assert.equal(url, "/operations/preset");
       return {
         preset: { preset: "standard" },
@@ -1647,6 +1650,7 @@ test("migrate view displays allowed server directories with one-click copy butto
   const loaded = await views.migrate.load();
   assert.deepEqual(loadedRoutes.sort(), [
     "/maintenance/db_health",
+    "/maintenance/health-clinic/scan",
     "/maintenance/livingmemory-orphans/status",
     "/maintenance/mutation-ledger?limit=50",
     "/operations/preset",
