@@ -210,27 +210,20 @@ test("Unified non-pill control geometry, Atlas 0-pill Swiss guard, cinema 0-radi
   assert.equal(/rgba?\s*\(/i.test(peopleCss), false, "people.css must contain 0 rgb/rgba");
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(aclCss), false, "acl.css must contain 0 #hex");
 
-  // 2. Non-pill control & badge selectors must never receive --mc-radius-pill
-  const nonPillSelectors = new Set([
-    ".btn",
-    ".tool-btn",
-    ".topbar-search",
-    ".rail-search-btn",
-    ".theme-toggle",
-    ".badge",
-    ".pill",
-    ".toast",
-    ".rail-search-kbd",
-    ".cfg-kbd",
-    ".cfg-search-esc",
-    ".mc-readiness-pill",
-    ".mc-tip-btn",
-    ".chip",
-    ".search-trigger kbd",
-  ]);
-  for (const [fname, css] of [["app.css", appCss], ["people.css", peopleCss]]) {
-    for (const { selector, body, line } of parseLeafRules(css)) {
-      if (nonPillSelectors.has(selector)) {
+  // 2. Strict Apple HIG pill whitelist: --mc-radius-pill only on dots, switch tracks/knobs, slim bars, scrollbars, spinners, vertical ::before indicators, and true circular icon buttons
+  const pillAllowedRe = /(?:dot|pip|track|knob|switch|bar|fill|meter|scrollbar|::before|::after|ring|spinner|lightbox-close|edit-badge|glyph-solid|glyph-ring|acl-node i|import-step i|mx-rh i|mx-ch i|mc-as-dots i)/i;
+  const pillForbiddenRe = /(?:\.btn|\.tool-btn|\.topbar-search|\.rail-search-btn|\.theme-toggle|\.badge|\.pill|\.toast|kbd|\.mc-readiness-pill|\.mc-tip-btn|\.chip|\.atlas-pill-btn|\.mc-as-toggle|\.acl-isolate-toggle)(?![\w-])/i;
+  for (const fname of CSS_FILES) {
+    if (fname === "theme-tokens.css") continue;
+    for (const { selector, body, line } of parseLeafRules(readPanelFile(fname))) {
+      const isPseudoDotOrBar = /:{1,2}(?:before|after)\b/i.test(selector);
+      if (/--mc-radius-pill/.test(body)) {
+        assert.ok(
+          pillAllowedRe.test(selector) && (isPseudoDotOrBar || !pillForbiddenRe.test(selector)),
+          `${fname}:${line} ${selector} violates strict pill whitelist (only circles/dots/switches/slim bars/scrollbars allowed)`
+        );
+      }
+      if (!isPseudoDotOrBar && pillForbiddenRe.test(selector)) {
         assert.equal(
           /--mc-radius-pill|999px|99px/.test(body),
           false,
@@ -305,12 +298,13 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     browser = await playwright.chromium.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 
-    // Load a clean DOM harness backed by real theme-tokens.css + app.css + acl.css + atlas.css
+    // Load a clean DOM harness backed by real theme-tokens.css + app.css + acl.css + atlas.css + brand-icon.css
     await page.setContent(`<!doctype html><html lang="zh-CN" data-theme="light" data-density="comfortable"><head>
       <link rel="stylesheet" href="${baseUrl}/theme-tokens.css" />
       <link rel="stylesheet" href="${baseUrl}/app.css" />
       <link rel="stylesheet" href="${baseUrl}/acl.css" />
       <link rel="stylesheet" href="${baseUrl}/atlas.css" />
+      <link rel="stylesheet" href="${baseUrl}/brand-icon.css" />
     </head><body>
       <span class="brand-mark" id="brandMark"></span>
       <button class="nav-item" id="navItem"></button>
@@ -322,17 +316,34 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
       <section class="mc-readiness-bar" id="readinessBar"><span class="mc-readiness-pill" id="readinessPill">ok</span></section>
       <div class="kpi" id="kpiCard"></div>
       <section class="card" id="mainCard"><button class="row" id="innerRow"><span class="scope-icon" id="scopeIcon"></span><span class="badge" id="rowBadge">进入</span></button></section>
-      <div class="cfg-search-dialog" id="searchDialog"></div>
+      <nav class="config-nav" id="cfgNav"><button id="cfgNavBtn">模块</button></nav>
+      <div class="mc-structured-status-card" id="structCard"><div class="mc-structured-tier-row" id="structRow"><span class="mc-tier-badge" id="structBadge">T1</span></div></div>
+      <div class="batch-bar" id="batchBar"><span class="batch-bar-summary" id="batchSummary">3</span><div class="batch-tune-panel" id="batchTune"><input class="batch-tune-input" id="batchInput" /></div></div>
+      <div class="prompt-card" id="promptCard"><div class="prompt-contract-note" id="promptNote"></div><textarea class="prompt-editor" id="promptEditor"></textarea></div>
+      <div class="studio-card" id="studioCard"><div class="studio-section" id="studioSection"><textarea class="studio-css-editor" id="studioEditor"></textarea></div></div>
+      <div class="cfg-search-dialog" id="searchDialog"><button class="cfg-search-clear" id="searchClear">×</button></div>
+      <div class="acl-modal" id="aclModal"></div>
+      <div class="health-clinic-modal" id="clinicModal"><div class="health-clinic-backup-guard" id="clinicGuard"></div></div>
+      <div class="mc-bi-overlay"><div class="mc-bi-modal" id="biModal"><div class="mc-bi-preview-card" id="biPreviewCard"><div class="mc-bi-mock-square" id="biMockSquare"></div></div></div></div>
       <div class="inline-confirm" id="confirmDialog"></div>
       <div class="toast" id="toastEl"></div>
       <div class="acl-tabs" id="aclTabs"><button class="acl-tab" id="aclTab"></button></div>
+      <div class="acl-seg" id="aclSeg"><button class="acl-seg-btn" id="aclSegBtn"></button></div>
       <div class="atlas-seg" id="atlasSeg"><button class="atlas-seg-btn" id="atlasSegBtn"></button></div>
+      <div class="atlas-filters" id="atlasFilters"><div class="atlas-filter-field"><select id="atlasFilterSelect"></select></div></div>
+      <div class="atlas-index-panel" id="atlasIndexPanel"><div class="atlas-index-controls"><input id="atlasIndexInput" /></div></div>
+      <div class="atlas-probe-panel" id="atlasProbePanel"><button class="atlas-probe-tool-btn" id="atlasProbeBtn"></button></div>
+      <div class="atlas-postcard-card" id="atlasPostcard"><div class="atlas-postcard-preview-box" id="atlasPostcardBox"><div class="atlas-postcard-preview" id="atlasPostcardPreview"></div></div></div>
       <div class="atlas-label-chip" id="atlasChip"></div>
     </body></html>`, { waitUntil: "networkidle" });
 
     const measureLegacy = () =>
       page.evaluate(() => {
         const px = (id) => parseFloat(getComputedStyle(document.getElementById(id)).borderTopLeftRadius);
+        const padMin = (id) => {
+          const cs = getComputedStyle(document.getElementById(id));
+          return Math.min(parseFloat(cs.paddingTop) || 0, parseFloat(cs.paddingLeft) || 0);
+        };
         return {
           brandMark: px("brandMark"),
           navItem: px("navItem"),
@@ -350,13 +361,47 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
           innerRow: px("innerRow"),
           scopeIcon: px("scopeIcon"),
           rowBadge: px("rowBadge"),
+          cfgNav: px("cfgNav"),
+          cfgNavPad: padMin("cfgNav"),
+          cfgNavBtn: px("cfgNavBtn"),
+          structCard: px("structCard"),
+          structRow: px("structRow"),
+          structBadge: px("structBadge"),
+          batchBar: px("batchBar"),
+          batchBarPad: padMin("batchBar"),
+          batchSummary: px("batchSummary"),
+          batchTune: px("batchTune"),
+          batchInput: px("batchInput"),
+          promptCard: px("promptCard"),
+          promptNote: px("promptNote"),
+          promptEditor: px("promptEditor"),
+          studioCard: px("studioCard"),
+          studioSection: px("studioSection"),
+          studioEditor: px("studioEditor"),
           searchDialog: px("searchDialog"),
+          aclModal: px("aclModal"),
+          clinicModal: px("clinicModal"),
+          clinicGuard: px("clinicGuard"),
+          biModal: px("biModal"),
+          biPreviewCard: px("biPreviewCard"),
+          biMockSquare: px("biMockSquare"),
           confirmDialog: px("confirmDialog"),
           toastEl: px("toastEl"),
           aclTabs: px("aclTabs"),
           aclTab: px("aclTab"),
+          aclSeg: px("aclSeg"),
+          aclSegBtn: px("aclSegBtn"),
           atlasSeg: px("atlasSeg"),
           atlasSegBtn: px("atlasSegBtn"),
+          atlasFilters: px("atlasFilters"),
+          atlasFilterSelect: px("atlasFilterSelect"),
+          atlasIndexPanel: px("atlasIndexPanel"),
+          atlasIndexInput: px("atlasIndexInput"),
+          atlasProbePanel: px("atlasProbePanel"),
+          atlasProbeBtn: px("atlasProbeBtn"),
+          atlasPostcard: px("atlasPostcard"),
+          atlasPostcardBox: px("atlasPostcardBox"),
+          atlasPostcardPreview: px("atlasPostcardPreview"),
           atlasChip: px("atlasChip"),
         };
       });
@@ -380,15 +425,33 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.ok(comfy.railKbd < comfy.railSearch, "kbd must be strictly concentric inside search button");
     assert.equal(comfy.themeTrack, 999, "internal switch track stays pill");
 
-    // Modals, toasts, and exact concentric tracks
-    assert.equal(comfy.searchDialog, 20);
+    // All 4 major modals unified at 20px, light confirm & toast at 12px
+    for (const m of ["searchDialog", "aclModal", "clinicModal", "biModal"]) {
+      assert.equal(comfy[m], 20, `major modal ${m} must compute to 20px`);
+    }
     assert.equal(comfy.confirmDialog, 12);
     assert.equal(comfy.toastEl, 12);
+
+    // Exact Apple HIG concentric pairs (R_inner == max(4, R_outer - pad) & strict monotonicity)
+    assert.equal(comfy.cfgNav - comfy.cfgNavPad, comfy.cfgNavBtn, "config-nav(16) - pad(8) == button(8)");
+    assert.equal(comfy.batchBar - comfy.batchBarPad, comfy.batchSummary, "batch-bar(20) - pad(12) == summary(8)");
+    assert.equal(comfy.batchBar - comfy.batchBarPad, comfy.batchTune, "batch-bar(20) - pad(12) == tune-panel(8)");
+    assert.ok(comfy.batchInput < comfy.batchTune && comfy.batchTune < comfy.batchBar, "batch nesting: 6 < 8 < 20");
+    assert.ok(comfy.structBadge < comfy.structRow && comfy.structRow < comfy.structCard, "structured status nesting: 6 < 8 < 12");
+    assert.ok(comfy.promptEditor < comfy.promptCard && comfy.promptNote < comfy.promptCard, "prompt card nesting: 8 < 16");
+    assert.ok(comfy.studioEditor < comfy.studioSection && comfy.studioSection < comfy.studioCard, "studio nesting: 8 < 12 < 16");
+    assert.ok(comfy.clinicGuard < comfy.clinicModal, "clinic modal nesting: 8 < 20");
+    assert.ok(comfy.biMockSquare < comfy.biPreviewCard && comfy.biPreviewCard < comfy.biModal, "brand-icon studio nesting: 8 < 12 < 20");
     assert.equal(comfy.aclTabs - comfy.aclTab, 4, "acl-tabs(12) - acl-tab(8) == 4px padding exact concentricity");
+    assert.equal(comfy.aclSeg - comfy.aclSegBtn, 2, "acl-seg(8) - acl-seg-btn(6) == 2px padding exact concentricity");
     assert.equal(comfy.atlasSeg - comfy.atlasSegBtn, 2, "atlas-seg(8) - atlas-seg-btn(6) == 2px padding exact concentricity");
+    assert.ok(comfy.atlasFilterSelect < comfy.atlasFilters, "atlas-filters(12) > select(8)");
+    assert.ok(comfy.atlasIndexInput < comfy.atlasIndexPanel, "atlas-index-panel(12) > input(8)");
+    assert.ok(comfy.atlasProbeBtn < comfy.atlasProbePanel, "atlas-probe-panel(12) > tool-btn(8)");
+    assert.ok(comfy.atlasPostcardPreview < comfy.atlasPostcardBox && comfy.atlasPostcardBox < comfy.atlasPostcard, "atlas postcard nesting: 6 < 8 < 16");
     assert.equal(comfy.atlasChip, 6);
 
-    // 2. Compact mode checks (NO MORE 9px icon > 6px row inversion!)
+    // 2. Compact mode checks (strict monotonicity across every nested pair!)
     await page.evaluate(() => {
       document.documentElement.dataset.density = "compact";
     });
@@ -397,6 +460,11 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(compact.innerRow, 6);
     assert.equal(compact.scopeIcon, 4);
     assert.ok(compact.scopeIcon < compact.innerRow && compact.innerRow < compact.mainCard, "compact mode must preserve scopeIcon(4) < row(6) < card(12)");
+    assert.ok(compact.structBadge < compact.structRow && compact.structRow < compact.structCard, "compact structured status: 4 < 6 < 10");
+    assert.ok(compact.studioEditor < compact.studioSection && compact.studioSection < compact.studioCard, "compact studio nesting: 6 < 10 < 12");
+    assert.ok(compact.biMockSquare < compact.biPreviewCard && compact.biPreviewCard < compact.biModal, "compact brand-icon nesting: 6 < 10 < 16");
+    assert.equal(compact.aclTabs - compact.aclTab, 4, "compact acl-tabs(10) - acl-tab(6) == 4px");
+    assert.equal(compact.aclSeg - compact.aclSegBtn, 2, "compact acl-seg(6) - acl-seg-btn(4) == 2px");
     assert.equal(compact.searchDialog, 16);
     assert.equal(compact.toastEl, 10);
 
