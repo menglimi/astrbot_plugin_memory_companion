@@ -269,9 +269,12 @@ class ReplyChainResolver:
         call_action = getattr(api, "call_action", None)
         if not callable(call_action):
             return None
-        attempts: list[Any] = [message_id]
-        if str(message_id).isdigit():
-            attempts.insert(0, int(message_id))
+        raw_id = str(message_id).strip()
+        attempts: list[Any] = [raw_id or message_id]
+        if re.fullmatch(r"-?[0-9]+", raw_id):
+            int_id = int(raw_id)
+            if int_id != 0:
+                attempts.insert(0, int_id)
         for value in attempts:
             try:
                 async with exclude_model_call_wait():

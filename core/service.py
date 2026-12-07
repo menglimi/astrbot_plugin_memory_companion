@@ -2158,6 +2158,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """
         observed_at = event_capture_observed_at(event)
         try:
+            if self._event_is_stopped(event) or self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id):
+                return
             # 身份双写（user+group）合并单事务，随采集链一并移入后台，不阻塞请求关键路径。
             await self.note_identity(ctx)
             if not self.config.bool("memory_capture.enabled", True):
@@ -2445,6 +2447,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
         observed_at = event_capture_observed_at(event)
+        if self._event_is_stopped(event):
+            return
         self._ensure_lifecycle_maintenance_dispatcher()
         self._ensure_wal_checkpoint_loop()
         self._ensure_acl_projection_reconcile_loop()
@@ -2454,6 +2458,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         # 宿主人格回退可能读取整段会话，等消息通过采集门槛再解析。
         ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
+        if self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id):
+            return
         self._sanitize_session_context_message_text(ctx)
         if not self._message_capture_allowed(ctx, event):
             return
@@ -3362,6 +3368,142 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         return result
 
+    _RECENT_WITHDRAWN_TTL_SECONDS = 300.0
+    _RECENT_WITHDRAWN_MAX_ENTRIES = 512
+
+    def _remember_withdrawn_message(self, session_id: str, message_id: Any) -> None:
+        sid = clean_text(session_id, 200)
+        mid = clean_text(message_id, 120)
+        if not sid or not mid:
+            return
+        cache = getattr(self, "_recent_withdrawn_messages", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._recent_withdrawn_messages = cache
+        now = time.monotonic()
+        cutoff = now - self._RECENT_WITHDRAWN_TTL_SECONDS
+        stale = [key for key, ts in cache.items() if ts < cutoff]
+        for key in stale:
+            cache.pop(key, None)
+        cache[(sid, mid)] = now
+        while len(cache) > self._RECENT_WITHDRAWN_MAX_ENTRIES:
+            cache.pop(next(iter(cache)))
+
+    def _is_recently_withdrawn_message(self, session_id: str, message_id: Any) -> bool:
+        sid = clean_text(session_id, 200)
+        mid = clean_text(message_id, 120)
+        if not sid or not mid:
+            return False
+        cache = getattr(self, "_recent_withdrawn_messages", None)
+        if not isinstance(cache, dict) or not cache:
+            return False
+        ts = cache.get((sid, mid))
+        if ts is None:
+            return False
+        if (time.monotonic() - ts) > self._RECENT_WITHDRAWN_TTL_SECONDS:
+            cache.pop((sid, mid), None)
+            return False
+        return True
+
+    async def withdraw_message(
+        self,
+        session_id: str,
+        message_id: Any,
+        *,
+        reason: str = "message_withdrawn",
+        bot_id: str = "",
+        scope: str = "",
+    ) -> dict[str, Any]:
+        """Mark matching recent timeline event(s) withdrawn and exclude them from summary batches."""
+        normalized_session = clean_text(session_id, 200)
+        normalized_message_id = clean_text(message_id, 120)
+        if not normalized_session or not normalized_message_id:
+            return {
+                "ok": False,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "missing_session_or_message_id",
+            }
+        self._remember_withdrawn_message(normalized_session, normalized_message_id)
+        result = await self.store.withdraw_timeline_message(
+            normalized_session,
+            normalized_message_id,
+            reason=reason,
+            bot_id=bot_id,
+            scope=scope,
+        )
+        if result.get("withdrawn"):
+            logger.info(
+                "[MemoryCompanion] 已撤回时间线消息并排除摘要批次: session=%s message_id=%s count=%s reason=%s",
+                normalized_session,
+                normalized_message_id,
+                int(result.get("withdrawn_count") or 0),
+                clean_text(result.get("reason"), 80),
+            )
+        return result
+
+    @staticmethod
+    def _event_is_stopped(event: Any) -> bool:
+        if event is None:
+            return False
+        checker = getattr(event, "is_stopped", None)
+        if callable(checker):
+            try:
+                if checker() is True:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @classmethod
+    def _event_extra_value(cls, event: Any, key: str) -> Any:
+        if event is None:
+            return None
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                value = getter(key)
+                if value is not None:
+                    return value
+            except TypeError:
+                try:
+                    value = getter(key, None)
+                    if value is not None:
+                        return value
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        extras = getattr(event, "extra", None)
+        if isinstance(extras, dict) and key in extras:
+            return extras.get(key)
+        return getattr(event, key, None)
+
+    @classmethod
+    def _event_turn_is_suppressed(cls, event: Any) -> bool:
+        if cls._event_is_stopped(event):
+            return True
+        if cls._event_extra_value(event, "agent_stop_requested") is True:
+            return True
+        for state_key in ("_companion_v2_core_reply_context", "_companion_v2_core_reply"):
+            state = cls._event_extra_value(event, state_key)
+            if not isinstance(state, dict):
+                continue
+            if (
+                bool(state.get("recall_aborted"))
+                or bool(state.get("silent_suppressed"))
+                or bool(state.get("_text_presentation_removed"))
+            ):
+                return True
+            gp = state.get("group_participation")
+            if isinstance(gp, dict) and clean_text(gp.get("mode"), 40).lower() == "skip":
+                return True
+        return False
+
     async def _reconcile_turn_checkpoints(
         self,
         ctx: SessionContext,
@@ -3451,6 +3593,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
         response_at = datetime.now(timezone.utc).isoformat()
+        if self._event_turn_is_suppressed(event):
+            return
         if getattr(event, "_memory_capture_receipt", None) is not None:
             return  # Outgoing originals are supplied only by the delivery owner.
         if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
@@ -3464,11 +3608,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if getattr(resp, "tools_call_name", None) or getattr(resp, "tools_call_extra_content", None):
             return
 
-        text = clean_text(getattr(resp, "completion_text", "") or "", 2000)
+        text = self._sanitize_visible_timeline_text(
+            getattr(resp, "completion_text", "") or "",
+            limit=2000,
+        )
         if not text:
             return
 
         ctx = await self.identity.resolve_event_context(event)
+        if self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id):
+            return
         if not self._scope_feature_enabled(ctx, "capture"):
             return
         if event_looks_like_command(event, ctx.message_text):
@@ -4265,17 +4414,54 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ctx.companion_expression_humor_mode = clean_text(decision.get("humor_mode"), 24)
         ctx.companion_expression_topic_initiative = clean_text(decision.get("topic_initiative"), 24)
 
-    def _sanitize_visible_timeline_text(self, text: Any) -> str:
-        cleaned = clean_text(text, 1200)
-        if not cleaned:
+    _VISIBLE_TIMELINE_STRIP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+        (
+            re.compile(
+                r"<(?:think|thinking|reasoning)\b[^>]*>.*?</(?:think|thinking|reasoning)>",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            "",
+        ),
+        (re.compile(r"<(?:think|thinking|reasoning)\b[^>]*/>", re.IGNORECASE), ""),
+        # Truncated/unclosed CoT blocks (e.g. max_tokens cutoff mid-<think> or <reasoning>):
+        # drop everything from the unclosed opening tag to the end so internal reasoning never leaks.
+        (
+            re.compile(
+                r"<(?:think|thinking|reasoning)\b[^>]*>.*$",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            "",
+        ),
+        (re.compile(r"</(?:think|thinking|reasoning)\b[^>]*>", re.IGNORECASE), ""),
+        (
+            re.compile(r"<(pc_[a-z0-9_]+)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL),
+            "",
+        ),
+        (re.compile(r"</?pc_[a-z0-9_]+\b[^>]*/?>", re.IGNORECASE), ""),
+        (
+            re.compile(
+                r"<personality_sync\b[^>]*>.*?</personality_sync>",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            "",
+        ),
+        (re.compile(r"</?personality_sync\b[^>]*/?>", re.IGNORECASE), ""),
+        (re.compile(r"<<\s*PRIVATE_COMPANION_SPLIT\s*>>", re.IGNORECASE), " "),
+        (re.compile(r"\[\[TTSBLOCK:[^\]]*\]\]"), ""),
+        (re.compile(r"\[\[PCTTS:[^\]]*\]\]"), ""),
+        (re.compile(r"<timer\b[^>]*>.*?</timer>", re.IGNORECASE | re.DOTALL), ""),
+        (re.compile(r"<tts\b[^>]*>.*?</tts>", re.IGNORECASE | re.DOTALL), ""),
+    )
+
+    def _sanitize_visible_timeline_text(self, text: Any, *, limit: int = 1000) -> str:
+        if text is None:
             return ""
-        cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
-        cleaned = re.sub(r"<reasoning>.*?</reasoning>", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
-        cleaned = re.sub(r"\[\[TTSBLOCK:[^\]]*\]\]", "", cleaned)
-        cleaned = re.sub(r"\[\[PCTTS:[^\]]*\]\]", "", cleaned)
-        cleaned = re.sub(r"<timer\b[^>]*>.*?</timer>", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
-        cleaned = re.sub(r"<tts\b[^>]*>.*?</tts>", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
-        cleaned = clean_text(cleaned, 1000)
+        cleaned = text if type(text) is str else str(text)
+        if not cleaned.strip():
+            return ""
+        for pattern, replacement in self._VISIBLE_TIMELINE_STRIP_PATTERNS:
+            cleaned = pattern.sub(replacement, cleaned)
+        cleaned = clean_text(cleaned, max(1, int(limit or 1000)))
         if not cleaned:
             return ""
         lowered = cleaned.lower()
