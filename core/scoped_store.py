@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Iterator
+import weakref
 
 from .namespace import AssurancePolicy, NamespaceContext
 from .scoped_domain_contract import (
@@ -94,6 +95,28 @@ def _payload(value: Any) -> tuple[str, str]:
     return encoded, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+class _ThreadConnectionReaper:
+    """Thread-local token whose GC closes an exited worker thread's SQLite handle."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _reap_thread_connection(
+    conn: sqlite3.Connection,
+    connections: list[sqlite3.Connection],
+    lock: threading.Lock,
+) -> None:
+    with lock:
+        try:
+            connections.remove(conn)
+        except ValueError:
+            return
+    try:
+        conn.close()
+    except Exception:  # pragma: no cover - best-effort cleanup on thread exit
+        pass
+
+
 class ScopedStore:
     def __init__(
         self,
@@ -114,6 +137,10 @@ class ScopedStore:
         self._local = threading.local()
         self._connections: list[sqlite3.Connection] = []
         self._connections_lock = threading.Lock()
+        self._op_cond = threading.Condition()
+        self._active_ops = 0
+        self._closing = False
+        self._generation = 0
         self._closed = False
         self._active_epoch = ""
         self._active_policy_version = ""
@@ -167,22 +194,78 @@ class ScopedStore:
                 pass
         return conn
 
+    @contextmanager
+    def _track_operation(self) -> Iterator[None]:
+        depth = int(getattr(self._local, "op_depth", 0) or 0)
+        if depth > 0:
+            self._local.op_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._local.op_depth = depth
+            return
+        with self._op_cond:
+            if self._closing or self._closed:
+                raise ScopedStoreError("scoped_store_closed")
+            self._active_ops += 1
+        self._local.op_depth = 1
+        try:
+            yield
+        finally:
+            self._local.op_depth = 0
+            with self._op_cond:
+                self._active_ops = max(0, self._active_ops - 1)
+                self._op_cond.notify_all()
+
     def _thread_connection(self) -> sqlite3.Connection:
         """Return this thread's reusable connection, opening it on first use."""
-        if self._closed:
-            raise ScopedStoreError("scoped_store_closed")
-        conn = getattr(self._local, "connection", None)
-        if conn is not None:
-            return conn
-        conn = self._connect()
-        self._local.connection = conn
-        with self._connections_lock:
-            if self._closed:
-                conn.close()
+        while True:
+            with self._connections_lock:
+                if self._closed or (
+                    self._closing and int(getattr(self._local, "op_depth", 0) or 0) <= 0
+                ):
+                    raise ScopedStoreError("scoped_store_closed")
+                current_gen = self._generation
+            conn = getattr(self._local, "connection", None)
+            conn_gen = getattr(self._local, "generation", None)
+            if conn is not None and conn_gen == current_gen:
+                return conn
+            if conn is not None:
                 self._local.connection = None
-                raise ScopedStoreError("scoped_store_closed")
-            self._connections.append(conn)
-        return conn
+                self._local.generation = None
+                self._local.reaper = None
+            conn = self._connect()
+            stale = False
+            with self._connections_lock:
+                if self._closed or (
+                    self._closing and int(getattr(self._local, "op_depth", 0) or 0) <= 0
+                ):
+                    stale = True
+                    closed_now = True
+                elif self._generation != current_gen:
+                    stale = True
+                    closed_now = False
+                else:
+                    reaper = _ThreadConnectionReaper()
+                    weakref.finalize(
+                        reaper,
+                        _reap_thread_connection,
+                        conn,
+                        self._connections,
+                        self._connections_lock,
+                    )
+                    self._connections.append(conn)
+                    self._local.connection = conn
+                    self._local.generation = current_gen
+                    self._local.reaper = reaper
+                    return conn
+            if stale:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if closed_now:
+                    raise ScopedStoreError("scoped_store_closed")
 
     def _truncate_wal(self) -> None:
         with self._connection() as conn:
@@ -190,67 +273,105 @@ class ScopedStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self._thread_connection()
-        try:
-            yield conn
-        except Exception:
-            # 只读路径不该留悬挂事务；显式回滚，别把坏状态留给下一个调用。
-            if conn.in_transaction:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-            raise
+        with self._track_operation():
+            conn = self._thread_connection()
+            try:
+                yield conn
+            except Exception:
+                # 只读路径不该留悬挂事务；显式回滚，别把坏状态留给下一个调用。
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._lock:
-            conn = self._thread_connection()
-            if conn.in_transaction:
-                # 嵌套调用复用外层事务，避免第二次 BEGIN 直接报错。
-                yield conn
-                return
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                yield conn
+        with self._track_operation():
+            with self._lock:
+                conn = self._thread_connection()
                 if conn.in_transaction:
-                    conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                    # 嵌套调用复用外层事务，避免第二次 BEGIN 直接报错。
+                    yield conn
+                    return
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    yield conn
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
 
     def close(self) -> None:
-        """Close every connection this store opened, on all threads."""
-        with self._connections_lock:
-            connections = list(self._connections)
-            self._connections.clear()
-            self._closed = True
-        for conn in connections:
-            try:
-                conn.close()
-            except Exception:  # pragma: no cover - 收尾失败不该盖住调用方
-                pass
-        try:
-            self._local.connection = None
-        except Exception:  # pragma: no cover
-            pass
+        """Drain in-flight operations, lock writes, and close every opened connection."""
+        with self._op_cond:
+            if self._closed:
+                return
+            self._closing = True
+            deadline = time.monotonic() + 5.0
+            while self._active_ops > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._op_cond.wait(timeout=min(0.05, remaining))
+        with self._lock:
+            with self._connections_lock:
+                self._closed = True
+                self._generation += 1
+                connections = list(self._connections)
+                self._connections.clear()
+            # Close sibling connections first so the final handle can cleanly
+            # checkpoint and remove -wal/-shm files on Windows.
+            for conn in connections[:-1]:
+                try:
+                    conn.close()
+                except Exception:  # pragma: no cover - 收尾失败不该盖住调用方
+                    pass
+            if connections:
+                last_conn = connections[-1]
+                try:
+                    if last_conn.in_transaction:
+                        last_conn.execute("ROLLBACK")
+                except Exception:  # pragma: no cover
+                    pass
+                try:
+                    last_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:  # pragma: no cover
+                    pass
+                try:
+                    last_conn.close()
+                except Exception:  # pragma: no cover
+                    pass
+            for attr in ("connection", "generation", "reaper"):
+                try:
+                    setattr(self._local, attr, None)
+                except Exception:  # pragma: no cover
+                    pass
 
     def reset_connection_after_failed_initialize(self) -> None:
-        """Recycle thread-local handles after a failed initialize()."""
-        with self._connections_lock:
-            connections = list(self._connections)
-            self._connections.clear()
-        for conn in connections:
-            try:
-                conn.close()
-            except Exception:  # pragma: no cover
-                pass
-        try:
-            self._local.connection = None
-        except Exception:  # pragma: no cover
-            pass
-        self._closed = False
+        """Recycle thread-local handles across all threads after a failed initialize()."""
+        with self._lock:
+            with self._op_cond:
+                self._closing = False
+                self._op_cond.notify_all()
+            with self._connections_lock:
+                self._generation += 1
+                connections = list(self._connections)
+                self._connections.clear()
+                self._closed = False
+            for conn in connections:
+                try:
+                    conn.close()
+                except Exception:  # pragma: no cover
+                    pass
+            for attr in ("connection", "generation", "reaper"):
+                try:
+                    setattr(self._local, attr, None)
+                except Exception:  # pragma: no cover
+                    pass
 
     def initialize(self) -> None:
         with self._lock:

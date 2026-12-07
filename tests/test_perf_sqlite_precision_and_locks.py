@@ -530,7 +530,8 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 low_store.close()
 
-        # Mid tier (4-8 GiB host): 32 MiB cache, 256 MiB mmap, pool=4
+        # Mid tier (4-8 GiB host): 32 MiB cache, pool=4; mmap=0 on Windows, 256 MiB on POSIX.
+        expected_mid_mmap = 0 if store_mod.sys.platform == "win32" else 268435456
         with (
             patch.object(store_mod, "_detect_total_memory_mb", return_value=8192),
             patch.object(store_mod, "_detect_cpu_count", return_value=4),
@@ -540,12 +541,13 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual(-32768, mid_store._conn.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(2, mid_store._conn.execute("PRAGMA temp_store").fetchone()[0])
-                self.assertEqual(268435456, mid_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
+                self.assertEqual(expected_mid_mmap, mid_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
                 self.assertEqual(4, mid_store._read_pool_max)
             finally:
                 mid_store.close()
 
-        # High tier (16 GiB / 8C): 64 MiB cache, 512 MiB mmap, pool=8
+        # High tier (16 GiB / 8C): 64 MiB cache, pool=8; mmap=0 on Windows, 512 MiB on POSIX.
+        expected_hi_mmap = 0 if store_mod.sys.platform == "win32" else 536870912
         with (
             patch.object(store_mod, "_detect_total_memory_mb", return_value=16384),
             patch.object(store_mod, "_detect_cpu_count", return_value=8),
@@ -555,12 +557,13 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual(-65536, hi_store._conn.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(2, hi_store._conn.execute("PRAGMA temp_store").fetchone()[0])
-                self.assertEqual(536870912, hi_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
+                self.assertEqual(expected_hi_mmap, hi_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
                 self.assertEqual(8, hi_store._read_pool_max)
             finally:
                 hi_store.close()
 
-        # High tier (>= 20 GiB / 16C): 64 MiB cache, 1 GiB mmap, pool=12
+        # High tier (>= 20 GiB / 16C): 64 MiB cache, pool=12; mmap=0 on Windows, 1 GiB on POSIX.
+        expected_hi32_mmap = 0 if store_mod.sys.platform == "win32" else 1073741824
         with (
             patch.object(store_mod, "_detect_total_memory_mb", return_value=32768),
             patch.object(store_mod, "_detect_cpu_count", return_value=16),
@@ -569,7 +572,7 @@ class FtsMigrationIndexEqpAndLockFreeTests(unittest.IsolatedAsyncioTestCase):
             hi32_store.initialize()
             try:
                 self.assertEqual(-65536, hi32_store._conn.execute("PRAGMA cache_size").fetchone()[0])
-                self.assertEqual(1073741824, hi32_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
+                self.assertEqual(expected_hi32_mmap, hi32_store._conn.execute("PRAGMA mmap_size").fetchone()[0])
                 self.assertEqual(12, hi32_store._read_pool_max)
             finally:
                 hi32_store.close()
@@ -1440,8 +1443,11 @@ class ServiceScopedAndApiPerfTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("memory_fts", res_shifted["fts_rebuilt"])
             if store._source_fts_enabled:
                 self.assertIn("timeline_source_fts", res_shifted["fts_rebuilt"])
-            with lock:
-                self.assertEqual(["vac-1"], [r["id"] for r in store._fts_candidate_rows(conn, ["咖啡香"], 10, False)])
+            # VACUUM drains & closes read connections beforehand; re-acquire lazily after VACUUM.
+            conn_after, lock_after = store._read_connection_for_bundle()
+            self.assertIsNot(conn, conn_after)
+            with lock_after:
+                self.assertEqual(["vac-1"], [r["id"] for r in store._fts_candidate_rows(conn_after, ["咖啡香"], 10, False)])
         finally:
             store.close()
 

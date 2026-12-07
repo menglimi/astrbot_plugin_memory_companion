@@ -782,7 +782,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """Return hardware detection, active 5-tier plan, sparse overrides, and DB size summary."""
         plan = self.performance_plan()
         try:
-            db_summary = await asyncio.to_thread(self._performance_db_summary_sync)
+            db_summary = await self._run_store_sync(self._performance_db_summary_sync)
         except Exception:
             db_summary = {}
         return plan.to_api_payload(db_summary=db_summary)
@@ -810,7 +810,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         hot_reload = self.refresh_performance_tuning()
         hot_reload["config_path"] = config_path
         try:
-            db_summary = await asyncio.to_thread(self._performance_db_summary_sync)
+            db_summary = await self._run_store_sync(self._performance_db_summary_sync)
         except Exception:
             db_summary = {}
         return plan.to_api_payload(db_summary=db_summary, hot_reload=hot_reload)
@@ -2907,7 +2907,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         while not self._closing and not self._closed:
             try:
                 self._acl_reconcile_status["state"] = "running"
-                result = await asyncio.to_thread(self.store.reconcile_caches_sync)
+                result = await self._run_store_sync(self.store.reconcile_caches_sync)
                 self._acl_reconcile_status.update(
                     {
                         "state": "scheduled",
@@ -8776,7 +8776,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     active_vector_count,
                     observed_provider_ids,
                     observed_dims,
-                ) = await asyncio.to_thread(inspect_active_embedding_state_sync, self.store)
+                ) = await self._run_store_sync(inspect_active_embedding_state_sync, self.store)
                 fp_cmp = compare_embedding_fingerprints(
                     stored_fp,
                     live_fp,
@@ -8813,7 +8813,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     (not stored_fp.model_name and live_fp.model_name)
                     or (stored_fp.dim == 0 and live_fp.dim > 0)
                 ):
-                    await asyncio.to_thread(
+                    await self._run_store_sync(
                         set_active_embedding_fingerprint_sync,
                         self.store,
                         live_fp,
@@ -15057,7 +15057,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # 清库必须同时通知 store：策略表已经清空，持有的 ACL 投影与已注册
         # 的派生缓存都不允许保留旧值。
         self.store.clear_acl_projection_sync()
-        result["invalidated_caches"] = await asyncio.to_thread(
+        result["invalidated_caches"] = await self._run_store_sync(
             self.store.invalidate_registered_caches,
             reason="clear_all_memory_data",
         )
@@ -22115,6 +22115,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             wait_for_completion=wait_for_completion,
         )
 
+    async def _run_store_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        run_sync = getattr(self.store, "_run_sync", None)
+        if callable(run_sync):
+            return await run_sync(operation, *args, **kwargs)
+        return await asyncio.to_thread(operation, *args, **kwargs)
+
+    def _shutdown_atlas_service(self) -> None:
+        seen: set[int] = set()
+        for attr in ("_atlas_service_instance", "atlas_service"):
+            atlas_svc = self.__dict__.get(attr)
+            if atlas_svc is None or id(atlas_svc) in seen:
+                continue
+            seen.add(id(atlas_svc))
+            shutdown_fn = getattr(atlas_svc, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn()
+                except Exception as exc:
+                    logger.warning("[MemoryCompanion] 停止星图服务任务失败: %s", exc)
+
     def close(self) -> None:
         if self._closed:
             return
@@ -22125,6 +22145,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 rebuilder.shutdown()
             except Exception as exc:
                 logger.warning("[MemoryCompanion] 停止影子索引重建任务失败: %s", exc)
+        self._shutdown_atlas_service()
         if self._summary_recovery_task is not None and not self._summary_recovery_task.done():
             self._summary_recovery_status["state"] = "stopping"
         for task in list(self._background_tasks):
@@ -22224,6 +22245,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._closing = True
         self._summary_recovery_status["state"] = "stopping"
         current = asyncio.current_task()
+        rebuilder = self.__dict__.get("_shadow_embedding_rebuilder_instance")
+        if rebuilder is not None:
+            try:
+                rebuilder_task = rebuilder.shutdown()
+                if (
+                    isinstance(rebuilder_task, asyncio.Task)
+                    and rebuilder_task is not current
+                    and not rebuilder_task.done()
+                ):
+                    await asyncio.gather(rebuilder_task, return_exceptions=True)
+            except Exception as exc:
+                logger.warning("[MemoryCompanion] 停止影子索引重建任务失败: %s", exc)
+        self._shutdown_atlas_service()
         tasks = [task for task in self._background_tasks if task is not current and not task.done()]
         for task in tasks:
             task.cancel()

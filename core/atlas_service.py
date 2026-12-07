@@ -1276,6 +1276,7 @@ class AtlasService:
         self._build_lock = threading.Lock()
         self._bg_lock = threading.Lock()
         self._bg_rebuilding: set[str] = set()
+        self._bg_threads: set[threading.Thread] = set()
         self._building = False
         self._build_stage = "idle"
         self._build_percent = 0
@@ -1291,10 +1292,27 @@ class AtlasService:
                     inst.shutdown()
 
             register_close(_close_on_store_shutdown)
+        if service is not None:
+            try:
+                setattr(service, "_atlas_service_instance", self)
+            except Exception:
+                pass
 
     def shutdown(self) -> None:
         """Signal any background SWR tasks to stop cleanly without touching main DB."""
         self._cancel_event.set()
+        current = threading.current_thread()
+        with self._bg_lock:
+            active_threads = [t for t in self._bg_threads if t.is_alive() and t is not current]
+        deadline = time.monotonic() + 2.0
+        for worker in active_threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                worker.join(timeout=remaining)
+            except Exception:
+                pass
         self._sidecar.close()
 
     def invalidate_policy_cache(self) -> None:
@@ -1368,6 +1386,13 @@ class AtlasService:
 
     def _open_ro_conn(self) -> tuple[sqlite3.Connection, bool]:
         """Return ``(conn, should_close)`` opened strictly read-only against main DB."""
+        if self._cancel_event.is_set():
+            raise sqlite3.OperationalError("atlas service is shutting down")
+        is_closing = getattr(self.store, "_is_closing", None)
+        if callable(is_closing) and is_closing():
+            raise sqlite3.OperationalError("database is closing")
+        if bool(getattr(self.store, "_maintenance_ro_barrier", False)):
+            raise sqlite3.OperationalError("database maintenance barrier active")
         db_path = getattr(self.store, "db_path", None)
         if db_path is not None and str(db_path) != ":memory:":
             path_obj = Path(db_path)
@@ -1385,7 +1410,9 @@ class AtlasService:
                     conn.execute("PRAGMA busy_timeout=2000")
                     conn.execute("PRAGMA temp_store=MEMORY")
                     conn.execute(f"PRAGMA cache_size={int(policy.sqlite_cache_size_kib)}")
-                    if os.name != "nt":
+                    if os.name == "nt":
+                        conn.execute("PRAGMA mmap_size=0")
+                    else:
                         conn.execute(f"PRAGMA mmap_size={max(0, int(policy.sqlite_mmap_size_bytes))}")
                 except sqlite3.OperationalError:
                     pass
@@ -1772,8 +1799,11 @@ class AtlasService:
             finally:
                 with self._bg_lock:
                     self._bg_rebuilding.discard(cache_key)
+                    self._bg_threads.discard(threading.current_thread())
 
         t = threading.Thread(target=_worker, name=f"atlas-swr-{cache_key[:24]}", daemon=True)
+        with self._bg_lock:
+            self._bg_threads.add(t)
         t.start()
         return True
 
@@ -1840,8 +1870,11 @@ class AtlasService:
             finally:
                 with self._bg_lock:
                     self._bg_rebuilding.discard(cache_key)
+                    self._bg_threads.discard(threading.current_thread())
 
         t = threading.Thread(target=_worker, name=f"atlas-gswr-{cache_key[:24]}", daemon=True)
+        with self._bg_lock:
+            self._bg_threads.add(t)
         t.start()
         return True
 

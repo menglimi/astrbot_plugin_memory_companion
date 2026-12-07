@@ -601,7 +601,8 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
         store.initialize()
         try:
             self.assertEqual(-32768, store._conn.execute("PRAGMA cache_size").fetchone()[0])
-            self.assertEqual(256 * 1024 * 1024, store._conn.execute("PRAGMA mmap_size").fetchone()[0])
+            expected_balanced_mmap = 0 if sys.platform == "win32" else 256 * 1024 * 1024
+            self.assertEqual(expected_balanced_mmap, store._conn.execute("PRAGMA mmap_size").fetchone()[0])
             self.assertEqual(1, store._conn.execute("PRAGMA synchronous").fetchone()[0])  # NORMAL = 1
             self.assertEqual(6, store._read_pool_max)
 

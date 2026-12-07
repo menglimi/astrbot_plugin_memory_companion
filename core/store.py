@@ -8,12 +8,13 @@ import os
 
 from contextlib import closing, contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import re
 import shutil
 import sqlite3
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -93,9 +94,14 @@ from .sensitive_data import redact_sensitive_text, redact_sensitive_value
 from .source_query import SourceQuery, SourceQueryError, source_partition
 from .performance_tuning import MemoryPerformancePlan
 from .backup_manager import (
+    BackupCancelledError,
     BackupManager,
+    DEFAULT_BACKUP_PAGES_PER_STEP,
+    DEFAULT_BACKUP_SLEEP_SECONDS,
     DEFAULT_MAX_TOTAL_MB,
     DEFAULT_RETENTION_DAYS,
+    _cleanup_sqlite_sidecars,
+    _open_readonly_backup_source,
     validate_custom_backup_dir,
 )
 
@@ -105,6 +111,45 @@ _RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 _PERSON_RELATION_FIELDS = ("relation_address", "relation_label", "relation_note")
 DEFAULT_SQLITE_ANALYSIS_LIMIT = 400
 SQLITE_IN_CHUNK_SIZE = 450
+LARGE_DB_FULL_VACUUM_THRESHOLD_BYTES = 256 * 1024 * 1024
+PRUNE_DELETE_BATCH_SIZE = 500
+CLOSE_DRAIN_TIMEOUT_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class _FtsRebuildSpec:
+    """Declarative registry entry for an implicit-rowid-bound FTS5 table."""
+
+    fts_table: str
+    source_table: str
+    enabled_attr: str
+    rebuild_method: str
+    requires_rowid_flag: str = ""
+    misalignment_method: str = ""
+
+
+_FTS_REBUILD_REGISTRY: tuple[_FtsRebuildSpec, ...] = (
+    _FtsRebuildSpec(
+        fts_table="memory_fts",
+        source_table="memories",
+        enabled_attr="_fts_enabled",
+        rebuild_method="_rebuild_memory_fts_sync",
+        requires_rowid_flag="_fts_uses_rowid",
+    ),
+    _FtsRebuildSpec(
+        fts_table="timeline_source_fts",
+        source_table="timeline",
+        enabled_attr="_source_fts_enabled",
+        rebuild_method="_rebuild_timeline_source_fts_sync",
+    ),
+    _FtsRebuildSpec(
+        fts_table="knowledge_label_trgm",
+        source_table="knowledge_nodes",
+        enabled_attr="_knowledge_trgm_enabled",
+        rebuild_method="_rebuild_knowledge_label_trgm_sync",
+        misalignment_method="_knowledge_trgm_is_misaligned_sync",
+    ),
+)
 _CANONICAL_ROUTES_TO = frozenset({"routes_to_fact", "routes_to_topic", "routes_to_memory"})
 _DYNAMIC_ROUTES_TO_RE = re.compile(
     r"^(routes_to_(?:fact|topic|memory))_([0-9a-f]{6,16})$",
@@ -321,6 +366,7 @@ def _sqlite_connection_pragmas(
     """
     ram_mb = _detect_total_memory_mb() if total_memory_mb is None else total_memory_mb
     tier = _sqlite_hardware_tier(total_memory_mb=ram_mb)
+    is_windows = sys.platform == "win32"
     if tier == "low":
         return {
             "cache_size": -8192,
@@ -330,9 +376,12 @@ def _sqlite_connection_pragmas(
             "read_pool_size": _read_pool_capacity(total_memory_mb=ram_mb, cpu_count=cpu_count),
         }
     if tier == "high":
-        # >= 20 GiB hosts can safely map up to 1 GiB so ~850 MiB production DBs
-        # stay resident in OS page cache without ReadFile syscall churn.
-        mmap_bytes = 1073741824 if (ram_mb is not None and ram_mb >= 20480) else 536870912
+        # Windows forbids truncating files with active user memory mappings
+        # (WinError 1224 / ERROR_USER_MAPPED_FILE during VACUUM or WAL truncate),
+        # so default mmap_size to 0 on Windows just like scoped_store/atlas_service.
+        mmap_bytes = 0 if is_windows else (
+            1073741824 if (ram_mb is not None and ram_mb >= 20480) else 536870912
+        )
         return {
             "cache_size": -65536,
             "temp_store": "MEMORY",
@@ -343,7 +392,7 @@ def _sqlite_connection_pragmas(
     return {
         "cache_size": -32768,
         "temp_store": "MEMORY",
-        "mmap_size": 268435456,
+        "mmap_size": 0 if is_windows else 268435456,
         "tier": "mid",
         "read_pool_size": _read_pool_capacity(total_memory_mb=ram_mb, cpu_count=cpu_count),
     }
@@ -731,11 +780,19 @@ class MemoryStore(SummaryBatchStore):
                 # 并发/旧 schema 缓存导致的重复列不算失败，索引照样补。
                 if "duplicate column name" not in str(exc).lower():
                     raise
+        # Drop redundant prefix index superseded by idx_memories_archive_time_order_nullif.
         self._conn.execute("DROP INDEX IF EXISTS idx_memories_archive_ref")
         time_no_updated_sql = _memory_time_sql(include_updated=False)
+        existing_archive_order = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_memories_archive_time_order_nullif'"
+        ).fetchone()
+        if existing_archive_order is not None:
+            existing_sql = str(existing_archive_order["sql"] or "").lower()
+            if "created_at desc, id desc" not in existing_sql:
+                self._conn.execute("DROP INDEX IF EXISTS idx_memories_archive_time_order_nullif")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_archive_time_order_nullif "
-            f"ON memories(is_archive_ref, {time_no_updated_sql} DESC)"
+            f"ON memories(is_archive_ref, {time_no_updated_sql} DESC, created_at DESC, id DESC)"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_archive_importance_time_nullif "
@@ -884,9 +941,12 @@ class MemoryStore(SummaryBatchStore):
         self._read_pool_max: int = self._effective_read_pool_capacity()
         self._read_pool_idle: list[sqlite3.Connection] = []
         self._read_pool_all: set[sqlite3.Connection] = set()
+        self._read_pool_checked_out: set[sqlite3.Connection] = set()
         self._read_pool_conn_gen: dict[sqlite3.Connection, int] = {}
         self._read_pool_generation: int = 0
         self._read_pool_creating: int = 0
+        self._read_pool_draining: bool = False
+        self._maintenance_ro_barrier: bool = False
         self._read_pool_cond = threading.Condition()
         self._buckets_cache_lock = threading.Lock()
         self._buckets_cache: dict[tuple[str, bool, bool], list[dict[str, Any]]] = {}
@@ -912,6 +972,7 @@ class MemoryStore(SummaryBatchStore):
         # S5：has_timeline_ref 生成列是否可用（口径同上）。
         self._timeline_ref_column_available: bool | None = None
         self._operation_condition = threading.Condition()
+        self._guard_local = threading.local()
         self._active_tracked_operations = 0
         self._close_callbacks_lock = threading.Lock()
         self._close_callbacks: list[Callable[[], Any]] = []
@@ -920,6 +981,8 @@ class MemoryStore(SummaryBatchStore):
         self._record_operation_stacks = False
         self._closing = False
         self._closed = False
+        self._close_callbacks_lock = threading.Lock()
+        self._close_callbacks: list[Callable[[], Any]] = []
         self._fts_enabled = False
         self._knowledge_trgm_enabled = False
         self._source_fts_enabled = False
@@ -981,7 +1044,13 @@ class MemoryStore(SummaryBatchStore):
     def _effective_sqlite_pragmas(self, *, role: str) -> dict[str, Any]:
         plan = getattr(self, "_performance_plan", None)
         if plan is not None:
-            return plan.sqlite_pragmas()
+            pragmas = dict(plan.sqlite_pragmas())
+            if (
+                sys.platform == "win32"
+                and "performance.sqlite_mmap_size_mb" not in getattr(plan, "overrides", {})
+            ):
+                pragmas["mmap_size"] = 0
+            return pragmas
         pragmas = _sqlite_connection_pragmas(role=role)
         pragmas.setdefault("synchronous", "NORMAL")
         return pragmas
@@ -994,10 +1063,11 @@ class MemoryStore(SummaryBatchStore):
 
     def _apply_memory_pragmas(self, connection: sqlite3.Connection, *, role: str) -> None:
         pragmas = self._effective_sqlite_pragmas(role=role)
+        mmap_size = int(pragmas.get("mmap_size", 0) or 0)
         statements = [
             f"PRAGMA cache_size={int(pragmas['cache_size'])}",
             f"PRAGMA temp_store={pragmas['temp_store']}",
-            f"PRAGMA mmap_size={int(pragmas['mmap_size'])}",
+            f"PRAGMA mmap_size={mmap_size}",
         ]
         if role == "main" and not self._read_only:
             sync_mode = str(pragmas.get("synchronous", "NORMAL") or "NORMAL").upper()
@@ -1046,12 +1116,20 @@ class MemoryStore(SummaryBatchStore):
             except sqlite3.Error:
                 pass
 
+        effective_mmap_mb = (
+            0
+            if (
+                sys.platform == "win32"
+                and "performance.sqlite_mmap_size_mb" not in getattr(plan, "overrides", {})
+            )
+            else plan.sqlite_mmap_size_mb
+        )
         return {
             "read_pool_generation": new_generation,
             "read_pool_max": self._read_pool_max,
             "idle_connections_recycled": len(idle_to_close),
             "cache_size_mb": plan.sqlite_cache_size_mb,
-            "mmap_size_mb": plan.sqlite_mmap_size_mb,
+            "mmap_size_mb": effective_mmap_mb,
             "synchronous": plan.sqlite_synchronous,
             "vector_precision": plan.vector_precision,
         }
@@ -1098,6 +1176,16 @@ class MemoryStore(SummaryBatchStore):
         self._apply_memory_pragmas(conn, role="read")
         return conn
 
+    def _assert_read_connection_open_allowed_sync(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._closing and not self._is_in_guarded_operation():
+            raise sqlite3.OperationalError("database is closing")
+        if self._maintenance_ro_barrier:
+            raise sqlite3.OperationalError("database is busy (maintenance barrier active)")
+        if self._read_pool_draining:
+            raise sqlite3.OperationalError("database is closing")
+
     def _ensure_read_connection(self) -> sqlite3.Connection:
         """Lazily open a dedicated read-only connection.
 
@@ -1109,24 +1197,39 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._assert_read_connection_open_allowed_sync()
         conn = self._read_conn
         if conn is None:
             with self._read_lock:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 conn = self._read_conn
                 if conn is None:
-                    conn = self._open_dedicated_read_connection()
-                    self._read_conn = conn
+                    new_conn = self._open_dedicated_read_connection()
+                    with self._read_pool_cond:
+                        if (
+                            self._closed
+                            or self._maintenance_ro_barrier
+                            or self._read_pool_draining
+                            or (self._closing and not self._is_in_guarded_operation())
+                        ):
+                            try:
+                                new_conn.close()
+                            except sqlite3.Error:
+                                pass
+                            self._assert_read_connection_open_allowed_sync()
+                        self._read_conn = new_conn
+                        conn = new_conn
         return conn
 
     def _read_connection_for_bundle(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn, self._lock
         return self._ensure_read_connection(), self._read_lock
 
@@ -1134,24 +1237,39 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._assert_read_connection_open_allowed_sync()
         conn = self._timeline_read_conn
         if conn is None:
             with self._timeline_read_lock:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 conn = self._timeline_read_conn
                 if conn is None:
-                    conn = self._open_dedicated_read_connection()
-                    self._timeline_read_conn = conn
+                    new_conn = self._open_dedicated_read_connection()
+                    with self._read_pool_cond:
+                        if (
+                            self._closed
+                            or self._maintenance_ro_barrier
+                            or self._read_pool_draining
+                            or (self._closing and not self._is_in_guarded_operation())
+                        ):
+                            try:
+                                new_conn.close()
+                            except sqlite3.Error:
+                                pass
+                            self._assert_read_connection_open_allowed_sync()
+                        self._timeline_read_conn = new_conn
+                        conn = new_conn
         return conn
 
     def _timeline_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn, self._lock
         return self._ensure_timeline_read_connection(), self._timeline_read_lock
 
@@ -1159,18 +1277,31 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._assert_read_connection_open_allowed_sync()
         conn = self._vector_read_conn
         if conn is None:
             with self._vector_read_lock:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 conn = self._vector_read_conn
                 if conn is None:
-                    conn = self._open_dedicated_read_connection()
-                    self._vector_read_conn = conn
+                    new_conn = self._open_dedicated_read_connection()
+                    with self._read_pool_cond:
+                        if (
+                            self._closed
+                            or self._maintenance_ro_barrier
+                            or self._read_pool_draining
+                            or (self._closing and not self._is_in_guarded_operation())
+                        ):
+                            try:
+                                new_conn.close()
+                            except sqlite3.Error:
+                                pass
+                            self._assert_read_connection_open_allowed_sync()
+                        self._vector_read_conn = new_conn
+                        conn = new_conn
         return conn
 
     def _vector_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
@@ -1186,6 +1317,8 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             return self._conn, self._lock
         return self._ensure_vector_read_connection(), self._vector_read_lock
 
@@ -1196,12 +1329,12 @@ class MemoryStore(SummaryBatchStore):
             open_gen = 0
             stale_conn: sqlite3.Connection | None = None
             with self._read_pool_cond:
-                if self._closed:
-                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._assert_read_connection_open_allowed_sync()
                 extra_cap = max(1, int(getattr(self, "_read_pool_max", 2) or 2) - 1)
                 if self._read_pool_idle:
                     candidate = self._read_pool_idle.pop()
                     if self._read_pool_conn_gen.get(candidate) == self._read_pool_generation:
+                        self._read_pool_checked_out.add(candidate)
                         return candidate
                     self._read_pool_all.discard(candidate)
                     self._read_pool_conn_gen.pop(candidate, None)
@@ -1225,23 +1358,29 @@ class MemoryStore(SummaryBatchStore):
                 except BaseException:
                     with self._read_pool_cond:
                         self._read_pool_creating = max(0, self._read_pool_creating - 1)
-                        self._read_pool_cond.notify()
+                        self._read_pool_cond.notify_all()
                     raise
                 discard_stale = False
                 with self._read_pool_cond:
                     self._read_pool_creating = max(0, self._read_pool_creating - 1)
-                    if self._closed:
+                    if (
+                        self._closed
+                        or self._read_pool_draining
+                        or self._maintenance_ro_barrier
+                        or (self._closing and not self._is_in_guarded_operation())
+                    ):
                         self._read_pool_cond.notify_all()
                         try:
                             conn.close()
                         except sqlite3.Error:
                             pass
-                        raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                        self._assert_read_connection_open_allowed_sync()
                     if open_gen != self._read_pool_generation:
                         discard_stale = True
-                        self._read_pool_cond.notify()
+                        self._read_pool_cond.notify_all()
                     else:
                         self._read_pool_all.add(conn)
+                        self._read_pool_checked_out.add(conn)
                         self._read_pool_conn_gen[conn] = open_gen
                         return conn
                 if discard_stale:
@@ -1258,23 +1397,37 @@ class MemoryStore(SummaryBatchStore):
     ) -> None:
         close_now = broken
         with self._read_pool_cond:
+            self._read_pool_checked_out.discard(conn)
             conn_gen = self._read_pool_conn_gen.get(conn)
-            if self._closed or broken or conn_gen != self._read_pool_generation:
+            if (
+                self._closed
+                or self._read_pool_draining
+                or self._maintenance_ro_barrier
+                or broken
+                or conn_gen != self._read_pool_generation
+            ):
                 self._read_pool_all.discard(conn)
                 self._read_pool_conn_gen.pop(conn, None)
                 close_now = True
             else:
                 self._read_pool_idle.append(conn)
-            self._read_pool_cond.notify()
+            self._read_pool_cond.notify_all()
         if close_now:
             try:
                 conn.close()
             except sqlite3.Error:
                 pass
 
-    def _close_read_pool_sync(self) -> None:
+    def _close_read_pool_sync(
+        self,
+        *,
+        drain_timeout: float = 5.0,
+        force_interrupt: bool = False,
+        keep_draining: bool = False,
+    ) -> None:
         with self._read_pool_cond:
             self._read_pool_generation += 1
+            self._read_pool_draining = True
             to_close = list(self._read_pool_idle)
             self._read_pool_idle.clear()
             for conn in to_close:
@@ -1284,8 +1437,105 @@ class MemoryStore(SummaryBatchStore):
         for conn in to_close:
             try:
                 conn.close()
-            except sqlite3.Error:
+            except Exception:
                 pass
+        deadline = time.monotonic() + max(0.0, float(drain_timeout))
+        stragglers: list[sqlite3.Connection] = []
+        with self._read_pool_cond:
+            while self._read_pool_checked_out or self._read_pool_creating > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._read_pool_cond.wait(timeout=min(0.05, remaining))
+            if force_interrupt and self._read_pool_checked_out:
+                stragglers = list(self._read_pool_checked_out)
+                for conn in stragglers:
+                    self._read_pool_checked_out.discard(conn)
+                    self._read_pool_all.discard(conn)
+                    self._read_pool_conn_gen.pop(conn, None)
+            if (
+                not force_interrupt
+                and not keep_draining
+                and not self._maintenance_ro_barrier
+                and not self._closing
+                and not self._closed
+            ):
+                self._read_pool_draining = False
+            self._read_pool_cond.notify_all()
+        for conn in stragglers:
+            try:
+                conn.interrupt()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _close_all_read_connections_sync(
+        self,
+        *,
+        drain_timeout: float = 5.0,
+        force_interrupt: bool = False,
+        keep_draining: bool = False,
+    ) -> None:
+        """Close the pooled reader set and all 3 dedicated read-only handles.
+
+        Shared by ``close()``, ``_recover_connection_sync()``,
+        ``reset_connection_after_failed_initialize()``, and
+        ``_optimize_and_shrink_sync()`` so no read handle is ever left pointing
+        at a stale file descriptor or blocking WAL truncation / VACUUM.
+        """
+        try:
+            self._close_read_pool_sync(
+                drain_timeout=drain_timeout,
+                force_interrupt=force_interrupt,
+                keep_draining=keep_draining,
+            )
+        except Exception:
+            logger.warning("[MemoryCompanion] 关闭只读连接池失败", exc_info=True)
+        for conn_attr, lock_attr in (
+            ("_read_conn", "_read_lock"),
+            ("_timeline_read_conn", "_timeline_read_lock"),
+            ("_vector_read_conn", "_vector_read_lock"),
+        ):
+            try:
+                lock = getattr(self, lock_attr)
+                with lock:
+                    conn = getattr(self, conn_attr, None)
+                    setattr(self, conn_attr, None)
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            except Exception:
+                logger.warning(
+                    "[MemoryCompanion] 关闭专用只读连接 %s 失败",
+                    conn_attr,
+                    exc_info=True,
+                )
+
+    @contextmanager
+    def _maintenance_ro_barrier_sync(self, *, drain_timeout: float = 5.0):
+        """Block reopening any read-only connection while VACUUM/truncation runs."""
+        with self._read_pool_cond:
+            self._maintenance_ro_barrier = True
+            self._read_pool_draining = True
+            self._read_pool_cond.notify_all()
+        try:
+            self._close_all_read_connections_sync(
+                drain_timeout=drain_timeout,
+                force_interrupt=False,
+                keep_draining=True,
+            )
+            yield
+        finally:
+            with self._read_pool_cond:
+                self._maintenance_ro_barrier = False
+                if not self._closing and not self._closed:
+                    self._read_pool_draining = False
+                self._read_pool_cond.notify_all()
 
     @contextmanager
     def _read_conn_sync(self):
@@ -1303,6 +1553,8 @@ class MemoryStore(SummaryBatchStore):
         if self._read_only:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._closing and not self._is_in_guarded_operation():
+                raise sqlite3.OperationalError("database is closing")
             if self._lock.acquire(blocking=False):
                 try:
                     if self._closed:
@@ -1329,6 +1581,10 @@ class MemoryStore(SummaryBatchStore):
             return
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._closing and not self._is_in_guarded_operation():
+            raise sqlite3.OperationalError("database is closing")
+        if self._maintenance_ro_barrier:
+            raise sqlite3.OperationalError("database is busy (maintenance barrier active)")
         if self._lock.acquire(blocking=False):
             try:
                 if self._closed:
@@ -1533,7 +1789,7 @@ class MemoryStore(SummaryBatchStore):
                 pass
         with self._buckets_cache_lock:
             self._buckets_cache.clear()
-        self._close_read_pool_sync()
+        self._close_all_read_connections_sync()
 
     def _run_with_database_recovery_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -1598,9 +1854,37 @@ class MemoryStore(SummaryBatchStore):
             self._last_recovery_failure = {}
             return operation(*args, **kwargs)
 
-    async def _run_recoverable_database_operation(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+    def register_close_callback(self, callback: Callable[[], Any]) -> None:
+        """Register a consumer shutdown hook invoked before store connections close."""
+        if not callable(callback):
+            return
+        with self._close_callbacks_lock:
+            if not self._is_closing():
+                if callback not in self._close_callbacks:
+                    self._close_callbacks.append(callback)
+                return
+        try:
+            callback()
+        except Exception:
+            logger.warning("[MemoryCompanion] 关闭回调执行失败", exc_info=True)
+
+    def _is_closing(self) -> bool:
+        return bool(self._closing or self._closed)
+
+    def _is_in_guarded_operation(self) -> bool:
+        return int(getattr(self._guard_local, "depth", 0) or 0) > 0
+
+    async def _run_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run a synchronous database operation off-loop under the shutdown barrier."""
         return await asyncio.to_thread(
             self._guard_operation_sync,
+            operation,
+            *args,
+            **kwargs,
+        )
+
+    async def _run_recoverable_database_operation(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        return await self._run_sync(
             self._run_with_database_recovery_sync,
             operation,
             *args,
@@ -1609,6 +1893,13 @@ class MemoryStore(SummaryBatchStore):
 
     def _guard_operation_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
         """Run a SQLite operation while participating in the close barrier."""
+        depth = int(getattr(self._guard_local, "depth", 0) or 0)
+        if depth > 0:
+            self._guard_local.depth = depth + 1
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                self._guard_local.depth = depth
         with self._operation_condition:
             if self._closing or self._closed:
                 raise sqlite3.OperationalError("database is closing")
@@ -1618,9 +1909,11 @@ class MemoryStore(SummaryBatchStore):
                 if self._record_operation_stacks
                 else ""
             )
+        self._guard_local.depth = 1
         try:
             return operation(*args, **kwargs)
         finally:
+            self._guard_local.depth = 0
             with self._operation_condition:
                 self._active_tracked_operations -= 1
                 self._operation_owner_stack = ""
@@ -1676,7 +1969,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def wal_health(self, *, checkpoint: bool = False) -> dict[str, Any]:
-        return await asyncio.to_thread(self._guard_operation_sync, self._wal_health_sync, checkpoint)
+        return await self._run_sync(self._wal_health_sync, checkpoint)
 
     def _wal_health_sync(self, checkpoint: bool = False) -> dict[str, Any]:
         result = self._database_file_snapshot()
@@ -1720,8 +2013,7 @@ class MemoryStore(SummaryBatchStore):
         above ``min_wal_bytes`` and no write transaction is active; a busy
         result is not an error.
         """
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._wal_checkpoint_truncate_sync,
             min_wal_bytes,
         )
@@ -1748,12 +2040,36 @@ class MemoryStore(SummaryBatchStore):
                 result["skipped"] = "in_transaction"
                 return result
             try:
-                row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                passive_row = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 result["checkpoint_attempted"] = True
-                if row is not None and len(row) >= 3:
-                    result["checkpoint_busy"] = int(row[0] or 0)
-                    result["checkpoint_log_frames"] = int(row[1] or 0)
-                    result["checkpointed_frames"] = int(row[2] or 0)
+                result["checkpoint_mode"] = "passive"
+                passive_busy = int(passive_row[0] or 0) if passive_row and len(passive_row) >= 3 else 1
+                if passive_row is not None and len(passive_row) >= 3:
+                    result["checkpoint_busy"] = passive_busy
+                    result["checkpoint_log_frames"] = int(passive_row[1] or 0)
+                    result["checkpointed_frames"] = int(passive_row[2] or 0)
+                    result["passive_busy"] = passive_busy
+                if passive_busy == 0:
+                    prev_timeout = 3000
+                    try:
+                        to_row = self._conn.execute("PRAGMA busy_timeout").fetchone()
+                        if to_row is not None:
+                            prev_timeout = int(to_row[0] or 3000)
+                    except sqlite3.Error:
+                        prev_timeout = 3000
+                    try:
+                        self._conn.execute("PRAGMA busy_timeout=200")
+                        row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        result["checkpoint_mode"] = "truncate"
+                        if row is not None and len(row) >= 3:
+                            result["checkpoint_busy"] = int(row[0] or 0)
+                            result["checkpoint_log_frames"] = int(row[1] or 0)
+                            result["checkpointed_frames"] = int(row[2] or 0)
+                    finally:
+                        try:
+                            self._conn.execute(f"PRAGMA busy_timeout={max(0, int(prev_timeout))}")
+                        except sqlite3.Error:
+                            pass
             except sqlite3.Error as exc:
                 result["checkpoint_error"] = clean_text(exc, 200)
         result.update({f"after_{key}": value for key, value in self._database_file_snapshot().items()})
@@ -1978,7 +2294,7 @@ class MemoryStore(SummaryBatchStore):
             except sqlite3.OperationalError:
                 pass
             self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._apply_memory_pragmas(self._conn, role="main")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self.last_schema_backup_path = self._backup_before_schema_upgrade_sync()
             self._conn.executescript(
@@ -2058,6 +2374,8 @@ class MemoryStore(SummaryBatchStore):
                 -- memories 表还没有这两个生成列，executescript 里建索引会直接
                 -- "no such column"。它们由 _ensure_memory_archive_ref_column_sync /
                 -- _ensure_memory_timeline_ref_column_sync 在补列之后建（见 initialize）。
+                -- 历史低选择度/冗余索引（idx_memories_scope_session / idx_memories_visibility /
+                -- idx_memories_reality）已收敛清理，避免大库写入放大。
 
                 CREATE TABLE IF NOT EXISTS identities (
                     id TEXT PRIMARY KEY,
@@ -2544,6 +2862,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_retrieval_revision_sync()
             self._ensure_vector_corpus_delta_sync()
             self._ensure_source_query_indexes_sync()
+            self._reconcile_fts_needs_rebuild_sync()
             from .source_watches import initialize as initialize_life_source_watches
             initialize_life_source_watches(self._conn)
             from .source_capture import initialize as initialize_capture
@@ -2623,6 +2942,25 @@ class MemoryStore(SummaryBatchStore):
                 "ON knowledge_nodes(scope, session_id, updated_at DESC, id DESC, label)"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_unsummarized_retention_prune "
+                "ON timeline(COALESCE(NULLIF(occurred_at, ''), created_at) ASC) "
+                "WHERE summarized_at='' AND retention_class!='historical_archive'"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_identities_entity_id ON identities(entity_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_person_weights_user_id ON person_weights(user_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_review_queue_status_created "
+                "ON review_queue(status, created_at DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cross_window_threads_status_to_updated "
+                "ON cross_window_threads(status, to_session, updated_at DESC)"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_import_batch ON timeline(import_batch_id, source_sequence)"
             )
             self._conn.execute(
@@ -2631,6 +2969,10 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_injection_logs_session_created "
                 "ON injection_logs(session_id, created_at DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_injection_logs_bot_created "
+                "ON injection_logs(bot_id, created_at DESC)"
             )
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_timeline_dedupe_key ON timeline(dedupe_key) WHERE dedupe_key!=''"
@@ -2706,17 +3048,7 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_relationship_edges_source_memory "
                 "ON relationship_edges(source_memory_id)"
             )
-            existing_edge_src_idx = self._conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
-            ).fetchone()
-            if existing_edge_src_idx is not None:
-                existing_idx_sql = str(existing_edge_src_idx[0] or "")
-                if re.search(r"\bWHERE\b", existing_idx_sql, re.IGNORECASE):
-                    self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
-                "ON knowledge_edges(source_memory_id)"
-            )
+            self._ensure_full_knowledge_edges_source_memory_index_sync()
             # c3: 仅按 session_id 过滤 emotion 事件时现有索引（前缀 bot_id）无法命中；
             #     修复与上方 idx_emotion_events_session 的重名碰撞。
             self._conn.execute(
@@ -2758,9 +3090,6 @@ class MemoryStore(SummaryBatchStore):
                 "CREATE INDEX IF NOT EXISTS idx_timeline_cross_window_subject "
                 f"ON timeline(scope, subject_id, event_type, {event_time_sql} DESC, created_at DESC, id DESC)"
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at)"
-            )
             # #47: 时间窗候选查询把列包进 julianday()，普通列索引对表达式无效，
             #      只能全表扫描。给三列各建一个表达式索引，谓词才能走索引。
             self._conn.execute(
@@ -2795,6 +3124,7 @@ class MemoryStore(SummaryBatchStore):
                 "idx_memories_visibility",
                 "idx_memories_candidate",
                 "idx_memories_scope_session",
+                "idx_memories_created_at",
                 "idx_memories_updated_at",
                 "idx_memories_archive_ref",
                 "idx_memories_subject_person",
@@ -3858,6 +4188,49 @@ class MemoryStore(SummaryBatchStore):
                 """
             )
 
+    def _ensure_full_knowledge_edges_source_memory_index_sync(self) -> None:
+        """Ensure idx_knowledge_edges_source_memory is a full index (upgrade legacy partial index)."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+        ).fetchone()
+        if row is not None and "WHERE" in str(row["sql"] or "").upper():
+            self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
+            "ON knowledge_edges(source_memory_id)"
+        )
+
+    def _reconcile_fts_needs_rebuild_sync(self) -> None:
+        """Force rebuild all registered FTS5 tables if a previous VACUUM recorded ``fts_needs_rebuild=1``."""
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM schema_metadata WHERE key='fts_needs_rebuild'"
+            ).fetchone()
+        except sqlite3.Error:
+            return
+        if row is None or clean_text(row["value"], 16) != "1":
+            return
+        all_ok = True
+        for spec in _FTS_REBUILD_REGISTRY:
+            if not getattr(self, spec.enabled_attr, False):
+                continue
+            if spec.requires_rowid_flag and not getattr(self, spec.requires_rowid_flag, False):
+                continue
+            try:
+                getattr(self, spec.rebuild_method)()
+            except sqlite3.Error as exc:
+                all_ok = False
+                logger.error(
+                    "[MemoryCompanion] 启动补建 FTS5 表 %s 失败: %s",
+                    spec.fts_table,
+                    exc,
+                )
+        if all_ok:
+            try:
+                self._conn.execute("DELETE FROM schema_metadata WHERE key='fts_needs_rebuild'")
+            except sqlite3.Error:
+                pass
+
     def _ensure_memory_fts_sync(self) -> None:
         try:
             existing = self._conn.execute(
@@ -3938,19 +4311,63 @@ class MemoryStore(SummaryBatchStore):
                 END;
                 """
             )
+            self._knowledge_trgm_enabled = True
             node_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] or 0)
             trgm_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_label_trgm").fetchone()[0] or 0)
-            if node_count != trgm_count:
-                self._conn.execute("DELETE FROM knowledge_label_trgm")
-                self._conn.execute(
-                    """
-                    INSERT INTO knowledge_label_trgm(rowid, node_id, label)
-                    SELECT rowid, id, label FROM knowledge_nodes
-                    """
-                )
-            self._knowledge_trgm_enabled = True
+            if node_count != trgm_count or self._knowledge_trgm_is_misaligned_sync():
+                self._rebuild_knowledge_label_trgm_sync()
         except sqlite3.Error:
             self._knowledge_trgm_enabled = False
+
+    def _knowledge_trgm_is_misaligned_sync(self) -> bool:
+        """Return True if any ``knowledge_label_trgm`` rowid no longer matches ``knowledge_nodes``."""
+        if not self._knowledge_trgm_enabled:
+            return False
+        try:
+            node_count = int(
+                self._conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] or 0
+            )
+            trgm_count = int(
+                self._conn.execute("SELECT COUNT(*) FROM knowledge_label_trgm").fetchone()[0] or 0
+            )
+            if node_count != trgm_count:
+                return True
+            if trgm_count == 0:
+                return False
+            bad = self._conn.execute(
+                """
+                SELECT 1
+                FROM knowledge_label_trgm t
+                LEFT JOIN knowledge_nodes n ON n.rowid = t.rowid
+                WHERE n.id IS NULL OR n.id != t.node_id
+                LIMIT 1
+                """
+            ).fetchone()
+            return bad is not None
+        except sqlite3.Error:
+            return False
+
+    def _rebuild_knowledge_label_trgm_sync(self) -> int:
+        """Rebuild ``knowledge_label_trgm`` with exact ``knowledge_nodes.rowid`` bindings."""
+        if not self._knowledge_trgm_enabled:
+            return 0
+        self._conn.execute("DELETE FROM knowledge_label_trgm")
+        cur = self._conn.execute(
+            """
+            INSERT INTO knowledge_label_trgm(rowid, node_id, label)
+            SELECT rowid, id, label FROM knowledge_nodes
+            """
+        )
+        return int(cur.rowcount or 0)
+
+    def _rebuild_timeline_source_fts_sync(self) -> int:
+        """Rebuild external-content ``timeline_source_fts`` after timeline rowid compaction."""
+        if not self._source_fts_enabled:
+            return 0
+        self._conn.execute(
+            "INSERT INTO timeline_source_fts(timeline_source_fts) VALUES('rebuild')"
+        )
+        return int(self._conn.execute("SELECT COUNT(*) FROM timeline").fetchone()[0] or 0)
 
     def _rebuild_memory_fts_sync(self) -> int:
         if not self._fts_enabled:
@@ -3979,7 +4396,7 @@ class MemoryStore(SummaryBatchStore):
 
     async def rebuild_memory_indexes(self) -> dict[str, Any]:
         """Ensure local lexical indexes exist after an external database import."""
-        return await asyncio.to_thread(self._rebuild_memory_indexes_sync)
+        return await self._run_sync(self._rebuild_memory_indexes_sync)
 
     def _rebuild_memory_indexes_sync(self) -> dict[str, Any]:
         with self._lock:
@@ -4415,7 +4832,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         source_scope: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._upsert_portrait_person_projection_sync,
             deepcopy(person_ref),
             deepcopy(capability_summary),
@@ -4503,7 +4920,7 @@ class MemoryStore(SummaryBatchStore):
         return {"ok": True, "code": "profile_exact", "state": "ready", "portrait_revision": portrait_revision}
 
     async def portrait_projection_decision(self, person_ref: dict[str, Any]) -> dict[str, Any]:
-        return await asyncio.to_thread(self._portrait_projection_decision_sync, deepcopy(person_ref))
+        return await self._run_sync(self._portrait_projection_decision_sync, deepcopy(person_ref))
 
     def _portrait_projection_decision_sync(self, person_ref: dict[str, Any]) -> dict[str, Any]:
         person_id = clean_text(person_ref.get("person_id"), 80)
@@ -4530,7 +4947,7 @@ class MemoryStore(SummaryBatchStore):
         return {"ok": True, "code": "profile_exact"}
 
     async def add_portrait_evidence(self, evidence: dict[str, Any]) -> dict[str, Any]:
-        return await asyncio.to_thread(self._add_portrait_evidence_sync, deepcopy(evidence))
+        return await self._run_sync(self._add_portrait_evidence_sync, deepcopy(evidence))
 
     def _add_portrait_evidence_sync(self, evidence: dict[str, Any]) -> dict[str, Any]:
         person_id = clean_text(evidence.get("person_id"), 80)
@@ -4649,7 +5066,7 @@ class MemoryStore(SummaryBatchStore):
         return int(row["portrait_revision"] or 0) if row is not None else 0
 
     async def upsert_portrait_fact(self, fact: dict[str, Any]) -> dict[str, Any]:
-        return await asyncio.to_thread(self._upsert_portrait_fact_sync, deepcopy(fact))
+        return await self._run_sync(self._upsert_portrait_fact_sync, deepcopy(fact))
 
     def _upsert_portrait_fact_sync(self, fact: dict[str, Any]) -> dict[str, Any]:
         fact = redact_sensitive_value(fact)
@@ -4801,7 +5218,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def list_portrait_evidence(self, person_id: str, *, limit: int = 64) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_portrait_evidence_sync, person_id, limit)
+        return await self._run_sync(self._list_portrait_evidence_sync, person_id, limit)
 
     def _list_portrait_evidence_sync(self, person_id: str, limit: int) -> list[dict[str, Any]]:
         with self._lock:
@@ -4819,10 +5236,10 @@ class MemoryStore(SummaryBatchStore):
         ]
 
     async def enqueue_portrait_learning(self, *, person_id: str, fact_id: str, evidence_hash: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._enqueue_portrait_learning_sync, person_id, fact_id, evidence_hash)
+        return await self._run_sync(self._enqueue_portrait_learning_sync, person_id, fact_id, evidence_hash)
 
     async def list_pending_portrait_people(self, *, limit: int = 500) -> list[str]:
-        return await asyncio.to_thread(self._list_pending_portrait_people_sync, limit)
+        return await self._run_sync(self._list_pending_portrait_people_sync, limit)
 
     def _list_pending_portrait_people_sync(self, limit: int) -> list[str]:
         with self._lock:
@@ -4867,7 +5284,7 @@ class MemoryStore(SummaryBatchStore):
         success_limit: int = 1,
         attempt_limit: int = 2,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._run_portrait_daily_batch_sync,
             person_id,
             run_day,
@@ -5038,7 +5455,7 @@ class MemoryStore(SummaryBatchStore):
         usage_min_confidence: float = 0.75,
         inferred_freshness_days: int = 90,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._portrait_summary_sync,
             person_id,
             scope,
@@ -5157,7 +5574,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def upsert_portrait_suppression(self, marker: dict[str, Any]) -> dict[str, Any]:
-        return await asyncio.to_thread(self._upsert_portrait_suppression_sync, deepcopy(marker))
+        return await self._run_sync(self._upsert_portrait_suppression_sync, deepcopy(marker))
 
     def _upsert_portrait_suppression_sync(self, marker: dict[str, Any]) -> dict[str, Any]:
         key = clean_text(marker.get("suppression_key"), 80)
@@ -5196,10 +5613,10 @@ class MemoryStore(SummaryBatchStore):
         return {"ok": True, "code": "suppression_upserted", "revision": revision}
 
     async def list_portrait_people(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_portrait_people_sync, limit)
+        return await self._run_sync(self._list_portrait_people_sync, limit)
 
     async def portrait_status(self, person_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._portrait_status_sync, person_id)
+        return await self._run_sync(self._portrait_status_sync, person_id)
 
     def _portrait_status_sync(self, person_id: str) -> dict[str, Any]:
         person_id = clean_text(person_id, 80)
@@ -5249,7 +5666,7 @@ class MemoryStore(SummaryBatchStore):
         ]
 
     async def portrait_governance_detail(self, person_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._portrait_governance_detail_sync, person_id)
+        return await self._run_sync(self._portrait_governance_detail_sync, person_id)
 
     def _portrait_governance_detail_sync(self, person_id: str) -> dict[str, Any]:
         person_id = clean_text(person_id, 80)
@@ -5299,7 +5716,7 @@ class MemoryStore(SummaryBatchStore):
         operation_id: str,
         expires_at: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._govern_portrait_fact_sync,
             person_id,
             fact_id,
@@ -5358,7 +5775,7 @@ class MemoryStore(SummaryBatchStore):
         return {**result, "fact_id": fact_id, "action": action}
 
     async def portrait_migration(self, *, operation_id: str, dry_run: bool = True) -> dict[str, Any]:
-        return await asyncio.to_thread(self._portrait_migration_sync, operation_id, dry_run)
+        return await self._run_sync(self._portrait_migration_sync, operation_id, dry_run)
 
     def _portrait_migration_sync(self, operation_id: str, dry_run: bool) -> dict[str, Any]:
         operation_id = clean_text(operation_id, 120)
@@ -5382,7 +5799,7 @@ class MemoryStore(SummaryBatchStore):
         return {"ok": True, "code": "migration_applied", "operation_id": operation_id, "legacy_candidate_count": count}
 
     async def rollback_portrait_migration(self, *, operation_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._rollback_portrait_migration_sync, operation_id)
+        return await self._run_sync(self._rollback_portrait_migration_sync, operation_id)
 
     def _rollback_portrait_migration_sync(self, operation_id: str) -> dict[str, Any]:
         operation_id = clean_text(operation_id, 120)
@@ -5475,10 +5892,12 @@ class MemoryStore(SummaryBatchStore):
             owner_stack = self._operation_owner_stack
         with self._read_pool_cond:
             read_pool_open = len(self._read_pool_all)
+            read_pool_checked_out = len(self._read_pool_checked_out)
         return {
             "main_conn_closed": bool(self._closed),
             "read_conn_closed": self._read_conn is None,
             "read_pool_closed": read_pool_open == 0,
+            "read_pool_checked_out": read_pool_checked_out,
             "timeline_read_conn_closed": self._timeline_read_conn is None,
             "vector_read_conn_closed": self._vector_read_conn is None,
             "tracked_ops": tracked_ops,
@@ -5492,6 +5911,7 @@ class MemoryStore(SummaryBatchStore):
         # gives both - no leaked connection and no "closed store" state.
         if self._read_only or self._closed:
             return
+        self._close_all_read_connections_sync()
         with self._lock:
             try:
                 self._mem_rev_base += int(self._conn.total_changes) + 1
@@ -5539,89 +5959,102 @@ class MemoryStore(SummaryBatchStore):
             if self._closed:
                 return
             self._closing = True
-        self._cancel_vector_warmup_tasks()
+        # Step 1: Cancel warmups & fire registered consumer close callbacks first
+        # (each step isolated so one failure never skips subsequent handle closes).
+        try:
+            self._cancel_vector_warmup_tasks()
+        except Exception:
+            logger.warning("[MemoryCompanion] 取消向量预热任务失败", exc_info=True)
+        with self._close_callbacks_lock:
+            callbacks = list(self._close_callbacks)
+            self._close_callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.warning("[MemoryCompanion] 关闭回调执行失败", exc_info=True)
+
+        # Step 2: Drain all in-flight tracked database operations.
         with self._operation_condition:
             if self._closed:
                 return
             if self._active_tracked_operations:
                 self._operation_waiters += 1
                 try:
+                    deadline = time.monotonic() + CLOSE_DRAIN_TIMEOUT_SECONDS
                     while self._active_tracked_operations:
-                        self._operation_condition.wait()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            logger.warning(
+                                "[MemoryCompanion] close() 等待在飞操作超时（剩余 %s）",
+                                self._active_tracked_operations,
+                            )
+                            break
+                        self._operation_condition.wait(timeout=min(0.1, remaining))
                 finally:
                     self._operation_waiters -= 1
+
+        # Step 3: Close ALL read-only connections (pool + 3 dedicated RO) BEFORE
+        # the sole RW connection so SQLite WAL final checkpoint removes -wal/-shm.
+        self._close_all_read_connections_sync(
+            drain_timeout=5.0,
+            force_interrupt=True,
+        )
+
+        # Step 4: Finalize & close the sole RW main connection LAST (always in finally).
         with self._lock:
             if self._closed:
                 return
-            self._conn.commit()
-            if not self._read_only and not self._conn.in_transaction:
-                _run_bounded_pragma_optimize(self._conn)
             try:
-                self._mem_rev_base += int(self._conn.total_changes) + 1
-            except sqlite3.Error:
-                self._mem_rev_base += 1
-            self._conn.close()
-            self._closed = True
-            self._vector_search_cache.clear()
-            self._vector_corpus_cache.clear()
-            self._vector_cache_sync_sig = None
-        with self._buckets_cache_lock:
-            self._buckets_cache.clear()
-        light_lock = getattr(self, "_record_light_cache_lock", None)
-        light_cache = self.__dict__.get("_record_light_cache")
-        if light_lock is not None and light_cache is not None:
-            with light_lock:
-                light_cache.clear()
-        self._close_read_pool_sync()
-        with self._read_lock:
-            if self._read_conn is not None:
                 try:
-                    self._read_conn.close()
-                except sqlite3.Error:
-                    pass
-                self._read_conn = None
-        with self._timeline_read_lock:
-            if self._timeline_read_conn is not None:
+                    self._conn.commit()
+                except Exception:
+                    try:
+                        if self._conn.in_transaction:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                if not self._read_only:
+                    try:
+                        _run_bounded_pragma_optimize(self._conn)
+                    except Exception:
+                        pass
+                    try:
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
+            finally:
                 try:
-                    self._timeline_read_conn.close()
+                    self._mem_rev_base += int(self._conn.total_changes) + 1
                 except sqlite3.Error:
-                    pass
-                self._timeline_read_conn = None
-        with self._vector_read_lock:
-            if self._vector_read_conn is not None:
+                    self._mem_rev_base += 1
                 try:
-                    self._vector_read_conn.close()
-                except sqlite3.Error:
+                    self._conn.close()
+                except Exception:
                     pass
-                self._vector_read_conn = None
-        close_lock = getattr(self, "_close_callbacks_lock", None)
-        if close_lock is not None:
-            with close_lock:
-                callbacks = list(getattr(self, "_close_callbacks", ()))
-                self._close_callbacks.clear()
-        else:
-            callbacks = []
-        for callback in callbacks:
-            try:
-                callback()
-            except Exception:
-                pass
+                self._closed = True
 
-    def register_close_callback(self, callback: Callable[[], Any]) -> None:
-        """Register a dependent cleanup callback invoked when the store closes."""
-        if not callable(callback):
-            return
-        run_now = False
-        with self._close_callbacks_lock:
-            if self._closed:
-                run_now = True
-            else:
-                self._close_callbacks.append(callback)
-        if run_now:
-            try:
-                callback()
-            except Exception:
-                pass
+        # Step 5: Clear in-memory caches under their own locks.
+        try:
+            with self._vector_search_lock:
+                self._vector_search_cache.clear()
+                self._vector_corpus_cache.clear()
+                self._vector_cache_sync_sig = None
+        except Exception:
+            pass
+        try:
+            with self._buckets_cache_lock:
+                self._buckets_cache.clear()
+        except Exception:
+            pass
+        try:
+            light_lock = getattr(self, "_record_light_cache_lock", None)
+            light_cache = self.__dict__.get("_record_light_cache")
+            if light_lock is not None and light_cache is not None:
+                with light_lock:
+                    light_cache.clear()
+        except Exception:
+            pass
 
     async def aclose(self) -> None:
         """Cancel active vector warmup tasks, drain tracked operations, and close handles."""
@@ -5634,25 +6067,87 @@ class MemoryStore(SummaryBatchStore):
             await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.to_thread(self.close)
 
-    def backup(self, suffix: str = "") -> Path:
+    def _read_db_size_bytes_sync(self) -> int:
+        try:
+            return int(self.db_path.stat().st_size) if self.db_path.is_file() else 0
+        except OSError:
+            return 0
+
+    def backup(
+        self,
+        suffix: str = "",
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> Path:
         stamp = utc_now().replace(":", "").replace("-", "").replace("+", "_")
         target = self.db_path.with_name(f"{self.db_path.stem}.backup.{stamp}{suffix}.db")
-        with self._lock:
-            self._conn.commit()
-            with closing(sqlite3.connect(str(target))) as target_conn:
-                self._conn.backup(target_conn)
-        return target
+        tmp_target = target.with_name(
+            f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        effective_cancel = cancel_check if cancel_check is not None else self._is_closing
+
+        def _progress(_status: int, _remaining: int, _total: int) -> None:
+            if effective_cancel is not None and effective_cancel():
+                raise BackupCancelledError("backup cancelled during shutdown")
+
+        if effective_cancel is not None and effective_cancel():
+            raise BackupCancelledError("backup cancelled during shutdown")
+
+        try:
+            if self.db_path.is_file():
+                with closing(_open_readonly_backup_source(self.db_path)) as src_conn:
+                    with closing(sqlite3.connect(str(tmp_target), timeout=30.0)) as target_conn:
+                        try:
+                            target_conn.execute("PRAGMA mmap_size=0")
+                        except sqlite3.OperationalError:
+                            pass
+                        src_conn.backup(
+                            target_conn,
+                            pages=DEFAULT_BACKUP_PAGES_PER_STEP,
+                            progress=_progress,
+                            sleep=DEFAULT_BACKUP_SLEEP_SECONDS,
+                        )
+                        try:
+                            target_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                            target_conn.commit()
+                        except sqlite3.Error:
+                            pass
+            else:
+                with self._lock:
+                    self._conn.commit()
+                    with closing(sqlite3.connect(str(tmp_target), timeout=30.0)) as target_conn:
+                        try:
+                            target_conn.execute("PRAGMA mmap_size=0")
+                        except sqlite3.OperationalError:
+                            pass
+                        self._conn.backup(
+                            target_conn,
+                            pages=DEFAULT_BACKUP_PAGES_PER_STEP,
+                            progress=_progress,
+                            sleep=DEFAULT_BACKUP_SLEEP_SECONDS,
+                        )
+                        try:
+                            target_conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+                            target_conn.commit()
+                        except sqlite3.Error:
+                            pass
+            if effective_cancel is not None and effective_cancel():
+                raise BackupCancelledError("backup cancelled during shutdown")
+            _cleanup_sqlite_sidecars(tmp_target)
+            os.replace(str(tmp_target), str(target))
+            return target
+        except BaseException:
+            _cleanup_sqlite_sidecars(tmp_target)
+            try:
+                if tmp_target.exists():
+                    tmp_target.unlink()
+            except OSError:
+                pass
+            raise
 
     async def backup_async(self, suffix: str = "") -> Path:
-        """Copy the whole database without blocking the event loop.
-
-        ``sqlite3.Connection.backup`` rewrites every page while holding the
-        store write lock.  On a production-sized database that stalls the
-        event loop for the entire copy, so asynchronous callers must use this
-        wrapper; the synchronous variant stays for callers that already run
-        inside a worker thread.
-        """
-        return await asyncio.to_thread(self.backup, suffix)
+        """Copy the whole database lock-free off the event loop under the close barrier."""
+        return await self._run_sync(self.backup, suffix)
 
     def configure_backup_dir(
         self,
@@ -5715,7 +6210,7 @@ class MemoryStore(SummaryBatchStore):
         retention_days: int | None = None,
         daily_enabled: bool = True,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self.list_backups_sync,
             max_total_mb=max_total_mb,
             retention_days=retention_days,
@@ -5731,19 +6226,34 @@ class MemoryStore(SummaryBatchStore):
         auto_prune: bool = True,
         max_total_mb: int | None = None,
         retention_days: int | None = None,
+        integrity_mode: str = "auto",
     ) -> dict[str, Any]:
-        with self._lock:
-            return self.backup_manager.create_backup(
-                self._conn,
+        def _run() -> dict[str, Any]:
+            with self._lock:
+                manager = self.backup_manager
+                plugin_version = self._plugin_version
+                resolved_max_mb = self._backup_max_total_mb if max_total_mb is None else max_total_mb
+                resolved_ret_days = self._backup_retention_days if retention_days is None else retention_days
+            # Lock-free paginated hot backup using a dedicated short-lived mode=ro handle
+            # (never holds self._lock across copy, integrity verification, SHA-256, or prune).
+            return manager.create_backup(
+                source_db_path=self.db_path,
                 trigger=trigger,
-                plugin_version=self._plugin_version,
+                plugin_version=plugin_version,
                 schema_version=self.SCHEMA_VERSION,
                 note=note,
                 pinned=pinned,
                 auto_prune=auto_prune,
-                max_total_mb=self._backup_max_total_mb if max_total_mb is None else max_total_mb,
-                retention_days=self._backup_retention_days if retention_days is None else retention_days,
+                max_total_mb=resolved_max_mb,
+                retention_days=resolved_ret_days,
+                db_size_bytes=self._read_db_size_bytes_sync(),
+                pages_per_step=DEFAULT_BACKUP_PAGES_PER_STEP,
+                sleep_seconds=DEFAULT_BACKUP_SLEEP_SECONDS,
+                integrity_mode=integrity_mode,
+                cancel_check=self._is_closing,
             )
+
+        return self._guard_operation_sync(_run)
 
     async def create_managed_backup_async(
         self,
@@ -5754,8 +6264,9 @@ class MemoryStore(SummaryBatchStore):
         auto_prune: bool = True,
         max_total_mb: int | None = None,
         retention_days: int | None = None,
+        integrity_mode: str = "auto",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self.create_managed_backup_sync,
             trigger=trigger,
             note=note,
@@ -5763,6 +6274,7 @@ class MemoryStore(SummaryBatchStore):
             auto_prune=auto_prune,
             max_total_mb=max_total_mb,
             retention_days=retention_days,
+            integrity_mode=integrity_mode,
         )
 
     def verify_managed_backup_sync(self, backup_id: str) -> dict[str, Any]:
@@ -5771,7 +6283,7 @@ class MemoryStore(SummaryBatchStore):
         return manager.verify_backup(backup_id)
 
     async def verify_managed_backup_async(self, backup_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self.verify_managed_backup_sync, backup_id)
+        return await self._run_sync(self.verify_managed_backup_sync, backup_id)
 
     def delete_managed_backup_sync(self, backup_id: str) -> dict[str, Any]:
         with self._lock:
@@ -5779,7 +6291,7 @@ class MemoryStore(SummaryBatchStore):
         return manager.delete_backup(backup_id)
 
     async def delete_managed_backup_async(self, backup_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self.delete_managed_backup_sync, backup_id)
+        return await self._run_sync(self.delete_managed_backup_sync, backup_id)
 
     def maybe_run_daily_backup_sync(
         self,
@@ -5787,16 +6299,29 @@ class MemoryStore(SummaryBatchStore):
         enabled: bool = True,
         max_total_mb: int | None = None,
         retention_days: int | None = None,
+        integrity_mode: str = "auto",
     ) -> dict[str, Any]:
-        with self._lock:
-            return self.backup_manager.maybe_create_daily_backup(
-                self._conn,
+        def _run() -> dict[str, Any]:
+            with self._lock:
+                manager = self.backup_manager
+                plugin_version = self._plugin_version
+                resolved_max_mb = self._backup_max_total_mb if max_total_mb is None else max_total_mb
+                resolved_ret_days = self._backup_retention_days if retention_days is None else retention_days
+            return manager.maybe_create_daily_backup(
+                source_db_path=self.db_path,
                 enabled=enabled,
-                plugin_version=self._plugin_version,
+                plugin_version=plugin_version,
                 schema_version=self.SCHEMA_VERSION,
-                max_total_mb=self._backup_max_total_mb if max_total_mb is None else max_total_mb,
-                retention_days=self._backup_retention_days if retention_days is None else retention_days,
+                max_total_mb=resolved_max_mb,
+                retention_days=resolved_ret_days,
+                db_size_bytes=self._read_db_size_bytes_sync(),
+                pages_per_step=DEFAULT_BACKUP_PAGES_PER_STEP,
+                sleep_seconds=DEFAULT_BACKUP_SLEEP_SECONDS,
+                integrity_mode=integrity_mode,
+                cancel_check=self._is_closing,
             )
+
+        return self._guard_operation_sync(_run)
 
     async def maybe_run_daily_backup_async(
         self,
@@ -5804,51 +6329,92 @@ class MemoryStore(SummaryBatchStore):
         enabled: bool = True,
         max_total_mb: int | None = None,
         retention_days: int | None = None,
+        integrity_mode: str = "auto",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self.maybe_run_daily_backup_sync,
             enabled=enabled,
             max_total_mb=max_total_mb,
             retention_days=retention_days,
+            integrity_mode=integrity_mode,
         )
 
+    CLEAR_ALL_PRESERVED_METADATA_TABLES = frozenset(
+        {
+            "schema_metadata",
+            "shadow_rebuild_state",
+            "retrieval_revision",
+            "knowledge_revision",
+            "buckets_meta_revision",
+            "vector_corpus_revision",
+            "acl_revision",
+            "source_query_revision",
+            "source_semantic_revision",
+            "capture_runtime",
+            "role_input_meta",
+            "external_api_keys",
+            "life_message_source_watches",
+            "life_message_withdrawals",
+            "message_retention_tombstones",
+            "message_source_tombstones",
+            "life_source_watches",
+        }
+    )
+
+    _CLEAR_ALL_PRIORITY_CHILD_TABLES = (
+        "emotion_event_deliveries",
+        "emotion_events",
+        "summary_batch_events",
+        "summary_batch_calls",
+        "summary_batches",
+        "source_semantic_dependencies",
+        "source_semantic_documents",
+        "source_semantic_generations",
+        "portrait_learning_queue",
+        "portrait_daily_runs",
+        "portrait_suppressions",
+        "portrait_facts",
+        "portrait_evidence",
+        "portrait_operations",
+        "portrait_scope_capabilities",
+        "portrait_people",
+        "chat_import_segments",
+        "chat_import_batches",
+        "capture_chunks",
+        "capture_operations",
+        "capture_suppression",
+        "capture_sources",
+        "knowledge_edges",
+        "knowledge_nodes",
+        "relationship_edges",
+        "memory_vectors_shadow",
+        "memory_embeddings",
+        "memories",
+        "timeline",
+    )
+
+    _CLEAR_ALL_POST_DATA_CHANGE_TABLES = (
+        "message_retention_tombstones",
+        "message_source_tombstones",
+        "vector_corpus_changes",
+        "shadow_rebuild_dirty",
+        "capture_changes",
+        "source_semantic_dirty",
+        "source_semantic_order_changes",
+        "role_input_versions",
+        "role_input_contexts",
+        "role_input_registrations",
+    )
+
+    @staticmethod
+    def _quote_sqlite_ident(name: str) -> str:
+        return '"' + str(name).replace('"', '""') + '"'
+
     async def clear_all_memory_data(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._clear_all_memory_data_sync)
+        return await self._run_sync(self._clear_all_memory_data_sync)
 
     def _clear_all_memory_data_sync(self) -> dict[str, Any]:
         backup = self.backup(".before_clear_all")
-        tables = [
-            "memory_fts",
-            "emotion_event_deliveries",
-            "emotion_events",
-            "portrait_learning_queue",
-            "portrait_daily_runs",
-            "portrait_suppressions",
-            "portrait_facts",
-            "portrait_evidence",
-            "portrait_operations",
-            "portrait_people",
-            "review_queue",
-            "injection_logs",
-            "session_revisions",
-            "summary_failures",
-            "summary_batches",
-            "chat_import_segments",
-            "chat_import_batches",
-            "relationship_edges",
-            "knowledge_edges",
-            "knowledge_nodes",
-            "timeline",
-            "cross_window_threads",
-            "memory_acl_rules",
-            "memory_acl_policies",
-            "memory_vectors_shadow",
-            "shadow_rebuild_dirty",
-            "memory_embeddings",
-            "identities",
-            "memories",
-            "import_batches",
-        ]
         deleted: dict[str, int] = {}
         with self._lock:
             with self._transaction_sync():
@@ -5881,18 +6447,88 @@ class MemoryStore(SummaryBatchStore):
                     )
                 except sqlite3.Error:
                     pass
-                for table in tables:
-                    try:
-                        cur = self._conn.execute(f"DELETE FROM {table}")
-                    except sqlite3.Error:
-                        if table in {"memory_fts", "memory_vectors_shadow", "shadow_rebuild_dirty"}:
-                            continue
-                        raise
+
+                # Dynamically discover every non-internal table from sqlite_master so
+                # newly added business/aux/FTS5 tables can never be silently missed.
+                master_rows = self._conn.execute(
+                    "SELECT name, COALESCE(sql, '') AS sql "
+                    "FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                    "ORDER BY name"
+                ).fetchall()
+                fts_virtual_tables: dict[str, str] = {}
+                fts_shadow_tables: set[str] = set()
+                all_tables: set[str] = set()
+                for row in master_rows:
+                    name = str(row["name"] or "")
+                    sql_lower = str(row["sql"] or "").lower()
+                    if not name:
+                        continue
+                    all_tables.add(name)
+                    if "using fts5" in sql_lower:
+                        fts_virtual_tables[name] = sql_lower
+                        for shadow_suffix in ("config", "content", "data", "docsize", "idx"):
+                            fts_shadow_tables.add(f"{name}_{shadow_suffix}")
+
+                regular_targets = {
+                    name
+                    for name in all_tables
+                    if name not in self.CLEAR_ALL_PRESERVED_METADATA_TABLES
+                    and name not in fts_virtual_tables
+                    and name not in fts_shadow_tables
+                }
+                post_change_set = set(self._CLEAR_ALL_POST_DATA_CHANGE_TABLES)
+                ordered_tables: list[str] = []
+                for name in self._CLEAR_ALL_PRIORITY_CHILD_TABLES:
+                    if name in regular_targets and name not in post_change_set:
+                        ordered_tables.append(name)
+                ordered_set = set(ordered_tables)
+                for name in sorted(regular_targets - ordered_set - post_change_set):
+                    ordered_tables.append(name)
+                # Clear trigger-fed change/dirty tables AFTER primary data tables so
+                # AFTER DELETE triggers leave zero trailing tombstones behind.
+                for name in self._CLEAR_ALL_POST_DATA_CHANGE_TABLES:
+                    if name in regular_targets:
+                        ordered_tables.append(name)
+
+                for table in ordered_tables:
+                    cur = self._conn.execute(f"DELETE FROM {self._quote_sqlite_ident(table)}")
                     deleted[table] = int(cur.rowcount or 0)
-            # The policy table was just emptied; the projection has to follow,
-            # otherwise window switches would keep answering with deleted rows.
+
+                # Clear or rebuild every FTS5 virtual table last.
+                for fts_name in sorted(fts_virtual_tables):
+                    sql_lower = fts_virtual_tables[fts_name]
+                    quoted = self._quote_sqlite_ident(fts_name)
+                    is_external_content = (
+                        "content=" in sql_lower
+                        and "content=''" not in sql_lower
+                        and 'content=""' not in sql_lower
+                    )
+                    try:
+                        if is_external_content:
+                            self._conn.execute(
+                                f"INSERT INTO {quoted}({quoted}) VALUES('rebuild')"
+                            )
+                            deleted[fts_name] = 0
+                        else:
+                            cur = self._conn.execute(f"DELETE FROM {quoted}")
+                            deleted[fts_name] = int(cur.rowcount or 0)
+                    except sqlite3.Error:
+                        continue
+
+            # The policy table was just emptied; every in-memory projection/cache has to follow.
             self.clear_acl_projection_sync()
             self._context_checkpoint_sessions.clear()
+        with self._buckets_cache_lock:
+            self._buckets_cache.clear()
+        with self._vector_search_lock:
+            self._vector_search_cache.clear()
+            self._vector_corpus_cache.clear()
+            self._vector_cache_sync_sig = None
+        light_lock = getattr(self, "_record_light_cache_lock", None)
+        light_cache = self.__dict__.get("_record_light_cache")
+        if light_lock is not None and light_cache is not None:
+            with light_lock:
+                light_cache.clear()
         return {"backup": str(backup), "deleted": deleted}
 
     async def preview_scoped_memory_clear(
@@ -5902,7 +6538,7 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         user_id: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._scoped_memory_clear_sync,
             target_type,
             group_id,
@@ -5917,7 +6553,7 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         user_id: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._scoped_memory_clear_sync,
             target_type,
             group_id,
@@ -6935,8 +7571,8 @@ class MemoryStore(SummaryBatchStore):
             params.append(owner_bot_id)
         scan_limit = max(bounded_limit * 10, 60)
         params.append(scan_limit)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM memories
                 WHERE session_id=?
@@ -7655,7 +8291,7 @@ class MemoryStore(SummaryBatchStore):
         limit: int = 5000,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_rule_portrait_facts_sync,
             person_id,
             source_scope,
@@ -9295,7 +9931,7 @@ class MemoryStore(SummaryBatchStore):
         profile: dict[str, Any] | None = None,
         confidence: float = 0.6,
     ) -> str:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._upsert_identity_sync,
             platform,
             entity,
@@ -9308,8 +9944,7 @@ class MemoryStore(SummaryBatchStore):
         self, identities: list[dict[str, Any]]
     ) -> list[str]:
         """批量写入多条身份记录，合并为单事务提交（减少独立 commit）。"""
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._upsert_identities_sync,
             identities,
         )
@@ -9431,7 +10066,7 @@ class MemoryStore(SummaryBatchStore):
                 ]
 
     async def list_identities(self, limit: int = 1000, *, offset: int = 0) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_identities_sync, limit, offset)
+        return await self._run_sync(self._list_identities_sync, limit, offset)
 
     def _list_identities_sync(self, limit: int, offset: int) -> list[dict[str, Any]]:
         with self._lock:
@@ -9587,8 +10222,7 @@ class MemoryStore(SummaryBatchStore):
         memory 项通过 _commit=False 复用内部无 commit 变体。
         返回与 ops 等长的结果列表；单项失败被 SAVEPOINT 隔离，不拖累整批。
         """
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._capture_write_batch_sync,
             ops,
         )
@@ -9681,7 +10315,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_relationships_sync,
             limit,
             entity_id,
@@ -9735,7 +10369,7 @@ class MemoryStore(SummaryBatchStore):
 
         只读，不建行：这里被每轮请求调用，读不到不该顺手写一条空档案。
         """
-        return await asyncio.to_thread(self._identity_profile_sync, platform, entity)
+        return await self._run_sync(self._identity_profile_sync, platform, entity)
 
     def _identity_profile_sync(self, platform: str, entity: EntityRef) -> dict[str, Any]:
         entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
@@ -9788,7 +10422,7 @@ class MemoryStore(SummaryBatchStore):
         allow_group_public_in_private: bool = False,
     ) -> dict[str, Any]:
         """一个人在她这里留下了什么：身份卡 + 关于这个人的记忆（刻骨的排前面）。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._person_snapshot_sync,
             user_id,
             platform,
@@ -9916,7 +10550,7 @@ class MemoryStore(SummaryBatchStore):
         max_age_seconds: int | None = None,
     ) -> dict[str, Any]:
         """这个人现在在她心里有多重（缓存过旧就重算）。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._person_weight_sync, user_id, platform, bot_id, max_age_seconds
         )
 
@@ -10043,7 +10677,7 @@ class MemoryStore(SummaryBatchStore):
         self, *, user_ids: list[str], platform: str = "", bot_id: str = ""
     ) -> dict[str, float]:
         """批量取分量（召回打分用；只读已有行，缺的按 0 算，不触发重算）。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._person_weight_map_sync, list(user_ids or []), platform, bot_id
         )
 
@@ -10511,7 +11145,7 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str = "",
     ) -> dict[str, Any]:
         """她自己改口：用户说「我们没那么熟」时，把分量往下挪。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._set_person_weight_sync, user_id, weight, correction, platform, bot_id
         )
 
@@ -10639,7 +11273,7 @@ class MemoryStore(SummaryBatchStore):
         max_age_seconds: int | None = None,
     ) -> int:
         """把最近说过话的人的分量都刷一遍（维护任务用）。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._refresh_person_weights_sync, limit, max_age_seconds
         )
 
@@ -10892,7 +11526,7 @@ class MemoryStore(SummaryBatchStore):
         sort: str = "weight",
     ) -> dict[str, Any]:
         """人物面板目录：一个人一张卡，带分量、称呼和最近记得的事。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_person_cards_sync, bot_id, query, limit, offset, sort
         )
 
@@ -10985,7 +11619,7 @@ class MemoryStore(SummaryBatchStore):
         self, *, user_id: str, platform: str, fields: dict[str, str]
     ) -> bool:
         """保存面板里明确提交的关系字段，保留同一身份行上的其他资料。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._set_person_panel_relation_sync, user_id, platform, fields
         )
 
@@ -11420,7 +12054,7 @@ class MemoryStore(SummaryBatchStore):
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """将历史空 bot_id 或旧版 self 来源的人物分量与记忆安全合并到目标机器人。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._merge_legacy_person_bots_sync,
             target_bot_id,
             tuple(source_bot_ids),
@@ -11618,7 +12252,7 @@ class MemoryStore(SummaryBatchStore):
         limit: int = 80,
     ) -> dict[str, Any]:
         """面板里点开一个人：身份档案 + 分量 + 记得的事。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._person_panel_detail_sync, user_id, platform, bot_id, limit
         )
 
@@ -11741,7 +12375,7 @@ class MemoryStore(SummaryBatchStore):
         confidence: float = 0.6,
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._upsert_knowledge_node_sync,
             node_type,
             label,
@@ -11827,7 +12461,7 @@ class MemoryStore(SummaryBatchStore):
         review_status: str = "auto",
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._upsert_knowledge_edge_sync,
             source_node_id,
             target_node_id,
@@ -11924,7 +12558,7 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         node: str = "",
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_knowledge_edges_sync,
             limit,
             scope,
@@ -12001,7 +12635,7 @@ class MemoryStore(SummaryBatchStore):
         resolve ``source_memory_id`` values to memories and apply the current ACL
         before exposing any returned evidence.
         """
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._query_knowledge_paths_sync,
             terms,
             tag,
@@ -12184,7 +12818,7 @@ class MemoryStore(SummaryBatchStore):
         max_rows: int | None = 10000,
     ) -> dict[str, int]:
         """Migrate legacy ``routes_to_{fact,topic,memory}_<hex>`` edges to canonical relation names."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._normalize_dynamic_knowledge_relations_sync,
             batch_size,
             max_rows,
@@ -12313,7 +12947,7 @@ class MemoryStore(SummaryBatchStore):
         prune_orphan_nodes: bool = True,
     ) -> dict[str, int]:
         """Remove cold knowledge edges referencing archived or deleted memories, plus orphaned nodes."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._prune_archived_knowledge_edges_sync,
             max_edges,
             prune_orphan_nodes,
@@ -12374,7 +13008,7 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         limit: int = 12,
     ) -> list[str]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._related_knowledge_terms_sync,
             terms,
             scope,
@@ -12521,8 +13155,7 @@ class MemoryStore(SummaryBatchStore):
         occurred_at: str = "",
         summarized_at: str = "",
     ) -> str:
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._add_timeline_event_sync,
             event_type,
             session_id,
@@ -12607,8 +13240,7 @@ class MemoryStore(SummaryBatchStore):
         row_id: str,
         incoming_metadata: dict[str, Any],
     ) -> bool:
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._backfill_timeline_display_metadata_sync,
             clean_text(row_id, 160),
             incoming_metadata or {},
@@ -12762,14 +13394,14 @@ class MemoryStore(SummaryBatchStore):
         return row_id
 
     async def add_historical_timeline_events(self, rows: list[dict[str, Any]]) -> dict[str, str]:
-        inserted, _ = await asyncio.to_thread(self._add_historical_timeline_events_sync, rows)
+        inserted, _ = await self._run_sync(self._add_historical_timeline_events_sync, rows)
         return inserted
 
     async def add_historical_timeline_events_with_status(
         self,
         rows: list[dict[str, Any]],
     ) -> tuple[dict[str, str], set[str]]:
-        return await asyncio.to_thread(self._add_historical_timeline_events_sync, rows)
+        return await self._run_sync(self._add_historical_timeline_events_sync, rows)
 
     def _add_historical_timeline_events_sync(
         self,
@@ -12843,7 +13475,7 @@ class MemoryStore(SummaryBatchStore):
         return inserted, newly_inserted
 
     async def upsert_chat_import_batch(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return await asyncio.to_thread(self._upsert_chat_import_batch_sync, payload)
+        return await self._run_sync(self._upsert_chat_import_batch_sync, payload)
 
     def _upsert_chat_import_batch_sync(self, payload: dict[str, Any]) -> dict[str, Any]:
         batch_id = clean_text(payload.get("id"), 120)
@@ -12892,7 +13524,7 @@ class MemoryStore(SummaryBatchStore):
         return self._get_chat_import_batch_sync(batch_id) or {}
 
     async def get_chat_import_batch(self, batch_id: str) -> dict[str, Any] | None:
-        return await asyncio.to_thread(self._get_chat_import_batch_sync, batch_id)
+        return await self._run_sync(self._get_chat_import_batch_sync, batch_id)
 
     def _get_chat_import_batch_sync(self, batch_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -12908,7 +13540,7 @@ class MemoryStore(SummaryBatchStore):
         return result
 
     async def list_chat_import_batches(self, limit: int | None = 20) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_chat_import_batches_sync, limit)
+        return await self._run_sync(self._list_chat_import_batches_sync, limit)
 
     def _list_chat_import_batches_sync(self, limit: int | None) -> list[dict[str, Any]]:
         with self._lock:
@@ -12930,7 +13562,7 @@ class MemoryStore(SummaryBatchStore):
         return results
 
     async def update_chat_import_batch(self, batch_id: str, **changes: Any) -> dict[str, Any] | None:
-        return await asyncio.to_thread(self._update_chat_import_batch_sync, batch_id, changes)
+        return await self._run_sync(self._update_chat_import_batch_sync, batch_id, changes)
 
     def _update_chat_import_batch_sync(self, batch_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {
@@ -12954,7 +13586,7 @@ class MemoryStore(SummaryBatchStore):
         return self._get_chat_import_batch_sync(batch_id)
 
     async def replace_chat_import_segments(self, batch_id: str, segments: list[dict[str, Any]]) -> int:
-        return await asyncio.to_thread(self._replace_chat_import_segments_sync, batch_id, segments)
+        return await self._run_sync(self._replace_chat_import_segments_sync, batch_id, segments)
 
     def _replace_chat_import_segments_sync(self, batch_id: str, segments: list[dict[str, Any]]) -> int:
         batch_id = clean_text(batch_id, 120)
@@ -12985,7 +13617,7 @@ class MemoryStore(SummaryBatchStore):
         return len(segments)
 
     async def chat_import_segments(self, batch_id: str, *, statuses: set[str] | None = None) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._chat_import_segments_sync, batch_id, statuses)
+        return await self._run_sync(self._chat_import_segments_sync, batch_id, statuses)
 
     def _chat_import_segments_sync(self, batch_id: str, statuses: set[str] | None) -> list[dict[str, Any]]:
         params: list[Any] = [clean_text(batch_id, 120)]
@@ -13008,7 +13640,7 @@ class MemoryStore(SummaryBatchStore):
         return results
 
     async def update_chat_import_segment(self, segment_id: str, **changes: Any) -> bool:
-        return await asyncio.to_thread(self._update_chat_import_segment_sync, segment_id, changes)
+        return await self._run_sync(self._update_chat_import_segment_sync, segment_id, changes)
 
     def _update_chat_import_segment_sync(self, segment_id: str, changes: dict[str, Any]) -> bool:
         allowed = {"status", "attempts", "result", "summary_memory_id", "error"}
@@ -13027,10 +13659,10 @@ class MemoryStore(SummaryBatchStore):
         return cur.rowcount > 0
 
     async def rollback_chat_import_batch(self, batch_id: str) -> dict[str, int]:
-        return await asyncio.to_thread(self._rollback_chat_import_batch_sync, batch_id)
+        return await self._run_sync(self._rollback_chat_import_batch_sync, batch_id)
 
     async def chat_import_memory_counts(self, batch_id: str) -> dict[str, int]:
-        return await asyncio.to_thread(self._chat_import_memory_counts_sync, batch_id)
+        return await self._run_sync(self._chat_import_memory_counts_sync, batch_id)
 
     def _chat_import_memory_counts_sync(self, batch_id: str) -> dict[str, int]:
         with self._lock:
@@ -13050,7 +13682,7 @@ class MemoryStore(SummaryBatchStore):
         user_id: str,
         bot_id: str,
     ) -> bool:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._private_memory_context_exists_sync,
             session_id,
             user_id,
@@ -13066,7 +13698,7 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str,
         exclude_import_batch_id: str = "",
     ) -> bool:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._private_memory_context_exists_sync,
             session_id,
             user_id,
@@ -13148,7 +13780,7 @@ class MemoryStore(SummaryBatchStore):
         bot_name: str = "",
         backup_path: str = "",
     ) -> dict[str, int]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._rebind_chat_import_batch_sync,
             batch_id,
             session_id,
@@ -13591,7 +14223,7 @@ class MemoryStore(SummaryBatchStore):
         session_id: str,
         entity_links: dict[str, dict[str, dict[str, str]]] | None = None,
     ) -> dict[str, int]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._repair_chat_import_identity_links_sync,
             batch_id,
             session_id,
@@ -13701,7 +14333,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def neutralize_chat_import_summary_perspective(self, batch_id: str) -> dict[str, int]:
-        return await asyncio.to_thread(self._neutralize_chat_import_summary_perspective_sync, batch_id)
+        return await self._run_sync(self._neutralize_chat_import_summary_perspective_sync, batch_id)
 
     def _neutralize_chat_import_summary_perspective_sync(self, batch_id: str) -> dict[str, int]:
         batch_id = clean_text(batch_id, 120)
@@ -13781,7 +14413,7 @@ class MemoryStore(SummaryBatchStore):
         canonical_summary: str,
         detail_schema_version: int,
     ) -> dict[str, int]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._update_chat_import_summary_detail_sync,
             memory_id,
             detailed_summary,
@@ -13864,7 +14496,7 @@ class MemoryStore(SummaryBatchStore):
         source_message_ids: list[str],
         detail_schema_version: int,
     ) -> dict[str, int]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._update_chat_import_daily_digest_sync,
             batch_id,
             date,
@@ -14054,8 +14686,7 @@ class MemoryStore(SummaryBatchStore):
         offset: int = 0,
         bot_id: str = "",
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._recent_timeline_sync,
             limit,
             scope,
@@ -14165,7 +14796,7 @@ class MemoryStore(SummaryBatchStore):
         include_bot_responses: bool = True,
         excluded_group_ids: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._recent_cross_window_timeline_sync,
             source_scope,
             current_session_id,
@@ -14264,7 +14895,7 @@ class MemoryStore(SummaryBatchStore):
         entity_id: str = "",
         bot_id: str = "",
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._timeline_window_sync,
             start_at,
             end_at,
@@ -14332,7 +14963,7 @@ class MemoryStore(SummaryBatchStore):
         allowed_group_ids: tuple[str, ...] = (),
         denied_group_ids: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._authorized_group_self_timeline_window_sync,
             start_at,
             end_at,
@@ -15168,7 +15799,7 @@ class MemoryStore(SummaryBatchStore):
         exclude_assigned: bool = False,
         bot_id: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._unsummarized_timeline_window_sync,
             session_id,
             scope,
@@ -15255,7 +15886,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def mark_timeline_summarized(self, event_ids: list[str]) -> int:
-        return await asyncio.to_thread(self._mark_timeline_summarized_sync, event_ids)
+        return await self._run_sync(self._mark_timeline_summarized_sync, event_ids)
 
     def _mark_timeline_summarized_sync(self, event_ids: list[str], _commit: bool = True) -> int:
         ids = [clean_text(event_id, 120) for event_id in event_ids if clean_text(event_id, 120)]
@@ -15318,7 +15949,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def get_session_revision(self, session_id: str) -> int:
-        return await asyncio.to_thread(self._get_session_revision_sync, session_id)
+        return await self._run_sync(self._get_session_revision_sync, session_id)
 
     def _get_session_revision_sync(self, session_id: str) -> int:
         normalized_session = clean_text(session_id, 200)
@@ -15332,7 +15963,7 @@ class MemoryStore(SummaryBatchStore):
         return max(0, int(row["revision"] or 0)) if row else 0
 
     async def get_session_revision_state(self, session_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._get_session_revision_state_sync, session_id)
+        return await self._run_sync(self._get_session_revision_state_sync, session_id)
 
     def _get_session_revision_state_sync(self, session_id: str) -> dict[str, Any]:
         normalized_session = clean_text(session_id, 200)
@@ -15418,8 +16049,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         restore_active: bool = False,
     ) -> bool:
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
+        return await self._run_sync(
             self._attach_timeline_checkpoint_sync,
             clean_text(row_id, 160),
             clean_text(checkpoint_id, 160),
@@ -15698,7 +16328,7 @@ class MemoryStore(SummaryBatchStore):
         reason: str = "explicit_rollback",
         exclude_checkpoint_id: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._rollback_session_checkpoint_sync,
             session_id,
             checkpoint_id,
@@ -16117,7 +16747,7 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str = "",
         scope: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._reconcile_checkpoint_state_sync,
             session_id,
             current_checkpoint_id,
@@ -16371,7 +17001,7 @@ class MemoryStore(SummaryBatchStore):
             }
 
     async def get_summary_failure(self, session_id: str) -> dict[str, Any] | None:
-        return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
+        return await self._run_sync(self._get_summary_failure_sync, session_id)
 
     def _get_summary_failure_sync(self, session_id: str) -> dict[str, Any] | None:
         with self._read_conn_sync() as conn:
@@ -16395,7 +17025,7 @@ class MemoryStore(SummaryBatchStore):
         error: str,
         metadata: dict[str, Any] | None = None,
     ) -> int:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._record_summary_failure_sync,
             session_id,
             scope,
@@ -16451,10 +17081,10 @@ class MemoryStore(SummaryBatchStore):
         return int(row["retry_count"] if row else 1)
 
     async def clear_summary_failure(self, session_id: str) -> bool:
-        return await asyncio.to_thread(self._clear_summary_failure_sync, session_id)
+        return await self._run_sync(self._clear_summary_failure_sync, session_id)
 
     async def mark_summary_failure_dead_letter(self, session_id: str, max_retries: int) -> bool:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._mark_summary_failure_dead_letter_sync,
             session_id,
             max_retries,
@@ -16467,7 +17097,7 @@ class MemoryStore(SummaryBatchStore):
         cooldown_seconds: int,
         state: str = "transient_cooldown",
     ) -> bool:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._mark_summary_failure_state_sync,
             session_id,
             clean_text(state, 40) or "transient_cooldown",
@@ -16533,7 +17163,7 @@ class MemoryStore(SummaryBatchStore):
         visibility: str = "shareable",
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._create_cross_window_thread_sync,
             from_session,
             to_session,
@@ -16588,7 +17218,7 @@ class MemoryStore(SummaryBatchStore):
         limit: int = 20,
         session_id: str = "",
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_cross_window_threads_sync, status, limit, session_id)
+        return await self._run_sync(self._list_cross_window_threads_sync, status, limit, session_id)
 
     def _list_cross_window_threads_sync(
         self,
@@ -16617,7 +17247,7 @@ class MemoryStore(SummaryBatchStore):
         return [dict(row) for row in rows]
 
     async def update_cross_window_thread_status(self, thread_id: str, status: str) -> bool:
-        return await asyncio.to_thread(self._update_cross_window_thread_status_sync, thread_id, status)
+        return await self._run_sync(self._update_cross_window_thread_status_sync, thread_id, status)
 
     def _update_cross_window_thread_status_sync(self, thread_id: str, status: str) -> bool:
         with self._lock:
@@ -16641,7 +17271,7 @@ class MemoryStore(SummaryBatchStore):
         user_id: str = "",
         bot_id: str = "",
     ) -> str:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._add_injection_log_sync,
             session_id,
             scope,
@@ -16720,7 +17350,7 @@ class MemoryStore(SummaryBatchStore):
         scope: str = "",
         session_id: str = "",
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._recent_injection_logs_sync, limit, scope, session_id)
+        return await self._run_sync(self._recent_injection_logs_sync, limit, scope, session_id)
 
     def _recent_injection_logs_sync(self, limit: int, scope: str, session_id: str) -> list[dict[str, Any]]:
         params: list[Any] = []
@@ -16948,7 +17578,7 @@ class MemoryStore(SummaryBatchStore):
         strict_session_only: bool = False,
     ) -> list[MemoryRecord]:
         """Read a small schedule-focused snapshot without waiting on the shared writer lock."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_schedule_context_memories_sync,
             session_id,
             user_id,
@@ -17280,7 +17910,7 @@ class MemoryStore(SummaryBatchStore):
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         """Load identity metadata ONLY for ACL-authorized private/group user IDs."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_authorized_target_identities_sync,
             tuple(private_user_ids or ()),
             tuple(allowed_group_ids or ()),
@@ -17450,7 +18080,7 @@ class MemoryStore(SummaryBatchStore):
         platform: str = "",
     ) -> int:
         """Count unsummarized private timeline events for an authorized user (count only, zero content)."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._count_unsummarized_private_timeline_sync,
             clean_text(user_id, 160),
             clean_text(start_at, 80),
@@ -17578,7 +18208,7 @@ class MemoryStore(SummaryBatchStore):
         target_filter: dict[str, Any] | None,
         include_pending: bool = False,
     ) -> list[MemoryRecord]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_target_person_candidate_memories_sync,
             target_filter,
             include_pending,
@@ -17618,7 +18248,7 @@ class MemoryStore(SummaryBatchStore):
 
         Corresponds to optimization_plan.md §6.1/§6.2.
         """
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_retrieval_candidate_bundle_sync,
             materialize_limit,
             current_window or {},
@@ -18568,7 +19198,7 @@ class MemoryStore(SummaryBatchStore):
         ``bot_personal:<digest>`` row is an internal synthetic session, not a
         chat a user can import memories into.
         """
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_memory_buckets_sync,
             limit,
             include_raw_events,
@@ -18576,7 +19206,7 @@ class MemoryStore(SummaryBatchStore):
         )
 
     async def preferred_private_session_id(self, user_id: str, bot_id: str = "") -> str:
-        return await asyncio.to_thread(self._preferred_private_session_id_sync, user_id, bot_id)
+        return await self._run_sync(self._preferred_private_session_id_sync, user_id, bot_id)
 
     def _preferred_private_session_id_sync(self, user_id: str, bot_id: str = "") -> str:
         user_id = clean_text(user_id, 120)
@@ -19260,7 +19890,7 @@ class MemoryStore(SummaryBatchStore):
 
     async def repair_dirty_group_names(self, *, dry_run: bool = True) -> dict[str, Any]:
         """Preview or atomically clean legacy stringified Group reprs across storage tables."""
-        return await asyncio.to_thread(self._repair_dirty_group_names_sync, dry_run)
+        return await self._run_sync(self._repair_dirty_group_names_sync, dry_run)
 
     def _repair_dirty_group_names_sync(self, dry_run: bool = True) -> dict[str, Any]:
         like_clause = "(%s LIKE 'Group ID:%%' OR %s LIKE '%%Name:%%' OR %s LIKE '%%Avatar:%%')"
@@ -19334,7 +19964,7 @@ class MemoryStore(SummaryBatchStore):
         effect: str = "",
         enabled_only: bool = True,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._list_acl_rules_sync,
             owner_scope,
             owner_id,
@@ -19394,7 +20024,7 @@ class MemoryStore(SummaryBatchStore):
         enabled: bool = True,
         note: str = "",
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._upsert_acl_rule_sync,
             owner_scope,
             owner_id,
@@ -19461,7 +20091,7 @@ class MemoryStore(SummaryBatchStore):
         return self._acl_rule_from_row(row) if row else data
 
     async def delete_acl_rule(self, rule_id: str) -> bool:
-        return await asyncio.to_thread(self._delete_acl_rule_sync, rule_id)
+        return await self._run_sync(self._delete_acl_rule_sync, rule_id)
 
     def _delete_acl_rule_sync(self, rule_id: str) -> bool:
         with self._lock:
@@ -19480,7 +20110,7 @@ class MemoryStore(SummaryBatchStore):
         return item
 
     async def get_acl_policy(self, window_scope: str, window_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._get_acl_policy_sync, window_scope, window_id)
+        return await self._run_sync(self._get_acl_policy_sync, window_scope, window_id)
 
     def _get_acl_policy_sync(self, window_scope: str, window_id: str) -> dict[str, Any]:
         window_scope = clean_text(window_scope, 40)
@@ -19495,7 +20125,7 @@ class MemoryStore(SummaryBatchStore):
         return self._acl_policy_from_row(row)
 
     async def list_acl_policies(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_acl_policies_sync)
+        return await self._run_sync(self._list_acl_policies_sync)
 
     def _list_acl_policies_sync(self) -> list[dict[str, Any]]:
         with self._read_conn_sync() as conn:
@@ -19512,7 +20142,7 @@ class MemoryStore(SummaryBatchStore):
         capture_enabled: Any = _ACL_UNSET,
         recall_enabled: Any = _ACL_UNSET,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._upsert_acl_policy_sync,
             window_scope,
             window_id,
@@ -19597,7 +20227,7 @@ class MemoryStore(SummaryBatchStore):
         return self._acl_policy_from_row(row) if row else data
 
     async def delete_acl_policy(self, window_scope: str, window_id: str) -> bool:
-        return await asyncio.to_thread(self._delete_acl_policy_sync, window_scope, window_id)
+        return await self._run_sync(self._delete_acl_policy_sync, window_scope, window_id)
 
     def _delete_acl_policy_sync(
         self,
@@ -19632,7 +20262,7 @@ class MemoryStore(SummaryBatchStore):
         delete_policies: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Atomically apply a batch of ACL rule/policy mutations in one transaction."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._apply_acl_batch_sync,
             upsert_rules or [],
             delete_rule_ids or [],
@@ -20116,7 +20746,7 @@ class MemoryStore(SummaryBatchStore):
         confidence_delta: float = 0.0,
         emotional_delta: float = 0.0,
     ) -> bool:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._update_memory_reaction_feedback_sync,
             memory_id,
             reaction,
@@ -20223,7 +20853,7 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         if not memory_id:
             return {}
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._delete_memory_report_sync, memory_id, purge_sources
         )
 
@@ -20245,7 +20875,7 @@ class MemoryStore(SummaryBatchStore):
         self, *, user_id: str, platform: str = "", bot_id: str = ""
     ) -> dict[str, Any]:
         """按人擦除（被遗忘权）：记忆、原话、人卡、分量、情绪、画像、注入日志一起清。"""
-        result = await asyncio.to_thread(
+        result = await self._run_sync(
             self._erase_person_data_sync, user_id, platform, bot_id
         )
         self.invalidate_registered_caches(reason="erase_person_data")
@@ -20980,7 +21610,7 @@ class MemoryStore(SummaryBatchStore):
                 return True
 
     async def approve_livingmemory_imports(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._approve_livingmemory_imports_sync)
+        return await self._run_sync(self._approve_livingmemory_imports_sync)
 
     def _approve_livingmemory_imports_sync(self) -> dict[str, Any]:
         now = utc_now()
@@ -21022,7 +21652,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def list_livingmemory_content_repair_candidates(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_livingmemory_content_repair_candidates_sync)
+        return await self._run_sync(self._list_livingmemory_content_repair_candidates_sync)
 
     def _list_livingmemory_content_repair_candidates_sync(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -21041,7 +21671,7 @@ class MemoryStore(SummaryBatchStore):
         return candidates
 
     async def update_livingmemory_import_payload(self, memory_id: str, payload: dict[str, Any]) -> bool:
-        return await asyncio.to_thread(self._update_livingmemory_import_payload_sync, memory_id, payload)
+        return await self._run_sync(self._update_livingmemory_import_payload_sync, memory_id, payload)
 
     def _update_livingmemory_import_payload_sync(self, memory_id: str, payload: dict[str, Any]) -> bool:
         with self._lock:
@@ -21133,7 +21763,7 @@ class MemoryStore(SummaryBatchStore):
             return cur.rowcount > 0
 
     async def maintenance_repair(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._maintenance_repair_sync)
+        return await self._run_sync(self._maintenance_repair_sync)
 
     def _maintenance_repair_sync(self) -> dict[str, Any]:
         with self._lock, self._transaction_sync():
@@ -21271,7 +21901,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def list_decay_candidate_pool(self, limit: int = 2000) -> list[MemoryRecord]:
-        return await asyncio.to_thread(self._list_decay_candidate_pool_sync, limit)
+        return await self._run_sync(self._list_decay_candidate_pool_sync, limit)
 
     def _list_decay_candidate_pool_sync(self, limit: int) -> list[MemoryRecord]:
         with self._lock:
@@ -21293,7 +21923,7 @@ class MemoryStore(SummaryBatchStore):
     async def archive_raw_events_older_than(
         self, cutoff_at: str, limit: int = 1000, *, protect_imprint: bool = True
     ) -> int:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._archive_raw_events_older_than_sync, cutoff_at, limit, protect_imprint
         )
 
@@ -21353,7 +21983,7 @@ class MemoryStore(SummaryBatchStore):
         return archived
 
     async def archive_expired_pending_candidates(self, cutoff_at: str, limit: int = 1000) -> int:
-        return await asyncio.to_thread(self._archive_expired_pending_candidates_sync, cutoff_at, limit)
+        return await self._run_sync(self._archive_expired_pending_candidates_sync, cutoff_at, limit)
 
     def _archive_expired_pending_candidates_sync(self, cutoff_at: str, limit: int) -> int:
         cutoff_at = clean_text(cutoff_at, 80)
@@ -21415,7 +22045,7 @@ class MemoryStore(SummaryBatchStore):
         summary_batch_cutoff: str = "",
         tombstone_cutoff: str = "",
     ) -> dict[str, int]:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._prune_retained_rows_sync,
             summarized_timeline_cutoff,
             unsummarized_timeline_cutoff,
@@ -21451,7 +22081,7 @@ class MemoryStore(SummaryBatchStore):
                 "quarantined_frozen_events": int((frozen[0] if frozen else 0) or 0),
             }
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def list_summary_backlog_sessions(self, *, limit: int = 5) -> list[dict[str, Any]]:
         """Sessions whose raw timeline never became memory, oldest backlog first.
@@ -21492,7 +22122,7 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchall()
                 return [dict(row) for row in rows]
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     _INVALID_IDENTITY_SPEAKER_NAMES = frozenset(
         {
@@ -21623,7 +22253,7 @@ class MemoryStore(SummaryBatchStore):
                         return candidate
                 return ""
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def repair_synthetic_proactive_unknown_records(
         self,
@@ -21641,13 +22271,13 @@ class MemoryStore(SummaryBatchStore):
             mode = "preview" if dry_run else "apply"
 
         if mode == "preview":
-            return await asyncio.to_thread(plan_or_apply_repair_sync, self, dry_run=True)
+            return await self._run_sync(plan_or_apply_repair_sync, self, dry_run=True)
         if mode == "apply":
-            return await asyncio.to_thread(
+            return await self._run_sync(
                 plan_or_apply_repair_sync, self, dry_run=False, mark_completed=True
             )
         if mode == "revert":
-            return await asyncio.to_thread(revert_repair_sync, self)
+            return await self._run_sync(revert_repair_sync, self)
         raise ValueError("action must be preview, apply, or revert")
 
     def _prune_retained_rows_sync(
@@ -21665,7 +22295,8 @@ class MemoryStore(SummaryBatchStore):
         summary_batch_cutoff = clean_text(summary_batch_cutoff, 80)
         tombstone_cutoff = clean_text(tombstone_cutoff, 80)
         safe_limit = max(1, int(limit or 1))
-        deleted = {
+        batch_cap = PRUNE_DELETE_BATCH_SIZE
+        deleted: dict[str, int] = {
             "timeline": 0,
             "injection_logs": 0,
         }
@@ -21674,11 +22305,23 @@ class MemoryStore(SummaryBatchStore):
             deleted["summary_batch_events"] = 0
         if tombstone_cutoff:
             deleted["tombstones"] = 0
-        with self._lock:
-            with self._transaction_sync():
-                expired_timeline_ids: list[str] = []
-                if summarized_timeline_cutoff:
-                    rows = self._conn.execute(
+
+        def _record_retention_tombstones(expired_ids: list[str]) -> None:
+            for chunk in _chunk_sequence(expired_ids, SQLITE_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO message_retention_tombstones(source_id) "
+                    f"SELECT source_id FROM message_source_tombstones WHERE source_id IN ({placeholders})",
+                    chunk,
+                )
+
+        # 1. Summarized timeline rows: read-pick <= 500 IDs via RO handle, then short write-lock PK delete.
+        if summarized_timeline_cutoff:
+            remaining = safe_limit
+            while remaining > 0 and not self._is_closing():
+                take = min(batch_cap, remaining)
+                with self._read_conn_sync() as rconn:
+                    rows = rconn.execute(
                         """
                         SELECT id
                         FROM timeline
@@ -21688,17 +22331,36 @@ class MemoryStore(SummaryBatchStore):
                         ORDER BY COALESCE(julianday(NULLIF(occurred_at, '')),julianday(NULLIF(created_at, '')),0) ASC
                         LIMIT ?
                         """,
-                        (summarized_timeline_cutoff, safe_limit),
+                        (summarized_timeline_cutoff, take),
                     ).fetchall()
-                    ids = [row["id"] for row in rows]
-                    if ids:
+                ids = [row["id"] for row in rows]
+                if not ids:
+                    break
+                batch_deleted = 0
+                with self._lock:
+                    with self._transaction_sync():
                         self._mark_timeline_sources_expired_sync(ids)
-                        result: dict[str, int] = {}
-                        self._delete_many_by_ids("timeline", "id", ids, result)
-                        deleted["timeline"] = result.get("timeline", 0)
-                        expired_timeline_ids.extend(ids)
-                if unsummarized_timeline_cutoff:
-                    rows = self._conn.execute(
+                        for chunk in _chunk_sequence(ids, SQLITE_IN_CHUNK_SIZE):
+                            placeholders = ",".join("?" for _ in chunk)
+                            cur = self._conn.execute(
+                                f"DELETE FROM timeline WHERE id IN ({placeholders}) "
+                                "AND summarized_at!='' AND retention_class!='historical_archive'",
+                                chunk,
+                            )
+                            batch_deleted += int(cur.rowcount or 0)
+                        _record_retention_tombstones(ids)
+                deleted["timeline"] += batch_deleted
+                remaining -= len(ids)
+                if len(ids) < take or batch_deleted <= 0:
+                    break
+
+        # 2. Unsummarized timeline rows: read-pick <= 500 IDs via RO handle, then short write-lock PK delete.
+        if unsummarized_timeline_cutoff:
+            remaining = safe_limit
+            while remaining > 0 and not self._is_closing():
+                take = min(batch_cap, remaining)
+                with self._read_conn_sync() as rconn:
+                    rows = rconn.execute(
                         """
                         SELECT id
                         FROM timeline
@@ -21709,23 +22371,36 @@ class MemoryStore(SummaryBatchStore):
                         ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
                         LIMIT ?
                         """,
-                        (unsummarized_timeline_cutoff, safe_limit),
+                        (unsummarized_timeline_cutoff, take),
                     ).fetchall()
-                    ids = [row["id"] for row in rows]
-                    if ids:
-                        result: dict[str, int] = {}
-                        self._delete_many_by_ids("timeline", "id", ids, result)
-                        deleted["timeline"] = deleted.get("timeline", 0) + result.get("timeline", 0)
-                        expired_timeline_ids.extend(ids)
-                for chunk in _chunk_sequence(expired_timeline_ids, SQLITE_IN_CHUNK_SIZE):
-                    placeholders = ",".join("?" for _ in chunk)
-                    self._conn.execute(
-                        "INSERT OR IGNORE INTO message_retention_tombstones(source_id) "
-                        f"SELECT source_id FROM message_source_tombstones WHERE source_id IN ({placeholders})",
-                        chunk,
-                    )
-                if injection_log_cutoff:
-                    rows = self._conn.execute(
+                ids = [row["id"] for row in rows]
+                if not ids:
+                    break
+                batch_deleted = 0
+                with self._lock:
+                    with self._transaction_sync():
+                        for chunk in _chunk_sequence(ids, SQLITE_IN_CHUNK_SIZE):
+                            placeholders = ",".join("?" for _ in chunk)
+                            cur = self._conn.execute(
+                                f"DELETE FROM timeline WHERE id IN ({placeholders}) "
+                                "AND summarized_at='' AND retention_class!='historical_archive' "
+                                "AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=timeline.id)",
+                                chunk,
+                            )
+                            batch_deleted += int(cur.rowcount or 0)
+                        _record_retention_tombstones(ids)
+                deleted["timeline"] += batch_deleted
+                remaining -= len(ids)
+                if len(ids) < take or batch_deleted <= 0:
+                    break
+
+        # 3. Injection logs: read-pick <= 500 IDs via RO handle, then short write-lock PK delete.
+        if injection_log_cutoff:
+            remaining = safe_limit
+            while remaining > 0 and not self._is_closing():
+                take = min(batch_cap, remaining)
+                with self._read_conn_sync() as rconn:
+                    rows = rconn.execute(
                         """
                         SELECT id
                         FROM injection_logs
@@ -21733,52 +22408,95 @@ class MemoryStore(SummaryBatchStore):
                         ORDER BY created_at ASC
                         LIMIT ?
                         """,
-                        (injection_log_cutoff, safe_limit),
+                        (injection_log_cutoff, take),
                     ).fetchall()
-                    ids = [row["id"] for row in rows]
-                    if ids:
-                        result = {}
+                ids = [row["id"] for row in rows]
+                if not ids:
+                    break
+                result: dict[str, int] = {}
+                with self._lock:
+                    with self._transaction_sync():
                         self._delete_many_by_ids("injection_logs", "id", ids, result)
-                        deleted["injection_logs"] = result.get("injection_logs", 0)
-                if summary_batch_cutoff and self._table_exists_sync("summary_batches"):
-                    batch_rows = self._conn.execute(
-                        """
-                        SELECT b.id
-                        FROM summary_batches b
-                        WHERE b.state IN ('completed', 'no_memory')
-                          AND COALESCE(NULLIF(b.updated_at, ''), b.created_at) < ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM summary_batch_events e
-                              JOIN timeline t ON t.id = e.event_id
-                              WHERE e.batch_id = b.id AND t.summarized_at = ''
-                          )
-                        ORDER BY COALESCE(NULLIF(b.updated_at, ''), b.created_at) ASC
-                        LIMIT ?
-                        """,
-                        (summary_batch_cutoff, safe_limit),
-                    ).fetchall()
-                    batch_ids = [clean_text(row["id"], 160) for row in batch_rows if clean_text(row["id"], 160)]
-                    if batch_ids:
-                        for chunk in _chunk_sequence(batch_ids, SQLITE_IN_CHUNK_SIZE):
-                            placeholders = ",".join("?" for _ in chunk)
-                            deleted["summary_batch_events"] += int(
+                batch_deleted = int(result.get("injection_logs", 0) or 0)
+                deleted["injection_logs"] += batch_deleted
+                remaining -= len(ids)
+                if len(ids) < take or batch_deleted <= 0:
+                    break
+
+        # 4. Summary batches: read-pick <= 500 IDs via RO handle, then short write-lock PK delete.
+        if summary_batch_cutoff:
+            has_batches = False
+            with self._read_conn_sync() as rconn:
+                has_batches = (
+                    rconn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='summary_batches'"
+                    ).fetchone()
+                    is not None
+                )
+            if has_batches:
+                remaining = safe_limit
+                while remaining > 0 and not self._is_closing():
+                    take = min(batch_cap, remaining)
+                    with self._read_conn_sync() as rconn:
+                        batch_rows = rconn.execute(
+                            """
+                            SELECT b.id
+                            FROM summary_batches b
+                            WHERE b.state IN ('completed', 'no_memory')
+                              AND COALESCE(NULLIF(b.updated_at, ''), b.created_at) < ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM summary_batch_events e
+                                  JOIN timeline t ON t.id = e.event_id
+                                  WHERE e.batch_id = b.id AND t.summarized_at = ''
+                              )
+                            ORDER BY COALESCE(NULLIF(b.updated_at, ''), b.created_at) ASC
+                            LIMIT ?
+                            """,
+                            (summary_batch_cutoff, take),
+                        ).fetchall()
+                    batch_ids = [
+                        clean_text(row["id"], 160)
+                        for row in batch_rows
+                        if clean_text(row["id"], 160)
+                    ]
+                    if not batch_ids:
+                        break
+                    batch_removed = 0
+                    with self._lock:
+                        with self._transaction_sync():
+                            for chunk in _chunk_sequence(batch_ids, SQLITE_IN_CHUNK_SIZE):
+                                placeholders = ",".join("?" for _ in chunk)
+                                deleted["summary_batch_events"] += int(
+                                    self._conn.execute(
+                                        f"DELETE FROM summary_batch_events WHERE batch_id IN ({placeholders})",
+                                        chunk,
+                                    ).rowcount
+                                    or 0
+                                )
                                 self._conn.execute(
-                                    f"DELETE FROM summary_batch_events WHERE batch_id IN ({placeholders})",
+                                    f"DELETE FROM summary_batch_calls WHERE batch_id IN ({placeholders})",
                                     chunk,
-                                ).rowcount or 0
-                            )
-                            self._conn.execute(
-                                f"DELETE FROM summary_batch_calls WHERE batch_id IN ({placeholders})",
-                                chunk,
-                            )
-                            deleted["summary_batches"] += int(
-                                self._conn.execute(
-                                    f"DELETE FROM summary_batches WHERE id IN ({placeholders})",
-                                    chunk,
-                                ).rowcount or 0
-                            )
-                if tombstone_cutoff:
-                    tomb_rows = self._conn.execute(
+                                )
+                                removed_now = int(
+                                    self._conn.execute(
+                                        f"DELETE FROM summary_batches WHERE id IN ({placeholders})",
+                                        chunk,
+                                    ).rowcount
+                                    or 0
+                                )
+                                batch_removed += removed_now
+                                deleted["summary_batches"] += removed_now
+                    remaining -= len(batch_ids)
+                    if len(batch_ids) < take or batch_removed <= 0:
+                        break
+
+        # 5. Tombstones: read-pick <= 500 IDs via RO handle, then short write-lock PK delete.
+        if tombstone_cutoff:
+            remaining = safe_limit
+            while remaining > 0 and not self._is_closing():
+                take = min(batch_cap, remaining)
+                with self._read_conn_sync() as rconn:
+                    tomb_rows = rconn.execute(
                         """
                         SELECT t.source_id
                         FROM message_source_tombstones t
@@ -21789,29 +22507,47 @@ class MemoryStore(SummaryBatchStore):
                         ORDER BY t.deleted_at ASC, t.source_id ASC
                         LIMIT ?
                         """,
-                        (tombstone_cutoff, safe_limit),
+                        (tombstone_cutoff, take),
                     ).fetchall()
-                    self._delete_many_by_ids(
-                        "message_source_tombstones", "source_id", [row[0] for row in tomb_rows], deleted
-                    )
-                    deleted["tombstones"] = deleted.pop("message_source_tombstones", 0)
-                try:
-                    self._conn.execute(
-                        """
-                        DELETE FROM vector_corpus_changes
-                        WHERE seq <= (
-                            SELECT COALESCE(MAX(seq), 0) - 8192
-                            FROM vector_corpus_changes
+                tomb_ids = [row[0] for row in tomb_rows]
+                if not tomb_ids:
+                    break
+                tomb_result: dict[str, int] = {}
+                with self._lock:
+                    with self._transaction_sync():
+                        self._delete_many_by_ids(
+                            "message_source_tombstones",
+                            "source_id",
+                            tomb_ids,
+                            tomb_result,
                         )
-                        """
-                    )
-                except sqlite3.OperationalError:
-                    pass
+                batch_deleted = int(tomb_result.get("message_source_tombstones", 0) or 0)
+                deleted["tombstones"] += batch_deleted
+                remaining -= len(tomb_ids)
+                if len(tomb_ids) < take or batch_deleted <= 0:
+                    break
+
+        # 6. Trim vector_corpus_changes tail under a brief write lock.
+        if not self._is_closing():
+            with self._lock:
+                with self._transaction_sync():
+                    try:
+                        self._conn.execute(
+                            """
+                            DELETE FROM vector_corpus_changes
+                            WHERE seq <= (
+                                SELECT COALESCE(MAX(seq), 0) - 8192
+                                FROM vector_corpus_changes
+                            )
+                            """
+                        )
+                    except sqlite3.OperationalError:
+                        pass
         return deleted
 
     async def archive_stale_pending_memories(self, cutoff_at: str, limit: int = 500) -> int:
         """冷归档没人审的候选（P0-5：真正的工作丢给线程，别冻住事件循环）。"""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._archive_stale_pending_memories_sync, cutoff_at, limit
         )
 
@@ -21888,7 +22624,7 @@ class MemoryStore(SummaryBatchStore):
         reason: str,
         supersedes_id: str = "",
     ) -> int:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._archive_memories_sync,
             memory_ids,
             reason,
@@ -21935,7 +22671,7 @@ class MemoryStore(SummaryBatchStore):
         return archived
 
     async def list_review_queue(self, limit: int = 20) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_review_queue_sync, limit)
+        return await self._run_sync(self._list_review_queue_sync, limit)
 
     def _list_review_queue_sync(self, limit: int) -> list[dict[str, Any]]:
         with self._read_conn_sync() as conn:
@@ -22424,7 +23160,7 @@ class MemoryStore(SummaryBatchStore):
     async def fade_memories(self, updates: list[dict[str, Any]]) -> int:
         """把一批记忆「淡化」一档：只降 salience、记下淡到第几步，不删行。"""
 
-        return await asyncio.to_thread(self._fade_memories_sync, updates)
+        return await self._run_sync(self._fade_memories_sync, updates)
 
     def _fade_memories_sync(self, updates: list[dict[str, Any]]) -> int:
         items: list[dict[str, Any]] = []
@@ -22496,7 +23232,7 @@ class MemoryStore(SummaryBatchStore):
         reinforcement_delta: float = DEFAULT_ACCESS_REINFORCEMENT_STEP,
     ) -> int:
         """Record active tool recall / deep read and increment reinforcement cleanly."""
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._mark_accessed_sync,
             memory_ids,
             when,
@@ -22554,7 +23290,7 @@ class MemoryStore(SummaryBatchStore):
         ``last_accessed_at``, and ``reinforcement_score`` remain reserved for
         genuine active tool recalls / deep reads (``mark_accessed``).
         """
-        return await asyncio.to_thread(self._mark_injected_sync, memory_ids, when)
+        return await self._run_sync(self._mark_injected_sync, memory_ids, when)
 
     def _mark_injected_sync(self, memory_ids: list[str], when: str = "") -> int:
         ids = list(
@@ -23031,7 +23767,7 @@ class MemoryStore(SummaryBatchStore):
         ``max_rows == 0`` skips transcoding (while still honoring ``purge_archived_orphans``);
         ``max_rows > 0`` caps the number of transcoded rows.
         """
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._transcode_memory_embeddings_sync,
             target_precision,
             batch_size,
@@ -23184,7 +23920,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     async def database_health_snapshot(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._database_health_snapshot_sync)
+        return await self._run_sync(self._database_health_snapshot_sync)
 
     async def scrub_bloated_timeline_metadata(
         self,
@@ -23197,7 +23933,7 @@ class MemoryStore(SummaryBatchStore):
         Preserve timeline metadata referenced by capture receipts, active source
         watches or current role inputs.
         """
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._scrub_bloated_timeline_metadata_sync,
             batch_size,
             max_rows,
@@ -23439,6 +24175,7 @@ class MemoryStore(SummaryBatchStore):
         transcode_limit: int | None = 20000,
         vacuum_pages: int = 2000,
         run_full_vacuum: bool = False,
+        allow_large_full_vacuum: bool = False,
     ) -> dict[str, Any]:
         """Run embedding precision transcode + incremental/full vacuum + PRAGMA optimize.
 
@@ -23446,12 +24183,13 @@ class MemoryStore(SummaryBatchStore):
         ``transcode_limit is None`` or ``< 0`` transcodes all mismatched rows;
         ``transcode_limit > 0`` caps transcoded rows to that limit.
         """
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._optimize_and_shrink_sync,
             target_precision,
             transcode_limit,
             vacuum_pages,
             run_full_vacuum,
+            allow_large_full_vacuum,
         )
 
     def _table_rowid_bounds_sync(self, table: str) -> tuple[int, int | None, int | None]:
@@ -23468,21 +24206,52 @@ class MemoryStore(SummaryBatchStore):
         transcode_limit: int | None = 20000,
         vacuum_pages: int = 2000,
         run_full_vacuum: bool = False,
+        allow_large_full_vacuum: bool = False,
     ) -> dict[str, Any]:
-        precision = normalize_vector_precision(
-            target_precision or getattr(self, "vector_storage_precision", DEFAULT_VECTOR_PRECISION)
-        )
-        before = self._database_file_snapshot()
-        before_total = int(before.get("db_bytes", 0)) + int(before.get("wal_bytes", 0)) + int(before.get("shm_bytes", 0))
-        disk_preflight = self._full_vacuum_disk_preflight(int(before.get("db_bytes", 0)))
-        if run_full_vacuum and not disk_preflight["ok"]:
-            preflight_code = str(disk_preflight.get("reason") or "insufficient_disk_space")
-            return {
-                "ok": False,
-                "error_code": preflight_code,
-                "error": disk_preflight["message"],
-                "disk_preflight": disk_preflight,
-                "transcode": {
+        def _run() -> dict[str, Any]:
+            precision = normalize_vector_precision(
+                target_precision or getattr(self, "vector_storage_precision", DEFAULT_VECTOR_PRECISION)
+            )
+            before = self._database_file_snapshot()
+            db_bytes_before = max(0, int(before.get("db_bytes", 0)))
+            before_total = (
+                db_bytes_before
+                + max(0, int(before.get("wal_bytes", 0)))
+                + max(0, int(before.get("shm_bytes", 0)))
+            )
+            large_db_downgraded = bool(
+                run_full_vacuum
+                and not allow_large_full_vacuum
+                and db_bytes_before > LARGE_DB_FULL_VACUUM_THRESHOLD_BYTES
+            )
+            effective_full_vacuum = bool(run_full_vacuum and not large_db_downgraded)
+            disk_preflight = self._full_vacuum_disk_preflight(db_bytes_before)
+            if effective_full_vacuum and not disk_preflight["ok"]:
+                preflight_code = str(disk_preflight.get("reason") or "insufficient_disk_space")
+                return {
+                    "ok": False,
+                    "error_code": preflight_code,
+                    "error": disk_preflight["message"],
+                    "disk_preflight": disk_preflight,
+                    "transcode": {
+                        "skipped": True,
+                        "target_precision": precision,
+                        "transcoded": 0,
+                        "purged_orphans": 0,
+                        "skipped_invalid": 0,
+                        "bytes_before": 0,
+                        "bytes_after": 0,
+                        "bytes_saved": 0,
+                    },
+                    "vacuum_mode": f"full_vacuum_blocked_{preflight_code}",
+                    "large_db_downgraded": False,
+                    "fts_rebuilt": [],
+                    "before_bytes": before_total,
+                    "after_bytes": before_total,
+                    "bytes_reclaimed": 0,
+                }
+            if transcode_limit is not None and int(transcode_limit) == 0:
+                transcode = {
                     "skipped": True,
                     "target_precision": precision,
                     "transcoded": 0,
@@ -23491,137 +24260,251 @@ class MemoryStore(SummaryBatchStore):
                     "bytes_before": 0,
                     "bytes_after": 0,
                     "bytes_saved": 0,
-                },
-                "vacuum_mode": f"full_vacuum_blocked_{preflight_code}",
-                "fts_rebuilt": [],
-                "before_bytes": before_total,
-                "after_bytes": before_total,
-                "bytes_reclaimed": 0,
-            }
-        if transcode_limit is not None and int(transcode_limit) == 0:
-            transcode = {
-                "skipped": True,
-                "target_precision": precision,
-                "transcoded": 0,
-                "purged_orphans": 0,
-                "skipped_invalid": 0,
-                "bytes_before": 0,
-                "bytes_after": 0,
-                "bytes_saved": 0,
-            }
-        else:
-            transcode = self._transcode_memory_embeddings_sync(
-                target_precision=precision,
-                batch_size=500,
-                max_rows=transcode_limit,
-                purge_archived_orphans=True,
-            )
-        vacuum_mode = "none"
-        fts_rebuilt: list[str] = []
-        blocked_after_transcode: dict[str, Any] | None = None
-        with self._lock:
-            _run_bounded_pragma_optimize(self._conn)
-            try:
-                auto_vacuum = int(self._conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
-            except sqlite3.OperationalError:
-                auto_vacuum = 0
-            if run_full_vacuum:
+                }
+            else:
+                transcode = self._transcode_memory_embeddings_sync(
+                    target_precision=precision,
+                    batch_size=500,
+                    max_rows=transcode_limit,
+                    purge_archived_orphans=True,
+                )
+            vacuum_mode = "none"
+            fts_rebuilt: list[str] = []
+            fts_rebuild_errors: dict[str, str] = {}
+            blocked_after_transcode: dict[str, Any] | None = None
+
+            with self._lock:
+                try:
+                    auto_vacuum = int(self._conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
+                except sqlite3.OperationalError:
+                    auto_vacuum = 0
+
+            if effective_full_vacuum:
                 current_files = self._database_file_snapshot()
                 disk_preflight = self._full_vacuum_disk_preflight(
-                    max(int(before.get("db_bytes", 0)), int(current_files.get("db_bytes", 0)))
+                    max(db_bytes_before, max(0, int(current_files.get("db_bytes", 0))))
                 )
                 if not disk_preflight["ok"]:
                     preflight_code = str(disk_preflight.get("reason") or "insufficient_disk_space")
                     vacuum_mode = f"full_vacuum_blocked_{preflight_code}"
                     blocked_after_transcode = disk_preflight
                 else:
-                    mem_bounds_before: tuple[int, int | None, int | None] | None = None
-                    tl_bounds_before: tuple[int, int | None, int | None] | None = None
-                    try:
-                        if self._fts_enabled and self._fts_uses_rowid:
-                            mem_bounds_before = self._table_rowid_bounds_sync("memories")
-                        if self._source_fts_enabled:
-                            tl_bounds_before = self._table_rowid_bounds_sync("timeline")
-                    except sqlite3.OperationalError:
-                        mem_bounds_before = None
-                        tl_bounds_before = None
-                    try:
-                        if auto_vacuum != 2:
-                            self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                        self._conn.execute("VACUUM")
-                        vacuum_mode = "full_vacuum_incremental_enabled"
-                    except sqlite3.OperationalError as exc:
-                        vacuum_mode = f"full_vacuum_skipped:{clean_text(exc, 80)}"
-                    else:
-                        # Guard implicit rowid-keyed FTS5 tables in case a SQLite build
-                        # compacts implicit rowids during VACUUM.
-                        if mem_bounds_before is not None:
+                    # Step 1: Hold maintenance RO barrier & drain ALL read-only connections
+                    # throughout VACUUM + FTS rebuild + WAL truncation so concurrent readers
+                    # cannot reopen RO handles (prevents WinError 1224 / database locked).
+                    with self._maintenance_ro_barrier_sync():
+                        with self._lock:
                             try:
-                                if self._table_rowid_bounds_sync("memories") != mem_bounds_before:
-                                    self._rebuild_memory_fts_sync()
-                                    self._conn.commit()
-                                    fts_rebuilt.append("memory_fts")
-                            except sqlite3.OperationalError:
-                                pass
-                        if tl_bounds_before is not None:
-                            try:
-                                if self._table_rowid_bounds_sync("timeline") != tl_bounds_before:
-                                    with self._transaction_sync():
-                                        self._conn.execute(
-                                            "INSERT INTO timeline_source_fts(timeline_source_fts) VALUES('rebuild')"
+                                try:
+                                    self._conn.execute("PRAGMA mmap_size=0")
+                                except sqlite3.OperationalError:
+                                    pass
+                                try:
+                                    if self._conn.in_transaction:
+                                        self._conn.commit()
+                                except sqlite3.Error:
+                                    pass
+                                try:
+                                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                except sqlite3.OperationalError:
+                                    pass
+
+                                bounds_before: dict[str, tuple[int, int | None, int | None]] = {}
+                                for spec in _FTS_REBUILD_REGISTRY:
+                                    if not getattr(self, spec.enabled_attr, False):
+                                        continue
+                                    if spec.requires_rowid_flag and not getattr(
+                                        self, spec.requires_rowid_flag, False
+                                    ):
+                                        continue
+                                    try:
+                                        bounds_before[spec.fts_table] = self._table_rowid_bounds_sync(
+                                            spec.source_table
                                         )
-                                    fts_rebuilt.append("timeline_source_fts")
-                            except sqlite3.OperationalError:
-                                pass
+                                    except sqlite3.OperationalError:
+                                        pass
+
+                                try:
+                                    if auto_vacuum != 2:
+                                        self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                                    self._conn.execute("VACUUM")
+                                    vacuum_mode = "full_vacuum_incremental_enabled"
+                                except sqlite3.OperationalError as exc:
+                                    vacuum_mode = f"full_vacuum_skipped:{clean_text(exc, 80)}"
+                                else:
+                                    # Rebuild every registered FTS5 table whose source implicit rowids
+                                    # compacted during VACUUM or whose rowid mapping is misaligned.
+                                    # NEVER swallow OperationalError: mark ok=False and persist
+                                    # fts_needs_rebuild=1 so next startup/retry heals rowids.
+                                    for spec in _FTS_REBUILD_REGISTRY:
+                                        if spec.fts_table not in bounds_before:
+                                            continue
+                                        try:
+                                            shifted = (
+                                                self._table_rowid_bounds_sync(spec.source_table)
+                                                != bounds_before[spec.fts_table]
+                                            )
+                                            misaligned = (
+                                                bool(getattr(self, spec.misalignment_method)())
+                                                if spec.misalignment_method
+                                                else False
+                                            )
+                                            if shifted or misaligned:
+                                                with self._transaction_sync():
+                                                    getattr(self, spec.rebuild_method)()
+                                                fts_rebuilt.append(spec.fts_table)
+                                        except sqlite3.Error as exc:
+                                            err_msg = clean_text(exc, 200) or type(exc).__name__
+                                            fts_rebuild_errors[spec.fts_table] = err_msg
+                                            logger.error(
+                                                "[MemoryCompanion] VACUUM 后重建 FTS5 表 %s 失败: %s",
+                                                spec.fts_table,
+                                                err_msg,
+                                            )
+                                    if fts_rebuild_errors:
+                                        try:
+                                            self._conn.execute(
+                                                """INSERT INTO schema_metadata(key, value, updated_at)
+                                                   VALUES('fts_needs_rebuild', '1', ?)
+                                                   ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at""",
+                                                (utc_now(),),
+                                            )
+                                            self._conn.commit()
+                                        except sqlite3.Error:
+                                            logger.error(
+                                                "[MemoryCompanion] 写入 fts_needs_rebuild=1 标记失败",
+                                                exc_info=True,
+                                            )
+                                    else:
+                                        try:
+                                            self._conn.execute(
+                                                "DELETE FROM schema_metadata WHERE key='fts_needs_rebuild'"
+                                            )
+                                            self._conn.commit()
+                                        except sqlite3.Error:
+                                            pass
+                                    try:
+                                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                    except sqlite3.OperationalError:
+                                        pass
+                                    _run_bounded_pragma_optimize(self._conn)
+                                    try:
+                                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                    except sqlite3.OperationalError:
+                                        pass
+                            finally:
+                                self._apply_memory_pragmas(self._conn, role="main")
             elif auto_vacuum == 2 and vacuum_pages > 0:
-                try:
+                # Hold maintenance RO barrier while incremental_vacuum + WAL truncation run
+                # so no sibling RO handle can reopen and trigger Windows WinError 1224.
+                with self._maintenance_ro_barrier_sync():
                     step = max(1, min(2048, int(vacuum_pages)))
                     budget = max(int(vacuum_pages), 16384)
                     reclaimed_pages = 0
-                    while reclaimed_pages < budget:
-                        before_free = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                        if before_free <= 0:
-                            break
-                        take = min(step, budget - reclaimed_pages, before_free)
-                        self._conn.execute(f"PRAGMA incremental_vacuum({take})")
-                        after_free = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                        freed_now = max(0, before_free - after_free)
-                        if freed_now <= 0:
-                            break
-                        reclaimed_pages += freed_now
+                    vacuum_error = ""
+                    with self._lock:
+                        try:
+                            self._conn.execute("PRAGMA mmap_size=0")
+                        except sqlite3.OperationalError:
+                            pass
+                    try:
+                        while reclaimed_pages < budget and not self._is_closing():
+                            with self._lock:
+                                try:
+                                    before_free = int(
+                                        self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
+                                    )
+                                    if before_free <= 0:
+                                        break
+                                    take = min(step, budget - reclaimed_pages, before_free)
+                                    self._conn.execute(f"PRAGMA incremental_vacuum({take})")
+                                    after_free = int(
+                                        self._conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
+                                    )
+                                except sqlite3.OperationalError as exc:
+                                    vacuum_error = clean_text(exc, 80)
+                                    break
+                            freed_now = max(0, before_free - after_free)
+                            if freed_now <= 0:
+                                break
+                            reclaimed_pages += freed_now
+                            if reclaimed_pages < budget and after_free > 0 and not self._is_closing():
+                                # Yield self._lock briefly so foreground writers stay low-latency.
+                                time.sleep(0.005)
+                    finally:
+                        with self._lock:
+                            _run_bounded_pragma_optimize(self._conn)
+                            try:
+                                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            except sqlite3.OperationalError:
+                                pass
+                            self._apply_memory_pragmas(self._conn, role="main")
+                if vacuum_error:
+                    vacuum_mode = f"incremental_vacuum_skipped:{vacuum_error}"
+                elif large_db_downgraded:
+                    vacuum_mode = "incremental_vacuum_large_db_guard"
+                else:
                     vacuum_mode = "incremental_vacuum"
-                except sqlite3.OperationalError as exc:
-                    vacuum_mode = f"incremental_vacuum_skipped:{clean_text(exc, 80)}"
-            try:
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.OperationalError:
-                pass
-        after = self._database_file_snapshot()
-        after_total = int(after.get("db_bytes", 0)) + int(after.get("wal_bytes", 0)) + int(after.get("shm_bytes", 0))
-        if blocked_after_transcode is not None:
-            blocked_code = str(blocked_after_transcode.get("reason") or "insufficient_disk_space")
+            else:
+                if large_db_downgraded:
+                    vacuum_mode = "full_vacuum_deferred_large_db"
+                with self._lock:
+                    _run_bounded_pragma_optimize(self._conn)
+                    try:
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.OperationalError:
+                        pass
+
+            after = self._database_file_snapshot()
+            after_total = (
+                max(0, int(after.get("db_bytes", 0)))
+                + max(0, int(after.get("wal_bytes", 0)))
+                + max(0, int(after.get("shm_bytes", 0)))
+            )
+            if blocked_after_transcode is not None:
+                blocked_code = str(blocked_after_transcode.get("reason") or "insufficient_disk_space")
+                return {
+                    "ok": False,
+                    "error_code": blocked_code,
+                    "error": blocked_after_transcode["message"],
+                    "disk_preflight": blocked_after_transcode,
+                    "transcode": transcode,
+                    "vacuum_mode": vacuum_mode,
+                    "large_db_downgraded": large_db_downgraded,
+                    "fts_rebuilt": fts_rebuilt,
+                    "before_bytes": before_total,
+                    "after_bytes": after_total,
+                    "bytes_reclaimed": max(0, before_total - after_total),
+                }
+            if fts_rebuild_errors:
+                return {
+                    "ok": False,
+                    "error_code": "fts_rebuild_failed",
+                    "error": f"FTS5 rebuild failed after VACUUM: {', '.join(sorted(fts_rebuild_errors))}",
+                    "disk_preflight": disk_preflight,
+                    "transcode": transcode,
+                    "vacuum_mode": vacuum_mode,
+                    "large_db_downgraded": large_db_downgraded,
+                    "fts_rebuilt": fts_rebuilt,
+                    "fts_rebuild_errors": fts_rebuild_errors,
+                    "fts_needs_rebuild": True,
+                    "before_bytes": before_total,
+                    "after_bytes": after_total,
+                    "bytes_reclaimed": max(0, before_total - after_total),
+                }
             return {
-                "ok": False,
-                "error_code": blocked_code,
-                "error": blocked_after_transcode["message"],
-                "disk_preflight": blocked_after_transcode,
+                "ok": True,
+                "disk_preflight": disk_preflight,
                 "transcode": transcode,
                 "vacuum_mode": vacuum_mode,
+                "large_db_downgraded": large_db_downgraded,
                 "fts_rebuilt": fts_rebuilt,
                 "before_bytes": before_total,
                 "after_bytes": after_total,
                 "bytes_reclaimed": max(0, before_total - after_total),
             }
-        return {
-            "ok": True,
-            "disk_preflight": disk_preflight,
-            "transcode": transcode,
-            "vacuum_mode": vacuum_mode,
-            "fts_rebuilt": fts_rebuilt,
-            "before_bytes": before_total,
-            "after_bytes": after_total,
-            "bytes_reclaimed": max(0, before_total - after_total),
-        }
+
+        return self._guard_operation_sync(_run)
 
     def _stats_sync(self) -> dict[str, Any]:
         with self._read_conn_sync() as conn:
@@ -23706,7 +24589,7 @@ class MemoryStore(SummaryBatchStore):
         mode: str,
         stats: dict[str, Any],
     ) -> str:
-        return await asyncio.to_thread(
+        return await self._run_sync(
             self._add_import_batch_sync, source_plugin, source_path, mode, stats
         )
 
@@ -23741,7 +24624,7 @@ class MemoryStore(SummaryBatchStore):
         单项失败被 SAVEPOINT 隔离，不拖累整批；全部完成后一次 commit。
         返回与 ops 等长的结果列表，每项为 {"ok": bool, ...}。
         """
-        return await asyncio.to_thread(self._import_batch_ops_sync, ops)
+        return await self._run_sync(self._import_batch_ops_sync, ops)
 
     def _import_batch_ops_sync(
         self, ops: list[dict[str, Any]]

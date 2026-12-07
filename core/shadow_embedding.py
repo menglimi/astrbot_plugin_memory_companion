@@ -725,7 +725,7 @@ class ShadowEmbeddingRebuilder:
     async def status(self) -> dict[str, Any]:
         """Return complete fingerprint comparison and shadow rebuild progress."""
         _provider, live_fp = await self._resolve_live_provider_and_fingerprint()
-        snapshot = await asyncio.to_thread(self._read_state_and_stats_sync)
+        snapshot = await self._run_store_sync(self._read_state_and_stats_sync)
         state = snapshot["state"]
         stored_fp: EmbeddingFingerprint | None = snapshot["stored_fingerprint"]
 
@@ -895,7 +895,7 @@ class ShadowEmbeddingRebuilder:
         bdelay = clamp_batch_delay_ms(batch_delay_ms, DEFAULT_BATCH_DELAY_MS)
         include_pending = self._include_pending()
 
-        generation = await asyncio.to_thread(
+        generation = await self._run_store_sync(
             self._prepare_start_sync,
             live_fp,
             bsize,
@@ -985,7 +985,7 @@ class ShadowEmbeddingRebuilder:
             except asyncio.CancelledError:
                 pass
         else:
-            await asyncio.to_thread(self._mark_paused_if_active_sync)
+            await self._run_store_sync(self._mark_paused_if_active_sync)
         snap = await self.status()
         snap["action"] = "pause"
         return snap
@@ -1016,7 +1016,7 @@ class ShadowEmbeddingRebuilder:
             snap["action"] = "resume"
             return snap
 
-        snapshot = await asyncio.to_thread(self._read_state_and_stats_sync)
+        snapshot = await self._run_store_sync(self._read_state_and_stats_sync)
         state = snapshot["state"]
         generation = int(state.get("generation") or 0)
         raw_status = clean_text(state.get("status"), 32)
@@ -1062,7 +1062,7 @@ class ShadowEmbeddingRebuilder:
             batch_delay_ms,
             int(raw_saved_delay_ms) if raw_saved_delay_ms is not None else DEFAULT_BATCH_DELAY_MS,
         )
-        await asyncio.to_thread(self._prepare_resume_sync, bsize, bdelay)
+        await self._run_store_sync(self._prepare_resume_sync, bsize, bdelay)
         self._pause_requested = False
         self._cancel_requested = False
         self._wake_event = asyncio.Event()
@@ -1104,7 +1104,7 @@ class ShadowEmbeddingRebuilder:
                 await asyncio.gather(task, return_exceptions=True)
             except asyncio.CancelledError:
                 pass
-        await asyncio.to_thread(self._finalize_cancelled_sync)
+        await self._run_store_sync(self._finalize_cancelled_sync)
         snap = await self.status()
         snap["action"] = "cancel"
         return snap
@@ -1138,7 +1138,14 @@ class ShadowEmbeddingRebuilder:
             await asyncio.gather(task, return_exceptions=True)
         self._task = None
 
-    def shutdown(self) -> None:
+    async def _run_store_sync(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run a synchronous main-store operation through ``store._run_sync`` when available."""
+        run_sync = getattr(self.store, "_run_sync", None)
+        if callable(run_sync):
+            return await run_sync(operation, *args, **kwargs)
+        return await asyncio.to_thread(operation, *args, **kwargs)
+
+    def shutdown(self) -> asyncio.Task[Any] | None:
         """Stop any running worker cleanly on service shutdown, keeping checkpoint resumable."""
         self._pause_requested = True
         self._signal_wake()
@@ -1146,6 +1153,7 @@ class ShadowEmbeddingRebuilder:
         if task is not None and not task.done():
             task.cancel()
         self._task = None
+        return task
 
     async def _sleep_interruptible(self, delay_ms: int) -> None:
         if delay_ms <= 0:
@@ -1166,7 +1174,7 @@ class ShadowEmbeddingRebuilder:
             self.service._sync_store_vector_precision()
             provider, live_fp = await self._resolve_live_provider_and_fingerprint()
             if provider is None or live_fp is None:
-                await asyncio.to_thread(
+                await self._run_store_sync(
                     self._abort_generation_sync,
                     generation,
                     "embedding_provider_unavailable",
@@ -1174,7 +1182,7 @@ class ShadowEmbeddingRebuilder:
                 )
                 return
 
-            state = (await asyncio.to_thread(self._read_state_and_stats_sync))["state"]
+            state = (await self._run_store_sync(self._read_state_and_stats_sync))["state"]
             if int(state.get("generation") or 0) != generation:
                 return
 
@@ -1200,10 +1208,10 @@ class ShadowEmbeddingRebuilder:
             # Phase 1: Deterministic cursor scan over active memories
             while True:
                 if self._cancel_requested:
-                    await asyncio.to_thread(self._finalize_cancelled_sync)
+                    await self._run_store_sync(self._finalize_cancelled_sync)
                     return
                 if self._pause_requested:
-                    await asyncio.to_thread(
+                    await self._run_store_sync(
                         self._save_checkpoint_sync,
                         generation=generation,
                         status="paused",
@@ -1218,7 +1226,7 @@ class ShadowEmbeddingRebuilder:
                     )
                     return
 
-                batch = await asyncio.to_thread(
+                batch = await self._run_store_sync(
                     self._fetch_candidate_batch_sync,
                     cursor_id,
                     batch_size,
@@ -1227,7 +1235,7 @@ class ShadowEmbeddingRebuilder:
                 if not batch:
                     break
 
-                existing_hashes = await asyncio.to_thread(
+                existing_hashes = await self._run_store_sync(
                     self._fetch_shadow_hashes_sync,
                     generation,
                     [rec.id for rec in batch],
@@ -1236,7 +1244,7 @@ class ShadowEmbeddingRebuilder:
 
                 for record in batch:
                     if self._cancel_requested:
-                        await asyncio.to_thread(self._finalize_cancelled_sync)
+                        await self._run_store_sync(self._finalize_cancelled_sync)
                         return
                     if self._pause_requested:
                         break
@@ -1273,7 +1281,7 @@ class ShadowEmbeddingRebuilder:
                             last_error = clean_text(err_msg, 300)
 
                 if shadow_writes:
-                    await asyncio.to_thread(
+                    await self._run_store_sync(
                         self._upsert_shadow_vectors_sync,
                         generation,
                         target_fp,
@@ -1281,7 +1289,7 @@ class ShadowEmbeddingRebuilder:
                     )
 
                 next_status = "paused" if self._pause_requested else "running"
-                saved = await asyncio.to_thread(
+                saved = await self._run_store_sync(
                     self._save_checkpoint_sync,
                     generation=generation,
                     status=next_status,
@@ -1323,7 +1331,7 @@ class ShadowEmbeddingRebuilder:
             replay_batches_run = 0
 
             for _cutover_attempt in range(3):
-                saved = await asyncio.to_thread(
+                saved = await self._run_store_sync(
                     self._save_checkpoint_sync,
                     generation=generation,
                     status="replaying",
@@ -1341,10 +1349,10 @@ class ShadowEmbeddingRebuilder:
 
                 while replay_batches_run < max_replay_batches:
                     if self._cancel_requested:
-                        await asyncio.to_thread(self._finalize_cancelled_sync)
+                        await self._run_store_sync(self._finalize_cancelled_sync)
                         return
                     if self._pause_requested:
-                        await asyncio.to_thread(
+                        await self._run_store_sync(
                             self._save_checkpoint_sync,
                             generation=generation,
                             status="paused",
@@ -1359,7 +1367,7 @@ class ShadowEmbeddingRebuilder:
                         )
                         return
 
-                    dirty_rows = await asyncio.to_thread(
+                    dirty_rows = await self._run_store_sync(
                         self._fetch_dirty_batch_sync,
                         batch_size,
                     )
@@ -1373,12 +1381,12 @@ class ShadowEmbeddingRebuilder:
 
                     for memory_id, _op, rev in dirty_rows:
                         if self._cancel_requested:
-                            await asyncio.to_thread(self._finalize_cancelled_sync)
+                            await self._run_store_sync(self._finalize_cancelled_sync)
                             return
                         if self._pause_requested:
                             break
 
-                        record = await asyncio.to_thread(
+                        record = await self._run_store_sync(
                             self._fetch_eligible_memory_sync,
                             memory_id,
                             include_pending,
@@ -1397,7 +1405,7 @@ class ShadowEmbeddingRebuilder:
                             dirty_replayed_count += 1
                             continue
 
-                        existing = await asyncio.to_thread(
+                        existing = await self._run_store_sync(
                             self._fetch_shadow_hashes_sync,
                             generation,
                             [memory_id],
@@ -1431,7 +1439,7 @@ class ShadowEmbeddingRebuilder:
                                 last_error = clean_text(err_msg, 300)
                         acked_dirty.append((memory_id, rev))
 
-                    await asyncio.to_thread(
+                    await self._run_store_sync(
                         self._apply_dirty_replay_batch_sync,
                         generation,
                         target_fp,
@@ -1439,7 +1447,7 @@ class ShadowEmbeddingRebuilder:
                         shadow_deletes,
                         acked_dirty,
                     )
-                    saved = await asyncio.to_thread(
+                    saved = await self._run_store_sync(
                         self._save_checkpoint_sync,
                         generation=generation,
                         status="paused" if self._pause_requested else "replaying",
@@ -1458,7 +1466,7 @@ class ShadowEmbeddingRebuilder:
                         await self._sleep_interruptible(batch_delay_ms)
 
                 if self._cancel_requested:
-                    await asyncio.to_thread(self._finalize_cancelled_sync)
+                    await self._run_store_sync(self._finalize_cancelled_sync)
                     return
 
                 # Strict Cutover Guard (failure_rate <= 0.02)
@@ -1476,7 +1484,7 @@ class ShadowEmbeddingRebuilder:
                         attempted,
                         failure_rate,
                     )
-                    await asyncio.to_thread(
+                    await self._run_store_sync(
                         self._abort_generation_sync,
                         generation,
                         reason,
@@ -1484,7 +1492,7 @@ class ShadowEmbeddingRebuilder:
                     )
                     return
 
-                cutover_result = await asyncio.to_thread(
+                cutover_result = await self._run_store_sync(
                     self._atomic_cutover_sync,
                     generation,
                     target_fp,
@@ -1517,7 +1525,7 @@ class ShadowEmbeddingRebuilder:
                 err_text,
             )
             try:
-                await asyncio.to_thread(
+                await self._run_store_sync(
                     self._abort_generation_sync,
                     generation,
                     "unexpected_worker_error",
