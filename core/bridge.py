@@ -4916,6 +4916,36 @@ class MemoryCompanionBridge:
             "vulnerable_count": 0,
         }
 
+    def set_pending_atlas_intent(
+        self,
+        payload: Mapping[str, Any] | None,
+        ttl_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Stage a short-lived same-process Atlas deep-link intent (for companion plugins)."""
+        if not self._active:
+            return {"ok": False, "installed": True, "matched_count": 0, "reason": "bridge_inactive"}
+        from .atlas_intent import get_pending_atlas_intent_store
+
+        intent_store = get_pending_atlas_intent_store(self._plugin)
+        mem_store = getattr(self._plugin, "store", None)
+        return intent_store.set_intent(payload, store=mem_store, ttl_seconds=ttl_seconds)
+
+    def peek_pending_atlas_intent(self) -> dict[str, Any] | None:
+        """Read the current pending Atlas deep-link intent without consuming it."""
+        if not self._active:
+            return None
+        from .atlas_intent import get_pending_atlas_intent_store
+
+        return get_pending_atlas_intent_store(self._plugin).peek_intent()
+
+    def consume_pending_atlas_intent(self) -> dict[str, Any] | None:
+        """Atomically consume and return the current pending Atlas deep-link intent."""
+        if not self._active:
+            return None
+        from .atlas_intent import get_pending_atlas_intent_store
+
+        return get_pending_atlas_intent_store(self._plugin).consume_intent()
+
     def _entity(self, payload: dict[str, Any]) -> EntityRef:
         return EntityRef(
             kind=str(payload.get("kind") or "user"),

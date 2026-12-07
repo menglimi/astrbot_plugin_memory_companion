@@ -30,6 +30,12 @@ from typing import Any, Awaitable, Callable
 import weakref
 import zlib
 
+from .atlas_intent import (
+    backfill_geo_indexes_from_conn,
+    build_geo_indexes,
+    extract_geo_fields,
+    merge_geo_indexes_incremental,
+)
 from .atlas_spiral_layout import (
     build_constellation_links,
     layout_graph_spiral_constellations_3d,
@@ -2438,11 +2444,12 @@ class AtlasService:
         if not force_rebuild:
             cached_rev: int | None = None
             cached_payload: dict[str, Any] | None = None
+            cached_basis: dict[str, Any] | None = None
             cached_updated_at = 0.0
 
             mem_hit = self._vector_mem_get(cache_key)
             if mem_hit is not None:
-                cached_rev, cached_payload, _basis, cached_updated_at = mem_hit
+                cached_rev, cached_payload, cached_basis, cached_updated_at = mem_hit
 
             # Fast not-modified check straight from SQLite metadata (zero blob decompression!)
             if cached_payload is None and known_revision is not None and policy_matches:
@@ -2485,7 +2492,7 @@ class AtlasService:
                     d_rev, d_payload, d_basis_blob, d_updated_at = disk
                     d_basis = _unpack_basis_blob(d_basis_blob)
                     self._vector_mem_put(cache_key, (d_rev, d_payload, d_basis, d_updated_at))
-                    cached_rev, cached_payload, cached_updated_at = d_rev, d_payload, d_updated_at
+                    cached_rev, cached_payload, cached_basis, cached_updated_at = d_rev, d_payload, d_basis, d_updated_at
                 elif allow_stale and known_revision is None:
                     # Seamless first-boot adoption of pre-tier-scoped legacy sidecar snapshots
                     legacy_disk = self._sidecar.get_latest_vector_entry(legacy_cache_key)
@@ -2494,9 +2501,23 @@ class AtlasService:
                         if not self._vector_entry_needs_tier_resync(l_payload, policy):
                             l_basis = _unpack_basis_blob(l_basis_blob)
                             self._vector_mem_put(cache_key, (l_rev, l_payload, l_basis, l_updated_at))
-                            cached_rev, cached_payload, cached_updated_at = l_rev, l_payload, l_updated_at
+                            cached_rev, cached_payload, cached_basis, cached_updated_at = l_rev, l_payload, l_basis, l_updated_at
 
             if cached_payload is not None and cached_rev is not None:
+                if "geo_index" not in cached_payload or "geo_name_index" not in cached_payload:
+                    cached_ids = (cached_payload.get("columns") or {}).get("id") or []
+                    if cached_ids:
+                        g_conn, g_release = self._open_ro_conn_guarded()
+                        try:
+                            bf_geo_idx, bf_geo_name_idx = backfill_geo_indexes_from_conn(g_conn, cached_ids)
+                        finally:
+                            g_release()
+                    else:
+                        bf_geo_idx, bf_geo_name_idx = {}, {}
+                    cached_payload = dict(cached_payload)
+                    cached_payload["geo_index"] = bf_geo_idx
+                    cached_payload["geo_name_index"] = bf_geo_name_idx
+                    self._vector_mem_put(cache_key, (cached_rev, cached_payload, cached_basis, cached_updated_at))
                 entity_changed = self._entity_epoch(vec_rev) != self._entity_epoch(cached_rev)
                 delta = abs(vec_rev - cached_rev)
                 needs_tier_resync = self._vector_entry_needs_tier_resync(cached_payload, policy)
@@ -2666,6 +2687,10 @@ class AtlasService:
         out["sampled_total"] = int(stored.get("sampled_total") or stored.get("count") or 0)
         out["truncated"] = bool(stored.get("truncated", False))
         out["perf_tier"] = resolved_policy.to_dict()
+        out["geo_index"] = stored.get("geo_index") if isinstance(stored.get("geo_index"), dict) else {}
+        out["geo_name_index"] = (
+            stored.get("geo_name_index") if isinstance(stored.get("geo_name_index"), dict) else {}
+        )
         out["columns"] = active_cols
         raw_clusters = stored.get("clusters")
         if isinstance(raw_clusters, list) and raw_clusters:
@@ -3119,6 +3144,7 @@ class AtlasService:
                         geo_hints.append(gv)
             ts = parse_iso_timestamp(row["occurred_at"]) or parse_iso_timestamp(row["created_at"]) or 0.0
             safe_content = redact_sensitive_text(str(row["content"] or ""))
+            geo_place_id, geo_place_name, geo_city = extract_geo_fields(raw_meta)
             meta_map[mid] = {
                 "id": mid,
                 "memory_type": clean_text(row["memory_type"], 60) or "fact",
@@ -3135,6 +3161,9 @@ class AtlasService:
                 "ts": int(ts) if ts > 0 else 0,
                 "tags": tags[:10],
                 "geo_hints": geo_hints,
+                "geo_place_id": geo_place_id,
+                "geo_place_name": geo_place_name,
+                "geo_city": geo_city,
                 "label": _compact_label(safe_content, 28),
                 "content_snippet": clean_text(safe_content, 160),
             }
@@ -4179,6 +4208,18 @@ class AtlasService:
                 end_s = int(parse_iso_timestamp(f"{next_y:04d}-{next_m:02d}-01T00:00:00+00:00") or 0) - 1
                 timeline.append({"ym": ym, "count": month_counts[ym], "start_ts": start_s, "end_ts": end_s})
 
+            if isinstance(prev_payload.get("geo_index"), dict) and isinstance(prev_payload.get("geo_name_index"), dict):
+                kept_id_set = {out_ids[i] for i in range(n_kept)}
+                geo_index, geo_name_index = merge_geo_indexes_incremental(
+                    prev_payload.get("geo_index"),
+                    prev_payload.get("geo_name_index"),
+                    kept_id_set,
+                    new_all_mids,
+                    meta_map,
+                )
+            else:
+                geo_index, geo_name_index = build_geo_indexes(out_ids, meta_map)
+
             return {
                 "revision": vec_rev,
                 "count": n,
@@ -4198,6 +4239,8 @@ class AtlasService:
                 "session_dict": session_dict,
                 "clusters": updated_clusters,
                 "knn_links": knn_links,
+                "geo_index": geo_index,
+                "geo_name_index": geo_name_index,
                 "timeline": {
                     "min_ts": min_ts,
                     "max_ts": max_ts,
@@ -5275,6 +5318,8 @@ class AtlasService:
             end_s = int(parse_iso_timestamp(f"{next_y:04d}-{next_m:02d}-01T00:00:00+00:00") or 0) - 1
             timeline.append({"ym": ym, "count": month_counts[ym], "start_ts": start_s, "end_ts": end_s})
 
+        geo_index, geo_name_index = build_geo_indexes(ids, meta_map)
+
         return {
             "revision": vec_rev,
             "count": len(ids),
@@ -5294,6 +5339,8 @@ class AtlasService:
             "session_dict": session_dict,
             "clusters": clusters,
             "knn_links": knn_links,
+            "geo_index": geo_index,
+            "geo_name_index": geo_name_index,
             "timeline": {
                 "min_ts": min_ts,
                 "max_ts": max_ts,
@@ -5341,6 +5388,8 @@ class AtlasService:
             "session_dict": [],
             "clusters": [],
             "knn_links": [],
+            "geo_index": {},
+            "geo_name_index": {},
             "timeline": {"min_ts": 0, "max_ts": 0, "months": []},
             "columns": {
                 "id": [], "x": [], "y": [], "z": [], "px": [], "py": [], "pz": [],

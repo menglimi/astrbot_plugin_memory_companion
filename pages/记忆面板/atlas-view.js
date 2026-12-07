@@ -225,6 +225,9 @@
     search: '<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.75 13.75"/>',
     sliders: '<path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H13.5"/><circle cx="5.5" cy="4.5" r="1.2" fill="currentColor"/><circle cx="10.5" cy="8" r="1.2" fill="currentColor"/><circle cx="7" cy="11.5" r="1.2" fill="currentColor"/>',
     chevronDown: '<path d="M4.5 6.25L8 9.75L11.5 6.25"/>',
+    chevronLeft: '<path d="M9.75 4.25L6 8L9.75 11.75"/>',
+    chevronRight: '<path d="M6.25 4.25L10 8L6.25 11.75"/>',
+    mapPin: '<path d="M8 14S3.5 9.8 3.5 6.5A4.5 4.5 0 1 1 12.5 6.5C12.5 9.8 8 14 8 14Z"/><circle cx="8" cy="6.5" r="1.5"/>',
     pause: '<path d="M5.75 3.5V12.5M10.25 3.5V12.5"/>',
     play: '<path d="M5 3.5L12.5 8L5 12.5Z"/>',
     reset: '<path d="M3.5 8A4.5 4.5 0 1 0 4.8 4.8"/><path d="M3.5 2.75V5.5H6.25"/>',
@@ -3234,6 +3237,17 @@
           '<button class="atlas-search-clear" id="atlasBannerClose" type="button" aria-label="收起提示">×</button>' +
         "</div>" +
 
+        '<div class="atlas-geo-spot-pill" id="atlasGeoSpotPill" hidden role="region" aria-label="地点记忆筛选">' +
+          '<span class="atlas-geo-spot-pin" aria-hidden="true">' + atlasIcon("mapPin", "is-xs") + "</span>" +
+          '<span class="atlas-geo-spot-label" id="atlasGeoSpotLabel"></span>' +
+          '<div class="atlas-geo-spot-nav" id="atlasGeoSpotNav" hidden>' +
+            '<button class="atlas-geo-spot-btn" type="button" id="atlasGeoSpotPrev" aria-label="上一条地点记忆" title="上一条">' + atlasIcon("chevronLeft", "is-xs") + "</button>" +
+            '<span class="atlas-geo-spot-counter mono" id="atlasGeoSpotCounter">1/1</span>' +
+            '<button class="atlas-geo-spot-btn" type="button" id="atlasGeoSpotNext" aria-label="下一条地点记忆" title="下一条">' + atlasIcon("chevronRight", "is-xs") + "</button>" +
+          "</div>" +
+          '<button class="atlas-geo-spot-clear" type="button" id="atlasGeoSpotClear" aria-label="清除地点筛选">× 清除</button>' +
+        "</div>" +
+
         /* Collapsible Multi-Facet Filter Drawer */
         '<div class="atlas-filters" id="atlasFilters" hidden aria-label="多维实时筛选">' +
           '<div class="atlas-filter-field"><label for="atlasFColor">着色维度</label>' +
@@ -3691,6 +3705,13 @@
       bannerText: q("#atlasBannerText"),
       bannerAction: q("#atlasBannerAction"),
       bannerClose: q("#atlasBannerClose"),
+      geoSpotPill: q("#atlasGeoSpotPill"),
+      geoSpotLabel: q("#atlasGeoSpotLabel"),
+      geoSpotNav: q("#atlasGeoSpotNav"),
+      geoSpotPrev: q("#atlasGeoSpotPrev"),
+      geoSpotNext: q("#atlasGeoSpotNext"),
+      geoSpotCounter: q("#atlasGeoSpotCounter"),
+      geoSpotClear: q("#atlasGeoSpotClear"),
       filters: q("#atlasFilters"),
       filterToggle: q("#atlasFilterToggle"),
       fColor: q("#atlasFColor"),
@@ -3802,8 +3823,15 @@
     };
 
     let reducedMotion = typeof host.prefersReducedMotion === "function" ? host.prefersReducedMotion() : false;
-    const explicitTabOpt = opts.tab === "graph" || opts.tab === "vector" ? opts.tab : "";
-    const explicitDimOpt = opts.dim === "3d" || opts.dim === "2d" ? opts.dim : "";
+    const bootUrlGeo = parseGeoDeepLink(
+      typeof window !== "undefined" && window && window.location ? window.location.search : "",
+      typeof window !== "undefined" && window && window.location ? window.location.hash : ""
+    );
+    const hasBootGeoTarget = Boolean(
+      opts.geoPlaceId || opts.geo_place_id || opts.placeName || opts.place_name || bootUrlGeo.geoPlaceId || bootUrlGeo.placeName
+    );
+    const explicitTabOpt = opts.tab === "graph" || opts.tab === "vector" ? opts.tab : (hasBootGeoTarget ? "vector" : "");
+    const explicitDimOpt = opts.dim === "3d" || opts.dim === "2d" ? opts.dim : (hasBootGeoTarget ? (bootUrlGeo.dim || "3d") : "");
 
     function extractPrefsDefaults(prefPayload) {
       if (!prefPayload || typeof prefPayload !== "object") return null;
@@ -3910,6 +3938,7 @@
       probeHoverId: "",
       probeActiveIdx: -1,
       probeReturnOpen: false,
+      geoSpotFilter: null,   // { geoPlaceId, placeName, displayLabel, memoryIds, indices, cursor, spotlightObj }
       highlightMemoryIds: new Set(Array.isArray(opts.highlightIds) ? opts.highlightIds : []),
 
       // Legend & bottom HUD state
@@ -4003,14 +4032,13 @@
       swrPollTimer: 0,
       swrPollAttempts: 0,
       pendingFocus: (() => {
-        const urlGeo = parseGeoDeepLink(
-          typeof window !== "undefined" && window && window.location ? window.location.search : "",
-          typeof window !== "undefined" && window && window.location ? window.location.hash : ""
-        );
+        const urlGeo = bootUrlGeo;
         return {
           personId: opts.focusPerson || "",
           memoryId: String(opts.focusMemory || opts.memory_id || opts.memoryId || urlGeo.memoryId || "").trim(),
           geoPlaceId: String(opts.geoPlaceId || opts.geo_place_id || urlGeo.geoPlaceId || "").trim(),
+          placeName: String(opts.placeName || opts.place_name || urlGeo.placeName || "").trim(),
+          worldId: String(opts.worldId || opts.world_id || urlGeo.worldId || "").trim(),
           nodeId: opts.focusNode || "",
           query: opts.probeQuery || "",
         };
@@ -7349,6 +7377,13 @@
       const nbrList = getVectorFocusNeighbors(idx, 6);
       const miniNbrList = getVectorFocusNeighbors(idx, 10);
       st.selected = { kind: "memory", id: mid, index: idx, neighbors: nbrList };
+      if (st.geoSpotFilter && Array.isArray(st.geoSpotFilter.memoryIds)) {
+        const spotPos = st.geoSpotFilter.memoryIds.indexOf(mid);
+        if (spotPos >= 0 && spotPos !== st.geoSpotFilter.cursor) {
+          st.geoSpotFilter.cursor = spotPos;
+          syncGeoSpotHud();
+        }
+      }
       announce("已选中记忆：" + stripRedundantFactPrefix(cols.lbl[idx] || mid));
       if (st.probeResult && els.probePanel && !els.probePanel.hidden) {
         st.probeReturnOpen = true;
@@ -7451,6 +7486,16 @@
       ];
       if (mem.subject && mem.subject.name) metaTiles.push(["关联人物", mem.subject.name]);
       else if (mem.owner_bot_id) metaTiles.push(["归属角色", String(mem.owner_bot_id)]);
+      const memMeta = mem.metadata && typeof mem.metadata === "object" ? mem.metadata : {};
+      const memGeoPlaceId = String(mem.geo_place_id || memMeta.geo_place_id || memMeta.place_id || "").trim();
+      const memGeoPlaceName = String(mem.geo_place_name || memMeta.geo_place_name || memMeta.place_name || "").trim();
+      const memGeoCity = String(mem.geo_city || memMeta.geo_city || "").trim();
+      const memGeoLabel = memGeoPlaceName || memGeoCity || "";
+      if (memGeoLabel) metaTiles.push(["关联地点", memGeoLabel]);
+      const mapJumpBtnHtml =
+        memGeoPlaceId || memGeoPlaceName
+          ? '<button class="btn is-sm" type="button" id="atlasJumpMapBtn" title="在陪伴地图中查看此地点">' + atlasIcon("mapPin", "is-xs") + "<span>地图定位</span></button>"
+          : "";
 
       const probeBackBar =
         st.probeResult && Array.isArray(st.probeResult.hits) && st.probeResult.hits.length
@@ -7482,6 +7527,7 @@
           '<button class="btn is-sm ' + (isPinned ? "is-primary" : "") + '" type="button" id="atlasQuickPinBtn">' + atlasIcon(isPinned ? "pinFilled" : "pin") + "<span>" + (isPinned ? "已刻骨置顶" : "刻骨置顶") + "</span></button>" +
           '<button class="btn is-sm" type="button" id="atlasJumpEgoBtn">' + atlasIcon("network") + "<span>关系脉络</span></button>" +
           '<button class="btn is-sm" type="button" id="atlasJumpMicroBtn">' + atlasIcon("lens") + "<span>显微镜</span></button>" +
+          mapJumpBtnHtml +
         "</div>" +
         '<div class="drawer-section"><h4>记忆内容</h4><div class="drawer-content">' + esc(rawContent) + "</div>" +
           (tags.length ? '<div class="atlas-ins-tags">' + tags.map((tg) => '<span class="atlas-ins-tag">#' + esc(tg) + "</span>").join("") + "</div>" : "") +
@@ -7600,6 +7646,25 @@
           if (Number.isFinite(nIdx)) selectMemoryByIdx(nIdx);
         });
       });
+
+      const jumpMapBtn = body.querySelector("#atlasJumpMapBtn");
+      if (jumpMapBtn) {
+        jumpMapBtn.addEventListener("click", () => {
+          const metaObj = mem.metadata && typeof mem.metadata === "object" ? mem.metadata : {};
+          navigateToCompanionMap(
+            {
+              geoPlaceId: String(mem.geo_place_id || metaObj.geo_place_id || metaObj.place_id || "").trim(),
+              placeName: String(mem.geo_place_name || metaObj.geo_place_name || metaObj.place_name || mem.geo_city || metaObj.geo_city || "").trim(),
+              memoryId: String(mem.id || "").trim(),
+              worldId: String(mem.geo_world_id || metaObj.geo_world_id || metaObj.world_id || "").trim(),
+            },
+            {
+              win: typeof window !== "undefined" ? window : null,
+              onToast: typeof host.toast === "function" ? host.toast : null,
+            }
+          );
+        });
+      }
 
       const pinBtn = body.querySelector("#atlasQuickPinBtn");
       if (pinBtn) {
@@ -9296,30 +9361,221 @@
       return true;
     }
 
-    async function focusGeoPlaceSelfHealing(geoPlaceId, options) {
-      const gid = String(geoPlaceId || "").trim();
-      if (!gid) return false;
-      const geoIndex = st.vectorData && st.vectorData.geo_index && typeof st.vectorData.geo_index === "object"
-        ? st.vectorData.geo_index
-        : null;
-      if (geoIndex && Array.isArray(geoIndex[gid]) && geoIndex[gid].length > 0) {
-        const firstMid = String(geoIndex[gid][0] || "").trim();
-        if (firstMid) return focusMemorySelfHealing(firstMid, options);
+    function buildGeoSpotlightPayload(placeLabel, indices) {
+      const vs = st.vectorData;
+      const cols = vs && vs.columns;
+      if (!cols || !Array.isArray(indices) || !indices.length) return null;
+      const hits = [];
+      const hitSet = new Set();
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (let i = 0; i < indices.length; i += 1) {
+        const idx = indices[i];
+        const mid = String((cols.id && cols.id[idx]) || "").trim();
+        if (!mid || hitSet.has(mid)) continue;
+        hitSet.add(mid);
+        const x = Number(cols.x ? cols.x[idx] : 0) || 0;
+        const y = Number(cols.y ? cols.y[idx] : 0) || 0;
+        const z = Number(cols.z ? cols.z[idx] : 0) || 0;
+        sx += x;
+        sy += y;
+        sz += z;
+        hits.push({ memory_id: mid, score: 1.0, rank: hits.length + 1, x, y, z });
       }
-      if (host && typeof host.apiGet === "function") {
-        try {
-          const res = await host.apiGet(
-            "/search/unified?q=" + encodeURIComponent(gid) + "&types=memory&limit=6"
-          );
-          const payload = res && res.data && typeof res.data === "object" ? res.data : res;
-          const mems = payload && Array.isArray(payload.memories) ? payload.memories : [];
-          if (mems.length > 0 && mems[0] && mems[0].id) {
-            return focusMemorySelfHealing(String(mems[0].id), options);
-          }
-        } catch (_) { /* 回退至语义探针 */ }
+      if (!hits.length) return null;
+      const cnt = hits.length;
+      const centroid = cnt >= 2 ? { x: sx / cnt, y: sy / cnt, z: sz / cnt } : null;
+      return {
+        query: placeLabel || "",
+        mode: "geo_spotlight",
+        dimension: st.dimMode,
+        probe_point: centroid,
+        hits,
+        hitSet,
+        isGeoSpotlight: true,
+      };
+    }
+
+    function syncGeoSpotHud() {
+      const gf = st.geoSpotFilter;
+      if (!els.geoSpotPill) return;
+      if (!gf || !Array.isArray(gf.indices) || !gf.indices.length) {
+        els.geoSpotPill.hidden = true;
+        if (els.root && els.root.classList) els.root.classList.remove("is-geo-spot-active");
+        return;
       }
-      await runSemanticProbe(gid);
+      const total = gf.indices.length;
+      const label = gf.displayLabel || "关联地点";
+      if (els.geoSpotLabel) {
+        els.geoSpotLabel.textContent = "地点筛选：" + label + " · " + total + " 条";
+        els.geoSpotLabel.title = "地点筛选：" + label + "（共 " + total + " 条关联记忆）";
+      }
+      if (els.geoSpotNav) els.geoSpotNav.hidden = total <= 1;
+      if (els.geoSpotCounter) els.geoSpotCounter.textContent = (gf.cursor + 1) + "/" + total;
+      els.geoSpotPill.hidden = false;
+      if (els.root && els.root.classList) els.root.classList.add("is-geo-spot-active");
+    }
+
+    function syncActive3DSpotlight() {
+      if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setProbeResult === "function") {
+        const activeSpot = st.probeResult || (st.geoSpotFilter && st.geoSpotFilter.spotlightObj) || null;
+        st.renderer3d.setProbeResult(activeSpot);
+      }
+    }
+
+    function clearGeoSpotlight(options) {
+      const silent = Boolean(options && options.silent);
+      if (!st.geoSpotFilter && !st.highlightMemoryIds.size) {
+        syncGeoSpotHud();
+        return;
+      }
+      st.geoSpotFilter = null;
+      st.highlightMemoryIds.clear();
+      syncGeoSpotHud();
+      syncActive3DSpotlight();
+      markDirty();
+      if (!silent) announce("已清除地点筛选");
+    }
+
+    async function applyGeoSpotlight(matchInfo, options) {
+      const indices = Array.isArray(matchInfo && matchInfo.indices) ? matchInfo.indices.slice() : [];
+      const memoryIds = Array.isArray(matchInfo && matchInfo.memoryIds) ? matchInfo.memoryIds.slice() : [];
+      if (!indices.length) return false;
+
+      let relaxedAny = false;
+      for (let i = 0; i < indices.length; i += 1) {
+        if (ensureStarVisibleByIdx(indices[i])) relaxedAny = true;
+      }
+      const displayLabel = String(matchInfo.displayLabel || matchInfo.placeName || "关联地点").trim();
+      const targetMid = String(matchInfo.focusMemoryId || "").trim();
+      let cursor = 0;
+      if (targetMid) {
+        const foundPos = memoryIds.indexOf(targetMid);
+        if (foundPos >= 0) cursor = foundPos;
+      }
+
+      if (st.probeResult) clearProbe();
+      const spotlightObj = buildGeoSpotlightPayload(displayLabel, indices);
+      st.geoSpotFilter = {
+        geoPlaceId: String(matchInfo.geoPlaceId || "").trim(),
+        placeName: String(matchInfo.placeName || "").trim(),
+        displayLabel,
+        memoryIds,
+        indices,
+        cursor,
+        spotlightObj,
+      };
+      st.highlightMemoryIds = new Set(memoryIds);
+      syncGeoSpotHud();
+      syncActive3DSpotlight();
+      markDirty();
+
+      if (relaxedAny && typeof host.toast === "function") {
+        host.toast("部分地点记忆原本被筛选条件隐藏，已自动放宽筛选并高亮", "info");
+      }
+      await selectMemoryByIdx(indices[cursor], options);
+      announce("已定位地点「" + displayLabel + "」，共关联 " + indices.length + " 条记忆");
       return true;
+    }
+
+    async function stepGeoSpotlight(delta) {
+      const gf = st.geoSpotFilter;
+      if (!gf || !Array.isArray(gf.indices) || gf.indices.length <= 1) return;
+      const total = gf.indices.length;
+      gf.cursor = ((gf.cursor + delta) % total + total) % total;
+      syncGeoSpotHud();
+      await selectMemoryByIdx(gf.indices[gf.cursor]);
+    }
+
+    async function focusGeoPlaceSelfHealing(targetOrId, options) {
+      const rawObj = targetOrId && typeof targetOrId === "object" ? targetOrId : { geoPlaceId: targetOrId };
+      const extra = options && typeof options === "object" ? options : {};
+      const gid = String(rawObj.geoPlaceId || rawObj.geo_place_id || extra.geoPlaceId || extra.geo_place_id || "").trim();
+      const placeName = String(rawObj.placeName || rawObj.place_name || extra.placeName || extra.place_name || "").trim();
+      const focusMemoryId = String(rawObj.memoryId || rawObj.memory_id || extra.memoryId || extra.memory_id || "").trim();
+      if (!gid && !placeName) {
+        if (focusMemoryId) return focusMemorySelfHealing(focusMemoryId, options);
+        return false;
+      }
+
+      // Stage 1 (geo_index exact place_id) & Stage 2a/2b (geo_name_index + local label scan)
+      const localMatch = resolveGeoPlaceMatches(st.vectorData, st.vectorIdToIdx, {
+        geoPlaceId: gid,
+        placeName,
+        memoryId: focusMemoryId,
+      });
+      if (localMatch.indices.length > 0) {
+        return applyGeoSpotlight(
+          {
+            geoPlaceId: gid,
+            placeName,
+            displayLabel: localMatch.displayLabel || placeName || "关联地点",
+            memoryIds: localMatch.memoryIds,
+            indices: localMatch.indices,
+            focusMemoryId,
+          },
+          options
+        );
+      }
+
+      // Stage 2c: Silent unified search (prefer human-readable placeName; fallback to geo_place_id
+      // against backend json_extract($.geo_place_id) without EVER touching probeInput!)
+      if (host && typeof host.apiGet === "function") {
+        const remoteQueries = [];
+        if (placeName) remoteQueries.push(placeName);
+        if (gid && gid !== placeName) remoteQueries.push(gid);
+        for (let qIdx = 0; qIdx < remoteQueries.length; qIdx += 1) {
+          try {
+            const res = await host.apiGet(
+              "/search/unified?q=" + encodeURIComponent(remoteQueries[qIdx]) + "&types=memory&limit=20"
+            );
+            const payload = res && res.data && typeof res.data === "object" ? res.data : res;
+            const mems = payload && Array.isArray(payload.memories) ? payload.memories : [];
+            const foundIds = [];
+            const foundIndices = [];
+            const seen = new Set();
+            for (let i = 0; i < mems.length; i += 1) {
+              const mid = String((mems[i] && mems[i].id) || "").trim();
+              if (!mid || seen.has(mid)) continue;
+              const idx = st.vectorIdToIdx.get(mid);
+              if (idx !== undefined) {
+                seen.add(mid);
+                foundIds.push(mid);
+                foundIndices.push(idx);
+              }
+            }
+            if (foundIndices.length > 0) {
+              return applyGeoSpotlight(
+                {
+                  geoPlaceId: gid,
+                  placeName,
+                  displayLabel: placeName || "关联地点",
+                  memoryIds: foundIds,
+                  indices: foundIndices,
+                  focusMemoryId,
+                },
+                options
+              );
+            }
+            if (mems.length > 0 && mems[0] && mems[0].id) {
+              return focusMemorySelfHealing(String(mems[0].id), options);
+            }
+          } catch (_) { /* 继续下一回退或进入温和空态 */ }
+        }
+      }
+
+      if (focusMemoryId) {
+        return focusMemorySelfHealing(focusMemoryId, options);
+      }
+
+      // Stage 3: Gentle non-destructive empty state (never stuff machine place_id into probeInput!)
+      clearGeoSpotlight({ silent: true });
+      if (typeof host.toast === "function") {
+        const labelText = placeName ? "「" + placeName + "」" : "该地点";
+        host.toast(labelText + "暂未沉淀关联记忆，可在对话或地图回忆胶囊中记录", "info");
+      }
+      return false;
     }
 
     function openProbeHitAt(hitIdx) {
@@ -9475,7 +9731,8 @@
       if (els.probeClear) els.probeClear.hidden = true;
       if (els.probePanel) els.probePanel.hidden = true;
       if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setProbeResult === "function") {
-        st.renderer3d.setProbeResult(null);
+        const fallbackSpot = st.geoSpotFilter && st.geoSpotFilter.spotlightObj ? st.geoSpotFilter.spotlightObj : null;
+        st.renderer3d.setProbeResult(fallbackSpot);
       }
       markDirty();
     }
@@ -10033,8 +10290,9 @@
         } else if (st.viewMode === "graph" && st.graphData && typeof st.renderer3d.setGraphData === "function") {
           st.renderer3d.setGraphData(st.graphData, st.visibleNodeIds);
         }
-        if (st.probeResult && typeof st.renderer3d.setProbeResult === "function") {
-          st.renderer3d.setProbeResult(st.probeResult);
+        const activeSpot = st.probeResult || (st.geoSpotFilter && st.geoSpotFilter.spotlightObj) || null;
+        if (activeSpot && typeof st.renderer3d.setProbeResult === "function") {
+          st.renderer3d.setProbeResult(activeSpot);
         }
         sync3DSelection();
       };
@@ -10216,14 +10474,18 @@
     }
 
     async function runPendingVectorFocus() {
-      if (st.pendingFocus.memoryId) {
+      if (st.pendingFocus.geoPlaceId || st.pendingFocus.placeName) {
+        const placeId = st.pendingFocus.geoPlaceId;
+        const placeName = st.pendingFocus.placeName;
+        const targetId = st.pendingFocus.memoryId;
+        st.pendingFocus.geoPlaceId = "";
+        st.pendingFocus.placeName = "";
+        st.pendingFocus.memoryId = "";
+        await focusGeoPlaceSelfHealing({ geoPlaceId: placeId, placeName, memoryId: targetId });
+      } else if (st.pendingFocus.memoryId) {
         const targetId = st.pendingFocus.memoryId;
         st.pendingFocus.memoryId = "";
         await focusMemorySelfHealing(targetId);
-      } else if (st.pendingFocus.geoPlaceId) {
-        const placeId = st.pendingFocus.geoPlaceId;
-        st.pendingFocus.geoPlaceId = "";
-        await focusGeoPlaceSelfHealing(placeId);
       }
       if (st.pendingFocus.query) {
         const qText = st.pendingFocus.query;
@@ -11181,6 +11443,9 @@
       });
 
       on(els.bannerClose, "click", () => updateBanner(""));
+      on(els.geoSpotPrev, "click", () => stepGeoSpotlight(-1));
+      on(els.geoSpotNext, "click", () => stepGeoSpotlight(1));
+      on(els.geoSpotClear, "click", () => clearGeoSpotlight());
 
       // Probe input & Raycast-grade Probe Panel toolbar
       on(els.probeBtn, "click", () => runSemanticProbe());
@@ -12013,6 +12278,12 @@
             clearProbe();
             return;
           }
+          if (st.geoSpotFilter) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            clearGeoSpotlight();
+            return;
+          }
           if (st.selected) {
             ev.preventDefault();
             ev.stopImmediatePropagation();
@@ -12352,6 +12623,7 @@
       const hasExplicitBootFocus = Boolean(
         st.pendingFocus.memoryId ||
         st.pendingFocus.geoPlaceId ||
+        st.pendingFocus.placeName ||
         st.pendingFocus.personId ||
         st.pendingFocus.nodeId
       );
@@ -12502,16 +12774,30 @@
       const targetGeoPlaceId = String(
         target.geoPlaceId || target.geo_place_id || intent.geoPlaceId || intent.geo_place_id || ""
       ).trim();
+      const targetPlaceName = String(
+        target.placeName || target.place_name || intent.placeName || intent.place_name || ""
+      ).trim();
+      const targetMemoryId = String(
+        target.memoryId || target.memory_id || intent.memoryId || intent.memory_id || ""
+      ).trim();
+      const hasGeoTarget = Boolean(targetGeoPlaceId || targetPlaceName);
 
       const resolvedSubmode =
         wantSubmode === "vector" || wantSubmode === "graph"
           ? wantSubmode
-          : wantAction === "timeline" || target.memoryId || targetGeoPlaceId
+          : wantAction === "timeline" || targetMemoryId || hasGeoTarget
             ? "vector"
+            : "";
+      const resolvedDim =
+        wantDim === "2d" || wantDim === "3d"
+          ? wantDim
+          : hasGeoTarget
+            ? "3d"
             : "";
 
       if (resolvedSubmode && resolvedSubmode !== st.viewMode) {
         clearProbe();
+        if (resolvedSubmode === "graph") clearGeoSpotlight({ silent: true });
         st.viewMode = resolvedSubmode;
         st.selected = null;
         syncModeButtons();
@@ -12522,26 +12808,30 @@
         }
       }
 
-      if ((wantDim === "2d" || wantDim === "3d") && wantDim !== st.dimMode) {
-        await switchDimension(wantDim);
+      if ((resolvedDim === "2d" || resolvedDim === "3d") && resolvedDim !== st.dimMode) {
+        await switchDimension(resolvedDim);
       }
 
-      if (target.memoryId) {
+      if (hasGeoTarget) {
         if (st.viewMode !== "vector") {
           clearProbe();
           st.viewMode = "vector";
           syncModeButtons();
           await loadVectorSpace();
         }
-        await focusMemorySelfHealing(target.memoryId);
-      } else if (targetGeoPlaceId) {
+        await focusGeoPlaceSelfHealing({
+          geoPlaceId: targetGeoPlaceId,
+          placeName: targetPlaceName,
+          memoryId: targetMemoryId,
+        });
+      } else if (targetMemoryId) {
         if (st.viewMode !== "vector") {
           clearProbe();
           st.viewMode = "vector";
           syncModeButtons();
           await loadVectorSpace();
         }
-        await focusGeoPlaceSelfHealing(targetGeoPlaceId);
+        await focusMemorySelfHealing(targetMemoryId);
       } else if (target.userId) {
         await openEgoSubgraph({ person_id: target.userId, hops: 2, label: target.label || target.userId });
       } else if (target.nodeId) {
@@ -12612,6 +12902,7 @@
       }
       if (els.root && els.root.classList) {
         els.root.classList.remove("is-drawer-open");
+        els.root.classList.remove("is-geo-spot-active");
         if (els.root.style && typeof els.root.style.removeProperty === "function") {
           els.root.style.removeProperty("--atlas-drawer-width");
           els.root.style.removeProperty("--atlas-hud-top-h");
@@ -12644,24 +12935,29 @@
       if (!isTrustedCompanionOrigin(event.origin, opts)) return;
       const memoryId = String(data.memory_id !== undefined ? data.memory_id : data.memoryId || "").trim();
       const geoPlaceId = String(data.geo_place_id !== undefined ? data.geo_place_id : data.geoPlaceId || "").trim();
-      if (!memoryId && !geoPlaceId) return;
+      const placeName = String(data.place_name !== undefined ? data.place_name : data.placeName || "").trim();
+      const dim = String(data.dim || "").trim().toLowerCase();
+      if (!memoryId && !geoPlaceId && !placeName) return;
       let ok = true;
       try {
         await applyIntent({
           submode: "vector",
-          target: { memoryId, geoPlaceId },
+          dim: dim === "2d" || dim === "3d" ? dim : ((geoPlaceId || placeName) ? "3d" : ""),
+          target: { memoryId, geoPlaceId, placeName },
         });
       } catch (_) {
         ok = false;
       }
+      const ackPayload = {
+        type: "companion:navigate-memory-ack",
+        ok,
+        memory_id: memoryId,
+        geo_place_id: geoPlaceId,
+      };
+      if (placeName) ackPayload.place_name = placeName;
       safePostTrustedMessage(
         event.source,
-        {
-          type: "companion:navigate-memory-ack",
-          ok,
-          memory_id: memoryId,
-          geo_place_id: geoPlaceId,
-        },
+        ackPayload,
         event.origin,
         opts
       );
@@ -12682,13 +12978,22 @@
           loadVectorSpace();
         }
       },
-      focusGeoPlace: (geoPlaceId) => {
+      focusGeoPlace: (geoPlaceId, extraOpts) => {
+        const payload =
+          geoPlaceId && typeof geoPlaceId === "object"
+            ? geoPlaceId
+            : Object.assign({ geoPlaceId: String(geoPlaceId || "").trim() }, extraOpts || {});
         if (st.vectorData && st.vectorData.columns) {
-          return focusGeoPlaceSelfHealing(geoPlaceId);
+          return focusGeoPlaceSelfHealing(payload);
         }
-        st.pendingFocus.geoPlaceId = geoPlaceId;
+        st.pendingFocus.geoPlaceId = String(payload.geoPlaceId || payload.geo_place_id || "").trim();
+        st.pendingFocus.placeName = String(payload.placeName || payload.place_name || "").trim();
+        if (payload.memoryId || payload.memory_id) {
+          st.pendingFocus.memoryId = String(payload.memoryId || payload.memory_id || "").trim();
+        }
         return loadVectorSpace();
       },
+      clearGeoSpotlight: () => clearGeoSpotlight(),
       focusPerson: (personId) => openEgoSubgraph({ person_id: personId, hops: 2, label: personId }),
       runProbe: (queryText) => runSemanticProbe(queryText),
       getState: () => st,
@@ -12761,8 +13066,161 @@
     return isLoopbackOrigin(candidate);
   }
 
+  function normalizeGeoNameKey(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    const trimmed = text.replace(/^[\s"'“”‘’「」『』【】\[\]()]+|[\s"'“”‘’「」『』【】\[\]()]+$/g, "");
+    if (!trimmed) return "";
+    return trimmed.replace(/\s+/g, " ").toLowerCase();
+  }
+
+  function resolveGeoPlaceMatches(vectorData, idToIdx, target) {
+    const t = target && typeof target === "object" ? target : {};
+    const gid = String(t.geoPlaceId || t.geo_place_id || "").trim();
+    const placeName = String(t.placeName || t.place_name || "").trim();
+    const focusMid = String(t.memoryId || t.memory_id || "").trim();
+    const normPlaceName = normalizeGeoNameKey(placeName);
+    const out = { stage: "none", memoryIds: [], indices: [], displayLabel: placeName || "" };
+    if (!vectorData || !idToIdx || typeof idToIdx.get !== "function") return out;
+
+    const seen = new Set();
+    const pushId = (rawId) => {
+      const mid = String(rawId || "").trim();
+      if (!mid || seen.has(mid)) return;
+      const idx = idToIdx.get(mid);
+      if (idx === undefined) return;
+      seen.add(mid);
+      out.memoryIds.push(mid);
+      out.indices.push(idx);
+    };
+
+    // Stage 1: Exact geo_index lookup by place_id
+    const geoIndex = vectorData.geo_index && typeof vectorData.geo_index === "object" ? vectorData.geo_index : null;
+    if (gid && geoIndex && Array.isArray(geoIndex[gid]) && geoIndex[gid].length > 0) {
+      for (let i = 0; i < geoIndex[gid].length; i += 1) pushId(geoIndex[gid][i]);
+      if (out.indices.length > 0) out.stage = "geo_index";
+    }
+
+    // Stage 2a: Normalized place_name lookup via geo_name_index
+    const geoNameIndex =
+      vectorData.geo_name_index && typeof vectorData.geo_name_index === "object" ? vectorData.geo_name_index : null;
+    if (!out.indices.length && normPlaceName && geoNameIndex) {
+      if (Array.isArray(geoNameIndex[normPlaceName]) && geoNameIndex[normPlaceName].length > 0) {
+        for (let i = 0; i < geoNameIndex[normPlaceName].length; i += 1) pushId(geoNameIndex[normPlaceName][i]);
+        if (out.indices.length > 0) out.stage = "geo_name_index";
+      } else {
+        const keys = Object.keys(geoNameIndex);
+        for (let k = 0; k < keys.length; k += 1) {
+          const key = keys[k];
+          const normKey = normalizeGeoNameKey(key);
+          if (!normKey) continue;
+          if (normKey.includes(normPlaceName) || (normKey.length >= 2 && normPlaceName.includes(normKey))) {
+            const list = geoNameIndex[key];
+            if (Array.isArray(list)) {
+              for (let j = 0; j < list.length; j += 1) pushId(list[j]);
+            }
+          }
+        }
+        if (out.indices.length > 0) out.stage = "geo_name_partial";
+      }
+    }
+
+    // Stage 2b: Local star label scan by human-readable place_name
+    const cols = vectorData.columns && typeof vectorData.columns === "object" ? vectorData.columns : null;
+    if (!out.indices.length && normPlaceName && cols && Array.isArray(cols.lbl) && Array.isArray(cols.id)) {
+      for (let i = 0; i < cols.lbl.length; i += 1) {
+        const lbl = String(cols.lbl[i] || "").toLowerCase();
+        if (lbl && lbl.includes(normPlaceName)) {
+          pushId(cols.id[i]);
+        }
+      }
+      if (out.indices.length > 0) out.stage = "local_label";
+    }
+
+    if (focusMid && !seen.has(focusMid) && idToIdx.get(focusMid) !== undefined) {
+      out.memoryIds.unshift(focusMid);
+      out.indices.unshift(idToIdx.get(focusMid));
+      if (out.stage === "none") out.stage = "memory_id";
+    }
+
+    if (!out.displayLabel && placeName) out.displayLabel = placeName;
+    return out;
+  }
+
+  function resolvePluginBridge(win) {
+    const target = win || (typeof window !== "undefined" ? window : null);
+    if (!target) return null;
+    if (target.AstrBotPluginView) return target.AstrBotPluginView;
+    if (target.AstrBotPluginPage) return target.AstrBotPluginPage;
+    try {
+      if (
+        target.location &&
+        target.location.origin &&
+        target.location.origin !== "null" &&
+        target.parent &&
+        target.parent !== target
+      ) {
+        return target.parent.AstrBotPluginView || target.parent.AstrBotPluginPage || null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function navigateToCompanionMap(target, options) {
+    const t = target && typeof target === "object" ? target : {};
+    const opts = options && typeof options === "object" ? options : {};
+    const win = opts.win || (typeof window !== "undefined" ? window : null);
+    const onToast = typeof opts.onToast === "function" ? opts.onToast : null;
+    const geoPlaceId = String(t.geoPlaceId || t.geo_place_id || t.place_id || "").trim();
+    const placeName = String(t.placeName || t.place_name || "").trim();
+    const memoryId = String(t.memoryId || t.memory_id || "").trim();
+    const worldId = String(t.worldId || t.world_id || "").trim();
+    const query = {};
+    if (geoPlaceId) query.place_id = geoPlaceId;
+    if (placeName) query.place_name = placeName;
+    if (memoryId) query.memory_id = memoryId;
+    if (worldId) query.world_id = worldId;
+
+    const showHint = () => {
+      const locLabel = placeName ? "「" + placeName + "」" : "该地点";
+      if (onToast) onToast("请在左侧边栏点击「陪伴地图」查看" + locLabel, "info");
+    };
+
+    const bridge = resolvePluginBridge(win);
+    if (bridge && typeof bridge.navigatePluginView === "function") {
+      try {
+        const res = bridge.navigatePluginView("astrbot_plugin_map_companion", "陪伴地图", query);
+        if (res && typeof res.then === "function") {
+          res.then(
+            (val) => {
+              if (val === false || (val && (val.ok === false || val.supported === false || val.navigated === false))) {
+                showHint();
+              }
+            },
+            () => showHint()
+          );
+          return { dispatched: true, mode: "host_bridge", query };
+        }
+        if (res === false || (res && (res.ok === false || res.supported === false || res.navigated === false))) {
+          showHint();
+          return { dispatched: false, mode: "legacy_hint", query };
+        }
+        return { dispatched: true, mode: "host_bridge", query };
+      } catch (_) {
+        showHint();
+        return { dispatched: false, mode: "legacy_hint", query };
+      }
+    }
+
+    showHint();
+    return { dispatched: false, mode: "legacy_hint", query };
+  }
+
   function parseGeoDeepLink(searchStr, hashStr) {
     const out = { memoryId: "", geoPlaceId: "" };
+    let placeName = "";
+    let worldId = "";
+    let dim = "";
     const readParams = (raw) => {
       if (!raw || typeof URLSearchParams !== "function") return null;
       try {
@@ -12771,20 +13229,26 @@
         return null;
       }
     };
-    const sp = readParams(String(searchStr || ""));
-    if (sp) {
-      out.memoryId = String(sp.get("memory_id") || sp.get("focus_memory") || "").trim();
-      out.geoPlaceId = String(sp.get("geo_place_id") || sp.get("geoPlaceId") || "").trim();
-    }
+    const fillFrom = (params) => {
+      if (!params) return;
+      if (!out.memoryId) out.memoryId = String(params.get("memory_id") || params.get("focus_memory") || "").trim();
+      if (!out.geoPlaceId) out.geoPlaceId = String(params.get("geo_place_id") || params.get("geoPlaceId") || "").trim();
+      if (!placeName) placeName = String(params.get("place_name") || params.get("placeName") || "").trim();
+      if (!worldId) worldId = String(params.get("world_id") || params.get("worldId") || "").trim();
+      if (!dim) {
+        const d = String(params.get("dim") || "").trim().toLowerCase();
+        if (d === "2d" || d === "3d") dim = d;
+      }
+    };
+    fillFrom(readParams(String(searchStr || "")));
     const rawHash = String(hashStr || "").replace(/^#\/?/, "");
     const qIdx = rawHash.indexOf("?");
     if (qIdx >= 0) {
-      const hp = readParams(rawHash.slice(qIdx + 1));
-      if (hp) {
-        if (!out.memoryId) out.memoryId = String(hp.get("memory_id") || hp.get("focus_memory") || "").trim();
-        if (!out.geoPlaceId) out.geoPlaceId = String(hp.get("geo_place_id") || hp.get("geoPlaceId") || "").trim();
-      }
+      fillFrom(readParams(rawHash.slice(qIdx + 1)));
     }
+    if (placeName) out.placeName = placeName;
+    if (worldId) out.worldId = worldId;
+    if (dim) out.dim = dim;
     return out;
   }
 
@@ -12893,6 +13357,10 @@
     normalizeCompanionOrigin,
     isLoopbackOrigin,
     isTrustedCompanionOrigin,
+    normalizeGeoNameKey,
+    resolveGeoPlaceMatches,
+    resolvePluginBridge,
+    navigateToCompanionMap,
     parseGeoDeepLink,
     safePostTrustedMessage,
   };

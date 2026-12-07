@@ -564,9 +564,19 @@ function toast(message) {
 }
 
 function getBridge() {
+  if (typeof window === "undefined" || !window) return null;
+  if (window.AstrBotPluginView) return window.AstrBotPluginView;
   if (window.AstrBotPluginPage) return window.AstrBotPluginPage;
   try {
-    if (window.parent && window.parent !== window && window.parent.AstrBotPluginPage) return window.parent.AstrBotPluginPage;
+    if (
+      window.location &&
+      window.location.origin &&
+      window.location.origin !== "null" &&
+      window.parent &&
+      window.parent !== window
+    ) {
+      return window.parent.AstrBotPluginView || window.parent.AstrBotPluginPage || null;
+    }
   } catch (_) {}
   return null;
 }
@@ -3140,6 +3150,17 @@ applyTheme(state.theme, { persist: false });
 bindBridgeContext();
 loadPreferences();
 initPeopleAutoScroll();
+request("GET", "/atlas/pending-intent", { peek: "1" })
+  .then((res) => {
+    const body = res && res.data && typeof res.data === "object" ? res.data : res;
+    if (body && body.pending && body.intent && typeof location !== "undefined" && location) {
+      const target = new URL("./legacy.html", location.href);
+      target.search = location.search;
+      target.hash = location.hash;
+      location.replace(target.href);
+    }
+  })
+  .catch(() => {});
 load().then(() => {
   if (initialPeopleDeepLink.userId) {
     openPerson(initialPeopleDeepLink.userId, initialPeopleDeepLink.platform, initialPeopleDeepLink.botId);

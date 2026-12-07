@@ -154,6 +154,32 @@ class MemoryCompanionPlugin(Star):
 
         logger.info("[MemoryCompanion] 我会牢牢记住你 已启动，数据目录=%s", self.service.data_dir)
 
+    def set_pending_atlas_intent(
+        self,
+        payload: dict[str, Any] | None,
+        ttl_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """供同进程生态插件登记一次性的 3D 记忆星图地点跳转接力意图。"""
+        bridge = getattr(self, "memory_companion", None)
+        if bridge is not None and hasattr(bridge, "set_pending_atlas_intent"):
+            return bridge.set_pending_atlas_intent(payload, ttl_seconds=ttl_seconds)
+        from .core.atlas_intent import get_pending_atlas_intent_store
+
+        return get_pending_atlas_intent_store(self.service).set_intent(
+            payload,
+            store=getattr(self.service, "store", None),
+            ttl_seconds=ttl_seconds,
+        )
+
+    def consume_pending_atlas_intent(self) -> dict[str, Any] | None:
+        """读取并一次性消费待执行的 3D 记忆星图跳转接力意图。"""
+        bridge = getattr(self, "memory_companion", None)
+        if bridge is not None and hasattr(bridge, "consume_pending_atlas_intent"):
+            return bridge.consume_pending_atlas_intent()
+        from .core.atlas_intent import get_pending_atlas_intent_store
+
+        return get_pending_atlas_intent_store(self.service).consume_intent()
+
     def _reconstruction_disabled(self) -> bool:
         """重建类工具（sources/events/navigate/discover）是否被配置关掉。"""
         config = self.service.config

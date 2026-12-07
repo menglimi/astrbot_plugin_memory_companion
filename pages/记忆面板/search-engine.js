@@ -4014,7 +4014,21 @@
 
     if (view === "atlas") {
       if (action === "timeline" && !submode) submode = "vector";
-      if ((targetSrc.memoryId || src.focusMemory || src.memoryId || src.memory_id || targetSrc.geoPlaceId || src.geoPlaceId || src.geo_place_id) && !submode) submode = "vector";
+      if (
+        (targetSrc.memoryId ||
+          src.focusMemory ||
+          src.memoryId ||
+          src.memory_id ||
+          targetSrc.geoPlaceId ||
+          src.geoPlaceId ||
+          src.geo_place_id ||
+          targetSrc.placeName ||
+          src.placeName ||
+          src.place_name) &&
+        !submode
+      ) {
+        submode = "vector";
+      }
     }
     if (!page) {
       page = view === "people" || String(src.href || "").startsWith("./people.html") ? "people" : "legacy";
@@ -4026,6 +4040,8 @@
       atlasDefaultKey: String(targetSrc.atlasDefaultKey || src.atlasDefaultKey || src.setting || "").trim(),
       memoryId: String(targetSrc.memoryId || src.focusMemory || src.memoryId || src.memory_id || "").trim(),
       geoPlaceId: String(targetSrc.geoPlaceId || src.geoPlaceId || src.geo_place_id || "").trim(),
+      placeName: String(targetSrc.placeName || src.placeName || src.place_name || "").trim(),
+      worldId: String(targetSrc.worldId || src.worldId || src.world_id || "").trim(),
       userId: String(targetSrc.userId || src.focusPerson || src.userId || "").trim(),
       nodeId: String(targetSrc.nodeId || src.focusNode || src.nodeId || "").trim(),
       probeQuery: String(targetSrc.probeQuery || src.probeQuery || "").trim(),
@@ -4063,6 +4079,9 @@
     if (intent.target.perfKey) params.focus = "param:" + intent.target.perfKey;
     if (intent.target.atlasDefaultKey) params.setting = intent.target.atlasDefaultKey;
     if (intent.target.memoryId) params.focus_memory = intent.target.memoryId;
+    if (intent.target.geoPlaceId) params.geo_place_id = intent.target.geoPlaceId;
+    if (intent.target.placeName) params.place_name = intent.target.placeName;
+    if (intent.target.worldId) params.world_id = intent.target.worldId;
     if (intent.target.userId) params.focus_person = intent.target.userId;
     if (intent.target.nodeId) params.focus_node = intent.target.nodeId;
     if (intent.target.probeQuery) params.probe = intent.target.probeQuery;
@@ -4072,7 +4091,7 @@
   }
 
   function parseRouteIntentFromUrl(searchStr, hashStr) {
-    const out = { view: "", submode: "", dim: "", action: "", focus: "", module: "", field: "", setting: "", focusMemory: "", focusPerson: "", focusNode: "", probeQuery: "", sourcePlugin: "" };
+    const out = { view: "", submode: "", dim: "", action: "", focus: "", module: "", field: "", setting: "", focusMemory: "", geoPlaceId: "", placeName: "", worldId: "", focusPerson: "", focusNode: "", probeQuery: "", sourcePlugin: "" };
     try {
       const sp = typeof URLSearchParams === "function" ? new URLSearchParams(String(searchStr || "")) : null;
       const rawHash = String(hashStr || "").trim().replace(/^#\/?/, "");
@@ -4088,7 +4107,10 @@
       out.module = pick("module");
       out.field = pick("field");
       out.setting = pick("setting");
-      out.focusMemory = pick("focus_memory");
+      out.focusMemory = pick("focus_memory") || pick("memory_id");
+      out.geoPlaceId = pick("geo_place_id") || pick("geoPlaceId");
+      out.placeName = pick("place_name") || pick("placeName");
+      out.worldId = pick("world_id") || pick("worldId");
       out.focusPerson = pick("focus_person");
       out.focusNode = pick("focus_node");
       out.probeQuery = pick("probe");
