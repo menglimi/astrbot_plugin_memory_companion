@@ -9029,7 +9029,7 @@ defineView("migrate", {
   title: "维护与迁移",
   navLabel: "维护与迁移",
   eyebrow: "Import · Maintenance",
-  hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
+  hint: "记忆时光机、数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
     const [preset, dbHealth, backups, mutationLedger, shadowEmbed] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
@@ -9771,7 +9771,7 @@ defineView("migrate", {
             if (badge) badge.textContent = "当前：" + (PRESET_LABELS[activePreset] || activePreset);
           }
         }
-        if (/导入|迁移|修复|维护|清空/.test(label)) {
+        if (/导入|迁移|修复|维护|清空|审计/.test(label)) {
           await refreshDbHealthInPlace({ showToast: false });
           await refreshBackupsInPlace({ showToast: false });
           await refreshMutationLedgerInPlace({ showToast: false });
@@ -9794,11 +9794,11 @@ defineView("migrate", {
         requestAnimationFrame(() => {
           const scrollTarget =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .ledger-card-wrap, .shadow-embed-wrap, .tool-block") || targetEl
               : targetEl;
           const highlightEl =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .ledger-card-wrap, .shadow-embed-wrap, .tool-block") || targetEl
               : targetEl;
           const isBackupTarget =
             typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
@@ -9922,6 +9922,7 @@ defineView("migrate", {
         syncMigrateOutputSlot();
         if (action !== "preview") {
           await refreshDbHealthInPlace({ showToast: false });
+          await refreshMutationLedgerInPlace({ showToast: false });
         }
       });
     };

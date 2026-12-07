@@ -231,3 +231,36 @@ test("Time Machine CSS uses 0 hardcoded #hex colors, WCAG AA tokens, 375px respo
   assert.match(reducedSlice, /\.ledger-card-wrap/);
   assert.match(reducedSlice, /\.ledger-row/);
 });
+
+test("Ctrl+K unified search indexes maintenance.mutation_ledger for both console and people homepage", () => {
+  const entry = (engine.PANEL_NAV_ENTRIES || []).find((e) => e.key === "maintenance.mutation_ledger");
+  assert.ok(entry, "PANEL_NAV_ENTRIES 必须注册 maintenance.mutation_ledger");
+  assert.equal(entry.viewId, "migrate");
+  assert.equal(entry.focusTarget, "mutationLedgerCard");
+
+  const schema = JSON.parse(fs.readFileSync(path.join(ROOT, "_conf_schema.json"), "utf8"));
+  const built = engine.buildUnifiedSearchCatalog({ schema, navEntries: engine.PANEL_NAV_ENTRIES });
+  const index = engine.prepare(built.catalog);
+
+  for (const query of ["记忆时光机", "时光机", "放回时间轴", "jysgj"]) {
+    const hits = engine.search(index, query, { limit: 3 });
+    assert.ok(hits.length > 0, `搜「${query}」应有命中结果`);
+    assert.equal(
+      hits[0].item.key,
+      "maintenance.mutation_ledger",
+      `搜「${query}」应首条命中 maintenance.mutation_ledger，实际: ${hits.map((h) => h.item.key).join(",")}`
+    );
+    assert.equal(hits[0].item.focusTarget, "mutationLedgerCard");
+  }
+
+  for (const query of ["可回滚审计", "撤回", "回滚"]) {
+    const hits = engine.search(index, query, { limit: 5 });
+    assert.ok(
+      hits.some((h) => h.item.key === "maintenance.mutation_ledger"),
+      `搜「${query}」Top-5 应包含 maintenance.mutation_ledger，实际: ${hits.map((h) => h.item.key).join(",")}`
+    );
+  }
+
+  // Ensure migrate view pendingViewFocus supports .ledger-card-wrap highlighting
+  assert.match(appJs, /\.closest\([^)]*\.ledger-card-wrap/);
+});
