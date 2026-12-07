@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from .astrbot_compat import logger
@@ -2190,6 +2190,11 @@ class RetrievalEngine:
                     if end <= start:
                         end = start + timedelta(days=1)
                     candidate_ranges.append((start, end))
+        valid_from_dt = self._parse_time(getattr(memory, "valid_from", ""))
+        valid_to_dt = self._parse_time(getattr(memory, "valid_to", ""))
+        if valid_from_dt is not None and valid_to_dt is not None:
+            end_v = valid_to_dt if valid_to_dt > valid_from_dt else valid_from_dt + timedelta(seconds=1)
+            candidate_ranges.append((valid_from_dt, end_v))
         # Match actual event occurrence time (falling back to created_at only
         # when occurred_at is absent). Never include updated_at: background
         # decay/maintenance touches updated_at on old memories and must not
@@ -2308,6 +2313,20 @@ class RetrievalEngine:
             fts_started = time.perf_counter()
             bundle: dict[str, Any] | None = None
             try:
+                acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                has_acl_allow = bool(
+                    (acl_state.get("allow") if isinstance(acl_state, dict) else None)
+                    or any(
+                        isinstance(pol, dict)
+                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
+                    )
+                )
+                allow_cross_window = bool(
+                    has_acl_allow
+                    or self.policy.allow_group_public_in_private
+                    or self.policy.admin_read_all
+                )
                 bundle_kwargs: dict[str, Any] = {
                     "materialize_limit": self.DEFAULT_MATERIALIZE_LIMIT,
                     "current_window": {
@@ -2315,8 +2334,12 @@ class RetrievalEngine:
                         "session_id": ctx.session_id,
                         "user_id": ctx.user_id,
                         "group_id": ctx.group_id,
+                        "bot_id": ctx.bot_id,
                         "subject_person_id": ctx.subject_person_id,
                         "identity_assurance": ctx.identity_assurance,
+                        "strict_session_only": bool(ctx.strict_session_only),
+                        "admin_read_all": bool(self.policy.admin_read_all),
+                        "allow_cross_window": allow_cross_window,
                         "limit": self.current_window_candidate_limit,
                     },
                     "fts_terms": keyword_terms,
@@ -2367,6 +2390,42 @@ class RetrievalEngine:
                     target_spec,
                     include_pending=include_pending,
                 )
+            async def _load_fts_fallback() -> list[MemoryRecord]:
+                acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                has_acl_allow = bool(
+                    (acl_state.get("allow") if isinstance(acl_state, dict) else None)
+                    or any(
+                        isinstance(pol, dict)
+                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
+                    )
+                )
+                allow_cross = bool(
+                    has_acl_allow
+                    or self.policy.allow_group_public_in_private
+                    or self.policy.admin_read_all
+                )
+                try:
+                    return await self.store.list_fts_candidate_memories(
+                        keyword_terms,
+                        limit=1200,
+                        include_pending=include_pending,
+                        owner_bot_id="" if self.policy.admin_read_all else ctx.bot_id,
+                        scope="" if self.policy.admin_read_all else ctx.scope,
+                        group_id="" if self.policy.admin_read_all else ctx.group_id,
+                        session_id="" if self.policy.admin_read_all else ctx.session_id,
+                        user_id="" if self.policy.admin_read_all else ctx.user_id,
+                        subject_person_id="" if self.policy.admin_read_all else ctx.subject_person_id,
+                        strict_session_only=bool(ctx.strict_session_only),
+                        allow_cross_window=allow_cross,
+                    )
+                except TypeError:
+                    return await self.store.list_fts_candidate_memories(
+                        keyword_terms,
+                        limit=1200,
+                        include_pending=include_pending,
+                    )
+
             (
                 fb_ranked,
                 fb_current,
@@ -2388,11 +2447,7 @@ class RetrievalEngine:
                     subject_person_id=ctx.subject_person_id,
                     identity_assurance=ctx.identity_assurance,
                 ),
-                self.store.list_fts_candidate_memories(
-                    keyword_terms,
-                    limit=1200,
-                    include_pending=include_pending,
-                ),
+                _load_fts_fallback(),
                 time_window_task if time_window_task is not None else asyncio.sleep(0, result=[]),
                 target_person_task if target_person_task is not None else asyncio.sleep(0, result=[]),
             )
@@ -2623,17 +2678,6 @@ class RetrievalEngine:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
         target_candidates = list(target_person_candidates or ())
-        route_lists: list[tuple[str, list[MemoryRecord]]] = [
-            ("fts", fts_candidates),
-            ("current_window", current_window_candidates),
-            ("keyword", keyword_candidates),
-            ("time_window", time_window_candidates),
-            ("vector", vector_candidates),
-            ("priority", ranked_candidates),
-        ]
-        if target_candidates:
-            route_lists.insert(1, ("target_person", target_candidates))
-        reciprocal_rank_scores = self._reciprocal_rank_scores(tuple(route_lists))
         prefilter_started = time.perf_counter()
         candidates, candidate_sources = self._merge_candidate_memories(
             ranked_candidates,
@@ -2649,11 +2693,20 @@ class RetrievalEngine:
         blocked_index: dict[str, list[dict[str, str]]] = {}
         time_filtered = 0
         now_utc = datetime.now(timezone.utc)
+        historical_window: tuple[datetime, datetime] | None = None
+        if time_intent is not None and time_intent.active:
+            w_start = self._parse_time(time_intent.start_at)
+            w_end = self._parse_time(time_intent.end_at)
+            if w_start is not None and w_end is not None and w_end <= now_utc:
+                historical_window = (w_start, w_end)
         for memory in candidates:
             memory_id = clean_text(memory.id, 120)
             memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
             visibility_reason, prefilter_reason = self._search_visibility_reason(
-                memory, ctx, acl_state
+                memory,
+                ctx,
+                acl_state,
+                allow_historical_superseded=historical_window is not None,
             )
             if visibility_reason:
                 if (
@@ -2670,6 +2723,7 @@ class RetrievalEngine:
                     ctx,
                     now=now_utc,
                     admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
+                    historical_window=historical_window,
                 )
                 if not lifecycle.eligible:
                     key = clean_text(lifecycle.reason or "lifecycle_ineligible", 180)
@@ -2719,6 +2773,27 @@ class RetrievalEngine:
                     stage=self._prefilter_rule_stage(key),
                 )
         prefilter_ms = (time.perf_counter() - prefilter_started) * 1000.0
+        # Post-filter RRF: filter each query-aware route to visible/eligible rows first,
+        # re-index ranks 1..N per route so cross-session noise cannot dilute local rank-1,
+        # and exclude query-agnostic static priority scans from RRF voting.
+        visible_ids = frozenset(
+            clean_text(memory.id, 120)
+            for memory, _reason, _lc in searchable
+            if clean_text(memory.id, 120)
+        )
+        route_lists: list[tuple[str, list[MemoryRecord]]] = [
+            ("fts", fts_candidates),
+            ("current_window", current_window_candidates),
+            ("keyword", keyword_candidates),
+            ("time_window", time_window_candidates),
+            ("vector", vector_candidates),
+        ]
+        if target_candidates:
+            route_lists.insert(1, ("target_person", target_candidates))
+        reciprocal_rank_scores = self._reciprocal_rank_scores(
+            tuple(route_lists),
+            visible_ids=visible_ids,
+        )
         profile = self._query_profile(query, expanded_terms)
         intent_profile = detect_query_intent(
             query,
@@ -3710,15 +3785,20 @@ class RetrievalEngine:
         route_lists: tuple[tuple[str, list[MemoryRecord]], ...],
         *,
         rank_constant: int = 60,
+        visible_ids: frozenset[str] | set[str] | None = None,
     ) -> dict[str, float]:
         scores: dict[str, float] = {}
         for _route, memories in route_lists:
             seen: set[str] = set()
-            for rank, memory in enumerate(memories or [], start=1):
+            rank = 0
+            for memory in memories or []:
                 memory_id = clean_text(getattr(memory, "id", ""), 120)
                 if not memory_id or memory_id in seen:
                     continue
+                if visible_ids is not None and memory_id not in visible_ids:
+                    continue
                 seen.add(memory_id)
+                rank += 1
                 scores[memory_id] = scores.get(memory_id, 0.0) + (1.0 / (rank_constant + rank))
         return scores
 
@@ -3786,32 +3866,50 @@ class RetrievalEngine:
         acl_state: dict[str, object],
         *,
         include_core_memory: bool = False,
+        allow_historical_superseded: bool = False,
     ) -> tuple[str, str]:
         if is_memory_placeholder(memory):
             return "", "placeholder_memory"
         is_core = memory.memory_type == "core_memory" or (memory.metadata or {}).get("core_memory") is True
+        historical_superseded_candidate = (
+            allow_historical_superseded
+            and clean_text(getattr(memory, "validity_status", ""), 40).lower() == "superseded"
+            and clean_text(getattr(memory, "lifecycle", ""), 40).lower() == "archived"
+        )
         quality_allowed, quality_reason = (
             (True, "static_core_memory") if include_core_memory and is_core
-            else self._profile_retrieval_decision(memory)
+            else self._profile_retrieval_decision(
+                memory,
+                allow_historical_superseded=historical_superseded_candidate,
+            )
         )
         if not quality_allowed:
             return "", quality_reason
-        visible, visibility_reason = self.policy.is_visible(memory, ctx)
-        acl_deny_reason = self._acl_deny_reason(memory, ctx, acl_state)
+        visibility_target = (
+            replace(memory, lifecycle="stable_memory")
+            if historical_superseded_candidate
+            else memory
+        )
+        visible, visibility_reason = self.policy.is_visible(visibility_target, ctx)
+        acl_deny_reason = self._acl_deny_reason(visibility_target, ctx, acl_state)
         if visible:
             if acl_deny_reason:
                 return "", acl_deny_reason
             return visibility_reason, ""
         if acl_deny_reason:
             return "", acl_deny_reason
-        acl_reason = self._acl_visibility_reason(memory, ctx, visibility_reason, acl_state)
+        acl_reason = self._acl_visibility_reason(visibility_target, ctx, visibility_reason, acl_state)
         if acl_reason:
             return acl_reason, ""
-        privacy_reason = self._acl_privacy_guard_reason(memory, ctx, visibility_reason, acl_state)
+        privacy_reason = self._acl_privacy_guard_reason(visibility_target, ctx, visibility_reason, acl_state)
         return "", privacy_reason or visibility_reason
 
     @staticmethod
-    def _profile_retrieval_decision(memory: MemoryRecord) -> tuple[bool, str]:
+    def _profile_retrieval_decision(
+        memory: MemoryRecord,
+        *,
+        allow_historical_superseded: bool = False,
+    ) -> tuple[bool, str]:
         """Keep inactive and low-quality profile candidates out of every route."""
         memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
@@ -3823,6 +3921,10 @@ class RetrievalEngine:
         is_profile = memory_type in PROFILE_MEMORY_TYPES or bool(profile_state)
         if is_profile and review_status in {"pending", "rejected"}:
             return False, f"profile_review_{review_status}"
+        if allow_historical_superseded and clean_text(getattr(memory, "validity_status", ""), 40).lower() == "superseded":
+            if profile_state in {"candidate", "pending", "rejected"}:
+                return False, f"profile_state_{profile_state}"
+            return True, "historical_superseded_compatible"
         if is_profile and lifecycle == "archived":
             return False, "profile_state_archived"
         if profile_state in {
@@ -4851,21 +4953,38 @@ class RetrievalEngine:
     ) -> tuple[float, str]:
         haystack = self._haystack(memory)
         compact_haystack = "".join(haystack.split())
+        # Keep pure user-query terms strictly separated from 1-hop graph expansion terms
+        # so graph-only hits never double-count into BM25 or claim fake cross-channel agreement.
+        normalized_graph_terms = frozenset(
+            clean_text(g, 80).lower() for g in (graph_terms or ()) if clean_text(g, 80)
+        )
+        base_terms = [
+            term
+            for term in (terms or ())
+            if clean_text(term, 80) and clean_text(term, 80).lower() not in normalized_graph_terms
+        ]
         term_freqs = [
             self._term_frequency(haystack, term) if term else 0
-            for term in terms
+            for term in base_terms
         ]
         term_hits = sum(1 for freq in term_freqs if freq > 0)
+        graph_hits = 0
+        if normalized_graph_terms:
+            for g_term in normalized_graph_terms:
+                if g_term and self._term_frequency(haystack, g_term) > 0:
+                    graph_hits += 1
         exact_phrases = [str(item) for item in profile.get("exact_phrases", []) if str(item)]
         exact_hit = any(phrase in compact_haystack for phrase in exact_phrases)
         profile_hit = self._profile_query_matches_memory(
-            str(profile.get("query_text") or " ".join(terms)),
+            str(profile.get("query_text") or " ".join(base_terms or terms)),
             memory,
         )
         min_hits = int(profile.get("min_hits", 1) or 1)
         vector_relevant = vector_score >= self.embedding_score_threshold if self.embedding_enabled else False
+        total_evidence_hits = term_hits + graph_hits
         if (
             not terms
+            and not normalized_graph_terms
             and not vector_relevant
             and not (route_families & self._QUERY_AWARE_ROUTE_SOURCES)
         ):
@@ -4874,26 +4993,29 @@ class RetrievalEngine:
             # 归入 blocked，上层自然走「没有检索到相关记忆」的提示分支。
             return 0.0, "no_query_terms"
         if (
-            terms
+            (base_terms or normalized_graph_terms)
             and not exact_hit
             and not profile_hit
-            and term_hits < min_hits
+            and total_evidence_hits < min_hits
             and not vector_relevant
         ):
-            return 0.0, f"keyword_hit_too_weak hits={term_hits}/{min_hits}"
-        graph_guard_reason = self._livingmemory_graph_relevance_guard(memory, term_hits, exact_hit, min_hits)
+            return 0.0, f"keyword_hit_too_weak hits={total_evidence_hits}/{min_hits}"
+        graph_guard_reason = self._livingmemory_graph_relevance_guard(
+            memory, total_evidence_hits, exact_hit, min_hits
+        )
         if graph_guard_reason and vector_score < min(0.98, self.embedding_score_threshold + 0.12):
             return 0.0, graph_guard_reason
         bm25 = 0.0
-        if terms:
-            # R1：真 BM25 —— 词频饱和(k1) + 文档长度归一化(b)，不再用裸
-            # str.count 的线性词频。b=0.75 时同长度文档的取值与历史公式一致。
+        has_base_lexical_evidence = term_hits > 0 or exact_hit or profile_hit
+        if base_terms and has_base_lexical_evidence:
+            # R1：真 BM25 —— 词频饱和(k1) + 文档长度归一化(b)，仅计纯查询词，
+            # 严禁把 1-hop 图谱扩展词混进 BM25 双计。
             document_length = float(len(compact_haystack) or 1)
             average_length = float(average_doc_len or 0.0) or document_length
             length_norm = 1.0 - self.bm25_b + self.bm25_b * (
                 document_length / max(1.0, average_length)
             )
-            for term, freq_int in zip(terms, term_freqs):
+            for term, freq_int in zip(base_terms, term_freqs):
                 if freq_int <= 0:
                     continue
                 freq = float(freq_int)
@@ -4923,7 +5045,12 @@ class RetrievalEngine:
         age_bonus = self._recency_bonus(memory.occurred_at or memory.created_at)
         persona_bonus = self._persona_relevance_bonus(memory, profile)
         dynamics_bonus = self._persona_dynamics_bonus(memory, profile)
-        route_bonus = self._route_agreement_bonus(route_families)
+        effective_route_families = route_families
+        if not has_base_lexical_evidence and "lexical" in effective_route_families:
+            effective_route_families = frozenset(
+                fam for fam in effective_route_families if fam != "lexical"
+            )
+        route_bonus = self._route_agreement_bonus(effective_route_families)
         vector_bonus = 0.0
         if vector_relevant:
             if self.embedding_score_threshold < 1.0:
@@ -4931,20 +5058,15 @@ class RetrievalEngine:
             else:
                 normalized_vector = vector_score
             vector_bonus = self.embedding_weight * max(0.0, min(1.0, normalized_vector))
-        graph_hits = 0
-        if graph_terms:
-            for g_term in graph_terms:
-                if g_term and self._term_frequency(haystack, g_term) > 0:
-                    graph_hits += 1
         graph_bonus = min(0.28, graph_hits * 0.11) if graph_hits > 0 else 0.0
         matched_channels: set[str] = set()
-        if term_hits > 0 or exact_hit or profile_hit:
+        if has_base_lexical_evidence:
             matched_channels.add("bm25")
         if vector_relevant:
             matched_channels.add("vector")
         if graph_hits > 0:
             matched_channels.add("graph")
-        if "time" in route_families:
+        if "time" in effective_route_families:
             matched_channels.add("time")
         agreement_bonus = max(route_bonus, compute_channel_agreement_bonus(matched_channels))
         raw_intent = profile.get("intent_profile")

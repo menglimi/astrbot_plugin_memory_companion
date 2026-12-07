@@ -285,7 +285,9 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
         after_decay = await store.get_memories_by_ids(["dec-1", "dec-2", summary_id])
         self.assertEqual("archived", after_decay["dec-1"].lifecycle)
         self.assertEqual("archived", after_decay["dec-2"].lifecycle)
-        self.assertEqual(summary_id, after_decay["dec-1"].supersedes_id)
+        self.assertEqual("", after_decay["dec-1"].supersedes_id)
+        self.assertEqual(summary_id, after_decay["dec-1"].metadata["superseded_by"])
+        self.assertEqual("dec-1", after_decay[summary_id].supersedes_id)
         self.assertEqual("stable_memory", after_decay[summary_id].lifecycle)
 
         # Ledger timeline lists human-friendly Chinese summary

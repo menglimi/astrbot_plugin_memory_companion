@@ -66,11 +66,7 @@ def clean_text(value: Any, limit: int = 2000) -> str:
         return ""
     if len(text) <= limit and text.isascii() and " " not in text and text.isprintable():
         return text
-    if "\x00" in text:
-        text = text.replace("\x00", "")
-    if _LONE_SURROGATE_RE.search(text):
-        text = _LONE_SURROGATE_RE.sub("", text)
-    text = " ".join(text.split())
+    text = " ".join(sanitize_utf8_text(text).split())
     if len(text) > limit:
         return text[: max(0, limit - 1)].rstrip() + "…"
     return text

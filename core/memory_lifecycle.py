@@ -151,13 +151,16 @@ def _is_dedicated_open_loop(memory: MemoryRecord) -> bool:
 
 
 def _moment(value: Any) -> datetime | None:
-    text = clean_text(value, 96)
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = clean_text(value, 96)
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -190,20 +193,49 @@ def evaluate_memory_lifecycle(
     *,
     now: datetime | None = None,
     admin_read_all: bool = False,
+    historical_window: tuple[datetime, datetime] | None = None,
 ) -> LifecycleScore:
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    current = _moment(now) if now is not None else datetime.now(timezone.utc)
+    if current is None:
+        current = datetime.now(timezone.utc)
     status = clean_text(_field(memory, "validity_status", "active"), 32).lower() or "active"
-    if status in NON_RETRIEVABLE_STATUSES or status not in ACTIVE_STATUSES:
-        return LifecycleScore(False, f"validity={status}", 0.0, 0.0, 0.0)
-
     valid_from = _moment(_field(memory, "valid_from", ""))
     valid_to = _moment(_field(memory, "valid_to", ""))
-    if valid_from is not None and current < valid_from:
-        return LifecycleScore(False, "validity=not_started", 0.0, 0.0, 0.0)
-    if valid_to is not None and current >= valid_to:
-        return LifecycleScore(False, "validity=expired", 0.0, 0.0, 0.0)
-    if _is_dedicated_open_loop(memory) and open_loop_expired(memory, now=current):
-        return LifecycleScore(False, "validity=open_loop_expired", 0.0, 0.0, 0.0)
+    historical_superseded = False
+    if status == "superseded" and historical_window is not None:
+        raw_start, raw_end = historical_window
+        win_start = _moment(raw_start)
+        win_end = _moment(raw_end)
+        eff_start = valid_from or _moment(getattr(memory, "occurred_at", "")) or _moment(getattr(memory, "created_at", ""))
+        eff_end = valid_to
+        if (
+            win_start is not None
+            and win_end is not None
+            and win_start <= win_end
+            and eff_start is not None
+            and eff_end is not None
+            and eff_start <= eff_end
+            and eff_start < win_end
+            and eff_end > win_start
+        ):
+            historical_superseded = True
+    if not historical_superseded and (status in NON_RETRIEVABLE_STATUSES or status not in ACTIVE_STATUSES):
+        return LifecycleScore(False, f"validity={status}", 0.0, 0.0, 0.0)
+
+    if not historical_superseded:
+        if valid_from is not None and current < valid_from:
+            return LifecycleScore(False, "validity=not_started", 0.0, 0.0, 0.0)
+        if valid_to is not None and current >= valid_to:
+            return LifecycleScore(False, "validity=expired", 0.0, 0.0, 0.0)
+        raw_expires_at = clean_text(_metadata(memory).get("expires_at"), 96)
+        if raw_expires_at:
+            expires_at = _moment(raw_expires_at)
+            if expires_at is None:
+                return LifecycleScore(False, "validity=invalid_expires_at", 0.0, 0.0, 0.0)
+            if current >= expires_at:
+                return LifecycleScore(False, "validity=expired", 0.0, 0.0, 0.0)
+        if _is_dedicated_open_loop(memory) and open_loop_expired(memory, now=current):
+            return LifecycleScore(False, "validity=open_loop_expired", 0.0, 0.0, 0.0)
 
     sensitivity = clean_text(_field(memory, "sensitivity", "internal"), 32).lower() or "internal"
     if sensitivity == "restricted":
@@ -251,9 +283,10 @@ def evaluate_memory_lifecycle(
         # 数值恰好相等不算：MemoryRecord 的默认 salience 可能正好等于 importance。
         salience_is_copy = False
     reinforcement = clamp_float(_field(memory, "reinforcement_score", 0.0), default=0.0)
+    status_tag = "superseded_historical" if historical_superseded else "active"
     return LifecycleScore(
         True,
-        f"validity=active;durability={durability};sensitivity={sensitivity}",
+        f"validity={status_tag};durability={durability};sensitivity={sensitivity}",
         decay_factor,
         salience,
         reinforcement,

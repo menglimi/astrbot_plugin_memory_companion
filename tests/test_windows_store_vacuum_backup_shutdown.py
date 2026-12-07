@@ -137,7 +137,10 @@ class VacuumFtsAndWindowsMmapTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_vacuum_rebuilds_knowledge_label_trgm_and_drains_ro_connections(self) -> None:
         registered = {spec.fts_table for spec in _FTS_REBUILD_REGISTRY}
-        self.assertEqual({"memory_fts", "timeline_source_fts", "knowledge_label_trgm"}, registered)
+        self.assertEqual(
+            {"memory_fts", "timeline_source_fts", "knowledge_label_trgm", "knowledge_label_cjk_fts"},
+            registered,
+        )
 
         store = MemoryStore(self.tmp_dir / "vacuum_kg_trgm.db")
         store.initialize()
@@ -185,13 +188,21 @@ class VacuumFtsAndWindowsMmapTests(unittest.IsolatedAsyncioTestCase):
                     "INSERT INTO knowledge_label_trgm(rowid, node_id, label) "
                     "SELECT rowid + 500, id, label FROM knowledge_nodes"
                 )
+                store._conn.execute("DELETE FROM knowledge_label_cjk_fts")
+                store._conn.execute(
+                    "INSERT INTO knowledge_label_cjk_fts(rowid, node_id, search_text) "
+                    "SELECT rowid + 500, id, label FROM knowledge_nodes"
+                )
             self.assertTrue(store._knowledge_trgm_is_misaligned_sync())
+            self.assertTrue(store._knowledge_cjk_fts_is_misaligned_sync())
             res_shifted = await store.optimize_and_shrink(transcode_limit=0, run_full_vacuum=True)
             self.assertTrue(res_shifted["ok"])
             self.assertIn("knowledge_label_trgm", res_shifted["fts_rebuilt"])
             self.assertFalse(store._knowledge_trgm_is_misaligned_sync())
+            self.assertIn("knowledge_label_cjk_fts", res_shifted["fts_rebuilt"])
+            self.assertFalse(store._knowledge_cjk_fts_is_misaligned_sync())
 
-            # Verify 100% exact rowid/label alignment for every surviving node via fresh RO handle.
+            # Verify exact rowid/label alignment for every surviving node via fresh RO handle.
             with store._read_conn_sync() as rconn:
                 for idx in range(10, 20):
                     label = f"咖啡烘焙馆{idx:02d}"

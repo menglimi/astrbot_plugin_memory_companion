@@ -404,10 +404,14 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(MEMORY_CONTEXT_RULES_HEADER, req_cmd.system_prompt)
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_cmd.system_prompt)
 
+                # Layer 2 KV prefix freeze: timeout fallback on a warmed session keeps the
+                # frozen <core_memory> prefix identical to normal turns (0% KV invalidation),
+                # while command turns (/help) still omit core memory.
                 req_fallback = _FakeReq(func_tool=_make_v3_toolset(), prompt="timeout")
                 req_fallback.system_prompt = req_empty_mem.system_prompt
                 service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("timeout"), req_fallback)
-                self.assertEqual(req_cmd.system_prompt, req_fallback.system_prompt)
+                self.assertEqual(req_empty_mem.system_prompt, req_fallback.system_prompt)
+                self.assertIn(CORE_MEMORY_PREFIX_HEADER, req_fallback.system_prompt)
 
                 # 2. When a real memory IS retrieved, Layer 4 emits slim <MemoryCompanion-Context>
                 #    WITHOUT duplicated <instruction>, <current_user_message>, or <core_memory>.

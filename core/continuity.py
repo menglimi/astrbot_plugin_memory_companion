@@ -9,7 +9,7 @@ query, writes a memory record, or stores the current message body.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -159,6 +159,14 @@ class TimeWindow:
         if start and end:
             left = datetime.fromisoformat(start.replace("Z", "+00:00"))
             right = datetime.fromisoformat(end.replace("Z", "+00:00"))
+            if left.tzinfo is None:
+                left = left.replace(tzinfo=timezone.utc)
+            else:
+                left = left.astimezone(timezone.utc)
+            if right.tzinfo is None:
+                right = right.replace(tzinfo=timezone.utc)
+            else:
+                right = right.astimezone(timezone.utc)
             if left > right:
                 raise ContinuityContractError("time_range_reversed")
         object.__setattr__(self, "start", start)

@@ -125,7 +125,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertEqual("turbo", plan_auto_high.effective_tier)
         self.assertEqual(64, plan_auto_high.sqlite_cache_size_mb)
         self.assertEqual(512, plan_auto_high.sqlite_mmap_size_mb)
-        self.assertEqual(8, plan_auto_high.sqlite_read_pool_size)
+        self.assertEqual(4, plan_auto_high.sqlite_read_pool_size)
         self.assertEqual(512, plan_auto_high.vector_snapshot_cache_mb)
         self.assertEqual(4, plan_auto_high.embedding_background_concurrency)
         self.assertEqual(2200, plan_auto_high.recall_latency_budget_ms)
@@ -135,7 +135,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         hw_32g = detect_host_hardware(host_memory_mb=32768, cpu_count=16, is_32bit=False)
         plan_32g = resolve_performance_plan({"performance": {"profile": "turbo"}}, hardware=hw_32g)
         self.assertEqual(1024, plan_32g.sqlite_mmap_size_mb)
-        self.assertEqual(12, plan_32g.sqlite_read_pool_size)
+        self.assertEqual(4, plan_32g.sqlite_read_pool_size)
 
         plan_compat = resolve_performance_plan({"performance": {"profile": "compat"}}, hardware=hw_32g)
         self.assertEqual("compat", plan_compat.effective_tier)
@@ -604,7 +604,7 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
             expected_balanced_mmap = 0 if sys.platform == "win32" else 256 * 1024 * 1024
             self.assertEqual(expected_balanced_mmap, store._conn.execute("PRAGMA mmap_size").fetchone()[0])
             self.assertEqual(1, store._conn.execute("PRAGMA synchronous").fetchone()[0])  # NORMAL = 1
-            self.assertEqual(6, store._read_pool_max)
+            self.assertEqual(4, store._read_pool_max)
 
             # Open dedicated read connections AND have 1 idle + 1 in-flight pooled connection simultaneously
             rconn, _ = store._read_connection_for_bundle()
@@ -636,10 +636,10 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(pooled_inflight, store._read_pool_all)
             self.assertEqual(0, len(store._read_pool_idle))
 
-            # Next pooled checkout picks up new generation & new PRAGMAs
+            # Next pooled checkout picks up new generation & role-tiered pool PRAGMAs (<= 8 MiB)
             fresh = store._acquire_pooled_read_conn_sync()
             try:
-                self.assertEqual(-16384, fresh.execute("PRAGMA cache_size").fetchone()[0])
+                self.assertEqual(-8192, fresh.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(0, fresh.execute("PRAGMA mmap_size").fetchone()[0])
                 self.assertEqual(store._read_pool_generation, store._read_pool_conn_gen[fresh])
             finally:

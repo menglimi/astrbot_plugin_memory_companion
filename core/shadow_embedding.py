@@ -567,9 +567,20 @@ def _clear_store_vector_caches(store: Any, service: Any = None) -> None:
             cancel_warmup()
         except Exception:
             pass
-    lock = getattr(store, "_lock", None)
-    if lock is not None:
-        with lock:
+    invalidate_vec = getattr(store, "invalidate_vector_caches_sync", None)
+    if callable(invalidate_vec):
+        invalidate_vec()
+    else:
+        lock = getattr(store, "_vector_search_lock", None) or getattr(store, "_lock", None)
+        if lock is not None:
+            with lock:
+                for attr in ("_vector_search_cache", "_vector_corpus_cache"):
+                    cache = getattr(store, attr, None)
+                    if hasattr(cache, "clear"):
+                        cache.clear()
+                if hasattr(store, "_vector_cache_sync_sig"):
+                    store._vector_cache_sync_sig = None
+        else:
             for attr in ("_vector_search_cache", "_vector_corpus_cache"):
                 cache = getattr(store, attr, None)
                 if hasattr(cache, "clear"):
@@ -584,12 +595,9 @@ def _clear_store_vector_caches(store: Any, service: Any = None) -> None:
                     cache.clear()
                 except Exception:
                     pass
-    try:
-        from .vector_search import clear_shared_query_vector_cache
+    from .vector_search import clear_shared_query_embedding_cache
 
-        clear_shared_query_vector_cache()
-    except Exception:
-        pass
+    clear_shared_query_embedding_cache()
     invalidator = getattr(store, "invalidate_registered_caches", None)
     if callable(invalidator):
         try:

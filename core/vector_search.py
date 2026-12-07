@@ -80,8 +80,26 @@ _ITEMSIZE_TO_DTYPE: dict[int, str] = {
 # Only keep lightweight scalar metadata fields needed for visibility, ACL,
 # profile-quality, and lifecycle checks inside long-lived VectorCorpus entries.
 _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
+    "bot_id",
     "owner_bot_id",
+    "participant_user_id",
+    "user_id",
+    "target_id",
+    "group_id",
+    "session_id",
+    "scope",
+    "visibility",
+    "visibility_ceiling",
+    "strict_session_only",
+    "platform",
+    "platform_family",
     "persona_id",
+    "private_companion_persona_id",
+    "subject_person_id",
+    "identity_assurance",
+    "source_plugin",
+    "allowed_readers",
+    "acl_scope",
     "core_memory",
     "valid_from",
     "valid_to",
@@ -97,12 +115,21 @@ _CORPUS_KEEP_METADATA_KEYS: frozenset[str] = frozenset({
     "emotional_debt_weight",
     "start_at",
     "end_at",
+    "source_start_at",
+    "source_end_at",
+    "time_range_start",
+    "time_range_end",
     "summarizer",
     "summary_schema_version",
     "archive_ref",
     "placeholder",
     "profile_state",
     "status",
+    "resolved_at",
+    "open_loop_status",
+    "open_loops",
+    "superseded_by",
+    "assertion_superseded_by",
     "conflict_reason",
     "conflicts_with",
     "profile_conflict",
@@ -223,8 +250,12 @@ def put_shared_query_embedding(
         provider_ref: Any = weakref.ref(provider)
     except TypeError:
         provider_ref = None
+    try:
+        items = iter(vector)
+    except TypeError:
+        return
     values_list: list[float] = []
-    for v in vector:
+    for v in items:
         if isinstance(v, bool):
             return
         try:
@@ -304,7 +335,11 @@ def memory_time_ranges(memory: MemoryRecord) -> tuple[tuple[float, float], ...]:
     """Extract time overlap intervals identical to ``_memory_overlaps_time_window``."""
     metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
     ranges: list[tuple[float, float]] = []
-    for start_key, end_key in (("start_at", "end_at"), ("source_start_at", "source_end_at")):
+    for start_key, end_key in (
+        ("start_at", "end_at"),
+        ("source_start_at", "source_end_at"),
+        ("time_range_start", "time_range_end"),
+    ):
         start_at = parse_iso_timestamp(metadata.get(start_key))
         end_at = parse_iso_timestamp(metadata.get(end_key))
         if start_at is not None or end_at is not None:
@@ -314,6 +349,11 @@ def memory_time_ranges(memory: MemoryRecord) -> tuple[tuple[float, float], ...]:
                 if end <= start:
                     end = start + 86400.0
                 ranges.append((start, end))
+    valid_from_ts = parse_iso_timestamp(getattr(memory, "valid_from", ""))
+    valid_to_ts = parse_iso_timestamp(getattr(memory, "valid_to", ""))
+    if valid_from_ts is not None and valid_to_ts is not None:
+        end_v = valid_to_ts if valid_to_ts > valid_from_ts else valid_from_ts + 1.0
+        ranges.append((valid_from_ts, end_v))
     occurred_ts = parse_iso_timestamp(memory.occurred_at)
     if occurred_ts is None:
         occurred_ts = parse_iso_timestamp(memory.created_at)
@@ -932,6 +972,7 @@ def _retain_blocks(
     *,
     block: VectorBlock | None = None,
     retained: int | None = None,
+    use_owned_bytes: bool = False,
 ) -> tuple[list[VectorBlock], int, int]:
     """Retain the newest blocks that fit within ``budget``, optionally appending ``block``.
 
@@ -949,13 +990,14 @@ def _retain_blocks(
     """
     retained_blocks = blocks if isinstance(blocks, list) else list(blocks)
     if retained is None:
-        retained = sum(item.byte_size for item in retained_blocks)
+        retained = sum(item.owned_bytes if use_owned_bytes else item.byte_size for item in retained_blocks)
     if block is not None:
         retained_blocks.append(block)
-        retained += block.byte_size
+        retained += block.owned_bytes if use_owned_bytes else block.byte_size
     evicted = 0
     while retained > budget and len(retained_blocks) > 1:
-        retained -= retained_blocks.pop(0).byte_size
+        dropped = retained_blocks.pop(0)
+        retained -= dropped.owned_bytes if use_owned_bytes else dropped.byte_size
         evicted += 1
     return retained_blocks, retained, evicted
 
@@ -1725,7 +1767,13 @@ def _build_snapshot_blocks_from_corpus(
         for ref in block.refs:
             admitted.add(ref.memory_id)
         accept(block)
-        blocks, retained, evicted = _retain_blocks(blocks, budget, block=block, retained=retained)
+        blocks, retained, evicted = _retain_blocks(
+            blocks,
+            budget,
+            block=block,
+            retained=retained,
+            use_owned_bytes=True,
+        )
         if evicted:
             truncated = True
 
@@ -1735,13 +1783,54 @@ def _build_snapshot_blocks_from_corpus(
             continue
         if len(local_rows) == len(cblock.refs) and len(cblock.refs) <= step:
             if all(ref.memory_id in selected_set for ref in cblock.refs):
-                emit_block(cblock)
+                # Wrap full corpus blocks as zero-copy slice views so search_cache
+                # bills only view overhead (owned_bytes) without double-counting
+                # corpus vector storage.
+                emit_block(VectorBlock.from_view(cblock.refs, cblock, list(range(len(cblock.refs)))))
                 continue
         for start in range(0, len(local_rows), step):
             part = local_rows[start : start + step]
             part_refs = tuple(cblock.refs[idx] for idx in part)
             emit_block(VectorBlock.from_view(part_refs, cblock, part))
-    return blocks, truncated, frozenset(admitted), retained
+    logical_bytes = sum(block.byte_size for block in blocks)
+    return blocks, truncated, frozenset(admitted), logical_bytes
+
+
+def _get_vector_build_lock(store: Any, key: tuple) -> threading.Lock:
+    """Return a per-key build lock so cold builds for different scopes never block each other."""
+    with store._vector_search_lock:
+        locks = getattr(store, "_vector_build_locks", None)
+        if not isinstance(locks, dict):
+            locks = {}
+            store._vector_build_locks = locks
+        lock = locks.get(key)
+        if lock is None:
+            if len(locks) >= 512:
+                for old_key in list(locks.keys()):
+                    candidate = locks.get(old_key)
+                    if candidate is not None and not candidate.locked():
+                        locks.pop(old_key, None)
+                        if len(locks) < 384:
+                            break
+            lock = threading.Lock()
+            locks[key] = lock
+        return lock
+
+
+def _open_background_read_conn(store: Any) -> tuple[Any, Callable[[], None]]:
+    """Acquire an isolated read connection for Copy-on-Write prewarm without blocking foreground search."""
+    acquire_pool = getattr(store, "_acquire_pooled_read_conn_sync", None)
+    release_pool = getattr(store, "_release_pooled_read_conn_sync", None)
+    if callable(acquire_pool) and callable(release_pool) and not getattr(store, "read_only", False):
+        conn = acquire_pool()
+        return conn, lambda: release_pool(conn)
+    open_dedicated = getattr(store, "_open_dedicated_read_connection", None)
+    if callable(open_dedicated):
+        conn = open_dedicated()
+        return conn, conn.close
+    conn, lock = store._vector_read_connection()
+    lock.acquire()
+    return conn, lock.release
 
 
 def prewarm_vector_corpus_sync(
@@ -1754,78 +1843,91 @@ def prewarm_vector_corpus_sync(
     max_text_chars: int = 1200,
     cancelled: Any = None,
 ) -> dict[str, Any]:
-    """Warm ``_record_light_cache`` and shared ``VectorCorpus`` without embedding API calls."""
+    """Warm ``_record_light_cache`` and shared ``VectorCorpus`` using lock-free Copy-on-Write."""
     started = time.perf_counter()
 
     def check_cancelled() -> None:
         if (cancelled is not None and cancelled.is_set()) or store._closing or store._closed:
             raise RuntimeError("embedding_warmup_cancelled")
 
+    # Phase 1 (microseconds): snapshot immutable references and cache epoch under lock.
     with store._vector_search_lock:
         check_cancelled()
+        cache_epoch = int(getattr(store, "_vector_cache_epoch", 0))
         search_cache, corpus_cache = _ensure_store_vector_caches(store)
-        target_precision = _target_corpus_precision(store)
-        target_dtype = _precision_to_dtype(target_precision)
-        itemsize = _dtype_itemsize(target_dtype)
-        conn, lock = store._vector_read_connection()
-        with lock:
-            conn.execute("BEGIN")
-            try:
-                resolved_provider = clean_text(provider_id, 160)
-                resolved_dim = max(0, int(dimension or 0))
-                if not resolved_provider:
-                    row = conn.execute(
-                        "SELECT provider_id, dimension FROM memory_embeddings "
-                        "GROUP BY provider_id, dimension ORDER BY COUNT(*) DESC LIMIT 1"
-                    ).fetchone()
-                    if row is None:
-                        return {"warmed": False, "reason": "no_embeddings"}
-                    resolved_provider = clean_text(row[0], 160)
-                    resolved_dim = max(0, int(row[1] or 0))
-                elif resolved_dim <= 0:
-                    row = conn.execute(
-                        "SELECT dimension FROM memory_embeddings WHERE provider_id=? "
-                        "GROUP BY dimension ORDER BY COUNT(*) DESC LIMIT 1",
-                        (resolved_provider,),
-                    ).fetchone()
-                    if row is None:
-                        return {"warmed": False, "reason": "no_embeddings"}
-                    resolved_dim = max(0, int(row[0] or 0))
-                if not resolved_provider or resolved_dim <= 0:
-                    return {"warmed": False, "reason": "invalid_embedding_shape"}
+        snapshot_copy = dict(search_cache)
+        corpus_copy = dict(corpus_cache)
+    target_precision = _target_corpus_precision(store)
+    target_dtype = _precision_to_dtype(target_precision)
+    itemsize = _dtype_itemsize(target_dtype)
+    budget = cache_budget_bytes(store)
 
-                safe_batch = min(max(1, batch_size), max(1, BLOCK_BYTES // (itemsize * resolved_dim)))
-                budget = cache_budget_bytes(store)
-                corpus_key = (
-                    resolved_provider,
-                    resolved_dim,
-                    bool(include_pending),
-                    max_text_chars,
-                    target_precision,
+    # Phase 2 (unlocked): load and normalize corpus on an isolated read connection so
+    # foreground search_embeddings_sync never blocks on background prewarm.
+    conn, release_conn = _open_background_read_conn(store)
+    corpus: VectorCorpus | None = None
+    reused_result: dict[str, Any] | None = None
+    trimmed_existing: VectorCorpus | None = None
+    try:
+        conn.execute("BEGIN")
+        try:
+            resolved_provider = clean_text(provider_id, 160)
+            resolved_dim = max(0, int(dimension or 0))
+            if not resolved_provider:
+                row = conn.execute(
+                    "SELECT provider_id, dimension FROM memory_embeddings "
+                    "GROUP BY provider_id, dimension ORDER BY COUNT(*) DESC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    return {"warmed": False, "reason": "no_embeddings"}
+                resolved_provider = clean_text(row[0], 160)
+                resolved_dim = max(0, int(row[1] or 0))
+            elif resolved_dim <= 0:
+                row = conn.execute(
+                    "SELECT dimension FROM memory_embeddings WHERE provider_id=? "
+                    "GROUP BY dimension ORDER BY COUNT(*) DESC LIMIT 1",
+                    (resolved_provider,),
+                ).fetchone()
+                if row is None:
+                    return {"warmed": False, "reason": "no_embeddings"}
+                resolved_dim = max(0, int(row[0] or 0))
+            if not resolved_provider or resolved_dim <= 0:
+                return {"warmed": False, "reason": "invalid_embedding_shape"}
+
+            safe_batch = min(max(1, batch_size), max(1, BLOCK_BYTES // (itemsize * resolved_dim)))
+            corpus_key = (
+                resolved_provider,
+                resolved_dim,
+                bool(include_pending),
+                max_text_chars,
+                target_precision,
+            )
+            rev, corpus_rev, _acl_rev, min_seq, max_seq, chg_count = _read_corpus_revisions(conn)
+            existing = corpus_copy.get(corpus_key)
+            if existing is not None and not existing.partial_evicted and existing.eager_vectors:
+                up_to_date = (
+                    (corpus_rev is not None and existing.corpus_revision == corpus_rev)
+                    or (corpus_rev is None and existing.retrieval_revision == rev)
                 )
-                rev, corpus_rev, _acl_rev, min_seq, max_seq, chg_count = _read_corpus_revisions(conn)
-                existing = corpus_cache.get(corpus_key)
-                if existing is not None and not existing.partial_evicted and existing.eager_vectors:
-                    up_to_date = (
-                        (corpus_rev is not None and existing.corpus_revision == corpus_rev)
-                        or (corpus_rev is None and existing.retrieval_revision == rev)
-                    )
-                    if up_to_date and len(existing.vector_index) == len(existing.entries):
-                        _trim_corpus_to_budget(existing, budget)
-                        return {
-                            "warmed": True,
-                            "reused": True,
-                            "provider_id": resolved_provider,
-                            "dimension": resolved_dim,
-                            "precision": target_precision,
-                            "rows": len(existing.entries),
-                            "partial": existing.partial_evicted,
-                        }
-
+                if up_to_date and len(existing.vector_index) == len(existing.entries):
+                    if existing.vector_bytes > budget:
+                        trimmed_existing = existing.clone_for_update()
+                        _trim_corpus_to_budget(trimmed_existing, budget)
+                    reused_corpus = trimmed_existing or existing
+                    reused_result = {
+                        "warmed": True,
+                        "reused": True,
+                        "provider_id": resolved_provider,
+                        "dimension": resolved_dim,
+                        "precision": target_precision,
+                        "rows": len(reused_corpus.entries),
+                        "partial": reused_corpus.partial_evicted,
+                    }
+            if reused_result is None:
                 reusable = _collect_corpus_reusable_rows(existing, resolved_dim, target_dtype=target_dtype)
-                if search_cache:
+                if snapshot_copy:
                     snap_reusable = _collect_reusable_rows(
-                        search_cache,
+                        snapshot_copy,
                         revision=None,
                         provider_id=resolved_provider,
                         dimension=resolved_dim,
@@ -1862,24 +1964,47 @@ def prewarm_vector_corpus_sync(
                     check_cancelled,
                     materialize_all=True,
                 )
-            finally:
+        finally:
+            try:
                 conn.rollback()
+            except Exception:
+                pass
+    finally:
+        try:
+            release_conn()
+        except Exception:
+            pass
 
+    if reused_result is not None:
+        if trimmed_existing is not None:
+            with store._vector_search_lock:
+                check_cancelled()
+                if int(getattr(store, "_vector_cache_epoch", 0)) == cache_epoch:
+                    _search_cache, corpus_cache = _ensure_store_vector_caches(store)
+                    _publish_corpus(corpus_cache, trimmed_existing, budget)
+                    _record_cache_sync_signature(store)
+        return reused_result
+
+    assert corpus is not None
+    # Phase 3 (microseconds): atomic Copy-on-Write pointer swap under lock.
+    with store._vector_search_lock:
         check_cancelled()
-        _publish_corpus(corpus_cache, corpus, budget)
-        _record_cache_sync_signature(store)
-        return {
-            "warmed": True,
-            "reused": False,
-            "provider_id": resolved_provider,
-            "dimension": resolved_dim,
-            "precision": target_precision,
-            "rows": len(corpus.entries),
-            "blocks": len(corpus.vector_blocks),
-            "vector_bytes": corpus.vector_bytes,
-            "partial": corpus.partial_evicted,
-            "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
-        }
+        if int(getattr(store, "_vector_cache_epoch", 0)) == cache_epoch:
+            _search_cache, corpus_cache = _ensure_store_vector_caches(store)
+            _publish_corpus(corpus_cache, corpus, budget)
+            _record_cache_sync_signature(store)
+    return {
+        "warmed": True,
+        "reused": False,
+        "provider_id": resolved_provider,
+        "dimension": resolved_dim,
+        "precision": target_precision,
+        "rows": len(corpus.entries),
+        "blocks": len(corpus.vector_blocks),
+        "vector_bytes": corpus.vector_bytes,
+        "partial": corpus.partial_evicted,
+        "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+    }
 
 
 def _search_via_warm_corpus(
@@ -2181,7 +2306,39 @@ def search_embeddings_sync(
     post_filter: Callable[[MemoryRecord], bool] | None = None,
 ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
     started = time.perf_counter()
-    dimension = len(query)
+    counts = {
+        "embedding_candidates": 0,
+        "embedding_scanned_rows": 0,
+        "embedding_stale": 0,
+        "embedding_dim_mismatch": 0,
+        "embedding_invalid": 0,
+        "embedding_unauthorized_or_inactive": 0,
+    }
+    query_values: list[float] = []
+    query_valid = query is not None
+    if query_valid:
+        try:
+            for item in query:
+                if isinstance(item, bool):
+                    query_valid = False
+                    break
+                num = float(item)
+                if not math.isfinite(num):
+                    query_valid = False
+                    break
+                query_values.append(num)
+        except (TypeError, ValueError):
+            query_valid = False
+    dimension = len(query_values)
+    if not query_valid or dimension <= 0:
+        return [], {}, {
+            "embedding_reason": "empty_or_invalid_query",
+            "embedding_dimension": 0,
+            "embedding_elapsed_ms": int((time.perf_counter() - started) * 1000),
+            "embedding_cache_hit": False,
+            **counts,
+        }
+    query = query_values
     target_precision = _target_corpus_precision(store)
     target_dtype = _precision_to_dtype(target_precision)
     itemsize = _dtype_itemsize(target_dtype)
@@ -2191,14 +2348,6 @@ def search_embeddings_sync(
     budget = cache_budget_bytes(store)
     excluded_types = frozenset(excluded_memory_types) if excluded_memory_types else frozenset()
     selected: list[tuple[float, VectorRef]] = []
-    counts = {
-        "embedding_candidates": 0,
-        "embedding_scanned_rows": 0,
-        "embedding_stale": 0,
-        "embedding_dim_mismatch": 0,
-        "embedding_invalid": 0,
-        "embedding_unauthorized_or_inactive": 0,
-    }
 
     def check_cancelled() -> None:
         if cancelled.is_set() or store._closing or store._closed:
@@ -2218,10 +2367,138 @@ def search_embeddings_sync(
         selected[:] = heapq.nsmallest(top_k, selected + best,
                                      key=lambda item: (-item[0], item[1].memory_id))
 
-    # Serialize snapshot publication; writers keep their independent WAL connection.
+    def _materialize_selected_rows(conn: Any) -> tuple[list[MemoryRecord], dict[str, float], int]:
+        ids = [ref.memory_id for _, ref in selected]
+        memories: dict[str, MemoryRecord] = {}
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            for row in conn.execute(f"SELECT * FROM memories WHERE id IN ({placeholders})", ids):
+                memory = MemoryRecord.from_row(row)
+                memories[memory.id] = memory
+        results_out: list[MemoryRecord] = []
+        scores_out: dict[str, float] = {}
+        for score, ref in selected:
+            memory = memories.get(ref.memory_id)
+            if (
+                memory is None
+                or memory.updated_at != ref.updated_at
+                or memory_embedding_text_hash(memory, max_chars=max_text_chars) != ref.text_hash
+                or not eligible(memory)
+                or (excluded_types and memory.memory_type in excluded_types)
+                or (post_filter is not None and not post_filter(memory))
+            ):
+                raise VectorSnapshotChanged("embedding_selected_record_changed")
+            results_out.append(memory)
+            scores_out[memory.id] = score
+        return results_out, scores_out, len(memories)
+
+    def _run_hot_snapshot_fast_path(hot_snapshot: VectorSnapshot, hot_epoch: int) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
+        selected.clear()
+        hot_counts = dict(counts)
+        hot_counts.update(dict(hot_snapshot.counts))
+        for block in hot_snapshot.blocks:
+            accept(block)
+        # Materialize the tiny top_k result set without blocking on slow cold builds or prewarm.
+        vconn, vlock = store._vector_read_connection()
+        acquired_vlock = vlock.acquire(blocking=False)
+        release_fast: Callable[[], None]
+        if acquired_vlock:
+            fast_conn = vconn
+            release_fast = vlock.release
+        else:
+            fast_conn, release_fast = _open_background_read_conn(store)
+        try:
+            fast_conn.execute("BEGIN")
+            try:
+                rev_now, _crev, _arev, _min_s, _max_s, _chg_c = _read_corpus_revisions(fast_conn)
+                if rev_now != expected_revision:
+                    raise VectorSnapshotChanged("embedding_revision_changed")
+                results_out, scores_out, materialized_count = _materialize_selected_rows(fast_conn)
+            finally:
+                try:
+                    fast_conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            try:
+                release_fast()
+            except Exception:
+                pass
+        check_cancelled()
+        if store._memory_revision_sync() != expected_revision or time.time() >= hot_snapshot.valid_until:
+            raise VectorSnapshotChanged("embedding_revision_or_clock_changed")
+        with store._vector_search_lock:
+            if int(getattr(store, "_vector_cache_epoch", 0)) == hot_epoch:
+                sc, _cc = _ensure_store_vector_caches(store)
+                if key in sc and sc[key] is hot_snapshot:
+                    sc.pop(key, None)
+                    sc[key] = hot_snapshot
+                    _record_cache_sync_signature(store)
+        hot_counts.update({
+            "embedding_reason": "applied",
+            "embedding_hits": len(results_out),
+            "embedding_search": "authorized_exact",
+            "embedding_cache_hit": True,
+            "embedding_corpus_hit": False,
+            "embedding_corpus_delta_rows": 0,
+            "embedding_corpus_full_scan": False,
+            "embedding_cache_retained": True,
+            "embedding_snapshot_partial": False,
+            "embedding_reread_rows": 0,
+            "embedding_reused_rows": 0,
+            "embedding_snapshot_budget_bytes": budget,
+            "embedding_snapshot_owned_bytes": hot_snapshot.owned_bytes,
+            "embedding_vector_precision": target_precision,
+            "embedding_rows_materialized": materialized_count,
+            "embedding_batch_size": batch_size,
+            "embedding_snapshot_rows": hot_counts["embedding_scanned_rows"],
+            "embedding_scanned_rows": 0,
+            "embedding_backend": "numpy_exact" if _numpy() is not None else "python_exact",
+            "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
+            "embedding_revision": expected_revision,
+            "embedding_threshold": threshold,
+        })
+        return results_out, scores_out, hot_counts
+
+    # Lock-free hot snapshot check: microseconds under _vector_search_lock, zero lock during scoring.
     with store._vector_search_lock:
         check_cancelled()
-        search_cache, corpus_cache = _ensure_store_vector_caches(store)
+        fast_epoch = int(getattr(store, "_vector_cache_epoch", 0))
+        fast_search_cache, _fast_corpus_cache = _ensure_store_vector_caches(store)
+        fast_cached = fast_search_cache.get(key)
+        fast_hit = (
+            fast_cached is not None
+            and fast_cached.revision == expected_revision
+            and fast_cached.valid_until > selection_time
+            and getattr(fast_cached, "precision", target_precision) == target_precision
+            and fast_cached.complete
+            and fast_cached.owned_bytes <= budget
+        )
+    if fast_hit and fast_cached is not None:
+        return _run_hot_snapshot_fast_path(fast_cached, fast_epoch)
+
+    # Cold/partial/delta builds serialize per-key without holding the global _vector_search_lock.
+    build_lock = _get_vector_build_lock(store, key)
+    with build_lock:
+        with store._vector_search_lock:
+            check_cancelled()
+            cache_epoch = int(getattr(store, "_vector_cache_epoch", 0))
+            search_cache, corpus_cache = _ensure_store_vector_caches(store)
+            cached = search_cache.get(key)
+            hot_after_wait = (
+                cached is not None
+                and cached.revision == expected_revision
+                and cached.valid_until > selection_time
+                and getattr(cached, "precision", target_precision) == target_precision
+                and cached.complete
+                and cached.owned_bytes <= budget
+            )
+            if not hot_after_wait:
+                search_cache_snapshot = dict(search_cache)
+                corpus = corpus_cache.get(corpus_key)
+        if hot_after_wait and cached is not None:
+            return _run_hot_snapshot_fast_path(cached, cache_epoch)
+
         conn, lock = store._vector_read_connection()
         with lock:
             conn.execute("BEGIN")
@@ -2236,15 +2513,14 @@ def search_embeddings_sync(
                 revision, corpus_rev, acl_rev, min_seq, max_seq, chg_count = _read_corpus_revisions(conn)
                 if revision != expected_revision:
                     raise VectorSnapshotChanged("embedding_revision_changed")
-                cached = search_cache.get(key)
                 cache_hit = (
                     cached is not None
                     and cached.revision == revision
                     and cached.valid_until > selection_time
                     and getattr(cached, "precision", target_precision) == target_precision
                 )
-                corpus = corpus_cache.get(corpus_key)
-                if corpus is not None:
+                if corpus is not None and corpus.vector_bytes > budget:
+                    corpus = corpus.clone_for_update()
                     _trim_corpus_to_budget(corpus, budget)
 
                 def get_reusable() -> dict[str, ReusableRow] | None:
@@ -2253,9 +2529,9 @@ def search_embeddings_sync(
                         return reusable
                     reusable_built = True
                     combined_snapshots = (
-                        {**evicted_snapshots, **search_cache}
+                        {**evicted_snapshots, **search_cache_snapshot}
                         if evicted_snapshots
-                        else search_cache
+                        else search_cache_snapshot
                     )
                     collected = _collect_reusable_rows(
                         combined_snapshots,
@@ -2278,22 +2554,26 @@ def search_embeddings_sync(
                     reusable = collected
                     return reusable
 
-                for cached_key, value in list(search_cache.items()):
+                for cached_key, value in list(search_cache_snapshot.items()):
                     if (
                         value.revision != revision
                         or value.valid_until <= selection_time
                         or getattr(value, "precision", target_precision) != target_precision
                     ):
                         evicted_snapshots[cached_key] = value
-                        del search_cache[cached_key]
+                        del search_cache_snapshot[cached_key]
                 snapshot = cached if cache_hit else None
                 publish = None
                 reread_rows = 0
                 reused_rows = 0
 
                 if cache_hit and cached is not None:
-                    if cached.byte_size > budget:
-                        trimmed_blocks, trimmed_bytes, evicted = _retain_blocks(cached.blocks, budget)
+                    if cached.owned_bytes > budget:
+                        trimmed_blocks, _trimmed_owned, evicted = _retain_blocks(
+                            cached.blocks,
+                            budget,
+                            use_owned_bytes=True,
+                        )
                         if evicted:
                             trimmed_complete = (
                                 len(trimmed_blocks) == len(cached.blocks) and cached.complete
@@ -2303,12 +2583,13 @@ def search_embeddings_sync(
                                 if cached.candidate_ids is not None
                                 else cached.retained_ids
                             )
+                            trimmed_logical_bytes = sum(b.byte_size for b in trimmed_blocks)
                             snapshot = VectorSnapshot(
                                 cached.revision,
                                 cached.valid_until,
                                 tuple(trimmed_blocks),
                                 cached.counts,
-                                trimmed_bytes,
+                                trimmed_logical_bytes,
                                 complete=trimmed_complete,
                                 candidate_ids=None if trimmed_complete else all_candidates,
                                 precision=getattr(cached, "precision", target_precision),
@@ -2396,24 +2677,7 @@ def search_embeddings_sync(
                             counts=counts,
                         )
 
-                ids = [ref.memory_id for _, ref in selected]
-                memories = {}
-                if ids:
-                    placeholders = ",".join("?" for _ in ids)
-                    for row in conn.execute(f"SELECT * FROM memories WHERE id IN ({placeholders})", ids):
-                        memory = MemoryRecord.from_row(row)
-                        memories[memory.id] = memory
-                results, scores = [], {}
-                for score, ref in selected:
-                    memory = memories.get(ref.memory_id)
-                    if (memory is None or memory.updated_at != ref.updated_at
-                            or memory_embedding_text_hash(memory, max_chars=max_text_chars) != ref.text_hash
-                            or not eligible(memory)
-                            or (excluded_types and memory.memory_type in excluded_types)
-                            or (post_filter is not None and not post_filter(memory))):
-                        raise VectorSnapshotChanged("embedding_selected_record_changed")
-                    results.append(memory)
-                    scores[memory.id] = score
+                results, scores, materialized_count = _materialize_selected_rows(conn)
             finally:
                 if reusable is not None:
                     reusable.clear()
@@ -2422,20 +2686,33 @@ def search_embeddings_sync(
         check_cancelled()
         if store._memory_revision_sync() != expected_revision or time.time() >= valid_until:
             raise VectorSnapshotChanged("embedding_revision_or_clock_changed")
-        if corpus_to_publish is not None:
-            _publish_corpus(corpus_cache, corpus_to_publish, budget)
+
         target = publish if publish is not None else (snapshot if cache_hit else None)
-        if target is not None:
-            # Pop ``key`` before summing so shrinking or LRU promotion does not
-            # double-count the previous snapshot and evict unrelated entries.
-            search_cache.pop(key, None)
-            while search_cache and (
-                len(search_cache) >= CACHE_ENTRIES
-                or sum(s.byte_size for s in search_cache.values()) + target.byte_size > budget
-            ):
-                search_cache.pop(next(iter(search_cache)))
-            search_cache[key] = target
-        _record_cache_sync_signature(store)
+        with store._vector_search_lock:
+            check_cancelled()
+            if int(getattr(store, "_vector_cache_epoch", 0)) == cache_epoch:
+                search_cache, corpus_cache = _ensure_store_vector_caches(store)
+                for cached_key, value in list(search_cache.items()):
+                    if (
+                        value.revision != revision
+                        or value.valid_until <= selection_time
+                        or getattr(value, "precision", target_precision) != target_precision
+                    ):
+                        search_cache.pop(cached_key, None)
+                if corpus_to_publish is not None:
+                    _publish_corpus(corpus_cache, corpus_to_publish, budget)
+                if target is not None:
+                    # Pop ``key`` before summing so shrinking or LRU promotion does not
+                    # double-count the previous snapshot and evict unrelated entries.
+                    # Bill eviction by owned_bytes so zero-copy corpus views coexist cleanly.
+                    search_cache.pop(key, None)
+                    while search_cache and (
+                        len(search_cache) >= CACHE_ENTRIES
+                        or sum(s.owned_bytes for s in search_cache.values()) + target.owned_bytes > budget
+                    ):
+                        search_cache.pop(next(iter(search_cache)))
+                    search_cache[key] = target
+                _record_cache_sync_signature(store)
         scanned_out = 0 if (cache_hit or (corpus_hit and corpus_delta_rows == 0)) else counts["embedding_scanned_rows"]
         snapshot_rows_out = len(corpus_to_publish.entries) if corpus_to_publish is not None and corpus_hit else counts["embedding_scanned_rows"]
         if corpus_hit and corpus_delta_rows > 0:
@@ -2455,7 +2732,7 @@ def search_embeddings_sync(
             "embedding_snapshot_budget_bytes": budget,
             "embedding_snapshot_owned_bytes": target.owned_bytes if target is not None else 0,
             "embedding_vector_precision": target_precision,
-            "embedding_rows_materialized": len(memories),
+            "embedding_rows_materialized": materialized_count,
             "embedding_batch_size": batch_size,
             "embedding_snapshot_rows": snapshot_rows_out,
             "embedding_scanned_rows": scanned_out,

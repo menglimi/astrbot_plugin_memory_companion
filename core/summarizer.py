@@ -5,7 +5,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -2159,18 +2159,18 @@ class MemorySummarizer:
     def _relative_time_anchor(cls, rows: list[dict[str, Any]]) -> tuple[str, str, str]:
         """Return (anchor, anchor-1day, anchor+1day) the relative-time rewrite uses."""
         dates = cls._rows_local_dates(rows)
-        anchor = dates[0] if len(dates) == 1 else cls._now_local().strftime("%Y-%m-%d")
+        anchor = dates[-1] if dates else cls._now_local().strftime("%Y-%m-%d")
         try:
-            anchor_dt = datetime.fromisoformat(anchor).replace(tzinfo=cls._local_tz())
+            anchor_date = date.fromisoformat(anchor)
         except Exception:
-            anchor_dt = cls._now_local()
-        midnight = anchor_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        previous = datetime.fromtimestamp(midnight.timestamp() - 86400, tz=cls._local_tz())
-        following = datetime.fromtimestamp(midnight.timestamp() + 86400, tz=cls._local_tz())
+            anchor_date = cls._now_local().date()
+            anchor = anchor_date.isoformat()
+        previous_date = anchor_date - timedelta(days=1)
+        following_date = anchor_date + timedelta(days=1)
         return (
             anchor,
-            previous.strftime("%Y-%m-%d"),
-            following.strftime("%Y-%m-%d"),
+            previous_date.isoformat(),
+            following_date.isoformat(),
         )
 
     @classmethod

@@ -63,6 +63,10 @@ _GRAPH_MEM_MAX_ENTRIES = 8
 _HTTP_WIRE_MEM_MAX_ENTRIES = 8
 _SIDECAR_TABLE_MAX_ENTRIES = 24
 _ENTITY_REV_MULTIPLIER = 1_000_000_000
+ATLAS_TOPIC_EDGE_SCAN_LIMIT = 50000
+ATLAS_EMOTION_EVENT_SCAN_LIMIT = 20000
+ATLAS_GRAPH_NODE_SCAN_LIMIT = 50000
+ATLAS_GRAPH_EDGE_SCAN_LIMIT = 50000
 
 
 @dataclass(frozen=True)
@@ -3052,6 +3056,7 @@ class AtlasService:
         if not include_archived:
             where.append("validity_status = 'active'")
             where.append("lifecycle != 'archived'")
+        where.append("COALESCE(LOWER(sensitivity), 'internal') != 'restricted'")
         if scope:
             scope_clause, scope_params = self._scope_where(scope)
             where.append(scope_clause)
@@ -3075,7 +3080,15 @@ class AtlasService:
                 tags = []
             else:
                 raw_tags = json_loads(raw_tags_str, [])
-                tags = [clean_text(t, 40) for t in raw_tags if clean_text(t, 40)] if isinstance(raw_tags, list) else []
+                tags = (
+                    [
+                        clean_text(redact_sensitive_text(t), 40)
+                        for t in raw_tags
+                        if clean_text(t, 40)
+                    ]
+                    if isinstance(raw_tags, list)
+                    else []
+                )
             raw_meta_str = row["metadata"]
             raw_meta: dict[str, Any] = {}
             if (
@@ -3105,6 +3118,7 @@ class AtlasService:
                     if gv and gv not in geo_hints:
                         geo_hints.append(gv)
             ts = parse_iso_timestamp(row["occurred_at"]) or parse_iso_timestamp(row["created_at"]) or 0.0
+            safe_content = redact_sensitive_text(str(row["content"] or ""))
             meta_map[mid] = {
                 "id": mid,
                 "memory_type": clean_text(row["memory_type"], 60) or "fact",
@@ -3112,7 +3126,7 @@ class AtlasService:
                 "session_id": clean_text(row["session_id"], 160),
                 "group_id": clean_text(row["group_id"], 120),
                 "subject_id": clean_text(row["subject_id"], 120),
-                "subject_name": clean_text(row["subject_name"], 60),
+                "subject_name": clean_text(redact_sensitive_text(row["subject_name"]), 60),
                 "owner_bot_id": eff_owner_bot,
                 "durability": clean_text(row["durability"], 20).lower() or "normal",
                 "importance": float(row["importance"] or 0.3),
@@ -3121,8 +3135,8 @@ class AtlasService:
                 "ts": int(ts) if ts > 0 else 0,
                 "tags": tags[:10],
                 "geo_hints": geo_hints,
-                "label": _compact_label(str(row["content"] or ""), 28),
-                "content_snippet": clean_text(row["content"], 160),
+                "label": _compact_label(safe_content, 28),
+                "content_snippet": clean_text(safe_content, 160),
             }
 
         # Map memory_id -> linked topic labels from knowledge_edges + knowledge_nodes
@@ -3137,10 +3151,13 @@ class AtlasService:
                     WHERE ke.source_memory_id != ''
                       AND kn.node_type = 'topic'
                       AND ke.relation_type NOT LIKE 'routes_to_%'
-                    """
+                    ORDER BY ke.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (ATLAS_TOPIC_EDGE_SCAN_LIMIT,),
                 ):
                     mid = str(row[0] or "")
-                    lbl = clean_text(row[1], 40)
+                    lbl = clean_text(redact_sensitive_text(row[1]), 40)
                     if mid in meta_map and lbl and len(topic_map[mid]) < 6:
                         topic_map[mid].append(lbl)
             except sqlite3.OperationalError:
@@ -3151,7 +3168,13 @@ class AtlasService:
         if meta_map and self._table_exists(conn, "emotion_events"):
             try:
                 for row in conn.execute(
-                    "SELECT session_id, event_type, occurred_at, created_at FROM emotion_events"
+                    """
+                    SELECT session_id, event_type, occurred_at, created_at
+                    FROM emotion_events
+                    ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                    LIMIT ?
+                    """,
+                    (ATLAS_EMOTION_EVENT_SCAN_LIMIT,),
                 ):
                     flag = _classify_emotion_flag(str(row[1] or ""))
                     if flag == 0:
@@ -6441,8 +6464,8 @@ class AtlasService:
                 )
             w_sql = f"WHERE {' AND '.join(edge_where)}" if edge_where else ""
             for row in conn.execute(
-                f"SELECT source_node_id, target_node_id, source_memory_id, metadata FROM knowledge_edges {w_sql}",
-                edge_params,
+                f"SELECT source_node_id, target_node_id, source_memory_id, metadata FROM knowledge_edges {w_sql} ORDER BY updated_at DESC LIMIT ?",
+                [*edge_params, ATLAS_GRAPH_EDGE_SCAN_LIMIT if bot_mem_ids is None else -1],
             ):
                 if bot_mem_ids is not None and not self._edge_matches_bot(
                     str(row[2] or ""), row[3], bot_filter, bot_mem_ids
@@ -6478,8 +6501,8 @@ class AtlasService:
                 )
             w_sql = f"WHERE {' AND '.join(node_where)}" if node_where else ""
             for row in conn.execute(
-                f"SELECT id, node_type, node_key, label, scope, session_id, group_id, confidence, metadata FROM knowledge_nodes {w_sql}",
-                node_params,
+                f"SELECT id, node_type, node_key, label, scope, session_id, group_id, confidence, metadata FROM knowledge_nodes {w_sql} ORDER BY updated_at DESC LIMIT ?",
+                [*node_params, ATLAS_GRAPH_NODE_SCAN_LIMIT if bot_mem_ids is None else -1],
             ):
                 nid = str(row["id"])
                 ntype = clean_text(row["node_type"], 40) or "topic"
@@ -6493,7 +6516,7 @@ class AtlasService:
                     ):
                         continue
                 total_raw_nodes += 1
-                lbl = clean_text(row["label"], 80) or nkey or nid
+                lbl = clean_text(redact_sensitive_text(row["label"]), 80) or nkey or nid
                 pw = person_weights.get(nkey) or person_weights.get(nkey.rsplit(":", 1)[-1]) or person_weights.get(lbl)
                 if ntype == "person":
                     lbl = self._resolve_person_display_name(nkey, lbl, identity_names, mask_numeric=True)
@@ -6600,7 +6623,7 @@ class AtlasService:
                 cur["weight"] += 1
                 cur["confidence"] = round(max(cur["confidence"], float(conf or 0.5)), 3)
                 if not cur["evidence"] and evidence:
-                    cur["evidence"] = clean_text(evidence, 140)
+                    cur["evidence"] = clean_text(redact_sensitive_text(evidence), 140)
 
         if has_ke and selected_ids:
             edge_where = []
@@ -6616,8 +6639,8 @@ class AtlasService:
             mem_to_selected: dict[str, list[tuple[str, str, float, str]]] = defaultdict(list)
             for row in conn.execute(
                 f"SELECT source_node_id, target_node_id, relation_type, confidence, evidence, source_memory_id, metadata "
-                f"FROM knowledge_edges {w_sql}",
-                edge_params,
+                f"FROM knowledge_edges {w_sql} ORDER BY updated_at DESC LIMIT ?",
+                [*edge_params, ATLAS_GRAPH_EDGE_SCAN_LIMIT if bot_mem_ids is None else -1],
             ):
                 smid = str(row[5] or "")
                 if bot_mem_ids is not None and not self._edge_matches_bot(smid, row[6], bot_filter, bot_mem_ids):
@@ -6807,8 +6830,8 @@ class AtlasService:
         total_raw_edges = 0
         if self._table_exists(conn, "knowledge_edges"):
             for row in conn.execute(
-                f"SELECT source_node_id, target_node_id, source_memory_id, metadata FROM knowledge_edges {w_edge}",
-                edge_params,
+                f"SELECT source_node_id, target_node_id, source_memory_id, metadata FROM knowledge_edges {w_edge} ORDER BY updated_at DESC LIMIT ?",
+                [*edge_params, ATLAS_GRAPH_EDGE_SCAN_LIMIT if bot_mem_ids is None else -1],
             ):
                 if bot_mem_ids is not None and not self._edge_matches_bot(
                     str(row[2] or ""), row[3], bot_filter, bot_mem_ids
@@ -6845,8 +6868,8 @@ class AtlasService:
         bot_candidates: list[dict[str, Any]] = []
         total_raw_nodes = 0
         for row in conn.execute(
-            f"SELECT id, node_type, node_key, label, scope, session_id, group_id, confidence, metadata FROM knowledge_nodes {w_node}",
-            node_params,
+            f"SELECT id, node_type, node_key, label, scope, session_id, group_id, confidence, metadata FROM knowledge_nodes {w_node} ORDER BY updated_at DESC LIMIT ?",
+            [*node_params, ATLAS_GRAPH_NODE_SCAN_LIMIT if bot_mem_ids is None else -1],
         ):
             nid = str(row["id"])
             ntype = clean_text(row["node_type"], 40) or "topic"
@@ -6863,7 +6886,7 @@ class AtlasService:
             deg = deg_map.get(nid, 0)
             if deg < min_degree and ntype not in {"bot", "person"}:
                 continue
-            lbl = clean_text(row["label"], 80) or nkey or nid
+            lbl = clean_text(redact_sensitive_text(row["label"]), 80) or nkey or nid
             pw = person_weights.get(nkey) or person_weights.get(nkey.rsplit(":", 1)[-1]) or person_weights.get(lbl)
             if ntype == "person":
                 lbl = self._resolve_person_display_name(nkey, lbl, identity_names, mask_numeric=True)
@@ -6953,8 +6976,8 @@ class AtlasService:
         if self._table_exists(conn, "knowledge_edges") and selected_ids:
             for row in conn.execute(
                 f"SELECT id, source_node_id, target_node_id, relation_type, confidence, evidence, source_memory_id, metadata "
-                f"FROM knowledge_edges {w_edge} ORDER BY confidence DESC",
-                edge_params,
+                f"FROM knowledge_edges {w_edge} ORDER BY confidence DESC LIMIT ?",
+                [*edge_params, ATLAS_GRAPH_EDGE_SCAN_LIMIT if bot_mem_ids is None else -1],
             ):
                 if bot_mem_ids is not None and not self._edge_matches_bot(
                     str(row[6] or ""), row[7], bot_filter, bot_mem_ids
@@ -6978,7 +7001,7 @@ class AtlasService:
                         "relation_label": _relation_label(rel),
                         "weight": 1,
                         "confidence": round(float(row[4] or 0.5), 3),
-                        "evidence": clean_text(row[5], 140),
+                        "evidence": clean_text(redact_sensitive_text(row[5]), 140),
                         "source_memory_id": clean_text(row[6], 120),
                     }
                 )
@@ -8322,21 +8345,30 @@ class AtlasService:
               AND validity_status NOT IN ('deleted', 'quarantined')
               AND COALESCE(LOWER(review_status), 'auto') != 'pending'
               AND COALESCE(LOWER(visibility), 'public') != 'internal'
+              AND COALESCE(LOWER(sensitivity), 'internal') != 'restricted'
             """,
             clean_ids,
         ):
             raw_tags = json_loads(row["tags"], [])
-            tags = [clean_text(t, 40) for t in raw_tags if clean_text(t, 40)] if isinstance(raw_tags, list) else []
+            tags = (
+                [
+                    clean_text(redact_sensitive_text(t), 40)
+                    for t in raw_tags
+                    if clean_text(t, 40)
+                ]
+                if isinstance(raw_tags, list)
+                else []
+            )
             out[str(row["id"])] = {
                 "id": str(row["id"]),
-                "snippet": clean_text(row["content"], 180),
+                "snippet": clean_text(redact_sensitive_text(row["content"]), 180),
                 "scope": clean_text(row["scope"], 40).lower(),
                 "memory_type": clean_text(row["memory_type"], 60),
                 "durability": clean_text(row["durability"], 20) or "normal",
                 "importance": round(float(row["importance"] or 0.3), 3),
                 "salience": round(float(row["salience"] or 0.3), 3),
                 "subject_id": clean_text(row["subject_id"], 120),
-                "subject_name": clean_text(row["subject_name"], 60),
+                "subject_name": clean_text(redact_sensitive_text(row["subject_name"]), 60),
                 "tags": tags[:6],
                 "occurred_at": clean_text(row["occurred_at"], 40) or clean_text(row["created_at"], 40),
             }

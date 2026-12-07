@@ -163,6 +163,13 @@ _FTS_REBUILD_REGISTRY: tuple[_FtsRebuildSpec, ...] = (
         rebuild_method="_rebuild_knowledge_label_trgm_sync",
         misalignment_method="_knowledge_trgm_is_misaligned_sync",
     ),
+    _FtsRebuildSpec(
+        fts_table="knowledge_label_cjk_fts",
+        source_table="knowledge_nodes",
+        enabled_attr="_knowledge_cjk_fts_enabled",
+        rebuild_method="_rebuild_knowledge_cjk_fts_sync",
+        misalignment_method="_knowledge_cjk_fts_is_misaligned_sync",
+    ),
 )
 _CANONICAL_ROUTES_TO = frozenset({"routes_to_fact", "routes_to_topic", "routes_to_memory"})
 _DYNAMIC_ROUTES_TO_RE = re.compile(
@@ -354,14 +361,12 @@ def _read_pool_capacity(
     total_memory_mb: int | None = None,
     cpu_count: int | None = None,
 ) -> int:
-    """Return total concurrent read-only connections for the persistent LIFO pool."""
+    """Return total concurrent read-only connections for the persistent LIFO pool (capped <= 4)."""
     cpus = max(1, int(_detect_cpu_count() if cpu_count is None else cpu_count))
     tier = _sqlite_hardware_tier(total_memory_mb=total_memory_mb)
     if tier == "low":
         return 2
-    if tier == "high":
-        return max(6, min(12, cpus))
-    return max(3, min(6, cpus))
+    return min(4, max(2, cpus))
 
 
 def _sqlite_connection_pragmas(
@@ -370,44 +375,38 @@ def _sqlite_connection_pragmas(
     total_memory_mb: int | None = None,
     cpu_count: int | None = None,
 ) -> dict[str, Any]:
-    """Return hardware-adaptive SQLite cache_size / temp_store / mmap_size PRAGMAs.
+    """Return hardware-adaptive, role-tiered SQLite cache_size / temp_store / mmap_size PRAGMAs.
 
-    Scales across three host memory tiers without crippling high-spec machines
-    or risking OOM/swap thrashing on 1-2 GiB cloud servers:
-    - Low  (<= 2.5 GiB):  8 MiB cache, mmap disabled (0), pool=2.
-    - Mid  (4-8 GiB):    32 MiB cache, 256 MiB mmap, pool=3-6.
-    - High (16 GiB+):    64 MiB cache, 512 MiB-1 GiB mmap, pool=6-12.
+    Role-tiered page caches keep total SQLite cache memory bounded <= 160 MiB even on 16+ GiB hosts:
+    - main: full tier budget (8 / 32 / 64 MiB)
+    - read: dedicated readers capped at <= 16 MiB (8 / 16 / 16 MiB)
+    - pool: pooled overflow readers capped at <= 8 MiB (8 / 8 / 8 MiB)
     """
     ram_mb = _detect_total_memory_mb() if total_memory_mb is None else total_memory_mb
     tier = _sqlite_hardware_tier(total_memory_mb=ram_mb)
-    is_windows = sys.platform == "win32"
+    norm_role = str(role or "main").strip().lower()
     if tier == "low":
-        return {
-            "cache_size": -8192,
-            "temp_store": "MEMORY",
-            "mmap_size": 0,
-            "tier": "low",
-            "read_pool_size": _read_pool_capacity(total_memory_mb=ram_mb, cpu_count=cpu_count),
-        }
-    if tier == "high":
-        # Windows forbids truncating files with active user memory mappings
-        # (WinError 1224 / ERROR_USER_MAPPED_FILE during VACUUM or WAL truncate),
-        # so default mmap_size to 0 on Windows just like scoped_store/atlas_service.
-        mmap_bytes = 0 if is_windows else (
-            1073741824 if (ram_mb is not None and ram_mb >= 20480) else 536870912
-        )
-        return {
-            "cache_size": -65536,
-            "temp_store": "MEMORY",
-            "mmap_size": mmap_bytes,
-            "tier": "high",
-            "read_pool_size": _read_pool_capacity(total_memory_mb=ram_mb, cpu_count=cpu_count),
-        }
+        base_cache_kb = 8192
+        mmap_bytes = 0
+    elif tier == "high":
+        base_cache_kb = 65536
+        # >= 20 GiB hosts can safely map up to 1 GiB so ~850 MiB production DBs
+        # stay resident in OS page cache without ReadFile syscall churn.
+        mmap_bytes = 1073741824 if (ram_mb is not None and ram_mb >= 20480) else 536870912
+    else:
+        base_cache_kb = 32768
+        mmap_bytes = 268435456
+    if norm_role == "pool":
+        cache_kb = min(base_cache_kb, 8192)
+    elif norm_role == "read":
+        cache_kb = min(base_cache_kb, 16384)
+    else:
+        cache_kb = base_cache_kb
     return {
-        "cache_size": -32768,
+        "cache_size": -cache_kb,
         "temp_store": "MEMORY",
-        "mmap_size": 0 if is_windows else 268435456,
-        "tier": "mid",
+        "mmap_size": 0 if sys.platform == "win32" else mmap_bytes,
+        "tier": tier,
         "read_pool_size": _read_pool_capacity(total_memory_mb=ram_mb, cpu_count=cpu_count),
     }
 
@@ -1114,6 +1113,7 @@ class MemoryStore(SummaryBatchStore):
         self._close_callbacks: list[Callable[[], Any]] = []
         self._fts_enabled = False
         self._knowledge_trgm_enabled = False
+        self._knowledge_cjk_fts_enabled = False
         self._source_fts_enabled = False
         self._savepoint_counter = 0
         self._embedding_candidate_cache_revision = ""
@@ -1125,6 +1125,8 @@ class MemoryStore(SummaryBatchStore):
         self._vector_search_cache: dict[tuple, Any] = {}
         self._vector_corpus_cache: dict[tuple, Any] = {}
         self._vector_cache_sync_sig: Any = None
+        self._vector_cache_epoch: int = 0
+        self._vector_build_locks: dict[tuple, threading.Lock] = {}
         self._vector_warmup_lock = threading.Lock()
         self._vector_warmup_tasks: dict[tuple, tuple[asyncio.Task[Any], threading.Event]] = {}
         self._acl_feature_override_cache: dict[
@@ -1143,6 +1145,8 @@ class MemoryStore(SummaryBatchStore):
         self._mem_rev_base: int = 0
         self._cache_invalidation_lock = threading.Lock()
         self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
+        self._core_memory_invalidation_lock = threading.Lock()
+        self._core_memory_invalidation_callbacks: dict[str, Callable[..., None]] = {}
         self.haystack_cache = SharedTextCache(4096)
         self._last_wal_health: dict[str, Any] = {}
         self._last_database_error: dict[str, Any] = {}
@@ -1172,6 +1176,7 @@ class MemoryStore(SummaryBatchStore):
 
     def _effective_sqlite_pragmas(self, *, role: str) -> dict[str, Any]:
         plan = getattr(self, "_performance_plan", None)
+        norm_role = str(role or "main").strip().lower()
         if plan is not None:
             pragmas = dict(plan.sqlite_pragmas())
             if (
@@ -1179,16 +1184,78 @@ class MemoryStore(SummaryBatchStore):
                 and "performance.sqlite_mmap_size_mb" not in getattr(plan, "overrides", {})
             ):
                 pragmas["mmap_size"] = 0
+            raw_cache = int(pragmas.get("cache_size", -8192))
+            if raw_cache < 0:
+                abs_kb = abs(raw_cache)
+                if norm_role == "pool":
+                    pragmas["cache_size"] = -min(abs_kb, 8192)
+                elif norm_role == "read":
+                    pragmas["cache_size"] = -min(abs_kb, 16384)
             return pragmas
-        pragmas = _sqlite_connection_pragmas(role=role)
+        pragmas = _sqlite_connection_pragmas(role=norm_role)
         pragmas.setdefault("synchronous", "NORMAL")
         return pragmas
 
     def _effective_read_pool_capacity(self) -> int:
         plan = getattr(self, "_performance_plan", None)
         if plan is not None:
-            return max(1, int(plan.sqlite_read_pool_size))
+            return min(4, max(1, int(plan.sqlite_read_pool_size)))
         return _read_pool_capacity()
+
+    def is_write_lock_busy(self) -> bool:
+        """Non-blocking probe indicating whether another thread currently holds the SQLite write lock."""
+        acquired = self._lock.acquire(blocking=False)
+        if not acquired:
+            return True
+        self._lock.release()
+        return False
+
+    def invalidate_vector_caches_sync(self) -> None:
+        """Clear vector search & corpus caches safely under ``_vector_search_lock``."""
+        with self._vector_search_lock:
+            self._vector_search_cache.clear()
+            self._vector_corpus_cache.clear()
+            self._vector_cache_sync_sig = None
+            self._vector_cache_epoch = int(getattr(self, "_vector_cache_epoch", 0)) + 1
+
+    def register_core_memory_invalidation(self, name: str, callback: Callable[..., None]) -> None:
+        """Register a listener invoked when core_memory rows are deleted or cleared."""
+        key = clean_text(name, 80)
+        if not key or not callable(callback):
+            return
+        with self._core_memory_invalidation_lock:
+            self._core_memory_invalidation_callbacks[key] = callback
+
+    @staticmethod
+    def _row_is_core_memory(row: Any) -> bool:
+        if row is None:
+            return False
+        mtype = clean_text(row_value(row, "memory_type", ""), 80).lower()
+        if mtype == "core_memory":
+            return True
+        meta_raw = row_value(row, "metadata", "")
+        if isinstance(meta_raw, dict):
+            return bool(meta_raw.get("core_memory"))
+        if isinstance(meta_raw, str) and "core_memory" in meta_raw:
+            parsed = json_loads(meta_raw, {})
+            if isinstance(parsed, dict):
+                return bool(parsed.get("core_memory"))
+            return True
+        return False
+
+    def _notify_core_memory_mutation_sync(self, *, reason: str = "", memory_id: str = "") -> None:
+        with self._core_memory_invalidation_lock:
+            callbacks = list(self._core_memory_invalidation_callbacks.items())
+        for name, callback in callbacks:
+            try:
+                callback(reason=reason, memory_id=memory_id)
+            except Exception as exc:
+                logger.warning(
+                    "[MemoryCompanion] core_memory 失效回调失败，已跳过: name=%s reason=%s error=%s",
+                    name,
+                    reason,
+                    exc,
+                )
 
     def _apply_memory_pragmas(self, connection: sqlite3.Connection, *, role: str) -> None:
         pragmas = self._effective_sqlite_pragmas(role=role)
@@ -1230,7 +1297,7 @@ class MemoryStore(SummaryBatchStore):
 
         idle_to_close: list[sqlite3.Connection] = []
         with self._read_pool_cond:
-            self._read_pool_max = max(1, int(plan.sqlite_read_pool_size))
+            self._read_pool_max = min(4, max(1, int(plan.sqlite_read_pool_size)))
             self._read_pool_generation += 1
             new_generation = self._read_pool_generation
             idle_to_close = list(self._read_pool_idle)
@@ -1287,12 +1354,12 @@ class MemoryStore(SummaryBatchStore):
         self._apply_memory_pragmas(connection, role="main")
         return connection
 
-    def _open_dedicated_read_connection(self) -> sqlite3.Connection:
+    def _open_dedicated_read_connection(self, *, role: str = "read") -> sqlite3.Connection:
         """Open one worker-thread-shared read-only connection.
 
         Every dedicated reader (candidate bundle, timeline, vector scan) is a
         plain ``mode=ro`` handle with memory-adaptive cache/temp/mmap settings;
-        only the owning attribute and its lock differ.
+        pooled overflow readers pass ``role="pool"`` to cap per-connection cache.
         """
         conn = sqlite3.connect(
             f"{self.db_path.resolve().as_uri()}?mode=ro",
@@ -1302,7 +1369,7 @@ class MemoryStore(SummaryBatchStore):
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=3000")
-        self._apply_memory_pragmas(conn, role="read")
+        self._apply_memory_pragmas(conn, role=role)
         return conn
 
     def _assert_read_connection_open_allowed_sync(self) -> None:
@@ -1483,7 +1550,7 @@ class MemoryStore(SummaryBatchStore):
                 continue
             if should_open:
                 try:
-                    conn = self._open_dedicated_read_connection()
+                    conn = self._open_dedicated_read_connection(role="pool")
                 except BaseException:
                     with self._read_pool_cond:
                         self._read_pool_creating = max(0, self._read_pool_creating - 1)
@@ -2411,6 +2478,12 @@ class MemoryStore(SummaryBatchStore):
                 self._source_fts_enabled = bool(self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_source_fts'"
                 ).fetchone())
+                self._knowledge_trgm_enabled = bool(self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_label_trgm'"
+                ).fetchone())
+                self._knowledge_cjk_fts_enabled = bool(self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_label_cjk_fts'"
+                ).fetchone())
                 self._reload_context_checkpoint_sessions_locked()
                 self._schema_ready = True
                 self._memory_archive_ref_available_sync()
@@ -3036,6 +3109,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_knowledge_graph_columns_sync()
             self._ensure_memory_fts_sync()
             self._ensure_knowledge_trgm_sync()
+            self._ensure_knowledge_cjk_fts_sync()
             self._remove_legacy_redaction_tracking_triggers_sync()
             self._ensure_retrieval_revision_sync()
             self._ensure_vector_corpus_delta_sync()
@@ -4352,7 +4426,7 @@ class MemoryStore(SummaryBatchStore):
                 raise
             self._source_fts_enabled = False
 
-    MEMORY_FTS_SCHEMA_VERSION = "contentless-rowid-v2"
+    MEMORY_FTS_SCHEMA_VERSION = "contentless-rowid-v3-cjk-dual"
 
     def _create_memory_fts_table_sync(self) -> None:
         """Create rowid-keyed contentless FTS5 table (fallback to regular rowid FTS5 on SQLite < 3.43)."""
@@ -4438,11 +4512,10 @@ class MemoryStore(SummaryBatchStore):
                 migrated = True
             self._fts_enabled = True
             self._fts_uses_rowid = True
-            # Placeholder rows remain available to the dedicated Bot Personal
-            # bridge, but are intentionally absent from the recall index.
+            # Archived rows and placeholder rows are intentionally excluded from memory_fts.
             memory_count = int(
                 self._conn.execute(
-                    f"SELECT COUNT(*) FROM memories WHERE {self._recallable_memory_sql()}"
+                    f"SELECT COUNT(*) FROM memories WHERE {self._fts_indexable_memory_sql()}"
                 ).fetchone()[0]
                 or 0
             )
@@ -4459,14 +4532,56 @@ class MemoryStore(SummaryBatchStore):
         except sqlite3.Error:
             self._fts_enabled = False
 
-    def _ensure_knowledge_trgm_sync(self) -> None:
-        """Maintain a trigram index over knowledge node labels via triggers.
+    def _knowledge_cjk_fts_is_misaligned_sync(self) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM knowledge_label_cjk_fts c
+            LEFT JOIN knowledge_nodes n ON n.rowid = c.rowid
+            WHERE n.id IS NULL OR n.id != c.node_id
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
 
-        LIKE '%term%' cannot use a b-tree index, so substring recall over
-        ~100k labels needs FTS5 trigram. Triggers keep the index in sync for
-        every write path (upsert, cascade delete, clear); a count mismatch at
-        startup triggers a full rebuild.
-        """
+    def _rebuild_knowledge_cjk_fts_sync(self) -> None:
+        self._conn.execute("DELETE FROM knowledge_label_cjk_fts")
+        self._conn.execute(
+            """
+            INSERT INTO knowledge_label_cjk_fts(rowid, node_id, search_text)
+            WITH RECURSIVE chars(rid, nid, pos, s, n, seg, bigrams) AS (
+                SELECT rowid, id, 1, lower(coalesce(label, '')), min(length(coalesce(label, '')), 160), '', ''
+                FROM knowledge_nodes
+                UNION ALL
+                SELECT
+                    rid,
+                    nid,
+                    pos + 1,
+                    s,
+                    n,
+                    seg || CASE
+                        WHEN unicode(substr(s, pos, 1)) BETWEEN 19968 AND 40959
+                        THEN ' ' || substr(s, pos, 1) || ' '
+                        ELSE substr(s, pos, 1)
+                    END,
+                    bigrams || CASE
+                        WHEN pos < n
+                         AND unicode(substr(s, pos, 1)) BETWEEN 19968 AND 40959
+                         AND unicode(substr(s, pos + 1, 1)) BETWEEN 19968 AND 40959
+                        THEN ' ' || substr(s, pos, 2)
+                        ELSE ''
+                    END
+                FROM chars
+                WHERE pos <= n
+            )
+            SELECT rid, nid, trim(seg || bigrams)
+            FROM chars
+            WHERE pos = n + 1
+            """
+        )
+
+    def _ensure_knowledge_trgm_sync(self) -> None:
+        """Maintain the trigram index over knowledge node labels."""
         try:
             self._conn.execute(
                 """
@@ -4497,9 +4612,7 @@ class MemoryStore(SummaryBatchStore):
                 """
             )
             self._knowledge_trgm_enabled = True
-            node_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] or 0)
-            trgm_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_label_trgm").fetchone()[0] or 0)
-            if node_count != trgm_count or self._knowledge_trgm_is_misaligned_sync():
+            if self._knowledge_trgm_is_misaligned_sync():
                 self._rebuild_knowledge_label_trgm_sync()
         except sqlite3.Error:
             self._knowledge_trgm_enabled = False
@@ -4554,6 +4667,95 @@ class MemoryStore(SummaryBatchStore):
         )
         return int(self._conn.execute("SELECT COUNT(*) FROM timeline").fetchone()[0] or 0)
 
+    def _ensure_knowledge_cjk_fts_sync(self) -> None:
+        """Maintain a unicode61 index over CJK unigrams and bigrams in node labels."""
+        try:
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_label_cjk_fts
+                USING fts5(node_id UNINDEXED, search_text, tokenize='unicode61 remove_diacritics 2')
+                """
+            )
+            self._conn.executescript(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_knowledge_label_cjk_ai
+                AFTER INSERT ON knowledge_nodes
+                BEGIN
+                    INSERT INTO knowledge_label_cjk_fts(rowid, node_id, search_text)
+                    WITH RECURSIVE chars(pos, s, n, seg, bigrams) AS (
+                        SELECT 1, lower(coalesce(new.label, '')), min(length(coalesce(new.label, '')), 160), '', ''
+                        UNION ALL
+                        SELECT
+                            pos + 1,
+                            s,
+                            n,
+                            seg || CASE
+                                WHEN unicode(substr(s, pos, 1)) BETWEEN 19968 AND 40959
+                                THEN ' ' || substr(s, pos, 1) || ' '
+                                ELSE substr(s, pos, 1)
+                            END,
+                            bigrams || CASE
+                                WHEN pos < n
+                                 AND unicode(substr(s, pos, 1)) BETWEEN 19968 AND 40959
+                                 AND unicode(substr(s, pos + 1, 1)) BETWEEN 19968 AND 40959
+                                THEN ' ' || substr(s, pos, 2)
+                                ELSE ''
+                            END
+                        FROM chars
+                        WHERE pos <= n
+                    )
+                    SELECT new.rowid, new.id, trim(seg || bigrams)
+                    FROM chars
+                    WHERE pos = n + 1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_knowledge_label_cjk_ad
+                AFTER DELETE ON knowledge_nodes
+                BEGIN
+                    DELETE FROM knowledge_label_cjk_fts WHERE rowid=old.rowid;
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_knowledge_label_cjk_au
+                AFTER UPDATE OF label ON knowledge_nodes
+                BEGIN
+                    DELETE FROM knowledge_label_cjk_fts WHERE rowid=old.rowid;
+                    INSERT INTO knowledge_label_cjk_fts(rowid, node_id, search_text)
+                    WITH RECURSIVE chars(pos, s, n, seg, bigrams) AS (
+                        SELECT 1, lower(coalesce(new.label, '')), min(length(coalesce(new.label, '')), 160), '', ''
+                        UNION ALL
+                        SELECT
+                            pos + 1,
+                            s,
+                            n,
+                            seg || CASE
+                                WHEN unicode(substr(s, pos, 1)) BETWEEN 19968 AND 40959
+                                THEN ' ' || substr(s, pos, 1) || ' '
+                                ELSE substr(s, pos, 1)
+                            END,
+                            bigrams || CASE
+                                WHEN pos < n
+                                 AND unicode(substr(s, pos, 1)) BETWEEN 19968 AND 40959
+                                 AND unicode(substr(s, pos + 1, 1)) BETWEEN 19968 AND 40959
+                                THEN ' ' || substr(s, pos, 2)
+                                ELSE ''
+                            END
+                        FROM chars
+                        WHERE pos <= n
+                    )
+                    SELECT new.rowid, new.id, trim(seg || bigrams)
+                    FROM chars
+                    WHERE pos = n + 1;
+                END;
+                """
+            )
+            node_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_nodes").fetchone()[0] or 0)
+            cjk_count = int(self._conn.execute("SELECT COUNT(*) FROM knowledge_label_cjk_fts").fetchone()[0] or 0)
+            if node_count != cjk_count or (
+                cjk_count > 0 and self._knowledge_cjk_fts_is_misaligned_sync()
+            ):
+                self._rebuild_knowledge_cjk_fts_sync()
+            self._knowledge_cjk_fts_enabled = True
+        except sqlite3.Error:
+            self._knowledge_cjk_fts_enabled = False
+
     def _rebuild_memory_fts_sync(self) -> int:
         if not self._fts_enabled:
             return 0
@@ -4569,8 +4771,10 @@ class MemoryStore(SummaryBatchStore):
             batch: list[tuple[int, str]] = []
             for row in rows:
                 search_text = self._memory_fts_text(row)
-                if search_text:
-                    batch.append((int(row["_fts_rowid"]), search_text))
+                # Always write an FTS row (empty string for empty/symbol-only/placeholder
+                # records) so COUNT(*) stays equal to indexable memories and never loops
+                # full-table rebuilds on cold startup.
+                batch.append((int(row["_fts_rowid"]), search_text))
             if batch:
                 self._conn.executemany(
                     "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
@@ -4615,20 +4819,28 @@ class MemoryStore(SummaryBatchStore):
             rowid = self._memory_rowid_sync(memory_id)
         if rowid is None:
             return
-        # Do not index storage-only Bot Personal archive references.  This
-        # also removes stale entries when an existing row changes source.
-        if row_value(row, "lifecycle", "") == "archived" or is_memory_placeholder(
-            MemoryRecord.from_row_light(row)
+        # Do not index archived rows or storage-only Bot Personal archive references.
+        # Keep the exclusion predicate aligned with _fts_indexable_memory_sql() so
+        # COUNT(*) never drifts on empty-text or symbol-only rows.
+        source_plugin = str(row_value(row, "source_plugin", "") or "")
+        raw_content_lower = str(row_value(row, "content", "") or "").lower()
+        is_archive_ref_row = bool(
+            row_value(row, "is_archive_ref", 0)
+            or (raw_content_lower.startswith("bot personal archive reference [") and raw_content_lower.endswith("]"))
+        )
+        if (
+            row_value(row, "lifecycle", "") == "archived"
+            or source_plugin == "bot_personal_bridge"
+            or is_archive_ref_row
         ):
             self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (rowid,))
             return
         search_text = self._memory_fts_text(row)
         self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (rowid,))
-        if search_text:
-            self._conn.execute(
-                "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
-                (rowid, search_text),
-            )
+        self._conn.execute(
+            "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
+            (rowid, search_text),
+        )
 
     def _delete_memory_fts_row(self, memory_id: str, *, rowid: int | None = None) -> None:
         if not self._fts_enabled:
@@ -4682,25 +4894,68 @@ class MemoryStore(SummaryBatchStore):
             " ".join(clean_text(tag, 80) for tag in tags if clean_text(tag, 80)),
             " ".join(metadata_parts),
         ]
-        text = clean_text(" ".join(part for part in parts if part), 8000)
-        bigrams = self._cjk_bigrams(text)
-        return clean_text(f"{text} {' '.join(bigrams)}", 12000)
+        text = clean_text(" ".join(part for part in parts if part), 12000)
+        ascii_tokens, bigrams, unigrams = self._dual_track_cjk_tokens(text)
+        index_parts: list[str] = []
+        if ascii_tokens:
+            index_parts.append(" ".join(ascii_tokens))
+        if bigrams:
+            index_parts.append(" ".join(bigrams))
+        if unigrams:
+            index_parts.append(" ".join(unigrams))
+        if text:
+            index_parts.append(text)
+        return clean_text(" ".join(index_parts), 24000)
 
     @staticmethod
-    def _cjk_bigrams(text: str) -> list[str]:
-        compact = re.sub(r"\s+", "", clean_text(text, 8000))
-        chunks = re.findall(r"[\u4e00-\u9fff]{2,}", compact)
-        result: list[str] = []
-        seen: set[str] = set()
-        for chunk in chunks:
-            for index in range(0, len(chunk) - 1):
-                gram = chunk[index : index + 2]
-                if gram not in seen:
-                    seen.add(gram)
-                    result.append(gram)
-                if len(result) >= 512:
-                    return result
-        return result
+    def _dual_track_cjk_tokens(
+        text: str,
+        *,
+        max_bigrams: int = 2048,
+        max_unigrams: int = 1024,
+        max_ascii: int = 1024,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Segment mixed CJK+ASCII text into isolated ASCII tokens, deduplicated CJK bigrams, and CJK unigrams."""
+        lowered = clean_text(text, 24000).lower()
+        if not lowered:
+            return [], [], []
+        segments = re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", lowered)
+        ascii_tokens: list[str] = []
+        ascii_seen: set[str] = set()
+        bigrams: list[str] = []
+        bigram_seen: set[str] = set()
+        unigrams: list[str] = []
+        unigram_seen: set[str] = set()
+        for seg in segments:
+            first_ord = ord(seg[0])
+            if 0x4E00 <= first_ord <= 0x9FFF:
+                if len(bigrams) < max_bigrams and len(seg) >= 2:
+                    for index in range(0, len(seg) - 1):
+                        gram = seg[index : index + 2]
+                        if gram not in bigram_seen:
+                            bigram_seen.add(gram)
+                            bigrams.append(gram)
+                            if len(bigrams) >= max_bigrams:
+                                break
+                if len(unigrams) < max_unigrams:
+                    for ch in seg:
+                        if ch not in unigram_seen:
+                            unigram_seen.add(ch)
+                            unigrams.append(ch)
+                            if len(unigrams) >= max_unigrams:
+                                break
+            else:
+                if len(ascii_tokens) < max_ascii and seg not in ascii_seen:
+                    ascii_seen.add(seg)
+                    ascii_tokens.append(seg)
+        return ascii_tokens, bigrams, unigrams
+
+    @staticmethod
+    def _cjk_bigrams(text: str, *, max_bigrams: int = 2048) -> list[str]:
+        _ascii, bigrams, _unigrams = MemoryStore._dual_track_cjk_tokens(
+            text, max_bigrams=max_bigrams
+        )
+        return bigrams
 
     def _ensure_memory_columns_sync(self) -> None:
         existing = {
@@ -6929,6 +7184,7 @@ class MemoryStore(SummaryBatchStore):
         if light_lock is not None and light_cache is not None:
             with light_lock:
                 light_cache.clear()
+        self._notify_core_memory_mutation_sync(reason="clear_all_memory_data")
         return {"backup": str(backup), "deleted": deleted}
 
     async def preview_scoped_memory_clear(
@@ -7075,6 +7331,7 @@ class MemoryStore(SummaryBatchStore):
                 deleted["summary_failures"] = self._delete_where("summary_failures", injection_where, injection_params)
                 deleted["summary_batches"] = self._delete_where("summary_batches", injection_where, injection_params)
                 deleted["cross_window_threads"] = self._delete_where("cross_window_threads", thread_where, thread_params)
+        self._notify_core_memory_mutation_sync(reason=f"clear_scoped_memory:{target_type}")
         return {
             "target_type": target_type,
             "group_id": group_id,
@@ -7777,6 +8034,7 @@ class MemoryStore(SummaryBatchStore):
                             semantic_merged = True
 
                 canonical = exact[0] if exact else record
+                previous_content = clean_text(canonical.content, 8000) if exact else ""
                 previous_value_before_merge = ""
                 if exact and incoming_stable:
                     preserved_qualifier = ""
@@ -7847,7 +8105,38 @@ class MemoryStore(SummaryBatchStore):
                         merged_metadata.get("assertion_first_seen_at") or record.created_at, 80
                     ) or now
                     merged_metadata["assertion_last_seen_at"] = now
+
+                replace_targets: list[MemoryRecord] = []
+                explicit_replace_ids: set[str] = set()
+                if incoming_stable:
+                    replaced = same_dimension if cardinality == "single" else []
+                    explicit_replaced: list[MemoryRecord] = []
+                    seen_replace_ids = {canonical.id, *(item.id for item in replaced), *(item.id for item in corrected)}
+                    for sid in explicit_supersedes_ids:
+                        if sid in seen_replace_ids:
+                            continue
+                        target = active_domain_by_id.get(sid)
+                        if target is not None:
+                            explicit_replaced.append(target)
+                            seen_replace_ids.add(target.id)
+                    explicit_replace_ids = {item.id for item in explicit_replaced}
+                    replace_targets = [
+                        other for other in [*replaced, *corrected, *explicit_replaced]
+                        if other.id != canonical.id
+                    ]
+                    if replace_targets:
+                        # Unified bitemporal direction: new.supersedes_id -> old.id
+                        canonical.supersedes_id = replace_targets[0].id
+                        if len(replace_targets) > 1:
+                            merged_metadata["supersedes_ids"] = [item.id for item in replace_targets[:16]]
+
                 canonical.metadata = merged_metadata
+                if not clean_text(canonical.valid_from, 80):
+                    canonical.valid_from = (
+                        clean_text(record.valid_from, 80)
+                        or clean_text(record.occurred_at, 80)
+                        or now
+                    )
                 if exact:
                     canonical.sensitivity = escalate_memory_sensitivity(
                         canonical.sensitivity,
@@ -7863,47 +8152,47 @@ class MemoryStore(SummaryBatchStore):
                 canonical.updated_at = now
                 canonical.content_fingerprint = ""
                 canonical.ensure_defaults()
+                content_changed = bool(exact and clean_text(canonical.content, 8000) != previous_content)
                 self._write_memory_record_sync(canonical)
+                if semantic_merged or content_changed:
+                    # Drop stale embedding immediately so vector search never scores old text.
+                    self._conn.execute(
+                        "DELETE FROM memory_embeddings WHERE memory_id=?", (canonical.id,)
+                    )
 
                 superseded: list[str] = []
-                if incoming_stable:
-                    replaced = same_dimension if cardinality == "single" else []
-                    explicit_replaced: list[MemoryRecord] = []
-                    seen_replace_ids = {canonical.id, *(item.id for item in replaced), *(item.id for item in corrected)}
-                    for sid in explicit_supersedes_ids:
-                        if sid in seen_replace_ids:
-                            continue
-                        target = active_domain_by_id.get(sid)
-                        if target is not None:
-                            explicit_replaced.append(target)
-                            seen_replace_ids.add(target.id)
-                    explicit_replace_ids = {item.id for item in explicit_replaced}
-                    for other in [*replaced, *corrected, *explicit_replaced]:
-                        if other.id == canonical.id:
-                            continue
-                        other_metadata = (
-                            dict(other.metadata) if isinstance(other.metadata, dict) else {}
+                for other in replace_targets:
+                    other_metadata = (
+                        dict(other.metadata) if isinstance(other.metadata, dict) else {}
+                    )
+                    other_metadata["profile_state"] = "superseded"
+                    other_metadata["superseded_by"] = canonical.id
+                    other_metadata["assertion_superseded_by"] = canonical.id
+                    other_metadata["assertion_superseded_at"] = now
+                    if other.id in explicit_replace_ids:
+                        other_metadata["assertion_superseded_reason"] = "llm_explicit_supersedes"
+                    other.metadata = other_metadata
+                    other.lifecycle = "archived"
+                    other.validity_status = "superseded"
+                    if not clean_text(other.valid_from, 80):
+                        other.valid_from = (
+                            clean_text(other.occurred_at, 80)
+                            or clean_text(other.created_at, 80)
+                            or now
                         )
-                        other_metadata["profile_state"] = "superseded"
-                        other_metadata["assertion_superseded_by"] = canonical.id
-                        other_metadata["assertion_superseded_at"] = now
-                        if other.id in explicit_replace_ids:
-                            other_metadata["assertion_superseded_reason"] = "llm_explicit_supersedes"
-                        other.metadata = other_metadata
-                        other.lifecycle = "archived"
-                        other.validity_status = "superseded"
-                        other.supersedes_id = canonical.id
-                        other.updated_at = now
-                        self._write_memory_record_sync(other)
-                        self._conn.execute(
-                            "DELETE FROM memory_embeddings WHERE memory_id=?", (other.id,)
-                        )
-                        self._conn.execute(
-                            "UPDATE review_queue SET status='superseded', updated_at=? "
-                            "WHERE memory_id=? AND status='pending'",
-                            (now, other.id),
-                        )
-                        superseded.append(other.id)
+                    other.valid_to = now
+                    # Preserve ``other.supersedes_id`` so the historical version chain stays intact.
+                    other.updated_at = now
+                    self._write_memory_record_sync(other)
+                    self._conn.execute(
+                        "DELETE FROM memory_embeddings WHERE memory_id=?", (other.id,)
+                    )
+                    self._conn.execute(
+                        "UPDATE review_queue SET status='superseded', updated_at=? "
+                        "WHERE memory_id=? AND status='pending'",
+                        (now, other.id),
+                    )
+                    superseded.append(other.id)
         self._embedding_candidate_cache.clear()
         self._embedding_candidate_cache_revision = ""
         return {
@@ -7913,6 +8202,7 @@ class MemoryStore(SummaryBatchStore):
             "merged_sources": len(merged_refs),
             "superseded": superseded,
             "semantic_merged": semantic_merged,
+            "content_changed": content_changed,
         }
 
     @staticmethod
@@ -10418,21 +10708,35 @@ class MemoryStore(SummaryBatchStore):
                             "[MemoryCompanion] 记录去重合并时光机账本失败，不影响主写入: %s",
                             exc,
                         )
+                merged_is_core = self._row_is_core_memory(row)
                 if _commit:
                     self._conn.commit()
-                return str(duplicate["id"])
-            self._conn.execute(
-                f"INSERT INTO memories ({columns}) VALUES ({placeholders}) "
-                f"ON CONFLICT(id) DO UPDATE SET {updates}",
-                data,
-            )
-            if record.review_status == "pending" or review_reason:
-                self._upsert_review_sync(record.id, review_reason or "待人工确认")
-            row = self._conn.execute("SELECT * FROM memories WHERE id=?", (record.id,)).fetchone()
-            self._upsert_memory_fts_row(row)
-            if _commit:
-                self._conn.commit()
-        return record.id
+                result_id = str(duplicate["id"])
+                if _commit and merged_is_core and clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+                    notify_core_reason = "insert_memory_merge_core"
+                else:
+                    notify_core_reason = ""
+            else:
+                self._conn.execute(
+                    f"INSERT INTO memories ({columns}) VALUES ({placeholders}) "
+                    f"ON CONFLICT(id) DO UPDATE SET {updates}",
+                    data,
+                )
+                if record.review_status == "pending" or review_reason:
+                    self._upsert_review_sync(record.id, review_reason or "待人工确认")
+                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (record.id,)).fetchone()
+                self._upsert_memory_fts_row(row)
+                inserted_is_core = self._row_is_core_memory(row)
+                if _commit:
+                    self._conn.commit()
+                result_id = record.id
+                if _commit and inserted_is_core and clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+                    notify_core_reason = "insert_core_memory"
+                else:
+                    notify_core_reason = ""
+        if notify_core_reason:
+            self._notify_core_memory_mutation_sync(reason=notify_core_reason)
+        return result_id
 
     def _person_duplicate_sync(
         self,
@@ -11719,6 +12023,149 @@ class MemoryStore(SummaryBatchStore):
             if user_id in result and row_bot != bot_id:
                 continue
             result[user_id] = weight
+        return result
+
+    async def person_weights_batch(
+        self, subjects: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], float]:
+        """批量读取多个 (bot_id, platform, user_id) 的权重，缺失项单次聚合估算，消除 N+1 查表。"""
+        return await self._run_recoverable_database_operation(
+            self._person_weights_batch_sync, list(subjects or [])
+        )
+
+    def _person_weights_batch_sync(
+        self, subjects: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], float]:
+        normalized_subjects: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for raw_bot, raw_plat, raw_uid in subjects or []:
+            uid = clean_text(raw_uid, 120)
+            if not uid:
+                continue
+            key = (clean_text(raw_bot, 120), clean_text(raw_plat, 40), uid)
+            if key not in seen:
+                seen.add(key)
+                normalized_subjects.append(key)
+        if not normalized_subjects:
+            return {}
+        unique_user_ids = list(dict.fromkeys(uid for _, _, uid in normalized_subjects))
+        cached_rows: list[Any] = []
+        with self._read_conn_sync() as conn:
+            for offset in range(0, len(unique_user_ids), 400):
+                chunk = unique_user_ids[offset : offset + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                cached_rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT bot_id, platform, user_id, weight
+                        FROM person_weights
+                        WHERE user_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                )
+            rows_by_uid: dict[str, list[tuple[str, str, float]]] = {}
+            for row in cached_rows:
+                uid = str(row["user_id"])
+                rows_by_uid.setdefault(uid, []).append(
+                    (
+                        clean_text(row["bot_id"], 120),
+                        clean_text(row["platform"], 40),
+                        float(row["weight"] or 0.0),
+                    )
+                )
+            result: dict[tuple[str, str, str], float] = {}
+            missing_subjects: list[tuple[str, str, str]] = []
+            for key in normalized_subjects:
+                bot_id, platform, uid = key
+                best_weight: float | None = None
+                best_rank = -1
+                for row_bot, row_plat, weight in rows_by_uid.get(uid, ()):
+                    if platform and row_plat not in {"", platform}:
+                        continue
+                    if row_bot not in {"", bot_id}:
+                        continue
+                    rank = (2 if row_bot == bot_id else 0) + (1 if row_plat == platform else 0)
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_weight = weight
+                if best_weight is not None:
+                    result[key] = best_weight
+                else:
+                    missing_subjects.append(key)
+            if missing_subjects:
+                missing_uids = list(dict.fromkeys(uid for _, _, uid in missing_subjects))
+                agg_rows: list[Any] = []
+                for offset in range(0, len(missing_uids), 400):
+                    chunk = missing_uids[offset : offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    agg_rows.extend(
+                        conn.execute(
+                            f"""
+                            SELECT owner_bot_id, platform, subject_id,
+                                   COUNT(*) AS total,
+                                   SUM(CASE WHEN durability='pinned' THEN 1 ELSE 0 END) AS imprint,
+                                   SUM(CASE WHEN durability='durable' THEN 1 ELSE 0 END) AS important,
+                                   COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''),
+                                                                  NULLIF(created_at, ''), updated_at), 1, 10)) AS active_days,
+                                   MIN(COALESCE(NULLIF(occurred_at, ''),
+                                                NULLIF(created_at, ''), updated_at)) AS first_at,
+                                   MAX(COALESCE(NULLIF(occurred_at, ''),
+                                                NULLIF(created_at, ''), updated_at)) AS last_at
+                            FROM memories
+                            WHERE subject_kind='user'
+                              AND subject_id IN ({placeholders})
+                              AND lifecycle!='archived'
+                              AND COALESCE(validity_status, 'active') NOT IN
+                                  ('archived', 'deleted', 'superseded', 'quarantined')
+                            GROUP BY owner_bot_id, platform, subject_id
+                            """,
+                            chunk,
+                        ).fetchall()
+                    )
+                stats_by_uid: dict[str, list[dict[str, Any]]] = {}
+                for row in agg_rows:
+                    item = dict(row)
+                    stats_by_uid.setdefault(str(item.get("subject_id") or ""), []).append(item)
+                for key in missing_subjects:
+                    bot_id, platform, uid = key
+                    total = 0
+                    imprint = 0
+                    important = 0
+                    active_days = 0
+                    first_at = ""
+                    last_at = ""
+                    for item in stats_by_uid.get(uid, ()):
+                        item_bot = clean_text(item.get("owner_bot_id"), 120)
+                        item_plat = clean_text(item.get("platform"), 40)
+                        if platform and item_plat not in {"", platform}:
+                            continue
+                        if bot_id and item_bot not in {"", "self", bot_id}:
+                            continue
+                        total += int(item.get("total") or 0)
+                        imprint += int(item.get("imprint") or 0)
+                        important += int(item.get("important") or 0)
+                        active_days += int(item.get("active_days") or 0)
+                        cand_first = clean_text(item.get("first_at"), 80)
+                        cand_last = clean_text(item.get("last_at"), 80)
+                        if cand_first and (not first_at or cand_first < first_at):
+                            first_at = cand_first
+                        if cand_last and (not last_at or cand_last > last_at):
+                            last_at = cand_last
+                    if total > 0:
+                        computed = compute_person_weight(
+                            memory_count=total,
+                            imprint_count=imprint,
+                            important_count=important,
+                            active_days=active_days,
+                            days_since_first=self._days_since(first_at),
+                            days_since_last=self._days_since(last_at),
+                        )
+                        result[key] = float(
+                            self._person_weight_total(computed.get("weight", 0.0), 0, total)
+                        )
+                    else:
+                        result[key] = 0.0
         return result
 
     @staticmethod
@@ -13331,7 +13778,7 @@ class MemoryStore(SummaryBatchStore):
             visibility,
         )
 
-    def _upsert_knowledge_node_sync(
+    def _upsert_knowledge_node_in_tx_sync(
         self,
         node_type: str,
         label: str,
@@ -13343,6 +13790,8 @@ class MemoryStore(SummaryBatchStore):
         owner_bot_id: str = "",
         persona_id: str = "",
         visibility: str = "",
+        *,
+        now: str,
     ) -> str:
         node_type = clean_text(node_type, 40)
         label = clean_text(redact_sensitive_text(label), 160)
@@ -13362,66 +13811,324 @@ class MemoryStore(SummaryBatchStore):
             return ""
         node_key = stable_fingerprint(node_type, label.lower())
         node_id = "kg_node_" + stable_fingerprint(node_type, node_key, scope, session_id)[:16]
-        now = utc_now()
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO knowledge_nodes(
-                    id, node_type, node_key, label, scope, session_id, group_id,
-                    owner_bot_id, persona_id, visibility,
-                    confidence, metadata, created_at, updated_at
-                )
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(node_type, node_key, scope, session_id) DO UPDATE SET
-                    label=excluded.label,
-                    group_id=CASE WHEN excluded.group_id!='' THEN excluded.group_id ELSE knowledge_nodes.group_id END,
-                    owner_bot_id=CASE
-                        WHEN knowledge_nodes.owner_bot_id = excluded.owner_bot_id THEN excluded.owner_bot_id
-                        WHEN knowledge_nodes.owner_bot_id = '' THEN excluded.owner_bot_id
-                        WHEN excluded.owner_bot_id = '' THEN knowledge_nodes.owner_bot_id
-                        ELSE ''
-                    END,
-                    persona_id=CASE
-                        WHEN knowledge_nodes.persona_id = excluded.persona_id THEN excluded.persona_id
-                        WHEN knowledge_nodes.persona_id = '' THEN excluded.persona_id
-                        WHEN excluded.persona_id = '' THEN knowledge_nodes.persona_id
-                        ELSE ''
-                    END,
-                    visibility=CASE
-                        WHEN knowledge_nodes.visibility = 'private_pair' OR excluded.visibility = 'private_pair' THEN 'private_pair'
-                        WHEN excluded.visibility != '' THEN excluded.visibility
-                        ELSE knowledge_nodes.visibility
-                    END,
-                    confidence=max(knowledge_nodes.confidence, excluded.confidence),
-                    metadata=excluded.metadata,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    node_id,
-                    node_type,
-                    node_key,
-                    label,
-                    scope,
-                    session_id,
-                    group_id,
-                    owner_bot_id,
-                    persona_id,
-                    visibility,
-                    max(0.0, min(1.0, float(confidence or 0.0))),
-                    json_dumps(metadata),
-                    now,
-                    now,
-                ),
+        self._conn.execute(
+            """
+            INSERT INTO knowledge_nodes(
+                id, node_type, node_key, label, scope, session_id, group_id,
+                owner_bot_id, persona_id, visibility,
+                confidence, metadata, created_at, updated_at
             )
-            row = self._conn.execute(
-                """
-                SELECT id FROM knowledge_nodes
-                WHERE node_type=? AND node_key=? AND scope=? AND session_id=?
-                """,
-                (node_type, node_key, scope, session_id),
-            ).fetchone()
-            self._conn.commit()
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(node_type, node_key, scope, session_id) DO UPDATE SET
+                label=excluded.label,
+                group_id=CASE WHEN excluded.group_id!='' THEN excluded.group_id ELSE knowledge_nodes.group_id END,
+                owner_bot_id=CASE
+                    WHEN knowledge_nodes.owner_bot_id = excluded.owner_bot_id THEN excluded.owner_bot_id
+                    WHEN knowledge_nodes.owner_bot_id = '' THEN excluded.owner_bot_id
+                    WHEN excluded.owner_bot_id = '' THEN knowledge_nodes.owner_bot_id
+                    ELSE ''
+                END,
+                persona_id=CASE
+                    WHEN knowledge_nodes.persona_id = excluded.persona_id THEN excluded.persona_id
+                    WHEN knowledge_nodes.persona_id = '' THEN excluded.persona_id
+                    WHEN excluded.persona_id = '' THEN knowledge_nodes.persona_id
+                    ELSE ''
+                END,
+                visibility=CASE
+                    WHEN knowledge_nodes.visibility = 'private_pair' OR excluded.visibility = 'private_pair' THEN 'private_pair'
+                    WHEN excluded.visibility != '' THEN excluded.visibility
+                    ELSE knowledge_nodes.visibility
+                END,
+                confidence=max(knowledge_nodes.confidence, excluded.confidence),
+                metadata=excluded.metadata,
+                updated_at=excluded.updated_at
+            """,
+            (
+                node_id,
+                node_type,
+                node_key,
+                label,
+                scope,
+                session_id,
+                group_id,
+                owner_bot_id,
+                persona_id,
+                visibility,
+                max(0.0, min(1.0, float(confidence or 0.0))),
+                json_dumps(metadata),
+                now,
+                now,
+            ),
+        )
+        row = self._conn.execute(
+            """
+            SELECT id FROM knowledge_nodes
+            WHERE node_type=? AND node_key=? AND scope=? AND session_id=?
+            """,
+            (node_type, node_key, scope, session_id),
+        ).fetchone()
         return str(row["id"] if row else node_id)
+
+    def _upsert_knowledge_node_sync(
+        self,
+        node_type: str,
+        label: str,
+        scope: str,
+        session_id: str,
+        group_id: str,
+        confidence: float,
+        metadata: dict[str, Any],
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
+    ) -> str:
+        now = utc_now()
+        with self._lock, self._transaction_sync():
+            return self._upsert_knowledge_node_in_tx_sync(
+                node_type,
+                label,
+                scope,
+                session_id,
+                group_id,
+                confidence,
+                metadata,
+                owner_bot_id,
+                persona_id,
+                visibility,
+                now=now,
+            )
+
+    def _upsert_knowledge_edge_in_tx_sync(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+        relation_type: str,
+        scope: str,
+        session_id: str,
+        group_id: str,
+        source_memory_id: str,
+        evidence: str,
+        confidence: float,
+        review_status: str,
+        metadata: dict[str, Any],
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
+        *,
+        now: str,
+    ) -> str:
+        source_node_id = clean_text(source_node_id, 120)
+        target_node_id = clean_text(target_node_id, 120)
+        raw_relation = clean_text(relation_type, 60)
+        relation_match = _DYNAMIC_ROUTES_TO_RE.match(raw_relation) if raw_relation else None
+        relation_type = relation_match.group(1).lower() if relation_match else raw_relation
+        source_memory_id = clean_text(source_memory_id, 120)
+        scope_clean = normalize_scope(scope)
+        session_clean = clean_text(session_id, 200)
+        group_clean = clean_text(group_id, 120)
+        owner_clean = normalize_owner_bot_id(owner_bot_id)
+        persona_clean = normalize_persona_id(persona_id)
+        vis_clean = normalize_visibility(visibility)
+        if not vis_clean:
+            if scope_clean == "private":
+                vis_clean = "private_pair"
+            elif scope_clean == "group":
+                vis_clean = "group_public"
+        evidence = redact_sensitive_text(evidence)
+        metadata = redact_sensitive_value(dict(metadata) if isinstance(metadata, dict) else {})
+        if relation_match and isinstance(metadata, dict) and not metadata.get("association_fingerprint"):
+            metadata["association_fingerprint"] = relation_match.group(2).lower()
+        if not source_node_id or not target_node_id or not relation_type:
+            return ""
+        edge_id = "kg_edge_" + stable_fingerprint(source_node_id, target_node_id, relation_type, source_memory_id)[:16]
+        if relation_type in _CANONICAL_ROUTES_TO:
+            previous = self._conn.execute(
+                "SELECT id, metadata FROM knowledge_edges WHERE source_node_id=? AND target_node_id=? "
+                "AND relation_type=? AND source_memory_id=?",
+                (source_node_id, target_node_id, relation_type, source_memory_id),
+            ).fetchone()
+            if previous:
+                edge_id = previous["id"]
+                previous_metadata = json_loads(previous["metadata"], {})
+                if isinstance(previous_metadata, dict):
+                    _merge_association_tags(metadata, previous_metadata)
+        self._conn.execute(
+            """
+            INSERT INTO knowledge_edges(
+                id, source_node_id, target_node_id, relation_type, scope, session_id,
+                group_id, owner_bot_id, persona_id, visibility,
+                source_memory_id, evidence, confidence, review_status,
+                metadata, created_at, updated_at
+            )
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(source_node_id, target_node_id, relation_type, source_memory_id) DO UPDATE SET
+                scope=CASE WHEN excluded.scope!='' THEN excluded.scope ELSE knowledge_edges.scope END,
+                session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE knowledge_edges.session_id END,
+                group_id=CASE WHEN excluded.group_id!='' THEN excluded.group_id ELSE knowledge_edges.group_id END,
+                owner_bot_id=CASE WHEN excluded.owner_bot_id!='' THEN excluded.owner_bot_id ELSE knowledge_edges.owner_bot_id END,
+                persona_id=CASE WHEN excluded.persona_id!='' THEN excluded.persona_id ELSE knowledge_edges.persona_id END,
+                visibility=CASE
+                    WHEN knowledge_edges.visibility = 'private_pair' OR excluded.visibility = 'private_pair' THEN 'private_pair'
+                    WHEN excluded.visibility != '' THEN excluded.visibility
+                    ELSE knowledge_edges.visibility
+                END,
+                evidence=excluded.evidence,
+                confidence=max(knowledge_edges.confidence, excluded.confidence),
+                review_status=excluded.review_status,
+                metadata=excluded.metadata,
+                updated_at=excluded.updated_at
+            """,
+            (
+                edge_id,
+                source_node_id,
+                target_node_id,
+                relation_type,
+                scope_clean,
+                session_clean,
+                group_clean,
+                owner_clean,
+                persona_clean,
+                vis_clean,
+                source_memory_id,
+                clean_text(evidence, 1000),
+                max(0.0, min(1.0, float(confidence or 0.0))),
+                clean_text(review_status, 40),
+                json_dumps(metadata),
+                now,
+                now,
+            ),
+        )
+        return edge_id
+
+    def _mark_memory_kg_indexed_in_tx_sync(
+        self,
+        memory_id: str,
+        kg_indexed_version: str,
+        *,
+        now: str,
+    ) -> bool:
+        memory_id = clean_text(memory_id, 120)
+        version = clean_text(kg_indexed_version, 64)
+        if not memory_id or not version:
+            return False
+        row = self._conn.execute(
+            "SELECT metadata FROM memories WHERE id=?",
+            (memory_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        metadata = json_loads(row["metadata"], {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        metadata["kg_indexed_version"] = version
+        metadata["kg_indexed_at"] = now
+        self._conn.execute(
+            "UPDATE memories SET metadata=? WHERE id=?",
+            (json_dumps(metadata), memory_id),
+        )
+        return True
+
+    async def mark_memory_kg_indexed(self, memory_id: str, kg_indexed_version: str) -> bool:
+        return await self._run_sync(
+            self._mark_memory_kg_indexed_sync, memory_id, kg_indexed_version
+        )
+
+    def _mark_memory_kg_indexed_sync(self, memory_id: str, kg_indexed_version: str) -> bool:
+        now = utc_now()
+        with self._lock, self._transaction_sync():
+            return self._mark_memory_kg_indexed_in_tx_sync(
+                memory_id, kg_indexed_version, now=now
+            )
+
+    async def upsert_knowledge_graph_batch(
+        self,
+        *,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        mark_summary_memory_id: str = "",
+        kg_indexed_version: str = "",
+    ) -> dict[str, Any]:
+        """Atomically upsert a batch of KG nodes, edges, and summary watermark in 1 transaction."""
+        return await self._run_sync(
+            self._upsert_knowledge_graph_batch_sync,
+            nodes,
+            edges,
+            mark_summary_memory_id,
+            kg_indexed_version,
+        )
+
+    def _upsert_knowledge_graph_batch_sync(
+        self,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        mark_summary_memory_id: str = "",
+        kg_indexed_version: str = "",
+    ) -> dict[str, Any]:
+        now = utc_now()
+        resolved_refs: dict[str, str] = {}
+        nodes_written = 0
+        edges_written = 0
+        with self._lock, self._transaction_sync():
+            for item in nodes or []:
+                if not isinstance(item, dict):
+                    continue
+                node_id = self._upsert_knowledge_node_in_tx_sync(
+                    str(item.get("node_type") or ""),
+                    str(item.get("label") or ""),
+                    str(item.get("scope") or ""),
+                    str(item.get("session_id") or ""),
+                    str(item.get("group_id") or ""),
+                    float(item.get("confidence", 0.6) or 0.6),
+                    item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
+                    str(item.get("owner_bot_id") or ""),
+                    str(item.get("persona_id") or ""),
+                    str(item.get("visibility") or ""),
+                    now=now,
+                )
+                if node_id:
+                    nodes_written += 1
+                    ref = clean_text(item.get("ref"), 80)
+                    if ref:
+                        resolved_refs[ref] = node_id
+            for edge in edges or []:
+                if not isinstance(edge, dict):
+                    continue
+                src_ref = clean_text(edge.get("source_ref"), 80)
+                dst_ref = clean_text(edge.get("target_ref"), 80)
+                src_id = resolved_refs.get(src_ref, "") or clean_text(edge.get("source_node_id"), 120)
+                dst_id = resolved_refs.get(dst_ref, "") or clean_text(edge.get("target_node_id"), 120)
+                if not src_id or not dst_id:
+                    continue
+                edge_id = self._upsert_knowledge_edge_in_tx_sync(
+                    src_id,
+                    dst_id,
+                    str(edge.get("relation_type") or ""),
+                    str(edge.get("scope") or ""),
+                    str(edge.get("session_id") or ""),
+                    str(edge.get("group_id") or ""),
+                    str(edge.get("source_memory_id") or ""),
+                    str(edge.get("evidence") or ""),
+                    float(edge.get("confidence", 0.6) or 0.6),
+                    str(edge.get("review_status") or "auto"),
+                    edge.get("metadata") if isinstance(edge.get("metadata"), dict) else {},
+                    str(edge.get("owner_bot_id") or ""),
+                    str(edge.get("persona_id") or ""),
+                    str(edge.get("visibility") or ""),
+                    now=now,
+                )
+                if edge_id:
+                    edges_written += 1
+            marked = False
+            if mark_summary_memory_id and kg_indexed_version:
+                marked = self._mark_memory_kg_indexed_in_tx_sync(
+                    mark_summary_memory_id, kg_indexed_version, now=now
+                )
+        return {
+            "nodes_written": nodes_written,
+            "edges_written": edges_written,
+            "marked": marked,
+            "node_ids": resolved_refs,
+        }
 
     async def upsert_knowledge_edge(
         self,
@@ -13476,90 +14183,25 @@ class MemoryStore(SummaryBatchStore):
         persona_id: str = "",
         visibility: str = "",
     ) -> str:
-        source_node_id = clean_text(source_node_id, 120)
-        target_node_id = clean_text(target_node_id, 120)
-        raw_relation = clean_text(relation_type, 60)
-        relation_match = _DYNAMIC_ROUTES_TO_RE.match(raw_relation) if raw_relation else None
-        relation_type = relation_match.group(1).lower() if relation_match else raw_relation
-        source_memory_id = clean_text(source_memory_id, 120)
-        scope_clean = normalize_scope(scope)
-        session_clean = clean_text(session_id, 200)
-        group_clean = clean_text(group_id, 120)
-        owner_clean = normalize_owner_bot_id(owner_bot_id)
-        persona_clean = normalize_persona_id(persona_id)
-        vis_clean = normalize_visibility(visibility)
-        if not vis_clean:
-            if scope_clean == "private":
-                vis_clean = "private_pair"
-            elif scope_clean == "group":
-                vis_clean = "group_public"
-        evidence = redact_sensitive_text(evidence)
-        metadata = redact_sensitive_value(dict(metadata) if isinstance(metadata, dict) else {})
-        if relation_match and isinstance(metadata, dict) and not metadata.get("association_fingerprint"):
-            metadata["association_fingerprint"] = relation_match.group(2).lower()
-        if not source_node_id or not target_node_id or not relation_type:
-            return ""
-        edge_id = "kg_edge_" + stable_fingerprint(source_node_id, target_node_id, relation_type, source_memory_id)[:16]
         now = utc_now()
         with self._lock, self._transaction_sync():
-            if relation_type in _CANONICAL_ROUTES_TO:
-                previous = self._conn.execute(
-                    "SELECT id, metadata FROM knowledge_edges WHERE source_node_id=? AND target_node_id=? "
-                    "AND relation_type=? AND source_memory_id=?",
-                    (source_node_id, target_node_id, relation_type, source_memory_id),
-                ).fetchone()
-                if previous:
-                    edge_id = previous["id"]
-                    previous_metadata = json_loads(previous["metadata"], {})
-                    if isinstance(previous_metadata, dict):
-                        _merge_association_tags(metadata, previous_metadata)
-            self._conn.execute(
-                """
-                INSERT INTO knowledge_edges(
-                    id, source_node_id, target_node_id, relation_type, scope, session_id,
-                    group_id, owner_bot_id, persona_id, visibility,
-                    source_memory_id, evidence, confidence, review_status,
-                    metadata, created_at, updated_at
-                )
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(source_node_id, target_node_id, relation_type, source_memory_id) DO UPDATE SET
-                    scope=CASE WHEN excluded.scope!='' THEN excluded.scope ELSE knowledge_edges.scope END,
-                    session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE knowledge_edges.session_id END,
-                    group_id=CASE WHEN excluded.group_id!='' THEN excluded.group_id ELSE knowledge_edges.group_id END,
-                    owner_bot_id=CASE WHEN excluded.owner_bot_id!='' THEN excluded.owner_bot_id ELSE knowledge_edges.owner_bot_id END,
-                    persona_id=CASE WHEN excluded.persona_id!='' THEN excluded.persona_id ELSE knowledge_edges.persona_id END,
-                    visibility=CASE
-                        WHEN knowledge_edges.visibility = 'private_pair' OR excluded.visibility = 'private_pair' THEN 'private_pair'
-                        WHEN excluded.visibility != '' THEN excluded.visibility
-                        ELSE knowledge_edges.visibility
-                    END,
-                    evidence=excluded.evidence,
-                    confidence=max(knowledge_edges.confidence, excluded.confidence),
-                    review_status=excluded.review_status,
-                    metadata=excluded.metadata,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    edge_id,
-                    source_node_id,
-                    target_node_id,
-                    relation_type,
-                    scope_clean,
-                    session_clean,
-                    group_clean,
-                    owner_clean,
-                    persona_clean,
-                    vis_clean,
-                    source_memory_id,
-                    clean_text(evidence, 1000),
-                    max(0.0, min(1.0, float(confidence or 0.0))),
-                    clean_text(review_status, 40),
-                    json_dumps(metadata),
-                    now,
-                    now,
-                ),
+            return self._upsert_knowledge_edge_in_tx_sync(
+                source_node_id,
+                target_node_id,
+                relation_type,
+                scope,
+                session_id,
+                group_id,
+                source_memory_id,
+                evidence,
+                confidence,
+                review_status,
+                metadata,
+                owner_bot_id,
+                persona_id,
+                visibility,
+                now=now,
             )
-        return edge_id
 
     async def list_knowledge_edges(
         self,
@@ -14171,18 +14813,45 @@ class MemoryStore(SummaryBatchStore):
         )
         safe_limit = max(1, int(limit))
         trgm_query = ""
-        like_terms = cleaned_terms
-        if self._knowledge_trgm_enabled:
-            # Trigram substring match equals LIKE '%term%' for terms with
-            # >=3 alphanumeric characters. Terms containing punctuation or <3
-            # chars (e.g. 2-char CJK words) stay on a separate UNION branch so
-            # ``OR LIKE`` never disables the trigram virtual table scan.
-            long_terms = [term for term in cleaned_terms if len(term) >= 3 and term.isalnum()]
-            like_terms = [term for term in cleaned_terms if term not in long_terms]
-            if long_terms:
-                trgm_query = " OR ".join(self._quote_fts_term(term) for term in long_terms)
+        cjk_fts_query = ""
+        cjk_fts_terms: list[str] = []
+        like_terms: list[str] = []
+        trgm_terms: list[str] = []
+        for term in cleaned_terms:
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", term))
+            if has_cjk and self._knowledge_cjk_fts_enabled:
+                clause = self._fts_term_clause(term)
+                if clause:
+                    cjk_fts_terms.append(term)
+                    continue
+            if self._knowledge_trgm_enabled and len(term) >= 3 and term.isalnum():
+                trgm_terms.append(term)
+            else:
+                like_terms.append(term)
+        if cjk_fts_terms:
+            clauses = [c for c in (self._fts_term_clause(t) for t in cjk_fts_terms) if c]
+            cjk_fts_query = " OR ".join(clauses)
+        if trgm_terms:
+            trgm_query = " OR ".join(self._quote_fts_term(term) for term in trgm_terms)
         branches: list[str] = []
         branch_params: list[Any] = []
+        if cjk_fts_query:
+            exact_guard = " OR ".join("instr(lower(n.label), lower(?)) > 0" for _ in cjk_fts_terms)
+            branches.append(
+                f"""
+                SELECT id, label, scope, session_id, group_id, owner_bot_id, persona_id, visibility, metadata, updated_at FROM (
+                    SELECT n.id, n.label, n.scope, n.session_id, n.group_id,
+                           n.owner_bot_id, n.persona_id, n.visibility, n.metadata, n.updated_at
+                    FROM knowledge_nodes n
+                    WHERE n.rowid IN (
+                        SELECT rowid FROM knowledge_label_cjk_fts WHERE knowledge_label_cjk_fts MATCH ?
+                    ) AND ({exact_guard}) {scope_filter}
+                    ORDER BY n.updated_at DESC
+                    LIMIT ?
+                )
+                """
+            )
+            branch_params.extend([cjk_fts_query, *cjk_fts_terms, *params, safe_limit])
         if trgm_query:
             branches.append(
                 f"""
@@ -16625,12 +17294,22 @@ class MemoryStore(SummaryBatchStore):
                 path = "time_range"
                 if query.terms:
                     path = "partition_substring"
-                    if self._source_fts_enabled and all(len(term) >= 3 for term in query.terms):
+                    long_terms = [term for term in query.terms if len(term) >= 3]
+                    short_terms = [term for term in query.terms if len(term) < 3]
+                    if self._source_fts_enabled and long_terms:
+                        # Pre-screen via FTS5 trigram whenever ANY term has >= 3 chars
+                        # (including mixed 2-char + 4-char queries), then refine with exact instr().
                         clauses.append("t.rowid IN (SELECT rowid FROM timeline_source_fts WHERE timeline_source_fts MATCH ?)")
-                        params.append(" OR ".join('"' + term.replace('"', '""') + '"' for term in query.terms))
+                        params.append(" OR ".join('"' + term.replace('"', '""') + '"' for term in long_terms))
                         path = "fts5_trigram"
-                    clauses.append("(" + " OR ".join("instr(lower(t.content),lower(?))>0" for _ in query.terms) + ")")
-                    params.extend(query.terms)
+                        clauses.append("(" + " OR ".join("instr(lower(t.content),lower(?))>0" for _ in long_terms) + ")")
+                        params.extend(long_terms)
+                        if short_terms:
+                            clauses.append("(" + " OR ".join("instr(lower(t.content),lower(?))>0" for _ in short_terms) + ")")
+                            params.extend(short_terms)
+                    else:
+                        clauses.append("(" + " OR ".join("instr(lower(t.content),lower(?))>0" for _ in query.terms) + ")")
+                        params.extend(query.terms)
                 where = " AND ".join(clauses)
                 order_columns = "julianday(t.occurred_at),t.created_at,t.id"
                 projection = "t.*,julianday(t.occurred_at) AS source_sort_time"
@@ -19082,6 +19761,8 @@ class MemoryStore(SummaryBatchStore):
                     (record.id,),
                 ).fetchone()
                 self._upsert_memory_fts_row(row)
+        if clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+            self._notify_core_memory_mutation_sync(reason="save_core_memory")
         return {"ok": True, "id": record.id, "revision": next_revision}
 
     async def delete_automatic_core_memory(self, memory_id: str, *, expected_revision: int) -> dict[str, Any]:
@@ -19107,7 +19788,11 @@ class MemoryStore(SummaryBatchStore):
                 ):
                     return {"ok": False, "code": "revision_conflict"}
                 self._delete_memory_cascade_sync([memory_id])
-                return {"ok": True}
+        self._notify_core_memory_mutation_sync(
+            reason="delete_automatic_core_memory",
+            memory_id=memory_id,
+        )
+        return {"ok": True}
 
     async def list_schedule_context_memories(
         self,
@@ -19418,9 +20103,14 @@ class MemoryStore(SummaryBatchStore):
         end = clean_text(end_at, 80)
         if not start or not end:
             return []
-        where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
+        # Include superseded historical records whose bitemporal [valid_from, valid_to]
+        # interval overlaps the requested past window; lifecycle filtering enforces bounds.
+        where = (
+            f"(lifecycle != 'archived' OR validity_status = 'superseded') "
+            f"AND {self._recallable_memory_sql()}"
+        )
         time_sql = _memory_time_sql(include_updated=False)
-        params: list[Any] = [start, end]
+        params: list[Any] = [start, end, end, start]
         if not include_pending:
             where += " AND review_status != 'pending'"
         return conn.execute(
@@ -19428,8 +20118,15 @@ class MemoryStore(SummaryBatchStore):
             SELECT *
             FROM memories
             WHERE {where}
-              AND {time_sql} >= julianday(?)
-              AND {time_sql} < julianday(?)
+              AND (
+                ({time_sql} >= julianday(?) AND {time_sql} < julianday(?))
+                OR (
+                    COALESCE(NULLIF(valid_from, ''), '') != ''
+                    AND COALESCE(NULLIF(valid_to, ''), '') != ''
+                    AND julianday(valid_from) < julianday(?)
+                    AND julianday(valid_to) > julianday(?)
+                )
+              )
             ORDER BY
                 {time_sql} DESC,
                 importance DESC
@@ -19992,7 +20689,21 @@ class MemoryStore(SummaryBatchStore):
                 clean_text(current_window.get("subject_person_id", ""), 80),
                 clean_text(current_window.get("identity_assurance", ""), 40),
             )
-            fts_rows = self._fts_candidate_rows(conn, fts_terms, fts_limit, include_pending)
+            cw_admin = bool(current_window.get("admin_read_all", False))
+            fts_rows = self._fts_candidate_rows(
+                conn,
+                fts_terms,
+                fts_limit,
+                include_pending,
+                owner_bot_id="" if cw_admin else clean_text(current_window.get("bot_id", ""), 120),
+                scope="" if cw_admin else clean_text(current_window.get("scope", ""), 40),
+                group_id="" if cw_admin else clean_text(current_window.get("group_id", ""), 120),
+                session_id="" if cw_admin else clean_text(current_window.get("session_id", ""), 200),
+                user_id="" if cw_admin else clean_text(current_window.get("user_id", ""), 120),
+                subject_person_id="" if cw_admin else clean_text(current_window.get("subject_person_id", ""), 80),
+                strict_session_only=bool(current_window.get("strict_session_only", False)),
+                allow_cross_window=bool(current_window.get("allow_cross_window", False) or cw_admin),
+            )
             keyword_fallback_used = len(fts_rows) < max(0, int(keyword_fallback_min_fts or 0))
             keyword_rows = (
                 self._keyword_candidate_rows(conn, keyword_terms, keyword_limit, include_pending)
@@ -20043,12 +20754,29 @@ class MemoryStore(SummaryBatchStore):
         terms: list[str],
         limit: int = 800,
         include_pending: bool = False,
+        *,
+        owner_bot_id: str = "",
+        scope: str = "",
+        group_id: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        subject_person_id: str = "",
+        strict_session_only: bool = False,
+        allow_cross_window: bool = False,
     ) -> list[MemoryRecord]:
         return await self._run_recoverable_database_operation(
             self._list_fts_candidate_memories_sync,
             terms,
             limit,
             include_pending,
+            owner_bot_id,
+            scope,
+            group_id,
+            session_id,
+            user_id,
+            subject_person_id,
+            strict_session_only,
+            allow_cross_window,
         )
 
     def _list_fts_candidate_memories_sync(
@@ -20056,9 +20784,30 @@ class MemoryStore(SummaryBatchStore):
         terms: list[str],
         limit: int,
         include_pending: bool,
+        owner_bot_id: str = "",
+        scope: str = "",
+        group_id: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        subject_person_id: str = "",
+        strict_session_only: bool = False,
+        allow_cross_window: bool = False,
     ) -> list[MemoryRecord]:
         with self._read_conn_sync() as conn:
-            rows = self._fts_candidate_rows(conn, terms, limit, include_pending)
+            rows = self._fts_candidate_rows(
+                conn,
+                terms,
+                limit,
+                include_pending,
+                owner_bot_id=owner_bot_id,
+                scope=scope,
+                group_id=group_id,
+                session_id=session_id,
+                user_id=user_id,
+                subject_person_id=subject_person_id,
+                strict_session_only=strict_session_only,
+                allow_cross_window=allow_cross_window,
+            )
         return [self._cached_from_row_light(row) for row in rows]
 
     def _fts_candidate_rows(
@@ -20067,6 +20816,15 @@ class MemoryStore(SummaryBatchStore):
         terms: list[str],
         limit: int,
         include_pending: bool,
+        *,
+        owner_bot_id: str = "",
+        scope: str = "",
+        group_id: str = "",
+        session_id: str = "",
+        user_id: str = "",
+        subject_person_id: str = "",
+        strict_session_only: bool = False,
+        allow_cross_window: bool = False,
     ) -> list[Any]:
         if not self._fts_enabled:
             return []
@@ -20077,6 +20835,50 @@ class MemoryStore(SummaryBatchStore):
         params: list[Any] = [query]
         if not include_pending:
             where += " AND m.review_status != 'pending'"
+        norm_bot = clean_text(owner_bot_id, 120)
+        if norm_bot and norm_bot.casefold() not in {"self", "bot", "bot_self"}:
+            where += " AND COALESCE(m.owner_bot_id, '') IN ('', 'self', ?)"
+            params.append(norm_bot)
+        norm_session = clean_text(session_id, 200)
+        norm_scope = clean_text(scope, 40).lower()
+        norm_group = clean_text(group_id, 120)
+        norm_user = clean_text(user_id, 120)
+        norm_person = clean_text(subject_person_id, 80)
+        if strict_session_only and norm_session:
+            where += " AND m.session_id = ?"
+            params.append(norm_session)
+        elif not allow_cross_window and norm_scope:
+            if norm_scope == "group" and norm_group:
+                group_parts = [
+                    "m.group_id = ?",
+                    "COALESCE(m.visibility, '') IN ('shareable', 'bot_self', '')",
+                    "COALESCE(m.scope, '') = ''",
+                ]
+                params.append(norm_group)
+                if norm_user:
+                    group_parts.append("m.subject_id = ?")
+                    group_parts.append("m.object_id = ?")
+                    params.extend([norm_user, norm_user])
+                if norm_person:
+                    group_parts.append("m.subject_person_id = ?")
+                    params.append(norm_person)
+                where += f" AND ({' OR '.join(group_parts)})"
+            elif norm_scope == "private" and (norm_session or norm_user or norm_person):
+                priv_parts = [
+                    "COALESCE(m.visibility, '') IN ('shareable', 'bot_self', '')",
+                    "COALESCE(m.scope, '') = ''",
+                ]
+                if norm_session:
+                    priv_parts.append("m.session_id = ?")
+                    params.append(norm_session)
+                if norm_user:
+                    priv_parts.append("m.subject_id = ?")
+                    priv_parts.append("m.object_id = ?")
+                    params.extend([norm_user, norm_user])
+                if norm_person:
+                    priv_parts.append("m.subject_person_id = ?")
+                    params.append(norm_person)
+                where += f" AND ({' OR '.join(priv_parts)})"
         join_clause = (
             "JOIN memories m ON m.rowid = memory_fts.rowid"
             if self._fts_uses_rowid
@@ -20108,25 +20910,79 @@ class MemoryStore(SummaryBatchStore):
             return []
 
     def _fts_match_query(self, terms: list[str]) -> str:
-        variants: list[str] = []
+        clauses: list[str] = []
+        seen_clauses: set[str] = set()
+        total_tokens = 0
         for term in terms or []:
             text = clean_text(term, 80).lower()
             if not text:
                 continue
-            for variant in self._fts_term_variants(text):
-                if variant and variant not in variants:
-                    variants.append(variant)
-            if len(variants) >= 48:
+            tokens = self._fts_term_variants(text)
+            if not tokens:
+                continue
+            if total_tokens + len(tokens) > 48:
+                remaining = 48 - total_tokens
+                if remaining <= 0:
+                    break
+                tokens = tokens[:remaining]
+            clause = self._fts_clause_from_tokens(tokens)
+            if clause and clause not in seen_clauses:
+                seen_clauses.add(clause)
+                clauses.append(clause)
+                total_tokens += len(tokens)
+            if len(clauses) >= 24 or total_tokens >= 48:
                 break
-        return " OR ".join(self._quote_fts_term(term) for term in variants[:48])
+        return " OR ".join(clauses)
+
+    @classmethod
+    def _fts_term_clause(cls, term: str) -> str:
+        tokens = cls._fts_term_variants(clean_text(term, 80).lower())
+        return cls._fts_clause_from_tokens(tokens)
+
+    @classmethod
+    def _fts_clause_from_tokens(cls, tokens: list[str]) -> str:
+        if not tokens:
+            return ""
+        quoted = [cls._quote_fts_term(tok) for tok in tokens if tok]
+        if not quoted:
+            return ""
+        if len(quoted) == 1:
+            return quoted[0]
+        return "(" + " AND ".join(quoted) + ")"
 
     @staticmethod
     def _fts_term_variants(term: str) -> list[str]:
-        variants = [term]
-        compact = re.sub(r"\s+", "", term)
-        if re.fullmatch(r"[\u4e00-\u9fff]{3,}", compact):
-            variants.extend(compact[index : index + 2] for index in range(0, len(compact) - 1))
-        return variants
+        """Segment mixed CJK+ASCII query terms into conjunctive FTS5 index tokens."""
+        lowered = clean_text(term, 80).lower()
+        if not lowered:
+            return []
+        segments = re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", lowered)
+        if not segments:
+            return []
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for seg in segments:
+            first_ord = ord(seg[0])
+            if 0x4E00 <= first_ord <= 0x9FFF:
+                if len(seg) <= 2:
+                    if seg not in seen:
+                        seen.add(seg)
+                        tokens.append(seg)
+                else:
+                    for index in range(0, len(seg) - 1):
+                        gram = seg[index : index + 2]
+                        if gram not in seen:
+                            seen.add(gram)
+                            tokens.append(gram)
+                            if len(tokens) >= 16:
+                                return tokens
+            else:
+                if seg not in seen:
+                    seen.add(seg)
+                    tokens.append(seg)
+            if len(tokens) >= 16:
+                return tokens
+        return tokens
 
     @staticmethod
     def _quote_fts_term(term: str) -> str:
@@ -22163,6 +23019,8 @@ class MemoryStore(SummaryBatchStore):
             ).fetchone()
             if _commit:
                 self._conn.commit()
+        if _commit:
+            self._notify_core_memory_mutation_sync(reason="acl_rule")
         return self._acl_rule_from_row(row) if row else data
 
     async def delete_acl_rule(self, rule_id: str) -> bool:
@@ -22175,7 +23033,10 @@ class MemoryStore(SummaryBatchStore):
                 (clean_text(rule_id, 120),),
             )
             self._conn.commit()
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            self._notify_core_memory_mutation_sync(reason="acl_rule")
+        return deleted
 
     @staticmethod
     def _acl_rule_from_row(row: Any) -> dict[str, Any]:
@@ -22299,6 +23160,8 @@ class MemoryStore(SummaryBatchStore):
                     (window_scope, window_id),
                     (next_capture, next_recall),
                 )
+        if _commit:
+            self._notify_core_memory_mutation_sync(reason="acl_policy")
         return self._acl_policy_from_row(row) if row else data
 
     async def delete_acl_policy(self, window_scope: str, window_id: str) -> bool:
@@ -22326,6 +23189,8 @@ class MemoryStore(SummaryBatchStore):
                 self._drop_acl_projection_sync((window_scope, window_id))
             else:
                 self._stage_acl_projection_sync((window_scope, window_id), None)
+        if _commit and deleted:
+            self._notify_core_memory_mutation_sync(reason="acl_policy")
         return deleted
 
     async def apply_acl_batch(
@@ -22396,6 +23261,8 @@ class MemoryStore(SummaryBatchStore):
                         _commit=False,
                     )
                     upserted_policies.append(pol)
+        if upserted_rules or deleted_rule_count or upserted_policies or deleted_policy_count:
+            self._notify_core_memory_mutation_sync(reason="acl_batch")
         return {
             "upserted_rules": upserted_rules,
             "deleted_rule_count": deleted_rule_count,
@@ -22502,11 +23369,14 @@ class MemoryStore(SummaryBatchStore):
         owner_bot_id = clean_text(owner_bot_id, 120)
         if not memory_id or not owner_bot_id or owner_bot_id.casefold() in {"self", "bot", "bot_self"}:
             return False
+        updated = False
+        was_core = False
         with self._lock:
             with self._transaction_sync():
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 if not row:
                     return False
+                was_core = self._row_is_core_memory(row)
                 metadata = json_loads(row["metadata"], {})
                 if not isinstance(metadata, dict):
                     metadata = {}
@@ -22533,7 +23403,10 @@ class MemoryStore(SummaryBatchStore):
                 )
                 refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 self._upsert_memory_fts_row(refreshed)
-                return cur.rowcount > 0
+                updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(reason="update_memory_owner_bot")
+        return updated
 
     async def correct_user_memory(self, ctx, *, action="correct", memory_id="", expected_version="",
                                   correction_id="", content="", profile_value="", profile_polarity="", trace_id=""):
@@ -22590,7 +23463,13 @@ class MemoryStore(SummaryBatchStore):
                 "INSERT INTO memory_correction_receipts(scope_ref, correction_id, request_hash, receipt) VALUES(?,?,?,?)",
                 (scope_ref, correction_id, request_hash, json_dumps(receipt)),
             )
-            return receipt
+            corrected_core = (
+                clean_text(old.memory_type, 80).lower() == "core_memory"
+                or bool((old.metadata if isinstance(old.metadata, dict) else {}).get("core_memory"))
+            )
+        if corrected_core:
+            self._notify_core_memory_mutation_sync(reason="correct_user_memory")
+        return receipt
 
     async def update_memory_payload(
         self,
@@ -22655,11 +23534,18 @@ class MemoryStore(SummaryBatchStore):
         sayability: str | None = None,
     ) -> bool:
         memory_id = clean_text(memory_id, 120)
+        updated = False
+        notify_core = False
+        notify_memory_id = ""
         with self._lock:
             with self._transaction_sync():
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 if not row:
                     return False
+                was_core = self._row_is_core_memory(row)
+                old_visibility = clean_text(row["visibility"], 40)
+                old_lifecycle = clean_text(row["lifecycle"], 40)
+                old_review_status = clean_text(row["review_status"], 40)
                 next_type = clean_text(memory_type if memory_type is not None else row["memory_type"], 80) or row["memory_type"]
                 next_content = clean_text(
                     redact_sensitive_text(content if content is not None else row["content"]),
@@ -22806,9 +23692,26 @@ class MemoryStore(SummaryBatchStore):
                         memory_id,
                     ),
                 )
-                row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
-                self._upsert_memory_fts_row(row)
-                return cur.rowcount > 0
+                refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                updated = cur.rowcount > 0
+                is_core = self._row_is_core_memory(refreshed)
+                if updated and (was_core or is_core):
+                    notify_core = True
+                    scope_or_state_changed = (
+                        not was_core
+                        or not is_core
+                        or next_visibility != old_visibility
+                        or next_lifecycle != old_lifecycle
+                        or next_review_status != old_review_status
+                    )
+                    notify_memory_id = "" if scope_or_state_changed else memory_id
+        if notify_core:
+            self._notify_core_memory_mutation_sync(
+                reason="update_memory_payload",
+                memory_id=notify_memory_id,
+            )
+        return updated
 
     async def update_memory_reaction_feedback(
         self,
@@ -22845,10 +23748,13 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         reaction = clean_text(reaction, 60)
         evidence = clean_text(redact_sensitive_text(evidence), 500)
+        updated = False
+        was_core = False
         with self._lock:
-            row = self._conn.execute("SELECT metadata, confidence FROM memories WHERE id=?", (memory_id,)).fetchone()
+            row = self._conn.execute("SELECT memory_type, metadata, confidence FROM memories WHERE id=?", (memory_id,)).fetchone()
             if not row:
                 return False
+            was_core = self._row_is_core_memory(row)
             metadata = json_loads(row["metadata"], {})
             if not isinstance(metadata, dict):
                 metadata = {}
@@ -22914,7 +23820,13 @@ class MemoryStore(SummaryBatchStore):
             row = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
             self._upsert_memory_fts_row(row)
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(
+                reason="update_memory_reaction_feedback",
+                memory_id=memory_id,
+            )
+        return updated
 
     async def delete_memory(self, memory_id: str, *, purge_sources: bool = False) -> bool:
         return await self._run_recoverable_database_operation(
@@ -22935,16 +23847,21 @@ class MemoryStore(SummaryBatchStore):
     def _delete_memory_report_sync(
         self, memory_id: str, purge_sources: bool = True
     ) -> dict[str, int]:
+        was_core = False
         with self._lock:
             with self._transaction_sync():
-                exists = self._conn.execute(
-                    "SELECT 1 FROM memories WHERE id=?", (memory_id,)
+                row = self._conn.execute(
+                    "SELECT memory_type, metadata FROM memories WHERE id=?", (memory_id,)
                 ).fetchone()
-                if exists is None:
+                if row is None:
                     return {}
-                return self._delete_memory_cascade_sync(
+                was_core = clean_text(row["memory_type"], 80).lower() == "core_memory" or '"core_memory"' in str(row["metadata"] or "")
+                result = self._delete_memory_cascade_sync(
                     [memory_id], purge_sources=purge_sources
                 )
+        if was_core:
+            self._notify_core_memory_mutation_sync(reason="delete_memory_report", memory_id=memory_id)
+        return result
 
     async def erase_person_data(
         self, *, user_id: str, platform: str = "", bot_id: str = ""
@@ -23345,15 +24262,19 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         if not memory_id:
             return False
+        was_core = False
         with self._lock:
             with self._transaction_sync():
-                exists = self._conn.execute(
-                    "SELECT 1 FROM memories WHERE id=?", (memory_id,)
+                row = self._conn.execute(
+                    "SELECT memory_type, metadata FROM memories WHERE id=?", (memory_id,)
                 ).fetchone()
-                if exists is None:
+                if row is None:
                     return False
+                was_core = clean_text(row["memory_type"], 80).lower() == "core_memory" or '"core_memory"' in str(row["metadata"] or "")
                 self._delete_memory_cascade_sync([memory_id], purge_sources=purge_sources)
-                return True
+        if was_core:
+            self._notify_core_memory_mutation_sync(reason="delete_memory", memory_id=memory_id)
+        return True
 
     def _erase_person_data_sync(
         self, user_id: str, platform: str = "", bot_id: str = ""
@@ -23524,6 +24445,7 @@ class MemoryStore(SummaryBatchStore):
                     )
                 self._embedding_candidate_cache.clear()
                 self._embedding_candidate_cache_revision = ""
+        self._notify_core_memory_mutation_sync(reason="erase_person_data")
         reported_bot_id = ""
         if filter_by_bot:
             reported_bot_id = target_bot_id or self.EMPTY_BOT_ID_SENTINEL
@@ -23549,6 +24471,7 @@ class MemoryStore(SummaryBatchStore):
             else "rejected"
         )
         lifecycle = "archived" if review_status == "rejected" else "stable_memory"
+        was_core = False
         with self._lock:  # noqa: SIM117
             with self._transaction_sync():
                 row = self._conn.execute(
@@ -23556,6 +24479,7 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchone()
                 if row is None:
                     return False
+                was_core = self._row_is_core_memory(row)
 
                 record = MemoryRecord.from_row(row)
                 metadata = (
@@ -23584,30 +24508,54 @@ class MemoryStore(SummaryBatchStore):
                         "UPDATE review_queue SET status=?, updated_at=? WHERE memory_id=?",
                         (review_status, now, memory_id),
                     )
-                    return True
-
-                if review_status == "rejected":
-                    metadata["profile_state"] = "rejected"
-                    metadata["profile_status"] = "rejected"
-                    metadata["profile_archive_reason"] = "manual_rejected"
-                    metadata["profile_status_updated_at"] = now
-                    metadata["quality_gate_passed"] = False
-                    record.metadata = metadata
-                    record.lifecycle = "archived"
-                    record.validity_status = "archived"
-                    record.review_status = "rejected"
-                    record.updated_at = now
-                    self._write_memory_record_sync(record)
-                    self._conn.execute(
-                        "DELETE FROM memory_embeddings WHERE memory_id=?", (record.id,)
-                    )
-                    self._conn.execute(
-                        "UPDATE review_queue SET status='rejected', updated_at=? WHERE memory_id=?",
-                        (now, record.id),
-                    )
-                    self._embedding_candidate_cache.clear()
-                    self._embedding_candidate_cache_revision = ""
-                    return True
+                    refreshed_non_rule = self._conn.execute(
+                        "SELECT * FROM memories WHERE id=?", (memory_id,)
+                    ).fetchone()
+                    self._upsert_memory_fts_row(refreshed_non_rule)
+                    non_rule_done = True
+                else:
+                    non_rule_done = False
+                if not non_rule_done:
+                    if review_status == "rejected":
+                        metadata["profile_state"] = "rejected"
+                        metadata["profile_status"] = "rejected"
+                        metadata["profile_archive_reason"] = "manual_rejected"
+                        metadata["profile_status_updated_at"] = now
+                        metadata["quality_gate_passed"] = False
+                        record.metadata = metadata
+                        record.lifecycle = "archived"
+                        record.validity_status = "archived"
+                        record.review_status = "rejected"
+                        record.updated_at = now
+                        self._write_memory_record_sync(record)
+                        self._conn.execute(
+                            "DELETE FROM memory_embeddings WHERE memory_id=?", (record.id,)
+                        )
+                        self._conn.execute(
+                            "UPDATE review_queue SET status='rejected', updated_at=? WHERE memory_id=?",
+                            (now, record.id),
+                        )
+                        self._embedding_candidate_cache.clear()
+                        self._embedding_candidate_cache_revision = ""
+                        return True
+        if non_rule_done:
+            if was_core:
+                self._notify_core_memory_mutation_sync(reason="update_review_status")
+            return True
+        with self._lock:  # noqa: SIM117
+            with self._transaction_sync():
+                row = self._conn.execute(
+                    "SELECT * FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                if row is None:
+                    return False
+                record = MemoryRecord.from_row(row)
+                metadata = (
+                    dict(record.metadata) if isinstance(record.metadata, dict) else {}
+                )
+                dimension = clean_text(
+                    metadata.get("profile_dimension"), 80
+                ).lower()
 
                 profile_value = clean_text(metadata.get("profile_value"), 240)
                 normalized_value = normalize_profile_value(
@@ -23813,6 +24761,8 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         visibility = clean_text(visibility, 40)
         now = utc_now()
+        updated = False
+        was_core = False
         with self._lock:  # noqa: SIM117
             with self._transaction_sync():
                 row = self._conn.execute(
@@ -23820,6 +24770,7 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchone()
                 if row is None:
                     return False
+                was_core = self._row_is_core_memory(row)
                 record = MemoryRecord.from_row(row)
                 target = deepcopy(record)
                 target.visibility = visibility
@@ -23832,7 +24783,10 @@ class MemoryStore(SummaryBatchStore):
                 if cur.rowcount:
                     self._embedding_candidate_cache.clear()
                     self._embedding_candidate_cache_revision = ""
-                return cur.rowcount > 0
+                updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(reason="update_memory_visibility")
+        return updated
 
     async def update_memory_lifecycle(self, memory_id: str, lifecycle: str) -> bool:
         return await self._run_recoverable_database_operation(
@@ -23840,19 +24794,40 @@ class MemoryStore(SummaryBatchStore):
         )
 
     def _update_memory_lifecycle_sync(self, memory_id: str, lifecycle: str) -> bool:
+        memory_id = clean_text(memory_id, 120)
         lifecycle = clean_text(lifecycle, 40)
+        updated = False
+        was_core = False
         with self._lock:
+            row = self._conn.execute(
+                "SELECT memory_type, metadata FROM memories WHERE id=?",
+                (memory_id,),
+            ).fetchone()
+            was_core = self._row_is_core_memory(row)
             cur = self._conn.execute(
                 "UPDATE memories SET lifecycle=?, validity_status=?, updated_at=? WHERE id=?",
                 (
                     lifecycle,
                     "archived" if lifecycle == "archived" else "active",
                     utc_now(),
-                    clean_text(memory_id, 120),
+                    memory_id,
                 ),
             )
+            if cur.rowcount:
+                refreshed = self._conn.execute(
+                    "SELECT * FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                self._upsert_memory_fts_row(refreshed)
+                self._embedding_candidate_cache.clear()
+                self._embedding_candidate_cache_revision = ""
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated and was_core:
+            self._notify_core_memory_mutation_sync(
+                reason="update_memory_lifecycle",
+                memory_id=memory_id if lifecycle == "archived" else "",
+            )
+        return updated
 
     async def maintenance_repair(self) -> dict[str, Any]:
         return await self._run_sync(self._maintenance_repair_sync)
@@ -24019,7 +24994,7 @@ class MemoryStore(SummaryBatchStore):
             if self._fts_enabled:
                 recallable_count = int(
                     self._conn.execute(
-                        f"SELECT COUNT(*) FROM memories WHERE {self._recallable_memory_sql()}"
+                        f"SELECT COUNT(*) FROM memories WHERE {self._fts_indexable_memory_sql()}"
                     ).fetchone()[0]
                     or 0
                 )
@@ -24036,23 +25011,69 @@ class MemoryStore(SummaryBatchStore):
             "dedup_ledger_batch_id": dedup_ledger_batch_id,
         }
 
-    async def list_decay_candidate_pool(self, limit: int = 2000) -> list[MemoryRecord]:
-        return await self._run_sync(self._list_decay_candidate_pool_sync, limit)
+    async def list_decay_candidate_pool(
+        self,
+        limit: int = 2000,
+        *,
+        exclude_faded_since: str = "",
+        fade_floor: float = 0.25,
+    ) -> list[MemoryRecord]:
+        return await self._run_sync(
+            self._list_decay_candidate_pool_sync,
+            limit,
+            exclude_faded_since,
+            fade_floor,
+        )
 
-    def _list_decay_candidate_pool_sync(self, limit: int) -> list[MemoryRecord]:
+    def _list_decay_candidate_pool_sync(
+        self,
+        limit: int,
+        exclude_faded_since: str = "",
+        fade_floor: float = 0.25,
+    ) -> list[MemoryRecord]:
+        exclude_since = clean_text(exclude_faded_since, 80)
+        floor_val = max(0.0, min(1.0, float(fade_floor)))
+        where_parts = [
+            "((lifecycle='stable_memory' AND review_status!='pending') OR (lifecycle='short_term_candidate' AND review_status='pending'))"
+        ]
+        params: list[Any] = []
+        if exclude_since:
+            valid_metadata = "(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END)"
+            fade_level_expr = (
+                "COALESCE("
+                f"CAST(json_extract({valid_metadata}, '$.fade_level') AS INTEGER), "
+                f"CAST(json_extract({valid_metadata}, '$.decay_fade.fade_level') AS INTEGER), "
+                "0)"
+            )
+            faded_at_expr = (
+                "COALESCE("
+                f"NULLIF(json_extract({valid_metadata}, '$.faded_at'), ''), "
+                f"NULLIF(json_extract({valid_metadata}, '$.decay_fade.faded_at'), ''), "
+                "'')"
+            )
+            where_parts.append(
+                "NOT ("
+                f"{fade_level_expr} > 0 "
+                "AND COALESCE(salience, importance, 0) > (? + 1e-6) "
+                f"AND {faded_at_expr} != '' "
+                f"AND julianday({faded_at_expr}) IS NOT NULL "
+                f"AND julianday({faded_at_expr}) > julianday(?)"
+                ")"
+            )
+            params.extend([floor_val, exclude_since])
+        params.append(max(1, int(limit or 1)))
         with self._lock:
             rows = self._conn.execute(
                 f"""
                 SELECT *
                 FROM memories
-                WHERE (lifecycle='stable_memory' AND review_status!='pending')
-                   OR (lifecycle='short_term_candidate' AND review_status='pending')
+                WHERE {' AND '.join(where_parts)}
                 ORDER BY
                     {_memory_time_sql()} ASC,
                     created_at ASC
                 LIMIT ?
                 """,
-                (max(1, int(limit or 1)),),
+                params,
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
@@ -24767,6 +25788,55 @@ class MemoryStore(SummaryBatchStore):
             supersedes_id,
         )
 
+    def _archive_memories_in_tx_sync(
+        self,
+        memory_ids: list[str],
+        *,
+        reason: str,
+        superseded_by: str,
+        now: str,
+    ) -> list[str]:
+        archived_ids: list[str] = []
+        for chunk in _chunk_sequence(memory_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT rowid AS _mem_rowid, id, metadata, valid_to FROM memories "
+                f"WHERE id IN ({placeholders}) AND lifecycle != 'archived'",
+                chunk,
+            ).fetchall()
+            changed_ids: list[str] = []
+            for row in rows:
+                metadata = json_loads(row["metadata"], {})
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata["decay_archived"] = {
+                    "reason": reason,
+                    "superseded_by": superseded_by,
+                    "supersedes_id": superseded_by,
+                    "archived_at": now,
+                }
+                if superseded_by:
+                    metadata["superseded_by"] = superseded_by
+                self._conn.execute(
+                    """
+                    UPDATE memories
+                    SET lifecycle='archived', validity_status='archived', valid_to=?,
+                        metadata=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (clean_text(row["valid_to"], 80) or now, json_dumps(metadata), now, row["id"]),
+                )
+                changed_ids.append(str(row["id"]))
+                self._delete_memory_fts_row(str(row["id"]), rowid=int(row["_mem_rowid"]))
+            if changed_ids:
+                embedding_marks = ",".join("?" for _ in changed_ids)
+                self._conn.execute(
+                    f"DELETE FROM memory_embeddings WHERE memory_id IN ({embedding_marks})",
+                    changed_ids,
+                )
+                archived_ids.extend(changed_ids)
+        return archived_ids
+
     def _archive_memories_sync(
         self,
         memory_ids: list[str],
@@ -24775,49 +25845,22 @@ class MemoryStore(SummaryBatchStore):
         *,
         prune_knowledge_edges: bool = True,
     ) -> int:
-        ids = [clean_text(memory_id, 120) for memory_id in memory_ids if clean_text(memory_id, 120)]
-        if not ids:
-            return 0
-        now = utc_now()
-        reason = clean_text(reason, 120)
-        supersedes_id = clean_text(supersedes_id, 120)
-        placeholders = ",".join("?" for _ in ids)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT id, metadata FROM memories WHERE id IN ({placeholders})",
+        ids = list(dict.fromkeys(filter(None, (clean_text(value, 120) for value in memory_ids))))
+        with self._lock, self._transaction_sync():
+            archived_ids = self._archive_memories_in_tx_sync(
                 ids,
-            ).fetchall()
-            archived = 0
-            archived_ids: list[str] = []
-            for row in rows:
-                metadata = json_loads(row["metadata"], {})
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                metadata["decay_archived"] = {
-                    "reason": reason,
-                    "supersedes_id": supersedes_id,
-                    "archived_at": now,
-                }
-                cur = self._conn.execute(
-                    """
-                    UPDATE memories
-                    SET lifecycle='archived',
-                        validity_status='archived',
-                        supersedes_id=?,
-                        metadata=?,
-                        updated_at=?
-                    WHERE id=? AND lifecycle!='archived'
-                    """,
-                    (supersedes_id, json_dumps(metadata), now, row["id"]),
-                )
-                changed = int(cur.rowcount or 0)
-                archived += changed
-                if changed:
-                    archived_ids.append(str(row["id"]))
-            if prune_knowledge_edges and archived_ids:
-                self._scrub_knowledge_nodes_for_memories_sync(archived_ids)
-            self._conn.commit()
-        return archived
+                reason=clean_text(reason, 120),
+                superseded_by=clean_text(supersedes_id, 120),
+                now=utc_now(),
+            )
+            if archived_ids:
+                if prune_knowledge_edges:
+                    self._scrub_knowledge_nodes_for_memories_sync(archived_ids)
+                self._embedding_candidate_cache.clear()
+                self._embedding_candidate_cache_revision = ""
+        if archived_ids:
+            self._notify_core_memory_mutation_sync(reason="archive_memories")
+        return len(archived_ids)
 
     async def commit_decay_compression(
         self,
@@ -24881,36 +25924,17 @@ class MemoryStore(SummaryBatchStore):
                 exclude_archived=True,
             )
             if summary_record is not None:
+                if ids and len(before_rows) != len(ids):
+                    return {"summary_id": "", "archived": 0, "ledger_batch_id": ""}
                 summary_id = self._insert_memory_sync(summary_record, _commit=False)
 
-            archived_ids: list[str] = []
-            for snap in before_rows:
-                mid = str(snap["id"])
-                row_meta = json_loads(snap.get("metadata"), {})
-                if not isinstance(row_meta, dict):
-                    row_meta = {}
-                row_meta["decay_archived"] = {
-                    "reason": clean_reason,
-                    "supersedes_id": summary_id,
-                    "archived_at": now,
-                }
-                cur = self._conn.execute(
-                    """
-                    UPDATE memories
-                    SET lifecycle='archived',
-                        validity_status='archived',
-                        supersedes_id=?,
-                        metadata=?,
-                        updated_at=?
-                    WHERE id=? AND lifecycle!='archived'
-                    """,
-                    (summary_id, json_dumps(row_meta), now, mid),
-                )
-                if cur.rowcount:
-                    archived += int(cur.rowcount)
-                    archived_ids.append(mid)
-                    if self._fts_enabled:
-                        self._delete_memory_fts_row(mid)
+            archived_ids = self._archive_memories_in_tx_sync(
+                [str(row["id"]) for row in before_rows],
+                reason=clean_reason,
+                superseded_by=summary_id,
+                now=now,
+            )
+            archived = len(archived_ids)
 
             if archived > 0 or summary_id:
                 self._embedding_candidate_cache.clear()
@@ -24953,6 +25977,7 @@ class MemoryStore(SummaryBatchStore):
             if haystack_cache is not None and hasattr(haystack_cache, "clear"):
                 haystack_cache.clear()
             self.invalidate_registered_caches(reason="decay_archive")
+            self._notify_core_memory_mutation_sync(reason="decay_archive")
 
         return {
             "summary_id": summary_id,
