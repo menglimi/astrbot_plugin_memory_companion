@@ -37,6 +37,7 @@
       }
       if (theme !== "dark" && theme !== "light") theme = "dark";
       document.documentElement.dataset.theme = theme;
+      if (document.documentElement.style) document.documentElement.style.colorScheme = theme;
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#0b0d12");
       try {
@@ -94,17 +95,124 @@
           }
         }
       } catch (_) {}
+      // 首帧同步解析左上角自定义图标缓存（零 FOUC：custom 直接绘制 / default 立即展示 / 冷启动 loading 占位）
+      (() => {
+        const root = document.documentElement;
+        const cacheKey = "mc_brand_icon_cache_v1";
+        const dataRe = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+        const urlRe = /^\/api\/plug\/[A-Za-z0-9_.-]+\/page\/brand-icon(?:\?[A-Za-z0-9_=&%.-]*)?$/;
+        const cleanSrc = (val) => {
+          const s = typeof val === "string" ? val.trim() : "";
+          if (!s) return "";
+          if (/^data:/i.test(s)) {
+            const norm = s.replace(/\s+/g, "");
+            return norm.length <= 180000 && dataRe.test(norm) ? norm : "";
+          }
+          return urlRe.test(s) ? s : "";
+        };
+        let boot = { state: "loading", src: "", dataUrl: "", imageUrl: "", etag: "", updatedAt: "", size: 0 };
+        try {
+          const raw = window.localStorage.getItem(cacheKey);
+          if (raw) {
+            if (raw.length > 200000) {
+              try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+            } else {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === "object" && parsed.v === 1) {
+                if (parsed.state === "default") {
+                  boot = { state: "default", src: "", dataUrl: "", imageUrl: "", etag: "", updatedAt: "", size: 0 };
+                } else if (parsed.state === "custom") {
+                  const du = cleanSrc(parsed.dataUrl);
+                  const dataUrl = /^data:/i.test(du) ? du : "";
+                  const iu = cleanSrc(parsed.imageUrl);
+                  const imageUrl = iu && !/^data:/i.test(iu) ? iu : "";
+                  const src = dataUrl || imageUrl;
+                  if (src) {
+                    const m = /[?&]v=([A-Za-z0-9_.-]+)/.exec(imageUrl);
+                    const etag = (typeof parsed.etag === "string" ? parsed.etag.trim().replace(/^"+|"+$/g, "") : "") || (m ? m[1] : "");
+                    boot = {
+                      state: "custom",
+                      src,
+                      dataUrl,
+                      imageUrl,
+                      etag,
+                      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt.trim() : "",
+                      mime: typeof parsed.mime === "string" ? parsed.mime.trim() : "",
+                      size: Math.max(0, Number(parsed.size) || 0),
+                    };
+                  } else {
+                    try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+                  }
+                } else {
+                  try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+                }
+              } else {
+                try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+              }
+            }
+          }
+        } catch (_) {
+          try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+        }
+        root.dataset.mcBrandIcon = boot.state;
+        if (boot.state === "custom" && boot.src) {
+          root.style.setProperty("--mc-brand-icon-boot-img", 'url("' + boot.src + '")');
+        } else {
+          root.style.removeProperty("--mc-brand-icon-boot-img");
+        }
+        window.__MC_BRAND_ICON_BOOT__ = boot;
+        window.__mcBrandIconBootHydrate = () => {
+          if (!boot || boot.state !== "custom" || !boot.src) return false;
+          const el = document.querySelector(".rail-brand .brand-mark");
+          if (!el) return false;
+          el.classList.add("has-custom-icon");
+          let frame = el.querySelector(".mc-brand-frame");
+          const createdFrame = !frame;
+          if (!frame) {
+            frame = document.createElement("span");
+            frame.className = "mc-brand-frame is-ready is-instant";
+          }
+          let img = frame.querySelector("img.mc-brand-img");
+          const createdImg = !img;
+          if (!img) {
+            img = document.createElement("img");
+            img.className = "mc-brand-img";
+            img.alt = "";
+            img.decoding = "sync";
+          }
+          if (boot.etag) img.dataset.mcBiVersion = boot.etag;
+          img.dataset.mcBiBoot = "1";
+          img.dataset.mcBiBroken = "0";
+          img.onerror = () => {
+            img.dataset.mcBiBroken = "1";
+            if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
+            el.classList.remove("has-custom-icon");
+            root.style.removeProperty("--mc-brand-icon-boot-img");
+            root.dataset.mcBrandIcon = root.dataset.mcBrandIconHydrated === "1" ? "default" : "loading";
+            try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+          };
+          if (img.getAttribute("src") !== boot.src) img.setAttribute("src", boot.src);
+          if (createdImg) frame.appendChild(img);
+          if (createdFrame) el.insertBefore(frame, el.firstChild);
+          return true;
+        };
+      })();
     })();
   </script>
   <style>
     /* 首帧兜底：在 app.css 到达之前就把页面底色和幕布摆好。
        否则 WebView 会先画一帧白底（或没上样式的面板），用户看到的就是
-       「一开头闪一下、边角漏出后面的面板」。这里只放第一眼必须正确的三条：
-       页面底色、幕布位置、幕布底色。app.css 到了之后会被它的完整规则接管。 */
-    html { background: #0b0d12; }
-    html[data-theme="light"] { background: #f6f7fa; }
+       「一开头闪一下、边角漏出后面的面板」。这里只放第一眼必须正确的条目：
+       页面底色、幕布位置、幕布底色与左上角品牌图标防闪烁保护。app.css / brand-icon.css 到了之后会无缝接管。 */
+    html { color-scheme: dark; background: #0b0d12; }
+    html[data-theme="light"] { color-scheme: light; background: #f6f7fa; }
     .intro { position: fixed; inset: 0; z-index: 200; background: #0b0d12; }
     html[data-theme="light"] .intro { background: #f6f7fa; }
+    html[data-mc-brand-icon="loading"] .rail-brand .brand-mark,
+    html[data-mc-brand-icon="custom"] .rail-brand .brand-mark { position: relative; background: var(--surface-2, #151923); box-shadow: none; }
+    html[data-mc-brand-icon="loading"] .rail-brand .brand-mark::after,
+    html[data-mc-brand-icon="custom"] .rail-brand .brand-mark::after { opacity: 0; }
+    html[data-mc-brand-icon="custom"] .rail-brand .brand-mark { background-image: var(--mc-brand-icon-boot-img, none); background-size: cover; background-position: center; background-repeat: no-repeat; }
   </style>
   <link rel="stylesheet" href="./app.css?v=2.6.15" />
   <link rel="stylesheet" href="./acl.css?v=2.6.15" />
@@ -132,7 +240,7 @@
   </div>
   <div class="shell" id="shell">
     <aside class="rail" id="rail" aria-label="主导航">
-      <div class="rail-brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-copy"><b>记忆面板</b><small>我会牢牢记住你</small></span></div>
+      <div class="rail-brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-copy"><b>记忆面板</b><small>我会牢牢记住你</small></span></div><script>window.__mcBrandIconBootHydrate&&window.__mcBrandIconBootHydrate();</script>
       <nav class="rail-nav" id="railNav" role="navigation"><div class="nav-people-wrap"><a class="nav-item nav-people" id="railPeopleLink" data-people-link href="./people.html" title="返回「她记得的人」人物面板"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.2S2.6 10 2.6 6.2A2.9 2.9 0 018 4.9a2.9 2.9 0 015.4 1.3c0 3.8-5.4 7-5.4 7z"/></svg></span><span class="nav-label">她记得的人</span><span class="nav-ext" aria-hidden="true">↗</span></a></div></nav>
       <div class="rail-foot"><button class="theme-toggle" id="themeToggle" type="button" aria-label="切换深浅主题"><span class="theme-toggle-track"><span class="theme-toggle-knob"></span></span><span class="theme-toggle-label" id="themeToggleLabel">深色</span></button><div class="rail-status" id="railStatus"><span class="status-dot" aria-hidden="true"></span><span id="railStatusText">正在连接…</span></div></div>
     </aside>
@@ -149,21 +257,29 @@
   <script>
     (() => {
       const KEY = "memory_companion_intro_shown";
-      let node = null;
+      const node = document.getElementById("intro");
+      const drop = () => { if (node && node.parentNode) node.parentNode.removeChild(node); };
       try {
-        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-        if (sessionStorage.getItem(KEY) === "1") return;
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          drop();
+          return;
+        }
+        if (sessionStorage.getItem(KEY) === "1") {
+          drop();
+          return;
+        }
         sessionStorage.setItem(KEY, "1");
-      } catch (_) { return; }
+      } catch (_) {
+        drop();
+        return;
+      }
       // 面板本体在幕布抬起时柔和现身（见 app.css 的 .intro-played .shell）。
       // 这个 class 必须在动画开始前就加上，而且只在真的开播时加——
       // 跳过开场的两种情况下面板必须立刻可用。
       document.body.classList.add("intro-played");
-      node = document.getElementById("intro");
       if (!node) return;
       // 动画自己会收尾，这里只是把节点摘干净；两条兜底防的是标签页被冻结时
       // animationend 不触发，节点就一直留在 DOM 里。
-      const drop = () => { if (node && node.parentNode) node.parentNode.removeChild(node); };
       node.addEventListener("animationend", drop, { once: true });
       window.setTimeout(drop, 4000);
     })();

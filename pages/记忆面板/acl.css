@@ -1547,3 +1547,52 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
     min-height: 38px;
   }
 }
+
+/* ---------- 键盘焦点可见性与系统减动效（WCAG 2.4.7 / 2.3.3） ---------- */
+.acl-tab:focus-visible,
+.acl-win-item:focus-visible,
+.acl-sys-fold > summary:focus-visible,
+.acl-copy-id:focus-visible,
+.acl-seg-btn:focus-visible,
+.acl-details > summary:focus-visible,
+.acl-mx-rh:focus-visible,
+.acl-mx-cell:focus-visible,
+.acl-check-card:focus-visible,
+.acl-strategy-btn:focus-visible,
+.acl-isolate-toggle:focus-visible,
+.acl-popover-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.acl-picker-search:focus-visible,
+.acl-picker-card .acl-search-input:focus-visible,
+.acl-toolbar .acl-search-input:focus-visible,
+.acl-checker-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .acl-tab,
+  .acl-picker-search,
+  .acl-picker-card .acl-search-input,
+  .acl-toolbar .acl-search-input,
+  .acl-checker-select,
+  .acl-win-item,
+  .acl-copy-id,
+  .acl-peer-row,
+  .acl-seg-btn,
+  .acl-mx-ch,
+  .acl-mx-rh,
+  .acl-mx-cell,
+  .acl-strategy-card,
+  .acl-strategy-btn,
+  .acl-isolate-toggle {
+    transition: none;
+    animation: none;
+  }
+  .acl-mx-cell:hover {
+    transform: none;
+  }
+}
