@@ -8708,7 +8708,7 @@ html[data-ui-mode="cinema"] .mc-as-knob {
 }
 
 .shadow-cursor-val {
-  font-family: var(--mono, monospace);
+  font-family: var(--font-mono, monospace);
   font-size: 12px;
 }
 
