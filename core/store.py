@@ -19345,7 +19345,7 @@ class MemoryStore(SummaryBatchStore):
         return int(row["retry_count"] if row else 1)
 
     async def get_summary_failure(self, session_id: str) -> dict[str, Any] | None:
-        return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
+        return await self._run_sync(self._get_summary_failure_sync, session_id)
 
     def _get_summary_failure_sync(self, session_id: str) -> dict[str, Any] | None:
         cleaned = clean_text(session_id, 200)
