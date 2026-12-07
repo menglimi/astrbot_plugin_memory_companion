@@ -34,6 +34,7 @@ function loadCsrfRuntime({ bridgeApiGet, bridgeApiPost }) {
     Set,
     Error,
     JSON,
+    activeScopedRequestSignal: null,
     PAGE_ENDPOINT_PREFIX: "/api/plugin-pages/astrbot_plugin_memory_companion",
     getBridge: () => bridge,
     waitForBridge: async () => bridge,

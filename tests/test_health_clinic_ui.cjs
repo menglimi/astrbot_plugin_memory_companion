@@ -170,7 +170,7 @@ test("app.js 与 search-engine.js 语法有效、接入全部 3 条诊所接口�
 
   const clinicSnippet = extractHealthClinicSnippet();
   assert.doesNotMatch(clinicSnippet, /\blocalStorage\b/, "记忆健康诊所禁止裸用 localStorage");
-  assert.match(clinicSnippet, /apiGet\("\/maintenance\/health-clinic\/scan"\)/);
+  assert.match(clinicSnippet, /apiGet\("\/maintenance\/health-clinic\/scan"\s*[,)]/);
   assert.match(clinicSnippet, /apiPost\("\/maintenance\/health-clinic\/preview"/);
   assert.match(clinicSnippet, /apiPost\("\/maintenance\/health-clinic\/repair"/);
   assert.match(appSource, /id="healthClinicSlot"/);
@@ -179,7 +179,7 @@ test("app.js 与 search-engine.js 语法有效、接入全部 3 条诊所接口�
 test("健康诊所 CSS 严守纯设计令牌：0 #hex、0 rgb/rgba、0 backdrop-filter、375px 防溢出与深浅色 WCAG AA >= 4.5:1", () => {
   const css = fs.readFileSync(APP_CSS_PATH, "utf8");
   const start = css.indexOf(".health-clinic-wrap {");
-  const reducedIdx = css.lastIndexOf("@media (prefers-reduced-motion: reduce)");
+  const reducedIdx = css.indexOf("@media (prefers-reduced-motion: reduce)", start);
   assert.ok(start > 0 && reducedIdx > start, "app.css 应包含 .health-clinic-wrap 样式区块");
   const clinicCss = css.slice(start, reducedIdx);
 
@@ -193,9 +193,9 @@ test("健康诊所 CSS 严守纯设计令牌：0 #hex、0 rgb/rgba、0 backdrop-
   assert.match(clinicCss, /min-width:\s*0/, "弹性子项必须包含 min-width: 0 防止撑爆 375px");
   assert.match(clinicCss, /overflow-wrap:\s*anywhere/, "长 ID/SQL 必须支持任意处换行防止横向溢出");
   assert.match(
-    css.slice(reducedIdx),
+    css.slice(reducedIdx, css.indexOf("\n}", reducedIdx) + 2),
     /\.health-clinic-wrap[\s\S]*\.health-clinic-modal/,
-    "EOF prefers-reduced-motion 应覆盖健康诊所过渡动画"
+    "诊所的 prefers-reduced-motion 区块应覆盖卡片和弹窗的过渡动画"
   );
 
   // 实算深浅两套主题下核心文字与徽标对比度 >= 4.5:1 (WCAG AA)

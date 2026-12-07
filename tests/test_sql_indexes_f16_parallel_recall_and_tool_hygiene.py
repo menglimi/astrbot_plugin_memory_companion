@@ -415,8 +415,8 @@ class SqlIndexesF16AndPragmaTests(unittest.IsolatedAsyncioTestCase):
                 ).fetchall()
             ]
             self.assertLessEqual(len(mem_explicit), 25)
-            # Withdraw lookup and unsummarized retention each need their own index.
-            self.assertLessEqual(len(tl_explicit), 18)
+            # Also cover withdraw lookup, unsummarized retention and all-scope pagination.
+            self.assertLessEqual(len(tl_explicit), 19)
             self.assertIn("idx_timeline_retention_prune", tl_explicit)
 
             # Verify consistent SQLite PRAGMAs on main connection.

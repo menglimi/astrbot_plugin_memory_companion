@@ -22,27 +22,6 @@ const TOUR_SEEN_KEY = "memory_companion_tour_seen_v1";
 
 function safeStorageGet(key) {
   try {
-    if (typeof window !== "undefined" && window.localStorage && typeof window.localStorage.getItem === "function") {
-      return window.localStorage.getItem(key);
-    }
-  } catch (error) { /* 忽略沙箱存储禁用 */ }
-  return null;
-}
-
-function safeStorageSet(key, value) {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      if (value === null || value === undefined || value === "") {
-        if (typeof window.localStorage.removeItem === "function") window.localStorage.removeItem(key);
-      } else if (typeof window.localStorage.setItem === "function") {
-        window.localStorage.setItem(key, String(value));
-      }
-    }
-  } catch (error) { /* 忽略沙箱存储禁用 */ }
-}
-
-function safeStorageGet(key) {
-  try {
     const store = typeof window !== "undefined" && window ? window.localStorage : null;
     if (store && typeof store.getItem === "function") {
       return store.getItem(key);

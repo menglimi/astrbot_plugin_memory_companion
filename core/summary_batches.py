@@ -967,7 +967,7 @@ class SummaryBatchStore:
                 )
                 return True
 
-        return await asyncio.to_thread(claim)
+        return await self._run_sync(claim)
 
     async def release_summary_batch_lease(
         self,
@@ -989,7 +989,7 @@ class SummaryBatchStore:
                 )
                 return bool(cursor.rowcount)
 
-        return await asyncio.to_thread(release)
+        return await self._run_sync(release)
 
     async def defer_summary_batch(
         self,

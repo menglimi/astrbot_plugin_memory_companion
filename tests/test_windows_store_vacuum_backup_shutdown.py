@@ -734,6 +734,7 @@ class P1MaintenanceSqlIndexRecoverySynchronousTests(unittest.IsolatedAsyncioTest
                         session_id="qq:FriendMessage:u1",
                         owner_bot_id="b1",
                         scope="private",
+                        persona_id="p1",
                         limit=5,
                     ),
                     timeout=1.0,
