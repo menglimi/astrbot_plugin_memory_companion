@@ -1099,7 +1099,7 @@ class PluginPageApi:
                 "success": False,
                 "status": "error",
                 "error": "csrf_required",
-                "message": "写操作需要 CSRF 令牌：请先 GET /ui/csrf 获取，再放进 X-CSRF-Token 头。",
+                "message": "写操作需要 CSRF 令牌：请先 GET /ui/csrf 获取，再放进 X-CSRF-Token 头。(csrf_required)",
             }
         )
         response.status_code = 403

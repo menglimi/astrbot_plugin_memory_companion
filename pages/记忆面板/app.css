@@ -1013,7 +1013,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
 .inline-confirm-overlay {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 95;
   display: grid;
   place-items: center;
   padding: 20px;

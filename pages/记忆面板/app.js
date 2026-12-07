@@ -185,6 +185,34 @@ async function waitForBridge() {
   return null;
 }
 
+function invalidateCsrfTokenCache() {
+  csrfTokenCache = { token: "", expiresAt: 0 };
+}
+
+function isCsrfRequiredError(error, data) {
+  const matchesCsrfText = (text, status) => {
+    const raw = String(text || "");
+    if (!raw) return false;
+    if (/admin_required|只允许.*管理员|面板的管理员/i.test(raw)) return false;
+    if (/csrf_required|csrf\s*令牌|跨站|x-csrf-token/i.test(raw)) return true;
+    if (Number(status) === 403 && /(请刷新|令牌)/.test(raw)) return true;
+    return false;
+  };
+  if (data && typeof data === "object") {
+    if (data.error === "csrf_required" || data.code === "csrf_required") return true;
+    if (data.error === "admin_required" || data.code === "admin_required") return false;
+    const st = data.status_code || data.http_status || 0;
+    if (matchesCsrfText(data.message, st) || matchesCsrfText(data.error, st)) return true;
+  }
+  if (error && typeof error === "object") {
+    if (error.code === "csrf_required" || error.error === "csrf_required") return true;
+    if (error.code === "admin_required" || error.error === "admin_required") return false;
+    const st = error.status || error.statusCode || 0;
+    if (matchesCsrfText(error.message, st)) return true;
+  }
+  return false;
+}
+
 async function apiGet(path) {
   return apiRequest(path, { method: "GET" });
 }
@@ -194,34 +222,51 @@ async function apiPost(path, payload) {
 }
 
 async function apiRequest(path, options) {
+  options = options || {};
   const method = (options.method || "GET").toUpperCase();
-  // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
-  if (method !== "GET") {
-    options.body = await withCsrfToken(options.body);
-    options.body = await withConfirmation(path, options.body);
-  }
-  const httpAvailable = canUseHttpFallback();
-  const bridge = getBridge() || await waitForBridge();
-  let data;
-  if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
-    data = await bridgeRequest(bridge, path, method, options.body);
-  } else if (httpAvailable) {
-    data = await httpRequest(path, method, options.body);
-  } else {
-    throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
-  }
-  if (typeof data === "string") {
-    try {
-      data = JSON.parse(data);
-    } catch (error) {
-      throw new Error(data);
+  const baseBody = method !== "GET" ? Object.assign({}, options.body || {}) : options.body;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const forceCsrfRefresh = attempt > 0;
+    // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
+    if (method !== "GET") {
+      options.body = await withCsrfToken(baseBody, forceCsrfRefresh);
+      options.body = await withConfirmation(path, options.body, forceCsrfRefresh);
     }
+    const httpAvailable = canUseHttpFallback();
+    const bridge = getBridge() || await waitForBridge();
+    let data;
+    try {
+      if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
+        data = await bridgeRequest(bridge, path, method, options.body);
+      } else if (httpAvailable) {
+        data = await httpRequest(path, method, options.body);
+      } else {
+        throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
+      }
+    } catch (error) {
+      if (method !== "GET" && attempt === 0 && isCsrfRequiredError(error)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      throw error;
+    }
+    if (typeof data === "string") {
+      try {
+        data = JSON.parse(data);
+      } catch (error) {
+        throw new Error(data);
+      }
+    }
+    if (method !== "GET" && attempt === 0 && isCsrfRequiredError(null, data)) {
+      invalidateCsrfTokenCache();
+      continue;
+    }
+    if (data && data.status === "error") {
+      throw new Error(data.message || data.error || "请求失败");
+    }
+    if (!data || data.success === false) throw new Error(data && data.error ? data.error : "请求失败");
+    return guardPayload(data.data !== undefined ? data.data : data, path);
   }
-  if (data && data.status === "error") {
-    throw new Error(data.message || data.error || "请求失败");
-  }
-  if (!data || data.success === false) throw new Error(data && data.error ? data.error : "请求失败");
-  return guardPayload(data.data !== undefined ? data.data : data, path);
 }
 
 // 与后端 _wrap_route 的确认口径一一对应：
@@ -298,35 +343,47 @@ async function ensureCsrfToken(force) {
   return token;
 }
 
-async function withCsrfToken(body) {
+async function withCsrfToken(body, forceRefresh) {
   const payload = Object.assign({}, body || {});
-  const token = await ensureCsrfToken(false);
+  const token = await ensureCsrfToken(Boolean(forceRefresh));
   if (token) payload.csrf_token = token;
   return payload;
 }
 
-async function requestConfirmationNonce(route, payload) {
-  let data = null;
-  try {
-    const token = await ensureCsrfToken(false);
-    const requestBody = { route: route, payload: payload || {} };
-    if (token) requestBody.csrf_token = token;
-    data = await rawApiRequest("/ui/confirm-nonce", "POST", requestBody);
-  } catch (error) {
-    return "";
+async function requestConfirmationNonce(route, payload, forceRefresh) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let data = null;
+    try {
+      const token = await ensureCsrfToken(Boolean(forceRefresh) || attempt > 0);
+      const requestBody = { route: route, payload: payload || {} };
+      if (token) requestBody.csrf_token = token;
+      data = await rawApiRequest("/ui/confirm-nonce", "POST", requestBody);
+    } catch (error) {
+      if (attempt === 0 && isCsrfRequiredError(error)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      return "";
+    }
+    if (attempt === 0 && isCsrfRequiredError(null, data)) {
+      invalidateCsrfTokenCache();
+      continue;
+    }
+    const body = payloadOf(data);
+    return body && typeof body.confirm === "string" ? body.confirm : "";
   }
-  const body = payloadOf(data);
-  return body && typeof body.confirm === "string" ? body.confirm : "";
+  return "";
 }
 
 // P9：确认串改为一次性 nonce——先向服务端要 "<canonical>:<nonce>"，取不到时
 // 回退到固定串（非浏览器上下文仍然接受，便于本地脚本与排查）。
-async function withConfirmation(path, body) {
+async function withConfirmation(path, body, forceRefresh) {
   const route = String(path || "").split("?")[0];
   if (!CONFIRMATION_ROUTES.has(route)) return body;
   const payload = Object.assign({}, body || {});
   const canonical = canonicalConfirmation(route, payload);
-  const nonce = await requestConfirmationNonce(route, payload);
+  const nonce = await requestConfirmationNonce(route, payload, forceRefresh);
+  if (csrfTokenCache.token) payload.csrf_token = csrfTokenCache.token;
   payload.confirm = nonce || canonical;
   return payload;
 }
@@ -358,8 +415,9 @@ async function httpRequest(path, method, body) {
     throw new Error("页面 API 返回了无效 JSON");
   }
   if (!response.ok || (data && data.success === false)) {
-    const error = new Error((data && data.error) || "请求失败（HTTP " + response.status + "）");
+    const error = new Error((data && (data.message || data.error)) || "请求失败（HTTP " + response.status + "）");
     error.status = response.status;
+    if (data && typeof data.error === "string") error.code = data.error;
     throw error;
   }
   return data;
@@ -8825,8 +8883,7 @@ defineView("migrate", {
       {
         title: "2. 运维诊断",
         desc: "查看检索路径、缓存命中率、模型 Token 与耗时。",
-        action: "diagnosticsBtn",
-        label: "生成诊断",
+        actions: [["diagnosticsBtn", "生成诊断"]],
       },
       {
         title: "3. 可移植数据",
@@ -9524,17 +9581,23 @@ defineView("migrate", {
       if (!batchId) throw new Error("请先填写批次 ID");
       return apiPost("/maintenance/release_summary_batch", { batch_id: batchId, mode: "retry" });
     }, "释放批次事件");
-    bind("#releaseDiscardBtn", async () => {
-      const batchId = $("#releaseBatchId", node).value.trim();
-      if (!batchId) throw new Error("请先填写批次 ID");
-      const confirmed = await showInlineConfirmation(
-        "放弃该批次的事件",
-        "这些原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
-        "放弃"
-      );
-      if (!confirmed) throw new Error("已取消");
-      return apiPost("/maintenance/release_summary_batch", { batch_id: batchId, mode: "discard" });
-    }, "放弃批次事件");
+    const releaseDiscardBtn = $("#releaseDiscardBtn", node);
+    if (releaseDiscardBtn) {
+      releaseDiscardBtn.addEventListener("click", async () => {
+        const batchId = $("#releaseBatchId", node).value.trim();
+        if (!batchId) {
+          toast("请先填写批次 ID", "error");
+          return;
+        }
+        const confirmed = await showInlineConfirmation(
+          "放弃该批次的事件",
+          "这些原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
+          "放弃"
+        );
+        if (!confirmed) return;
+        await run("放弃批次事件", () => apiPost("/maintenance/release_summary_batch", { batch_id: batchId, mode: "discard" }));
+      });
+    }
     bind("#auditPreviewBtn", () => apiPost("/maintenance/audit/preview", { limit: int($("#auditLimit", node).value) }), "生成审计预览");
     bind("#auditStatusBtn", () => apiGet("/maintenance/audit/status?batch_id=" + encodeURIComponent($("#auditBatch", node).value.trim())), "读取审计状态");
     bind("#auditApplyBtn", () => apiPost("/maintenance/audit/apply", { batch_id: $("#auditBatch", node).value.trim(), confirm: "应用" }), "应用审计");
@@ -9592,11 +9655,14 @@ defineView("migrate", {
     if (proactiveRevertBtn) {
       proactiveRevertBtn.addEventListener("click", () => runProactiveIdentityRepair("revert"));
     }
-    bind("#clearAllBtn", async () => {
-      const confirmed = await showInlineConfirmation("清空全部记忆", "将清空全部记忆数据（会先备份数据库）。确定继续？", "清空");
-      if (!confirmed) throw new Error("已取消");
-      return apiPost("/maintenance/clear_all", { confirm: "清空" });
-    }, "清空记忆");
+    const clearAllBtn = $("#clearAllBtn", node);
+    if (clearAllBtn) {
+      clearAllBtn.addEventListener("click", async () => {
+        const confirmed = await showInlineConfirmation("清空全部记忆", "将清空全部记忆数据（会先备份数据库）。确定继续？", "清空");
+        if (!confirmed) return;
+        await run("清空记忆", () => apiPost("/maintenance/clear_all", { confirm: "清空" }));
+      });
+    }
 
     return () => {
       stopShadowPoll();
@@ -9798,32 +9864,48 @@ const batchesView = (fixedTab, viewId) => {
       bind("#qRefreshBtn", () => Promise.resolve({}), "刷新");
       if (fixedTab === "pending") bindSummaryRecoveryCard(node, () => go(viewId));
       if (isRepair) {
-        bind("#qRetryAllBtn", async () => {
-          const confirmed = await showInlineConfirmation("全部重新排队", "把全部待修复批次的事件交还，交给后续会话重新总结。确定继续？", "重新排队");
-          if (!confirmed) throw new Error("已取消");
-          return bulkRelease("retry", "已重新排队");
-        }, "全部重新排队", 800);
-        bind("#qDiscardAllBtn", async () => {
-          const confirmed = await showInlineConfirmation("全部放弃", "全部待修复批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？", "全部放弃");
-          if (!confirmed) throw new Error("已取消");
-          return bulkRelease("discard", "已放弃");
-        }, "全部放弃", 800);
+        const qRetryAllBtn = $("#qRetryAllBtn", node);
+        if (qRetryAllBtn) {
+          qRetryAllBtn.addEventListener("click", async () => {
+            const confirmed = await showInlineConfirmation(
+              "全部重新排队",
+              "把全部待修复批次的事件交还，交给后续会话重新总结。确定继续？",
+              "重新排队"
+            );
+            if (!confirmed) return;
+            await run("全部重新排队", () => bulkRelease("retry", "已重新排队"), 800);
+          });
+        }
+        const qDiscardAllBtn = $("#qDiscardAllBtn", node);
+        if (qDiscardAllBtn) {
+          qDiscardAllBtn.addEventListener("click", async () => {
+            const confirmed = await showInlineConfirmation(
+              "全部放弃",
+              "全部待修复批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
+              "全部放弃"
+            );
+            if (!confirmed) return;
+            await run("全部放弃", () => bulkRelease("discard", "已放弃"), 800);
+          });
+        }
       }
       if (listEl && isRepair) {
-        listEl.addEventListener("click", (event) => {
+        listEl.addEventListener("click", async (event) => {
           const button = event && event.target && typeof event.target.closest === "function"
             ? event.target.closest("[data-q-action]")
             : null;
           if (!button) return;
           const batchId = button.dataset.qBatch;
           if (button.dataset.qAction === "discard") {
-            run("放弃批次", async () => {
-              const confirmed = await showInlineConfirmation("放弃该批次", "该批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？", "放弃");
-              if (!confirmed) throw new Error("已取消");
-              return apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "discard" });
-            });
+            const confirmed = await showInlineConfirmation(
+              "放弃该批次",
+              "该批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
+              "放弃"
+            );
+            if (!confirmed) return;
+            await run("放弃批次", () => apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "discard" }));
           } else {
-            run("重新排队", () => apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "retry" }));
+            await run("重新排队", () => apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "retry" }));
           }
         });
       }

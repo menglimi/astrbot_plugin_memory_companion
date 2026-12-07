@@ -20589,7 +20589,9 @@ class MemoryStore(SummaryBatchStore):
                         """,
                         (json_dumps(metadata), now, row["id"]),
                     )
-                    archived += int(cur.rowcount or 0)
+                    if cur.rowcount:
+                        self._delete_memory_fts_row(row["id"])
+                        archived += int(cur.rowcount or 0)
         return archived
 
     async def archive_expired_pending_candidates(self, cutoff_at: str, limit: int = 1000) -> int:
@@ -20637,6 +20639,7 @@ class MemoryStore(SummaryBatchStore):
                     (json_dumps(metadata), now, row["id"]),
                 )
                 if cur.rowcount:
+                    self._delete_memory_fts_row(row["id"])
                     self._conn.execute(
                         "UPDATE review_queue SET status='expired', updated_at=? WHERE memory_id=? AND status='pending'",
                         (now, row["id"]),
@@ -21028,6 +21031,7 @@ class MemoryStore(SummaryBatchStore):
                         (json_dumps(metadata), now, memory_id),
                     )
                     archived += int(cur.rowcount or 0)
+                    self._delete_memory_fts_row(memory_id)
                     self._conn.execute(
                         "DELETE FROM memory_embeddings WHERE memory_id=?", (memory_id,)
                     )
