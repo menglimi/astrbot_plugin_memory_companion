@@ -597,7 +597,7 @@ class PeoplePanelAssetsTests(unittest.TestCase):
                 badge_base, badge_hover = matched_bodies(badge_chain)
                 self.assertIn("var(--band-close-bg)", badge_base)
                 self.assertIn("var(--band-close-text)", badge_base)
-                self.assertIn("border-radius: 999px", badge_base)
+                self.assertIn("border-radius: var(--mc-radius-xs)", badge_base)
                 self.assertNotIn("position: absolute", badge_base)
                 self.assertNotIn("border-radius: 50%", badge_base)
                 self.assertNotIn("font-size: 20px", badge_base)
