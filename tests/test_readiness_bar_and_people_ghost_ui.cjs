@@ -423,15 +423,15 @@ test("Mobile chrome bloat, toast circle-explosion, and AI sparkle icon eradicati
 
   // 2. Non-pill multi-line-safe toast & badges across app.css and people.css
   const appToast = APP_CSS.match(/^\.toast\s*\{([^}]*)\}/m);
-  assert.ok(appToast && appToast[1].includes("width: max-content;") && appToast[1].includes("border-radius: var(--r-md, 12px);") && !appToast[1].includes("99px"), "app.css .toast 禁止 99px 大胶囊圆角爆圆");
+  assert.ok(appToast && appToast[1].includes("width: max-content;") && appToast[1].includes("border-radius: var(--mc-radius-md);") && !appToast[1].includes("99px") && !appToast[1].includes("--mc-radius-pill"), "app.css .toast 禁止 99px 大胶囊圆角爆圆");
   const peopleToast = peopleCss.match(/^\.toast\s*\{([^}]*)\}/m);
-  assert.ok(peopleToast && peopleToast[1].includes("width: max-content;") && peopleToast[1].includes("border-radius: 12px;") && !peopleToast[1].includes("999px"), "people.css .toast 禁止 999px 大胶囊圆角爆圆");
+  assert.ok(peopleToast && peopleToast[1].includes("width: max-content;") && peopleToast[1].includes("border-radius: var(--mc-radius-md);") && !peopleToast[1].includes("999px") && !peopleToast[1].includes("--mc-radius-pill"), "people.css .toast 禁止 999px 大胶囊圆角爆圆");
   const legacyHint = peopleCss.match(/^\.legacy-bot-hint\s*\{([^}]*)\}/m);
-  assert.ok(legacyHint && legacyHint[1].includes("border-radius: 12px;") && !legacyHint[1].includes("999px"), ".legacy-bot-hint 禁止 999px 多行胶囊爆圆");
+  assert.ok(legacyHint && legacyHint[1].includes("border-radius: var(--mc-radius-md);") && !legacyHint[1].includes("999px") && !legacyHint[1].includes("--mc-radius-pill"), ".legacy-bot-hint 禁止 999px 多行胶囊爆圆");
   const batchSummary = APP_CSS.match(/^\.batch-bar-summary\s*\{([^}]*)\}/m);
-  assert.ok(batchSummary && !batchSummary[1].includes("999px"), ".batch-bar-summary 禁止 999px 胶囊爆圆");
+  assert.ok(batchSummary && !batchSummary[1].includes("999px") && !batchSummary[1].includes("--mc-radius-pill"), ".batch-bar-summary 禁止 999px 胶囊爆圆");
   const tipBtn = APP_CSS.match(/^\.mc-tip-btn\s*\{([^}]*)\}/m);
-  assert.ok(tipBtn && !tipBtn[1].includes("999px"), ".mc-tip-btn 禁止 999px 胶囊爆圆");
+  assert.ok(tipBtn && !tipBtn[1].includes("999px") && !tipBtn[1].includes("--mc-radius-pill"), ".mc-tip-btn 禁止 999px 胶囊爆圆");
 
   // 3. Zero 4-point AI sparkle icon on 洞察 bottom nav
   assert.ok(APP_JS.includes('icon: "compass"'), "洞察导航图标应改用几何罗盘/星象线框图标");

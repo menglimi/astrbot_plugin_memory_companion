@@ -85,7 +85,7 @@
   align-items: center;
   gap: 4px;
   padding: 4px;
-  border-radius: var(--r-md);
+  border-radius: var(--mc-radius-md);
   border: 1px solid var(--border);
   background: var(--surface);
   box-shadow: var(--shadow-sm);
@@ -98,7 +98,7 @@
   min-height: 32px;
   padding: 0 14px;
   border: 1px solid transparent;
-  border-radius: calc(var(--r-md) - 4px);
+  border-radius: calc(var(--mc-radius-md) - 4px);
   background: transparent;
   color: var(--text-2);
   font-size: 12.5px;
@@ -118,7 +118,7 @@
 .acl-tab-tag {
   font-size: 10px;
   padding: 1px 6px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-xs);
   background: color-mix(in srgb, currentColor 14%, transparent);
   font-weight: 600;
 }
@@ -137,7 +137,7 @@
   gap: 10px 14px;
   flex-wrap: wrap;
   padding: 10px 14px;
-  border-radius: var(--r-md);
+  border-radius: var(--mc-radius-md);
   border: 1px solid var(--border);
   background: var(--surface);
 }
@@ -165,7 +165,7 @@
   display: grid;
   gap: 8px;
   padding: 12px 15px;
-  border-radius: var(--r-md);
+  border-radius: var(--mc-radius-md);
   border: 1px solid var(--acl-warn-border);
   background: var(--acl-warn-bg);
 }
@@ -193,7 +193,7 @@
   gap: 10px;
   flex-wrap: wrap;
   padding: 8px 11px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
   font-size: 12px;
@@ -243,7 +243,7 @@
   min-height: 34px;
   max-height: 34px;
   padding: 0 11px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -295,7 +295,7 @@
   width: 100%;
   padding: 9px 10px;
   border: 1px solid var(--border);
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   background: var(--surface-2);
   color: var(--text);
   text-align: left;
@@ -313,7 +313,7 @@
 .acl-win-dot {
   width: 8px;
   height: 8px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-pill);
   flex: none;
 }
 .acl-win-copy {
@@ -356,7 +356,7 @@
   justify-content: space-between;
   gap: 6px;
   padding: 6px 8px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   font-size: 11.5px;
   color: var(--text-2);
   cursor: pointer;
@@ -423,7 +423,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text-2);
@@ -440,7 +440,7 @@
 .acl-posture-box {
   margin-top: 12px;
   padding: 10px 13px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   font-size: 12.5px;
@@ -461,7 +461,7 @@
 
 .acl-privacy-callout {
   padding: 9px 12px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--accent-line);
   background: var(--accent-soft);
   font-size: 12px;
@@ -483,7 +483,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 10px 12px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
@@ -536,7 +536,7 @@
   display: inline-flex;
   align-items: center;
   padding: 2px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
   flex: none;
@@ -546,7 +546,7 @@
   min-height: 27px;
   padding: 0 10px;
   border: 1px solid transparent;
-  border-radius: calc(var(--r-sm) - 2px);
+  border-radius: calc(var(--mc-radius-sm) - 2px);
   background: transparent;
   color: var(--text-2);
   font-size: 11.5px;
@@ -584,7 +584,7 @@
 /* ---------- 折叠高级单窗策略 ---------- */
 .acl-details {
   border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border-radius: var(--mc-radius-md);
   background: var(--surface);
   box-shadow: var(--shadow-sm);
   overflow: hidden;
@@ -654,7 +654,7 @@
   flex: 1 1 180px;
   height: 34px;
   padding: 0 10px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -669,7 +669,7 @@
 .acl-verdict-box {
   margin-top: 12px;
   padding: 13px 15px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   display: grid;
@@ -706,7 +706,7 @@
   gap: 8px;
   align-items: start;
   padding: 7px 10px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   border: 1px solid transparent;
   background: var(--surface);
   font-size: 12px;
@@ -731,7 +731,7 @@
   font-family: var(--font-mono);
   font-size: 10.5px;
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: var(--mc-radius-micro);
   background: var(--surface-3);
   color: var(--text-3);
 }
@@ -739,7 +739,7 @@
 /* ---------- 视角二：6 态重构生效矩阵 ---------- */
 .acl-mx-ribbon {
   padding: 8px 12px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   font-size: 12px;
@@ -765,7 +765,7 @@
   min-width: 0;
   height: 32px;
   padding: 0 10px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -785,7 +785,7 @@
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   border: 1px solid var(--border);
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   padding: 8px 8px 10px 8px;
   background: var(--surface);
   position: relative;
@@ -817,7 +817,7 @@
   font-size: 10.5px;
   color: var(--text-3);
   line-height: 1.3;
-  border-radius: 7px;
+  border-radius: var(--mc-radius-sm);
 }
 
 .acl-mx-ch {
@@ -831,7 +831,7 @@
   justify-content: center;
   gap: 2px;
   padding: 4px 6px;
-  border-radius: 8px;
+  border-radius: var(--mc-radius-sm);
   background: var(--surface-2);
   box-shadow: 0 -10px 0 var(--surface);
   border: 1px solid var(--border);
@@ -859,7 +859,7 @@
 .acl-mx-ch i {
   width: 6px;
   height: 6px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-pill);
   display: inline-block;
 }
 .acl-mx-ch.is-hot {
@@ -877,7 +877,7 @@
   padding: 0 10px;
   min-height: 36px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--mc-radius-sm);
   background: var(--surface-2);
   box-shadow:
     -10px 0 0 var(--surface),
@@ -892,7 +892,7 @@
 .acl-mx-rh i {
   width: 7px;
   height: 7px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-pill);
   flex: none;
 }
 .acl-mx-rh b {
@@ -922,7 +922,7 @@
 
 .acl-mx-cell {
   height: 36px;
-  border-radius: 8px;
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   cursor: pointer;
@@ -984,13 +984,13 @@
 .acl-glyph-solid {
   width: 9px;
   height: 9px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-pill);
   background: var(--ok);
 }
 .acl-glyph-ring {
   width: 10px;
   height: 10px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-pill);
   border: 2px solid var(--ok);
   background: transparent;
 }
@@ -1003,7 +1003,7 @@
 .acl-glyph-dash {
   width: 10px;
   height: 2px;
-  border-radius: 2px;
+  border-radius: var(--mc-radius-micro);
   background: var(--text-3);
   opacity: 0.65;
 }
@@ -1018,7 +1018,7 @@
   right: 4px;
   width: 5px;
   height: 5px;
-  border-radius: 99px;
+  border-radius: var(--mc-radius-pill);
   background: var(--warn);
 }
 
@@ -1039,7 +1039,7 @@
 .acl-legend-sample {
   width: 22px;
   height: 18px;
-  border-radius: 5px;
+  border-radius: var(--mc-radius-xs);
   display: inline-grid;
   place-items: center;
   position: relative;
@@ -1051,7 +1051,7 @@
   z-index: 70;
   width: min(300px, calc(100vw - 24px));
   padding: 12px 13px;
-  border-radius: var(--r-md);
+  border-radius: var(--mc-radius-md);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   box-shadow: var(--shadow);
@@ -1093,7 +1093,7 @@
   max-height: min(84vh, 720px);
   display: flex;
   flex-direction: column;
-  border-radius: var(--r-lg);
+  border-radius: var(--mc-radius-xl);
   border: 1px solid var(--border-strong);
   background: var(--surface);
   box-shadow: var(--shadow);
@@ -1145,7 +1145,7 @@
   gap: 8px;
   flex-wrap: wrap;
   padding: 8px 10px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--border);
   background: var(--surface-2);
   font-size: 12px;
@@ -1160,7 +1160,7 @@
   align-items: center;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   cursor: pointer;
@@ -1176,7 +1176,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
-  border-radius: var(--r-md);
+  border-radius: var(--mc-radius-md);
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface) 92%, var(--accent) 8%);
 }
@@ -1210,7 +1210,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 13px 14px;
-  border-radius: var(--r-sm);
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
   transition: border-color 0.16s var(--ease), box-shadow 0.16s var(--ease), transform 0.16s var(--ease);
@@ -1234,7 +1234,7 @@
 .acl-strategy-icon {
   width: 30px;
   height: 30px;
-  border-radius: 9px;
+  border-radius: var(--mc-radius-xs);
   display: inline-grid;
   place-items: center;
   font-size: 14px;
@@ -1272,7 +1272,7 @@
   line-height: 1.55;
   color: var(--text-2);
   padding: 7px 10px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   background: var(--surface-2);
   border: 1px solid var(--border);
 }
@@ -1288,7 +1288,7 @@
   gap: 4px;
   min-height: 30px;
   padding: 0 10px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -1326,7 +1326,7 @@
   gap: 6px;
   min-height: 32px;
   padding: 0 12px;
-  border-radius: 999px;
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -1353,7 +1353,7 @@
   flex-wrap: wrap;
   margin-bottom: 10px;
   padding: 7px 10px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   background: var(--surface-2);
   border: 1px solid var(--border);
   font-size: 11.5px;
@@ -1371,7 +1371,7 @@
   gap: 7px;
   padding: 8px 10px;
   margin: 4px 0 6px;
-  border-radius: var(--r-xs);
+  border-radius: var(--mc-radius-xs);
   border: 1px dashed var(--border-strong);
   background: color-mix(in srgb, var(--surface-2) 88%, var(--warn) 12%);
   font-size: 11.5px;

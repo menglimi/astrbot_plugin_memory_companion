@@ -9,15 +9,35 @@
   --font-sans: "Sarasa Gothic SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
 
-  --r-xs: 6px;
-  --r-sm: 9px;
-  --r-md: 13px;
-  --r-lg: 18px;
-  --r-xl: 24px;
-  --radius: 16px;
+  /* 统一 5 阶语义圆角标尺（偶网格 + 同心嵌套 R_inner = max(R_min, R_outer - pad)） */
+  --mc-radius-micro: 4px;
+  --mc-radius-xs: 6px;
+  --mc-radius-sm: 8px;
+  --mc-radius-md: 12px;
+  --mc-radius-lg: 16px;
+  --mc-radius-xl: 20px;
+  --mc-radius-pill: 999px;
+
+  /* 向后兼容别名（保障历史自定义 CSS 平滑过渡） */
+  --r-xs: var(--mc-radius-xs);
+  --r-sm: var(--mc-radius-sm);
+  --r-md: var(--mc-radius-md);
+  --r-lg: var(--mc-radius-lg);
+  --r-xl: var(--mc-radius-xl);
+  --radius: var(--mc-radius-lg);
 
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* 紧凑密度模式：全阶等比同步步进，杜绝父子圆角倒挂 */
+:root[data-density="compact"] {
+  --mc-radius-micro: 4px;
+  --mc-radius-xs: 4px;
+  --mc-radius-sm: 6px;
+  --mc-radius-md: 10px;
+  --mc-radius-lg: 12px;
+  --mc-radius-xl: 16px;
 }
 
 /* ---------- 深色（默认，与主控制台 app.css 完全一致） ---------- */

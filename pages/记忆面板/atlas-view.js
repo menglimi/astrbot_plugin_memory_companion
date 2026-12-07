@@ -7358,7 +7358,7 @@
       openPeekDrawer(
         truncateAtlasLabel((cols.lbl && cols.lbl[idx]) || mid, 18),
         "记忆记录 · 读取中",
-        '<div class="skeleton" style="height:180px;border-radius:8px"></div>'
+        '<div class="skeleton" style="height:180px;border-radius:var(--mc-radius-sm)"></div>'
       );
       flyToWorld(cols.x[idx], cols.y[idx], Math.max(st.cam.zoom, 2.8), {
         wz: cols.z[idx],

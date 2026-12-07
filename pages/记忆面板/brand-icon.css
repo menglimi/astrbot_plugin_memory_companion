@@ -126,7 +126,7 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   bottom: -4px;
   width: 16px;
   height: 16px;
-  border-radius: 999px;
+  border-radius: var(--mc-radius-pill, 999px);
   display: grid;
   place-items: center;
   background: var(--surface, var(--card));
@@ -166,7 +166,7 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   flex-wrap: wrap;
   padding: 12px 14px;
   margin-bottom: 14px;
-  border-radius: var(--r-sm, 10px);
+  border-radius: var(--mc-radius-md, 12px);
   border: 1px solid var(--border, var(--line));
   background: color-mix(in srgb, var(--surface-2, var(--bg-soft)) 82%, var(--accent) 18%);
 }
@@ -208,9 +208,9 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   --bi-accent-ink: var(--accent-ink, var(--bg));
   --bi-warm: var(--warm, var(--accent));
   --bi-danger: var(--danger);
-  --bi-radius: var(--r-md, 14px);
-  --bi-radius-sm: var(--r-sm, 10px);
-  --bi-radius-xs: var(--r-xs, 7px);
+  --bi-radius: var(--mc-radius-md, 12px);
+  --bi-radius-sm: var(--mc-radius-sm, 8px);
+  --bi-radius-xs: var(--mc-radius-xs, 6px);
 
   position: fixed;
   inset: 0;
@@ -349,7 +349,7 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
 .mc-bi-drop-icon {
   width: 44px;
   height: 44px;
-  border-radius: 12px;
+  border-radius: var(--bi-radius-xs);
   display: grid;
   place-items: center;
   background: color-mix(in srgb, var(--bi-accent) 14%, var(--bi-surface));
@@ -543,7 +543,7 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   width: 30px;
   height: 30px;
   flex: none;
-  border-radius: 10px;
+  border-radius: var(--bi-radius-sm);
   overflow: hidden;
   border: 1px solid var(--bi-accent-line);
   background: color-mix(in srgb, var(--bi-accent) 76%, var(--bi-surface));
@@ -624,7 +624,7 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   gap: 6px;
   min-height: 34px;
   padding: 0 14px;
-  border-radius: var(--bi-radius-xs);
+  border-radius: var(--bi-radius-sm);
   border: 1px solid var(--bi-border-strong);
   background: var(--bi-surface);
   color: var(--bi-text);
