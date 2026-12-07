@@ -1787,6 +1787,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # Companion owns the fixed-reply branch. Do not resolve identity,
             # read memory, write evidence, or enter any LLM path here.
             return
+        if self._private_companion_internal_generation_event(event):
+            # Internal Private Companion background generation (proactive drafts,
+            # diaries, etc.) must exit before identity resolution, capture, and
+            # relation-hint absorption so internal prompts never pollute memory.
+            return
         stage_timer = _HookStageTimer(
             self.config.bool("memory_injection.debug_stage_timing_enabled", False)
         )
@@ -1939,9 +1944,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         stage_timer.mark("context_projection")
         self._ensure_reconstruction_turn_token(event, ctx)
         self._apply_private_companion_preferred_address(ctx, req=req, event=event)
-        if self._private_companion_internal_generation_event(event):
-            self._emit_hook_stage_timing(stage_timer, ctx, note="internal_generation_skip")
-            return
         # Apply invariant static tool contracts and compact query-tool schema
         # projection BEFORE command short-circuiting and async retrieval I/O so
         # system_prompt and func_tool prefixes never drift on bare-mention,
@@ -8694,8 +8696,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return values[0], ""
 
         platform, error = identity_value(("platform",), normalize=platform_type)
-        if error:
-            return None, f"platform_{error}"
+        if error or platform == "cron":
+            return None, f"platform_{error or 'synthetic'}"
         bot_id, error = identity_value(("bot_id", "owner_bot_id"))
         if error or bot_id.casefold() in {"self", "bot", "bot_self", "unknown"}:
             return None, f"bot_{error or 'unstable'}"
@@ -8727,7 +8729,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # group batch because members differ.
             user_id = ""
 
-        for event, metadata in zip(events, event_metadata):
+        for event, original, metadata in zip(events, event_metadata, metadata_sources[1:]):
+            row_bot_id = clean_text(event.get("bot_id"), 120)
+            if row_bot_id and row_bot_id != bot_id and not (
+                row_bot_id == "astrbot" and metadata is not original
+            ):
+                return None, "event_bot_mismatch"
             event_bot_values = [
                 clean_text(metadata.get(key), 120)
                 for key in ("bot_id", "owner_bot_id")
@@ -8816,7 +8823,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         current_task = asyncio.current_task()
         try:
             if self._scope_feature_enabled(ctx, "capture"):
-                memory_id = await self.maybe_summarize_session(ctx, recovery_batch_id=batch_id)
+                memory_id = await self.maybe_summarize_session(
+                    ctx, recovery_batch_id=batch_id, recover_unassigned=not batch_id,
+                )
                 if memory_id:
                     logger.info(
                         "[MemoryCompanion] 已恢复静默会话摘要批次: session=%s batch=%s memory=%s",
@@ -9149,6 +9158,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         force: bool = False,
         recovery_batch_id: str = "",
+        recover_unassigned: bool = False,
         allow_aged_backlog: bool = False,
     ) -> str:
         if not self._summary_admission.allows(recovery_batch_id, force=force):
@@ -9202,20 +9212,29 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             transient=self._summary_failure_is_transient(legacy_failure.get("last_error")),
                         ),
                     )
-                old_batch = await self.store.next_summary_batch(ctx.session_id, force=force)
+                if not recover_unassigned:
+                    old_batch = await self.store.next_summary_batch(ctx.session_id, force=force)
                 batch = old_batch if force or self._summary_prefer_old.get(ctx.session_id, False) else None
                 window = await self.store.unsummarized_timeline_window(
                     session_id=ctx.session_id, scope=ctx.scope,
                     limit=self.config.int("memory_summary.max_events_per_summary", 40),
                     exclude_assigned=True,
-                    # Keep current upstream's bot ownership filter.
-                    bot_id=ctx.bot_id,
+                    # The dispatcher checked an unfiltered recovery window. Read it again
+                    # under the session lock, including any legacy scheduler events.
+                    bot_id="" if recover_unassigned else ctx.bot_id,
                 )
                 # Alternate old batches and fresh windows when both are ready.
                 if batch is None and self._summary_window_ready(
                     window, force=force, allow_aged_backlog=allow_aged_backlog,
                 ):
-                    rows = self.summarizer.rows_for_prompt(list(window.get("rows") or []))
+                    window_rows = list(window.get("rows") or [])
+                    if recover_unassigned:
+                        confirmed, _ = self._summary_context_from_sources(
+                            ctx.session_id, ctx.scope, {}, window_rows
+                        )
+                        if confirmed != ctx:
+                            return ""
+                    rows = self.summarizer.rows_for_prompt(window_rows)
                     if not rows:
                         return ""
                     batch_metadata = {
@@ -17118,7 +17137,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "当年",
             "上次",
             "还记得",
-            "记得",
+            "记得之前",
+            "记得上次",
+            "你记得吗",
             "我说过",
             "你忘了",
             "记不记得",
