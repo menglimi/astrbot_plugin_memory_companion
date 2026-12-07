@@ -36,6 +36,7 @@ from .laya_turn_bundle import (
     is_authoritative_laya_bundle as _is_authoritative_laya_bundle_shared,
     normalize_laya_turn_bundle as _normalize_laya_turn_bundle_shared,
 )
+from .models import clean_text
 
 try:
     from .latency import exclude_model_call_wait
@@ -1507,3 +1508,179 @@ class HybridRecallGate:
             confidence=probability if needs else (1.0 - probability),
             backend_mode="astrbot_float32_compat" if compat_used else "astrbot",
         )
+
+
+# ---------------------------------------------------------------------------
+# Shared Contract A: zero-vocab Laya temporal_recall_scope classification
+# ---------------------------------------------------------------------------
+
+TEMPORAL_RECALL_SCOPE_INSTRUCTIONS = (
+    "判断用户本轮消息是否在回顾或追问某个具体过去时间段内发生过的事（记忆召回时间范围）。"
+    "普通对话、长期习惯偏好（如「我平时早上喝美式」）、以及未来计划/安排（如「今晚打算吃啥」）一律选 none。"
+)
+
+TEMPORAL_RECALL_SCOPE_CRITERIA: dict[str, str] = {
+    "none": "普通对话、长期习惯偏好（如我平时早上喝美式）或未来计划安排（如今晚打算吃啥）。",
+    "recent_moments": "刚才、刚刚或几十分钟至两小时内刚聊过或刚发生的事。",
+    "today_morning": "今天早上、早晨或上午发生过的往事（05:00-12:00）。",
+    "today_noon": "今天中午发生过的往事（11:00-14:30）。",
+    "today_afternoon": "今天下午发生过的往事（12:30-18:30）。",
+    "today_evening": "今天傍晚或晚上发生过的往事（若当前早于17:00且追问过去则指昨晚）。",
+    "today_all": "回顾今天全天发生过的事情。",
+    "yesterday": "回顾昨天或昨晚发生过的事情。",
+    "recent_days": "回顾前天、这几天或最近一周发生过的事情。",
+    "specific_past": "明确指代更早的某天、上周或具体日期发生过的往事。",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackDecisionChoiceQuestion:
+    """Minimal compatible stand-in when AstrBot runtime is absent."""
+
+    instructions: str
+    criteria: Mapping[str, str]
+
+
+def _resolve_decision_choice_question_cls() -> type:
+    try:
+        from astrbot.api.provider import DecisionChoiceQuestion
+
+        return DecisionChoiceQuestion
+    except Exception:
+        pass
+    try:
+        from astrbot.core.provider.entities import DecisionChoiceQuestion
+
+        return DecisionChoiceQuestion
+    except Exception:
+        return _FallbackDecisionChoiceQuestion
+
+
+def _extract_temporal_choice_value(answer: Any) -> str | None:
+    from .time_intent import VALID_TEMPORAL_RECALL_SCOPES
+
+    if answer is None:
+        return None
+    if isinstance(answer, str):
+        norm = clean_text(answer, 40).lower()
+        return norm if norm in VALID_TEMPORAL_RECALL_SCOPES else None
+    if isinstance(answer, Mapping):
+        for key in ("choice", "temporal_recall_scope", "value", "label"):
+            val = answer.get(key)
+            if isinstance(val, str):
+                norm = clean_text(val, 40).lower()
+                if norm in VALID_TEMPORAL_RECALL_SCOPES:
+                    return norm
+        return None
+    for attr in ("choice", "temporal_recall_scope", "value", "label"):
+        val = getattr(answer, attr, None)
+        if isinstance(val, str):
+            norm = clean_text(val, 40).lower()
+            if norm in VALID_TEMPORAL_RECALL_SCOPES:
+                return norm
+    return None
+
+
+def _build_temporal_state_text(text: str, now: Any = None) -> str:
+    from datetime import datetime
+    from .local_time import local_tz
+
+    current = now or datetime.now(local_tz())
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=local_tz())
+    current = current.astimezone(local_tz())
+    return (
+        f"当前本地时间：{current.strftime('%Y-%m-%d %H:%M')}\n"
+        f"用户消息：{clean_text(text, 600)}"
+    )
+
+
+async def classify_temporal_recall_scope_via_laya(
+    text: str,
+    *,
+    event: Any = None,
+    req: Any = None,
+    context: Any = None,
+    now: Any = None,
+    timeout_seconds: float = 1.2,
+) -> tuple[str | None, str]:
+    """Classify Contract A ``temporal_recall_scope`` via Laya (0 semantic word lists).
+
+    Returns ``(scope_or_none, decision_source)``.
+    """
+    from .laya_turn_bundle import extract_temporal_recall_scope
+    from .time_intent import TEMPORAL_RECALL_SCOPE_CHOICES
+
+    # Tier 1: Zero-latency reuse of an attached authoritative TurnIntentBundle
+    bundle_scope, _bundle = extract_temporal_recall_scope(event, req)
+    if bundle_scope is not None:
+        return bundle_scope, "laya_bundle"
+
+    clean_msg = clean_text(text, 600)
+    if not clean_msg:
+        return None, ""
+
+    state_text = _build_temporal_state_text(clean_msg, now=now)
+    question_spec = {
+        "type": "choice",
+        "instructions": TEMPORAL_RECALL_SCOPE_INSTRUCTIONS,
+        "criteria": dict(TEMPORAL_RECALL_SCOPE_CRITERIA),
+        "choices": list(TEMPORAL_RECALL_SCOPE_CHOICES),
+    }
+
+    # Tier 2: Shared cross-plugin LayaDecisionPort
+    port = resolve_laya_decision_port(context=context, event=event)
+    if port is not None:
+        for method_name in ("classify_choice", "decide_choice", "ask_choice"):
+            fn = getattr(port, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+                if "head" in sig.parameters:
+                    call_coro = fn(
+                        "temporal_recall_scope",
+                        question_spec,
+                        state_text,
+                    )
+                elif "criteria" in sig.parameters:
+                    call_coro = fn(
+                        instructions=TEMPORAL_RECALL_SCOPE_INSTRUCTIONS,
+                        criteria=dict(TEMPORAL_RECALL_SCOPE_CRITERIA),
+                        state=state_text,
+                    )
+                else:
+                    call_coro = fn(question_spec, state_text)
+                raw = (
+                    await asyncio.wait_for(call_coro, timeout=max(0.2, float(timeout_seconds)))
+                    if inspect.isawaitable(call_coro)
+                    else call_coro
+                )
+                choice = _extract_temporal_choice_value(raw)
+                if choice is not None:
+                    return choice, "laya_standalone"
+            except Exception:
+                break
+
+    # Tier 3: Standalone AstrBot DecisionService / SystemOneDecisionProvider
+    # Strictly blocks paid OpenAIDecisionProvider via _resolve_astrbot_decision_target.
+    target, provider_inst = _resolve_astrbot_decision_target(context)
+    if target is not None and not is_paid_decision_provider(target) and not is_paid_decision_provider(provider_inst):
+        ask_fn = getattr(target, "ask", None)
+        if callable(ask_fn):
+            question_cls = _resolve_decision_choice_question_cls()
+            question = question_cls(
+                instructions=TEMPORAL_RECALL_SCOPE_INSTRUCTIONS,
+                criteria=dict(TEMPORAL_RECALL_SCOPE_CRITERIA),
+            )
+            try:
+                res = ask_fn(question, state_text)
+                if inspect.isawaitable(res):
+                    res = await asyncio.wait_for(res, timeout=max(0.2, float(timeout_seconds)))
+                choice = _extract_temporal_choice_value(res)
+                if choice is not None:
+                    return choice, "laya_standalone"
+            except Exception:
+                pass
+
+    return None, ""

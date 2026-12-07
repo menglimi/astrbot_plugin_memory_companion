@@ -5781,18 +5781,67 @@ class PluginPageApi:
             message_text=query,
         )
         top_k = max(1, min(50, self._int(payload.get("top_k"), 8)))
+        raw_temporal_scope = payload.get("temporal_recall_scope")
+        explicit_temporal_scope = (
+            clean_text(raw_temporal_scope, 40).lower()
+            if isinstance(raw_temporal_scope, str) and raw_temporal_scope.strip()
+            else None
+        )
+        parsed_now = None
+        raw_now = clean_text(payload.get("now"), 80)
+        if raw_now:
+            try:
+                parsed_now = datetime.fromisoformat(raw_now.replace("Z", "+00:00"))
+            except Exception:
+                parsed_now = None
+        time_intent = None
+        resolve_ti = getattr(self.plugin.service, "_resolve_turn_time_intent", None)
+        if callable(resolve_ti):
+            time_intent = await resolve_ti(
+                ctx,
+                query,
+                now=parsed_now,
+                explicit_temporal_scope=explicit_temporal_scope,
+                allow_standalone_laya=False,
+                allow_aux_llm=False,
+            )
+        else:
+            from .core.time_intent import parse_time_intent as _parse_ti
+
+            time_intent = _parse_ti(
+                query,
+                now=parsed_now,
+                temporal_recall_scope=explicit_temporal_scope,
+            )
+        query_for_ti = getattr(self.plugin.service, "_query_for_time_intent", None)
+        retrieval_query = (
+            query_for_ti(query, time_intent)
+            if callable(query_for_ti) and time_intent is not None
+            else query
+        )
         slot_map: dict[str, list[Any]] = {}
         search_context_slots = getattr(self.plugin.service, "search_context_slots", None)
-        if callable(search_context_slots):
+        backoff_search = getattr(self.plugin.service, "_search_time_window_with_backoff", None)
+        if time_intent is not None and time_intent.active and callable(backoff_search):
+            results, blocked, slot_map, time_intent = await backoff_search(
+                ctx,
+                retrieval_query,
+                top_k,
+                time_intent,
+                admin_read_all=admin_read_all,
+                now=parsed_now,
+            )
+        elif callable(search_context_slots):
             results, blocked, slot_map = await search_context_slots(
-                query,
+                retrieval_query,
                 ctx,
                 top_k,
                 admin_read_all=admin_read_all,
+                time_intent=time_intent if (time_intent is not None and time_intent.active) else None,
             )
         else:
             results, blocked = await self.plugin.service.search_with_diagnostics(
-                query,
+                retrieval_query,
                 ctx,
                 top_k,
                 admin_read_all=admin_read_all,
@@ -5801,7 +5850,11 @@ class PluginPageApi:
         slot_limits: dict[str, int] = {}
         slot_limit_builder = getattr(self.plugin.service, "_slot_limits", None)
         if callable(slot_limit_builder):
-            slot_limits = slot_limit_builder(top_k, query=query)
+            slot_limits = slot_limit_builder(
+                top_k,
+                query=query,
+                time_intent=time_intent if (time_intent is not None and time_intent.active) else None,
+            )
         capped_slots: set[str] = set()
         cap_builder = getattr(self.plugin.service, "_slot_capped_slots", None)
         if callable(cap_builder):
@@ -5857,6 +5910,26 @@ class PluginPageApi:
                 row["score_breakdown"] = dict(breakdown)
             return row
 
+        time_intent_dict = (
+            time_intent.to_dict()
+            if time_intent is not None and hasattr(time_intent, "to_dict")
+            else {"active": False, "temporal_scope": "none"}
+        )
+        chat_guard_simulation: dict[str, Any] | None = None
+        if bool(payload.get("simulate_chat_guards")):
+            route_fn = getattr(self.plugin.service, "_memory_route_decision", None)
+            if callable(route_fn):
+                from .core.turn_signal import analyze_turn_signal as _analyze_turn_signal
+
+                sim_signal = _analyze_turn_signal(query)
+                sim_decision = route_fn(ctx, sim_signal, time_intent, route_text=query)
+                chat_guard_simulation = {
+                    "layer": clean_text(getattr(sim_decision, "layer", ""), 60),
+                    "suppress_long_memory": bool(getattr(sim_decision, "suppress_long_memory", False)),
+                    "suppress_reason": clean_text(getattr(sim_decision, "suppress_reason", ""), 120),
+                    "guard_lines": list(getattr(sim_decision, "guard_lines", ()) or ()),
+                }
+
         response_payload: dict[str, Any] = {
             "search_id": search_id,
             "results": [_serialize_hit(item) for item in results],
@@ -5865,6 +5938,7 @@ class PluginPageApi:
                 code: len(entries) for code, entries in blocked_index.items() if entries
             },
             "stage_timings_ms": stage_timings_ms,
+            "time_intent": time_intent_dict,
             "retrieval": {
                 "top_k": top_k,
                 "orchestration_enabled": orchestration_enabled,
@@ -5877,6 +5951,7 @@ class PluginPageApi:
                 "capped_slots": sorted(capped_slots) if orchestration_enabled else [],
                 "stage_timings_ms": stage_timings_ms,
                 "intent_profile": intent_profile,
+                "time_intent": time_intent_dict,
                 "cache": clean_text(path_info_dict.get("cache"), 24),
             },
             "search_context": {
@@ -5891,6 +5966,8 @@ class PluginPageApi:
                 "auto_resolved_fields": auto_resolved_fields,
             },
         }
+        if chat_guard_simulation is not None:
+            response_payload["chat_guard_simulation"] = chat_guard_simulation
         if focus_status is not None:
             response_payload["focus_status"] = focus_status
         return self._ok(response_payload)

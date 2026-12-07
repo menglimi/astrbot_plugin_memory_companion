@@ -3395,6 +3395,11 @@ class MemoryStore(SummaryBatchStore):
                 f"ON memories({time_no_updated_sql} DESC, created_at DESC, id DESC)"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_bitemporal_window "
+                "ON memories(julianday(valid_from), julianday(valid_to)) "
+                "WHERE valid_from != '' AND valid_to != ''"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_validity_list_order "
                 f"ON memories(validity_status, {time_no_updated_sql} DESC, created_at DESC, id DESC)"
             )
@@ -3581,6 +3586,7 @@ class MemoryStore(SummaryBatchStore):
                 "idx_memories_time_order_updated_nullif",
                 "idx_memories_archive_time_order_nullif",
                 "idx_memories_archive_importance_time_nullif",
+                "idx_memories_bitemporal_window",
             },
         )
 
@@ -20109,30 +20115,42 @@ class MemoryStore(SummaryBatchStore):
             f"(lifecycle != 'archived' OR validity_status = 'superseded') "
             f"AND {self._recallable_memory_sql()}"
         )
+        where_m = (
+            f"(m.lifecycle != 'archived' OR m.validity_status = 'superseded') "
+            f"AND {self._recallable_memory_sql('m')}"
+        )
         time_sql = _memory_time_sql(include_updated=False)
-        params: list[Any] = [start, end, end, start]
+        time_sql_m = _memory_time_sql(alias="m", include_updated=False)
         if not include_pending:
             where += " AND review_status != 'pending'"
+            where_m += " AND m.review_status != 'pending'"
+        params: list[Any] = [start, end, end, start, max(1, int(limit or 1))]
         return conn.execute(
             f"""
-            SELECT *
-            FROM memories
-            WHERE {where}
-              AND (
-                ({time_sql} >= julianday(?) AND {time_sql} < julianday(?))
-                OR (
-                    COALESCE(NULLIF(valid_from, ''), '') != ''
-                    AND COALESCE(NULLIF(valid_to, ''), '') != ''
-                    AND julianday(valid_from) < julianday(?)
-                    AND julianday(valid_to) > julianday(?)
-                )
-              )
+            WITH cand_ids AS (
+                SELECT id
+                FROM memories
+                WHERE {where}
+                  AND {time_sql} >= julianday(?)
+                  AND {time_sql} < julianday(?)
+                UNION
+                SELECT id
+                FROM memories
+                WHERE valid_from != ''
+                  AND valid_to != ''
+                  AND julianday(valid_from) < julianday(?)
+                  AND julianday(valid_to) > julianday(?)
+            )
+            SELECT m.*
+            FROM memories AS m
+            JOIN cand_ids AS c ON m.id = c.id
+            WHERE {where_m}
             ORDER BY
-                {time_sql} DESC,
-                importance DESC
+                {time_sql_m} DESC,
+                m.importance DESC
             LIMIT ?
             """,
-            params + [max(1, int(limit or 1))],
+            params,
         ).fetchall()
 
     async def list_authorized_target_identities(

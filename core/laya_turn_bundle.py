@@ -24,6 +24,10 @@ import re
 from typing import Any
 
 from .models import clean_text
+from .time_intent import (
+    TEMPORAL_RECALL_SCOPE_CHOICES,
+    VALID_TEMPORAL_RECALL_SCOPES,
+)
 
 VALID_MEMORY_RECALL_NEEDS = frozenset({"none", "light", "deep"})
 VALID_BUNDLE_TURN_TONES = frozenset(
@@ -144,6 +148,9 @@ class SharedTurnIntentBundle:
     turn_tone: str = ""
     turn_posture: str = ""
     intimacy_level: float | None = None
+    temporal_recall_scope: str = "none"
+    temporal_scope_evaluated: bool = False
+    temporal_focus_query: str = ""
     source: str = "laya_bundle"
     authoritative: bool = True
 
@@ -158,6 +165,14 @@ class SharedTurnIntentBundle:
     @property
     def has_tone_or_posture(self) -> bool:
         return self.authoritative and bool(self.turn_tone or self.turn_posture)
+
+    @property
+    def has_temporal_scope(self) -> bool:
+        return (
+            self.authoritative
+            and self.temporal_scope_evaluated
+            and self.temporal_recall_scope in VALID_TEMPORAL_RECALL_SCOPES
+        )
 
     @property
     def needs_recall(self) -> bool | None:
@@ -186,6 +201,11 @@ class SharedTurnIntentBundle:
         }
         if self.intimacy_level is not None:
             payload["intimacy_level"] = self.intimacy_level
+        if self.has_temporal_scope:
+            payload["temporal_recall_scope"] = self.temporal_recall_scope
+            payload["temporal_scope_evaluated"] = True
+            if self.temporal_focus_query:
+                payload["temporal_focus_query"] = self.temporal_focus_query
         return payload
 
 
@@ -278,7 +298,13 @@ def _iter_bundle_candidates(
             yield from _iter_bundle_candidates(nested, _depth=_depth + 1, _seen=_seen)
     has_direct = any(
         _read_field(raw, field) is not None
-        for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
+        for field in (
+            "memory_recall_need",
+            "turn_tone",
+            "emotional_tone",
+            "turn_posture",
+            "temporal_recall_scope",
+        )
     )
     if has_direct:
         yield raw
@@ -299,7 +325,11 @@ def _normalize_single_candidate(
     if isinstance(candidate, SharedTurnIntentBundle):
         if not candidate.authoritative or candidate.source != "laya_bundle":
             return None
-        if not candidate.has_recall_decision and not candidate.has_tone_or_posture:
+        if (
+            not candidate.has_recall_decision
+            and not candidate.has_tone_or_posture
+            and not candidate.has_temporal_scope
+        ):
             return None
         return candidate
     if not is_authoritative_laya_bundle(
@@ -326,7 +356,22 @@ def _normalize_single_candidate(
     if turn_posture not in VALID_BUNDLE_TURN_POSTURES:
         turn_posture = ""
 
-    if not recall_need and not turn_tone and not turn_posture:
+    raw_temporal = _read_field(candidate, "temporal_recall_scope")
+    temporal_scope = clean_text(raw_temporal, 32).lower() if isinstance(raw_temporal, str) else ""
+    temporal_scope_evaluated = False
+    if temporal_scope in VALID_TEMPORAL_RECALL_SCOPES and _head_is_evaluated(
+        candidate, "temporal_recall_scope"
+    ):
+        temporal_scope_evaluated = True
+    else:
+        temporal_scope = "none"
+
+    raw_focus = _read_field(candidate, "temporal_focus_query")
+    if not (isinstance(raw_focus, str) and raw_focus.strip()):
+        raw_focus = _read_field(candidate, "focus_query")
+    temporal_focus_query = clean_text(raw_focus, 160) if isinstance(raw_focus, str) else ""
+
+    if not recall_need and not turn_tone and not turn_posture and not temporal_scope_evaluated:
         return None
 
     raw_intimacy = _read_field(candidate, "intimacy_level")
@@ -342,6 +387,9 @@ def _normalize_single_candidate(
         turn_tone=turn_tone,
         turn_posture=turn_posture,
         intimacy_level=intimacy,
+        temporal_recall_scope=temporal_scope,
+        temporal_scope_evaluated=temporal_scope_evaluated,
+        temporal_focus_query=temporal_focus_query,
         source="laya_bundle",
         authoritative=True,
     )
@@ -465,6 +513,22 @@ def extract_laya_turn_bundle(
         if normalized is not None:
             return normalized
     return None
+
+
+def extract_temporal_recall_scope(
+    *sources: Any,
+    require_explicit_source: bool = False,
+) -> tuple[str | None, SharedTurnIntentBundle | None]:
+    """Extract Contract A ``temporal_recall_scope`` from authoritative host turn bundles."""
+    for source in sources:
+        if source is None:
+            continue
+        bundle = normalize_laya_turn_bundle(
+            source, require_explicit_source=require_explicit_source
+        )
+        if bundle is not None and bundle.has_temporal_scope:
+            return bundle.temporal_recall_scope, bundle
+    return None, None
 
 
 def map_bundle_tone_and_intimacy(
