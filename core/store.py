@@ -27,6 +27,7 @@ from .absorb import RELATION_SOURCE_USER
 from .identity import (
     clean_group_display_name,
     is_bloated_group_name_dump,
+    is_synthetic_bot_id,
     parse_scope_from_session,
     sanitize_display_name,
     sanitize_group_name,
@@ -18097,10 +18098,53 @@ class MemoryStore(SummaryBatchStore):
                 """,
                 params + [max(1, int(limit))],
             ).fetchall()
+        row_dicts = [dict(row) for row in rows]
+        if not owner_bot and len(row_dicts) > 1:
+            # When an unfiltered recovery window spans >=2 distinct real bot_ids
+            # (e.g. after switching QQ bot accounts on the same default UMO),
+            # slice to the earliest contiguous run of the first real bot_id so
+            # each bot's timeline summarizes cleanly without cross-bot mixing
+            # or permanent bot_conflict deadlocks.
+            def _row_real_bot(item: dict[str, Any]) -> str:
+                raw_meta = item.get("metadata")
+                meta = json_loads(raw_meta, {}) if isinstance(raw_meta, str) else raw_meta
+                candidates = [clean_text(item.get("bot_id"), 160)]
+                if isinstance(meta, dict):
+                    candidates.append(clean_text(meta.get("bot_id"), 160))
+                    candidates.append(clean_text(meta.get("owner_bot_id"), 160))
+                for cand in candidates:
+                    if cand and not is_synthetic_bot_id(cand):
+                        return cand
+                return ""
+
+            real_bots_in_window = {b for b in (_row_real_bot(r) for r in row_dicts) if b}
+            if len(real_bots_in_window) >= 2:
+                primary_bot = ""
+                isolated_rows: list[dict[str, Any]] = []
+                for item in row_dicts:
+                    rb = _row_real_bot(item)
+                    if not rb:
+                        isolated_rows.append(item)
+                        continue
+                    if not primary_bot:
+                        primary_bot = rb
+                        isolated_rows.append(item)
+                    elif rb == primary_bot:
+                        isolated_rows.append(item)
+                    else:
+                        break
+                if isolated_rows:
+                    row_dicts = isolated_rows
+                    first_ts = clean_text(row_dicts[0].get("occurred_at"), 80)
+                    return {
+                        "total": len(row_dicts),
+                        "first_occurred_at": first_ts or (first["occurred_at"] if first else ""),
+                        "rows": row_dicts,
+                    }
         return {
             "total": int(total or 0),
             "first_occurred_at": first["occurred_at"] if first else "",
-            "rows": [dict(row) for row in rows],
+            "rows": row_dicts,
         }
 
     async def mark_timeline_summarized(self, event_ids: list[str]) -> int:
@@ -19299,6 +19343,25 @@ class MemoryStore(SummaryBatchStore):
             ).fetchone()
             self._conn.commit()
         return int(row["retry_count"] if row else 1)
+
+    async def get_summary_failure(self, session_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
+
+    def _get_summary_failure_sync(self, session_id: str) -> dict[str, Any] | None:
+        cleaned = clean_text(session_id, 200)
+        if not cleaned:
+            return None
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT * FROM summary_failures WHERE session_id=?",
+                (cleaned,),
+            ).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        raw_meta = data.get("metadata")
+        data["metadata"] = json_loads(raw_meta, {}) if isinstance(raw_meta, str) else (raw_meta or {})
+        return data
 
     async def clear_summary_failure(self, session_id: str) -> bool:
         return await self._run_sync(self._clear_summary_failure_sync, session_id)

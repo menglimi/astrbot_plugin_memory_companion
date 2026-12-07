@@ -8,7 +8,7 @@ import secrets
 import time
 
 from .astrbot_compat import event_capture_observed_at, logger
-from .identity import event_looks_like_command
+from .identity import event_looks_like_command, is_synthetic_wakeup_event
 from .models import SessionContext
 from .source_capture import SourceCapture, digest
 from .forward_extractor import (
@@ -100,7 +100,8 @@ class CaptureRuntime:
                 or getattr(event,'private_companion_req036_denied',False)
                 or s._private_companion_internal_generation_event(event)
                 or (ctx is not None and getattr(ctx, "platform", "") == "cron")
-                or (callable(platform_getter) and await platform_getter(event) == "cron")):
+                or (callable(platform_getter) and await platform_getter(event) == "cron")
+                or is_synthetic_wakeup_event(event)):
             return None
         ctx=ctx or s._normalized_session_context(await s.identity.resolve_event_context(event))
         obj=getattr(event,'message_obj',None)

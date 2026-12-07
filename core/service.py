@@ -106,6 +106,9 @@ from .identity import (
     canonical_user_id,
     event_indicates_context_reset,
     event_looks_like_command,
+    is_cron_system_prompt_text,
+    is_synthetic_bot_id,
+    is_synthetic_wakeup_event,
     looks_like_command,
     maybe_await,
     normalize_session_context_fields,
@@ -2017,7 +2020,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
     async def handle_llm_request(self, event: Any, req: Any) -> None:
-        if await self._event_platform_name(event) == "cron":
+        if is_synthetic_wakeup_event(event, platform_name=await self._event_platform_name(event)):
             return
         event_capture_observed_at(event)
         # Clear per-turn retrieval telemetry so skipped or cancelled turns do
@@ -2770,6 +2773,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not self.config.bool("memory_capture.enabled", True):
             return
         if not self.config.bool("conversation_memory.enabled", True):
+            return
+        if is_synthetic_wakeup_event(event, platform_name=await self._event_platform_name(event)):
             return
         # 宿主人格回退可能读取整段会话，等消息通过采集门槛再解析。
         ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
@@ -4216,7 +4221,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
         if getattr(event, "_memory_capture_receipt", None) is not None:
             return  # Outgoing originals are supplied only by the delivery owner.
-        if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
+        if (
+            self._private_companion_internal_generation_event(event)
+            or is_synthetic_wakeup_event(event, platform_name=await self._event_platform_name(event))
+        ):
             return
         if not self.config.bool("memory_capture.enabled", True):
             return
@@ -9857,19 +9865,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                     batch_id, f"recovery_identity_quarantined:{reason}",
                                     quarantine=True, delay=0, only_if_due=True,
                                 )
+                                self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
+                                logger.warning(
+                                    "[MemoryCompanion] 摘要恢复因身份校验失败而跳过: session=%s batch=%s reason=%s",
+                                    session_id,
+                                    batch_id,
+                                    reason,
+                                )
                             else:
                                 conflict_count = unassigned_conflict_counts.get(window_key, 0) + 1
                                 unassigned_conflict_counts[window_key] = conflict_count
                                 backoff_multiplier = min(24, 2 ** min(conflict_count - 1, 5))
                                 effective_delay = min(86400, retry_delay * backoff_multiplier)
                                 unassigned_retry_at[window_key] = time.monotonic() + effective_delay
-                            self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
-                            logger.warning(
-                                "[MemoryCompanion] 摘要恢复因身份校验失败而跳过: session=%s batch=%s reason=%s",
-                                session_id,
-                                batch_id,
-                                reason,
-                            )
+                                self._summary_recovery_status["last_skip_reason"] = f"identity:{reason}"
+                                await self._record_unassigned_identity_conflict(
+                                    session_id=session_id,
+                                    scope=scope,
+                                    reason=reason,
+                                    window_rows=list(window.get("rows") or []),
+                                    retry_delay=effective_delay,
+                                )
                             continue
                         unassigned_conflict_counts.pop(window_key, None)
                         if not self._scope_feature_enabled(context, "capture"):
@@ -9953,6 +9969,77 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         batch_metadata = persisted.get("batch_metadata")
         return self._summary_context_from_sources(batch_session, batch_scope, batch_metadata, events)
 
+    async def _record_unassigned_identity_conflict(
+        self,
+        *,
+        session_id: str,
+        scope: str,
+        reason: str,
+        window_rows: list[dict[str, Any]],
+        retry_delay: int,
+    ) -> str:
+        """Persist conflict signature to summary_failures and dedupe WARNING logs across restarts."""
+        start_id = clean_text(window_rows[0].get("id"), 120) if window_rows else ""
+        end_id = clean_text(window_rows[-1].get("id"), 120) if window_rows else ""
+        sig_payload = f"{session_id}|{scope}|{reason}|{end_id}"
+        signature = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:24]
+
+        previous_sig = ""
+        get_failure = getattr(self.store, "get_summary_failure", None)
+        if callable(get_failure):
+            try:
+                existing = await get_failure(session_id)
+                if isinstance(existing, dict):
+                    existing_meta = existing.get("metadata")
+                    if isinstance(existing_meta, dict):
+                        previous_sig = clean_text(existing_meta.get("conflict_signature"), 64)
+            except Exception:
+                previous_sig = ""
+
+        seen_sigs = self.__dict__.setdefault("_logged_conflict_signatures", set())
+        already_logged = (previous_sig == signature) or (signature in seen_sigs)
+        seen_sigs.add(signature)
+
+        next_retry_at = (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(retry_delay)))).isoformat()
+        record_failure = getattr(self.store, "record_summary_failure", None)
+        if callable(record_failure):
+            try:
+                await record_failure(
+                    session_id=session_id,
+                    scope=scope,
+                    start_timeline_id=start_id,
+                    end_timeline_id=end_id,
+                    error=reason,
+                    metadata={
+                        "conflict_signature": signature,
+                        "next_retry_at": next_retry_at,
+                        "unassigned_event_count": len(window_rows),
+                    },
+                )
+            except Exception:
+                logger.debug(
+                    "[MemoryCompanion] 持久化未成批冲突签名失败: session=%s reason=%s",
+                    session_id,
+                    reason,
+                    exc_info=True,
+                )
+
+        if already_logged:
+            logger.debug(
+                "[MemoryCompanion] 摘要恢复冲突未变化，沿用静默冷却: session=%s reason=%s sig=%s",
+                session_id,
+                reason,
+                signature,
+            )
+        else:
+            logger.warning(
+                "[MemoryCompanion] 摘要恢复因身份校验失败而跳过: session=%s batch= reason=%s"
+                "（同一冲突仅告警一次；请前往「记忆面板 → 维护与迁移 → 健康诊所」一键诊断与无损修复）",
+                session_id,
+                reason,
+            )
+        return signature
+
     def _summary_identity_retry_delay_seconds(self, poll_interval: int) -> int:
         return max(
             poll_interval,
@@ -10027,15 +10114,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 metadata = json_loads(metadata, {})
             event_metadata.append(metadata if isinstance(metadata, dict) else {})
 
-        # Older AstrBot cron events carried the scheduler's transport identity.
-        # Keep the rest of each source available for persona and target checks.
+        # Older AstrBot cron events (<=4.29) had platform=="cron" & bot_id=="astrbot";
+        # AstrBot 4.30+ AgentWakeupEvent carries the real adapter platform with
+        # synthetic bot_id=="astrbot". Strip transport fields from purely synthetic
+        # "astrbot" rows ONLY when the remaining sources agree on a single real bot_id.
         transport_keys = {"platform", "bot_id", "owner_bot_id"}
 
+        def is_synthetic_astrbot_source(source: dict[str, Any]) -> bool:
+            owners = {
+                clean_text(source.get(key), 160).casefold()
+                for key in ("bot_id", "owner_bot_id")
+                if clean_text(source.get(key), 160)
+            }
+            if owners == {"astrbot"}:
+                return True
+            if clean_text(source.get("platform"), 160).casefold() == "cron" and not (owners - {"astrbot"}):
+                return True
+            return False
+
         def without_cron_transport(source: dict[str, Any]) -> dict[str, Any]:
-            if clean_text(source.get("platform"), 160) == "cron":
-                owners = {clean_text(source.get(key), 160) for key in ("bot_id", "owner_bot_id")}
-                if owners - {""} == {"astrbot"}:
-                    return {key: value for key, value in source.items() if key not in transport_keys}
+            if is_synthetic_astrbot_source(source):
+                return {key: value for key, value in source.items() if key not in transport_keys}
             return source
 
         sources = [batch_metadata, *event_metadata]
@@ -10166,7 +10265,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         for event, original, metadata in zip(events, event_metadata, metadata_sources[1:]):
             row_bot_id = clean_text(event.get("bot_id"), 120)
             if row_bot_id and row_bot_id != bot_id and not (
-                row_bot_id == "astrbot" and metadata is not original
+                is_synthetic_bot_id(row_bot_id) and metadata is not original
             ):
                 return None, "event_bot_mismatch"
             event_bot_values = [
@@ -14160,7 +14259,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """Keep static tool contracts, session-frozen Layer 2 core memory, and hot person card."""
         if bool(getattr(event, "private_companion_req036_denied", False)):
             return
-        if self._private_companion_internal_generation_event(event):
+        if self._private_companion_internal_generation_event(event) or is_synthetic_wakeup_event(event):
             return
         if self._event_platform_name_sync(event) == "cron":
             return
@@ -14200,7 +14299,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (
             not self.config.bool("memory_injection.enabled", True)
             or self._p5_gate_enabled("memory_recall")
-            or ctx.platform == "cron"
+            or is_synthetic_wakeup_event(event, platform_name=ctx.platform)
             or event_looks_like_command(event, ctx.message_text)
             or not self._scope_feature_enabled(ctx, "recall")
         ):
