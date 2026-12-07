@@ -350,13 +350,16 @@ class GhostPersonWeightStoreTests(unittest.IsolatedAsyncioTestCase):
 
         # 1. Without _run_sync (standalone), routes through _run_recoverable_database_operation
         called_recoverable = []
-        orig_recoverable = self.store._run_recoverable_database_operation
+        run_sync = self.store._run_sync
 
         async def _spy_recoverable(fn, *args, **kwargs):
             called_recoverable.append((fn, args, kwargs))
-            return await orig_recoverable(fn, *args, **kwargs)
+            return await run_sync(fn, *args, **kwargs)
 
-        with patch.object(self.store, "_run_recoverable_database_operation", side_effect=_spy_recoverable):
+        with (
+            patch.object(self.store, "_run_sync", None, create=True),
+            patch.object(self.store, "_run_recoverable_database_operation", side_effect=_spy_recoverable),
+        ):
             res = await self.store.prune_ghost_person_weights(bot_ids=["bot-main"], dry_run=True)
         self.assertTrue(res["ok"])
         self.assertEqual(1, len(called_recoverable))

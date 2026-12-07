@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 try:
@@ -594,14 +595,15 @@ class SuppressedTurnAndSanitizeTests(unittest.IsolatedAsyncioTestCase):
         # Without _run_sync, withdraw_timeline_message must delegate to _run_recoverable_database_operation
         # (never bare asyncio.to_thread).
         recoverable_calls: list[tuple] = []
-        orig_recoverable = store._run_recoverable_database_operation
+        run_sync = store._run_sync
 
         async def _tracked_recoverable(op, *args, **kwargs):
             recoverable_calls.append((op, args, kwargs))
-            return await orig_recoverable(op, *args, **kwargs)
+            return await run_sync(op, *args, **kwargs)
 
         store._run_recoverable_database_operation = _tracked_recoverable  # type: ignore[method-assign]
-        res1 = await store.withdraw_timeline_message("qq:FriendMessage:u999", "missing-id")
+        with patch.object(store, "_run_sync", None, create=True):
+            res1 = await store.withdraw_timeline_message("qq:FriendMessage:u999", "missing-id")
         self.assertTrue(res1["ok"])
         self.assertFalse(res1["withdrawn"])
         self.assertEqual(1, len(recoverable_calls))
