@@ -1,19 +1,37 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import importlib
 import json
 import math
 import re
+import secrets
 import shutil
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .astrbot_compat import logger
+from .chat_import_upload import (
+    CHUNK_THRESHOLD_BYTES,
+    DEFAULT_CHUNK_BYTES,
+    DEFAULT_MAX_UPLOAD_MB,
+    MAX_CHUNK_BYTES,
+    MAX_MAX_UPLOAD_MB,
+    MIN_MAX_UPLOAD_MB,
+    SUPPORTED_IMPORT_EXTENSIONS,
+    TELEGRAM_HTML_EXPORT_HINT,
+    ChunkedUploadManager,
+    LocalImportPathGuard,
+    LocalImportSecurityError,
+    clamp_max_upload_mb,
+    rmtree_win_safe,
+    validate_import_extension,
+)
 from .identity import parse_scope_from_session
 from .local_time import local_tz, timezone_name
 from .models import (
@@ -23,9 +41,27 @@ from .models import (
     clean_text,
     is_valid_person_id,
     json_dumps,
+    sanitize_utf8_text,
     stable_fingerprint,
     utc_now,
 )
+from .telegram_import import (
+    MAX_UPLOAD_MESSAGES_GUARD,
+    TelegramExportParser,
+    TelegramParseResult,
+    _StreamingJsonReader,
+)
+
+
+MAX_TELEGRAM_SELECTION_DIRS = 4
+
+
+class _ProviderTruncationError(RuntimeError):
+    """Raised when a JSON LLM call failed because output was truncated."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.saw_truncation = True
 
 
 FULL_HEADER = re.compile(
@@ -379,6 +415,12 @@ class HistoricalChatParser:
                 elif HEADER_LIKE.match(line.strip()):
                     header_like_lines.append({"line": index + 1, "text": clean_text(line, 160)})
         if not headers:
+            head_lower = normalized[:4096].lower()
+            if (
+                ("<!doctype html" in head_lower or "<html" in head_lower)
+                and ("telegram" in head_lower or 'class="history"' in head_lower or 'class="message default"' in head_lower)
+            ):
+                raise ValueError(TELEGRAM_HTML_EXPORT_HINT)
             raise ValueError("没有识别到“说话人: 时间戳”格式的消息头")
 
         if labeled_result is None:
@@ -432,11 +474,11 @@ class HistoricalChatParser:
                 inferred_count += 1
 
             if "content" in header:
-                content = str(header.get("content") or "").strip()
+                content = sanitize_utf8_text(header.get("content")).strip()
             else:
                 start = int(header["line_index"]) + 1
                 end = int(headers[sequence]["line_index"]) if sequence < len(headers) else len(lines)
-                content = "\n".join(lines[start:end]).strip()
+                content = sanitize_utf8_text("\n".join(lines[start:end])).strip()
             if not content:
                 empty_messages += 1
                 continue
@@ -642,7 +684,10 @@ class HistoricalChatSegmenter:
 
 
 class HistoricalChatImporter:
-    MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+    DEFAULT_MAX_UPLOAD_MB = DEFAULT_MAX_UPLOAD_MB
+    MIN_MAX_UPLOAD_MB = MIN_MAX_UPLOAD_MB
+    MAX_MAX_UPLOAD_MB = MAX_MAX_UPLOAD_MB
+    MAX_UPLOAD_BYTES = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
     IDENTITY_LINKS_VERSION = 2
     SUMMARY_PERSPECTIVE_VERSION = 1
     DETAIL_SCHEMA_VERSION = 1
@@ -657,7 +702,43 @@ class HistoricalChatImporter:
         self.upload_root.mkdir(parents=True, exist_ok=True)
         self.batch_root.mkdir(parents=True, exist_ok=True)
         self.parser = HistoricalChatParser()
+        self.telegram_parser = TelegramExportParser()
+        self.chunk_uploads = ChunkedUploadManager(self.root / "chunk_sessions")
+        self.local_path_guard = LocalImportPathGuard(Path(service.data_dir))
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def max_upload_mb(self) -> int:
+        config = getattr(self.service, "config", None)
+        getter = getattr(config, "get", None)
+        if callable(getter):
+            try:
+                raw_value = getter("historical_chat_import.max_upload_mb", None)
+                if raw_value is not None:
+                    return clamp_max_upload_mb(raw_value, default=self.DEFAULT_MAX_UPLOAD_MB)
+            except Exception:
+                pass
+        return clamp_max_upload_mb(
+            self._config_int("max_upload_mb", self.DEFAULT_MAX_UPLOAD_MB),
+            default=self.DEFAULT_MAX_UPLOAD_MB,
+        )
+
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb() * 1024 * 1024
+
+    def import_capabilities(self) -> dict[str, Any]:
+        limit_mb = self.max_upload_mb()
+        return {
+            "max_upload_mb": limit_mb,
+            "max_upload_bytes": limit_mb * 1024 * 1024,
+            "min_upload_mb": self.MIN_MAX_UPLOAD_MB,
+            "max_upload_mb_ceiling": self.MAX_MAX_UPLOAD_MB,
+            "chunk_threshold_bytes": CHUNK_THRESHOLD_BYTES,
+            "default_chunk_bytes": DEFAULT_CHUNK_BYTES,
+            "max_chunk_bytes": MAX_CHUNK_BYTES,
+            "supported_extensions": sorted(SUPPORTED_IMPORT_EXTENSIONS),
+            "allowed_local_root": str(self.local_path_guard.allowed_root.resolve(strict=False)),
+            "default_local_dir": str(self.local_path_guard.inbox_dir.resolve(strict=False)),
+        }
 
     def _config_int(self, key: str, default: int) -> int:
         config = getattr(self.service, "config", None)
@@ -705,10 +786,58 @@ class HistoricalChatImporter:
             raise ValueError("上传预览 ID 无效")
         return self.upload_root / normalized
 
-    def _cleanup_staged_uploads(self, *, keep: str = "", max_age_days: int = 7) -> None:
-        cutoff = datetime.now(tz=timezone.utc) - timedelta(days=max(1, max_age_days))
-        for child in self.upload_root.iterdir():
-            if not child.is_dir() or child.name == keep:
+    def _cleanup_staged_uploads(
+        self,
+        *,
+        keep: str = "",
+        max_age_days: int = 7,
+        max_tgselect_dirs: int = MAX_TELEGRAM_SELECTION_DIRS,
+    ) -> None:
+        now = datetime.now(tz=timezone.utc)
+        cutoff = now - timedelta(days=max(1, max_age_days))
+        selection_cutoff = now - timedelta(hours=1)
+        self.chunk_uploads.cleanup_expired_sessions()
+        active_tgselect: list[tuple[float, Path]] = []
+        for child in list(self.upload_root.iterdir()):
+            if not child.is_dir():
+                continue
+            if child.name.startswith("tgselect_"):
+                if child.name == keep:
+                    try:
+                        active_tgselect.append((child.stat().st_mtime, child))
+                    except OSError:
+                        pass
+                    continue
+                sel_path = child / "selection.json"
+                created_dt: datetime | None = None
+                if sel_path.is_file():
+                    try:
+                        meta = json.loads(sel_path.read_text(encoding="utf-8"))
+                        created = datetime.fromisoformat(str(meta.get("created_at") or "").replace("Z", "+00:00"))
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=timezone.utc)
+                        created_dt = created.astimezone(timezone.utc)
+                    except Exception:
+                        created_dt = None
+                if created_dt is None:
+                    # Orphaned directory (e.g. crashed between copyfile and writing selection.json)
+                    try:
+                        mtime = child.stat().st_mtime
+                        source_json = child / "source.json"
+                        if source_json.is_file():
+                            mtime = max(mtime, source_json.stat().st_mtime)
+                        created_dt = datetime.fromtimestamp(mtime, tz=timezone.utc)
+                    except OSError:
+                        continue
+                if created_dt < selection_cutoff:
+                    try:
+                        rmtree_win_safe(child)
+                    except OSError:
+                        continue
+                else:
+                    active_tgselect.append((created_dt.timestamp(), child))
+                continue
+            if child.name == keep:
                 continue
             manifest_path = child / "manifest.json"
             try:
@@ -718,10 +847,22 @@ class HistoricalChatImporter:
                     created = created.replace(tzinfo=timezone.utc)
                 if created.astimezone(timezone.utc) >= cutoff:
                     continue
-                shutil.rmtree(child)
+                rmtree_win_safe(child)
             except Exception:
                 # 无法确认创建时间的目录不自动删除，避免误清理用户档案。
                 continue
+
+        cap = max(1, int(max_tgselect_dirs))
+        if len(active_tgselect) > cap:
+            # Keep `keep` and newest directories up to `cap`; evict oldest tgselect_* dirs.
+            active_tgselect.sort(key=lambda pair: (pair[1].name == keep, pair[0]), reverse=True)
+            for _ts, stale_dir in active_tgselect[cap:]:
+                if stale_dir.name == keep:
+                    continue
+                try:
+                    rmtree_win_safe(stale_dir)
+                except OSError:
+                    continue
 
     def clear_archives(self) -> dict[str, int]:
         files = 0
@@ -732,9 +873,11 @@ class HistoricalChatImporter:
                     files += 1
                 elif path.is_dir():
                     directories += 1
-            shutil.rmtree(self.root)
+            rmtree_win_safe(self.root)
         self.upload_root.mkdir(parents=True, exist_ok=True)
         self.batch_root.mkdir(parents=True, exist_ok=True)
+        self.chunk_uploads.session_root.mkdir(parents=True, exist_ok=True)
+        self.local_path_guard.inbox_dir.mkdir(parents=True, exist_ok=True)
         self._tasks.clear()
         return {"files": files, "directories": directories}
 
@@ -779,12 +922,24 @@ class HistoricalChatImporter:
             blocks.append(f"{speaker}: {local_time}\n{content}")
         return "\n\n".join(blocks).strip() + "\n"
 
+    @staticmethod
+    def _write_structured_source_file(target: Path, messages: list[dict[str, Any]]) -> None:
+        with target.open("w", encoding="utf-8", newline="\n") as handle:
+            for index, item in enumerate(messages):
+                if index > 0:
+                    handle.write("\n\n")
+                speaker = clean_text(item.get("speaker"), 80) or "未知说话人"
+                local_time = clean_text(item.get("local_time"), 80)
+                content = sanitize_utf8_text(item.get("content")).strip()
+                handle.write(f"{speaker}: {local_time}\n{content}")
+            handle.write("\n")
+
     def _stage_parsed_messages(
         self,
         *,
         source_name: str,
         source_hash: str,
-        source_text: str,
+        source_text: str | None,
         source_encoding: str,
         base_year: int,
         messages: list[dict[str, Any]],
@@ -835,8 +990,11 @@ class HistoricalChatImporter:
         self._cleanup_staged_uploads(keep=upload_id)
         upload_dir = self._upload_dir(upload_id)
         upload_dir.mkdir(parents=True, exist_ok=True)
-        normalized_source = str(source_text or "").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
-        (upload_dir / "source.txt").write_text(normalized_source, encoding="utf-8", newline="\n")
+        if isinstance(source_text, str):
+            normalized_source = sanitize_utf8_text(source_text).replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+            (upload_dir / "source.txt").write_text(normalized_source, encoding="utf-8", newline="\n")
+        else:
+            self._write_structured_source_file(upload_dir / "source.txt", messages)
         with (upload_dir / "parsed.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
             for item in messages:
                 handle.write(json_dumps(item) + "\n")
@@ -861,7 +1019,7 @@ class HistoricalChatImporter:
             "created_at": utc_now(),
         }
         (upload_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2),
+            sanitize_utf8_text(json.dumps(manifest, ensure_ascii=False, indent=2)),
             encoding="utf-8",
         )
         return manifest
@@ -908,7 +1066,7 @@ class HistoricalChatImporter:
                     parts.append(value)
             else:
                 parts.append(cls._qq_chat_exporter_placeholder(element_type))
-        text = "".join(parts).strip()
+        text = sanitize_utf8_text("".join(parts)).strip()
         return text or cls._qq_chat_exporter_placeholder(clean_text(raw.get("type"), 40))
 
     @staticmethod
@@ -955,11 +1113,99 @@ class HistoricalChatImporter:
         raw_messages = payload.get("messages") if isinstance(payload, dict) else None
         if clean_text(metadata.get("name"), 80) != "QQChatExporter" or not isinstance(raw_messages, list):
             raise ValueError(
-                "该 JSON 不是 QQChatExporter 聊天导出文件；请导入 QQChatExporter 的聊天记录 JSON，"
+                "该 JSON 不是 QQChatExporter 或 Telegram Desktop 聊天导出文件；"
+                "请导入 QQChatExporter JSON 或 Telegram Desktop 导出的 result.json，"
                 "其他记忆备份请使用对应的可移植档案入口"
             )
-
         chat_info = payload.get("chatInfo") if isinstance(payload.get("chatInfo"), dict) else {}
+        source_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        return self._stage_qq_chat_exporter_payload(
+            source_name=source_name,
+            source_hash=source_hash,
+            source_encoding=source_encoding,
+            metadata=metadata,
+            chat_info=chat_info,
+            raw_messages=raw_messages,
+            source_text=source_text,
+        )
+
+    def _stage_qq_chat_exporter_file(
+        self,
+        *,
+        file_path: Path,
+        source_name: str,
+        source_hash: str,
+    ) -> dict[str, Any]:
+        """Stream-parse a QQChatExporter JSON file without loading the entire file into RAM."""
+        metadata: dict[str, Any] = {}
+        chat_info: dict[str, Any] = {}
+        has_messages = False
+        messages_before_chat_info = False
+
+        # First locate metadata & chatInfo; if messages appears after them (standard format),
+        # stream messages in the same single pass.
+        with file_path.open("r", encoding="utf-8-sig", errors="strict") as handle:
+            reader = _StreamingJsonReader(handle)
+            for key in reader.iter_object_keys():
+                if key == "metadata" and reader.peek_char() == "{":
+                    val = reader.read_value()
+                    if isinstance(val, dict):
+                        metadata = val
+                elif key == "chatInfo" and reader.peek_char() == "{":
+                    val = reader.read_value()
+                    if isinstance(val, dict):
+                        chat_info = val
+                elif key == "messages" and reader.peek_char() == "[":
+                    has_messages = True
+                    if clean_text(metadata.get("name"), 80) == "QQChatExporter" and chat_info:
+                        return self._stage_qq_chat_exporter_payload(
+                            source_name=source_name,
+                            source_hash=source_hash,
+                            source_encoding="utf-8",
+                            metadata=metadata,
+                            chat_info=chat_info,
+                            raw_messages=reader.iter_array_items(),
+                            source_text=None,
+                        )
+                    messages_before_chat_info = True
+                    reader.skip_value()
+                else:
+                    reader.skip_value()
+
+        if clean_text(metadata.get("name"), 80) != "QQChatExporter" or not has_messages:
+            raise ValueError(
+                "该 JSON 不是 QQChatExporter 或 Telegram Desktop 聊天导出文件；"
+                "请导入 QQChatExporter JSON 或 Telegram Desktop 导出的 result.json，"
+                "其他记忆备份请使用对应的可移植档案入口"
+            )
+        if messages_before_chat_info:
+            with file_path.open("r", encoding="utf-8-sig", errors="strict") as handle:
+                reader = _StreamingJsonReader(handle)
+                for key in reader.iter_object_keys():
+                    if key == "messages" and reader.peek_char() == "[":
+                        return self._stage_qq_chat_exporter_payload(
+                            source_name=source_name,
+                            source_hash=source_hash,
+                            source_encoding="utf-8",
+                            metadata=metadata,
+                            chat_info=chat_info,
+                            raw_messages=reader.iter_array_items(),
+                            source_text=None,
+                        )
+                    reader.skip_value()
+        raise ValueError("QQChatExporter 文件中没有可导入的非系统消息；请检查导出内容和消息时间")
+
+    def _stage_qq_chat_exporter_payload(
+        self,
+        *,
+        source_name: str,
+        source_hash: str,
+        source_encoding: str,
+        metadata: dict[str, Any],
+        chat_info: dict[str, Any],
+        raw_messages: Iterable[Any],
+        source_text: str | None,
+    ) -> dict[str, Any]:
         self_uin = clean_text(chat_info.get("selfUin"), 120)
         self_uid = clean_text(chat_info.get("selfUid"), 120)
         self_name = clean_text(chat_info.get("selfName"), 80) or self_uin
@@ -968,7 +1214,6 @@ class HistoricalChatImporter:
         peer_name = clean_text(chat_info.get("name"), 80) or peer_uin
         self_ids = {value for value in (self_uin, self_uid) if value}
         peer_ids = {value for value in (peer_uin, peer_uid) if value}
-        source_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
         conversation_identity = stable_fingerprint(
             "qq_chat_exporter",
             clean_text(chat_info.get("type"), 40).casefold(),
@@ -1159,24 +1404,186 @@ class HistoricalChatImporter:
             source_encoding=source_encoding,
         )
 
-    def stage_upload(self, *, filename: str, content: bytes, base_year: int = 0) -> dict[str, Any]:
-        if len(content) > self.MAX_UPLOAD_BYTES:
-            raise ValueError("对话文件不能超过 8 MiB")
+    def _selection_dir(self, selection_token: str) -> Path:
+        normalized = clean_text(selection_token, 80)
+        if not re.fullmatch(r"tgselect_[0-9a-f]{24}", normalized):
+            raise ValueError("Telegram 会话选择令牌无效或已过期，请重新上传文件")
+        return self.upload_root / normalized
+
+    def _stage_telegram_parse_result(
+        self,
+        *,
+        source_name: str,
+        source_hash: str,
+        parsed: TelegramParseResult,
+        raw_source_path: Path | None = None,
+        raw_source_bytes: bytes | None = None,
+        local_relative_path: str = "",
+    ) -> dict[str, Any]:
+        if parsed.needs_chat_selection:
+            self._cleanup_staged_uploads()
+            selection_token = ""
+            if not local_relative_path:
+                selection_token = "tgselect_" + secrets.token_hex(12)
+                sel_dir = self.upload_root / selection_token
+                sel_dir.mkdir(parents=True, exist_ok=True)
+                target_json = sel_dir / "source.json"
+                try:
+                    if raw_source_path is not None and raw_source_path.is_file():
+                        shutil.copyfile(raw_source_path, target_json)
+                    elif raw_source_bytes is not None:
+                        target_json.write_bytes(raw_source_bytes)
+                    else:
+                        raise ValueError("无法暂存 Telegram 多会话导出文件，请重试")
+                    (sel_dir / "selection.json").write_text(
+                        json.dumps(
+                            {
+                                "selection_token": selection_token,
+                                "source_name": clean_text(source_name, 240) or "result.json",
+                                "source_hash": clean_text(source_hash, 120),
+                                "created_at": utc_now(),
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    try:
+                        rmtree_win_safe(sel_dir)
+                    except OSError:
+                        pass
+                    raise
+                self._cleanup_staged_uploads(keep=selection_token)
+            return {
+                "needs_chat_selection": True,
+                "selection_token": selection_token,
+                "local_path": clean_text(local_relative_path, 600),
+                "source_name": clean_text(source_name, 240) or "result.json",
+                "source_kind": "telegram_export",
+                "source_format": parsed.source_format,
+                "chats": parsed.chats,
+                "personal_information": parsed.personal_information,
+            }
+
+        speakers = list((parsed.stats.get("speakers") or {}).keys())
+        base_identity = self._identity_context(speakers)
+        merged_identity = dict(base_identity) if isinstance(base_identity, dict) else {}
+        tg_identity = parsed.identity_context if isinstance(parsed.identity_context, dict) else {}
+        if tg_identity.get("bot"):
+            merged_bot = dict(merged_identity.get("bot") or {})
+            merged_bot.update(tg_identity["bot"])
+            merged_identity["bot"] = merged_bot
+        if tg_identity.get("target_users") and not merged_identity.get("target_users"):
+            merged_identity["target_users"] = list(tg_identity["target_users"])
+        merged_identity["available"] = bool(merged_identity.get("available") or tg_identity.get("available"))
+
+        heuristic_by_speaker = {
+            item["speaker"]: item
+            for item in self._suggest_speaker_roles(parsed.messages, merged_identity)
+        }
+        suggestions: list[dict[str, Any]] = []
+        for item in parsed.speaker_suggestions:
+            sp = item["speaker"]
+            merged = dict(heuristic_by_speaker.get(sp) or {})
+            if item.get("suggested_role") and item["suggested_role"] != "unknown":
+                merged.update(item)
+            else:
+                merged.setdefault("speaker", sp)
+                merged.setdefault("message_count", item.get("message_count", 0))
+                if item.get("entity_id") and not merged.get("entity_id"):
+                    merged["entity_id"] = item["entity_id"]
+            suggestions.append(merged)
+
+        display_name = clean_text(source_name, 200) or "result.json"
+        if parsed.chat_name and parsed.source_format == "telegram_export_multi_json":
+            display_name = f"{display_name} · {parsed.chat_name}"
+
+        return self.stage_structured_messages(
+            source_name=display_name,
+            source_hash=source_hash,
+            messages=parsed.messages,
+            stats=parsed.stats,
+            source_kind="telegram_export",
+            source_metadata=parsed.source_metadata,
+            identity_context=merged_identity,
+            speaker_suggestions=suggestions,
+            truncated=parsed.truncated,
+            warnings=parsed.warnings,
+            source_text=None,
+            source_encoding="utf-8",
+        )
+
+    def _stage_json_bytes(
+        self,
+        *,
+        source_name: str,
+        content: bytes,
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        text, source_encoding = self._decode_upload(content)
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+        try:
+            inspection = self.telegram_parser.inspect_text(normalized)
+        except ValueError as exc:
+            raise ValueError(
+                f"JSON 解析失败：{exc}；请确认文件完整，并使用 QQChatExporter 或 Telegram Desktop 导出的聊天记录 JSON"
+            ) from exc
+        if inspection.format_kind == "qq_chat_exporter":
+            return self._stage_qq_chat_exporter_json(
+                source_name=source_name,
+                source_text=normalized,
+                source_encoding=source_encoding,
+            )
+        if inspection.format_kind in {"telegram_single", "telegram_multi"}:
+            source_hash = hashlib.sha256(content).hexdigest()
+            parsed = self.telegram_parser.parse_text(
+                normalized,
+                source_hash=source_hash,
+                chat_id=chat_id,
+                max_messages=MAX_UPLOAD_MESSAGES_GUARD,
+                inspection=inspection,
+            )
+            return self._stage_telegram_parse_result(
+                source_name=source_name,
+                source_hash=source_hash,
+                parsed=parsed,
+                raw_source_bytes=content,
+            )
+        raise ValueError(
+            "该 JSON 不是 QQChatExporter 或 Telegram Desktop 聊天导出文件；"
+            "请导入 QQChatExporter JSON 或 Telegram Desktop 导出的 result.json，"
+            "其他记忆备份请使用对应的可移植档案入口"
+        )
+
+    def stage_upload(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        base_year: int = 0,
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        limit_bytes = self.max_upload_bytes()
+        limit_mb = self.max_upload_mb()
+        if len(content) > limit_bytes:
+            raise ValueError(
+                f"对话文件不能超过 {limit_mb} MiB（可在「设置 → 历史聊天导入」中调大至 128 MiB，或使用本地白名单路径直读）"
+            )
         base_year = int(base_year or 0)
         if base_year and not 1970 <= base_year <= 2200:
             raise ValueError("缺失年份起点必须在 1970 到 2200 之间")
         safe_name = Path(str(filename or "conversation.txt")).name
         suffix = Path(safe_name).suffix.lower()
-        if suffix not in {".txt", ".log", ".md", ".json"}:
-            raise ValueError("仅支持 TXT、LOG、Markdown 或 QQChatExporter JSON 文件")
+        validate_import_extension(suffix)
+        if suffix == ".json":
+            return self._stage_json_bytes(
+                source_name=safe_name,
+                content=content,
+                chat_id=chat_id,
+            )
         text, source_encoding = self._decode_upload(content)
         normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
-        if suffix == ".json":
-            return self._stage_qq_chat_exporter_json(
-                source_name=safe_name,
-                source_text=normalized,
-                source_encoding=source_encoding,
-            )
         source_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
         parsed = self.parser.parse(normalized, source_hash=source_hash, base_year=base_year)
         parse_stats = parsed.get("stats") if isinstance(parsed.get("stats"), dict) else {}
@@ -1201,6 +1608,266 @@ class HistoricalChatImporter:
             source_kind="text_file",
             warnings=warnings,
         )
+
+    @staticmethod
+    def _read_text_file_chunked_with_hash(path: Path) -> tuple[str, str, str]:
+        """Stream-decode a text file in 64 KiB chunks while computing normalized UTF-8 SHA-256."""
+        for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+            decoder = codecs.getincrementaldecoder(encoding)("strict")
+            hasher = hashlib.sha256()
+            pieces: list[str] = []
+            pending_cr = False
+            first_chunk = True
+            try:
+                with path.open("rb") as handle:
+                    while True:
+                        raw = handle.read(65536)
+                        if not raw:
+                            break
+                        if b"\x00" in raw:
+                            raise ValueError("对话文件包含 NUL 字节，无法按纯文本解析")
+                        decoded = decoder.decode(raw, final=False)
+                        if not decoded:
+                            continue
+                        if first_chunk:
+                            decoded = decoded.lstrip("\ufeff")
+                            first_chunk = False
+                        if pending_cr:
+                            decoded = "\r" + decoded
+                            pending_cr = False
+                        if decoded.endswith("\r"):
+                            decoded = decoded[:-1]
+                            pending_cr = True
+                        if "\r" in decoded:
+                            decoded = decoded.replace("\r\n", "\n").replace("\r", "\n")
+                        if decoded:
+                            pieces.append(decoded)
+                            hasher.update(decoded.encode("utf-8"))
+                    tail = decoder.decode(b"", final=True)
+                    if pending_cr:
+                        tail = "\r" + tail
+                    if first_chunk:
+                        tail = tail.lstrip("\ufeff")
+                    if "\r" in tail:
+                        tail = tail.replace("\r\n", "\n").replace("\r", "\n")
+                    if tail:
+                        pieces.append(tail)
+                        hasher.update(tail.encode("utf-8"))
+                normalized = "".join(pieces)
+                if not normalized:
+                    raise ValueError("上传文件为空")
+                return normalized, encoding, hasher.hexdigest()
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("无法识别文本编码；请保存为 UTF-8 后重试")
+
+    def stage_file_path(
+        self,
+        *,
+        file_path: Path,
+        filename: str = "",
+        base_year: int = 0,
+        chat_id: str = "",
+        source_hash: str = "",
+        local_relative_path: str = "",
+    ) -> dict[str, Any]:
+        """Stage a chat export file from disk using bounded streaming I/O (zero full read_bytes)."""
+        path = Path(file_path)
+        if not path.is_file():
+            raise ValueError("文件不存在或无法读取")
+        safe_name = Path(str(filename or path.name or "conversation.txt")).name
+        suffix = Path(safe_name).suffix.lower()
+        validate_import_extension(suffix)
+        size = path.stat().st_size
+        if size <= 0:
+            raise ValueError("导入文件为空")
+        limit_bytes = self.max_upload_bytes()
+        limit_mb = self.max_upload_mb()
+        if size > limit_bytes:
+            raise ValueError(
+                f"对话文件大小（{size / (1024 * 1024):.1f} MiB）超过当前上限 {limit_mb} MiB；"
+                "请在「设置 → 历史聊天导入」中调大单文件上限（最大 128 MiB）后重试"
+            )
+        base_year = int(base_year or 0)
+        if base_year and not 1970 <= base_year <= 2200:
+            raise ValueError("缺失年份起点必须在 1970 到 2200 之间")
+
+        if suffix == ".json":
+            resolved_hash = clean_text(source_hash, 128)
+            try:
+                if resolved_hash:
+                    inspection = self.telegram_parser.inspect_file(path)
+                else:
+                    inspection, resolved_hash = self.telegram_parser.inspect_file_with_hash(path)
+            except UnicodeDecodeError as exc:
+                raise ValueError("无法识别 JSON 文件编码；请保存为 UTF-8 后重试") from exc
+            except ValueError as exc:
+                raise ValueError(
+                    f"JSON 解析失败：{exc}；请确认文件完整，并使用 QQChatExporter 或 Telegram Desktop 导出的聊天记录 JSON"
+                ) from exc
+
+            if inspection.format_kind in {"telegram_single", "telegram_multi"}:
+                parsed = self.telegram_parser.parse_file(
+                    path,
+                    source_hash=resolved_hash,
+                    chat_id=chat_id,
+                    max_messages=MAX_UPLOAD_MESSAGES_GUARD,
+                    inspection=inspection,
+                )
+                return self._stage_telegram_parse_result(
+                    source_name=safe_name,
+                    source_hash=resolved_hash,
+                    parsed=parsed,
+                    raw_source_path=path,
+                    local_relative_path=local_relative_path,
+                )
+            if inspection.format_kind == "qq_chat_exporter":
+                return self._stage_qq_chat_exporter_file(
+                    file_path=path,
+                    source_name=safe_name,
+                    source_hash=resolved_hash or self.telegram_parser._sha256_file(path),
+                )
+            raise ValueError(
+                "该 JSON 不是 QQChatExporter 或 Telegram Desktop 聊天导出文件；"
+                "请导入 QQChatExporter JSON 或 Telegram Desktop 导出的 result.json，"
+                "其他记忆备份请使用对应的可移植档案入口"
+            )
+
+        normalized, source_encoding, computed_hash = self._read_text_file_chunked_with_hash(path)
+        resolved_hash = clean_text(source_hash, 128) or computed_hash
+        parsed = self.parser.parse(normalized, source_hash=resolved_hash, base_year=base_year)
+        parse_stats = parsed.get("stats") if isinstance(parsed.get("stats"), dict) else {}
+        warnings: list[str] = []
+        if parse_stats.get("source_format") == "labeled_fields":
+            warnings.append(
+                "已识别字段式导出，系统已将“时间 / 内容”等结构字段排除出说话人列表"
+            )
+        speaker_count = int(parse_stats.get("speaker_count") or 0)
+        if speaker_count > 12:
+            warnings.append(
+                f"当前识别到 {speaker_count} 个说话人；如果这是私聊记录，请先检查导出格式和发送者字段"
+            )
+        return self._stage_parsed_messages(
+            source_name=safe_name,
+            source_hash=resolved_hash,
+            source_text=normalized,
+            source_encoding=source_encoding,
+            base_year=base_year,
+            messages=parsed["messages"],
+            stats=parsed["stats"],
+            source_kind="text_file",
+            warnings=warnings,
+        )
+
+    def stage_local_file(
+        self,
+        *,
+        relative_path: str,
+        base_year: int = 0,
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        """Directly stream-parse a whitelisted local file inside the plugin ``data/`` directory."""
+        resolved = self.local_path_guard.resolve_file(
+            relative_path,
+            max_upload_bytes=self.max_upload_bytes(),
+        )
+        return self.stage_file_path(
+            file_path=resolved,
+            filename=resolved.name,
+            base_year=base_year,
+            chat_id=chat_id,
+            local_relative_path=clean_text(relative_path, 600),
+        )
+
+    def select_telegram_chat(
+        self,
+        *,
+        selection_token: str = "",
+        local_path: str = "",
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        selected = clean_text(chat_id, 120)
+        if not selected:
+            raise ValueError("请选择要导入的 Telegram 会话（chat_id）")
+        clean_local = clean_text(local_path, 600)
+        if clean_local:
+            return self.stage_local_file(relative_path=clean_local, chat_id=selected)
+        sel_dir = self._selection_dir(selection_token)
+        source_json = sel_dir / "source.json"
+        meta_path = sel_dir / "selection.json"
+        if not source_json.is_file() or not meta_path.is_file():
+            raise ValueError("Telegram 多会话暂存已失效，请重新上传文件")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Telegram 多会话暂存元数据损坏，请重新上传文件") from exc
+        return self.stage_file_path(
+            file_path=source_json,
+            filename=clean_text(meta.get("source_name"), 240) or "result.json",
+            chat_id=selected,
+            source_hash=clean_text(meta.get("source_hash"), 128),
+        )
+
+    def init_chunked_upload(
+        self,
+        *,
+        filename: str,
+        total_bytes: int,
+        chunk_size: int | None = None,
+        file_sha256: str = "",
+        base_year: int = 0,
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        return self.chunk_uploads.init_session(
+            filename=filename,
+            total_bytes=total_bytes,
+            max_upload_bytes=self.max_upload_bytes(),
+            chunk_size=chunk_size,
+            file_sha256=file_sha256,
+            base_year=base_year,
+            chat_id=chat_id,
+        )
+
+    def upload_chunk(
+        self,
+        *,
+        session_id: str,
+        chunk_index: int,
+        chunk_bytes: bytes,
+        chunk_sha256: str = "",
+    ) -> dict[str, Any]:
+        return self.chunk_uploads.write_chunk(
+            session_id=session_id,
+            chunk_index=chunk_index,
+            chunk_bytes=chunk_bytes,
+            chunk_sha256=chunk_sha256,
+        )
+
+    def complete_chunked_upload(
+        self,
+        *,
+        session_id: str,
+        file_sha256: str = "",
+        base_year: int | None = None,
+        chat_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self.chunk_uploads.finalize_session(
+            session_id=session_id,
+            file_sha256=file_sha256,
+            max_upload_bytes=self.max_upload_bytes(),
+            base_year=base_year,
+            chat_id=chat_id,
+        ) as assembled:
+            return self.stage_file_path(
+                file_path=assembled.path,
+                filename=assembled.filename,
+                base_year=assembled.base_year,
+                chat_id=assembled.chat_id,
+                source_hash=assembled.sha256,
+            )
+
+    def abort_chunked_upload(self, session_id: str) -> dict[str, Any]:
+        return self.chunk_uploads.abort_session(session_id)
 
     def stage_structured_messages(
         self,
@@ -1227,7 +1894,7 @@ class HistoricalChatImporter:
                 continue
             item = dict(raw)
             speaker = clean_text(item.get("speaker"), 80)
-            content = str(item.get("content") or "").strip()
+            content = sanitize_utf8_text(item.get("content")).strip()
             message_id = clean_text(item.get("message_id"), 120)
             local_time = clean_text(item.get("local_time"), 80)
             occurred_at = clean_text(item.get("occurred_at"), 80)
@@ -1249,7 +1916,7 @@ class HistoricalChatImporter:
         return self._stage_parsed_messages(
             source_name=source_name,
             source_hash=clean_text(source_hash, 120),
-            source_text=source_text if isinstance(source_text, str) else self._structured_source_text(normalized),
+            source_text=source_text if isinstance(source_text, str) else None,
             source_encoding=clean_text(source_encoding, 80) or "onebot-structured",
             base_year=0,
             messages=normalized,
@@ -1415,6 +2082,11 @@ class HistoricalChatImporter:
             and clean_text(source_metadata.get("chat_type"), 40).casefold() not in {"", "private"}
         ):
             raise ValueError("QQChatExporter 群聊记录暂不能按私聊记忆导入，请选择 private 类型的私聊导出文件")
+        if (
+            clean_text(manifest.get("source_kind"), 40) == "telegram_export"
+            and source_metadata.get("is_private") is False
+        ):
+            raise ValueError("Telegram 群聊或频道记录暂不能按私聊记忆导入，请选择 personal_chat 或 bot_chat 类型的私聊会话")
         raw_map = payload.get("speaker_map") if isinstance(payload.get("speaker_map"), dict) else {}
         speakers = list((manifest.get("stats") or {}).get("speakers") or {})
         speaker_map: dict[str, dict[str, Any]] = {}
@@ -1459,7 +2131,8 @@ class HistoricalChatImporter:
                 if mapping["entity_id"] == user_id and not user_name:
                     user_name = mapping["display_name"]
 
-        platform = clean_text(payload.get("platform"), 40) or "qq"
+        default_platform = "telegram" if clean_text(manifest.get("source_kind"), 40) == "telegram_export" else "qq"
+        platform = clean_text(payload.get("platform"), 40) or default_platform
         requested_session_id = clean_text(payload.get("session_id"), 200)
         session_id = requested_session_id
         if requested_session_id:
@@ -2073,6 +2746,115 @@ class HistoricalChatImporter:
         )
         return await self.service._summary_provider_attempts(ctx)
 
+    _IMPORTANCE_LABELS: dict[str, float] = {
+        "critical": 0.95,
+        "very_high": 0.92,
+        "very high": 0.92,
+        "high": 0.85,
+        "高": 0.85,
+        "重要": 0.85,
+        "medium": 0.6,
+        "mid": 0.6,
+        "normal": 0.58,
+        "moderate": 0.58,
+        "中": 0.58,
+        "一般": 0.58,
+        "low": 0.35,
+        "minor": 0.3,
+        "低": 0.35,
+        "none": 0.1,
+    }
+
+    @classmethod
+    def _coerce_score(cls, raw: Any, default: float = 0.58) -> float:
+        if raw is None or isinstance(raw, bool):
+            return default
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            return max(0.0, min(1.0, val)) if math.isfinite(val) else default
+        text = clean_text(raw, 40).casefold()
+        if not text:
+            return default
+        if text in cls._IMPORTANCE_LABELS:
+            return cls._IMPORTANCE_LABELS[text]
+        try:
+            val = float(text)
+            return max(0.0, min(1.0, val)) if math.isfinite(val) else default
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _clean_id_list(raw: Any, *, limit: int = 32) -> list[str]:
+        if raw is None or isinstance(raw, bool):
+            return []
+        if isinstance(raw, (str, int, float)):
+            items: list[Any] = [raw]
+        elif isinstance(raw, (list, tuple, set)):
+            items = list(raw)
+        else:
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            if isinstance(item, dict):
+                item = item.get("id") or item.get("message_id") or item.get("segment_id") or ""
+            elif isinstance(item, (list, tuple, set, bool)) or item is None:
+                continue
+            val = clean_text(item, 120)
+            if val and val not in seen:
+                seen.add(val)
+                cleaned.append(val)
+                if len(cleaned) >= limit:
+                    break
+        return cleaned
+
+    @staticmethod
+    def _local_date_midnight_utc_iso(date_text: str) -> str:
+        cleaned = clean_text(date_text, 20)
+        try:
+            day = datetime.strptime(cleaned[:10], "%Y-%m-%d")
+            return day.replace(tzinfo=local_tz()).astimezone(timezone.utc).isoformat(timespec="seconds")
+        except ValueError:
+            return utc_now()
+
+    @staticmethod
+    def _is_truncation_failure(response: Any, completion: str, exc: Exception) -> bool:
+        if getattr(exc, "saw_truncation", False):
+            return True
+        if response is not None:
+            reasons: list[str] = []
+            direct_reason = getattr(response, "finish_reason", None) or getattr(response, "stop_reason", None)
+            if direct_reason:
+                reasons.append(str(direct_reason))
+            raw_comp = getattr(response, "raw_completion", None)
+            if raw_comp is not None:
+                if isinstance(raw_comp, dict):
+                    choices = raw_comp.get("choices")
+                    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                        reasons.append(str(choices[0].get("finish_reason") or ""))
+                    if raw_comp.get("stop_reason"):
+                        reasons.append(str(raw_comp.get("stop_reason")))
+                else:
+                    choices = getattr(raw_comp, "choices", None)
+                    if isinstance(choices, list) and choices:
+                        reasons.append(str(getattr(choices[0], "finish_reason", "") or ""))
+                    stop_r = getattr(raw_comp, "stop_reason", None)
+                    if stop_r:
+                        reasons.append(str(stop_r))
+                    cands = getattr(raw_comp, "candidates", None)
+                    if isinstance(cands, list) and cands:
+                        reasons.append(str(getattr(cands[0], "finish_reason", "") or ""))
+            for r in reasons:
+                if r.strip().lower() in {"length", "max_tokens", "max_output_tokens", "truncated"}:
+                    return True
+        if isinstance(exc, json.JSONDecodeError):
+            return True
+        trimmed = str(completion or "").strip()
+        if trimmed and (trimmed.startswith("{") or trimmed.startswith("```")) and not trimmed.endswith("}"):
+            return True
+        msg = str(exc or "").lower()
+        return any(tok in msg for tok in ("unterminated", "truncated", "max_tokens", "finish_reason=length"))
+
     async def _call_json_provider(
         self,
         batch: dict[str, Any],
@@ -2084,10 +2866,14 @@ class HistoricalChatImporter:
         if not attempts:
             raise RuntimeError("没有可用的历史对话总结 Provider")
         last_error: Exception | None = None
+        saw_truncation = False
+        truncation_error: Exception | None = None
         for attempt in attempts:
             provider = attempt.get("provider")
             provider_id = clean_text(attempt.get("provider_id") or attempt.get("source"), 160)
             started = asyncio.get_running_loop().time()
+            response: Any = None
+            completion = ""
             try:
                 call = provider.text_chat(
                     prompt=prompt,
@@ -2116,6 +2902,10 @@ class HistoricalChatImporter:
                 return payload
             except Exception as exc:
                 last_error = exc
+                if self._is_truncation_failure(response, completion, exc):
+                    saw_truncation = True
+                    if truncation_error is None:
+                        truncation_error = exc
                 self.service._record_token_usage(
                     task=task,
                     provider_id=provider_id,
@@ -2126,6 +2916,10 @@ class HistoricalChatImporter:
                     elapsed_ms=int((asyncio.get_running_loop().time() - started) * 1000),
                     error=str(exc),
                 )
+        if saw_truncation:
+            raise _ProviderTruncationError(
+                f"历史对话总结输出被截断: {truncation_error}（最终异常: {last_error}）"
+            )
         raise RuntimeError(f"历史对话总结全部失败: {last_error}")
 
     @staticmethod
@@ -2199,6 +2993,18 @@ class HistoricalChatImporter:
                 task="historical_chat_summary",
             )
         except Exception as exc:
+            if getattr(exc, "saw_truncation", False) and len(segments) > 1:
+                for item in segments:
+                    await self.store.update_chat_import_segment(
+                        item["id"],
+                        status="retry",
+                        attempts=int(item.get("attempts") or 0),
+                        error="",
+                    )
+                mid = len(segments) // 2
+                await self._process_package(batch, segments[:mid])
+                await self._process_package(batch, segments[mid:])
+                return
             terminal = False
             for item in segments:
                 attempts = int(item.get("attempts") or 0) + 1
@@ -2382,15 +3188,10 @@ class HistoricalChatImporter:
         valid_ids = {str(item) for item in segment.get("message_ids") or []}
 
         def source_ids(value: Any) -> list[str]:
-            if not isinstance(value, list):
-                return []
-            return [clean_text(item, 120) for item in value if clean_text(item, 120) in valid_ids][:16]
+            return [item for item in self._clean_id_list(value, limit=32) if item in valid_ids][:16]
 
         def clamp(value: Any, default: float) -> float:
-            try:
-                return max(0.0, min(1.0, float(value)))
-            except Exception:
-                return default
+            return self._coerce_score(value, default)
 
         events: list[dict[str, Any]] = []
         for raw in result.get("important_events") or []:
@@ -3060,17 +3861,10 @@ class HistoricalChatImporter:
             if not isinstance(raw, dict):
                 continue
             content = clean_text(raw.get("content"), 500)
-            evidence = [
-                clean_text(item, 120)
-                for item in (raw.get("source_message_ids") or [])
-                if clean_text(item, 120)
-            ][:16]
+            evidence = HistoricalChatImporter._clean_id_list(raw.get("source_message_ids"), limit=16)
             if not content or not evidence:
                 continue
-            try:
-                confidence = max(0.0, min(1.0, float(raw.get("confidence") or 0.6)))
-            except Exception:
-                confidence = 0.6
+            confidence = HistoricalChatImporter._coerce_score(raw.get("confidence"), 0.6)
             key = re.sub(r"[\s，。！？、,.!?;；:：]+", "", content).lower()
             candidate = {
                 "title": clean_text(raw.get("title"), 80) or "历史关系观察",
@@ -3126,10 +3920,7 @@ class HistoricalChatImporter:
             if date not in allowed_dates or not summary:
                 continue
             ids = [item["segment_id"] for item in chunk if item.get("date") == date]
-            try:
-                importance = max(0.0, min(1.0, float(raw.get("importance") or 0.58)))
-            except Exception:
-                importance = 0.58
+            importance = HistoricalChatImporter._coerce_score(raw.get("importance"), 0.58)
             daily.append(
                 {
                     "date": date,
@@ -3596,6 +4387,8 @@ class HistoricalChatImporter:
             summary = clean_text(raw.get("summary"), 1800)
             if not date or not summary:
                 continue
+            source_ids = self._clean_id_list(raw.get("source_message_ids"), limit=32)
+            seg_ids = self._clean_id_list(raw.get("segment_ids"), limit=32)
             record = MemoryRecord(
                 id="mem_" + stable_fingerprint(batch["id"], "daily_digest", date, summary)[:20],
                 memory_type="daily_digest",
@@ -3609,23 +4402,23 @@ class HistoricalChatImporter:
                 reality_level="imported_summary",
                 lifecycle="stable_memory",
                 content=summary,
-                evidence="；".join(raw.get("source_message_ids") or []),
+                evidence="；".join(source_ids),
                 confidence=0.72,
-                importance=max(0.0, min(1.0, float(raw.get("importance") or 0.58))),
+                importance=self._coerce_score(raw.get("importance"), 0.58),
                 subject_person_id=subject_person_id,
                 identity_assurance=identity_assurance,
                 tags=["daily_digest", "historical_chat", date],
                 metadata={
                     "date": date,
                     "timezone": timezone_name(),
-                    "segment_ids": raw.get("segment_ids") or [],
-                    "source_message_ids": raw.get("source_message_ids") or [],
+                    "segment_ids": seg_ids,
+                    "source_message_ids": source_ids,
                     "import_batch_id": batch["id"],
                     "owner_bot_id": batch["bot_id"],
                     "summary_perspective": "neutral_third_person",
                     "detail_schema_version": self.DETAIL_SCHEMA_VERSION,
                 },
-                occurred_at=f"{date}T00:00:00+08:00",
+                occurred_at=self._local_date_midnight_utc_iso(date),
                 source_plugin="historical_chat_import",
                 import_batch_id=batch["id"],
             )
@@ -3636,10 +4429,9 @@ class HistoricalChatImporter:
             content = clean_text(raw.get("content"), 700)
             if not content:
                 continue
-            try:
-                confidence = max(0.0, min(1.0, float(raw.get("confidence") or 0.68)))
-            except Exception:
-                confidence = 0.68
+            confidence = self._coerce_score(raw.get("confidence"), 0.68)
+            fact_source_ids = self._clean_id_list(raw.get("source_message_ids"), limit=32)
+            fact_seg_ids = self._clean_id_list(raw.get("segment_ids"), limit=32)
             record = MemoryRecord(
                 id="mem_" + stable_fingerprint(batch["id"], "stable_fact", content)[:20],
                 memory_type="stable_fact",
@@ -3654,7 +4446,7 @@ class HistoricalChatImporter:
                 sensitivity=self._normalize_sensitivity(raw.get("sensitivity"), "internal"),
                 lifecycle="stable_memory",
                 content=content,
-                evidence="；".join(raw.get("source_message_ids") or []),
+                evidence="；".join(fact_source_ids),
                 confidence=confidence,
                 importance=0.7,
                 subject_person_id=subject_person_id,
@@ -3663,8 +4455,8 @@ class HistoricalChatImporter:
                 tags=["stable_fact", "historical_chat"],
                 metadata={
                     "valid_from": clean_text(raw.get("valid_from"), 80),
-                    "segment_ids": raw.get("segment_ids") or [],
-                    "source_message_ids": raw.get("source_message_ids") or [],
+                    "segment_ids": fact_seg_ids,
+                    "source_message_ids": fact_source_ids,
                     "import_batch_id": batch["id"],
                     "owner_bot_id": batch["bot_id"],
                 },

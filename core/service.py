@@ -1535,17 +1535,86 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return {"ok": False, "state": "degraded", "error_code": "ledger_unavailable"}
         return await asyncio.to_thread(ledger.rollback, operation)
 
+    def historical_chat_import_capabilities(self) -> dict[str, Any]:
+        return self.chat_importer.import_capabilities()
+
     def preview_historical_chat_upload(
         self,
         *,
         filename: str,
         content: bytes,
         base_year: int = 0,
+        chat_id: str = "",
     ) -> dict[str, Any]:
         return self.chat_importer.stage_upload(
             filename=filename,
             content=content,
             base_year=base_year,
+            chat_id=chat_id,
+        )
+
+    def init_historical_chat_chunk_upload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.chat_importer.init_chunked_upload(
+            filename=clean_text(payload.get("filename"), 240) or "conversation.txt",
+            total_bytes=payload.get("total_bytes"),
+            chunk_size=payload.get("chunk_size"),
+            file_sha256=clean_text(payload.get("file_sha256"), 128),
+            base_year=int(payload.get("base_year") or 0),
+            chat_id=clean_text(payload.get("chat_id"), 120),
+        )
+
+    def upload_historical_chat_chunk(
+        self,
+        *,
+        session_id: str,
+        chunk_index: int,
+        chunk_bytes: bytes,
+        chunk_sha256: str = "",
+    ) -> dict[str, Any]:
+        return self.chat_importer.upload_chunk(
+            session_id=session_id,
+            chunk_index=chunk_index,
+            chunk_bytes=chunk_bytes,
+            chunk_sha256=chunk_sha256,
+        )
+
+    def complete_historical_chat_chunk_upload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_year = payload.get("base_year")
+        raw_chat = payload.get("chat_id")
+        return self.chat_importer.complete_chunked_upload(
+            session_id=clean_text(payload.get("session_id"), 120),
+            file_sha256=clean_text(payload.get("file_sha256"), 128),
+            base_year=int(raw_year) if raw_year is not None and str(raw_year).strip() != "" else None,
+            chat_id=clean_text(raw_chat, 120) if raw_chat is not None else None,
+        )
+
+    def abort_historical_chat_chunk_upload(self, session_id: str) -> dict[str, Any]:
+        return self.chat_importer.abort_chunked_upload(session_id)
+
+    def preview_local_historical_chat(
+        self,
+        *,
+        relative_path: str,
+        base_year: int = 0,
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        return self.chat_importer.stage_local_file(
+            relative_path=relative_path,
+            base_year=base_year,
+            chat_id=chat_id,
+        )
+
+    def select_telegram_historical_chat(
+        self,
+        *,
+        selection_token: str = "",
+        local_path: str = "",
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        return self.chat_importer.select_telegram_chat(
+            selection_token=selection_token,
+            local_path=local_path,
+            chat_id=chat_id,
         )
 
     async def qq_history_capabilities(self) -> dict[str, Any]:

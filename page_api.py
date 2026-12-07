@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import copy
 import json
 import hashlib
@@ -40,6 +41,11 @@ from .core.brand_icon import (
 )
 from .core.bridge import serialize_memory
 from .core.capability_probe import CAPABILITY_SNAPSHOT_FIELDS
+from .core.chat_import_upload import (
+    MAX_CHUNK_BYTES,
+    LocalImportSecurityError,
+    validate_max_upload_mb,
+)
 from .core.coordination_status import build_coordination_status, project_p6_status
 from .core.external_api import (
     DEFAULT_MAX_RESULTS_CAP,
@@ -439,9 +445,16 @@ UI_VIEW_ENDPOINTS = {
         "/data/import/preview",
         "/data/import/run",
         "/conversation-import/targets",
+        "/conversation-import/capabilities",
         "/conversation-import/qq/capabilities",
         "/conversation-import/qq/preview",
         "/conversation-import/upload",
+        "/conversation-import/upload/init",
+        "/conversation-import/upload/chunk",
+        "/conversation-import/upload/complete",
+        "/conversation-import/upload/abort",
+        "/conversation-import/local/preview",
+        "/conversation-import/telegram/select",
         "/conversation-import/start",
         "/conversation-import/status",
         "/conversation-import/pause",
@@ -652,6 +665,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/coordination/status",
         "/data/export",
         "/data/import/preview",
+        "/conversation-import/capabilities",
         "/conversation-import/qq/capabilities",
         "/conversation-import/qq/preview",
         "/conversation-import/status",
@@ -710,6 +724,12 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/config/module/update",
         "/retrieval/config/update",
         "/conversation-import/upload",
+        "/conversation-import/upload/init",
+        "/conversation-import/upload/chunk",
+        "/conversation-import/upload/complete",
+        "/conversation-import/upload/abort",
+        "/conversation-import/local/preview",
+        "/conversation-import/telegram/select",
         "/conversation-import/start",
         "/conversation-import/pause",
         "/conversation-import/resume",
@@ -802,6 +822,11 @@ UI_EXTERNAL_API_ENDPOINTS = frozenset(
 UI_PROTECTED_CONFIG_MODULES = frozenset({"visibility"})
 # 键名里出现这些词一律视为凭据类配置，面板不得写入。
 UI_PROTECTED_CONFIG_TOKENS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
+
+
+_BOUNDED_JSON_CACHE: contextvars.ContextVar[tuple[Any, dict[str, Any]] | None] = (
+    contextvars.ContextVar("_mc_bounded_json_cache", default=None)
+)
 
 
 class PluginPageApi:
@@ -897,9 +922,16 @@ class PluginPageApi:
             ("/data/export", self.data_export, ["POST"], "MemoryCompanion portable data export"),
             ("/data/import/preview", self.data_import_preview, ["GET"], "MemoryCompanion portable data preview"),
             ("/data/import/run", self.data_import_run, ["POST"], "MemoryCompanion portable data import"),
+            ("/conversation-import/capabilities", self.conversation_import_capabilities, ["GET"], "MemoryCompanion historical chat import capabilities"),
             ("/conversation-import/qq/capabilities", self.conversation_import_qq_capabilities, ["GET"], "MemoryCompanion QQ history capabilities"),
             ("/conversation-import/qq/preview", self.conversation_import_qq_preview, ["POST"], "MemoryCompanion QQ history preview"),
             ("/conversation-import/upload", self.conversation_import_upload, ["POST"], "MemoryCompanion historical chat upload"),
+            ("/conversation-import/upload/init", self.conversation_import_upload_init, ["POST"], "MemoryCompanion chunked historical chat upload init"),
+            ("/conversation-import/upload/chunk", self.conversation_import_upload_chunk, ["POST"], "MemoryCompanion chunked historical chat upload chunk"),
+            ("/conversation-import/upload/complete", self.conversation_import_upload_complete, ["POST"], "MemoryCompanion chunked historical chat upload complete"),
+            ("/conversation-import/upload/abort", self.conversation_import_upload_abort, ["POST"], "MemoryCompanion chunked historical chat upload abort"),
+            ("/conversation-import/local/preview", self.conversation_import_local_preview, ["POST"], "MemoryCompanion whitelisted local historical chat direct preview"),
+            ("/conversation-import/telegram/select", self.conversation_import_telegram_select, ["POST"], "MemoryCompanion Telegram multi-chat selection preview"),
             ("/conversation-import/start", self.conversation_import_start, ["POST"], "MemoryCompanion historical chat start"),
             ("/conversation-import/status", self.conversation_import_status, ["GET"], "MemoryCompanion historical chat status"),
             ("/conversation-import/targets", self.conversation_import_targets, ["GET"], "MemoryCompanion historical chat private targets"),
@@ -1420,42 +1452,72 @@ class PluginPageApi:
                 and method != "GET"
                 and policy["policy"] in {"write", "dangerous"}
             )
-            if mutating or (not is_external_api and policy["policy"] == "dangerous"):
-                try:
-                    payload = await self._json()
-                except Exception:
-                    payload = {}
-                if not isinstance(payload, dict):
-                    payload = {}
-                target = self._audit_target(payload)
-            if mutating:
-                # P13：写档先过 CSRF；P7/P9/P10：再过管理员身份。
-                rejected = self._require_csrf(payload)
-                if rejected is not None:
+            content_type = self._request_header("Content-Type").lower()
+            body_limit = self._route_body_size_limit(route, content_type)
+            if body_limit is not None:
+                ok, err_resp = self._check_request_content_length(body_limit)
+                if not ok:
                     self._audit_page_access(
-                        route, method, policy["policy"], "csrf_required", target
+                        route, method, policy["policy"], "payload_too_large", ""
                     )
-                    return rejected
-                rejected = self._require_dashboard_admin(route, method)
-                if rejected is not None:
-                    self._audit_page_access(
-                        route, method, policy["policy"], "admin_required", target
-                    )
-                    return rejected
-            if not is_external_api and policy["policy"] == "dangerous":
-                rejected = self._require_confirmation(route, payload)
-                if rejected is not None:
-                    self._audit_page_access(
-                        route, method, policy["policy"], "confirm_required", target
-                    )
-                    return rejected
+                    return err_resp
+            is_non_json_chunk = route == "/conversation-import/upload/chunk" and (
+                "application/octet-stream" in content_type
+                or "multipart/form-data" in content_type
+            )
+            bounded_cache_token: contextvars.Token[Any] | None = None
             try:
-                response = await handler(*args, **kwargs)
-            except Exception:
-                self._audit_page_access(
-                    route, method, policy["policy"], "exception", target
-                )
-                raise
+                if mutating or (not is_external_api and policy["policy"] == "dangerous"):
+                    if is_non_json_chunk:
+                        payload = {}
+                    elif body_limit is not None:
+                        bounded_payload, err_resp = await self._read_bounded_json(body_limit)
+                        if err_resp is not None:
+                            self._audit_page_access(
+                                route, method, policy["policy"], "payload_too_large", ""
+                            )
+                            return err_resp
+                        payload = bounded_payload if isinstance(bounded_payload, dict) else {}
+                        bounded_cache_token = _BOUNDED_JSON_CACHE.set((request, payload))
+                    else:
+                        try:
+                            payload = await self._json()
+                        except Exception:
+                            payload = {}
+                        if not isinstance(payload, dict):
+                            payload = {}
+                    target = self._audit_target(payload)
+                if mutating:
+                    # P13：写档先过 CSRF；P7/P9/P10：再过管理员身份。
+                    rejected = self._require_csrf(payload)
+                    if rejected is not None:
+                        self._audit_page_access(
+                            route, method, policy["policy"], "csrf_required", target
+                        )
+                        return rejected
+                    rejected = self._require_dashboard_admin(route, method)
+                    if rejected is not None:
+                        self._audit_page_access(
+                            route, method, policy["policy"], "admin_required", target
+                        )
+                        return rejected
+                if not is_external_api and policy["policy"] == "dangerous":
+                    rejected = self._require_confirmation(route, payload)
+                    if rejected is not None:
+                        self._audit_page_access(
+                            route, method, policy["policy"], "confirm_required", target
+                        )
+                        return rejected
+                try:
+                    response = await handler(*args, **kwargs)
+                except Exception:
+                    self._audit_page_access(
+                        route, method, policy["policy"], "exception", target
+                    )
+                    raise
+            finally:
+                if bounded_cache_token is not None:
+                    _BOUNDED_JSON_CACHE.reset(bounded_cache_token)
             status_code = getattr(response, "status_code", 200) or 200
             try:
                 outcome = "ok" if int(status_code) < 400 else "error"
@@ -2345,14 +2407,163 @@ class PluginPageApi:
         except Exception as exc:
             return self._err(f"导入失败: {exc}", 500)
 
+    async def conversation_import_capabilities(self):
+        try:
+            result = await asyncio.to_thread(self.plugin.service.historical_chat_import_capabilities)
+            return self._ok({"data": result})
+        except Exception as exc:
+            logger.exception("读取历史聊天导入能力失败")
+            return self._err(f"读取历史聊天导入能力失败: {exc}", 500)
+
+    def _route_body_size_limit(self, route: str, content_type: str) -> int | None:
+        """Return pre-read HTTP body ceiling for large historical-chat upload routes."""
+        if route == "/conversation-import/upload":
+            importer = getattr(self.plugin.service, "chat_importer", None)
+            max_raw_bytes = (
+                int(importer.max_upload_bytes())
+                if importer is not None and callable(getattr(importer, "max_upload_bytes", None))
+                else 32 * 1024 * 1024
+            )
+            return (max_raw_bytes * 4 // 3) + 256 * 1024
+        if route == "/conversation-import/upload/chunk":
+            if "application/octet-stream" in content_type:
+                return MAX_CHUNK_BYTES
+            if "multipart/form-data" in content_type:
+                return MAX_CHUNK_BYTES + 256 * 1024
+            return (MAX_CHUNK_BYTES * 4 // 3) + 256 * 1024
+        return None
+
+    def _check_request_content_length(self, max_bytes: int) -> tuple[bool, Any]:
+        """Reject oversized HTTP bodies via Content-Length before reading any payload bytes."""
+        raw_cl = self._request_header("Content-Length")
+        if not raw_cl:
+            cl_attr = getattr(request, "content_length", None)
+            if cl_attr is not None:
+                raw_cl = str(cl_attr)
+        if not raw_cl:
+            return True, None
+        try:
+            length = int(str(raw_cl).strip())
+        except (TypeError, ValueError):
+            return False, self._err("Content-Length 请求头无效", 400)
+        if length < 0:
+            return False, self._err("Content-Length 请求头无效", 400)
+        if length > max_bytes:
+            limit_mib = max(1, round(max_bytes / (1024 * 1024)))
+            return False, self._err(f"请求体过大，超过当前接口上限（约 {limit_mib} MiB）", 413)
+        return True, None
+
+    async def _read_bounded_request_bytes(self, max_bytes: int) -> bytes:
+        """Stream-read request bytes up to ``max_bytes`` and abort immediately on overflow."""
+        stream_fn = getattr(request, "stream", None)
+        if callable(stream_fn):
+            buf = bytearray()
+            async for piece in stream_fn():
+                if not piece:
+                    continue
+                buf.extend(piece)
+                if len(buf) > max_bytes:
+                    raise OverflowError("request_body_too_large")
+            return bytes(buf)
+        body_obj = getattr(request, "body", None)
+        if body_obj is not None and hasattr(body_obj, "__aiter__"):
+            buf = bytearray()
+            async for piece in body_obj:
+                if not piece:
+                    continue
+                buf.extend(piece)
+                if len(buf) > max_bytes:
+                    raise OverflowError("request_body_too_large")
+            return bytes(buf)
+        get_data = getattr(request, "get_data", None)
+        if callable(get_data):
+            raw = await get_data()
+            data = bytes(raw or b"")
+            if len(data) > max_bytes:
+                raise OverflowError("request_body_too_large")
+            return data
+        return b""
+
+    async def _read_bounded_uploaded_file(self, uploaded: Any, max_bytes: int) -> bytes:
+        """Read a multipart uploaded file object in 64 KiB chunks up to ``max_bytes``."""
+        read_fn = getattr(uploaded, "read", None)
+        if not callable(read_fn):
+            return b""
+        buf = bytearray()
+        try:
+            sig = inspect.signature(read_fn)
+            accepts_size = any(
+                p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_size = False
+        if accepts_size:
+            while True:
+                piece = read_fn(65536)
+                if inspect.isawaitable(piece):
+                    piece = await piece
+                if not piece:
+                    break
+                buf.extend(piece)
+                if len(buf) > max_bytes:
+                    raise OverflowError("request_body_too_large")
+            return bytes(buf)
+        raw_part = read_fn()
+        if inspect.isawaitable(raw_part):
+            raw_part = await raw_part
+        data = bytes(raw_part or b"")
+        if len(data) > max_bytes:
+            raise OverflowError("request_body_too_large")
+        return data
+
+    async def _read_bounded_json(self, max_bytes: int) -> tuple[dict[str, Any] | None, Any]:
+        cached = _BOUNDED_JSON_CACHE.get()
+        if cached is not None and cached[0] is request:
+            return cached[1], None
+        ok, err_resp = self._check_request_content_length(max_bytes)
+        if not ok:
+            return None, err_resp
+        stream_fn = getattr(request, "stream", None)
+        body_obj = getattr(request, "body", None)
+        if callable(stream_fn) or (body_obj is not None and hasattr(body_obj, "__aiter__")):
+            try:
+                raw = await self._read_bounded_request_bytes(max_bytes)
+            except OverflowError:
+                limit_mib = max(1, round(max_bytes / (1024 * 1024)))
+                return None, self._err(f"请求体过大，超过当前接口上限（约 {limit_mib} MiB）", 413)
+            if not raw:
+                return {}, None
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return {}, None
+            return (parsed if isinstance(parsed, dict) else {}), None
+        return await self._json(), None
+
     async def conversation_import_upload(self):
-        payload = await self._json()
+        importer = getattr(self.plugin.service, "chat_importer", None)
+        max_raw_bytes = (
+            int(importer.max_upload_bytes())
+            if importer is not None and callable(getattr(importer, "max_upload_bytes", None))
+            else 32 * 1024 * 1024
+        )
+        max_json_body = (max_raw_bytes * 4 // 3) + 256 * 1024
+        payload, err_resp = await self._read_bounded_json(max_json_body)
+        if err_resp is not None:
+            return err_resp
+        assert payload is not None
         filename = clean_text(payload.get("filename"), 240) or "conversation.txt"
         encoded = str(payload.get("content_base64") or "").strip()
         if not encoded:
             return self._err("content_base64 is required", 400)
         if "," in encoded and encoded.lower().startswith("data:"):
             encoded = encoded.split(",", 1)[1]
+        if len(encoded) > math.ceil(max_raw_bytes * 4 / 3) + 16:
+            return self._err(
+                f"对话文件超过当前上限 {max(1, round(max_raw_bytes / (1024 * 1024)))} MiB，已拒绝解码",
+                413,
+            )
         try:
             content = base64.b64decode(encoded, validate=True)
             result = await asyncio.to_thread(
@@ -2360,6 +2571,7 @@ class PluginPageApi:
                 filename=filename,
                 content=content,
                 base_year=int(payload.get("base_year") or 0),
+                chat_id=clean_text(payload.get("chat_id"), 120),
             )
             return self._ok({"data": result})
         except (ValueError, OSError) as exc:
@@ -2367,6 +2579,175 @@ class PluginPageApi:
         except Exception as exc:
             logger.exception("历史对话预览失败")
             return self._err(f"历史对话预览失败: {exc}", 500)
+
+    async def conversation_import_upload_init(self):
+        payload = await self._json()
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.init_historical_chat_chunk_upload,
+                payload,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片上传初始化失败")
+            return self._err(f"历史对话分片上传初始化失败: {exc}", 500)
+
+    async def conversation_import_upload_chunk(self):
+        content_type = self._request_header("Content-Type").lower()
+        session_id = ""
+        chunk_index_raw: Any = None
+        chunk_sha256 = self._request_header("X-Chunk-Sha256")
+        chunk_bytes: bytes = b""
+        try:
+            if "application/octet-stream" in content_type:
+                ok, err_resp = self._check_request_content_length(MAX_CHUNK_BYTES)
+                if not ok:
+                    return err_resp
+                session_id = clean_text(
+                    self._request_header("X-Upload-Session-Id") or request.args.get("session_id", ""),
+                    120,
+                )
+                chunk_index_raw = (
+                    self._request_header("X-Chunk-Index") or request.args.get("chunk_index", "")
+                )
+                chunk_bytes = await self._read_bounded_request_bytes(MAX_CHUNK_BYTES)
+            elif "multipart/form-data" in content_type:
+                ok, err_resp = self._check_request_content_length(MAX_CHUNK_BYTES + 256 * 1024)
+                if not ok:
+                    return err_resp
+                form = getattr(request, "form", None)
+                if inspect.isawaitable(form):
+                    form = await form
+                files = getattr(request, "files", None)
+                if inspect.isawaitable(files):
+                    files = await files
+                form_map = form if isinstance(form, dict) or hasattr(form, "get") else {}
+                session_id = clean_text(
+                    form_map.get("session_id") or request.args.get("session_id", ""),
+                    120,
+                )
+                chunk_index_raw = form_map.get("chunk_index")
+                if chunk_index_raw is None:
+                    chunk_index_raw = request.args.get("chunk_index", "")
+                chunk_sha256 = clean_text(form_map.get("chunk_sha256") or chunk_sha256, 128)
+                uploaded = files.get("chunk") or files.get("file") if hasattr(files, "get") else None
+                if uploaded is not None:
+                    chunk_bytes = await self._read_bounded_uploaded_file(uploaded, MAX_CHUNK_BYTES)
+            else:
+                max_json_chunk = (MAX_CHUNK_BYTES * 4 // 3) + 256 * 1024
+                payload, err_resp = await self._read_bounded_json(max_json_chunk)
+                if err_resp is not None:
+                    return err_resp
+                assert payload is not None
+                session_id = clean_text(payload.get("session_id"), 120)
+                chunk_index_raw = payload.get("chunk_index")
+                chunk_sha256 = clean_text(payload.get("chunk_sha256") or chunk_sha256, 128)
+                encoded = str(payload.get("chunk_base64") or "").strip()
+                if not encoded:
+                    return self._err("chunk_base64 is required", 400)
+                if "," in encoded and encoded.lower().startswith("data:"):
+                    encoded = encoded.split(",", 1)[1]
+                if len(encoded) > math.ceil(MAX_CHUNK_BYTES * 4 / 3) + 16:
+                    return self._err(
+                        f"单片大小超出上限（最大 {MAX_CHUNK_BYTES // (1024 * 1024)} MiB）",
+                        413,
+                    )
+                chunk_bytes = base64.b64decode(encoded, validate=True)
+
+            if not session_id:
+                return self._err("session_id is required", 400)
+            if chunk_index_raw is None or str(chunk_index_raw).strip() == "":
+                return self._err("chunk_index is required", 400)
+            result = await asyncio.to_thread(
+                self.plugin.service.upload_historical_chat_chunk,
+                session_id=session_id,
+                chunk_index=int(chunk_index_raw),
+                chunk_bytes=chunk_bytes,
+                chunk_sha256=chunk_sha256,
+            )
+            return self._ok({"data": result})
+        except OverflowError:
+            return self._err(
+                f"单片大小超出上限（最大 {MAX_CHUNK_BYTES // (1024 * 1024)} MiB）",
+                413,
+            )
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片写入失败")
+            return self._err(f"历史对话分片写入失败: {exc}", 500)
+
+    async def conversation_import_upload_complete(self):
+        payload = await self._json()
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.complete_historical_chat_chunk_upload,
+                payload,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片合并解析失败")
+            return self._err(f"历史对话分片合并解析失败: {exc}", 500)
+
+    async def conversation_import_upload_abort(self):
+        payload = await self._json()
+        session_id = clean_text(payload.get("session_id"), 120)
+        if not session_id:
+            return self._err("session_id is required", 400)
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.abort_historical_chat_chunk_upload,
+                session_id,
+            )
+            return self._ok({"data": result})
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("历史对话分片中止清理失败")
+            return self._err(f"历史对话分片中止清理失败: {exc}", 500)
+
+    async def conversation_import_local_preview(self):
+        payload = await self._json()
+        relative_path = payload.get("path")
+        if relative_path is None:
+            relative_path = payload.get("relative_path")
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.preview_local_historical_chat,
+                relative_path=str(relative_path or ""),
+                base_year=int(payload.get("base_year") or 0),
+                chat_id=clean_text(payload.get("chat_id"), 120),
+            )
+            return self._ok({"data": result})
+        except LocalImportSecurityError as exc:
+            return self._err(str(exc), 403)
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("本地白名单历史对话直读失败")
+            return self._err(f"本地白名单历史对话直读失败: {exc}", 500)
+
+    async def conversation_import_telegram_select(self):
+        payload = await self._json()
+        try:
+            result = await asyncio.to_thread(
+                self.plugin.service.select_telegram_historical_chat,
+                selection_token=clean_text(payload.get("selection_token"), 120),
+                local_path=str(payload.get("local_path") or ""),
+                chat_id=clean_text(payload.get("chat_id"), 120),
+            )
+            return self._ok({"data": result})
+        except LocalImportSecurityError as exc:
+            return self._err(str(exc), 403)
+        except (ValueError, OSError) as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            logger.exception("Telegram 多会话选择解析失败")
+            return self._err(f"Telegram 多会话选择解析失败: {exc}", 500)
 
     async def conversation_import_qq_capabilities(self):
         try:
@@ -5020,6 +5401,11 @@ class PluginPageApi:
             if key not in values or not isinstance(item_schema, dict):
                 continue
             target[key] = self._coerce_config_value(values.get(key), item_schema)
+        if module == "historical_chat_import" and "max_upload_mb" in values:
+            try:
+                target["max_upload_mb"] = validate_max_upload_mb(values.get("max_upload_mb"))
+            except ValueError as exc:
+                return self._err(str(exc), 400)
         if module == "maintenance":
             from .core.backup_manager import (
                 clamp_backup_max_total_mb,
