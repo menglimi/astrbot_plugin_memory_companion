@@ -530,7 +530,7 @@ class StudioCssAndSandboxHygieneTests(unittest.TestCase):
 
         people_css = (PANEL_DIR / "people.css").read_text(encoding="utf-8")
         compact_start = people_css.index(':root[data-density="compact"]')
-        compact_end = people_css.index("@media (max-width: 720px)", compact_start)
+        compact_end = people_css.index("@media (max-width: 768px)", compact_start)
         compact_block = people_css[compact_start:compact_end]
         self.assertNotRegex(compact_block, r"#[0-9a-fA-F]{3,8}\b")
         self.assertNotIn("backdrop-filter", compact_block.lower())

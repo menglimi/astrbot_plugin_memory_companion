@@ -92,6 +92,9 @@ PAGE_API_PREFIXES = (f"/{PLUGIN_NAME}/page",)
 _WINDOWS_ABSOLUTE_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
 UI_DENSITY_VALUES = frozenset({"comfortable", "compact"})
+UI_ATLAS_COLORWAY_VALUES = frozenset(
+    {"observatory", "archival_ivory", "spectrum", "obsidian_gold", "classic"}
+)
 MAX_CUSTOM_CSS_CHARS = 16384
 MAX_BATCH_MEMORY_IDS = 100
 BATCH_LIFECYCLE_VALUES = frozenset(
@@ -1535,6 +1538,20 @@ class PluginPageApi:
         density_raw = str(saved.get("density") or "comfortable").strip().lower()
         density = density_raw if density_raw in UI_DENSITY_VALUES else "comfortable"
         custom_css = sanitize_custom_css(saved.get("custom_css", ""))
+        readiness_bar_dismissed = (
+            saved["readiness_bar_dismissed"]
+            if isinstance(saved.get("readiness_bar_dismissed"), bool)
+            else False
+        )
+        tour_seen = (
+            saved["tour_seen"]
+            if isinstance(saved.get("tour_seen"), bool)
+            else False
+        )
+        colorway_raw = str(saved.get("atlas_star_colorway") or "").strip().lower()
+        atlas_star_colorway = (
+            colorway_raw if colorway_raw in UI_ATLAS_COLORWAY_VALUES else ""
+        )
         return self._ok(
             {
                 "ui_style": ui_style,
@@ -1544,12 +1561,15 @@ class PluginPageApi:
                 "dark_mode_saved": dark_mode_saved,
                 "density": density,
                 "custom_css": custom_css,
+                "readiness_bar_dismissed": readiness_bar_dismissed,
+                "tour_seen": tour_seen,
+                "atlas_star_colorway": atlas_star_colorway,
                 "available_palettes": list(THEME_NAME_TO_KEY.keys()),
             }
         )
 
     async def ui_preferences_save(self):
-        """落盘深色/浅色、界面密度与自定义 CSS 偏好。
+        """落盘深色/浅色、界面密度、自定义 CSS、状态条/导览与星图配色偏好。
 
         单独一个 POST 路由而不是给 ``/ui-preferences`` 加方法：AstrBot 的
         ``register_web_api`` 只在「路由 + 方法列表完全相同」时替换旧条目，改了方法
@@ -1586,8 +1606,41 @@ class PluginPageApi:
             result["css_sanitized"] = sanitized != raw_css.strip()
             updated = True
 
+        if "readiness_bar_dismissed" in payload:
+            dismissed = payload.get("readiness_bar_dismissed")
+            if not isinstance(dismissed, bool):
+                return self._err("readiness_bar_dismissed must be a boolean", 400)
+            prefs["readiness_bar_dismissed"] = dismissed
+            result["readiness_bar_dismissed"] = dismissed
+            updated = True
+
+        if "tour_seen" in payload:
+            tour_seen = payload.get("tour_seen")
+            if not isinstance(tour_seen, bool):
+                return self._err("tour_seen must be a boolean", 400)
+            prefs["tour_seen"] = tour_seen
+            result["tour_seen"] = tour_seen
+            updated = True
+
+        if "atlas_star_colorway" in payload:
+            raw_colorway = payload.get("atlas_star_colorway")
+            if not isinstance(raw_colorway, str):
+                return self._err("atlas_star_colorway must be a string", 400)
+            colorway = raw_colorway.strip().lower()
+            if colorway and colorway not in UI_ATLAS_COLORWAY_VALUES:
+                return self._err(
+                    "atlas_star_colorway must be one of observatory, archival_ivory, spectrum, obsidian_gold, classic, or empty",
+                    400,
+                )
+            prefs["atlas_star_colorway"] = colorway
+            result["atlas_star_colorway"] = colorway
+            updated = True
+
         if not updated:
-            return self._err("dark_mode, density, or custom_css is required", 400)
+            return self._err(
+                "dark_mode, density, custom_css, readiness_bar_dismissed, tour_seen, or atlas_star_colorway is required",
+                400,
+            )
 
         self._write_ui_preferences(prefs)
         if "dark_mode" not in result and isinstance(prefs.get("dark_mode"), bool):
@@ -1597,6 +1650,25 @@ class PluginPageApi:
             result["density"] = saved_density if saved_density in UI_DENSITY_VALUES else "comfortable"
         if "custom_css" not in result:
             result["custom_css"] = sanitize_custom_css(prefs.get("custom_css", ""))
+        if "readiness_bar_dismissed" not in result:
+            result["readiness_bar_dismissed"] = (
+                prefs["readiness_bar_dismissed"]
+                if isinstance(prefs.get("readiness_bar_dismissed"), bool)
+                else False
+            )
+        if "tour_seen" not in result:
+            result["tour_seen"] = (
+                prefs["tour_seen"]
+                if isinstance(prefs.get("tour_seen"), bool)
+                else False
+            )
+        if "atlas_star_colorway" not in result:
+            saved_colorway = str(prefs.get("atlas_star_colorway") or "").strip().lower()
+            result["atlas_star_colorway"] = (
+                saved_colorway
+                if saved_colorway in UI_ATLAS_COLORWAY_VALUES
+                else ""
+            )
         return self._ok(result)
 
     def _ui_preferences_path(self) -> Path | None:
@@ -1641,10 +1713,14 @@ class PluginPageApi:
             raw_id = clean_text(item.get("bot_id"), 120)
             people_count = int(item.get("people") or 0)
             if raw_id == "":
+                if people_count <= 0:
+                    continue
                 filter_value = "__empty__"
                 label = "未归属历史记录（空来源）"
                 legacy = True
             elif raw_id == "self":
+                if people_count <= 0:
+                    continue
                 filter_value = "self"
                 label = "旧版默认来源（self）"
                 legacy = True

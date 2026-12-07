@@ -17,6 +17,29 @@ const MODE_KEY = "memory_companion_mode";
 const PALETTE_KEY = "memory_companion_palette";
 const DENSITY_KEY = "memory_companion_density";
 const CUSTOM_CSS_KEY = "memory_companion_custom_css";
+const READINESS_DISMISSED_KEY = "memory_companion_readiness_dismissed_v1";
+const TOUR_SEEN_KEY = "memory_companion_tour_seen_v1";
+
+function safeStorageGet(key) {
+  try {
+    if (typeof window !== "undefined" && window.localStorage && typeof window.localStorage.getItem === "function") {
+      return window.localStorage.getItem(key);
+    }
+  } catch (error) { /* 忽略沙箱存储禁用 */ }
+  return null;
+}
+
+function safeStorageSet(key, value) {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      if (value === null || value === undefined || value === "") {
+        if (typeof window.localStorage.removeItem === "function") window.localStorage.removeItem(key);
+      } else if (typeof window.localStorage.setItem === "function") {
+        window.localStorage.setItem(key, String(value));
+      }
+    }
+  } catch (error) { /* 忽略沙箱存储禁用 */ }
+}
 
 /* ------------------------------------------------------------
    基础工具
@@ -126,7 +149,8 @@ function arraysEqual(a, b) {
 const ICON_PATHS = {
   gauge: '<circle cx="8" cy="8" r="6"/><path d="M8 5.4v2.9l2 1.2"/>',
   library: '<path d="M3 3.4h3.4v11H3z"/><path d="M8 3.4h3v11H8z"/><path d="M11.6 4.6l2.8-.7v8.5l-2.8.7z"/>',
-  spark: '<path d="M8 1.8l1.6 4.1 4.1 1.6-4.1 1.6L8 13.2 6.4 9.1 2.3 7.5l4.1-1.6z"/><path d="M13.2 2.2v2.2M14.3 3.3h-2.2"/>',
+  compass: '<circle cx="8" cy="8" r="5.8"/><polygon points="10.8,5.2 9.2,9.2 5.2,10.8 6.8,6.8"/><circle cx="8" cy="8" r="0.75" fill="currentColor" stroke="none"/>',
+  spark: '<circle cx="4.2" cy="11.2" r="1.4"/><circle cx="8.2" cy="4.4" r="1.4"/><circle cx="12.2" cy="9.4" r="1.4"/><path d="M5.1 10l2.4-4.3M9.2 5.5l2.2 2.8M5.6 11l5.2-1.2"/>',
   link: '<path d="M6.6 9.4l2.8-2.8"/><path d="M9.2 4.4l1.1-1.1a2.6 2.6 0 013.7 3.7l-1.1 1.1"/><path d="M6.8 11.6l-1.1 1.1a2.6 2.6 0 01-3.7-3.7l1.1-1.1"/>',
   download: '<path d="M8 2.4v7.2"/><path d="M4.9 6.7L8 9.8l3.1-3.1"/><path d="M2.6 12.2h10.8"/>',
   sliders: '<path d="M3 4.6h10M3 8h10M3 11.4h10"/><circle cx="6.2" cy="4.6" r="1.5"/><circle cx="10.4" cy="8" r="1.5"/><circle cx="5.4" cy="11.4" r="1.5"/>',
@@ -556,6 +580,8 @@ const state = {
   mode: document.documentElement.dataset.initialMode === "cinema" ? "cinema" : "standard",
   density: document.documentElement.dataset.density === "compact" ? "compact" : "comfortable",
   customCss: "",
+  readinessBarDismissed: false,
+  tourSeen: false,
   ready: false,
   stats: null,
   buckets: [],
@@ -847,6 +873,148 @@ function applyCustomCss(rawCss, options = {}) {
   return safeCss;
 }
 
+function syncAppearanceReadinessControls(rootNode) {
+  const scope = rootNode || (typeof document !== "undefined" ? document : null);
+  if (!scope || typeof scope.querySelector !== "function") return;
+  const dismissed = Boolean(state.readinessBarDismissed);
+  const badge = scope.querySelector("#studioReadinessStateBadge");
+  if (badge) {
+    badge.textContent = dismissed ? "当前状态：已隐藏" : "当前状态：显示中";
+    if (badge.classList) {
+      badge.classList.toggle("is-hidden", dismissed);
+      badge.classList.toggle("is-visible", !dismissed);
+    }
+  }
+  const toggleBtn = scope.querySelector("#studioReadinessToggleBtn");
+  if (toggleBtn) {
+    toggleBtn.textContent = dismissed ? "恢复总览就绪状态条" : "隐藏总览就绪状态条";
+    if (toggleBtn.classList) {
+      toggleBtn.classList.toggle("is-primary", dismissed);
+    }
+    if (typeof toggleBtn.setAttribute === "function") {
+      toggleBtn.setAttribute("aria-pressed", dismissed ? "true" : "false");
+    }
+  }
+}
+
+function applyReadinessBarDismissed(dismissed, options = {}) {
+  const next = Boolean(dismissed);
+  state.readinessBarDismissed = next;
+  safeStorageSet(READINESS_DISMISSED_KEY, next ? "1" : "0");
+  const bar = typeof document !== "undefined" ? $("#mcReadinessBar") : null;
+  if (bar) {
+    if (bar.classList) {
+      bar.classList.remove("is-dismissing");
+      bar.classList.toggle("is-dismissed", next);
+    }
+    bar.hidden = next;
+    if (typeof bar.setAttribute === "function") {
+      bar.setAttribute("aria-hidden", next ? "true" : "false");
+    }
+  }
+  syncAppearanceReadinessControls();
+  if (options.persist === true) {
+    return apiPost("/ui-preferences/save", { readiness_bar_dismissed: next });
+  }
+  return next;
+}
+
+function applyTourSeen(seen, options = {}) {
+  const next = Boolean(seen);
+  state.tourSeen = next;
+  safeStorageSet(TOUR_SEEN_KEY, next ? "1" : "0");
+  if (typeof window !== "undefined" && window.CompanionTour && typeof window.CompanionTour.setSeenState === "function") {
+    window.CompanionTour.setSeenState(next, { skipStorage: true, skipPersist: true });
+  }
+  if (options.persist === true) {
+    return apiPost("/ui-preferences/save", { tour_seen: next });
+  }
+  return next;
+}
+
+async function launchOverviewTour(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  if (state.view !== "overview") {
+    state.pendingViewFocus = { viewId: "overview", target: "mcStartTourBtn" };
+    await go("overview");
+    return;
+  }
+  const bar = $("#mcReadinessBar");
+  const toggle = $("#mcReadinessToggle");
+  if (!window.CompanionTour || typeof window.CompanionTour.start !== "function") {
+    toast("导览脚本尚未加载，请刷新页面后重试");
+    return;
+  }
+  const wasDismissed = Boolean(state.readinessBarDismissed);
+  if (bar) {
+    if (wasDismissed) {
+      bar.hidden = false;
+      bar.classList.remove("is-dismissed", "is-dismissing");
+      bar.setAttribute("aria-hidden", "false");
+    }
+    if (bar.classList.contains("is-collapsed")) {
+      bar.classList.remove("is-collapsed");
+      if (toggle) {
+        toggle.setAttribute("aria-expanded", "true");
+        toggle.textContent = "收起";
+      }
+    }
+  }
+  window.CompanionTour.start(opts.steps, {
+    onFinish: (completed) => {
+      if (completed) {
+        Promise.resolve(applyTourSeen(true, { persist: true })).catch(() => {});
+      }
+      if (wasDismissed && state.readinessBarDismissed && bar) {
+        bar.hidden = true;
+        bar.classList.add("is-dismissed");
+        bar.setAttribute("aria-hidden", "true");
+      }
+    },
+  });
+}
+
+function applyPendingOverviewFocus(rootNode) {
+  const pending = state.pendingViewFocus;
+  if (!pending || compact(pending.viewId) !== "overview") return false;
+  const targetId = compact(pending.target);
+  state.pendingViewFocus = null;
+  if (targetId === "mcStartTourBtn") {
+    void launchOverviewTour();
+    return true;
+  }
+  if (targetId === "mcReadinessBar") {
+    const scope = rootNode || $("#content") || document;
+    const bar = $("#mcReadinessBar", scope);
+    const toggle = $("#mcReadinessToggle", scope);
+    if (state.readinessBarDismissed) {
+      Promise.resolve(applyReadinessBarDismissed(false, { persist: true })).catch(() => {});
+    } else if (bar) {
+      bar.hidden = false;
+      bar.classList.remove("is-dismissed", "is-dismissing");
+      bar.setAttribute("aria-hidden", "false");
+    }
+    if (bar) {
+      bar.classList.remove("is-collapsed");
+      if (toggle) {
+        toggle.setAttribute("aria-expanded", "true");
+        toggle.textContent = "收起";
+      }
+      if (typeof bar.scrollIntoView === "function") {
+        try {
+          bar.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+        } catch (error) { /* 忽略 */ }
+      }
+      if (bar.classList) {
+        bar.classList.add("is-search-hit");
+        window.setTimeout(() => bar.classList.remove("is-search-hit"), 2200);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function downloadTextFile(filename, content, mime) {
   const text = String(content ?? "");
   try {
@@ -1011,7 +1179,7 @@ const NAV = [
   {
     id: "insight",
     label: "洞察",
-    icon: "spark",
+    icon: "compass",
     views: ["atlas", "microscope", "synergy"],
   },
   {
@@ -2482,7 +2650,7 @@ defineView("overview", {
   eyebrow: "Overview",
   hint: "记忆库规模、范围分布与联动状态的整体快照",
   async load() {
-    const [statsPayload, buckets, core, caps, coord, memories, personal, injectionLogs, botsPayload, recoveryPayload] = await Promise.all([
+    const [statsPayload, buckets, core, caps, coord, memories, personal, injectionLogs, botsPayload, recoveryPayload, ctxConfig] = await Promise.all([
       apiGet("/stats"),
       apiTry(() => apiGet("/buckets?limit=160"), { buckets: [] }),
       apiTry(() => apiGet("/core-memory"), { blocks: [] }),
@@ -2494,6 +2662,7 @@ defineView("overview", {
       apiTry(() => apiGet("/logs?limit=12"), { items: [] }),
       apiTry(() => apiGet("/bots"), { bots: [] }),
       apiTry(() => apiGet("/maintenance/summary_status"), null),
+      apiTry(() => apiGet("/context/config"), null),
     ]);
     const stats = (statsPayload && statsPayload.stats) || {};
     state.stats = stats;
@@ -2509,6 +2678,7 @@ defineView("overview", {
       memories: memories.memories || [],
       injectionLogs: Array.isArray(injectionLogs.items) ? injectionLogs.items : [],
       bots: Array.isArray(botsPayload.bots) ? botsPayload.bots : [],
+      ctxConfig: ctxConfig || {},
     };
   },
   render(data) {
@@ -2740,8 +2910,147 @@ defineView("overview", {
       '<button class="btn is-sm is-ghost" type="button" data-refresh-injection>刷新</button>'
     );
 
+    const ctxCfg = data.ctxConfig && typeof data.ctxConfig === "object" ? data.ctxConfig : {};
+    const retrievalCfg = ctxCfg.retrieval && typeof ctxCfg.retrieval === "object" ? ctxCfg.retrieval : {};
+    const summaryCfg =
+      (ctxCfg.memory_summary && typeof ctxCfg.memory_summary === "object" && ctxCfg.memory_summary) ||
+      (ctxCfg.summary && typeof ctxCfg.summary === "object" && ctxCfg.summary) ||
+      {};
+    const quarantinedCount = recoveryProgress ? int(recoveryProgress.quarantined_batches) : 0;
+    const summaryConfigured = Boolean(
+      compact(summaryCfg.provider_id) ||
+      compact(summaryCfg.summary_provider_id) ||
+      compact(summaryCfg.private_provider_id) ||
+      compact(summaryCfg.group_provider_id) ||
+      (recoveryProgress && int(recoveryProgress.adopted_memories) > 0) ||
+      drainInfo.state === "scheduled" ||
+      drainInfo.state === "running"
+    );
+    const step1State = quarantinedCount > 0 ? "warn" : summaryConfigured ? "ok" : "warn";
+    const step1Desc = quarantinedCount > 0
+      ? "有 " + quarantinedCount + " 个隔离批次待处理"
+      : summaryConfigured
+        ? "总结链路已就绪"
+        : "建议指定摘要模型（避免影响主对话）";
+
+    const embEnabled = Boolean(retrievalCfg.embedding_enabled);
+    const embProviderId = compact(retrievalCfg.embedding_provider_id);
+    const step2State = !embEnabled ? "neutral" : embProviderId ? "ok" : "warn";
+    const step2Desc = !embEnabled
+      ? "当前为关键词检索（可按需开启向量）"
+      : embProviderId
+        ? "语义向量检索已就绪"
+        : "已开启向量检索，建议指定 Embedding 模型";
+
+    const step3State = !personalStatus.installed ? "neutral" : bridgeHealth === "ready" ? "ok" : "warn";
+    const step3Desc = !personalStatus.installed
+      ? "未安装陪伴插件（记忆独立可用）"
+      : bridgeHealth === "ready"
+        ? "陪伴小屋桥接已联通"
+        : bridgeReasonText(coordStatus.bridge && coordStatus.bridge.reason_code) || "桥接降级，建议检查";
+
+    const allReady = step1State === "ok" && (step2State === "ok" || step2State === "neutral") && (step3State === "ok" || step3State === "neutral");
+    const readinessStepsHtml = [
+      {
+        num: "①",
+        title: "总结模型",
+        state: step1State,
+        desc: step1Desc,
+        goto: quarantinedCount > 0 ? "quarantine" : "config",
+        module: quarantinedCount > 0 ? "" : "memory_summary",
+        action: quarantinedCount > 0 ? "去处理" : "配置摘要",
+      },
+      {
+        num: "②",
+        title: "向量检索",
+        state: step2State,
+        desc: step2Desc,
+        goto: "config",
+        module: "retrieval",
+        action: "查看设置",
+      },
+      {
+        num: "③",
+        title: "陪伴联动",
+        state: step3State,
+        desc: step3Desc,
+        goto: "companion",
+        module: "",
+        action: "查看联动",
+      },
+    ]
+      .map(
+        (step) =>
+          '<button class="mc-readiness-step is-' + step.state + '" type="button" data-goto="' + esc(step.goto) + '"' +
+          (step.module ? ' data-config-module="' + esc(step.module) + '"' : "") + ">" +
+          '<span class="mc-readiness-dot" aria-hidden="true"></span>' +
+          '<span class="mc-readiness-copy"><b>' + step.num + " " + esc(step.title) + "</b><small>" + esc(step.desc) + "</small></span>" +
+          '<span class="mc-readiness-act">' + esc(step.action) + " ›</span></button>"
+      )
+      .join("");
+
+    const glossaryItems = [
+      ["MMR", "最大边际相关性：召回时自动剔除高度重复的相似记忆，把有限额度留给新信息。"],
+      ["float16", "半精度向量存储：相比 float32 节省约 75% 空间，低内存机器推荐开启。"],
+      ["隔离区", "总结模型连续失败或解析异常时，系统会先冻结该批原文放入隔离区，防止反复报错丢原文。"],
+      ["人物分量", "0–100 刻骨值：决定角色对某人的重视程度与召回加权。"],
+      ["ACL", "跨窗口读写权限规则：控制私聊与群聊之间能否互相看到记忆。"],
+      ["核心记忆", "始终优先注入的常驻记忆块，用于保存关键边界、偏好与稳定事实。"],
+      ["LivingMemory", "旧版记忆插件数据库：可在「维护与迁移」中一键预览、导入与核验。"],
+    ];
+    const glossaryHtml =
+      '<div class="mc-glossary-row" aria-label="常用术语小贴士">' +
+      '<span class="mc-glossary-label">术语速查</span>' +
+      glossaryItems
+        .map(
+          (g) =>
+            '<span class="mc-tip-wrap"><button class="mc-tip-btn" type="button" title="' +
+            esc(g[1]) +
+            '" aria-label="' +
+            esc(g[0] + "：" + g[1]) +
+            '">' +
+            esc(g[0]) +
+            ' <i aria-hidden="true">?</i></button><span class="mc-tip-pop" role="tooltip">' +
+            esc(g[1]) +
+            "</span></span>"
+        )
+        .join("") +
+      "</div>";
+
+    const isDismissed = Boolean(state.readinessBarDismissed);
+    const readinessBar =
+      '<section class="mc-readiness-bar' +
+        (allReady ? " is-collapsed" : "") +
+        (isDismissed ? " is-dismissed" : "") +
+        '" id="mcReadinessBar" aria-label="3 步就绪自检"' +
+        (isDismissed ? ' hidden aria-hidden="true"' : "") +
+      ">" +
+        '<div class="mc-readiness-head">' +
+          '<div class="mc-readiness-title">' +
+            '<span class="mc-readiness-pill is-' + (allReady ? "ok" : "warn") + '">' +
+              (allReady ? "记忆系统已就绪 ✓" : "3 步就绪自检") +
+            "</span>" +
+            '<span class="mc-readiness-sub">' +
+              (allReady ? "核心链路运行正常，可随时展开复核或启动导览" : "按序完成以下检查，快速排查常见配置遗漏") +
+            "</span>" +
+          "</div>" +
+          '<div class="mc-readiness-tools">' +
+            '<button class="btn is-sm is-ghost" id="mcStartTourBtn" type="button">30 秒界面导览</button>' +
+            '<button class="btn is-sm is-ghost" id="mcReadinessToggle" type="button" aria-expanded="' + (allReady ? "false" : "true") + '">' +
+              (allReady ? "展开详情" : "收起") +
+            "</button>" +
+            '<button class="btn is-sm is-ghost mc-readiness-dismiss" id="mcReadinessDismissBtn" type="button" aria-label="隐藏就绪状态条" title="隐藏此条（可在设置 → 外观或 Ctrl+K 中随时恢复）">隐藏 <span aria-hidden="true">×</span></button>' +
+          "</div>" +
+        "</div>" +
+        '<div class="mc-readiness-body">' +
+          '<div class="mc-readiness-steps">' + readinessStepsHtml + "</div>" +
+          glossaryHtml +
+        "</div>" +
+      "</section>";
+
     return (
       '<div class="grid" style="gap:16px">' +
+      readinessBar +
       '<div class="kpi-row">' + kpis + "</div>" +
       '<div class="grid split-2">' +
         card("功能入口", "七个常用工作区", '<div class="row-list">' + entries + "</div>") +
@@ -2772,6 +3081,37 @@ defineView("overview", {
   mount(node) {
     $("[data-refresh-injection]", node)?.addEventListener("click", () => refresh());
     bindSummaryRecoveryCard(node, () => refresh());
+    const readinessBar = $("#mcReadinessBar", node);
+    const readinessToggle = $("#mcReadinessToggle", node);
+    if (readinessBar && readinessToggle) {
+      readinessToggle.addEventListener("click", () => {
+        const collapsed = readinessBar.classList.toggle("is-collapsed");
+        readinessToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        readinessToggle.textContent = collapsed ? "展开详情" : "收起";
+      });
+    }
+    const readinessDismiss = $("#mcReadinessDismissBtn", node);
+    if (readinessBar && readinessDismiss) {
+      readinessDismiss.addEventListener("click", () => {
+        const finishDismiss = () => {
+          Promise.resolve(applyReadinessBarDismissed(true, { persist: true })).catch(() => {});
+          toast("已隐藏状态条，可在「设置 → 外观」或 Ctrl+K 中随时恢复", "ok");
+        };
+        if (prefersReducedMotion()) {
+          finishDismiss();
+        } else {
+          readinessBar.classList.add("is-dismissing");
+          window.setTimeout(finishDismiss, 180);
+        }
+      });
+    }
+    const tourBtn = $("#mcStartTourBtn", node);
+    if (tourBtn) {
+      tourBtn.addEventListener("click", () => {
+        void launchOverviewTour();
+      });
+    }
+    applyPendingOverviewFocus(node);
     const sceneRoot = $("#cinemaScene", node);
     if (sceneRoot) {
       const mountScene = () => window.MemoryCinema3D && window.MemoryCinema3D.mountArchiveScene(sceneRoot);
@@ -10562,6 +10902,7 @@ function studioSanitizeCss(raw) {
 function renderAppearanceStudioSection(moduleValues, items) {
   const activeThemeName = compact((moduleValues && moduleValues.theme) || (items && items.theme && items.theme.default) || "月白");
   const activeDensity = state.density === "compact" ? "compact" : "comfortable";
+  const readinessDismissed = Boolean(state.readinessBarDismissed);
   const currentCss = typeof state.customCss === "string" ? state.customCss : "";
   const paletteChips = STUDIO_PALETTE_LIST
     .map((p) => {
@@ -10599,6 +10940,23 @@ function renderAppearanceStudioSection(moduleValues, items) {
           '<button type="button" class="studio-seg-btn' + (activeDensity === "compact" ? " is-active" : "") + '" data-studio-density="compact" role="radio" aria-checked="' + (activeDensity === "compact" ? "true" : "false") + '">' +
             '<b>紧凑</b><span>收紧卡片留白与列表行高，同屏可浏览更多记忆与配置项。</span>' +
           "</button>" +
+        "</div>" +
+      "</div>" +
+      '<div class="studio-section" id="studioReadinessSection" data-studio-section="readiness_tour">' +
+        '<div class="studio-section-head">' +
+          '<span class="studio-section-title">状态条与界面导览</span>' +
+          '<span class="studio-section-sub">控制总览顶部的「记忆系统已就绪」自检状态条显示状态，或随时重新启动 30 秒交互式界面导览。</span>' +
+        "</div>" +
+        '<div class="studio-readiness-row">' +
+          '<span class="studio-readiness-badge ' + (readinessDismissed ? "is-hidden" : "is-visible") + '" id="studioReadinessStateBadge">' +
+            (readinessDismissed ? "当前状态：已隐藏" : "当前状态：显示中") +
+          "</span>" +
+          '<div class="studio-readiness-actions">' +
+            '<button type="button" class="btn is-sm' + (readinessDismissed ? " is-primary" : "") + '" id="studioReadinessToggleBtn" aria-pressed="' + (readinessDismissed ? "true" : "false") + '">' +
+              (readinessDismissed ? "恢复总览就绪状态条" : "隐藏总览就绪状态条") +
+            "</button>" +
+            '<button type="button" class="btn is-sm is-ghost" id="studioRestartTourBtn">重新开启 30 秒界面导览</button>' +
+          "</div>" +
         "</div>" +
       "</div>" +
       '<div class="studio-section" data-studio-section="transfer">' +
@@ -10723,6 +11081,47 @@ function mountAppearanceStudioSection(node, data) {
       }
     });
   });
+
+  // 状态条显示/恢复 与 重新开启 30 秒界面导览
+  const readinessToggleBtn = $("#studioReadinessToggleBtn", studio);
+  if (readinessToggleBtn) {
+    readinessToggleBtn.addEventListener("click", async () => {
+      const prevDismissed = Boolean(state.readinessBarDismissed);
+      const nextDismissed = !prevDismissed;
+      try {
+        await withBusy(nextDismissed ? "正在隐藏总览就绪状态条…" : "正在恢复总览就绪状态条…", async () => {
+          if (typeof applyReadinessBarDismissed === "function") {
+            await applyReadinessBarDismissed(nextDismissed, { persist: true });
+          } else {
+            state.readinessBarDismissed = nextDismissed;
+            await apiPost("/ui-preferences/save", { readiness_bar_dismissed: nextDismissed });
+          }
+        });
+        if (typeof syncAppearanceReadinessControls === "function") {
+          syncAppearanceReadinessControls(studio);
+        }
+        toast(nextDismissed ? "已隐藏总览就绪状态条，可随时在此或 Ctrl+K 中恢复" : "已恢复总览就绪状态条", "ok");
+      } catch (error) {
+        if (typeof applyReadinessBarDismissed === "function") {
+          applyReadinessBarDismissed(prevDismissed, { persist: false });
+        } else {
+          state.readinessBarDismissed = prevDismissed;
+        }
+        if (typeof syncAppearanceReadinessControls === "function") {
+          syncAppearanceReadinessControls(studio);
+        }
+        toast("保存状态条偏好失败：" + ((error && error.message) || "请稍后重试"), "bad");
+      }
+    });
+  }
+  const restartTourBtn = $("#studioRestartTourBtn", studio);
+  if (restartTourBtn) {
+    restartTourBtn.addEventListener("click", () => {
+      if (typeof launchOverviewTour === "function") {
+        void launchOverviewTour();
+      }
+    });
+  }
 
   // 自定义 CSS 实时预览 / 保存 / 清空
   const cssInput = $("#studioCustomCssInput", studio);
@@ -12134,13 +12533,33 @@ async function activateConfigSearchHit(hit) {
     return;
   }
   if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    const targetView = compact(item.viewId);
+    const isReadinessRestore =
+      targetView === "overview" &&
+      (item.key === "overview.readiness" || item.focusTarget === "mcReadinessBar");
+    const isTourLaunch =
+      targetView === "overview" &&
+      (item.key === "overview.tour" || item.focusTarget === "mcStartTourBtn");
+    if (isReadinessRestore) {
+      if (typeof applyReadinessBarDismissed === "function") {
+        Promise.resolve(applyReadinessBarDismissed(false, { persist: true })).catch(() => {});
+      } else {
+        state.readinessBarDismissed = false;
+      }
+    }
     if (item.moduleId) {
       state.configModule = item.moduleId;
     }
     if (item.focusTarget) {
       state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
     }
-    const targetView = compact(item.viewId);
+    if (
+      (isReadinessRestore || isTourLaunch) &&
+      state.view === "overview" &&
+      typeof applyPendingOverviewFocus === "function"
+    ) {
+      if (applyPendingOverviewFocus($("#content"))) return;
+    }
     const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : {};
     if (targetView === "config" && state.configSchema && state.configSchema.schema) {
       goOpts.useCachedSchema = true;
@@ -12239,8 +12658,10 @@ function mountConfigSearchTrigger() {
     foot.insertBefore(btn, foot.firstChild);
   }
 
+  const actions = $(".topbar-actions");
   const tools = $(".topbar-tools");
-  if (tools && !$("#topbarConfigSearchBtn")) {
+  const mountHost = actions || tools;
+  if (mountHost && !$("#topbarConfigSearchBtn")) {
     const topBtn = document.createElement("button");
     topBtn.type = "button";
     topBtn.id = "topbarConfigSearchBtn";
@@ -12249,11 +12670,11 @@ function mountConfigSearchTrigger() {
     topBtn.setAttribute("aria-label", "搜索配置");
     topBtn.innerHTML = icon("search", "topbar-search-icon") + "<span>配置</span>";
     topBtn.addEventListener("click", () => openConfigSearch());
-    const refreshBtn = $("#refreshBtn", tools);
-    if (refreshBtn && refreshBtn.parentNode === tools) {
-      tools.insertBefore(topBtn, refreshBtn);
+    const refreshBtn = $("#refreshBtn", mountHost);
+    if (refreshBtn && refreshBtn.parentNode === mountHost) {
+      mountHost.insertBefore(topBtn, refreshBtn);
     } else {
-      tools.appendChild(topBtn);
+      mountHost.appendChild(topBtn);
     }
   }
 }
@@ -13272,6 +13693,8 @@ function bindShell() {
         return;
       }
     }
+    const configMod = compact(target.dataset.configModule);
+    if (configMod) state.configModule = configMod;
     const focusTarget = compact(target.dataset.focusTarget);
     if (focusTarget) {
       state.pendingViewFocus = { viewId: view, target: focusTarget };
@@ -13437,13 +13860,17 @@ async function boot() {
   applyTheme(state.theme, { persist: false });
   applyMode(state.mode);
   try {
-    const cachedDensity = window.localStorage.getItem(DENSITY_KEY);
+    const cachedDensity = safeStorageGet(DENSITY_KEY);
     if (cachedDensity) applyDensity(cachedDensity, { persist: false });
   } catch (error) { /* 忽略存储禁用 */ }
   try {
-    const cachedCss = window.localStorage.getItem(CUSTOM_CSS_KEY);
+    const cachedCss = safeStorageGet(CUSTOM_CSS_KEY);
     if (cachedCss) applyCustomCss(cachedCss, { persist: false });
   } catch (error) { /* 忽略存储禁用 */ }
+  const cachedReadinessDismissed = safeStorageGet(READINESS_DISMISSED_KEY);
+  if (cachedReadinessDismissed === "1") state.readinessBarDismissed = true;
+  const cachedTourSeen = safeStorageGet(TOUR_SEEN_KEY);
+  if (cachedTourSeen === "1") state.tourSeen = true;
   renderRail();
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
@@ -13483,6 +13910,12 @@ async function boot() {
       if (typeof prefs.palette === "string") applyPalette(prefs.palette);
       if (typeof prefs.density === "string") applyDensity(prefs.density, { persist: false });
       if (typeof prefs.custom_css === "string") applyCustomCss(prefs.custom_css, { persist: false });
+      if (typeof prefs.readiness_bar_dismissed === "boolean") {
+        applyReadinessBarDismissed(prefs.readiness_bar_dismissed, { persist: false });
+      }
+      if (typeof prefs.tour_seen === "boolean") {
+        applyTourSeen(prefs.tour_seen, { persist: false });
+      }
       if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
         const want = prefs.dark_mode ? "dark" : "light";
         state.explicitTheme = want;
@@ -13493,6 +13926,13 @@ async function boot() {
     }
   } catch (error) {
     setRailStatus("bad", "连接失败");
+  }
+
+  if (typeof window !== "undefined" && window.CompanionTour && typeof window.CompanionTour.configure === "function") {
+    window.CompanionTour.configure({
+      initialSeen: Boolean(state.tourSeen),
+      persistSeen: (seen) => apiPost("/ui-preferences/save", { tour_seen: Boolean(seen) }).catch(() => {}),
+    });
   }
 
   state.ready = true;

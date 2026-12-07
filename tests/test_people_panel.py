@@ -65,6 +65,7 @@ def _record(
     *,
     user_id: str,
     bot_id: str = BOT_A,
+    platform: str = PLATFORM,
     content: str,
     durability: str = "normal",
     memory_type: str = "conversation_summary",
@@ -75,7 +76,7 @@ def _record(
         memory_type=memory_type,
         subject=EntityRef(kind="user", id=user_id),
         object=EntityRef(kind="bot", id=bot_id),
-        platform=PLATFORM,
+        platform=platform,
         scope="private",
         visibility="private_pair",
         lifecycle="stable_memory",
@@ -237,6 +238,9 @@ class PeoplePageApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_combined_card_keeps_manual_relation_after_platform_updates(self) -> None:
         await self._seed()
+        await self.store.insert_memory(
+            _record("m-lark", user_id="u1", content="飞书上也聊过。", platform="lark")
+        )
         await self.store.person_weight(user_id="u1", platform="lark", bot_id=BOT_A)
         person = EntityRef(kind="user", id="u1", name="小王")
         await self.store.upsert_identity(

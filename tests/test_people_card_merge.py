@@ -53,16 +53,26 @@ class PeopleCardMergeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_user_across_bots_and_platforms_gets_one_card(self) -> None:
         user = "302578963"
-        await self.store.insert_memory(_record("m1", user, "她记得我。"))
         # 真实数据库里的 6 行：空 bot_id / QQ / 飞书 / 导入来源，各算一份分量
-        for bot_id, platform in (
-            ("470488586", "qq"),
-            ("", "qq"),
-            ("ou_7857268f", "lark"),
-            ("", "lark"),
-            ("", ""),
-            ("", "livingmemory"),
+        for idx, (bot_id, platform) in enumerate(
+            (
+                ("470488586", "qq"),
+                ("", "qq"),
+                ("ou_7857268f", "lark"),
+                ("", "lark"),
+                ("", ""),
+                ("", "livingmemory"),
+            )
         ):
+            await self.store.insert_memory(
+                _record(
+                    f"m-{idx}",
+                    user,
+                    f"跨端记忆 {idx}。",
+                    owner_bot_id=bot_id,
+                    platform=platform,
+                )
+            )
             await self.store.person_weight(user_id=user, platform=platform, bot_id=bot_id)
 
         data = await self.store.list_person_cards()

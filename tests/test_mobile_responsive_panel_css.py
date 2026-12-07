@@ -46,11 +46,11 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
         cls.people_css = PEOPLE_CSS.read_text(encoding="utf-8")
         cls.app_mobile = _extract_balanced_block(
             cls.app_css,
-            r"/\*\s*-+\s*4\.\s*移动端\s*-+\s*\*/\s*@media\s*\(max-width:\s*640px\)\s*\{",
+            r"/\*\s*-+\s*4\.\s*移动端\s*-+\s*\*/\s*@media\s*\(max-width:\s*768px\)\s*\{",
         )
         cls.people_mobile = _extract_balanced_block(
             cls.people_css,
-            r"@media\s*\(max-width:\s*720px\)\s*\{",
+            r"@media\s*\(max-width:\s*768px\)\s*\{",
         )
 
     def test_compact_layout_uses_css_variables_without_specificity_hijack(self) -> None:
@@ -122,8 +122,13 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
 
         actions_btn = re.search(r"\.topbar-actions\s+\.tool-btn\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(actions_btn)
-        self.assertIn("min-width: 44px;", actions_btn.group(1))
-        self.assertIn("min-height: 44px;", actions_btn.group(1))
+        self.assertIn("min-width: 36px;", actions_btn.group(1))
+        self.assertIn("min-height: 36px;", actions_btn.group(1))
+        eyebrow_rule = re.search(r"\.topbar-copy\s+\.eyebrow\s*\{([^}]*)\}", self.app_mobile)
+        self.assertIsNotNone(eyebrow_rule)
+        self.assertIn("white-space: nowrap;", eyebrow_rule.group(1))
+        self.assertIn("body.is-atlas-active .topbar-search", self.app_mobile)
+        self.assertIn("body.is-atlas-active .mobile-subnav-pill", self.app_mobile)
 
         # 3) 底部导航 5 槽均分无横向滚动条，且不再使用 fixed 悬空 .nav-subs
         rail_nav = re.search(r"\.rail-nav\s*\{([^}]*)\}", self.app_mobile)
@@ -321,7 +326,7 @@ process.stdout.write(JSON.stringify(res));
             (r"^\.meta\s*\{([^}]*)\}", ("max-width: 100%;", "overflow-wrap: anywhere;")),
             (r"^\.person-head > div\s*\{([^}]*)\}", ("min-width: 0;",)),
             (r"^\.detail-list \.text\s*\{([^}]*)\}", ("overflow-wrap: anywhere;",)),
-            (r"^\.toast\s*\{([^}]*)\}", ("max-width: calc(100vw - 24px);",)),
+            (r"^\.toast\s*\{([^}]*)\}", ("max-width: min(360px, calc(100vw - 24px));", "width: max-content;", "border-radius: 12px;")),
             (r"^\.drawer\s*\{([^}]*)\}", ("width: min(520px, 100%);", "height: 100dvh;")),
         ):
             m = re.search(selector, self.people_css, re.M)
@@ -329,11 +334,11 @@ process.stdout.write(JSON.stringify(res));
             for decl in expected:
                 self.assertIn(decl, m.group(1), f"{selector} 缺少声明: {decl}")
 
-        # Mobile <=720px media query uses minmax(0, 1fr), full-width search bar, sticky 44x44 close button & 44px forget button
+        # Mobile <=768px media query uses minmax(0, 1fr), compact header tools, sticky 44x44 close button & 44px forget button
         self.assertIn("grid-template-columns: minmax(0, 1fr);", self.people_mobile)
         self.assertNotIn("grid-template-columns: 1fr;", self.people_mobile)
         self.assertIn("flex: 1 1 100%;", self.people_mobile)
-        self.assertIn("padding: 16px 14px 10px;", self.people_mobile)
+        self.assertIn("padding: 12px 14px 8px;", self.people_mobile)
         self.assertIn("env(safe-area-inset-bottom)", self.people_mobile)
         self.assertIn("position: sticky;", self.people_mobile)
         self.assertIn("width: 44px;", self.people_mobile)
