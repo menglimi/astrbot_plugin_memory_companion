@@ -8824,7 +8824,7 @@ defineView("chatimport", {
 
     $$("[data-copy-path]", node).forEach((button) => {
       button.addEventListener("click", async () => {
-        const ok = await copyTextWithFallback(button.dataset.copyPath || "");
+        const ok = await copyTextValue(button.dataset.copyPath || "");
         toast(ok ? "目录路径已复制" : "复制失败，请手动选中复制", ok ? "ok" : "warn");
       });
     });
