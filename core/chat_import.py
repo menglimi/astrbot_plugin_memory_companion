@@ -4353,20 +4353,6 @@ class HistoricalChatImporter:
             result["error"] = clean_text(exc, 180)
             return result
 
-    @staticmethod
-    def _coerce_unit_float(value: Any, default: float) -> float:
-        if value is None or isinstance(value, bool):
-            return default
-        if isinstance(value, str) and not value.strip():
-            return default
-        try:
-            num = float(value)
-        except (TypeError, ValueError):
-            return default
-        if not math.isfinite(num):
-            return default
-        return max(0.0, min(1.0, num))
-
     async def _insert_reconciled_memories(self, batch: dict[str, Any], output: dict[str, Any]) -> None:
         subject_person_id, identity_assurance = self._batch_subject_person_binding(batch)
         for raw in output.get("daily_digests") or []:
@@ -4393,7 +4379,7 @@ class HistoricalChatImporter:
                 content=summary,
                 evidence="；".join(source_ids),
                 confidence=0.72,
-                importance=self._coerce_unit_float(raw.get("importance"), 0.58),
+                importance=self._coerce_score(raw.get("importance"), 0.58),
                 subject_person_id=subject_person_id,
                 identity_assurance=identity_assurance,
                 tags=["daily_digest", "historical_chat", date],
@@ -4418,7 +4404,7 @@ class HistoricalChatImporter:
             content = clean_text(raw.get("content"), 700)
             if not content:
                 continue
-            confidence = self._coerce_unit_float(raw.get("confidence"), 0.68)
+            confidence = self._coerce_score(raw.get("confidence"), 0.68)
             fact_source_ids = self._clean_id_list(raw.get("source_message_ids"), limit=32)
             fact_seg_ids = self._clean_id_list(raw.get("segment_ids"), limit=32)
             record = MemoryRecord(

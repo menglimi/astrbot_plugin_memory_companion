@@ -600,10 +600,10 @@ class SqlQueryPlanGuardTests(unittest.TestCase):
                 expected_indexes=("idx_timeline_unsummarized_session_time",),
             ),
             QueryPlanCase(
-                "timeline_session_recent",
-                "SELECT id FROM timeline WHERE session_id=? ORDER BY occurred_at DESC, created_at DESC LIMIT 50",
-                ("qq:GroupMessage:g0",),
-                expected_indexes=("idx_timeline_session_recent",),
+                "timeline_withdraw_lookup",
+                "SELECT id FROM timeline WHERE session_id=? AND message_id=? ORDER BY rowid DESC LIMIT 50",
+                ("qq:GroupMessage:g0", "m-00010"),
+                expected_indexes=("idx_timeline_session_message_id",),
             ),
             QueryPlanCase(
                 "timeline_session_checkpoint_partial",
@@ -676,10 +676,13 @@ class SqlQueryPlanGuardTests(unittest.TestCase):
                 expected_indexes=("idx_timeline_cross_window_subject",),
             ),
             QueryPlanCase(
-                "timeline_retention_partial",
+                "timeline_retention_prune",
                 "SELECT id FROM timeline WHERE summarized_at!='' "
-                "ORDER BY occurred_at ASC, created_at ASC LIMIT 50",
-                expected_indexes=("idx_timeline_retention",),
+                "AND retention_class!='historical_archive' "
+                "AND COALESCE(julianday(NULLIF(occurred_at, '')),julianday(NULLIF(created_at, '')),0) < julianday(?) "
+                "ORDER BY COALESCE(julianday(NULLIF(occurred_at, '')),julianday(NULLIF(created_at, '')),0) ASC LIMIT 50",
+                ("2026-11-29T00:00:00Z",),
+                expected_indexes=("idx_timeline_retention_prune",),
             ),
             QueryPlanCase(
                 "timeline_summary_lookup",

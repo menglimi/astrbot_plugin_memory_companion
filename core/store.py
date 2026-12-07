@@ -10804,12 +10804,7 @@ class MemoryStore(SummaryBatchStore):
         self, *, platform: str = "", bot_id: str = ""
     ) -> dict[str, float]:
         """Return all stored person weights for ``(platform, bot_id)`` so retrieval can fetch concurrently."""
-        return await asyncio.to_thread(
-            self._guard_operation_sync,
-            self._all_person_weights_map_sync,
-            platform,
-            bot_id,
-        )
+        return await self._run_sync(self._all_person_weights_map_sync, platform, bot_id)
 
     def _all_person_weights_map_sync(
         self, platform: str = "", bot_id: str = ""
@@ -22411,7 +22406,7 @@ class MemoryStore(SummaryBatchStore):
                     return cleaned
             return ""
 
-        return await asyncio.to_thread(read)
+        return await self._run_sync(read)
 
     async def resolve_identity_display_name(
         self,

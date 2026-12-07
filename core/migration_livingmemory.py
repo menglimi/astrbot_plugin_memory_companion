@@ -820,22 +820,12 @@ class LivingMemoryMigrator:
         if not candidates:
             return {"updated": 0, "skipped": 0, "source_path": str(path)}
 
-        def _collect_repair_payloads() -> tuple[list[tuple[str, dict[str, Any]]], int]:
-            collected: list[tuple[str, dict[str, Any]]] = []
-            local_skipped = 0
-            with open_external_sqlite(path) as conn:
-                for item in candidates:
-                    payload = self._repair_payload(conn, item)
-                    if not payload:
-                        local_skipped += 1
-                        continue
-                    collected.append((item["id"], payload))
-            return collected, local_skipped
-
         updated = 0
         skipped = 0
         try:
-            payloads, skipped = await asyncio.to_thread(_collect_repair_payloads)
+            payloads, skipped = await asyncio.to_thread(
+                self._collect_repair_payloads_sync, path, candidates
+            )
             for item_id, payload in payloads:
                 if await self.store.update_livingmemory_import_payload(item_id, payload):
                     updated += 1
@@ -847,6 +837,20 @@ class LivingMemoryMigrator:
             await self.store.rebuild_memory_indexes()
             self._invalidate_store_caches("livingmemory_content_repair")
         return {"updated": updated, "skipped": skipped, "source_path": str(path)}
+
+    def _collect_repair_payloads_sync(
+        self, path: Path, candidates: list[dict[str, Any]]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+        collected: list[tuple[str, dict[str, Any]]] = []
+        skipped = 0
+        with open_external_sqlite(path) as conn:
+            for item in candidates:
+                payload = self._repair_payload(conn, item)
+                if not payload:
+                    skipped += 1
+                    continue
+                collected.append((item["id"], payload))
+        return collected, skipped
 
     def _inspect_table_ownership_stats(
         self,

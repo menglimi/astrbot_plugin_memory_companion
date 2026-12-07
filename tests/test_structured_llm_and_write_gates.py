@@ -1770,10 +1770,10 @@ class WaveFRedTeamRegressionTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(2, len(inserted))
-        self.assertAlmostEqual(0.58, inserted[0].importance, places=2)
+        self.assertAlmostEqual(0.85, inserted[0].importance, places=2)
         self.assertEqual("101；m2", inserted[0].evidence)
         self.assertTrue(inserted[0].occurred_at.endswith("+00:00"))
-        self.assertAlmostEqual(0.68, inserted[1].confidence, places=2)
+        self.assertAlmostEqual(0.92, inserted[1].confidence, places=2)
         self.assertEqual("m9", inserted[1].evidence)
 
 

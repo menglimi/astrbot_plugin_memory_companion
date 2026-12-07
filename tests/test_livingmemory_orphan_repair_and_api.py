@@ -896,14 +896,17 @@ class LivingMemoryBindingAndRepairTests(unittest.IsolatedAsyncioTestCase):
                 epoch_before = int(getattr(store, "_vector_cache_epoch", 0) or 0)
 
                 # Verify _run_recoverable_database_operation is used when _run_sync is absent.
-                orig_recoverable = store._run_recoverable_database_operation
+                store_runner = store._run_sync
                 recoverable_calls: list[str] = []
 
                 async def _spy_recoverable(op, *args, **kwargs):
                     recoverable_calls.append(getattr(op, "__name__", "op"))
-                    return await orig_recoverable(op, *args, **kwargs)
+                    return await store_runner(op, *args, **kwargs)
 
-                with patch.object(store, "_run_recoverable_database_operation", side_effect=_spy_recoverable):
+                with (
+                    patch.object(store, "_run_sync", None, create=True),
+                    patch.object(store, "_run_recoverable_database_operation", side_effect=_spy_recoverable),
+                ):
                     res_inspect = await repairer.inspect()
                     self.assertEqual(1, res_inspect["orphan_total"])
                     res_claim = await repairer.claim(target, dry_run=False, create_backup=False)
