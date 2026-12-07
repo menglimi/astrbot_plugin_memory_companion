@@ -232,7 +232,7 @@ class SummaryLlmScarPolarityTests(unittest.TestCase):
                 dims = self.evaluator.persona_dimensions(record)
                 self.assertEqual(0.0, dims["scar_weight"])
 
-        # 缺失字段时的真实冲突仍由确定性规则兜底识别
+        # 缺失 unresolved_hurt 但负向情绪的旧记录获得受控负向基线，显式冲突 signals 则达高伤痕阈值
         legacy_conflict = MemoryRecord(
             id="m-legacy-conflict",
             memory_type="conversation_summary",
@@ -240,7 +240,24 @@ class SummaryLlmScarPolarityTests(unittest.TestCase):
             metadata={"sentiment": "negative"},
         )
         legacy_dims = self.evaluator.persona_dimensions(legacy_conflict)
-        self.assertGreaterEqual(legacy_dims["scar_weight"], 0.55)
+        self.assertGreater(legacy_dims["scar_weight"], 0.30)
+
+        structured_conflict = MemoryRecord(
+            id="m-structured-conflict",
+            memory_type="conversation_summary",
+            content="我们吵架了，觉得很受伤很委屈。",
+            metadata={
+                "sentiment": "negative",
+                "signals": {
+                    "emotional_polarity": "negative",
+                    "unresolved_hurt": True,
+                    "relationship_phase": "conflict",
+                    "dimensions": ["emotional", "relationship"],
+                },
+            },
+        )
+        structured_dims = self.evaluator.persona_dimensions(structured_conflict)
+        self.assertGreaterEqual(structured_dims["scar_weight"], 0.55)
 
     def test_contradictory_positive_polarity_with_unresolved_hurt_true_stays_bounded(self) -> None:
         record = MemoryRecord(

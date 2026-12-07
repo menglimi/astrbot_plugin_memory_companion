@@ -679,46 +679,6 @@ def can_remember_in_scope(
     )
 
 
-_WEIGHT_RELATION_TOPIC = re.compile(
-    r"关系|分量|好感|印象|称呼|亲密度|权重|weight|relationship", re.IGNORECASE
-)
-_WEIGHT_ADJUST_ACTION = re.compile(
-    r"改|调|设|重置|纠正|降|低|别|不要|不用|没那么|没到|不是|只是|普通|忘|不重要|"
-    r"lower|reset|set|adjust|stop|forget|treat me",
-    re.IGNORECASE,
-)
-_DIRECT_WEIGHT_CORRECTION_PHRASES = (
-    "没那么熟",
-    "不熟",
-    "别叫这么亲",
-    "别叫得这么亲",
-    "别这么亲",
-    "不要这么亲",
-    "只是朋友",
-    "只是普通朋友",
-    "普通朋友",
-    "把我当",
-    "别把我当",
-    "忘了我",
-    "不用记得我",
-    "不重要",
-    "别对我这么",
-    "没到那个份上",
-    "关系降",
-    "分量调低",
-    "好感度调低",
-    "not that close",
-    "just friends",
-    "lower my weight",
-    "reset my weight",
-    "treat me as",
-    "forget me",
-    "stop calling me",
-    "don't call me",
-    "do not call me",
-)
-
-
 _WEIGHT_ADJUSTMENT_ACTIONS = frozenset({"boost", "demote", "forget", "none"})
 
 
@@ -727,7 +687,7 @@ def parse_structured_weight_adjustment(value: Any) -> dict[str, str] | None:
 
     Returns ``None`` when no valid structured verdict was supplied so callers
     can distinguish an authoritative LLM ``{"action": "none"}`` verdict from
-    the offline/fallback case where no LLM verdict exists.
+    an absent verdict.
     """
     if value is None:
         return None
@@ -752,31 +712,24 @@ def parse_structured_weight_adjustment(value: Any) -> dict[str, str] | None:
 
 
 def message_requests_weight_change(
-    text: str,
+    text: str = "",
     *,
     weight_adjustment: Any = None,
     rules_only: bool = False,
 ) -> bool:
-    """Whether the current user utterance is an explicit relationship correction.
+    """Schema-first check for an explicit relationship-weight adjustment request.
 
-    When a structured LLM summarizer ``weight_adjustment`` verdict is supplied
-    (and ``rules_only`` is False), it is strictly authoritative over the regex
-    lexicon so third-party quotes and playful banter never false-positive.
-    Otherwise falls back to the offline Chinese/English phrase matcher.
+    Requires an authoritative structured ``weight_adjustment`` verdict
+    (``boost`` / ``demote`` / ``forget``) produced by the summarizer LLM or
+    explicit caller confirmation; never guesses from Chinese phrase tables.
     """
-    if not rules_only:
-        structured = parse_structured_weight_adjustment(weight_adjustment)
-        if structured is not None:
-            return structured["action"] in {"boost", "demote", "forget"}
-    normalized = str(text or "").strip().casefold()
-    if not normalized:
+    _ = text
+    if rules_only:
         return False
-    if any(phrase in normalized for phrase in _DIRECT_WEIGHT_CORRECTION_PHRASES):
-        return True
-    return bool(
-        _WEIGHT_RELATION_TOPIC.search(normalized)
-        and _WEIGHT_ADJUST_ACTION.search(normalized)
-    )
+    structured = parse_structured_weight_adjustment(weight_adjustment)
+    if structured is None:
+        return False
+    return structured["action"] in {"boost", "demote", "forget"}
 
 
 def can_change_person_weight(
@@ -794,12 +747,12 @@ def can_change_person_weight(
 
     Rules:
       * reads are always allowed when the feature is enabled;
-      * every mutation needs explicit evidence from the user (caller-verified
-        ``user_request_confirmed``, authoritative LLM ``weight_adjustment``, or
-        the offline regex fallback when no structured verdict is present), so
-        the model cannot rewrite the weight on its own;
-      * in groups, weight may never be raised or reset; only a lowering that
-        the user explicitly asked for is accepted.
+      * every mutation requires explicit structured evidence
+        (``user_request_confirmed=True`` or an authoritative LLM
+        ``weight_adjustment`` matching the requested direction), so the model
+        cannot silently rewrite person weight on its own;
+      * in groups, weight may never be raised or reset; only a lowering backed
+        by explicit evidence is accepted.
     """
     if not _config_bool(config, "persona_memory.weight_enabled", True):
         return ScopeWriteDecision(False, "person_weight_disabled", "分量功能没开，先不动。")
@@ -840,7 +793,7 @@ def can_change_person_weight(
             else:
                 requested = wa_action in {"boost", "demote", "forget"}
         else:
-            requested = message_requests_weight_change(getattr(ctx, "message_text", ""))
+            requested = False
     in_group = _clean_id(getattr(ctx, "scope", "")).casefold() == "group"
 
     if normalized in {"reset", "重置"}:

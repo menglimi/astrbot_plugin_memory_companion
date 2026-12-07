@@ -101,10 +101,35 @@ class PortraitSelfBuiltH7Tests(unittest.IsolatedAsyncioTestCase):
         await store.insert_memory(self.memory("我最喜欢的人是周杰伦"))
         service = PortraitService(store, _Config())
 
-        result = await service.capture_user_message(self.context())
+        result = await service.record_verified_assertions(
+            self.context(),
+            [
+                {
+                    "dimension": "preference",
+                    "value": "喜欢烤肉",
+                    "polarity": "positive",
+                    "durability": "stable",
+                    "epistemic_stance": "direct_fact",
+                    "about_who": "speaker_self",
+                    "cross_scene_safe": True,
+                    "refs": ["m-seed-1"],
+                },
+                {
+                    "dimension": "preference",
+                    "value": "最喜欢的人是周杰伦",
+                    "polarity": "positive",
+                    "durability": "stable",
+                    "epistemic_stance": "direct_fact",
+                    "about_who": "speaker_self",
+                    "cross_scene_safe": True,
+                    "refs": ["m-seed-2"],
+                },
+            ],
+            summary_memory_id="seed-h7",
+        )
 
         self.assertTrue(result["ok"], result)
-        self.assertEqual("portrait_evidence_recorded", result["code"])
+        self.assertEqual("portrait_assertion_recorded", result["code"])
         self.assertGreaterEqual(result["facts"], 2)
         person_id = result["person_id"]
         self.assertRegex(person_id, r"^person_[0-9a-f]{24}$")

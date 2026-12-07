@@ -115,19 +115,8 @@ class P01EpistemicStanceTests(unittest.TestCase):
         ]
         for pred, val, msg in cases:
             with self.subTest(val=val):
-                # Without epistemic_stance, legacy substring markers reject these.
-                legacy = normalize_assertion(
-                    {
-                        "subject": "u1",
-                        "predicate": pred,
-                        "value": val,
-                        "polarity": "positive",
-                        "durability": "stable",
-                        "refs": ["e1"],
-                    }
-                )
-                self.assertFalse(assertion_is_promotable(legacy, [msg]))
-                # With LLM direct_fact, they pass while structural guards stay active.
+                # Under schema-first, legacy substring lexicons are deleted so legitimate
+                # domain nouns pass both with explicit direct_fact and when omitted.
                 direct = normalize_assertion(
                     {
                         "subject": "u1",
@@ -207,12 +196,13 @@ class P01EpistemicStanceTests(unittest.TestCase):
 class P03MemoryTierGuardrailTests(unittest.TestCase):
     def test_llm_normal_stops_pet_bath_false_imprint(self) -> None:
         text = "我家猫在床上舔毛，把被子都舔湿了。"
-        # Legacy keyword fallback would falsely pin this.
+        # Under schema-first, keyword lexicons are deleted so even without LLM tier
+        # this benign pet summary never gets falsely pinned as imprint.
         self.assertEqual(
-            TIER_IMPRINT,
+            TIER_NORMAL,
             classify_tier(text, memory_type="conversation_summary"),
         )
-        # LLM piggyback tier=normal overrides noisy substring matching.
+        # LLM piggyback tier=normal also stays normal cleanly.
         self.assertEqual(
             TIER_NORMAL,
             classify_tier(
@@ -456,13 +446,9 @@ class P0EndToEndPipelineTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT memory_type, lifecycle, review_status, durability, content, metadata "
                 "FROM memories WHERE subject_id='u100'"
             ).fetchall()
-            self.assertGreaterEqual(len(rows), 2)
-            for row in rows:
-                self.assertNotEqual("stable_memory", row["lifecycle"])
-                self.assertEqual("pending", row["review_status"])
-                self.assertEqual("short", row["durability"])
-                meta = json.loads(row["metadata"])
-                self.assertTrue(meta.get("hybrid_regex_demoted"))
+            # Schema-first retired the rule-v2 regex profile/promise extractor so noisy
+            # utterances like "我是一个大冤种" / "明天一定早睡" never pollute memories.
+            self.assertEqual(0, len(rows))
 
             # Explicit remember tool remains immediate stable_memory.
             from types import SimpleNamespace

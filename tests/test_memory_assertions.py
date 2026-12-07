@@ -208,16 +208,25 @@ class PersonalFactGateTests(unittest.TestCase):
         )
 
     def test_role_play_temporary_state_and_intent_are_refused(self) -> None:
-        cases = [
-            ("代号十七今晚要行动", "（角色扮演）我是刺客代号十七 今晚行动", "role_play"),
-            ("有点累", "今天有点累 明天就好了", "temporary_state"),
-            ("每天跑五公里", "我打算下周开始每天跑五公里", "intent"),
-        ]
-        for value, message, reason in cases:
+        # Hard structural RP prefix overrides even without epistemic_stance.
+        ok_rp, why_rp = claim_is_personal_fact(
+            "naliling", "代号十七今晚要行动", ["（角色扮演）我是刺客代号十七 今晚行动"]
+        )
+        self.assertFalse(ok_rp)
+        self.assertEqual("role_play", why_rp)
+
+        # Fleeting mood and hypothetical/future intent are refused via structured epistemic_stance.
+        for value, message, stance in (
+            ("有点累", "今天有点累 明天就好了", "fleeting_mood"),
+            ("每天跑五公里", "我打算下周开始每天跑五公里", "hypothetical"),
+            ("喜欢喝拿铁", "听说她喜欢喝拿铁", "third_party_report"),
+        ):
             with self.subTest(value=value):
-                ok, why = claim_is_personal_fact("naliling", value, [message])
+                ok, why = claim_is_personal_fact(
+                    "naliling", value, [message], epistemic_stance=stance
+                )
                 self.assertFalse(ok)
-                self.assertEqual(reason, why)
+                self.assertEqual(stance, why)
 
     def test_a_third_person_claim_about_someone_else_is_refused(self) -> None:
         ok, why = claim_is_personal_fact("naliling", "他去洗澡了")
@@ -232,7 +241,8 @@ class PersonalFactGateTests(unittest.TestCase):
     def test_a_situational_claim_never_becomes_stable_however_it_is_written(self) -> None:
         assertion = normalize_assertion({
             "subject": "naliling", "predicate": "habit", "value": "今天有点累",
-            "polarity": "positive", "durability": "stable", "refs": ["e1"],
+            "polarity": "positive", "durability": "situational",
+            "epistemic_stance": "fleeting_mood", "refs": ["e1"],
         })
         self.assertFalse(assertion_is_promotable(assertion, ["今天有点累 明天就好了"]))
 

@@ -332,22 +332,26 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
 
     def test_online_reaction_classifier_eliminates_high_fp_substrings(self) -> None:
         classify = MemoryCompanionService._classify_memory_reaction
-        # 此前反向误判为 corrected 的感动/感谢反应，不再被误杀为 corrected
-        self.assertEqual("touched", classify("不是吧你居然还记得！太感动了"))
-        self.assertNotEqual("corrected", classify("其实是我自己也忘了，谢谢你提醒"))
-        # 此前被「其实是」「算了」「过去了」「你真的」「哭了」「对」误杀的普通日常消息
-        self.assertEqual("", classify("其实是下雨了才堵车"))
-        self.assertEqual("", classify("你真的太烦了"))
-        self.assertEqual("", classify("今天被老板骂哭了"))
-        self.assertEqual("", classify("算了今天不加班了"))
-        self.assertEqual("", classify("那件事早过去了"))
-        self.assertEqual("", classify("我对这个没兴趣"))
-        self.assertEqual("", classify("我觉得不对劲"))
-        # 高置信度显式表达仍准确识别
-        self.assertEqual("corrected", classify("你记错了，我不喝牛奶"))
-        self.assertEqual("denied", classify("没有这回事，我没说过"))
-        self.assertEqual("awkward", classify("别提这事了，好尴尬"))
-        self.assertEqual("accepted", classify("对啊，就是这个"))
+        # Schema-first: raw text without structured LLM reaction never triggers substring guesses.
+        for raw in (
+            "不是吧你居然还记得！太感动了",
+            "其实是我自己也忘了，谢谢你提醒",
+            "其实是下雨了才堵车",
+            "你真的太烦了",
+            "今天被老板骂哭了",
+            "算了今天不加班了",
+            "那件事早过去了",
+            "我对这个没兴趣",
+            "我觉得不对劲",
+            "你记错了，我不喝牛奶",
+        ):
+            self.assertEqual("", classify(raw))
+        # Validated structured reactions pass cleanly; invalid labels are rejected.
+        self.assertEqual("corrected", classify("你记错了，我不喝牛奶", structured_reaction="corrected"))
+        self.assertEqual("denied", classify("没有这回事，我没说过", structured_reaction="denied"))
+        self.assertEqual("awkward", classify("别提这事了，好尴尬", structured_reaction="awkward"))
+        self.assertEqual("accepted", classify("对啊，就是这个", structured_reaction="accepted"))
+        self.assertEqual("", classify("对啊", structured_reaction="unknown_label"))
 
     async def test_online_awkward_enforces_target_filter_and_batch_feedback_respects_whitelist(self) -> None:
         # 准备两条被注入记忆：一条谈滑雪，一条谈吉他
@@ -484,7 +488,7 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
                 }),
             }]
         service._recent_timeline_cached = _recent
-        # 1) 未命中任何具体记忆的泛泛「别提了，好尴尬」应直接跳过，不连坐全部注入记忆
+        # 1) 未命中任何具体记忆的泛泛结构化反应应直接跳过，不连坐全部注入记忆
         vague_ctx = SessionContext(
             session_id="qq:FriendMessage:u-p1",
             scope="private",
@@ -493,12 +497,12 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
             user_id="u-p1",
             message_text="别提了，好尴尬",
         )
-        await service._apply_user_reaction_feedback(vague_ctx)
+        await service._apply_user_reaction_feedback(vague_ctx, structured_reaction="awkward")
         before_specific = await self.store.get_memories_by_ids(["mem-awk-ski", "mem-awk-tea"])
         self.assertAlmostEqual(0.60, before_specific["mem-awk-ski"].metadata["mentionability_score"], places=2)
         self.assertAlmostEqual(0.60, before_specific["mem-awk-tea"].metadata["mentionability_score"], places=2)
 
-        # 2) 明确提到崇礼滑雪摔跤时，仅扣 mem-awk-ski，绝不连坐无关的 mem-awk-tea
+        # 2) 明确提到崇礼滑雪摔跤且携带结构化反应时，仅扣 mem-awk-ski，绝不连坐无关的 mem-awk-tea
         ctx = SessionContext(
             session_id="qq:FriendMessage:u-p1",
             scope="private",
@@ -507,7 +511,7 @@ class P1ReactionClassificationAndSummaryFeedbackTests(unittest.IsolatedAsyncioTe
             user_id="u-p1",
             message_text="别提了，崇礼滑雪摔跤那次好尴尬",
         )
-        await service._apply_user_reaction_feedback(ctx)
+        await service._apply_user_reaction_feedback(ctx, structured_reaction="awkward")
         fetched = await self.store.get_memories_by_ids(["mem-awk-ski", "mem-awk-tea"])
         self.assertAlmostEqual(0.48, fetched["mem-awk-ski"].metadata["mentionability_score"], places=2)
         self.assertAlmostEqual(0.60, fetched["mem-awk-tea"].metadata["mentionability_score"], places=2)

@@ -175,7 +175,7 @@ class PortraitNamespaceTests(unittest.IsolatedAsyncioTestCase):
         _store, service = self.make_service()
         persona_a = _namespace(persona="persona-a")
         persona_b = _namespace(persona="persona-b")
-        await service.capture_user_message(
+        await service.record_verified_assertions(
             SessionContext(
                 session_id="onebot:FriendMessage:persona-a",
                 scope="private",
@@ -184,6 +184,19 @@ class PortraitNamespaceTests(unittest.IsolatedAsyncioTestCase):
                 message_id="persona-a-food",
                 message_text="我喜欢烤肉",
             ),
+            [
+                {
+                    "dimension": "preference",
+                    "value": "喜欢烤肉",
+                    "polarity": "positive",
+                    "durability": "stable",
+                    "epistemic_stance": "direct_fact",
+                    "about_who": "speaker_self",
+                    "cross_scene_safe": True,
+                    "refs": ["persona-a-food"],
+                }
+            ],
+            summary_memory_id="persona-a-food",
             event=types.SimpleNamespace(
                 private_companion_unified_profile_context=_dto("learn_and_use"),
                 private_companion_namespace_context=persona_a,
@@ -211,10 +224,10 @@ class PortraitNamespaceTests(unittest.IsolatedAsyncioTestCase):
             ),
         }
         for group_id, text in (
-            ("group-a", "我通常只在A群说苹果暗号"),
-            ("group-b", "我通常只在B群说香蕉暗号"),
+            ("group-a", "只在A群说苹果暗号"),
+            ("group-b", "只在B群说香蕉暗号"),
         ):
-            result = await service.capture_user_message(
+            result = await service.record_verified_assertions(
                 SessionContext(
                     session_id=f"onebot:GroupMessage:{group_id}",
                     scope="group",
@@ -224,6 +237,19 @@ class PortraitNamespaceTests(unittest.IsolatedAsyncioTestCase):
                     message_id=f"{group_id}-fact",
                     message_text=text,
                 ),
+                [
+                    {
+                        "dimension": "habit",
+                        "value": text,
+                        "polarity": "positive",
+                        "durability": "stable",
+                        "epistemic_stance": "direct_fact",
+                        "about_who": "speaker_self",
+                        "cross_scene_safe": False,
+                        "refs": [f"{group_id}-fact"],
+                    }
+                ],
+                summary_memory_id=f"{group_id}-fact",
                 event=types.SimpleNamespace(
                     private_companion_unified_profile_context=_dto("learn_and_use"),
                     private_companion_namespace_context=namespaces[group_id],
@@ -249,7 +275,7 @@ class PortraitNamespaceTests(unittest.IsolatedAsyncioTestCase):
         first = MemoryStore(path)
         first.initialize()
         service = PortraitService(first, _Config())
-        captured = await service.capture_user_message(
+        captured = await service.record_verified_assertions(
             SessionContext(
                 session_id="onebot:FriendMessage:restart",
                 scope="private",
@@ -258,6 +284,19 @@ class PortraitNamespaceTests(unittest.IsolatedAsyncioTestCase):
                 message_id="restart-fact",
                 message_text="我喜欢烤肉",
             ),
+            [
+                {
+                    "dimension": "preference",
+                    "value": "喜欢烤肉",
+                    "polarity": "positive",
+                    "durability": "stable",
+                    "epistemic_stance": "direct_fact",
+                    "about_who": "speaker_self",
+                    "cross_scene_safe": True,
+                    "refs": ["restart-fact"],
+                }
+            ],
+            summary_memory_id="restart-fact",
             event=types.SimpleNamespace(
                 private_companion_unified_profile_context=_dto("learn_and_use"),
                 private_companion_namespace_context=namespace,

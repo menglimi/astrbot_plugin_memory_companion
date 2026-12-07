@@ -824,6 +824,7 @@ class MemoryCompanionPlugin(Star):
         address: str = "",
         note: str = "",
         rationale: str = "",
+        user_explicitly_requested: bool = False,
     ) -> str:
         """查看或调整心里对当前发言者的分量（不向用户播报数字；仅在用户纠偏关系或确需查位置时调用）。
 
@@ -834,6 +835,7 @@ class MemoryCompanionPlugin(Star):
             address(string): 期望称呼，可选。
             note(string): 补充备注，可选。
             rationale(string): 变更理由（日志用），可选。
+            user_explicitly_requested(boolean): 仅当用户本条消息明确亲口要求调整或重置关系分量时设为 true，严禁模型自行猜测或静默调权。
         """
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
@@ -851,6 +853,7 @@ class MemoryCompanionPlugin(Star):
                 address=str(address or ""),
                 note=str(note or ""),
                 rationale=str(rationale or ""),
+                user_request_confirmed=True if bool(user_explicitly_requested) else None,
             )
         except Exception as exc:
             logger.warning("[MemoryCompanion] 分量工具调用失败: %s", exc, exc_info=True)

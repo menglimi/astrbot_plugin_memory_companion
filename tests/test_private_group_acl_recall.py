@@ -757,7 +757,7 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
                     content=f"开放事项召回锚点：明天提醒处理记录 {index}",
                     confidence=1.0,
                     importance=1.0,
-                    metadata={"owner_bot_id": "b1"},
+                    metadata={"owner_bot_id": "b1", "signals": {"dimensions": ["open_loop"]}},
                 ),
                 source="schedule_test",
             )
@@ -802,7 +802,7 @@ class PrivateToGroupAclRecallTests(unittest.IsolatedAsyncioTestCase):
                     content=f"Bot日程召回锚点：明天提醒处理安排 {index}",
                     confidence=1.0,
                     importance=1.0,
-                    metadata={"owner_bot_id": "b1"},
+                    metadata={"owner_bot_id": "b1", "signals": {"dimensions": ["open_loop"]}},
                 ),
                 source="schedule_test",
             )

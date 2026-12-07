@@ -29,18 +29,27 @@ class MemoryTierTests(unittest.TestCase):
         )
 
     def test_two_intimate_markers_are_imprint(self) -> None:
+        # Schema-first: imprint requires authoritative LLM tier + normal quality + confidence,
+        # not raw Chinese substring counting.
         self.assertEqual(
             classify_tier(
                 "她抱着我，说到床上的时候声音很低。",
                 memory_type="conversation_summary",
             ),
+            TIER_NORMAL,
+        )
+        self.assertEqual(
+            classify_tier(
+                "她抱着我，说到床上的时候声音很低。",
+                memory_type="conversation_summary",
+                metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+                scope="private",
+                confidence=0.85,
+            ),
             TIER_IMPRINT,
         )
 
     def test_strong_type_with_one_intimate_marker_is_only_important(self) -> None:
-        # S9：这条以前断言 imprint。但那正是缺陷本身——「她自己要记住的类型」
-        # 加一个亲密词就把记忆钉成永不归档，一条消息判错就再也改不回来。
-        # 现在要求两个独立信号，单信号只到 important。
         self.assertEqual(
             classify_tier("她亲你了一下。", memory_type="explicit_memory"),
             TIER_IMPORTANT,
@@ -48,7 +57,13 @@ class MemoryTierTests(unittest.TestCase):
 
     def test_strong_type_with_two_independent_signals_is_imprint(self) -> None:
         self.assertEqual(
-            classify_tier("我答应你，下次见面还这样亲你。", memory_type="explicit_memory"),
+            classify_tier(
+                "我答应你，下次见面还这样亲你。",
+                memory_type="explicit_memory",
+                metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+                scope="private",
+                confidence=0.85,
+            ),
             TIER_IMPRINT,
         )
 
@@ -179,11 +194,11 @@ class MemoryTierBackfillTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    def _reset_tier(self, memory_id: str) -> None:
+    def _reset_tier(self, memory_id: str, metadata_json: str = "{}") -> None:
         with self.store._lock:
             self.store._conn.execute(
-                "UPDATE memories SET durability='normal', metadata='{}' WHERE id=?",
-                (memory_id,),
+                "UPDATE memories SET durability='normal', metadata=? WHERE id=?",
+                (metadata_json, memory_id),
             )
             self.store._conn.execute(
                 "DELETE FROM schema_metadata WHERE key='memory_tier_backfill_version'"
@@ -200,7 +215,7 @@ class MemoryTierBackfillTests(unittest.IsolatedAsyncioTestCase):
     async def test_backfill_pins_imprint_without_touching_content(self) -> None:
         await self._insert("keep", "她抱着我，说到床上的时候声音很低。")
         await self._insert("daily", "今天吃了面。")
-        self._reset_tier("keep")
+        self._reset_tier("keep", '{"llm_memory_tier":"imprint","summary_quality":"normal"}')
         self._reset_tier("daily")
 
         changed = self.store._backfill_memory_tier_sync()
@@ -216,7 +231,7 @@ class MemoryTierBackfillTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_backfill_is_idempotent(self) -> None:
         await self._insert("keep", "她抱着我，说到床上的时候声音很低。")
-        self._reset_tier("keep")
+        self._reset_tier("keep", '{"llm_memory_tier":"imprint","summary_quality":"normal"}')
         self.store._backfill_memory_tier_sync()
         self.assertEqual(self._durability("keep"), "pinned")
         self.assertEqual(self.store._backfill_memory_tier_sync(), 0)

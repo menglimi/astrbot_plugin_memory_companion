@@ -37,6 +37,7 @@ def normalize_weight_adjustment(
     value: Any,
     *,
     sanitize: Callable[[str, int], str] | None = None,
+    allow_forget: bool = True,
 ) -> dict[str, str]:
     """Normalize optional summarizer ``weight_adjustment`` structured object."""
     default = {"action": "none", "target": "", "reason": ""}
@@ -44,6 +45,8 @@ def normalize_weight_adjustment(
         return default
     action = clean_text(value.get("action"), 24).lower()
     if action not in WEIGHT_ADJUSTMENT_ACTION_SET or action == "none":
+        return default
+    if action == "forget" and not allow_forget:
         return default
     raw_target = clean_text(value.get("target"), 120)
     raw_reason = clean_text(value.get("reason"), 160)
@@ -1518,6 +1521,9 @@ class MemorySummarizer:
                 "signals": signals,
                 "interaction_events": interaction_events,
                 "memory_feedback": memory_feedback,
+                "weight_adjustment": weight_adjustment,
+                "_weight_adjustment_structured": weight_adjustment_structured,
+                "_llm_structured_authoritative": True,
                 "importance": importance,
             }
         )

@@ -271,6 +271,7 @@ from .visibility import (
     _platform_family,
     can_change_person_weight,
     can_remember_in_scope,
+    parse_structured_weight_adjustment,
 )
 
 USER_MEMORY_SUMMARY_VERSION = "memory.user_memory_summary.v1"
@@ -2567,10 +2568,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if self.config.bool("memory_capture.extract_stable_facts", True) and (
                 allow_regex_profile_extraction or capture_mode == "hybrid"
             ):
-                # Noisy regex profile/fact extraction runs only in rules_only or
-                # offline/summarizer-disabled fallback; when the LLM summarizer
-                # is enabled and healthy in hybrid mode, classifier skips profile
-                # regexes and only allows the explicit "请记住..." fast-path.
+                # Hot-path regex profile/fact extraction has been retired in favor
+                # of summarizer-authored assertions while preserving the gated call contract.
                 derived_memories = self.classifier.derived_user_memories(
                     ctx,
                     source_memory_id=memory_id,
@@ -6520,19 +6519,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     _MEMORY_RECALL_EMOTION_COOLDOWN_SECONDS = 21600.0
     _MEMORY_RECALL_EMOTION_COOLDOWN_MAX = 4096
-    _SCAR_PAIN_MARKERS = (
-        "冲突",
-        "吵架",
-        "误会",
-        "生气",
-        "受伤",
-        "失望",
-        "崩溃",
-        "委屈",
-        "哭",
-        "别再",
-        "不要再",
-    )
 
     @classmethod
     def _is_genuine_scar_memory(
@@ -6542,6 +6528,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         scar_w: float,
     ) -> bool:
         """Guard against playful/positive/reconciled rows carrying stale or noisy scar_weight."""
+        _ = memory
         if scar_w < 0.55:
             return False
         signals = metadata.get("signals") if isinstance(metadata.get("signals"), dict) else {}
@@ -6566,9 +6553,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if phase in {"closeness", "promise", "repair", "comfort", "neutral"}:
             return False
         if phase == "sensitive" and sentiment != "negative":
-            content = clean_text(getattr(memory, "content", ""), 600)
-            if content and not any(marker in content for marker in cls._SCAR_PAIN_MARKERS):
-                return False
+            return False
         return True
 
     def _collect_and_queue_emotional_events(
@@ -11596,8 +11581,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["weight_adjustment_structured"] = True
             if payload.get("_llm_structured_authoritative") is True:
                 extra["llm_structured_authoritative"] = True
-            if payload.get("_llm_importance_explicit") is True:
-                extra["llm_importance"] = payload.get("importance")
+            raw_imp = payload.get("importance")
+            if payload.get("_llm_importance_explicit") is True or (
+                raw_imp is not None and not isinstance(raw_imp, bool)
+            ):
+                try:
+                    extra["llm_importance"] = round(max(0.0, min(1.0, float(raw_imp))), 3)
+                except (TypeError, ValueError):
+                    pass
         participant_ids: list[str] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -11804,13 +11795,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         evidence_gate_passed: bool = True,
     ) -> dict[str, Any]:
-        """Apply LLM-verified Rule 29 ``weight_adjustment`` under H6 & group target-person guards."""
+        """Apply LLM-verified Rule 29 ``weight_adjustment`` under H6, idempotency & group speaker guards."""
         if not evidence_gate_passed or not self.config.bool("persona_memory.weight_enabled", True):
-            return {"applied": False, "action": "none"}
+            return {"ok": False, "applied": False, "action": "none", "code": "person_weight_disabled"}
         wa = normalize_weight_adjustment((payload or {}).get("weight_adjustment"))
         action = wa["action"]
         if action == "none":
-            return {"applied": False, "action": "none"}
+            return {"ok": False, "applied": False, "action": "none", "code": "no_weight_adjustment"}
+        clean_batch = clean_text(batch_id, 120)
+        applied_batches = getattr(self, "_applied_weight_adjustment_batches", None)
+        if not isinstance(applied_batches, set):
+            applied_batches = set()
+            self._applied_weight_adjustment_batches = applied_batches
+        if clean_batch and clean_batch in applied_batches:
+            return {"ok": False, "applied": False, "action": action, "code": "already_applied"}
 
         scope = clean_text(getattr(ctx, "scope", ""), 24).lower()
         user_id = clean_text(getattr(ctx, "user_id", ""), 120)
@@ -11829,12 +11827,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 user_id = next(iter(row_user_ids))
             else:
                 return {
+                    "ok": False,
                     "applied": False,
                     "action": action,
                     "code": "group_target_ambiguous_or_not_speaker",
                 }
         if not user_id:
-            return {"applied": False, "action": action, "code": "user_required"}
+            return {"ok": False, "applied": False, "action": action, "code": "user_required"}
 
         platform = clean_text(getattr(ctx, "platform", ""), 40)
         bot_id = self._bot_subject_id(ctx)
@@ -11848,48 +11847,77 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         except (TypeError, ValueError):
             current_weight = 0
         if action == "boost":
-            target_weight = min(95, max(current_weight + 8, 25))
+            op = "set"
+            target_weight: int | None = min(95, max(current_weight + 8, 25))
         elif action == "demote":
+            op = "set"
             target_weight = max(1, current_weight - 15) if current_weight > 1 else current_weight
         else:  # forget
-            target_weight = max(1, min(current_weight, 10)) if current_weight > 1 else current_weight
+            op = "reset"
+            target_weight = None
         decision = can_change_person_weight(
             ctx,
             self.config,
-            action="set",
+            action=op,
             target_weight=target_weight,
             current_weight=current_weight,
             weight_adjustment=wa,
         )
         if not decision.allowed:
             return {
+                "ok": False,
                 "applied": False,
                 "action": action,
                 "code": decision.code,
+                "message": decision.reason,
                 "weight": current_weight,
             }
-        info = await self.store.set_person_weight(
-            user_id=user_id,
-            weight=target_weight,
-            platform=platform,
-            bot_id=bot_id,
-        )
+        try:
+            if op == "reset":
+                await self.store.set_person_weight(
+                    user_id=user_id, correction=0, platform=platform, bot_id=bot_id
+                )
+                info = await self.store.person_weight(
+                    user_id=user_id, platform=platform, bot_id=bot_id, max_age_seconds=0
+                )
+            else:
+                info = await self.store.set_person_weight(
+                    user_id=user_id,
+                    weight=int(target_weight),
+                    platform=platform,
+                    bot_id=bot_id,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[MemoryCompanion] 总结结构化分量更新失败（已跳过）: session=%s action=%s error=%s",
+                ctx.session_id, action, self._describe_exception(exc),
+            )
+            return {"ok": False, "applied": False, "action": action, "code": "weight_update_failed"}
+        if clean_batch:
+            if len(applied_batches) >= 512:
+                applied_batches.clear()
+            applied_batches.add(clean_batch)
+        after_weight = int((info or {}).get("weight") or (0 if target_weight is None else target_weight))
         logger.info(
             "[MemoryCompanion] 总结结构化分量调整已应用: session=%s batch=%s user=%s action=%s %s->%s",
             ctx.session_id,
-            clean_text(batch_id, 80),
+            clean_batch[:80],
             user_id,
             action,
             current_weight,
-            int((info or {}).get("weight") or target_weight),
+            after_weight,
         )
         return {
+            "ok": True,
             "applied": True,
             "action": action,
+            "wa_action": action,
             "before": current_weight,
-            "after": int((info or {}).get("weight") or target_weight),
+            "after": after_weight,
             "target": user_id,
             "reason": wa.get("reason", ""),
+            **self._weight_public(info),
+            "correction": int((info or {}).get("correction") or 0),
         }
 
     async def _store_summary_evidence_candidate(
@@ -13597,6 +13625,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         address: str = "",
         note: str = "",
         rationale: str = "",
+        user_request_confirmed: bool | None = None,
+        weight_adjustment: Any = None,
     ) -> dict[str, Any]:
         """她心里这个人有多重：查看，或者按用户本人的话纠正。
 
@@ -13637,11 +13667,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             current_weight = int(current.get("weight") or 0)
         except (TypeError, ValueError):
             current_weight = 0
-        structured_weight_adjustment = (
-            getattr(event, "summary_weight_adjustment", None)
-            or _read_event_extra(event, "summary_weight_adjustment")
-            or getattr(event, "weight_adjustment", None)
-            or _read_event_extra(event, "weight_adjustment")
+        effective_weight_adjustment = (
+            weight_adjustment
+            if weight_adjustment is not None
+            else (
+                getattr(event, "summary_weight_adjustment", None)
+                or _read_event_extra(event, "summary_weight_adjustment")
+                or getattr(event, "weight_adjustment", None)
+                or _read_event_extra(event, "weight_adjustment")
+                or getattr(ctx, "weight_adjustment", None)
+            )
         )
         decision = can_change_person_weight(
             ctx,
@@ -13649,7 +13684,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             action=normalized,
             target_weight=weight,
             current_weight=current_weight,
-            weight_adjustment=structured_weight_adjustment,
+            user_request_confirmed=user_request_confirmed,
+            weight_adjustment=effective_weight_adjustment,
         )
         if not decision.allowed:
             return {
@@ -21930,10 +21966,29 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         )
 
-    async def _apply_user_reaction_feedback(self, ctx: SessionContext) -> None:
+    async def _apply_user_reaction_feedback(
+        self,
+        ctx: SessionContext,
+        *,
+        structured_reaction: str = "",
+    ) -> None:
+        """Apply optional pre-classified structured reaction feedback on the turn.
+
+        Noisy online Chinese substring reaction matching has been retired;
+        grounded reaction feedback is authored by the summarizer LLM via
+        ``memory_feedback`` and applied idempotently in
+        ``_apply_summary_memory_feedback``.
+        """
         if not self.config.bool("memory_capture.enabled", True):
             return
-        local_reaction = self._classify_memory_reaction(ctx.message_text)
+        if not structured_reaction:
+            ctx_meta = getattr(ctx, "metadata", None)
+            if isinstance(ctx_meta, dict):
+                structured_reaction = clean_text(ctx_meta.get("memory_reaction"), 40).lower()
+        local_reaction = self._classify_memory_reaction(
+            ctx.message_text,
+            structured_reaction=structured_reaction,
+        )
         engine = self._write_gate_engine()
         can_refine_with_jev = (
             engine == "auto_jev"
@@ -22016,7 +22071,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             updated += int(bool(ok))
         if updated:
             logger.info(
-                "[MemoryCompanion] 已根据用户反应更新记忆提及反馈: session=%s reaction=%s memories=%s",
+                "[MemoryCompanion] 已根据结构化反应更新记忆提及反馈: session=%s reaction=%s memories=%s",
                 ctx.session_id,
                 reaction,
                 updated,
@@ -22067,63 +22122,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         fallback.sort(key=lambda item: item[1], reverse=True)
         return [memory_id for memory_id, score in fallback[:1] if score >= 1.5]
 
-    @staticmethod
-    def _classify_memory_reaction(text: str) -> str:
-        compact = re.sub(r"\s+", "", clean_text(text, 800)).lower()
-        if not compact:
-            return ""
-        # 仅保留高置信度显式表达，移除高频通用子串（不是/不对/其实是/算了/过去了/你真的/哭了/单字对），
-        # 避免把「不是吧你居然还记得」「算了不加班了」「我对这个没兴趣」反向加减分；细粒度反馈由批总结负责。
-        correction_markers = (
-            "你记错了", "记错了", "记错", "不是这样", "我说的是", "说错了",
-            "你搞错了", "你理解错", "弄错了", "搞混了", "说反了", "正好相反", "你记反了",
-        )
-        denied_markers = (
-            "没有这回事", "我没说过", "别乱记", "不是这个", "不要这么说",
-            "没发生过", "不存在", "瞎说", "乱讲", "怎么可能", "才没有", "根本没有",
-            "别瞎编", "别乱说", "你听谁说的",
-        )
-        awkward_markers = (
-            "别提", "别说了", "尴尬", "不想提", "别翻", "别回忆", "有点怪",
-            "别聊这个", "换个话题", "不想聊", "别问了", "别提了",
-            "别旧事重提", "好尴尬", "太尴尬", "脚趾抠地", "社死",
-        )
-        comforted_markers = (
-            "被安慰到", "安心了", "好多了", "谢谢你记得", "你还记得", "有被接住", "舒服多了",
-            "暖到了", "好暖心", "心里暖暖", "谢谢你", "有你在真好", "被治愈",
-            "好感动", "谢谢你懂我", "被理解了", "安心了好多", "没那么难过了",
-        )
-        touched_markers = (
-            "感动", "好感动", "泪目", "暖到了", "戳中", "破防了",
-            "眼眶湿了", "好想哭", "太感人了", "心化了", "好珍惜",
-            "谢谢你一直记得", "没想到你还记得", "你居然记得", "你居然还记得", "好幸福",
-            "被在乎的感觉", "被惦记", "心里好暖",
-        )
-        nostalgic_markers = (
-            "怀念", "好怀念", "想念", "好想念", "那时候", "从前", "以前真好",
-            "回忆好美", "好回忆", "想起来就", "忆当年", "好想回到",
-            "那时候的", "曾经的", "好感慨", "时光啊",
-        )
-        accepted_markers = (
-            "是的", "没错", "嗯嗯", "就是这个", "你记得", "你还记得", "确实",
-            "对的", "是呀", "是哦", "没错呀", "对啊", "嗯对", "是的呢",
-            "就是这样", "你说得对", "可不是嘛", "确实如此", "真的是",
-        )
-        if any(marker in compact for marker in correction_markers):
-            return "corrected"
-        if any(marker in compact for marker in denied_markers):
-            return "denied"
-        if any(marker in compact for marker in awkward_markers):
-            return "awkward"
-        if any(marker in compact for marker in touched_markers):
-            return "touched"
-        if any(marker in compact for marker in nostalgic_markers):
-            return "nostalgic"
-        if any(marker in compact for marker in comforted_markers):
-            return "comforted"
-        if any(marker in compact for marker in accepted_markers) and len(compact) <= 40:
-            return "accepted"
-        return ""
+    _VALID_MEMORY_REACTIONS = frozenset({
+        "corrected", "denied", "awkward", "comforted", "touched", "nostalgic", "accepted",
+    })
+
+    @classmethod
+    def _classify_memory_reaction(cls, text: str = "", *, structured_reaction: str = "") -> str:
+        """Schema-first reaction validator (zero Chinese substring lexicon)."""
+        _ = text
+        cleaned = clean_text(structured_reaction, 40).lower()
+        return cleaned if cleaned in cls._VALID_MEMORY_REACTIONS else ""
 
     @staticmethod
     def _reaction_feedback_deltas(reaction: str) -> dict[str, float]:

@@ -32,21 +32,43 @@ class SingleSignalCannotPinTests(unittest.TestCase):
         )
 
     def test_strong_type_with_two_intimate_markers_is_imprint(self) -> None:
+        # Schema-first: raw text without llm_memory_tier caps strong types at important;
+        # authoritative llm_memory_tier="imprint" promotes cleanly with quality/confidence guards.
+        self.assertEqual(
+            TIER_IMPORTANT,
+            classify_tier("她抱着我，说到床上的时候声音很低。", memory_type="explicit_memory"),
+        )
         self.assertEqual(
             TIER_IMPRINT,
-            classify_tier("她抱着我，说到床上的时候声音很低。", memory_type="explicit_memory"),
+            classify_tier(
+                "她抱着我，说到床上的时候声音很低。",
+                memory_type="explicit_memory",
+                metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+                scope="private",
+                confidence=0.85,
+            ),
         )
 
     def test_two_independent_signals_are_imprint(self) -> None:
-        # 亲密 + 承诺：两个不同类别的信号，够刻骨。
         self.assertEqual(
             TIER_IMPRINT,
-            classify_tier("我答应你，下次见面还这样亲你。", memory_type="explicit_memory"),
+            classify_tier(
+                "我答应你，下次见面还这样亲你。",
+                memory_type="explicit_memory",
+                metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+                scope="private",
+                confidence=0.85,
+            ),
         )
-        # 亲密 + 冲突：也是两个独立信号。
         self.assertEqual(
             TIER_IMPRINT,
-            classify_tier("那天亲你之后我们吵架了。", memory_type="explicit_memory"),
+            classify_tier(
+                "那天亲你之后我们吵架了。",
+                memory_type="explicit_memory",
+                metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+                scope="private",
+                confidence=0.85,
+            ),
         )
 
     def test_intimate_plus_conflict_in_summary_is_not_imprint(self) -> None:
@@ -77,7 +99,13 @@ class SingleSignalCannotPinTests(unittest.TestCase):
         self.assertEqual(TIER_IMPORTANT, record.metadata.get("memory_tier"))
 
     def test_two_signal_message_still_reaches_pinned(self) -> None:
-        record = MemoryRecord(content="我答应你，下次见面还这样亲你。", memory_type="explicit_memory")
+        record = MemoryRecord(
+            content="我答应你，下次见面还这样亲你。",
+            memory_type="explicit_memory",
+            scope="private",
+            confidence=0.85,
+            metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+        )
         tier = apply_tier_to_record(record)
         self.assertEqual(TIER_IMPRINT, tier)
         self.assertEqual("pinned", record.durability)

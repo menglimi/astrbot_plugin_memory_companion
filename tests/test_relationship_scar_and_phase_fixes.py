@@ -58,7 +58,7 @@ class ScarWeightPolarityTests(unittest.TestCase):
             memory_type="conversation_summary",
             content="约定好周末一起继续写完这个角色设定和剧情文档，答应你不会忘记。",
             metadata={
-                "open_loops": ["周末写完角色设定"],
+                "open_loops": [{"topic": "周末写完角色设定", "kind": "promise"}],
                 "creative_threads": ["角色剧情线"],
             },
         )
@@ -99,7 +99,15 @@ class ScarWeightPolarityTests(unittest.TestCase):
             id="m-real-scar",
             memory_type="conversation_summary",
             content="那天我们大吵了一架，觉得特别受伤也很委屈，甚至难过到哭了。",
-            metadata={"sentiment": "negative"},
+            metadata={
+                "sentiment": "negative",
+                "signals": {
+                    "emotional_polarity": "negative",
+                    "unresolved_hurt": True,
+                    "relationship_phase": "conflict",
+                    "dimensions": ["emotional", "relationship"],
+                },
+            },
         )
         dims = self.evaluator.persona_dimensions(record)
         self.assertEqual("conflict", dims["relationship_phase"])

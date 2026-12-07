@@ -1,24 +1,22 @@
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
-from .astrbot_compat import logger
 from .models import MemoryRecord, clean_text
 
 
 class ImportanceEvaluator:
-    """Calibrate memory importance around long-term conversational value."""
+    """Schema-first memory importance & persona dimension evaluator.
 
-    version = "persona_dimensions_v6"
-    # S6：重要度特征词表外置到 core/lexicon/importance_lexicon.json。代码里不再
-    # 硬编码中文词表与特征权重：词表缺失/损坏时退回「无词表」模式（所有维度
-    # 取中性分），只降级、不抛错，保证老部署仍能正常写入记忆。
-    LEXICON_FILENAME = "importance_lexicon.json"
-    _LEXICON_CACHE: dict[str, Any] | None = None
+    Consumes structured LLM summarizer outputs (``importance``, ``signals``,
+    ``open_loops``, ``memory_type``, ``sentiment``) as the authoritative source
+    of semantic weight, with deterministic numeric floors/ceilings and zero
+    bundled Chinese keyword lexicons.
+    """
+
+    version = "persona_dimensions_v7_schema_first"
 
     def __init__(
         self,
@@ -26,44 +24,14 @@ class ImportanceEvaluator:
         *,
         lexicon: dict[str, Any] | None = None,
     ) -> None:
-        # mention_policy_relax=False 时行为与历史版本完全一致；
-        # 开启后放宽写入侧 mention_policy 的 tone_only 降级（见 _mention_policy）。
         self.mention_policy_relax = mention_policy_relax
-        self.lexicon = lexicon if isinstance(lexicon, dict) and lexicon else self._load_lexicon()
+        # Optional caller-supplied numeric weight overrides only; no bundled wordlist is loaded.
+        self.lexicon: dict[str, Any] = dict(lexicon) if isinstance(lexicon, dict) else {}
         self._semantic_base = self._scoring_value("semantic_base", 0.30)
-        self._hit_base = self._scoring_value("hit_base", 0.26)
-        self._hit_step = self._scoring_value("hit_step", 0.16)
-        self._hit_ceiling = self._scoring_value("hit_ceiling", 0.85)
-        # 中性分：词表没命中时给「没有证据」的中性值，而不是 0.0（0.0 等于
-        # 明确判定「不含该维度」，会把词表外的正常记忆一起压到底）。
         self._neutral_score = self._scoring_value("neutral_score", 0.12)
         self._marker_ceiling = self._scoring_value("marker_bonus_ceiling", 0.30)
         self._base_mix = self._evaluate_weight("base_mix", 0.52)
         self._semantic_mix = self._evaluate_weight("semantic_mix", 0.48)
-
-    @classmethod
-    def _lexicon_path(cls) -> Path:
-        return Path(__file__).resolve().with_name("lexicon") / cls.LEXICON_FILENAME
-
-    @classmethod
-    def _load_lexicon(cls) -> dict[str, Any]:
-        """读取外置词表；失败时返回空词表（降级为中性打分，不抛错）。"""
-
-        if cls._LEXICON_CACHE is not None:
-            return cls._LEXICON_CACHE
-        data: dict[str, Any] = {}
-        try:
-            with cls._lexicon_path().open("r", encoding="utf-8") as handle:
-                loaded = json.load(handle)
-            if not isinstance(loaded, dict):
-                raise ValueError("lexicon root must be a JSON object")
-            data = loaded
-        except Exception as exc:  # noqa: BLE001 - 词表坏了不能让写记忆失败
-            logger.warning(
-                "[MemoryCompanion] 重要度词表加载失败，降级为无词表中性打分: %s", exc
-            )
-        cls._LEXICON_CACHE = data
-        return data
 
     def _scoring_value(self, key: str, default: float) -> float:
         scoring = self.lexicon.get("scoring")
@@ -81,25 +49,23 @@ class ImportanceEvaluator:
         except (TypeError, ValueError):
             return float(default)
 
-    def _dimension_markers(self, dimension: str) -> tuple[str, ...]:
-        dimensions = self.lexicon.get("dimensions")
-        values = dimensions.get(dimension) if isinstance(dimensions, dict) else None
-        if not isinstance(values, (list, tuple)):
-            return ()
-        return tuple(
-            text for text in (clean_text(value, 40) for value in values) if text
-        )
+    @classmethod
+    def _has_authoritative_llm_output(cls, metadata: dict[str, Any]) -> bool:
+        """Whether this record carries explicit authoritative LLM summarizer output."""
+        if metadata.get("llm_structured_authoritative") is True:
+            return True
+        if metadata.get("llm_importance_authoritative") is True:
+            return True
+        raw_imp = metadata.get("llm_importance")
+        return raw_imp is not None and not isinstance(raw_imp, bool)
 
-    def _guard_markers(self, key: str) -> tuple[str, ...]:
-        """S6：伤痕/情绪债/关系阶段/持久短语的守卫词表，同样外置可配。"""
-
-        guards = self.lexicon.get("guards")
-        values = guards.get(key) if isinstance(guards, dict) else None
-        if not isinstance(values, (list, tuple)):
-            return ()
-        return tuple(
-            text for text in (clean_text(value, 40) for value in values) if text
-        )
+    @staticmethod
+    def _authoritative_ceiling(record: MemoryRecord) -> float:
+        if record.lifecycle == "raw_event":
+            return 0.56
+        if record.memory_type == "memory_decay_summary":
+            return 0.82
+        return 0.95
 
     @classmethod
     def _has_authoritative_llm_output(
@@ -125,7 +91,6 @@ class ImportanceEvaluator:
     def calibrate(self, record: MemoryRecord, *, source: str = "") -> MemoryRecord:
         base = self._base_importance(record.importance)
         dimensions = self.persona_dimensions(record)
-        # S6：把逐项特征贡献一并写进 metadata，事后可以解释「为什么这条记忆重要」。
         text = self._memory_text(record)
         compact = re.sub(r"\s+", "", text.lower())
         features = self._semantic_features(record, compact, text, dimensions)
@@ -136,7 +101,7 @@ class ImportanceEvaluator:
         metadata.setdefault("base_importance", round(base, 3))
         metadata["importance_evaluator"] = self.version
         metadata["importance_authority"] = (
-            "llm_authoritative" if llm_authoritative else "lexicon_fallback"
+            "llm_authoritative" if llm_authoritative else "schema_neutral"
         )
         metadata["persona_importance"] = dimensions["persona_importance"]
         metadata["relationship_weight"] = dimensions["relationship_weight"]
@@ -184,17 +149,16 @@ class ImportanceEvaluator:
                 llm_score = base_score
             ceiling = self._authoritative_ceiling(record)
             return round(max(0.0, min(ceiling, llm_score)), 3)
+
         text = self._memory_text(record)
         compact = re.sub(r"\s+", "", text.lower())
         dimensions = dimensions or self.persona_dimensions(record)
-        # S6：语义分改为「基线 + 逐项命名特征贡献」，权重全部来自外置词表，
-        # 并可用 explain() 逐项复盘（旧实现把 12 个加权项串成一坨加法，改不了也看不出）。
         features = self._semantic_features(record, compact, text, dimensions)
         semantic = self._semantic_base + sum(features.values())
 
         final = base_score * self._base_mix + semantic * self._semantic_mix
         final = max(final, self._source_preserved_floor(record, base_score))
-        final = max(self._min_floor(record), min(self._max_ceiling(record, compact), final))
+        final = max(self._min_floor(record), min(self._max_ceiling(record), final))
         return round(max(0.0, min(1.0, final)), 3)
 
     def _semantic_features(
@@ -204,15 +168,13 @@ class ImportanceEvaluator:
         text: str,
         dimensions: dict[str, Any],
     ) -> dict[str, float]:
-        """S6：语义分的逐项特征贡献（相加即语义分，正负号自带语义）。"""
-
         def dimension_weight(name: str) -> float:
             return float(dimensions.get(name, 0.0) or 0.0)
 
         return {
             "memory_type": self._memory_type_bonus(record),
             "lifecycle": self._lifecycle_bonus(record),
-            "markers": self._marker_bonus(compact),
+            "markers": 0.0,
             "metadata": self._metadata_bonus(record),
             "persona": dimension_weight("persona_importance") * self._evaluate_weight("persona", 0.18),
             "freshness": dimension_weight("freshness_weight") * self._evaluate_weight("freshness", 0.05),
@@ -225,8 +187,6 @@ class ImportanceEvaluator:
         }
 
     def explain(self, record: MemoryRecord) -> dict[str, Any]:
-        """S6：可解释打分——返回每一项特征贡献与最终分，便于排查/调词表。"""
-
         base = self._base_importance(record.importance)
         dimensions = self.persona_dimensions(record)
         text = self._memory_text(record)
@@ -235,7 +195,6 @@ class ImportanceEvaluator:
         semantic = self._semantic_base + sum(features.values())
         return {
             "version": self.version,
-            "lexicon": str(self._lexicon_path()),
             "base_importance": round(base, 3),
             "semantic_base": round(self._semantic_base, 3),
             "features": {key: round(value, 4) for key, value in features.items()},
@@ -303,44 +262,27 @@ class ImportanceEvaluator:
         return parsed
 
     def persona_dimensions(self, record: MemoryRecord) -> dict[str, Any]:
-        text = self._memory_text(record)
-        compact = re.sub(r"\s+", "", text.lower())
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
         memory_type = clean_text(record.memory_type, 120).lower()
         tags = {clean_text(tag, 80).lower() for tag in record.tags or []}
         occurred_at = self._event_time(record)
         signals = self._structured_signals(metadata)
-        has_structured_dims = isinstance(signals.get("dimensions"), list)
+        active_signal_dims = set(signals["dimensions"]) if isinstance(signals.get("dimensions"), list) else set()
 
-        if has_structured_dims:
-            # 结构化摘要已给出语义维度时跳过词表子串猜测，避免“修复 bug/笑哭了/特别好吃”触发伪维度。
-            active_signal_dims = set(signals["dimensions"])
-            base_neutral = self._neutral_score
-            dim_values = {
-                dim: (0.64 if dim in active_signal_dims else base_neutral)
-                for dim in self._SIGNAL_DIMENSIONS
-            }
-            preference = dim_values["preference"]
-            relationship = dim_values["relationship"]
-            promise = dim_values["promise"]
-            open_loop = dim_values["open_loop"]
-            creative = dim_values["creative"]
-            emotional = dim_values["emotional"]
-            self_continuity = dim_values["self_continuity"]
-            intimacy = dim_values["intimacy"]
-            vulnerability = dim_values["vulnerability"]
-        else:
-            # S6：维度词表已外置到 core/lexicon/importance_lexicon.json，这里只传维度名，
-            # 词表命中数与打分曲线由 _dimension_score 统一处理（可解释、可配置）。
-            preference = self._dimension_score(compact, "preference")
-            relationship = self._dimension_score(compact, "relationship")
-            promise = self._dimension_score(compact, "promise")
-            open_loop = self._dimension_score(compact, "open_loop")
-            creative = self._dimension_score(compact, "creative")
-            emotional = self._dimension_score(compact, "emotional")
-            self_continuity = self._dimension_score(compact, "self_continuity")
-            intimacy = self._dimension_score(compact, "intimacy")
-            vulnerability = self._dimension_score(compact, "vulnerability")
+        base_neutral = self._neutral_score
+        dim_values = {
+            dim: (0.64 if dim in active_signal_dims else base_neutral)
+            for dim in self._SIGNAL_DIMENSIONS
+        }
+        preference = dim_values["preference"]
+        relationship = dim_values["relationship"]
+        promise = dim_values["promise"]
+        open_loop = dim_values["open_loop"]
+        creative = dim_values["creative"]
+        emotional = dim_values["emotional"]
+        self_continuity = dim_values["self_continuity"]
+        intimacy = dim_values["intimacy"]
+        vulnerability = dim_values["vulnerability"]
 
         if memory_type in {"user_profile", "user_preference", "user_habit"}:
             preference = max(preference, 0.72)
@@ -348,6 +290,12 @@ class ImportanceEvaluator:
             creative = max(creative, 0.74)
         if memory_type in {"schedule_fragment", "persona_life", "proactive_message"}:
             self_continuity = max(self_continuity, 0.55)
+        if memory_type == "schedule_fragment":
+            promise = max(promise, 0.45)
+        if memory_type in {"open_loop", "todo_memory", "emotional_debt"}:
+            open_loop = max(open_loop, 0.72)
+        if memory_type in {"promise", "promise_memory"}:
+            promise = max(promise, 0.72)
         if memory_type in {"manual_memory", "tool_memory", "explicit_memory"}:
             promise = max(promise, 0.42)
         if memory_type.endswith("graph:relationship") or "relationship" in tags:
@@ -375,9 +323,6 @@ class ImportanceEvaluator:
             or resolved_status in {"resolved", "closed", "completed", "cancelled"}
         )
         if open_loops_structured or open_loop_already_closed:
-            # When the summarizer explicitly evaluated open_loops (including [])
-            # or the loop is already closed, trust the structured decision rather
-            # than noisy lexical substring matches on summary prose.
             open_loop = self._neutral_score
             if open_loops_structured and not (
                 isinstance(metadata.get("open_loops"), list) and metadata.get("open_loops")
@@ -415,9 +360,6 @@ class ImportanceEvaluator:
                 elif target == "creative":
                     creative = max(creative, 0.62)
 
-        # Group summaries may use a first-person observer voice while describing
-        # several members. They remain useful context but cannot become the Bot's
-        # personal plan or open loop; verified Bot facts are stored separately.
         is_group_summary = memory_type == "conversation_summary" and (
             record.scope == "group" or clean_text(record.visibility, 80).lower() == "group_public"
         )
@@ -444,21 +386,18 @@ class ImportanceEvaluator:
             persona_importance = max(persona_importance, min(0.95, (promise + open_loop) / 2 + 0.14))
         if intimacy >= 0.45 and vulnerability >= 0.35:
             persona_importance = max(persona_importance, min(0.95, (intimacy + vulnerability) / 2 + 0.10))
+
         structured_phase = clean_text(signals.get("relationship_phase"), 40).lower()
-        phase = structured_phase or self._relationship_phase(compact, relationship, emotional, promise)
+        phase = structured_phase or self._relationship_phase(relationship, emotional, promise, sentiment=sentiment)
         scar = self._scar_weight(
-            compact,
             relationship,
             emotional,
-            promise,
-            open_loop,
-            creative,
             phase,
             sentiment=sentiment,
             emotional_polarity=emotional_polarity,
             unresolved_hurt=unresolved_hurt,
         )
-        emotional_debt = self._emotional_debt_weight(compact, emotional, relationship, open_loop, promise, phase)
+        emotional_debt = self._emotional_debt_weight(emotional, relationship, open_loop, promise, phase)
         if signals and unresolved_hurt is False and phase not in {"conflict", "boundary"}:
             emotional_debt = min(0.28, max(open_loop, promise) * 0.25)
         if structured_emotional_debt and not is_group_summary and not open_loop_already_closed:
@@ -529,7 +468,6 @@ class ImportanceEvaluator:
         if visibility == "bot_self" or reality in {"bot_action", "persona_life", "fictional_content"}:
             if max(open_loop, promise, creative) >= 0.58:
                 return "soft_echo", 0.56
-            # relax：Bot 自我时间线背景记忆从 tone_only 提为 soft_echo，让注入侧有内容可用
             if self.mention_policy_relax:
                 return "soft_echo", 0.52
             return "tone_only", 0.34
@@ -543,7 +481,6 @@ class ImportanceEvaluator:
         if hint == "soft_echo" and scar < 0.78:
             return "soft_echo", 0.58
         if max(scar, emotional_debt, emotional) >= 0.66:
-            # relax：情绪重的记忆从 tone_only 提为 soft_echo（conversation_summary 主来源）
             if self.mention_policy_relax:
                 return "soft_echo", 0.50
             return "tone_only", 0.36
@@ -558,25 +495,6 @@ class ImportanceEvaluator:
         if record.sayability == "direct" and record.confidence >= 0.72 and scar < 0.35:
             return "direct", 0.66
         return "soft_echo", 0.50
-
-    def _dimension_score(self, compact: str, dimension: str | tuple[str, ...]) -> float:
-        """单个维度的特征分（S6：可解释 + 词表可配）。
-
-        - dimension 传维度名时从 core/lexicon/importance_lexicon.json 取词表；
-          传显式词序列时直接用调用方给的词（兼容旧调用）。
-        - 未命中任何词返回中性分（默认 0.12）而不是 0.0：0.0 等于「明确判定
-          不含该维度」，会把词表之外的正常记忆一起压到最低分；中性分表示
-          「没有证据」，既不抬高也不判负。
-        """
-
-        if isinstance(dimension, str):
-            markers = self._dimension_markers(dimension)
-        else:
-            markers = tuple(dimension)
-        hits = sum(1 for marker in markers if marker and marker in compact)
-        if hits <= 0:
-            return self._neutral_score
-        return min(self._hit_ceiling, self._hit_base + hits * self._hit_step)
 
     @staticmethod
     def _memory_reason(active: list[str], weights: dict[str, Any]) -> str:
@@ -626,9 +544,6 @@ class ImportanceEvaluator:
         sensitivity = max(emotional, relationship * 0.82, open_loop * 0.9, promise * 0.88, 0.18)
         return sensitivity * self._exp_decay(days, 10.0)
 
-    # 纯粹的修复/安慰词本身代表关系缓和，不是伤痕或冲突信号。
-    _NON_SCAR_REPAIR_MARKERS = frozenset({"和好", "道歉", "安慰"})
-
     @staticmethod
     def _normalize_emotional_polarity(value: Any) -> str:
         if not isinstance(value, str):
@@ -656,13 +571,10 @@ class ImportanceEvaluator:
 
     def _scar_weight(
         self,
-        compact: str,
         relationship: float,
         emotional: float,
-        promise: float,
-        open_loop: float,
-        creative: float,
         phase: str,
+        *,
         sentiment: str = "",
         emotional_polarity: str = "",
         unresolved_hurt: bool | None = None,
@@ -671,25 +583,12 @@ class ImportanceEvaluator:
         polarity = self._normalize_emotional_polarity(emotional_polarity)
         hurt_flag = self._normalize_optional_bool(unresolved_hurt)
 
-        raw_scar_markers = [
-            marker
-            for marker in self._guard_markers("scar_markers")
-            if marker and marker not in self._NON_SCAR_REPAIR_MARKERS
-        ]
-        conflict_markers = [
-            marker for marker in self._guard_markers("phase_conflict") if marker
-        ]
-        pain_markers = tuple(dict.fromkeys((*raw_scar_markers, *conflict_markers)))
-        pain_hits = sum(1 for marker in pain_markers if marker in compact)
-
         is_conflict_phase = phase in {"conflict", "boundary"}
         is_positive_sentiment = sentiment_lower == "positive" or polarity == "positive"
         is_negative_sentiment = sentiment_lower == "negative" or polarity == "negative"
 
-        # 优先采信总结 LLM 产出的结构化语义判断（零额外调用）；
-        # 缺失或格式不合法时回退到下方确定性兜底规则，兼容旧记忆与弱模型。
         if hurt_flag is False:
-            if polarity == "positive" or sentiment_lower == "positive":
+            if is_positive_sentiment:
                 return 0.0
             if polarity == "mixed":
                 return min(0.22, emotional * 0.18 + relationship * 0.08)
@@ -699,67 +598,53 @@ class ImportanceEvaluator:
 
         if polarity == "positive":
             if hurt_flag is True:
-                # 极性与 unresolved_hurt 互相矛盾时保守封顶，避免误打高伤痕标。
                 return min(0.35, 0.18 + emotional * 0.20)
             return 0.0
 
         if hurt_flag is True:
-            base = 0.46 if (polarity == "negative" or sentiment_lower == "negative") else 0.38
-            marker_bonus = min(0.24, 0.12 + (pain_hits - 1) * 0.06) if pain_hits > 0 else 0.0
-            if is_conflict_phase:
-                marker_bonus += 0.08
+            base = 0.50 if is_negative_sentiment else 0.42
+            phase_bonus = 0.12 if is_conflict_phase else 0.0
             blended = emotional * 0.28 + relationship * 0.14
-            return max(0.0, min(0.95, base + marker_bonus + blended))
+            return max(0.0, min(0.95, base + phase_bonus + blended))
 
-        # 确定性兜底路径：必须存在真实的冲突、受伤、边界痛点或负向情绪证据才计伤痕权；
-        # 正向亲密、承诺、待办、创作或单纯修复/安慰记忆不能因无符号 emotional/promise 被标成伤痕。
-        if pain_hits == 0 and not is_conflict_phase and not is_negative_sentiment:
+        if not is_conflict_phase and not is_negative_sentiment:
             if phase in {"repair", "comfort"} and not is_positive_sentiment:
                 return min(0.24, 0.10 + emotional * 0.14)
             return 0.0
 
-        marker_score = min(0.42, 0.24 + (pain_hits - 1) * 0.08) if pain_hits > 0 else 0.0
+        score = 0.0
         if is_conflict_phase:
-            marker_score += 0.18
+            score += 0.30
         if is_negative_sentiment:
-            marker_score += 0.14
-
-        blended = emotional * 0.38 + relationship * 0.18
-        score = min(0.95, marker_score + blended)
+            score += 0.22
+        score = min(0.95, score + emotional * 0.38 + relationship * 0.18)
         if is_positive_sentiment:
-            # 明确标注为正向情绪的记忆（例如已释怀/开心回看），不得越过伤痕高亮或触发阈值。
             score = min(0.42, score * 0.55)
         return max(0.0, score)
 
+    @staticmethod
     def _emotional_debt_weight(
-        self,
-        compact: str,
         emotional: float,
         relationship: float,
         open_loop: float,
         promise: float,
         phase: str,
     ) -> float:
-        debt_markers = self._guard_markers("debt_markers")
-        marker_score = 0.0
-        hits = sum(1 for marker in debt_markers if marker in compact)
-        if hits:
-            marker_score = min(0.42, 0.18 + hits * 0.08)
-        if phase in {"conflict", "repair", "comfort", "sensitive"}:
-            marker_score += 0.12
-        return min(0.95, marker_score + emotional * 0.44 + relationship * 0.18 + max(open_loop, promise) * 0.20)
+        phase_bonus = 0.14 if phase in {"conflict", "boundary", "repair", "comfort", "sensitive"} else 0.0
+        return min(0.95, phase_bonus + emotional * 0.44 + relationship * 0.18 + max(open_loop, promise) * 0.20)
 
-    def _relationship_phase(self, compact: str, relationship: float, emotional: float, promise: float) -> str:
-        if any(marker in compact for marker in self._guard_markers("phase_conflict")):
-            return "conflict"
-        if any(marker in compact for marker in self._guard_markers("phase_repair")):
-            return "repair"
-        if any(marker in compact for marker in self._guard_markers("phase_comfort")):
-            return "comfort"
-        if any(marker in compact for marker in self._guard_markers("phase_closeness")):
-            return "closeness"
+    @staticmethod
+    def _relationship_phase(
+        relationship: float,
+        emotional: float,
+        promise: float,
+        *,
+        sentiment: str = "",
+    ) -> str:
         if promise >= 0.45:
             return "promise"
+        if sentiment == "negative" and emotional >= 0.46:
+            return "sensitive"
         if relationship >= 0.35 or emotional >= 0.42:
             return "sensitive"
         return "neutral"
@@ -877,26 +762,6 @@ class ImportanceEvaluator:
             return -0.08
         return 0.0
 
-    def _marker_bonus(self, compact: str) -> float:
-        """S6：关键短语加权，词表与权重读 core/lexicon/importance_lexicon.json。"""
-
-        groups = self.lexicon.get("marker_bonus_groups")
-        bonus = 0.0
-        if isinstance(groups, (list, tuple)):
-            for entry in groups:
-                if not isinstance(entry, (list, tuple)) or len(entry) < 2:
-                    continue
-                try:
-                    value = float(entry[0])
-                except (TypeError, ValueError):
-                    continue
-                markers = entry[1] if isinstance(entry[1], (list, tuple)) else ()
-                if any(
-                    marker and clean_text(marker, 40) in compact for marker in markers
-                ):
-                    bonus += value
-        return min(self._marker_ceiling, bonus)
-
     @staticmethod
     def _metadata_bonus(record: MemoryRecord) -> float:
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
@@ -946,19 +811,11 @@ class ImportanceEvaluator:
             confidence = 0.5
         return (confidence - 0.5) * 0.10
 
-    def _low_value_penalty(self, compact: str, record: MemoryRecord) -> float:
+    @staticmethod
+    def _low_value_penalty(compact: str, record: MemoryRecord) -> float:
         if not compact:
             return 0.12
         penalty = 0.0
-        # S6：低信息量词表也外置，改词表不用改代码。
-        raw_low = self.lexicon.get("low_value_markers")
-        low_markers = (
-            tuple(clean_text(marker, 40) for marker in raw_low if clean_text(marker, 40))
-            if isinstance(raw_low, (list, tuple))
-            else ()
-        )
-        if len(compact) <= 12 and any(marker in compact for marker in low_markers):
-            penalty += 0.10
         if record.lifecycle == "raw_event" and len(compact) <= 24:
             penalty += 0.08
         if "[图片]" in compact or "[语音]" in compact or "[视频]" in compact:
@@ -988,9 +845,9 @@ class ImportanceEvaluator:
             return base_score * 0.92
         return 0.0
 
-    def _max_ceiling(self, record: MemoryRecord, compact: str) -> float:
-        durable_markers = self._guard_markers("durable_markers")
-        if record.lifecycle == "raw_event" and not any(marker in compact for marker in durable_markers):
+    @staticmethod
+    def _max_ceiling(record: MemoryRecord) -> float:
+        if record.lifecycle == "raw_event":
             return 0.56
         if record.memory_type == "memory_decay_summary":
             return 0.82

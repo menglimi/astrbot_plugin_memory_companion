@@ -90,9 +90,21 @@ class TierRuleTests(unittest.TestCase):
                 self.assertEqual(TIER_NORMAL, classify_tier(text, memory_type="conversation_summary"))
 
     def test_two_intimate_phrases_are_still_imprint(self) -> None:
+        # Schema-first: raw text without explicit llm_memory_tier stays normal;
+        # LLM-verified imprint tier promotes to TIER_IMPRINT under private scope.
+        self.assertEqual(
+            TIER_NORMAL,
+            classify_tier("那天她抱着我说想和我上床。", memory_type="conversation_summary"),
+        )
         self.assertEqual(
             TIER_IMPRINT,
-            classify_tier("那天她抱着我说想和我上床。", memory_type="conversation_summary"),
+            classify_tier(
+                "那天她抱着我说想和我上床。",
+                memory_type="conversation_summary",
+                metadata={"llm_memory_tier": "imprint", "summary_quality": "normal"},
+                scope="private",
+                confidence=0.85,
+            ),
         )
 
     def test_automatic_tier_can_be_lowered_when_rules_change(self) -> None:
@@ -211,7 +223,9 @@ class GroupWriteGuardTests(unittest.IsolatedAsyncioTestCase):
         await service.initialize_database()
         await service.store.set_person_weight(user_id="u1", weight=80, platform="qq", bot_id="b1")
 
-        result = await service.tool_person_weight(ctx, action="set", weight=20)
+        result = await service.tool_person_weight(
+            ctx, action="set", weight=20, user_request_confirmed=True
+        )
 
         self.assertTrue(result.get("ok"))
         self.assertEqual(20, result.get("weight"))

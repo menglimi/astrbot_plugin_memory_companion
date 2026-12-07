@@ -21,34 +21,11 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from .models import clean_text
-from .profile_quality import normalize_profile_value, reported_speech_prefix
+from .profile_quality import normalize_profile_value
 
 
-#: A claim can be literally present in the transcript and still must not become
-#: a long-term fact about the user. Reported speech, role-play, a temporary
-#: state, and a plan are the four shapes that pass a source check and are wrong
-#: anyway, so they are refused here rather than left to the model's judgement.
-REPORTED_SPEECH_MARKERS: tuple[str, ...] = (
-    "他说", "她说", "他们说", "别人说", "据说", "听说", "听说他", "听说她",
-    "转述", "原话", "据说",
-)
-
-ROLE_PLAY_MARKERS: tuple[str, ...] = (
-    "角色扮演", "rp", "扮演", "台词", "剧本", "设定里", "人设",
-)
-
-TEMPORAL_STATE_MARKERS: tuple[str, ...] = (
-    "今天有点", "有点累", "现在有点", "临时", "暂时", "就这一次",
-    "一会儿", "等会儿", "今晚先", "先这样", "我去洗澡",
-)
-
-INTENT_MARKERS: tuple[str, ...] = (
-    "打算", "准备", "计划", "想要试试", "考虑", "可能会", "下周开始",
-    "打算要", "想要开始",
-)
-
-#: Prefixes that mark the claim as belonging to somebody other than the subject.
-_SUBJECT_LEAD = ("他", "她", "他们", "她们", "别人", "大家")
+#: Bare third-person pronoun subjects that contradict a self-attributed claim.
+_SUBJECT_LEAD = ("他", "她", "他们", "她们")
 
 EPISTEMIC_STANCES: frozenset[str] = frozenset({
     "direct_fact",
@@ -76,6 +53,7 @@ _HARD_ROLE_PLAY_PREFIX_RE = re.compile(
     r"^(?:[（(\[【]\s*(?:角色扮演|rp)\s*[）)\]】]|(?:角色扮演|rp)\s*[：:\s])",
     re.IGNORECASE,
 )
+_HARD_REPORTED_PREFIX_RE = re.compile(r"^(?:他说|她说|他们说|别人说)")
 
 
 def normalize_epistemic_stance(raw: Any) -> str:
@@ -147,56 +125,20 @@ def claim_is_personal_fact(
     if not sources:
         sources = [text]
     claim_compact = re.sub(r"\s+", "", text)
-    evidence_compact = []
-    source_compacts = []
-    for item in sources:
-        source_compacts.append(re.sub(r"\s+", "", item))
-        clauses = [part for part in re.split(r"[。．.!！?？;；,，\n]+|\s+(?=[\u4e00-\u9fff])", item) if part.strip()]
-        compact_clauses = [re.sub(r"\s+", "", part) for part in clauses]
-        if not compact_clauses:
-            continue
-        scores = [SequenceMatcher(None, claim_compact, part, autojunk=False).find_longest_match().size for part in compact_clauses]
-        best = max(range(len(scores)), key=scores.__getitem__)
-        relevant = compact_clauses[best]
-        # Preserve an explicit framing prefix such as "角色扮演：...", while
-        # allowing a separate sentence about today's plan or fatigue to coexist
-        # with a supported long-term habit in the same message.
-        if best and compact_clauses[best - 1].strip("（）()[]【】:") in {
-            *ROLE_PLAY_MARKERS, *REPORTED_SPEECH_MARKERS,
-        }:
-            relevant = compact_clauses[best - 1] + relevant
-        evidence_compact.append(relevant)
-    combined = [claim_compact, *evidence_compact]
+    source_compacts = [re.sub(r"\s+", "", item) for item in sources]
 
-    if normalized_stance == "direct_fact":
-        # Hard structural framing still overrides LLM judgement, without
-        # killing legitimate domain words (e.g. 写游戏剧本 / 画人设 / 做计划).
-        for compact in [*combined, *source_compacts]:
-            if _HARD_ROLE_PLAY_PREFIX_RE.search(compact):
-                return False, "role_play"
-        for compact in combined:
-            if reported_speech_prefix(compact) or any(
-                marker in compact for marker in REPORTED_SPEECH_MARKERS
-            ):
-                return False, "reported_speech"
-    else:
-        for compact in combined:
-            if any(marker in compact for marker in ROLE_PLAY_MARKERS if marker != "rp") or re.search(r"(?<![a-z])rp(?![a-z])", compact.lower()):
-                return False, "role_play"
-            if reported_speech_prefix(compact) or any(
-                marker in compact for marker in REPORTED_SPEECH_MARKERS
-            ):
-                return False, "reported_speech"
-            if any(marker in compact for marker in TEMPORAL_STATE_MARKERS):
-                return False, "temporary_state"
-            if any(marker in compact for marker in INTENT_MARKERS):
-                return False, "intent"
+    # Schema-first gate: semantic stance (joke/sarcasm, roleplay, hypothetical,
+    # third-party report, fleeting mood) is decided by the summarizer LLM's
+    # structured `epistemic_stance` and `about_who` fields. Only explicit
+    # A-class protocol framing (`角色扮演:` / `RP:`) and forwarded chat logs
+    # remain hard structural overrides.
+    for compact in (claim_compact, *source_compacts):
+        if _HARD_ROLE_PLAY_PREFIX_RE.search(compact):
+            return False, "role_play"
+        if _HARD_REPORTED_PREFIX_RE.search(compact):
+            return False, "reported_speech"
 
-    # Who the claim is about is read from the claim, never from the cited
-    # message: people talk about themselves in the third person all the time,
-    # and a user describing their own habit as "他..." is not about anybody
-    # else.  This only refuses a claim whose own subject contradicts the owner.
-    if claim_compact.startswith(_SUBJECT_LEAD) and subject not in ("他", "她", "他们", "她们"):
+    if claim_compact.startswith(_SUBJECT_LEAD) and subject not in _SUBJECT_LEAD:
         return False, "subject_mismatch"
     return True, ""
 
@@ -303,30 +245,21 @@ def normalize_predicate(raw: Any) -> str:
         "hate": "dislike",
         "address": "residence",
         "home": "residence",
-        "住址": "residence",
-        "居住地": "residence",
         "nickname": "preferred_address",
         "preferred_name": "preferred_address",
-        "称呼": "preferred_address",
-        "职业": "occupation",
         "job": "occupation",
         "profession": "occupation",
-        "生日": "birthday",
-        "星座": "zodiac",
-        "血型": "blood_type",
-        "学历": "education",
-        "专业": "education",
     }
     return aliases.get(value, "")
 
 
-def normalize_polarity(raw: Any, *, value: str) -> str:
-    """Keep the polarity the evidence carries; never invent the opposite."""
+def normalize_polarity(raw: Any, *, value: str = "") -> str:
+    """Trust explicit structured polarity; default to positive when omitted."""
+    _ = value
     text = clean_text(raw, 20).lower()
     if text in {"positive", "negative"}:
         return text
-    negative_markers = ("不喜欢", "不吃", "不能", "不要", "讨厌", "拒绝", "没有", "不再", "从不")
-    return "negative" if any(marker in value for marker in negative_markers) else "positive"
+    return "positive"
 
 
 def cardinality_for(dimension: str) -> str:

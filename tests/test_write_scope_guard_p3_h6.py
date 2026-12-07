@@ -157,19 +157,46 @@ class PersonWeightGuardTests(unittest.TestCase):
         self.assertEqual("person_weight_requires_user_request", decision.code)
 
     def test_private_user_explicit_correction_allows_set(self) -> None:
+        # Raw text alone (without structured weight_adjustment or caller confirmation) must fail closed.
+        raw_only = can_change_person_weight(
+            _ctx("private", "我们没那么熟，别叫这么亲"),
+            _Config(),
+            action="set",
+            target_weight=20,
+            current_weight=60,
+        )
+        self.assertFalse(raw_only.allowed)
+        self.assertEqual("person_weight_requires_user_request", raw_only.code)
+
+        # Structured LLM weight_adjustment=demote authorizes lowering cleanly.
         decision = can_change_person_weight(
             _ctx("private", "我们没那么熟，别叫这么亲"),
             _Config(),
             action="set",
             target_weight=20,
+            current_weight=60,
+            weight_adjustment={"action": "demote", "target": "u1", "reason": "用户要求降温"},
         )
-
         self.assertTrue(decision.allowed)
         self.assertEqual("person_weight_set_allowed", decision.code)
 
+        # Directional guard: demote verdict cannot silently raise weight!
+        wrong_dir = can_change_person_weight(
+            _ctx("private", "我们没那么熟"),
+            _Config(),
+            action="set",
+            target_weight=90,
+            current_weight=60,
+            weight_adjustment={"action": "demote", "target": "u1", "reason": "降温"},
+        )
+        self.assertFalse(wrong_dir.allowed)
+
     def test_private_user_explicit_request_allows_reset(self) -> None:
         decision = can_change_person_weight(
-            _ctx("private", "把分量重置一下吧"), _Config(), action="reset"
+            _ctx("private", "把分量重置一下吧"),
+            _Config(),
+            action="reset",
+            weight_adjustment={"action": "forget", "target": "u1", "reason": "用户要求重置"},
         )
 
         self.assertTrue(decision.allowed)
@@ -229,6 +256,7 @@ class PersonWeightGuardTests(unittest.TestCase):
             action="set",
             target_weight=20,
             current_weight=80,
+            weight_adjustment={"action": "demote", "target": "u1", "reason": "用户要求降温"},
         )
 
         self.assertTrue(decision.allowed)
