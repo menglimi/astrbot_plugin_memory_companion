@@ -1557,6 +1557,13 @@
   function openStudio() {
     const overlay = ensureModalMounted();
     if (!overlay) return;
+    if (studioState.modalOpen && !overlay.hidden) {
+      const closeBtn = overlay.querySelector("#mcBiClose");
+      if (closeBtn && typeof closeBtn.focus === "function") {
+        try { closeBtn.focus({ preventScroll: true }); } catch (_) { closeBtn.focus(); }
+      }
+      return;
+    }
     studioState.lastFocused = globalRoot.document ? globalRoot.document.activeElement : null;
     resetStudioPickerUi();
     overlay.hidden = false;
@@ -1593,8 +1600,16 @@
     if (hash === "#brand-icon" || focusParam === "brand-icon") {
       openStudio();
       try {
-        if (globalRoot.history && typeof globalRoot.history.replaceState === "function" && hash === "#brand-icon") {
-          globalRoot.history.replaceState(null, "", globalRoot.location.pathname + globalRoot.location.search);
+        if (globalRoot.history && typeof globalRoot.history.replaceState === "function") {
+          let nextSearch = globalRoot.location.search || "";
+          if (focusParam === "brand-icon" && typeof URLSearchParams === "function") {
+            const sp = new URLSearchParams(nextSearch);
+            sp.delete("focus");
+            const qs = sp.toString();
+            nextSearch = qs ? "?" + qs : "";
+          }
+          const nextHash = hash === "#brand-icon" ? "" : (globalRoot.location.hash || "");
+          globalRoot.history.replaceState(null, "", globalRoot.location.pathname + nextSearch + nextHash);
         }
       } catch (_) {}
     }
@@ -1670,9 +1685,34 @@
           hydrate();
         }
       });
+      const imeState = { composing: false, lastCompositionEndAt: 0 };
+      const imeNow = () =>
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now();
+      const isBrandImeComposing = (ev) => {
+        const eng = globalRoot && globalRoot.MemorySearchEngine;
+        if (eng && typeof eng.isImeComposing === "function") return eng.isImeComposing(ev, imeState);
+        if (ev && (ev.isComposing || ev.keyCode === 229 || ev.key === "Process")) return true;
+        if (imeState.composing) return true;
+        if (imeState.lastCompositionEndAt > 0 && (ev && (ev.key === "Escape" || ev.key === "Enter"))) {
+          return imeNow() - imeState.lastCompositionEndAt <= 80;
+        }
+        return false;
+      };
+      if (globalRoot.document && typeof globalRoot.document.addEventListener === "function") {
+        globalRoot.document.addEventListener("compositionstart", () => { imeState.composing = true; }, true);
+        globalRoot.document.addEventListener("compositionend", () => {
+          imeState.composing = false;
+          imeState.lastCompositionEndAt = imeNow();
+        }, true);
+      }
       globalRoot.addEventListener("keydown", (event) => {
         if (studioState.modalOpen && event && event.key === "Escape") {
+          if (isBrandImeComposing(event)) return;
           event.preventDefault();
+          if (typeof event.stopPropagation === "function") event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
           closeStudio();
         }
       });

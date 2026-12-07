@@ -12643,6 +12643,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return cursor
 
         candidate_lists = (
+            _nested_get(cfg, "agent", "config", "model", "fallback_provider_ids"),
+            _nested_get(cfg, "agent", "fallback_provider_ids"),
             _nested_get(cfg, "agent_runner", "config", "model", "fallback_provider_ids"),
             _nested_get(cfg, "agent_runner", "fallback_provider_ids"),
             _nested_get(cfg, "provider_settings", "fallback_provider_ids"),

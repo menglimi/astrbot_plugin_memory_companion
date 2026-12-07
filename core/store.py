@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -513,6 +514,75 @@ def _timeline_order_key(row: dict[str, Any]) -> tuple[float, str, str]:
         except (TypeError, ValueError, OverflowError):
             continue
     return float("-inf"), clean_text(row.get("created_at"), 80), clean_text(row.get("id"), 160)
+
+
+def encode_time_keyset_cursor(
+    *, occurred_at: str = "", created_at: str = "", row_id: str = ""
+) -> str:
+    """Encode a stable Keyset pagination cursor for (event_time DESC, created_at DESC, id DESC)."""
+    payload = json.dumps(
+        {
+            "v": 1,
+            "o": clean_text(occurred_at, 80),
+            "c": clean_text(created_at, 80),
+            "i": clean_text(row_id, 160),
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_time_keyset_cursor(token: Any) -> tuple[str, str, str] | None:
+    """Decode a Keyset cursor token (or 3-tuple) into (occurred_at, created_at, id)."""
+    if isinstance(token, tuple) and len(token) == 3:
+        row_id = clean_text(token[2], 160)
+        if not row_id:
+            return None
+        return (clean_text(token[0], 80), clean_text(token[1], 80), row_id)
+    raw = clean_text(token, 512)
+    if not raw:
+        return None
+    pad = "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode((raw + pad).encode("ascii"))
+        data = json.loads(decoded.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 1:
+        return None
+    row_id = clean_text(data.get("i"), 160)
+    if not row_id:
+        return None
+    return (clean_text(data.get("o"), 80), clean_text(data.get("c"), 80), row_id)
+
+
+def _keyset_seek_predicate(
+    conn: sqlite3.Connection,
+    time_sql: str,
+    cursor: tuple[str, str, str] | str | None,
+) -> tuple[str, list[Any]]:
+    """Build an expression-index-friendly Keyset seek predicate for SQLite.
+
+    SQLite does not match row-value comparisons ``(expr, created_at, id) < (?, ?, ?)``
+    against expression indexes, so we emit an explicit scalar upper bound ``expr <= ?``
+    (which triggers an O(log N) B-Tree seek on ``idx_memories_list_order`` /
+    ``idx_timeline_*``) combined with the strict tuple tie-breaker.
+    """
+    parsed = decode_time_keyset_cursor(cursor) if cursor is not None else None
+    if parsed is None:
+        return "", []
+    cur_occurred, cur_created, cur_id = parsed
+    row = conn.execute(
+        "SELECT COALESCE(julianday(NULLIF(?, '')), julianday(NULLIF(?, '')), 0)",
+        (cur_occurred, cur_created),
+    ).fetchone()
+    cursor_jd = float(row[0]) if row and row[0] is not None else 0.0
+    clause = (
+        f" AND {time_sql} <= ?"
+        f" AND ({time_sql} < ? OR created_at < ? OR (created_at = ? AND id < ?))"
+    )
+    return clause, [cursor_jd, cursor_jd, cur_created, cur_created, cur_id]
 
 
 class SharedTextCache:
@@ -3136,6 +3206,10 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_scope_event_time "
                 f"ON timeline(scope, {event_time_sql}, created_at, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_event_time_order "
+                f"ON timeline({event_time_sql} DESC, created_at DESC, id DESC)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_timeline_subject_event_time "
@@ -14799,6 +14873,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         offset: int = 0,
         bot_id: str = "",
+        cursor: tuple[str, str, str] | str | None = None,
     ) -> list[dict[str, Any]]:
         return await self._run_sync(
             self._recent_timeline_sync,
@@ -14808,6 +14883,7 @@ class MemoryStore(SummaryBatchStore):
             entity_id,
             offset,
             bot_id,
+            cursor,
         )
 
     def _recent_timeline_sync(
@@ -14818,14 +14894,24 @@ class MemoryStore(SummaryBatchStore):
         entity_id: str,
         offset: int,
         bot_id: str = "",
+        cursor: tuple[str, str, str] | str | None = None,
     ) -> list[dict[str, Any]]:
         safe_limit = max(1, int(limit))
-        safe_offset = max(0, int(offset))
+        parsed_cursor = decode_time_keyset_cursor(cursor) if cursor is not None else None
+        safe_offset = 0 if parsed_cursor is not None else max(0, int(offset))
         owner_bot = clean_text(bot_id, 120)
         conn, lock = self._timeline_read_connection()
         if scope and session_id and entity_id:
             return self._recent_timeline_entity_split_sync(
-                safe_limit, scope, session_id, entity_id, safe_offset, conn, lock, owner_bot
+                safe_limit,
+                scope,
+                session_id,
+                entity_id,
+                safe_offset,
+                conn,
+                lock,
+                owner_bot,
+                parsed_cursor,
             )
         params: list[Any] = []
         where = "COALESCE(checkpoint_discarded_at,'')=''"
@@ -14845,14 +14931,15 @@ class MemoryStore(SummaryBatchStore):
             params.extend(bot_params)
         event_time_sql = _timeline_time_sql()
         with lock:
+            cursor_clause, cursor_params = _keyset_seek_predicate(conn, event_time_sql, parsed_cursor)
             rows = conn.execute(
                 f"""
                 SELECT * FROM timeline
-                WHERE {where}
+                WHERE {where}{cursor_clause}
                 ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
-                params + [safe_limit, safe_offset],
+                params + cursor_params + [safe_limit, safe_offset],
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -14866,6 +14953,7 @@ class MemoryStore(SummaryBatchStore):
         conn: sqlite3.Connection,
         lock: threading.RLock,
         bot_id: str = "",
+        cursor: tuple[str, str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Read the subject/object branches through dedicated indexes and merge.
 
@@ -14879,15 +14967,16 @@ class MemoryStore(SummaryBatchStore):
         event_time_sql = _timeline_time_sql()
         bot_clause, bot_params = self._bot_scope_clause("bot_id", bot_id)
         with lock:
+            cursor_clause, cursor_params = _keyset_seek_predicate(conn, event_time_sql, cursor)
             for column in ("subject_id", "object_id"):
                 rows = conn.execute(
                     f"""
                     SELECT * FROM timeline
-                    WHERE scope=? AND session_id=? AND {column}=? AND COALESCE(checkpoint_discarded_at,'')=''{bot_clause}
+                    WHERE scope=? AND session_id=? AND {column}=? AND COALESCE(checkpoint_discarded_at,'')=''{bot_clause}{cursor_clause}
                     ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
                     LIMIT ?
                     """,
-                    (scope, session_id, entity_id, *bot_params, branch_size),
+                    (scope, session_id, entity_id, *bot_params, *cursor_params, branch_size),
                 ).fetchall()
                 for row in rows:
                     merged.setdefault(str(row["id"]), dict(row))
@@ -18868,6 +18957,8 @@ class MemoryStore(SummaryBatchStore):
         source_plugin_excludes: list[str] | tuple[str, ...] | None = None,
         owner_bot_id: str = "",
         owner_bot_strict: bool = False,
+        cursor: tuple[str, str, str] | str | None = None,
+        source_plugin: str = "",
     ) -> list[MemoryRecord]:
         return await self._run_recoverable_database_operation(
             self._list_memories_sync,
@@ -18890,6 +18981,8 @@ class MemoryStore(SummaryBatchStore):
             source_plugin_excludes,
             owner_bot_id,
             owner_bot_strict,
+            cursor,
+            source_plugin,
         )
 
     def _list_memories_sync(
@@ -18913,6 +19006,8 @@ class MemoryStore(SummaryBatchStore):
         source_plugin_excludes: list[str] | tuple[str, ...] | None = None,
         owner_bot_id: str = "",
         owner_bot_strict: bool = False,
+        cursor: tuple[str, str, str] | str | None = None,
+        source_plugin: str = "",
     ) -> list[MemoryRecord]:
         params: list[Any] = []
         where = "1=1"
@@ -18930,13 +19025,30 @@ class MemoryStore(SummaryBatchStore):
         if not include_pending:
             where += " AND review_status != 'pending'"
         if query:
-            like = self._like_pattern(query)
-            where += (
-                " AND (id LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR evidence LIKE ? ESCAPE '\\' OR subject_id LIKE ? ESCAPE '\\'"
-                " OR subject_name LIKE ? ESCAPE '\\' OR object_id LIKE ? ESCAPE '\\' OR object_name LIKE ? ESCAPE '\\'"
-                " OR session_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
-            )
-            params.extend([like] * 9)
+            raw_query = clean_text(query, 200)
+            q_tokens = [clean_text(tok, 120) for tok in raw_query.split() if clean_text(tok, 120)][:8]
+            if not q_tokens and raw_query:
+                q_tokens = [raw_query]
+            for tok in q_tokens:
+                id_tok = tok.lstrip("#").strip() if tok.startswith("#") else tok
+                like_tok = self._like_pattern(tok)
+                if id_tok and id_tok != tok:
+                    id_like = self._like_pattern(id_tok)
+                    where += (
+                        " AND (id = ? OR id LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR evidence LIKE ? ESCAPE '\\'"
+                        " OR tags LIKE ? ESCAPE '\\' OR subject_id LIKE ? ESCAPE '\\' OR subject_name LIKE ? ESCAPE '\\'"
+                        " OR object_id LIKE ? ESCAPE '\\' OR object_name LIKE ? ESCAPE '\\'"
+                        " OR session_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([id_tok, id_like] + [like_tok] * 9)
+                else:
+                    where += (
+                        " AND (id LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR evidence LIKE ? ESCAPE '\\'"
+                        " OR tags LIKE ? ESCAPE '\\' OR subject_id LIKE ? ESCAPE '\\' OR subject_name LIKE ? ESCAPE '\\'"
+                        " OR object_id LIKE ? ESCAPE '\\' OR object_name LIKE ? ESCAPE '\\'"
+                        " OR session_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like_tok] * 10)
         requested_types = [clean_text(value, 80) for value in (memory_types or ()) if clean_text(value, 80)]
         if requested_types:
             marks = ",".join("?" for _ in requested_types)
@@ -18956,6 +19068,10 @@ class MemoryStore(SummaryBatchStore):
         elif visibility:
             where += " AND visibility=?"
             params.append(clean_text(visibility, 40))
+        clean_source_plugin = clean_text(source_plugin, 120)
+        if clean_source_plugin:
+            where += " AND source_plugin = ?"
+            params.append(clean_source_plugin)
         excluded_plugins: list[str] = []
         if source_plugin_exclude:
             excluded_plugins.append(clean_text(source_plugin_exclude, 120))
@@ -18994,17 +19110,522 @@ class MemoryStore(SummaryBatchStore):
         # 列表/面板最热的纯读路径：走硬件自适应只读连接池，
         # 既保持单请求复用 _read_conn 热缓存，又支持并发突发多路并行、零写锁阻塞，
         # 同时在主连接存在未提交事务时自动回读主连接保证读己之写。
+        memory_time_sql = _memory_time_sql()
+        parsed_cursor = decode_time_keyset_cursor(cursor) if cursor is not None else None
+        effective_offset = 0 if parsed_cursor is not None else max(0, int(offset))
         with self._read_conn_sync() as conn:
+            cursor_clause, cursor_params = _keyset_seek_predicate(conn, memory_time_sql, parsed_cursor)
             rows = conn.execute(
                 f"""
                 SELECT * FROM memories
-                WHERE {where}
-                ORDER BY {_memory_time_sql()} DESC, created_at DESC, id DESC
+                WHERE {where}{cursor_clause}
+                ORDER BY {memory_time_sql} DESC, created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
-                params + [max(1, int(limit)), max(0, int(offset))],
+                params + cursor_params + [max(1, int(limit)), effective_offset],
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
+
+    async def unified_search(
+        self,
+        *,
+        query: str,
+        scope: str = "",
+        bot_id: str = "",
+        types: tuple[str, ...] = ("memory", "person", "node"),
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Pure read-only federated search for Ctrl+K dual-modal palette (<35ms, zero write lock)."""
+        return await self._run_recoverable_database_operation(
+            self._unified_search_sync,
+            query,
+            scope,
+            bot_id,
+            types,
+            limit,
+        )
+
+    def _unified_search_sync(
+        self,
+        query: str,
+        scope: str = "",
+        bot_id: str = "",
+        types: tuple[str, ...] = ("memory", "person", "node"),
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        raw_q = clean_text(query, 200)
+        safe_limit = max(1, min(20, int(limit or 8)))
+        clean_scope = clean_text(scope, 40).lower()
+        if clean_scope == "all":
+            clean_scope = ""
+        clean_bot = clean_text(bot_id, 120)
+        wanted = {str(t).strip().lower() for t in (types or ("memory", "person", "node")) if str(t).strip()}
+
+        if not raw_q:
+            return {
+                "query": "",
+                "mode": "empty",
+                "exact_id_hit": False,
+                "memories": [],
+                "people": [],
+                "people_pinyin_candidates": [],
+                "nodes": [],
+                "elapsed_ms": 0.0,
+            }
+
+        memories_out: list[dict[str, Any]] = []
+        people_out: list[dict[str, Any]] = []
+        people_pinyin_candidates: list[dict[str, Any]] = []
+        nodes_out: list[dict[str, Any]] = []
+        exact_id_hit = False
+        mem_mode = "none"
+
+        with self._read_conn_sync() as conn:
+            # 1) Memories: exact #ID fast-path -> FTS5 BM25 -> multi-term AND LIKE (including tags)
+            if "memory" in wanted:
+                base_where = [
+                    "COALESCE(LOWER(m.review_status), 'auto') != 'pending'",
+                    "m.lifecycle != 'archived'",
+                    "COALESCE(m.validity_status, 'active') NOT IN ('deleted', 'quarantined', 'archived', 'superseded')",
+                    "COALESCE(LOWER(m.sensitivity), 'internal') != 'restricted'",
+                    "COALESCE(LOWER(m.visibility), 'public') != 'internal'",
+                    self._recallable_memory_sql("m"),
+                ]
+                base_params: list[Any] = []
+                if clean_scope:
+                    base_where.append("LOWER(m.scope) = ?")
+                    base_params.append(clean_scope)
+                if clean_bot:
+                    if clean_bot == "__empty__":
+                        base_where.append("COALESCE(m.owner_bot_id, '') = ''")
+                    elif clean_bot != "__all__":
+                        base_where.append("m.owner_bot_id = ?")
+                        base_params.append(clean_bot)
+                base_sql = " AND ".join(base_where)
+                memory_time_sql = _memory_time_sql("m")
+
+                seen_mem_ids: set[str] = set()
+                collected_mem_rows: list[tuple[str, Any]] = []
+
+                # 1a) Exact / prefix #ID fast-path
+                stripped_id = raw_q.lstrip("#").strip()
+                looks_like_id = bool(
+                    stripped_id
+                    and (
+                        raw_q.startswith("#")
+                        or re.match(r"^(?:mem_|cap_|core_|rel_|lm_|evt_|m_)[A-Za-z0-9_-]{2,}$", stripped_id, re.I)
+                        or (re.match(r"^[0-9a-f_-]{6,}$", stripped_id, re.I) and " " not in stripped_id)
+                    )
+                )
+                if looks_like_id:
+                    id_prefix = (
+                        clean_text(stripped_id, 120)
+                        .replace("\\", "\\\\")
+                        .replace("%", "\\%")
+                        .replace("_", "\\_")
+                        + "%"
+                    )
+                    try:
+                        id_rows = conn.execute(
+                            f"""
+                            SELECT m.*
+                            FROM memories m
+                            WHERE (m.id = ? OR m.id LIKE ? ESCAPE '\\')
+                              AND {base_sql}
+                            ORDER BY CASE WHEN m.id = ? THEN 0 ELSE 1 END, {memory_time_sql} DESC
+                            LIMIT ?
+                            """,
+                            [stripped_id, id_prefix, *base_params, stripped_id, min(5, safe_limit)],
+                        ).fetchall()
+                    except sqlite3.Error:
+                        id_rows = []
+                    for r in id_rows:
+                        mid = str(r["id"])
+                        if mid not in seen_mem_ids:
+                            seen_mem_ids.add(mid)
+                            is_exact = mid.lower() == stripped_id.lower()
+                            if is_exact:
+                                exact_id_hit = True
+                            collected_mem_rows.append(("exact_id" if is_exact else "id_prefix", r))
+                    if collected_mem_rows:
+                        mem_mode = "exact_id"
+
+                # 1b) FTS5 BM25 recall (100% injection-safe)
+                q_for_text = stripped_id if raw_q.startswith("#") else raw_q
+                q_terms = [clean_text(t, 80) for t in q_for_text.split() if clean_text(t, 80)][:8]
+                if not q_terms and q_for_text:
+                    q_terms = [q_for_text]
+
+                if self._fts_enabled and len(collected_mem_rows) < safe_limit and q_terms:
+                    fts_query = self._fts_match_query(q_terms)
+                    if fts_query:
+                        join_clause = (
+                            "JOIN memories m ON m.rowid = memory_fts.rowid"
+                            if self._fts_uses_rowid
+                            else "JOIN memories m ON m.id = memory_fts.memory_id"
+                        )
+                        try:
+                            fts_rows = conn.execute(
+                                f"""
+                                WITH matched AS (
+                                    SELECT m.rowid AS _rid,
+                                           bm25(memory_fts) AS _rank,
+                                           m.importance AS _imp,
+                                           {memory_time_sql} AS _ts
+                                    FROM memory_fts
+                                    {join_clause}
+                                    WHERE memory_fts MATCH ?
+                                      AND {base_sql}
+                                    ORDER BY _rank, _imp DESC, _ts DESC
+                                    LIMIT ?
+                                )
+                                SELECT m.*
+                                FROM matched
+                                JOIN memories m ON m.rowid = matched._rid
+                                ORDER BY matched._rank, matched._imp DESC, matched._ts DESC
+                                """,
+                                [fts_query, *base_params, safe_limit * 2],
+                            ).fetchall()
+                        except sqlite3.Error:
+                            fts_rows = []
+                        # For multi-term queries, prefer rows matching ALL terms first
+                        if len(q_terms) > 1 and fts_rows:
+                            lowered_terms = [t.lower() for t in q_terms]
+                            all_match = []
+                            partial_match = []
+                            for r in fts_rows:
+                                geo_hay = ""
+                                raw_meta_val = r["metadata"] if "metadata" in r.keys() else ""
+                                if raw_meta_val and "geo_" in str(raw_meta_val):
+                                    parsed_meta = json_loads(raw_meta_val, {})
+                                    if isinstance(parsed_meta, dict):
+                                        geo_hay = " ".join(
+                                            clean_text(parsed_meta.get(gk), 64)
+                                            for gk in ("geo_city", "geo_place_name", "geo_room_name", "geo_place_id")
+                                            if parsed_meta.get(gk)
+                                        )
+                                hay = (
+                                    str(r["id"] or "")
+                                    + " "
+                                    + str(r["content"] or "")
+                                    + " "
+                                    + str(r["tags"] or "")
+                                    + " "
+                                    + str(r["subject_name"] or "")
+                                    + " "
+                                    + str(r["evidence"] or "")
+                                    + " "
+                                    + geo_hay
+                                ).lower()
+                                if all(t in hay for t in lowered_terms):
+                                    all_match.append(r)
+                                else:
+                                    partial_match.append(r)
+                            fts_rows = all_match + partial_match
+                        for r in fts_rows:
+                            if len(collected_mem_rows) >= safe_limit:
+                                break
+                            mid = str(r["id"])
+                            if mid not in seen_mem_ids:
+                                seen_mem_ids.add(mid)
+                                collected_mem_rows.append(("fts", r))
+                        if fts_rows and mem_mode == "none":
+                            mem_mode = "fts"
+
+                # 1c) Multi-term AND LIKE fallback (including tags column, ESCAPE '\' safe)
+                if len(collected_mem_rows) < safe_limit and q_terms:
+                    like_clauses = [base_sql]
+                    like_params: list[Any] = list(base_params)
+                    for tok in q_terms[:6]:
+                        pat = self._like_pattern(tok)
+                        like_clauses.append(
+                            "(m.id LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR m.evidence LIKE ? ESCAPE '\\'"
+                            " OR m.tags LIKE ? ESCAPE '\\' OR m.subject_id LIKE ? ESCAPE '\\' OR m.subject_name LIKE ? ESCAPE '\\'"
+                            " OR m.object_id LIKE ? ESCAPE '\\' OR m.object_name LIKE ? ESCAPE '\\'"
+                            " OR (json_valid(m.metadata) AND ("
+                            "CAST(COALESCE(json_extract(m.metadata, '$.geo_city'), '') AS TEXT) LIKE ? ESCAPE '\\'"
+                            " OR CAST(COALESCE(json_extract(m.metadata, '$.geo_place_name'), '') AS TEXT) LIKE ? ESCAPE '\\'"
+                            " OR CAST(COALESCE(json_extract(m.metadata, '$.geo_room_name'), '') AS TEXT) LIKE ? ESCAPE '\\'"
+                            " OR CAST(COALESCE(json_extract(m.metadata, '$.geo_place_id'), '') AS TEXT) LIKE ? ESCAPE '\\')))"
+                        )
+                        like_params.extend([pat] * 12)
+                    if seen_mem_ids:
+                        excl_marks = ",".join("?" for _ in seen_mem_ids)
+                        like_clauses.append(f"m.id NOT IN ({excl_marks})")
+                        like_params.extend(sorted(seen_mem_ids))
+                    need = max(1, safe_limit - len(collected_mem_rows))
+                    try:
+                        like_rows = conn.execute(
+                            f"""
+                            SELECT m.*
+                            FROM memories m
+                            WHERE {' AND '.join(like_clauses)}
+                            ORDER BY m.importance DESC, {memory_time_sql} DESC, m.id DESC
+                            LIMIT ?
+                            """,
+                            like_params + [need],
+                        ).fetchall()
+                    except sqlite3.Error:
+                        like_rows = []
+                    for r in like_rows:
+                        mid = str(r["id"])
+                        if mid not in seen_mem_ids:
+                            seen_mem_ids.add(mid)
+                            collected_mem_rows.append(("like", r))
+                    if like_rows and mem_mode == "none":
+                        mem_mode = "like"
+
+                # Batch-check whether matched memories have vectors in memory_embeddings
+                vec_mem_ids: set[str] = set()
+                if collected_mem_rows:
+                    cand_ids = [str(r["id"]) for _src, r in collected_mem_rows]
+                    try:
+                        v_marks = ",".join("?" for _ in cand_ids)
+                        for vrow in conn.execute(
+                            f"SELECT DISTINCT memory_id FROM memory_embeddings WHERE memory_id IN ({v_marks})",
+                            cand_ids,
+                        ).fetchall():
+                            vec_mem_ids.add(str(vrow[0] or ""))
+                    except sqlite3.Error:
+                        vec_mem_ids = set()
+
+                for src_kind, r in collected_mem_rows[:safe_limit]:
+                    mid = str(r["id"])
+                    safe_content = redact_sensitive_text(str(r["content"] or ""))
+                    raw_tags = json_loads(r["tags"], [])
+                    safe_tags = [
+                        clean_text(redact_sensitive_text(str(t)), 40)
+                        for t in (raw_tags if isinstance(raw_tags, list) else [])
+                        if clean_text(str(t), 40)
+                    ][:6]
+                    memories_out.append(
+                        {
+                            "id": mid,
+                            "snippet": clean_text(safe_content, 160),
+                            "scope": clean_text(r["scope"], 40).lower(),
+                            "memory_type": clean_text(r["memory_type"], 60),
+                            "durability": clean_text(r["durability"], 20) or "normal",
+                            "importance": round(float(r["importance"] or 0.5), 3),
+                            "subject_id": clean_text(r["subject_id"], 120),
+                            "subject_name": clean_text(redact_sensitive_text(str(r["subject_name"] or "")), 80),
+                            "occurred_at": clean_text(r["occurred_at"] or r["created_at"], 40),
+                            "tags": safe_tags,
+                            "match_source": src_kind,
+                            "in_atlas_vector": mid in vec_mem_ids,
+                        }
+                    )
+
+            # 2) People: breaks the 48-person pagination limit, pure read-only
+            if "person" in wanted:
+                q_person = raw_q.lstrip("@").strip()
+                p_terms = [t.casefold() for t in q_person.split() if t.strip()][:6]
+                if p_terms:
+                    filter_by_bot, target_bot_id = self._normalize_person_bot_filter(clean_bot)
+                    pw_sql = (
+                        "SELECT bot_id, platform, user_id, weight, correction, band, source, updated_at "
+                        "FROM person_weights"
+                    )
+                    pw_params: list[Any] = []
+                    if filter_by_bot:
+                        pw_sql += " WHERE bot_id=?"
+                        pw_params.append(target_bot_id)
+                    pw_sql += " ORDER BY weight DESC, updated_at DESC LIMIT 4000"
+                    try:
+                        pw_rows = [dict(r) for r in conn.execute(pw_sql, pw_params).fetchall()]
+                    except sqlite3.Error:
+                        pw_rows = []
+                    if pw_rows:
+                        user_ids = sorted(
+                            {
+                                clean_text(r.get("user_id"), 120)
+                                for r in pw_rows
+                                if clean_text(r.get("user_id"), 120)
+                            }
+                        )
+                        identities = self._person_identity_rows_sync(conn, user_ids)
+                        groups: dict[str, list[dict[str, Any]]] = {}
+                        for r in pw_rows:
+                            uid = clean_text(r.get("user_id"), 120)
+                            if uid:
+                                groups.setdefault(uid, []).append(r)
+
+                        all_person_cards: list[tuple[int, float, dict[str, Any]]] = []
+                        ascii_only = bool(re.match(r"^[a-z0-9_-]{1,24}$", q_person.lower()))
+                        for uid, grp in groups.items():
+                            top_row = max(grp, key=lambda it: clamp_weight(it.get("weight")))
+                            row_bot = clean_text(top_row.get("bot_id"), 120)
+                            platforms: list[str] = []
+                            bot_ids_list: list[str] = []
+                            for it in grp:
+                                pf = clean_text(it.get("platform"), 40)
+                                if pf and pf not in platforms:
+                                    platforms.append(pf)
+                                ib = clean_text(it.get("bot_id"), 120)
+                                if ib and ib not in bot_ids_list:
+                                    bot_ids_list.append(ib)
+                            id_pf = platforms[0] if len(platforms) == 1 and len(bot_ids_list) <= 1 else ""
+                            identity = self._person_panel_identity(identities.get(uid, []), id_pf)
+                            profile = identity.get("profile", {})
+                            display_name = clean_text(identity.get("display_name"), 80)
+                            address = clean_text(profile.get("relation_address"), 40)
+                            relation = clean_text(profile.get("relation_label"), 40)
+                            note = clean_text(profile.get("relation_note"), 80)
+                            aliases = identity.get("aliases") or []
+                            weight = clamp_weight(top_row.get("weight"))
+                            band = clean_text(top_row.get("band"), 20) or band_of(weight)
+                            spans_rows = len(platforms) > 1 or len(bot_ids_list) > 1
+                            card_obj = {
+                                "user_id": uid,
+                                "platform": "" if spans_rows else (platforms[0] if platforms else ""),
+                                "bot_id": "" if spans_rows else row_bot,
+                                "display_name": display_name or address or uid,
+                                "address": address,
+                                "relation_label": relation,
+                                "relation_note": note,
+                                "aliases": aliases[:8],
+                                "weight": weight,
+                                "band": band,
+                                "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
+                                "memory_count": 0,
+                            }
+                            hay = " ".join(
+                                v.casefold()
+                                for v in (display_name, address, relation, note, uid, " ".join(aliases))
+                                if v
+                            )
+                            if all(term in hay for term in p_terms):
+                                q_cf = q_person.casefold()
+                                boost = 0
+                                if q_cf in {display_name.casefold(), address.casefold(), uid.casefold()}:
+                                    boost = 2
+                                elif display_name.casefold().startswith(q_cf) or address.casefold().startswith(q_cf):
+                                    boost = 1
+                                all_person_cards.append((boost, float(weight), card_obj))
+                            elif ascii_only and len(people_pinyin_candidates) < 250:
+                                people_pinyin_candidates.append(card_obj)
+
+                        all_person_cards.sort(key=lambda item: (-item[0], -item[1], item[2]["user_id"]))
+                        top_people = [item[2] for item in all_person_cards[:safe_limit]]
+
+                        # Fetch memory counts only for matched top people (ultra fast!)
+                        if top_people:
+                            top_uids = [p["user_id"] for p in top_people]
+                            u_marks = ",".join("?" for _ in top_uids)
+                            cnt_map: dict[str, int] = {}
+                            try:
+                                for crow in conn.execute(
+                                    f"""
+                                    SELECT subject_id, COUNT(*) AS cnt
+                                    FROM memories
+                                    WHERE subject_kind='user' AND lifecycle!='archived'
+                                      AND COALESCE(validity_status, 'active') NOT IN
+                                          ('archived', 'deleted', 'superseded', 'quarantined')
+                                      AND subject_id IN ({u_marks})
+                                    GROUP BY subject_id
+                                    """,
+                                    top_uids,
+                                ).fetchall():
+                                    cnt_map[clean_text(crow["subject_id"], 120)] = int(crow["cnt"] or 0)
+                            except sqlite3.Error:
+                                cnt_map = {}
+                            for p in top_people:
+                                p["memory_count"] = cnt_map.get(p["user_id"], 0)
+                        people_out = top_people
+                        if len(people_out) >= safe_limit:
+                            people_pinyin_candidates = []
+
+            # 3) Knowledge graph / Atlas nodes (topics, persons, entities)
+            if "node" in wanted:
+                q_node = raw_q.lstrip("#@").strip()
+                n_terms = [clean_text(t, 80) for t in q_node.split() if clean_text(t, 80)][:6]
+                if n_terms:
+                    try:
+                        has_nodes = (
+                            conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_nodes' LIMIT 1"
+                            ).fetchone()
+                            is not None
+                        )
+                    except sqlite3.Error:
+                        has_nodes = False
+                    if has_nodes:
+                        n_where = [
+                            "COALESCE(node_type, '') NOT IN ('cue', 'memory', '')",
+                            "TRIM(COALESCE(label, '')) != ''",
+                        ]
+                        n_params: list[Any] = []
+                        if clean_scope:
+                            n_where.append("(LOWER(scope) = ? OR COALESCE(scope, '') = '')")
+                            n_params.append(clean_scope)
+                        if clean_bot and clean_bot not in {"__all__", "__empty__"}:
+                            n_where.append("(owner_bot_id = ? OR COALESCE(owner_bot_id, '') = '')")
+                            n_params.append(clean_bot)
+                        for tok in n_terms:
+                            pat = self._like_pattern(tok)
+                            n_where.append("(label LIKE ? ESCAPE '\\' OR node_key LIKE ? ESCAPE '\\')")
+                            n_params.extend([pat, pat])
+                        try:
+                            n_rows = conn.execute(
+                                f"""
+                                SELECT id, node_type, node_key, label, scope, confidence
+                                FROM knowledge_nodes
+                                WHERE {' AND '.join(n_where)}
+                                ORDER BY confidence DESC, updated_at DESC
+                                LIMIT ?
+                                """,
+                                n_params + [safe_limit * 2],
+                            ).fetchall()
+                        except sqlite3.Error:
+                            n_rows = []
+                        if n_rows:
+                            node_ids = [str(r["id"]) for r in n_rows]
+                            deg_map: dict[str, int] = {}
+                            try:
+                                nm = ",".join("?" for _ in node_ids)
+                                for erow in conn.execute(
+                                    f"""
+                                    SELECT source_node_id, target_node_id
+                                    FROM knowledge_edges
+                                    WHERE source_node_id IN ({nm}) OR target_node_id IN ({nm})
+                                    """,
+                                    node_ids + node_ids,
+                                ).fetchall():
+                                    s_id = str(erow[0] or "")
+                                    t_id = str(erow[1] or "")
+                                    if s_id in deg_map or s_id in node_ids:
+                                        deg_map[s_id] = deg_map.get(s_id, 0) + 1
+                                    if t_id in deg_map or t_id in node_ids:
+                                        deg_map[t_id] = deg_map.get(t_id, 0) + 1
+                            except sqlite3.Error:
+                                deg_map = {}
+                            node_items: list[dict[str, Any]] = []
+                            for r in n_rows:
+                                nid = str(r["id"])
+                                node_items.append(
+                                    {
+                                        "node_id": nid,
+                                        "node_key": clean_text(r["node_key"], 120),
+                                        "node_type": clean_text(r["node_type"], 40),
+                                        "label": clean_text(redact_sensitive_text(str(r["label"] or "")), 100),
+                                        "scope": clean_text(r["scope"], 40).lower(),
+                                        "degree": deg_map.get(nid, 0),
+                                    }
+                                )
+                            node_items.sort(key=lambda item: (-item["degree"], item["node_id"]))
+                            nodes_out = node_items[:safe_limit]
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "query": raw_q,
+            "mode": mem_mode,
+            "exact_id_hit": exact_id_hit,
+            "memories": memories_out,
+            "people": people_out,
+            "people_pinyin_candidates": people_pinyin_candidates,
+            "nodes": nodes_out,
+            "elapsed_ms": elapsed_ms,
+        }
 
     async def list_memories_by_validity(
         self,

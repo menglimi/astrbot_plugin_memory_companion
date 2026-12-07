@@ -4,15 +4,18 @@ import asyncio
 import base64
 import contextvars
 import copy
+import gzip
 import json
 import hashlib
 import inspect
 import math
 import mimetypes
+import os
 import re
 import sqlite3
 import secrets
 import sys
+import threading
 import time
 from datetime import datetime
 from io import BytesIO
@@ -20,17 +23,430 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from quart import jsonify, request, send_file
+try:
+    from astrbot.api.web import (
+        file_response as astrbot_file_response,
+        json_response as astrbot_json_response,
+        request as astrbot_web_request,
+    )
+except Exception:  # pragma: no cover - optional in isolated page tests.
+    astrbot_file_response = None
+    astrbot_json_response = None
+    astrbot_web_request = None
+
+try:
+    from starlette.responses import Response as StarletteResponse
+except Exception:  # pragma: no cover - optional outside FastAPI/Starlette hosts.
+    StarletteResponse = None
+
+try:
+    from quart import (
+        jsonify as _quart_jsonify,
+        request as _quart_request,
+        send_file as _quart_send_file,
+    )
+except ImportError:  # pragma: no cover - AstrBot 4.30+ FastAPI-only hosts without quart.
+    _quart_jsonify = None
+    _quart_request = None
+    _quart_send_file = None
 
 try:
     from quart import Response as QuartResponse
-except Exception:  # pragma: no cover - optional in stubbed quart test environments.
+except Exception:  # pragma: no cover - optional in stubbed or quart-free environments.
     QuartResponse = None
 
-try:
-    from astrbot.api.web import request as astrbot_web_request
-except Exception:  # pragma: no cover - optional in isolated page tests.
-    astrbot_web_request = None
+_ORIGINAL_QUART_RESPONSE = QuartResponse
+_GZIP_JSON_MIN_BYTES = 16 * 1024
+
+
+def _get_active_web_request() -> Any:
+    web_req = astrbot_web_request
+    if web_req is None:
+        return None
+    getter = getattr(web_req, "_get_current", None)
+    if callable(getter):
+        try:
+            return getter()
+        except (RuntimeError, LookupError):
+            return None
+    if any(hasattr(web_req, attr) for attr in ("query", "args", "method", "headers")):
+        return web_req
+    return None
+
+
+def _get_active_quart_request() -> Any:
+    q_req = _quart_request
+    if q_req is None:
+        return None
+    getter = getattr(q_req, "_get_current_object", None)
+    if callable(getter):
+        try:
+            return getter()
+        except (RuntimeError, LookupError):
+            return None
+    return q_req
+
+
+def _is_quart_request_obj(obj: Any) -> bool:
+    if obj is None or obj is _EMPTY_REQUEST:
+        return False
+    mod = str(getattr(type(obj), "__module__", "") or "")
+    return mod == "quart" or mod.startswith("quart.")
+
+
+def _is_starlette_request_obj(obj: Any) -> bool:
+    if obj is None or obj is _EMPTY_REQUEST:
+        return False
+    mod = str(getattr(type(obj), "__module__", "") or "")
+    if mod.startswith(("starlette.", "fastapi.", "astrbot.api.web")):
+        return True
+    raw = getattr(obj, "_request", None) or getattr(obj, "raw", None)
+    if raw is not None and raw is not obj:
+        raw_mod = str(getattr(type(raw), "__module__", "") or "")
+        if raw_mod.startswith(("starlette.", "fastapi.")):
+            return True
+    return False
+
+
+def _is_fastapi_host() -> bool:
+    """Return True only when the active host/request is FastAPI/Starlette rather than Quart.
+
+    Never relies on bare ``StarletteResponse is not None``, because AstrBot 4.2x Quart hosts
+    commonly have ``starlette`` installed alongside ``quart`` in the same virtual environment.
+    """
+    active = request._active() if isinstance(request, _WebRequestProxy) else request
+    if _is_quart_request_obj(active):
+        return False
+    if _is_starlette_request_obj(active):
+        return True
+    if _get_active_quart_request() is not None:
+        return False
+    if _get_active_web_request() is not None:
+        return True
+    return astrbot_json_response is not None
+
+
+class _FallbackWebResponse:
+    """Lightweight JSON/binary response fallback when neither FastAPI nor Quart is loaded."""
+
+    def __init__(
+        self,
+        body: bytes = b"",
+        *,
+        status_code: int = 200,
+        media_type: str = "application/json",
+        json_data: Any = None,
+    ) -> None:
+        self.body = body
+        self.status_code = status_code
+        self.media_type = media_type
+        self.mimetype = media_type
+        self.headers: dict[str, str] = {"content-type": media_type}
+        self._json_data = json_data
+
+    @property
+    def json(self) -> Any:
+        if self._json_data is not None:
+            return self._json_data
+        return json.loads(self.body.decode("utf-8"))
+
+    async def get_data(self) -> bytes:
+        return self.body
+
+
+class _EmptyRequest:
+    method: str = "GET"
+    path: str = ""
+    args: dict[str, str] = {}
+    query: dict[str, str] = {}
+    headers: dict[str, str] = {}
+
+    async def get_json(self, silent: bool = True) -> Any:
+        return None
+
+    async def json(self, default: Any = None) -> Any:
+        return default
+
+    async def body(self) -> bytes:
+        return b""
+
+
+_EMPTY_REQUEST = _EmptyRequest()
+
+
+class _WebRequestProxy:
+    """Host-agnostic request proxy: prefers astrbot.api.web.request, falls back to quart.request."""
+
+    @staticmethod
+    def _active() -> Any:
+        current_web = _get_active_web_request()
+        if current_web is not None:
+            return current_web
+        current_quart = _get_active_quart_request()
+        if current_quart is not None:
+            return current_quart
+        return _EMPTY_REQUEST
+
+    @property
+    def args(self) -> Any:
+        active = self._active()
+        query = getattr(active, "query", None)
+        if query is not None:
+            return query
+        args = getattr(active, "args", None)
+        return args if args is not None else {}
+
+    @property
+    def query(self) -> Any:
+        return self.args
+
+    @property
+    def method(self) -> str:
+        return str(getattr(self._active(), "method", "GET") or "GET")
+
+    @property
+    def headers(self) -> Any:
+        headers = getattr(self._active(), "headers", None)
+        return headers if headers is not None else {}
+
+    @property
+    def path(self) -> str:
+        return str(getattr(self._active(), "path", "") or "")
+
+    @property
+    def files(self) -> Any:
+        active = self._active()
+        files_attr = getattr(active, "files", None)
+        if callable(files_attr):
+            return files_attr()
+        return files_attr
+
+    async def get_json(self, silent: bool = True) -> Any:
+        active = self._active()
+        web_json = getattr(active, "json", None)
+        if callable(web_json):
+            try:
+                result = web_json(default=None)
+            except TypeError:
+                result = web_json()
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        legacy_json = getattr(active, "get_json", None)
+        if callable(legacy_json):
+            result = legacy_json(silent=silent)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        return None
+
+    async def json(self, default: Any = None) -> Any:
+        data = await self.get_json(silent=True)
+        return default if data is None else data
+
+    async def body(self) -> bytes:
+        active = self._active()
+        body_fn = getattr(active, "body", None)
+        if callable(body_fn):
+            result = body_fn()
+            return await result if inspect.isawaitable(result) else bytes(result or b"")
+        get_data = getattr(active, "get_data", None)
+        if callable(get_data):
+            result = get_data()
+            return await result if inspect.isawaitable(result) else bytes(result or b"")
+        return b""
+
+    def __getattr__(self, key: str) -> Any:
+        return getattr(self._active(), key)
+
+
+request: Any = _WebRequestProxy()
+
+
+def jsonify(payload: Any = None, **kwargs: Any) -> Any:
+    """Create a JSON response matching the active host (FastAPI/Starlette vs legacy Quart)."""
+    data = payload if payload is not None else kwargs
+    if _is_fastapi_host() and astrbot_json_response is not None:
+        return astrbot_json_response(data)
+    if _quart_jsonify is not None:
+        return _quart_jsonify(data)
+    if astrbot_json_response is not None:
+        return astrbot_json_response(data)
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return _FallbackWebResponse(raw, status_code=200, media_type="application/json", json_data=data)
+
+
+async def send_file(file_or_path: Any, mimetype: str | None = None, **kwargs: Any) -> Any:
+    """Send bytes/file using the active host backend (FastAPI/Starlette vs legacy Quart)."""
+    fastapi_host = _is_fastapi_host()
+    if isinstance(file_or_path, (str, Path)) and fastapi_host and astrbot_file_response is not None:
+        return astrbot_file_response(file_or_path, content_type=mimetype)
+    if isinstance(file_or_path, (bytes, bytearray)) or hasattr(file_or_path, "read"):
+        raw = bytes(file_or_path) if isinstance(file_or_path, (bytes, bytearray)) else file_or_path.read()
+        if fastapi_host:
+            if StarletteResponse is not None:
+                return StarletteResponse(
+                    content=raw,
+                    status_code=200,
+                    media_type=mimetype or "application/octet-stream",
+                )
+            return _FallbackWebResponse(
+                raw,
+                status_code=200,
+                media_type=mimetype or "application/octet-stream",
+            )
+        if _quart_send_file is not None:
+            return await _quart_send_file(BytesIO(raw), mimetype=mimetype, **kwargs)
+        if QuartResponse is not None:
+            return QuartResponse(raw, status=200, mimetype=mimetype or "application/octet-stream")
+        if StarletteResponse is not None:
+            return StarletteResponse(
+                content=raw,
+                status_code=200,
+                media_type=mimetype or "application/octet-stream",
+            )
+        return _FallbackWebResponse(
+            raw,
+            status_code=200,
+            media_type=mimetype or "application/octet-stream",
+        )
+    if not fastapi_host and _quart_send_file is not None:
+        return await _quart_send_file(file_or_path, mimetype=mimetype, **kwargs)
+    if isinstance(file_or_path, (str, Path)) and astrbot_file_response is not None:
+        return astrbot_file_response(file_or_path, content_type=mimetype)
+    if _quart_send_file is not None:
+        return await _quart_send_file(file_or_path, mimetype=mimetype, **kwargs)
+    raise RuntimeError("No file response backend is available")
+
+
+def _build_binary_response(
+    data: bytes,
+    *,
+    status: int = 200,
+    mimetype: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
+    """Build a binary/304/gzip response matching the active host, honoring test patches on QuartResponse."""
+
+    def _attach_headers(resp: Any) -> Any:
+        if headers and hasattr(resp, "headers"):
+            for hdr_name, hdr_val in headers.items():
+                resp.headers[hdr_name] = hdr_val
+        return resp
+
+    def _make_quart() -> Any:
+        if status == 304:
+            return _attach_headers(QuartResponse(b"", status=304))
+        if mimetype and ";" in mimetype:
+            try:
+                return _attach_headers(QuartResponse(data, status=status, content_type=mimetype))
+            except TypeError:
+                resp = QuartResponse(data, status=status, mimetype=mimetype.split(";", 1)[0].strip())
+                if hasattr(resp, "headers"):
+                    resp.headers["Content-Type"] = mimetype
+                return _attach_headers(resp)
+        return _attach_headers(QuartResponse(data, status=status, mimetype=mimetype))
+
+    def _make_starlette() -> Any:
+        if headers:
+            try:
+                return StarletteResponse(
+                    content=data,
+                    status_code=status,
+                    media_type=mimetype,
+                    headers=dict(headers),
+                )
+            except TypeError:
+                pass
+        return _attach_headers(
+            StarletteResponse(content=data, status_code=status, media_type=mimetype)
+        )
+
+    if QuartResponse is not None and QuartResponse is not _ORIGINAL_QUART_RESPONSE:
+        return _make_quart()
+    if _is_fastapi_host():
+        if StarletteResponse is not None:
+            return _make_starlette()
+        return _attach_headers(
+            _FallbackWebResponse(
+                data,
+                status_code=status,
+                media_type=mimetype or "application/octet-stream",
+            )
+        )
+    if QuartResponse is not None:
+        return _make_quart()
+    if StarletteResponse is not None:
+        return _make_starlette()
+    return _attach_headers(
+        _FallbackWebResponse(
+            data,
+            status_code=status,
+            media_type=mimetype or "application/octet-stream",
+        )
+    )
+
+
+def _client_accepts_gzip() -> bool:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    try:
+        raw = headers.get("Accept-Encoding")
+        if not raw:
+            raw = headers.get("accept-encoding")
+    except Exception:
+        return False
+    if not raw:
+        return False
+    for part in str(raw).split(","):
+        tokens = [seg.strip().lower() for seg in part.split(";") if seg.strip()]
+        if not tokens:
+            continue
+        if tokens[0] not in {"gzip", "x-gzip"}:
+            continue
+        q_val = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:])
+                except ValueError:
+                    q_val = 0.0
+        if q_val > 0.0:
+            return True
+    return False
+
+
+def _gzip_json_response(
+    payload: Any = None,
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+    precompressed: bytes | None = None,
+) -> Any:
+    """Build a gzip-compressed JSON response using the active host's Response implementation."""
+    if precompressed is not None:
+        gz_bytes = bytes(precompressed)
+    else:
+        if isinstance(payload, (bytes, bytearray)):
+            raw = bytes(payload)
+        else:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw, compresslevel=5)
+    merged_headers = {
+        "Content-Encoding": "gzip",
+        "Vary": "Accept-Encoding",
+        "Content-Length": str(len(gz_bytes)),
+    }
+    if headers:
+        merged_headers.update(headers)
+    return _build_binary_response(
+        gz_bytes,
+        status=status,
+        mimetype="application/json; charset=utf-8",
+        headers=merged_headers,
+    )
+
 
 from .core.astrbot_compat import logger
 from .core.atlas_service import AtlasService
@@ -85,10 +501,14 @@ from .core.acl_explain import (
     evaluate_window_access,
 )
 from .core.models import SessionContext, clean_text
-from .core.operations import persist_runtime_config
+from .core.operations import persist_runtime_config, persist_runtime_config_async
 from .core.person_weight import clamp_weight
 from .core.prompt_overrides import PROMPT_OVERRIDES_FILENAME, PromptOverrideStore
-from .core.store import MemoryStoreUnavailableError
+from .core.store import (
+    MemoryStoreUnavailableError,
+    decode_time_keyset_cursor,
+    encode_time_keyset_cursor,
+)
 from .companion_page_bridge import (
     COMPANION_PLUGIN_ID,
     CompanionPageBridge,
@@ -99,6 +519,7 @@ from .companion_page_bridge import (
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
 PAGE_API_PREFIXES = (f"/{PLUGIN_NAME}/page",)
+HTTP_GZIP_MIN_BYTES = _GZIP_JSON_MIN_BYTES
 
 # Windows 绝对路径（盘符或 UNC）：非 Windows 平台上必须显式拒绝，
 # 否则 Path() 会把它当成普通相对路径拼到当前目录下。
@@ -108,6 +529,457 @@ UI_DENSITY_VALUES = frozenset({"comfortable", "compact"})
 UI_ATLAS_COLORWAY_VALUES = frozenset(
     {"observatory", "archival_ivory", "spectrum", "obsidian_gold", "classic"}
 )
+ATLAS_DISPLAY_FACTORY_DEFAULTS: dict[str, Any] = {
+    "dim_mode": "2d",
+    "view_mode": "vector",
+    "projection_mode": "manifold",
+    "graph_tier": "macro",
+    "star_colorway": "observatory",
+    "stage_theme": "dark",
+    "show_nebula": True,
+    "show_hulls": True,
+    "motion_enabled": True,
+    "edge_style": "ribbon",
+    "edge_brightness": 1.0,
+    "label_density": "balanced",
+    "color_by": "cluster",
+    "perf_tier": "auto",
+}
+_ATLAS_DEFAULTS_ENUMS: dict[str, frozenset[str]] = {
+    "dim_mode": frozenset({"2d", "3d"}),
+    "view_mode": frozenset({"vector", "graph"}),
+    "projection_mode": frozenset({"manifold", "pca"}),
+    "graph_tier": frozenset({"macro", "full"}),
+    "star_colorway": frozenset({"observatory", "archival_ivory", "spectrum", "obsidian_gold"}),
+    "stage_theme": frozenset({"dark", "light"}),
+    "edge_style": frozenset({"ribbon", "crisp", "focus"}),
+    "label_density": frozenset({"sparse", "balanced", "dense"}),
+    "color_by": frozenset({"cluster", "scope", "type", "time", "emotion"}),
+    "perf_tier": frozenset({"auto", "high", "balanced", "eco"}),
+}
+_ATLAS_DEFAULTS_BOOLS = frozenset({"show_nebula", "show_hulls", "motion_enabled"})
+_ATLAS_DEFAULTS_KEYS = frozenset(ATLAS_DISPLAY_FACTORY_DEFAULTS.keys())
+
+UI_SEARCH_CATALOG_VERSION = "mc.search.catalog.v3"
+
+# 聚合层将 maintenance 与 maintenance_decay 重复的 2 个衰减键逻辑去重并指向主模块 maintenance_decay，
+# 绝不修改 _conf_schema.json，100% 兼容老配置文件。
+SCHEMA_DUPLICATE_KEY_CANONICAL_MAP: dict[str, str] = {
+    "maintenance.memory_decay_scan_limit": "maintenance_decay.memory_decay_scan_limit",
+    "maintenance.memory_decay_include_bot_self": "maintenance_decay.memory_decay_include_bot_self",
+}
+
+UI_SEARCH_MODULE_LABELS: dict[str, str] = {
+    "appearance": "外观",
+    "atlas": "记忆星图",
+    "memory_capture": "记忆捕获",
+    "scope_control": "范围控制",
+    "portrait": "统一画像",
+    "memory_assertions": "记忆断言",
+    "memory_summary": "记忆摘要",
+    "historical_chat_import": "历史聊天导入",
+    "retrieval": "检索",
+    "retrieval_advanced": "检索进阶",
+    "source_semantic": "原文语义",
+    "memory_injection": "记忆注入",
+    "memory_humanization": "拟人化记忆",
+    "conversation_memory": "对话记忆",
+    "conversation_memory_advanced": "对话记忆进阶",
+    "core_memory": "核心记忆",
+    "context_orchestration": "上下文编排",
+    "context_orchestration_advanced": "上下文编排进阶",
+    "persona_memory": "记得这个人",
+    "private_companion_bridge": "陪伴桥接",
+    "visibility": "可见性",
+    "memory_tools": "记忆工具",
+    "memory_reconstruction": "记忆重建",
+    "knowledge_graph": "知识图谱",
+    "livingmemory_migration": "旧版记忆迁移",
+    "maintenance": "维护",
+    "maintenance_audit": "记忆审计",
+    "maintenance_decay": "记忆衰减",
+    "startup": "启动",
+    "performance": "性能调优",
+    "identity": "跨平台身份",
+    "external_api": "外部记忆接口",
+    "recall_gate": "语义召回门控",
+}
+
+UI_SEARCH_RESTART_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "external_api.enabled",
+        "external_api.listen_host",
+        "external_api.listen_port",
+        "external_api.allow_remote",
+        "startup.background_grace_seconds",
+    }
+)
+
+UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
+    "recall_gate.mode": (
+        "语义召回门控模式",
+        "闲聊跳过",
+        "短消息跳过",
+        "寒暄跳过",
+        "寒暄",
+        "Laya 门控",
+        "laya_only",
+        "rules_only",
+        "省 token 跳过",
+        "召回门控",
+        "语义门控",
+    ),
+    "recall_gate.timeout_seconds": (
+        "语义召回门控超时",
+        "门控超时",
+        "闲聊跳过超时",
+        "Laya 门控超时",
+    ),
+    "portrait.portrait_allow_owner_sensitivity_override": (
+        "私聊画像敏感度",
+        "放宽画像",
+        "放宽画像敏感度",
+        "过敏",
+        "过敏不能记",
+        "医疗",
+        "地址",
+        "行程",
+        "个人敏感信息",
+        "画像敏感度放宽",
+        "sensitivity_override",
+    ),
+    "performance.profile": (
+        "性能档位",
+        "5档性能策略",
+        "5档一键配置",
+        "智能自动",
+        "省资源",
+        "均衡推荐",
+        "高性能",
+        "慢盘兼容",
+        "0跟随档位",
+        "自动预算",
+    ),
+}
+
+# 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）
+ATLAS_DEFAULTS_CATALOG_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "setting": "dim_mode",
+        "dom_id": "atlasDefDimMode",
+        "group": "启动视图与维度",
+        "title": "星图默认维度（平面 2D / 立体 3D）",
+        "desc": "配置每次进入记忆星图时的默认维度（2D 平面星图或 WebGL2 立体 3D 星海）。",
+        "aliases": ("星图默认维度", "默认维度", "默认2D", "默认3D", "星图默认2D/3D", "立体3D默认", "dim_mode", "atlas_defaults.dim_mode"),
+        "inline_control": True,
+    },
+    {
+        "setting": "view_mode",
+        "dom_id": "atlasDefViewMode",
+        "group": "启动视图与维度",
+        "title": "星图默认视图（语义分布 / 关系图谱）",
+        "desc": "配置每次打开记忆星图时优先进入向量语义星海还是人物脉络关系图谱。",
+        "aliases": ("星图默认视图", "默认视图", "星图启动视图", "默认语义星海", "默认关系图谱", "view_mode", "atlas_defaults.view_mode"),
+    },
+    {
+        "setting": "projection_mode",
+        "dom_id": "atlasDefProjectionMode",
+        "group": "启动视图与维度",
+        "title": "星图默认语义投影方式（语义聚类 / 正交坐标）",
+        "desc": "配置语义星海启动默认采用流形聚类布局（manifold）还是正交主成分坐标（pca）。",
+        "aliases": ("语义投影方式", "默认投影", "流形投影", "PCA坐标", "正交语义坐标", "projection_mode", "atlas_defaults.projection_mode"),
+    },
+    {
+        "setting": "graph_tier",
+        "dom_id": "atlasDefGraphTier",
+        "group": "启动视图与维度",
+        "title": "星图默认图谱展开层级（宏观关系 / 完整图谱）",
+        "desc": "配置关系图谱默认显示核心宏观关系网还是完整知识图谱层级。",
+        "aliases": ("图谱展开层级", "关系网层级", "宏观关系", "完整图谱", "默认图谱层级", "graph_tier", "atlas_defaults.graph_tier"),
+    },
+    {
+        "setting": "star_colorway",
+        "dom_id": "atlasDefStarColorway",
+        "group": "星图视觉与图层",
+        "title": "星图默认配色与画面风格",
+        "desc": "配置星图启动默认画面风格：天文星表、宣纸图版、语义星彩或鎏金星河。",
+        "aliases": ("星图默认配色", "星图配色", "星图画面风格", "天文星表", "宣纸图版", "语义星彩", "鎏金星河", "star_colorway", "atlas_defaults.star_colorway"),
+    },
+    {
+        "setting": "stage_theme",
+        "dom_id": "atlasDefStageTheme",
+        "group": "星图视觉与图层",
+        "title": "星图默认画布明暗（深空 / 浅色）",
+        "desc": "配置星图舞台默认使用深色深空画布或浅色画布背景。",
+        "aliases": ("背景深空", "星图背景深空", "画布明暗", "星图深色画布", "星图浅色画布", "stage_theme", "atlas_defaults.stage_theme"),
+    },
+    {
+        "setting": "color_by",
+        "dom_id": "atlasDefColorBy",
+        "group": "星图视觉与图层",
+        "title": "星图默认着色维度（主题 / 范围 / 类型 / 时间 / 情绪）",
+        "desc": "配置星点默认按主题星团、私聊/群聊、记忆类型、时间远近或情绪印记着色。",
+        "aliases": ("默认着色维度", "星图着色", "按主题分组", "按情绪印记", "按时间远近", "color_by", "atlas_defaults.color_by"),
+    },
+    {
+        "setting": "show_nebula",
+        "dom_id": "atlasDefShowNebula",
+        "group": "星图视觉与图层",
+        "title": "星图默认显示星团底雾（星云底雾）",
+        "desc": "控制进入星图时是否默认渲染柔和的星团底雾与星云光晕背景。",
+        "aliases": ("星云底雾", "星团底雾", "星云光晕", "底雾开关", "show_nebula", "atlas_defaults.show_nebula"),
+    },
+    {
+        "setting": "show_hulls",
+        "dom_id": "atlasDefShowHulls",
+        "group": "星图视觉与图层",
+        "title": "星图默认显示社群疆域（星团轮廓）",
+        "desc": "控制进入星图时是否默认显示各主题星团的社群疆域边界轮廓。",
+        "aliases": ("社群疆域", "星团轮廓", "聚类轮廓", "边界轮廓", "show_hulls", "atlas_defaults.show_hulls"),
+    },
+    {
+        "setting": "motion_enabled",
+        "dom_id": "atlasDefMotionEnabled",
+        "group": "星图视觉与图层",
+        "title": "星图默认启用缓慢漂移（自动旋转 / 星系流光）",
+        "desc": "控制星图打开后是否默认开启柔和星海漂移与缓慢旋转动效。",
+        "aliases": ("自动旋转", "缓慢漂移", "星系流光", "星图漂移", "星图旋转", "motion_enabled", "atlas_defaults.motion_enabled"),
+    },
+    {
+        "setting": "edge_style",
+        "dom_id": "atlasDefEdgeStyle",
+        "group": "连线、标签与画质",
+        "title": "星图默认连线风格与密度",
+        "desc": "配置默认连线密度样式：主题连线、完整骨架或仅聚焦连线。",
+        "aliases": ("连线密度", "连线风格", "主题连线", "完整骨架", "仅聚焦连线", "edge_style", "atlas_defaults.edge_style"),
+    },
+    {
+        "setting": "edge_brightness",
+        "dom_id": "atlasDefEdgeBrightness",
+        "group": "连线、标签与画质",
+        "title": "星图默认连线与星光亮度",
+        "desc": "调节记忆星图连线与星系流光的默认亮度比例（40%–180%）。",
+        "aliases": ("星光亮度", "连线亮度", "星图亮度", "星点亮度", "edge_brightness", "atlas_defaults.edge_brightness"),
+    },
+    {
+        "setting": "label_density",
+        "dom_id": "atlasDefLabelDensity",
+        "group": "连线、标签与画质",
+        "title": "星图默认聚类标签密度（精简 / 均衡 / 丰富）",
+        "desc": "调节星海聚类标签与星团名称的默认显示密度，兼顾视野清爽与信息量。",
+        "aliases": ("聚类标签", "标签密度", "星团标签", "星点标签", "label_density", "atlas_defaults.label_density"),
+    },
+    {
+        "setting": "perf_tier",
+        "dom_id": "atlasDefPerfTier",
+        "group": "连线、标签与画质",
+        "title": "星图默认画质与星点渲染档位",
+        "desc": "配置星图启动默认渲染画质档位：跟随性能调优、高清画质、均衡画质或省电模式。",
+        "aliases": ("星图默认画质", "星点大小", "星点渲染画质", "画质档位", "省电模式", "高清画质", "atlas_defaults.perf_tier"),
+    },
+)
+
+UI_SEARCH_VIEWS_SPEC: tuple[dict[str, Any], ...] = (
+    {"id": "overview", "title": "总览", "group": "面板视图 · 总览", "desc": "记忆库规模、范围分布与联动状态的整体快照"},
+    {"id": "navigate", "title": "记忆导航", "group": "面板视图 · 记忆库", "desc": "按记忆归属进入：私聊、群聊、用户档案、Bot 个人、核心记忆与外部接口"},
+    {"id": "inspect", "title": "记忆检视", "group": "面板视图 · 记忆库", "desc": "按范围、类型、可见性和生命周期筛选，逐条核对记忆参数、用原文重新总结与批量操作"},
+    {"id": "core", "title": "核心记忆", "group": "面板视图 · 记忆库", "desc": "始终参与注入的稳定事实、规则与边界，按作用域与优先级排序"},
+    {"id": "botlife", "title": "Bot 日程与相册", "group": "面板视图 · 记忆库", "desc": "Bot 自己的一天：日程安排、每日状态、相册、主观记忆与细化片段"},
+    {"id": "atlas", "title": "记忆星图", "group": "快捷入口 · 洞察", "desc": "在真实向量语义星海与人物话题脉络中漫游记忆，支持立体 3D、语义探针、时光轴回放与记忆明信片"},
+    {"id": "microscope", "title": "记忆显微镜", "group": "面板视图 · 洞察", "desc": "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉"},
+    {"id": "synergy", "title": "互动协同", "group": "面板视图 · 洞察", "desc": "表达权威归属、记忆触动趋势与情绪连续性 —— 只读，由陪伴插件主导"},
+    {"id": "companion", "title": "陪伴插件联动", "group": "面板视图 · 联动", "desc": "主动陪伴插件的桥接状态、能力开关与个人记忆产出"},
+    {"id": "external", "title": "外部接口与 MCP 桥接", "group": "面板视图 · 联动", "desc": "管理本机受限 API Key、Streamable HTTP / Stdio MCP 桥接与外部插件写入记忆"},
+    {"id": "chatimport", "title": "历史聊天导入", "group": "面板视图 · 导入", "desc": "从 QQ 历史、Telegram 导出文件或本地聊天文件导入并生成长期记忆"},
+    {"id": "migrate", "title": "维护与迁移", "group": "面板视图 · 导入", "desc": "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计"},
+    {"id": "queue", "title": "排队处理", "group": "面板视图 · 导入", "desc": "排队等待整理的批次，只读；总结失败的会进入「待修复」"},
+    {"id": "quarantine", "title": "待修复批次", "group": "面板视图 · 导入", "desc": "被隔离的总结批次：原文事件已冻结，需人工复核后重新排队或放弃"},
+    {"id": "processed", "title": "已处理批次", "group": "面板视图 · 导入", "desc": "已经总结完的批次：产出记忆或确认没有新增，只读"},
+    {"id": "config", "title": "模块配置", "group": "面板视图 · 设置", "desc": "按模块调整检索、注入、编排与维护策略，保存后立即写入插件配置"},
+    {"id": "prompts", "title": "提示词模板", "group": "面板视图 · 设置", "desc": "可视化微调总结与提取提示词，覆盖内容独立保存在插件数据目录，升级插件不丢失"},
+    {"id": "performance", "title": "性能调优", "group": "面板视图 · 设置", "desc": "按机器配置选择 5 档统一性能策略，也可展开微调 19 项底层参数"},
+    {"id": "acl", "title": "权限拓扑", "group": "面板视图 · 设置", "desc": "谁可以读到哪个窗口的记忆 —— 授权矩阵、单个窗口策略与全局范围开关"},
+)
+
+UI_SEARCH_CORE_ACTIONS_SPEC: tuple[dict[str, Any], ...] = (
+    {
+        "key": "appearance.dark_mode",
+        "title": "深色 / 浅色主题模式切换",
+        "group": "快捷入口 · 外观",
+        "desc": "在深色模式与护眼浅色模式间即时切换，跨控制台与「她记得的人」人物页同步生效。",
+        "view_id": "config",
+        "module_id": "appearance",
+        "focus_target": "themeToggle",
+        "inline_control": "dark_mode",
+        "intent": {"page": "legacy", "view": "config", "action": "toggle-theme", "target": {"moduleId": "appearance"}},
+        "aliases": ("深色模式", "浅色模式", "深浅色切换", "暗黑模式", "护眼浅色", "夜间模式", "日间模式", "dark mode", "light mode", "theme"),
+    },
+    {
+        "key": "appearance.density",
+        "title": "界面密度切换（舒展 / 紧凑）",
+        "group": "外观工坊",
+        "desc": "在舒展（默认）与紧凑密度模式间即时切换，跨控制台与人物页同步持久化。",
+        "view_id": "config",
+        "module_id": "appearance",
+        "focus_target": "density",
+        "inline_control": "density",
+        "intent": {"page": "legacy", "view": "config", "action": "toggle-density", "target": {"moduleId": "appearance"}},
+        "aliases": ("紧凑密度", "舒展密度", "密度切换", "紧凑模式", "舒展模式", "density", "compact", "comfortable"),
+    },
+    {
+        "key": "people.merge_legacy_bots",
+        "title": "合并历史 Bot 来源 / 清理幽灵人物与空来源",
+        "group": "快捷入口 · 她记得的人",
+        "desc": "前往人物页将历史空来源或旧版 self 归属安全合并到当前机器人，并自动清理无记忆幽灵人物记录。",
+        "view_id": "",
+        "href": "./people.html?action=merge-legacy-bots",
+        "focus_target": "mergeLegacyBotsBtn",
+        "intent": {"page": "people", "view": "people", "action": "merge-legacy-bots", "target": {}},
+        "aliases": ("合并历史来源", "合并空来源", "清理空来源", "幽灵人物", "幽灵人物清理", "归并旧版来源", "self来源", "未归属历史记录", "merge_legacy_bots"),
+    },
+    {
+        "key": "brand-icon.customize",
+        "title": "品牌图标定制工坊（自定义左上角图标）",
+        "group": "快捷入口 · 外观",
+        "desc": "上传、裁剪并预览自定义左上角品牌图标（支持 PNG/JPG/WebP/GIF），跨控制台与人物页即时生效。",
+        "view_id": "config",
+        "module_id": "appearance",
+        "focus_target": "brand-icon",
+        "intent": {"page": "legacy", "view": "config", "action": "brand-icon", "target": {"moduleId": "appearance"}},
+        "aliases": ("品牌图标", "自定义图标", "左上角图标", "图标工坊", "更换Logo", "logo", "brand-icon"),
+    },
+    {
+        "key": "overview.readiness",
+        "title": "3 步就绪自检与就绪状态条（显示 / 恢复）",
+        "group": "快捷入口 · 总览",
+        "desc": "恢复并展开总览顶部「记忆系统已就绪」自检状态条，检查总结模型、向量检索与陪伴联动状态。",
+        "view_id": "overview",
+        "focus_target": "mcReadinessBar",
+        "inline_control": "readiness_bar",
+        "intent": {"page": "legacy", "view": "overview", "action": "restore-readiness", "target": {}},
+        "aliases": ("恢复状态条", "就绪条恢复", "就绪状态条", "3 步就绪自检", "记忆系统已就绪", "显示就绪状态条"),
+    },
+    {
+        "key": "overview.tour",
+        "title": "重新开启 30 秒界面导览",
+        "group": "快捷入口 · 总览",
+        "desc": "跳转到总览并重新启动 30 秒交互式界面导览。",
+        "view_id": "overview",
+        "focus_target": "mcStartTourBtn",
+        "intent": {"page": "legacy", "view": "overview", "action": "restart-tour", "target": {}},
+        "aliases": ("30 秒导览", "30 秒界面导览", "重新开启导览", "界面导览", "新手引导"),
+    },
+    {
+        "key": "acl.window",
+        "title": "权限拓扑 · 单窗口策略配置",
+        "group": "快捷入口 · 权限拓扑",
+        "desc": "按单个私聊或群聊窗口管理可读来源、分享范围与快捷隔离策略。",
+        "view_id": "acl",
+        "focus_target": "aclPickerSearch",
+        "intent": {"page": "legacy", "view": "acl", "submode": "window", "target": {}},
+        "aliases": ("单窗口策略", "窗口策略", "群聊隔离", "单窗口权限", "acl.window"),
+    },
+    {
+        "key": "acl.matrix",
+        "title": "权限拓扑 · 跨窗口授权矩阵",
+        "group": "快捷入口 · 权限拓扑",
+        "desc": "直接切到全局跨窗口授权矩阵并聚焦矩阵搜索框，一目了然排查任意两窗口读写权限。",
+        "view_id": "acl",
+        "focus_target": "aclMxSearch",
+        "intent": {"page": "legacy", "view": "acl", "submode": "matrix", "target": {}},
+        "aliases": ("授权矩阵", "跨窗口授权矩阵", "ACL 矩阵", "权限矩阵", "全局矩阵", "acl.matrix"),
+    },
+    {
+        "key": "chatimport.telegram",
+        "title": "Telegram 聊天记录文件导入（result.json 分片上传）",
+        "group": "快捷入口 · 导入",
+        "desc": "直达历史聊天导入的文件上传页，支持 Telegram Desktop result.json 分片上传与多会话选择。",
+        "view_id": "chatimport",
+        "focus_target": "fileDrop",
+        "intent": {"page": "legacy", "view": "chatimport", "submode": "file", "target": {}},
+        "aliases": ("Telegram 导入", "Telegram 文件导入", "result.json", "tg导入", "分片上传", "文件导入"),
+    },
+    {
+        "key": "atlas.defaults",
+        "title": "记忆星图 · 14 项启动默认显示设置",
+        "group": "记忆星图 · 默认设置",
+        "desc": "打开星图启动默认显示设置弹窗，统一配置默认 2D/3D、配色、星云底雾、连线亮度与画质档位等 14 项偏好。",
+        "view_id": "atlas",
+        "focus_target": "focus:defaults",
+        "intent": {"page": "legacy", "view": "atlas", "action": "defaults", "target": {}},
+        "aliases": ("星图默认设置", "星图14项默认设置", "星图启动默认", "星图显示偏好", "默认显示设置", "atlas_defaults"),
+    },
+    {
+        "key": "migrate.livingmemory",
+        "title": "LivingMemory 旧库预览与迁移",
+        "group": "快捷入口 · 维护与迁移",
+        "desc": "扫描或指定 LivingMemory 数据库路径，预览可导入数量并执行迁移或内容修复。",
+        "view_id": "migrate",
+        "focus_target": "lmPath",
+        "intent": {"page": "legacy", "view": "migrate", "target": {"focusTarget": "lmPath"}},
+        "aliases": ("livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"),
+    },
+)
+
+
+def normalize_atlas_defaults(
+    raw: Any,
+    *,
+    base: dict[str, Any] | None = None,
+    strict: bool = False,
+) -> tuple[dict[str, Any], str | None]:
+    """Validate and normalize Memory Atlas startup display defaults (14 fields)."""
+    merged: dict[str, Any] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
+    if isinstance(base, dict):
+        base_clean, _ = normalize_atlas_defaults(base, base=None, strict=False)
+        merged.update(base_clean)
+
+    if raw is None:
+        return merged, None
+    if not isinstance(raw, dict):
+        if strict:
+            return merged, "atlas_defaults must be an object or null"
+        return merged, None
+
+    for key, value in raw.items():
+        if key not in _ATLAS_DEFAULTS_KEYS:
+            if strict:
+                return merged, f"unknown atlas_defaults field: {key}"
+            continue
+        if key in _ATLAS_DEFAULTS_BOOLS:
+            if not isinstance(value, bool):
+                if strict:
+                    return merged, f"atlas_defaults.{key} must be a boolean"
+                continue
+            merged[key] = value
+            continue
+        if key == "edge_brightness":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                if strict:
+                    return merged, "atlas_defaults.edge_brightness must be a number between 0.4 and 1.8"
+                continue
+            fval = float(value)
+            if not math.isfinite(fval) or fval < 0.4 or fval > 1.8:
+                if strict:
+                    return merged, "atlas_defaults.edge_brightness must be between 0.4 and 1.8"
+                continue
+            merged[key] = round(fval, 2)
+            continue
+        if not isinstance(value, str):
+            if strict:
+                return merged, f"atlas_defaults.{key} must be a string"
+            continue
+        norm = value.strip().lower()
+        if key == "star_colorway" and norm == "classic":
+            norm = "observatory"
+        allowed = _ATLAS_DEFAULTS_ENUMS[key]
+        if norm not in allowed:
+            if strict:
+                return merged, f"atlas_defaults.{key} must be one of: {', '.join(sorted(allowed))}"
+            continue
+        merged[key] = norm
+
+    return merged, None
 MAX_CUSTOM_CSS_CHARS = 16384
 MAX_BATCH_MEMORY_IDS = 100
 BATCH_LIFECYCLE_VALUES = frozenset(
@@ -301,6 +1173,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "perf_tier",
         "min_degree",
         "include_cues",
+        "compact",
         "truncated",
         "truncated_node_count",
         "truncated_edge_count",
@@ -308,6 +1181,12 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "filtered_route_edges",
         "nodes",
         "edges",
+        "node_type_dict",
+        "scope_dict",
+        "band_dict",
+        "relation_dict",
+        "node_columns",
+        "edge_columns",
         "communities",
         "stats",
     ),
@@ -333,7 +1212,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "hits",
         "total_searched",
     ),
-    "/atlas/preview": ("items",),
+    "/atlas/preview": ("items", "edges"),
     "/atlas/rebuild": (
         "rebuilt",
         "vector_count",
@@ -645,6 +1524,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/ui/capabilities",
         "/ui/csrf",
         "/ui-preferences",
+        "/ui-search-catalog",
         "/stats",
         "/bots",
         "/people",
@@ -657,6 +1537,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/acl/matrix",
         "/acl/explain",
         "/search",
+        "/search/unified",
         "/search/blocked-items",
         "/timeline",
         "/relations",
@@ -714,6 +1595,21 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/sleep",
         "/brand-icon/meta",
         "/brand-icon",
+    }
+)
+
+# 敏感只读端点：虽不修改持久数据，但会导出全库、读取本地路径预览或暴露拦截明细，
+# 仍归属于 UI_READ_ENDPOINTS，在 _wrap_route 中强制执行面板管理员鉴权。
+UI_SENSITIVE_READ_ENDPOINTS = frozenset(
+    {
+        "/data/export",
+        "/search/blocked-items",
+        "/data/import/preview",
+        "/conversation-import/qq/preview",
+        "/maintenance/audit/preview",
+        "/maintenance/summary_orphans/preview",
+        "/import/livingmemory/preview",
+        "/atlas/preview",
     }
 )
 
@@ -789,13 +1685,30 @@ UI_CONFIRM_PREFIX = "CONFIRM"
 PAGE_ACCESS_LOG_NAME = "page_access.log"
 PAGE_ACCESS_LOG_ROTATE_BYTES = 1024 * 1024
 AUDIT_CONFIRM_TEXT = "确认"
+_AUDIT_BATCH_COALESCED_ROUTES = frozenset({"/atlas/preview"})
+_AUDIT_BATCH_FLUSH_DELAY_SECONDS = 0.025
+_AUDIT_BATCH_IMMEDIATE_THRESHOLD = 32
+_AUDIT_FILE_LOCKS_GUARD = threading.Lock()
+_AUDIT_FILE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_audit_file_lock(log_path: Path) -> threading.Lock:
+    key = os.path.abspath(str(log_path))
+    with _AUDIT_FILE_LOCKS_GUARD:
+        lock = _AUDIT_FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDIT_FILE_LOCKS[key] = lock
+        return lock
 
 # P13：写操作要求 CSRF 令牌。会话建立时由 GET /ui/csrf 下发，服务端内存校验，短 TTL。
 UI_CSRF_HEADER = "X-CSRF-Token"
 UI_CSRF_TTL_SECONDS = 900
+UI_CSRF_MAX_TOKENS = 1024
 # P9：危险操作的确认串改为一次性 nonce（服务端签发、短 TTL、用后作废）。
 UI_CONFIRM_NONCE_TTL_SECONDS = 120
 UI_CONFIRM_NONCE_HEX_CHARS = 24
+UI_CONFIRM_NONCE_MAX_ENTRIES = 1024
 
 # P8：安全键白名单。这些键决定谁能看到什么、外部插件能不能写进来，
 # 面板的 /config/module/update 一律不允许修改——要改只能手工编辑插件配置，
@@ -864,11 +1777,16 @@ class PluginPageApi:
         self._unregistered = False
         self._terminate_hook_installed = False
         self._atlas_service_cache: tuple[int, AtlasService] | None = None
+        self._audit_queue: list[tuple[Path, str, int]] = []
+        self._audit_queue_lock = threading.Lock()
+        self._audit_flush_task: asyncio.Task[Any] | None = None
+        self._search_catalog_cache: tuple[Any, dict[str, Any]] | None = None
 
     def _route_specs(self) -> list[tuple[str, Any, list[str], str]]:
         return [
             ("/ui/capabilities", self.ui_capabilities, ["GET"], "MemoryCompanion UI capability contract"),
             ("/ui-preferences", self.ui_preferences, ["GET"], "MemoryCompanion UI preferences"),
+            ("/ui-search-catalog", self.ui_search_catalog, ["GET"], "MemoryCompanion unified search catalog SSOT"),
             (
                 "/ui-preferences/save",
                 self.ui_preferences_save,
@@ -908,6 +1826,7 @@ class PluginPageApi:
             ("/acl/delete", self.acl_delete, ["POST"], "MemoryCompanion Page memory ACL delete"),
             ("/acl/batch", self.acl_batch, ["POST"], "MemoryCompanion Page memory ACL batch dry-run and apply"),
             ("/search", self.search, ["POST"], "MemoryCompanion Page search"),
+            ("/search/unified", self.search_unified, ["GET"], "MemoryCompanion unified read-only dual-modal search"),
             ("/search/blocked-items", self.search_blocked_items, ["POST"], "MemoryCompanion Microscope blocked items drill-down"),
             ("/timeline", self.timeline, ["GET"], "MemoryCompanion Page timeline"),
             ("/relations", self.relations, ["GET"], "MemoryCompanion Page relations"),
@@ -1075,6 +1994,11 @@ class PluginPageApi:
         self._unregistered = True
         self._csrf_tokens.clear()
         self._confirm_nonces.clear()
+        try:
+            self._flush_audit_batch_sync()
+        except Exception:
+            pass
+        self._shutdown_atlas_service()
         context = getattr(self.plugin, "context", None)
         removed = 0
         for path in list(getattr(self, "_registered_routes", [])):
@@ -1189,13 +2113,19 @@ class PluginPageApi:
 
     def _issue_csrf_token(self) -> tuple[str, int]:
         self._prune_csrf_tokens()
+        while len(self._csrf_tokens) >= UI_CSRF_MAX_TOKENS:
+            oldest = next(iter(self._csrf_tokens))
+            self._csrf_tokens.pop(oldest, None)
         token = secrets.token_urlsafe(24)
         self._csrf_tokens[token] = time.monotonic() + UI_CSRF_TTL_SECONDS
         return token, UI_CSRF_TTL_SECONDS
 
     @staticmethod
     def _request_header(name: str) -> str:
-        headers = getattr(request, "headers", None)
+        try:
+            headers = getattr(request, "headers", None)
+        except RuntimeError:
+            return ""
         if headers is None:
             return ""
         try:
@@ -1219,7 +2149,10 @@ class PluginPageApi:
         测试与本地脚本的请求桩没有 headers 属性，按非浏览器上下文处理——
         CSRF 保护的是被浏览器自动带上凭据的请求，非浏览器客户端不属于这个面。
         """
-        headers = getattr(request, "headers", None)
+        try:
+            headers = getattr(request, "headers", None)
+        except RuntimeError:
+            return False
         if headers is None:
             return False
         for name in ("Origin", "Referer"):
@@ -1302,6 +2235,9 @@ class PluginPageApi:
         if not expected:
             return None
         self._prune_confirm_nonces()
+        while len(self._confirm_nonces) >= UI_CONFIRM_NONCE_MAX_ENTRIES:
+            oldest = next(iter(self._confirm_nonces))
+            self._confirm_nonces.pop(oldest, None)
         nonce = secrets.token_hex(UI_CONFIRM_NONCE_HEX_CHARS // 2)
         self._confirm_nonces[nonce] = (
             route,
@@ -1406,7 +2342,7 @@ class PluginPageApi:
         outcome: str,
         target: str = "",
     ) -> None:
-        """每次 /page 请求追加一行 JSON 访问日志；写失败只 warning，不影响业务。"""
+        """将 /page 访问日志入队等待后台线程批刷，避免阻塞主事件循环与并发轮转冲突。"""
         data_dir = self._page_data_dir()
         if data_dir is None:
             return
@@ -1421,26 +2357,105 @@ class PluginPageApi:
             },
             ensure_ascii=False,
         )
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
+        with self._audit_queue_lock:
+            self._audit_queue.append((data_dir, line, int(PAGE_ACCESS_LOG_ROTATE_BYTES)))
+
+    def _flush_audit_batch_sync(self) -> int:
+        """在工作线程中串行加锁批量落盘访问日志，Windows 轮转遇短暂占用自动退避重试。"""
+        with self._audit_queue_lock:
+            if not self._audit_queue:
+                return 0
+            pending = self._audit_queue
+            self._audit_queue = []
+
+        written = 0
+        grouped: dict[Path, list[tuple[str, int]]] = {}
+        for data_dir, line, rotate_bytes in pending:
+            grouped.setdefault(data_dir, []).append((line, rotate_bytes))
+
+        for data_dir, entries in grouped.items():
             log_path = data_dir / PAGE_ACCESS_LOG_NAME
+            file_lock = _get_audit_file_lock(log_path)
+            with file_lock:
+                try:
+                    data_dir.mkdir(parents=True, exist_ok=True)
+                    rotate_limit = min(max(1, limit) for _line, limit in entries)
+                    try:
+                        if (
+                            log_path.exists()
+                            and log_path.stat().st_size > rotate_limit
+                        ):
+                            rotated_path = log_path.with_name(log_path.name + ".1")
+                            for attempt in range(4):
+                                try:
+                                    log_path.replace(rotated_path)
+                                    break
+                                except PermissionError:
+                                    if attempt >= 3:
+                                        raise
+                                    time.sleep(0.01 * (attempt + 1))
+                    except OSError as exc:
+                        logger.warning("page_access.log 轮转失败: %s", exc)
+                    chunk = "".join(line + "\n" for line, _limit in entries)
+                    with log_path.open("a", encoding="utf-8") as handle:
+                        handle.write(chunk)
+                    written += len(entries)
+                except OSError as exc:
+                    logger.warning("page_access.log 写入失败: %s", exc)
+                except Exception as exc:  # pragma: no cover - 审计不能影响业务
+                    logger.warning("page_access.log 写入异常: %s", exc)
+        return written
+
+    async def flush_audit_log(self) -> int:
+        """等待并刷新当前排队中的全部面板访问审计日志。"""
+        task = getattr(self, "_audit_flush_task", None)
+        if task is not None and not task.done():
             try:
-                if (
-                    log_path.exists()
-                    and log_path.stat().st_size > PAGE_ACCESS_LOG_ROTATE_BYTES
-                ):
-                    log_path.replace(log_path.with_name(log_path.name + ".1"))
-            except OSError as exc:
-                logger.warning("page_access.log 轮转失败: %s", exc)
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
-        except OSError as exc:
-            logger.warning("page_access.log 写入失败: %s", exc)
-        except Exception as exc:  # pragma: no cover - 审计不能影响业务
-            logger.warning("page_access.log 写入异常: %s", exc)
+                await task
+            except Exception:
+                pass
+        with self._audit_queue_lock:
+            has_pending = bool(self._audit_queue)
+        if not has_pending:
+            return 0
+        return await asyncio.to_thread(self._flush_audit_batch_sync)
+
+    def _schedule_coalesced_audit_flush(self) -> None:
+        existing = getattr(self, "_audit_flush_task", None)
+        if existing is not None and not existing.done():
+            return
+        with self._audit_queue_lock:
+            qlen = len(self._audit_queue)
+        delay = 0.0 if qlen >= _AUDIT_BATCH_IMMEDIATE_THRESHOLD else _AUDIT_BATCH_FLUSH_DELAY_SECONDS
+
+        async def _runner() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                while True:
+                    with self._audit_queue_lock:
+                        if not self._audit_queue:
+                            return
+                    await asyncio.to_thread(self._flush_audit_batch_sync)
+            except Exception as exc:  # pragma: no cover - 审计不能影响业务
+                logger.warning("page_access.log 异步批刷异常: %s", exc)
+
+        try:
+            self._audit_flush_task = asyncio.create_task(_runner())
+        except RuntimeError:
+            self._flush_audit_batch_sync()
+
+    async def _flush_audit_after_request(self, route: str, policy: str, outcome: str) -> None:
+        with self._audit_queue_lock:
+            if not self._audit_queue:
+                return
+        if route in _AUDIT_BATCH_COALESCED_ROUTES and outcome == "ok":
+            self._schedule_coalesced_audit_flush()
+            return
+        await asyncio.to_thread(self._flush_audit_batch_sync)
 
     def _wrap_route(self, route: str, handler: Any):
-        """所有页面请求的唯一入口：分档 -> 危险确认 -> 执行 -> 审计。"""
+        """所有页面请求的唯一入口：分档 -> 危险确认 -> 执行 -> 异步审计。"""
 
         async def guarded(*args: Any, **kwargs: Any):
             # A6：宿主不能反注册已经挂上的 web api，插件 terminate 之后这些路由仍存在。
@@ -1462,11 +2477,15 @@ class PluginPageApi:
             payload: dict[str, Any] = {}
             target = ""
             is_external_api = route in UI_EXTERNAL_API_ENDPOINTS
+            is_sensitive_read = not is_external_api and route in UI_SENSITIVE_READ_ENDPOINTS
             mutating = (
                 not is_external_api
                 and method != "GET"
                 and policy["policy"] in {"write", "dangerous"}
             )
+            requires_csrf = not is_external_api and (method == "POST" or mutating)
+            requires_admin = mutating or is_sensitive_read
+            requires_confirmation = not is_external_api and policy["policy"] == "dangerous"
             content_type = self._request_header("Content-Type").lower()
             body_limit = self._route_body_size_limit(route, content_type)
             if body_limit is not None:
@@ -1482,7 +2501,7 @@ class PluginPageApi:
             )
             bounded_cache_token: contextvars.Token[Any] | None = None
             try:
-                if mutating or (not is_external_api and policy["policy"] == "dangerous"):
+                if requires_csrf or requires_confirmation:
                     if is_non_json_chunk:
                         payload = {}
                     elif body_limit is not None:
@@ -1502,26 +2521,30 @@ class PluginPageApi:
                         if not isinstance(payload, dict):
                             payload = {}
                     target = self._audit_target(payload)
-                if mutating:
+                if requires_csrf:
                     # P13：写档先过 CSRF；P7/P9/P10：再过管理员身份。
                     rejected = self._require_csrf(payload)
                     if rejected is not None:
                         self._audit_page_access(
                             route, method, policy["policy"], "csrf_required", target
                         )
+                        await self._flush_audit_after_request(route, policy["policy"], "csrf_required")
                         return rejected
+                if requires_admin:
                     rejected = self._require_dashboard_admin(route, method)
                     if rejected is not None:
                         self._audit_page_access(
                             route, method, policy["policy"], "admin_required", target
                         )
+                        await self._flush_audit_after_request(route, policy["policy"], "admin_required")
                         return rejected
-                if not is_external_api and policy["policy"] == "dangerous":
+                if requires_confirmation:
                     rejected = self._require_confirmation(route, payload)
                     if rejected is not None:
                         self._audit_page_access(
                             route, method, policy["policy"], "confirm_required", target
                         )
+                        await self._flush_audit_after_request(route, policy["policy"], "confirm_required")
                         return rejected
                 try:
                     response = await handler(*args, **kwargs)
@@ -1529,6 +2552,7 @@ class PluginPageApi:
                     self._audit_page_access(
                         route, method, policy["policy"], "exception", target
                     )
+                    await self._flush_audit_after_request(route, policy["policy"], "exception")
                     raise
             finally:
                 if bounded_cache_token is not None:
@@ -1539,6 +2563,7 @@ class PluginPageApi:
             except (TypeError, ValueError):
                 outcome = "ok"
             self._audit_page_access(route, method, policy["policy"], outcome, target)
+            await self._flush_audit_after_request(route, policy["policy"], outcome)
             return response
 
         guarded.__name__ = getattr(handler, "__name__", "page_api_handler")
@@ -1642,6 +2667,16 @@ class PluginPageApi:
         atlas_star_colorway = (
             colorway_raw if colorway_raw in UI_ATLAS_COLORWAY_VALUES else ""
         )
+        raw_atlas_defaults = saved.get("atlas_defaults")
+        atlas_defaults_saved = isinstance(raw_atlas_defaults, dict) and len(raw_atlas_defaults) > 0
+        atlas_defaults, _ = normalize_atlas_defaults(raw_atlas_defaults, strict=False)
+        if atlas_star_colorway and not (
+            isinstance(raw_atlas_defaults, dict) and "star_colorway" in raw_atlas_defaults
+        ):
+            mapped_cw = "observatory" if atlas_star_colorway == "classic" else atlas_star_colorway
+            atlas_defaults["star_colorway"] = mapped_cw
+        elif not atlas_star_colorway and atlas_defaults_saved:
+            atlas_star_colorway = atlas_defaults["star_colorway"]
         return self._ok(
             {
                 "ui_style": ui_style,
@@ -1654,12 +2689,14 @@ class PluginPageApi:
                 "readiness_bar_dismissed": readiness_bar_dismissed,
                 "tour_seen": tour_seen,
                 "atlas_star_colorway": atlas_star_colorway,
+                "atlas_defaults": atlas_defaults,
+                "atlas_defaults_saved": atlas_defaults_saved,
                 "available_palettes": list(THEME_NAME_TO_KEY.keys()),
             }
         )
 
     async def ui_preferences_save(self):
-        """落盘深色/浅色、界面密度、自定义 CSS、状态条/导览与星图配色偏好。
+        """落盘面板外观、状态条、导览与星图启动偏好。
 
         单独一个 POST 路由而不是给 ``/ui-preferences`` 加方法：AstrBot 的
         ``register_web_api`` 只在「路由 + 方法列表完全相同」时替换旧条目，改了方法
@@ -1711,6 +2748,44 @@ class PluginPageApi:
             prefs["tour_seen"] = tour_seen
             result["tour_seen"] = tour_seen
             updated = True
+        reset_atlas_defaults = payload.get("reset_atlas_defaults")
+        if "reset_atlas_defaults" in payload:
+            if not isinstance(reset_atlas_defaults, bool):
+                return self._err("reset_atlas_defaults must be a boolean", 400)
+            if reset_atlas_defaults:
+                prefs.pop("atlas_defaults", None)
+                prefs["atlas_star_colorway"] = ""
+                result["atlas_defaults"] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
+                result["atlas_defaults_saved"] = False
+                result["atlas_star_colorway"] = ""
+                updated = True
+
+        if "atlas_defaults" in payload and not reset_atlas_defaults:
+            raw_defaults = payload.get("atlas_defaults")
+            if raw_defaults is None:
+                prefs.pop("atlas_defaults", None)
+                if "atlas_star_colorway" not in payload:
+                    prefs["atlas_star_colorway"] = ""
+                    result["atlas_star_colorway"] = ""
+                result["atlas_defaults"] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
+                result["atlas_defaults_saved"] = False
+                updated = True
+            else:
+                existing_defaults = prefs.get("atlas_defaults")
+                normalized, err = normalize_atlas_defaults(
+                    raw_defaults,
+                    base=existing_defaults if isinstance(existing_defaults, dict) else None,
+                    strict=True,
+                )
+                if err:
+                    return self._err(err, 400)
+                prefs["atlas_defaults"] = normalized
+                result["atlas_defaults"] = normalized
+                result["atlas_defaults_saved"] = True
+                if "atlas_star_colorway" not in payload:
+                    prefs["atlas_star_colorway"] = normalized["star_colorway"]
+                    result["atlas_star_colorway"] = normalized["star_colorway"]
+                updated = True
 
         if "atlas_star_colorway" in payload:
             raw_colorway = payload.get("atlas_star_colorway")
@@ -1724,15 +2799,23 @@ class PluginPageApi:
                 )
             prefs["atlas_star_colorway"] = colorway
             result["atlas_star_colorway"] = colorway
+            if (
+                "atlas_defaults" not in payload
+                and not reset_atlas_defaults
+                and isinstance(prefs.get("atlas_defaults"), dict)
+            ):
+                mapped_cw = "observatory" if colorway in {"", "classic"} else colorway
+                prefs["atlas_defaults"]["star_colorway"] = mapped_cw
             updated = True
 
         if not updated:
             return self._err(
-                "dark_mode, density, custom_css, readiness_bar_dismissed, tour_seen, or atlas_star_colorway is required",
+                "dark_mode, density, custom_css, readiness_bar_dismissed, tour_seen, atlas_star_colorway, atlas_defaults, or reset_atlas_defaults is required",
                 400,
             )
 
         self._write_ui_preferences(prefs)
+        self._search_catalog_cache = None
         if "dark_mode" not in result and isinstance(prefs.get("dark_mode"), bool):
             result["dark_mode"] = prefs["dark_mode"]
         if "density" not in result:
@@ -1752,14 +2835,279 @@ class PluginPageApi:
                 if isinstance(prefs.get("tour_seen"), bool)
                 else False
             )
+        if "atlas_defaults" not in result:
+            raw_saved_def = prefs.get("atlas_defaults")
+            clean_def, _ = normalize_atlas_defaults(raw_saved_def, strict=False)
+            result["atlas_defaults"] = clean_def
+            result["atlas_defaults_saved"] = isinstance(raw_saved_def, dict) and len(raw_saved_def) > 0
         if "atlas_star_colorway" not in result:
-            saved_colorway = str(prefs.get("atlas_star_colorway") or "").strip().lower()
-            result["atlas_star_colorway"] = (
-                saved_colorway
-                if saved_colorway in UI_ATLAS_COLORWAY_VALUES
-                else ""
-            )
+            saved_cw = str(prefs.get("atlas_star_colorway") or "").strip().lower()
+            result["atlas_star_colorway"] = saved_cw if saved_cw in UI_ATLAS_COLORWAY_VALUES else ""
         return self._ok(result)
+
+    def _search_catalog_cache_key(self) -> tuple[Any, ...]:
+        """Compute lightweight cache key for GET /ui-search-catalog (<0.1ms, zero write lock)."""
+        cfg = getattr(getattr(self.plugin, "service", None), "config", None)
+        raw_cfg = getattr(cfg, "raw", None) if cfg is not None else None
+        prefs_mtime = 0
+        prefs_path = self._ui_preferences_path()
+        if prefs_path is not None:
+            try:
+                prefs_mtime = prefs_path.stat().st_mtime_ns
+            except OSError:
+                prefs_mtime = 0
+        schema_path = Path(__file__).resolve().parent / "_conf_schema.json"
+        try:
+            schema_mtime = schema_path.stat().st_mtime_ns
+        except OSError:
+            schema_mtime = 0
+        return (id(raw_cfg), schema_mtime, prefs_mtime)
+
+    @classmethod
+    def _walk_schema_leaves_with_depth(
+        cls,
+        items_obj: dict[str, Any],
+        prefix: str = "",
+        depth: int = 1,
+    ) -> list[tuple[str, str, dict[str, Any], int]]:
+        leaves: list[tuple[str, str, dict[str, Any], int]] = []
+        for key, val in (items_obj or {}).items():
+            if not isinstance(val, dict):
+                continue
+            rel = f"{prefix}.{key}" if prefix else str(key)
+            if val.get("type") == "object" and isinstance(val.get("items"), dict):
+                leaves.extend(cls._walk_schema_leaves_with_depth(val["items"], rel, depth + 1))
+            else:
+                leaves.append((rel, str(key), val, depth))
+        return leaves
+
+    def _build_ui_search_catalog_payload(self) -> dict[str, Any]:
+        from .core.performance_tuning import PERFORMANCE_GROUPS, PERFORMANCE_PARAM_BY_KEY, PERFORMANCE_PARAMS
+
+        schema = self._load_config_schema()
+        raw_prefs = self._read_ui_preferences()
+        current_atlas_defaults, _ = normalize_atlas_defaults(raw_prefs.get("atlas_defaults"), strict=False)
+
+        schema_modules: list[dict[str, Any]] = []
+        canonical_fields: dict[str, dict[str, Any]] = {}
+        canonical_field_order: list[str] = []
+        deduplicated_aliases: dict[str, str] = {}
+        raw_leaf_count = 0
+        max_depth = 1
+
+        # First pass: build all modules and record non-shadow canonical leaves
+        shadow_leaves: list[tuple[str, str, str, dict[str, Any], int]] = []
+        for mod_id, mod_schema in schema.items():
+            if not isinstance(mod_schema, dict):
+                continue
+            mod_label = UI_SEARCH_MODULE_LABELS.get(mod_id) or clean_text(mod_schema.get("description"), 80) or mod_id
+            mod_hint = clean_text(mod_schema.get("hint") or mod_schema.get("description"), 220)
+            items = mod_schema.get("items") if isinstance(mod_schema.get("items"), dict) else {}
+            leaves = self._walk_schema_leaves_with_depth(items, "", 1)
+            schema_modules.append(
+                {
+                    "id": mod_id,
+                    "label": mod_label,
+                    "desc": mod_hint or f"包含 {len(leaves)} 个配置项",
+                    "field_count": len(leaves),
+                    "protected": mod_id in UI_PROTECTED_CONFIG_MODULES,
+                }
+            )
+            for field_key, leaf_name, meta, depth in leaves:
+                raw_leaf_count += 1
+                if depth > max_depth:
+                    max_depth = depth
+                full_key = f"{mod_id}.{field_key}"
+                target_canonical = SCHEMA_DUPLICATE_KEY_CANONICAL_MAP.get(full_key)
+                if target_canonical and target_canonical != full_key:
+                    shadow_leaves.append((full_key, target_canonical, mod_id, meta, depth))
+                    continue
+                perf_spec = PERFORMANCE_PARAM_BY_KEY.get(full_key)
+                protected = self._is_protected_config_key(mod_id, field_key)
+                hot_reload = (
+                    bool(perf_spec.hot_reload)
+                    if perf_spec is not None
+                    else (full_key not in UI_SEARCH_RESTART_REQUIRED_KEYS)
+                )
+                raw_opts = meta.get("options") if isinstance(meta.get("options"), list) else (
+                    meta.get("enum") if isinstance(meta.get("enum"), list) else []
+                )
+                aliases: list[str] = [mod_id, field_key, full_key]
+                if leaf_name != field_key:
+                    aliases.append(leaf_name)
+                if perf_spec is not None:
+                    aliases.extend(str(a) for a in perf_spec.search_aliases if str(a).strip())
+                extra_al = UI_SEARCH_FIELD_EXTRA_ALIASES.get(full_key)
+                if extra_al:
+                    aliases.extend(extra_al)
+                # Deduplicate aliases case-insensitively while preserving order
+                seen_al: set[str] = set()
+                clean_aliases: list[str] = []
+                for al in aliases:
+                    s = clean_text(al, 120)
+                    if s and s.lower() not in seen_al:
+                        seen_al.add(s.lower())
+                        clean_aliases.append(s)
+
+                redirect_view = "performance" if full_key == "performance.profile" else (
+                    "performance" if perf_spec is not None else ""
+                )
+                focus_target = (
+                    "perfTierGrid"
+                    if full_key == "performance.profile"
+                    else (f"param:{full_key}" if perf_spec is not None else "")
+                )
+                entry: dict[str, Any] = {
+                    "key": full_key,
+                    "module_id": mod_id,
+                    "module_label": mod_label,
+                    "field_key": field_key,
+                    "title": clean_text(meta.get("description"), 160) or field_key,
+                    "desc": clean_text(meta.get("hint"), 320),
+                    "type": clean_text(meta.get("type"), 40) or "string",
+                    "default": meta.get("default"),
+                    "options": [str(o) for o in raw_opts[:24]],
+                    "aliases": clean_aliases,
+                    "protected": protected,
+                    "hot_reload": hot_reload,
+                    "perf_param_key": full_key if perf_spec is not None else "",
+                    "redirect_view": redirect_view,
+                    "focus_target": focus_target,
+                    "alias_keys": [],
+                    "depth": depth,
+                }
+                canonical_fields[full_key] = entry
+                canonical_field_order.append(full_key)
+
+        # Second pass: merge shadowed duplicate decay keys into their primary maintenance_decay entry
+        for shadow_key, target_canonical, shadow_mod, _meta, _depth in shadow_leaves:
+            primary = canonical_fields.get(target_canonical)
+            if primary is not None:
+                if shadow_key not in primary["alias_keys"]:
+                    primary["alias_keys"].append(shadow_key)
+                if shadow_key not in primary["aliases"]:
+                    primary["aliases"].append(shadow_key)
+                deduplicated_aliases[shadow_key] = target_canonical
+            else:
+                # Fallback if primary module was somehow removed
+                deduplicated_aliases[shadow_key] = shadow_key
+
+        schema_fields = [canonical_fields[k] for k in canonical_field_order]
+
+        perf_params_out: list[dict[str, Any]] = []
+        for spec in PERFORMANCE_PARAMS:
+            zero_means_auto = bool(getattr(spec, "zero_means_auto", False))
+            perf_params_out.append(
+                {
+                    "key": spec.key,
+                    "module_id": spec.module,
+                    "field_key": spec.field,
+                    "group": spec.group,
+                    "group_label": spec.group_label,
+                    "title": spec.label,
+                    "desc": spec.summary,
+                    "aliases": list(spec.search_aliases) + (["0 跟随档位", "自动预算"] if zero_means_auto else []),
+                    "hot_reload": bool(spec.hot_reload),
+                    "zero_means_auto": zero_means_auto,
+                    "view_id": "performance",
+                    "focus_target": f"param:{spec.key}",
+                }
+            )
+        perf_profile_entry = {
+            "key": "performance.profile",
+            "module_id": "performance",
+            "field_key": "profile",
+            "group": "profile",
+            "group_label": "性能档位",
+            "title": "性能档位（5 档一键配置）",
+            "desc": "在智能自动、省资源、均衡推荐、高性能、慢盘兼容 5 档间一键切换，可展开微调 19 项底层参数。",
+            "aliases": list(UI_SEARCH_FIELD_EXTRA_ALIASES["performance.profile"]),
+            "hot_reload": True,
+            "view_id": "performance",
+            "focus_target": "perfTierGrid",
+        }
+
+        atlas_defaults_out: list[dict[str, Any]] = []
+        for spec in ATLAS_DEFAULTS_CATALOG_SPECS:
+            setting = spec["setting"]
+            atlas_defaults_out.append(
+                {
+                    "key": f"atlas_defaults.{setting}",
+                    "setting": setting,
+                    "dom_id": spec["dom_id"],
+                    "group": f"记忆星图 · {spec['group']}",
+                    "section": spec["group"],
+                    "title": spec["title"],
+                    "desc": spec["desc"],
+                    "factory_default": ATLAS_DISPLAY_FACTORY_DEFAULTS[setting],
+                    "current_value": current_atlas_defaults.get(setting, ATLAS_DISPLAY_FACTORY_DEFAULTS[setting]),
+                    "aliases": list(spec["aliases"]),
+                    "view_id": "atlas",
+                    "focus_target": spec["dom_id"],
+                    "inline_control": "atlas_dim_mode" if spec.get("inline_control") else "",
+                    "intent": {
+                        "page": "legacy",
+                        "view": "atlas",
+                        "action": "defaults",
+                        "target": {"atlasDefaultKey": setting, "domId": spec["dom_id"]},
+                    },
+                }
+            )
+
+        has_readiness_tour = (
+            Path(__file__).resolve().parent / "pages" / "记忆面板" / "companion-tour.js"
+        ).is_file()
+        actions_out = [
+            action
+            for action in UI_SEARCH_CORE_ACTIONS_SPEC
+            if has_readiness_tour or action.get("key") not in {"overview.readiness", "overview.tour"}
+        ]
+        inline_controls_out = [
+            {"id": "dark_mode", "key": "appearance.dark_mode", "label": "深浅色切换", "safe_ui_only": True},
+            {"id": "density", "key": "appearance.density", "label": "舒展 / 紧凑密度", "safe_ui_only": True},
+            *(
+                [{"id": "readiness_bar", "key": "overview.readiness", "label": "恢复就绪状态条", "safe_ui_only": True}]
+                if has_readiness_tour
+                else []
+            ),
+            {"id": "atlas_dim_mode", "key": "atlas_defaults.dim_mode", "label": "星图默认 2D / 3D", "safe_ui_only": True},
+        ]
+
+        return {
+            "catalog_version": UI_SEARCH_CATALOG_VERSION,
+            "schema_module_count": len(schema_modules),
+            "schema_leaf_count": raw_leaf_count,
+            "schema_canonical_count": len(schema_fields),
+            "schema_max_depth": max_depth,
+            "deduplicated_aliases": deduplicated_aliases,
+            "protected_keys": sorted(UI_PROTECTED_CONFIG_KEYS),
+            "protected_modules": sorted(UI_PROTECTED_CONFIG_MODULES),
+            "schema_modules": schema_modules,
+            "schema_fields": schema_fields,
+            "performance_groups": list(PERFORMANCE_GROUPS),
+            "performance_param_count": len(perf_params_out),
+            "performance_params": perf_params_out,
+            "performance_profile": perf_profile_entry,
+            "atlas_defaults_count": len(atlas_defaults_out),
+            "atlas_defaults": atlas_defaults_out,
+            "views": list(UI_SEARCH_VIEWS_SPEC),
+            "actions": actions_out,
+            "inline_controls": inline_controls_out,
+        }
+
+    async def ui_search_catalog(self):
+        """SSOT 只读缓存接口：统一返回 Schema 全部叶子键（逻辑去重）、19 项性能参数、14 项星图默认设置、全站视图与动作。"""
+        cache_key = self._search_catalog_cache_key()
+        cached = self._search_catalog_cache
+        if cached is not None and cached[0] == cache_key:
+            return self._ok(cached[1])
+        try:
+            payload = self._build_ui_search_catalog_payload()
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] /ui-search-catalog 构建失败: %s", exc)
+            return self._err(f"搜索目录构建失败: {exc}", 500)
+        self._search_catalog_cache = (cache_key, payload)
+        return self._ok(payload)
 
     def _ui_preferences_path(self) -> Path | None:
         data_dir = getattr(self.plugin.service, "data_dir", None)
@@ -1840,17 +3188,12 @@ class PluginPageApi:
 
     async def people(self):
         """人物面板：她记得的人。一个人一张卡，带分量和最近记得的事。"""
-        bot_id = clean_text(request.args.get("bot_id", ""), 120)
-        query = clean_text(request.args.get("q", ""), 120)
-        sort = clean_text(request.args.get("sort", "weight"), 20)
-        try:
-            limit = max(1, min(120, int(request.args.get("limit", "24"))))
-        except (TypeError, ValueError):
-            limit = 24
-        try:
-            offset = max(0, int(request.args.get("offset", "0")))
-        except (TypeError, ValueError):
-            offset = 0
+        args = self._request_args()
+        bot_id = clean_text(args.get("bot_id", ""), 120)
+        query = clean_text(args.get("q", ""), 120)
+        sort = clean_text(args.get("sort", "weight"), 20)
+        limit = self._query_int("limit", 24, min_value=1, max_value=120)
+        offset = self._query_int("offset", 0, min_value=0, max_value=10000)
         data = await self.plugin.service.store.list_person_cards(
             bot_id=bot_id,
             query=query,
@@ -1897,6 +3240,8 @@ class PluginPageApi:
             )
         except ValueError as exc:
             return self._err(str(exc), 400)
+        if not dry_run:
+            self._invalidate_atlas_policy_cache()
         return self._ok(result)
 
     async def person(self):
@@ -1958,6 +3303,8 @@ class PluginPageApi:
             profile_updated = await store.set_person_panel_relation(
                 user_id=user_id, platform=platform, fields=relation_fields
             )
+        if weight is not None or profile_updated:
+            self._invalidate_atlas_policy_cache()
         detail = await store.person_panel_detail(
             user_id=user_id,
             platform=platform,
@@ -1998,6 +3345,7 @@ class PluginPageApi:
         if not result.get("ok"):
             reason = clean_text(result.get("code") or result.get("error") or "unknown", 160)
             return self._err(f"擦除失败: {reason}", 400)
+        self._invalidate_atlas_policy_cache()
         return self._ok({"data": result})
 
     async def stats(self):
@@ -2402,11 +3750,12 @@ class PluginPageApi:
             return self._err(f"导出失败: {exc}", 500)
 
     async def data_import_preview(self):
-        path = self._strip_path_input(request.args.get("path", ""))
+        path = self._strip_path_input(self._request_args().get("path", ""))
         if not path:
             return self._err("请填写可移植档案路径（path is required）", 400)
         try:
-            return self._ok({"data": self.plugin.service.preview_portable_data(path)})
+            preview = await asyncio.to_thread(self.plugin.service.preview_portable_data, path)
+            return self._ok({"data": preview})
         except (OSError, ValueError) as exc:
             return self._err(str(exc), 400)
 
@@ -2416,7 +3765,10 @@ class PluginPageApi:
         if not path:
             return self._err("请填写可移植档案路径（path is required）", 400)
         try:
-            return self._ok({"data": await self.plugin.service.import_portable_data(path)})
+            self._shutdown_atlas_service(clear_disk=True)
+            data = await self.plugin.service.import_portable_data(path)
+            self._invalidate_atlas_policy_cache()
+            return self._ok({"data": data})
         except (OSError, ValueError) as exc:
             return self._err(str(exc), 400)
         except Exception as exc:
@@ -3169,7 +4521,7 @@ class PluginPageApi:
 
     async def buckets(self):
         buckets = await self.plugin.service.store.list_memory_buckets(
-            limit=self._query_int("limit", 160),
+            limit=self._query_int("limit", 160, min_value=1, max_value=500),
             include_raw_events=self.plugin.service.config.bool(
                 "memory_injection.include_raw_events",
                 False,
@@ -3182,30 +4534,31 @@ class PluginPageApi:
     async def memories(self):
         # 2.6.0：不做无范围的全量导出。scope 或 entity_id 至少要有一个，
         # "scope=all" 是面板总览显式声明的通配，不代表缺省放开。
-        scope = clean_text(request.args.get("scope", ""), 40)
-        entity_id = clean_text(request.args.get("entity_id", ""), 120)
+        args = self._request_args()
+        scope = clean_text(args.get("scope", ""), 40)
+        entity_id = clean_text(args.get("entity_id", ""), 120)
         if not scope and not entity_id:
             return self._err(
                 "missing scope or entity_id：列表查询必须限定范围（scope 或 entity_id），不接受无范围的全量导出。",
                 400,
             )
-        try:
-            limit = max(1, min(200, int(request.args.get("limit", "50") or "50")))
-        except (TypeError, ValueError):
-            limit = 50
-        try:
-            offset = max(0, int(request.args.get("offset", "0") or "0"))
-        except (TypeError, ValueError):
-            offset = 0
-        query = clean_text(request.args.get("q", ""), 200)
-        raw_owner_bot = clean_text(request.args.get("owner_bot", ""), 120)
+        limit = self._query_int("limit", 50, min_value=1, max_value=200)
+        raw_cursor = clean_text(args.get("cursor", ""), 512)
+        parsed_cursor: tuple[str, str, str] | None = None
+        if raw_cursor:
+            parsed_cursor = decode_time_keyset_cursor(raw_cursor)
+            if parsed_cursor is None:
+                return self._err("无效的分页游标（cursor）", 400)
+        offset = 0 if parsed_cursor is not None else self._query_int("offset", 0, min_value=0, max_value=10000)
+        query = clean_text(args.get("q", ""), 200)
+        raw_owner_bot = clean_text(args.get("owner_bot", ""), 120)
         owner_bot = "" if raw_owner_bot == "__empty__" else raw_owner_bot
         owner_bot_strict = bool(raw_owner_bot)
-        visibility = clean_text(request.args.get("visibility", ""), 40)
-        lifecycle = clean_text(request.args.get("lifecycle", ""), 40)
+        visibility = clean_text(args.get("visibility", ""), 40)
+        lifecycle = clean_text(args.get("lifecycle", ""), 40)
         lifecycle_values = MEMORY_LIFECYCLE_FILTERS.get(lifecycle)
         visibility_values = MEMORY_VISIBILITY_FILTERS.get(visibility)
-        requested_type = clean_text(request.args.get("memory_type", ""), 80)
+        requested_type = clean_text(args.get("memory_type", ""), 80)
         memory_types = MEMORY_TYPE_FILTERS.get(requested_type)
         if scope == "profile" and not memory_types:
             memory_types = MEMORY_TYPE_FILTERS["profile"] + MEMORY_TYPE_FILTERS["preference"] + MEMORY_TYPE_FILTERS["relationship"]
@@ -3214,6 +4567,8 @@ class PluginPageApi:
         if scope == "all":
             scope = ""
         extra_excludes = (PLUGIN_NAME,) if scope == "external" else None
+        cursor_kwargs: dict[str, Any] = {"cursor": parsed_cursor} if parsed_cursor is not None else {}
+        source_plugin = clean_text(args.get("source_plugin", ""), 120)
         records = await self.plugin.service.store.list_memories(
             limit=limit + 1,
             include_pending=False,
@@ -3223,17 +4578,19 @@ class PluginPageApi:
             scope="" if scope in {"profile", "external"} else scope,
             visibility="" if visibility_values else visibility,
             visibility_values=visibility_values,
+            source_plugin=source_plugin,
             source_plugin_exclude="bot_personal_bridge",
             source_plugin_excludes=extra_excludes,
             review_status="",
             lifecycle="" if lifecycle_values else lifecycle,
             lifecycle_values=lifecycle_values,
-            session_id=clean_text(request.args.get("session_id", ""), 200),
-            group_id=clean_text(request.args.get("group_id", ""), 120),
+            session_id=clean_text(args.get("session_id", ""), 200),
+            group_id=clean_text(args.get("group_id", ""), 120),
             entity_id=entity_id,
             offset=offset,
             owner_bot_id=owner_bot,
             owner_bot_strict=owner_bot_strict,
+            **cursor_kwargs,
         )
         if scope == "external":
             records = [record for record in records if clean_text(getattr(record, "source_plugin", ""), 120) != PLUGIN_NAME]
@@ -3244,13 +4601,23 @@ class PluginPageApi:
         ]
         has_more = len(records) > limit
         page_records = records[:limit]
+        next_cursor = (
+            encode_time_keyset_cursor(
+                occurred_at=getattr(page_records[-1], "occurred_at", ""),
+                created_at=getattr(page_records[-1], "created_at", ""),
+                row_id=getattr(page_records[-1], "id", ""),
+            )
+            if has_more and page_records
+            else None
+        )
         return self._ok(
             {
                 "memories": [serialize_memory(record) for record in page_records],
                 "offset": offset,
                 "limit": limit,
                 "has_more": has_more,
-                "next_offset": offset + len(page_records) if has_more else None,
+                "next_offset": (offset + len(page_records)) if (has_more and parsed_cursor is None) else None,
+                "next_cursor": next_cursor,
             }
         )
 
@@ -4204,6 +5571,74 @@ class PluginPageApi:
         preview["result"] = applied
         return self._ok(preview)
 
+    async def search_unified(self):
+        """只读轻联邦实时搜索（零写锁）：精确 #ID 快查 + FTS5 BM25/多词分词 LIKE + 全量人物（突破 48 人上限）+ 星图节点。"""
+        args = self._request_args()
+        query = clean_text(args.get("q") or args.get("query") or "", 200)
+        scope = clean_text(args.get("scope", ""), 40).lower()
+        if scope not in {"", "all", "private", "group"}:
+            scope = ""
+        bot_id = clean_text(args.get("bot_id", ""), 120)
+        raw_types = clean_text(args.get("types", "memory,person,node"), 80).lower()
+        allowed_types = {"memory", "person", "node"}
+        parsed_types = tuple(
+            t.strip() for t in raw_types.split(",") if t.strip() in allowed_types
+        ) or ("memory", "person", "node")
+        limit = max(1, min(20, self._query_int("limit", 8)))
+        if not query:
+            return self._ok(
+                {
+                    "query": "",
+                    "mode": "empty",
+                    "exact_id_hit": False,
+                    "memories": [],
+                    "people": [],
+                    "people_pinyin_candidates": [],
+                    "nodes": [],
+                    "elapsed_ms": 0.0,
+                }
+            )
+        store = getattr(getattr(self.plugin, "service", None), "store", None)
+        searcher = getattr(store, "unified_search", None)
+        if not callable(searcher):
+            return self._ok(
+                {
+                    "query": query,
+                    "mode": "unavailable",
+                    "exact_id_hit": False,
+                    "memories": [],
+                    "people": [],
+                    "people_pinyin_candidates": [],
+                    "nodes": [],
+                    "elapsed_ms": 0.0,
+                }
+            )
+        try:
+            data = await searcher(
+                query=query,
+                scope=scope,
+                bot_id=bot_id,
+                types=parsed_types,
+                limit=limit,
+            )
+            return self._no_store(self._ok(data))
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] /search/unified 查询异常: %s", exc)
+            return self._no_store(
+                self._ok(
+                    {
+                        "query": query,
+                        "mode": "degraded",
+                        "exact_id_hit": False,
+                        "memories": [],
+                        "people": [],
+                        "people_pinyin_candidates": [],
+                        "nodes": [],
+                        "elapsed_ms": 0.0,
+                    }
+                )
+            )
+
     async def search(self):
         payload = await self._json()
         query = clean_text(payload.get("query"), 500)
@@ -4760,25 +6195,60 @@ class PluginPageApi:
 
     async def timeline(self):
         try:
-            rows = await self.plugin.service.store.recent_timeline(
-                limit=self._query_int("limit", 30),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
-                entity_id=clean_text(request.args.get("entity_id", ""), 120),
+            args = self._request_args()
+            limit = self._query_int("limit", 30, min_value=1, max_value=500)
+            raw_cursor = clean_text(args.get("cursor", ""), 512)
+            parsed_cursor: tuple[str, str, str] | None = None
+            if raw_cursor:
+                parsed_cursor = decode_time_keyset_cursor(raw_cursor)
+                if parsed_cursor is None:
+                    return self._err("无效的分页游标（cursor）", 400)
+            offset = 0 if parsed_cursor is not None else self._query_int("offset", 0, min_value=0, max_value=10000)
+            timeline_kwargs: dict[str, Any] = {
+                "limit": limit + 1,
+                "scope": clean_text(args.get("scope", ""), 40),
+                "session_id": clean_text(args.get("session_id", ""), 200),
+                "entity_id": clean_text(args.get("entity_id", ""), 120),
+            }
+            if offset > 0:
+                timeline_kwargs["offset"] = offset
+            if parsed_cursor is not None:
+                timeline_kwargs["cursor"] = parsed_cursor
+            rows = await self.plugin.service.store.recent_timeline(**timeline_kwargs)
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            next_cursor = (
+                encode_time_keyset_cursor(
+                    occurred_at=str(page_rows[-1].get("occurred_at") or ""),
+                    created_at=str(page_rows[-1].get("created_at") or ""),
+                    row_id=str(page_rows[-1].get("id") or ""),
+                )
+                if has_more and page_rows and isinstance(page_rows[-1], dict)
+                else None
             )
-            return self._ok({"items": rows})
+            return self._ok(
+                {
+                    "items": page_rows,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": has_more,
+                    "next_offset": (offset + len(page_rows)) if (has_more and parsed_cursor is None) else None,
+                    "next_cursor": next_cursor,
+                }
+            )
         except Exception as exc:
             logger.warning("[MemoryCompanion] timeline 端点异常: %s", exc, exc_info=True)
             return self._err("timeline_unavailable", 500)
 
     async def relations(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.list_relationships(
-                limit=self._query_int("limit", 50),
-                entity_id=clean_text(request.args.get("entity_id", ""), 120),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
-                group_id=clean_text(request.args.get("group_id", ""), 120),
+                limit=self._query_int("limit", 50, min_value=1, max_value=500),
+                entity_id=clean_text(args.get("entity_id", ""), 120),
+                scope=clean_text(args.get("scope", ""), 40),
+                session_id=clean_text(args.get("session_id", ""), 200),
+                group_id=clean_text(args.get("group_id", ""), 120),
             )
             return self._ok({"items": rows})
         except Exception as exc:
@@ -4787,12 +6257,13 @@ class PluginPageApi:
 
     async def graph(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.list_knowledge_edges(
-                limit=self._query_int("limit", 50),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
-                group_id=clean_text(request.args.get("group_id", ""), 120),
-                node=clean_text(request.args.get("node") or request.args.get("q"), 160),
+                limit=self._query_int("limit", 50, min_value=1, max_value=500),
+                scope=clean_text(args.get("scope", ""), 40),
+                session_id=clean_text(args.get("session_id", ""), 200),
+                group_id=clean_text(args.get("group_id", ""), 120),
+                node=clean_text(args.get("node") or args.get("q"), 160),
             )
             return self._ok({"items": rows})
         except Exception as exc:
@@ -4806,6 +6277,24 @@ class PluginPageApi:
                 cached[1].invalidate_policy_cache()
             except Exception:
                 pass
+
+    def _shutdown_atlas_service(self, *, clear_disk: bool = False) -> None:
+        cached = getattr(self, "_atlas_service_cache", None)
+        if cached is not None:
+            self._atlas_service_cache = None
+            inst = cached[1]
+            if clear_disk:
+                sidecar = getattr(inst, "_sidecar", None)
+                if sidecar is not None and hasattr(sidecar, "clear"):
+                    try:
+                        sidecar.clear()
+                    except Exception:
+                        pass
+            if hasattr(inst, "shutdown"):
+                try:
+                    inst.shutdown()
+                except Exception:
+                    pass
 
     def _atlas_service(self) -> AtlasService:
         service = self.plugin.service
@@ -4830,7 +6319,7 @@ class PluginPageApi:
         return value if value in {"private", "group", "personal", "unknown"} else ""
 
     def _query_bool(self, key: str, default: bool = False) -> bool:
-        raw = request.args.get(key)
+        raw = self._request_args().get(key)
         if raw is None or str(raw).strip() == "":
             return default
         return self._bool(raw, default)
@@ -4860,8 +6349,24 @@ class PluginPageApi:
         if known_revision is not None and known_revision < 0:
             known_revision = None
         known_policy = clean_text(request.args.get("known_policy", ""), 128)
+        accepts_gzip = self._client_accepts_gzip()
         try:
-            data = await self._atlas_service().get_vector_space(
+            atlas = self._atlas_service()
+            if accepts_gzip and known_revision is None:
+                wire_hit = await atlas.try_get_vector_space_wire_gzip(
+                    mode=mode,
+                    scope=scope,
+                    bot_id=bot_id,
+                    provider_id=provider_id,
+                    include_archived=include_archived,
+                    compact=compact,
+                )
+                if wire_hit is not None:
+                    gz_bytes, raw_size = wire_hit
+                    if raw_size > HTTP_GZIP_MIN_BYTES:
+                        return self._no_store(self._gzip_json_response(gz_bytes, cache_status="hit"))
+
+            data = await atlas.get_vector_space(
                 mode=mode,
                 scope=scope,
                 bot_id=bot_id,
@@ -4872,7 +6377,38 @@ class PluginPageApi:
                 allow_stale=allow_stale,
                 compact=compact,
             )
-            return self._no_store(self._ok(self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)))
+            declared = self._declared_payload(data, ATLAS_VECTOR_SPACE_FIELDS)
+            if accepts_gzip and not declared.get("not_modified"):
+                body = {"success": True, **declared}
+                raw_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(raw_bytes) > HTTP_GZIP_MIN_BYTES:
+                    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+                    if (
+                        not declared.get("is_stale")
+                        and not declared.get("revalidating")
+                        and declared.get("revision") is not None
+                    ):
+                        if declared.get("cache_hit"):
+                            cached_gz = gz_bytes
+                            cached_raw_size = len(raw_bytes)
+                        else:
+                            cached_body = dict(body, cache_hit=True)
+                            cached_raw = json.dumps(cached_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            cached_gz = gzip.compress(cached_raw, compresslevel=5)
+                            cached_raw_size = len(cached_raw)
+                        await atlas.put_vector_space_wire_gzip(
+                            mode=mode,
+                            scope=scope,
+                            bot_id=bot_id,
+                            provider_id=provider_id,
+                            include_archived=include_archived,
+                            compact=compact,
+                            revision=int(declared["revision"]),
+                            gz_bytes=cached_gz,
+                            raw_size=cached_raw_size,
+                        )
+                    return self._no_store(self._gzip_json_response(gz_bytes, cache_status="miss"))
+            return self._no_store(self._ok(declared))
         except MemoryStoreUnavailableError:
             return self._err("memory_store_unavailable", 503)
         except Exception as exc:
@@ -4888,29 +6424,92 @@ class PluginPageApi:
         min_degree = max(0, min(50, self._query_int("min_degree", 2)))
         include_cues = self._query_bool("include_cues", False)
         allow_stale = self._query_bool("allow_stale", True)
+        compact = self._query_bool("compact", False)
         raw_known_rev = request.args.get("known_revision")
         known_revision = self._int(raw_known_rev, -1) if raw_known_rev not in (None, "") else None
         if known_revision is not None and known_revision < 0:
             known_revision = None
         known_policy = clean_text(request.args.get("known_policy", ""), 128)
-        raw_max_nodes = request.args.get("max_nodes")
-        raw_max_edges = request.args.get("max_edges")
-        max_nodes = self._int(raw_max_nodes, 0) if raw_max_nodes not in (None, "") else None
-        max_edges = self._int(raw_max_edges, 0) if raw_max_edges not in (None, "") else None
+        raw_max_nodes = self._request_args().get("max_nodes")
+        raw_max_edges = self._request_args().get("max_edges")
+        max_nodes = (
+            max(10, min(20000, self._int(raw_max_nodes, 0)))
+            if raw_max_nodes not in (None, "") and self._int(raw_max_nodes, 0) > 0
+            else None
+        )
+        max_edges = (
+            max(20, min(40000, self._int(raw_max_edges, 0)))
+            if raw_max_edges not in (None, "") and self._int(raw_max_edges, 0) > 0
+            else None
+        )
+        resolved_max_nodes = max_nodes if (max_nodes and max_nodes > 0) else None
+        resolved_max_edges = max_edges if (max_edges and max_edges > 0) else None
+        accepts_gzip = self._client_accepts_gzip()
         try:
-            data = await self._atlas_service().get_graph(
+            atlas = self._atlas_service()
+            if accepts_gzip and known_revision is None:
+                wire_hit = await atlas.try_get_graph_wire_gzip(
+                    tier=tier,
+                    scope=scope,
+                    bot_id=bot_id,
+                    min_degree=min_degree,
+                    include_cues=include_cues,
+                    max_nodes=resolved_max_nodes,
+                    max_edges=resolved_max_edges,
+                    compact=compact,
+                )
+                if wire_hit is not None:
+                    gz_bytes, raw_size = wire_hit
+                    if raw_size > HTTP_GZIP_MIN_BYTES:
+                        return self._no_store(self._gzip_json_response(gz_bytes, cache_status="hit"))
+
+            data = await atlas.get_graph(
                 tier=tier,
                 scope=scope,
                 bot_id=bot_id,
                 min_degree=min_degree,
                 include_cues=include_cues,
-                max_nodes=max_nodes if (max_nodes and max_nodes > 0) else None,
-                max_edges=max_edges if (max_edges and max_edges > 0) else None,
+                max_nodes=resolved_max_nodes,
+                max_edges=resolved_max_edges,
                 known_revision=known_revision,
                 known_policy=known_policy,
                 allow_stale=allow_stale,
+                compact=compact,
             )
-            return self._no_store(self._ok(self._declared_payload(data, ATLAS_GRAPH_FIELDS)))
+            declared = self._declared_payload(data, ATLAS_GRAPH_FIELDS)
+            if accepts_gzip and not declared.get("not_modified"):
+                body = {"success": True, **declared}
+                raw_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(raw_bytes) > HTTP_GZIP_MIN_BYTES:
+                    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+                    if (
+                        not declared.get("is_stale")
+                        and not declared.get("revalidating")
+                        and declared.get("revision") is not None
+                    ):
+                        if declared.get("cache_hit"):
+                            cached_gz = gz_bytes
+                            cached_raw_size = len(raw_bytes)
+                        else:
+                            cached_body = dict(body, cache_hit=True)
+                            cached_raw = json.dumps(cached_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            cached_gz = gzip.compress(cached_raw, compresslevel=5)
+                            cached_raw_size = len(cached_raw)
+                        await atlas.put_graph_wire_gzip(
+                            tier=tier,
+                            scope=scope,
+                            bot_id=bot_id,
+                            min_degree=min_degree,
+                            include_cues=include_cues,
+                            max_nodes=resolved_max_nodes,
+                            max_edges=resolved_max_edges,
+                            compact=compact,
+                            revision=int(declared["revision"]),
+                            gz_bytes=cached_gz,
+                            raw_size=cached_raw_size,
+                        )
+                    return self._no_store(self._gzip_json_response(gz_bytes, cache_status="miss"))
+            return self._no_store(self._ok(declared))
         except MemoryStoreUnavailableError:
             return self._err("memory_store_unavailable", 503)
         except Exception as exc:
@@ -4972,8 +6571,10 @@ class PluginPageApi:
     async def atlas_preview(self):
         raw_ids = clean_text(request.args.get("ids", ""), 2400)
         memory_ids = [clean_text(item, 120) for item in raw_ids.split(",") if clean_text(item, 120)][:24]
+        raw_edge_ids = clean_text(request.args.get("edge_ids", ""), 3200)
+        edge_ids = [clean_text(item, 120) for item in raw_edge_ids.split(",") if clean_text(item, 120)][:48]
         try:
-            data = await self._atlas_service().get_preview(memory_ids)
+            data = await self._atlas_service().get_preview(memory_ids, edge_ids=edge_ids or None)
             return self._no_store(self._ok(self._declared_payload(data, ATLAS_PREVIEW_FIELDS)))
         except MemoryStoreUnavailableError:
             return self._err("memory_store_unavailable", 503)
@@ -4995,10 +6596,11 @@ class PluginPageApi:
 
     async def threads(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.list_cross_window_threads(
-                status=clean_text(request.args.get("status", "open"), 40) or "open",
-                limit=self._query_int("limit", 30),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
+                status=clean_text(args.get("status", "open"), 40) or "open",
+                limit=self._query_int("limit", 30, min_value=1, max_value=200),
+                session_id=clean_text(args.get("session_id", ""), 200),
             )
             return self._ok({"items": rows})
         except Exception as exc:
@@ -5021,10 +6623,11 @@ class PluginPageApi:
 
     async def logs(self):
         try:
+            args = self._request_args()
             rows = await self.plugin.service.store.recent_injection_logs(
-                limit=self._query_int("limit", 20),
-                scope=clean_text(request.args.get("scope", ""), 40),
-                session_id=clean_text(request.args.get("session_id", ""), 200),
+                limit=self._query_int("limit", 20, min_value=1, max_value=200),
+                scope=clean_text(args.get("scope", ""), 40),
+                session_id=clean_text(args.get("session_id", ""), 200),
             )
             all_ids: list[str] = []
             for row in rows:
@@ -5302,7 +6905,7 @@ class PluginPageApi:
         }
         retrieval = raw.get("retrieval")
         retrieval_advanced = raw.get("retrieval_advanced")
-        self._write_plugin_config(
+        await self._write_plugin_config_async(
             {
                 "retrieval": (retrieval if isinstance(retrieval, dict) else {}) | core_values,
                 "retrieval_advanced": (retrieval_advanced if isinstance(retrieval_advanced, dict) else {})
@@ -5488,10 +7091,27 @@ class PluginPageApi:
 
         current = raw.get(module)
         target = dict(current) if isinstance(current, dict) else {}
+        clamped_keys: set[str] = set()
+        if module == "maintenance":
+            clamped_keys.update({"backup_max_total_mb", "backup_retention_days"})
+        elif module == "atlas":
+            from .core.performance_tuning import PERFORMANCE_PARAM_BY_KEY
+
+            for key in values:
+                if f"atlas.{key}" in PERFORMANCE_PARAM_BY_KEY:
+                    clamped_keys.add(str(key))
         for key, item_schema in items.items():
             if key not in values or not isinstance(item_schema, dict):
                 continue
-            target[key] = self._coerce_config_value(values.get(key), item_schema)
+            try:
+                target[key] = self._coerce_config_value(
+                    values.get(key),
+                    item_schema,
+                    key=key,
+                    enforce_bounds=key not in clamped_keys,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
         if module == "historical_chat_import" and "max_upload_mb" in values:
             try:
                 target["max_upload_mb"] = validate_max_upload_mb(values.get("max_upload_mb"))
@@ -5556,7 +7176,7 @@ class PluginPageApi:
                 for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas")
                 if sec in updated_full
             }
-            self._write_plugin_config(changed_sections)
+            await self._write_plugin_config_async(changed_sections)
         elif module == "atlas":
             from .core.performance_tuning import (
                 PERFORMANCE_PARAM_BY_KEY,
@@ -5586,9 +7206,10 @@ class PluginPageApi:
                 for sec in ("performance", "atlas")
                 if sec in updated_full
             }
-            self._write_plugin_config(changed_sections)
+            await self._write_plugin_config_async(changed_sections)
         else:
-            self._write_plugin_config({module: target})
+            await self._write_plugin_config_async({module: target})
+        self._search_catalog_cache = None
         if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):
@@ -7189,6 +8810,7 @@ class PluginPageApi:
         # _confirmation_text 会剥掉一次性 nonce 后缀，直调时传 canonical 串也成立。
         if self._confirmation_text(payload) != "CLEAR:all":
             return self._err("confirmation mismatch", 400)
+        self._shutdown_atlas_service(clear_disk=True)
         result = await self.plugin.service.clear_all_memory_data()
         return self._ok({"data": result})
 
@@ -7439,7 +9061,7 @@ class PluginPageApi:
         return self._ok({"data": result})
 
     async def import_preview(self):
-        resolved, error = self._resolve_page_path(request.args.get("path", ""))
+        resolved, error = self._resolve_page_path(self._request_args().get("path", ""))
         if error:
             return self._err(error, 400)
         report = await asyncio.to_thread(
@@ -7488,17 +9110,35 @@ class PluginPageApi:
             return self._err("所选 LivingMemory 数据库文件已损坏或无法读取，请确认文件完整后重试。", 400)
         return self._ok({"data": result})
 
+    @classmethod
+    def _client_accepts_gzip(cls) -> bool:
+        return _client_accepts_gzip()
+
     @staticmethod
-    def _ok(data: dict[str, Any] | None = None):
+    def _gzip_json_response(gz_bytes: bytes, *, cache_status: str = ""):
+        """Return a gzip-compressed JSON response matching the active host (never Starlette under Quart)."""
+        extra_headers = {"X-Atlas-Wire-Cache": cache_status} if cache_status else None
+        return _gzip_json_response(precompressed=gz_bytes, headers=extra_headers)
+
+    @classmethod
+    def _ok(cls, data: dict[str, Any] | None = None):
         """单一响应信封：业务负载整体放在 `data` 键下。
 
         前端 `pages/记忆面板/app.js` 按 `data.data !== undefined ? data.data : data`
         解包，因此扁平端点（业务字段平铺在顶层）与包裹端点共用同一条解包规则；
         `result` 键不属于信封，不得再引入。
+        当客户端声明 `Accept-Encoding: gzip` 且响应体超过 16KB 时自动透明 gzip 压缩。
         """
         body = {"success": True}
         if data:
             body.update(data)
+        if cls._client_accepts_gzip():
+            try:
+                raw_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError):
+                raw_bytes = b""
+            if len(raw_bytes) > HTTP_GZIP_MIN_BYTES:
+                return cls._gzip_json_response(gzip.compress(raw_bytes, compresslevel=5))
         return jsonify(body)
 
     @staticmethod
@@ -7543,8 +9183,22 @@ class PluginPageApi:
         return response
 
     async def _json(self) -> dict[str, Any]:
-        payload = await request.get_json(silent=True)
-        return payload if isinstance(payload, dict) else {}
+        get_json_fn = getattr(request, "get_json", None)
+        if callable(get_json_fn):
+            payload = get_json_fn(silent=True)
+            if inspect.isawaitable(payload):
+                payload = await payload
+            return payload if isinstance(payload, dict) else {}
+        web_json_fn = getattr(request, "json", None)
+        if callable(web_json_fn):
+            try:
+                payload = web_json_fn(default=None)
+            except TypeError:
+                payload = web_json_fn()
+            if inspect.isawaitable(payload):
+                payload = await payload
+            return payload if isinstance(payload, dict) else {}
+        return {}
 
     @staticmethod
     def _strict_weight(raw: Any) -> int | None:
@@ -7578,6 +9232,19 @@ class PluginPageApi:
 
     def _write_plugin_config(self, updates: dict[str, Any]) -> None:
         persist_runtime_config(self.plugin.service.config.raw, updates)
+
+    async def _write_plugin_config_async(self, updates: dict[str, Any]) -> None:
+        """异步保存插件配置：优先 save_config_async()，其次 asyncio.to_thread，同时兼容单测覆写。"""
+        bound_sync = getattr(self, "_write_plugin_config", None)
+        if (
+            callable(bound_sync)
+            and getattr(bound_sync, "__func__", None) is not PluginPageApi._write_plugin_config
+        ):
+            result = bound_sync(updates)
+            if inspect.isawaitable(result):
+                await result
+            return
+        await persist_runtime_config_async(self.plugin.service.config.raw, updates)
 
     def _load_config_schema(self) -> dict[str, Any]:
         path = Path(__file__).with_name("_conf_schema.json")
@@ -7629,14 +9296,92 @@ class PluginPageApi:
                         return value
         return config.get(dotted, default)
 
-    def _coerce_config_value(self, value: Any, item_schema: dict[str, Any]) -> Any:
+    @staticmethod
+    def _schema_numeric_bounds(item_schema: dict[str, Any]) -> tuple[float | None, float | None]:
+        slider = item_schema.get("slider") if isinstance(item_schema.get("slider"), dict) else {}
+        raw_min = item_schema.get("min")
+        if raw_min is None:
+            raw_min = slider.get("min")
+        raw_max = item_schema.get("max")
+        if raw_max is None:
+            raw_max = slider.get("max")
+        min_bound: float | None = None
+        max_bound: float | None = None
+        if raw_min is not None and not isinstance(raw_min, bool):
+            try:
+                parsed = float(raw_min)
+                if math.isfinite(parsed):
+                    min_bound = parsed
+            except (TypeError, ValueError):
+                pass
+        if raw_max is not None and not isinstance(raw_max, bool):
+            try:
+                parsed = float(raw_max)
+                if math.isfinite(parsed):
+                    max_bound = parsed
+            except (TypeError, ValueError):
+                pass
+        return min_bound, max_bound
+
+    @staticmethod
+    def _format_bound_num(value: float, *, as_int: bool = False) -> str:
+        if as_int and float(value).is_integer():
+            return str(int(value))
+        if float(value).is_integer():
+            return str(int(value))
+        return f"{value:g}"
+
+    def _coerce_config_value(
+        self,
+        value: Any,
+        item_schema: dict[str, Any],
+        *,
+        key: str = "",
+        enforce_bounds: bool = True,
+    ) -> Any:
         value_type = clean_text(item_schema.get("type"), 40)
+        label = clean_text(item_schema.get("description"), 80) or clean_text(key, 80) or "数值配置项"
         if value_type == "bool":
             return self._bool(value, bool(item_schema.get("default", False)))
-        if value_type == "int":
-            return self._int(value, int(item_schema.get("default", 0) or 0))
-        if value_type == "float":
-            return self._float(value, float(item_schema.get("default", 0.0) or 0.0))
+        if value_type in {"int", "float"}:
+            as_int = value_type == "int"
+            if value is None or (isinstance(value, str) and value.strip() == ""):
+                default_val = item_schema.get("default", 0 if as_int else 0.0)
+                num = float(default_val or 0)
+            elif isinstance(value, bool):
+                raise ValueError(f"「{label}」必须是有限数值，不能填写布尔值")
+            else:
+                try:
+                    num = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"「{label}」必须是有效数值") from exc
+            if not math.isfinite(num):
+                raise ValueError(f"「{label}」必须是有限数值，不能为 NaN 或无穷大")
+            if as_int:
+                if not num.is_integer():
+                    raise ValueError(f"「{label}」必须是整数（当前值：{value}）")
+                parsed_value: int | float = int(num)
+            else:
+                parsed_value = float(num)
+            if enforce_bounds:
+                min_bound, max_bound = self._schema_numeric_bounds(item_schema)
+                if min_bound is not None and max_bound is not None and (num < min_bound or num > max_bound):
+                    raise ValueError(
+                        f"「{label}」需在 {self._format_bound_num(min_bound, as_int=as_int)} ~ "
+                        f"{self._format_bound_num(max_bound, as_int=as_int)} 之间（当前值："
+                        f"{self._format_bound_num(num, as_int=as_int)}）"
+                    )
+                if min_bound is not None and num < min_bound:
+                    raise ValueError(
+                        f"「{label}」不能小于 {self._format_bound_num(min_bound, as_int=as_int)}"
+                        f"（当前值：{self._format_bound_num(num, as_int=as_int)}）"
+                    )
+                if max_bound is not None and num > max_bound:
+                    raise ValueError(
+                        f"「{label}」不能大于 {self._format_bound_num(max_bound, as_int=as_int)}"
+                        f"（当前值：{self._format_bound_num(num, as_int=as_int)}）"
+                    )
+            return parsed_value
         text = clean_text(value, 2000)
         options = item_schema.get("options")
         if isinstance(options, list) and options and text not in {str(option) for option in options}:
@@ -7935,8 +9680,28 @@ class PluginPageApi:
         root = data_dir.parent.parent if data_dir.parent.name == "plugin_data" else data_dir.parent
         return root / "cmd_config.json"
 
-    def _query_int(self, key: str, default: int) -> int:
-        return self._int(request.args.get(key), default)
+    @staticmethod
+    def _request_args() -> Any:
+        args = getattr(request, "args", None)
+        if args is not None:
+            return args
+        query = getattr(request, "query", None)
+        return query if query is not None else {}
+
+    def _query_int(
+        self,
+        key: str,
+        default: int,
+        *,
+        min_value: int | None = None,
+        max_value: int | None = None,
+    ) -> int:
+        value = self._int(self._request_args().get(key), default)
+        if min_value is not None:
+            value = max(min_value, value)
+        if max_value is not None:
+            value = min(max_value, value)
+        return value
 
     @staticmethod
     def _optional_choice(payload: dict[str, Any], key: str, allowed: set[str] | frozenset[str]) -> Any:
@@ -8283,7 +10048,8 @@ class PluginPageApi:
     @staticmethod
     def _float(value: Any, default: float) -> float:
         try:
-            return float(value)
+            parsed = float(value)
+            return parsed if math.isfinite(parsed) else default
         except Exception:
             return default
 
@@ -8370,12 +10136,10 @@ class PluginPageApi:
             if stored is None:
                 return self._no_store(self._err("brand_icon_not_set", 404))
             if_none_match = self._request_header("If-None-Match")
-            if if_none_match and if_none_match == stored.etag and QuartResponse is not None:
-                resp = QuartResponse(b"", status=304)
-            elif QuartResponse is not None:
-                resp = QuartResponse(stored.data, status=200, mimetype=stored.mime)
+            if if_none_match and if_none_match == stored.etag:
+                resp = _build_binary_response(b"", status=304)
             else:
-                resp = await send_file(BytesIO(stored.data), mimetype=stored.mime)
+                resp = _build_binary_response(stored.data, status=200, mimetype=stored.mime)
             headers = getattr(resp, "headers", None)
             if headers is not None:
                 headers["X-Content-Type-Options"] = "nosniff"
@@ -8404,10 +10168,11 @@ class PluginPageApi:
             else:
                 files = getattr(request, "files", None)
                 if files is not None:
-                    try:
-                        uploaded = (await files).get("file") or (await files).get("icon")
-                    except TypeError:
-                        uploaded = files.get("file") or files.get("icon")
+                    if callable(files):
+                        files = files()
+                    if inspect.isawaitable(files):
+                        files = await files
+                    uploaded = files.get("file") or files.get("icon") if files is not None else None
                     if uploaded is not None:
                         read_fn = getattr(uploaded, "read", None)
                         if callable(read_fn):

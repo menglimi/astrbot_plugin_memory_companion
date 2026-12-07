@@ -261,7 +261,6 @@ class Req028ExpressionSyncTests(unittest.TestCase):
             "legacy_context_labels",
             "item.legacy_context",  # 「当时关系情境」在趋势行上的投影
             'defineView("synergy"',
-            'apiGet("/coordination/status")',
             "表达权威归属、记忆触动趋势与情绪连续性",
         ):
             self.assertIn(required, source)
@@ -270,6 +269,7 @@ class Req028ExpressionSyncTests(unittest.TestCase):
         start = source.index('defineView("synergy"')
         end = source.index("defineView(", start + 1)
         synergy = source[start:end]
+        self.assertRegex(synergy, r'apiGet\("/coordination/status"\s*[,)]')
         self.assertNotIn("apiPost", synergy)
         self.assertNotIn("称呼", synergy)
 

@@ -217,7 +217,7 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn("function applyMode(mode)", self.script)
         self.assertIn("const modeToggle = $(\"#modeToggle\");", self.script)
         self.assertIn("modeToggle.addEventListener(\"click\", () => {", self.script)
-        self.assertIn("window.localStorage.setItem(MODE_KEY, state.mode);", self.script)
+        self.assertIn("safeStorageSet(MODE_KEY, state.mode);", self.script)
         self.assertIn("document.documentElement.dataset.uiMode = state.mode;", self.script)
         self.assertIn('html[data-ui-mode="cinema"]', self.styles)
 
@@ -248,7 +248,7 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn('{ key: "personal", meta: SCOPE_META.personal, jump: "botlife", filter: "", exact: false }', self.script)
         # 档案与私聊记忆共用同一个检视视图与筛选参数。
         self.assertIn('defineView("inspect"', self.script)
-        self.assertIn('state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };', self.script)
+        self.assertIn('state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };', self.script)
         self.assertIn('if (filter === "profile") {', self.script)
 
     def test_starmap_view_is_removed_from_panel(self) -> None:

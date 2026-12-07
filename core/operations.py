@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -215,6 +216,27 @@ def persist_runtime_config(raw: dict[str, Any], updates: dict[str, Any]) -> str:
     raw.update(updates)
     try:
         save_config()
+    except Exception:
+        raw.clear()
+        raw.update(previous)
+        raise
+    return str(getattr(raw, "config_path", ""))
+
+
+async def persist_runtime_config_async(raw: dict[str, Any], updates: dict[str, Any]) -> str:
+    """Persist runtime config off the event loop via save_config_async() or asyncio.to_thread()."""
+    save_config_async = getattr(raw, "save_config_async", None)
+    save_config = getattr(raw, "save_config", None)
+    if not callable(save_config_async) and not callable(save_config):
+        raise RuntimeError("AstrBot plugin configuration saving is unavailable")
+
+    previous = dict(raw)
+    raw.update(updates)
+    try:
+        if callable(save_config_async):
+            await save_config_async()
+        else:
+            await asyncio.to_thread(save_config)
     except Exception:
         raw.clear()
         raw.update(previous)

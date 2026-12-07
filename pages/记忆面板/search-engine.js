@@ -316,10 +316,22 @@
       "外部记忆 API",
       "MCP 桥接",
       "Streamable HTTP MCP",
+      "Streamable HTTP",
       "MCP",
       "API Key",
       "外部接口",
+      "Claude Code",
+      "Codex",
+      "Cursor",
+      "Antigravity",
+      "DSH",
       "写入限流",
+      "默认每分钟写入上限",
+      "请求限流",
+      "默认每分钟请求上限",
+      "独立回环监听地址",
+      "独立回环监听端口",
+      "允许非本机地址访问",
       "OpenAPI",
       "Harness 协作规则",
       "AGENTS.md",
@@ -588,26 +600,67 @@
       "snapshot",
     ],
     [
-      "外部记忆接口",
-      "外部记忆 API",
-      "MCP 桥接",
-      "MCP",
-      "Streamable HTTP",
-      "Claude Code",
-      "Codex",
-      "Cursor",
-      "Antigravity",
-      "DSH",
-      "写入限流",
-      "默认每分钟写入上限",
-      "请求限流",
-      "默认每分钟请求上限",
-      "独立回环监听地址",
-      "独立回环监听端口",
-      "允许非本机地址访问",
-      "API Key",
-      "external_api",
-      "default_write_limit_rpm",
+      "语义召回门控",
+      "召回门控",
+      "语义门控",
+      "闲聊跳过",
+      "短消息跳过",
+      "寒暄",
+      "寒暄跳过",
+      "Laya 门控",
+      "Laya",
+      "省 token 跳过",
+      "recall_gate",
+      "laya_only",
+      "rules_only",
+    ],
+    [
+      "私聊画像敏感度",
+      "放宽画像",
+      "放宽画像敏感度",
+      "画像敏感度放宽",
+      "过敏",
+      "过敏不能记",
+      "医疗",
+      "地址",
+      "行程",
+      "portrait_allow_owner_sensitivity_override",
+    ],
+    [
+      "星图默认设置",
+      "默认显示设置",
+      "星图启动默认",
+      "星图14项默认设置",
+      "星图默认配色",
+      "星云底雾",
+      "自动旋转",
+      "连线密度",
+      "星光亮度",
+      "聚类标签",
+      "背景深空",
+      "atlas_defaults",
+    ],
+    [
+      "合并历史来源",
+      "合并空来源",
+      "清理空来源",
+      "幽灵人物",
+      "幽灵人物清理",
+      "归并旧版来源",
+      "未归属历史记录",
+      "self来源",
+      "merge_legacy_bots",
+    ],
+    [
+      "深色模式",
+      "浅色模式",
+      "深浅色切换",
+      "暗黑模式",
+      "护眼浅色",
+      "夜间模式",
+      "日间模式",
+      "dark_mode",
+      "light_mode",
     ],
     [
       "记忆星图",
@@ -1958,6 +2011,23 @@
       "均衡推荐（4–8G 日常主机）",
       "高性能（16G+ 桌面机 / 大记忆库）",
       "慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
+      "性能档位",
+      "5档总开关",
+      "0跟随档位",
+      "自动预算",
+    ],
+    "portrait.portrait_allow_owner_sensitivity_override": [
+      "私聊画像敏感度",
+      "私聊画像敏感度放宽",
+      "放宽画像",
+      "放宽画像敏感度",
+      "过敏",
+      "过敏不能记",
+      "医疗",
+      "地址",
+      "行程",
+      "敏感信息画像",
+      "owner_sensitivity_override",
     ],
     "performance.sqlite_synchronous": ["跟随性能档位（auto）", "常规平衡（NORMAL）", "严格防断电（FULL）"],
     "maintenance.backup_max_total_mb": [
@@ -2119,7 +2189,7 @@
         "zstp",
         "xlkj",
       ],
-      priority: 26,
+      priority: 68,
     },
     {
       key: "atlas.vector_space",
@@ -2240,6 +2310,241 @@
         "atlas",
       ],
       priority: 18,
+    },
+    {
+      key: "atlas.defaults",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "focus:defaults",
+      href: "./legacy.html?view=atlas&action=defaults#atlas",
+      title: "记忆星图 · 14 项启动默认显示设置",
+      group: "记忆星图 · 默认设置",
+      desc: "打开星图启动默认显示设置面板，统一配置默认 2D/3D、配色、星云底雾、连线亮度与画质档位等 14 项偏好。",
+      aliases: [
+        "星图默认设置",
+        "星图14项默认设置",
+        "默认显示设置",
+        "星图启动默认",
+        "星图显示偏好",
+        "重置出厂默认",
+        "atlas_defaults",
+        "xtmrsz",
+        "atlas",
+      ],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: {} },
+      priority: 22,
+    },
+    {
+      key: "atlas_defaults.dim_mode",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefDimMode",
+      atlasDefaultKey: "dim_mode",
+      inlineControl: "atlas_dim_mode",
+      href: "./legacy.html?view=atlas&action=defaults&setting=dim_mode#atlas",
+      title: "星图默认维度（平面 2D / 立体 3D）",
+      group: "记忆星图 · 默认设置",
+      desc: "配置每次进入记忆星图时的默认维度（2D 平面星图或 WebGL2 立体 3D 星海）。",
+      aliases: ["星图默认维度", "默认维度", "星图默认2D", "星图默认3D", "星图默认2D/3D", "dim_mode", "atlas_defaults.dim_mode", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "dim_mode" } },
+      priority: 16,
+    },
+    {
+      key: "atlas_defaults.view_mode",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefViewMode",
+      atlasDefaultKey: "view_mode",
+      href: "./legacy.html?view=atlas&action=defaults&setting=view_mode#atlas",
+      title: "星图默认视图（语义分布 / 关系图谱）",
+      group: "记忆星图 · 默认设置",
+      desc: "配置每次打开记忆星图时优先进入向量语义星海还是人物脉络关系图谱。",
+      aliases: ["星图默认视图", "默认视图", "星图启动视图", "默认语义星海", "默认关系网", "view_mode", "atlas_defaults.view_mode", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "view_mode" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.projection_mode",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefProjectionMode",
+      atlasDefaultKey: "projection_mode",
+      href: "./legacy.html?view=atlas&action=defaults&setting=projection_mode#atlas",
+      title: "星图默认语义投影方式（语义聚类 / 正交坐标）",
+      group: "记忆星图 · 默认设置",
+      desc: "配置语义星海启动默认采用流形聚类布局（manifold）还是正交主成分坐标（pca）。",
+      aliases: ["语义投影方式", "默认投影", "流形投影", "PCA坐标", "正交语义坐标", "projection_mode", "atlas_defaults.projection_mode", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "projection_mode" } },
+      priority: 14,
+    },
+    {
+      key: "atlas_defaults.graph_tier",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefGraphTier",
+      atlasDefaultKey: "graph_tier",
+      href: "./legacy.html?view=atlas&action=defaults&setting=graph_tier#atlas",
+      title: "星图默认图谱展开层级（宏观关系 / 完整图谱）",
+      group: "记忆星图 · 默认设置",
+      desc: "配置关系图谱默认显示核心宏观关系网还是完整知识图谱层级。",
+      aliases: ["图谱展开层级", "关系网层级", "宏观关系", "完整图谱", "默认图谱层级", "graph_tier", "atlas_defaults.graph_tier", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "graph_tier" } },
+      priority: 14,
+    },
+    {
+      key: "atlas_defaults.star_colorway",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefStarColorway",
+      atlasDefaultKey: "star_colorway",
+      href: "./legacy.html?view=atlas&action=defaults&setting=star_colorway#atlas",
+      title: "星图默认配色与画面风格",
+      group: "记忆星图 · 默认设置",
+      desc: "配置星图启动默认画面风格：天文星表、宣纸图版、语义星彩或鎏金星河。",
+      aliases: ["星图默认配色", "星图配色", "星图画面风格", "天文星表", "宣纸图版", "语义星彩", "鎏金星河", "star_colorway", "atlas_defaults.star_colorway", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "star_colorway" } },
+      priority: 16,
+    },
+    {
+      key: "atlas_defaults.stage_theme",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefStageTheme",
+      atlasDefaultKey: "stage_theme",
+      href: "./legacy.html?view=atlas&action=defaults&setting=stage_theme#atlas",
+      title: "星图默认画布明暗（深空 / 浅色）",
+      group: "记忆星图 · 默认设置",
+      desc: "配置星图舞台默认使用深色深空画布或浅色画布背景。",
+      aliases: ["背景深空", "星图背景深空", "画布明暗", "星图深色画布", "星图浅色画布", "stage_theme", "atlas_defaults.stage_theme", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "stage_theme" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.color_by",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefColorBy",
+      atlasDefaultKey: "color_by",
+      href: "./legacy.html?view=atlas&action=defaults&setting=color_by#atlas",
+      title: "星图默认着色维度（主题 / 范围 / 类型 / 时间 / 情绪）",
+      group: "记忆星图 · 默认设置",
+      desc: "配置星点默认按主题星团、私聊/群聊、记忆类型、时间远近或情绪印记着色。",
+      aliases: ["默认着色维度", "星图着色", "按主题分组", "按情绪印记", "color_by", "atlas_defaults.color_by", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "color_by" } },
+      priority: 14,
+    },
+    {
+      key: "atlas_defaults.show_nebula",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefShowNebula",
+      atlasDefaultKey: "show_nebula",
+      href: "./legacy.html?view=atlas&action=defaults&setting=show_nebula#atlas",
+      title: "星图默认显示星团底雾（星云底雾）",
+      group: "记忆星图 · 默认设置",
+      desc: "控制进入星图时是否默认渲染柔和的星团底雾与星云光晕背景。",
+      aliases: ["星云底雾", "星团底雾", "星云光晕", "底雾开关", "show_nebula", "atlas_defaults.show_nebula", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "show_nebula" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.show_hulls",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefShowHulls",
+      atlasDefaultKey: "show_hulls",
+      href: "./legacy.html?view=atlas&action=defaults&setting=show_hulls#atlas",
+      title: "星图默认显示社群疆域（星团轮廓）",
+      group: "记忆星图 · 默认设置",
+      desc: "控制进入星图时是否默认显示各主题星团的社群疆域边界轮廓。",
+      aliases: ["社群疆域", "星团轮廓", "聚类轮廓", "边界轮廓", "show_hulls", "atlas_defaults.show_hulls", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "show_hulls" } },
+      priority: 14,
+    },
+    {
+      key: "atlas_defaults.motion_enabled",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefMotionEnabled",
+      atlasDefaultKey: "motion_enabled",
+      href: "./legacy.html?view=atlas&action=defaults&setting=motion_enabled#atlas",
+      title: "星图默认启用缓慢漂移（自动旋转 / 星系流光）",
+      group: "记忆星图 · 默认设置",
+      desc: "控制星图打开后是否默认开启柔和星海漂移与缓慢旋转动效。",
+      aliases: ["自动旋转", "缓慢漂移", "星系流光", "星图漂移", "星图旋转", "motion_enabled", "atlas_defaults.motion_enabled", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "motion_enabled" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.edge_style",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefEdgeStyle",
+      atlasDefaultKey: "edge_style",
+      href: "./legacy.html?view=atlas&action=defaults&setting=edge_style#atlas",
+      title: "星图默认连线风格与密度",
+      group: "记忆星图 · 默认设置",
+      desc: "配置默认连线密度样式：主题连线、完整骨架或仅聚焦连线。",
+      aliases: ["连线密度", "连线风格", "主题连线", "完整骨架", "仅聚焦连线", "edge_style", "atlas_defaults.edge_style", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "edge_style" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.edge_brightness",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefEdgeBrightness",
+      atlasDefaultKey: "edge_brightness",
+      href: "./legacy.html?view=atlas&action=defaults&setting=edge_brightness#atlas",
+      title: "星图默认连线与星光亮度",
+      group: "记忆星图 · 默认设置",
+      desc: "调节记忆星图连线与星系流光的默认亮度比例（40%–180%）。",
+      aliases: ["星光亮度", "连线亮度", "星图亮度", "星点亮度", "edge_brightness", "atlas_defaults.edge_brightness", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "edge_brightness" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.label_density",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefLabelDensity",
+      atlasDefaultKey: "label_density",
+      href: "./legacy.html?view=atlas&action=defaults&setting=label_density#atlas",
+      title: "星图默认聚类标签密度（精简 / 均衡 / 丰富）",
+      group: "记忆星图 · 默认设置",
+      desc: "调节星海聚类标签与星团名称的默认显示密度，兼顾视野清爽与信息量。",
+      aliases: ["聚类标签", "标签密度", "星团标签", "星点标签", "label_density", "atlas_defaults.label_density", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "label_density" } },
+      priority: 15,
+    },
+    {
+      key: "atlas_defaults.perf_tier",
+      kind: "action",
+      view: "atlas",
+      viewId: "atlas",
+      focusTarget: "atlasDefPerfTier",
+      atlasDefaultKey: "perf_tier",
+      href: "./legacy.html?view=atlas&action=defaults&setting=perf_tier#atlas",
+      title: "星图默认画质与星点渲染档位",
+      group: "记忆星图 · 默认设置",
+      desc: "配置星图启动默认渲染画质档位：跟随性能调优、高清画质、均衡画质或省电模式。",
+      aliases: ["星图默认画质", "星点大小", "星点渲染画质", "画质档位", "省电模式", "高清画质", "atlas_defaults.perf_tier", "atlas"],
+      intent: { page: "legacy", view: "atlas", action: "defaults", target: { atlasDefaultKey: "perf_tier" } },
+      priority: 14,
     },
     {
       key: "atlas.perf_tuning",
@@ -2435,7 +2740,7 @@
       focusTarget: "",
       title: "性能调优（5 档一键配置）",
       group: "快捷入口 · 设置",
-      desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 12 项底层参数。",
+      desc: "自动识别本机/Docker 内存，在智能自动、省资源、均衡推荐、高性能、慢盘兼容间一键切换，也可展开微调 19 项底层参数。",
       aliases: [
         "性能调优",
         "性能档位",
@@ -2811,11 +3116,27 @@
       priority: 25,
     },
     {
+      key: "appearance.dark_mode",
+      kind: "action",
+      viewId: "config",
+      moduleId: "appearance",
+      focusTarget: "themeToggle",
+      inlineControl: "dark_mode",
+      intent: { page: "legacy", view: "config", action: "toggle-theme", target: { moduleId: "appearance" } },
+      title: "深色 / 浅色主题模式切换",
+      group: "快捷入口 · 外观",
+      desc: "在深色模式与护眼浅色模式间即时切换，跨控制台与「她记得的人」人物页同步生效。",
+      aliases: ["深色模式", "浅色模式", "深浅色切换", "暗黑模式", "护眼浅色", "夜间模式", "日间模式", "dark mode", "light mode", "dark_mode", "ssms", "qsms"],
+      priority: 24,
+    },
+    {
       key: "appearance.density",
       kind: "action",
       viewId: "config",
       moduleId: "appearance",
       focusTarget: "density",
+      inlineControl: "density",
+      intent: { page: "legacy", view: "config", action: "toggle-density", target: { moduleId: "appearance" } },
       title: "界面密度切换（舒展 / 紧凑）",
       group: "外观工坊",
       desc: "在舒展（默认）与紧凑密度模式间即时切换，跨控制台与「她记得的人」人物页同步持久化。",
@@ -2833,6 +3154,18 @@
       desc: "通过安全清洗的 <style id=\"mcCustomUserCss\"> 实时预览自定义样式，自动拦截 @import / javascript: / expression() 并支持一键清空。",
       aliases: ["自定义 CSS", "自定义样式", "CSS 微调", "样式覆盖", "custom css", "custom_css", "zdycss"],
       priority: 22,
+    },
+    {
+      key: "brand-icon.customize",
+      kind: "action",
+      viewId: "config",
+      moduleId: "appearance",
+      focusTarget: "brand-icon",
+      title: "自定义面板图标（左上角品牌图标）",
+      group: "快捷入口 · 外观",
+      desc: "上传并裁剪「记忆面板」与「她记得的人」左上角品牌图标，支持双预览与一键恢复默认。",
+      aliases: ["自定义面板图标", "品牌图标", "自定义图标", "左上角图标", "更换图标", "面板图标", "图标裁剪", "logo", "favicon", "brand-icon", "pptb", "zdytb"],
+      priority: 20,
     },
     {
       key: "migrate.export",
@@ -2922,15 +3255,28 @@
       priority: 8,
     },
     {
-      key: "acl.matrix",
+      key: "acl.window",
       kind: "action",
       viewId: "acl",
       focusTarget: "aclPickerSearch",
-      title: "跨窗口授权矩阵与单窗口策略",
+      intent: { page: "legacy", view: "acl", submode: "window", target: {} },
+      title: "权限拓扑 · 单窗口策略配置",
       group: "快捷入口 · 权限拓扑",
-      desc: "可视化管理私聊与群聊窗口之间的跨窗口读取授权（允许 / 拒绝）与窗口读写策略。",
-      aliases: ["授权矩阵", "权限拓扑", "跨窗口权限", "窗口策略", "隔离", "acl"],
-      priority: 12,
+      desc: "按单个私聊或群聊窗口管理可读来源、分享范围与快捷隔离策略。",
+      aliases: ["单窗口策略", "窗口策略", "群聊隔离", "单窗口权限", "隔离", "acl.window"],
+      priority: 11,
+    },
+    {
+      key: "acl.matrix",
+      kind: "action",
+      viewId: "acl",
+      focusTarget: "aclMxSearch",
+      intent: { page: "legacy", view: "acl", submode: "matrix", target: {} },
+      title: "跨窗口授权矩阵与全局自检器",
+      group: "快捷入口 · 权限拓扑",
+      desc: "直接切换到全局跨窗口授权矩阵视图并聚焦矩阵搜索框，排查任意两窗口读写权限。",
+      aliases: ["授权矩阵", "跨窗口授权矩阵", "ACL 矩阵", "权限矩阵", "权限拓扑", "跨窗口权限", "全局矩阵", "acl", "acl.matrix"],
+      priority: 14,
     },
     {
       key: "acl.scope",
@@ -2953,6 +3299,18 @@
       desc: "从 QQ 历史记录、Telegram Desktop result.json 或本地白名单文件导入并自动整理为长期记忆。",
       aliases: ["qq导入", "telegram导入", "result.json", "导入聊天", "聊天记录", "文件导入", "本地直读", "分片上传", "chatimport"],
       priority: 10,
+    },
+    {
+      key: "chatimport.telegram",
+      kind: "action",
+      viewId: "chatimport",
+      focusTarget: "fileDrop",
+      intent: { page: "legacy", view: "chatimport", submode: "file", target: {} },
+      title: "Telegram 聊天记录文件导入（result.json 分片上传）",
+      group: "快捷入口 · 导入",
+      desc: "直达历史聊天导入的文件上传页，支持 Telegram Desktop result.json 分片上传与多会话选择。",
+      aliases: ["Telegram 导入", "Telegram 文件导入", "result.json", "tg导入", "分片上传", "聊天文件导入", "chatimport.telegram"],
+      priority: 12,
     },
     {
       key: "microscope.test",
@@ -3049,6 +3407,19 @@
         "CompanionTour",
       ],
       priority: 15,
+    },
+    {
+      key: "people.merge_legacy_bots",
+      kind: "page",
+      href: "./people.html?action=merge-legacy-bots",
+      viewId: "",
+      focusTarget: "mergeLegacyBotsBtn",
+      intent: { page: "people", view: "people", action: "merge-legacy-bots", target: {} },
+      title: "合并历史 Bot 来源 / 清理幽灵人物与空来源",
+      group: "快捷入口 · 她记得的人",
+      desc: "前往人物页将历史空来源或旧版 self 归属安全合并到当前机器人，并清理无记忆幽灵人物记录。",
+      aliases: ["合并历史来源", "合并空来源", "清理空来源", "幽灵人物", "幽灵人物清理", "归并旧版来源", "未归属历史记录", "self来源", "merge_legacy_bots", "hblsl", "ylrw"],
+      priority: 20,
     },
   ];
 
@@ -3166,6 +3537,9 @@
       aliases,
       priority,
       queryParams,
+      atlasDefaultKey: String(raw.atlasDefaultKey || raw.atlas_default_key || "").trim(),
+      inlineControl: String(raw.inlineControl || raw.inline_control || "").trim(),
+      intent: raw.intent && typeof raw.intent === "object" ? Object.assign({}, raw.intent) : null,
     };
   }
 
@@ -3184,6 +3558,9 @@
       aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
       priority: entry.priority,
       queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
+      atlasDefaultKey: entry.atlasDefaultKey || "",
+      inlineControl: entry.inlineControl || "",
+      intent: entry.intent && typeof entry.intent === "object" ? Object.assign({}, entry.intent) : null,
     };
   }
 
@@ -3205,6 +3582,13 @@
         ? Object.assign({}, existing.queryParams || {}, incoming.queryParams)
         : existing.queryParams
         ? Object.assign({}, existing.queryParams)
+        : null,
+      atlasDefaultKey: incoming.atlasDefaultKey || existing.atlasDefaultKey || "",
+      inlineControl: incoming.inlineControl || existing.inlineControl || "",
+      intent: incoming.intent && typeof incoming.intent === "object"
+        ? Object.assign({}, incoming.intent)
+        : existing.intent && typeof existing.intent === "object"
+        ? Object.assign({}, existing.intent)
         : null,
     };
   }
@@ -3393,9 +3777,11 @@
         );
 
         const isPerf = Boolean(perfAliases);
+        const isPerfProfile = fullKey === "performance.profile";
+        const hotReload = !RESTART_REQUIRED_CONFIG_KEYS.has(fullKey);
         const computedPriority = fieldPriority
           ? fieldPriority({ isPerf, isAdvanced, moduleId, fieldKey, fullKey })
-          : isPerf
+          : isPerf || isPerfProfile
           ? 14
           : isAdvanced
           ? 0
@@ -3407,6 +3793,8 @@
           moduleLabel: modLabel,
           fieldKey,
           perfParamKey: isPerf ? fullKey : "",
+          redirectView: isPerfProfile ? "performance" : "",
+          focusTarget: isPerfProfile ? "perfTierGrid" : "",
           title,
           group: isPerf && perfFieldGroup ? perfFieldGroup(modLabel) : modLabel,
           desc: hint,
@@ -3414,6 +3802,7 @@
           aliases,
           isAdvanced,
           locked,
+          hotReload,
           priority: computedPriority,
         });
       }
@@ -3444,6 +3833,9 @@
         aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
         isAdvanced: false,
         locked: false,
+        atlasDefaultKey: entry.atlasDefaultKey || "",
+        inlineControl: entry.inlineControl || "",
+        intent: entry.intent && typeof entry.intent === "object" ? Object.assign({}, entry.intent) : null,
         priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
       };
       if (item.kind === "view" && item.viewId) {
@@ -3473,6 +3865,270 @@
     };
   }
 
+  const SCHEMA_DUPLICATE_KEY_CANONICAL_MAP = Object.freeze({
+    "maintenance.memory_decay_scan_limit": "maintenance_decay.memory_decay_scan_limit",
+    "maintenance.memory_decay_include_bot_self": "maintenance_decay.memory_decay_include_bot_self",
+  });
+
+  const RESTART_REQUIRED_CONFIG_KEYS = new Set([
+    "external_api.enabled",
+    "external_api.listen_host",
+    "external_api.listen_port",
+    "external_api.allow_remote",
+    "startup.background_grace_seconds",
+  ]);
+
+  const ATLAS_CORE_SEARCH_KEYS = Object.freeze([
+    "atlas.overview",
+    "atlas.vector_space",
+    "atlas.graph",
+    "atlas.probe",
+    "atlas.timeline",
+    "atlas.postcard",
+    "atlas.perf_tuning",
+  ]);
+
+  function getAtlasSearchEntries(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const includePerf = opts.includePerf !== false;
+    const allowed = new Set(includePerf ? ATLAS_CORE_SEARCH_KEYS : ATLAS_CORE_SEARCH_KEYS.slice(0, 6));
+    const out = [];
+    for (let i = 0; i < PANEL_NAV_ENTRIES.length; i += 1) {
+      const entry = PANEL_NAV_ENTRIES[i];
+      if (!entry || !allowed.has(entry.key)) continue;
+      out.push(clonePanelSearchEntry(normalizePanelSearchEntry(entry)));
+    }
+    return out;
+  }
+
+  function deduplicateSearchHits(hits, rawQuery) {
+    if (!Array.isArray(hits) || hits.length <= 1) return Array.isArray(hits) ? hits : [];
+    const qLow = String(rawQuery || "").trim().toLowerCase();
+    const explicitMaintenanceQuery = qLow.startsWith("maintenance.memory_decay_");
+    const presentKeys = new Set();
+    for (let i = 0; i < hits.length; i += 1) {
+      const k = hits[i] && hits[i].item ? String(hits[i].item.key || "") : "";
+      if (k) presentKeys.add(k);
+    }
+    const out = [];
+    const seenCanonical = new Set();
+    for (let i = 0; i < hits.length; i += 1) {
+      const hit = hits[i];
+      const item = hit && hit.item;
+      if (!item) continue;
+      const key = String(item.key || "");
+      const canonical = SCHEMA_DUPLICATE_KEY_CANONICAL_MAP[key];
+      if (canonical && !explicitMaintenanceQuery) {
+        if (presentKeys.has(canonical) || seenCanonical.has(canonical)) {
+          continue;
+        }
+        seenCanonical.add(canonical);
+      } else if (key) {
+        seenCanonical.add(key);
+      }
+      out.push(hit);
+    }
+    return out;
+  }
+
+  function parseQueryPrefix(rawQuery) {
+    const raw = String(rawQuery || "").trim();
+    if (!raw) return { scope: "all", prefix: "", term: "", raw: "" };
+    const ch = raw[0];
+    if (ch === "#") {
+      return { scope: "memory", prefix: "#", term: raw.slice(1).trim(), raw };
+    }
+    if (ch === "@") {
+      return { scope: "person", prefix: "@", term: raw.slice(1).trim(), raw };
+    }
+    if (ch === ">") {
+      return { scope: "action", prefix: ">", term: raw.slice(1).trim(), raw };
+    }
+    if (ch === "?") {
+      return { scope: "config", prefix: "?", term: raw.slice(1).trim(), raw };
+    }
+    return { scope: "all", prefix: "", term: raw, raw };
+  }
+
+  /**
+   * 强类型正交 RouteIntent 协议：彻底取代混杂的 focus=focus:timeline 字符串约定，
+   * 同时 100% 向下兼容旧深链 URL 参数。
+   */
+  function normalizeRouteIntent(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const targetSrc = src.target && typeof src.target === "object" ? src.target : {};
+    let page = String(src.page || "").trim().toLowerCase();
+    let view = String(src.view || src.viewId || "").trim().toLowerCase();
+    let submode = String(src.submode || src.tab || "").trim().toLowerCase();
+    let dim = String(src.dim || "").trim().toLowerCase();
+    let action = String(src.action || src.focusAction || "").trim().toLowerCase();
+    const focusRaw = String(src.focus || src.focusTarget || "").trim();
+
+    if (focusRaw) {
+      if (focusRaw.startsWith("tab:")) {
+        if (!submode) submode = focusRaw.slice(4).trim().toLowerCase();
+      } else if (focusRaw.startsWith("dim:")) {
+        if (!dim) dim = focusRaw.slice(4).trim().toLowerCase();
+        if (!submode && view === "atlas") submode = "vector";
+      } else if (focusRaw.startsWith("focus:")) {
+        if (!action) action = focusRaw.slice(6).trim().toLowerCase();
+      } else if (view === "atlas" && /^(probe|timeline|postcard|defaults|index)$/i.test(focusRaw)) {
+        if (!action) action = focusRaw.toLowerCase();
+      } else if (view === "acl" && (focusRaw === "aclMxSearch" || focusRaw === "matrix")) {
+        if (!submode) submode = "matrix";
+      } else if (view === "chatimport" && (focusRaw === "fileDrop" || focusRaw === "file")) {
+        if (!submode) submode = "file";
+      }
+    }
+
+    if (view === "atlas") {
+      if (action === "timeline" && !submode) submode = "vector";
+      if ((targetSrc.memoryId || src.focusMemory || src.memoryId || src.memory_id || targetSrc.geoPlaceId || src.geoPlaceId || src.geo_place_id) && !submode) submode = "vector";
+    }
+    if (!page) {
+      page = view === "people" || String(src.href || "").startsWith("./people.html") ? "people" : "legacy";
+    }
+    const target = {
+      moduleId: String(targetSrc.moduleId || src.moduleId || src.module || "").trim(),
+      fieldKey: String(targetSrc.fieldKey || src.fieldKey || src.field || "").trim(),
+      perfKey: String(targetSrc.perfKey || src.perfParamKey || "").trim(),
+      atlasDefaultKey: String(targetSrc.atlasDefaultKey || src.atlasDefaultKey || src.setting || "").trim(),
+      memoryId: String(targetSrc.memoryId || src.focusMemory || src.memoryId || src.memory_id || "").trim(),
+      geoPlaceId: String(targetSrc.geoPlaceId || src.geoPlaceId || src.geo_place_id || "").trim(),
+      userId: String(targetSrc.userId || src.focusPerson || src.userId || "").trim(),
+      nodeId: String(targetSrc.nodeId || src.focusNode || src.nodeId || "").trim(),
+      probeQuery: String(targetSrc.probeQuery || src.probeQuery || "").trim(),
+      sourcePlugin: String(targetSrc.sourcePlugin || src.sourcePlugin || "").trim(),
+      focusTarget: focusRaw,
+    };
+    if (target.atlasDefaultKey && view === "atlas" && !action) {
+      action = "defaults";
+    }
+    return { page, view, submode, dim, action, target };
+  }
+
+  function serializeRouteIntentToParams(rawIntent) {
+    const intent = normalizeRouteIntent(rawIntent);
+    const params = {};
+    if (intent.page === "people") {
+      if (intent.target.userId) params.user_id = intent.target.userId;
+      if (intent.action) params.action = intent.action;
+      return params;
+    }
+    if (intent.view) params.view = intent.view;
+    if (intent.submode) {
+      params.submode = intent.submode;
+      if (intent.view === "atlas") params.tab = intent.submode;
+    }
+    if (intent.dim) params.dim = intent.dim;
+    if (intent.action) {
+      params.action = intent.action;
+      if (intent.view === "atlas" && /^(probe|timeline|postcard|defaults|index)$/.test(intent.action)) {
+        params.focus = intent.action;
+      }
+    }
+    if (intent.target.moduleId) params.module = intent.target.moduleId;
+    if (intent.target.fieldKey) params.field = intent.target.fieldKey;
+    if (intent.target.perfKey) params.focus = "param:" + intent.target.perfKey;
+    if (intent.target.atlasDefaultKey) params.setting = intent.target.atlasDefaultKey;
+    if (intent.target.memoryId) params.focus_memory = intent.target.memoryId;
+    if (intent.target.userId) params.focus_person = intent.target.userId;
+    if (intent.target.nodeId) params.focus_node = intent.target.nodeId;
+    if (intent.target.probeQuery) params.probe = intent.target.probeQuery;
+    if (intent.target.sourcePlugin) params.source_plugin = intent.target.sourcePlugin;
+    if (!params.focus && intent.target.focusTarget) params.focus = intent.target.focusTarget;
+    return params;
+  }
+
+  function parseRouteIntentFromUrl(searchStr, hashStr) {
+    const out = { view: "", submode: "", dim: "", action: "", focus: "", module: "", field: "", setting: "", focusMemory: "", focusPerson: "", focusNode: "", probeQuery: "", sourcePlugin: "" };
+    try {
+      const sp = typeof URLSearchParams === "function" ? new URLSearchParams(String(searchStr || "")) : null;
+      const rawHash = String(hashStr || "").trim().replace(/^#\/?/, "");
+      const qIdx = rawHash.indexOf("?");
+      const head = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+      const hp = qIdx >= 0 && typeof URLSearchParams === "function" ? new URLSearchParams(rawHash.slice(qIdx + 1)) : null;
+      const pick = (k) => String((sp && sp.get(k)) || (hp && hp.get(k)) || "").trim();
+      out.view = pick("view") || (/^[a-z0-9_-]+$/i.test(head) ? head : "");
+      out.submode = pick("submode") || pick("tab");
+      out.dim = pick("dim");
+      out.action = pick("action");
+      out.focus = pick("focus");
+      out.module = pick("module");
+      out.field = pick("field");
+      out.setting = pick("setting");
+      out.focusMemory = pick("focus_memory");
+      out.focusPerson = pick("focus_person");
+      out.focusNode = pick("focus_node");
+      out.probeQuery = pick("probe");
+      out.sourcePlugin = pick("source_plugin");
+    } catch (_) { /* ignore malformed URL */ }
+    return normalizeRouteIntent(out);
+  }
+
+  // 会话级内存最近搜索（最多 5 条，严守 0 浏览器存储访问以 100% 兼容沙箱 iframe）
+  const recentSearchRing = [];
+  function recordRecentSearch(entry) {
+    if (!entry || typeof entry !== "object") return recentSearchRing.slice();
+    const label = String(entry.title || entry.label || entry.query || "").trim();
+    const key = String(entry.key || label).trim();
+    if (!label || !key) return recentSearchRing.slice();
+    const filtered = recentSearchRing.filter((item) => item.key !== key);
+    recentSearchRing.length = 0;
+    recentSearchRing.push({
+      key,
+      kind: String(entry.kind || "action"),
+      title: label,
+      query: String(entry.query || label).trim(),
+      group: String(entry.group || "").trim(),
+    });
+    for (let i = 0; i < Math.min(4, filtered.length); i += 1) {
+      recentSearchRing.push(filtered[i]);
+    }
+    return recentSearchRing.slice();
+  }
+
+  function getRecentSearches() {
+    return recentSearchRing.slice();
+  }
+
+  // 全站统一中文 IME 组合态守卫（含 Safari/WebKit compositionend -> keydown(Enter/Escape) 80ms 宽限窗）
+  const IME_POST_COMPOSITION_GRACE_MS = 80;
+  function imeNowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+  function createImeState() {
+    return { composing: false, lastCompositionEndAt: 0 };
+  }
+  function markImeCompositionStart(state) {
+    if (state && typeof state === "object") state.composing = true;
+  }
+  function markImeCompositionEnd(state) {
+    if (!state || typeof state !== "object") return;
+    state.composing = false;
+    state.lastCompositionEndAt = imeNowMs();
+  }
+  function isImeComposing(ev, state) {
+    if (ev && (ev.isComposing || ev.keyCode === 229 || ev.key === "Process")) return true;
+    if (!state) return false;
+    if (typeof state === "boolean") return state;
+    if (state.composing) return true;
+    if (state.lastCompositionEndAt > 0) {
+      const key = String((ev && ev.key) || "");
+      if (key === "Enter" || key === "Escape") {
+        if (imeNowMs() - state.lastCompositionEndAt <= IME_POST_COMPOSITION_GRACE_MS) {
+          return true;
+        }
+        state.lastCompositionEndAt = 0;
+      } else if (key) {
+        state.lastCompositionEndAt = 0;
+      }
+    }
+    return false;
+  }
+
   // 若扩展视图脚本在 search-engine.js 之前推入了待注册队列或全局条目表，立即消费
   syncExternalPanelSearchEntries();
 
@@ -3482,6 +4138,21 @@
     PANEL_FIELD_ALIASES,
     PANEL_NAV_ENTRIES,
     PANEL_PERF_PARAM_ALIASES,
+    ATLAS_CORE_SEARCH_KEYS,
+    SCHEMA_DUPLICATE_KEY_CANONICAL_MAP,
+    IME_POST_COMPOSITION_GRACE_MS,
+    createImeState,
+    markImeCompositionStart,
+    markImeCompositionEnd,
+    isImeComposing,
+    getAtlasSearchEntries,
+    deduplicateSearchHits,
+    parseQueryPrefix,
+    normalizeRouteIntent,
+    serializeRouteIntentToParams,
+    parseRouteIntentFromUrl,
+    recordRecentSearch,
+    getRecentSearches,
     resolvePanelModuleLabel,
     buildUnifiedSearchCatalog,
     registerPanelSearchEntries,
