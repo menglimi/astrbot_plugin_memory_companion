@@ -39,6 +39,7 @@ from typing import Any, Iterable, Sequence
 import unicodedata
 
 from .backup_manager import BackupError, BackupIntegrityError
+from .identity import is_cron_system_prompt_text, is_synthetic_bot_id
 from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
     ACTIVE_FINGERPRINT_METADATA_KEY,
@@ -376,6 +377,23 @@ def _build_probe_item(
 # Probe 1: OneBot platform alias conflicts
 # ---------------------------------------------------------------------------
 
+_BOT_CONFLICT_ERRORS: frozenset[str] = frozenset(
+    {"bot_conflict", "event_bot_mismatch", "bot_unstable", "event_bot_unstable"}
+)
+_IDENTITY_CONFLICT_ERRORS: frozenset[str] = frozenset({"platform_conflict"}) | _BOT_CONFLICT_ERRORS
+
+
+def _extract_real_and_synthetic_bots(
+    row_bot: str, meta_bot: str, meta_owner_bot: str
+) -> tuple[set[str], bool]:
+    """Classify observed bot identifiers on a single row into real bot IDs vs synthetic/empty."""
+    raw_vals = [clean_text(v, 160) for v in (row_bot, meta_bot, meta_owner_bot)]
+    non_empty = [v for v in raw_vals if v]
+    real_bots = {v for v in non_empty if not is_synthetic_bot_id(v)}
+    has_synthetic = (not non_empty) or any(is_synthetic_bot_id(v) for v in non_empty)
+    return real_bots, has_synthetic
+
+
 def _inspect_onebot_platform_alias_conflict(
     conn: sqlite3.Connection,
     *,
@@ -384,13 +402,20 @@ def _inspect_onebot_platform_alias_conflict(
     has_timeline = _table_exists(conn, "timeline")
     has_batches = _table_exists(conn, "summary_batches")
     has_batch_events = _table_exists(conn, "summary_batch_events")
+    has_failures = _table_exists(conn, "summary_failures")
 
     if not has_timeline and not has_batches:
         return {
             "sessions": [],
             "timeline_row_updates": [],
+            "timeline_bot_updates": [],
+            "timeline_cron_discards": [],
+            "multi_bot_splits": [],
             "batch_updates": [],
             "timeline_row_update_count": 0,
+            "timeline_bot_update_count": 0,
+            "timeline_cron_discard_count": 0,
+            "multi_bot_split_count": 0,
             "batch_update_count": 0,
             "conflict_session_ids": [],
         }
@@ -408,8 +433,14 @@ def _inspect_onebot_platform_alias_conflict(
                 "platform_counts": Counter(),
                 "timeline_platform_counts": Counter(),
                 "timeline_rows": {},  # id -> (raw_platform, parsed_meta)
+                "unassigned_real_bots": Counter(),
+                "unassigned_synthetic_count": 0,
+                "all_real_bots": Counter(),
+                "all_synthetic_count": 0,
+                "bot_rows": {},  # id -> (row_bot, content, assigned_batch_id, parsed_meta)
                 "batches": {},  # batch_id -> (raw_platform, state, last_error, parsed_meta)
                 "has_conflict_error": False,
+                "has_bot_conflict_error": False,
             }
             session_buckets[key] = bucket
         return bucket
@@ -426,51 +457,105 @@ def _inspect_onebot_platform_alias_conflict(
             tuple(sorted(_TERMINAL_BATCH_STATES)),
         ).fetchall()
 
+    failure_rows: list[Any] = []
+    if has_failures:
+        err_marks = ",".join("?" for _ in _IDENTITY_CONFLICT_ERRORS)
+        try:
+            failure_rows = conn.execute(
+                f"""
+                SELECT session_id, scope, last_error
+                FROM summary_failures
+                WHERE last_error IN ({err_marks})
+                """,
+                tuple(sorted(_IDENTITY_CONFLICT_ERRORS)),
+            ).fetchall()
+        except sqlite3.Error:
+            failure_rows = []
+    for frow in failure_rows:
+        sid = clean_text(frow["session_id"], 240)
+        if not sid:
+            continue
+        scope = clean_text(frow["scope"], 40).lower()
+        err = clean_text(frow["last_error"], 120)
+        b = bucket_for(sid, scope)
+        if err == "platform_conflict":
+            b["has_conflict_error"] = True
+        elif err in _BOT_CONFLICT_ERRORS:
+            b["has_bot_conflict_error"] = True
+
     used_fast_sql = False
     if has_timeline and not include_payload and not batch_rows:
         try:
+            assigned_expr = (
+                "CASE WHEN EXISTS (SELECT 1 FROM summary_batch_events sbe WHERE sbe.event_id = timeline.id) "
+                "THEN 1 ELSE 0 END"
+                if has_batch_events
+                else "0"
+            )
             agg_rows = conn.execute(
-                """
+                f"""
                 SELECT
                     session_id,
                     LOWER(COALESCE(scope, '')) AS norm_scope,
                     CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata, '$.platform'), '') ELSE '' END AS plat,
+                    COALESCE(TRIM(bot_id), '') AS row_bot,
+                    CASE WHEN json_valid(metadata) THEN COALESCE(TRIM(json_extract(metadata, '$.bot_id')), '') ELSE '' END AS meta_bot,
+                    CASE WHEN json_valid(metadata) THEN COALESCE(TRIM(json_extract(metadata, '$.owner_bot_id')), '') ELSE '' END AS meta_owner_bot,
+                    {assigned_expr} AS is_assigned,
                     COUNT(*) AS cnt
                 FROM timeline
                 WHERE summarized_at = ''
                   AND COALESCE(checkpoint_discarded_at, '') = ''
-                  AND NOT (
-                      json_valid(metadata)
-                      AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.platform'), ''))) = 'cron'
-                      AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.bot_id'), ''))) IN ('', 'astrbot')
-                      AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.owner_bot_id'), ''))) IN ('', 'astrbot')
-                  )
-                GROUP BY session_id, norm_scope, plat
+                GROUP BY session_id, norm_scope, plat, row_bot, meta_bot, meta_owner_bot, is_assigned
                 """
             ).fetchall()
             for row in agg_rows:
                 sid = clean_text(row[0], 240)
                 if not sid:
                     continue
+                scope = str(row[1] or "")
                 platform = clean_text(row[2], 80)
-                if not platform:
-                    continue
-                cnt = int(row[3] or 0)
+                row_bot = clean_text(row[3], 160)
+                meta_bot = clean_text(row[4], 160)
+                meta_owner_bot = clean_text(row[5], 160)
+                is_assigned = bool(row[6])
+                cnt = int(row[7] or 0)
                 if cnt <= 0:
                     continue
-                b = bucket_for(sid, str(row[1] or ""))
-                b["platform_counts"][platform] += cnt
-                b["timeline_platform_counts"][platform] += cnt
+                b = bucket_for(sid, scope)
+                is_legacy_cron = (
+                    platform.casefold() == "cron"
+                    and row_bot.casefold() in {"", "astrbot"}
+                    and meta_bot.casefold() in {"", "astrbot"}
+                    and meta_owner_bot.casefold() in {"", "astrbot"}
+                )
+                if platform and not is_legacy_cron:
+                    b["platform_counts"][platform] += cnt
+                    b["timeline_platform_counts"][platform] += cnt
+                real_bots, has_synth = _extract_real_and_synthetic_bots(row_bot, meta_bot, meta_owner_bot)
+                for rb in real_bots:
+                    b["all_real_bots"][rb] += cnt
+                    if not is_assigned:
+                        b["unassigned_real_bots"][rb] += cnt
+                if has_synth:
+                    b["all_synthetic_count"] += cnt
+                    if not is_assigned:
+                        b["unassigned_synthetic_count"] += cnt
             used_fast_sql = True
         except sqlite3.OperationalError:
             used_fast_sql = False
 
+    assigned_event_batch: dict[str, str] = {}
     if has_timeline and not used_fast_sql:
+        if has_batch_events:
+            for link in conn.execute("SELECT event_id, batch_id FROM summary_batch_events").fetchall():
+                assigned_event_batch[str(link[0])] = str(link[1])
         rows = conn.execute(
             """
-            SELECT id, session_id, scope, metadata
+            SELECT id, session_id, scope, bot_id, content, metadata
             FROM timeline
             WHERE summarized_at = '' AND COALESCE(checkpoint_discarded_at, '') = ''
+            ORDER BY occurred_at ASC, created_at ASC, id ASC
             """
         ).fetchall()
         for row in rows:
@@ -478,16 +563,34 @@ def _inspect_onebot_platform_alias_conflict(
             if not sid:
                 continue
             scope = clean_text(row["scope"], 40).lower()
+            tid = str(row["id"])
+            row_bot = clean_text(row["bot_id"], 160)
+            content = str(row["content"] or "")
             meta = json_loads(row["metadata"], {})
-            if not isinstance(meta, dict) or _is_cron_transport_meta(meta):
-                continue
-            platform = clean_text(meta.get("platform"), 80)
-            if not platform:
-                continue
+            if not isinstance(meta, dict):
+                meta = {}
             b = bucket_for(sid, scope)
-            b["platform_counts"][platform] += 1
-            b["timeline_platform_counts"][platform] += 1
-            b["timeline_rows"][str(row["id"])] = (platform, meta)
+            if not _is_cron_transport_meta(meta):
+                platform = clean_text(meta.get("platform"), 80)
+                if platform:
+                    b["platform_counts"][platform] += 1
+                    b["timeline_platform_counts"][platform] += 1
+                    b["timeline_rows"][tid] = (platform, meta)
+            assigned_bid = assigned_event_batch.get(tid, "")
+            real_bots, has_synth = _extract_real_and_synthetic_bots(
+                row_bot,
+                clean_text(meta.get("bot_id"), 160),
+                clean_text(meta.get("owner_bot_id"), 160),
+            )
+            for rb in real_bots:
+                b["all_real_bots"][rb] += 1
+                if not assigned_bid:
+                    b["unassigned_real_bots"][rb] += 1
+            if has_synth:
+                b["all_synthetic_count"] += 1
+                if not assigned_bid:
+                    b["unassigned_synthetic_count"] += 1
+            b["bot_rows"][tid] = (row_bot, content, assigned_bid, meta)
 
     if has_batches and batch_rows:
         placeholders = ",".join("?" for _ in _TERMINAL_BATCH_STATES)
@@ -507,12 +610,23 @@ def _inspect_onebot_platform_alias_conflict(
                 b["platform_counts"][platform] += 1
             if last_error == "platform_conflict":
                 b["has_conflict_error"] = True
+            if last_error in _BOT_CONFLICT_ERRORS:
+                b["has_bot_conflict_error"] = True
+            b_real, b_synth = _extract_real_and_synthetic_bots(
+                "",
+                clean_text(meta.get("bot_id"), 160),
+                clean_text(meta.get("owner_bot_id"), 160),
+            )
+            for rb in b_real:
+                b["all_real_bots"][rb] += 1
+            if b_synth and (meta.get("bot_id") or meta.get("owner_bot_id")):
+                b["all_synthetic_count"] += 1
             b["batches"][str(row["id"])] = (platform, state, last_error, meta)
 
         if has_timeline and has_batch_events:
             linked_rows = conn.execute(
                 f"""
-                SELECT t.id, t.session_id, t.scope, t.metadata
+                SELECT t.id, t.session_id, t.scope, t.bot_id, t.content, t.metadata, sbe.batch_id
                 FROM summary_batch_events sbe
                 JOIN summary_batches b ON b.id = sbe.batch_id
                 JOIN timeline t ON t.id = sbe.event_id
@@ -528,64 +642,200 @@ def _inspect_onebot_platform_alias_conflict(
                 scope = clean_text(row["scope"], 40).lower()
                 tid = str(row["id"])
                 b = bucket_for(sid, scope)
-                if tid in b["timeline_rows"]:
-                    continue
                 meta = json_loads(row["metadata"], {})
-                if not isinstance(meta, dict) or _is_cron_transport_meta(meta):
-                    continue
-                platform = clean_text(meta.get("platform"), 80)
-                if not platform:
-                    continue
-                b["platform_counts"][platform] += 1
-                b["timeline_platform_counts"][platform] += 1
-                b["timeline_rows"][tid] = (platform, meta)
+                if not isinstance(meta, dict):
+                    meta = {}
+                if tid not in b["timeline_rows"] and not _is_cron_transport_meta(meta):
+                    platform = clean_text(meta.get("platform"), 80)
+                    if platform:
+                        b["platform_counts"][platform] += 1
+                        b["timeline_platform_counts"][platform] += 1
+                        b["timeline_rows"][tid] = (platform, meta)
+                if tid not in b["bot_rows"]:
+                    row_bot = clean_text(row["bot_id"], 160)
+                    real_bots, has_synth = _extract_real_and_synthetic_bots(
+                        row_bot,
+                        clean_text(meta.get("bot_id"), 160),
+                        clean_text(meta.get("owner_bot_id"), 160),
+                    )
+                    for rb in real_bots:
+                        b["all_real_bots"][rb] += 1
+                    if has_synth:
+                        b["all_synthetic_count"] += 1
+                    b["bot_rows"][tid] = (row_bot, str(row["content"] or ""), str(row["batch_id"] or ""), meta)
 
     conflicted_sessions: list[dict[str, Any]] = []
     timeline_row_updates: list[tuple[str, str, dict[str, Any]]] = []
-    batch_updates: list[tuple[str, str, str, str, dict[str, Any]]] = []
+    timeline_bot_updates: list[tuple[str, str, dict[str, Any]]] = []
+    timeline_cron_discards: list[str] = []
+    multi_bot_splits: list[dict[str, Any]] = []
+    batch_updates: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
     timeline_row_update_count = 0
+    timeline_bot_update_count = 0
+    timeline_cron_discard_count = 0
+    multi_bot_split_count = 0
     batch_update_count = 0
     conflict_session_ids: list[str] = []
 
     for (_sid, _scope), b in sorted(session_buckets.items()):
+        # 1) Platform alias conflict detection (existing logic)
         counts: Counter[str] = b["platform_counts"]
-        if not counts:
-            continue
-        observed = sorted(counts.keys())
-        # Safety: only unify when every observed platform in this window belongs to
-        # the OneBot alias family; never auto-merge genuinely distinct platforms.
-        if not all(_is_onebot_platform_alias(p) for p in observed):
-            continue
-        canonical = _choose_canonical_onebot_platform(b["session_id"], counts)
-        is_mixed = len(observed) >= 2
-        has_conflict_err_mismatch = b["has_conflict_error"] and any(p != canonical for p in observed)
-        if not is_mixed and not has_conflict_err_mismatch:
-            continue
-
-        if used_fast_sql:
-            n_rows_to_fix = sum(
-                cnt for plat, cnt in b["timeline_platform_counts"].items() if plat != canonical
+        observed_platforms = sorted(counts.keys())
+        canonical_platform = ""
+        has_platform_alias_conflict = False
+        if observed_platforms and all(_is_onebot_platform_alias(p) for p in observed_platforms):
+            canonical_platform = _choose_canonical_onebot_platform(b["session_id"], counts)
+            is_mixed = len(observed_platforms) >= 2
+            has_conflict_err_mismatch = b["has_conflict_error"] and any(
+                p != canonical_platform for p in observed_platforms
             )
-            rows_to_fix = []
-        else:
-            rows_to_fix = [
-                (tid, canonical, meta)
-                for tid, (plat, meta) in b["timeline_rows"].items()
-                if plat != canonical
-            ]
-            n_rows_to_fix = len(rows_to_fix)
-        batches_to_fix = [
-            (bid, canonical, state, last_error, meta)
-            for bid, (plat, state, last_error, meta) in b["batches"].items()
-            if (plat and plat != canonical) or last_error == "platform_conflict"
-        ]
-        n_batches_to_fix = len(batches_to_fix)
-        if n_rows_to_fix == 0 and n_batches_to_fix == 0:
+            has_platform_alias_conflict = is_mixed or has_conflict_err_mismatch
+
+        # 2) Bot conflict detection (4.30.3 synthetic astrbot pollution vs multi-real-bot split)
+        all_real_bots = sorted(b["all_real_bots"].keys())
+        unassigned_real_bots = sorted(b["unassigned_real_bots"].keys())
+        synthetic_total = int(b["all_synthetic_count"] or 0)
+        unassigned_synthetic = int(b["unassigned_synthetic_count"] or 0)
+
+        bot_conflict_kind = ""
+        canonical_bot = ""
+        if len(all_real_bots) == 1 and (synthetic_total > 0 or b["has_bot_conflict_error"]):
+            bot_conflict_kind = "synthetic_bot_pollution"
+            canonical_bot = all_real_bots[0]
+        elif len(unassigned_real_bots) >= 2:
+            bot_conflict_kind = "multi_real_bot_split"
+
+        if not has_platform_alias_conflict and not bot_conflict_kind:
             continue
 
-        timeline_row_updates.extend(rows_to_fix)
+        # Collect per-session repair payloads
+        if has_platform_alias_conflict:
+            if used_fast_sql:
+                n_plat_rows = sum(
+                    cnt for plat, cnt in b["timeline_platform_counts"].items() if plat != canonical_platform
+                )
+                plat_rows_to_fix: list[tuple[str, str, dict[str, Any]]] = []
+            else:
+                plat_rows_to_fix = [
+                    (tid, canonical_platform, meta)
+                    for tid, (plat, meta) in b["timeline_rows"].items()
+                    if plat != canonical_platform
+                ]
+                n_plat_rows = len(plat_rows_to_fix)
+        else:
+            plat_rows_to_fix = []
+            n_plat_rows = 0
+
+        bot_rows_to_fix: list[tuple[str, str, dict[str, Any]]] = []
+        cron_discards_here: list[str] = []
+        split_groups_here: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        n_bot_rows = 0
+        n_cron_discards = 0
+        n_split_batches = 0
+
+        if bot_conflict_kind == "synthetic_bot_pollution":
+            if used_fast_sql:
+                n_bot_rows = synthetic_total
+            else:
+                for tid, (row_bot, content, _assigned_bid, meta) in b["bot_rows"].items():
+                    real_set, has_synth = _extract_real_and_synthetic_bots(
+                        row_bot,
+                        clean_text(meta.get("bot_id"), 160),
+                        clean_text(meta.get("owner_bot_id"), 160),
+                    )
+                    if not has_synth:
+                        continue
+                    is_astrbot_cron = (
+                        not real_set
+                        and (
+                            row_bot.casefold() == "astrbot"
+                            or clean_text(meta.get("bot_id"), 160).casefold() == "astrbot"
+                            or clean_text(meta.get("owner_bot_id"), 160).casefold() == "astrbot"
+                        )
+                        and is_cron_system_prompt_text(content)
+                    )
+                    if is_astrbot_cron:
+                        cron_discards_here.append(tid)
+                    else:
+                        bot_rows_to_fix.append((tid, canonical_bot, meta))
+                n_bot_rows = len(bot_rows_to_fix)
+                n_cron_discards = len(cron_discards_here)
+        elif bot_conflict_kind == "multi_real_bot_split":
+            if used_fast_sql:
+                n_split_batches = len(unassigned_real_bots)
+            else:
+                for tid, (row_bot, content, assigned_bid, meta) in b["bot_rows"].items():
+                    if assigned_bid:
+                        continue
+                    real_set, has_synth = _extract_real_and_synthetic_bots(
+                        row_bot,
+                        clean_text(meta.get("bot_id"), 160),
+                        clean_text(meta.get("owner_bot_id"), 160),
+                    )
+                    if not real_set and has_synth and is_cron_system_prompt_text(content):
+                        cron_discards_here.append(tid)
+                        continue
+                    if len(real_set) == 1:
+                        owner = next(iter(real_set))
+                        split_groups_here.setdefault(owner, []).append((tid, meta))
+                n_cron_discards = len(cron_discards_here)
+                n_split_batches = len(split_groups_here)
+
+        batches_to_fix: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
+        for bid, (plat, state, last_error, meta) in b["batches"].items():
+            need_plat = has_platform_alias_conflict and (
+                (plat and plat != canonical_platform) or last_error == "platform_conflict"
+            )
+            need_bot = bot_conflict_kind == "synthetic_bot_pollution" and (
+                last_error in _BOT_CONFLICT_ERRORS
+                or is_synthetic_bot_id(meta.get("bot_id"))
+                or is_synthetic_bot_id(meta.get("owner_bot_id"))
+            )
+            if need_plat or need_bot:
+                batches_to_fix.append(
+                    (
+                        bid,
+                        canonical_platform if need_plat else "",
+                        canonical_bot if need_bot else "",
+                        state,
+                        last_error,
+                        meta,
+                    )
+                )
+        n_batches_to_fix = len(batches_to_fix)
+
+        if (
+            n_plat_rows == 0
+            and n_bot_rows == 0
+            and n_cron_discards == 0
+            and n_split_batches == 0
+            and n_batches_to_fix == 0
+            and not b["has_bot_conflict_error"]
+        ):
+            continue
+
+        conflict_kinds: list[str] = []
+        if has_platform_alias_conflict:
+            conflict_kinds.append("platform_alias")
+        if bot_conflict_kind:
+            conflict_kinds.append(bot_conflict_kind)
+
+        timeline_row_updates.extend(plat_rows_to_fix)
+        timeline_bot_updates.extend(bot_rows_to_fix)
+        timeline_cron_discards.extend(cron_discards_here)
+        if split_groups_here:
+            multi_bot_splits.append(
+                {
+                    "session_id": b["session_id"],
+                    "scope": b["scope"] or "private",
+                    "groups": split_groups_here,
+                }
+            )
         batch_updates.extend(batches_to_fix)
-        timeline_row_update_count += n_rows_to_fix
+        timeline_row_update_count += n_plat_rows
+        timeline_bot_update_count += n_bot_rows
+        timeline_cron_discard_count += n_cron_discards
+        multi_bot_split_count += n_split_batches
         batch_update_count += n_batches_to_fix
         conflict_session_ids.append(b["session_id"])
         conflicted_sessions.append(
@@ -593,59 +843,111 @@ def _inspect_onebot_platform_alias_conflict(
                 "session_id": b["session_id"],
                 "scope": b["scope"] or "unknown",
                 "label": _display_session_label(b["session_id"], b["scope"]),
-                "observed_platforms": observed,
-                "canonical_platform": canonical,
-                "timeline_rows_to_update": n_rows_to_fix,
+                "conflict_kinds": conflict_kinds,
+                "conflict_kind": conflict_kinds[0],
+                "observed_platforms": observed_platforms,
+                "canonical_platform": canonical_platform,
+                "observed_bots": all_real_bots,
+                "canonical_bot": canonical_bot,
+                "timeline_rows_to_update": n_plat_rows,
+                "bot_rows_to_update": n_bot_rows,
+                "cron_rows_to_discard": n_cron_discards,
+                "multi_bot_split_batches": n_split_batches,
                 "batches_to_update": n_batches_to_fix,
-                "has_conflict_error": bool(b["has_conflict_error"]),
+                "has_conflict_error": bool(b["has_conflict_error"] or b["has_bot_conflict_error"]),
             }
         )
 
     return {
         "sessions": conflicted_sessions,
         "timeline_row_updates": timeline_row_updates,
+        "timeline_bot_updates": timeline_bot_updates,
+        "timeline_cron_discards": timeline_cron_discards,
+        "multi_bot_splits": multi_bot_splits,
         "batch_updates": batch_updates,
         "timeline_row_update_count": timeline_row_update_count,
+        "timeline_bot_update_count": timeline_bot_update_count,
+        "timeline_cron_discard_count": timeline_cron_discard_count,
+        "multi_bot_split_count": multi_bot_split_count,
         "batch_update_count": batch_update_count,
         "conflict_session_ids": sorted(set(conflict_session_ids)),
     }
+
+
+def _describe_probe1_session_detail(item: dict[str, Any]) -> str:
+    parts: list[str] = []
+    kinds = item.get("conflict_kinds") or []
+    if "platform_alias" in kinds:
+        parts.append(
+            f"平台混用 {', '.join(item['observed_platforms'])} → 统一为 {item['canonical_platform']}"
+            f"（{item['timeline_rows_to_update']} 条时间线"
+            + (f"、{item['batches_to_update']} 个批次" if item["batches_to_update"] else "")
+            + "）"
+        )
+    if "synthetic_bot_pollution" in kinds:
+        sub = []
+        if item.get("cron_rows_to_discard"):
+            sub.append(f"逻辑排除 {item['cron_rows_to_discard']} 条定时任务系统行")
+        if item.get("bot_rows_to_update"):
+            sub.append(f"归正 {item['bot_rows_to_update']} 条合成/空 bot_id 行为 {item['canonical_bot']}")
+        if not sub:
+            sub.append(f"解除 bot_conflict 阻滞并统一归属 {item['canonical_bot']}")
+        parts.append("；".join(sub))
+    if "multi_real_bot_split" in kinds:
+        parts.append(
+            f"检测到多个真实 Bot（{', '.join(item['observed_bots'])}），"
+            f"将按 bot_id 无损拆分为 {item['multi_bot_split_batches']} 个独立摘要批次（绝不跨号合并）"
+        )
+    return "；".join(parts) or "检测到会话身份一致性冲突"
 
 
 def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
     raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=False)
     sessions = raw["sessions"]
     n_sessions = len(sessions)
-    n_rows = int(raw.get("timeline_row_update_count", len(raw["timeline_row_updates"])))
-    n_batches = int(raw.get("batch_update_count", len(raw["batch_updates"])))
+    n_rows = int(raw.get("timeline_row_update_count", 0))
+    n_bot_rows = int(raw.get("timeline_bot_update_count", 0))
+    n_cron_discards = int(raw.get("timeline_cron_discard_count", 0))
+    n_splits = int(raw.get("multi_bot_split_count", 0))
+    n_batches = int(raw.get("batch_update_count", 0))
     samples = [
         {
             "label": item["label"],
             "session_id": item["session_id"],
+            "conflict_kinds": item["conflict_kinds"],
             "observed_platforms": item["observed_platforms"],
             "canonical_platform": item["canonical_platform"],
+            "observed_bots": item["observed_bots"],
+            "canonical_bot": item["canonical_bot"],
             "timeline_rows": item["timeline_rows_to_update"],
+            "bot_rows": item["bot_rows_to_update"],
+            "cron_discards": item["cron_rows_to_discard"],
+            "multi_bot_split_batches": item["multi_bot_split_batches"],
             "batches": item["batches_to_update"],
-            "detail_zh": (
-                f"混用 {', '.join(item['observed_platforms'])} → 统一为 {item['canonical_platform']}"
-                f"（涉及 {item['timeline_rows_to_update']} 条时间线"
-                + (f"、{item['batches_to_update']} 个摘要批次" if item["batches_to_update"] else "")
-                + "）"
-            ),
+            "detail_zh": _describe_probe1_session_detail(item),
         }
         for item in sessions[:MAX_SCAN_SAMPLES]
     ]
+    detail_bits: list[str] = []
+    if n_rows:
+        detail_bits.append(f"{n_rows} 条平台别名待统一")
+    if n_bot_rows or n_cron_discards:
+        detail_bits.append(f"{n_bot_rows + n_cron_discards} 条合成/空 bot_id 污染行")
+    if n_splits:
+        detail_bits.append(f"{n_splits} 路多真实 Bot 待按号隔离分批")
+    if n_batches:
+        detail_bits.append(f"{n_batches} 个活跃摘要批次")
     issue_summary = (
-        f"发现 {n_sessions} 个会话混用了多种 OneBot 平台别名"
-        f"（共 {n_rows} 条待整理时间线"
-        + (f"、{n_batches} 个摘要批次" if n_batches else "")
-        + "），会触发 platform_conflict 卡住记忆整理。"
+        f"发现 {n_sessions} 个会话存在身份一致性冲突"
+        + (f"（{'、'.join(detail_bits)}）" if detail_bits else "")
+        + "，会触发 platform_conflict / bot_conflict 卡住记忆整理。"
     )
     probe = _build_probe_item(
         probe_id=PROBE_ONEBOT_ALIAS_CONFLICT,
-        title_zh="OneBot 平台别名冲突（摘要恢复卡死）",
-        description_zh="检查未总结时间线与活跃摘要批次中是否混杂 onebot_qq / aiocqhttp / napcat / llonebot / lagrange 等历史别名。",
-        action_hint_zh="按各会话 UMO 主平台规范统一平台标识，并解除因 platform_conflict 卡住的摘要重试状态。",
-        healthy_summary_zh="未发现 OneBot 平台别名冲突，摘要恢复窗口平台标识一致。",
+        title_zh="会话身份一致性冲突（平台别名 / 机器人标识 bot_conflict）",
+        description_zh="检查未总结时间线与活跃摘要批次中是否混杂 OneBot 历史平台别名、AstrBot 4.30 定时唤醒合成 bot_id='astrbot' 污染或多真实机器人换号混窗。",
+        action_hint_zh="统一平台别名、无损归正合成 bot_id 污染（定时模板逻辑排除不物理删除），多真实 Bot 按号独立分批绝不跨号合并。",
+        healthy_summary_zh="未发现平台别名或机器人标识（bot_conflict）冲突，摘要恢复窗口身份一致。",
         issue_summary_zh=issue_summary,
         issue_severity="high",
         affected_count=n_sessions,
@@ -658,7 +960,7 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
     with store._lock:
         with store._transaction_sync():
             conn = store._conn
-            raw = _inspect_onebot_platform_alias_conflict(conn)
+            raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=True)
             sessions = raw["sessions"]
             if not sessions:
                 return {
@@ -667,28 +969,107 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
                     "details": {
                         "sessions_fixed": 0,
                         "timeline_rows_updated": 0,
+                        "bot_rows_updated": 0,
+                        "cron_rows_discarded": 0,
+                        "multi_bot_batches_created": 0,
                         "batches_updated": 0,
                         "failures_cleared": 0,
                     },
                 }
             now = utc_now()
-            timeline_params: list[tuple[str, str]] = []
+
+            # Track per-row merged updates so platform + bot fixes on the same row never overwrite each other
+            merged_row_updates: dict[str, tuple[str | None, dict[str, Any]]] = {}
             for tid, canonical, meta in raw["timeline_row_updates"]:
-                updated_meta = dict(meta)
-                updated_meta["platform"] = canonical
-                timeline_params.append((json_dumps(updated_meta), tid))
-            if timeline_params:
+                cur_bot, cur_meta = merged_row_updates.get(tid, (None, dict(meta)))
+                cur_meta["platform"] = canonical
+                merged_row_updates[tid] = (cur_bot, cur_meta)
+
+            for tid, canonical_bot, meta in raw["timeline_bot_updates"]:
+                _cur_bot, cur_meta = merged_row_updates.get(tid, (None, dict(meta)))
+                cur_meta["bot_id"] = canonical_bot
+                cur_meta["owner_bot_id"] = canonical_bot
+                merged_row_updates[tid] = (canonical_bot, cur_meta)
+
+            platform_only_params: list[tuple[str, str]] = []
+            bot_and_meta_params: list[tuple[str, str, str]] = []
+            for tid, (new_bot, updated_meta) in merged_row_updates.items():
+                if new_bot is not None:
+                    bot_and_meta_params.append((new_bot, json_dumps(updated_meta), tid))
+                else:
+                    platform_only_params.append((json_dumps(updated_meta), tid))
+
+            if platform_only_params:
                 conn.executemany(
                     "UPDATE timeline SET metadata = ? WHERE id = ?",
-                    timeline_params,
+                    platform_only_params,
+                )
+            if bot_and_meta_params:
+                conn.executemany(
+                    "UPDATE timeline SET bot_id = ?, metadata = ? WHERE id = ?",
+                    bot_and_meta_params,
                 )
 
+            cron_discarded = 0
+            if raw["timeline_cron_discards"]:
+                for chunk in _chunked(raw["timeline_cron_discards"]):
+                    marks = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"UPDATE timeline SET checkpoint_discarded_at = ? WHERE id IN ({marks}) AND COALESCE(checkpoint_discarded_at, '') = ''",
+                        (now, *chunk),
+                    )
+                    cron_discarded += max(0, int(cur.rowcount or 0))
+
+            multi_bot_batches_created = 0
+            if raw["multi_bot_splits"] and _table_exists(conn, "summary_batches") and _table_exists(conn, "summary_batch_events"):
+                for split_spec in raw["multi_bot_splits"]:
+                    sid = split_spec["session_id"]
+                    scope = split_spec["scope"]
+                    for owner_bot, group_items in sorted(split_spec["groups"].items()):
+                        if not group_items:
+                            continue
+                        batch_id = f"sb_clinic_{secrets.token_hex(10)}"
+                        first_meta = dict(group_items[0][1] or {})
+                        batch_meta = {
+                            "platform": clean_text(first_meta.get("platform"), 80),
+                            "bot_id": owner_bot,
+                            "owner_bot_id": owner_bot,
+                            "persona_id": clean_text(first_meta.get("persona_id"), 96),
+                        }
+                        if scope == "private":
+                            uid = clean_text(first_meta.get("user_id") or first_meta.get("participant_user_id"), 120)
+                            if uid:
+                                batch_meta["user_id"] = uid
+                        else:
+                            gid = clean_text(first_meta.get("group_id") or first_meta.get("source_group_id"), 120)
+                            if gid:
+                                batch_meta["group_id"] = gid
+                        conn.execute(
+                            """
+                            INSERT INTO summary_batches(
+                                id, session_id, scope, state, automatic_calls, repair_used,
+                                next_retry_at, retry_reason, lease_token, lease_expires_at,
+                                leased_session_revision, last_error, metadata, memory_id,
+                                created_at, updated_at
+                            ) VALUES(?, ?, ?, 'pending', 0, 0, NULL, '', '', NULL, 0, '', ?, '', ?, ?)
+                            """,
+                            (batch_id, sid, scope, json_dumps(batch_meta), now, now),
+                        )
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO summary_batch_events(event_id, batch_id) VALUES(?, ?)",
+                            [(tid, batch_id) for tid, _m in group_items],
+                        )
+                        multi_bot_batches_created += 1
+
             batches_updated = 0
-            for bid, canonical, state, last_error, meta in raw["batch_updates"]:
+            for bid, canonical_plat, canonical_bot, state, last_error, meta in raw["batch_updates"]:
                 updated_meta = dict(meta)
-                if updated_meta.get("platform") or not _is_cron_transport_meta(updated_meta):
-                    updated_meta["platform"] = canonical
-                if last_error == "platform_conflict":
+                if canonical_plat and (updated_meta.get("platform") or not _is_cron_transport_meta(updated_meta)):
+                    updated_meta["platform"] = canonical_plat
+                if canonical_bot:
+                    updated_meta["bot_id"] = canonical_bot
+                    updated_meta["owner_bot_id"] = canonical_bot
+                if last_error in _IDENTITY_CONFLICT_ERRORS:
                     if state == "quarantined":
                         conn.execute(
                             """
@@ -727,11 +1108,13 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
 
             failures_cleared = 0
             if raw["conflict_session_ids"] and _table_exists(conn, "summary_failures"):
+                err_marks = ",".join("?" for _ in _IDENTITY_CONFLICT_ERRORS)
+                err_vals = tuple(sorted(_IDENTITY_CONFLICT_ERRORS))
                 for chunk in _chunked(raw["conflict_session_ids"]):
                     marks = ",".join("?" for _ in chunk)
                     cur = conn.execute(
-                        f"DELETE FROM summary_failures WHERE session_id IN ({marks}) AND last_error = 'platform_conflict'",
-                        tuple(chunk),
+                        f"DELETE FROM summary_failures WHERE session_id IN ({marks}) AND last_error IN ({err_marks})",
+                        (*chunk, *err_vals),
                     )
                     failures_cleared += max(0, int(cur.rowcount or 0))
 
@@ -740,14 +1123,22 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
                 "already_healthy": False,
                 "details": {
                     "sessions_fixed": len(sessions),
-                    "timeline_rows_updated": len(timeline_params),
+                    "timeline_rows_updated": len(raw["timeline_row_updates"]),
+                    "bot_rows_updated": len(raw["timeline_bot_updates"]),
+                    "cron_rows_discarded": cron_discarded,
+                    "multi_bot_batches_created": multi_bot_batches_created,
                     "batches_updated": batches_updated,
                     "failures_cleared": failures_cleared,
                     "sessions": [
                         {
                             "session_id": item["session_id"],
+                            "conflict_kinds": item["conflict_kinds"],
                             "canonical_platform": item["canonical_platform"],
+                            "canonical_bot": item["canonical_bot"],
                             "timeline_rows_updated": item["timeline_rows_to_update"],
+                            "bot_rows_updated": item["bot_rows_to_update"],
+                            "cron_rows_discarded": item["cron_rows_to_discard"],
+                            "multi_bot_split_batches": item["multi_bot_split_batches"],
                             "batches_updated": item["batches_to_update"],
                         }
                         for item in sessions[:MAX_PREVIEW_ITEMS]
@@ -1156,6 +1547,20 @@ def _apply_empty_text_fts_drift_sync(store: Any) -> dict[str, Any]:
                     },
                 }
 
+            def _fts_supports_direct_delete() -> bool:
+                if not getattr(store, "_fts_uses_rowid", True):
+                    return False
+                row = conn.execute(
+                    "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'"
+                ).fetchone()
+                if row is None:
+                    return False
+                sql_lower = str(row[0] or "").lower()
+                is_contentless = ("content=''" in sql_lower) or ('content=""' in sql_lower)
+                if is_contentless and "contentless_delete=1" not in sql_lower:
+                    return False
+                return True
+
             fts_table_recreated = False
             if fts_table_missing:
                 conn.execute("DROP TABLE IF EXISTS memory_fts")
@@ -1173,14 +1578,20 @@ def _apply_empty_text_fts_drift_sync(store: Any) -> dict[str, Any]:
                     )
                 fts_table_recreated = True
 
+            can_direct_delete_fts = _table_exists(conn, "memory_fts") and _fts_supports_direct_delete()
+            need_full_fts_rebuild = False
+
             empty_removed = 0
             if empty_items:
                 empty_ids = [item["memory_id"] for item in empty_items]
                 empty_rids = [item["rowid"] for item in empty_items]
                 if _table_exists(conn, "memory_fts"):
-                    for chunk in _chunked(empty_rids):
-                        marks = ",".join("?" for _ in chunk)
-                        conn.execute(f"DELETE FROM memory_fts WHERE rowid IN ({marks})", tuple(chunk))
+                    if can_direct_delete_fts:
+                        for chunk in _chunked(empty_rids):
+                            marks = ",".join("?" for _ in chunk)
+                            conn.execute(f"DELETE FROM memory_fts WHERE rowid IN ({marks})", tuple(chunk))
+                    else:
+                        need_full_fts_rebuild = True
                 for dep_table, dep_col in (
                     ("memory_embeddings", "memory_id"),
                     ("review_queue", "memory_id"),
@@ -1201,10 +1612,23 @@ def _apply_empty_text_fts_drift_sync(store: Any) -> dict[str, Any]:
 
             orphan_removed = 0
             if orphan_rowids and _table_exists(conn, "memory_fts"):
-                for chunk in _chunked(orphan_rowids):
-                    marks = ",".join("?" for _ in chunk)
-                    cur = conn.execute(f"DELETE FROM memory_fts WHERE rowid IN ({marks})", tuple(chunk))
-                    orphan_removed += max(0, int(cur.rowcount or 0))
+                if can_direct_delete_fts:
+                    for chunk in _chunked(orphan_rowids):
+                        marks = ",".join("?" for _ in chunk)
+                        cur = conn.execute(f"DELETE FROM memory_fts WHERE rowid IN ({marks})", tuple(chunk))
+                        orphan_removed += max(0, int(cur.rowcount or 0))
+                else:
+                    orphan_removed = len(orphan_rowids)
+                    need_full_fts_rebuild = True
+
+            if need_full_fts_rebuild:
+                # SQLite < 3.43 traditional contentless FTS5 (content='' without contentless_delete=1)
+                # forbids DELETE statements; rebuild safely by recreating the FTS5 table.
+                conn.execute("DROP TABLE IF EXISTS memory_fts")
+                store._create_memory_fts_table_sync()
+                store._fts_enabled = True
+                store._fts_uses_rowid = True
+                fts_table_recreated = True
 
             # Re-query missing FTS rowids inside transaction so table recreation and deletions stay exact.
             missing_inserted = 0
@@ -2045,32 +2469,56 @@ def preview_health_clinic_fix_sync(
                     "session_id": item["session_id"],
                     "scope": item["scope"],
                     "label": item["label"],
+                    "conflict_kinds": item["conflict_kinds"],
                     "observed_platforms": item["observed_platforms"],
                     "canonical_platform": item["canonical_platform"],
+                    "observed_bots": item["observed_bots"],
+                    "canonical_bot": item["canonical_bot"],
                     "timeline_rows_to_update": item["timeline_rows_to_update"],
+                    "bot_rows_to_update": item["bot_rows_to_update"],
+                    "cron_rows_to_discard": item["cron_rows_to_discard"],
+                    "multi_bot_split_batches": item["multi_bot_split_batches"],
                     "batches_to_update": item["batches_to_update"],
-                    "detail_zh": (
-                        f"{item['label']}：将 {item['timeline_rows_to_update']} 条时间线"
-                        + (f"与 {item['batches_to_update']} 个摘要批次" if item["batches_to_update"] else "")
-                        + f"的平台标识统一为 {item['canonical_platform']}"
-                    ),
+                    "detail_zh": f"{item['label']}：{_describe_probe1_session_detail(item)}",
                 }
                 for item in sessions[:MAX_PREVIEW_ITEMS]
             ]
-            n_rows = int(raw.get("timeline_row_update_count", len(raw["timeline_row_updates"])))
-            n_batches = int(raw.get("batch_update_count", len(raw["batch_updates"])))
-            planned = (
-                [
-                    f"将 {len(sessions)} 个冲突会话中的 {n_rows} 条时间线 metadata.platform 按各会话 UMO 主平台规范统一。",
-                    f"同步规范 {n_batches} 个活跃摘要批次的平台标识，并解除因 platform_conflict 卡住的重试/隔离状态。",
-                    "保留所有原始聊天内容与其他元数据字段不变。",
-                ]
-                if sessions
-                else ["当前无平台别名冲突，无需修改任何数据。"]
-            )
+            n_rows = int(raw.get("timeline_row_update_count", 0))
+            n_bot_rows = int(raw.get("timeline_bot_update_count", 0))
+            n_cron = int(raw.get("timeline_cron_discard_count", 0))
+            n_splits = int(raw.get("multi_bot_split_count", 0))
+            n_batches = int(raw.get("batch_update_count", 0))
+            planned: list[str] = []
+            if n_rows:
+                planned.append(
+                    f"将 {len(sessions)} 个冲突会话中的 {n_rows} 条时间线 metadata.platform 按各会话 UMO 主平台规范统一。"
+                )
+            if n_bot_rows or n_cron:
+                planned.append(
+                    f"无损清理 {n_bot_rows + n_cron} 条合成/空 bot_id 污染行（其中定时任务模板行仅做逻辑排除不物理删除，其余归正至会话唯一真实 bot_id）。"
+                )
+            if n_splits:
+                planned.append(
+                    f"对多真实 Bot 混窗会话按 bot_id 拆分为 {n_splits} 个独立待总结批次，绝不跨号合并（若确属同人换号可使用维护页『主人重绑』迁移）。"
+                )
+            if n_batches:
+                planned.append(
+                    f"同步规范 {n_batches} 个活跃摘要批次并解除因 platform_conflict / bot_conflict 卡住的重试/隔离状态。"
+                )
+            if not planned:
+                planned = (
+                    ["解除历史冲突失败记录并保留所有原始聊天内容不变。"]
+                    if sessions
+                    else ["当前无平台别名或机器人标识冲突，无需修改任何数据。"]
+                )
+            else:
+                planned.append("保留所有原始聊天内容与其他元数据字段不变。")
             counts = {
                 "sessions": len(sessions),
                 "timeline_rows": n_rows,
+                "bot_rows": n_bot_rows,
+                "cron_discards": n_cron,
+                "multi_bot_splits": n_splits,
                 "batches": n_batches,
             }
         elif normalized == PROBE_LEGACY_PARTIAL_EDGE_INDEX:
@@ -2546,7 +2994,13 @@ async def apply_health_clinic_fix(
         affected = max(0, int(outcome.get("affected") or 0))
         already_healthy = bool(outcome.get("already_healthy", affected == 0))
         caches_invalidated = (
-            _invalidate_caches_after_repair(store, service, normalized)
+            await _run_store_op(
+                store,
+                _invalidate_caches_after_repair,
+                store,
+                service,
+                normalized,
+            )
             if not already_healthy
             else []
         )
