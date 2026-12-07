@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -288,7 +289,8 @@ class MemoryCompanionPlugin(Star):
         if isinstance(raw.get("performance"), dict):
             nested = config.float("memory_injection.hook_request_budget_seconds", 0.0)
             legacy = config.float("hook_request_budget_seconds", 0.0)
-            if nested <= 0 and legacy > 0:
+            nested_unset = (not math.isfinite(nested)) or nested <= 0
+            if nested_unset and math.isfinite(legacy) and legacy > 0:
                 return legacy
             from .core.performance_tuning import resolve_performance_plan
 
@@ -298,7 +300,7 @@ class MemoryCompanionPlugin(Star):
             "hook_request_budget_seconds",
         ):
             budget = config.float(key, 0.0)
-            if budget > 0:
+            if math.isfinite(budget) and budget > 0:
                 return budget
         return 0.0
 
@@ -306,8 +308,8 @@ class MemoryCompanionPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         """LLM 请求前钩子：注入记忆上下文，支持可配置的熔断预算。
 
-        预算只覆盖插件自身工作（默认 2 秒，上限 8 秒），不含记忆 Provider 的
-        模型调用等待。
+        预算只覆盖插件自身工作（默认跟随性能档位 2/3/3/5 秒，未启用性能档位时兜底 3 秒，
+        上限 8 秒），不含记忆 Provider 的模型调用等待。
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
