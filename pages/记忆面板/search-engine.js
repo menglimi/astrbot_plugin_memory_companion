@@ -1850,6 +1850,7 @@
     performance: "性能调优",
     identity: "跨平台身份",
     external_api: "外部记忆接口",
+    recall_gate: "语义召回门控",
   });
 
   const PANEL_PERF_PARAM_ALIASES = Object.freeze({
@@ -1942,6 +1943,21 @@
     "atlas.full_graph_max_nodes": ["完整关系网节点上限", "完整图谱节点", "星图完整节点"],
     "atlas.cache_ttl_seconds": ["星图缓存有效期", "星图缓存", "星图刷新间隔"],
     "atlas.background_prewarm_enabled": ["星图后台自动预热", "星图预热", "后台预热"],
+    "recall_gate.mode": [
+      "语义召回门控模式",
+      "召回门控",
+      "语义门控",
+      "自动复用决策总线并安全降级（auto · 推荐）",
+      "仅使用语义决策（laya_only）",
+      "仅使用本地规则（rules_only）",
+      "关闭语义召回门控（off）",
+    ],
+    "recall_gate.timeout_seconds": [
+      "语义召回门控超时",
+      "语义召回门控超时（秒）",
+      "门控超时",
+      "召回门控超时",
+    ],
   });
 
   const PANEL_NAV_ENTRIES = [

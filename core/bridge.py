@@ -22,6 +22,7 @@ from .capability_probe import (
 )
 from .context_consumer import consume_context_projection
 from .identity import session_target_id
+from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .local_time import local_tz, timezone_name
 from .models import (
     EntityRef,
@@ -2365,19 +2366,25 @@ class MemoryCompanionBridge:
         companion_bot_energy: float = 0.0,
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> str:
         if not self._active:
             return ""
-        return await self._plugin.bridge_compose_injection(
-            query,
-            session_context=session_context,
-            top_k=top_k,
-            max_chars=max_chars,
-            companion_bot_mood=companion_bot_mood,
-            companion_bot_energy=companion_bot_energy,
-            p5_attestation=p5_attestation,
-            p5_attestation_consumer=p5_attestation_consumer,
-        )
+        kwargs: dict[str, Any] = {
+            "session_context": session_context,
+            "top_k": top_k,
+            "max_chars": max_chars,
+            "companion_bot_mood": companion_bot_mood,
+            "companion_bot_energy": companion_bot_energy,
+            "p5_attestation": p5_attestation,
+            "p5_attestation_consumer": p5_attestation_consumer,
+        }
+        if laya_turn_bundle is not None:
+            kwargs["laya_turn_bundle"] = laya_turn_bundle
+        if turn_intent_bundle is not None:
+            kwargs["turn_intent_bundle"] = turn_intent_bundle
+        return await self._plugin.bridge_compose_injection(query, **kwargs)
 
     async def compose_context(
         self,
@@ -2391,20 +2398,27 @@ class MemoryCompanionBridge:
         retrieval_profile: str = "",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> str:
         if not self._active:
             return ""
-        return await self._plugin.bridge_compose_context(
-            query=query,
-            session_context=session_context,
-            top_k=top_k,
-            max_chars=max_chars,
-            companion_bot_mood=companion_bot_mood,
-            companion_bot_energy=companion_bot_energy,
-            retrieval_profile=retrieval_profile,
-            p5_attestation=p5_attestation,
-            p5_attestation_consumer=p5_attestation_consumer,
-        )
+        kwargs: dict[str, Any] = {
+            "query": query,
+            "session_context": session_context,
+            "top_k": top_k,
+            "max_chars": max_chars,
+            "companion_bot_mood": companion_bot_mood,
+            "companion_bot_energy": companion_bot_energy,
+            "retrieval_profile": retrieval_profile,
+            "p5_attestation": p5_attestation,
+            "p5_attestation_consumer": p5_attestation_consumer,
+        }
+        if laya_turn_bundle is not None:
+            kwargs["laya_turn_bundle"] = laya_turn_bundle
+        if turn_intent_bundle is not None:
+            kwargs["turn_intent_bundle"] = turn_intent_bundle
+        return await self._plugin.bridge_compose_context(**kwargs)
 
     async def correct_user_memory(self, *, event: Any, **kwargs: Any) -> dict[str, Any]:
         if not self._active:
@@ -2548,16 +2562,40 @@ class MemoryCompanionBridge:
         top_k: int = 5,
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> dict[str, Any]:
         if not self._active:
             return {"ok": False, "items": [], "error": "bridge_inactive"}
-        return await self._plugin.tool_recall(
-            event,
-            query,
-            top_k=top_k,
-            p5_attestation=p5_attestation,
-            p5_attestation_consumer=p5_attestation_consumer,
-        )
+        kwargs: dict[str, Any] = {
+            "top_k": top_k,
+            "p5_attestation": p5_attestation,
+            "p5_attestation_consumer": p5_attestation_consumer,
+        }
+        if laya_turn_bundle is not None:
+            kwargs["laya_turn_bundle"] = laya_turn_bundle
+        if turn_intent_bundle is not None:
+            kwargs["turn_intent_bundle"] = turn_intent_bundle
+        return await self._plugin.tool_recall(event, query, **kwargs)
+
+    def evaluate_recall_bundle(
+        self,
+        *,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
+        text: str = "",
+        recall_gate_mode: str = "",
+    ) -> dict[str, Any]:
+        """Pure-contract preview of how a shared host turn bundle gates recall."""
+        svc = getattr(self._plugin, "service", None)
+        cfg = getattr(svc, "config", None) if svc is not None else None
+        return evaluate_shared_recall_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            text=text,
+            recall_gate_mode=recall_gate_mode,
+            config=cfg,
+        ).to_dict()
 
     @staticmethod
     async def _run_store_sync(store: Any, fn: Any, *args: Any) -> Any:

@@ -101,6 +101,27 @@ class ImportanceEvaluator:
             text for text in (clean_text(value, 40) for value in values) if text
         )
 
+    @classmethod
+    def _has_authoritative_llm_output(
+        cls,
+        metadata: dict[str, Any],
+    ) -> bool:
+        """Whether this record carries explicit authoritative LLM summarizer output."""
+        if metadata.get("llm_structured_authoritative") is True:
+            return True
+        if metadata.get("llm_importance_authoritative") is True:
+            return True
+        raw_imp = metadata.get("llm_importance")
+        return raw_imp is not None and not isinstance(raw_imp, bool)
+
+    @staticmethod
+    def _authoritative_ceiling(record: MemoryRecord) -> float:
+        if record.lifecycle == "raw_event":
+            return 0.56
+        if record.memory_type == "memory_decay_summary":
+            return 0.82
+        return 0.95
+
     def calibrate(self, record: MemoryRecord, *, source: str = "") -> MemoryRecord:
         base = self._base_importance(record.importance)
         dimensions = self.persona_dimensions(record)
@@ -111,8 +132,12 @@ class ImportanceEvaluator:
         score = self.evaluate(record, base=base, dimensions=dimensions)
         record.importance = score
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        llm_authoritative = self._has_authoritative_llm_output(metadata)
         metadata.setdefault("base_importance", round(base, 3))
         metadata["importance_evaluator"] = self.version
+        metadata["importance_authority"] = (
+            "llm_authoritative" if llm_authoritative else "lexicon_fallback"
+        )
         metadata["persona_importance"] = dimensions["persona_importance"]
         metadata["relationship_weight"] = dimensions["relationship_weight"]
         metadata["emotional_weight"] = dimensions["emotional_weight"]
@@ -150,6 +175,15 @@ class ImportanceEvaluator:
         dimensions: dict[str, Any] | None = None,
     ) -> float:
         base_score = self._base_importance(record.importance if base is None else base)
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        if self._has_authoritative_llm_output(metadata):
+            raw_llm_imp = metadata.get("llm_importance")
+            if raw_llm_imp is not None and not isinstance(raw_llm_imp, bool):
+                llm_score = self._base_importance(raw_llm_imp)
+            else:
+                llm_score = base_score
+            ceiling = self._authoritative_ceiling(record)
+            return round(max(0.0, min(ceiling, llm_score)), 3)
         text = self._memory_text(record)
         compact = re.sub(r"\s+", "", text.lower())
         dimensions = dimensions or self.persona_dimensions(record)

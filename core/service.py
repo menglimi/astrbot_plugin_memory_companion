@@ -162,6 +162,13 @@ from .provenance import observed_from_companion_snapshot
 from .provenance_store import ProvenanceLedger, load_or_create_integrity_key
 from .portrait_service import PortraitService
 from .qq_history import QQHistoryReader
+from .recall_gate import (
+    HybridRecallGate,
+    RecallGateDecision,
+    resolve_recall_gate_mode,
+)
+
+_TURN_TRACE_UNSET = object()
 from .reply_chain import ReplyChainResolver
 from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
@@ -220,8 +227,16 @@ from .query_session import (
     query_context,
     track_query,
 )
+from .laya_turn_bundle import (
+    evaluate_shared_recall_bundle,
+    extract_raw_laya_turn_bundle,
+)
 from .scoped_store import ScopedStore
-from .summarizer import MemorySummarizer, SummaryFormatError
+from .summarizer import (
+    MemorySummarizer,
+    SummaryFormatError,
+    normalize_weight_adjustment,
+)
 from .summary_admission import SummaryAdmission, SummaryAdmissionMethods
 from .summary_batches import SummarySessionRevisionMismatchError
 from .summary_status import SummaryStatusMethods
@@ -1061,7 +1076,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max(1, self.config.int("memory_summary.max_concurrent_calls", 1))
         )
         self._embedding_provider_warned: set[str] = set()
-        self._last_retrieval_path_info: dict[str, Any] = {}
+        self._retrieval_path_info_var: ContextVar[Any] = ContextVar(
+            f"mc_retrieval_path_info_{id(self)}", default=_TURN_TRACE_UNSET
+        )
+        self._last_retrieval_path_info_fallback: dict[str, Any] | None = {}
+        self._recall_gate_trace_var: ContextVar[Any] = ContextVar(
+            f"mc_recall_gate_trace_{id(self)}", default=_TURN_TRACE_UNSET
+        )
+        self._last_recall_gate_trace_fallback: dict[str, Any] = {}
+        self._recall_gate_traces_by_session: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.recall_gate = HybridRecallGate(self.config, context=self.context)
         self._hook_stage_timer: _HookStageTimer | None = None
         self._retrieval_result_cache: dict[str, dict[str, Any]] = {}
         self._retrieval_result_cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "evictions": 0}
@@ -1803,6 +1827,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # Clear per-turn retrieval telemetry so skipped or cancelled turns do
         # not inherit the previous turn's _last_retrieval_path_info.
         self._last_retrieval_path_info = None
+        self._last_recall_gate_trace = {}
         remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         if bool(getattr(event, "private_companion_req036_denied", False)):
@@ -2139,6 +2164,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "current_window_candidates", "keyword_candidates", "keyword_fallback_used",
                 "filtered_candidate_count", "keyword_hit_too_weak_count",
                 "bundle_lock_wait_ms", "bundle_queries_ms", "bundle_parse_ms", "bundle_inner_ms",
+                "recall_gate",
             )
             if key in retrieval_info
         }
@@ -2713,90 +2739,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     @staticmethod
     def _extract_optional_laya_turn_bundle(event: Any = None, req: Any = None) -> Any:
-        def _usable_bundle(candidate: Any) -> Any:
-            if candidate is None or candidate == "":
-                return None
-            if getattr(candidate, "is_laya_bundle", None) is False:
-                return None
-            if isinstance(candidate, Mapping):
-                if not candidate:
-                    return None
-                if candidate.get("is_laya_bundle") is False:
-                    return None
-                raw_source = candidate.get("source", "")
-                if raw_source is not None and not isinstance(raw_source, str):
-                    return None
-                norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
-                if norm_source and norm_source != "laya_bundle":
-                    return None
-                if any(
-                    isinstance(candidate.get(field), str) and candidate.get(field).strip()
-                    for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
-                ):
-                    return candidate
-                return None
-            raw_source = getattr(candidate, "source", "")
-            if raw_source is not None and not isinstance(raw_source, str):
-                return None
-            norm_source = clean_text(raw_source, 48).lower() if isinstance(raw_source, str) else ""
-            if norm_source and norm_source != "laya_bundle":
-                return None
-            if any(
-                isinstance(getattr(candidate, field, None), str)
-                and getattr(candidate, field).strip()
-                for field in ("memory_recall_need", "turn_tone", "emotional_tone", "turn_posture")
-            ):
-                return candidate
-            return None
-
-        def _from_core_context(core_ctx: Any) -> Any:
-            if not isinstance(core_ctx, Mapping):
-                return None
-            prepared = core_ctx.get("prepared")
-            if isinstance(prepared, Mapping):
-                for key in ("laya_turn_bundle", "turn_intent_bundle"):
-                    found = _usable_bundle(prepared.get(key))
-                    if found is not None:
-                        return found
-            for key in ("laya_turn_bundle", "turn_intent_bundle"):
-                found = _usable_bundle(core_ctx.get(key))
-                if found is not None:
-                    return found
-            return None
-
-        bundle_keys = (
-            "_companion_v2_laya_turn_bundle",
-            "laya_turn_bundle",
-            "private_companion_laya_turn_bundle",
-            "private_companion_turn_intent_bundle",
-            "turn_intent_bundle",
-        )
-        for source in (event, req):
-            if source is None:
-                continue
-            for extra_key in bundle_keys:
-                found = _usable_bundle(_read_event_extra(source, extra_key))
-                if found is not None:
-                    return found
-            found = _from_core_context(_read_event_extra(source, "_companion_v2_core_reply_context"))
-            if found is not None:
-                return found
-            if isinstance(source, Mapping):
-                for map_key in bundle_keys:
-                    found = _usable_bundle(source.get(map_key))
-                    if found is not None:
-                        return found
-                found = _from_core_context(source.get("_companion_v2_core_reply_context"))
-                if found is not None:
-                    return found
-            for attr in bundle_keys:
-                found = _usable_bundle(getattr(source, attr, None))
-                if found is not None:
-                    return found
-            found = _from_core_context(getattr(source, "_companion_v2_core_reply_context", None))
-            if found is not None:
-                return found
-        return None
+        """Extract an authoritative shared Laya turn bundle via the single shared contract."""
+        return extract_raw_laya_turn_bundle(event, req)
 
     @staticmethod
     def _is_canonical_chat_umo(session_id: str, scope: str, platform: str) -> bool:
@@ -5634,6 +5578,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         companion_bot_energy: float = 0.0,
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
         _p5_gate_passed: bool = False,
     ) -> str:
         if not _p5_gate_passed:
@@ -5648,10 +5594,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         query_text = clean_text(query or ctx.message_text, 1400)
         if not query_text:
             return ""
+        bundle_eval = evaluate_shared_recall_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            sources=(session_context,),
+            text=query_text,
+            config=self.config,
+        )
+        if bundle_eval.handled and not bundle_eval.allow:
+            return ""
+        effective_top_k = top_k or self.config.int("memory_injection.top_k", 4)
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "light":
+                effective_top_k = max(1, min(effective_top_k, max(2, int(round(effective_top_k * 0.6)))))
+            elif bundle_eval.recall_need == "deep":
+                effective_top_k = max(effective_top_k, int(round(effective_top_k * 1.25)))
         return await self._compose_memory_injection(
             ctx,
             explicit_query=query_text,
-            top_k=top_k or self.config.int("memory_injection.top_k", 4),
+            top_k=effective_top_k,
             max_chars=max_chars or self.config.int("memory_injection.max_chars", MAX_INJECTION_CHARS),
             note="bridge_injection",
             write_log=False,
@@ -5671,6 +5632,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         retrieval_profile: str = "",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> str:
         gate = await self._p5_gate(
             sink="bridge_serialization",
@@ -5707,6 +5670,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_chars=max_chars,
             companion_bot_mood=companion_bot_mood,
             companion_bot_energy=companion_bot_energy,
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
             _p5_gate_passed=True,
         )
 
@@ -6783,8 +6748,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         admin_read_all: bool = False,
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
+        recall_depth: str = "normal",
     ):
         ctx = self._normalized_session_context(ctx)
+        depth = clean_text(recall_depth, 24).lower()
+        if depth not in {"light", "normal", "deep"}:
+            depth = "normal"
         if not admin_read_all and not self._scope_feature_enabled(ctx, "recall"):
             self._last_retrieval_path_info = {
                 "mode": "disabled",
@@ -6811,6 +6780,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             capped_slots=capped_slots,
             target_filter=target_filter,
         )
+        if depth != "normal":
+            cache_key = f"{cache_key}:depth={depth}"
         cached = self._get_retrieval_cache(cache_key)
         if isinstance(cached, dict):
             results = deepcopy(cached.get("results") or [])
@@ -6847,6 +6818,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._last_intent_profile = dict(self._last_retrieval_path_info.get("intent_profile") or {})
             return results, blocked, slot_map
         engine = await self._retrieval_engine(ctx, admin_read_all=admin_read_all)
+        if depth == "light":
+            engine.knowledge_graph_enabled = False
         if not self.config.bool("context_orchestration.enabled", True):
             results, blocked = await engine.search_with_diagnostics(
                 query,
@@ -10758,6 +10731,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             await self._persist_summary_interaction_events(summary_ctx, payload or {}, batch_id, rows)
             await self._apply_summary_memory_feedback(summary_ctx, payload or {}, batch_id, rows)
+            await self._apply_summary_weight_adjustment(
+                summary_ctx,
+                payload or {},
+                batch_id,
+                rows,
+                evidence_gate_passed=evidence_gate_passed,
+            )
             await self._record_verified_group_bot_self_facts(summary_ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(summary_ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(summary_ctx, record, payload or {}, memory_id)
@@ -10949,6 +10929,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
             elif isinstance(payload.get("open_loops"), list) and payload.get("open_loops"):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
+            wa = normalize_weight_adjustment(payload.get("weight_adjustment"))
+            if wa["action"] != "none":
+                extra["weight_adjustment"] = wa
+            elif payload.get("_weight_adjustment_structured") is True:
+                extra["weight_adjustment_structured"] = True
+            if payload.get("_llm_structured_authoritative") is True:
+                extra["llm_structured_authoritative"] = True
+            if payload.get("_llm_importance_explicit") is True:
+                extra["llm_importance"] = payload.get("importance")
         participant_ids: list[str] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -11145,6 +11134,103 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx.session_id, memory_id, self._describe_exception(exc),
                 )
         return updated
+
+    async def _apply_summary_weight_adjustment(
+        self,
+        ctx: SessionContext,
+        payload: dict[str, Any],
+        batch_id: str,
+        rows: list[dict[str, Any]],
+        *,
+        evidence_gate_passed: bool = True,
+    ) -> dict[str, Any]:
+        """Apply LLM-verified Rule 29 ``weight_adjustment`` under H6 & group target-person guards."""
+        if not evidence_gate_passed or not self.config.bool("persona_memory.weight_enabled", True):
+            return {"applied": False, "action": "none"}
+        wa = normalize_weight_adjustment((payload or {}).get("weight_adjustment"))
+        action = wa["action"]
+        if action == "none":
+            return {"applied": False, "action": "none"}
+
+        scope = clean_text(getattr(ctx, "scope", ""), 24).lower()
+        user_id = clean_text(getattr(ctx, "user_id", ""), 120)
+        if scope == "group":
+            row_user_ids = {
+                clean_text(row.get("subject_id"), 120)
+                for row in (rows or [])
+                if isinstance(row, dict)
+                and clean_text(row.get("event_type"), 40).lower() == "user_message"
+                and clean_text(row.get("subject_id"), 120) not in {"", "self"}
+            }
+            candidate_target = clean_text(wa.get("target"), 120)
+            if candidate_target and candidate_target in row_user_ids:
+                user_id = candidate_target
+            elif len(row_user_ids) == 1 and candidate_target.lower() in {"", "speaker"}:
+                user_id = next(iter(row_user_ids))
+            else:
+                return {
+                    "applied": False,
+                    "action": action,
+                    "code": "group_target_ambiguous_or_not_speaker",
+                }
+        if not user_id:
+            return {"applied": False, "action": action, "code": "user_required"}
+
+        platform = clean_text(getattr(ctx, "platform", ""), 40)
+        bot_id = self._bot_subject_id(ctx)
+        current = await self.store.person_weight(
+            user_id=user_id,
+            platform=platform,
+            bot_id=bot_id,
+        )
+        try:
+            current_weight = int(current.get("weight") or 0)
+        except (TypeError, ValueError):
+            current_weight = 0
+        if action == "boost":
+            target_weight = min(95, max(current_weight + 8, 25))
+        elif action == "demote":
+            target_weight = max(1, current_weight - 15) if current_weight > 1 else current_weight
+        else:  # forget
+            target_weight = max(1, min(current_weight, 10)) if current_weight > 1 else current_weight
+        decision = can_change_person_weight(
+            ctx,
+            self.config,
+            action="set",
+            target_weight=target_weight,
+            current_weight=current_weight,
+            weight_adjustment=wa,
+        )
+        if not decision.allowed:
+            return {
+                "applied": False,
+                "action": action,
+                "code": decision.code,
+                "weight": current_weight,
+            }
+        info = await self.store.set_person_weight(
+            user_id=user_id,
+            weight=target_weight,
+            platform=platform,
+            bot_id=bot_id,
+        )
+        logger.info(
+            "[MemoryCompanion] 总结结构化分量调整已应用: session=%s batch=%s user=%s action=%s %s->%s",
+            ctx.session_id,
+            clean_text(batch_id, 80),
+            user_id,
+            action,
+            current_weight,
+            int((info or {}).get("weight") or target_weight),
+        )
+        return {
+            "applied": True,
+            "action": action,
+            "before": current_weight,
+            "after": int((info or {}).get("weight") or target_weight),
+            "target": user_id,
+            "reason": wa.get("reason", ""),
+        }
 
     async def _store_summary_evidence_candidate(
         self,
@@ -12809,12 +12895,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             current_weight = int(current.get("weight") or 0)
         except (TypeError, ValueError):
             current_weight = 0
+        structured_weight_adjustment = (
+            getattr(event, "summary_weight_adjustment", None)
+            or _read_event_extra(event, "summary_weight_adjustment")
+            or getattr(event, "weight_adjustment", None)
+            or _read_event_extra(event, "weight_adjustment")
+        )
         decision = can_change_person_weight(
             ctx,
             self.config,
             action=normalized,
             target_weight=weight,
             current_weight=current_weight,
+            weight_adjustment=structured_weight_adjustment,
         )
         if not decision.allowed:
             return {
@@ -13647,6 +13740,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         target_scope: str = "auto",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
+        laya_turn_bundle: Any = None,
+        turn_intent_bundle: Any = None,
     ) -> dict[str, Any]:
         from .target_resolver import (
             normalize_target_scope,
@@ -13680,6 +13775,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "state": p5_gate.get("state", "degraded"),
                 "error": p5_gate.get("error_code", "p5_attestation_required"),
                 "memories": [],
+            }
+
+        bundle_eval = evaluate_shared_recall_bundle(
+            laya_turn_bundle=laya_turn_bundle,
+            turn_intent_bundle=turn_intent_bundle,
+            sources=(event,),
+            text=query,
+            config=self.config,
+        )
+        if bundle_eval.handled and not bundle_eval.allow:
+            return {
+                "ok": True,
+                "state": p5_gate.get("state", "legacy"),
+                "usage": "",
+                "memories": [],
+                "skipped": True,
+                "reason": bundle_eval.reason,
+                "recall_source": bundle_eval.source,
+                "memory_recall_need": "none",
             }
 
         target_filter = None
@@ -13727,6 +13841,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             target_filter = resolution.target
 
         limit = max(1, min(10, int(top_k or 5)))
+        if bundle_eval.handled:
+            if bundle_eval.recall_need == "light":
+                limit = max(1, min(limit, max(2, int(round(limit * 0.6)))))
+            elif bundle_eval.recall_need == "deep":
+                limit = min(10, max(limit, int(round(limit * 1.25))))
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,
@@ -17316,19 +17435,70 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "route_layer": decision.layer,
             }
         else:
-            retrieval_top_k = self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent)
-            results, blocked, slot_map = await self._await_profiled_stage(
-                self.search_context_slots(
-                    retrieval_query,
+            recall_gate_decision = await self._await_profiled_stage(
+                self._evaluate_recall_gate(
                     ctx,
-                    retrieval_top_k,
-                    time_intent=time_intent if time_intent.active else None,
+                    decision,
+                    time_intent,
+                    event=event,
+                    req=req,
+                    retrieval_query=retrieval_query,
                 ),
                 stage_timer,
-                "retrieve",
+                "recall_gate",
             )
-            retrieval_path_info = dict(self._last_retrieval_path_info or {})
-            retrieval_path_info["route_layer"] = decision.layer
+            if stage_timer:
+                stage_timer.mark("recall_gate")
+            if recall_gate_decision is not None and not recall_gate_decision.needs_recall:
+                results = []
+                slot_map = {}
+                gate_trace = recall_gate_decision.as_dict()
+                blocked.append(
+                    {
+                        "id": "",
+                        "reason": f"recall_gate:{recall_gate_decision.source}:{recall_gate_decision.reason}",
+                        "content": clean_text(ctx.message_text or retrieval_query, 180),
+                    }
+                )
+                retrieval_path_info = {
+                    "mode": clean_text(self.config.get("retrieval.mode", "auto"), 40),
+                    "path": "skipped",
+                    "reason": f"recall_gate:{recall_gate_decision.reason}",
+                    "route_layer": decision.layer,
+                    "recall_gate": gate_trace,
+                }
+                self._last_retrieval_path_info = dict(retrieval_path_info)
+            else:
+                recall_depth = (
+                    clean_text(getattr(recall_gate_decision, "recall_depth", ""), 24).lower()
+                    if recall_gate_decision is not None
+                    else "normal"
+                ) or "normal"
+                retrieval_top_k = self._retrieval_top_k_for_query(
+                    ctx,
+                    retrieval_query,
+                    time_intent=time_intent,
+                    recall_depth=recall_depth,
+                )
+                results, blocked, slot_map = await self._await_profiled_stage(
+                    self.search_context_slots(
+                        retrieval_query,
+                        ctx,
+                        retrieval_top_k,
+                        time_intent=time_intent if time_intent.active else None,
+                        recall_depth=recall_depth,
+                    ),
+                    stage_timer,
+                    "retrieve",
+                )
+                retrieval_path_info = dict(self._last_retrieval_path_info or {})
+                retrieval_path_info["route_layer"] = decision.layer
+                if recall_gate_decision is not None:
+                    gate_trace = recall_gate_decision.as_dict()
+                    retrieval_path_info["recall_gate"] = gate_trace
+                    retrieval_path_info["recall_depth"] = recall_depth
+                    retrieval_path_info["retrieval_top_k"] = retrieval_top_k
+                    self._last_retrieval_path_info = dict(retrieval_path_info)
         if stage_timer:
             stage_timer.mark("retrieve")
         slot_map, current_state_reasons = self._filter_current_state_memory_slots(ctx, slot_map)
@@ -17510,6 +17680,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "slot_counts": retrieval_path_info.get("slot_counts", {}),
                     "slot_limits": retrieval_path_info.get("slot_limits", {}),
                     "capped_slots": retrieval_path_info.get("capped_slots", []),
+                    **(
+                        {"recall_gate": retrieval_path_info["recall_gate"]}
+                        if isinstance(retrieval_path_info.get("recall_gate"), dict)
+                        else {}
+                    ),
                 },
                 "user_id": ctx.user_id,
                 "bot_id": ctx.bot_id,
@@ -17918,6 +18093,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             f"emb_provider={retrieval_info.get('embedding_provider_id')}" if retrieval_info and retrieval_info.get("embedding_provider_id") is not None else "",
             f"emb_candidates={retrieval_info.get('embedding_candidates')}" if retrieval_info and retrieval_info.get("embedding_candidates") is not None else "",
             f"emb_hits={retrieval_info.get('embedding_hits')}" if retrieval_info and retrieval_info.get("embedding_hits") is not None else "",
+            (
+                f"recall_gate={retrieval_info['recall_gate'].get('source')}:{retrieval_info['recall_gate'].get('reason')}"
+                f"(needs={retrieval_info['recall_gate'].get('needs_recall')},depth={retrieval_info['recall_gate'].get('recall_depth')})"
+                if retrieval_info and isinstance(retrieval_info.get("recall_gate"), dict)
+                else ""
+            ),
         ]
         summary = "\n".join(
             [
@@ -18359,6 +18540,168 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
         preview_terms = "、".join(list(current_terms)[:8])
         return f"standalone_request_no_recent_overlap terms={preview_terms}"
+
+    @property
+    def _last_recall_gate_trace(self) -> dict[str, Any]:
+        var = self.__dict__.get("_recall_gate_trace_var")
+        if var is not None:
+            val = var.get()
+            if val is not _TURN_TRACE_UNSET:
+                return val if isinstance(val, dict) else {}
+        fallback = self.__dict__.get("_last_recall_gate_trace_fallback")
+        return fallback if isinstance(fallback, dict) else {}
+
+    @_last_recall_gate_trace.setter
+    def _last_recall_gate_trace(self, value: dict[str, Any] | None) -> None:
+        normalized = dict(value) if isinstance(value, dict) else {}
+        var = self.__dict__.get("_recall_gate_trace_var")
+        if var is not None:
+            var.set(normalized)
+        self.__dict__["_last_recall_gate_trace_fallback"] = normalized
+
+    @property
+    def _last_retrieval_path_info(self) -> dict[str, Any] | None:
+        var = self.__dict__.get("_retrieval_path_info_var")
+        if var is not None:
+            val = var.get()
+            if val is not _TURN_TRACE_UNSET:
+                return val
+        return self.__dict__.get("_last_retrieval_path_info_fallback")
+
+    @_last_retrieval_path_info.setter
+    def _last_retrieval_path_info(self, value: dict[str, Any] | None) -> None:
+        var = self.__dict__.get("_retrieval_path_info_var")
+        if var is not None:
+            var.set(value)
+        self.__dict__["_last_retrieval_path_info_fallback"] = value
+
+    def _record_session_recall_gate_trace(self, session_id: str, trace: dict[str, Any]) -> None:
+        key = clean_text(session_id, 200)
+        if not key:
+            return
+        store = self.__dict__.get("_recall_gate_traces_by_session")
+        if not isinstance(store, OrderedDict):
+            store = OrderedDict()
+            self.__dict__["_recall_gate_traces_by_session"] = store
+        store[key] = dict(trace)
+        store.move_to_end(key)
+        while len(store) > 128:
+            store.popitem(last=False)
+
+    def _recall_gate_explicit_signal(
+        self,
+        ctx: SessionContext,
+        decision: MemoryRouteDecision,
+        time_intent: TimeIntent,
+        *,
+        event: Any = None,
+        req: Any = None,
+        retrieval_query: str = "",
+    ) -> bool:
+        """Return True when an explicit recall tool or deep query signal bypasses short-turn gating."""
+        if bool(getattr(event, "_memory_companion_explicit_recall", False)):
+            return True
+        if bool(getattr(req, "_memory_companion_explicit_recall", False)):
+            return True
+        if getattr(time_intent, "active", False):
+            if getattr(time_intent, "source", "") != "today" or getattr(time_intent, "summary_like", False):
+                return True
+        if decision.layer in {
+            "future_arrangement_chat",
+            "shared_routine",
+            "personalized_generation",
+        }:
+            return True
+        text = clean_text(ctx.message_text, 1200) or clean_text(retrieval_query, 1200)
+        if (
+            self._message_has_long_term_recall_cue(text)
+            or self._message_is_contextual_memory_request(text)
+            or self._message_requests_memory_context(text)
+            or self._message_requests_personalized_context(text)
+            or self._message_requests_temporal_aggregate(text)
+        ):
+            return True
+        contexts = getattr(req, "contexts", None)
+        if isinstance(contexts, (list, tuple)) and contexts:
+            tail = contexts[-1]
+            role = tail.get("role") if isinstance(tail, Mapping) else getattr(tail, "role", "")
+            tool_name = tail.get("name") if isinstance(tail, Mapping) else getattr(tail, "name", "")
+            if str(role or "").lower() == "tool" and str(tool_name or "").startswith("memory_companion_"):
+                return True
+        return False
+
+    @staticmethod
+    def _recent_gate_messages(req: Any) -> list[str]:
+        contexts = getattr(req, "contexts", None)
+        if not isinstance(contexts, (list, tuple)):
+            return []
+        recent: list[str] = []
+        for item in contexts[-6:]:
+            if is_static_begin_dialog_context_item(item):
+                continue
+            role = item.get("role") if isinstance(item, Mapping) else getattr(item, "role", "")
+            if role not in {"user", "assistant"}:
+                continue
+            content = item.get("content") if isinstance(item, Mapping) else getattr(item, "content", None)
+            snippet = clean_text(retrieval_history_text(content), 160)
+            if snippet:
+                recent.append(f"{role}: {snippet}")
+        return recent[-3:]
+
+    async def _evaluate_recall_gate(
+        self,
+        ctx: SessionContext,
+        decision: MemoryRouteDecision,
+        time_intent: TimeIntent,
+        *,
+        event: Any = None,
+        req: Any = None,
+        retrieval_query: str = "",
+    ) -> RecallGateDecision | None:
+        """Evaluate the configurable semantic recall gate for hot-path recall preparation."""
+        mode = resolve_recall_gate_mode(self.config)
+        if mode == "off":
+            off_trace = {
+                "needs_recall": True,
+                "recall_depth": "normal",
+                "source": "disabled",
+                "reason": "recall_gate_off",
+                "mode": "off",
+            }
+            self._last_recall_gate_trace = off_trace
+            self._record_session_recall_gate_trace(ctx.session_id, off_trace)
+            return None
+        explicit_recall = self._recall_gate_explicit_signal(
+            ctx,
+            decision,
+            time_intent,
+            event=event,
+            req=req,
+            retrieval_query=retrieval_query,
+        )
+        gate = getattr(self, "recall_gate", None)
+        if not isinstance(gate, HybridRecallGate):
+            gate = HybridRecallGate(self.config, context=getattr(self, "context", None))
+            self.recall_gate = gate
+        else:
+            gate.config = self.config
+            gate.context = getattr(self, "context", None)
+        # Fall back to non-empty retrieval_query on image-only / quote-only /
+        # forward-only turns whose ctx.message_text is empty so recall is not
+        # mistakenly skipped as empty_message.
+        gate_text = clean_text(ctx.message_text, 1200) or clean_text(retrieval_query, 1200)
+        verdict = await gate.evaluate(
+            gate_text,
+            event=event,
+            context=getattr(self, "context", None),
+            scope=ctx.scope,
+            explicit_recall=explicit_recall,
+            recent_messages=self._recent_gate_messages(req),
+        )
+        trace = verdict.as_dict()
+        self._last_recall_gate_trace = trace
+        self._record_session_recall_gate_trace(ctx.session_id, trace)
+        return verdict
 
     @staticmethod
     def _message_has_long_term_recall_cue(text: str) -> bool:
@@ -20554,17 +20897,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
         return clean_text(query, 1400)
 
-    def _retrieval_top_k_for_query(self, ctx: SessionContext, query: str, *, time_intent: TimeIntent | None = None) -> int:
+    def _retrieval_top_k_for_query(
+        self,
+        ctx: SessionContext,
+        query: str,
+        *,
+        time_intent: TimeIntent | None = None,
+        recall_depth: str = "normal",
+    ) -> int:
         base = self.config.int("memory_injection.top_k", 8)
-        if (time_intent is not None and time_intent.active) or self._message_requests_temporal_aggregate(ctx.message_text or query):
+        temporal_active = bool(
+            (time_intent is not None and time_intent.active)
+            or self._message_requests_temporal_aggregate(ctx.message_text or query)
+        )
+        if temporal_active:
             if time_intent is not None and time_intent.summary_like:
-                return max(base, 12)
-            return max(base, 10)
-        # 信息量大的问句（长句、多问号）多给几条，短寒暄保持精简。
-        probe = clean_text(ctx.message_text or query, 600)
-        if len(probe) >= 40 or probe.count("？") + probe.count("?") >= 2:
-            return min(base + 2, 20)
-        return base
+                top_k = max(base, 12)
+            else:
+                top_k = max(base, 10)
+        else:
+            # 信息量大的问句（长句、多问号）多给几条，短寒暄保持精简。
+            probe = clean_text(ctx.message_text or query, 600)
+            if len(probe) >= 40 or probe.count("？") + probe.count("?") >= 2:
+                top_k = min(base + 2, 20)
+            else:
+                top_k = base
+        depth = clean_text(recall_depth, 24).lower()
+        if depth == "light" and not temporal_active:
+            return max(2, int(round(top_k * 0.6)))
+        if depth == "deep":
+            return min(20, max(top_k + 2, int(round(top_k * 1.25))))
+        return top_k
 
     def _injection_max_chars_for_query(self, ctx: SessionContext, query: str, *, time_intent: TimeIntent | None = None) -> int:
         # R13：不管配置写多大、走哪条分支，单轮注入都不超过 MAX_INJECTION_CHARS。

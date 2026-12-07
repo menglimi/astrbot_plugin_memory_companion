@@ -721,12 +721,55 @@ _DIRECT_WEIGHT_CORRECTION_PHRASES = (
 )
 
 
-def message_requests_weight_change(text: str) -> bool:
+_WEIGHT_ADJUSTMENT_ACTIONS = frozenset({"boost", "demote", "forget", "none"})
+
+
+def parse_structured_weight_adjustment(value: Any) -> dict[str, str] | None:
+    """Parse an optional LLM-produced ``weight_adjustment`` object.
+
+    Returns ``None`` when no valid structured verdict was supplied so callers
+    can distinguish an authoritative LLM ``{"action": "none"}`` verdict from
+    the offline/fallback case where no LLM verdict exists.
+    """
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        raw_action = value.get("action")
+        raw_target = value.get("target")
+        raw_reason = value.get("reason")
+    else:
+        raw_action = getattr(value, "action", None)
+        raw_target = getattr(value, "target", None)
+        raw_reason = getattr(value, "reason", None)
+    if not isinstance(raw_action, str):
+        return None
+    action = raw_action.strip().casefold()
+    if action not in _WEIGHT_ADJUSTMENT_ACTIONS:
+        return None
+    return {
+        "action": action,
+        "target": str(raw_target or "").strip()[:120] if action != "none" else "",
+        "reason": str(raw_reason or "").strip()[:160] if action != "none" else "",
+    }
+
+
+def message_requests_weight_change(
+    text: str,
+    *,
+    weight_adjustment: Any = None,
+    rules_only: bool = False,
+) -> bool:
     """Whether the current user utterance is an explicit relationship correction.
 
-    H6 的根因是模型可以凭自己的判断调 tool；判定只认「用户这话本身在说关系
-    要收一收」，不认模型传上来的 rationale。 文案里既认中文口语，也认英文。
+    When a structured LLM summarizer ``weight_adjustment`` verdict is supplied
+    (and ``rules_only`` is False), it is strictly authoritative over the regex
+    lexicon so third-party quotes and playful banter never false-positive.
+    Otherwise falls back to the offline Chinese/English phrase matcher.
     """
+    if not rules_only:
+        structured = parse_structured_weight_adjustment(weight_adjustment)
+        if structured is not None:
+            return structured["action"] in {"boost", "demote", "forget"}
     normalized = str(text or "").strip().casefold()
     if not normalized:
         return False
@@ -746,14 +789,17 @@ def can_change_person_weight(
     target_weight: int | float | None = None,
     current_weight: int | float | None = None,
     user_request_confirmed: bool | None = None,
+    weight_adjustment: Any = None,
+    rules_only: bool = False,
 ) -> ScopeWriteDecision:
     """H6: decide whether this tool call may change the speaker's weight.
 
     Rules:
       * reads are always allowed when the feature is enabled;
-      * every mutation needs explicit evidence from the user (the current
-        message, or a caller-verified user_request_confirmed), so the model
-        cannot rewrite the weight on its own;
+      * every mutation needs explicit evidence from the user (caller-verified
+        ``user_request_confirmed``, authoritative LLM ``weight_adjustment``, or
+        the offline regex fallback when no structured verdict is present), so
+        the model cannot rewrite the weight on its own;
       * in groups, weight may never be raised or reset; only a lowering that
         the user explicitly asked for is accepted.
     """
@@ -769,9 +815,34 @@ def can_change_person_weight(
     if normalized not in {"set", "reset", "correct", "改", "纠正", "重置"}:
         return ScopeWriteDecision(False, "unknown_action", "不认识的分量动作，拒绝。")
 
+    structured_wa = (
+        None if rules_only else parse_structured_weight_adjustment(weight_adjustment)
+    )
     requested = user_request_confirmed
     if requested is None:
-        requested = message_requests_weight_change(getattr(ctx, "message_text", ""))
+        if structured_wa is not None:
+            wa_action = structured_wa["action"]
+            if wa_action == "none":
+                requested = False
+            elif normalized in {"reset", "重置"}:
+                requested = wa_action in {"demote", "forget"}
+            elif target_weight is not None and current_weight is not None:
+                try:
+                    t_num = int(round(float(target_weight)))
+                    c_num = int(round(float(current_weight)))
+                except (TypeError, ValueError):
+                    requested = wa_action in {"boost", "demote", "forget"}
+                else:
+                    if t_num > c_num:
+                        requested = wa_action == "boost"
+                    elif t_num < c_num:
+                        requested = wa_action in {"demote", "forget"}
+                    else:
+                        requested = wa_action in {"boost", "demote", "forget"}
+            else:
+                requested = wa_action in {"boost", "demote", "forget"}
+        else:
+            requested = message_requests_weight_change(getattr(ctx, "message_text", ""))
     in_group = _clean_id(getattr(ctx, "scope", "")).casefold() == "group"
 
     if normalized in {"reset", "重置"}:
