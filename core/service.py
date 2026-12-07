@@ -128,7 +128,8 @@ from .injection import (
 )
 from .json_persistence import BackgroundJsonWriter, plain_json_copy
 from .local_time import bind_timezone_provider, local_tz, timezone_name
-from .migration_livingmemory import LivingMemoryMigrator
+from .livingmemory_repair import LivingMemoryOrphanRepairer
+from .migration_livingmemory import BindingTarget, LivingMemoryMigrator
 from .models import (
     EntityRef,
     MemoryRecord,
@@ -1108,6 +1109,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._RECONSTRUCTION_STATE_TTL: float = 600.0
         self._RECONSTRUCTION_STATE_MAX: int = 512
         self.migrator = LivingMemoryMigrator(self.store, self.plugin_root, self.data_dir)
+        self.livingmemory_repairer = LivingMemoryOrphanRepairer(self.store)
         self.portable_archive = PortableMemoryArchive(self.store, self.data_dir)
         self.memory_audit = MemoryAuditManager(self, self.data_dir / "memory_audits")
         self.chat_importer = HistoricalChatImporter(self)
@@ -14974,17 +14976,76 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "title": self._companion_note_title(record),
         }
 
-    async def import_livingmemory(self, *, configured_path: str = "") -> dict[str, Any]:
+    async def import_livingmemory(
+        self,
+        *,
+        configured_path: str = "",
+        binding_target: BindingTarget | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resolved_binding = BindingTarget.from_mapping(binding_target)
         if self.config.bool("maintenance.backup_before_import", True):
             backup = await self.store.backup_async(".before_livingmemory_import")
             logger.info("[MemoryCompanion] LivingMemory 导入前已备份数据库: %s", backup)
-        return await self.migrator.import_data(
+        result = await self.migrator.import_data(
             configured_path=configured_path,
             default_review_status=str(
                 self.config.get("livingmemory_migration.default_review_status", "auto") or "auto"
             ),
             limit=self.config.int("livingmemory_migration.import_limit", 5000),
+            binding_target=resolved_binding,
         )
+        self._retrieval_result_cache.clear()
+        return result
+
+    async def livingmemory_orphan_status(
+        self,
+        *,
+        sample_limit: int = 8,
+        batch_limit: int = 12,
+    ) -> dict[str, Any]:
+        orphan_status = await self.livingmemory_repairer.inspect(
+            sample_limit=sample_limit,
+            batch_limit=batch_limit,
+        )
+        target_catalog = await self.livingmemory_repairer.list_binding_targets()
+        return {
+            "ok": True,
+            "orphan_status": orphan_status,
+            "binding_targets": target_catalog["targets"],
+            "personas": target_catalog["personas"],
+            "bots": target_catalog["bots"],
+        }
+
+    async def claim_livingmemory_orphans(
+        self,
+        binding_target: BindingTarget | Mapping[str, Any],
+        *,
+        dry_run: bool = True,
+        create_backup: bool = True,
+        import_batch_id: str = "",
+        memory_ids: list[str] | None = None,
+        limit: int = 0,
+        sample_limit: int = 10,
+        note: str = "",
+    ) -> dict[str, Any]:
+        result = await self.livingmemory_repairer.claim(
+            binding_target,
+            dry_run=dry_run,
+            create_backup=create_backup,
+            import_batch_id=import_batch_id,
+            memory_ids=memory_ids,
+            limit=limit,
+            sample_limit=sample_limit,
+            note=note,
+        )
+        if not dry_run and int(result.get("claimed") or 0) > 0:
+            self._retrieval_result_cache.clear()
+        return result
+
+    async def undo_livingmemory_claim(self, batch_id: str) -> dict[str, Any]:
+        result = await self.livingmemory_repairer.undo(batch_id)
+        self._retrieval_result_cache.clear()
+        return result
 
     def operation_preset_status(self) -> dict[str, Any]:
         preset = detect_preset(self.config)

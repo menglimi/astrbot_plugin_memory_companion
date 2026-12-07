@@ -237,19 +237,28 @@ function isCsrfRequiredError(error, data) {
   return false;
 }
 
-async function apiGet(path) {
-  return apiRequest(path, { method: "GET" });
+async function apiGet(path, options) {
+  return apiRequest(path, Object.assign({ method: "GET" }, options || {}));
 }
 
-async function apiPost(path, payload) {
-  return apiRequest(path, { method: "POST", body: payload || {} });
+async function apiPost(path, payload, options) {
+  return apiRequest(path, Object.assign({ method: "POST", body: payload || {} }, options || {}));
 }
 
 async function apiRequest(path, options) {
   options = options || {};
   const method = (options.method || "GET").toUpperCase();
+  const signal = options.signal;
+  function checkAborted() {
+    if (signal && signal.aborted) {
+      const error = new Error("请求已取消");
+      error.name = "AbortError";
+      throw error;
+    }
+  }
   const baseBody = method !== "GET" ? Object.assign({}, options.body || {}) : options.body;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    checkAborted();
     const forceCsrfRefresh = attempt > 0;
     // 2.6.0：危险动作的确认口令与写操作的 CSRF 令牌统一在这里补齐，调用点保持原样。
     if (method !== "GET") {
@@ -258,12 +267,13 @@ async function apiRequest(path, options) {
     }
     const httpAvailable = canUseHttpFallback();
     const bridge = getBridge() || await waitForBridge();
+    checkAborted();
     let data;
     try {
       if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
         data = await bridgeRequest(bridge, path, method, options.body);
       } else if (httpAvailable) {
-        data = await httpRequest(path, method, options.body);
+        data = await httpRequest(path, method, options.body, signal);
       } else {
         throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
       }
@@ -274,6 +284,7 @@ async function apiRequest(path, options) {
       }
       throw error;
     }
+    checkAborted();
     if (typeof data === "string") {
       try {
         data = JSON.parse(data);
@@ -423,14 +434,16 @@ async function bridgeRequest(bridge, path, method, body) {
   return bridge.apiPost(endpoint, body || {});
 }
 
-async function httpRequest(path, method, body) {
-  const response = await fetch(API + path, {
+async function httpRequest(path, method, body, signal) {
+  const fetchOpts = {
     method,
     cache: "no-store",
     credentials: "same-origin",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
-  });
+  };
+  if (signal) fetchOpts.signal = signal;
+  const response = await fetch(API + path, fetchOpts);
   let data = null;
   try {
     data = await response.json();
@@ -9128,6 +9141,284 @@ function fetchShadowEmbeddingSnapshot() {
     .catch((err) => ({ ok: false, error: (err && err.message) || "影子索引状态读取失败" }));
 }
 
+const LM_ORPHAN_MANUAL_VALUE = "__manual__";
+
+function isLmAbortError(err) {
+  return Boolean(err && (err.name === "AbortError" || /aborted|请求已取消/i.test(String(err.message || ""))));
+}
+
+function translateLmOrphanError(err, fallbackText) {
+  const raw = compact(err && err.message) || compact(err);
+  if (!raw) return fallbackText || "操作暂时没有成功，请稍后重试。";
+  if (/admin_required/i.test(raw)) return "需要以 AstrBot 面板管理员账号登录后才能执行此操作。";
+  if (/csrf_required/i.test(raw)) return "页面安全校验已过期，请刷新页面后再试。";
+  if (/confirm_required/i.test(raw)) return "操作确认校验未通过，请重新点击按钮确认。";
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) return "网络连接暂时中断，请检查服务是否在线后重试。";
+  if (/database is locked|sqlite/i.test(raw)) return "记忆库正在忙，请等待几秒后重试。";
+  if (/file is not a database/i.test(raw)) return "所选 LivingMemory 数据库文件已损坏或格式无效，请核对文件后重试。";
+  if (/^[a-z0-9_.:-]+$/i.test(raw)) return fallbackText || "操作未完成，请核对所选目标后重试。";
+  return raw;
+}
+
+function formatLmScopeLabel(scope) {
+  const s = compact(scope).toLowerCase();
+  if (s === "private" || s === "private_pair") return "私聊";
+  if (s === "group" || s === "group_public") return "群聊";
+  if (s === "global") return "全局 (global)";
+  return "未归属 (unknown)";
+}
+
+function formatLmVisibilityLabel(vis) {
+  const v = compact(vis).toLowerCase();
+  if (v === "private_pair") return "仅私聊双方可见";
+  if (v === "group_public") return "群聊公开可见";
+  if (v === "shareable") return "跨窗可共享";
+  return "隐藏（不参与召回）";
+}
+
+function formatLmTimestamp(raw) {
+  const text = compact(raw);
+  if (!text) return "-";
+  if (typeof fmtTime === "function") return fmtTime(text);
+  return text.replace("T", " ").slice(0, 19);
+}
+
+function fetchLmOrphanStatusSnapshot(signal) {
+  const opts = signal ? { signal } : undefined;
+  return apiGet("/maintenance/livingmemory-orphans/status", opts)
+    .then((res) => ({ ok: true, data: (res && res.data) || res || {} }))
+    .catch((err) => {
+      if (isLmAbortError(err)) return { ok: false, aborted: true, error: "请求已取消" };
+      return { ok: false, error: translateLmOrphanError(err, "暂时无法读取孤儿记忆体检状态") };
+    });
+}
+
+function renderLmImportTargetSelectOptions(targets, selectedKey) {
+  const list = Array.isArray(targets) ? targets : [];
+  const opts = [
+    '<option value="">导入时不自动认领（保留原状，导入后也可在上方卡片认领）</option>',
+  ];
+  list.forEach((item) => {
+    const key = compact(item && item.target_key);
+    if (!key) return;
+    const label = compact(item.label) || compact(item.user_name) || compact(item.user_id) || key;
+    opts.push(
+      '<option value="' + esc(key) + '"' + (selectedKey === key ? " selected" : "") + ">" +
+      esc(label) +
+      "</option>"
+    );
+  });
+  return opts.join("");
+}
+
+function renderLmClaimPreviewBox(previewData) {
+  if (!previewData) return "";
+  const count = int(previewData.candidate_count);
+  const unaffected = int(previewData.unaffected_count);
+  const targetSummary = compact(previewData.target && previewData.target.summary) || "已选目标私聊";
+  const samples = Array.isArray(previewData.samples) ? previewData.samples : [];
+  const summaryHtml =
+    '<div class="lm-orphan-preview-head">' +
+      '<span class="shadow-pill ' + (count > 0 ? "is-warn" : "is-ok") + '">影响预览（未写入数据库）</span>' +
+      "<b>" +
+        (count > 0
+          ? "预计认领 " + esc(fmtInt(count)) + " 条孤儿/全局记忆 → " + esc(targetSummary)
+          : "当前没有需要认领的孤儿记忆") +
+      "</b>" +
+    "</div>" +
+    '<p class="lm-orphan-preview-note">' +
+      "其余 " + esc(fmtInt(unaffected)) + " 条已有明确归属的用户或群聊记忆将原样保留，绝不改动；点击「一键认领」前会自动备份数据库。" +
+    "</p>";
+
+  const sampleRows = samples.length
+    ? '<ul class="lm-orphan-sample-list">' +
+      samples.slice(0, 5).map((item) => {
+        const beforeScope = formatLmScopeLabel(item.before && item.before.scope);
+        const beforeVis = formatLmVisibilityLabel(item.before && item.before.visibility);
+        const afterScope = formatLmScopeLabel(item.after && item.after.scope);
+        const afterVis = formatLmVisibilityLabel(item.after && item.after.visibility);
+        return (
+          '<li class="lm-orphan-sample-item">' +
+            '<div class="lm-orphan-sample-text">' + esc(compact(item.content_preview) || "（无摘要正文）") + "</div>" +
+            '<div class="lm-orphan-sample-diff">' +
+              '<span class="lm-diff-chip is-before">' + esc(beforeScope + " · " + beforeVis) + "</span>" +
+              '<span class="lm-diff-arrow" aria-hidden="true">→</span>' +
+              '<span class="lm-diff-chip is-after">' + esc(afterScope + " · " + afterVis) + "</span>" +
+            "</div>" +
+          "</li>"
+        );
+      }).join("") +
+      "</ul>"
+    : "";
+
+  return '<div id="lmClaimPreviewBox" class="lm-orphan-preview-box">' + summaryHtml + sampleRows + "</div>";
+}
+
+function renderLivingMemoryOrphanCard(orphanRes, uiState) {
+  const stUi = uiState || {};
+  const busy = Boolean(stUi.busy);
+  const actions =
+    '<button class="btn is-sm" type="button" id="lmOrphanRefreshBtn"' + (busy ? " disabled" : "") + ">刷新体检</button>";
+
+  if (!orphanRes || !orphanRes.ok) {
+    const errText = compact(orphanRes && orphanRes.error) || "正在等待读取 LivingMemory 孤儿记忆体检状态";
+    const isAdminErr = /管理员/.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        "<b>" + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到孤儿记忆体检状态") + "</b>" +
+        "<p>" + esc(errText) + "</p>" +
+      "</div>";
+    return (
+      '<div id="livingMemoryOrphanCard" class="lm-orphan-wrap">' +
+      card(
+        "LivingMemory 孤儿与全局记忆一键认领",
+        "体检未归属的 global / unknown 旧库记忆，先预览影响再一键认领，支持按批次无损撤销",
+        body,
+        actions,
+        "lm-orphan-card"
+      ) +
+      "</div>"
+    );
+  }
+
+  const payload = orphanRes.data || {};
+  const status = payload.orphan_status || {};
+  const targets = Array.isArray(payload.binding_targets) ? payload.binding_targets : [];
+  const totalLm = int(status.total_livingmemory);
+  const orphanTotal = int(status.orphan_total);
+  const globalTotal = int(status.global_orphan_total);
+  const batches = Array.isArray(status.claimed_batches) ? status.claimed_batches : [];
+  const activeBatchCount = int(status.active_batch_count);
+
+  const defaultSelectedKey = targets.length > 0 ? compact(targets[0].target_key) : LM_ORPHAN_MANUAL_VALUE;
+  const selectedKey = stUi.selectedKey !== undefined ? stUi.selectedKey : defaultSelectedKey;
+  const showManual = selectedKey === LM_ORPHAN_MANUAL_VALUE || targets.length === 0;
+  const manual = stUi.manual || {};
+
+  const bannerHtml =
+    orphanTotal > 0
+      ? '<div class="shadow-embed-banner is-mismatch" role="status">' +
+          '<div class="shadow-banner-head">' +
+            '<span class="shadow-pill is-warn">待认领 · ' + esc(fmtInt(orphanTotal)) + " 条</span>" +
+            "<b>发现未归属的 LivingMemory 全局 / 孤儿记忆（当前聊天不会被想起）</b>" +
+          "</div>" +
+          "<p>这些记忆因旧库标记为 global 或缺少会话归属而被暂时隐藏。选择下方目标私聊，先点「先预览影响」确认条数与样本，再点「一键认领」即可立即恢复召回；认领前自动备份，随时可按批次撤销。</p>" +
+        "</div>"
+      : '<div class="shadow-embed-banner is-ok" role="status">' +
+          '<div class="shadow-banner-head">' +
+            '<span class="shadow-pill is-ok">状态健康</span>' +
+            "<b>" +
+              (totalLm > 0
+                ? "全部 " + esc(fmtInt(totalLm)) + " 条 LivingMemory 记忆均已具备清晰归属"
+                : "当前没有待认领的 LivingMemory 孤儿或全局记忆") +
+            "</b>" +
+          "</div>" +
+          "<p>若后续从旧库导入新数据，可直接在下方「4. LivingMemory 导入」中选好目标私聊，或导入后回到这里一键认领。</p>" +
+        "</div>";
+
+  const metricsHtml =
+    '<div class="lm-orphan-metrics">' +
+      '<div class="lm-metric"><span class="lm-metric-label">LivingMemory 总计</span><b class="lm-metric-val mono">' + esc(fmtInt(totalLm)) + "</b></div>" +
+      '<div class="lm-metric' + (orphanTotal > 0 ? " is-warn" : "") + '"><span class="lm-metric-label">待认领孤儿</span><b class="lm-metric-val mono">' + esc(fmtInt(orphanTotal)) + "</b></div>" +
+      '<div class="lm-metric"><span class="lm-metric-label">global 来源</span><b class="lm-metric-val mono">' + esc(fmtInt(globalTotal)) + "</b></div>" +
+      '<div class="lm-metric"><span class="lm-metric-label">可撤销批次</span><b class="lm-metric-val mono">' + esc(fmtInt(activeBatchCount)) + "</b></div>" +
+    "</div>";
+
+  const targetOptions = targets
+    .map((item) => {
+      const key = compact(item && item.target_key);
+      const label = compact(item && item.label) || compact(item && item.user_id) || key;
+      return '<option value="' + esc(key) + '"' + (selectedKey === key ? " selected" : "") + ">" + esc(label) + "</option>";
+    })
+    .join("") +
+    '<option value="' + LM_ORPHAN_MANUAL_VALUE + '"' + (showManual ? " selected" : "") + ">" +
+      (targets.length > 0 ? "手动填写目标私聊（适用于刚切平台尚未建会话的新身份）" : "暂未检测到已有私聊窗口 — 点此手动填写目标私聊") +
+    "</option>";
+
+  const manualBoxHtml =
+    '<div id="lmClaimManualBox" class="lm-orphan-manual-grid"' + (showManual ? "" : " hidden") + ">" +
+      '<label class="lm-field"><span>目标用户 ID / 身份 ID（必填）</span>' +
+        '<input id="lmManualUserId" class="migrate-inline-input" type="text" placeholder="例如 Telegram 或 QQ 的用户 ID" value="' + esc(compact(manual.user_id)) + '" />' +
+      "</label>" +
+      '<label class="lm-field"><span>目标平台（建议填写）</span>' +
+        '<input id="lmManualPlatform" class="migrate-inline-input" type="text" placeholder="例如 telegram / aiocqhttp" value="' + esc(compact(manual.platform)) + '" />' +
+      "</label>" +
+      '<label class="lm-field"><span>人格 ID（可选）</span>' +
+        '<input id="lmManualPersonaId" class="migrate-inline-input" type="text" placeholder="留空则不限制人格" value="' + esc(compact(manual.persona_id)) + '" />' +
+      "</label>" +
+      '<label class="lm-field"><span>完整会话 ID（可选）</span>' +
+        '<input id="lmManualSessionId" class="migrate-inline-input" type="text" placeholder="留空将按平台与用户自动推导" value="' + esc(compact(manual.session_id)) + '" />' +
+      "</label>" +
+    "</div>";
+
+  const selectorHtml =
+    '<div class="lm-orphan-control-box">' +
+      '<label class="lm-field lm-field-full" for="lmClaimTargetSelect">' +
+        "<span>目标私聊身份 / 会话（孤儿记忆将归属到该私聊，绝不污染其他用户或群聊）</span>" +
+        '<select id="lmClaimTargetSelect" class="acl-select lm-claim-select"' + (busy ? " disabled" : "") + ">" +
+          targetOptions +
+        "</select>" +
+      "</label>" +
+      manualBoxHtml +
+      '<div class="lm-orphan-actions">' +
+        '<button class="btn is-sm" type="button" id="lmClaimPreviewBtn"' + (busy ? " disabled" : "") + ">" +
+          (busy && stUi.busyAction === "preview" ? "正在预览…" : "先预览影响") +
+        "</button>" +
+        '<button class="btn is-sm is-primary" type="button" id="lmClaimApplyBtn"' + (busy || orphanTotal <= 0 ? " disabled" : "") + ">" +
+          (busy && stUi.busyAction === "apply" ? "正在备份并认领…" : "一键认领") +
+        "</button>" +
+        '<span class="lm-orphan-safe-hint">执行前自动备份数据库 · 支持按批次 100% 撤销</span>' +
+      "</div>" +
+    "</div>";
+
+  const previewHtml = renderLmClaimPreviewBox(stUi.previewData || null);
+
+  const batchesHtml = batches.length
+    ? '<div id="lmClaimBatchList" class="lm-orphan-batches">' +
+        '<div class="lm-orphan-batches-head"><b>最近认领批次（可无损撤销）</b><span>共 ' + esc(fmtInt(batches.length)) + " 条记录</span></div>" +
+        '<ul class="lm-batch-list">' +
+        batches.slice(0, 8).map((batch) => {
+          const bid = compact(batch.batch_id);
+          const isApplied = compact(batch.status) === "applied";
+          const targetLabel = compact(batch.target_summary) || compact(batch.target && batch.target.summary) || "-";
+          const backupFile = compact(batch.backup_file);
+          return (
+            '<li class="lm-batch-item' + (isApplied ? "" : " is-reverted") + '">' +
+              '<div class="lm-batch-info">' +
+                '<div class="lm-batch-top">' +
+                  '<span class="shadow-pill ' + (isApplied ? "is-ok" : "is-idle") + '">' + (isApplied ? "已生效" : "已撤销") + "</span>" +
+                  '<code class="lm-batch-id mono">' + esc(bid) + "</code>" +
+                  '<span class="lm-batch-count">' + esc(fmtInt(batch.claimed_count || 0)) + " 条记忆</span>" +
+                "</div>" +
+                '<div class="lm-batch-meta">' +
+                  "<span>目标：" + esc(targetLabel) + "</span>" +
+                  "<span>时间：" + esc(formatLmTimestamp(batch.created_at)) + "</span>" +
+                  (backupFile ? "<span>备份：" + esc(backupFile) + "</span>" : "") +
+                "</div>" +
+              "</div>" +
+              (isApplied
+                ? '<button class="btn is-sm lm-undo-btn" type="button" data-lm-undo-batch="' + esc(bid) + '"' + (busy ? " disabled" : "") + ">撤销该批次</button>"
+                : '<span class="lm-batch-done-note">已还原</span>') +
+            "</li>"
+          );
+        }).join("") +
+        "</ul>" +
+      "</div>"
+    : "";
+
+  return (
+    '<div id="livingMemoryOrphanCard" class="lm-orphan-wrap">' +
+    card(
+      "LivingMemory 孤儿与全局记忆一键认领",
+      "体检未归属的 global / unknown 旧库记忆，先预览影响再一键认领，支持按批次无损撤销",
+      bannerHtml + metricsHtml + selectorHtml + previewHtml + batchesHtml,
+      actions,
+      "lm-orphan-card"
+    ) +
+    "</div>"
+  );
+}
+
 function renderMigrateOutputContent(output) {
   return output
     ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
@@ -9184,17 +9475,19 @@ defineView("migrate", {
   eyebrow: "Import · Maintenance",
   hint: "数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const [preset, dbHealth, backups, shadowEmbed] = await Promise.all([
+    const [preset, dbHealth, backups, shadowEmbed, lmOrphans] = await Promise.all([
       apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
       fetchDbHealthSnapshot(),
       fetchBackupsSnapshot(),
       fetchShadowEmbeddingSnapshot(),
+      fetchLmOrphanStatusSnapshot(),
     ]);
     return {
       preset: preset.preset || {},
       dbHealth,
       backups,
       shadowEmbed,
+      lmOrphans,
       dbShrinkReport: migrateDbShrinkReport,
       allowedRoots: preset.allowed_import_roots || {},
       output: migrateOutput,
@@ -9204,10 +9497,14 @@ defineView("migrate", {
     const preset = data.preset || {};
     const allowedRoots = data.allowedRoots || {};
     const current = compact(preset.preset) || compact(preset.current) || "-";
+    const lmTargets = (data.lmOrphans && data.lmOrphans.ok && data.lmOrphans.data && Array.isArray(data.lmOrphans.data.binding_targets))
+      ? data.lmOrphans.data.binding_targets
+      : [];
 
     const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
     const backupCard = renderBackupManagerCard(data.backups);
     const shadowEmbedCard = renderShadowEmbeddingCard(data.shadowEmbed, null);
+    const lmOrphanCard = renderLivingMemoryOrphanCard(data.lmOrphans, null);
 
     const presets =
       '<div class="tool-block"><b>1. 功能预设（轻量 / 标准 / 陪伴）</b>' +
@@ -9242,13 +9539,20 @@ defineView("migrate", {
       },
       {
         title: "4. LivingMemory 导入",
-        desc: "先预览可导入数量和跳过原因，再执行导入。支持填 .db 文件或所在目录路径，留空自动扫描。",
+        desc: "先预览可导入数量和跳过原因，再执行导入。支持填 .db 文件或所在目录路径，留空自动扫描；如旧库含 global/无归属记忆，可在下方顺手选好归属私聊。",
         pathHint: renderAllowedPathHint(
           "当前允许存放目录（plugin_data）",
           allowedRoots.plugin_data_dir || allowedRoots.memory_data_dir
         ),
         input: "lmPath",
         placeholder: "LivingMemory 数据库文件或目录路径，可留空自动扫描",
+        extraHtml:
+          '<label class="lm-field lm-import-bind-row" for="lmImportTargetSelect">' +
+            "<span>导入时自动认领 global / 无归属记忆（可选）</span>" +
+            '<select id="lmImportTargetSelect" class="acl-select lm-claim-select">' +
+              renderLmImportTargetSelectOptions(lmTargets, "") +
+            "</select>" +
+          "</label>",
         actions: [
           ["lmPreviewBtn", "预览导入"],
           ["lmRunBtn", "执行导入"],
@@ -9316,7 +9620,7 @@ defineView("migrate", {
           : "";
         return (
           '<div class="tool-block"' + (tool.id ? ' id="' + esc(tool.id) + '"' : "") + '><b>' + esc(tool.title) + "</b><p>" + esc(tool.desc) + "</p>" +
-          (tool.pathHint || "") + input + audits +
+          (tool.pathHint || "") + input + (tool.extraHtml || "") + audits +
           '<div class="tool-actions">' +
           (tool.actions || [])
             .map((row) => '<button class="btn is-sm' + (tool.danger ? " is-danger" : "") + '" type="button" id="' + row[0] + '">' + esc(row[1]) + "</button>")
@@ -9330,6 +9634,7 @@ defineView("migrate", {
       '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
       '<div id="backupManagerSlot">' + backupCard + "</div>" +
       '<div id="shadowEmbeddingSlot">' + shadowEmbedCard + "</div>" +
+      '<div id="livingMemoryOrphanSlot">' + lmOrphanCard + "</div>" +
       '<div class="grid split-2">' +
       card("维护工具", "按顺序执行更稳妥", presets + tools) +
       card(
@@ -9346,6 +9651,291 @@ defineView("migrate", {
     let shadowRefreshBusy = false;
     let shadowPollTimer = 0;
     const shadowDraft = { batchSize: "", batchDelayMs: "" };
+    let lmOrphanSnapshot = (data && data.lmOrphans) || null;
+    let lmOrphanUi = {
+      busy: false,
+      busyAction: "",
+      selectedKey: undefined,
+      manual: { user_id: "", platform: "", persona_id: "", session_id: "" },
+      previewData: null,
+    };
+    let lmOrphanController = null;
+
+    const createLmAbortController = () => {
+      if (lmOrphanController && typeof lmOrphanController.abort === "function") {
+        try { lmOrphanController.abort(); } catch (_err) { /* 忽略 */ }
+      }
+      lmOrphanController = typeof AbortController === "function" ? new AbortController() : null;
+      return lmOrphanController ? lmOrphanController.signal : undefined;
+    };
+
+    const abortLmOrphanRequests = () => {
+      if (lmOrphanController && typeof lmOrphanController.abort === "function") {
+        try { lmOrphanController.abort(); } catch (_err) { /* 忽略 */ }
+      }
+      lmOrphanController = null;
+    };
+
+    const getLmBindingTargets = () => (
+      lmOrphanSnapshot && lmOrphanSnapshot.ok && lmOrphanSnapshot.data && Array.isArray(lmOrphanSnapshot.data.binding_targets)
+        ? lmOrphanSnapshot.data.binding_targets
+        : []
+    );
+
+    const syncLmImportTargetDropdown = () => {
+      const importSel = $("#lmImportTargetSelect", node);
+      if (!importSel) return;
+      const prevVal = compact(importSel.value);
+      importSel.innerHTML = renderLmImportTargetSelectOptions(getLmBindingTargets(), prevVal);
+    };
+
+    const syncLmManualDraftFromDom = () => {
+      const uidEl = $("#lmManualUserId", node);
+      const platEl = $("#lmManualPlatform", node);
+      const personaEl = $("#lmManualPersonaId", node);
+      const sessEl = $("#lmManualSessionId", node);
+      if (uidEl) lmOrphanUi.manual.user_id = compact(uidEl.value);
+      if (platEl) lmOrphanUi.manual.platform = compact(platEl.value);
+      if (personaEl) lmOrphanUi.manual.persona_id = compact(personaEl.value);
+      if (sessEl) lmOrphanUi.manual.session_id = compact(sessEl.value);
+    };
+
+    const resolveSelectedLmTarget = () => {
+      const sel = $("#lmClaimTargetSelect", node);
+      const key = sel ? compact(sel.value) : compact(lmOrphanUi.selectedKey);
+      lmOrphanUi.selectedKey = key;
+      const targets = getLmBindingTargets();
+      if (key && key !== LM_ORPHAN_MANUAL_VALUE) {
+        const matched = targets.find((it) => compact(it && it.target_key) === key);
+        if (matched) {
+          return {
+            scope: compact(matched.scope) || "private",
+            visibility: compact(matched.visibility) || "private_pair",
+            user_id: compact(matched.user_id),
+            identity_id: compact(matched.identity_id),
+            user_name: compact(matched.user_name),
+            session_id: compact(matched.session_id),
+            platform: compact(matched.platform),
+            owner_bot_id: compact(matched.owner_bot_id),
+            persona_id: compact(matched.persona_id),
+          };
+        }
+      }
+      syncLmManualDraftFromDom();
+      const userId = compact(lmOrphanUi.manual.user_id);
+      const sessionId = compact(lmOrphanUi.manual.session_id);
+      if (!userId && !sessionId) {
+        return null;
+      }
+      return {
+        scope: "private",
+        visibility: "private_pair",
+        user_id: userId,
+        identity_id: userId,
+        platform: compact(lmOrphanUi.manual.platform),
+        persona_id: compact(lmOrphanUi.manual.persona_id),
+        session_id: sessionId,
+      };
+    };
+
+    const resolveLmImportBindingTarget = () => {
+      const importSel = $("#lmImportTargetSelect", node);
+      const key = importSel ? compact(importSel.value) : "";
+      if (!key) return null;
+      const matched = getLmBindingTargets().find((it) => compact(it && it.target_key) === key);
+      if (!matched) return null;
+      return {
+        scope: compact(matched.scope) || "private",
+        visibility: compact(matched.visibility) || "private_pair",
+        user_id: compact(matched.user_id),
+        identity_id: compact(matched.identity_id),
+        user_name: compact(matched.user_name),
+        session_id: compact(matched.session_id),
+        platform: compact(matched.platform),
+        owner_bot_id: compact(matched.owner_bot_id),
+        persona_id: compact(matched.persona_id),
+      };
+    };
+
+    const renderLmOrphanSlotInPlace = () => {
+      const slot = $("#livingMemoryOrphanSlot", node);
+      if (!slot) return;
+      syncLmManualDraftFromDom();
+      slot.innerHTML = renderLivingMemoryOrphanCard(lmOrphanSnapshot, lmOrphanUi);
+      bindLmOrphanControls();
+      syncLmImportTargetDropdown();
+    };
+
+    const refreshLmOrphansInPlace = async (opts) => {
+      const showToast = Boolean(opts && opts.showToast);
+      const silent = Boolean(opts && opts.silent);
+      if (lmOrphanUi.busy && !silent) return;
+      const signal = createLmAbortController();
+      if (!silent) {
+        lmOrphanUi.busy = true;
+        lmOrphanUi.busyAction = "refresh";
+        renderLmOrphanSlotInPlace();
+      }
+      try {
+        const fresh = await fetchLmOrphanStatusSnapshot(signal);
+        if (fresh && fresh.aborted) return;
+        if (!node.isConnected) return;
+        lmOrphanSnapshot = fresh;
+        lmOrphanUi.busy = false;
+        lmOrphanUi.busyAction = "";
+        renderLmOrphanSlotInPlace();
+        if (showToast) {
+          if (fresh.ok) {
+            const cnt = int(fresh.data && fresh.data.orphan_status && fresh.data.orphan_status.orphan_total);
+            toast(cnt > 0 ? "体检完成：发现 " + cnt + " 条待认领孤儿记忆" : "体检完成：当前无待认领孤儿记忆", "ok");
+          } else {
+            toast(translateLmOrphanError(fresh.error, "体检刷新失败"), "error");
+          }
+        }
+      } finally {
+        if (!silent && lmOrphanUi.busy) {
+          lmOrphanUi.busy = false;
+          lmOrphanUi.busyAction = "";
+          if (node.isConnected) renderLmOrphanSlotInPlace();
+        }
+      }
+    };
+
+    const runLmOrphanClaim = async (dryRun) => {
+      if (lmOrphanUi.busy) return;
+      const target = resolveSelectedLmTarget();
+      if (!target) {
+        toast("请先在下拉框选择目标私聊，或在手动输入框填写目标用户 ID / 会话 ID。", "error");
+        return;
+      }
+      const signal = createLmAbortController();
+      lmOrphanUi.busy = true;
+      lmOrphanUi.busyAction = dryRun ? "preview" : "apply";
+      renderLmOrphanSlotInPlace();
+      try {
+        const res = await apiPost(
+          "/maintenance/livingmemory-orphans/claim",
+          { target, dry_run: Boolean(dryRun), create_backup: true, sample_limit: 8 },
+          signal ? { signal } : undefined
+        );
+        if (!node.isConnected) return;
+        migrateOutput = res;
+        syncMigrateOutputSlot();
+        if (dryRun) {
+          lmOrphanUi.previewData = res;
+          const cnt = int(res && res.candidate_count);
+          toast(
+            cnt > 0
+              ? "预览完成：预计认领 " + cnt + " 条孤儿记忆（尚未写入数据库）"
+              : "预览完成：当前没有需要认领的孤儿记忆",
+            "ok"
+          );
+        } else {
+          lmOrphanUi.previewData = null;
+          const claimed = int(res && res.claimed);
+          const batchId = compact(res && res.batch_id);
+          if (claimed > 0) {
+            toast("认领完成：已归属 " + claimed + " 条记忆（批次 " + batchId + "，已自动备份并可随时撤销）", "ok");
+            invalidatePool();
+          } else {
+            toast("当前没有需要认领的孤儿记忆。", "ok");
+          }
+          const fresh = await fetchLmOrphanStatusSnapshot(signal);
+          if (fresh && !fresh.aborted && node.isConnected) {
+            lmOrphanSnapshot = fresh;
+          }
+          await refreshDbHealthInPlace({ showToast: false });
+          await refreshBackupsInPlace({ showToast: false });
+        }
+      } catch (err) {
+        if (isLmAbortError(err)) return;
+        const msg = translateLmOrphanError(err, dryRun ? "影响预览失败，请重试。" : "一键认领未完成，请重试。");
+        migrateOutput = { error: msg };
+        syncMigrateOutputSlot();
+        toast(msg, "error");
+      } finally {
+        lmOrphanUi.busy = false;
+        lmOrphanUi.busyAction = "";
+        if (node.isConnected) renderLmOrphanSlotInPlace();
+      }
+    };
+
+    const runLmOrphanUndo = async (batchId) => {
+      const cleanedId = compact(batchId);
+      if (!cleanedId || lmOrphanUi.busy) return;
+      const confirmed = await showInlineConfirmation(
+        "确认撤销该认领批次",
+        "将按批次 " + cleanedId + " 把本次认领的所有孤儿记忆完整还原回认领前的原始作用域与隐藏状态，并同步刷新本地检索索引。确定撤销？",
+        "确认撤销"
+      );
+      if (!confirmed) return;
+      const signal = createLmAbortController();
+      lmOrphanUi.busy = true;
+      lmOrphanUi.busyAction = "undo";
+      renderLmOrphanSlotInPlace();
+      try {
+        const res = await apiPost(
+          "/maintenance/livingmemory-orphans/undo",
+          { batch_id: cleanedId },
+          signal ? { signal } : undefined
+        );
+        if (!node.isConnected) return;
+        lmOrphanUi.previewData = null;
+        migrateOutput = res;
+        syncMigrateOutputSlot();
+        const reverted = int(res && res.reverted);
+        toast("撤销完成：已将 " + reverted + " 条记忆精确还原为认领前状态", "ok");
+        invalidatePool();
+        const fresh = await fetchLmOrphanStatusSnapshot(signal);
+        if (fresh && !fresh.aborted && node.isConnected) {
+          lmOrphanSnapshot = fresh;
+        }
+        await refreshDbHealthInPlace({ showToast: false });
+      } catch (err) {
+        if (isLmAbortError(err)) return;
+        const msg = translateLmOrphanError(err, "撤销认领批次失败，请重试。");
+        migrateOutput = { error: msg };
+        syncMigrateOutputSlot();
+        toast(msg, "error");
+      } finally {
+        lmOrphanUi.busy = false;
+        lmOrphanUi.busyAction = "";
+        if (node.isConnected) renderLmOrphanSlotInPlace();
+      }
+    };
+
+    const bindLmOrphanControls = () => {
+      const refreshBtn = $("#lmOrphanRefreshBtn", node);
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => refreshLmOrphansInPlace({ showToast: true }));
+      }
+      const targetSel = $("#lmClaimTargetSelect", node);
+      if (targetSel) {
+        targetSel.addEventListener("change", () => {
+          lmOrphanUi.selectedKey = compact(targetSel.value);
+          lmOrphanUi.previewData = null;
+          const manualBox = $("#lmClaimManualBox", node);
+          if (manualBox) {
+            manualBox.hidden = lmOrphanUi.selectedKey !== LM_ORPHAN_MANUAL_VALUE;
+          }
+          const previewBox = $("#lmClaimPreviewBox", node);
+          if (previewBox && previewBox.parentNode) {
+            previewBox.parentNode.removeChild(previewBox);
+          }
+        });
+      }
+      const previewBtn = $("#lmClaimPreviewBtn", node);
+      if (previewBtn) {
+        previewBtn.addEventListener("click", () => runLmOrphanClaim(true));
+      }
+      const applyBtn = $("#lmClaimApplyBtn", node);
+      if (applyBtn) {
+        applyBtn.addEventListener("click", () => runLmOrphanClaim(false));
+      }
+      $$("[data-lm-undo-batch]", node).forEach((btn) => {
+        btn.addEventListener("click", () => runLmOrphanUndo(btn.dataset.lmUndoBatch || ""));
+      });
+    };
 
     const stopShadowPoll = () => {
       if (shadowPollTimer) {
@@ -9829,6 +10419,7 @@ defineView("migrate", {
           await refreshDbHealthInPlace({ showToast: false });
           await refreshBackupsInPlace({ showToast: false });
           await refreshShadowEmbedInPlace({ showToast: false, silent: true });
+          await refreshLmOrphansInPlace({ showToast: false, silent: true });
         }
       });
     };
@@ -9836,6 +10427,7 @@ defineView("migrate", {
     bindDbHealthControls();
     bindBackupControls();
     bindShadowEmbedControls();
+    bindLmOrphanControls();
     scheduleShadowPollIfActive(data && data.shadowEmbed);
 
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
@@ -9846,11 +10438,11 @@ defineView("migrate", {
         requestAnimationFrame(() => {
           const scrollTarget =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".backup-panel-wrap, .db-health-wrap, .lm-orphan-wrap, .tool-block") || targetEl
               : targetEl;
           const highlightEl =
             typeof targetEl.closest === "function"
-              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .tool-block") || targetEl
+              ? targetEl.closest(".backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .lm-orphan-wrap, .tool-block") || targetEl
               : targetEl;
           const isBackupTarget =
             typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
@@ -9913,7 +10505,12 @@ defineView("migrate", {
       const path = input ? input.value.trim() : "";
       return apiGet("/import/livingmemory/preview?path=" + encodeURIComponent(path));
     }, "预览迁移");
-    bind("#lmRunBtn", () => apiPost("/import/livingmemory/run", { path: $("#lmPath", node).value.trim() }), "执行迁移");
+    bind("#lmRunBtn", () => {
+      const payload = { path: $("#lmPath", node).value.trim() };
+      const bindingTarget = resolveLmImportBindingTarget();
+      if (bindingTarget) payload.binding_target = bindingTarget;
+      return apiPost("/import/livingmemory/run", payload);
+    }, "执行迁移");
     bind("#lmRepairBtn", () => apiPost("/maintenance/repair_livingmemory_content", { path: $("#lmRepairPath", node).value.trim() }), "修复内容");
     bind("#maintenanceBtn", () => apiPost("/maintenance", {}), "运行维护");
     bind("#releaseRetryBtn", () => {
@@ -10006,6 +10603,7 @@ defineView("migrate", {
 
     return () => {
       stopShadowPoll();
+      abortLmOrphanRequests();
     };
   },
 });

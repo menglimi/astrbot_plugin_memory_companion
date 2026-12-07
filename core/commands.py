@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from typing import Any
 
+from .migration_livingmemory import BindingTarget
 from .models import clean_text
 from .service import MemoryCompanionService
 
@@ -515,10 +517,59 @@ class MemoryCompanionCommandHandler:
             )
         return "用法：/mcomp sleep status|run"
 
-    async def import_livingmemory(self, mode: str = "preview", path: str = "") -> str:
-        configured = path or str(self.service.config.get("livingmemory_migration.livingmemory_db_path", "") or "")
-        raw_mode = mode or "preview"
-        mode = raw_mode.lower()
+    @staticmethod
+    def _tokenize_cli_args(raw: str) -> list[str]:
+        """Split CLI arguments preserving Windows backslashes while respecting quotes."""
+        text = str(raw or "").strip()
+        if not text:
+            return []
+        tokens: list[str] = []
+        buf: list[str] = []
+        quote = ""
+        close_quote = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+        for ch in text:
+            if quote:
+                if ch == close_quote[quote]:
+                    quote = ""
+                else:
+                    buf.append(ch)
+            elif ch in close_quote:
+                quote = ch
+            elif ch.isspace():
+                if buf:
+                    tokens.append("".join(buf))
+                    buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            tokens.append("".join(buf))
+        return tokens
+
+    @classmethod
+    def _extract_event_command_tail(cls, event: Any, command_name: str) -> list[str]:
+        if event is None:
+            return []
+        raw_msg = ""
+        getter = getattr(event, "get_message_str", None)
+        if callable(getter):
+            try:
+                raw_msg = str(getter() or "")
+            except Exception:
+                raw_msg = ""
+        if not raw_msg:
+            raw_msg = str(getattr(event, "message_str", "") or "")
+        if not raw_msg:
+            return []
+        lowered = raw_msg.casefold()
+        marker = command_name.casefold()
+        idx = lowered.find(marker)
+        if idx < 0:
+            return []
+        tail = raw_msg[idx + len(marker) :].strip()
+        return cls._tokenize_cli_args(tail)
+
+    @classmethod
+    def _parse_livingmemory_args(cls, tokens: list[str]) -> tuple[dict[str, Any], str]:
         known_modes = {
             "preview",
             "dry",
@@ -530,23 +581,263 @@ class MemoryCompanionCommandHandler:
             "import",
             "exec",
             "start",
+            "status",
+            "orphans",
+            "claim_status",
+            "claim_preview",
+            "repair_preview",
+            "claim",
+            "claim_apply",
+            "repair",
+            "repair_apply",
+            "undo",
+            "claim_undo",
+            "rollback",
+            "repair_revert",
             "help",
             "?",
             "usage",
         }
-        if not path and mode not in known_modes:
-            if raw_mode.endswith(".db") or "\\" in raw_mode or "/" in raw_mode:
-                configured = raw_mode
-                mode = "preview"
-        if mode in {"help", "?", "usage"}:
+        value_flags = {
+            "--scope": "scope",
+            "--visibility": "visibility",
+            "--user": "user_id",
+            "--user-id": "user_id",
+            "--target-user": "user_id",
+            "--identity": "identity_id",
+            "--identity-id": "identity_id",
+            "--group": "group_id",
+            "--group-id": "group_id",
+            "--persona": "persona_id",
+            "--persona-id": "persona_id",
+            "--bot": "owner_bot_id",
+            "--bot-id": "owner_bot_id",
+            "--owner-bot": "owner_bot_id",
+            "--owner-bot-id": "owner_bot_id",
+            "--platform": "platform",
+            "--session": "session_id",
+            "--session-id": "session_id",
+            "--db": "source_db",
+            "--path": "source_db",
+            "--source-db": "source_db",
+            "--batch": "batch_id",
+            "--batch-id": "batch_id",
+        }
+        bool_flags = {
+            "--bind-current": "bind_current",
+            "--current-session": "bind_current",
+            "--here": "bind_current",
+            "--dry-run": "dry_run",
+            "--dryrun": "dry_run",
+            "-n": "dry_run",
+            "--no-backup": "no_backup",
+        }
+        parsed: dict[str, Any] = {
+            "mode": "",
+            "source_db": "",
+            "batch_id": "",
+            "scope": "",
+            "visibility": "",
+            "user_id": "",
+            "identity_id": "",
+            "group_id": "",
+            "owner_bot_id": "",
+            "persona_id": "",
+            "platform": "",
+            "session_id": "",
+            "bind_current": False,
+            "dry_run": False,
+            "no_backup": False,
+        }
+        positionals: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = str(tokens[idx] or "").strip()
+            idx += 1
+            if not tok:
+                continue
+            if tok in {"-h", "--help"}:
+                parsed["mode"] = "help"
+                return parsed, ""
+            if tok.startswith("-"):
+                flag_name, has_eq, eq_val = tok.partition("=")
+                flag_key = flag_name.casefold()
+                if flag_key in bool_flags:
+                    parsed[bool_flags[flag_key]] = True
+                    continue
+                if flag_key in value_flags:
+                    if has_eq:
+                        val = eq_val.strip()
+                    elif idx < len(tokens):
+                        val = str(tokens[idx] or "").strip()
+                        idx += 1
+                    else:
+                        return parsed, f"参数 {flag_name} 缺少取值，请检查命令格式。"
+                    parsed[value_flags[flag_key]] = val
+                    continue
+                return parsed, f"不认识的参数：{flag_name}。可发送 /mcomp import_livingmemory help 查看用法。"
+            positionals.append(tok)
+
+        if positionals:
+            first = positionals[0]
+            first_lower = first.lower()
+            if first_lower in known_modes:
+                parsed["mode"] = first_lower
+                rest = positionals[1:]
+            elif first.endswith(".db") or "\\" in first or "/" in first:
+                parsed["mode"] = "preview"
+                parsed["source_db"] = first
+                rest = positionals[1:]
+            else:
+                parsed["mode"] = first_lower
+                rest = positionals[1:]
+            if rest:
+                if parsed["mode"] in {"undo", "claim_undo", "rollback", "repair_revert"}:
+                    if not parsed["batch_id"]:
+                        parsed["batch_id"] = rest[0]
+                elif not parsed["source_db"]:
+                    parsed["source_db"] = " ".join(rest)
+        if not parsed["mode"]:
+            parsed["mode"] = "preview"
+        return parsed, ""
+
+    async def _resolve_cli_binding_target(
+        self,
+        parsed: dict[str, Any],
+        event: Any = None,
+    ) -> BindingTarget | None:
+        base_map: dict[str, Any] = {}
+        if parsed.get("bind_current"):
+            if event is None:
+                raise ValueError("无法读取当前聊天窗口：请直接在目标私聊窗口中发送 --bind-current 命令")
+            ctx = await self.service.identity.resolve_event_context(event)
+            if not getattr(ctx, "persona_id", "") and hasattr(self.service.identity, "resolve_persona_id"):
+                try:
+                    ctx.persona_id = await self.service.identity.resolve_persona_id(event)
+                except Exception:
+                    pass
+            base_map.update(BindingTarget.from_session_context(ctx).to_dict())
+
+        explicit_fields = (
+            "scope",
+            "visibility",
+            "user_id",
+            "identity_id",
+            "group_id",
+            "owner_bot_id",
+            "persona_id",
+            "platform",
+            "session_id",
+        )
+        for field_name in explicit_fields:
+            val = clean_text(parsed.get(field_name), 200)
+            if val:
+                base_map[field_name] = val
+
+        if not base_map:
+            return None
+        return BindingTarget.from_mapping(base_map)
+
+    async def import_livingmemory(
+        self,
+        mode: str = "preview",
+        path: str = "",
+        *,
+        event: Any = None,
+    ) -> str:
+        tokens = self._extract_event_command_tail(event, "import_livingmemory")
+        if not tokens:
+            tokens = self._tokenize_cli_args(mode) + self._tokenize_cli_args(path)
+        parsed, parse_error = self._parse_livingmemory_args(tokens)
+        if parse_error:
+            return parse_error
+
+        action = parsed["mode"]
+        configured = parsed["source_db"] or str(
+            self.service.config.get("livingmemory_migration.livingmemory_db_path", "") or ""
+        )
+
+        if action in {"help", "?", "usage"}:
             return self._livingmemory_usage()
-        if mode in {"preview", "dry", "check"}:
-            return self._format_livingmemory_preview(self.service.migrator.preview(configured))
-        if mode in {"detail", "details", "scan"}:
-            return self._format_livingmemory_preview(self.service.migrator.preview(configured), verbose=True)
-        if mode in {"run", "import", "exec", "start"}:
-            result = await self.service.import_livingmemory(configured_path=configured)
+        if action in {"preview", "dry", "check"}:
+            return self._format_livingmemory_preview(
+                await asyncio.to_thread(self.service.migrator.preview, configured)
+            )
+        if action in {"detail", "details", "scan"}:
+            return self._format_livingmemory_preview(
+                await asyncio.to_thread(self.service.migrator.preview, configured), verbose=True
+            )
+        if action in {"run", "import", "exec", "start"}:
+            try:
+                binding_target = await self._resolve_cli_binding_target(parsed, event=event)
+                result = await self.service.import_livingmemory(
+                    configured_path=configured,
+                    binding_target=binding_target,
+                )
+            except ValueError as exc:
+                return f"导入参数有误：{exc}"
+            except (sqlite3.DatabaseError, OSError) as exc:
+                return f"LivingMemory 数据库读取失败：{clean_text(exc, 240)}"
             return self._format_livingmemory_import_result(result)
+        if action in {"status", "orphans", "claim_status"}:
+            status = await self.service.livingmemory_orphan_status(sample_limit=5, batch_limit=5)
+            return self._format_livingmemory_orphan_status(status)
+        if action in {"claim_preview", "repair_preview"} or (
+            action in {"claim", "claim_apply", "repair", "repair_apply"} and parsed.get("dry_run")
+        ):
+            try:
+                binding_target = await self._resolve_cli_binding_target(parsed, event=event)
+                if binding_target is None:
+                    return (
+                        "请指定认领目标后再预览：\n"
+                        "- 在目标私聊发送：/mcomp import_livingmemory claim_preview --bind-current\n"
+                        "- 或显式指定：/mcomp import_livingmemory claim_preview --user <用户ID> --platform <平台>"
+                    )
+                result = await self.service.claim_livingmemory_orphans(
+                    binding_target,
+                    dry_run=True,
+                )
+            except ValueError as exc:
+                return f"认领预览未执行：{exc}"
+            return self._format_livingmemory_claim_result(result)
+        if action in {"claim", "claim_apply", "repair", "repair_apply"}:
+            try:
+                binding_target = await self._resolve_cli_binding_target(parsed, event=event)
+                if binding_target is None:
+                    return (
+                        "请指定认领目标后再执行：\n"
+                        "- 推荐先预览：/mcomp import_livingmemory claim_preview --bind-current\n"
+                        "- 确认后认领：/mcomp import_livingmemory claim --bind-current"
+                    )
+                result = await self.service.claim_livingmemory_orphans(
+                    binding_target,
+                    dry_run=False,
+                    create_backup=not bool(parsed.get("no_backup")),
+                )
+            except ValueError as exc:
+                return f"批量认领未执行：{exc}"
+            return self._format_livingmemory_claim_result(result)
+        if action in {"undo", "claim_undo", "rollback", "repair_revert"}:
+            batch_id = clean_text(parsed.get("batch_id"), 120)
+            if not batch_id:
+                status = await self.service.livingmemory_orphan_status(sample_limit=0, batch_limit=5)
+                batches = [
+                    b for b in (status.get("orphan_status", {}).get("claimed_batches") or [])
+                    if b.get("status") == "applied"
+                ]
+                if not batches:
+                    return "当前没有可撤销的 LivingMemory 认领批次。"
+                lines = ["请提供要撤销的批次编号，例如：/mcomp import_livingmemory undo <batch_id>", "当前可撤销批次："]
+                for b in batches[:5]:
+                    lines.append(
+                        f"- {b.get('batch_id')}｜{b.get('claimed_count', 0)} 条｜目标：{b.get('target_summary') or '-'}"
+                    )
+                return "\n".join(lines)
+            try:
+                result = await self.service.undo_livingmemory_claim(batch_id)
+            except ValueError as exc:
+                return f"撤销未执行：{exc}"
+            return self._format_livingmemory_undo_result(result)
         return self._livingmemory_usage()
 
     def help(self) -> str:
@@ -573,7 +864,7 @@ class MemoryCompanionCommandHandler:
             "/mcomp data export|preview|import [jsonl_path]\n"
             "/mcomp sleep status|run\n"
             "/mcomp delete <memory_id>\n"
-            "/mcomp import_livingmemory preview|run|detail [db_path]"
+            "/mcomp import_livingmemory preview|run|claim_preview|claim|undo [参数]"
         )
 
     def _format_livingmemory_preview(self, report: dict[str, Any], *, verbose: bool = False) -> str:
@@ -590,12 +881,17 @@ class MemoryCompanionCommandHandler:
 
         importable_rows = sum(int(table.get("count") or 0) for table in first.get("tables", []) if table.get("importable"))
         skipped_rows = sum(int(table.get("count") or 0) for table in first.get("tables", []) if not table.get("importable"))
+        orphan_rows = int(first.get("orphan_or_global_rows") or 0)
         lines = [
             "LivingMemory 预览：",
             f"将导入 {importable_rows} 条完整记忆，跳过 {skipped_rows} 条碎片。",
             f"来源：{first.get('path')}",
-            "执行：/mcomp import_livingmemory run",
         ]
+        if orphan_rows > 0:
+            lines.append(
+                f"检测到 {orphan_rows} 条 global/无归属记忆：在目标私聊执行 /mcomp import_livingmemory run --bind-current 可直接归属生效。"
+            )
+        lines.append("执行：/mcomp import_livingmemory run [--bind-current]")
         if verbose:
             lines.insert(1, "策略：只导入 documents，跳过派生碎片。")
             lines.append("表：")
@@ -618,10 +914,21 @@ class MemoryCompanionCommandHandler:
             )
         imported = int(result.get("imported") or 0)
         skipped = int(result.get("skipped") or 0)
+        bound_orphans = int(result.get("bound_orphans") or 0)
+        unbound_orphans = int(result.get("unbound_orphans") or 0)
+        binding = result.get("binding_target") if isinstance(result.get("binding_target"), dict) else None
         lines = [
             f"LivingMemory 导入完成：{imported} 条。",
             f"来源：{result.get('source_path') or '-'}",
         ]
+        if bound_orphans > 0 and binding:
+            lines.append(
+                f"已将 {bound_orphans} 条 global/无归属记忆绑定至：{binding.get('summary') or binding.get('session_id') or '-'}"
+            )
+        if unbound_orphans > 0:
+            lines.append(
+                f"另有 {unbound_orphans} 条无归属记忆暂存为隐藏状态，可在目标私聊执行 /mcomp import_livingmemory claim_preview --bind-current 认领。"
+            )
         if skipped:
             lines.append(f"跳过异常行：{skipped} 条")
         if imported == 0:
@@ -632,6 +939,71 @@ class MemoryCompanionCommandHandler:
             lines.append("本地检索索引未启用，建议检查 SQLite FTS5 支持。")
         lines.append("可在记忆面板或 /mcomp search 中查看。")
         return "\n".join(lines)
+
+    def _format_livingmemory_orphan_status(self, payload: dict[str, Any]) -> str:
+        st = payload.get("orphan_status") if isinstance(payload.get("orphan_status"), dict) else payload
+        total = int(st.get("total_livingmemory") or 0)
+        orphans = int(st.get("orphan_total") or 0)
+        global_orphans = int(st.get("global_orphan_total") or 0)
+        batches = [b for b in (st.get("claimed_batches") or []) if b.get("status") == "applied"]
+        lines = [
+            "LivingMemory 孤儿记忆体检：",
+            f"总计 {total} 条 LivingMemory 记忆，待认领孤儿 {orphans} 条（其中 global 来源 {global_orphans} 条）。",
+        ]
+        if orphans > 0:
+            lines.append("下一步（推荐在目标私聊窗口执行）：")
+            lines.append("- 先预览：/mcomp import_livingmemory claim_preview --bind-current")
+            lines.append("- 再认领：/mcomp import_livingmemory claim --bind-current")
+        else:
+            lines.append("全部已导入记忆都已有清晰归属，无需认领。")
+        if batches:
+            lines.append(f"可撤销认领批次（{len(batches)} 个）：")
+            for item in batches[:5]:
+                lines.append(
+                    f"- {item.get('batch_id')}｜{item.get('claimed_count', 0)} 条｜{item.get('target_summary') or '-'}"
+                )
+        return "\n".join(lines)
+
+    def _format_livingmemory_claim_result(self, result: dict[str, Any]) -> str:
+        target = result.get("target") if isinstance(result.get("target"), dict) else {}
+        summary = target.get("summary") or target.get("session_id") or "-"
+        if result.get("dry_run"):
+            count = int(result.get("candidate_count") or 0)
+            unaffected = int(result.get("unaffected_count") or 0)
+            lines = [
+                "LivingMemory 孤儿认领预览（未写库）：",
+                f"预计认领 {count} 条孤儿/全局记忆 → {summary}",
+                f"已有归属记忆 {unaffected} 条将原样保留，绝不改动。",
+            ]
+            for sample in (result.get("samples") or [])[:3]:
+                lines.append(f"- {sample.get('id')}｜{clean_text(sample.get('content_preview'), 60)}")
+            if count > 0:
+                lines.append("确认无误后执行：/mcomp import_livingmemory claim --bind-current")
+            return "\n".join(lines)
+
+        claimed = int(result.get("claimed") or 0)
+        if claimed <= 0:
+            return "当前没有需要认领的 LivingMemory 孤儿或全局记忆。"
+        batch_id = clean_text(result.get("batch_id"), 120)
+        backup_file = clean_text(result.get("backup_file"), 160)
+        lines = [
+            f"LivingMemory 孤儿认领完成：已认领 {claimed} 条 → {summary}",
+            f"认领批次号：{batch_id}",
+        ]
+        if backup_file:
+            lines.append(f"自动备份：{backup_file}")
+        if result.get("fts_enabled"):
+            lines.append(f"检索索引与召回可见性已同步刷新（FTS {int(result.get('fts_synced') or 0)} 条）。")
+        lines.append(f"如需完整回滚：/mcomp import_livingmemory undo {batch_id}")
+        return "\n".join(lines)
+
+    def _format_livingmemory_undo_result(self, result: dict[str, Any]) -> str:
+        reverted = int(result.get("reverted") or 0)
+        batch_id = clean_text(result.get("batch_id"), 120)
+        return (
+            f"已撤销认领批次 {batch_id}：共将 {reverted} 条记忆完整还原回认领前状态，"
+            f"检索索引与缓存已同步刷新。"
+        )
 
     def _format_livingmemory_table(self, table: dict[str, Any]) -> str:
         name = table.get("name")
@@ -657,8 +1029,12 @@ class MemoryCompanionCommandHandler:
 
     def _livingmemory_usage(self) -> str:
         return (
-            "LivingMemory 迁移：\n"
-            "/mcomp import_livingmemory preview  预览\n"
-            "/mcomp import_livingmemory run      导入\n"
-            "/mcomp import_livingmemory detail   详情"
+            "LivingMemory 迁移与孤儿认领：\n"
+            "/mcomp import_livingmemory preview [db_path]             预览旧库\n"
+            "/mcomp import_livingmemory run [db_path] --bind-current  导入并将 global/孤儿记忆绑定到当前私聊\n"
+            "/mcomp import_livingmemory claim_status                  查看待认领孤儿条数与可撤销批次\n"
+            "/mcomp import_livingmemory claim_preview --bind-current  预览批量认领影响（零写库）\n"
+            "/mcomp import_livingmemory claim --bind-current          自动备份并一键认领存量孤儿记忆\n"
+            "/mcomp import_livingmemory undo <batch_id>               按批次完整无损撤销认领\n"
+            "/mcomp import_livingmemory detail [db_path]              查看表结构详情"
         )
