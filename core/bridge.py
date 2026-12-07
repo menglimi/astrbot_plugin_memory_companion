@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
 import secrets
+import sqlite3
+import time
 from typing import Any
 
 from . import bot_personal_contract
@@ -18,12 +21,25 @@ from .capability_probe import (
     detect_companion_plugin,
 )
 from .context_consumer import consume_context_projection
+from .identity import session_target_id
 from .local_time import local_tz, timezone_name
-from .models import EntityRef, MemoryRecord, SessionContext, clean_text
+from .models import (
+    EntityRef,
+    MemoryRecord,
+    SessionContext,
+    clean_text,
+    json_dumps,
+    json_loads,
+    new_id,
+    utc_now,
+)
 from .namespace_capability import namespace_capability_descriptor
 from .namespace import build_namespace_context, validate_namespace_context
 from .person_projection import consume_person_projection
 from .scoped_store import ScopedStore, ScopedStoreError
+from .sensitive_data import redact_sensitive_text, redact_sensitive_value
+from .source_surface import SOURCE_SURFACE_KEY
+from .visibility import VisibilityPolicy
 
 
 _PRIVATE_COMPANION_ROOT = "astrbot_plugin_private_companion"
@@ -47,6 +63,159 @@ def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "")
     if plat_lower and lowered == plat_lower:
         return ""
     return cleaned
+
+_SURFACE_MAP_COMPANION = "map_companion"
+_IDENTITY_PLACEHOLDERS = frozenset(
+    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+)
+_DURABLE_GEO_EVENT_KINDS = frozenset(
+    {"journey_milestone", "co_build_milestone", "milestone", "manual_pin"}
+)
+_GEO_STRING_METADATA_KEYS: tuple[str, ...] = (
+    "geo_world_id",
+    "geo_place_id",
+    "geo_place_name",
+    "geo_room_id",
+    "geo_room_name",
+    "geo_city",
+    "geo_event_kind",
+)
+_GEO_METADATA_KEYS = frozenset((*_GEO_STRING_METADATA_KEYS, "geo_coords"))
+_GEO_TAG_PREFIXES: tuple[str, ...] = ("geo:", "geo_", "place:", "world:")
+_GEO_BRIDGE_METADATA_KEYS: tuple[str, ...] = (
+    SOURCE_SURFACE_KEY,
+    "title",
+    "role_id",
+    "room_name",
+    "furniture",
+    "furniture_name",
+    "capsule_kind",
+    "emotion",
+    "mood",
+    "mood_label",
+    "photo_url",
+    "image_url",
+    "art_key",
+    "cache_key",
+    "album_entry_id",
+    "wishlist_status",
+    "memorable",
+    "external_event_id",
+    "idempotency_key",
+    "pin_id",
+    "memory_id",
+    "decay_mode",
+    "durability",
+    "persona_id",
+    "owner_bot_id",
+)
+_GEO_ACCESS_TOUCH_COOLDOWN_SECONDS = 60.0
+_GEO_ACCESS_TOUCH_CACHE_MAX = 512
+
+
+def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "") -> str:
+    cleaned = clean_text(value, max_len)
+    if not cleaned:
+        return ""
+    lowered = cleaned.casefold()
+    if lowered in _IDENTITY_PLACEHOLDERS:
+        return ""
+    plat_lower = clean_text(platform, 80).casefold()
+    if plat_lower and lowered == plat_lower:
+        return ""
+    return cleaned
+
+
+def _normalize_geo_coords(raw: Any) -> list[float] | None:
+    pair: tuple[Any, Any] | None = None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        pair = (raw[0], raw[1])
+    elif isinstance(raw, Mapping) and "lat" in raw and ("lng" in raw or "lon" in raw):
+        pair = (raw.get("lat"), raw.get("lng", raw.get("lon")))
+    elif isinstance(raw, str) and "," in raw:
+        parts = [piece.strip() for piece in raw.split(",", 1)]
+        if len(parts) == 2:
+            pair = (parts[0], parts[1])
+    if pair is None or isinstance(pair[0], bool) or isinstance(pair[1], bool):
+        return None
+    try:
+        lat = float(pair[0])
+        lng = float(pair[1])
+    except (TypeError, ValueError):
+        return None
+    if not (lat == lat and lng == lng):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    return [round(lat, 6), round(lng, 6)]
+
+
+def _normalize_geo_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    out = dict(metadata) if isinstance(metadata, Mapping) else {}
+    for key in _GEO_STRING_METADATA_KEYS:
+        if key not in out:
+            continue
+        max_len = 80 if key == "geo_event_kind" else 120
+        cleaned = clean_text(out.get(key), max_len)
+        if key == "geo_event_kind":
+            cleaned = cleaned.lower()
+        if cleaned:
+            out[key] = cleaned
+        else:
+            out.pop(key, None)
+    if "geo_coords" in out:
+        coords = _normalize_geo_coords(out.get("geo_coords"))
+        if coords is not None:
+            out["geo_coords"] = coords
+        else:
+            out.pop("geo_coords", None)
+    if "geo_coords" not in out and "geo_lat" in out and ("geo_lng" in out or "geo_lon" in out):
+        coords = _normalize_geo_coords((out.get("geo_lat"), out.get("geo_lng", out.get("geo_lon"))))
+        if coords is not None:
+            out["geo_coords"] = coords
+    for coord_key in ("geo_lat", "geo_lng", "geo_lon"):
+        out.pop(coord_key, None)
+    return out
+
+
+def _extract_geo_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    normalized = _normalize_geo_metadata(metadata)
+    return {key: normalized[key] for key in sorted(_GEO_METADATA_KEYS) if key in normalized}
+
+
+def _strip_geo_tags(tags: Iterable[Any] | None) -> list[str]:
+    if isinstance(tags, (str, bytes)):
+        items: Iterable[Any] = (tags,)
+    elif isinstance(tags, Iterable):
+        items = tags
+    else:
+        items = ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        token = clean_text(item, 80)
+        if not token:
+            continue
+        lower = token.lower()
+        if any(lower.startswith(prefix) for prefix in _GEO_TAG_PREFIXES):
+            continue
+        if lower in seen:
+            continue
+        seen.add(lower)
+        cleaned.append(token)
+    return cleaned
+
+
+def _safe_unit_float(val: Any, fallback: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return fallback
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    if not (num == num):
+        return fallback
+    return max(0.0, min(1.0, num))
 
 
 class _AuthenticatedCompanionProjection(dict):
@@ -500,6 +669,7 @@ class MemoryCompanionBridge:
         self._private_memory_summary_token = object()
         self._emotion_page_admin_token = object()
         self._active = True
+        self._geo_access_touch_at: dict[str, float] = {}
 
     def bind_cache_invalidation(self, store: Any) -> bool:
         """Wire the capability cache into the store's invalidation broadcast.
@@ -2388,6 +2558,1208 @@ class MemoryCompanionBridge:
             p5_attestation=p5_attestation,
             p5_attestation_consumer=p5_attestation_consumer,
         )
+
+    @staticmethod
+    async def _run_store_sync(store: Any, fn: Any, *args: Any) -> Any:
+        runner = getattr(store, "_run_recoverable_database_operation", None)
+        if callable(runner):
+            return await runner(fn, *args)
+        return await asyncio.to_thread(fn, *args)
+
+    @staticmethod
+    def _capsule_row_user_id(row: Any, meta: dict[str, Any]) -> str:
+        obj_kind = clean_text(row["object_kind"], 32).lower()
+        subj_kind = clean_text(row["subject_kind"], 32).lower()
+        candidates = (
+            row["object_id"] if obj_kind == "user" else "",
+            row["subject_id"] if subj_kind == "user" else "",
+            meta.get("user_id"),
+            meta.get("participant_user_id"),
+            session_target_id(clean_text(row["session_id"], 200), "private"),
+        )
+        for cand in candidates:
+            cleaned = _clean_identity_token(cand)
+            if cleaned:
+                return cleaned
+        return ""
+
+    @classmethod
+    def _capsule_ownership_matches(
+        cls,
+        row: Any,
+        *,
+        source_plugin: str,
+        owner_bot_id: str,
+        user_id: str,
+        group_id: str = "",
+        persona_id: str = "",
+        role_id: str = "",
+        geo_world_id: str = "",
+        geo_place_id: str = "",
+    ) -> bool:
+        stored_meta = json_loads(row["metadata"], {})
+        if not isinstance(stored_meta, dict):
+            stored_meta = {}
+        stored_plugin = clean_text(row["source_plugin"], 120)
+        if stored_plugin:
+            if not source_plugin or stored_plugin != source_plugin:
+                return False
+        stored_platform = clean_text(row["platform"], 80)
+        subj_kind = clean_text(row["subject_kind"], 32).lower()
+        stored_owner_bot = _clean_identity_token(
+            row["owner_bot_id"]
+            or stored_meta.get("owner_bot_id")
+            or stored_meta.get("bot_id")
+            or (row["subject_id"] if subj_kind == "bot" else ""),
+            platform=stored_platform,
+        )
+        if stored_owner_bot:
+            if not owner_bot_id or owner_bot_id != stored_owner_bot:
+                return False
+        stored_user = cls._capsule_row_user_id(row, stored_meta)
+        if stored_user:
+            if not user_id or user_id != stored_user:
+                return False
+        elif user_id and clean_text(row["scope"], 24).lower() == "private":
+            # Un-attributed private row cannot be claimed by arbitrary user_id unless session matches.
+            sess_target = _clean_identity_token(
+                session_target_id(clean_text(row["session_id"], 200), "private")
+            )
+            if sess_target and sess_target != user_id:
+                return False
+        stored_group = _clean_identity_token(row["group_id"] or stored_meta.get("group_id"))
+        if stored_group and group_id and stored_group != group_id:
+            return False
+        stored_persona = _clean_identity_token(stored_meta.get("persona_id"))
+        if stored_persona and persona_id and stored_persona != persona_id:
+            return False
+        stored_role = clean_text(stored_meta.get("role_id"), 120)
+        if stored_role and role_id and stored_role != role_id:
+            return False
+        if geo_world_id:
+            stored_world = clean_text(stored_meta.get("geo_world_id"), 120)
+            if stored_world and stored_world != geo_world_id:
+                return False
+        if geo_place_id:
+            stored_place = clean_text(stored_meta.get("geo_place_id"), 120)
+            if stored_place and stored_place != geo_place_id:
+                return False
+        return True
+
+    @staticmethod
+    def _find_capsule_candidates_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        memory_id: str = "",
+        idempotency_key: str = "",
+        pin_id: str = "",
+        source_plugin: str = "",
+    ) -> list[sqlite3.Row]:
+        active_clause = (
+            "COALESCE(lifecycle, '') != 'archived' "
+            "AND COALESCE(validity_status, 'active') NOT IN ('deleted', 'archived', 'superseded', 'quarantined')"
+        )
+        found: list[sqlite3.Row] = []
+        seen_ids: set[str] = set()
+
+        def _collect(rows: list[sqlite3.Row]) -> None:
+            for row in rows:
+                rid = clean_text(row["id"], 120)
+                if rid and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    found.append(row)
+
+        if memory_id:
+            _collect(
+                conn.execute(
+                    f"SELECT * FROM memories WHERE id = ? AND {active_clause} LIMIT 4",
+                    (memory_id,),
+                ).fetchall()
+            )
+        if idempotency_key:
+            params: list[Any] = [idempotency_key, idempotency_key]
+            plugin_clause = ""
+            if source_plugin:
+                plugin_clause = " AND source_plugin = ?"
+                params.append(source_plugin)
+            _collect(
+                conn.execute(
+                    f"""
+                    SELECT * FROM memories
+                    WHERE {active_clause}
+                      AND json_valid(metadata)
+                      AND (
+                        json_extract(metadata, '$.external_event_id') = ?
+                        OR json_extract(metadata, '$.idempotency_key') = ?
+                      ){plugin_clause}
+                    ORDER BY updated_at DESC, created_at DESC, id DESC
+                    LIMIT 16
+                    """,
+                    params,
+                ).fetchall()
+            )
+        if memory_id:
+            params = [memory_id]
+            plugin_clause = ""
+            if source_plugin:
+                plugin_clause = " AND source_plugin = ?"
+                params.append(source_plugin)
+            _collect(
+                conn.execute(
+                    f"""
+                    SELECT * FROM memories
+                    WHERE {active_clause}
+                      AND json_valid(metadata)
+                      AND json_extract(metadata, '$.memory_id') = ?{plugin_clause}
+                    ORDER BY updated_at DESC, created_at DESC, id DESC
+                    LIMIT 8
+                    """,
+                    params,
+                ).fetchall()
+            )
+        if pin_id:
+            derived_pin_key = f"cap_{hashlib.sha256(pin_id.encode('utf-8')).hexdigest()[:16]}"
+            params = [pin_id, derived_pin_key, derived_pin_key]
+            plugin_clause = ""
+            if source_plugin:
+                plugin_clause = " AND source_plugin = ?"
+                params.append(source_plugin)
+            _collect(
+                conn.execute(
+                    f"""
+                    SELECT * FROM memories
+                    WHERE {active_clause}
+                      AND json_valid(metadata)
+                      AND (
+                        json_extract(metadata, '$.pin_id') = ?
+                        OR json_extract(metadata, '$.external_event_id') = ?
+                        OR json_extract(metadata, '$.idempotency_key') = ?
+                      ){plugin_clause}
+                    ORDER BY updated_at DESC, created_at DESC, id DESC
+                    LIMIT 8
+                    """,
+                    params,
+                ).fetchall()
+            )
+        return found
+
+    @classmethod
+    def _find_existing_capsule_id_sync(
+        cls,
+        store: Any,
+        external_event_id: str,
+        source_plugin: str,
+        owner_bot_id: str,
+        user_id: str,
+        group_id: str,
+    ) -> str:
+        if not external_event_id:
+            return ""
+        read_ctx = getattr(store, "_read_conn_sync", None)
+        if callable(read_ctx):
+            with read_ctx() as conn:
+                rows = cls._find_capsule_candidates_on_conn(
+                    conn,
+                    idempotency_key=external_event_id,
+                    source_plugin=source_plugin,
+                )
+        else:
+            with store._lock:
+                rows = cls._find_capsule_candidates_on_conn(
+                    store._conn,
+                    idempotency_key=external_event_id,
+                    source_plugin=source_plugin,
+                )
+        for row in rows:
+            if cls._capsule_ownership_matches(
+                row,
+                source_plugin=source_plugin,
+                owner_bot_id=owner_bot_id,
+                user_id=user_id,
+                group_id=group_id,
+            ):
+                return clean_text(row["id"], 120)
+        return ""
+
+    @staticmethod
+    def _record_capsule_durability_fixup_sync(
+        store: Any,
+        memory_id: str,
+        resolved_durability: str,
+        resolved_decay_mode: str,
+    ) -> bool:
+        rank = {"ephemeral": 0, "short": 1, "normal": 2, "durable": 3, "pinned": 4}
+        with store._lock:
+            with store._transaction_sync():
+                row = store._conn.execute(
+                    "SELECT id, durability, metadata FROM memories WHERE id = ?",
+                    (memory_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                cur_durability = clean_text(row["durability"], 24).lower() or "normal"
+                next_durability = (
+                    resolved_durability
+                    if rank.get(resolved_durability, 2) > rank.get(cur_durability, 2)
+                    else cur_durability
+                )
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                changed = next_durability != cur_durability
+                if resolved_durability and meta.get("durability") != next_durability:
+                    meta["durability"] = next_durability
+                    changed = True
+                if resolved_decay_mode and clean_text(meta.get("decay_mode"), 40).lower() != resolved_decay_mode:
+                    if clean_text(meta.get("decay_mode"), 40).lower() != "no_decay":
+                        meta["decay_mode"] = resolved_decay_mode
+                        changed = True
+                if not changed:
+                    return False
+                store._conn.execute(
+                    """
+                    UPDATE memories
+                    SET durability = ?, metadata = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_durability, json_dumps(meta), utc_now(), memory_id),
+                )
+                return True
+
+    @classmethod
+    def _update_capsule_row_sync(
+        cls,
+        store: Any,
+        memory_id: str,
+        pin_id: str,
+        idempotency_key: str,
+        role_id: str,
+        user_id: str,
+        owner_bot_id: str,
+        platform: str,
+        persona_id: str,
+        session_id: str,
+        title: str,
+        content: str,
+        incoming_meta: dict[str, Any] | None,
+        source_plugin: str,
+        source_surface: str,
+    ) -> MemoryRecord | None:
+        with store._lock:
+            with store._transaction_sync():
+                candidates = cls._find_capsule_candidates_on_conn(
+                    store._conn,
+                    memory_id=memory_id,
+                    idempotency_key=idempotency_key,
+                    pin_id=pin_id,
+                    source_plugin=source_plugin,
+                )
+                target_row = None
+                for row in candidates:
+                    if cls._capsule_ownership_matches(
+                        row,
+                        source_plugin=source_plugin,
+                        owner_bot_id=owner_bot_id,
+                        user_id=user_id,
+                        persona_id=persona_id,
+                        role_id=role_id,
+                    ):
+                        target_row = row
+                        break
+                if target_row is None:
+                    return None
+                target_id = clean_text(target_row["id"], 120)
+                stored_meta = json_loads(target_row["metadata"], {})
+                if not isinstance(stored_meta, dict):
+                    stored_meta = {}
+                next_meta = dict(stored_meta)
+                if isinstance(incoming_meta, dict):
+                    cleaned_in = _normalize_geo_metadata(incoming_meta)
+                    for key, value in cleaned_in.items():
+                        if key in {"owner_bot_id", "bot_id", "user_id", "external_event_id", "idempotency_key"}:
+                            continue
+                        if value not in ("", None):
+                            next_meta[key] = value
+                if title:
+                    next_meta["title"] = title
+                if role_id and not next_meta.get("role_id"):
+                    next_meta["role_id"] = role_id
+                if persona_id and not next_meta.get("persona_id"):
+                    next_meta["persona_id"] = persona_id
+                if source_surface and not next_meta.get(SOURCE_SURFACE_KEY):
+                    next_meta[SOURCE_SURFACE_KEY] = source_surface
+                if platform and not next_meta.get("platform"):
+                    next_meta["platform"] = platform
+                if session_id and not next_meta.get("session_id"):
+                    next_meta["session_id"] = session_id
+                next_meta = redact_sensitive_value(_normalize_geo_metadata(next_meta))
+                if title and content and not content.startswith(title):
+                    formatted = f"{title}：{content}"
+                elif content:
+                    formatted = content
+                elif title:
+                    formatted = title
+                else:
+                    formatted = clean_text(target_row["content"], 4000)
+                next_content = clean_text(redact_sensitive_text(formatted), 4000)
+                next_evidence = next_content
+                atom = store._memory_atom_record_for_row(
+                    target_row,
+                    reset_semantic_keys=True,
+                    content=next_content,
+                    evidence=next_evidence,
+                    metadata=json_dumps(next_meta),
+                )
+                store._conn.execute(
+                    """
+                    UPDATE memories
+                    SET content = ?,
+                        evidence = ?,
+                        metadata = ?,
+                        canonical_key = ?,
+                        content_fingerprint = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_content,
+                        next_evidence,
+                        json_dumps(next_meta),
+                        atom.canonical_key,
+                        atom.content_fingerprint,
+                        utc_now(),
+                        target_id,
+                    ),
+                )
+                updated_row = store._conn.execute(
+                    "SELECT * FROM memories WHERE id = ?",
+                    (target_id,),
+                ).fetchone()
+                if updated_row is not None and callable(getattr(store, "_upsert_memory_fts_row", None)):
+                    store._upsert_memory_fts_row(updated_row)
+                return MemoryRecord.from_row(updated_row) if updated_row is not None else None
+
+    @staticmethod
+    def _append_mutation_ledger_if_present_sync(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        actor: str,
+        summary_text: str,
+    ) -> None:
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_mutation_ledger'"
+            ).fetchone()
+            if exists is None:
+                return
+            try:
+                col_rows = conn.execute("PRAGMA table_xinfo(memories)").fetchall()
+                cols = [
+                    str(c["name"])
+                    for c in col_rows
+                    if str(c["name"]) and int(c["hidden"] or 0) == 0
+                ]
+            except sqlite3.OperationalError:
+                col_rows = conn.execute("PRAGMA table_info(memories)").fetchall()
+                cols = [str(c["name"]) for c in col_rows if str(c["name"])]
+            row_keys = set(row.keys())
+            snap: dict[str, Any] = {}
+            for col in cols:
+                if col in row_keys:
+                    val = row[col]
+                    if isinstance(val, (bytes, bytearray, memoryview)):
+                        val = bytes(val).decode("utf-8", errors="replace")
+                    snap[col] = val
+            now_dt = datetime.now(timezone.utc)
+            now_iso = now_dt.isoformat(timespec="seconds")
+            expires_iso = (now_dt + timedelta(days=30)).isoformat(timespec="seconds")
+            conn.execute(
+                """
+                INSERT INTO memory_mutation_ledger(
+                    batch_id, op_kind, actor, summary_text, affected_count,
+                    before_json, after_ids_json, metadata_json, created_at, expires_at, rolled_back_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    new_id("mut"),
+                    "decay_archive",
+                    clean_text(actor, 80) or "bridge_capsule_delete",
+                    clean_text(summary_text, 240),
+                    1,
+                    json_dumps([snap]),
+                    "[]",
+                    json_dumps({"source": "bridge_delete_capsule", "memory_id": clean_text(row["id"], 120)}),
+                    now_iso,
+                    expires_iso,
+                ),
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    def _soft_delete_capsule_row_sync(
+        cls,
+        store: Any,
+        memory_id: str,
+        pin_id: str,
+        idempotency_key: str,
+        role_id: str,
+        user_id: str,
+        owner_bot_id: str,
+        geo_world_id: str,
+        geo_place_id: str,
+        source_plugin: str,
+    ) -> str:
+        with store._lock:
+            with store._transaction_sync():
+                candidates = cls._find_capsule_candidates_on_conn(
+                    store._conn,
+                    memory_id=memory_id,
+                    idempotency_key=idempotency_key,
+                    pin_id=pin_id,
+                    source_plugin=source_plugin,
+                )
+                target_row = None
+                for row in candidates:
+                    if cls._capsule_ownership_matches(
+                        row,
+                        source_plugin=source_plugin,
+                        owner_bot_id=owner_bot_id,
+                        user_id=user_id,
+                        role_id=role_id,
+                        geo_world_id=geo_world_id,
+                        geo_place_id=geo_place_id,
+                    ):
+                        target_row = row
+                        break
+                if target_row is None:
+                    return ""
+                target_id = clean_text(target_row["id"], 120)
+                cls._append_mutation_ledger_if_present_sync(
+                    store._conn,
+                    target_row,
+                    actor=source_plugin or "bridge_delete_capsule",
+                    summary_text=f"soft delete capsule {target_id}",
+                )
+                meta = json_loads(target_row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                now_iso = utc_now()
+                meta["deleted_at"] = now_iso
+                meta["deleted_by"] = source_plugin or "external_bridge"
+                store._conn.execute(
+                    """
+                    UPDATE memories
+                    SET validity_status = 'deleted',
+                        lifecycle = 'archived',
+                        metadata = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json_dumps(meta), now_iso, target_id),
+                )
+                if callable(getattr(store, "_delete_memory_fts_row", None)):
+                    store._delete_memory_fts_row(target_id)
+                return target_id
+
+    @staticmethod
+    def _query_geo_memories_sync(
+        store: Any,
+        owner_bot_id: str,
+        geo_world_id: str,
+        geo_place_id: str,
+        geo_place_name: str,
+        geo_city: str,
+        geo_room_id: str,
+        geo_event_kind: str,
+        role_id: str,
+        source_surface: str,
+        query: str,
+        limit: int,
+    ) -> list[MemoryRecord]:
+        where = (
+            "json_valid(metadata) "
+            "AND metadata LIKE '%\"geo_%' "
+            "AND COALESCE(lifecycle, '') != 'archived' "
+            "AND COALESCE(validity_status, 'active') NOT IN ('deleted', 'archived', 'superseded', 'quarantined') "
+            "AND COALESCE(review_status, 'auto') != 'pending'"
+        )
+        params: list[Any] = []
+        if owner_bot_id:
+            where += " AND owner_bot_id = ?"
+            params.append(owner_bot_id)
+        if geo_world_id:
+            where += " AND json_extract(metadata, '$.geo_world_id') = ?"
+            params.append(geo_world_id)
+        if geo_place_id:
+            where += " AND json_extract(metadata, '$.geo_place_id') = ?"
+            params.append(geo_place_id)
+        if geo_room_id:
+            where += " AND json_extract(metadata, '$.geo_room_id') = ?"
+            params.append(geo_room_id)
+        if geo_place_name:
+            where += " AND lower(coalesce(json_extract(metadata, '$.geo_place_name'), '')) = ?"
+            params.append(geo_place_name.lower())
+        if geo_city:
+            where += " AND lower(coalesce(json_extract(metadata, '$.geo_city'), '')) = ?"
+            params.append(geo_city.lower())
+        if geo_event_kind:
+            where += " AND lower(coalesce(json_extract(metadata, '$.geo_event_kind'), '')) = ?"
+            params.append(geo_event_kind.lower())
+        if role_id:
+            where += " AND json_extract(metadata, '$.role_id') = ?"
+            params.append(role_id)
+        if source_surface:
+            where += " AND lower(coalesce(json_extract(metadata, '$.source_surface'), '')) = ?"
+            params.append(source_surface.lower())
+        if query:
+            like = f"%{query.lower()}%"
+            where += (
+                " AND ("
+                "lower(coalesce(content, '')) LIKE ? "
+                "OR lower(coalesce(json_extract(metadata, '$.title'), '')) LIKE ? "
+                "OR lower(coalesce(json_extract(metadata, '$.geo_place_name'), '')) LIKE ? "
+                "OR lower(coalesce(json_extract(metadata, '$.geo_city'), '')) LIKE ? "
+                "OR lower(coalesce(json_extract(metadata, '$.geo_room_name'), '')) LIKE ?"
+                ")"
+            )
+            params.extend([like, like, like, like, like])
+        params.append(max(1, min(200, int(limit or 24))))
+        sql = (
+            f"SELECT * FROM memories WHERE {where} "
+            "ORDER BY occurred_at DESC, updated_at DESC, id DESC LIMIT ?"
+        )
+        read_ctx = getattr(store, "_read_conn_sync", None)
+        if callable(read_ctx):
+            with read_ctx() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        else:
+            with store._lock:
+                rows = store._conn.execute(sql, params).fetchall()
+        return [MemoryRecord.from_row(row) for row in rows]
+
+    async def _touch_geo_accessed(self, store: Any, memory_ids: list[str]) -> None:
+        mark_fn = getattr(store, "mark_accessed", None)
+        if not callable(mark_fn) or not memory_ids:
+            return
+        now_m = time.monotonic()
+        if len(self._geo_access_touch_at) > _GEO_ACCESS_TOUCH_CACHE_MAX:
+            cutoff = now_m - _GEO_ACCESS_TOUCH_COOLDOWN_SECONDS
+            self._geo_access_touch_at = {
+                mid: ts for mid, ts in self._geo_access_touch_at.items() if ts >= cutoff
+            }
+        to_touch: list[str] = []
+        for mid in memory_ids:
+            last_ts = self._geo_access_touch_at.get(mid)
+            if last_ts is not None and (now_m - last_ts) < _GEO_ACCESS_TOUCH_COOLDOWN_SECONDS:
+                continue
+            self._geo_access_touch_at[mid] = now_m
+            to_touch.append(mid)
+        if not to_touch:
+            return
+        try:
+            await mark_fn(to_touch, reinforcement_delta=0.02)
+        except Exception:
+            pass
+
+    async def record_capsule(
+        self,
+        *,
+        role_id: str = "",
+        user_id: str = "",
+        bot_id: str = "",
+        owner_bot_id: str = "",
+        platform: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        scope: str = "private",
+        visibility: str = "",
+        title: str = "",
+        content: str = "",
+        capsule_kind: str = "footprint",
+        metadata: dict[str, Any] | None = None,
+        source_plugin: str = "astrbot_plugin_map_companion",
+        source_surface: str = "",
+        durability: str = "",
+        importance: float | None = None,
+        idempotency_key: str = "",
+        external_event_id: str = "",
+        geo_place_id: str = "",
+        geo_place_name: str = "",
+        geo_world_id: str = "",
+        geo_city: str = "",
+        geo_room_id: str = "",
+        geo_room_name: str = "",
+        geo_event_kind: str = "",
+        lat: float | None = None,
+        lng: float | None = None,
+        mood: str = "",
+        photo_url: str = "",
+    ) -> str:
+        """Persist one structured spatial memory capsule with strict attribution and privacy."""
+        if not self._active:
+            return ""
+        clean_title = clean_text(title, 120)
+        clean_content = clean_text(content, 2000)
+        if not clean_content and not clean_title:
+            return ""
+        if clean_title and clean_content and not clean_content.startswith(clean_title):
+            formatted_content = f"{clean_title}：{clean_content}"
+        else:
+            formatted_content = clean_content or clean_title
+
+        base_meta: dict[str, Any] = dict(metadata) if isinstance(metadata, dict) else {}
+        explicit_geo = {
+            "geo_place_id": clean_text(geo_place_id, 120),
+            "geo_place_name": clean_text(geo_place_name, 120),
+            "geo_world_id": clean_text(geo_world_id, 120),
+            "geo_city": clean_text(geo_city, 120),
+            "geo_room_id": clean_text(geo_room_id, 120),
+            "geo_room_name": clean_text(geo_room_name, 120),
+            "geo_event_kind": clean_text(geo_event_kind, 80).lower(),
+        }
+        for key, value in explicit_geo.items():
+            if value:
+                base_meta[key] = value
+        if lat is not None and lng is not None:
+            coords = _normalize_geo_coords((lat, lng))
+            if coords is not None:
+                base_meta["geo_coords"] = coords
+
+        clean_platform = clean_text(platform or base_meta.get("platform"), 80)
+        clean_role_id = clean_text(role_id or base_meta.get("role_id"), 120)
+        clean_user_id = _clean_identity_token(user_id or base_meta.get("user_id"))
+        clean_owner_bot_id = _clean_identity_token(
+            owner_bot_id or bot_id or base_meta.get("owner_bot_id") or base_meta.get("bot_id"),
+            platform=clean_platform,
+        )
+        clean_persona_id = _clean_identity_token(persona_id or base_meta.get("persona_id"))
+        clean_group_id = _clean_identity_token(group_id or base_meta.get("group_id"))
+        clean_source_plugin = clean_text(source_plugin, 120) or "astrbot_plugin_map_companion"
+        clean_capsule_kind = clean_text(capsule_kind or base_meta.get("capsule_kind"), 48) or "footprint"
+        clean_mood = clean_text(mood or base_meta.get("mood") or base_meta.get("emotion"), 48)
+        clean_photo = clean_text(photo_url or base_meta.get("photo_url") or base_meta.get("image_url"), 512)
+        clean_occurred_at = clean_text(base_meta.get("occurred_at"), 64)
+
+        requested_scope = clean_text(scope, 24).lower()
+        requested_vis = clean_text(visibility, 32).lower()
+        if requested_scope == "group" or requested_vis in {"group_public", "public"}:
+            # Fail-Closed: group/public capsules MUST carry a real group_id; never degrade to bot_self.
+            if not clean_group_id:
+                return ""
+            normalized_scope = "group"
+            if requested_vis in {"group_public", "shareable", "internal"}:
+                normalized_vis = requested_vis
+            else:
+                normalized_vis = "group_public"
+        else:
+            normalized_scope = "private"
+            if requested_vis in {"private_pair", "internal"}:
+                normalized_vis = requested_vis
+            else:
+                # Private capsules ALWAYS default to private_pair (never bot_self, even when user_id is empty).
+                normalized_vis = "private_pair"
+
+        if clean_title:
+            base_meta["title"] = clean_title
+        if clean_role_id:
+            base_meta["role_id"] = clean_role_id
+        if clean_owner_bot_id:
+            base_meta["owner_bot_id"] = clean_owner_bot_id
+            base_meta["bot_id"] = clean_owner_bot_id
+        if clean_persona_id:
+            base_meta["persona_id"] = clean_persona_id
+        if clean_platform:
+            base_meta["platform"] = clean_platform
+        if clean_user_id and normalized_scope == "private":
+            base_meta["user_id"] = clean_user_id
+        if clean_group_id and normalized_scope == "group":
+            base_meta["group_id"] = clean_group_id
+        if clean_capsule_kind:
+            base_meta["capsule_kind"] = clean_capsule_kind
+        if clean_mood:
+            base_meta["mood"] = clean_mood
+            base_meta.setdefault("emotion", clean_mood)
+        if clean_photo:
+            base_meta["photo_url"] = clean_photo
+            base_meta.setdefault("image_url", clean_photo)
+        if explicit_geo["geo_room_name"]:
+            base_meta.setdefault("room_name", explicit_geo["geo_room_name"])
+
+        clean_meta = _normalize_geo_metadata(base_meta)
+        resolved_surface = clean_text(source_surface or clean_meta.get(SOURCE_SURFACE_KEY), 40).lower()
+        if not resolved_surface and (
+            "map_companion" in clean_source_plugin.lower() or bool(_extract_geo_metadata(clean_meta))
+        ):
+            resolved_surface = _SURFACE_MAP_COMPANION
+        if resolved_surface:
+            clean_meta[SOURCE_SURFACE_KEY] = resolved_surface
+
+        resolved_session_id = clean_text(session_id or clean_meta.get("session_id"), 200)
+        if not resolved_session_id:
+            prefix = clean_platform or resolved_surface or _SURFACE_MAP_COMPANION
+            if normalized_scope == "group":
+                resolved_session_id = f"{prefix}:GroupMessage:{clean_group_id}"
+            elif clean_user_id:
+                resolved_session_id = f"{prefix}:FriendMessage:{clean_user_id}"
+            elif clean_role_id:
+                resolved_session_id = f"{prefix}:private_role:{clean_role_id}"
+        if resolved_session_id:
+            clean_meta["session_id"] = resolved_session_id
+
+        clean_durability = clean_text(durability or clean_meta.get("durability"), 24).lower()
+        eff_geo_kind = clean_text(clean_meta.get("geo_event_kind"), 80).lower()
+        wishlist_status = clean_text(clean_meta.get("wishlist_status"), 40).lower()
+        is_memorable = bool(clean_meta.get("memorable"))
+        resolved_decay_mode = ""
+        if clean_durability == "pinned":
+            resolved_durability = "pinned"
+            resolved_decay_mode = "no_decay"
+        elif (
+            clean_durability == "durable"
+            or eff_geo_kind in _DURABLE_GEO_EVENT_KINDS
+            or clean_capsule_kind.lower() in _DURABLE_GEO_EVENT_KINDS
+            or wishlist_status == "visited"
+            or is_memorable
+        ):
+            resolved_durability = "durable"
+            resolved_decay_mode = "slow_decay"
+        elif clean_durability in {"ephemeral", "short", "normal"}:
+            resolved_durability = clean_durability
+        else:
+            resolved_durability = "normal"
+        clean_meta["durability"] = resolved_durability
+        if resolved_decay_mode:
+            clean_meta["decay_mode"] = resolved_decay_mode
+
+        explicit_key = clean_text(
+            idempotency_key
+            or external_event_id
+            or clean_meta.get("external_event_id")
+            or clean_meta.get("idempotency_key"),
+            200,
+        )
+        if not explicit_key:
+            fingerprint_payload = {
+                "source_plugin": clean_source_plugin,
+                "owner_bot_id": clean_owner_bot_id,
+                "persona_id": clean_persona_id,
+                "role_id": clean_role_id,
+                "user_id": clean_user_id,
+                "group_id": clean_group_id,
+                "scope": normalized_scope,
+                "visibility": normalized_vis,
+                "capsule_kind": clean_capsule_kind,
+                "geo_world_id": clean_meta.get("geo_world_id", ""),
+                "geo_place_id": clean_meta.get("geo_place_id", ""),
+                "geo_room_id": clean_meta.get("geo_room_id", ""),
+                "title": clean_title,
+                "content": formatted_content,
+                "occurred_at": clean_occurred_at,
+            }
+            digest = hashlib.sha256(
+                json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:32]
+            explicit_key = f"capsule:{digest}"
+        clean_meta["external_event_id"] = explicit_key
+        clean_meta["idempotency_key"] = explicit_key
+        clean_meta.setdefault("canonical_key", explicit_key)
+
+        store = getattr(self._plugin, "store", None)
+        if store is not None and hasattr(store, "_conn"):
+            existing_id = await self._run_store_sync(
+                store,
+                self._find_existing_capsule_id_sync,
+                store,
+                explicit_key,
+                clean_source_plugin,
+                clean_owner_bot_id,
+                clean_user_id if normalized_scope == "private" else "",
+                clean_group_id if normalized_scope == "group" else "",
+            )
+            if existing_id:
+                return existing_id
+
+        mem_seed = (
+            f"{clean_source_plugin}:{clean_owner_bot_id}:{clean_user_id}:{clean_group_id}:{explicit_key}"
+        )
+        resolved_memory_id = f"cap_{hashlib.sha256(mem_seed.encode('utf-8')).hexdigest()[:20]}"
+
+        subject_ref = EntityRef.bot_self(bot_id=clean_owner_bot_id)
+        if normalized_scope == "group":
+            target_ref = EntityRef(kind="group", id=clean_group_id, role="capsule_group")
+        elif clean_user_id:
+            target_ref = EntityRef(
+                kind="user",
+                id=clean_user_id,
+                name=clean_text(clean_meta.get("user_name"), 80),
+                role="capsule_partner",
+            )
+        else:
+            target_ref = EntityRef(kind="session", id=resolved_session_id, role="target_session")
+
+        default_importance = 0.72 if resolved_durability in {"durable", "pinned"} else 0.65
+        resolved_importance = _safe_unit_float(importance, default_importance)
+        clean_tags = _strip_geo_tags(clean_meta.pop("tags", None))
+        stored_id = await self.record_event(
+            content=formatted_content,
+            memory_type="important_event",
+            scope=normalized_scope,
+            session_id=resolved_session_id,
+            platform=clean_platform,
+            group_id=clean_group_id if normalized_scope == "group" else "",
+            subject={
+                "kind": subject_ref.kind,
+                "id": subject_ref.id,
+                "name": subject_ref.name,
+                "role": subject_ref.role,
+            },
+            object={
+                "kind": target_ref.kind,
+                "id": target_ref.id,
+                "name": target_ref.name,
+                "role": target_ref.role,
+            },
+            visibility=normalized_vis,
+            sayability="direct",
+            reality_level="bot_action",
+            lifecycle="stable_memory",
+            confidence=0.88,
+            importance=resolved_importance,
+            review_status="auto",
+            tags=clean_tags or ["capsule"],
+            metadata=clean_meta,
+            source_plugin=clean_source_plugin,
+            memory_id=resolved_memory_id,
+            occurred_at=clean_occurred_at,
+        )
+        if stored_id and store is not None and hasattr(store, "_conn"):
+            if resolved_durability in {"durable", "pinned"} or resolved_decay_mode:
+                await self._run_store_sync(
+                    store,
+                    self._record_capsule_durability_fixup_sync,
+                    store,
+                    stored_id,
+                    resolved_durability,
+                    resolved_decay_mode,
+                )
+            invalidate = getattr(store, "invalidate_registered_caches", None)
+            if callable(invalidate):
+                invalidate(reason="record_capsule")
+        return stored_id
+
+    async def update_capsule(
+        self,
+        *,
+        memory_id: str = "",
+        pin_id: str = "",
+        idempotency_key: str = "",
+        external_event_id: str = "",
+        role_id: str = "",
+        user_id: str = "",
+        bot_id: str = "",
+        owner_bot_id: str = "",
+        platform: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        title: str = "",
+        content: str = "",
+        metadata: dict[str, Any] | None = None,
+        source_plugin: str = "astrbot_plugin_map_companion",
+        source_surface: str = "",
+    ) -> bool:
+        """Update an existing capsule in place after verifying strict ownership."""
+        if not self._active:
+            return False
+        store = getattr(self._plugin, "store", None)
+        if store is None or not hasattr(store, "_conn"):
+            return False
+        meta_in = dict(metadata) if isinstance(metadata, dict) else None
+        clean_memory_id = clean_text(memory_id, 120)
+        clean_pin_id = clean_text(pin_id, 120)
+        clean_idem = clean_text(
+            idempotency_key
+            or external_event_id
+            or ((meta_in.get("external_event_id") or meta_in.get("idempotency_key")) if meta_in else ""),
+            200,
+        )
+        if not (clean_memory_id or clean_pin_id or clean_idem):
+            return False
+        clean_platform = clean_text(platform, 80)
+        clean_owner_bot = _clean_identity_token(owner_bot_id or bot_id, platform=clean_platform)
+        clean_user = _clean_identity_token(user_id)
+        clean_persona = _clean_identity_token(persona_id)
+        clean_role = clean_text(role_id, 120)
+        clean_session = clean_text(session_id, 200)
+        clean_title = clean_text(title, 120)
+        clean_content = clean_text(content, 2000)
+        clean_plugin = clean_text(source_plugin, 120) or "astrbot_plugin_map_companion"
+        clean_surface = clean_text(source_surface, 40).lower()
+
+        updated_record = await self._run_store_sync(
+            store,
+            self._update_capsule_row_sync,
+            store,
+            clean_memory_id,
+            clean_pin_id,
+            clean_idem,
+            clean_role,
+            clean_user,
+            clean_owner_bot,
+            clean_platform,
+            clean_persona,
+            clean_session,
+            clean_title,
+            clean_content,
+            meta_in,
+            clean_plugin,
+            clean_surface,
+        )
+        if updated_record is None:
+            return False
+        invalidate = getattr(store, "invalidate_registered_caches", None)
+        if callable(invalidate):
+            invalidate(reason="update_capsule")
+        schedule_emb = getattr(self._plugin, "_schedule_memory_embedding", None)
+        if callable(schedule_emb):
+            try:
+                schedule_emb(updated_record.id, updated_record)
+            except Exception:
+                pass
+        return True
+
+    async def delete_capsule(
+        self,
+        *,
+        memory_id: str = "",
+        id: str = "",
+        pin_id: str = "",
+        idempotency_key: str = "",
+        external_event_id: str = "",
+        role_id: str = "",
+        user_id: str = "",
+        bot_id: str = "",
+        owner_bot_id: str = "",
+        geo_world_id: str = "",
+        geo_place_id: str = "",
+        source_plugin: str = "astrbot_plugin_map_companion",
+        source_surface: str = "",
+    ) -> bool:
+        """Soft-delete a capsule owned by the caller, clearing FTS5 and caches."""
+        if not self._active:
+            return False
+        _ = source_surface
+        store = getattr(self._plugin, "store", None)
+        if store is None or not hasattr(store, "_conn"):
+            return False
+        clean_memory_id = clean_text(memory_id or id, 120)
+        clean_pin_id = clean_text(pin_id, 120)
+        clean_idem = clean_text(idempotency_key or external_event_id, 200)
+        if not (clean_memory_id or clean_pin_id or clean_idem):
+            return False
+        clean_owner_bot = _clean_identity_token(owner_bot_id or bot_id)
+        clean_user = _clean_identity_token(user_id)
+        clean_role = clean_text(role_id, 120)
+        clean_world = clean_text(geo_world_id, 120)
+        clean_place = clean_text(geo_place_id, 120)
+        clean_plugin = clean_text(source_plugin, 120) or "astrbot_plugin_map_companion"
+
+        deleted_id = await self._run_store_sync(
+            store,
+            self._soft_delete_capsule_row_sync,
+            store,
+            clean_memory_id,
+            clean_pin_id,
+            clean_idem,
+            clean_role,
+            clean_user,
+            clean_owner_bot,
+            clean_world,
+            clean_place,
+            clean_plugin,
+        )
+        if not deleted_id:
+            return False
+        invalidate = getattr(store, "invalidate_registered_caches", None)
+        if callable(invalidate):
+            invalidate(reason="delete_capsule")
+        return True
+
+    async def soft_delete_capsule(
+        self,
+        *,
+        memory_id: str = "",
+        id: str = "",
+        pin_id: str = "",
+        idempotency_key: str = "",
+        external_event_id: str = "",
+        role_id: str = "",
+        user_id: str = "",
+        bot_id: str = "",
+        owner_bot_id: str = "",
+        geo_world_id: str = "",
+        geo_place_id: str = "",
+        source_plugin: str = "astrbot_plugin_map_companion",
+        source_surface: str = "",
+    ) -> bool:
+        """Alias of ``delete_capsule`` with identical explicit keyword-only signature."""
+        return await self.delete_capsule(
+            memory_id=memory_id,
+            id=id,
+            pin_id=pin_id,
+            idempotency_key=idempotency_key,
+            external_event_id=external_event_id,
+            role_id=role_id,
+            user_id=user_id,
+            bot_id=bot_id,
+            owner_bot_id=owner_bot_id,
+            geo_world_id=geo_world_id,
+            geo_place_id=geo_place_id,
+            source_plugin=source_plugin,
+            source_surface=source_surface,
+        )
+
+    async def query_geo_memories(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        bot_id: str = "",
+        owner_bot_id: str = "",
+        platform: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        scope: str = "private",
+        group_id: str = "",
+        geo_world_id: str = "",
+        geo_place_id: str = "",
+        geo_city: str = "",
+        geo_room_id: str = "",
+        query: str = "",
+        limit: int = 10,
+        include_private: bool = True,
+        geo_place_name: str = "",
+        geo_event_kind: str = "",
+        source_surface: str = "",
+    ) -> list[dict[str, Any]]:
+        """Recall geo-tagged capsules under strict VisibilityPolicy & persona isolation."""
+        if not self._active:
+            return []
+        store = getattr(self._plugin, "store", None)
+        if store is None or not hasattr(store, "_conn"):
+            return []
+        try:
+            parsed_limit = int(limit) if limit is not None and not isinstance(limit, bool) else 10
+        except (TypeError, ValueError):
+            parsed_limit = 10
+        bounded_limit = max(1, min(50, parsed_limit))
+
+        normalized_scope = clean_text(scope, 20).lower() or "private"
+        if normalized_scope not in {"private", "group", "bot_self"}:
+            normalized_scope = "private"
+        allow_private = bool(include_private) and normalized_scope != "group"
+
+        clean_platform = clean_text(platform, 80)
+        clean_bot_id = _clean_identity_token(owner_bot_id or bot_id, platform=clean_platform)
+        clean_persona_id = _clean_identity_token(persona_id)
+        clean_user_id = _clean_identity_token(user_id)
+        clean_group_id = _clean_identity_token(group_id) if normalized_scope == "group" else ""
+        clean_role_id = clean_text(role_id, 120)
+        clean_world_id = clean_text(geo_world_id, 120)
+        clean_place_id = clean_text(geo_place_id, 120)
+        clean_place_name = clean_text(geo_place_name, 120)
+        clean_city = clean_text(geo_city, 120)
+        clean_room_id = clean_text(geo_room_id, 120)
+        clean_event_kind = clean_text(geo_event_kind, 80).lower()
+        clean_surface = clean_text(source_surface, 40).lower()
+        clean_query = clean_text(query, 240)
+
+        candidates = await self._run_store_sync(
+            store,
+            self._query_geo_memories_sync,
+            store,
+            clean_bot_id,
+            clean_world_id,
+            clean_place_id,
+            clean_place_name,
+            clean_city,
+            clean_room_id,
+            clean_event_kind,
+            clean_role_id,
+            clean_surface,
+            clean_query,
+            max(bounded_limit * 4, 32),
+        )
+
+        policy_getter = getattr(self._plugin, "visibility_policy", None)
+        policy = policy_getter() if callable(policy_getter) else VisibilityPolicy()
+        resolved_session_id = clean_text(session_id, 200)
+        if not resolved_session_id:
+            if normalized_scope == "group" and clean_group_id:
+                resolved_session_id = f"{clean_platform or 'geo'}:GroupMessage:{clean_group_id}"
+            elif clean_user_id:
+                resolved_session_id = f"{clean_platform or 'geo'}:FriendMessage:{clean_user_id}"
+        ctx = SessionContext(
+            session_id=resolved_session_id,
+            scope=normalized_scope,
+            user_id=clean_user_id,
+            group_id=clean_group_id,
+            bot_id=clean_bot_id,
+            persona_id=clean_persona_id,
+            platform=clean_platform,
+        )
+        acl_rules: list[Any] = []
+        list_acl = getattr(store, "list_acl_rules", None)
+        if callable(list_acl):
+            try:
+                acl_rules = await list_acl(limit=200)
+            except Exception:
+                acl_rules = []
+
+        matched: list[dict[str, Any]] = []
+        matched_ids: list[str] = []
+        for record in candidates:
+            if record.visibility in {"private_secret", "internal"}:
+                continue
+            if not allow_private and record.visibility in {"private", "private_pair"}:
+                continue
+            if policy is not None:
+                checker = getattr(policy, "is_visible_with_acl", None)
+                if callable(checker) and acl_rules:
+                    allowed, _reason = checker(record, ctx, acl_rules)
+                else:
+                    allowed, _reason = policy.is_visible(record, ctx)
+                if not allowed:
+                    continue
+            raw_meta = record.metadata if isinstance(record.metadata, dict) else {}
+            rec_persona = _clean_identity_token(raw_meta.get("persona_id"))
+            if rec_persona and rec_persona != clean_persona_id:
+                continue
+            if clean_role_id and clean_text(raw_meta.get("role_id"), 120) != clean_role_id:
+                continue
+            geo_meta = _extract_geo_metadata(raw_meta)
+            safe_meta: dict[str, Any] = dict(geo_meta)
+            for key in _GEO_BRIDGE_METADATA_KEYS:
+                val = raw_meta.get(key)
+                if isinstance(val, str):
+                    cleaned = clean_text(val, 512 if key in {"image_url", "photo_url"} else 160)
+                    if cleaned:
+                        safe_meta[key] = cleaned
+                elif isinstance(val, bool) and key == "memorable":
+                    safe_meta[key] = val
+            item = serialize_memory(record)
+            item["geo"] = geo_meta
+            item["metadata"] = safe_meta
+            matched.append(item)
+            matched_ids.append(record.id)
+            if len(matched) >= bounded_limit:
+                break
+
+        if matched_ids:
+            await self._touch_geo_accessed(store, matched_ids)
+        return matched
 
     def p5_capability_status(self) -> dict[str, Any]:
         getter = getattr(self._plugin, "p5_capability_status", None)
