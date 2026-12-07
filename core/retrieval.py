@@ -2805,10 +2805,38 @@ class RetrievalEngine:
         )
         profile = dict(profile)
         profile["intent_profile"] = intent_profile
-        profile["time_window_active"] = bool(time_intent is not None and time_intent.active)
+        time_window_active = bool(time_intent is not None and time_intent.active)
+        profile["time_window_active"] = time_window_active
         profile["time_window_widened_stage"] = clean_text(
             getattr(time_intent, "widened_stage", "") if time_intent is not None else "",
             24,
+        )
+        target_is_topical = bool(
+            target_filter is not None
+            and hasattr(target_filter, "is_open_ended_query")
+            and not target_filter.is_open_ended_query(query)
+        )
+        time_decision_source = clean_text(
+            getattr(time_intent, "decision_source", "") if time_intent is not None else "",
+            32,
+        )
+        time_granularity = clean_text(
+            getattr(time_intent, "granularity", "") if time_intent is not None else "",
+            32,
+        )
+        time_summary_like = (
+            bool(getattr(time_intent, "summary_like", False))
+            if time_intent is not None
+            else False
+        )
+        profile["time_window_relax_keyword_gate"] = bool(
+            time_window_active
+            and not target_is_topical
+            and (
+                time_summary_like
+                or time_decision_source in {"laya_bundle", "laya_standalone", "aux_llm", "calendar_syntax"}
+                or time_granularity in {"subday", "relative_recent"}
+            )
         )
         self.last_intent_profile = intent_profile.as_dict()
         graph_term_set = frozenset(
@@ -4990,6 +5018,7 @@ class RetrievalEngine:
         vector_relevant = vector_score >= self.embedding_score_threshold if self.embedding_enabled else False
         total_evidence_hits = term_hits + graph_hits
         time_window_active = bool(profile.get("time_window_active"))
+        time_window_relax_keyword_gate = bool(profile.get("time_window_relax_keyword_gate"))
         in_time_window = "time" in route_families
         if (
             not terms
@@ -5007,7 +5036,7 @@ class RetrievalEngine:
             and not profile_hit
             and total_evidence_hits < min_hits
             and not vector_relevant
-            and not (time_window_active and in_time_window)
+            and not (time_window_relax_keyword_gate and in_time_window)
         ):
             return 0.0, f"keyword_hit_too_weak hits={total_evidence_hits}/{min_hits}"
         graph_guard_reason = self._livingmemory_graph_relevance_guard(

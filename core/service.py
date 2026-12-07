@@ -14595,8 +14595,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not text:
             return False
         time_intent = parse_time_intent(text)
+        # Pure calendar syntax dates (e.g. "9月8日", "9月7日到13日") use the
+        # lightweight Recall-Guidance contract so the LLM can call
+        # memory_companion_sources directly without forcing reconstruction state.
+        time_triggers_reconstruction = bool(
+            time_intent.active and time_intent.decision_source != "calendar_syntax"
+        )
         return bool(
-            time_intent.active
+            time_triggers_reconstruction
             or self._message_requests_temporal_aggregate(text)
             or self._message_is_contextual_memory_request(text)
             or self._message_requests_personalized_context(text)
