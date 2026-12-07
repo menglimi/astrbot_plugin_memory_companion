@@ -71,7 +71,8 @@ class C7StaticBoundaryTests(unittest.TestCase):
         self.assertIn("if (!response.ok || (data && data.success === false)) {", source)
         self.assertIn("error.status = response.status;", source)
         self.assertIn('if (data && data.status === "error") {', source)
-        self.assertIn('throw new Error(data.message || data.error || "请求失败");', source)
+        self.assertIn('new Error(data.message || data.error || "请求失败")', source)
+        self.assertIn("throw err;", source)
         # 视图层：视图整体加载失败必须渲染可见错误，而不是空白。
         self.assertIn("这个视图没能加载出来", source)
         # 子请求层：作为上下文之一的请求失败时必须切到显式错误/不可用分支。
