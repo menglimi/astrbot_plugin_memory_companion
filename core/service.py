@@ -16401,6 +16401,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         memory_ids = [record.id for record in records if record.id]
         if not memory_ids:
             return 0
+        commit_fn = getattr(self.store, "commit_decay_compression", None)
+        if callable(commit_fn):
+            result = await commit_fn(
+                memory_ids,
+                summary_record=None,
+                reason=clean_text(reason, 120),
+                actor="sleep_decay",
+                metadata={
+                    "bucket": clean_text(str(group.get("bucket") or ""), 240),
+                    "cold_archive": True,
+                },
+            )
+            return int(result.get("archived") or 0)
         return await self.store.archive_memories(
             memory_ids,
             reason=clean_text(reason, 120),
@@ -16527,24 +16540,44 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             source_plugin="memory_companion",
         )
         self.importance.calibrate(summary_record, source="memory_decay_summary")
-        summary_id = await self.store.insert_memory(summary_record)
-        self._schedule_memory_embedding(summary_id, summary_record)
-        archived = await self.store.archive_memories(
-            [record.id for record in records],
-            reason="sleep_decay_consolidated",
-            supersedes_id=summary_id,
-        )
+        ledger_batch_id = ""
+        commit_fn = getattr(self.store, "commit_decay_compression", None)
+        if callable(commit_fn):
+            commit_result = await commit_fn(
+                [record.id for record in records],
+                summary_record=summary_record,
+                reason="sleep_decay_consolidated",
+                actor="sleep_decay",
+                metadata={
+                    "bucket": clean_text(str(group.get("bucket") or ""), 240),
+                    "source_count": len(records),
+                },
+            )
+            summary_id = str(commit_result.get("summary_id") or "")
+            archived = int(commit_result.get("archived") or 0)
+            ledger_batch_id = str(commit_result.get("ledger_batch_id") or "")
+        else:
+            summary_id = await self.store.insert_memory(summary_record)
+            archived = await self.store.archive_memories(
+                [record.id for record in records],
+                reason="sleep_decay_consolidated",
+                supersedes_id=summary_id,
+            )
+        if summary_id:
+            self._schedule_memory_embedding(summary_id, summary_record)
         logger.info(
-            "[MemoryCompanion] 睡眠衰减已压缩归档: bucket=%s summary=%s archived=%s",
+            "[MemoryCompanion] 睡眠衰减已压缩归档: bucket=%s summary=%s archived=%s ledger=%s",
             group.get("bucket"),
             summary_id,
             archived,
+            ledger_batch_id or "-",
         )
         return {
             "bucket": group.get("bucket"),
             "summary_id": summary_id,
             "archived": archived,
             "source_count": len(records),
+            "ledger_batch_id": ledger_batch_id,
         }
 
     def _decay_context(self, sample: MemoryRecord) -> SessionContext:
@@ -23036,3 +23069,67 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             }
         )
         return applied
+
+    async def list_mutation_ledger(
+        self,
+        *,
+        limit: int = 50,
+        op_kind: str = "",
+        include_rolled_back: bool = True,
+    ) -> dict[str, Any]:
+        """Return recent 30-day Time Machine mutation ledger entries for the panel."""
+        from .mutation_ledger import (
+            DEFAULT_MUTATION_LEDGER_TTL_DAYS,
+            MUTATION_OP_META,
+        )
+
+        items = await self.store.list_mutation_ledger(
+            limit=limit,
+            op_kind=op_kind,
+            include_rolled_back=include_rolled_back,
+        )
+        active_count = sum(1 for item in items if item.get("can_rollback"))
+        rolled_back_count = sum(1 for item in items if item.get("status") == "rolled_back")
+        return {
+            "items": items,
+            "total": len(items),
+            "active_count": active_count,
+            "rolled_back_count": rolled_back_count,
+            "ttl_days": DEFAULT_MUTATION_LEDGER_TTL_DAYS,
+            "op_kinds": {
+                key: dict(meta) for key, meta in MUTATION_OP_META.items()
+            },
+        }
+
+    async def rollback_mutation_batch(
+        self,
+        batch_id: str,
+        *,
+        actor: str = "panel_admin",
+    ) -> dict[str, Any]:
+        """Idempotently roll back a mutation ledger batch and clear derived caches."""
+        result = await self.store.rollback_mutation_batch(batch_id, actor=actor)
+        if isinstance(result, dict) and result.get("status") == "rolled_back":
+            inj_cache = getattr(self, "_injection_cache", None)
+            if isinstance(inj_cache, dict):
+                inj_cache.clear()
+            if isinstance(getattr(self, "_retrieval_result_cache", None), dict):
+                inv_retrieval = getattr(self, "invalidate_retrieval_cache", None)
+                if callable(inv_retrieval):
+                    inv_retrieval()
+            if hasattr(self, "_person_card_cache"):
+                inv_person = getattr(self, "_invalidate_person_card_cache", None)
+                if callable(inv_person):
+                    inv_person()
+            for cache_attr in ("_frozen_core_memory_cache", "_core_memory_prefix_cache"):
+                cache_obj = getattr(self, cache_attr, None)
+                if cache_obj is not None and hasattr(cache_obj, "clear"):
+                    try:
+                        cache_obj.clear()
+                    except Exception:
+                        pass
+        return result
+
+    async def prune_mutation_ledger(self) -> int:
+        """Delete expired rows beyond the 30-day rolling TTL."""
+        return await self.store.prune_mutation_ledger()

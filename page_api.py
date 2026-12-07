@@ -447,6 +447,8 @@ UI_VIEW_ENDPOINTS = {
         "/maintenance/audit/status",
         "/maintenance/audit/apply",
         "/maintenance/audit/rollback",
+        "/maintenance/mutation-ledger",
+        "/maintenance/mutation-ledger/rollback",
         "/data/export",
         "/data/import/preview",
         "/data/import/run",
@@ -525,6 +527,8 @@ UI_ENDPOINT_EXPOSURE = {
     "/maintenance/livingmemory-orphans/claim": {"exposure": "visible", "reason": "管理员在维护与迁移面板预览影响或一键认领 LivingMemory 孤儿与全局记忆（执行前自动备份）"},
     "/maintenance/livingmemory-orphans/undo": {"exposure": "visible", "reason": "管理员在维护与迁移面板按批次编号完整无损撤销 LivingMemory 孤儿记忆认领"},
     "/maintenance/backups": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看自动版本快照与每日滚动备份，并执行手动备份、完整性校验与删除"},
+    "/maintenance/mutation-ledger": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看近 30 天记忆时光机时间轴与可回滚状态"},
+    "/maintenance/mutation-ledger/rollback": {"exposure": "visible", "reason": "管理员在维护与迁移面板将记忆时光机中的批量变更一键幂等放回记忆里"},
     "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
@@ -598,6 +602,7 @@ UI_DANGEROUS_ENDPOINTS = frozenset(
         "/portrait/govern",
         "/maintenance/audit/apply",
         "/maintenance/audit/rollback",
+        "/maintenance/mutation-ledger/rollback",
         "/data/import/run",
         "/conversation-import/rollback",
         "/maintenance/clear_all",
@@ -621,6 +626,7 @@ UI_DANGEROUS_REASONS = {
     "/portrait/govern": "改写统一画像，影响她对这个人的长期判断",
     "/maintenance/audit/apply": "应用审计批次，会批量改写记忆",
     "/maintenance/audit/rollback": "回滚审计批次，会批量改写记忆",
+    "/maintenance/mutation-ledger/rollback": "回滚记忆时光机中的批量变更记录，会恢复原记忆并收起本次派生结果",
     "/data/import/run": "导入便携数据，会写入记忆库",
     "/conversation-import/rollback": "回滚历史对话导入，会删除已生成的记忆",
     "/maintenance/clear_all": "清空全部记忆数据，不可撤销",
@@ -686,6 +692,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/companion/personal-photo-data",
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
+        "/maintenance/mutation-ledger",
         "/maintenance/summary_batches",
         "/maintenance/summary_status",
         "/maintenance/summary_orphans/preview",
@@ -962,6 +969,8 @@ class PluginPageApi:
             ("/maintenance/audit/status", self.audit_status, ["GET"], "MemoryCompanion memory audit status"),
             ("/maintenance/audit/apply", self.audit_apply, ["POST"], "MemoryCompanion memory audit apply"),
             ("/maintenance/audit/rollback", self.audit_rollback, ["POST"], "MemoryCompanion memory audit rollback"),
+            ("/maintenance/mutation-ledger", self.maintenance_mutation_ledger, ["GET"], "MemoryCompanion memory mutation ledger timeline"),
+            ("/maintenance/mutation-ledger/rollback", self.maintenance_mutation_ledger_rollback, ["POST"], "MemoryCompanion memory mutation ledger rollback"),
             ("/maintenance/repair_livingmemory_content", self.repair_livingmemory_content, ["POST"], "MemoryCompanion Page repair LivingMemory content"),
             ("/maintenance/repair_group_names", self.repair_group_names, ["POST"], "MemoryCompanion Page repair legacy stringified group names"),
             ("/maintenance/repair-proactive-identity", self.repair_proactive_identity, ["POST"], "MemoryCompanion lossless proactive identity and unknown memory repair"),
@@ -7069,6 +7078,44 @@ class PluginPageApi:
                 clean_text(payload.get("batch_id"), 80),
                 AUDIT_CONFIRM_TEXT,
             )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        return self._ok({"data": result})
+
+    async def maintenance_mutation_ledger(self):
+        """Return recent 30-day Time Machine mutation ledger timeline entries."""
+        if not self._is_bound_dashboard_admin():
+            return self._admin_required_response()
+        limit = max(1, min(200, self._int(request.args.get("limit", "50"), 50)))
+        op_kind = clean_text(request.args.get("op_kind", ""), 60)
+        include_rolled_back = self._bool(request.args.get("include_rolled_back"), True)
+        try:
+            result = await self.plugin.service.list_mutation_ledger(
+                limit=limit,
+                op_kind=op_kind,
+                include_rolled_back=include_rolled_back,
+            )
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
+        return self._ok({"data": result})
+
+    async def maintenance_mutation_ledger_rollback(self):
+        """Idempotently roll back a Time Machine mutation ledger batch."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        batch_id = clean_text(payload.get("batch_id"), 120)
+        if not batch_id:
+            return self._err("缺少要回滚的批次编号（batch_id）", 400)
+        try:
+            result = await self.plugin.service.rollback_mutation_batch(
+                batch_id,
+                actor="panel_admin",
+            )
+        except LookupError as exc:
+            return self._err(clean_text(exc, 300), 404)
+        except PermissionError as exc:
+            return self._err(clean_text(exc, 300), 403)
         except ValueError as exc:
             return self._err(clean_text(exc, 300), 400)
         return self._ok({"data": result})
