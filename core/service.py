@@ -13978,7 +13978,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     def _memory_change_counter(self) -> int | None:
         counter = getattr(getattr(self, "store", None), "_mem_rev_counter", None)
-        return counter() if callable(counter) else None
+        return counter if isinstance(counter, int) else None
 
     def _has_multiple_host_personas(self) -> bool:
         persona_manager = getattr(getattr(self, "context", None), "persona_manager", None)

@@ -703,11 +703,12 @@ class SyncOffloadParallelRecallAndMemoTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(service.store, "mark_injected", side_effect=_gated_mark),
             ):
                 # inject_memories must return BEFORE _gated_mark finishes (fire-and-forget!).
-                await asyncio.wait_for(service.inject_memories(ctx, req, event=event), timeout=3.0)
-                self.assertEqual(1, rev_spy.call_count)
-                self.assertEqual(1, core_spy.call_count)
-                # Flush async mark_injected task cleanly.
-                mark_gate.set()
+                try:
+                    await asyncio.wait_for(service.inject_memories(ctx, req, event=event), timeout=3.0)
+                    self.assertEqual(1, rev_spy.call_count)
+                    self.assertEqual(1, core_spy.call_count)
+                finally:
+                    mark_gate.set()
                 await service.flush_hook_persistence()
                 self.assertTrue(mark_called)
         finally:
