@@ -3244,13 +3244,13 @@
       "sqlite_read_pool_size": {
         "type": "int",
         "description": "SQLite 并发读连接池数",
-        "hint": "0 表示跟随当前性能档位与 CPU 核心数自动缩放；手动填写 1–12 可指定并发只读连接数，保存后热切换。",
+        "hint": "0 按性能档位和 CPU 核心数自动设置。手动可选 1–4 路，保存后生效。旧配置超过 4 路时按 4 路运行。",
         "default": 0,
         "min": 0,
-        "max": 12,
+        "max": 4,
         "slider": {
           "min": 0,
-          "max": 12,
+          "max": 4,
           "step": 1
         }
       },
