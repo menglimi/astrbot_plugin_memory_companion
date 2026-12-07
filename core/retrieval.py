@@ -2279,12 +2279,21 @@ class RetrievalEngine:
         ]:
             nonlocal graph_terms, expanded_terms, graph_ms, bundle_error_type, fts_ms
             if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
+                from .scope_envelope import ScopeEnvelope
+
                 graph_started = time.perf_counter()
+                graph_env = ScopeEnvelope.from_context(ctx)
                 graph_labels = await self.store.related_knowledge_terms(
                     terms,
                     scope=ctx.scope,
                     session_id=ctx.session_id,
                     group_id=ctx.group_id,
+                    owner_bot_id=graph_env.owner_bot_id,
+                    persona_id=graph_env.persona_id,
+                    user_id=graph_env.user_id,
+                    strict_session_only=graph_env.strict_session_only,
+                    allow_group_public_in_private=self.policy.allow_group_public_in_private,
+                    envelope=graph_env,
                     limit=self.knowledge_graph_expansion_limit,
                 )
                 graph_terms = self._knowledge_graph_anchor_terms(

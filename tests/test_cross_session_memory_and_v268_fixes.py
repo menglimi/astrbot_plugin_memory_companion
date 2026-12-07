@@ -577,6 +577,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g2",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="我来了",
         )
         self.assertEqual("", await service._recent_cross_window_context(ctx))
@@ -617,6 +618,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g_other",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续聊",
         )
         ctx_text = await service._recent_cross_window_context(other_group_ctx)
@@ -629,6 +631,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             platform="onebot_qq",
             user_id="u1",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续聊",
         )
         priv_text = await service._recent_cross_window_context(private_ctx)
@@ -642,6 +645,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g_work",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续聊",
         )
         self.assertEqual("", await service._recent_cross_window_context(work_group_ctx))
@@ -703,6 +707,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u_target",
             group_id="g2",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续说",
         )
         g2_text = await service._recent_cross_window_context(g2_ctx)
@@ -718,6 +723,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             platform="onebot_qq",
             user_id="u_target",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="刚才群里那个方案",
         )
         priv_text = await service._recent_cross_window_context(priv_ctx)
@@ -744,6 +750,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g2",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="把刚才私聊的内容带到群里继续说吧。",
         )
         self.assertTrue(service._message_explicitly_shares_private_context(ctx.message_text))
@@ -1620,6 +1627,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g_dest",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续说",
         )
         context = await service._recent_cross_window_context(ctx)

@@ -633,7 +633,9 @@ class PerfMmrAndSqliteIndexTests(unittest.TestCase):
                     bot_id: str = "",
                 ) -> list[dict]:
                     # `+scope` suppresses idx_timeline_scope_event_time to force a baseline scan
-                    bot_clause, bot_params = store._bot_scope_clause("bot_id", bot_id)
+                    bot_clause, bot_params = store._bot_scope_clause(
+                        "bot_id", bot_id, allow_all_when_empty=True
+                    )
                     rows = store._conn.execute(
                         f"""
                         SELECT * FROM timeline

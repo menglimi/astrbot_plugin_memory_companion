@@ -152,25 +152,35 @@ class VisibilityPolicy:
             if memory.visibility == "bot_self" and not self.allow_self_timeline_everywhere:
                 return False, "bot_self"
             return True, "legacy_together_private_session"
+        # Enforce persona boundary before explicit_person_link_matches and all visibility branches.
+        if record_env.persona_id:
+            if not ctx_env.persona_id:
+                return False, "persona_context_missing"
+            if record_env.persona_id != ctx_env.persona_id:
+                return False, "persona_mismatch"
+        if memory.visibility == "private_pair":
+            if (
+                record_env.owner_bot_id
+                and ctx_env.owner_bot_id
+                and record_env.persona_id == ctx_env.persona_id
+                and self.explicit_person_link_matches(memory, ctx)
+            ):
+                return True, "explicit_linked_person"
+        # Bot ownership is a unified hard precondition for all visibilities (including shareable).
+        owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
+        if not owner_ok and not (
+            memory.visibility == "shareable"
+            and owner_reason == "owner_bot_context_missing"
+            and not extract_explicit_owner_bot_id(memory)
+        ):
+            return False, owner_reason
         if memory.visibility == "bot_self":
-            owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-            if not owner_ok:
-                return False, owner_reason
             if not self.allow_self_timeline_everywhere:
                 return False, "bot_self"
             return self._bot_self_privacy_visible(memory, ctx)
         if memory.visibility == "shareable":
-            owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-            if not owner_ok:
-                if owner_reason != "owner_bot_context_missing" or extract_explicit_owner_bot_id(memory):
-                    return False, owner_reason
             return True, "shareable"
         if memory.visibility == "private_pair":
-            if self.explicit_person_link_matches(memory, ctx):
-                return True, "explicit_linked_person"
-            owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-            if not owner_ok:
-                return False, owner_reason
             memory_person_id, _memory_assurance = normalize_explicit_person_binding(
                 memory.subject_person_id,
                 memory.identity_assurance,
@@ -199,22 +209,13 @@ class VisibilityPolicy:
             return False, "other_private_pair"
         if memory.visibility == "group_public":
             if ctx.scope == "group" and memory.group_id and memory.group_id == ctx.group_id:
-                owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-                if not owner_ok:
-                    return False, owner_reason
                 return True, "same_group"
             if ctx.scope == "group" and _clean_id(ctx.user_id):
                 # 一个人的记忆跟着人走：记忆主体就是当前发言人时，跨群也可见。
                 ids = {_clean_id(memory.subject.id), _clean_id(memory.object.id)}
                 if _clean_id(ctx.user_id) in ids:
-                    owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-                    if not owner_ok:
-                        return False, owner_reason
                     return True, "same_person_other_group"
             if ctx.scope == "private" and self.allow_group_public_in_private:
-                owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-                if not owner_ok:
-                    return False, owner_reason
                 return True, "group_public_allowed_in_private"
             return False, "other_group_public"
         return False, f"unknown_visibility:{memory.visibility}"
@@ -496,25 +497,22 @@ class VisibilityPolicy:
         return ScopeEnvelope.from_record(memory, visibility_ceiling=visibility_ceiling)
 
     def _bot_owner_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
-        """Keep bot-perspective group memories tied to the bot that produced them."""
-        if (
-            ScopeEnvelope.from_record(memory).has_attribution_conflict
-            or ScopeEnvelope.from_context(ctx).has_attribution_conflict
-        ):
+        """Keep bot-owned memories strictly isolated to their owning bot across all visibilities."""
+        record_env = ScopeEnvelope.from_record(memory)
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
             return False, "attribution_conflict"
         specific_bot_ids = _specific_bot_ids(memory)
         if len(specific_bot_ids) > 1:
             return False, "attribution_conflict"
-        if not specific_bot_ids:
-            if self._is_legacy_group_conversation_summary(memory) and _clean_id(ctx.bot_id):
-                return False, "ambiguous_bot_owner"
-            return True, "no_specific_bot_owner"
-        current_bot_id = _clean_id(ctx.bot_id)
-        if not current_bot_id:
-            return False, "owner_bot_context_missing"
-        if current_bot_id in specific_bot_ids:
-            return True, "same_bot_owner"
-        return False, "other_bot_owner"
+        allow_unattributed = not (
+            self._is_legacy_group_conversation_summary(memory) and bool(_clean_id(ctx.bot_id))
+        )
+        return ctx_env.bot_owner_allows(
+            specific_bot_ids,
+            row_platform=memory.platform,
+            allow_unattributed=allow_unattributed,
+        )
 
     @staticmethod
     def _is_legacy_group_conversation_summary(memory: MemoryRecord) -> bool:

@@ -79,6 +79,7 @@ from .context_orchestrator import RetrievalIntent, RetrievalIntentBuilder
 from .continuity import build_context_snapshot
 from .memory_revision import current_memory, memory_ref
 from .memory_lifecycle import is_open_loop_candidate, is_open_loop_resolved, open_loop_expired
+from .scope_envelope import ScopeEnvelope, normalize_persona_id
 from .emotion_event_contract import normalize_emotion_event
 from .emotion_targeting import memory_emotion_refs
 from .forward_extractor import (
@@ -4688,23 +4689,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             id=user_id,
             name=clean_text(getattr(ctx, "user_name", ""), 80),
         )
-        existing = await self.store.identity_profile(platform=platform, entity=entity)
+        envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
+        existing = await self.store.identity_profile(
+            platform=platform, entity=entity, envelope=envelope
+        )
         for hint in hints:
             merged = merge_relation_profile(existing, hint)
             if not self._relation_profile_changed(existing, merged):
                 continue
-            await self.store.upsert_identity(
+            await self.store.upsert_identity_relation(
                 platform=platform,
                 entity=entity,
-                aliases=[],
+                envelope=envelope,
                 profile=merged,
-                confidence=0.6,
             )
             existing = merged
             if self.config.bool("memory_injection.debug_log_injection_enabled", False):
                 logger.info(
-                    "[MemoryCompanion] 吸收关系提示: user=%s relation=%s address=%s",
+                    "[MemoryCompanion] 吸收关系提示: user=%s scope=%s persona=%s relation=%s address=%s",
                     user_id,
+                    envelope.scope,
+                    envelope.persona_id,
                     clean_text(merged.get("relation_label"), 40),
                     clean_text(merged.get("relation_address"), 40),
                 )
@@ -6740,19 +6745,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "private_topology_enabled": self._scope_feature_enabled("private", "topology"),
             "group_topology_enabled": self._scope_feature_enabled("group", "topology"),
         }
+        envelope = ScopeEnvelope.from_context(ctx)
         payload = {
             "kind": clean_text(kind, 40),
             "query": clean_text(query, 1400).lower(),
             "top_k": max(1, int(top_k or 1)),
             "admin_read_all": bool(admin_read_all),
             "ctx": {
-                "session_id": clean_text(ctx.session_id, 160),
-                "scope": clean_text(ctx.scope, 40),
-                "platform": clean_text(ctx.platform, 80),
-                "user_id": clean_text(ctx.user_id, 120),
-                "group_id": clean_text(ctx.group_id, 120),
+                **envelope.cache_key_dict(),
                 "bot_id": clean_text(ctx.bot_id, 120),
-                "persona_id": clean_text(ctx.persona_id, 96),
                 "subject_person_id": clean_text(ctx.subject_person_id, 80),
                 "identity_assurance": clean_text(ctx.identity_assurance, 40),
             },
@@ -10473,6 +10474,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             best_valid_payload: dict[str, Any] | None = None
             best_valid_attempt: dict[str, Any] = {}
             owner_bot_id = self._bot_subject_id(ctx)
+            batch_meta = batch.get("metadata") if isinstance(batch, dict) else None
+            if isinstance(batch_meta, str):
+                batch_meta = json_loads(batch_meta, {})
+            effective_persona_id = normalize_persona_id(
+                ctx.persona_id
+                or (batch_meta.get("persona_id") if isinstance(batch_meta, dict) else "")
+            )
+            if effective_persona_id and not clean_text(ctx.persona_id, 96):
+                ctx = replace(ctx, persona_id=effective_persona_id)
             active_open_loops: list[dict[str, Any]] = []
             if ctx.scope == "private":
                 try:
@@ -10480,6 +10490,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         session_id=ctx.session_id,
                         owner_bot_id=owner_bot_id,
                         scope=ctx.scope,
+                        persona_id=effective_persona_id,
                         limit=8,
                     )
                 except Exception:
@@ -10511,6 +10522,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         group_id=ctx.group_id,
                         visibility="group_public" if ctx.scope == "group" else "private_pair",
                         owner_bot_id=owner_bot_id,
+                        persona_id=effective_persona_id,
                         subject_ids=speaker_ids,
                         limit=15,
                     )
@@ -10977,6 +10989,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             checked_resolutions,
                             session_id=ctx.session_id,
                             owner_bot_id=owner_bot_id,
+                            persona_id=effective_persona_id,
                             batch_id=batch_id,
                             summary_memory_id=memory_id,
                         )
@@ -11914,11 +11927,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             extra_meta["assertion_merges_with_id"] = clean_text(explicit_merges_with_id, 120)
         if short_term_auto:
             extra_meta["situational_ttl_days"] = SITUATIONAL_ASSERTION_TTL_DAYS
+        persona_id = normalize_persona_id(getattr(ctx, "persona_id", ""))
         return MemoryRecord(
             id=self.stable_id(
                 "assertion", self._bot_subject_id(ctx), ctx.platform, ctx.scope,
                 ctx.session_id, ctx.user_id, dimension, assertion["polarity"],
-                *([qualifier] if qualifier else []), value, summary_memory_id,
+                *([qualifier] if qualifier else []),
+                *([f"persona:{persona_id}"] if persona_id else []),
+                value, summary_memory_id,
             ),
             memory_type=ASSERTION_MEMORY_TYPE,
             subject=EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="assertion_subject"),
@@ -11963,6 +11979,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "assertion_extractor": "summary_assertion_v1",
                 "extraction_quality_score": quality_score,
                 "owner_bot_id": self._bot_subject_id(ctx),
+                "persona_id": persona_id,
                 "policy_version": "memory_assertion_v1",
                 **extra_meta,
             },
@@ -12174,6 +12191,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         scope = ctx.scope
         session_id = ctx.session_id
         group_id = ctx.group_id
+        kg_env = ScopeEnvelope.from_record(record)
+        ctx_env = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
+        kg_owner_bot_id = kg_env.owner_bot_id or ctx_env.owner_bot_id
+        kg_persona_id = kg_env.persona_id or ctx_env.persona_id
+        kg_visibility = kg_env.visibility or (
+            "group_public" if scope == "group" else ("private_pair" if scope == "private" else "")
+        )
         memory_label = clean_text(record.content, 120) or memory_id
         memory_node = await self.store.upsert_knowledge_node(
             node_type="memory",
@@ -12181,6 +12205,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             scope=scope,
             session_id=session_id,
             group_id=group_id,
+            owner_bot_id=kg_owner_bot_id,
+            persona_id=kg_persona_id,
+            visibility=kg_visibility,
             confidence=0.72,
             metadata={"memory_id": memory_id, "memory_type": record.memory_type},
         )
@@ -12191,6 +12218,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             scope=scope,
             session_id=session_id,
             group_id=group_id,
+            owner_bot_id=kg_owner_bot_id,
+            persona_id=kg_persona_id,
+            visibility=kg_visibility,
             confidence=0.86,
             metadata={"session_id": session_id, "scope": scope},
         )
@@ -12204,6 +12234,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 memory_id,
                 memory_label,
                 0.78,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
             )
 
         person_nodes: dict[str, str] = {}
@@ -12215,6 +12248,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 scope=scope,
                 session_id=session_id,
                 group_id=group_id,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
                 confidence=0.78,
                 metadata={"source_memory_id": memory_id},
             )
@@ -12229,6 +12265,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 memory_id,
                 record.content,
                 0.72,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
             )
 
         topic_nodes: list[tuple[str, str]] = []
@@ -12240,6 +12279,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 scope=scope,
                 session_id=session_id,
                 group_id=group_id,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
                 confidence=0.74,
                 metadata={"source_memory_id": memory_id},
             )
@@ -12255,6 +12297,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 memory_id,
                 topic,
                 0.74,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
             )
 
         fact_subject_ids: dict[str, list[str]] = {}
@@ -12298,6 +12343,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 scope=scope,
                 session_id=session_id,
                 group_id=group_id,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
                 confidence=0.78,
                 metadata={"source_memory_id": memory_id, "user_id": sid},
             )
@@ -12312,6 +12360,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 scope=scope,
                 session_id=session_id,
                 group_id=group_id,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
                 confidence=0.68,
                 metadata={"source_memory_id": memory_id},
             )
@@ -12326,6 +12377,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 memory_id,
                 fact,
                 0.68,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
             )
             linked_person_nodes: set[str] = set()
             explicit_sids = fact_subject_ids.get(fact.casefold()) or []
@@ -12341,6 +12395,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         memory_id,
                         fact,
                         0.72,
+                        owner_bot_id=kg_owner_bot_id,
+                        persona_id=kg_persona_id,
+                        visibility=kg_visibility,
                     )
             if not linked_person_nodes:
                 for name, person_node in person_nodes.items():
@@ -12354,6 +12411,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             memory_id,
                             fact,
                             0.64,
+                            owner_bot_id=kg_owner_bot_id,
+                            persona_id=kg_persona_id,
+                            visibility=kg_visibility,
                         )
             for topic, topic_node in topic_nodes:
                 if topic and topic in fact:
@@ -12365,6 +12425,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         memory_id,
                         fact,
                         0.62,
+                        owner_bot_id=kg_owner_bot_id,
+                        persona_id=kg_persona_id,
+                        visibility=kg_visibility,
                     )
 
         for association in associations:
@@ -12378,6 +12441,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 scope=scope,
                 session_id=session_id,
                 group_id=group_id,
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
                 confidence=0.7,
                 metadata={"source_memory_id": memory_id, "content_layer": layer},
             )
@@ -12405,6 +12471,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "content_layer": layer,
                     "association_fingerprint": stable_fingerprint(tag, content, layer)[:8],
                 },
+                owner_bot_id=kg_owner_bot_id,
+                persona_id=kg_persona_id,
+                visibility=kg_visibility,
             )
         return edge_count
 
@@ -12418,10 +12487,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         evidence: str,
         confidence: float,
         metadata: dict[str, Any] | None = None,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
     ) -> int:
         edge_metadata = {"source": "summary_indexer_v1"}
         if isinstance(metadata, dict):
             edge_metadata.update(metadata)
+        ctx_env = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
         edge_id = await self.store.upsert_knowledge_edge(
             source_node_id=source_node_id,
             target_node_id=target_node_id,
@@ -12429,6 +12502,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             scope=ctx.scope,
             session_id=ctx.session_id,
             group_id=ctx.group_id,
+            owner_bot_id=owner_bot_id or ctx_env.owner_bot_id,
+            persona_id=persona_id or ctx_env.persona_id,
+            visibility=visibility or (
+                "group_public" if ctx.scope == "group" else ("private_pair" if ctx.scope == "private" else "")
+            ),
             source_memory_id=memory_id,
             evidence=evidence,
             confidence=confidence,
@@ -13212,7 +13290,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 id=user_id,
                 name=clean_text(getattr(ctx, "user_name", ""), 80),
             )
-            existing = await self.store.identity_profile(platform=platform, entity=entity)
+            envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
+            existing = await self.store.identity_profile(
+                platform=platform, entity=entity, envelope=envelope
+            )
             merged = merge_relation_profile(
                 existing,
                 {
@@ -13223,12 +13304,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 },
             )
             if self._relation_profile_changed(existing, merged):
-                await self.store.upsert_identity(
+                await self.store.upsert_identity_relation(
                     platform=platform,
                     entity=entity,
-                    aliases=[],
+                    envelope=envelope,
                     profile=merged,
-                    confidence=0.9,
                 )
                 profile_changed = True
 
@@ -15768,7 +15848,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception as exc:
                 knowledge_relation_norm = {"error": self._describe_exception(exc)}
             archived_edge_prune: dict[str, Any] = {"skipped": True, "deleted_edges": 0, "deleted_nodes": 0}
-            if self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", False):
+            if self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", True):
                 try:
                     archived_edge_prune = await self.store.prune_archived_knowledge_edges(
                         max_edges=5000,
@@ -15883,6 +15963,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 user_name=record.subject.name if record.subject.kind == "user" else "",
                 group_id=record.group_id,
                 group_name=record.object.name if record.object.kind == "group" else "",
+                bot_id=clean_text(record.owner_bot_id or metadata.get("owner_bot_id"), 120),
+                persona_id=normalize_persona_id(metadata.get("persona_id")),
                 message_text=record.content,
             )
             before = edge_count
@@ -15927,7 +16009,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         injection_log_days = self.config.int("maintenance.retention_injection_log_days", 14)
         summary_batch_days = self.config.int("maintenance.retention_summary_batch_days", 90)
         tombstone_days = self.config.int("maintenance.retention_tombstone_days", 0)
-        prune_archived_edges = self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", False)
+        prune_archived_edges = self.config.bool("maintenance.prune_archived_knowledge_edges_enabled", True)
         pending_days = self.config.int("maintenance.pending_review_max_age_days", 30)
         cleanup_limit = self.config.int("maintenance.retention_cleanup_limit", 2000)
         archived = 0
@@ -16967,6 +17049,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     @staticmethod
     def _person_card_cache_key(ctx: SessionContext) -> tuple[str, ...]:
+        strict = bool(getattr(ctx, "strict_session_only", False))
         return (
             clean_text(getattr(ctx, "bot_id", ""), 120),
             clean_text(getattr(ctx, "platform", ""), 40),
@@ -16974,6 +17057,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             clean_text(getattr(ctx, "user_id", ""), 120),
             clean_text(getattr(ctx, "scope", ""), 40),
             clean_text(getattr(ctx, "group_id", ""), 120),
+            "1" if strict else "0",
+            clean_text(getattr(ctx, "session_id", ""), 200) if strict else "",
         )
 
     def _cached_person_card_for_fallback(self, ctx: SessionContext) -> str:
@@ -17056,6 +17141,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ):
             return str(cached[1] or "")
 
+        envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
         snapshot = await self.store.person_snapshot(
             user_id=user_id,
             platform=platform,
@@ -17068,12 +17154,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             allow_group_public_in_private=self.config.bool(
                 "privacy_guard.allow_group_public_in_private", False
             ),
+            persona_id=envelope.persona_id,
+            session_id=envelope.session_id,
+            strict_session_only=envelope.strict_session_only,
+            enable_acl_rules=self.config.bool("visibility.enable_acl_rules", True),
+            envelope=envelope,
         )
-        identity_profile = (snapshot.get("identity") or {}).get("profile")
+        raw_identity = snapshot.get("identity") or {}
+        if not isinstance(raw_identity, dict):
+            raw_identity = {}
+        identity_profile = raw_identity.get("profile")
         if isinstance(identity_profile, str):
             identity_profile = json_loads(identity_profile, {})
         if not isinstance(identity_profile, dict):
             identity_profile = {}
+        entity = EntityRef(
+            kind="user",
+            id=user_id,
+            name=clean_text(getattr(ctx, "user_name", ""), 80),
+        )
+        scoped_relation: dict[str, Any] = {}
+        if hasattr(self.store, "identity_relation"):
+            try:
+                scoped_relation = await self.store.identity_relation(
+                    platform=platform, entity=entity, envelope=envelope
+                )
+            except Exception:
+                scoped_relation = {}
         # 分量：别人报了就用别人的（人形化/关系插件），没人报就自己按记忆掂量。
         # 群聊也照样算——她心里这个人多重，不该因为换了个场合就不知道。
         local_weight: dict[str, Any] = {}
@@ -17084,47 +17191,92 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
             except Exception as exc:  # 算不出来就按普通处理，别把注入拖死
                 logger.info("[MemoryCompanion] 分量计算失败（先按普通处理）: %s", exc)
-        # ctx 上这个字段默认是 0（表示「没人报过」），不能当成外部报了 0 分。
-        external_score = getattr(ctx, "companion_relationship_score", None)
-        try:
-            external_score = int(external_score) if external_score else None
-        except (TypeError, ValueError):
-            external_score = None
-        if external_score is not None and external_score <= 0:
-            external_score = None
-        weight_info = merge_external_weight(
-            local_weight,
-            external_score,
-            external_phase=clean_text(
-                getattr(ctx, "companion_relationship_phase_key", ""), 40
-            ),
-        )
-        relation_label = clean_text(identity_profile.get("relation_label"), 40)
-        relation_address = clean_text(identity_profile.get("relation_address"), 60)
-        card = build_person_card(
-            user_id=user_id,
-            user_name=getattr(ctx, "user_name", ""),
-            platform=platform,
-            bot_id=bot_id,
-            identity=snapshot.get("identity") or {},
-            memories=snapshot.get("memories") or [],
-            preferred_address=address or relation_address,
-            relationship_label=(
-                clean_text(getattr(ctx, "companion_relationship_phase_label", ""), 40)
-                or relation_label
-                or clean_text(weight_info.get("band_label"), 40)
-            ),
-            # 只有别人真报了分数才把数字写进卡；自己掂量的只给一句「什么人」，
-            # 免得她张口就念「好感度 62」这种不像人说的话。
-            relationship_score=(
-                weight_info.get("weight")
-                if weight_info.get("source") == "companion"
-                else None
-            ),
-            relationship_phase=clean_text(weight_info.get("phase"), 40),
-            memory_total=int(snapshot.get("total") or 0),
-            max_anchors=max(items, 8),
-        )
+        if envelope.is_group:
+            # 群聊严格白名单：严禁携带私聊关系称呼/亲密关系/住址/健康/界限与私聊伴侣分数。
+            weight_info = merge_external_weight(local_weight, None, external_phase="")
+            relation_label = clean_text(scoped_relation.get("relation_label"), 40)
+            relation_address = clean_text(scoped_relation.get("relation_address"), 60)
+            effective_identity: dict[str, Any] = {
+                "person_id": clean_text(raw_identity.get("person_id"), 80),
+                "display_name": clean_text(getattr(ctx, "user_name", ""), 80)
+                or clean_text(raw_identity.get("display_name"), 80),
+                "aliases": [],
+                "profile": {},
+            }
+            card = build_person_card(
+                user_id=user_id,
+                user_name=getattr(ctx, "user_name", ""),
+                platform=platform,
+                bot_id=bot_id,
+                scope="group",
+                envelope=envelope,
+                identity=effective_identity,
+                memories=snapshot.get("memories") or [],
+                preferred_address=relation_address,
+                relationship_label=(
+                    relation_label or clean_text(weight_info.get("band_label"), 40)
+                ),
+                relationship_score=None,
+                relationship_phase="",
+                memory_total=int(snapshot.get("total") or 0),
+                max_anchors=max(items, 8),
+            )
+        else:
+            # ctx 上这个字段默认是 0（表示「没人报过」），不能当成外部报了 0 分。
+            external_score = getattr(ctx, "companion_relationship_score", None)
+            try:
+                external_score = int(external_score) if external_score else None
+            except (TypeError, ValueError):
+                external_score = None
+            if external_score is not None and external_score <= 0:
+                external_score = None
+            weight_info = merge_external_weight(
+                local_weight,
+                external_score,
+                external_phase=clean_text(
+                    getattr(ctx, "companion_relationship_phase_key", ""), 40
+                ),
+            )
+            private_profile = dict(identity_profile)
+            if envelope.persona_id or scoped_relation:
+                for rel_key in (
+                    "relation_label",
+                    "relation_address",
+                    "relation_note",
+                    "relation_source",
+                    "relation_seen_at",
+                ):
+                    private_profile.pop(rel_key, None)
+            private_profile.update(scoped_relation)
+            effective_identity = {**raw_identity, "profile": private_profile}
+            relation_label = clean_text(private_profile.get("relation_label"), 40)
+            relation_address = clean_text(private_profile.get("relation_address"), 60)
+            card = build_person_card(
+                user_id=user_id,
+                user_name=getattr(ctx, "user_name", ""),
+                platform=platform,
+                bot_id=bot_id,
+                scope=envelope.scope or scope,
+                envelope=envelope,
+                identity=effective_identity,
+                memories=snapshot.get("memories") or [],
+                preferred_address=address or relation_address,
+                relationship_label=(
+                    clean_text(getattr(ctx, "companion_relationship_phase_label", ""), 40)
+                    or relation_label
+                    or clean_text(weight_info.get("band_label"), 40)
+                ),
+                # 只有别人真报了分数才把数字写进卡；自己掂量的只给一句「什么人」，
+                # 免得她张口就念「好感度 62」这种不像人说的话。
+                relationship_score=(
+                    weight_info.get("weight")
+                    if weight_info.get("source") == "companion"
+                    else None
+                ),
+                relationship_phase=clean_text(weight_info.get("phase"), 40),
+                memory_total=int(snapshot.get("total") or 0),
+                max_anchors=max(items, 8),
+            )
         block = render_person_card(
             card,
             max_chars=budget,
@@ -18649,6 +18801,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         }
 
     async def _recent_cross_window_context(self, ctx: SessionContext) -> str:
+        if bool(getattr(ctx, "strict_session_only", False)):
+            return ""
         if not self._context_bool(ctx, "cross_window_recent_continuity_enabled", True):
             return ""
         if ctx.scope not in {"private", "group"}:
@@ -18660,25 +18814,62 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not current_session_id or not current_user_id or not current_bot_id or not current_platform:
             return ""
 
+        envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=current_bot_id)
+        private_topology_enabled = self._scope_feature_enabled("private", "topology")
+        group_topology_enabled = self._scope_feature_enabled("group", "topology")
         excluded_groups = self._cross_window_excluded_groups(ctx)
         current_group_id = clean_text(ctx.group_id, 120) or session_target_id(current_session_id, "group")
         routes: list[tuple[str, str, bool]] = []
         if ctx.scope == "private":
-            if self._context_bool(ctx, "cross_window_group_to_private_enabled", True):
+            if (
+                private_topology_enabled
+                and group_topology_enabled
+                and self._context_bool(ctx, "cross_window_group_to_private_enabled", True)
+            ):
                 routes.append(("group", "近期群聊到当前私聊", True))
         elif ctx.scope == "group":
             if (
-                self._context_bool(ctx, "cross_window_private_to_group_enabled", True)
+                private_topology_enabled
+                and group_topology_enabled
+                and self._context_bool(ctx, "cross_window_private_to_group_enabled", True)
                 and self._message_explicitly_shares_private_context(ctx.message_text)
             ):
                 routes.append(("private", "经当前用户本轮明确授权，从近期私聊到当前群聊", True))
             if (
-                self._context_bool(ctx, "cross_window_group_to_group_enabled", True)
+                group_topology_enabled
+                and self._context_bool(ctx, "cross_window_group_to_group_enabled", True)
                 and (not current_group_id or current_group_id not in excluded_groups)
             ):
                 routes.append(("group", "同一用户近期在其他群的公开发言到当前群", False))
         if not routes:
             return ""
+
+        denied_owners: set[tuple[str, str]] = set()
+        if self.config.bool("visibility.enable_acl_rules", True):
+            reader_scope = ctx.scope
+            reader_id = current_group_id if ctx.scope == "group" else current_user_id
+            if reader_id:
+                try:
+                    acl_rules = await self.store.list_acl_rules(
+                        reader_scope=reader_scope,
+                        reader_id=reader_id,
+                        enabled_only=True,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[memory_companion] cross-window ACL lookup failed (%s); failing closed for %s:%s",
+                        exc,
+                        reader_scope,
+                        reader_id,
+                    )
+                    return ""
+                for rule in acl_rules or []:
+                    if clean_text(rule.get("effect"), 20).lower() != "deny":
+                        continue
+                    o_scope = clean_text(rule.get("owner_scope"), 40).lower()
+                    o_id = clean_text(rule.get("owner_id"), 160)
+                    if o_scope and o_id:
+                        denied_owners.add((o_scope, o_id))
 
         ttl_minutes = max(1, min(24 * 60, self._context_int(ctx, "cross_window_recent_minutes", 30)))
         event_limit = max(1, min(12, self._context_int(ctx, "cross_window_recent_event_limit", 6)))
@@ -18709,17 +18900,31 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     continue
                 if clean_text(metadata.get("platform"), 80).lower() != current_platform:
                     continue
+                row_persona_id = normalize_persona_id(metadata.get("persona_id"))
+                if not envelope.persona_matches(row_persona_id, allow_legacy_empty=False):
+                    continue
                 participant_id = clean_text(metadata.get("participant_user_id"), 120)
+                source_group_id = (
+                    clean_text(row.get("object_id"), 120)
+                    or session_target_id(clean_text(row.get("session_id"), 200), "group")
+                ) if source_scope == "group" else ""
                 if source_scope == "group" and excluded_groups:
-                    source_group_id = (
-                        clean_text(row.get("object_id"), 120)
-                        or session_target_id(clean_text(row.get("session_id"), 200), "group")
-                    )
                     if source_group_id and source_group_id in excluded_groups:
                         continue
 
                 event_type = clean_text(row.get("event_type"), 40)
                 subject_id = clean_text(row.get("subject_id"), 120)
+                if denied_owners:
+                    if source_scope == "group" and source_group_id and ("group", source_group_id) in denied_owners:
+                        continue
+                    if source_scope == "private":
+                        source_private_id = (
+                            participant_id
+                            or (subject_id if event_type == "user_message" else clean_text(row.get("object_id"), 120))
+                            or session_target_id(clean_text(row.get("session_id"), 200), "private")
+                        )
+                        if source_private_id and ("private", source_private_id) in denied_owners:
+                            continue
                 if not include_bot_responses and event_type == "bot_response":
                     # Group-to-group continuity carries only the same user's public
                     # words; the bot's own replies from another group stay there.
@@ -18805,6 +19010,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not rows:
             return ""
 
+        envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=self._bot_subject_id(ctx))
+        if envelope.has_attribution_conflict:
+            return ""
         cutoff = datetime.now(timezone.utc) - timedelta(hours=ttl_hours)
         reset_at = self.get_window_reset_at(ctx.session_id)
         events: list[dict[str, Any]] = []
@@ -18813,6 +19021,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if event_type not in {"user_message", "bot_response"}:
                 continue
             if event_type == "user_message" and clean_text(row.get("subject_id"), 120) != ctx.user_id:
+                continue
+            raw_metadata = row.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else json_loads(raw_metadata, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            row_persona_id = normalize_persona_id(metadata.get("persona_id"))
+            if not envelope.persona_matches(row_persona_id, allow_legacy_empty=False):
                 continue
             if ctx.message_id and clean_text(row.get("message_id"), 120) == clean_text(ctx.message_id, 120):
                 continue

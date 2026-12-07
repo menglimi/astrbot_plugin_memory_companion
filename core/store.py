@@ -82,6 +82,19 @@ from .models import memory_embedding_text_hash
 from .memory_revision import (
     MemoryRevisionError, correction_owner, correction_scope, current_memory, digest, memory_ref, revised_memory,
 )
+from .scope_envelope import (
+    QQ_PLATFORM_ALIASES,
+    ScopeEnvelope,
+    can_dedup_merge,
+    extract_record_persona_id,
+    is_active_validity,
+    max_sensitivity,
+    normalize_owner_bot_id,
+    normalize_persona_id,
+    normalize_platform_family,
+    normalize_scope,
+    normalize_visibility,
+)
 from .portrait import (
     _has_hard_safety_or_credential_redline,
     classify_sensitivity,
@@ -2652,6 +2665,9 @@ class MemoryStore(SummaryBatchStore):
                     scope TEXT NOT NULL DEFAULT '',
                     session_id TEXT NOT NULL DEFAULT '',
                     group_id TEXT NOT NULL DEFAULT '',
+                    owner_bot_id TEXT NOT NULL DEFAULT '',
+                    persona_id TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT '',
                     confidence REAL NOT NULL DEFAULT 0.5,
                     metadata TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL DEFAULT '',
@@ -2667,6 +2683,9 @@ class MemoryStore(SummaryBatchStore):
                     scope TEXT NOT NULL DEFAULT '',
                     session_id TEXT NOT NULL DEFAULT '',
                     group_id TEXT NOT NULL DEFAULT '',
+                    owner_bot_id TEXT NOT NULL DEFAULT '',
+                    persona_id TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT '',
                     source_memory_id TEXT NOT NULL DEFAULT '',
                     evidence TEXT NOT NULL DEFAULT '',
                     confidence REAL NOT NULL DEFAULT 0.5,
@@ -2961,6 +2980,26 @@ class MemoryStore(SummaryBatchStore):
                     PRIMARY KEY(person_id, run_day)
                 );
 
+                CREATE TABLE IF NOT EXISTS identity_relations (
+                    platform TEXT NOT NULL DEFAULT '',
+                    entity_kind TEXT NOT NULL DEFAULT 'user',
+                    entity_id TEXT NOT NULL DEFAULT '',
+                    owner_bot_id TEXT NOT NULL DEFAULT '',
+                    persona_id TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT '',
+                    group_id TEXT NOT NULL DEFAULT '',
+                    relation_label TEXT NOT NULL DEFAULT '',
+                    relation_address TEXT NOT NULL DEFAULT '',
+                    relation_note TEXT NOT NULL DEFAULT '',
+                    relation_source TEXT NOT NULL DEFAULT '',
+                    relation_seen_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (platform, entity_kind, entity_id, owner_bot_id, persona_id, scope, group_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_identity_relations_lookup
+                    ON identity_relations(entity_kind, entity_id, owner_bot_id, persona_id, scope, group_id);
+
                 """
             )
             self._repair_internal_control_tables_sync()
@@ -2994,6 +3033,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_acl_columns_sync()
             self._ensure_portrait_columns_sync()
             self._ensure_injection_log_columns_sync()
+            self._ensure_knowledge_graph_columns_sync()
             self._ensure_memory_fts_sync()
             self._ensure_knowledge_trgm_sync()
             self._remove_legacy_redaction_tracking_triggers_sync()
@@ -4972,6 +5012,215 @@ class MemoryStore(SummaryBatchStore):
         if "statement_fingerprint" not in existing:
             self._conn.execute("ALTER TABLE portrait_evidence ADD COLUMN statement_fingerprint TEXT NOT NULL DEFAULT ''")
 
+    def _ensure_knowledge_graph_columns_sync(self) -> None:
+        """安全增量迁移知识图谱作用域列（0 破坏兼容旧库），并一次性回填历史边/节点归属。"""
+        scope_columns = {
+            "owner_bot_id": "TEXT NOT NULL DEFAULT ''",
+            "persona_id": "TEXT NOT NULL DEFAULT ''",
+            "visibility": "TEXT NOT NULL DEFAULT ''",
+        }
+        added_any = False
+        for table in ("knowledge_nodes", "knowledge_edges"):
+            existing = {
+                row["name"]
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, ddl in scope_columns.items():
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {ddl}")
+                    added_any = True
+
+        backfill_key = "knowledge_graph_scope_backfill_v1"
+        already_done = self._conn.execute(
+            "SELECT value FROM schema_metadata WHERE key=?",
+            (backfill_key,),
+        ).fetchone()
+        if added_any or already_done is None:
+            backfill_ok = True
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE knowledge_edges
+                    SET scope = CASE
+                            WHEN scope != '' THEN scope
+                            ELSE COALESCE((SELECT m.scope FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                        END,
+                        group_id = CASE
+                            WHEN group_id != '' THEN group_id
+                            ELSE COALESCE((SELECT m.group_id FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                        END,
+                        session_id = CASE
+                            WHEN session_id != '' THEN session_id
+                            ELSE COALESCE((SELECT m.session_id FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                        END,
+                        owner_bot_id = CASE
+                            WHEN owner_bot_id != '' THEN owner_bot_id
+                            ELSE COALESCE((SELECT m.owner_bot_id FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                        END,
+                        visibility = CASE
+                            WHEN visibility != '' THEN visibility
+                            ELSE COALESCE((SELECT m.visibility FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                        END,
+                        persona_id = CASE
+                            WHEN persona_id != '' THEN persona_id
+                            ELSE COALESCE(
+                                (SELECT CASE WHEN json_valid(m.metadata) THEN COALESCE(json_extract(m.metadata, '$.persona_id'), '') ELSE '' END
+                                 FROM memories m WHERE m.id = knowledge_edges.source_memory_id),
+                                ''
+                            )
+                        END
+                    WHERE source_memory_id != ''
+                      AND (owner_bot_id = '' OR visibility = '' OR persona_id = '' OR scope = '')
+                    """
+                )
+            except sqlite3.OperationalError as exc:
+                backfill_ok = False
+                logger.warning(
+                    "[memory_companion] knowledge_edges scope backfill failed (%s); falling back without JSON1 and deferring completion marker",
+                    exc,
+                )
+                try:
+                    self._conn.execute(
+                        """
+                        UPDATE knowledge_edges
+                        SET scope = CASE
+                                WHEN scope != '' THEN scope
+                                ELSE COALESCE((SELECT m.scope FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                            END,
+                            group_id = CASE
+                                WHEN group_id != '' THEN group_id
+                                ELSE COALESCE((SELECT m.group_id FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                            END,
+                            session_id = CASE
+                                WHEN session_id != '' THEN session_id
+                                ELSE COALESCE((SELECT m.session_id FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                            END,
+                            owner_bot_id = CASE
+                                WHEN owner_bot_id != '' THEN owner_bot_id
+                                ELSE COALESCE((SELECT m.owner_bot_id FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                            END,
+                            visibility = CASE
+                                WHEN visibility != '' THEN visibility
+                                ELSE COALESCE((SELECT m.visibility FROM memories m WHERE m.id = knowledge_edges.source_memory_id), '')
+                            END
+                        WHERE source_memory_id != ''
+                          AND (owner_bot_id = '' OR visibility = '' OR scope = '')
+                        """
+                    )
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE knowledge_edges
+                    SET visibility = CASE
+                        WHEN lower(scope) = 'private' THEN 'private_pair'
+                        WHEN lower(scope) = 'group' THEN 'group_public'
+                        ELSE visibility
+                    END
+                    WHERE visibility = '' AND lower(scope) IN ('private', 'group')
+                    """
+                )
+            except sqlite3.OperationalError as exc:
+                backfill_ok = False
+                logger.warning(
+                    "[memory_companion] knowledge_edges visibility backfill failed (%s); will retry on next initialize",
+                    exc,
+                )
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE knowledge_nodes
+                    SET owner_bot_id = CASE
+                            WHEN owner_bot_id != '' THEN owner_bot_id
+                            ELSE COALESCE(
+                                (SELECT m.owner_bot_id FROM memories m
+                                 WHERE m.id = COALESCE(
+                                     NULLIF(json_extract(knowledge_nodes.metadata, '$.memory_id'), ''),
+                                     NULLIF(json_extract(knowledge_nodes.metadata, '$.source_memory_id'), '')
+                                 )),
+                                ''
+                            )
+                        END,
+                        visibility = CASE
+                            WHEN visibility != '' THEN visibility
+                            ELSE COALESCE(
+                                (SELECT m.visibility FROM memories m
+                                 WHERE m.id = COALESCE(
+                                     NULLIF(json_extract(knowledge_nodes.metadata, '$.memory_id'), ''),
+                                     NULLIF(json_extract(knowledge_nodes.metadata, '$.source_memory_id'), '')
+                                 )),
+                                ''
+                            )
+                        END,
+                        persona_id = CASE
+                            WHEN persona_id != '' THEN persona_id
+                            ELSE COALESCE(
+                                (SELECT CASE WHEN json_valid(m.metadata) THEN COALESCE(json_extract(m.metadata, '$.persona_id'), '') ELSE '' END
+                                 FROM memories m
+                                 WHERE m.id = COALESCE(
+                                     NULLIF(json_extract(knowledge_nodes.metadata, '$.memory_id'), ''),
+                                     NULLIF(json_extract(knowledge_nodes.metadata, '$.source_memory_id'), '')
+                                 )),
+                                ''
+                            )
+                        END
+                    WHERE json_valid(metadata)
+                      AND (owner_bot_id = '' OR visibility = '' OR persona_id = '')
+                    """
+                )
+            except sqlite3.OperationalError as exc:
+                backfill_ok = False
+                logger.warning(
+                    "[memory_companion] knowledge_nodes scope backfill failed (%s); completion marker withheld for retry",
+                    exc,
+                )
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE knowledge_nodes
+                    SET visibility = CASE
+                        WHEN lower(scope) = 'private' THEN 'private_pair'
+                        WHEN lower(scope) = 'group' THEN 'group_public'
+                        ELSE visibility
+                    END
+                    WHERE visibility = '' AND lower(scope) IN ('private', 'group')
+                    """
+                )
+            except sqlite3.OperationalError as exc:
+                backfill_ok = False
+                logger.warning(
+                    "[memory_companion] knowledge_nodes visibility backfill failed (%s); will retry on next initialize",
+                    exc,
+                )
+            if backfill_ok:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_metadata(key, value) VALUES(?, ?)",
+                    (backfill_key, utc_now()),
+                )
+
+        self._ensure_full_knowledge_edges_source_memory_index_sync()
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_scope_vis "
+            "ON knowledge_edges(scope, visibility, group_id, owner_bot_id, persona_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_scope_vis "
+            "ON knowledge_nodes(scope, visibility, group_id, owner_bot_id, persona_id)"
+        )
+
+    def _ensure_full_knowledge_edges_source_memory_index_sync(self) -> None:
+        """Ensure idx_knowledge_edges_source_memory is a full index (upgrade legacy partial index)."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_knowledge_edges_source_memory'"
+        ).fetchone()
+        if row is not None and "WHERE" in str(row["sql"] or "").upper():
+            self._conn.execute("DROP INDEX IF EXISTS idx_knowledge_edges_source_memory")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_edges_source_memory "
+            "ON knowledge_edges(source_memory_id)"
+        )
+
     async def upsert_portrait_person_projection(
         self,
         person_ref: dict[str, Any],
@@ -6538,6 +6787,8 @@ class MemoryStore(SummaryBatchStore):
         "relationship_edges",
         "memory_vectors_shadow",
         "memory_embeddings",
+        "identity_relations",
+        "identities",
         "memories",
         "timeline",
     )
@@ -7306,10 +7557,12 @@ class MemoryStore(SummaryBatchStore):
             ),
         ).fetchall()
         domain = self._profile_domain(record)
+        incoming_env = ScopeEnvelope.from_record(record)
         return [
             row
             for row in rows
             if self._profile_domain(MemoryRecord.from_row(row)) == domain
+            and incoming_env.persona_matches(extract_record_persona_id(dict(row)), exact=True)
         ]
 
     def _profile_single_value_domain_conflict_sync(
@@ -7662,8 +7915,26 @@ class MemoryStore(SummaryBatchStore):
             "semantic_merged": semantic_merged,
         }
 
+    @staticmethod
+    def _metadata_persona_clause(
+        persona_id: str,
+        *,
+        include_legacy_persona: bool = False,
+        metadata_col: str = "metadata",
+    ) -> tuple[str, list[Any]]:
+        clean_persona = normalize_persona_id(persona_id)
+        expr = (
+            f"COALESCE(CASE WHEN json_valid({metadata_col}) "
+            f"THEN json_extract({metadata_col}, '$.persona_id') ELSE '' END, '')"
+        )
+        if clean_persona:
+            if include_legacy_persona:
+                return f" AND {expr} IN ('', 'legacy', ?)", [clean_persona]
+            return f" AND {expr} = ?", [clean_persona]
+        return f" AND {expr} IN ('', 'legacy')", []
+
     def _assertion_domain_rows_sync(self, record: MemoryRecord) -> list[sqlite3.Row]:
-        """Rows sharing the assertion's owner/scope domain.
+        """Rows sharing the assertion's owner/scope/persona domain.
 
         ``_profile_domain`` reads the owner from metadata, which nothing keeps in
         sync with the column: reusing it made every lookup miss and turned each
@@ -7671,7 +7942,8 @@ class MemoryStore(SummaryBatchStore):
         """
         domain = list(self._profile_domain(record))
         domain[-1] = clean_text(record.owner_bot_id, 120)
-        return self._conn.execute(
+        incoming_env = ScopeEnvelope.from_record(record)
+        rows = self._conn.execute(
             """
             SELECT * FROM memories
             WHERE memory_type=?
@@ -7681,6 +7953,11 @@ class MemoryStore(SummaryBatchStore):
             """,
             (ASSERTION_MEMORY_TYPE, *domain),
         ).fetchall()
+        return [
+            row
+            for row in rows
+            if incoming_env.persona_matches(extract_record_persona_id(dict(row)), exact=True)
+        ]
 
     async def list_active_open_loops(
         self,
@@ -7688,6 +7965,8 @@ class MemoryStore(SummaryBatchStore):
         session_id: str,
         owner_bot_id: str = "",
         scope: str = "private",
+        persona_id: str = "",
+        include_legacy_persona: bool = False,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
         """List active unresolved open-loop memories for summary prompt injection."""
@@ -7696,6 +7975,8 @@ class MemoryStore(SummaryBatchStore):
             session_id=session_id,
             owner_bot_id=owner_bot_id,
             scope=scope,
+            persona_id=persona_id,
+            include_legacy_persona=include_legacy_persona,
             limit=limit,
         )
 
@@ -7705,19 +7986,32 @@ class MemoryStore(SummaryBatchStore):
         session_id: str,
         owner_bot_id: str = "",
         scope: str = "private",
+        persona_id: str = "",
+        include_legacy_persona: bool = False,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
         session_id = clean_text(session_id, 200)
         owner_bot_id = clean_text(owner_bot_id, 120)
         scope = clean_text(scope, 40) or "private"
+        persona_id = normalize_persona_id(persona_id)
         bounded_limit = max(1, min(int(limit or 8), 8))
         if not session_id:
             return []
+        env = ScopeEnvelope.from_fields(
+            owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            scope=scope,
+            session_id=session_id,
+        )
         params: list[Any] = [session_id, scope]
         owner_clause = ""
         if owner_bot_id:
             owner_clause = "AND owner_bot_id=?"
             params.append(owner_bot_id)
+        persona_clause, persona_params = self._metadata_persona_clause(
+            persona_id, include_legacy_persona=include_legacy_persona
+        )
+        params.extend(persona_params)
         scan_limit = max(bounded_limit * 10, 60)
         params.append(scan_limit)
         with self._read_conn_sync() as conn:
@@ -7727,6 +8021,7 @@ class MemoryStore(SummaryBatchStore):
                 WHERE session_id=?
                   AND scope=?
                   {owner_clause}
+                  {persona_clause}
                   AND lifecycle!='archived'
                   AND validity_status='active'
                   AND review_status!='pending'
@@ -7740,6 +8035,11 @@ class MemoryStore(SummaryBatchStore):
         results: list[dict[str, Any]] = []
         for row in rows:
             record = MemoryRecord.from_row(row)
+            if not env.persona_matches(
+                extract_record_persona_id(record),
+                allow_legacy_empty=include_legacy_persona,
+            ):
+                continue
             if is_open_loop_resolved(record) or open_loop_expired(record):
                 continue
             if not is_open_loop_candidate(record):
@@ -7781,15 +8081,19 @@ class MemoryStore(SummaryBatchStore):
         *,
         session_id: str,
         owner_bot_id: str,
+        persona_id: str = "",
+        include_legacy_persona: bool = False,
         batch_id: str = "",
         summary_memory_id: str = "",
     ) -> list[str]:
-        """Soft-close open-loop memories strictly within (session_id, owner_bot_id)."""
+        """Soft-close open-loop memories strictly within (session_id, owner_bot_id, persona_id)."""
         return await self._run_recoverable_database_operation(
             self._resolve_open_loops_sync,
             deepcopy(resolutions),
             session_id=session_id,
             owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            include_legacy_persona=include_legacy_persona,
             batch_id=batch_id,
             summary_memory_id=summary_memory_id,
         )
@@ -7800,15 +8104,23 @@ class MemoryStore(SummaryBatchStore):
         *,
         session_id: str,
         owner_bot_id: str,
+        persona_id: str = "",
+        include_legacy_persona: bool = False,
         batch_id: str = "",
         summary_memory_id: str = "",
     ) -> list[str]:
         session_id = clean_text(session_id, 200)
         owner_bot_id = clean_text(owner_bot_id, 120)
+        persona_id = normalize_persona_id(persona_id)
         batch_id = clean_text(batch_id, 120)
         summary_memory_id = clean_text(summary_memory_id, 120)
         if not session_id or not owner_bot_id or not isinstance(resolutions, list) or not resolutions:
             return []
+        env = ScopeEnvelope.from_fields(
+            owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            session_id=session_id,
+        )
         now = utc_now()
         resolved_ids: list[str] = []
         seen: set[str] = set()
@@ -7850,6 +8162,11 @@ class MemoryStore(SummaryBatchStore):
                     if row is None:
                         continue
                     record = MemoryRecord.from_row(row)
+                    if not env.persona_matches(
+                        extract_record_persona_id(record),
+                        allow_legacy_empty=include_legacy_persona,
+                    ):
+                        continue
                     if is_open_loop_resolved(record) or not is_open_loop_candidate(record):
                         continue
                     metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
@@ -7885,10 +8202,12 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         visibility: str = "",
         owner_bot_id: str = "",
+        persona_id: str = "",
+        include_legacy_persona: bool = False,
         subject_ids: list[str] | None = None,
         limit: int = 15,
     ) -> list[dict[str, Any]]:
-        """List active assertions in the exact speaker/scope domain for summary deduplication."""
+        """List active assertions in the exact speaker/scope/persona domain for summary deduplication."""
         return await self._run_recoverable_database_operation(
             self._list_active_assertions_for_summary_sync,
             platform=platform,
@@ -7896,6 +8215,8 @@ class MemoryStore(SummaryBatchStore):
             group_id=group_id,
             visibility=visibility,
             owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            include_legacy_persona=include_legacy_persona,
             subject_ids=list(subject_ids or []),
             limit=limit,
         )
@@ -7908,6 +8229,8 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         visibility: str = "",
         owner_bot_id: str = "",
+        persona_id: str = "",
+        include_legacy_persona: bool = False,
         subject_ids: list[str] | None = None,
         limit: int = 15,
     ) -> list[dict[str, Any]]:
@@ -7918,6 +8241,7 @@ class MemoryStore(SummaryBatchStore):
             "group_public" if scope_clean == "group" else "private_pair"
         )
         owner_clean = clean_text(owner_bot_id, 120)
+        persona_clean = normalize_persona_id(persona_id)
         clean_subjects = list(
             dict.fromkeys(
                 clean_text(sid, 120)
@@ -7927,12 +8251,23 @@ class MemoryStore(SummaryBatchStore):
         )[:20]
         if not clean_subjects or not owner_clean:
             return []
+        env = ScopeEnvelope.from_fields(
+            owner_bot_id=owner_clean,
+            persona_id=persona_clean,
+            scope=scope_clean,
+            visibility=vis_clean,
+            platform=platform_clean,
+            group_id=group_clean,
+        )
+        persona_clause, persona_params = self._metadata_persona_clause(
+            persona_clean, include_legacy_persona=include_legacy_persona
+        )
         bounded_limit = max(1, min(int(limit or 15), 15))
         placeholders = ",".join("?" for _ in clean_subjects)
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT id, subject_id, content, metadata
+                SELECT id, subject_id, content, metadata, valid_to, validity_status, lifecycle
                 FROM memories
                 WHERE memory_type=?
                   AND lower(platform)=?
@@ -7942,8 +8277,10 @@ class MemoryStore(SummaryBatchStore):
                   AND group_id=?
                   AND lower(visibility)=?
                   AND owner_bot_id=?
+                  {persona_clause}
                   AND lifecycle!='archived'
                   AND validity_status='active'
+                  AND COALESCE(sensitivity, 'internal') != 'restricted'
                   AND review_status!='pending'
                 ORDER BY updated_at DESC
                 LIMIT ?
@@ -7956,14 +8293,22 @@ class MemoryStore(SummaryBatchStore):
                     group_clean,
                     vis_clean,
                     owner_clean,
+                    *persona_params,
                     bounded_limit,
                 ),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
+            if not is_active_validity(row["validity_status"], row["lifecycle"], row["valid_to"]):
+                continue
             meta = json_loads(row["metadata"], {})
             if not isinstance(meta, dict):
                 meta = {}
+            if not env.persona_matches(
+                extract_record_persona_id(meta),
+                allow_legacy_empty=include_legacy_persona,
+            ):
+                continue
             dim = clean_text(meta.get("profile_dimension"), 80).lower()
             pol = clean_text(meta.get("profile_polarity"), 40).lower() or "positive"
             qual = clean_text(meta.get("assertion_qualifier") or meta.get("qualifier"), 80)
@@ -9856,23 +10201,53 @@ class MemoryStore(SummaryBatchStore):
         columns = ", ".join(data.keys())
         placeholders = ", ".join(f":{key}" for key in data.keys())
         updates = ", ".join(f"{key}=excluded.{key}" for key in data.keys() if key != "id")
+        incoming_env = ScopeEnvelope.from_record(record)
         with self._lock:
             duplicate = None
-            if record.content_fingerprint:
-                duplicate = self._conn.execute(
+            if record.content_fingerprint and not incoming_env.has_attribution_conflict:
+                fp_candidates = self._conn.execute(
                     """
                     SELECT id, importance, confidence, merged_count, evidence, metadata,
-                           subject_person_id, identity_assurance
+                           subject_person_id, identity_assurance,
+                           scope, visibility, group_id, session_id, platform, owner_bot_id,
+                           sensitivity, validity_status, lifecycle, valid_to
                     FROM memories
                     WHERE content_fingerprint=? AND id<>? AND lifecycle!='archived'
+                      AND COALESCE(validity_status, 'active') = 'active'
+                      AND COALESCE(scope, '') = ?
+                      AND COALESCE(visibility, '') = ?
+                      AND COALESCE(group_id, '') = ?
                       AND subject_person_id IN ('', ?)
                     ORDER BY merged_count DESC, updated_at DESC
-                    LIMIT 1
+                    LIMIT 20
                     """,
-                    (record.content_fingerprint, record.id, record.subject_person_id),
-                ).fetchone()
+                    (
+                        record.content_fingerprint,
+                        record.id,
+                        record.scope,
+                        record.visibility,
+                        record.group_id,
+                        record.subject_person_id,
+                    ),
+                ).fetchall()
+                for cand in fp_candidates:
+                    if not is_active_validity(
+                        cand["validity_status"], cand["lifecycle"], cand["valid_to"]
+                    ):
+                        continue
+                    cand_env = ScopeEnvelope.from_row(cand)
+                    if can_dedup_merge(
+                        cand_env,
+                        incoming_env,
+                        existing_sensitivity=row_value(cand, "sensitivity", "internal"),
+                        incoming_sensitivity=record.sensitivity or "internal",
+                        existing_validity=row_value(cand, "validity_status", "active"),
+                        incoming_validity=record.validity_status or "active",
+                    ).allowed:
+                        duplicate = cand
+                        break
             if duplicate is None and record.subject and record.memory_type:
-                duplicate = self._person_duplicate_sync(record)
+                duplicate = self._person_duplicate_sync(record, incoming_env=incoming_env)
             if duplicate:
                 dup_before_row = self._conn.execute(
                     "SELECT * FROM memories WHERE id=?",
@@ -9884,7 +10259,14 @@ class MemoryStore(SummaryBatchStore):
                 )
                 merged_person_id = duplicate_person_id or record.subject_person_id
                 merged_assurance = duplicate_assurance or record.identity_assurance
+                merged_sensitivity = max_sensitivity(
+                    row_value(duplicate, "sensitivity", ""),
+                    record.sensitivity,
+                    default=record.sensitivity or "internal",
+                )
                 merged_metadata = json_loads(duplicate["metadata"], {})
+                if not isinstance(merged_metadata, dict):
+                    merged_metadata = {}
                 incoming_metadata = record.metadata if isinstance(record.metadata, dict) else {}
                 merged_metadata.setdefault("merged_from", [])
                 merged_from = merged_metadata.get("merged_from")
@@ -9944,6 +10326,8 @@ class MemoryStore(SummaryBatchStore):
                         if not isinstance(old_dimensions, list):
                             old_dimensions = []
                         merged_metadata[key] = list(dict.fromkeys([*old_dimensions, *value]))
+                if "sensitivity" in merged_metadata or merged_sensitivity != row_value(duplicate, "sensitivity", ""):
+                    merged_metadata["sensitivity"] = merged_sensitivity
                 merged_metadata["last_merged_at"] = utc_now()
                 if record.session_id:
                     merged_sessions = merged_metadata.get("merged_sessions")
@@ -9962,6 +10346,7 @@ class MemoryStore(SummaryBatchStore):
                     SET subject_person_id=?, identity_assurance=?,
                         importance=max(importance, ?),
                         confidence=max(confidence, ?),
+                        sensitivity=?,
                         evidence=?,
                         metadata=?,
                         merged_count=COALESCE(merged_count, 1) + 1,
@@ -9973,6 +10358,7 @@ class MemoryStore(SummaryBatchStore):
                         merged_assurance,
                         record.importance,
                         record.confidence,
+                        merged_sensitivity,
                         evidence,
                         json_dumps(merged_metadata),
                         utc_now(),
@@ -10048,14 +10434,13 @@ class MemoryStore(SummaryBatchStore):
                 self._conn.commit()
         return record.id
 
-    def _person_duplicate_sync(self, record: MemoryRecord) -> Any:
-        """跨会话去重（P0-4）。
-
-        旧的 content_fingerprint 把 session_id / group_id 也算进摘要，同一个人的同一句话
-        换一个会话就是新指纹，于是 merged_count 永远停在 1（真实库 7696/7724 从没合并过）。
-        这里补一条「按人 + 按内容」的去重：同一个人、同一类记忆、同一句话，就算重复，
-        并入最早那条并把合并次数记进 metadata，换会话也认。
-        """
+    def _person_duplicate_sync(
+        self,
+        record: MemoryRecord,
+        *,
+        incoming_env: ScopeEnvelope | None = None,
+    ) -> Any:
+        """同域跨会话去重：仅允许完全相同 ScopeEnvelope（含 scope/visibility/group/platform_family/bot/persona）且 active 的记录合并。"""
         subject = getattr(record, "subject", None)
         subject_id = clean_text(getattr(subject, "id", ""), 120)
         content = clean_text(record.content, 8000)
@@ -10074,19 +10459,26 @@ class MemoryStore(SummaryBatchStore):
             metadata.get("source_memory_id"), 120
         ):
             return None
+        env = incoming_env or ScopeEnvelope.from_record(record)
+        if env.has_attribution_conflict:
+            return None
         subject_kind = clean_text(getattr(subject, "kind", ""), 40) or "user"
-        return self._conn.execute(
+        rows = self._conn.execute(
             """
             SELECT id, importance, confidence, merged_count, evidence, metadata,
-                   subject_person_id, identity_assurance
+                   subject_person_id, identity_assurance,
+                   scope, visibility, group_id, session_id, platform, owner_bot_id,
+                   sensitivity, validity_status, lifecycle, valid_to
             FROM memories
             WHERE subject_kind=?
               AND subject_id=?
               AND memory_type=?
               AND COALESCE(owner_bot_id, '')=?
+              AND COALESCE(scope, '')=?
+              AND COALESCE(visibility, '')=?
+              AND COALESCE(group_id, '')=?
               AND lifecycle!='archived'
-              AND COALESCE(validity_status, 'active') NOT IN
-                  ('archived', 'deleted', 'superseded', 'quarantined')
+              AND COALESCE(validity_status, 'active') = 'active'
               AND content=?
               AND id<>?
               AND subject_person_id IN ('', ?)
@@ -10095,19 +10487,44 @@ class MemoryStore(SummaryBatchStore):
                        THEN json_extract(metadata, '$.idempotency_key')
                        ELSE '' END, ''
               ) = ''
+              AND COALESCE(
+                  CASE WHEN json_valid(metadata)
+                       THEN json_extract(metadata, '$.persona_id')
+                       ELSE '' END, ''
+              ) = ?
             ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
-            LIMIT 1
+            LIMIT 20
             """,
             (
                 subject_kind,
                 subject_id,
                 record.memory_type,
                 clean_text(record.owner_bot_id, 120),
+                record.scope,
+                record.visibility,
+                record.group_id,
                 content,
                 record.id,
                 record.subject_person_id,
+                env.persona_id,
             ),
-        ).fetchone()
+        ).fetchall()
+        for cand in rows:
+            if not is_active_validity(
+                cand["validity_status"], cand["lifecycle"], cand["valid_to"]
+            ):
+                continue
+            cand_env = ScopeEnvelope.from_row(cand)
+            if can_dedup_merge(
+                cand_env,
+                env,
+                existing_sensitivity=row_value(cand, "sensitivity", "internal"),
+                incoming_sensitivity=record.sensitivity or "internal",
+                existing_validity=row_value(cand, "validity_status", "active"),
+                incoming_validity=record.validity_status or "active",
+            ).allowed:
+                return cand
+        return None
 
     def _upsert_review_sync(self, memory_id: str, reason: str) -> None:
         now = utc_now()
@@ -10566,51 +10983,259 @@ class MemoryStore(SummaryBatchStore):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    async def identity_profile(
-        self, *, platform: str, entity: EntityRef
+    _IDENTITY_RELATION_KEYS = (
+        "relation_label",
+        "relation_address",
+        "relation_note",
+        "relation_source",
+        "relation_seen_at",
+    )
+
+    async def upsert_identity_relation(
+        self,
+        *,
+        platform: str,
+        entity: EntityRef,
+        envelope: ScopeEnvelope,
+        profile: dict[str, Any],
+    ) -> None:
+        """Persist relationship fields strictly bucketed by ``(bot_id, persona_id, scope, group_id)``."""
+        await self._run_sync(
+            self._upsert_identity_relation_sync,
+            platform,
+            entity,
+            envelope,
+            dict(profile or {}),
+        )
+
+    def _upsert_identity_relation_sync(
+        self,
+        platform: str,
+        entity: EntityRef,
+        envelope: ScopeEnvelope,
+        profile: dict[str, Any],
+    ) -> None:
+        entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
+        kind = clean_text(getattr(entity, "kind", "user"), 40) or "user"
+        clean_platform = clean_text(platform or envelope.platform, 40)
+        owner_bot_id, persona_id, scope, group_id = envelope.relation_bucket_tuple()
+        label = clean_text(redact_sensitive_text(profile.get("relation_label")), 60)
+        address = clean_text(redact_sensitive_text(profile.get("relation_address")), 60)
+        note = clean_text(redact_sensitive_text(profile.get("relation_note")), 120)
+        source = clean_text(profile.get("relation_source"), 24)
+        seen_at = clean_text(profile.get("relation_seen_at"), 64)
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO identity_relations(
+                    platform, entity_kind, entity_id, owner_bot_id, persona_id, scope, group_id,
+                    relation_label, relation_address, relation_note, relation_source,
+                    relation_seen_at, updated_at
+                )
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(platform, entity_kind, entity_id, owner_bot_id, persona_id, scope, group_id)
+                DO UPDATE SET
+                    relation_label=excluded.relation_label,
+                    relation_address=excluded.relation_address,
+                    relation_note=excluded.relation_note,
+                    relation_source=excluded.relation_source,
+                    relation_seen_at=excluded.relation_seen_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    clean_platform,
+                    kind,
+                    entity_id,
+                    owner_bot_id,
+                    persona_id,
+                    scope,
+                    group_id,
+                    label,
+                    address,
+                    note,
+                    source,
+                    seen_at or now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    async def identity_relation(
+        self,
+        *,
+        platform: str,
+        entity: EntityRef,
+        envelope: ScopeEnvelope,
     ) -> dict[str, Any]:
-        """读这个人已有的身份档案（profile 字典）；没录过就返回空字典。
+        """Read relationship fields strictly for ``(bot_id, persona_id, scope, group_id)``."""
+        return await self._run_sync(
+            self._identity_relation_sync, platform, entity, envelope
+        )
+
+    def _identity_relation_sync(
+        self,
+        platform: str,
+        entity: EntityRef,
+        envelope: ScopeEnvelope,
+    ) -> dict[str, Any]:
+        entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
+        kind = clean_text(getattr(entity, "kind", "user"), 40) or "user"
+        clean_platform = clean_text(platform or envelope.platform, 40)
+        owner_bot_id, persona_id, scope, group_id = envelope.relation_bucket_tuple()
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                """
+                SELECT relation_label, relation_address, relation_note,
+                       relation_source, relation_seen_at
+                FROM identity_relations
+                WHERE platform=? AND entity_kind=? AND entity_id=?
+                  AND owner_bot_id=? AND persona_id=? AND scope=? AND group_id=?
+                LIMIT 1
+                """,
+                (clean_platform, kind, entity_id, owner_bot_id, persona_id, scope, group_id),
+            ).fetchone()
+            if row is not None:
+                return {
+                    key: clean_text(row[key], 120)
+                    for key in self._IDENTITY_RELATION_KEYS
+                    if clean_text(row[key], 120)
+                }
+            # 群聊永远不回退到全局 identities.profile，彻底切断私聊关系泄露。
+            if envelope.is_group:
+                return {}
+            # 仅兼容升级前单人格私聊旧库（persona_id 为空时才可读取历史全局关系字段）。
+            if envelope.is_private and not persona_id:
+                legacy_row = conn.execute(
+                    "SELECT profile FROM identities "
+                    "WHERE platform=? AND entity_kind=? AND entity_id=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (clean_platform, kind, entity_id),
+                ).fetchone()
+                if legacy_row is not None:
+                    legacy_profile = json_loads(legacy_row["profile"], {})
+                    if isinstance(legacy_profile, dict):
+                        return {
+                            key: clean_text(legacy_profile.get(key), 120)
+                            for key in self._IDENTITY_RELATION_KEYS
+                            if clean_text(legacy_profile.get(key), 120)
+                        }
+        return {}
+
+    async def identity_profile(
+        self,
+        *,
+        platform: str,
+        entity: EntityRef,
+        envelope: ScopeEnvelope | None = None,
+    ) -> dict[str, Any]:
+        """读这个人已有的身份档案（profile 字典）；带 ``envelope`` 时严格按作用域隔离。
 
         只读，不建行：这里被每轮请求调用，读不到不该顺手写一条空档案。
         """
-        return await self._run_sync(self._identity_profile_sync, platform, entity)
+        return await self._run_sync(self._identity_profile_sync, platform, entity, envelope)
 
-    def _identity_profile_sync(self, platform: str, entity: EntityRef) -> dict[str, Any]:
+    def _identity_profile_sync(
+        self,
+        platform: str,
+        entity: EntityRef,
+        envelope: ScopeEnvelope | None = None,
+    ) -> dict[str, Any]:
         entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
         kind = clean_text(getattr(entity, "kind", "user"), 40) or "user"
-        platform = clean_text(platform, 40)
+        clean_platform = clean_text(platform or (envelope.platform if envelope else ""), 40)
+        if envelope is not None:
+            scoped_relation = self._identity_relation_sync(clean_platform, entity, envelope)
+            if envelope.is_group:
+                return scoped_relation
+            with self._read_conn_sync() as conn:
+                row = conn.execute(
+                    "SELECT profile FROM identities "
+                    "WHERE platform=? AND entity_kind=? AND entity_id=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (clean_platform, kind, entity_id),
+                ).fetchone()
+            base_profile = json_loads(row["profile"], {}) if row else {}
+            if not isinstance(base_profile, dict):
+                base_profile = {}
+            merged = dict(base_profile)
+            if envelope.persona_id or scoped_relation:
+                for rel_key in self._IDENTITY_RELATION_KEYS:
+                    merged.pop(rel_key, None)
+            merged.update(scoped_relation)
+            return merged
+
         with self._read_conn_sync() as conn:
             row = conn.execute(
                 "SELECT profile FROM identities "
                 "WHERE platform=? AND entity_kind=? AND entity_id=? "
                 "ORDER BY updated_at DESC LIMIT 1",
-                (platform, kind, entity_id),
+                (clean_platform, kind, entity_id),
             ).fetchone()
-        if not row:
-            return {}
-        profile = json_loads(row["profile"], {})
-        return dict(profile) if isinstance(profile, dict) else {}
+            rel_row = conn.execute(
+                """
+                SELECT relation_label, relation_address, relation_note,
+                       relation_source, relation_seen_at
+                FROM identity_relations
+                WHERE platform=? AND entity_kind=? AND entity_id=?
+                  AND scope IN ('private', '')
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (clean_platform, kind, entity_id),
+            ).fetchone()
+        base_profile = json_loads(row["profile"], {}) if row else {}
+        if not isinstance(base_profile, dict):
+            base_profile = {}
+        merged = dict(base_profile)
+        if rel_row is not None:
+            rel_dict = {
+                key: clean_text(rel_row[key], 120)
+                for key in self._IDENTITY_RELATION_KEYS
+                if clean_text(rel_row[key], 120)
+            }
+            if rel_dict:
+                if clean_text(merged.get("relation_source"), 24) != RELATION_SOURCE_USER or clean_text(
+                    rel_dict.get("relation_source"), 24
+                ) == RELATION_SOURCE_USER:
+                    merged.update(rel_dict)
+        return merged
 
     @staticmethod
-    def _bot_scope_clause(column: str, value: str) -> tuple[str, list[Any]]:
-        """S13：bot 归属的统一口径 —— 有 bot_id 的行只归该 bot，'' 是旧数据。
+    def _bot_scope_clause(
+        column: str,
+        value: str,
+        *,
+        allow_all_when_empty: bool = False,
+    ) -> tuple[str, list[Any]]:
+        """S13 / P0-8：bot 归属的统一口径 —— 有 bot_id 的行只归该 bot，'' 是旧数据。
 
-        2.5.0 之前写下的行没有 bot_id（落成空串），那时也还没有多 bot 概念。
-        把这些历史行当「公共可读」而不是「谁都读不到」，老库升级后才不会平白丢记忆；
-        隔离本身不变：别的 bot 的行（bot_id 非空且不等于自己）一律读不到。
-
-        返回 (SQL 片段, 参数)；value 为空时返回 ("", [])，调用方原样拼接即可。
-        新增需要按 bot 过滤的查询一律走这里，不要再手写 OR bot_id='' 的字符串。
+        默认 fail-closed：当 ``value`` 为空且未显式声明 ``allow_all_when_empty=True``
+        时，强制返回 ``AND COALESCE(<column>, '')=''``，绝不放通其他 Bot 的行。
         """
         column_name = clean_text(column, 40)
         bot = clean_text(value, 120)
-        # 列名只接受合法标识符：这里所有调用点传的都是字面量，但 helper 将来被
-        # 别处复用时也不该变成拼 SQL 的口子。
         if not column_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", column_name):
             return "", []
         if not bot:
-            return "", []
+            if allow_all_when_empty:
+                return "", []
+            return f" AND COALESCE({column_name}, '')=''", []
         return f" AND ({column_name}=? OR {column_name}='')", [bot]
+
+    @staticmethod
+    def _platform_family_sql_values(platform: str) -> tuple[str, ...]:
+        """Return lowercase platform values allowed for a platform family (plus legacy placeholders)."""
+        raw = clean_text(platform, 80).casefold()
+        family = normalize_platform_family(raw)
+        values = {"", "unknown", "default"}
+        if family == "qq":
+            values.update(QQ_PLATFORM_ALIASES)
+        elif family:
+            values.add(family)
+            if raw:
+                values.add(raw)
+        return tuple(sorted(values))
 
     async def person_snapshot(
         self,
@@ -10624,6 +11249,12 @@ class MemoryStore(SummaryBatchStore):
         hide_pending: bool = True,
         include_raw_events: bool = False,
         allow_group_public_in_private: bool = False,
+        persona_id: str = "",
+        session_id: str = "",
+        strict_session_only: bool = False,
+        enable_acl_rules: bool = True,
+        include_legacy_persona: bool = False,
+        envelope: ScopeEnvelope | None = None,
     ) -> dict[str, Any]:
         """一个人在她这里留下了什么：身份卡 + 关于这个人的记忆（刻骨的排前面）。"""
         return await self._run_sync(
@@ -10637,6 +11268,12 @@ class MemoryStore(SummaryBatchStore):
             hide_pending,
             include_raw_events,
             allow_group_public_in_private,
+            persona_id,
+            session_id,
+            strict_session_only,
+            enable_acl_rules,
+            include_legacy_persona,
+            envelope,
         )
 
     @staticmethod
@@ -10670,14 +11307,34 @@ class MemoryStore(SummaryBatchStore):
         hide_pending: bool = True,
         include_raw_events: bool = False,
         allow_group_public_in_private: bool = False,
+        persona_id: str = "",
+        session_id: str = "",
+        strict_session_only: bool = False,
+        enable_acl_rules: bool = True,
+        include_legacy_persona: bool = False,
+        envelope: ScopeEnvelope | None = None,
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
         empty = {"identity": None, "memories": [], "total": 0, "imprint_count": 0}
         if not user_id:
             return empty
-        platform = clean_text(platform, 40)
-        bot_id = clean_text(bot_id, 120)
-        with self._lock:
+        env = envelope or ScopeEnvelope.from_fields(
+            owner_bot_id=bot_id,
+            persona_id=persona_id,
+            scope=scope,
+            platform=platform,
+            group_id=group_id,
+            session_id=session_id,
+            user_id=user_id,
+            strict_session_only=strict_session_only,
+        )
+        if env.has_attribution_conflict:
+            return empty
+        platform = clean_text(platform or env.platform, 40)
+        bot_id = clean_text(bot_id or env.owner_bot_id, 120)
+        scope = clean_text(scope or env.scope, 40)
+        group_id = clean_text(group_id or env.group_id, 120)
+        with self._read_conn_sync() as conn:
             identity_sql = (
                 "SELECT * FROM identities WHERE entity_kind='user' AND entity_id=?"
             )
@@ -10686,17 +11343,25 @@ class MemoryStore(SummaryBatchStore):
                 identity_sql += " AND platform=?"
                 identity_params.append(platform)
             identity_sql += " ORDER BY confidence DESC, updated_at DESC LIMIT 1"
-            identity_row = self._conn.execute(identity_sql, identity_params).fetchone()
+            identity_row = conn.execute(identity_sql, identity_params).fetchone()
+
+            if env.strict_session_only and not env.session_id:
+                return {
+                    "identity": dict(identity_row) if identity_row else None,
+                    "memories": [],
+                    "total": 0,
+                    "imprint_count": 0,
+                }
 
             visibility_sql, visibility_params = self._person_snapshot_visibility_sql(
                 scope, group_id, allow_group_public_in_private, user_id
             )
-            # 和 VisibilityPolicy 同口径：归档的永远不进来；待复核的看 hide_pending_review；
-            # 原始流水看 include_raw_events。否则「每轮无条件注入」的人卡会绕过这两个开关。
+            # 和 VisibilityPolicy / MemoryLifecycle 同口径：严格仅取 active、非 restricted、
+            # 同平台家族、同 persona、遵循私聊 session_id / strict_session_only、bot 归属与 ACL deny。
             where = (
                 "subject_id=? AND lifecycle!='archived' "
-                "AND COALESCE(validity_status, 'active') NOT IN "
-                "('archived', 'deleted', 'superseded', 'quarantined') "
+                "AND COALESCE(validity_status, 'active') = 'active' "
+                "AND COALESCE(sensitivity, 'internal') != 'restricted' "
                 f"AND ({visibility_sql})"
             )
             if hide_pending:
@@ -10704,15 +11369,63 @@ class MemoryStore(SummaryBatchStore):
             if not include_raw_events:
                 where += " AND COALESCE(lifecycle, '') != 'raw_event'"
             params: list[Any] = [user_id, *visibility_params]
+            plat_values = self._platform_family_sql_values(platform or env.platform_family)
+            plat_marks = ",".join("?" for _ in plat_values)
+            where += f" AND LOWER(COALESCE(platform, '')) IN ({plat_marks})"
+            params.extend(plat_values)
+            if env.strict_session_only and env.session_id:
+                where += " AND session_id=?"
+                params.append(env.session_id)
+            elif env.is_private and env.session_id:
+                where += " AND (COALESCE(visibility, '') != 'private_pair' OR session_id=?)"
+                params.append(env.session_id)
             bot_clause, bot_params = self._bot_scope_clause("owner_bot_id", bot_id)
             if bot_clause:
-                # 两个 bot 是两个人：谁的记忆归谁，绝不串；'' 是旧数据按公共可读。
+                # 两个 bot 是两个人：谁的记忆归谁，绝不串；空 bot_id 仅可读无归属旧行。
                 where += bot_clause
                 params.extend(bot_params)
-            rows = self._conn.execute(
+            persona_clause, persona_params = self._metadata_persona_clause(
+                env.persona_id, include_legacy_persona=include_legacy_persona
+            )
+            where += persona_clause
+            params.extend(persona_params)
+            if enable_acl_rules and self._table_exists_sync("memory_acl_rules", conn=conn):
+                reader: tuple[str, str] | None = None
+                if env.is_group and env.group_id:
+                    reader = ("group", env.group_id)
+                elif env.is_private and user_id:
+                    reader = ("private", user_id)
+                if reader is not None:
+                    deny_rows = conn.execute(
+                        """
+                        SELECT owner_scope, owner_id
+                        FROM memory_acl_rules
+                        WHERE enabled=1
+                          AND lower(effect)='deny'
+                          AND reader_scope=?
+                          AND reader_id=?
+                        """,
+                        reader,
+                    ).fetchall()
+                    for deny_row in deny_rows:
+                        d_scope = clean_text(deny_row["owner_scope"], 40).casefold()
+                        d_id = clean_text(deny_row["owner_id"], 160)
+                        if not d_scope or not d_id or (d_scope, d_id) == reader:
+                            continue
+                        if d_scope == "group":
+                            where += " AND NOT (COALESCE(scope, '')='group' AND COALESCE(group_id, '')=?)"
+                            params.append(d_id)
+                        elif d_scope == "private":
+                            where += " AND NOT (COALESCE(scope, '')='private' AND COALESCE(subject_id, '')=?)"
+                            params.append(d_id)
+            fetch_limit = max(1, int(limit or 1))
+            sql_limit = min(max(fetch_limit * 3, fetch_limit), 200)
+            rows = conn.execute(
                 f"""
                 SELECT id, content, memory_type, importance, durability, metadata, tags,
-                       scope, occurred_at, created_at, subject_kind, subject_id
+                       scope, visibility, sensitivity, validity_status, valid_to, lifecycle,
+                       group_id, session_id, platform, owner_bot_id, occurred_at, created_at,
+                       subject_kind, subject_id
                 FROM memories
                 WHERE {where}
                 ORDER BY CASE COALESCE(durability, 'normal')
@@ -10724,12 +11437,37 @@ class MemoryStore(SummaryBatchStore):
                          COALESCE(NULLIF(occurred_at, ''), created_at) DESC
                 LIMIT ?
                 """,
-                params + [max(1, int(limit or 1))],
+                params + [sql_limit],
             ).fetchall()
-            total_row = self._conn.execute(
+            total_row = conn.execute(
                 f"SELECT COUNT(*) AS total FROM memories WHERE {where}", params
             ).fetchone()
-        memories = [dict(row) for row in rows]
+            expired_valid_to = 0
+            valid_to_rows = conn.execute(
+                f"SELECT valid_to, validity_status, lifecycle FROM memories WHERE {where} AND COALESCE(valid_to, '') != ''",
+                params,
+            ).fetchall()
+            for vt_row in valid_to_rows:
+                if not is_active_validity(
+                    vt_row["validity_status"], vt_row["lifecycle"], vt_row["valid_to"]
+                ):
+                    expired_valid_to += 1
+        memories = []
+        for row in rows:
+            if not is_active_validity(row["validity_status"], row["lifecycle"], row["valid_to"]):
+                continue
+            row_env = ScopeEnvelope.from_row(row)
+            if row_env.has_attribution_conflict:
+                continue
+            if not env.persona_matches(
+                row_env.persona_id,
+                allow_legacy_empty=include_legacy_persona,
+            ):
+                continue
+            memories.append(dict(row))
+            if len(memories) >= fetch_limit:
+                break
+        total_count = max(len(memories), int(total_row["total"] or 0) - expired_valid_to) if total_row else len(memories)
         imprint_count = sum(
             1
             for row in memories
@@ -10739,7 +11477,7 @@ class MemoryStore(SummaryBatchStore):
         return {
             "identity": dict(identity_row) if identity_row else None,
             "memories": memories,
-            "total": int(total_row["total"] or 0) if total_row else 0,
+            "total": total_count,
             "imprint_count": imprint_count,
         }
 
@@ -11272,7 +12010,9 @@ class MemoryStore(SummaryBatchStore):
         if platform:
             where += " AND platform=?"
             params.append(platform)
-        bot_clause, bot_params = self._bot_scope_clause("owner_bot_id", bot_id)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "owner_bot_id", bot_id, allow_all_when_empty=True
+        )
         if bot_clause:
             where += bot_clause
             params.extend(bot_params)
@@ -12573,6 +13313,9 @@ class MemoryStore(SummaryBatchStore):
         group_id: str = "",
         confidence: float = 0.6,
         metadata: dict[str, Any] | None = None,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
     ) -> str:
         return await self._run_sync(
             self._upsert_knowledge_node_sync,
@@ -12583,6 +13326,9 @@ class MemoryStore(SummaryBatchStore):
             group_id,
             confidence,
             metadata or {},
+            owner_bot_id,
+            persona_id,
+            visibility,
         )
 
     def _upsert_knowledge_node_sync(
@@ -12594,13 +13340,24 @@ class MemoryStore(SummaryBatchStore):
         group_id: str,
         confidence: float,
         metadata: dict[str, Any],
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
     ) -> str:
         node_type = clean_text(node_type, 40)
         label = clean_text(redact_sensitive_text(label), 160)
         metadata = redact_sensitive_value(metadata)
-        scope = clean_text(scope, 40)
+        scope = normalize_scope(scope)
         session_id = clean_text(session_id, 200)
         group_id = clean_text(group_id, 120)
+        owner_bot_id = normalize_owner_bot_id(owner_bot_id)
+        persona_id = normalize_persona_id(persona_id)
+        visibility = normalize_visibility(visibility)
+        if not visibility:
+            if scope == "private":
+                visibility = "private_pair"
+            elif scope == "group":
+                visibility = "group_public"
         if not node_type or not label:
             return ""
         node_key = stable_fingerprint(node_type, label.lower())
@@ -12611,12 +13368,30 @@ class MemoryStore(SummaryBatchStore):
                 """
                 INSERT INTO knowledge_nodes(
                     id, node_type, node_key, label, scope, session_id, group_id,
+                    owner_bot_id, persona_id, visibility,
                     confidence, metadata, created_at, updated_at
                 )
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(node_type, node_key, scope, session_id) DO UPDATE SET
                     label=excluded.label,
                     group_id=CASE WHEN excluded.group_id!='' THEN excluded.group_id ELSE knowledge_nodes.group_id END,
+                    owner_bot_id=CASE
+                        WHEN knowledge_nodes.owner_bot_id = excluded.owner_bot_id THEN excluded.owner_bot_id
+                        WHEN knowledge_nodes.owner_bot_id = '' THEN excluded.owner_bot_id
+                        WHEN excluded.owner_bot_id = '' THEN knowledge_nodes.owner_bot_id
+                        ELSE ''
+                    END,
+                    persona_id=CASE
+                        WHEN knowledge_nodes.persona_id = excluded.persona_id THEN excluded.persona_id
+                        WHEN knowledge_nodes.persona_id = '' THEN excluded.persona_id
+                        WHEN excluded.persona_id = '' THEN knowledge_nodes.persona_id
+                        ELSE ''
+                    END,
+                    visibility=CASE
+                        WHEN knowledge_nodes.visibility = 'private_pair' OR excluded.visibility = 'private_pair' THEN 'private_pair'
+                        WHEN excluded.visibility != '' THEN excluded.visibility
+                        ELSE knowledge_nodes.visibility
+                    END,
                     confidence=max(knowledge_nodes.confidence, excluded.confidence),
                     metadata=excluded.metadata,
                     updated_at=excluded.updated_at
@@ -12629,6 +13404,9 @@ class MemoryStore(SummaryBatchStore):
                     scope,
                     session_id,
                     group_id,
+                    owner_bot_id,
+                    persona_id,
+                    visibility,
                     max(0.0, min(1.0, float(confidence or 0.0))),
                     json_dumps(metadata),
                     now,
@@ -12659,6 +13437,9 @@ class MemoryStore(SummaryBatchStore):
         confidence: float = 0.6,
         review_status: str = "auto",
         metadata: dict[str, Any] | None = None,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
     ) -> str:
         return await self._run_sync(
             self._upsert_knowledge_edge_sync,
@@ -12673,6 +13454,9 @@ class MemoryStore(SummaryBatchStore):
             confidence,
             review_status,
             metadata or {},
+            owner_bot_id,
+            persona_id,
+            visibility,
         )
 
     def _upsert_knowledge_edge_sync(
@@ -12688,6 +13472,9 @@ class MemoryStore(SummaryBatchStore):
         confidence: float,
         review_status: str,
         metadata: dict[str, Any],
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        visibility: str = "",
     ) -> str:
         source_node_id = clean_text(source_node_id, 120)
         target_node_id = clean_text(target_node_id, 120)
@@ -12695,6 +13482,17 @@ class MemoryStore(SummaryBatchStore):
         relation_match = _DYNAMIC_ROUTES_TO_RE.match(raw_relation) if raw_relation else None
         relation_type = relation_match.group(1).lower() if relation_match else raw_relation
         source_memory_id = clean_text(source_memory_id, 120)
+        scope_clean = normalize_scope(scope)
+        session_clean = clean_text(session_id, 200)
+        group_clean = clean_text(group_id, 120)
+        owner_clean = normalize_owner_bot_id(owner_bot_id)
+        persona_clean = normalize_persona_id(persona_id)
+        vis_clean = normalize_visibility(visibility)
+        if not vis_clean:
+            if scope_clean == "private":
+                vis_clean = "private_pair"
+            elif scope_clean == "group":
+                vis_clean = "group_public"
         evidence = redact_sensitive_text(evidence)
         metadata = redact_sensitive_value(dict(metadata) if isinstance(metadata, dict) else {})
         if relation_match and isinstance(metadata, dict) and not metadata.get("association_fingerprint"):
@@ -12719,11 +13517,22 @@ class MemoryStore(SummaryBatchStore):
                 """
                 INSERT INTO knowledge_edges(
                     id, source_node_id, target_node_id, relation_type, scope, session_id,
-                    group_id, source_memory_id, evidence, confidence, review_status,
+                    group_id, owner_bot_id, persona_id, visibility,
+                    source_memory_id, evidence, confidence, review_status,
                     metadata, created_at, updated_at
                 )
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(source_node_id, target_node_id, relation_type, source_memory_id) DO UPDATE SET
+                    scope=CASE WHEN excluded.scope!='' THEN excluded.scope ELSE knowledge_edges.scope END,
+                    session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE knowledge_edges.session_id END,
+                    group_id=CASE WHEN excluded.group_id!='' THEN excluded.group_id ELSE knowledge_edges.group_id END,
+                    owner_bot_id=CASE WHEN excluded.owner_bot_id!='' THEN excluded.owner_bot_id ELSE knowledge_edges.owner_bot_id END,
+                    persona_id=CASE WHEN excluded.persona_id!='' THEN excluded.persona_id ELSE knowledge_edges.persona_id END,
+                    visibility=CASE
+                        WHEN knowledge_edges.visibility = 'private_pair' OR excluded.visibility = 'private_pair' THEN 'private_pair'
+                        WHEN excluded.visibility != '' THEN excluded.visibility
+                        ELSE knowledge_edges.visibility
+                    END,
                     evidence=excluded.evidence,
                     confidence=max(knowledge_edges.confidence, excluded.confidence),
                     review_status=excluded.review_status,
@@ -12735,9 +13544,12 @@ class MemoryStore(SummaryBatchStore):
                     source_node_id,
                     target_node_id,
                     relation_type,
-                    clean_text(scope, 40),
-                    clean_text(session_id, 200),
-                    clean_text(group_id, 120),
+                    scope_clean,
+                    session_clean,
+                    group_clean,
+                    owner_clean,
+                    persona_clean,
+                    vis_clean,
                     source_memory_id,
                     clean_text(evidence, 1000),
                     max(0.0, min(1.0, float(confidence or 0.0))),
@@ -13167,7 +13979,7 @@ class MemoryStore(SummaryBatchStore):
                 FROM knowledge_edges e
                 LEFT JOIN memories m ON m.id = e.source_memory_id
                 WHERE e.source_memory_id != ''
-                  AND (m.id IS NULL OR m.lifecycle = 'archived')
+                  AND (m.id IS NULL OR m.lifecycle = 'archived' OR COALESCE(m.validity_status, 'active') != 'active')
                 ORDER BY e.updated_at ASC, e.id ASC
                 LIMIT ?
                 """,
@@ -13205,6 +14017,12 @@ class MemoryStore(SummaryBatchStore):
         scope: str = "",
         session_id: str = "",
         group_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        user_id: str = "",
+        strict_session_only: bool = False,
+        allow_group_public_in_private: bool = False,
+        envelope: ScopeEnvelope | None = None,
         limit: int = 12,
     ) -> list[str]:
         return await self._run_sync(
@@ -13214,7 +14032,108 @@ class MemoryStore(SummaryBatchStore):
             session_id,
             group_id,
             limit,
+            owner_bot_id,
+            persona_id,
+            user_id,
+            strict_session_only,
+            allow_group_public_in_private,
+            envelope,
         )
+
+    @staticmethod
+    def _knowledge_entity_sql_filter(
+        alias: str,
+        env: ScopeEnvelope,
+        *,
+        allow_group_public_in_private: bool = False,
+        allow_shared_seed: bool = False,
+    ) -> tuple[str, list[Any]]:
+        if env.has_attribution_conflict:
+            return " AND 1 = 0", []
+        pure_unscoped_sql = (
+            f"({alias}.scope = '' AND {alias}.visibility = '' AND {alias}.owner_bot_id = '' "
+            f"AND {alias}.persona_id = '' AND {alias}.group_id = '' AND {alias}.session_id = '')"
+        )
+        clauses: list[str] = [f"COALESCE({alias}.visibility, '') != 'internal'"]
+        params: list[Any] = []
+        if env.is_group:
+            if not env.group_id or not env.owner_bot_id:
+                if allow_shared_seed and not (env.strict_session_only and not env.session_id):
+                    return f" AND {pure_unscoped_sql}", []
+                return " AND 1 = 0", []
+            scoped_parts: list[str] = [
+                f"{alias}.owner_bot_id = ?",
+                f"{alias}.persona_id = ?",
+                (
+                    f"(({alias}.scope = 'group' AND {alias}.group_id = ? "
+                    f"AND lower(COALESCE({alias}.visibility, '')) IN ('group_public', 'shareable')) "
+                    f"OR (lower(COALESCE({alias}.visibility, '')) = 'shareable' "
+                    f"AND ({alias}.scope != 'group' OR {alias}.group_id = ?)))"
+                ),
+            ]
+            scoped_params: list[Any] = [env.owner_bot_id, env.persona_id, env.group_id, env.group_id]
+            if env.strict_session_only:
+                if not env.session_id:
+                    return " AND 1 = 0", []
+                scoped_parts.append(f"{alias}.session_id = ?")
+                scoped_params.append(env.session_id)
+            scoped_sql = "(" + " AND ".join(scoped_parts) + ")"
+            if allow_shared_seed:
+                clauses.append(f"({scoped_sql} OR {pure_unscoped_sql})")
+            else:
+                clauses.append(scoped_sql)
+            params.extend(scoped_params)
+        elif env.is_private:
+            if not env.owner_bot_id:
+                if allow_shared_seed and not (env.strict_session_only and not env.session_id):
+                    return f" AND {pure_unscoped_sql}", []
+                return " AND 1 = 0", []
+            if env.strict_session_only and not env.session_id:
+                return " AND 1 = 0", []
+            vis_branches: list[str] = [
+                f"lower(COALESCE({alias}.visibility, '')) IN ('shareable', 'bot_self')"
+            ]
+            scoped_params = [env.owner_bot_id, env.persona_id]
+            if env.session_id:
+                vis_branches.append(
+                    f"({alias}.scope = 'private' AND lower(COALESCE({alias}.visibility, '')) = 'private_pair' "
+                    f"AND {alias}.session_id = ?)"
+                )
+                scoped_params.append(env.session_id)
+            if allow_group_public_in_private:
+                vis_branches.append(
+                    f"({alias}.scope = 'group' AND {alias}.group_id != '' "
+                    f"AND lower(COALESCE({alias}.visibility, '')) = 'group_public')"
+                )
+            scoped_parts = [
+                f"{alias}.owner_bot_id = ?",
+                f"{alias}.persona_id = ?",
+                "(" + " OR ".join(vis_branches) + ")",
+            ]
+            if env.strict_session_only:
+                scoped_parts.append(f"{alias}.session_id = ?")
+                scoped_params.append(env.session_id)
+            scoped_sql = "(" + " AND ".join(scoped_parts) + ")"
+            if allow_shared_seed:
+                clauses.append(f"({scoped_sql} OR {pure_unscoped_sql})")
+            else:
+                clauses.append(scoped_sql)
+            params.extend(scoped_params)
+        else:
+            # Unscoped diagnostic caller: never expose private, internal, or bot/persona-owned rows.
+            clauses.append(
+                f"lower(COALESCE({alias}.scope, '')) != 'private' "
+                f"AND lower(COALESCE({alias}.visibility, '')) NOT IN ('private_pair', 'internal') "
+                f"AND {alias}.owner_bot_id = '' AND {alias}.persona_id = ''"
+            )
+            if env.session_id:
+                clauses.append(f"({alias}.session_id = '' OR {alias}.session_id = ?)")
+                params.append(env.session_id)
+            if env.group_id:
+                clauses.append(f"({alias}.group_id = '' OR {alias}.group_id = ?)")
+                params.append(env.group_id)
+
+        return " AND " + " AND ".join(clauses), params
 
     def _related_knowledge_terms_sync(
         self,
@@ -13223,24 +14142,33 @@ class MemoryStore(SummaryBatchStore):
         session_id: str,
         group_id: str,
         limit: int,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        user_id: str = "",
+        strict_session_only: bool = False,
+        allow_group_public_in_private: bool = False,
+        envelope: ScopeEnvelope | None = None,
     ) -> list[str]:
         cleaned_terms = [clean_text(term, 80).lower() for term in terms if clean_text(term, 80)]
         if not cleaned_terms:
             return []
-        params: list[Any] = []
-        scope = clean_text(scope, 40)
-        session_id = clean_text(session_id, 200)
-        group_id = clean_text(group_id, 120)
-        scope_filter = ""
-        if scope:
-            scope_filter += " AND (n.scope='' OR n.scope=?)"
-            params.append(scope)
-        if session_id:
-            scope_filter += " AND (n.session_id='' OR n.session_id=?)"
-            params.append(session_id)
-        if group_id:
-            scope_filter += " AND (n.group_id='' OR n.group_id=?)"
-            params.append(group_id)
+        env = envelope or ScopeEnvelope.from_fields(
+            owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            scope=scope,
+            group_id=group_id,
+            session_id=session_id,
+            user_id=user_id,
+            strict_session_only=strict_session_only,
+        )
+        if env.has_attribution_conflict:
+            return []
+        scope_filter, params = self._knowledge_entity_sql_filter(
+            "n",
+            env,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=True,
+        )
         safe_limit = max(1, int(limit))
         trgm_query = ""
         like_terms = cleaned_terms
@@ -13258,8 +14186,9 @@ class MemoryStore(SummaryBatchStore):
         if trgm_query:
             branches.append(
                 f"""
-                SELECT id, label, updated_at FROM (
-                    SELECT n.id, n.label, n.updated_at
+                SELECT id, label, scope, session_id, group_id, owner_bot_id, persona_id, visibility, metadata, updated_at FROM (
+                    SELECT n.id, n.label, n.scope, n.session_id, n.group_id,
+                           n.owner_bot_id, n.persona_id, n.visibility, n.metadata, n.updated_at
                     FROM knowledge_nodes n
                     WHERE n.rowid IN (
                         SELECT rowid FROM knowledge_label_trgm WHERE knowledge_label_trgm MATCH ?
@@ -13274,8 +14203,9 @@ class MemoryStore(SummaryBatchStore):
             like_sql = " OR ".join(["lower(n.label) LIKE ? ESCAPE '\\'" for _ in like_terms])
             branches.append(
                 f"""
-                SELECT id, label, updated_at FROM (
-                    SELECT n.id, n.label, n.updated_at
+                SELECT id, label, scope, session_id, group_id, owner_bot_id, persona_id, visibility, metadata, updated_at FROM (
+                    SELECT n.id, n.label, n.scope, n.session_id, n.group_id,
+                           n.owner_bot_id, n.persona_id, n.visibility, n.metadata, n.updated_at
                     FROM knowledge_nodes n
                     WHERE ({like_sql}) {scope_filter}
                     ORDER BY n.updated_at DESC
@@ -13287,54 +14217,404 @@ class MemoryStore(SummaryBatchStore):
             branch_params.extend([*params, safe_limit])
         if not branches:
             return []
+        edge_filter, edge_params = self._knowledge_entity_sql_filter(
+            "e",
+            env,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=False,
+        )
+        neighbor_filter, neighbor_params = self._knowledge_entity_sql_filter(
+            "n",
+            env,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=False,
+        )
         with self._read_conn_sync() as conn:
             if len(branches) == 1:
-                matched = conn.execute(branches[0], branch_params).fetchall()
+                matched_raw = conn.execute(branches[0], branch_params).fetchall()
             else:
                 union_sql = " UNION ".join(branches)
-                matched = conn.execute(
+                matched_raw = conn.execute(
                     f"""
-                    SELECT id, label
+                    SELECT id, label, scope, session_id, group_id, owner_bot_id, persona_id, visibility, metadata
                     FROM ({union_sql})
                     ORDER BY updated_at DESC
                     LIMIT ?
                     """,
                     [*branch_params, safe_limit],
                 ).fetchall()
-            matched_ids = [str(row["id"]) for row in matched]
-            labels = [clean_text(row["label"], 80) for row in matched]
+            seed_mem_ids: set[str] = set()
+            seed_metas: list[dict[str, Any]] = []
+            for row in matched_raw:
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                seed_metas.append(meta)
+                for key in ("memory_id", "source_memory_id"):
+                    mid = clean_text(meta.get(key), 120)
+                    if mid:
+                        seed_mem_ids.add(mid)
+            seed_mem_rows: dict[str, sqlite3.Row] = {}
+            if seed_mem_ids:
+                seed_list = sorted(seed_mem_ids)
+                for offset in range(0, len(seed_list), SQLITE_IN_CHUNK_SIZE):
+                    chunk = seed_list[offset : offset + SQLITE_IN_CHUNK_SIZE]
+                    seed_ph = ",".join("?" for _ in chunk)
+                    for mrow in conn.execute(
+                        f"""
+                        SELECT id, lifecycle, validity_status, valid_to, sensitivity,
+                               visibility, scope, group_id, session_id, owner_bot_id, platform, metadata
+                        FROM memories
+                        WHERE id IN ({seed_ph})
+                        """,
+                        chunk,
+                    ).fetchall():
+                        seed_mem_rows[str(mrow["id"])] = mrow
+            accepted_seed_ids: set[str] = set()
+            fallback_seed_ids: list[str] = []
+            for row, meta in zip(matched_raw, seed_metas):
+                node_env = ScopeEnvelope.from_row(row)
+                if not env.allows_knowledge_node(
+                    node_env,
+                    allow_group_public_in_private=allow_group_public_in_private,
+                    allow_shared_seed=True,
+                ):
+                    continue
+                row_id = str(row["id"])
+                dedicated_mem_id = clean_text(meta.get("memory_id"), 120)
+                source_mem_id = clean_text(meta.get("source_memory_id"), 120)
+                if dedicated_mem_id:
+                    mrow = seed_mem_rows.get(dedicated_mem_id)
+                    if mrow is None:
+                        continue
+                    if not is_active_validity(
+                        mrow["validity_status"], mrow["lifecycle"], mrow["valid_to"]
+                    ):
+                        continue
+                    if clean_text(mrow["sensitivity"], 32).casefold() == "restricted":
+                        continue
+                    if not env.allows_knowledge_node(
+                        ScopeEnvelope.from_row(mrow),
+                        allow_group_public_in_private=allow_group_public_in_private,
+                        allow_shared_seed=False,
+                    ):
+                        continue
+                    accepted_seed_ids.add(row_id)
+                elif source_mem_id:
+                    mrow = seed_mem_rows.get(source_mem_id)
+                    source_ok = (
+                        mrow is not None
+                        and is_active_validity(
+                            mrow["validity_status"], mrow["lifecycle"], mrow["valid_to"]
+                        )
+                        and clean_text(mrow["sensitivity"], 32).casefold() != "restricted"
+                        and env.allows_knowledge_node(
+                            ScopeEnvelope.from_row(mrow),
+                            allow_group_public_in_private=allow_group_public_in_private,
+                            allow_shared_seed=False,
+                        )
+                    )
+                    if source_ok:
+                        accepted_seed_ids.add(row_id)
+                    else:
+                        fallback_seed_ids.append(row_id)
+                else:
+                    accepted_seed_ids.add(row_id)
+            if fallback_seed_ids:
+                unique_fallback = list(dict.fromkeys(fallback_seed_ids))
+                for offset in range(0, len(unique_fallback), SQLITE_IN_CHUNK_SIZE):
+                    chunk = unique_fallback[offset : offset + SQLITE_IN_CHUNK_SIZE]
+                    fb_ph = ",".join("?" for _ in chunk)
+                    fb_rows = conn.execute(
+                        f"""
+                        WITH fb_edges AS (
+                            SELECT e.source_node_id AS seed_id,
+                                   e.target_node_id AS other_id,
+                                   e.scope AS edge_scope,
+                                   e.session_id AS edge_session_id,
+                                   e.group_id AS edge_group_id,
+                                   e.owner_bot_id AS edge_owner_bot_id,
+                                   e.persona_id AS edge_persona_id,
+                                   e.visibility AS edge_visibility,
+                                   e.metadata AS edge_metadata,
+                                   e.source_memory_id AS source_memory_id
+                            FROM knowledge_edges e
+                            WHERE e.source_node_id IN ({fb_ph}) {edge_filter}
+                            UNION ALL
+                            SELECT e.target_node_id AS seed_id,
+                                   e.source_node_id AS other_id,
+                                   e.scope AS edge_scope,
+                                   e.session_id AS edge_session_id,
+                                   e.group_id AS edge_group_id,
+                                   e.owner_bot_id AS edge_owner_bot_id,
+                                   e.persona_id AS edge_persona_id,
+                                   e.visibility AS edge_visibility,
+                                   e.metadata AS edge_metadata,
+                                   e.source_memory_id AS source_memory_id
+                            FROM knowledge_edges e
+                            WHERE e.target_node_id IN ({fb_ph}) {edge_filter}
+                        )
+                        SELECT fe.seed_id,
+                               fe.edge_scope,
+                               fe.edge_session_id,
+                               fe.edge_group_id,
+                               fe.edge_owner_bot_id,
+                               fe.edge_persona_id,
+                               fe.edge_visibility,
+                               fe.edge_metadata,
+                               fe.source_memory_id,
+                               n.scope AS neighbor_scope,
+                               n.session_id AS neighbor_session_id,
+                               n.group_id AS neighbor_group_id,
+                               n.owner_bot_id AS neighbor_owner_bot_id,
+                               n.persona_id AS neighbor_persona_id,
+                               n.visibility AS neighbor_visibility,
+                               n.metadata AS neighbor_metadata,
+                               m.id AS mem_id,
+                               m.lifecycle AS mem_lifecycle,
+                               m.validity_status AS mem_validity_status,
+                               m.valid_to AS mem_valid_to,
+                               m.sensitivity AS mem_sensitivity,
+                               m.visibility AS mem_visibility,
+                               m.scope AS mem_scope,
+                               m.group_id AS mem_group_id,
+                               m.session_id AS mem_session_id,
+                               m.owner_bot_id AS mem_owner_bot_id,
+                               m.platform AS mem_platform,
+                               m.metadata AS mem_metadata
+                        FROM fb_edges fe
+                        JOIN knowledge_nodes n ON n.id = fe.other_id
+                        LEFT JOIN memories m ON m.id = fe.source_memory_id AND fe.source_memory_id != ''
+                        WHERE (
+                            fe.source_memory_id = ''
+                            OR (
+                                m.id IS NOT NULL
+                                AND m.lifecycle != 'archived'
+                                AND COALESCE(m.validity_status, 'active') = 'active'
+                                AND COALESCE(m.sensitivity, 'internal') != 'restricted'
+                                AND COALESCE(m.visibility, '') != 'internal'
+                            )
+                        ) {neighbor_filter}
+                        """,
+                        [*chunk, *edge_params, *chunk, *edge_params, *neighbor_params],
+                    ).fetchall()
+                    for fb in fb_rows:
+                        sid = str(fb["seed_id"])
+                        if sid in accepted_seed_ids:
+                            continue
+                        fb_edge_env = ScopeEnvelope.from_record(
+                            {
+                                "owner_bot_id": fb["edge_owner_bot_id"],
+                                "persona_id": fb["edge_persona_id"],
+                                "scope": fb["edge_scope"],
+                                "visibility": fb["edge_visibility"],
+                                "group_id": fb["edge_group_id"],
+                                "session_id": fb["edge_session_id"],
+                                "metadata": fb["edge_metadata"],
+                            }
+                        )
+                        fb_neighbor_env = ScopeEnvelope.from_record(
+                            {
+                                "owner_bot_id": fb["neighbor_owner_bot_id"],
+                                "persona_id": fb["neighbor_persona_id"],
+                                "scope": fb["neighbor_scope"],
+                                "visibility": fb["neighbor_visibility"],
+                                "group_id": fb["neighbor_group_id"],
+                                "session_id": fb["neighbor_session_id"],
+                                "metadata": fb["neighbor_metadata"],
+                            }
+                        )
+                        fb_src_id = clean_text(fb["source_memory_id"], 120)
+                        fb_mem_present = bool(fb["mem_id"])
+                        fb_mem_active = (
+                            is_active_validity(
+                                fb["mem_validity_status"], fb["mem_lifecycle"], fb["mem_valid_to"]
+                            )
+                            if fb_mem_present
+                            else False
+                        )
+                        fb_mem_env = (
+                            ScopeEnvelope.from_record(
+                                {
+                                    "owner_bot_id": fb["mem_owner_bot_id"],
+                                    "scope": fb["mem_scope"],
+                                    "visibility": fb["mem_visibility"],
+                                    "platform": fb["mem_platform"],
+                                    "group_id": fb["mem_group_id"],
+                                    "session_id": fb["mem_session_id"],
+                                    "metadata": fb["mem_metadata"],
+                                }
+                            )
+                            if fb_mem_present
+                            else None
+                        )
+                        if env.allows_knowledge_edge(
+                            fb_edge_env,
+                            fb_neighbor_env,
+                            source_memory_id=fb_src_id,
+                            source_memory_env=fb_mem_env,
+                            source_memory_present=fb_mem_present,
+                            source_memory_active=fb_mem_active,
+                            source_memory_sensitivity=clean_text(fb["mem_sensitivity"], 32),
+                            allow_group_public_in_private=allow_group_public_in_private,
+                        ):
+                            accepted_seed_ids.add(sid)
+            matched_ids: list[str] = []
+            labels: list[str] = []
+            for row in matched_raw:
+                row_id = str(row["id"])
+                if row_id not in accepted_seed_ids:
+                    continue
+                matched_ids.append(row_id)
+                lbl = clean_text(row["label"], 80)
+                if lbl and lbl not in labels:
+                    labels.append(lbl)
             if not matched_ids:
                 return labels[:limit]
             placeholders = ",".join("?" for _ in matched_ids)
-            edge_cap = max(8, int(limit) * 4)
-            related = conn.execute(
+            edge_cap = max(16, int(limit) * 6)
+            related_rows = conn.execute(
                 f"""
                 WITH neighbor_edges AS (
-                    SELECT target_node_id AS node_id, updated_at
-                    FROM knowledge_edges
-                    WHERE source_node_id IN ({placeholders})
+                    SELECT e.target_node_id AS node_id,
+                           e.scope AS edge_scope,
+                           e.session_id AS edge_session_id,
+                           e.group_id AS edge_group_id,
+                           e.owner_bot_id AS edge_owner_bot_id,
+                           e.persona_id AS edge_persona_id,
+                           e.visibility AS edge_visibility,
+                           e.metadata AS edge_metadata,
+                           e.source_memory_id AS source_memory_id,
+                           e.updated_at AS updated_at
+                    FROM knowledge_edges e
+                    WHERE e.source_node_id IN ({placeholders}) {edge_filter}
                     UNION ALL
-                    SELECT source_node_id AS node_id, updated_at
-                    FROM knowledge_edges
-                    WHERE target_node_id IN ({placeholders})
-                ),
-                top_neighbors AS (
-                    SELECT node_id, MAX(updated_at) AS latest_at
-                    FROM neighbor_edges
-                    GROUP BY node_id
-                    ORDER BY latest_at DESC
-                    LIMIT ?
+                    SELECT e.source_node_id AS node_id,
+                           e.scope AS edge_scope,
+                           e.session_id AS edge_session_id,
+                           e.group_id AS edge_group_id,
+                           e.owner_bot_id AS edge_owner_bot_id,
+                           e.persona_id AS edge_persona_id,
+                           e.visibility AS edge_visibility,
+                           e.metadata AS edge_metadata,
+                           e.source_memory_id AS source_memory_id,
+                           e.updated_at AS updated_at
+                    FROM knowledge_edges e
+                    WHERE e.target_node_id IN ({placeholders}) {edge_filter}
                 )
-                SELECT n.label
-                FROM top_neighbors tn
-                JOIN knowledge_nodes n ON n.id = tn.node_id
-                ORDER BY tn.latest_at DESC
+                SELECT n.label AS neighbor_label,
+                       n.scope AS neighbor_scope,
+                       n.session_id AS neighbor_session_id,
+                       n.group_id AS neighbor_group_id,
+                       n.owner_bot_id AS neighbor_owner_bot_id,
+                       n.persona_id AS neighbor_persona_id,
+                       n.visibility AS neighbor_visibility,
+                       n.metadata AS neighbor_metadata,
+                       ne.edge_scope,
+                       ne.edge_session_id,
+                       ne.edge_group_id,
+                       ne.edge_owner_bot_id,
+                       ne.edge_persona_id,
+                       ne.edge_visibility,
+                       ne.edge_metadata,
+                       ne.source_memory_id,
+                       ne.updated_at,
+                       m.id AS mem_id,
+                       m.lifecycle AS mem_lifecycle,
+                       m.validity_status AS mem_validity_status,
+                       m.valid_to AS mem_valid_to,
+                       m.sensitivity AS mem_sensitivity,
+                       m.visibility AS mem_visibility,
+                       m.scope AS mem_scope,
+                       m.group_id AS mem_group_id,
+                       m.session_id AS mem_session_id,
+                       m.owner_bot_id AS mem_owner_bot_id,
+                       m.platform AS mem_platform,
+                       m.metadata AS mem_metadata
+                FROM neighbor_edges ne
+                JOIN knowledge_nodes n ON n.id = ne.node_id
+                LEFT JOIN memories m ON m.id = ne.source_memory_id AND ne.source_memory_id != ''
+                WHERE (
+                    ne.source_memory_id = ''
+                    OR (
+                        m.id IS NOT NULL
+                        AND m.lifecycle != 'archived'
+                        AND COALESCE(m.validity_status, 'active') = 'active'
+                        AND COALESCE(m.sensitivity, 'internal') != 'restricted'
+                        AND COALESCE(m.visibility, '') != 'internal'
+                    )
+                ) {neighbor_filter}
+                ORDER BY ne.updated_at DESC
                 LIMIT ?
                 """,
-                matched_ids + matched_ids + [edge_cap, max(1, int(limit))],
+                [
+                    *matched_ids,
+                    *edge_params,
+                    *matched_ids,
+                    *edge_params,
+                    *neighbor_params,
+                    edge_cap,
+                ],
             ).fetchall()
-        for row in related:
-            label = clean_text(row["label"], 80)
+        for row in related_rows:
+            edge_env = ScopeEnvelope.from_record(
+                {
+                    "owner_bot_id": row["edge_owner_bot_id"],
+                    "persona_id": row["edge_persona_id"],
+                    "scope": row["edge_scope"],
+                    "visibility": row["edge_visibility"],
+                    "group_id": row["edge_group_id"],
+                    "session_id": row["edge_session_id"],
+                    "metadata": row["edge_metadata"],
+                }
+            )
+            neighbor_env = ScopeEnvelope.from_record(
+                {
+                    "owner_bot_id": row["neighbor_owner_bot_id"],
+                    "persona_id": row["neighbor_persona_id"],
+                    "scope": row["neighbor_scope"],
+                    "visibility": row["neighbor_visibility"],
+                    "group_id": row["neighbor_group_id"],
+                    "session_id": row["neighbor_session_id"],
+                    "metadata": row["neighbor_metadata"],
+                }
+            )
+            src_mem_id = clean_text(row["source_memory_id"], 120)
+            mem_present = bool(row["mem_id"])
+            mem_active = (
+                is_active_validity(
+                    row["mem_validity_status"], row["mem_lifecycle"], row["mem_valid_to"]
+                )
+                if mem_present
+                else False
+            )
+            mem_env = (
+                ScopeEnvelope.from_record(
+                    {
+                        "owner_bot_id": row["mem_owner_bot_id"],
+                        "scope": row["mem_scope"],
+                        "visibility": row["mem_visibility"],
+                        "platform": row["mem_platform"],
+                        "group_id": row["mem_group_id"],
+                        "session_id": row["mem_session_id"],
+                        "metadata": row["mem_metadata"],
+                    }
+                )
+                if mem_present
+                else None
+            )
+            if not env.allows_knowledge_edge(
+                edge_env,
+                neighbor_env,
+                source_memory_id=src_mem_id,
+                source_memory_env=mem_env,
+                source_memory_present=mem_present,
+                source_memory_active=mem_active,
+                source_memory_sensitivity=clean_text(row["mem_sensitivity"], 32),
+                allow_group_public_in_private=allow_group_public_in_private,
+            ):
+                continue
+            label = clean_text(row["neighbor_label"], 80)
             if label and label.lower() not in cleaned_terms and label not in labels:
                 labels.append(label)
             if len(labels) >= limit:
@@ -14935,7 +16215,9 @@ class MemoryStore(SummaryBatchStore):
         if entity_id:
             where += " AND (subject_id=? OR object_id=?)"
             params.extend([entity_id, entity_id])
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", owner_bot, allow_all_when_empty=True
+        )
         if bot_clause:
             # 有 bot_id 的行只归该 bot；'' 的历史行按公共数据继续可读。
             where += bot_clause
@@ -14976,7 +16258,9 @@ class MemoryStore(SummaryBatchStore):
         branch_size = limit + offset
         merged: dict[str, dict[str, Any]] = {}
         event_time_sql = _timeline_time_sql()
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", bot_id)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", bot_id, allow_all_when_empty=True
+        )
         with lock:
             cursor_clause, cursor_params = _keyset_seek_predicate(conn, event_time_sql, cursor)
             for column in ("subject_id", "object_id"):
@@ -15041,7 +16325,9 @@ class MemoryStore(SummaryBatchStore):
         if scope not in {"private", "group"} or not session_id or not cutoff:
             return []
         event_time_sql = _timeline_time_sql()
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", owner_bot, allow_all_when_empty=True
+        )
         params: list[Any] = [scope, session_id, cutoff]
         if not include_bot_responses:
             event_filter = "AND event_type = 'user_message'"
@@ -15146,7 +16432,9 @@ class MemoryStore(SummaryBatchStore):
             where += " AND (subject_id=? OR object_id=?)"
             params.extend([clean_text(entity_id, 120), clean_text(entity_id, 120)])
         owner_bot = clean_text(bot_id, 120)
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", owner_bot, allow_all_when_empty=True
+        )
         if bot_clause:
             where += bot_clause
             params.extend(bot_params)
@@ -15256,7 +16544,9 @@ class MemoryStore(SummaryBatchStore):
             clauses.append(f"{owner_bot_expr} IN ('', ?)")
             clauses.append(f"{meta_bot_expr} IN ('', ?)")
             params.extend([owner_bot, owner_bot])
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", owner_bot, allow_all_when_empty=True
+        )
         where = " AND ".join(clauses) + bot_clause
         params.extend(bot_params)
         with self._read_conn_sync() as conn:
@@ -16073,7 +17363,9 @@ class MemoryStore(SummaryBatchStore):
             where += " AND scope=?"
             params.append(clean_text(scope, 40))
         owner_bot = clean_text(bot_id, 120)
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", owner_bot, allow_all_when_empty=True
+        )
         if bot_clause:
             # 摘要任务也必须按 bot 取事件，否则会把别人的会话总结进自己的记忆。
             where += bot_clause
@@ -16557,7 +17849,9 @@ class MemoryStore(SummaryBatchStore):
         if clean_scope:
             where += " AND scope=?"
             params.append(clean_scope)
-        bot_clause, bot_params = self._bot_scope_clause("bot_id", clean_text(bot_id, 120))
+        bot_clause, bot_params = self._bot_scope_clause(
+            "bot_id", clean_text(bot_id, 120), allow_all_when_empty=True
+        )
         if bot_clause:
             where += bot_clause
             params.extend(bot_params)
@@ -19028,7 +20322,9 @@ class MemoryStore(SummaryBatchStore):
             # 不能像召回那样把旧数据混进别的 Bot 的列表里。
             bot_clause, bot_params = " AND owner_bot_id=?", [owner_bot]
         else:
-            bot_clause, bot_params = self._bot_scope_clause("owner_bot_id", owner_bot)
+            bot_clause, bot_params = self._bot_scope_clause(
+                "owner_bot_id", owner_bot, allow_all_when_empty=True
+            )
         if bot_clause:
             # 有 bot_id 的行只归该 bot；'' 是旧数据，继续按公共兜底可读。
             where += bot_clause
@@ -21751,8 +23047,13 @@ class MemoryStore(SummaryBatchStore):
                 self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
         return len(memory_ids)
 
-    def _table_exists_sync(self, table: str) -> bool:
-        row = self._conn.execute(
+    def _table_exists_sync(
+        self,
+        table: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        target = conn or self._conn
+        row = target.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (table,)
         ).fetchone()
         return row is not None
@@ -22128,6 +23429,18 @@ class MemoryStore(SummaryBatchStore):
                         identity_params.append(platform)
                     deleted["identities"] = self._delete_where(
                         "identities", identity_where, identity_params
+                    )
+                if self._table_exists_sync("identity_relations"):
+                    rel_params: list[Any] = [user_id]
+                    rel_where = "entity_kind='user' AND entity_id=?"
+                    if platform:
+                        rel_where += " AND platform=?"
+                        rel_params.append(platform)
+                    if filter_by_bot:
+                        rel_where += " AND COALESCE(owner_bot_id, '')=?"
+                        rel_params.append(target_bot_id)
+                    deleted["identity_relations"] = self._delete_where(
+                        "identity_relations", rel_where, rel_params
                     )
                 weight_params: list[Any] = [user_id]
                 weight_where = "user_id=?"
@@ -23454,7 +24767,14 @@ class MemoryStore(SummaryBatchStore):
             supersedes_id,
         )
 
-    def _archive_memories_sync(self, memory_ids: list[str], reason: str, supersedes_id: str) -> int:
+    def _archive_memories_sync(
+        self,
+        memory_ids: list[str],
+        reason: str,
+        supersedes_id: str,
+        *,
+        prune_knowledge_edges: bool = True,
+    ) -> int:
         ids = [clean_text(memory_id, 120) for memory_id in memory_ids if clean_text(memory_id, 120)]
         if not ids:
             return 0
@@ -23468,6 +24788,7 @@ class MemoryStore(SummaryBatchStore):
                 ids,
             ).fetchall()
             archived = 0
+            archived_ids: list[str] = []
             for row in rows:
                 metadata = json_loads(row["metadata"], {})
                 if not isinstance(metadata, dict):
@@ -23489,7 +24810,12 @@ class MemoryStore(SummaryBatchStore):
                     """,
                     (supersedes_id, json_dumps(metadata), now, row["id"]),
                 )
-                archived += int(cur.rowcount or 0)
+                changed = int(cur.rowcount or 0)
+                archived += changed
+                if changed:
+                    archived_ids.append(str(row["id"]))
+            if prune_knowledge_edges and archived_ids:
+                self._scrub_knowledge_nodes_for_memories_sync(archived_ids)
             self._conn.commit()
         return archived
 

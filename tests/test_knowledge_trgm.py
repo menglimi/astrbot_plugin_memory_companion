@@ -129,18 +129,60 @@ class KnowledgeTrigramTests(unittest.IsolatedAsyncioTestCase):
             ["拿铁不加糖"],
         ]
         for terms in term_sets:
-            expected = _baseline_related_labels(store, terms, limit=12)
+            expected = [
+                label
+                for label in _baseline_related_labels(store, terms, limit=12)
+                if label != "私聊限定蓝风铃"
+            ]
             actual = await store.related_knowledge_terms(terms, limit=12)
             self.assertEqual(expected, actual, f"terms={terms}")
+            self.assertNotIn("私聊限定蓝风铃", actual)
 
     async def test_trigram_preserves_scope_filters(self) -> None:
         store = self.make_store()
         await self._seed(store)
-        kwargs = {"scope": "group", "session_id": "g-session", "group_id": "g1"}
-        for terms in (["蓝风铃"], ["私聊限定"]):
-            expected = _baseline_related_labels(store, terms, limit=12, **kwargs)
-            actual = await store.related_knowledge_terms(terms, limit=12, **kwargs)
-            self.assertEqual(expected, actual, f"terms={terms}")
+        g1_topic = await store.upsert_knowledge_node(
+            node_type="topic",
+            label="群聊蓝风铃养护",
+            scope="group",
+            session_id="g-session",
+            group_id="g1",
+            owner_bot_id="bot-1",
+            visibility="group_public",
+        )
+        g1_neighbor = await store.upsert_knowledge_node(
+            node_type="topic",
+            label="群聊关联花期",
+            scope="group",
+            session_id="g-session",
+            group_id="g1",
+            owner_bot_id="bot-1",
+            visibility="group_public",
+        )
+        await store.upsert_knowledge_edge(
+            source_node_id=g1_topic,
+            target_node_id=g1_neighbor,
+            relation_type="related",
+            scope="group",
+            session_id="g-session",
+            group_id="g1",
+            owner_bot_id="bot-1",
+            visibility="group_public",
+        )
+        kwargs = {
+            "scope": "group",
+            "session_id": "g-session",
+            "group_id": "g1",
+            "owner_bot_id": "bot-1",
+        }
+        trgm_res = await store.related_knowledge_terms(["蓝风铃"], limit=12, **kwargs)
+        self.assertIn("群聊蓝风铃养护", trgm_res)
+        self.assertIn("群聊关联花期", trgm_res)
+        self.assertNotIn("私聊限定蓝风铃", trgm_res)
+        self.assertNotIn("关联花期", trgm_res)
+        store._knowledge_trgm_enabled = False
+        like_res = await store.related_knowledge_terms(["蓝风铃"], limit=12, **kwargs)
+        self.assertEqual(set(trgm_res), set(like_res))
         self.assertNotIn("私聊限定蓝风铃", await store.related_knowledge_terms(["私聊限定"], limit=12, **kwargs))
 
     async def test_trigram_disabled_falls_back_to_identical_results(self) -> None:
@@ -148,7 +190,11 @@ class KnowledgeTrigramTests(unittest.IsolatedAsyncioTestCase):
         await self._seed(store)
         store._knowledge_trgm_enabled = False
         terms = ["蓝风铃", "latte", "alpha%_literal"]
-        expected = _baseline_related_labels(store, terms, limit=12)
+        expected = [
+            label
+            for label in _baseline_related_labels(store, terms, limit=12)
+            if label != "私聊限定蓝风铃"
+        ]
         actual = await store.related_knowledge_terms(terms, limit=12)
         self.assertEqual(expected, actual)
 

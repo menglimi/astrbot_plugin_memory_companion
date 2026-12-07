@@ -2780,7 +2780,7 @@
         "description": "自动清理已归档记忆的冷图谱边",
         "hint": "开启后，维护任务和一键瘦身会分批清理指向已归档或已删除记忆的知识图谱冷边及其孤立节点，避免知识图谱长期膨胀。",
         "type": "bool",
-        "default": false
+        "default": true
       },
       "retention_cleanup_limit": {
         "description": "保留清理单次上限",
