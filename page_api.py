@@ -8803,11 +8803,17 @@ class PluginPageApi:
         batch_id = clean_text(payload.get("batch_id"), 120)
         if not batch_id:
             return self._err("缺少要回滚的批次编号（batch_id）", 400)
+        force = self._bool(payload.get("force"), False)
+        from .core.mutation_ledger import MutationRollbackConflictError
+
         try:
             result = await self.plugin.service.rollback_mutation_batch(
                 batch_id,
                 actor="panel_admin",
+                force=force,
             )
+        except MutationRollbackConflictError as exc:
+            return self._err(clean_text(exc, 300), 409, extra=exc.to_dict())
         except LookupError as exc:
             return self._err(clean_text(exc, 300), 404)
         except PermissionError as exc:

@@ -24445,14 +24445,112 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             },
         }
 
+    async def _rebuild_embeddings_after_rollback(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        inline_limit: int = 20,
+    ) -> tuple[int, int]:
+        """Rebuild or schedule missing embeddings for active memories restored by rollback."""
+        config = getattr(self, "config", None)
+        if config is None or not callable(getattr(config, "bool", None)):
+            return 0, 0
+        if not config.bool("retrieval.embedding_enabled", False):
+            return 0, 0
+        clean_ids = [clean_text(mid, 120) for mid in (memory_ids or ()) if clean_text(mid, 120)]
+        if not clean_ids:
+            return 0, 0
+        records_by_id: dict[str, MemoryRecord] = {}
+        try:
+            records_by_id = await self.store.get_memories_by_ids(clean_ids)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 回滚后读取待重建向量记忆失败: %s", exc)
+
+        provider: Any = None
+        provider_id = ""
+        if getattr(self, "context", None) is not None:
+            try:
+                configured_pid = ""
+                if callable(getattr(config, "get", None)):
+                    configured_pid = clean_text(config.get("retrieval.embedding_provider_id", ""), 160)
+                if configured_pid and callable(getattr(self, "_embedding_provider_by_id", None)):
+                    candidate = await self._embedding_provider_by_id(configured_pid)
+                    if candidate is not None:
+                        provider, provider_id = candidate, configured_pid
+                if provider is None and callable(getattr(self, "_first_embedding_provider", None)):
+                    provider, provider_id = await self._first_embedding_provider()
+            except Exception as exc:
+                logger.warning("[MemoryCompanion] 回滚后解析向量提供方失败，转入异步队列: %s", exc)
+                provider, provider_id = None, ""
+
+        completed = 0
+        scheduled = 0
+        remaining_ids: list[str] = []
+        embed_record = getattr(self, "_embed_memory_record", None)
+        max_inline = max(0, int(inline_limit))
+
+        for mid in clean_ids:
+            rec = records_by_id.get(mid)
+            if (
+                provider is not None
+                and provider_id
+                and rec is not None
+                and callable(embed_record)
+                and completed < max_inline
+            ):
+                try:
+                    if await embed_record(provider, provider_id, rec):
+                        completed += 1
+                        continue
+                except Exception as exc:
+                    logger.warning(
+                        "[MemoryCompanion] 回滚后即时重建向量失败，回退异步队列: memory_id=%s error=%s",
+                        mid,
+                        exc,
+                    )
+            remaining_ids.append(mid)
+
+        schedule_fn = getattr(self, "_schedule_memory_embedding", None)
+        if callable(schedule_fn):
+            for mid in remaining_ids:
+                try:
+                    schedule_fn(mid, records_by_id.get(mid))
+                    scheduled += 1
+                except Exception as exc:
+                    logger.warning(
+                        "[MemoryCompanion] 回滚后入队向量重建失败: memory_id=%s error=%s",
+                        mid,
+                        exc,
+                    )
+
+        if completed > 0:
+            inv_vec = getattr(self.store, "invalidate_vector_caches_sync", None)
+            if callable(inv_vec):
+                try:
+                    inv_vec()
+                except Exception:
+                    pass
+            inv_retrieval = getattr(self, "invalidate_retrieval_cache", None)
+            if callable(inv_retrieval):
+                try:
+                    inv_retrieval()
+                except Exception:
+                    pass
+        return completed, scheduled
+
     async def rollback_mutation_batch(
         self,
         batch_id: str,
         *,
         actor: str = "panel_admin",
+        force: bool = False,
     ) -> dict[str, Any]:
-        """Idempotently roll back a mutation ledger batch and clear derived caches."""
-        result = await self.store.rollback_mutation_batch(batch_id, actor=actor)
+        """Idempotently roll back a mutation ledger batch, clear caches, and rebuild missing vectors."""
+        result = await self.store.rollback_mutation_batch(
+            batch_id,
+            actor=actor,
+            force=force,
+        )
         if isinstance(result, dict) and result.get("status") == "rolled_back":
             inj_cache = getattr(self, "_injection_cache", None)
             if isinstance(inj_cache, dict):
@@ -24465,7 +24563,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 inv_person = getattr(self, "_invalidate_person_card_cache", None)
                 if callable(inv_person):
                     inv_person()
-            self._invalidate_frozen_core_memory_cache()
+            inv_frozen = getattr(self, "_invalidate_frozen_core_memory_cache", None)
+            if callable(inv_frozen):
+                try:
+                    inv_frozen()
+                except Exception:
+                    pass
+            rebuild_ids = list(result.get("embedding_rebuild_ids") or [])
+            if rebuild_ids:
+                completed, scheduled = await self._rebuild_embeddings_after_rollback(rebuild_ids)
+                result["embedding_rebuild_completed"] = completed
+                result["embedding_rebuild_scheduled"] = scheduled
         return result
 
     async def prune_mutation_ledger(self) -> int:

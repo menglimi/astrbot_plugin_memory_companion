@@ -80,6 +80,38 @@ MUTATION_OP_META: dict[str, dict[str, str]] = {
 _NON_RECALLABLE_LIFECYCLES = frozenset({"archived"})
 _NON_RECALLABLE_VALIDITY = frozenset({"archived", "deleted", "superseded", "quarantined"})
 
+
+class MutationRollbackConflictError(RuntimeError):
+    """Raised when rolling back an older batch would overwrite newer active batches."""
+
+    def __init__(
+        self,
+        batch_id: str,
+        conflict_batches: Sequence[Mapping[str, Any]],
+        overlapping_memory_ids: Sequence[str],
+        message: str = "",
+    ) -> None:
+        self.batch_id = clean_text(batch_id, 120)
+        self.conflict_batches = [dict(item) for item in (conflict_batches or ())]
+        self.overlapping_memory_ids = _dedupe_clean_ids(overlapping_memory_ids or ())
+        if not message:
+            count = len(self.conflict_batches)
+            mem_count = len(self.overlapping_memory_ids)
+            message = (
+                f"检测到 {count} 个更晚且未回滚的变更批次触及相同的 {mem_count} 条记忆，"
+                f"请先按逆序回滚更新的批次，或显式确认强制回滚（force=true）。"
+            )
+        super().__init__(message)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": "rollback_conflict",
+            "batch_id": self.batch_id,
+            "conflict_count": len(self.conflict_batches),
+            "conflict_batches": self.conflict_batches,
+            "overlapping_memory_ids": self.overlapping_memory_ids,
+        }
+
 _ORPHAN_CLAIM_ALLOWED_FIELDS = frozenset(
     {
         "owner_bot_id",
@@ -163,7 +195,12 @@ def _is_expired(expires_at: str, now_iso: str) -> bool:
 
 
 def ensure_mutation_ledger_schema_sync(conn: sqlite3.Connection) -> None:
-    """Idempotently create ``memory_mutation_ledger`` and its indexes without ``executescript()``."""
+    """Idempotently create ``memory_mutation_ledger`` and its indexes without ``executescript()``.
+
+    ``before_json`` is placed as the trailing column on freshly created tables so
+    list queries reading only small leading metadata columns + ``before_count``
+    never traverse large overflow-page chains on SQLite B-tree leaf records.
+    """
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {MUTATION_LEDGER_TABLE} (
@@ -172,15 +209,32 @@ def ensure_mutation_ledger_schema_sync(conn: sqlite3.Connection) -> None:
             actor TEXT NOT NULL,
             summary_text TEXT NOT NULL,
             affected_count INTEGER NOT NULL DEFAULT 0,
-            before_json TEXT NOT NULL,
+            before_count INTEGER NOT NULL DEFAULT -1,
+            before_ids_json TEXT NOT NULL DEFAULT '',
             after_ids_json TEXT NOT NULL,
             metadata_json TEXT NOT NULL DEFAULT '{{}}',
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
-            rolled_back_at TEXT
+            rolled_back_at TEXT,
+            before_json TEXT NOT NULL
         )
         """
     )
+    existing_cols = {
+        str(row["name"])
+        for row in conn.execute(f"PRAGMA table_info({MUTATION_LEDGER_TABLE})").fetchall()
+        if str(row["name"])
+    }
+    if "before_count" not in existing_cols:
+        conn.execute(
+            f"ALTER TABLE {MUTATION_LEDGER_TABLE} "
+            f"ADD COLUMN before_count INTEGER NOT NULL DEFAULT -1"
+        )
+    if "before_ids_json" not in existing_cols:
+        conn.execute(
+            f"ALTER TABLE {MUTATION_LEDGER_TABLE} "
+            f"ADD COLUMN before_ids_json TEXT NOT NULL DEFAULT ''"
+        )
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_memory_mutation_ledger_created_at "
         f"ON {MUTATION_LEDGER_TABLE}(created_at DESC)"
@@ -307,6 +361,15 @@ def _extract_after_ids(after_ids_json: Any) -> list[str]:
     return _dedupe_clean_ids(parsed)
 
 
+def _row_has_key(row: sqlite3.Row | Mapping[str, Any], key: str) -> bool:
+    if isinstance(row, Mapping):
+        return key in row
+    keys_fn = getattr(row, "keys", None)
+    if callable(keys_fn):
+        return key in keys_fn()
+    return False
+
+
 def _format_ledger_item(row: sqlite3.Row | Mapping[str, Any], *, now_iso: str) -> dict[str, Any]:
     op_kind = clean_text(row["op_kind"], 60)
     op_meta = MUTATION_OP_META.get(op_kind, {"label": op_kind or "记忆变更", "short_label": "变更", "tone": "default"})
@@ -322,7 +385,13 @@ def _format_ledger_item(row: sqlite3.Row | Mapping[str, Any], *, now_iso: str) -
     else:
         status = "active"
         status_label = "可放回"
-    before_rows = _extract_before_rows(row["before_json"])
+    raw_before_count = row["before_count"] if _row_has_key(row, "before_count") else None
+    if raw_before_count is not None and int(raw_before_count) >= 0:
+        before_count = max(0, int(raw_before_count))
+    elif _row_has_key(row, "before_json"):
+        before_count = len(_extract_before_rows(row["before_json"]))
+    else:
+        before_count = max(0, int(row["affected_count"] or 0))
     after_ids = _extract_after_ids(row["after_ids_json"])
     meta = json_loads(row["metadata_json"], {})
     if not isinstance(meta, dict):
@@ -343,7 +412,7 @@ def _format_ledger_item(row: sqlite3.Row | Mapping[str, Any], *, now_iso: str) -
         "actor": clean_text(row["actor"], 80),
         "summary_text": summary_text,
         "affected_count": affected_count,
-        "before_count": len(before_rows),
+        "before_count": before_count,
         "after_ids": after_ids,
         "after_count": len(after_ids),
         "metadata": meta,
@@ -443,6 +512,9 @@ def record_mutation_batch_sync(
         created_iso,
         ttl_days=ttl_days,
     )
+    before_ids = _dedupe_clean_ids(item.get("id") for item in normalized_before)
+    before_count = len(normalized_before)
+    before_ids_json = json_dumps(before_ids)
     before_json = json_dumps({"version": 1, "memories": normalized_before})
     after_ids_json = json_dumps(normalized_after)
     metadata_json = json_dumps(safe_meta)
@@ -458,13 +530,15 @@ def record_mutation_batch_sync(
                 actor,
                 summary_text,
                 affected_count,
-                before_json,
+                before_count,
+                before_ids_json,
                 after_ids_json,
                 metadata_json,
                 created_at,
                 expires_at,
-                rolled_back_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                rolled_back_at,
+                before_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
             """,
             (
                 bid,
@@ -472,11 +546,13 @@ def record_mutation_batch_sync(
                 clean_actor,
                 safe_summary,
                 safe_affected,
-                before_json,
+                before_count,
+                before_ids_json,
                 after_ids_json,
                 metadata_json,
                 created_iso,
                 expires_iso,
+                before_json,
             ),
         )
 
@@ -493,7 +569,7 @@ def record_mutation_batch_sync(
             "actor": clean_actor,
             "summary_text": safe_summary,
             "affected_count": safe_affected,
-            "before_json": before_json,
+            "before_count": before_count,
             "after_ids_json": after_ids_json,
             "metadata_json": metadata_json,
             "created_at": created_iso,
@@ -533,9 +609,21 @@ def list_mutation_batches_sync(
         )
         params.append(now_iso)
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    # Never SELECT before_json on list queries: use persisted before_count directly
+    # (short-circuiting SQLite before touching overflow pages) with SQL-side
+    # json_array_length fallback for legacy rows that predate before_count.
     query = (
         f"SELECT batch_id, op_kind, actor, summary_text, affected_count, "
-        f"before_json, after_ids_json, metadata_json, created_at, expires_at, rolled_back_at "
+        f"CASE "
+        f"WHEN before_count >= 0 THEN before_count "
+        f"WHEN json_valid(before_json) AND json_type(before_json) = 'object' "
+        f"AND json_type(before_json, '$.memories') = 'array' "
+        f"THEN json_array_length(before_json, '$.memories') "
+        f"WHEN json_valid(before_json) AND json_type(before_json) = 'array' "
+        f"THEN json_array_length(before_json) "
+        f"ELSE affected_count "
+        f"END AS before_count, "
+        f"after_ids_json, metadata_json, created_at, expires_at, rolled_back_at "
         f"FROM {MUTATION_LEDGER_TABLE} {where_sql} "
         f"ORDER BY created_at DESC, rowid DESC LIMIT ?"
     )
@@ -620,20 +708,94 @@ def _sync_fts_for_memory_ids_locked(store: Any, conn: sqlite3.Connection, memory
                 delete_fts(missing_id)
 
 
+def _extract_before_ids_from_ledger_row(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row | Mapping[str, Any],
+) -> list[str]:
+    raw_ids = clean_text(row["before_ids_json"], 200000) if _row_has_key(row, "before_ids_json") else ""
+    if raw_ids:
+        parsed = json_loads(raw_ids, [])
+        if isinstance(parsed, list):
+            return _dedupe_clean_ids(parsed)
+    bid = clean_text(row["batch_id"], 120)
+    if not bid:
+        return []
+    fallback = conn.execute(
+        f"SELECT before_json FROM {MUTATION_LEDGER_TABLE} WHERE batch_id = ?",
+        (bid,),
+    ).fetchone()
+    if fallback is None:
+        return []
+    return _dedupe_clean_ids(item.get("id") for item in _extract_before_rows(fallback["before_json"]))
+
+
+def _find_newer_conflicting_batches_sync(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str,
+    created_at: str,
+    ledger_rowid: int,
+    target_memory_ids: Iterable[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Find newer, not-yet-rolled-back batches touching any ID in ``target_memory_ids``."""
+    target_set = set(_dedupe_clean_ids(target_memory_ids))
+    if not target_set:
+        return [], []
+    rows = conn.execute(
+        f"""
+        SELECT batch_id, op_kind, summary_text, created_at, before_ids_json, after_ids_json
+        FROM {MUTATION_LEDGER_TABLE}
+        WHERE batch_id != ?
+          AND (rolled_back_at IS NULL OR rolled_back_at = '')
+          AND (created_at > ? OR (created_at = ? AND rowid > ?))
+        ORDER BY created_at DESC, rowid DESC
+        """,
+        (batch_id, created_at, created_at, int(ledger_rowid)),
+    ).fetchall()
+    conflicts: list[dict[str, Any]] = []
+    all_overlapping: list[str] = []
+    for row in rows:
+        other_ids = set(_extract_before_ids_from_ledger_row(conn, row))
+        other_ids.update(_extract_after_ids(row["after_ids_json"]))
+        overlap = sorted(target_set & other_ids)
+        if not overlap:
+            continue
+        op_kind = clean_text(row["op_kind"], 60)
+        op_meta = MUTATION_OP_META.get(op_kind, {"label": op_kind or "记忆变更"})
+        conflicts.append(
+            {
+                "batch_id": clean_text(row["batch_id"], 120),
+                "op_kind": op_kind,
+                "op_label": op_meta["label"],
+                "summary_text": clean_text(row["summary_text"], 400),
+                "created_at": clean_text(row["created_at"], 80),
+                "overlapping_memory_ids": overlap,
+                "overlapping_count": len(overlap),
+            }
+        )
+        all_overlapping.extend(overlap)
+    return conflicts, _dedupe_clean_ids(all_overlapping)
+
+
 def rollback_mutation_batch_sync(
     store: Any,
     batch_id: str,
     *,
     actor: str = "operator",
     now: str = "",
+    force: bool = False,
 ) -> dict[str, Any]:
     """Atomically and idempotently roll back a recorded mutation ledger batch.
 
+    - Checks for newer un-rolled-back batches touching any overlapping memory ID
+      and raises :class:`MutationRollbackConflictError` unless ``force=True``.
     - Restores every original row captured in ``before_json`` (status, lifecycle,
       content, evidence, tags, metadata, owner/session, etc.).
     - Safely archives newly generated ``after_ids`` (those not present in
       ``before_json``), stripping them from ``memory_fts`` and ``memory_embeddings``
       so they no longer duplicate restored originals in recall.
+    - Identifies restored active memories missing vectors in ``memory_embeddings``
+      so the service layer can immediately rebuild or queue their embeddings.
     - Stamps ``rolled_back_at`` so repeated rollbacks idempotently return
       ``status="already_rolled_back"``.
     - Invalidates vector and registered store caches after commit.
@@ -648,6 +810,8 @@ def rollback_mutation_batch_sync(
 
     restored_ids: list[str] = []
     archived_after_ids: list[str] = []
+    embedding_rebuild_ids: list[str] = []
+    forced_conflict_ids: list[str] = []
     op_kind = ""
     op_label = ""
     summary_text = ""
@@ -655,7 +819,7 @@ def rollback_mutation_batch_sync(
     with store._lock, store._transaction_sync():
         conn: sqlite3.Connection = store._conn
         ledger_row = conn.execute(
-            f"SELECT * FROM {MUTATION_LEDGER_TABLE} WHERE batch_id = ?",
+            f"SELECT rowid AS _ledger_rowid, * FROM {MUTATION_LEDGER_TABLE} WHERE batch_id = ?",
             (bid,),
         ).fetchone()
         if ledger_row is None:
@@ -684,6 +848,11 @@ def rollback_mutation_batch_sync(
                 "archived_after_count": 0,
                 "restored_ids": [],
                 "archived_after_ids": [],
+                "embedding_rebuild_ids": [],
+                "embedding_rebuild_count": 0,
+                "embedding_rebuild_completed": 0,
+                "embedding_rebuild_scheduled": 0,
+                "forced_over_conflicts": [],
                 "rolled_back_at": existing_rolled_back,
                 "caches_invalidated": [],
                 "message": "这条记忆变动之前已经放回过啦，原记忆保持完好。",
@@ -702,6 +871,29 @@ def rollback_mutation_batch_sync(
         # embeddings whose text actually changed (preserving valid vectors on unarchive).
         before_ids = _dedupe_clean_ids(row.get("id") for row in before_rows)
         before_id_set = set(before_ids)
+
+        # Out-of-order overlap conflict guard: prevent older rollback from silently
+        # clobbering newer un-rolled-back batches touching the same memories.
+        conflict_batches, overlapping_ids = _find_newer_conflicting_batches_sync(
+            conn,
+            batch_id=bid,
+            created_at=clean_text(ledger_row["created_at"], 80),
+            ledger_rowid=int(ledger_row["_ledger_rowid"]),
+            target_memory_ids=(*before_ids, *after_ids),
+        )
+        if conflict_batches:
+            if not force:
+                raise MutationRollbackConflictError(
+                    bid,
+                    conflict_batches,
+                    overlapping_ids,
+                )
+            forced_conflict_ids = [
+                clean_text(item.get("batch_id"), 120)
+                for item in conflict_batches
+                if clean_text(item.get("batch_id"), 120)
+            ]
+
         current_content_by_id: dict[str, str] = {}
         for chunk in _chunk_ids(before_ids):
             marks = ",".join("?" for _ in chunk)
@@ -715,6 +907,7 @@ def rollback_mutation_batch_sync(
                 )
 
         embedding_invalidate_ids: list[str] = []
+        restored_active_ids: list[str] = []
         for snap in before_rows:
             mid = clean_text(snap.get("id"), 120)
             if not mid:
@@ -741,6 +934,13 @@ def rollback_mutation_batch_sync(
                 sql = f"INSERT OR IGNORE INTO memories ({col_sql}) VALUES ({marks})"
             conn.execute(sql, values)
             restored_ids.append(mid)
+            snap_lifecycle = clean_text(snap.get("lifecycle"), 40).lower()
+            snap_validity = clean_text(snap.get("validity_status"), 40).lower()
+            if (
+                snap_lifecycle not in _NON_RECALLABLE_LIFECYCLES
+                and snap_validity not in _NON_RECALLABLE_VALIDITY
+            ):
+                restored_active_ids.append(mid)
             snap_content = str(snap.get("content") or "")
             if mid not in current_content_by_id or current_content_by_id[mid] != snap_content:
                 embedding_invalidate_ids.append(mid)
@@ -752,6 +952,25 @@ def rollback_mutation_batch_sync(
                     f"DELETE FROM memory_embeddings WHERE memory_id IN ({marks})",
                     chunk,
                 )
+
+        # Detect every restored recallable memory whose vector is missing from
+        # memory_embeddings (e.g., deleted during decay_archive / dedup_merge or
+        # invalidated above due to content change) so callers rebuild them.
+        if restored_active_ids:
+            embedded_ids: set[str] = set()
+            for chunk in _chunk_ids(restored_active_ids):
+                marks = ",".join("?" for _ in chunk)
+                emb_rows = conn.execute(
+                    f"SELECT memory_id FROM memory_embeddings WHERE memory_id IN ({marks})",
+                    chunk,
+                ).fetchall()
+                for emb_row in emb_rows:
+                    eid = clean_text(emb_row["memory_id"], 120)
+                    if eid:
+                        embedded_ids.add(eid)
+            embedding_rebuild_ids = [
+                mid for mid in _dedupe_clean_ids(restored_active_ids) if mid not in embedded_ids
+            ]
 
         if restored_ids:
             _sync_fts_for_memory_ids_locked(store, conn, restored_ids)
@@ -809,6 +1028,8 @@ def rollback_mutation_batch_sync(
             "rolled_back_at": now_iso,
             "restored_count": len(restored_ids),
             "archived_after_count": len(archived_after_ids),
+            "embedding_rebuild_count": len(embedding_rebuild_ids),
+            "forced_over_conflicts": forced_conflict_ids,
         }
         conn.execute(
             f"""
@@ -851,6 +1072,11 @@ def rollback_mutation_batch_sync(
         "archived_after_count": len(archived_after_ids),
         "restored_ids": restored_ids,
         "archived_after_ids": archived_after_ids,
+        "embedding_rebuild_ids": embedding_rebuild_ids,
+        "embedding_rebuild_count": len(embedding_rebuild_ids),
+        "embedding_rebuild_completed": 0,
+        "embedding_rebuild_scheduled": 0,
+        "forced_over_conflicts": forced_conflict_ids,
         "rolled_back_at": now_iso,
         "caches_invalidated": invalidated,
         "message": message,
@@ -987,6 +1213,7 @@ async def rollback_mutation_batch(
     batch_id: str,
     *,
     actor: str = "operator",
+    force: bool = False,
 ) -> dict[str, Any]:
     return await run_store_sync(
         store,
@@ -994,6 +1221,7 @@ async def rollback_mutation_batch(
         store,
         batch_id,
         actor=actor,
+        force=force,
     )
 
 

@@ -26011,20 +26011,22 @@ class MemoryStore(SummaryBatchStore):
         *,
         actor: str = "operator",
         now: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         from .mutation_ledger import rollback_mutation_batch_sync as _rollback
 
-        return _rollback(self, batch_id, actor=actor, now=now)
+        return _rollback(self, batch_id, actor=actor, now=now, force=force)
 
     async def rollback_mutation_batch(
         self,
         batch_id: str,
         *,
         actor: str = "operator",
+        force: bool = False,
     ) -> dict[str, Any]:
         from .mutation_ledger import rollback_mutation_batch as _rollback_async
 
-        return await _rollback_async(self, batch_id, actor=actor)
+        return await _rollback_async(self, batch_id, actor=actor, force=force)
 
     def prune_mutation_ledger_sync(self, *, now: str = "") -> int:
         from .mutation_ledger import prune_expired_mutation_batches_sync as _prune
