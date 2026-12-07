@@ -616,7 +616,11 @@ PERSON_WEIGHT_POSITIVE_EVENTS = frozenset(
 
 def _pack_embedding_vector(values: list[float], *, precision: str = DEFAULT_VECTOR_PRECISION) -> bytes:
     """把向量按指定精度（float32 / float16 / float64）序列化为二进制 bytes。"""
-    floats = [float(item) for item in values if isinstance(item, (int, float))]
+    floats = [
+        float(item)
+        for item in values
+        if isinstance(item, (int, float)) and not isinstance(item, bool)
+    ]
     if not floats:
         return b""
     norm_precision = normalize_vector_precision(precision, allow_float64=True)
@@ -634,22 +638,63 @@ def _pack_embedding_vector(values: list[float], *, precision: str = DEFAULT_VECT
         except OverflowError:
             clamped = [max(-65504.0, min(65504.0, v)) if math.isfinite(v) else v for v in floats]
             return struct.pack(f"<{len(clamped)}e", *clamped)
+    if norm_precision == "float32":
+        # Scale-invariant guard when packing extreme-magnitude float64 vectors into
+        # float32 (>1e35 would raise OverflowError; <1e-35 underflows to 0.0).
+        if all(math.isfinite(v) for v in floats):
+            max_abs = max((abs(v) for v in floats), default=0.0)
+            if max_abs > 1e35 or (0.0 < max_abs < 1e-35):
+                floats = [v / max_abs for v in floats]
+        try:
+            return struct.pack(f"<{len(floats)}f", *floats)
+        except OverflowError:
+            clamped = [max(-3.4e38, min(3.4e38, v)) if math.isfinite(v) else v for v in floats]
+            return struct.pack(f"<{len(clamped)}f", *clamped)
     return struct.pack(f"<{len(floats)}{fmt_char}", *floats)
+
+
+def _parse_embedding_json_text(text: str) -> list[float]:
+    payload = json_loads(text, None)
+    if not isinstance(payload, list):
+        return []
+    vector: list[float] = []
+    for item in payload:
+        if isinstance(item, bool):
+            return []
+        try:
+            vector.append(float(item))
+        except Exception:
+            return []
+    return vector
 
 
 def _unpack_embedding_vector(raw: Any, *, dimension: int = 0) -> list[float]:
     """自动识别 float64 / float32 / float16 二进制或历史 JSON 文本并反序列化为 float 列表。"""
+    if dimension < 0:
+        return []
     if isinstance(raw, (bytes, bytearray, memoryview)):
         payload = bytes(raw)
         if not payload:
             return []
         if dimension > 0:
             detected = detect_embedding_blob_precision(len(payload), dimension)
-            if not detected:
-                return []
-            fmt_char, _ = _VECTOR_PRECISION_SPEC[detected]
-            return list(struct.unpack(f"<{dimension}{fmt_char}", payload))
-        # Legacy dimension-less caller fallback: prefer float32, else float16.
+            if detected:
+                fmt_char, _ = _VECTOR_PRECISION_SPEC[detected]
+                return list(struct.unpack(f"<{dimension}{fmt_char}", payload))
+            if payload.lstrip().startswith(b"["):
+                try:
+                    return _parse_embedding_json_text(payload.decode("utf-8"))
+                except UnicodeDecodeError:
+                    return []
+            return []
+        # Legacy dimension-less caller fallback: try JSON array bytes, then float32, else float16.
+        if payload.lstrip().startswith(b"["):
+            try:
+                parsed = _parse_embedding_json_text(payload.decode("utf-8"))
+                if parsed:
+                    return parsed
+            except UnicodeDecodeError:
+                pass
         if len(payload) % 4 == 0:
             count = len(payload) // 4
             return list(struct.unpack(f"<{count}f", payload))
@@ -658,15 +703,7 @@ def _unpack_embedding_vector(raw: Any, *, dimension: int = 0) -> list[float]:
             return list(struct.unpack(f"<{count}e", payload))
         return []
     if isinstance(raw, str) and raw:
-        payload = json_loads(raw, [])
-        if isinstance(payload, list):
-            vector: list[float] = []
-            for item in payload:
-                try:
-                    vector.append(float(item))
-                except Exception:
-                    return []
-            return vector
+        return _parse_embedding_json_text(raw)
     return []
 
 
@@ -24076,8 +24113,15 @@ class MemoryStore(SummaryBatchStore):
             freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
             auto_vacuum = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
             journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "")
+            valid_transcode_cond = (
+                "dimension>0 AND ("
+                "(typeof(vector)='blob' AND length(vector) IN (dimension*2, dimension*4, dimension*8)) "
+                "OR (typeof(vector)!='blob' AND json_valid(vector) "
+                "AND json_type(vector)='array' AND json_array_length(vector)=dimension)"
+                ")"
+            )
             emb_row = conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_rows,
                     COALESCE(SUM(CASE WHEN typeof(vector)='blob' AND dimension>0 AND length(vector)=dimension*8 THEN 1 ELSE 0 END), 0) AS float64_rows,
@@ -24085,8 +24129,9 @@ class MemoryStore(SummaryBatchStore):
                     COALESCE(SUM(CASE WHEN typeof(vector)='blob' AND dimension>0 AND length(vector)=dimension*2 THEN 1 ELSE 0 END), 0) AS float16_rows,
                     COALESCE(SUM(CASE WHEN typeof(vector)!='blob' THEN 1 ELSE 0 END), 0) AS json_rows,
                     COALESCE(SUM(CASE WHEN typeof(vector)='blob' THEN length(vector) ELSE length(CAST(vector AS BLOB)) END), 0) AS vector_bytes,
-                    COALESCE(SUM(CASE WHEN dimension>0 THEN dimension * ? ELSE 0 END), 0) AS target_vector_bytes,
-                    COALESCE(SUM(CASE WHEN dimension>0 THEN dimension * 2 ELSE 0 END), 0) AS float16_vector_bytes
+                    COALESCE(SUM(CASE WHEN {valid_transcode_cond} THEN (CASE WHEN typeof(vector)='blob' THEN length(vector) ELSE length(CAST(vector AS BLOB)) END) ELSE 0 END), 0) AS transcodable_vector_bytes,
+                    COALESCE(SUM(CASE WHEN {valid_transcode_cond} THEN dimension * ? ELSE 0 END), 0) AS target_vector_bytes,
+                    COALESCE(SUM(CASE WHEN {valid_transcode_cond} THEN dimension * 2 ELSE 0 END), 0) AS float16_vector_bytes
                 FROM memory_embeddings
                 """,
                 (target_elem_bytes,),
@@ -24111,10 +24156,11 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchone()
             )
         vector_bytes = int(emb_row["vector_bytes"] or 0) if emb_row else 0
+        transcodable_vector_bytes = int(emb_row["transcodable_vector_bytes"] or 0) if emb_row else 0
         target_vector_bytes = int(emb_row["target_vector_bytes"] or 0) if emb_row else 0
         float16_vector_bytes = int(emb_row["float16_vector_bytes"] or 0) if emb_row else 0
-        estimated_transcode_savings = max(0, vector_bytes - target_vector_bytes)
-        estimated_float16_savings = max(0, vector_bytes - float16_vector_bytes)
+        estimated_transcode_savings = max(0, transcodable_vector_bytes - target_vector_bytes)
+        estimated_float16_savings = max(0, transcodable_vector_bytes - float16_vector_bytes)
         float64_rows = int(emb_row["float64_rows"] or 0) if emb_row else 0
         float32_rows = int(emb_row["float32_rows"] or 0) if emb_row else 0
         json_rows = int(emb_row["json_rows"] or 0) if emb_row else 0
