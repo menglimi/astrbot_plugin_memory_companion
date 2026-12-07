@@ -265,7 +265,10 @@
           drop();
           return;
         }
-        const sessStore = typeof window !== "undefined" && window ? window.sessionStorage : null;
+        const sessStore =
+          typeof sessionStorage !== "undefined"
+            ? sessionStorage
+            : (typeof window !== "undefined" && window ? window.sessionStorage : null);
         if (!sessStore || typeof sessStore.getItem !== "function" || sessStore.getItem(KEY) === "1") {
           drop();
           return;
