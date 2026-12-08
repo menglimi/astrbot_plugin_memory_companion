@@ -24,6 +24,7 @@ from astrbot_plugin_memory_companion.core.astrbot_compat import (
     sanitize_request_history,
 )
 from astrbot_plugin_memory_companion.core.injection import (
+    InjectionComposer,
     MEMORY_COMPANION_INJECTION_FOOTER,
     MEMORY_COMPANION_INJECTION_HEADER,
 )
@@ -377,6 +378,61 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         offer_query_tool(service, req_with_event, ctx, SimpleNamespace())
         offer_query_tool(service, req_without_event, ctx, None)
         self.assertEqual(_tool_hash(req_with_event.func_tool), _tool_hash(req_without_event.func_tool))
+
+    async def test_empty_recall_zero_byte_skip_and_explicit_notice_opt_in(self) -> None:
+        ctx = self.private_ctx("今天天气真不错")
+        composer = InjectionComposer()
+
+        # count == 0 with non-empty intent_context & atmospheric hints MUST emit 0 bytes (no 570-char XML shell).
+        for skip_flag in (False, True):
+            rendered = composer.compose(
+                ctx,
+                [],
+                max_chars=4000,
+                intent_context="- 当前话题：闲聊\n- 对话意图：日常问候\n- Bot当前情绪底色：轻松",
+                emotional_tone="warm",
+                intimacy_level=0.6,
+                companion_bot_mood="轻松",
+                time_of_day="afternoon",
+                address_hint="阿明",
+                recent_fact_context="   \n ",
+                static_rules_hoisted=True,
+                skip_empty_context=skip_flag,
+            )
+            self.assertEqual("", rendered)
+
+        # Explicit opt-in empty_recall_notice=True preserves diagnostic notice.
+        notice_composer = InjectionComposer(humanize_options={"empty_recall_notice": True})
+        rendered_notice = notice_composer.compose(
+            ctx,
+            [],
+            max_chars=4000,
+            intent_context="- 当前话题：闲聊",
+            skip_empty_context=True,
+        )
+        self.assertIn(MEMORY_COMPANION_INJECTION_HEADER, rendered_notice)
+        self.assertIn("没有检索到足够相关的长期记忆", rendered_notice)
+
+        # Real dynamic fact payload (core_memory_delta / recent_fact_context) still renders when count == 0.
+        rendered_delta = composer.compose(
+            ctx,
+            [],
+            max_chars=4000,
+            intent_context="- 当前话题：闲聊",
+            core_memory_delta="- [新增] 饮食偏好：不吃香菜。",
+            skip_empty_context=True,
+        )
+        self.assertIn("<core_memory_delta>", rendered_delta)
+        self.assertIn("不吃香菜", rendered_delta)
+
+        # End-to-end service.inject_memories with 0 recalled memories emits 0 bytes of <MemoryCompanion-Context>.
+        service = self.make_service()
+        req = self.make_req(prompt="今天天气真不错")
+        with patch.object(service, "search_context_slots", new=AsyncMock(return_value=([], [], {}))):
+            await service.inject_memories(ctx, req, event=SimpleNamespace())
+        tail = "\n".join(getattr(p, "text", str(p)) for p in req.extra_user_content_parts)
+        self.assertNotIn(MEMORY_COMPANION_INJECTION_HEADER, tail)
+        self.assertNotIn(MEMORY_COMPANION_INJECTION_HEADER, req.prompt)
 
 
 if __name__ == "__main__":
