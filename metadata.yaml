@@ -20,3 +20,12 @@ icon: logo.png
 support_platforms:
   - aiocqhttp
 astrbot_version: ">=4.27,<5"
+
+# 页面标题声明。AstrBot 的 PluginPageService 在 metadata 没有 views 声明时，
+# 会直接拿 pages/ 下的目录名当标题显示——这里目录名是中文「记忆面板」，
+# 在「扩展功能」里会显得跟别的插件不一致，也让多语言环境不好改。
+# 声明后标题由这里决定，目录名保持不变（不影响已有安装的路径）。
+views:
+  - name: 记忆面板
+    title: 记忆面板
+    description: 看她记得的人、改称呼、调整分量、让她忘掉某件事
