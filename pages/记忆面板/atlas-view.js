@@ -275,12 +275,14 @@
 
   const ATLAS_MEMORY_STORAGE = new Map();
 
-  function resolveSafeLocalStorage(explicitStorage) {
+  function resolveSafeLocalStorage(explicitStorage, hostOverride) {
     if (explicitStorage !== undefined) return explicitStorage;
     try {
-      const host = typeof window !== "undefined" && window
-        ? window
-        : (typeof root !== "undefined" && root ? root : (typeof globalThis !== "undefined" ? globalThis : null));
+      const host = hostOverride !== undefined
+        ? hostOverride
+        : (typeof window !== "undefined" && window
+          ? window
+          : (typeof root !== "undefined" && root ? root : (typeof globalThis !== "undefined" ? globalThis : null)));
       return host ? host.localStorage : null;
     } catch (_) {
       /* sandboxed iframe without allow-same-origin throws SecurityError on getter */
@@ -13166,6 +13168,118 @@
     return null;
   }
 
+  const PENDING_MAP_INTENT_KEY = "pending_map_intent";
+  const DEFAULT_PENDING_MAP_INTENT_TTL_MS = 120000;
+
+  function _resolveSessionStorageCandidate(win) {
+    if (!win || typeof win !== "object") return null;
+    try {
+      const store = win.sessionStorage;
+      if (store && typeof store.getItem === "function" && typeof store.setItem === "function") {
+        return store;
+      }
+    } catch (_) {
+      /* opaque sandbox or restricted storage */
+    }
+    return null;
+  }
+
+  function _collectMapIntentStores(win, explicitStorage) {
+    const stores = [];
+    if (explicitStorage && typeof explicitStorage.getItem === "function" && typeof explicitStorage.setItem === "function") {
+      stores.push(["custom", explicitStorage]);
+    }
+    const persistent = resolveSafeLocalStorage(undefined, win);
+    if (persistent && typeof persistent.getItem === "function" && typeof persistent.setItem === "function") {
+      stores.push(["persistent", persistent]);
+    }
+    const sess = _resolveSessionStorageCandidate(win);
+    if (sess) stores.push(["session", sess]);
+    return stores;
+  }
+
+  function stagePendingMapIntent(target, options) {
+    const t = target && typeof target === "object" ? target : {};
+    const opts = options && typeof options === "object" ? options : {};
+    const win = opts.win || (typeof window !== "undefined" ? window : null);
+    const placeId = String(t.place_id || t.geoPlaceId || t.geo_place_id || "").trim();
+    const placeName = String(t.place_name || t.placeName || t.geo_place_name || "").trim();
+    const memoryId = String(t.memory_id || t.memoryId || "").trim();
+    const worldId = String(t.world_id || t.worldId || "").trim();
+    if (!placeId && !placeName && !memoryId) {
+      return { staged: false, channel: "none", key: PENDING_MAP_INTENT_KEY, record: null };
+    }
+
+    const nowMs = Number.isFinite(opts.nowMs) ? Number(opts.nowMs) : Date.now();
+    const rawTtl = Number(opts.ttlMs);
+    const ttlMs = Number.isFinite(rawTtl)
+      ? Math.max(5000, Math.min(600000, rawTtl))
+      : DEFAULT_PENDING_MAP_INTENT_TTL_MS;
+
+    const record = {
+      version: 1,
+      source: "memory_companion",
+      place_id: placeId,
+      place_name: placeName,
+      memory_id: memoryId,
+      world_id: worldId,
+      created_at: nowMs,
+      expires_at: nowMs + ttlMs,
+    };
+    const serialized = JSON.stringify(record);
+
+    for (const [channel, store] of _collectMapIntentStores(win, opts.storage)) {
+      try {
+        store.setItem(PENDING_MAP_INTENT_KEY, serialized);
+        return { staged: true, channel, key: PENDING_MAP_INTENT_KEY, record };
+      } catch (_) {
+        /* quota or sandbox restriction -> try next storage */
+      }
+    }
+    return { staged: false, channel: "none", key: PENDING_MAP_INTENT_KEY, record };
+  }
+
+  function readPendingMapIntent(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const win = opts.win || (typeof window !== "undefined" ? window : null);
+    const nowMs = Number.isFinite(opts.nowMs) ? Number(opts.nowMs) : Date.now();
+    const consume = Boolean(opts.consume);
+
+    for (const [, store] of _collectMapIntentStores(win, opts.storage)) {
+      let raw = null;
+      try {
+        raw = store.getItem(PENDING_MAP_INTENT_KEY);
+      } catch (_) {
+        continue;
+      }
+      if (!raw) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        if (consume) {
+          try { if (typeof store.removeItem === "function") store.removeItem(PENDING_MAP_INTENT_KEY); } catch (_e) {}
+        }
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object") continue;
+      const exp = Number(parsed.expires_at);
+      if (Number.isFinite(exp) && exp > 0 && nowMs > exp) {
+        try { if (typeof store.removeItem === "function") store.removeItem(PENDING_MAP_INTENT_KEY); } catch (_e) {}
+        continue;
+      }
+      if (consume) {
+        try { if (typeof store.removeItem === "function") store.removeItem(PENDING_MAP_INTENT_KEY); } catch (_e) {}
+      }
+      return parsed;
+    }
+    return null;
+  }
+
+  function consumePendingMapIntent(options) {
+    return readPendingMapIntent(Object.assign({}, options, { consume: true }));
+  }
+
   function navigateToCompanionMap(target, options) {
     const t = target && typeof target === "object" ? target : {};
     const opts = options && typeof options === "object" ? options : {};
@@ -13181,9 +13295,21 @@
     if (memoryId) query.memory_id = memoryId;
     if (worldId) query.world_id = worldId;
 
-    const showHint = () => {
+    const stageAndShowHint = () => {
+      const staged = stagePendingMapIntent(
+        { place_id: geoPlaceId, place_name: placeName, memory_id: memoryId, world_id: worldId },
+        { win, storage: opts.storage, ttlMs: opts.ttlMs, nowMs: opts.nowMs }
+      );
       const locLabel = placeName ? "「" + placeName + "」" : "该地点";
-      if (onToast) onToast("请在左侧边栏点击「陪伴地图」查看" + locLabel, "info");
+      if (onToast) {
+        onToast(
+          staged.staged
+            ? "已暂存" + locLabel + "定位，请在左侧边栏点击「陪伴地图」查看"
+            : "请在左侧边栏点击「陪伴地图」查看" + locLabel,
+          "info"
+        );
+      }
+      return staged;
     };
 
     const bridge = resolvePluginBridge(win);
@@ -13194,26 +13320,26 @@
           res.then(
             (val) => {
               if (val === false || (val && (val.ok === false || val.supported === false || val.navigated === false))) {
-                showHint();
+                stageAndShowHint();
               }
             },
-            () => showHint()
+            () => stageAndShowHint()
           );
           return { dispatched: true, mode: "host_bridge", query };
         }
         if (res === false || (res && (res.ok === false || res.supported === false || res.navigated === false))) {
-          showHint();
-          return { dispatched: false, mode: "legacy_hint", query };
+          const pendingIntent = stageAndShowHint();
+          return { dispatched: false, mode: "legacy_hint", query, pendingIntent };
         }
         return { dispatched: true, mode: "host_bridge", query };
       } catch (_) {
-        showHint();
-        return { dispatched: false, mode: "legacy_hint", query };
+        const pendingIntent = stageAndShowHint();
+        return { dispatched: false, mode: "legacy_hint", query, pendingIntent };
       }
     }
 
-    showHint();
-    return { dispatched: false, mode: "legacy_hint", query };
+    const pendingIntent = stageAndShowHint();
+    return { dispatched: false, mode: "legacy_hint", query, pendingIntent };
   }
 
   function parseGeoDeepLink(searchStr, hashStr) {
@@ -13360,6 +13486,10 @@
     normalizeGeoNameKey,
     resolveGeoPlaceMatches,
     resolvePluginBridge,
+    PENDING_MAP_INTENT_KEY,
+    stagePendingMapIntent,
+    readPendingMapIntent,
+    consumePendingMapIntent,
     navigateToCompanionMap,
     parseGeoDeepLink,
     safePostTrustedMessage,

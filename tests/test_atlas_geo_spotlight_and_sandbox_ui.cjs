@@ -523,3 +523,105 @@ test("mounted Atlas geo spotlight lifecycle: highlight cluster -> step prev/next
 
   ctrl.dispose();
 });
+
+test("navigateToCompanionMap stages pending_map_intent fallback across legacy host, sessionStorage, async rejection, TTL, and opaque sandbox", async () => {
+  const makeMemStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+      _map: map,
+    };
+  };
+
+  // 1) Legacy AstrBot v4.30.3 (no navigatePluginView) with localStorage -> stages pending_map_intent + informs user
+  const local = makeMemStorage();
+  const legacyWin = { AstrBotPluginView: { apiGet: () => {} }, localStorage: local };
+  const toasts = [];
+  const res = atlasView.navigateToCompanionMap(
+    { geoPlaceId: "place_starport_01", placeName: "星港公寓", memoryId: "m1", worldId: "w1" },
+    { win: legacyWin, nowMs: 1_700_000_000_000, ttlMs: 120_000, onToast: (msg, tone) => toasts.push({ msg, tone }) }
+  );
+  assert.equal(res.dispatched, false);
+  assert.equal(res.mode, "legacy_hint");
+  assert.equal(res.pendingIntent.staged, true);
+  assert.equal(res.pendingIntent.channel, "persistent");
+  assert.equal(res.pendingIntent.key, "pending_map_intent");
+  assert.ok(toasts[0].msg.includes("已暂存") && toasts[0].msg.includes("陪伴地图") && toasts[0].msg.includes("星港公寓"));
+
+  const peeked = atlasView.readPendingMapIntent({ win: legacyWin, nowMs: 1_700_000_050_000 });
+  assert.equal(peeked.place_id, "place_starport_01");
+  assert.equal(peeked.place_name, "星港公寓");
+  assert.equal(peeked.memory_id, "m1");
+  assert.equal(peeked.world_id, "w1");
+  assert.equal(peeked.source, "memory_companion");
+
+  // One-shot consume removes storage key
+  const consumed = atlasView.consumePendingMapIntent({ win: legacyWin, nowMs: 1_700_000_060_000 });
+  assert.equal(consumed.place_id, "place_starport_01");
+  assert.equal(atlasView.readPendingMapIntent({ win: legacyWin, nowMs: 1_700_000_060_001 }), null);
+
+  // 2) TTL expiration auto-evicts stale pending_map_intent
+  atlasView.stagePendingMapIntent(
+    { place_id: "place_ttl", place_name: "镜月湖" },
+    { win: legacyWin, nowMs: 1_000_000, ttlMs: 10_000 }
+  );
+  assert.equal(atlasView.readPendingMapIntent({ win: legacyWin, nowMs: 1_010_001 }), null);
+  assert.equal(local.getItem("pending_map_intent"), null);
+
+  // 3) localStorage throws SecurityError -> gracefully falls back to sessionStorage
+  const sess = makeMemStorage();
+  const sessOnlyWin = {
+    AstrBotPluginView: { apiGet: () => {} },
+    get localStorage() {
+      throw new Error("SecurityError: localStorage blocked");
+    },
+    sessionStorage: sess,
+  };
+  const rSess = atlasView.navigateToCompanionMap(
+    { geoPlaceId: "place_sess", placeName: "雾岛书屋" },
+    { win: sessOnlyWin, nowMs: 2_000_000 }
+  );
+  assert.equal(rSess.pendingIntent.staged, true);
+  assert.equal(rSess.pendingIntent.channel, "session");
+  assert.equal(atlasView.readPendingMapIntent({ win: sessOnlyWin, nowMs: 2_001_000 }).place_id, "place_sess");
+
+  // 4) Async navigatePluginView resolves { supported: false } -> stages pending_map_intent cleanly
+  const localAsync = makeMemStorage();
+  const asyncUnsupportedWin = {
+    AstrBotPluginView: {
+      navigatePluginView: () => Promise.resolve({ ok: false, supported: false }),
+    },
+    localStorage: localAsync,
+  };
+  const asyncToasts = [];
+  atlasView.navigateToCompanionMap(
+    { geoPlaceId: "place_async", placeName: "海风咖啡馆" },
+    { win: asyncUnsupportedWin, nowMs: 3_000_000, onToast: (msg, tone) => asyncToasts.push({ msg, tone }) }
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(atlasView.readPendingMapIntent({ win: asyncUnsupportedWin, nowMs: 3_001_000 }).place_id, "place_async");
+  assert.equal(asyncToasts.length, 1);
+
+  // 5) Opaque sandbox where BOTH localStorage and sessionStorage throw -> 0 crash, gentle fallback toast
+  const opaqueWin = {
+    location: { origin: "null" },
+    get localStorage() {
+      throw new Error("SecurityError");
+    },
+    get sessionStorage() {
+      throw new Error("SecurityError");
+    },
+  };
+  const opaqueToasts = [];
+  const rOpaque = atlasView.navigateToCompanionMap(
+    { geoPlaceId: "place_op", placeName: "旧钟楼" },
+    { win: opaqueWin, onToast: (msg, tone) => opaqueToasts.push({ msg, tone }) }
+  );
+  assert.equal(rOpaque.pendingIntent.staged, false);
+  assert.equal(rOpaque.pendingIntent.channel, "none");
+  assert.equal(opaqueToasts.length, 1);
+  assert.ok(opaqueToasts[0].msg.includes("陪伴地图") && opaqueToasts[0].msg.includes("旧钟楼"));
+});
