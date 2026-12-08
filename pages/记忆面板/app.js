@@ -1846,8 +1846,9 @@ function memoryDetailHtml(memory) {
     "</dl>";
 
   const cleanEvidenceText = (raw) => {
-    if (window.MemoryAtlasView && typeof window.MemoryAtlasView.sanitizeEvidencePreviewText === "function") {
-      return window.MemoryAtlasView.sanitizeEvidencePreviewText(raw);
+    const atlasApi = typeof window !== "undefined" ? window.MemoryAtlasView : null;
+    if (atlasApi && typeof atlasApi.sanitizeEvidencePreviewText === "function") {
+      return atlasApi.sanitizeEvidencePreviewText(raw);
     }
     if (raw === null || raw === undefined) return "";
     return String(raw)
