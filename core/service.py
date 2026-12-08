@@ -64,6 +64,7 @@ from .bridge import (
     consume_authenticated_companion_projection,
     serialize_memory,
 )
+from .evidence_sanitize import sanitize_protocol_markup
 from .bot_personal_dto import (
     BotPersonalArchiveDTO,
     BotPersonalValidationError,
@@ -5048,53 +5049,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ctx.companion_expression_humor_mode = clean_text(decision.get("humor_mode"), 24)
         ctx.companion_expression_topic_initiative = clean_text(decision.get("topic_initiative"), 24)
 
-    _VISIBLE_TIMELINE_STRIP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-        (
-            re.compile(
-                r"<(?:think|thinking|reasoning)\b[^>]*>.*?</(?:think|thinking|reasoning)>",
-                re.IGNORECASE | re.DOTALL,
-            ),
-            "",
-        ),
-        (re.compile(r"<(?:think|thinking|reasoning)\b[^>]*/>", re.IGNORECASE), ""),
-        # Truncated/unclosed CoT blocks (e.g. max_tokens cutoff mid-<think> or <reasoning>):
-        # drop everything from the unclosed opening tag to the end so internal reasoning never leaks.
-        (
-            re.compile(
-                r"<(?:think|thinking|reasoning)\b[^>]*>.*$",
-                re.IGNORECASE | re.DOTALL,
-            ),
-            "",
-        ),
-        (re.compile(r"</(?:think|thinking|reasoning)\b[^>]*>", re.IGNORECASE), ""),
-        (
-            re.compile(r"<(pc_[a-z0-9_]+)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL),
-            "",
-        ),
-        (re.compile(r"</?pc_[a-z0-9_]+\b[^>]*/?>", re.IGNORECASE), ""),
-        (
-            re.compile(
-                r"<personality_sync\b[^>]*>.*?</personality_sync>",
-                re.IGNORECASE | re.DOTALL,
-            ),
-            "",
-        ),
-        (re.compile(r"</?personality_sync\b[^>]*/?>", re.IGNORECASE), ""),
-        (re.compile(r"<<\s*PRIVATE_COMPANION_SPLIT\s*>>", re.IGNORECASE), " "),
-        (re.compile(r"\[\[TTSBLOCK:[^\]]*\]\]"), ""),
-        (re.compile(r"\[\[PCTTS:[^\]]*\]\]"), ""),
-        (re.compile(r"<timer\b[^>]*>.*?</timer>", re.IGNORECASE | re.DOTALL), ""),
-        (re.compile(r"<tts\b[^>]*>.*?</tts>", re.IGNORECASE | re.DOTALL), ""),
-    )
-
     def _sanitize_visible_timeline_text(self, text: Any, *, limit: int = 1000) -> str:
         if text is None:
             return ""
         cleaned = text if type(text) is str else str(text)
         if not cleaned.strip():
             return ""
-        for pattern, replacement in self._VISIBLE_TIMELINE_STRIP_PATTERNS:
-            cleaned = pattern.sub(replacement, cleaned)
+        cleaned = sanitize_protocol_markup(
+            cleaned,
+            preserve_newlines=False,
+            truncate_unclosed_think=True,
+        )
         cleaned = clean_text(cleaned, max(1, int(limit or 1000)))
         if not cleaned:
             return ""

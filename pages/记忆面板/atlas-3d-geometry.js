@@ -616,10 +616,12 @@ function pushPuff(o, x, y, z, rad, c, al, sd) {
 export function pushCloud3D(o, cx, cy, cz, br, rgb, al, id, isL, eco, acc3, isObsv, frame) {
   if (al <= 0.002) return;
   const sd = abs(id || 0) * 1.61803 + 0.37;
-  const R = clamp(br * (isL ? 1.56 : 1.46), 0.13, 0.44);
-  const coreA = clamp(al * (eco ? 1.08 : 1.0), 0.004, 0.28);
-  const coreCol = isL ? rgb : mix3(rgb, isObsv ? [0.94, 0.96, 1.0] : GOLD_BULGE, 0.15);
-  pushPuff(o, cx, cy, cz, R * 0.94, coreCol, coreA, sd);
+  const R = clamp(br * (isL ? 1.44 : 1.12), 0.11, 0.36);
+  const maxAl = isL ? 0.24 : 0.18;
+  const coreA = clamp(al * (eco ? 1.06 : 1.0), 0.004, maxAl);
+  // Dark Observatory avoids grey-white wash; retain pure deep-space jewel chroma.
+  const coreCol = isL ? rgb : (isObsv ? mix3(rgb, acc3 || rgb, 0.08) : mix3(rgb, GOLD_BULGE, 0.12));
+  pushPuff(o, cx, cy, cz, R * 0.92, coreCol, coreA, sd);
 
   let ux, uy, uz, vx, vy, vz;
   if (frame && Array.isArray(frame.u) && Array.isArray(frame.v)) {
@@ -631,15 +633,13 @@ export function pushCloud3D(o, cx, cy, cz, br, rgb, al, id, isL, eco, acc3, isOb
     const tx = -sin(th), ty = cp * 0.45, tz = cos(th), tl = hypot(tx, ty, tz) || 1;
     vx = tx / tl; vy = ty / tl; vz = tz / tl;
   }
-  const f1 = br * 0.34, f2 = br * 0.15;
-  const wisp1Col = isL ? rgb : mix3(rgb, acc3 || [0.56, 0.80, 1.0], 0.18);
-  pushPuff(o, cx + ux * f1 + vx * f2, cy + uy * f1 + vy * f2, cz + uz * f1 + vz * f2, R * 0.82, wisp1Col, clamp(al * 0.72, 0.004, 0.24), sd + 1.73);
-  if (eco) return;
-  const wisp2Col = isL ? mix3(rgb, [0.46, 0.56, 0.72], 0.14) : mix3(rgb, [0.84, 0.72, 0.98], 0.16);
-  pushPuff(o, cx - ux * (br * 0.32) - vx * (br * 0.18), cy - uy * (br * 0.32) - vy * (br * 0.18), cz - uz * (br * 0.32) - vz * (br * 0.18), R * 0.78, wisp2Col, clamp(al * 0.66, 0.004, 0.22), sd + 3.41);
-  if (isL) return;
-  const wisp3Col = mix3(rgb, [0.44, 0.70, 0.96], 0.14);
-  pushPuff(o, cx + ux * (br * 0.10) + vx * (br * 0.30), cy + uy * (br * 0.10) + vy * (br * 0.30), cz + uz * (br * 0.10) + vz * (br * 0.30), R * 0.70, wisp3Col, clamp(al * 0.54, 0.004, 0.20), sd + 5.19);
+  const f1 = br * 0.28, f2 = br * 0.12;
+  const wisp1Col = isL ? rgb : mix3(rgb, acc3 || rgb, isObsv ? 0.12 : 0.18);
+  pushPuff(o, cx + ux * f1 + vx * f2, cy + uy * f1 + vy * f2, cz + uz * f1 + vz * f2, R * 0.76, wisp1Col, clamp(al * 0.64, 0.004, maxAl * 0.85), sd + 1.73);
+  // Dark space themes stop at 2 transparent layers to prevent muddy grey-white overlap haze.
+  if (eco || !isL) return;
+  const wisp2Col = mix3(rgb, [0.46, 0.56, 0.72], 0.14);
+  pushPuff(o, cx - ux * (br * 0.26) - vx * (br * 0.14), cy - uy * (br * 0.26) - vy * (br * 0.14), cz - uz * (br * 0.26) - vz * (br * 0.14), R * 0.72, wisp2Col, clamp(al * 0.58, 0.004, maxAl * 0.78), sd + 3.41);
 }
 
 const _csrCache = new WeakMap();
@@ -1560,13 +1560,13 @@ export function buildVectorScene3D(S, helpers) {
   for (const h of heroes) emit(...h);
 
   const nV = [], selCid = selI >= 0 && c.c ? c.c[selI] : hCl, eco = S.tier === "eco";
-  const hazeBase = isL ? 0.20 : (isObsv ? 0.24 : isSpec ? 0.26 : 0.22);
+  const hazeBase = isL ? 0.18 : (isObsv ? 0.11 : isSpec ? 0.15 : 0.13);
   for (const cl of vs.clusters || []) {
     const vc = clVis.get(cl.id) || 0; if (mask && c.c && vc <= 0) continue;
     const vf = mask && c.c ? 0.55 + 0.45 * clamp(vc / max(1, cl.count || 1), 0, 1) : 1;
     const fm = selCid !== null ? (cl.id === selCid ? 0.94 : 0.34) : (dim ? 0.48 : 1);
     const colorMul = S.colorBy === "cluster" ? 1 : (isL ? 0.85 : 0.88);
-    const hazeAl = clamp(hazeBase * vf * fm * colorMul, 0.004, 0.28);
+    const hazeAl = clamp(hazeBase * vf * fm * colorMul, 0.004, isL ? 0.24 : 0.18);
     const slot = frameInfo.idToSlot.get(cl.id);
     const fr = slot !== undefined ? frameInfo.frames[slot] : null;
     pushCloud3D(nV, cl.cx || 0, cl.cy || 0, cl.cz || 0, clamp(cl.disk_radius || cl.radius || 0.20, 0.14, 0.40), palCol(cl.id), hazeAl, cl.id, isL, eco, S.acc3, isObsv, fr);
@@ -1646,12 +1646,12 @@ export function buildGraphScene3D(S, helpers) {
   for (const f of fNodes) emit(...f);
 
   const nV = [];
-  const gHazeBase = isL ? 0.20 : (isObsv ? 0.23 : isSpec ? 0.25 : 0.21);
+  const gHazeBase = isL ? 0.18 : (isObsv ? 0.11 : isSpec ? 0.15 : 0.13);
   if (!vis || vis.size) for (const cm of g.communities || []) {
     const st = cmMap.get(cm.id), cnt = hasCm ? (st ? st.cnt : 0) : (cm.count || 0); if (cnt < 2) continue;
     const cx = st ? st.sx / st.cnt : (cm.cx || 0), cy = st ? st.sy / st.cnt : (cm.cy || 0), cz = st ? st.sz / st.cnt : (cm.cz || 0);
     const fMul = activeId ? (st && st.sel ? 0.92 : 0.34) : 1;
-    const hazeAl = clamp(gHazeBase * fMul, 0.004, 0.28);
+    const hazeAl = clamp(gHazeBase * fMul, 0.004, isL ? 0.24 : 0.18);
     pushCloud3D(nV, cx, cy, cz, clamp(0.14 + sqrt(cnt) * 0.042, 0.18, 0.42), palCol(cm.id), hazeAl, cm.id, isL, eco, S.acc3, isObsv, null);
   }
   const gSilk = buildGraphSilkEdges3D(g.edges || [], nPos, nMap, { selId, hovId: S.hovId, isL, eco, isCr: S.eSty === "crisp", isFoc: S.eSty === "focus" || S.eDen === "focus", bri: S.eBri }, { nodeCol, filCol, rgba4, acc3: S.acc3 });

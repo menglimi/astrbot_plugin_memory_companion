@@ -21,6 +21,7 @@ from .capability_probe import (
     detect_companion_plugin,
 )
 from .context_consumer import consume_context_projection
+from .evidence_sanitize import sanitize_evidence_display_text, sanitize_protocol_markup
 from .identity import session_target_id
 from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .local_time import local_tz, timezone_name
@@ -1759,6 +1760,19 @@ class MemoryCompanionBridge:
             meta.setdefault("group_id", resolved_group)
         if resolved_platform:
             meta.setdefault("platform", resolved_platform)
+        sanitized_content = sanitize_protocol_markup(
+            content,
+            preserve_newlines=False,
+            truncate_unclosed_think=False,
+        )
+        effective_content = clean_text(sanitized_content, 2000) if sanitized_content else clean_text(content, 2000)
+        for meta_ev_key in ("evidence", "quote"):
+            if isinstance(meta.get(meta_ev_key), str) and meta.get(meta_ev_key):
+                meta[meta_ev_key] = sanitize_evidence_display_text(
+                    meta[meta_ev_key],
+                    limit=520,
+                    preserve_newlines=False,
+                )
         subject = EntityRef.bot_self(bot_id=resolved_owner_bot, bot_name=bot_name)
         if resolved_scope == "group" and resolved_group and not resolved_user:
             target = EntityRef(kind="group", id=resolved_group, role="shared_experience_group")
@@ -1776,7 +1790,7 @@ class MemoryCompanionBridge:
                 role="shared_experience_partner",
             )
         return await self.record_event(
-            content=content,
+            content=effective_content,
             memory_type=memory_type,
             scope=resolved_scope,
             session_id=resolved_session,
@@ -4980,7 +4994,7 @@ def serialize_memory(record: MemoryRecord, score: float | None = None, reason: s
         "last_injected_at": record.last_injected_at,
         "canonical_key": record.canonical_key,
         "content": record.content,
-        "evidence_preview": clean_text(record.evidence, 520),
+        "evidence_preview": sanitize_evidence_display_text(record.evidence, limit=520),
         "canonical_summary": clean_text(metadata.get("canonical_summary"), 420),
         "key_facts": [clean_text(item, 180) for item in key_facts if clean_text(item, 180)][:4],
         "key_facts_with_refs": [
@@ -4995,13 +5009,22 @@ def serialize_memory(record: MemoryRecord, score: float | None = None, reason: s
                     {
                         "evidence": [
                             {
-                                "ref": clean_text(source.get("ref") or source.get("event_id"), 160),
-                                "quote": clean_text(source.get("quote"), 220),
+                                "ref": ref_val,
+                                "quote": quote_val,
                             }
                             for source in item.get("evidence", [])
                             if isinstance(source, dict)
-                            and clean_text(source.get("ref") or source.get("event_id"), 160)
-                            and clean_text(source.get("quote"), 220)
+                            for ref_val, quote_val in (
+                                (
+                                    clean_text(source.get("ref") or source.get("event_id"), 160),
+                                    sanitize_evidence_display_text(
+                                        source.get("quote"),
+                                        limit=220,
+                                        preserve_newlines=False,
+                                    ),
+                                ),
+                            )
+                            if ref_val and quote_val
                         ][:6]
                     }
                     if isinstance(item.get("evidence"), list) and item.get("evidence")

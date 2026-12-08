@@ -483,12 +483,12 @@ void main(){
     col=mix(mineral*0.92+vec3(0.05,0.06,0.08),mineral*0.88,clamp(0.45+pigmentRim*0.55,0.0,1.0));
     oa=clamp((den+pigmentRim*0.12*edge)*a0*paperGrain,0.0,0.28);
   }else{
-    // Deep-Space Porter-Duff Hubble Nebula (strictly bounded <= 0.28, ZERO white blowout!)
+    // Deep-Space Porter-Duff Nebula (2 transparent jewel layers, strictly bounded <= 0.18, zero grey-white haze!)
     vec3 luma=vec3(dot(vColor,vec3(0.299,0.587,0.114)));
-    vec3 jewel=clamp(mix(luma,vColor,1.24),0.0,1.0);
-    vec3 coreTint=uIsClassic>0.5?vec3(0.90,0.95,1.0):vec3(1.0,0.94,0.82);
-    col=mix(jewel*0.94,coreTint,core*0.24);
-    oa=clamp(den*a0,0.0,0.28);
+    vec3 jewel=clamp(mix(luma,vColor,1.32),0.0,1.0);
+    vec3 coreTint=uIsClassic>0.5?clamp(jewel*1.16,0.0,1.0):vec3(1.0,0.94,0.82);
+    col=mix(jewel*0.95,coreTint,core*(uIsClassic>0.5?0.16:0.20));
+    oa=clamp(den*a0,0.0,0.18);
   }
   if(oa<=0.0015)discard;
   outColor=vec4(col,oa);

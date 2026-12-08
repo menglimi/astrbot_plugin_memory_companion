@@ -1534,7 +1534,7 @@ test("3D WebGL2 volumetric nebula billboard pass, elevated 2D nebula glow, clust
   eng.render(1000);
   assert.ok(draws.length >= 4, "深空星幕应依次执行微光核晕 TRIANGLES、天球线 LINES、程序化旋臂星尘 POINTS 与针芯星点 POINTS 通道绘制");
   assert.equal(draws[0].mode, mockGl.TRIANGLES, "3D 核心微光公告板必须在星点之前绘制");
-  assert.equal(draws[0].count, 48, "深空星幕应渲染 4 层各向异性体积星云公告板（2 星团 × 4 层 × 6 顶点 = 48）");
+  assert.equal(draws[0].count, 24, "深空星幕应收敛为 2 层通透体积星云公告板（2 星团 × 2 层 × 6 顶点 = 24）");
   assert.equal(draws[1].mode, mockGl.LINES);
   assert.equal(draws[draws.length - 1].mode, mockGl.POINTS);
   assert.equal(uniforms.uNebulaAlpha, 1, "默认开启态星云不透明度应为 1");
@@ -1545,7 +1545,7 @@ test("3D WebGL2 volumetric nebula billboard pass, elevated 2D nebula glow, clust
   draws.length = 0;
   eng.updateFilterMask(new Uint8Array([1, 1, 0, 0]), "cluster");
   eng.render(1040);
-  assert.equal(draws[0].count, 24, "筛选隐藏某星团后不得残留幽灵星云（1 星团 × 4 层 × 6 顶点 = 24）");
+  assert.equal(draws[0].count, 12, "筛选隐藏某星团后不得残留幽灵星云（1 星团 × 2 层 × 6 顶点 = 12）");
 
   // Eco tier still renders lightweight 2-puff volumetric haze (never silently blank!)
   draws.length = 0;

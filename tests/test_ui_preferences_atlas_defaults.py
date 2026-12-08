@@ -227,6 +227,44 @@ class UiPreferencesAtlasDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(err)
         self.assertEqual("observatory", norm["star_colorway"])
 
+    async def test_show_hulls_defaults_off_and_migrates_legacy_v1_preferences(self) -> None:
+        self.assertFalse(ATLAS_DISPLAY_FACTORY_DEFAULTS["show_hulls"])
+
+        # Legacy v1 disk file without atlas_defaults_v had old factory default show_hulls=True.
+        pref_path = self.data_dir / "ui_preferences.json"
+        pref_path.write_text(
+            json.dumps(
+                {
+                    "atlas_defaults": {
+                        "dim_mode": "3d",
+                        "show_hulls": True,
+                        "show_nebula": True,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify):
+            migrated = await self.api.ui_preferences()
+        self.assertEqual(200, migrated.status_code)
+        self.assertEqual(2, migrated.payload["atlas_defaults_v"])
+        self.assertEqual("3d", migrated.payload["atlas_defaults"]["dim_mode"])
+        self.assertFalse(migrated.payload["atlas_defaults"]["show_hulls"])
+
+        # Explicit v2 save with show_hulls=True must be respected permanently.
+        enable_req = self._call_with_json({"atlas_defaults": {"show_hulls": True}})
+        with (
+            patch.object(page_api_module, "request", enable_req),
+            patch.object(page_api_module, "jsonify", side_effect=_fake_jsonify),
+        ):
+            saved_resp = await self.api.ui_preferences_save()
+            after_resp = await self.api.ui_preferences()
+        self.assertEqual(200, saved_resp.status_code)
+        self.assertTrue(saved_resp.payload["atlas_defaults"]["show_hulls"])
+        self.assertTrue(after_resp.payload["atlas_defaults"]["show_hulls"])
+        disk_obj = json.loads(pref_path.read_text(encoding="utf-8"))
+        self.assertEqual(2, disk_obj.get("atlas_defaults_v"))
+
 
 if __name__ == "__main__":
     unittest.main()

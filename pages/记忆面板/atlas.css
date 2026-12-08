@@ -2857,19 +2857,32 @@ body:has(.atlas-root) .toast,
 
 /* 证据原文意境引用块与主题标签胶囊 */
 .atlas-ins-quote {
+  position: relative;
   margin-top: 6px;
-  padding: 10px 12px;
+  padding: 10px 12px 10px 16px;
   border-radius: 10px;
   border: 1px solid var(--ins-border);
-  border-left: 3px solid var(--accent);
   background: var(--ins-card);
   color: var(--ins-ink-2);
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.72;
   max-height: 176px;
   overflow-y: auto;
-  white-space: pre-wrap;
+  white-space: pre-line;
   word-break: break-word;
+}
+
+.atlas-ins-quote::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 4px;
+  background: var(--accent);
+  opacity: 0.78;
+  pointer-events: none;
 }
 
 .atlas-ins-tags {
