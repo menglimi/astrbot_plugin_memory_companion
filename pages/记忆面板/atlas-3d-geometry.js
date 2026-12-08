@@ -643,6 +643,145 @@ export function pushCloud3D(o, cx, cy, cz, br, rgb, al, id, isL, eco, acc3, isOb
 }
 
 const _csrCache = new WeakMap();
+const _frameCache = new WeakMap();
+const _cleanLblCache = new WeakMap();
+
+/**
+ * Measure exact screen-space overlap of the open inspector drawer (#drawer) using
+ * layout offsetWidth/offsetHeight so slide-in CSS transforms never distort centering.
+ * Returns OpenGL column-major off-axis frustum offsets:
+ *   m[8] = +D_overlap / W (desktop >= 769px right drawer)
+ *   m[9] = -H_overlap / H (mobile  <  769px bottom drawer)
+ */
+export function measureDrawerOverlap3D(canvas, w, h) {
+  const d = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+  if (!d || !d.classList || !d.classList.contains("is-open")) {
+    return { ox: 0, oy: 0, rightPx: 0, bottomPx: 0 };
+  }
+  const safeW = max(1, w || 800);
+  const safeH = max(1, h || 560);
+  const docEl = typeof document !== "undefined" ? document.documentElement : null;
+  const winW = (docEl && docEl.clientWidth > 0 ? docEl.clientWidth : 0)
+    || (typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 0)
+    || safeW;
+  const cRect = canvas && typeof canvas.getBoundingClientRect === "function"
+    ? canvas.getBoundingClientRect()
+    : null;
+  const hasRectW = !!(cRect && isFin(cRect.width) && cRect.width > 0);
+  const hasRectH = !!(cRect && isFin(cRect.height) && cRect.height > 0);
+
+  if (winW >= 769) {
+    const rectW = typeof d.getBoundingClientRect === "function" ? (d.getBoundingClientRect().width || 0) : 0;
+    const dw = (d.offsetWidth > 0 ? d.offsetWidth : 0)
+      || rectW
+      || (winW <= 1024 ? min(360, winW * 0.44) : min(480, winW * 0.92));
+    const drawerLeft = winW - dw;
+    const rawOverlap = hasRectW ? (cRect.right - drawerLeft) : dw;
+    const overlap = clamp(rawOverlap, 0, safeW * 0.65);
+    return { ox: overlap / safeW, oy: 0, rightPx: overlap, bottomPx: 0 };
+  }
+  const winH = (docEl && docEl.clientHeight > 0 ? docEl.clientHeight : 0)
+    || (typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 0)
+    || safeH;
+  const rectH = typeof d.getBoundingClientRect === "function" ? (d.getBoundingClientRect().height || 0) : 0;
+  const dh = (d.offsetHeight > 0 ? d.offsetHeight : 0) || rectH || safeH * 0.5;
+  const rawOverlapY = hasRectH ? (cRect.bottom - (winH - dh)) : dh;
+  const overlapY = clamp(rawOverlapY, 0, safeH * 0.65);
+  return { ox: 0, oy: -(overlapY / safeH), rightPx: 0, bottomPx: overlapY };
+}
+
+export function resolveFlyTarget3D(S, wx, wy, wz, tz, opt) {
+  const o = opt || {};
+  let tx = wx || 0, ty = wy || 0, tzW = wz || 0;
+  let slot = isFin(o.clusterSlot)
+    ? o.clusterSlot
+    : (o.clusterId !== undefined && S.clIdToSlot.has(o.clusterId) ? S.clIdToSlot.get(o.clusterId) : -1);
+  if (slot < 0 && S.sel && S.sel.kind === "memory" && S.vData && S.vData.columns && S.vData.columns.c && isFin(S.sel.index)) {
+    slot = S.clIdToSlot.get(S.vData.columns.c[S.sel.index]) ?? -1;
+  }
+  if (slot < 0) slot = S.focusClusterSlot;
+  if (slot >= 0 && slot < S.clFrames.length) {
+    S.focusClusterSlot = S.frozenSlot = slot;
+    if (abs(S.clPhases[slot]) > 1e-5 && o.applyClusterPhase !== false) {
+      const rp = rotatePointByFrame(tx, ty, tzW, S.clFrames[slot], S.clPhases[slot]);
+      tx = rp[0]; ty = rp[1]; tzW = rp[2];
+    }
+  }
+  const idealD = isFin(o.targetDist) ? clamp(o.targetDist, 0.16, 6) : clamp(3.2 / max(0.5, tz || 2.8), 0.36, 1.05);
+  const destD = o.allowZoomOut ? idealD : min(S.dist, idealD);
+  return { target: [tx, ty, tzW], dist: destD, dur: o.durationMs || 620, keepAng: o.preserveAngles !== false };
+}
+
+export function hitOffscreenCapsule3D(S, sx, sy) {
+  const caps = S && S.offscreenCapsules;
+  if (!isA(caps) || !caps.length) return null;
+  for (let i = 0; i < caps.length; i += 1) {
+    const c = caps[i];
+    if (sx >= c.x1 && sx <= c.x2 && sy >= c.y1 && sy <= c.y2) {
+      return { kind: c.kind, id: c.id, index: c.index, data: c.data };
+    }
+  }
+  return null;
+}
+
+export function computeCamStamp3D(S) {
+  return `${S.dataStamp}|${S.w}|${S.h}|${S.yaw.toFixed(4)}|${S.pitch.toFixed(4)}|${S.dist.toFixed(4)}|${S.tgt[0].toFixed(3)}|${S.tgt[1].toFixed(3)}|${S.tgt[2].toFixed(3)}|${S.drX.toFixed(4)}|${S.drY.toFixed(4)}|${S.tlMin.toFixed(3)}|${S.tlMax.toFixed(3)}|${(S.phaseHash || 0).toFixed(4)}`;
+}
+
+function getCachedClusterFrames3D(vs) {
+  if (!vs) return resolveClusterFrames3D([], null, 0);
+  const prev = _frameCache.get(vs);
+  if (prev && prev.clusters === vs.clusters && prev.count === vs.count) return prev.frameInfo;
+  const frameInfo = resolveClusterFrames3D(vs.clusters, vs.columns, vs.count);
+  _frameCache.set(vs, { clusters: vs.clusters, count: vs.count, frameInfo });
+  return frameInfo;
+}
+
+function getCachedCleanLabels3D(vs, cleanDisplayLabel) {
+  if (!vs || !vs.columns) return [];
+  const prev = _cleanLblCache.get(vs);
+  if (prev && prev.lbl === vs.columns.lbl && prev.count === vs.count) return prev.cleaned;
+  const c = vs.columns, n = vs.count | 0;
+  const cleaned = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    cleaned[i] = cleanDisplayLabel((c.lbl && c.lbl[i]) || (c.id && c.id[i]) || "");
+  }
+  _cleanLblCache.set(vs, { lbl: vs.columns.lbl, count: vs.count, cleaned });
+  return cleaned;
+}
+
+export function collectVectorHop2Nodes3D(vs, mask, activeIdx, hop1, hopDepth, cap) {
+  const hop2List = [];
+  const hop2Set = new Set();
+  const hop2Pairs = [];
+  if (!vs || !vs.knn_links || !vs.knn_links.length || !hop1 || !hop1.length || (hopDepth || 1) < 2) {
+    return { hop2List, hop2Set, hop2Pairs };
+  }
+  const csr = ensureVectorCsr3D(vs);
+  if (!csr || !csr.nbr.length) return { hop2List, hop2Set, hop2Pairs };
+  const hop1Set = new Set([activeIdx, ...hop1]);
+  const maxNodes = max(1, cap || 12);
+  const seenPair = new Set();
+  const top1N = min(5, hop1.length);
+  for (let h = 0; h < top1N && hop2List.length < maxNodes; h += 1) {
+    const mid = hop1[h];
+    if (mid < 0 || mid >= csr.count) continue;
+    const start = csr.head[mid], end = csr.head[mid + 1];
+    for (let p = start; p < end && hop2List.length < maxNodes; p += 1) {
+      const dst = csr.nbr[p];
+      if (hop1Set.has(dst) || (mask && !mask[dst])) continue;
+      const pk = mid < dst ? mid + ":" + dst : dst + ":" + mid;
+      if (seenPair.has(pk)) continue;
+      seenPair.add(pk);
+      if (!hop2Set.has(dst)) {
+        hop2Set.add(dst);
+        hop2List.push(dst);
+      }
+      hop2Pairs.push([mid, dst]);
+    }
+  }
+  return { hop2List, hop2Set, hop2Pairs };
+}
 
 /**
  * Build & cache a compact Int32Array/Float32Array CSR adjacency graph for vs.knn_links
@@ -720,7 +859,10 @@ export function packInterleavedPoints3D(pos, col, sz, al, kd, tm, slotArr, count
 export function resolveNbrs3D(vs, mask, selI, provided) {
   const c = vs.columns, out = [], seen = new Set([selI]);
   const add = (i) => { if (i >= 0 && i < vs.count && !seen.has(i) && (!mask || mask[i])) { seen.add(i); out.push(i); } };
-  if (isA(provided)) provided.forEach(add);
+  if (isA(provided) && provided.length > 0) {
+    provided.forEach(add);
+    if (out.length > 0) return out;
+  }
   if (out.length < 6) {
     const csr = ensureVectorCsr3D(vs);
     if (csr && selI >= 0 && selI < csr.count) {
@@ -768,7 +910,7 @@ export function resolveNbrs3D(vs, mask, selI, provided) {
  * - Tier 3 (Hover/Selection/Probe): full 1-hop & 2-hop ignited semantic pathways (T=48, golden HDR pulse!)
  */
 export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
-  const { isL, eco, isCr, isFoc, bri, dim, hCl, selI, hovI, nbrs, colorway } = opts;
+  const { isL, eco, isCr, isFoc, bri, dim, hCl, selI, hovI, nbrs, hopDepth, hop2Pairs, colorway } = opts;
   const { palCol, filCol, ptColor, rgba4, acc3 } = helpers;
   const c = vs.columns, { x: cx, y: cy, z: cz } = c;
   const cc = c.c || [];
@@ -781,7 +923,7 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
   const majorBridges = [];
   const links = vs.knn_links || [];
   const isObsidian = !isL && colorway === "obsidian_gold";
-  const crA = isCr ? 1.22 : 1.0;
+  const isArchival = colorway === "archival_ivory";
 
   // Compute global center for outward bowing
   let gx = 0, gy = 0, gz = 0;
@@ -798,11 +940,24 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
     const s = idToSlot.get(cc[idx]);
     return s !== undefined ? s : -1;
   };
+  // Dual-track color system for light vs dark readability:
+  // - crisp Dark: star-silver / cool-gold trunk; crisp Light/Ivory: high-contrast deep ink / dark ochre!
+  // - ribbon: graceful source->target cluster color gradient (deepened slightly on light paper).
+  const lightTrunkStart = isArchival ? [68 / 255, 58 / 255, 46 / 255] : mix3(acc3 || [0.22, 0.42, 0.64], [28 / 255, 42 / 255, 66 / 255], 0.58);
+  const lightTrunkEnd = isArchival ? [96 / 255, 76 / 255, 54 / 255] : mix3(acc3 || [0.22, 0.42, 0.64], [38 / 255, 54 / 255, 82 / 255], 0.48);
+  const darkTrunkStart = isObsidian ? GOLD_BULGE : [0.84, 0.91, 1.0];
+  const darkTrunkEnd = isObsidian ? SILVER_ARM_INNER : [0.96, 0.85, 0.60];
+
   const bridgeColor = (cid, isEnd) => {
+    if (isCr) {
+      if (isL) return isEnd ? lightTrunkEnd : lightTrunkStart;
+      return isEnd ? darkTrunkEnd : darkTrunkStart;
+    }
     if (isObsidian) {
       return isEnd ? mix3(SILVER_ARM_INNER, GOLD_BULGE, 0.38) : mix3(GOLD_BULGE, SILVER_ARM_INNER, 0.22);
     }
-    return filCol(palCol(cid), isL);
+    const base = filCol(palCol(cid), isL);
+    return isL ? mix3(base, [0.14, 0.18, 0.26], 0.26) : base;
   };
 
   let isolatedClusterCount = 0;
@@ -906,11 +1061,13 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
       }
     }
 
-    // Tier 1: MST-first guaranteed >= 1 bridge per cluster + clean secondary bridges (48-56 budget, 1-2 strands/pair)
+    // Tier 1: Orthogonal Dual-Mode Bridges:
+    // - ribbon (主题连线): MST + Top 24 single-strand sweeping arcs (bowF=0.24)
+    // - crisp  (完整骨架): MST + Top 64 dual-strand architectural trunks (bowF=0.06)
     const pairs = [...pairMap.values()].sort(
       (u, v) => (v.maxSim * 0.72 + log2(1 + v.cnt) * 0.14) - (u.maxSim * 0.72 + log2(1 + u.cnt) * 0.14)
     );
-    const maxStrandsPerPair = 2;
+    const maxStrandsPerPair = isCr ? 2 : 1;
     const preparedPairs = [];
     for (let pi = 0; pi < pairs.length; pi += 1) {
       const pr = pairs[pi];
@@ -952,8 +1109,8 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
       }
     }
 
-    // Pass 2: Secondary high-similarity bridges within clean 48-56 budget (1-2 strands/pair)
-    const maxBridges = max(mstPicked.length, eco ? 36 : (isCr ? 56 : 48));
+    // Pass 2: Mode-differentiated bridge budget (ribbon <= 34 single arcs, crisp <= 64 trunks)
+    const maxBridges = max(mstPicked.length, isCr ? (eco ? 44 : 64) : (eco ? 22 : min(34, mstPicked.length + 24)));
     const finalBridgeEntries = mstPicked.slice();
     for (let si = 0; si < maxStrandsPerPair && finalBridgeEntries.length < maxBridges; si += 1) {
       for (let i = 0; i < preparedPairs.length && finalBridgeEntries.length < maxBridges; i += 1) {
@@ -967,32 +1124,44 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
 
     const connectedSet = new Set();
     let emittedBridges = 0;
+    const bridgeBow = isCr ? 0.06 : 0.24;
     for (let bi = 0; bi < finalBridgeEntries.length; bi += 1) {
       const { item, si, st } = finalBridgeEntries[bi];
       const { pr, hitB, rankIdx } = item;
       const pairWeight = pr.synthetic
-        ? 0.22
-        : clamp(1 - (rankIdx / max(1, min(preparedPairs.length, 40))) * 0.72, 0.20, 1.0);
+        ? 0.24
+        : clamp(1 - (rankIdx / max(1, min(preparedPairs.length, 40))) * 0.68, 0.24, 1.0);
       const c1 = bridgeColor(pr.ca, false);
       const c2 = bridgeColor(pr.cb, true);
       const p0 = [cx[st.u], cy[st.u], cz[st.u] || 0];
       const p1 = [cx[st.v], cy[st.v], cz[st.v] || 0];
-      const strandOff = si === 0 ? 0 : (si === 1 ? 0.95 : -0.95);
-      const ctrl = computeBezierControl3D(p0, p1, 0.18 + si * 0.025, strandOff, gCenter);
-      const strandDecay = si === 0 ? 1.0 : 0.72;
-      // Whisper-opacity bridges so spiral galaxies remain the unmistakable visual hero!
-      const baseAlpha = isL
-        ? clamp((0.12 + pairWeight * 0.12) * strandDecay, 0.08, 0.24)
-        : clamp((0.06 + pairWeight * 0.08) * strandDecay, 0.05, 0.15);
+      const strandOff = si === 0 ? 0 : (si === 1 ? 0.72 : -0.72);
+      const ctrl = computeBezierControl3D(p0, p1, bridgeBow + si * 0.015, strandOff, gCenter);
+      const strandDecay = si === 0 ? 1.0 : 0.74;
+      // Calibrated dual-mode alpha & half-width (crisp in both Dark & Light/Ivory themes):
+      let baseAlpha, maxAlpha, hw;
+      if (isCr) {
+        baseAlpha = isL
+          ? (0.38 + pairWeight * 0.18) * strandDecay
+          : (0.52 + pairWeight * 0.22) * strandDecay;
+        maxAlpha = isL ? 0.56 : 0.76;
+        hw = isL
+          ? clamp((0.68 + pairWeight * 0.32) * (si === 0 ? 1.0 : 0.82), 0.58, 1.00)
+          : clamp((0.85 + pairWeight * 0.40) * (si === 0 ? 1.0 : 0.84), 0.72, 1.25);
+      } else {
+        baseAlpha = isL
+          ? (0.19 + pairWeight * 0.10) * strandDecay
+          : (0.21 + pairWeight * 0.11) * strandDecay;
+        maxAlpha = isL ? 0.34 : 0.38;
+        hw = isL
+          ? clamp(0.52 + pairWeight * 0.30, 0.52, 0.82)
+          : clamp(0.60 + pairWeight * 0.35, 0.60, 0.95);
+      }
       const alB = hitB
-        ? clamp((isL ? 0.54 : 0.48) * strandDecay, 0.20, 0.64)
-        : clamp(baseAlpha * crA * bri * (dim ? 0.22 : 1.0), 0.04, isL ? 0.34 : (isCr ? 0.20 : 0.16));
-      // Gossamer hairline half-width strictly in 0.42-0.78px!
-      const hw = hitB
-        ? clamp(0.68 + (1 - si * 0.16) * 0.24, 0.50, 0.92)
-        : clamp((0.42 + pairWeight * (isCr ? 0.36 : 0.30)) * (si === 0 ? 1.0 : 0.82), 0.42, 0.78);
-      // Restrained 8-10 subtle ambient pulses
-      const pulseSeed = !eco && (hitB || (si === 0 && emittedBridges < 9 && !dim)) ? (((emittedBridges * 0.318309) % 1) + 1) % 1 : -1.0;
+        ? clamp((isL ? 0.62 : 0.72) * strandDecay, 0.28, 0.78)
+        : clamp(baseAlpha * bri * (dim ? 0.18 : 1.0), 0.04, maxAlpha);
+      if (hitB) hw = clamp(hw * 1.12, 0.62, isL ? 1.08 : 1.32);
+      const pulseSeed = !eco && (hitB || (si === 0 && emittedBridges < 8 && !dim)) ? (((emittedBridges * 0.318309) % 1) + 1) % 1 : -1.0;
       pushSilkInstance(bridgeInst, p0, ctrl, p1, rgba4(c1, alB), rgba4(c2, alB), hw, pulseSeed, slotOf(st.u), slotOf(st.v));
       if (si === 0 && majorBridges.length < 20) {
         majorBridges.push({ p0, ctrl, p1, cA: c1, cB: c2, weight: pairWeight });
@@ -1006,8 +1175,12 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
       ? visClusterIds.filter((cid) => !connectedSet.has(cid)).length
       : 0;
 
-    // Tier 2: Intra-Galaxy Constellation Filaments (delicate internal threads: alF 0.05-0.11)
-    const totalFilBudget = eco ? 360 : (isCr ? 1150 : 900);
+    // Tier 2: Intra-Galaxy Constellation Skeleton
+    // - crisp: ALWAYS visible at panorama (baseFilFloor=0.92), <= 1,350 dark / <= 1,150 light
+    // - ribbon: 0 visibility at panorama (baseFilFloor=0.0 in uniform), gentle reveal only at close zoom < 1.15 or hover
+    const totalFilBudget = eco
+      ? (isCr ? 420 : 320)
+      : (isCr ? (isL ? 1150 : 1350) : 640);
     const nClusters = max(1, intraByCluster.size);
     const basePerCl = max(24, Math.floor(totalFilBudget / nClusters));
     let emittedFil = 0;
@@ -1034,9 +1207,12 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
       const clCap = min(list.length, max(basePerCl, Math.round(totalFilBudget * 0.24)), totalFilBudget - emittedFil);
       const deg = new Map();
       const hitC = hCl !== null && cid === hCl;
-      const filRgb = isObsidian ? mix3(SILVER_ARM_INNER, GOLD_BULGE, 0.38) : filCol(palCol(cid), isL);
+      const filRgb = isL
+        ? mix3(palCol(cid), [0.12, 0.16, 0.24], 0.32)
+        : (isObsidian ? mix3(SILVER_ARM_INNER, GOLD_BULGE, 0.38) : filCol(palCol(cid), false));
       const clSlot = slot !== undefined ? slot : -1;
       const clCen = frame ? [frame.cx, frame.cy, frame.cz] : gCenter;
+      const filBow = isCr ? 0.05 : 0.14;
       let pickedCl = 0;
 
       for (let k = 0; k < list.length && pickedCl < clCap; k += 1) {
@@ -1047,12 +1223,20 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
         deg.set(it.b, db + 1);
         const p0 = [cx[it.a], cy[it.a], cz[it.a] || 0];
         const p1 = [cx[it.b], cy[it.b], cz[it.b] || 0];
-        const ctrl = computeBezierControl3D(p0, p1, 0.12, 0, clCen);
+        const ctrl = computeBezierControl3D(p0, p1, filBow, 0, clCen);
         const simNorm = clamp((it.sim - 0.35) / 0.65, 0, 1);
-        const alF = hitC
-          ? clamp(0.14 + simNorm * 0.10, 0.10, 0.26)
-          : clamp((0.05 + simNorm * 0.06) * crA * min(1.35, bri), 0.05, isCr ? 0.15 : 0.11);
-        const hw = clamp(0.32 + simNorm * 0.26, 0.32, 0.58);
+        let alF, hw;
+        if (isCr) {
+          alF = hitC
+            ? clamp((isL ? 0.24 : 0.38) + simNorm * 0.12, 0.18, isL ? 0.36 : 0.52)
+            : clamp(((isL ? 0.18 : 0.24) + simNorm * (isL ? 0.10 : 0.16)) * min(1.35, bri) * (dim ? 0.22 : 1.0), 0.05, isL ? 0.30 : 0.44);
+          hw = isL ? clamp(0.32 + simNorm * 0.16, 0.32, 0.48) : clamp(0.38 + simNorm * 0.20, 0.38, 0.58);
+        } else {
+          alF = hitC
+            ? clamp((isL ? 0.16 : 0.20) + simNorm * 0.08, 0.12, 0.28)
+            : clamp(((isL ? 0.11 : 0.14) + simNorm * 0.06) * min(1.35, bri) * (dim ? 0.22 : 1.0), 0.04, 0.22);
+          hw = isL ? clamp(0.30 + simNorm * 0.14, 0.30, 0.44) : clamp(0.32 + simNorm * 0.18, 0.32, 0.50);
+        }
         pushSilkInstance(filamentInst, p0, ctrl, p1, rgba4(filRgb, alF), rgba4(filRgb, alF), hw, -1.0, clSlot, clSlot);
         pickedCl += 1;
         emittedFil += 1;
@@ -1060,50 +1244,38 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
     }
   }
 
-  // Tier 3: Hover / Selection 1-Hop & 2-Hop Semantic Pathway Ignition (T = 48, Golden HDR Pulse!)
+  // Tier 3: Closed-Endpoint Constellation Ignition (Invariant I2: NEVER emit edges to unlit dark nodes!)
   const activeIdx = selI >= 0 ? selI : (hovI >= 0 ? hovI : -1);
   if (activeIdx >= 0) {
     const hop1 = (selI >= 0 && isA(nbrs) && nbrs.length) ? nbrs : resolveNbrs3D(vs, mask, activeIdx, null).slice(0, 8);
     const f3 = [cx[activeIdx], cy[activeIdx], cz[activeIdx] || 0];
     const slot0 = slotOf(activeIdx);
-    const cFocus = isObsidian ? GOLD_CORE_HOT : filCol(ptColor(vs, activeIdx), isL);
-    const hop1Set = new Set([activeIdx, ...hop1]);
+    const cFocus = isObsidian ? GOLD_CORE_HOT : (isL ? mix3(ptColor(vs, activeIdx), [0.14, 0.18, 0.26], 0.25) : filCol(ptColor(vs, activeIdx), false));
 
     for (let i = 0; i < hop1.length; i += 1) {
       const nb = hop1[i];
       const p1 = [cx[nb], cy[nb], cz[nb] || 0];
       const ctrl = computeBezierControl3D(f3, p1, 0.16, 0, gCenter);
-      const cT = isObsidian ? GOLD_BULGE : filCol(ptColor(vs, nb), isL);
-      const al1 = clamp((0.88 - i * 0.05) * min(1.2, bri), 0.48, 0.96);
-      const hw1 = clamp(1.35 - i * 0.06, 0.85, 1.50);
-      pushSilkInstance(focusInst, f3, ctrl, p1, rgba4(cFocus, al1), rgba4(cT, al1 * 0.86), hw1, !eco ? ((i * 0.23) % 1) : -1.0, slot0, slotOf(nb));
+      const cT = isObsidian ? GOLD_BULGE : (isL ? mix3(ptColor(vs, nb), [0.14, 0.18, 0.26], 0.22) : filCol(ptColor(vs, nb), false));
+      const al1 = clamp((0.90 - i * 0.045) * min(1.2, bri), 0.54, 0.96);
+      const hw1 = clamp(1.22 - i * 0.05, 0.78, 1.32);
+      pushSilkInstance(focusInst, f3, ctrl, p1, rgba4(cFocus, al1), rgba4(cT, al1 * 0.88), hw1, !eco ? ((i * 0.23) % 1) : -1.0, slot0, slotOf(nb));
     }
 
-    // 2-hop semantic pathways fanning smoothly from top 1-hop neighbors via O(degree) CSR lookup
-    if (links.length && hop1.length) {
-      const csr = ensureVectorCsr3D(vs);
-      const hop2Cap = eco ? 10 : 22;
-      let hop2Cnt = 0;
-      const seenPair = new Set();
-      const top1N = min(5, hop1.length);
-      for (let h = 0; h < top1N && hop2Cnt < hop2Cap; h += 1) {
-        const mid = hop1[h];
-        if (!csr || mid < 0 || mid >= csr.count) continue;
-        const start = csr.head[mid], end = csr.head[mid + 1];
-        for (let p = start; p < end && hop2Cnt < hop2Cap; p += 1) {
-          const dst = csr.nbr[p];
-          if (hop1Set.has(dst) || (mask && !mask[dst])) continue;
-          const pk = mid < dst ? mid + ":" + dst : dst + ":" + mid;
-          if (seenPair.has(pk)) continue;
-          seenPair.add(pk);
-          const pM = [cx[mid], cy[mid], cz[mid] || 0];
-          const pD = [cx[dst], cy[dst], cz[dst] || 0];
-          const ctrl = computeBezierControl3D(pM, pD, 0.14, 0, gCenter);
-          const c2A = isObsidian ? GOLD_BULGE : filCol(ptColor(vs, mid), isL);
-          const c2B = isObsidian ? SILVER_ARM_INNER : filCol(ptColor(vs, dst), isL);
-          pushSilkInstance(focusInst, pM, ctrl, pD, rgba4(c2A, 0.42), rgba4(c2B, 0.26), 0.68, !eco && hop2Cnt < 12 ? ((hop2Cnt * 0.17 + 0.4) % 1) : -1.0, slotOf(mid), slotOf(dst));
-          hop2Cnt += 1;
-        }
+    // 2-hop pathways ONLY when hopDepth >= 2 AND endpoints are simultaneously lit in hop2Set!
+    const effHopDepth = hopDepth || 1;
+    if (effHopDepth >= 2 && links.length && hop1.length) {
+      const pairs2 = isA(hop2Pairs)
+        ? hop2Pairs
+        : collectVectorHop2Nodes3D(vs, mask, activeIdx, hop1, effHopDepth, eco ? 8 : 12).hop2Pairs;
+      for (let h = 0; h < pairs2.length; h += 1) {
+        const [mid, dst] = pairs2[h];
+        const pM = [cx[mid], cy[mid], cz[mid] || 0];
+        const pD = [cx[dst], cy[dst], cz[dst] || 0];
+        const ctrl = computeBezierControl3D(pM, pD, 0.14, 0, gCenter);
+        const c2A = isObsidian ? GOLD_BULGE : filCol(ptColor(vs, mid), isL);
+        const c2B = isObsidian ? SILVER_ARM_INNER : filCol(ptColor(vs, dst), isL);
+        pushSilkInstance(focusInst, pM, ctrl, pD, rgba4(c2A, 0.54), rgba4(c2B, 0.44), 0.66, !eco && h < 8 ? ((h * 0.17 + 0.4) % 1) : -1.0, slotOf(mid), slotOf(dst));
       }
     }
   }
@@ -1124,7 +1296,7 @@ export function buildVectorSilkEdges3D(vs, mask, frameInfo, opts, helpers) {
 }
 
 /**
- * Lightweight hover-only 1-hop & 2-hop focus pathway builder (ZERO star/dust/bridge re-upload on mouseover!).
+ * Lightweight hover-only 1-hop focus pathway builder (Invariant I2: 0 unlit 2-hop dark lines!).
  */
 export function buildVectorHoverFocus3D(vs, mask, frameInfo, opts, helpers) {
   const { isL, eco, bri, hovI, colorway } = opts;
@@ -1145,39 +1317,13 @@ export function buildVectorHoverFocus3D(vs, mask, frameInfo, opts, helpers) {
   const hop1 = resolveNbrs3D(vs, mask, hovI, null).slice(0, 8);
   const f3 = [cx[hovI], cy[hovI], cz[hovI] || 0];
   const slot0 = slotOf(hovI);
-  const cFocus = isObsidian ? GOLD_CORE_HOT : filCol(ptColor(vs, hovI), isL);
-  const hop1Set = new Set([hovI, ...hop1]);
+  const cFocus = isObsidian ? GOLD_CORE_HOT : (isL ? mix3(ptColor(vs, hovI), [0.14, 0.18, 0.26], 0.25) : filCol(ptColor(vs, hovI), false));
   for (let i = 0; i < hop1.length; i += 1) {
     const nb = hop1[i], p1 = [cx[nb], cy[nb], cz[nb] || 0];
     const ctrl = computeBezierControl3D(f3, p1, 0.16, 0, gCenter);
-    const cT = isObsidian ? GOLD_BULGE : filCol(ptColor(vs, nb), isL);
-    const al1 = clamp((0.88 - i * 0.05) * min(1.2, bri), 0.48, 0.96);
-    pushSilkInstance(focusInst, f3, ctrl, p1, rgba4(cFocus, al1), rgba4(cT, al1 * 0.86), clamp(1.35 - i * 0.06, 0.85, 1.50), !eco ? ((i * 0.23) % 1) : -1.0, slot0, slotOf(nb));
-  }
-  const csr = ensureVectorCsr3D(vs);
-  if (csr && csr.nbr.length && hop1.length) {
-    const hop2Cap = eco ? 8 : 18;
-    const seenPair = new Set();
-    let hop2Cnt = 0;
-    const top1N = min(5, hop1.length);
-    for (let h = 0; h < top1N && hop2Cnt < hop2Cap; h += 1) {
-      const mid = hop1[h];
-      if (mid < 0 || mid >= csr.count) continue;
-      const start = csr.head[mid], end = csr.head[mid + 1];
-      for (let p = start; p < end && hop2Cnt < hop2Cap; p += 1) {
-        const dst = csr.nbr[p];
-        if (hop1Set.has(dst) || (mask && !mask[dst])) continue;
-        const pk = mid < dst ? mid + ":" + dst : dst + ":" + mid;
-        if (seenPair.has(pk)) continue;
-        seenPair.add(pk);
-        const pM = [cx[mid], cy[mid], cz[mid] || 0], pD = [cx[dst], cy[dst], cz[dst] || 0];
-        const ctrl = computeBezierControl3D(pM, pD, 0.14, 0, gCenter);
-        const c2A = isObsidian ? GOLD_BULGE : filCol(ptColor(vs, mid), isL);
-        const c2B = isObsidian ? SILVER_ARM_INNER : filCol(ptColor(vs, dst), isL);
-        pushSilkInstance(focusInst, pM, ctrl, pD, rgba4(c2A, 0.42), rgba4(c2B, 0.26), 0.68, !eco && hop2Cnt < 10 ? ((hop2Cnt * 0.17 + 0.4) % 1) : -1.0, slotOf(mid), slotOf(dst));
-        hop2Cnt += 1;
-      }
-    }
+    const cT = isObsidian ? GOLD_BULGE : (isL ? mix3(ptColor(vs, nb), [0.14, 0.18, 0.26], 0.22) : filCol(ptColor(vs, nb), false));
+    const al1 = clamp((0.88 - i * 0.05) * min(1.2, bri), 0.50, 0.96);
+    pushSilkInstance(focusInst, f3, ctrl, p1, rgba4(cFocus, al1), rgba4(cT, al1 * 0.88), clamp(1.22 - i * 0.05, 0.78, 1.32), !eco ? ((i * 0.23) % 1) : -1.0, slot0, slotOf(nb));
   }
   return focusInst;
 }
@@ -1373,13 +1519,14 @@ export function appendProbeSilkInstances3D(outFoc, probe, vs, idToSlot, acc3, pH
  * Build 3-tier instanced silk curve buffers for 3D Graph mode (backbone T=36, dust T=20, 1-hop & 2-hop focus T=48).
  */
 export function buildGraphSilkEdges3D(edges, nPos, nMap, opts, helpers) {
-  const { selId, hovId, isL, eco, isCr, isFoc, bri } = opts;
+  const { selId, hovId, isL, eco, isCr, isFoc, bri, hopDepth, litHop2Set, colorway } = opts;
   const { nodeCol, filCol, rgba4, acc3 } = helpers;
   const lP = [], lC = [], brInst = [], filInst = [], focInst = [];
   const activeId = selId || hovId;
-  const crA = isCr ? 1.22 : 1.0;
   const dimF = activeId ? 0.14 : 1.0;
-  const dustC = filCol(nodeCol("memory"), isL);
+  const isArchival = colorway === "archival_ivory";
+  const dustC = isL ? mix3(nodeCol("memory"), [0.12, 0.16, 0.24], 0.30) : filCol(nodeCol("memory"), false);
+  const lightTrunk = isArchival ? [68 / 255, 58 / 255, 46 / 255] : mix3(acc3 || [0.22, 0.42, 0.64], [28 / 255, 42 / 255, 66 / 255], 0.58);
 
   addRings3D(lP, lC, isL, acc3);
   const picked = selectGraphEdges3D(edges, nPos, nMap, { selId, hovId, isFocusOnly: isFoc, isCrisp: isCr, isEco: eco });
@@ -1392,20 +1539,32 @@ export function buildGraphSilkEdges3D(edges, nPos, nMap, opts, helpers) {
     const it = picked.focus[i];
     const cA = filCol(nodeCol((it.nA && it.nA.node_type) || "topic"), isL);
     const cB = filCol(nodeCol((it.nB && it.nB.node_type) || "topic"), isL);
-    addCurve(focInst, it.a, it.b, rgba4(cA, clamp((0.88 - i * 0.014) * min(1.25, bri), 0.44, 0.94)), rgba4(cB, clamp((0.78 - i * 0.012) * min(1.25, bri), 0.38, 0.88)), 0.15, clamp(1.32 - i * 0.015, 0.72, 1.40), !eco && i < 20 ? ((i * 0.23) % 1) : -1);
+    addCurve(focInst, it.a, it.b, rgba4(cA, clamp((0.88 - i * 0.014) * min(1.25, bri), 0.48, 0.94)), rgba4(cB, clamp((0.80 - i * 0.012) * min(1.25, bri), 0.42, 0.90)), 0.15, clamp(1.24 - i * 0.014, 0.72, 1.32), !eco && i < 20 ? ((i * 0.23) % 1) : -1);
   }
-  for (let i = 0; i < min(picked.focusHop2.length, eco ? 10 : 28); i += 1) {
-    const it = picked.focusHop2[i];
-    const cA = filCol(nodeCol((it.nA && it.nA.node_type) || "topic"), isL);
-    const cB = filCol(nodeCol((it.nB && it.nB.node_type) || "topic"), isL);
-    addCurve(focInst, it.a, it.b, rgba4(cA, 0.32), rgba4(cB, 0.24), 0.13, 0.60, !eco && i < 10 ? ((i * 0.31) % 1) : -1);
+  // Invariant I2: 2-hop graph focus edges ONLY when hopDepth >= 2 AND both endpoints are lit!
+  if ((hopDepth || 1) >= 2) {
+    const maxHop2 = min(picked.focusHop2.length, eco ? 10 : 16);
+    for (let i = 0; i < maxHop2; i += 1) {
+      const it = picked.focusHop2[i];
+      if (litHop2Set && (!litHop2Set.has(it.e.source) && !litHop2Set.has(it.e.target))) continue;
+      const cA = filCol(nodeCol((it.nA && it.nA.node_type) || "topic"), isL);
+      const cB = filCol(nodeCol((it.nB && it.nB.node_type) || "topic"), isL);
+      addCurve(focInst, it.a, it.b, rgba4(cA, 0.48), rgba4(cB, 0.40), 0.13, 0.60, !eco && i < 8 ? ((i * 0.31) % 1) : -1);
+    }
   }
+  const graphBow = isCr ? 0.06 : 0.22;
   for (let i = 0; i < picked.ambientRibbons.length; i += 1) {
     const it = picked.ambientRibbons[i];
-    const cA = filCol(nodeCol((it.nA && it.nA.node_type) || "topic"), isL);
-    const cB = filCol(nodeCol((it.nB && it.nB.node_type) || "topic"), isL);
-    const alH = clamp(((isL ? 0.12 : 0.11) + it.wN * (isL ? 0.12 : 0.13)) * max(0.45, it.degAtten * 1.25) * crA * bri * dimF, 0.05, isL ? 0.28 : (isCr ? 0.26 : 0.22));
-    addCurve(brInst, it.a, it.b, rgba4(cA, alH), rgba4(cB, alH), 0.14, clamp((0.42 + it.wN * (isCr ? 0.34 : 0.28)) * max(0.80, it.degAtten * 1.1), 0.42, 0.78), !eco && !activeId && i < 9 ? ((i * 0.371) % 1) : -1);
+    const cA = isCr && isL ? lightTrunk : filCol(nodeCol((it.nA && it.nA.node_type) || "topic"), isL);
+    const cB = isCr && isL ? lightTrunk : filCol(nodeCol((it.nB && it.nB.node_type) || "topic"), isL);
+    const baseAl = isCr
+      ? (isL ? 0.26 + it.wN * 0.16 : 0.34 + it.wN * 0.22)
+      : (isL ? 0.16 + it.wN * 0.12 : 0.18 + it.wN * 0.14);
+    const alH = clamp(baseAl * max(0.50, it.degAtten * 1.25) * bri * dimF, 0.05, isCr ? (isL ? 0.46 : 0.62) : (isL ? 0.30 : 0.36));
+    const hw = isCr
+      ? clamp((isL ? 0.62 + it.wN * 0.34 : 0.78 + it.wN * 0.38) * max(0.82, it.degAtten * 1.08), 0.56, isL ? 0.98 : 1.18)
+      : clamp((isL ? 0.48 + it.wN * 0.28 : 0.54 + it.wN * 0.30) * max(0.82, it.degAtten * 1.08), 0.46, isL ? 0.80 : 0.88);
+    addCurve(brInst, it.a, it.b, rgba4(cA, alH), rgba4(cB, alH), graphBow, hw, !eco && !activeId && i < 8 ? ((i * 0.371) % 1) : -1);
   }
   // Nearest-community fallback for any graph community lacking cross-community bridges
   if (!isFoc && nMap.size >= 2) {
@@ -1442,16 +1601,18 @@ export function buildGraphSilkEdges3D(edges, nPos, nMap, opts, helpers) {
         const ha = commHub.get(best[0]), hb = commHub.get(best[1]);
         const cA = filCol(nodeCol((ha.nd && ha.nd.node_type) || "topic"), isL);
         const cB = filCol(nodeCol((hb.nd && hb.nd.node_type) || "topic"), isL);
-        const alFb = clamp((isL ? 0.14 : 0.08) * bri * dimF, 0.04, 0.20);
-        addCurve(brInst, ha.pos, hb.pos, rgba4(cA, alFb), rgba4(cB, alFb), 0.16, 0.48, -1);
+        const alFb = clamp((isCr ? (isL ? 0.24 : 0.30) : (isL ? 0.16 : 0.18)) * bri * dimF, 0.05, 0.34);
+        addCurve(brInst, ha.pos, hb.pos, rgba4(cA, alFb), rgba4(cB, alFb), graphBow, isCr ? 0.68 : 0.54, -1);
         uf.set(fR(best[0]), fR(best[1]));
       }
     }
   }
-  for (let i = 0; i < picked.ambientDust.length; i += 1) {
-    const it = picked.ambientDust[i];
-    const c4 = rgba4(dustC, clamp(0.09 * it.degAtten * 1.25 * crA * bri * dimF, 0.04, 0.12));
-    addCurve(filInst, it.a, it.b, c4, c4, 0.10, 0.38, -1);
+  if (isCr) {
+    for (let i = 0; i < picked.ambientDust.length; i += 1) {
+      const it = picked.ambientDust[i];
+      const c4 = rgba4(dustC, clamp((isL ? 0.14 : 0.19) * it.degAtten * 1.25 * bri * dimF, 0.05, isL ? 0.22 : 0.30));
+      addCurve(filInst, it.a, it.b, c4, c4, 0.06, isL ? 0.38 : 0.44, -1);
+    }
   }
   return { lP, lC, brInst, filInst, focInst };
 }
@@ -1462,7 +1623,7 @@ export function buildGraphSilkEdges3D(edges, nPos, nMap, opts, helpers) {
  */
 export function updateClusterUniformBuffers3D(S, dt) {
   const frames = S.clFrames;
-  const isL = !!(S.tokens && S.tokens.isLight);
+  const isL = !!(S.tokens && S.tokens.isLight) || S.starColorway === "archival_ivory";
   const hasFocus = !!(S.sel || S.hCl !== null || S.hovIdx >= 0 || (S.probe && S.probe.hits && S.probe.hits.length));
   let activeSlot = -1;
   if (S.hCl !== null && S.clIdToSlot.has(S.hCl)) activeSlot = S.clIdToSlot.get(S.hCl);
@@ -1473,10 +1634,15 @@ export function updateClusterUniformBuffers3D(S, dt) {
   }
   S.frozenSlot = activeSlot;
 
-  const zoomFactor = clamp((2.35 - S.dist) / 0.95, 0, 1);
   const isCr = S.eSty === "crisp";
   const isFoc = S.eSty === "focus" || S.eDen === "focus";
+  // In ribbon mode: strictly 0 intra-cluster clutter at panorama (S.dist >= 1.15); soft reveal only when zoomed inside!
+  // In crisp  mode: panorama ALWAYS renders crisp intra-cluster bone skeleton (baseFilFloor = 0.92)!
+  const zoomFactor = isCr
+    ? clamp((2.45 - S.dist) / 1.0, 0, 1)
+    : clamp((1.15 - S.dist) / 0.55, 0, 1);
 
+  let phaseHash = 0;
   for (let i = 0; i < 64; i += 1) {
     const off = i * 4;
     if (i >= frames.length) {
@@ -1488,34 +1654,37 @@ export function updateClusterUniformBuffers3D(S, dt) {
     if (S.mot && !S.redM && dt > 0 && S.mode === "vector" && frames.length > 0 && i !== activeSlot) {
       S.clPhases[i] = (S.clPhases[i] + dt * f.spinSpeed * f.spinDir) % (PI * 2);
     }
+    phaseHash += S.clPhases[i] * (1 + i * 0.37);
     const dTgt = hypot(S.tgt[0] - f.cx, S.tgt[1] - f.cy, S.tgt[2] - f.cz);
     const dEye = hypot(S.eye[0] - f.cx, S.eye[1] - f.cy, S.eye[2] - f.cz);
     const proxTgt = clamp(1 - (dTgt - f.diskRadius * 0.9) / max(0.35, f.diskRadius * 2.4), 0, 1);
     const proxEye = clamp(1 - (dEye - f.diskRadius * 1.4) / max(0.65, f.diskRadius * 3.8), 0, 1);
-    // Subtle panorama internal filament floor (0.22 / crisp 0.38) ramping smoothly to 0.85 on zoom/hover
-    const baseFilFloor = isCr ? 0.38 : 0.22;
+    const baseFilFloor = isCr ? 0.92 : 0.0;
     let filAlpha = isFoc ? 0.0 : max(baseFilFloor, zoomFactor * max(proxTgt, proxEye * 0.85));
-    if (i === activeSlot && !isFoc) filAlpha = max(filAlpha, 0.85);
+    if (S.hCl !== null && i === activeSlot && !isFoc) filAlpha = max(filAlpha, 0.85);
 
     let clDim = 1.0;
-    if (hasFocus && activeSlot >= 0 && i !== activeSlot) clDim = isL ? 0.30 : 0.24;
-    else if (hasFocus && activeSlot < 0 && S.probe) clDim = isL ? 0.32 : 0.28;
+    if (hasFocus && activeSlot >= 0 && i !== activeSlot) clDim = isL ? 0.24 : 0.18;
+    else if (hasFocus && activeSlot < 0 && S.probe) clDim = isL ? 0.28 : 0.24;
 
     S.clCenterBuf[off] = f.cx; S.clCenterBuf[off + 1] = f.cy; S.clCenterBuf[off + 2] = f.cz; S.clCenterBuf[off + 3] = filAlpha;
     S.clNormalBuf[off] = f.n[0]; S.clNormalBuf[off + 1] = f.n[1]; S.clNormalBuf[off + 2] = f.n[2]; S.clNormalBuf[off + 3] = clDim;
   }
+  S.phaseHash = phaseHash;
 }
 
 /**
  * Pack all vector-mode GPU buffers (stars, whisper core haze / light watercolor nebula,
  * 3-tier instanced Bezier silk curves, probe rays, and GPU procedural spiral star-dust).
+ * Caches cluster frames & cleaned display labels per dataset so selection never re-runs PCA or 10k regexes!
  */
 export function buildVectorScene3D(S, helpers) {
   const vs = S.vData;
   const { palCol, filCol, ptColor, rgba4, cleanDisplayLabel } = helpers;
   if (!vs || !vs.count) return null;
 
-  const frameInfo = resolveClusterFrames3D(vs.clusters, vs.columns, vs.count);
+  const frameInfo = getCachedClusterFrames3D(vs);
+  const cleanedLabels = getCachedCleanLabels3D(vs, cleanDisplayLabel);
   const c = vs.columns, { x: cx, y: cy, z: cz, w: cw, d: cd, id: cid } = c, mask = S.vMask, n = vs.count;
   const pos = [], col = [], sz = [], al = [], kd = [], tm = [], slotArr = [], meta = [];
   const hasSel = !!(S.sel && S.sel.kind === "memory"), selId = hasSel ? S.sel.id : "";
@@ -1526,7 +1695,10 @@ export function buildVectorScene3D(S, helpers) {
     focusX = cx[selI]; focusY = cy[selI]; focusZ = cz[selI] || 0;
     focusSlot = c.c ? (frameInfo.idToSlot.get(c.c[selI]) ?? -1) : -1;
   }
+  const hopDepth = (S.sel && Number(S.sel.hopDepth)) || S.hopDepth || 1;
   const nbrs = selI >= 0 ? resolveNbrs3D(vs, mask, selI, S.sel.neighbors).slice(0, 8) : [], nbrSet = new Set(nbrs);
+  const hop2Info = selI >= 0 ? collectVectorHop2Nodes3D(vs, mask, selI, nbrs, hopDepth, S.tier === "eco" ? 8 : 12) : { hop2List: [], hop2Set: new Set(), hop2Pairs: [] };
+  const hop2Set = hop2Info.hop2Set;
   const pSet = S.probe ? S.probe.hitSet : null, hCl = S.hCl !== null && isFin(S.hCl) ? S.hCl : null;
   const isL = !!S.tokens.isLight || S.starColorway === "archival_ivory";
   const isObsv = !isL && S.starColorway === "observatory";
@@ -1539,25 +1711,70 @@ export function buildVectorScene3D(S, helpers) {
   const heroes = [], clVis = new Map();
   const minTs = (vs.timeline && vs.timeline.min_ts) || 0, maxTs = (vs.timeline && vs.timeline.max_ts) || 0, spanTs = maxTs > minTs ? (maxTs - minTs) : 0;
 
-  const emit = (i, isPin, isSel, isNbr, isPH, isPHov, isMag) => {
+  // Compact per-emitted-vertex base cache for <1.5ms fast incremental selection updates
+  const origIdx = [];
+  const baseCol = [];
+  const baseSz = [];
+  const baseAl = [];
+  const baseKd = [];
+  const basePri = [];
+
+  const emit = (i, isPin, isSel, isNbr, isNbr2, isPH, isPHov, isMag) => {
     const mid = cid[i], hi = isSel || isPHov, foc = hi || isPH, star = isPin || isMag, inH = hCl !== null && c.c && c.c[i] === hCl;
-    const rgb = hi ? gold : ptColor(vs, i, star || foc, frameInfo), imp = (cw[i] || 30) / 100, isMid = !star && (cd[i] === 3 || imp >= 0.62);
+    const baseRgb = ptColor(vs, i, star, frameInfo);
+    const rgb = hi ? gold : (isNbr ? ptColor(vs, i, true, frameInfo) : baseRgb);
+    const imp = (cw[i] || 30) / 100, isMid = !star && (cd[i] === 3 || imp >= 0.62);
     const rawTs = c.ts ? Number(c.ts[i] || 0) : 0, clSlot = c.c ? (frameInfo.idToSlot.get(c.c[i]) ?? -1) : -1;
+    const bSz = isPin ? 7.0 : isMag ? 5.6 : isMid ? 3.8 : (isObsv ? 2.4 + imp * 0.95 : 2.0 + imp * 0.85);
+    const bAl = star ? (isL || isObsv ? 0.96 : 0.80) : isMid ? (isL ? 0.78 : (isObsv ? 0.88 : 0.52)) : baseA;
+    const bKd = star ? 1 : 0;
+    const bPri = (isPin ? 86 : 28) + (cw[i] || 0) * 0.4;
+
+    origIdx.push(i);
+    baseCol.push(baseRgb[0], baseRgb[1], baseRgb[2]);
+    baseSz.push(bSz);
+    baseAl.push(bAl);
+    baseKd.push(bKd);
+    basePri.push(bPri);
+
     pos.push(cx[i], cy[i], cz[i] || 0); col.push(rgb[0], rgb[1], rgb[2]);
-    sz.push(hi ? 12.0 : isPH ? 9.2 : isNbr ? 6.8 : isPin ? 7.0 : isMag ? 5.6 : isMid ? 3.8 : (isObsv ? 2.4 + imp * 0.95 : 2.0 + imp * 0.85));
-    al.push(foc ? 1.0 : isNbr || inH ? 0.94 : star ? (isL || isObsv ? 0.96 : 0.80) : dim ? (isL ? 0.16 : 0.14) : isMid ? (isL ? 0.78 : (isObsv ? 0.88 : 0.52)) : baseA);
-    kd.push(hi ? 2 : star ? 1 : 0); tm.push(spanTs > 0 && rawTs > 0 ? clamp((rawTs - minTs) / spanTs, 0, 1) : -1); slotArr.push(clSlot);
-    meta.push({ kind: "memory", id: mid, index: i, label: cleanDisplayLabel((c.lbl && c.lbl[i]) || mid), labelCleaned: true, role: foc ? "focus" : isNbr ? "neighbor" : "normal", priority: isSel ? 240 : isPHov ? 235 : isPH ? 210 : isNbr ? 170 : (isPin ? 86 : 28) + (cw[i] || 0) * 0.4 });
+    sz.push(hi ? 13.5 : isPH ? 9.2 : isNbr ? 9.2 : isNbr2 ? 6.2 : bSz);
+    // 1-hop gets aKind=4.0 + alpha=0.98 (immune to clDim!); 2-hop gets alpha=0.92 (>=0.91 clDim immune!)
+    al.push(foc ? 1.0 : isNbr ? 0.98 : isNbr2 ? 0.92 : inH ? 0.94 : dim ? (isL ? 0.16 : 0.14) : bAl);
+    kd.push(hi ? 2 : isNbr ? 4 : isNbr2 ? 1 : bKd);
+    tm.push(spanTs > 0 && rawTs > 0 ? clamp((rawTs - minTs) / spanTs, 0, 1) : -1);
+    slotArr.push(clSlot);
+    meta.push({
+      kind: "memory", id: mid, index: i, label: cleanedLabels[i], labelCleaned: true,
+      role: foc ? "focus" : isNbr ? "neighbor" : isNbr2 ? "neighbor2" : "normal",
+      priority: isSel ? 240 : isPHov ? 235 : isPH ? 210 : isNbr ? 185 : isNbr2 ? 152 : bPri,
+    });
   };
   const heroCap = min(140, max(12, Math.round(n * 0.05))); let magH = 0;
   for (let i = 0; i < n; i += 1) {
     if (mask && !mask[i]) continue;
     if (c.c) clVis.set(c.c[i], (clVis.get(c.c[i]) || 0) + 1);
-    const mid = cid[i], isPin = cd[i] === 4, isSel = i === selI, isNbr = nbrSet.has(i), isPH = !!(pSet && pSet.has(mid)), isPHov = !!(pHov && mid === pHov);
+    const mid = cid[i], isPin = cd[i] === 4, isSel = i === selI, isNbr = nbrSet.has(i), isNbr2 = hop2Set.has(i), isPH = !!(pSet && pSet.has(mid)), isPHov = !!(pHov && mid === pHov);
     const isMag = !isPin && (cw[i] || 0) >= 84 && magH < heroCap; if (isMag) magH += 1;
-    if (isSel || isPHov || isPH || isNbr || isPin || isMag) heroes.push([i, isPin, isSel, isNbr, isPH, isPHov, isMag]); else emit(i, false, false, false, false, false, false);
+    if (isSel || isPHov || isPH || isNbr || isNbr2 || isPin || isMag) heroes.push([i, isPin, isSel, isNbr, isNbr2, isPH, isPHov, isMag]); else emit(i, false, false, false, false, false, false, false);
   }
   for (const h of heroes) emit(...h);
+
+  const focusEndpoints = [];
+  for (let k = 0; k < nbrs.length; k += 1) {
+    const ni = nbrs[k];
+    focusEndpoints.push({
+      kind: "memory",
+      id: cid[ni],
+      index: ni,
+      label: cleanedLabels[ni],
+      wx: cx[ni],
+      wy: cy[ni],
+      wz: cz[ni] || 0,
+      clSlot: c.c ? (frameInfo.idToSlot.get(c.c[ni]) ?? -1) : -1,
+      cid: c.c ? c.c[ni] : 0,
+    });
+  }
 
   const nV = [], selCid = selI >= 0 && c.c ? c.c[selI] : hCl, eco = S.tier === "eco";
   const hazeBase = isL ? 0.18 : (isObsv ? 0.11 : isSpec ? 0.15 : 0.13);
@@ -1572,11 +1789,132 @@ export function buildVectorScene3D(S, helpers) {
     pushCloud3D(nV, cl.cx || 0, cl.cy || 0, cl.cz || 0, clamp(cl.disk_radius || cl.radius || 0.20, 0.14, 0.40), palCol(cl.id), hazeAl, cl.id, isL, eco, S.acc3, isObsv, fr);
   }
 
-  const silk = buildVectorSilkEdges3D(vs, mask, frameInfo, { isL, eco, isCr: S.eSty === "crisp", isFoc: S.eSty === "focus" || S.eDen === "focus", bri: S.eBri, dim, hCl, selI, hovI: S.hovIdx, nbrs, colorway: S.starColorway }, { palCol, filCol, ptColor: (v, idx) => ptColor(v, idx, false, frameInfo), rgba4, acc3: S.acc3 });
+  const silk = buildVectorSilkEdges3D(vs, mask, frameInfo, { isL, eco, isCr: S.eSty === "crisp", isFoc: S.eSty === "focus" || S.eDen === "focus", bri: S.eBri, dim, hCl, selI, hovI: S.hovIdx, nbrs, hopDepth, hop2Pairs: hop2Info.hop2Pairs, colorway: S.starColorway }, { palCol, filCol, ptColor: (v, idx) => ptColor(v, idx, false, frameInfo), rgba4, acc3: S.acc3 });
   appendProbeSilkInstances3D(silk.focusInst, S.probe, vs, frameInfo.idToSlot, S.acc3, S.pHov);
   const vpScale = clamp(sqrt((max(200, S.w || 1280) * max(200, S.h || 720)) / 921600), 0.5, 1);
   const dust = buildProceduralSpiralDust3D(frameInfo, silk.majorBridges, { isL, tier: S.tier, colorway: S.starColorway, vpScale }, { palCol });
-  return { frameInfo, focusX, focusY, focusZ, focusSlot, clVis, pos, col, sz, al, kd, tm, slotArr, meta, nV, silk, dust };
+  const baseCache = {
+    vs, mask, colorBy: S.colorBy, starColorway: S.starColorway, isL, hCl, hasProbe: !!(pSet && pSet.size),
+    origIdx: new Int32Array(origIdx),
+    baseCol: new F32(baseCol),
+    baseSz: new F32(baseSz),
+    baseAl: new F32(baseAl),
+    baseKd: new F32(baseKd),
+    basePri: new F32(basePri),
+    interleaved: null,
+  };
+  return { frameInfo, focusX, focusY, focusZ, focusSlot, focusEndpoints, clVis, pos, col, sz, al, kd, tm, slotArr, meta, nV, silk, dust, baseCache };
+}
+
+/**
+ * Fast incremental vector selection patch (<1.5ms on 10,785 stars vs 80-180ms full scene rebuild!).
+ * Updates ONLY aColor/aSize/aAlpha/aKind in the cached interleaved Float32Array + rebuilds focus silk curves!
+ */
+export function applyVectorSelectionFast3D(S, helpers) {
+  const bc = S._vecBaseCache;
+  const vs = S.vData;
+  const isL = !!S.tokens.isLight || S.starColorway === "archival_ivory";
+  if (
+    !bc || !bc.interleaved || !vs || bc.vs !== vs || bc.mask !== S.vMask ||
+    bc.colorBy !== S.colorBy || bc.starColorway !== S.starColorway || bc.isL !== isL ||
+    bc.hCl !== S.hCl || bc.hasProbe || (S.probe && S.probe.hitSet && S.probe.hitSet.size)
+  ) {
+    return null;
+  }
+  const { filCol, ptColor, rgba4, cleanDisplayLabel } = helpers;
+  const frameInfo = { frames: S.clFrames, idToSlot: S.clIdToSlot };
+  const cleanedLabels = getCachedCleanLabels3D(vs, cleanDisplayLabel);
+  const c = vs.columns, { x: cx, y: cy, z: cz, id: cid } = c, cc = c.c || [], mask = S.vMask, n = vs.count;
+  const hasSel = !!(S.sel && S.sel.kind === "memory"), selId = hasSel ? S.sel.id : "";
+  let selI = hasSel && isFin(S.sel.index) ? S.sel.index : -1;
+  if (hasSel && (selI < 0 || selI >= n || cid[selI] !== selId)) selI = cid.indexOf(selId);
+  let focusX = NaN, focusY = NaN, focusZ = NaN, focusSlot = -1;
+  if (selI >= 0) {
+    focusX = cx[selI]; focusY = cy[selI]; focusZ = cz[selI] || 0;
+    focusSlot = cc.length ? (S.clIdToSlot.get(cc[selI]) ?? -1) : -1;
+  }
+  const hopDepth = (S.sel && Number(S.sel.hopDepth)) || S.hopDepth || 1;
+  const nbrs = selI >= 0 ? resolveNbrs3D(vs, mask, selI, S.sel.neighbors).slice(0, 8) : [];
+  const nbrSet = new Set(nbrs);
+  const hop2Info = selI >= 0 ? collectVectorHop2Nodes3D(vs, mask, selI, nbrs, hopDepth, S.tier === "eco" ? 8 : 12) : { hop2List: [], hop2Set: new Set(), hop2Pairs: [] };
+  const hop2Set = hop2Info.hop2Set;
+  const isObsv = !isL && S.starColorway === "observatory";
+  const isObsidian = !isL && S.starColorway === "obsidian_gold";
+  const gold = isObsv ? [0.97, 0.88, 0.62] : [1.0, 0.94, 0.78];
+  const dim = selI >= 0;
+  const dimA = isL ? 0.16 : 0.14;
+  const buf = bc.interleaved;
+  const oIdx = bc.origIdx, bCol = bc.baseCol, bSz = bc.baseSz, bAl = bc.baseAl, bKd = bc.baseKd, bPri = bc.basePri;
+  const meta = S.ptMeta;
+  const ptCnt = S.ptCnt;
+
+  for (let v = 0; v < ptCnt; v += 1) {
+    const i = oIdx[v];
+    const o = v * 11;
+    const c3 = v * 3;
+    const isSel = i === selI;
+    const isNbr = dim && nbrSet.has(i);
+    const isNbr2 = dim && hop2Set.has(i);
+    if (isSel) {
+      buf[o + 3] = gold[0]; buf[o + 4] = gold[1]; buf[o + 5] = gold[2];
+      buf[o + 6] = 13.5; buf[o + 7] = 1.0; buf[o + 8] = 2;
+      meta[v].role = "focus"; meta[v].priority = 240;
+    } else if (isNbr) {
+      const nc = ptColor(vs, i, true, frameInfo);
+      buf[o + 3] = nc[0]; buf[o + 4] = nc[1]; buf[o + 5] = nc[2];
+      buf[o + 6] = 9.2; buf[o + 7] = 0.98; buf[o + 8] = 4;
+      meta[v].role = "neighbor"; meta[v].priority = 185;
+    } else if (isNbr2) {
+      buf[o + 3] = bCol[c3]; buf[o + 4] = bCol[c3 + 1]; buf[o + 5] = bCol[c3 + 2];
+      buf[o + 6] = 6.2; buf[o + 7] = 0.92; buf[o + 8] = 1;
+      meta[v].role = "neighbor2"; meta[v].priority = 152;
+    } else {
+      buf[o + 3] = bCol[c3]; buf[o + 4] = bCol[c3 + 1]; buf[o + 5] = bCol[c3 + 2];
+      buf[o + 6] = bSz[v]; buf[o + 7] = dim ? dimA : bAl[v]; buf[o + 8] = bKd[v];
+      meta[v].role = "normal"; meta[v].priority = bPri[v];
+    }
+  }
+
+  const focusEndpoints = [];
+  const focusInst = [];
+  if (selI >= 0) {
+    let gx = 0, gy = 0, gz = 0;
+    const frames = S.clFrames;
+    if (frames.length) {
+      for (let i = 0; i < frames.length; i += 1) { gx += frames[i].cx; gy += frames[i].cy; gz += frames[i].cz; }
+      gx /= frames.length; gy /= frames.length; gz /= frames.length;
+    }
+    const gCenter = [gx, gy, gz];
+    const slotOf = (idx) => (cc.length ? (S.clIdToSlot.get(cc[idx]) ?? -1) : -1);
+    const f3 = [cx[selI], cy[selI], cz[selI] || 0];
+    const slot0 = slotOf(selI);
+    const cFocus = isObsidian ? GOLD_CORE_HOT : (isL ? mix3(ptColor(vs, selI, false, frameInfo), [0.14, 0.18, 0.26], 0.25) : filCol(ptColor(vs, selI, false, frameInfo), false));
+    const eco = S.tier === "eco", bri = S.eBri;
+    for (let k = 0; k < nbrs.length; k += 1) {
+      const nb = nbrs[k];
+      const p1 = [cx[nb], cy[nb], cz[nb] || 0];
+      const ctrl = computeBezierControl3D(f3, p1, 0.16, 0, gCenter);
+      const cT = isObsidian ? GOLD_BULGE : (isL ? mix3(ptColor(vs, nb, false, frameInfo), [0.14, 0.18, 0.26], 0.22) : filCol(ptColor(vs, nb, false, frameInfo), false));
+      const al1 = clamp((0.90 - k * 0.045) * min(1.2, bri), 0.54, 0.96);
+      const hw1 = clamp(1.22 - k * 0.05, 0.78, 1.32);
+      pushSilkInstance(focusInst, f3, ctrl, p1, rgba4(cFocus, al1), rgba4(cT, al1 * 0.88), hw1, !eco ? ((k * 0.23) % 1) : -1.0, slot0, slotOf(nb));
+      focusEndpoints.push({
+        kind: "memory", id: cid[nb], index: nb, label: cleanedLabels[nb],
+        wx: cx[nb], wy: cy[nb], wz: cz[nb] || 0, clSlot: slotOf(nb), cid: cc.length ? cc[nb] : 0,
+      });
+    }
+    if (hopDepth >= 2) {
+      for (let h = 0; h < hop2Info.hop2Pairs.length; h += 1) {
+        const [mid, dst] = hop2Info.hop2Pairs[h];
+        const pM = [cx[mid], cy[mid], cz[mid] || 0], pD = [cx[dst], cy[dst], cz[dst] || 0];
+        const ctrl = computeBezierControl3D(pM, pD, 0.14, 0, gCenter);
+        const c2A = isObsidian ? GOLD_BULGE : filCol(ptColor(vs, mid, false, frameInfo), isL);
+        const c2B = isObsidian ? SILVER_ARM_INNER : filCol(ptColor(vs, dst, false, frameInfo), isL);
+        pushSilkInstance(focusInst, pM, ctrl, pD, rgba4(c2A, 0.54), rgba4(c2B, 0.44), 0.66, !eco && h < 8 ? ((h * 0.17 + 0.4) % 1) : -1.0, slotOf(mid), slotOf(dst));
+      }
+    }
+  }
+  return { interleaved: buf, focusInst, focusX, focusY, focusZ, focusSlot, focusEndpoints };
 }
 
 /**
@@ -1587,8 +1925,22 @@ export function buildGraphScene3D(S, helpers) {
   const { palCol, filCol, rgb01, rgba4, cleanDisplayLabel } = helpers;
   if (!g || !isA(g.nodes) || !g.nodes.length) return null;
 
-  const vis = S.visIds, t = S.tokens, nc = t.nodeColors || {}, selId = S.sel && S.sel.kind === "node" ? S.sel.id : "", activeId = selId || S.hovId, sNbr = new Set();
-  if (activeId) for (const e of g.edges || []) { if (e.source === activeId) sNbr.add(e.target); else if (e.target === activeId) sNbr.add(e.source); }
+  const vis = S.visIds, t = S.tokens, nc = t.nodeColors || {}, selId = S.sel && S.sel.kind === "node" ? S.sel.id : "", activeId = selId || S.hovId, sNbr = new Set(), sNbr2 = new Set();
+  const hopDepth = (S.sel && Number(S.sel.hopDepth)) || S.hopDepth || 1;
+  if (activeId) {
+    for (const e of g.edges || []) {
+      if (e.source === activeId) sNbr.add(e.target);
+      else if (e.target === activeId) sNbr.add(e.source);
+    }
+    if (hopDepth >= 2) {
+      for (const e of g.edges || []) {
+        if (sNbr2.size >= 16) break;
+        if (e.source === activeId || e.target === activeId) continue;
+        if (sNbr.has(e.source) && !sNbr.has(e.target)) sNbr2.add(e.target);
+        else if (sNbr.has(e.target) && !sNbr.has(e.source)) sNbr2.add(e.source);
+      }
+    }
+  }
   const pos = [], col = [], sz = [], al = [], kd = [], tm = [], slotArr = [], meta = [], nPos = new Map(), nMap = new Map(), fNodes = [], cmMap = new Map(), denseG = g.nodes.length > 500, isL = !!t.isLight || S.starColorway === "archival_ivory", eco = S.tier === "eco";
   const isObs = !isL && S.starColorway === "obsidian_gold";
   const isObsv = !isL && S.starColorway === "observatory";
@@ -1605,7 +1957,8 @@ export function buildGraphScene3D(S, helpers) {
     if (cid !== undefined) commCnt.set(cid, (commCnt.get(cid) || 0) + 1);
   }
 
-  const emit = (n, isSel, isNbr) => {
+  const focusEndpoints = [];
+  const emit = (n, isSel, isNbr, isNbr2) => {
     const dg = Number(n.degree || 0), pw = n.person_weight || 0, ld = log2(1 + max(0, dg)), tp = n.node_type || "topic", baseRgb = nodeCol(tp), isDust = isLeafType(n);
     const hasComm = n.community !== undefined;
     const cCnt = hasComm ? (commCnt.get(n.community) || 1) : 1;
@@ -1624,24 +1977,28 @@ export function buildGraphScene3D(S, helpers) {
       ? (isL ? clamp(leafAlpha * 1.15, 0.08, 0.30) : isObsv ? obsvLeafAlpha : (denseG ? min(leafAlpha, 0.20) : leafAlpha))
       : (tp === "topic" ? (isL ? 0.56 : 0.55) : (isObsv ? 0.96 : 0.92));
     pos.push(n.x || 0, n.y || 0, n.z || 0); col.push(rgb[0], rgb[1], rgb[2]);
-    sz.push(isSel ? max(s * 1.32, 11.4) : isNbr ? s * 1.15 : s);
-    al.push(activeId ? (isSel ? 1 : isNbr ? 0.96 : isDust ? 0.08 : 0.16) : baseA);
-    kd.push(isSel ? 2 : (isNbr && isDust ? 0 : k)); tm.push(-1); slotArr.push(-1);
-    meta.push({ kind: "node", id: n.id, data: n, label: cleanDisplayLabel(n.label || n.id), labelCleaned: true, role: isSel ? "focus" : isNbr ? "neighbor" : "normal", priority: (isSel ? 240 : isNbr ? 172 : isDust ? 18 : 62) + pw * 0.4 + dg });
+    sz.push(isSel ? max(s * 1.32, 12.0) : isNbr ? max(s * 1.20, 8.6) : isNbr2 ? max(s * 1.05, 6.2) : s);
+    al.push(activeId ? (isSel ? 1 : isNbr ? 0.98 : isNbr2 ? 0.92 : isDust ? 0.08 : 0.16) : baseA);
+    kd.push(isSel ? 2 : isNbr ? 4 : isNbr2 ? 1 : k); tm.push(-1); slotArr.push(-1);
+    const cleaned = cleanDisplayLabel(n.label || n.id);
+    if (selId && isNbr && focusEndpoints.length < 12) {
+      focusEndpoints.push({ kind: "node", id: n.id, data: n, label: cleaned, wx: n.x || 0, wy: n.y || 0, wz: n.z || 0, clSlot: -1, nodeType: tp });
+    }
+    meta.push({ kind: "node", id: n.id, data: n, label: cleaned, labelCleaned: true, role: isSel ? "focus" : isNbr ? "neighbor" : isNbr2 ? "neighbor2" : "normal", priority: (isSel ? 240 : isNbr ? 185 : isNbr2 ? 152 : isDust ? 18 : 62) + pw * 0.4 + dg });
   };
 
   let hasCm = 0, focusX = NaN, focusY = NaN, focusZ = NaN;
   for (const n of g.nodes) {
     const cid = n.community; if (cid !== undefined) hasCm = 1;
     if (vis && !vis.has(n.id)) continue;
-    const p3 = [n.x || 0, n.y || 0, n.z || 0], isSel = n.id === activeId, isNbr = sNbr.has(n.id);
+    const p3 = [n.x || 0, n.y || 0, n.z || 0], isSel = n.id === activeId, isNbr = sNbr.has(n.id), isNbr2 = sNbr2.has(n.id);
     if (selId && n.id === selId) { focusX = p3[0]; focusY = p3[1]; focusZ = p3[2]; }
     nPos.set(n.id, p3); nMap.set(n.id, n);
     if (cid !== undefined) {
       let st = cmMap.get(cid); if (!st) { st = { cnt: 0, sx: 0, sy: 0, sz: 0, sel: false }; cmMap.set(cid, st); }
       st.cnt += 1; st.sx += p3[0]; st.sy += p3[1]; st.sz += p3[2]; if (isSel) st.sel = true;
     }
-    if (isSel || isNbr || !isLeafType(n)) fNodes.push([n, isSel, isNbr]); else emit(n, false, false);
+    if (isSel || isNbr || isNbr2 || !isLeafType(n)) fNodes.push([n, isSel, isNbr, isNbr2]); else emit(n, false, false, false);
   }
   for (const f of fNodes) emit(...f);
 
@@ -1654,8 +2011,8 @@ export function buildGraphScene3D(S, helpers) {
     const hazeAl = clamp(gHazeBase * fMul, 0.004, isL ? 0.24 : 0.18);
     pushCloud3D(nV, cx, cy, cz, clamp(0.14 + sqrt(cnt) * 0.042, 0.18, 0.42), palCol(cm.id), hazeAl, cm.id, isL, eco, S.acc3, isObsv, null);
   }
-  const gSilk = buildGraphSilkEdges3D(g.edges || [], nPos, nMap, { selId, hovId: S.hovId, isL, eco, isCr: S.eSty === "crisp", isFoc: S.eSty === "focus" || S.eDen === "focus", bri: S.eBri }, { nodeCol, filCol, rgba4, acc3: S.acc3 });
-  return { focusX, focusY, focusZ, pos, col, sz, al, kd, tm, slotArr, meta, nV, gSilk };
+  const gSilk = buildGraphSilkEdges3D(g.edges || [], nPos, nMap, { selId, hovId: S.hovId, isL, eco, isCr: S.eSty === "crisp", isFoc: S.eSty === "focus" || S.eDen === "focus", bri: S.eBri, hopDepth, litHop2Set: sNbr2, colorway: S.starColorway }, { nodeCol, filCol, rgba4, acc3: S.acc3 });
+  return { focusX, focusY, focusZ, focusEndpoints, pos, col, sz, al, kd, tm, slotArr, meta, nV, gSilk };
 }
 
 /**

@@ -2538,13 +2538,17 @@ test("P2 Super-Hub De-Hairballing (2D + 3D), is_backbone support, O(1) 3D Spatia
   const yawAfterGlide = eng.getOrbitState().yaw;
   assert.ok(Math.abs(yawAfterGlide - yawAtRelease) > 0.02, "拖拽松手后应具备丝滑惯性滑行阻尼");
 
-  // Smart flyTo aligns both yaw & pitch cleanly toward off-axis cluster
+  // Default flyTo preserves current yaw/pitch (no jarring 180° camera whip),
+  // while opt-in preserveAngles:false still supports aligning yaw toward an off-axis cluster.
   const yawBeforeFly = eng.getOrbitState().yaw;
   eng.flyTo(0.8, 0.3, -0.6, 2.4, { durationMs: 300 });
   for (let k = 1; k <= 25; k += 1) eng.render(2100 + k * 16.67);
   const stFly = eng.getOrbitState();
-  assert.ok(Math.abs(stFly.yaw - yawBeforeFly) > 0.1, "smart flyTo 应同步调整最佳观角 yaw 避免遮挡");
+  assert.ok(Math.abs(stFly.yaw - yawBeforeFly) < 0.05, "默认 flyTo 应保持当前视角 yaw 不发生突兀甩镜");
   assert.ok(Math.hypot(stFly.target[0] - 0.8, stFly.target[1] - 0.3, stFly.target[2] + 0.6) < 0.05);
+  eng.flyTo(0.8, 0.3, -0.6, 2.4, { durationMs: 300, preserveAngles: false });
+  for (let k = 1; k <= 25; k += 1) eng.render(2600 + k * 16.67);
+  assert.ok(Math.abs(eng.getOrbitState().yaw - yawBeforeFly) > 0.1, "显式 preserveAngles:false 时仍支持自动对齐观角 yaw");
   eng.dispose();
 });
 
