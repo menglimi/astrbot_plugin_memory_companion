@@ -41,6 +41,7 @@ from .assertions import (
     assertion_is_short_term_visible,
     cardinality_for,
     normalize_assertion,
+    normalize_epistemic_stance,
 )
 from .audit import MemoryAuditManager
 from .backup_manager import (
@@ -10807,6 +10808,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             run_deadline = time.monotonic() + total_budget_seconds
             provider_failed = False
             style_repair_attempted = False
+            narrative_repair_attempted = False
             transient_failures = self._parse_transient_retry_count(batch.get("retry_reason"))
             best_valid_payload: dict[str, Any] | None = None
             best_valid_attempt: dict[str, Any] = {}
@@ -10945,13 +10947,52 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         used_summary = attempt
                         if not errors:
                             quality_now = self.summarizer.summary_quality(payload or {})
+                            best_was_normal = (
+                                best_valid_payload is not None
+                                and self.summarizer.summary_quality(best_valid_payload) == "normal"
+                            )
                             if best_valid_payload is not None and (
-                                not content or quality_now != "normal"
+                                not content or (best_was_normal and quality_now != "normal")
                             ):
                                 payload = best_valid_payload
                                 used_summary = best_valid_attempt
                                 content = self.summarizer.compose_memory_content(payload)
                                 break
+                            if content and quality_now != "no_memory":
+                                transcript_excerpt = self._build_summary_transcript_excerpt(
+                                    prompt_rows
+                                )
+                                narrative_decision = await self._write_gates().judge_summary_narrative_frame(
+                                    context=getattr(self, "context", None),
+                                    engine=self._write_gate_engine(),
+                                    summary=content,
+                                    transcript_excerpt=transcript_excerpt,
+                                    canonical_summary=clean_text(
+                                        (payload or {}).get("canonical_summary"), 600
+                                    ),
+                                    summary_epistemic_stance=clean_text(
+                                        (payload or {}).get("summary_epistemic_stance"), 32
+                                    ),
+                                )
+                                if isinstance(payload, dict):
+                                    payload["_narrative_frame_guard"] = narrative_decision.to_dict()
+                                if (
+                                    narrative_decision.needs_repair
+                                    and not narrative_repair_attempted
+                                    and round_calls < max_calls
+                                ):
+                                    best_valid_payload = payload
+                                    best_valid_attempt = attempt
+                                    narrative_repair_attempted = True
+                                    repair = True
+                                    feedback = (
+                                        "摘要跳出了戏内第一人称陪伴视角并加入了原文未出现的局外元叙事定性；"
+                                        "请严格依据原始对话重写 summary、canonical_summary、persona_summary、"
+                                        "key_facts 与 self_experience，始终保持共同生活其中的自然第一人称回忆，"
+                                        "并将常规日常相处的 summary_epistemic_stance 设为 direct_fact。"
+                                    )
+                                    previous_response = json_dumps(payload or {})
+                                    continue
                             style_repair = (
                                 self.summarizer.repairable_style_warnings(payload or {})
                                 if self.config.bool("memory_summary.enable_style_repair", False)
@@ -11139,6 +11180,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     current_session_revision,
                 )
                 return ""
+            if isinstance(payload, dict):
+                guard_info = payload.get("_narrative_frame_guard")
+                if isinstance(guard_info, dict) and guard_info.get("needs_repair"):
+                    meta_warn = (
+                        "独立视角门控检测到摘要含局外元叙事偏移，已降级为待复核候选以防污染长期记忆"
+                    )
+                    q_warnings = list(payload.get("_quality_warnings") or [])
+                    if meta_warn not in q_warnings:
+                        q_warnings.append(meta_warn)
+                    payload["_quality_warnings"] = q_warnings
+                    v_warnings = list(payload.get("_validation_warnings") or [])
+                    if meta_warn not in v_warnings:
+                        v_warnings.append(meta_warn)
+                    payload["_validation_warnings"] = v_warnings
             if not payload or self.summarizer.validation_errors(payload):
                 current = await self.store.get_summary_batch(batch_id)
                 state = str((current or {}).get("state") or "")
@@ -11567,14 +11622,55 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return extra
 
     @staticmethod
+    def _build_summary_transcript_excerpt(
+        rows: list[dict[str, Any]] | None,
+        *,
+        max_chars: int = 1200,
+    ) -> str:
+        """Render a compact raw-transcript excerpt for independent narrative-frame gating."""
+        parts: list[str] = []
+        used = 0
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            body = clean_text(row.get("content"), 240)
+            if not body:
+                continue
+            speaker = clean_text(
+                row.get("subject_name") or row.get("subject_id") or row.get("event_type"),
+                48,
+            )
+            line = f"{speaker}: {body}" if speaker else body
+            if parts and used + len(line) + 1 > max_chars:
+                break
+            parts.append(line)
+            used += len(line) + 1
+        return "\n".join(parts)[:max_chars]
+
+    @staticmethod
     def _extract_summary_governance_metadata(
         payload: dict[str, Any] | None,
         rows: list[dict[str, Any]] | None,
         ctx: SessionContext,
     ) -> dict[str, Any]:
-        """Extract P0-3/P0-5/P1-2 governance metadata (tier, sensitivity, participant_user_ids)."""
+        """Extract P0-3/P0-5/P1-2 governance metadata (tier, sensitivity, epistemic stance, participant_user_ids)."""
         extra: dict[str, Any] = {}
         if isinstance(payload, dict):
+            summary_stance = normalize_epistemic_stance(payload.get("summary_epistemic_stance"))
+            if summary_stance:
+                extra["summary_epistemic_stance"] = summary_stance
+            guard_info = payload.get("_narrative_frame_guard")
+            if isinstance(guard_info, dict) and guard_info.get("source") == "jev":
+                frame = clean_text(guard_info.get("frame"), 32)
+                if frame:
+                    extra["narrative_frame"] = frame
+                extra["narrative_frame_guard"] = {
+                    "frame": frame,
+                    "needs_repair": bool(guard_info.get("needs_repair")),
+                    "confidence": guard_info.get("confidence"),
+                    "source": clean_text(guard_info.get("source"), 24),
+                    "reason": clean_text(guard_info.get("reason"), 80),
+                }
             llm_tier = clean_text(payload.get("memory_tier"), 24).lower()
             if llm_tier in {"normal", "important", "imprint"}:
                 extra["llm_memory_tier"] = llm_tier

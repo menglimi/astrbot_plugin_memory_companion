@@ -1,6 +1,6 @@
 """Optional Laya / JEV / Gemini Decision micro-gates for MemoryCompanion.
 
-Provides three fast, fail-open, zero-paid-LLM semantic micro-checks powered by
+Provides four fast, fail-open, zero-paid-LLM semantic micro-checks powered by
 AstrBot's fast Decision providers (``SystemOneDecisionProvider`` / Laya JEV and
 ``gemini-decision-1`` via ``context.decision.ask``):
   1. Write-time salience gating (``judge_write_salience``) for ``_p5_gate`` /
@@ -9,6 +9,9 @@ AstrBot's fast Decision providers (``SystemOneDecisionProvider`` / Laya JEV and
      (``classify_memory_reaction``) refining ``_classify_memory_reaction``.
   3. Scar / trauma scene sensitivity gating (``judge_scar_scene_sensitivity``)
      monotonically tightening ``_apply_scar_scene_gate`` when warranted.
+  4. Summary diegetic / fourth-wall narrative-frame gating
+     (``judge_summary_narrative_frame``) detecting out-of-character meta
+     framing drift against the raw transcript with zero keyword lexicons.
 
 When ``write_gate_engine == "rules_only"``, when no fast decision provider is
 configured, or when only a paid ``OpenAIDecisionProvider`` is present, every
@@ -49,6 +52,12 @@ SCAR_SCENE_POLICY_CHOICES: tuple[str, ...] = (
     "allow",
     "tone_only",
     "avoid_unless_asked",
+)
+
+NARRATIVE_FRAME_CHOICES: tuple[str, ...] = (
+    "diegetic",
+    "meta_ooc",
+    "user_discussed_meta",
 )
 
 _SCAR_POLICY_RANK: dict[str, int] = {
@@ -114,6 +123,30 @@ class ScarGateDecision:
     reason: str
     provider_id: str = ""
     elapsed_ms: int = 0
+
+
+@dataclass(slots=True)
+class NarrativeFrameDecision:
+    frame: str  # "diegetic" | "meta_ooc" | "user_discussed_meta"
+    needs_repair: bool
+    confidence: float | None
+    engine: str
+    source: str  # "jev" | "rules_only" | "fallback"
+    reason: str
+    provider_id: str = ""
+    elapsed_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frame": self.frame,
+            "needs_repair": self.needs_repair,
+            "confidence": self.confidence,
+            "engine": self.engine,
+            "source": self.source,
+            "reason": self.reason,
+            "provider_id": self.provider_id,
+            "elapsed_ms": self.elapsed_ms,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -960,12 +993,148 @@ class MemoryWriteGates:
             elapsed_ms=int((time.monotonic() - started) * 1000),
         )
 
+    async def judge_summary_narrative_frame(
+        self,
+        *,
+        context: Any,
+        engine: str,
+        summary: str,
+        transcript_excerpt: str,
+        canonical_summary: str = "",
+        summary_epistemic_stance: str = "",
+        timeout_seconds: float = DEFAULT_WRITE_GATE_TIMEOUT_SECONDS,
+        min_confidence: float = 0.65,
+    ) -> NarrativeFrameDecision:
+        """Independently check whether a generated summary stays diegetic vs breaks the fourth wall.
+
+        Powered solely by AstrBot's fast Decision provider (Laya JEV /
+        ``gemini-decision-1``) with zero hardcoded keyword lists and zero paid
+        LLM fallback. Comparing ``summary`` against ``transcript_excerpt``
+        ensures legitimate user-initiated meta discussions
+        (``user_discussed_meta``) are never falsely flagged.
+        """
+        eff_engine = normalize_write_gate_engine(engine)
+        cleaned_summary = clean_text(summary, 900)
+        cleaned_transcript = clean_text(transcript_excerpt, 1400)
+        if not cleaned_summary or not cleaned_transcript or eff_engine == "rules_only":
+            return NarrativeFrameDecision(
+                frame="diegetic",
+                needs_repair=False,
+                confidence=None,
+                engine=eff_engine,
+                source="rules_only",
+                reason="rules_only_mode" if eff_engine == "rules_only" else "empty_input",
+            )
+        if self._is_circuit_open():
+            return NarrativeFrameDecision(
+                frame="diegetic",
+                needs_repair=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_circuit_open",
+            )
+        resolved = await self._resolve_target(context)
+        if resolved is None:
+            return NarrativeFrameDecision(
+                frame="diegetic",
+                needs_repair=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_provider_unavailable",
+            )
+        target, provider_id = resolved
+        started = time.monotonic()
+        question = _build_choice_question(
+            "对比原始对话记录与生成的长期记忆摘要，判断摘要是否保持了与原文一致的戏内陪伴视角，"
+            "还是在原文只是正常戏内互动的情况下擅自跳出第四面墙加入了局外元叙事定性。",
+            NARRATIVE_FRAME_CHOICES,
+            criteria={
+                "diegetic": "摘要保持在双方共同生活的戏内视角如实记录互动与情感，或原文明确是在玩临时小剧场且摘要如实记述",
+                "meta_ooc": "原文是正常的戏内日常陪伴或人设互动，但摘要擅自跳出第四面墙，用局外观察者口吻把正常相处定性为虚构、设定表演或脱离共同世界的元叙事",
+                "user_discussed_meta": "原始对话中用户本人明确主动讨论了世界之外的机制、设定或系统话题，摘要只是忠实还原了用户的原话",
+            },
+        )
+        state = {
+            "transcript_excerpt": cleaned_transcript,
+            "summary": cleaned_summary,
+            "canonical_summary": clean_text(canonical_summary, 600),
+            "summary_epistemic_stance": clean_text(summary_epistemic_stance, 32),
+        }
+        picked: tuple[str, float] | None = None
+        try:
+            raw = await asyncio.wait_for(
+                target.ask({"summary_narrative_frame": question}, state),
+                timeout=max(0.05, float(timeout_seconds)),
+            )
+            picked = _extract_choice_value(
+                raw, "summary_narrative_frame", NARRATIVE_FRAME_CHOICES
+            )
+            self._record_success()
+        except Exception as exc:
+            recovered = _extract_embedded_json_dict(str(exc))
+            if recovered is not None:
+                picked = _extract_choice_value(
+                    recovered, "summary_narrative_frame", NARRATIVE_FRAME_CHOICES
+                )
+            if picked is not None:
+                self._record_success()
+            else:
+                self._record_failure()
+                logger.debug("[MemoryCompanion] 摘要戏内视角快速决策回退本地逻辑: %s", exc)
+                return NarrativeFrameDecision(
+                    frame="diegetic",
+                    needs_repair=False,
+                    confidence=None,
+                    engine=eff_engine,
+                    source="fallback",
+                    reason="decision_call_failed",
+                    provider_id=provider_id,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
+        if picked is None:
+            return NarrativeFrameDecision(
+                frame="diegetic",
+                needs_repair=False,
+                confidence=None,
+                engine=eff_engine,
+                source="fallback",
+                reason="decision_choice_unparseable",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        chosen, conf = picked
+        if conf < float(min_confidence):
+            return NarrativeFrameDecision(
+                frame="diegetic",
+                needs_repair=False,
+                confidence=round(conf, 4),
+                engine=eff_engine,
+                source="fallback",
+                reason="below_confidence_threshold",
+                provider_id=provider_id,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
+        return NarrativeFrameDecision(
+            frame=chosen,
+            needs_repair=(chosen == "meta_ooc"),
+            confidence=round(conf, 4),
+            engine=eff_engine,
+            source="jev",
+            reason=f"jev_classified:{chosen}",
+            provider_id=provider_id,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+
 
 __all__ = [
     "DEFAULT_WRITE_GATE_ENGINE",
     "DEFAULT_WRITE_GATE_TIMEOUT_SECONDS",
     "MEMORY_REACTION_CHOICES",
     "MemoryWriteGates",
+    "NARRATIVE_FRAME_CHOICES",
+    "NarrativeFrameDecision",
     "ReactionGateDecision",
     "SCAR_SCENE_POLICY_CHOICES",
     "WRITE_GATE_ENGINES",

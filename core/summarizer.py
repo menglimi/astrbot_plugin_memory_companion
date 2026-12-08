@@ -74,6 +74,7 @@ from .assertions import (
     MAX_ASSERTION_VALUE_CHARS,
     MAX_ASSERTIONS_PER_BATCH,
     normalize_assertion,
+    normalize_epistemic_stance,
 )
 from .turn_signal import message_terms
 
@@ -772,7 +773,9 @@ class MemorySummarizer:
             "- [图片]、[文件]、[语音]、[视频] 只作为上下文线索，不要凭空描述不可见内容。\n\n"
             "- 材料可能只保留部分消息。缺少 Bot 回复只表示本批没有该回复，不能写成‘我没回答/没接话/拒绝了’；同理不能从没有记录推断事情没有发生。\n"
             "重要规则：\n"
-            "1. summary 是展示给用户看的记忆正文，必须是一段自然完整的第一人称回忆，不要写成要点拼接或检索关键词。\n"
+            "1. summary 是展示给用户看的记忆正文，必须是一段自然完整的戏内第一人称回忆，不要写成要点拼接或检索关键词；"
+            "请始终站在共同生活其中的陪伴者视角如实记录双方经历——日常人设互动、情感陪伴、生活分享与约定都是真实发生的共同经历（direct_fact），"
+            "保持戏内语境一致，不擅自附加原文未出现的局外元评论（canonical_summary、persona_summary、key_facts 与 self_experience 同理）。\n"
             "2. summary 要优先记录未来陪伴中真正有用的信息：关系变化、用户偏好、创作内容、约定、Bot 已经做过的事、群聊里谁说过什么。\n"
             "3. 对普通闲聊只提炼可复用的脉络和氛围，不要把每一句都写进长期记忆。\n"
             "4. canonical_summary 是事实中性摘要，用于检索；可以比 summary 更克制，但必须覆盖同一批核心事实。\n"
@@ -828,8 +831,9 @@ class MemorySummarizer:
             "- polarity 必须是 positive 或 negative，且与原文完全一致，原文没有说的一律不许补；\n"
             "- durability 区分 stable（长期成立）和 situational（临时或只在本窗口成立），只有 stable 会进入长期断言库；\n"
             "- subject 必须使用直接陈述者的稳定 subject_id；群聊逐个核对说话者，不要把别人的事实归到本轮触发总结的用户。\n"
-            "- 必须区分用户本人的事实、第三方转述、角色扮演台词、只是意图、以及已完成的行为。"
-            "第三方、角色扮演、未经完成确认的计划留在摘要；临时状态标 situational，不要改写成 stable。\n"
+            "- 必须区分发言者本人的真实事实、第三方转述、双方明确临时起意玩的小剧场/作品台词、尚未落地的打算、以及已完成的行为。"
+            "常规人设日常互动属于真实相处，只有双方明确在玩情景剧、模仿他人或念作品台词时才归入小剧场台词。"
+            "第三方转述、小剧场台词与未经完成确认的计划留在摘要；临时状态标 situational，不要改写成 stable。\n"
             "- 每条断言只判断直接支持该事实的分句；同一条消息的其他临时状态、计划和否定不应改变这条事实。"
             "住址用 residence，希望被怎样称呼用 preferred_address，不要混合两者；"
             "缺少归属或持续性的证据时留在摘要。\n"
@@ -858,7 +862,8 @@ class MemorySummarizer:
             '  "outcome": "memory|no_memory",\n'
             '  "summary_refs": ["支持正文的 event_id"],\n'
             '  "no_memory_reason": "仅 no_memory 时填写原因，否则为空",\n'
-            '  "summary": "第一人称、自然完整、可直接展示的长期记忆正文",\n'
+            '  "summary": "戏内第一人称、自然完整、可直接展示的长期记忆正文",\n'
+            '  "summary_epistemic_stance": "direct_fact|joke_or_sarcasm|roleplay|hypothetical|third_party_report|fleeting_mood",\n'
             '  "canonical_summary": "事实中性、便于检索的一句话或短段落",\n'
             '  "topics": ["主题1", "主题2"],\n'
             '  "key_facts": [{"fact": "具体昵称/ID 提到的关键事实", "subject_ids": ["speaker_id"], "refs": ["直接支持该事实的 event_id"], "evidence": [{"ref": "event_id", "quote": "对应消息中的最短原文片段"}]}],'
@@ -948,7 +953,11 @@ class MemorySummarizer:
         return (
             "24. assertions 必须精确标明认知立场、归属与隐私级：\n"
             "- subject 优先填 JSONL 中的 speaker_id；about_who 取 speaker_self（发言者本人）、bot_self、third_party（提及他人）或 group_shared，只有 speaker_self 会沉淀为该用户画像；\n"
-            "- epistemic_stance 取 direct_fact（严肃直接自述）、joke_or_sarcasm（玩笑/反讽/玩梗）、roleplay（角色扮演/演戏）、hypothetical（假设/如果）、third_party_report（转述他人）或 fleeting_mood（临时心情），非严肃事实严禁填 direct_fact；\n"
+            "- epistemic_stance 取 direct_fact（严肃直接自述与常规戏内日常相处）、joke_or_sarcasm（玩笑/反讽/玩梗）、"
+            "roleplay（双方明确临时起意演小剧场/模仿他人/念作品台词；常规人设日常相处不得填此项）、"
+            "hypothetical（假设/如果）、third_party_report（转述他人）或 fleeting_mood（临时心情），非严肃事实严禁填 direct_fact；\n"
+            "- 顶层 summary_epistemic_stance 使用与 assertions[*].epistemic_stance 相同的六档枚举，用于标注整段 summary 的整体认知立场（默认 direct_fact）；"
+            "即便本批 assertions 为空数组 [] 也必须如实填写：日常人设陪伴与真实互动一律填 direct_fact，只有整段对话明确是双方在玩临时小剧场/念作品台词时才填 roleplay；\n"
             "- sensitivity 取 low|sensitive|high，cross_scene_safe 仅对无隐私风险的饮食/文艺/爱好/沟通偏好填 true，涉及医疗/心理/财务/住址/人际隐私一律填 false；\n"
             "- key_facts 可选附带 subject_ids（涉及的具体 speaker_id 列表）。\n"
             "25. memory_tier 区分长期留存分量：normal（日常，占 80%+）、important（重要偏好/决定/生活进展，约 15%）、"
@@ -1339,6 +1348,22 @@ class MemorySummarizer:
             rows,
             active_assertions=active_assertions,
         )
+        explicit_summary_stance = normalize_epistemic_stance(payload.get("summary_epistemic_stance"))
+        summary_epistemic_stance_explicit = bool(explicit_summary_stance)
+        if explicit_summary_stance:
+            summary_epistemic_stance = explicit_summary_stance
+        elif payload.get("outcome") == "no_memory":
+            summary_epistemic_stance = ""
+        else:
+            assertion_stances = {
+                normalize_epistemic_stance(item.get("epistemic_stance"))
+                for item in assertions
+                if isinstance(item, dict) and normalize_epistemic_stance(item.get("epistemic_stance"))
+            }
+            if len(assertion_stances) == 1:
+                summary_epistemic_stance = next(iter(assertion_stances))
+            else:
+                summary_epistemic_stance = "direct_fact"
         open_loops_structured = isinstance(payload.get("open_loops"), list)
         open_loops = self._normalize_open_loops(payload.get("open_loops"), rows)
         resolved_open_loop_ids = self._normalize_resolved_open_loops(
@@ -1491,6 +1516,8 @@ class MemorySummarizer:
         payload.update(
             {
                 "summary": summary,
+                "summary_epistemic_stance": summary_epistemic_stance,
+                "_summary_epistemic_stance_explicit": summary_epistemic_stance_explicit,
                 "persona_summary": persona_summary,
                 "canonical_summary": canonical,
                 "topics": topics,
