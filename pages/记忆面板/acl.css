@@ -478,27 +478,40 @@
 }
 
 .acl-peer-row {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 12px;
+  padding: 10px 12px 10px 15px;
   border-radius: var(--mc-radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
-  transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
+  transition: border-color 0.15s var(--ease), background-color 0.15s var(--ease);
 }
 .acl-peer-row:hover {
   border-color: var(--border-strong);
 }
-.acl-peer-row.is-readable {
-  border-left: 3px solid var(--ok);
+.acl-peer-row.is-readable::before,
+.acl-peer-row.is-denied::before,
+.acl-peer-row.is-isolated::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 3px;
+  border-radius: 0 var(--mc-radius-micro) var(--mc-radius-micro) 0;
 }
-.acl-peer-row.is-denied {
-  border-left: 3px solid var(--danger);
+.acl-peer-row.is-readable::before {
+  background: var(--ok);
 }
-.acl-peer-row.is-isolated {
-  border-left: 3px solid var(--border-strong);
+.acl-peer-row.is-denied::before {
+  background: var(--danger);
+}
+.acl-peer-row.is-isolated::before {
+  background: var(--border-strong);
 }
 
 .acl-peer-info {

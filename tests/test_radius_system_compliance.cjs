@@ -253,10 +253,56 @@ test("Unified non-pill control geometry, Atlas 0-pill Swiss guard, cinema 0-radi
   }
   assert.deepEqual(bevelViolations, [], "zero thick-side border + border-radius bevel distortion allowed");
 
-  // 5. Verify inset ::before replacements exist for .kpi, .block-row, .atlas-ins-quote
+  // 5. Verify inset ::before replacements exist for .kpi, .block-row, .atlas-ins-quote, .acl-peer-row, .cinema-readout
   assert.ok(/\.kpi::before\s*\{[^}]*top:\s*10px;[^}]*bottom:\s*10px;/s.test(appCss), ".kpi::before must be inset away from card corners");
   assert.ok(/\.block-row::before\s*\{[^}]*border-radius:\s*var\(--mc-radius-pill\);/s.test(appCss), ".block-row::before must render inset vertical pill");
   assert.ok(/\.atlas-ins-quote::before\s*\{[^}]*border-radius:\s*var\(--mc-radius-micro,\s*4px\);/s.test(atlasCss), ".atlas-ins-quote::before must render inset bar with zero 999px");
+  assert.ok(/\.acl-peer-row\.is-readable::before/.test(aclCss), ".acl-peer-row status indicators must use inset ::before bar instead of border-left");
+  assert.equal(/\.acl-peer-row\.(?:is-readable|is-denied|is-isolated)\s*\{[^}]*border-left\s*:/s.test(aclCss), false, ".acl-peer-row modifiers must not use thick border-left on rounded row");
+  assert.ok(/\.cinema-readout::before\s*\{[^}]*width:\s*2px;/s.test(appCss), ".cinema-readout must render accent indicator via ::before");
+  assert.equal(/\.cinema-readout\s*\{[^}]*border-left\s*:/s.test(appCss), false, ".cinema-readout must not use thick border-left");
+
+  // 6. Zero transition: all across all panel CSS files (60fps GPU-friendly animation hygiene)
+  const transitionAllViolations = [];
+  for (const file of CSS_FILES) {
+    const src = readPanelFile(file);
+    for (const { selector, body, line } of parseLeafRules(src)) {
+      if (/\btransition\s*:\s*all\b/i.test(body)) {
+        transitionAllViolations.push(`${file}:${line} ${selector}`);
+      }
+    }
+  }
+  assert.deepEqual(transitionAllViolations, [], "zero transition: all declarations allowed across panel CSS");
+
+  // 7. All 14 light traditional palettes pass WCAG AA >= 4.6:1 for both --bg and --surface on --accent
+  const tokensCss = readPanelFile("theme-tokens.css");
+  const relLum = (hex) => {
+    const h = hex.replace("#", "");
+    const chans = [0, 2, 4].map((i) => {
+      const c = parseInt(h.slice(i, i + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2];
+  };
+  const contrastRatio = (c1, c2) => {
+    const l1 = relLum(c1);
+    const l2 = relLum(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const lightPaletteRe = /:root\[data-palette="([^"]+)"\]\[data-theme="light"\]\s*\{([^}]+)\}/g;
+  let checkedPalettes = 0;
+  let pm;
+  while ((pm = lightPaletteRe.exec(tokensCss)) !== null) {
+    checkedPalettes += 1;
+    const pname = pm[1];
+    const body = pm[2];
+    const bg = /--bg:\s*(#[0-9a-fA-F]{6})/.exec(body)[1];
+    const surf = /--surface:\s*(#[0-9a-fA-F]{6})/.exec(body)[1];
+    const acc = /--accent:\s*(#[0-9a-fA-F]{6})/.exec(body)[1];
+    assert.ok(contrastRatio(bg, acc) >= 4.6, `${pname} light --bg(${bg}) on --accent(${acc}) must reach WCAG AA >= 4.6:1`);
+    assert.ok(contrastRatio(surf, acc) >= 4.6, `${pname} light --surface(${surf}) on --accent(${acc}) must reach WCAG AA >= 4.6:1`);
+  }
+  assert.equal(checkedPalettes, 14, "all 14 light traditional palettes must be WCAG AA audited");
 });
 
 test("Real Chromium Playwright computed-style concentricity across legacy.html (comfortable/compact/cinema) and people.html", async (t) => {
