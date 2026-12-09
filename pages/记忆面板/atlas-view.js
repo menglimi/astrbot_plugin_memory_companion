@@ -1334,8 +1334,7 @@
     const w = clamp(Number.isFinite(weight) ? weight : 0.5, 0, 1);
     const style = normalizeEdgeStyle(edgeStyle);
     const bri = clampEdgeBrightness(brightness);
-    const crispMulA = style === "crisp" ? 1.24 : 1.0;
-    const crispMulW = style === "crisp" ? 1.16 : 1.0;
+    const isCrisp = style === "crisp";
 
     if (kind === "focus") {
       const coreAlpha = clamp((isLight ? 0.78 + w * 0.18 : 0.76 + w * 0.21) * Math.min(1.15, 0.85 + bri * 0.15), 0.75, 0.98);
@@ -1345,29 +1344,49 @@
       return { coreAlpha, glowAlpha, coreWidth, glowWidth };
     }
     if (kind === "bridge") {
-      const baseA = isLight ? (0.12 + w * 0.12) : (0.10 + w * 0.14);
-      const baseGlow = isLight ? (0.02 + w * 0.022) : (0.022 + w * 0.028);
-      const baseW = isLight ? (0.58 + w * 0.44) : (0.55 + w * 0.48);
-      const coreAlpha = clamp(baseA * crispMulA * bri, 0.08, isLight ? 0.36 : 0.38);
-      const glowAlpha = clamp(baseGlow * crispMulA * bri, 0.015, isLight ? 0.08 : 0.09);
-      const coreWidth = clamp(baseW * crispMulW, 0.55, style === "crisp" ? 1.24 : 1.10);
+      if (isCrisp) {
+        const baseA = isLight ? (0.30 + w * 0.16) : (0.38 + w * 0.20);
+        const baseGlow = isLight ? (0.04 + w * 0.03) : (0.06 + w * 0.04);
+        const baseW = isLight ? (0.90 + w * 0.44) : (1.02 + w * 0.50);
+        const coreAlpha = clamp(baseA * bri, 0.22, isLight ? 0.54 : 0.68);
+        const glowAlpha = clamp(baseGlow * bri, 0.03, isLight ? 0.10 : 0.14);
+        const coreWidth = clamp(baseW, 0.85, isLight ? 1.42 : 1.62);
+        const glowWidth = clamp(coreWidth * (isLight ? 1.85 : 2.1), 1.8, 3.2);
+        return { coreAlpha, glowAlpha, coreWidth, glowWidth };
+      }
+      const baseA = isLight ? (0.12 + w * 0.12) : (0.11 + w * 0.13);
+      const baseGlow = isLight ? (0.02 + w * 0.022) : (0.022 + w * 0.026);
+      const baseW = isLight ? (0.58 + w * 0.44) : (0.56 + w * 0.48);
+      const coreAlpha = clamp(baseA * bri, 0.10, isLight ? 0.32 : 0.34);
+      const glowAlpha = clamp(baseGlow * bri, 0.018, isLight ? 0.06 : 0.07);
+      const coreWidth = clamp(baseW, 0.55, 1.12);
       const glowWidth = clamp(coreWidth * (isLight ? 1.9 : 2.15), 1.3, 2.6);
       return { coreAlpha, glowAlpha, coreWidth, glowWidth };
     }
     if (kind === "rib") {
-      const baseA = isLight ? (0.11 + w * 0.11) : (0.09 + w * 0.11);
-      const baseGlow = isLight ? (0.015 + w * 0.018) : (0.018 + w * 0.022);
-      const baseW = isLight ? (0.45 + w * 0.26) : (0.40 + w * 0.28);
-      const coreAlpha = clamp(baseA * crispMulA * bri, 0.06, isLight ? 0.34 : 0.36);
-      const glowAlpha = clamp(baseGlow * crispMulA * bri, 0.01, 0.07);
-      const coreWidth = clamp(baseW * crispMulW, 0.40, 0.84);
-      const glowWidth = clamp(coreWidth * 1.9, 1.0, 1.8);
+      if (isCrisp) {
+        const baseA = isLight ? (0.16 + w * 0.10) : (0.22 + w * 0.14);
+        const baseGlow = isLight ? (0.02 + w * 0.02) : (0.03 + w * 0.03);
+        const baseW = isLight ? (0.56 + w * 0.28) : (0.62 + w * 0.32);
+        const coreAlpha = clamp(baseA * bri, 0.12, isLight ? 0.34 : 0.46);
+        const glowAlpha = clamp(baseGlow * bri, 0.015, isLight ? 0.06 : 0.09);
+        const coreWidth = clamp(baseW, 0.50, 0.98);
+        const glowWidth = clamp(coreWidth * 1.9, 1.1, 2.0);
+        return { coreAlpha, glowAlpha, coreWidth, glowWidth };
+      }
+      const baseA = isLight ? (0.09 + w * 0.08) : (0.09 + w * 0.09);
+      const baseGlow = isLight ? (0.012 + w * 0.014) : (0.015 + w * 0.018);
+      const baseW = isLight ? (0.42 + w * 0.22) : (0.38 + w * 0.24);
+      const coreAlpha = clamp(baseA * bri, 0.06, 0.24);
+      const glowAlpha = clamp(baseGlow * bri, 0.01, 0.05);
+      const coreWidth = clamp(baseW, 0.38, 0.72);
+      const glowWidth = clamp(coreWidth * 1.85, 0.9, 1.5);
       return { coreAlpha, glowAlpha, coreWidth, glowWidth };
     }
     // secondary / ambient whisper hairline
-    const baseA = isLight ? (0.12 + w * 0.10) : (0.11 + w * 0.11);
-    const coreAlpha = clamp(baseA * crispMulA * bri, 0.05, 0.38);
-    const coreWidth = clamp((isLight ? 0.42 + w * 0.18 : 0.38 + w * 0.20) * crispMulW, 0.35, 0.72);
+    const baseA = isCrisp ? (isLight ? 0.14 + w * 0.10 : 0.18 + w * 0.12) : (isLight ? 0.10 + w * 0.08 : 0.10 + w * 0.09);
+    const coreAlpha = clamp(baseA * bri, 0.05, isCrisp ? 0.36 : 0.26);
+    const coreWidth = clamp((isLight ? 0.42 + w * 0.18 : 0.40 + w * 0.20) * (isCrisp ? 1.18 : 1.0), 0.35, 0.78);
     return { coreAlpha, glowAlpha: 0, coreWidth, glowWidth: 0 };
   }
 
@@ -4042,6 +4061,8 @@
       selected: null,        // { kind: "memory"|"node"|"edge", id, index?, data? }
       hovered: null,         // { kind: "memory"|"node"|"edge"|"cluster", id, index?, sx, sy }
       hoverDwellTimer: 0,
+      pointerOverDrawer: false,
+      legendRefitTimer: 0,
       previewCache: new Map(),
       drawerDirty: false,
       probeResult: null,     // { query, mode, dimension, probe_point, hits, hitSet }
@@ -4291,15 +4312,30 @@
       const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
       const open = Boolean(drawer && drawer.classList.contains("is-open"));
       if (!open) return { ox: 0, oy: 0 };
-      if (w >= 900) {
-        const dw = drawer.getBoundingClientRect().width || 400;
-        return { ox: -dw * 0.44, oy: 0 };
+      const docEl = typeof document !== "undefined" ? document.documentElement : null;
+      const winW = (docEl && docEl.clientWidth > 0 ? docEl.clientWidth : 0)
+        || (typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 0)
+        || w;
+      const cRect = els.canvas2d && typeof els.canvas2d.getBoundingClientRect === "function"
+        ? els.canvas2d.getBoundingClientRect()
+        : null;
+      if (winW >= 769) {
+        const dw = (drawer.offsetWidth > 0 ? drawer.offsetWidth : 0)
+          || (typeof drawer.getBoundingClientRect === "function" ? drawer.getBoundingClientRect().width : 0)
+          || (winW <= 1024 ? Math.min(360, winW * 0.44) : Math.min(480, winW * 0.92));
+        const rawOverlap = cRect && cRect.width > 0 ? (cRect.right - (winW - dw)) : dw;
+        const overlap = clamp(rawOverlap, 0, w * 0.65);
+        return { ox: -overlap * 0.5, oy: 0 };
       }
-      if (w < 768) {
-        const dh = drawer.getBoundingClientRect().height || h * 0.5;
-        return { ox: 0, oy: -dh * 0.40 };
-      }
-      return { ox: 0, oy: 0 };
+      const winH = (docEl && docEl.clientHeight > 0 ? docEl.clientHeight : 0)
+        || (typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 0)
+        || h;
+      const dh = (drawer.offsetHeight > 0 ? drawer.offsetHeight : 0)
+        || (typeof drawer.getBoundingClientRect === "function" ? drawer.getBoundingClientRect().height : 0)
+        || h * 0.5;
+      const rawOverlapY = cRect && cRect.height > 0 ? (cRect.bottom - (winH - dh)) : dh;
+      const overlapY = clamp(rawOverlapY, 0, h * 0.65);
+      return { ox: 0, oy: -overlapY * 0.5 };
     }
 
     function flyToWorld(wx, wy, targetZoom, options) {
@@ -5010,13 +5046,18 @@
           }
         }
 
-        // 3B. Intra-Cluster Constellation Ribs (batched by cluster hue — 18 crisp draw calls!)
-        if (topo.ribsByCluster.size > 0) {
+        // 3B. Intra-Cluster Constellation Ribs:
+        // - crisp (完整骨架): ALWAYS visible at panorama; light themes deepen ink chroma for contrast
+        // - ribbon (主题连线): 0 clutter at panorama (zoom < 1.85), softly emerges only on deep zoom
+        if (topo.ribsByCluster.size > 0 && (isCrisp || st.cam.zoom >= 1.85)) {
           const ribVis = computeEdgeVisualStyle("rib", 0.56, t.isLight, st.edgeStyle, st.edgeBrightness);
           for (const [cid, list] of topo.ribsByCluster.entries()) {
             const cl = topo.clusterMap.get(cid);
             const [clSx, clSy] = cl ? worldToScreen(cl.cx, cl.cy, w, h) : [gSx, gSy];
-            const col = clusterFilamentRgb(cid, t);
+            const rawCol = clusterFilamentRgb(cid, t);
+            const col = t.isLight
+              ? [Math.round(rawCol[0] * 0.68 + 31 * 0.32), Math.round(rawCol[1] * 0.68 + 41 * 0.32), Math.round(rawCol[2] * 0.68 + 61 * 0.32)]
+              : rawCol;
             const drawn = traceClusterRibsPath(bctx, list, sc, clSx, clSy, w, h);
             if (drawn <= 0) continue;
             if (!t.isLight && !isEco && ribVis.glowAlpha > 0.01) {
@@ -5030,15 +5071,24 @@
           }
         }
 
-        // 3C. Top Inter-Cluster Semantic Bridges (dual-pass luminous source->target curved ribbons!)
+        // 3C. Top Inter-Cluster Semantic Bridges:
+        // - ribbon: sweeping single-strand cluster arcs (bendRatio=0.24)
+        // - crisp: taut architectural trunks (bendRatio=0.06, dual-track deep ink on light / star-silver on dark)
         const bridges = topo.bridges;
-        const maxBridgeDraw = isEco ? Math.min(bridges.length, 20) : (isCrisp ? bridges.length : Math.min(bridges.length, 32));
+        const maxBridgeDraw = isEco ? Math.min(bridges.length, 20) : (isCrisp ? bridges.length : Math.min(bridges.length, 28));
+        const isArchival2d = st.starColorway === "archival_ivory";
+        const crispSrcRgb = t.isLight
+          ? (isArchival2d ? [68, 58, 46] : [44, 62, 92])
+          : [214, 232, 255];
+        const crispTgtRgb = t.isLight
+          ? (isArchival2d ? [96, 76, 54] : [58, 78, 110])
+          : [245, 217, 152];
         for (let bi = 0; bi < maxBridgeDraw; bi += 1) {
           const br = bridges[bi];
           const [guideSx, guideSy] = worldToScreen(br.guideWx, br.guideWy, w, h);
-          const srcRgb = clusterFilamentRgb(br.ca, t);
-          const tgtRgb = clusterFilamentRgb(br.cb, t);
-          const strandCap = !isEco && (isCrisp || br.pairCount >= 3) ? Math.min(br.strands.length, 2) : 1;
+          const srcRgb = isCrisp ? crispSrcRgb : clusterFilamentRgb(br.ca, t);
+          const tgtRgb = isCrisp ? crispTgtRgb : clusterFilamentRgb(br.cb, t);
+          const strandCap = !isEco && isCrisp ? Math.min(br.strands.length, 2) : 1;
           for (let si = 0; si < strandCap; si += 1) {
             const pair = br.strands[si];
             const a = pair[0];
@@ -5052,11 +5102,11 @@
               gy: gSy,
               guideX: guideSx,
               guideY: guideSy,
-              bundleFactor: 0.32,
-              bendRatio: 0.19,
-              minBow: 12,
-              maxBow: 78,
-              strandOffset: si === 0 ? 0 : (bi % 2 === 0 ? 7 : -7),
+              bundleFactor: isCrisp ? 0.14 : 0.34,
+              bendRatio: isCrisp ? 0.06 : 0.24,
+              minBow: isCrisp ? 4 : 14,
+              maxBow: isCrisp ? 28 : 88,
+              strandOffset: si === 0 ? 0 : (bi % 2 === 0 ? 6 : -6),
               sign: bi % 2 === 0 ? 1 : -1,
             });
             const strandW = si === 0 ? br.weight : br.weight * 0.56;
@@ -5792,29 +5842,35 @@
         let count = 0;
         for (const idx of neighbors) {
           if (st.selected && st.selected.kind === "memory" && st.selected.index === idx) continue;
-          if (count >= 6) break;
-          addMemLabel(idx, 158 - count, "neighbor");
+          if (count >= 8) break;
+          addMemLabel(idx, 185 - count, "neighbor");
           count += 1;
         }
       }
 
-      // Skip cluttered background sentences when a star is focused so the selected constellation breathes cleanly;
-      // Top-K pre-truncation (<= 128) prevents close-zoom measureText storms on 1,700+ in-viewport stars!
+      // Continuous 2D Zoom LOD + Rational Foveal Weighting (mirrors 3D HUD so center micro stars emerge smoothly!)
       if (!st.selected && zoom > 1.5) {
         const n = vs.count;
-        const step = zoom >= 4.0 ? 1 : (n > 2500 ? Math.ceil(n / 1500) : 1);
+        const microT2d = clamp((zoom - 1.8) / 1.8, 0, 1);
+        const step = zoom >= 2.2 ? 1 : (n > 2500 ? Math.ceil(n / 1500) : 1);
         const topK = 128;
+        const off2d = drawerScreenOffset();
+        const visW2d = Math.max(180, w + off2d.ox * 2);
+        const visCx = visW2d * 0.5, visCy = h * 0.5;
+        const invRx = 1 / Math.max(80, 0.40 * visW2d), invRy = 1 / Math.max(80, 0.40 * h);
         const amb = [];
         let minAmbPri = -1e9;
         for (let i = 0; i < n; i += step) {
           if (sc[i * 3 + 2] < 0) continue;
           const sx = sc[i * 3], sy = sc[i * 3 + 1];
-          if (sx < 18 || sx > w - 18 || sy < 54 || sy > h - 54) continue;
+          if (sx < 18 || sx > visW2d - 18 || sy < 54 || sy > h - 54) continue;
           const dur = cols.d[i] || 2;
           const imp = cols.w[i] || 0;
-          if (zoom <= 2.5 && dur < 4 && imp < 82) continue;
-          if (zoom <= 3.6 && dur < 4 && imp < 68) continue;
-          const pri = 42 + imp * 0.4 + (dur === 4 ? 18 : 0) + (st.prevLabelIds.has("m:" + i) ? 6 : 0);
+          if (zoom < 1.85 && dur < 4 && imp < 78) continue;
+          const du = (sx - visCx) * invRx, dv = (sy - visCy) * invRy;
+          const wFovea = 1 / (1 + du * du + dv * dv);
+          const rawPri = 28 + imp * 0.4 + (dur === 4 ? 58 : 0);
+          const pri = rawPri * (1 - 0.55 * microT2d) + wFovea * (118 * microT2d) + (st.prevLabelIds.has("m:" + i) ? 14 : 0);
           if (amb.length >= topK && pri < minAmbPri) continue;
           amb.push({ idx: i, pri });
           if (amb.length >= topK * 2) {
@@ -7164,34 +7220,88 @@
     }
 
     /* ---------- Hover Preview (180ms dwell, zero network on fast sweep) ---------- */
+    function getOpenDrawerWidth() {
+      const { w } = stageSize();
+      if (w <= 768) return 0;
+      const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      if (!drawer || !drawer.classList || !drawer.classList.contains("is-open")) return 0;
+      const measured =
+        (typeof drawer.getBoundingClientRect === "function" ? drawer.getBoundingClientRect().width : 0) ||
+        drawer.offsetWidth ||
+        0;
+      if (measured > 0) return Math.round(measured);
+      return w <= 1024 ? Math.min(360, Math.round(w * 0.44)) : Math.min(480, Math.round(w * 0.92));
+    }
+
+    function isSameAsSelected(hit) {
+      if (!hit || !st.selected) return false;
+      if (hit.kind === st.selected.kind) {
+        if (hit.id !== undefined && st.selected.id !== undefined && hit.id === st.selected.id) return true;
+        if (hit.kind === "memory" && Number.isFinite(hit.index) && hit.index === st.selected.index) return true;
+      }
+      return false;
+    }
+
     function hideTooltip() {
       window.clearTimeout(st.hoverDwellTimer);
       st.hoverDwellTimer = 0;
+      hoverPreviewGuard.next();
       if (els.tooltip) els.tooltip.hidden = true;
+    }
+
+    function clearHoverAndTooltip() {
+      st.pendingHover = null;
+      st.hovered = null;
+      hideTooltip();
+      if (els.canvas2d && els.canvas2d.classList) els.canvas2d.classList.remove("is-hovering");
+      if (els.canvas3d && els.canvas3d.classList) els.canvas3d.classList.remove("is-hovering");
+      if (st.renderer3d && typeof st.renderer3d.clearHover === "function") {
+        st.renderer3d.clearHover();
+      }
     }
 
     function positionTooltip(sx, sy) {
       const tip = els.tooltip;
-      if (!tip) return;
+      if (!tip) return false;
       const { w, h } = stageSize();
-      const left = clamp(sx + 16, 12, Math.max(12, w - 300));
-      const top = clamp(sy + 14, 58, Math.max(58, h - 140));
+      const drawerW = getOpenDrawerWidth();
+      const usableW = drawerW > 0 ? Math.max(0, w - drawerW - 14) : w;
+      const tipW = Math.min(288, Math.max(220, tip.offsetWidth || 288));
+      const tipH = Math.max(120, tip.offsetHeight || 140);
+      if (drawerW > 0 && (usableW < tipW + 24 || sx >= usableW)) {
+        tip.hidden = true;
+        return false;
+      }
+      const preferredLeft = sx + 16 + tipW <= usableW - 10 ? sx + 16 : sx - tipW - 16;
+      const maxLeft = Math.max(12, usableW - tipW - 12);
+      const left = clamp(preferredLeft, 12, maxLeft);
+      const top = clamp(sy + 14, 58, Math.max(58, h - tipH - 56));
       tip.style.left = left + "px";
       tip.style.top = top + "px";
+      return true;
     }
 
     function scheduleHoverPreview(hit, sx, sy) {
       window.clearTimeout(st.hoverDwellTimer);
       st.hoverDwellTimer = 0;
-      if (!hit) {
+      const drawerW = getOpenDrawerWidth();
+      if (!hit || st.pointerOverDrawer || (drawerW > 0 && (isSameAsSelected(hit) || sx >= stageSize().w - drawerW - 14))) {
         hideTooltip();
         return;
       }
       st.hoverDwellTimer = window.setTimeout(async () => {
-        if (st.disposed || !st.hovered || st.hovered.id !== hit.id) return;
+        if (st.disposed || st.pointerOverDrawer || !st.hovered || st.hovered.id !== hit.id) return;
+        const activeDrawerW = getOpenDrawerWidth();
+        if (activeDrawerW > 0 && (isSameAsSelected(hit) || sx >= stageSize().w - activeDrawerW - 14)) {
+          hideTooltip();
+          return;
+        }
         const tip = els.tooltip;
         if (!tip) return;
-        positionTooltip(sx, sy);
+        if (!positionTooltip(sx, sy)) {
+          hideTooltip();
+          return;
+        }
 
         if (hit.kind === "memory") {
           const vs = st.vectorData;
@@ -7281,10 +7391,17 @@
       if (els.root && els.root.classList) {
         els.root.classList.toggle("is-drawer-open", isOpen);
         const rootStyle = els.root.style;
+        const bodyStyle = typeof document !== "undefined" && document.body ? document.body.style : null;
         if (isOpen && drawer && typeof drawer.getBoundingClientRect === "function") {
           const dRect = drawer.getBoundingClientRect();
-          if (dRect && dRect.width > 0 && rootStyle && typeof rootStyle.setProperty === "function") {
-            rootStyle.setProperty("--atlas-drawer-width", Math.round(dRect.width) + "px");
+          if (dRect && dRect.width > 0) {
+            const widthPx = Math.round(dRect.width) + "px";
+            if (rootStyle && typeof rootStyle.setProperty === "function") {
+              rootStyle.setProperty("--atlas-drawer-width", widthPx);
+            }
+            if (bodyStyle && typeof bodyStyle.setProperty === "function") {
+              bodyStyle.setProperty("--atlas-drawer-width", widthPx);
+            }
           }
           const measureHud = () => {
             if (st.disposed || !els.root || !els.root.style || typeof els.root.style.setProperty !== "function") return;
@@ -7295,18 +7412,35 @@
                 els.root.style.setProperty("--atlas-hud-top-h", Math.round(hRect.height) + "px");
               }
             }
+            if (st.legendItems && st.legendItems.length) fitLegendStrip();
           };
           measureHud();
           if (typeof requestAnimationFrame === "function") {
             requestAnimationFrame(measureHud);
           }
-        } else if (!isOpen && rootStyle && typeof rootStyle.removeProperty === "function") {
-          rootStyle.removeProperty("--atlas-drawer-width");
-          rootStyle.removeProperty("--atlas-hud-top-h");
+        } else if (!isOpen) {
+          if (rootStyle && typeof rootStyle.removeProperty === "function") {
+            rootStyle.removeProperty("--atlas-drawer-width");
+            rootStyle.removeProperty("--atlas-hud-top-h");
+          }
+          if (bodyStyle && typeof bodyStyle.removeProperty === "function") {
+            bodyStyle.removeProperty("--atlas-drawer-width");
+          }
         }
       }
       if (typeof document !== "undefined" && document.body && document.body.classList) {
         document.body.classList.toggle("is-drawer-open", isOpen);
+      }
+      if (isOpen) {
+        hideTooltip();
+      }
+      if (st.legendItems && st.legendItems.length) {
+        fitLegendStrip();
+        window.clearTimeout(st.legendRefitTimer);
+        st.legendRefitTimer = window.setTimeout(() => {
+          st.legendRefitTimer = 0;
+          if (!st.disposed && st.legendItems && st.legendItems.length) fitLegendStrip();
+        }, 310);
       }
       if (st.dimMode === "3d" && st.renderer3d) {
         markDirty();
@@ -7314,6 +7448,7 @@
     }
 
     function openPeekDrawer(title, eyebrow, html) {
+      clearHoverAndTooltip();
       if (typeof host.openDrawer === "function") {
         host.openDrawer(title, eyebrow, html, { nonModal: true });
       }
@@ -7480,14 +7615,15 @@
     async function selectMemoryByIdx(idx, options) {
       const o = options || {};
       if (!(await confirmDiscardDirty())) return;
+      clearHoverAndTooltip();
       const vs = st.vectorData;
       if (!vs || idx < 0 || idx >= vs.count) return;
       const cols = vs.columns;
       const mid = cols.id[idx];
-      // Strictly Top 6 closest semantic neighbors on focus canvas (plus up to 10 for mini-constellation)
-      const nbrList = getVectorFocusNeighbors(idx, 6);
+      // Unified Top-8 1-hop neighbor source of truth shared by drawer, 3D highlight, 3D silk & HUD labels
+      const nbrList = getVectorFocusNeighbors(idx, 8);
       const miniNbrList = getVectorFocusNeighbors(idx, 10);
-      st.selected = { kind: "memory", id: mid, index: idx, neighbors: nbrList };
+      st.selected = { kind: "memory", id: mid, index: idx, neighbors: nbrList, hopDepth: st.hopDepth };
       if (st.geoSpotFilter && Array.isArray(st.geoSpotFilter.memoryIds)) {
         const spotPos = st.geoSpotFilter.memoryIds.indexOf(mid);
         if (spotPos >= 0 && spotPos !== st.geoSpotFilter.cursor) {
@@ -7501,18 +7637,21 @@
         els.probePanel.hidden = true;
       }
 
+      // Strict transactional order: ① openPeekDrawer -> ② sync3DSelection -> ③ flyToWorld!
       openPeekDrawer(
         truncateAtlasLabel((cols.lbl && cols.lbl[idx]) || mid, 18),
         "记忆记录 · 读取中",
         '<div class="skeleton" style="height:180px;border-radius:var(--mc-radius-sm)"></div>'
       );
+      sync3DSelection();
       flyToWorld(cols.x[idx], cols.y[idx], Math.max(st.cam.zoom, 2.8), {
         wz: cols.z[idx],
+        clusterId: cols.c ? cols.c[idx] : undefined,
         savePrev: true,
         drawerOffset: true,
+        preserveAngles: true,
         instant: Boolean(o.instant),
       });
-      sync3DSelection();
       markDirty();
 
       const selectTicket = vectorSelectGuard.next();
@@ -7965,15 +8104,9 @@
 
     async function selectGraphNode(node) {
       if (!node || !(await confirmDiscardDirty())) return;
-      st.selected = { kind: "node", id: node.id, data: node };
+      clearHoverAndTooltip();
+      st.selected = { kind: "node", id: node.id, data: node, hopDepth: st.hopDepth };
       announce("已选中节点：" + (node.full_label || node.label || node.id));
-      flyToWorld(node.x || 0, node.y || 0, Math.max(st.cam.zoom, 2.3), {
-        wz: node.z || 0,
-        savePrev: true,
-        drawerOffset: true,
-      });
-      sync3DSelection();
-      markDirty();
 
       const meta = NODE_TYPE_META[node.node_type] || NODE_TYPE_META.topic;
       const scopeZh = SCOPE_LABELS[node.scope] || node.scope || "通用";
@@ -8088,7 +8221,16 @@
           (nbrHtml ? '<div class="atlas-ins-nbr-list">' + nbrHtml + "</div>" : '<p class="section-note">当前视图内暂无直连节点，可点击上方展开关系。</p>') +
         "</div>";
 
+      // Strict transactional order: ① openPeekDrawer -> ② sync3DSelection -> ③ flyToWorld!
       openPeekDrawer(node.full_label || node.label || node.id, meta.label + " · " + scopeZh, html);
+      sync3DSelection();
+      flyToWorld(node.x || 0, node.y || 0, Math.max(st.cam.zoom, 2.3), {
+        wz: node.z || 0,
+        savePrev: true,
+        drawerOffset: true,
+        preserveAngles: true,
+      });
+      markDirty();
 
       const body = document.getElementById("drawerBody");
       if (!body) return;
@@ -8242,6 +8384,7 @@
 
     async function selectGraphEdge(edge) {
       if (!edge || !(await confirmDiscardDirty())) return;
+      clearHoverAndTooltip();
       st.selected = { kind: "edge", id: edge.id, data: edge };
       const src = st.graphNodeMap.get(edge.source);
       const dst = st.graphNodeMap.get(edge.target);
@@ -8657,12 +8800,17 @@
       }
 
       const stageW = stageSize().w;
-      const rowW = (els.bottomRow && els.bottomRow.clientWidth) || Math.max(0, stageW - 28);
+      const drawerW = getOpenDrawerWidth();
+      const targetRowW = drawerW > 0 && stageW > 768
+        ? Math.max(0, stageW - drawerW - 28)
+        : Math.max(0, stageW - 28);
+      const measuredRowW = els.bottomRow && els.bottomRow.clientWidth > 0 ? els.bottomRow.clientWidth : targetRowW;
+      const rowW = drawerW > 0 && stageW > 768 ? Math.min(measuredRowW, targetRowW) : measuredRowW;
       const dockW = (els.dockBar && els.dockBar.offsetWidth) || 268;
       const statW = (els.statCapsule && els.statCapsule.offsetWidth) || 176;
       const syncW = els.syncChip && !els.syncChip.hidden ? ((els.syncChip.offsetWidth || 104) + 6) : 0;
       // Leave comfortable 14px breathing room between left telemetry bar and right dock
-      const availW = Math.max(0, rowW - dockW - statW - syncW - 34);
+      const availW = Math.max(0, rowW - dockW - statW - syncW - 36);
 
       let fit = fitSingleRowLegendItems(items, availW, {
         isolatedKey: st.filters.legendIsolated,
@@ -8694,12 +8842,13 @@
       paintVisible(fit.visible, fit.overflowCount, fit.isolatedInOverflow);
 
       // Exact DOM guard: if custom fonts render slightly wider than estimate, trim until guaranteed 0px overflow
-      if (els.telemetryBar && els.bottomRow && els.dockBar && rowW > 768) {
+      if (els.telemetryBar && els.bottomRow && els.dockBar && stageW > 768) {
         let vis = fit.visible.slice();
+        const maxLeftW = Math.max(120, rowW - dockW - 14);
         while (vis.length > 0) {
           const leftW = els.telemetryBar.scrollWidth;
-          const maxLeftW = Math.max(120, rowW - dockW - 14);
-          if (leftW <= maxLeftW && els.legend.scrollWidth <= els.legend.clientWidth + 1) {
+          const legendClipped = els.legend.clientWidth > 0 && els.legend.scrollWidth > els.legend.clientWidth + 1;
+          if (leftW <= maxLeftW && !legendClipped) {
             break;
           }
           vis.pop();
@@ -10205,9 +10354,14 @@
     function sync3DSelection() {
       if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.setSelection === "function") {
         let enriched = st.selected;
-        if (st.selected && st.selected.kind === "memory" && !st.selected.neighbors) {
+        if (st.selected && st.selected.kind === "memory") {
           enriched = Object.assign({}, st.selected, {
-            neighbors: getVectorFocusNeighbors(st.selected.index, st.hopDepth >= 2 ? 12 : 8),
+            neighbors: st.selected.neighbors || getVectorFocusNeighbors(st.selected.index, 8),
+            hopDepth: st.selected.hopDepth || st.hopDepth || 1,
+          });
+        } else if (st.selected && st.selected.kind === "node") {
+          enriched = Object.assign({}, st.selected, {
+            hopDepth: st.selected.hopDepth || st.hopDepth || 1,
           });
         }
         st.renderer3d.setSelection(enriched);
@@ -10235,6 +10389,7 @@
 
     async function switchDimension(nextDim) {
       if (st.disposed) return;
+      clearHoverAndTooltip();
       const target = nextDim === "3d" ? "3d" : "2d";
       if (target === st.dimMode && (target === "2d" || st.renderer3d)) return;
 
@@ -10307,6 +10462,11 @@
             else if (hit.kind === "node") selectGraphNode(hit.data);
           },
           onHover: (hit, sx, sy) => {
+            if (!hit || st.pointerOverDrawer) {
+              st.hovered = null;
+              hideTooltip();
+              return;
+            }
             st.hovered = hit;
             scheduleHoverPreview(hit, sx, sy);
           },
@@ -10955,6 +11115,7 @@
     }
 
     async function openEgoSubgraph(target) {
+      clearHoverAndTooltip();
       const gen = ++st.generation;
       st.viewMode = "graph";
       st.graphTier = "ego";
@@ -11404,6 +11565,7 @@
           const next = btn.dataset.atlasMode;
           if (next === st.viewMode) return;
           if (!(await confirmDiscardDirty())) return;
+          clearHoverAndTooltip();
           clearProbe();
           st.viewMode = next;
           st.filters.legendIsolated = "";
@@ -11551,7 +11713,12 @@
         } else {
           st.hopDepth = st.hopDepth === 1 ? 2 : 1;
           syncModeButtons();
-          host.toast("请先点击图谱中的任意人物或主题节点，即可只看 TA 的 " + st.hopDepth + " 层周边关系", "ok");
+          if (st.selected) {
+            st.selected.hopDepth = st.hopDepth;
+            sync3DSelection();
+            markDirty();
+          }
+          host.toast("已切换至 " + st.hopDepth + " 层关联视野", "ok");
         }
       });
 
@@ -12543,6 +12710,7 @@
           announce("已切换至立体 3D 星图");
         } else if (k === "v" || k === "V") {
           if (st.viewMode !== "vector") {
+            clearHoverAndTooltip();
             clearProbe();
             st.viewMode = "vector";
             syncModeButtons();
@@ -12550,6 +12718,7 @@
           }
         } else if (k === "g" || k === "G") {
           if (st.viewMode !== "graph") {
+            clearHoverAndTooltip();
             clearProbe();
             st.viewMode = "graph";
             syncModeButtons();
@@ -12614,6 +12783,11 @@
       // Theme, palette, cinema mode, resize, and visibility listeners
       const refreshTokens = () => {
         st.tokens = readThemeTokens(undefined, st.stageTheme, st.starColorway);
+        const activeDrawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+        if (activeDrawer && activeDrawer.classList && activeDrawer.classList.contains("is-atlas-inspector")) {
+          activeDrawer.dataset.atlasStage = st.stageTheme || "dark";
+          activeDrawer.dataset.atlasStarColorway = st.starColorway || "observatory";
+        }
         if (st.renderer3d && typeof st.renderer3d.setTokens === "function") {
           st.renderer3d.setTokens(st.tokens, st.stageTheme);
         }
@@ -12621,6 +12795,25 @@
         if (els.timeline && !els.timeline.hidden) drawTimelineHistogramCanvas();
         markDirty();
       };
+      const drawerHoverEl = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      if (drawerHoverEl) {
+        on(drawerHoverEl, "pointerenter", () => {
+          st.pointerOverDrawer = true;
+          clearHoverAndTooltip();
+        });
+        on(drawerHoverEl, "pointerleave", () => {
+          st.pointerOverDrawer = false;
+        });
+      }
+      const hudBottomEl = els.root && typeof els.root.querySelector === "function" ? els.root.querySelector(".atlas-hud-bottom") : null;
+      if (hudBottomEl) {
+        on(hudBottomEl, "transitionend", (ev) => {
+          if (st.disposed) return;
+          if (!ev || !ev.propertyName || ev.propertyName === "right" || ev.propertyName === "width") {
+            if (st.legendItems && st.legendItems.length) fitLegendStrip();
+          }
+        });
+      }
       on(window, "mc:theme", refreshTokens);
       on(window, "mc:palette", refreshTokens);
       on(window, "mc:mode", refreshTokens);
@@ -13003,6 +13196,9 @@
       st.spriteCache.clear();
       window.clearTimeout(st.hoverDwellTimer);
       st.hoverDwellTimer = 0;
+      window.clearTimeout(st.legendRefitTimer);
+      st.legendRefitTimer = 0;
+      st.pointerOverDrawer = false;
       if (st.renderer3d && typeof st.renderer3d.dispose === "function") {
         st.renderer3d.dispose();
         st.renderer3d = null;
@@ -13025,6 +13221,9 @@
         document.body.classList.remove("is-atlas-active");
         document.body.classList.remove("is-drawer-open");
         document.body.classList.remove("is-atlas-modal-open");
+        if (document.body.style && typeof document.body.style.removeProperty === "function") {
+          document.body.style.removeProperty("--atlas-drawer-width");
+        }
         const topbarHint = document.querySelector(".topbar-hint");
         if (topbarHint && st._prevTopbarHint !== undefined && topbarHint.textContent === "按语义相近度与人物关联排列的记忆图谱") {
           topbarHint.textContent = st._prevTopbarHint;

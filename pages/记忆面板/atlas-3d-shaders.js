@@ -73,21 +73,22 @@ void main(){
     float age=clamp((uTimeCutoff-aTimeNorm)/max(0.0005,uBirthWindow),0.0,1.0);
     birth=1.0-smoothstep(0.0,1.0,age);
   }
-  float isTopic=step(2.5,aKind);
-  float isHero=step(0.5,aKind)*(1.0-isTopic);
-  float isFocus=step(1.5,aKind)*(1.0-isTopic);
+  float isNbr1=step(3.5,aKind);
+  float isTopic=step(2.5,aKind)*(1.0-isNbr1);
+  float isHero=step(0.5,aKind)*(1.0-isTopic)*(1.0-isNbr1);
+  float isFocus=step(1.5,aKind)*(1.0-isTopic)*(1.0-isNbr1);
   float vs=uViewportScale>0.01?clamp(uViewportScale,0.5,1.0):1.0;
-  float pulse=(aKind>0.5&&aKind<2.5)?(1.0+0.055*sin(uTime*2.6+aPos.x*5.0+aPos.y*3.0)):1.0;
+  float pulse=((aKind>0.5&&aKind<2.5)||isNbr1>0.5)?(1.0+0.055*sin(uTime*2.6+aPos.x*5.0+aPos.y*3.0)):1.0;
   float birthBoost=1.0+birth*1.2;
-  float darkStarBoost=uIsLight>0.5?1.0:(uIsClassic>0.5?(isTopic>0.5?1.24:1.0):(isFocus>0.5?1.26:(isHero>0.5?1.16:1.04)));
+  float darkStarBoost=uIsLight>0.5?1.0:(uIsClassic>0.5?(isTopic>0.5?1.24:(isNbr1>0.5?1.18:1.0)):(isFocus>0.5?1.26:(isNbr1>0.5?1.20:(isHero>0.5?1.16:1.04))));
   float px=aSize*uPointScale*darkStarBoost*uDpr*vs*pulse*lodScale*birthBoost*clamp(pow(2.6/w,0.28),0.56,1.72);
-  float lo=isFocus>0.5?6.0*uDpr*vs:(isHero>0.5?4.2*uDpr*vs:(isTopic>0.5?3.0*uDpr*vs:1.55*uDpr*vs));
-  float hi=isFocus>0.5?21.0*uDpr:(isHero>0.5?15.5*uDpr:(isTopic>0.5?8.5*uDpr*vs:(birth>0.05?13.0*uDpr:6.2*uDpr*vs)));
+  float lo=isFocus>0.5?6.0*uDpr*vs:(isNbr1>0.5?5.2*uDpr*vs:(isHero>0.5?4.2*uDpr*vs:(isTopic>0.5?3.0*uDpr*vs:1.55*uDpr*vs)));
+  float hi=isFocus>0.5?21.0*uDpr:(isNbr1>0.5?16.5*uDpr:(isHero>0.5?15.5*uDpr:(isTopic>0.5?8.5*uDpr*vs:(birth>0.05?13.0*uDpr:6.2*uDpr*vs))));
   gl_PointSize=clamp(px,lo,hi);
   float focusErr=abs(w-max(0.5,uFocalDist))/max(0.95,uFocalDist);
-  float bokeh=isFocus>0.5?0.0:clamp((focusErr-0.36)*0.40,0.0,0.42);
+  float bokeh=(isFocus>0.5||isNbr1>0.5)?0.0:clamp((focusErr-0.36)*0.40,0.0,0.42);
   vColor=aColor;
-  float isHighlighted=max(isFocus,step(0.91,aAlpha));
+  float isHighlighted=max(max(isFocus,isNbr1),step(0.91,aAlpha));
   float dimMul=mix(clDim,1.0,isHighlighted);
   float topicBoost=(uIsClassic>0.5&&isTopic>0.5)?1.45:1.0;
   vAlpha=clamp((aAlpha*topicBoost*lodAlpha*dimMul)+birth*0.45,0.0,1.0)*smoothstep(0.03,0.14,clip.w);
@@ -95,7 +96,7 @@ void main(){
   vDepth=clamp(1.12-(w-0.5)*0.08,0.62,1.0);
   vBirth=birth;
   vBokeh=bokeh;
-  vEnergy=isFocus>0.5?1.52:(isHero>0.5?1.24:(isTopic>0.5?1.04:(1.0+birth*0.65)));
+  vEnergy=isFocus>0.5?1.52:(isNbr1>0.5?1.36:(isHero>0.5?1.24:(isTopic>0.5?1.04:(1.0+birth*0.65))));
 }`;
 
 export const POINT_FRAG_SRC = `#version 300 es
@@ -114,7 +115,11 @@ void main(){
   float a=0.0,L=uIsLight,d2=d*d,spS=clamp(uSpikeStrength,0.0,1.0);
   if(L>0.5){
     // Light & Archival Ivory Stage: crisp mineral-ink alpha blending (zero blowout, zero flare clutter)
-    if(vKind>2.5){
+    if(vKind>3.5){
+      float c=1.0-smoothstep(0.30,0.48,d),w1=(1.0-smoothstep(0.54,0.62,d))*smoothstep(0.42,0.50,d),r1=(1.0-smoothstep(0.76,0.88,d))*smoothstep(0.62,0.72,d);
+      col=mix(mix(vColor,uSurface,w1*0.86),uSurface,c*0.24);
+      a=clamp(max(c*0.95,max(w1*0.82,r1*0.76)),0.0,1.0);
+    }else if(vKind>2.5){
       float f=1.0-smoothstep(0.30,0.74,d),rm=(1.0-smoothstep(0.68,0.84,d))*smoothstep(0.50,0.64,d);
       col=mix(vColor,uSurface,(1.0-smoothstep(0.0,0.34,d))*0.28);
       a=max(f*0.80,rm*0.38);
@@ -137,7 +142,11 @@ void main(){
     }
   }else if(uIsClassic>0.5){
     // Observatory / Non-additive Jewel-Star Profile (mathematically bounded <= 1.0, zero white-out!)
-    if(vKind>2.5){
+    if(vKind>3.5){
+      float c=1.0-smoothstep(0.22,0.42,d),r1=(1.0-smoothstep(0.68,0.80,d))*smoothstep(0.56,0.66,d);
+      col=mix(vColor,warm,clamp(c*0.62+r1*0.16,0.0,0.68));
+      a=clamp(max(c*0.98,r1*0.86)+exp(-d2*6.5)*0.26,0.0,1.0);
+    }else if(vKind>2.5){
       float c=exp(-d2*14.0),pin=exp(-d2*28.0),h=exp(-d2*5.5)*0.36,g=(exp(-abs(uv.x)*18.0-abs(uv.y)*3.4)+exp(-abs(uv.y)*18.0-abs(uv.x)*3.4))*0.28*spS;
       col=mix(vColor,warm,clamp(pin*0.38,0.0,0.40));
       a=clamp(c*0.96+h+g*(1.0-smoothstep(0.18,0.92,d)),0.0,0.98);
@@ -160,7 +169,13 @@ void main(){
     // Dark Stage Additive (Spectrum / Obsidian Gold): pinpoint star cores with hue-preserving warm cap
     float bokehK=mix(36.0,14.0,vBokeh);
     float haloMul=mix(0.46,1.0,spS);
-    if(vKind>2.5){
+    if(vKind>3.5){
+      float core=exp(-d2*22.0);
+      float halo=(exp(-d2*6.8)*0.28+exp(-d2*2.6)*0.06)*haloMul;
+      float r1=(1.0-smoothstep(0.68,0.80,d))*smoothstep(0.56,0.66,d)*0.80;
+      col=mix(vColor,warm,clamp(core*0.68+r1*0.18,0.0,0.78));
+      a=clamp(core*0.98+halo+r1,0.0,1.0);
+    }else if(vKind>2.5){
       float core=exp(-d2*28.0);
       float halo=(exp(-d2*7.5)*0.20+exp(-d2*2.8)*0.04)*haloMul;
       float sp=(exp(-abs(uv.x)*22.0-abs(uv.y)*3.2)+exp(-abs(uv.y)*22.0-abs(uv.x)*3.2))*0.34*(1.0-smoothstep(0.14,0.96,d))*spS;
@@ -362,7 +377,7 @@ void main(){
   float isFocusCurve=step(1.05,uHdrBoost);
   vec3 coreLift=uIsLight>0.5?vColor.rgb*0.88:mix(vColor.rgb,min(vec3(1.0),vColor.rgb+vec3(0.14,0.12,0.08)),isFocusCurve);
   vec3 col=mix(vColor.rgb,coreLift,core*0.42);
-  float a=vColor.a*(core*0.84+halo)*arcBell*max(0.18,endFeather);
+  float a=vColor.a*(core*0.96+halo)*arcBell*max(0.18,endFeather);
   if(uPulseOn>0.5&&vSeed>=0.0){
     float spd=0.14+fract(vSeed*7.31)*0.09;
     float pPos=fract(uTime*spd+vSeed);

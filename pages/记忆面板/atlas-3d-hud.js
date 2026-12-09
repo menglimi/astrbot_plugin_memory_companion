@@ -278,8 +278,8 @@ function fitHudTextCached(ctx, fontStr, lsStr, raw, maxWidthPx, fontSize) {
 }
 
 function resolveDrawerRightInset(S) {
-  if (S && isFin(S.drawerRightPx) && S.drawerRightPx >= 0) {
-    return clamp(S.drawerRightPx, 0, max(0, (S.w || 800) - 180));
+  if (S && isFin(S.drawerRightPx) && S.drawerRightPx > 0) {
+    return clamp(S.drawerRightPx + 10, 0, max(0, (S.w || 800) - 180));
   }
   if (!S || S.w < 769 || typeof document === "undefined") return 0;
   if (!_drawerEl || !_drawerEl.isConnected) {
@@ -306,19 +306,19 @@ function resolveDrawerRightInset(S) {
   return clamp(_cachedDrawerW + 10, 0, max(0, S.w - 180));
 }
 
-function measureHudLabelBox(txt, isMajorCluster, isHub, isCluster, isFocus, ctx) {
+function measureHudLabelBox(txt, isMajorCluster, isHub, isCluster, isFocus, ctx, isMicro) {
   const fontFamily = resolveHudFontStack();
-  const fontSize = isCluster ? (isMajorCluster ? 12.0 : 10.5) : isFocus ? 11.8 : 10.4;
+  const fontSize = isCluster ? (isMajorCluster ? 12.0 : 10.5) : isFocus ? 11.8 : isMicro ? 9.6 : 10.4;
   const fontWeight = isFocus ? "600" : (isCluster && isMajorCluster ? "500" : "400");
   const fontStr = `${fontWeight} ${fontSize.toFixed(2)}px ${fontFamily}`;
-  const lsStr = isCluster ? (isMajorCluster ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : "0.015em");
-  const maxTextW = isCluster ? 158 : (isFocus ? 154 : 148);
+  const lsStr = isCluster ? (isMajorCluster ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : isMicro ? "0.01em" : "0.015em");
+  const maxTextW = isCluster ? 158 : (isFocus ? 154 : isMicro ? 116 : 148);
   const fitted = fitHudTextCached(ctx, fontStr, lsStr, txt, maxTextW, fontSize);
-  const pad = isCluster ? (isMajorCluster ? 26 : 22) : (isHub ? 20 : 16);
+  const pad = isCluster ? (isMajorCluster ? 26 : 22) : (isHub ? 20 : isMicro ? 12 : 16);
   return {
     text: fitted.text,
     textW: fitted.width,
-    wb: min(196, ceil(fitted.width + pad)),
+    wb: min(isMicro ? 132 : 196, ceil(fitted.width + pad)),
   };
 }
 
@@ -486,17 +486,21 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
 
   function runLayoutPass(S, proj, palRgb255, nodeRgb255, opts, measureCtx) {
     const hasFocus = !!(S.sel || S.hovId || (S.probe && S.probe.hits && S.probe.hits.length));
-    // Hierarchical Zoom LOD thresholds:
-    // Panorama: S.dist >= 2.15 (top major galaxies)
-    // Mid-zoom: 1.35 <= S.dist < 2.15 (major galaxies + smoothly revealed sub-clusters)
-    // Deep-zoom: S.dist < 1.35 (key hub / high-salience memories inside focal galaxy)
+    // Continuous Zoom LOD factors:
+    // Panorama: S.dist >= 2.15 (major galaxies only)
+    // Mid-zoom: 1.35 <= S.dist < 2.15 (major + sub-clusters)
+    // Deep/Micro: S.dist < 1.35 (foveal-weighted ordinary stars smoothly surface as dist -> 0.50!)
     const deep = S.dist < 1.35;
     const midZoom = S.dist < 2.15;
+    const midT = clamp((2.15 - S.dist) / 0.80, 0, 1);
+    const microT = clamp((1.35 - S.dist) / 0.85, 0, 1);
     const isG = S.mode === "graph";
     const cands = [];
     const rightInset = resolveDrawerRightInset(S);
+    const bottomInset = isFin(S.drawerBottomPx) && S.drawerBottomPx > 0 ? clamp(S.drawerBottomPx, 0, max(0, S.h - 180)) : 0;
     const visRight = max(160, S.w - rightInset);
-    const inB = (x, y) => x >= 32 && x <= visRight - 20 && y >= 56 && y <= S.h - 52;
+    const visBottom = max(160, S.h - bottomInset);
+    const inB = (x, y) => x >= 24 && x <= visRight - 16 && y >= 54 && y <= visBottom - 48;
     const padX = isFin(opts && opts.padX) ? opts.padX : (isG ? 10 : 8);
     const padY = isG ? 6 : 5;
     const isObsidian = !(S.tokens && S.tokens.isLight) && S.starColorway === "obsidian_gold";
@@ -597,7 +601,8 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             depth: 0.1,
             wb: fitted.wb,
             hb: 22,
-            pri: 215,
+            // When a star is selected, breadcrumb yields priority to Focus (240) and 1-hop Neighbors (185)
+            pri: S.sel ? 172 : 215,
             cls: "is-cluster is-major is-breadcrumb",
             kind: "cluster",
             tier: "breadcrumb",
@@ -610,8 +615,17 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
 
     const isCompactVp = S.w < 768;
     const lblMul = S.lblDen === "sparse" ? 0.6 : S.lblDen === "dense" ? 1.45 : 1.0;
-    const baseMaxL = S.sel ? (isCompactVp ? 6 : (isG ? 16 : 8)) : (isCompactVp ? 6 : deep ? 18 : (midZoom ? 16 : 12));
-    const maxL = isCompactVp && lblMul <= 1.0 ? Math.min(6, max(4, Math.round(baseMaxL * lblMul))) : max(4, Math.round(baseMaxL * lblMul));
+    const activeNbrCount = isA(S.focusEndpointCoords) ? S.focusEndpointCoords.length : 8;
+    const baseMaxL = S.sel
+      ? (isCompactVp ? max(8, 2 + activeNbrCount) : max(14, 2 + activeNbrCount))
+      : (isCompactVp
+        ? (!deep ? 6 : Math.round(6 + microT * 4))
+        : Math.round(12 + midT * 6 + microT * 16));
+    const maxL = S.sel
+      ? min(isCompactVp ? 12 : 34, max(isCompactVp ? 8 : 14, baseMaxL))
+      : (isCompactVp && lblMul <= 1.0 && !deep
+        ? Math.min(6, max(4, Math.round(baseMaxL * lblMul)))
+        : min(isCompactVp ? 10 : 36, max(4, Math.round(baseMaxL * lblMul))));
 
     const stride = deep ? 1 : (S.ptCnt > 480 ? ceil(S.ptCnt / 360) : 1);
     const checkTime = S.mode === "vector" && S.ptTime && S.ptTime.length >= S.ptCnt && (S.tlMin > 0 || S.tlMax < 1.5);
@@ -619,9 +633,18 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     const phases = S.clPhases || null;
     const ptSlots = S.ptSlot || null;
     const rotN = prepGalaxyRotCache(frames, phases);
-    const topK = min(128, max(64, maxL * 4));
+    const topK = min(140, max(64, maxL * 4));
     const rawPts = [];
     let minRawPri = -1e9;
+    // O(1) spatial-cell winner selection for deep-zoom normal stars (12x8 = 96 screen cells):
+    // eliminates repeated Top-K sorts & prevents 140 tightly-packed center stars from starving the rest of the galaxy!
+    const useDeepCells = deep && !isG && !S.sel;
+    const cellCols = 12, cellRows = 8, cellCount = cellCols * cellRows;
+    const cellBest = useDeepCells ? new Array(cellCount) : null;
+    const cellBestPri = useDeepCells ? new Float32Array(cellCount) : null;
+    if (cellBestPri) cellBestPri.fill(-1e9);
+    const invCellW = cellCols / max(1, visRight);
+    const invCellH = cellRows / max(1, visBottom);
     const useInlineProj = !!(opts && opts.inlineProj && S.mvp && S.mvp.length >= 16);
     const mvp = useInlineProj ? S.mvp : null;
     const m0 = mvp ? mvp[0] : 0, m1 = mvp ? mvp[1] : 0, m2 = mvp ? mvp[2] : 0, m3 = mvp ? mvp[3] : 0;
@@ -629,13 +652,20 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     const m8 = mvp ? mvp[8] : 0, m9 = mvp ? mvp[9] : 0, m10 = mvp ? mvp[10] : 0, m11 = mvp ? mvp[11] : 0;
     const m12 = mvp ? mvp[12] : 0, m13 = mvp ? mvp[13] : 0, m14 = mvp ? mvp[14] : 0, m15 = mvp ? mvp[15] : 0;
     const vw = S.w, vh = S.h, deepDepthMax = S.dist * 2.15;
+    const visCx = visRight * 0.5, visCy = visBottom * 0.5;
+    const invRx = 1 / max(80, 0.40 * visRight), invRy = 1 / max(80, 0.40 * visBottom);
+    const nearDenom = max(0.35, S.dist * 1.45);
+    const microKeepW = 1 - 0.58 * microT;
+    const foveaGain = 112 * microT;
+    const nearGain = 90 * microT;
+    const maxFovealBonus = foveaGain + nearGain + 14;
     const ptPos = S.ptPos;
     const ptMeta = S.ptMeta;
     const hovId = S.hovId;
     const hasSelFlag = !!S.sel;
     const idPrefix = isG ? "g:" : "m:";
 
-    // Phase 1: Lightweight projection + priority Top-K pre-filtering (ZERO measureText / regex on culled stars!)
+    // Phase 1: Zero-allocation frustum cull + spatial-cell / Top-K pre-filtering
     for (let i = 0; i < S.ptCnt; i += 1) {
       const m = ptMeta[i];
       if (!m) continue;
@@ -650,9 +680,11 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       if (role === "normal") {
         if (hasSelFlag) continue;
         if (isG && m.data && (m.data.node_type === "memory" || m.data.node_type === "cue") && !deep) continue;
-        if (!deep && ((!isG && i % stride !== 0) || m.priority < 64)) continue;
-        // Cheap upper-bound priority pre-reject before 3D rotation & projection
-        if (rawPts.length >= topK && (m.priority + (deep ? 60 : 8)) < minRawPri) continue;
+        if (!deep && ((!isG && i % stride !== 0) || m.priority < 58)) continue;
+        if (!useDeepCells) {
+          const upperPri = deep ? (m.priority * microKeepW + maxFovealBonus) : (m.priority + 14);
+          if (rawPts.length >= topK && upperPri < minRawPri) continue;
+        }
       }
       const i3 = i * 3;
       let wx = ptPos[i3], wy = ptPos[i3 + 1], wz = ptPos[i3 + 2];
@@ -685,18 +717,48 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       if (deep && role === "normal" && depth > deepDepthMax) continue;
 
       const id = idPrefix + m.id;
-      const hyst = prevLabelIds.has(id) ? 8 : 0;
-      const basePri = role === "focus"
-        ? max(224, m.priority)
-        : (role === "normal" && deep ? m.priority + max(0, 52 - depth * 24) : m.priority);
+      const hyst = prevLabelIds.has(id) ? 14 : 0;
+      let wFovea = 1.0;
+      let basePri;
+      if (role === "focus") {
+        basePri = max(240, m.priority);
+      } else if (role === "neighbor") {
+        basePri = max(185, m.priority);
+      } else if (role === "neighbor2") {
+        basePri = max(152, m.priority);
+      } else if (deep) {
+        // Rational foveal weight (zero Math.exp()!) + near-depth weight lets center micro stars beat far anchors
+        const du = (sx - visCx) * invRx;
+        const dv = (sy - visCy) * invRy;
+        wFovea = 1 / (1 + du * du + dv * dv);
+        const wNear = clamp(1 - depth / nearDenom, 0, 1);
+        basePri = m.priority * microKeepW + wFovea * foveaGain + wNear * nearGain;
+      } else {
+        basePri = m.priority;
+      }
       const pri = basePri + hyst;
+      if (role === "normal" && useDeepCells) {
+        const cxCell = clamp((sx * invCellW) | 0, 0, cellCols - 1);
+        const cyCell = clamp((sy * invCellH) | 0, 0, cellRows - 1);
+        const cIdx = cyCell * cellCols + cxCell;
+        if (pri > cellBestPri[cIdx]) {
+          cellBestPri[cIdx] = pri;
+          cellBest[cIdx] = { i, m, id, role, sx, sy, depth, pri, clSlot, wFovea };
+        }
+        continue;
+      }
       if (role === "normal" && rawPts.length >= topK && pri < minRawPri) continue;
 
-      rawPts.push({ i, m, id, role, sx, sy, depth, pri, clSlot });
+      rawPts.push({ i, m, id, role, sx, sy, depth, pri, clSlot, wFovea });
       if (rawPts.length >= topK * 2) {
         rawPts.sort((a, b) => b.pri - a.pri);
         rawPts.length = topK;
         minRawPri = rawPts[topK - 1].pri;
+      }
+    }
+    if (useDeepCells) {
+      for (let cIdx = 0; cIdx < cellCount; cIdx += 1) {
+        if (cellBest[cIdx]) rawPts.push(cellBest[cIdx]);
       }
     }
 
@@ -710,7 +772,8 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       const cleanedTxt = m.labelCleaned ? m.label : cleanLabel(m.label);
       if (!cleanedTxt) continue;
       const isHubNode = isG && role === "normal";
-      const fittedNode = measureHudLabelBox(cleanedTxt, false, isHubNode, false, role === "focus", measureCtx);
+      const isMicroNode = !isG && role === "normal" && deep && m.priority < 78;
+      const fittedNode = measureHudLabelBox(cleanedTxt, false, isHubNode, false, role === "focus", measureCtx, isMicroNode);
       const txt = fittedNode.text;
       if (!txt) continue;
       const rgb = isG
@@ -718,8 +781,6 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         : isObsidian
           ? (role === "focus" ? [255, 240, 196] : [220, 232, 252])
           : (S.vData && S.vData.columns && S.vData.columns.c ? palRgb255(S.vData.columns.c[m.index]) : (S.tokens.accent || [188, 218, 245]));
-      // Graph mode: anchor each node label directly above its node at (p.sx, p.sy - r - 6)
-      // with ZERO radial shoulder push and ZERO unbounded relaxation (MIT Sigma.js pattern).
       const nodeR = isG
         ? clamp(
             role === "focus"
@@ -732,10 +793,13 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             4,
             10
           )
-        : 5;
+        : (role === "focus" ? 7 : role === "neighbor" ? 6 : 5);
       const anchorOffY = nodeR + 6;
       const baseAnchorY = rp.sy - anchorOffY;
       const i3 = rp.i * 3;
+      const isNbrRole = role === "neighbor" || role === "neighbor2";
+      const microFade = clamp((microT - 0.04) / 0.36, 0.25, 1.0);
+      const microOp = clamp(0.46 + 0.48 * rp.wFovea, 0.46, 0.94) * microFade;
       cands.push({
         id: rp.id,
         text: txt,
@@ -750,21 +814,20 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         sy: baseAnchorY,
         depth: rp.depth,
         wb: fittedNode.wb,
-        hb: role === "focus" ? 21 : 18,
+        hb: role === "focus" ? 21 : isMicroNode ? 16 : 18,
         pri: rp.pri,
-        cls: role === "focus" ? "is-focus" : role === "neighbor" ? "is-neighbor" : "",
-        kind: role === "focus" ? "focus" : role === "neighbor" ? "neighbor" : (isG ? "hub" : "normal"),
-        tier: role === "focus" ? "focus" : "detail",
+        cls: role === "focus" ? "is-focus" : isNbrRole ? "is-neighbor" : (isMicroNode ? "is-micro" : ""),
+        kind: role === "focus" ? "focus" : isNbrRole ? "neighbor" : (isG ? "hub" : "normal"),
+        tier: role === "focus" ? "focus" : isMicroNode ? "micro" : "detail",
         rgb,
-        op: role === "normal" && hasFocus ? 0.28 : 1.0,
+        op: role === "normal" && hasFocus ? 0.28 : (isMicroNode ? microOp : 1.0),
       });
     }
 
     cands.sort((a, b) => b.pri - a.pri);
 
     // O(1) priority-ordered screen-space spatial-grid label culling (Sigma.js pattern):
-    // In Graph mode, ambient labels sit strictly anchored above their nodes and reject
-    // cleanly on overlap; ONLY hovered/selected focus+neighbor collisions allow <=28px micro-tether.
+    // Focus & 1-hop neighbors get 12-direction micro-tether (<=42px) + compact padding for 100% visibility!
     labelGrid.clear();
     const chosen = [];
     const seenTxt = (opts && opts.seenTxt) || new Set();
@@ -773,29 +836,36 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     for (let i = 0; i < cands.length && labelGrid.count < maxL; i += 1) {
       const c = cands[i];
       if (!inB(c.sx, c.sy)) continue;
-      if (c.kind !== "focus" && c.kind !== "neighbor" && c.tier !== "breadcrumb") {
+      const isFocusOrNbr = c.kind === "focus" || c.kind === "neighbor";
+      if (!isFocusOrNbr && c.tier !== "breadcrumb") {
         const tk = c.text.replace(/[…\s·•]+$/g, "").trim().toLowerCase();
         if (!tk || seenTxt.has(tk)) continue;
         seenTxt.add(tk);
       }
       const wb = c.wb;
       const hb = c.hb;
+      const effPadX = isFocusOrNbr ? 4 : padX;
+      const effPadY = isFocusOrNbr ? 3 : padY;
       const tryP = (x, y) => {
-        if (x - wb * 0.5 < 10 || x + wb * 0.5 > visRight - 10 || y - hb < 46 || y > S.h - 46) return null;
-        const b = { x1: x - wb * 0.5 - padX, y1: y - hb - padY, x2: x + wb * 0.5 + padX, y2: y + padY };
+        if (x - wb * 0.5 < 10 || x + wb * 0.5 > visRight - 10 || y - hb < 46 || y > visBottom - 44) return null;
+        const b = { x1: x - wb * 0.5 - effPadX, y1: y - hb - effPadY, x2: x + wb * 0.5 + effPadX, y2: y + effPadY };
         return labelGrid.collides(b) ? null : b;
       };
       let dxPos = c.sx;
       let dyPos = c.sy;
       let box = tryP(dxPos, dyPos);
-      if (!box && (c.cls === "is-neighbor" || c.cls === "is-focus")) {
-        // Strictly <= 28px micro-offsets ONLY on hovered/selected focus+neighbor collision!
+      if (!box && isFocusOrNbr) {
+        // 12-direction compact micro-tether ONLY for focus + 1-hop neighbors (<= 9 labels, O(1) grid!)
         const tries = isG
           ? [[0, -22], [0, 24], [24, -12], [-24, -12], [22, 16], [-22, 16]]
-          : [[0, 28], [0, -24], [0, 48], [0, -44]];
+          : [
+              [0, -24], [0, 26], [28, 0], [-28, 0],
+              [24, -20], [-24, -20], [24, 22], [-24, 22],
+              [0, -40], [0, 42], [40, -10], [-40, -10],
+            ];
         for (const [ox, oy] of tries) {
-          dxPos = c.sx + ox;
-          dyPos = c.sy + oy;
+          dxPos = clamp(c.sx + ox, wb * 0.5 + 10, max(wb * 0.5 + 10, visRight - wb * 0.5 - 10));
+          dyPos = clamp(c.sy + oy, 46 + hb, max(46 + hb, visBottom - 44));
           box = tryP(dxPos, dyPos);
           if (box) break;
         }
@@ -923,20 +993,132 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     ctx.restore();
   }
 
-  function drawHudCanvas(ctx, w, h, dpr, S, visible) {
+  function computeOffscreenNeighborCapsules(S, visRight, visBottom, palRgb255, nodeRgb255, ctx) {
+    const out = [];
+    if (!S.sel || !isA(S.focusEndpointCoords) || !S.focusEndpointCoords.length || !S.mvp) {
+      S.offscreenCapsules = out;
+      return out;
+    }
+    const m = S.mvp;
+    const projectRaw = (x, y, z, clSlot) => {
+      let wx = x, wy = y, wz = z;
+      if (clSlot >= 0 && S.clFrames && clSlot < S.clFrames.length && S.clPhases && abs(S.clPhases[clSlot]) > 1e-5) {
+        const rp = rotPt(wx, wy, wz, S.clFrames[clSlot], S.clPhases[clSlot]);
+        wx = rp[0]; wy = rp[1]; wz = rp[2];
+      }
+      const cw = m[3] * wx + m[7] * wy + m[11] * wz + m[15];
+      const safeCw = abs(cw) < 1e-4 ? (cw < 0 ? -1e-4 : 1e-4) : cw;
+      const sx = (((m[0] * wx + m[4] * wy + m[8] * wz + m[12]) / safeCw) * 0.5 + 0.5) * S.w;
+      const sy = (0.5 - ((m[1] * wx + m[5] * wy + m[9] * wz + m[13]) / safeCw) * 0.5) * S.h;
+      return { sx, sy, cw };
+    };
+
+    const marginX = 20, marginTop = 64, marginBot = 56;
+    const minX = marginX, maxX = max(minX + 60, visRight - marginX);
+    const minY = marginTop, maxY = max(minY + 60, visBottom - marginBot);
+    let fx = visRight * 0.5, fy = visBottom * 0.5;
+    if (isFin(S.focusWorldX)) {
+      const fp = projectRaw(S.focusWorldX, S.focusWorldY, S.focusWorldZ, S.focusClusterSlot);
+      if (fp.cw > 0.02) {
+        fx = clamp(fp.sx, minX + 12, maxX - 12);
+        fy = clamp(fp.sy, minY + 12, maxY - 12);
+      }
+    }
+
+    const fontFamily = resolveHudFontStack();
+    const capFont = `500 9.60px ${fontFamily}`;
+    const placed = [];
+    for (let i = 0; i < S.focusEndpointCoords.length && out.length < 6; i += 1) {
+      const ep = S.focusEndpointCoords[i];
+      if (!ep) continue;
+      const np = projectRaw(ep.wx, ep.wy, ep.wz, ep.clSlot);
+      if (np.cw > 0.02 && np.sx >= minX && np.sx <= maxX && np.sy >= minY && np.sy <= maxY) continue;
+      let dx = np.sx - fx, dy = np.sy - fy;
+      if (np.cw <= 0.02) { dx = -dx; dy = -dy; }
+      const len = hypot(dx, dy) || 1;
+      dx /= len; dy /= len;
+      const txPos = dx > 1e-4 ? (maxX - fx) / dx : (dx < -1e-4 ? (minX - fx) / dx : 1e6);
+      const tyPos = dy > 1e-4 ? (maxY - fy) / dy : (dy < -1e-4 ? (minY - fy) / dy : 1e6);
+      const tHit = max(0, min(txPos, tyPos));
+      const ang = atan2(dy, dx);
+      const dirArrows = ["→", "↘", "↓", "↙", "←", "↖", "↑", "↗"];
+      const arrowGlyph = dirArrows[((Math.round((ang / (PI * 2)) * 8) % 8) + 8) % 8];
+      const rawLbl = ep.label || ep.id || "";
+      const fitted = fitHudTextCached(ctx, capFont, "0.01em", `${arrowGlyph} ${rawLbl}`, 112, 9.6);
+      const pillW = ceil(fitted.width + 16);
+      const pillH = 20;
+      let cx = clamp(fx + dx * tHit, minX + pillW * 0.5, max(minX + pillW * 0.5, maxX - pillW * 0.5));
+      let cy = clamp(fy + dy * tHit, minY + pillH * 0.5, max(minY + pillH * 0.5, maxY - pillH * 0.5));
+      // Nudge away from any already-placed boundary capsule
+      for (let tries = 0; tries < 5; tries += 1) {
+        const hit = placed.some((b) => !(cx + pillW * 0.5 + 4 <= b.x1 || cx - pillW * 0.5 - 4 >= b.x2 || cy + pillH * 0.5 + 3 <= b.y1 || cy - pillH * 0.5 - 3 >= b.y2));
+        if (!hit) break;
+        if (abs(dx) >= abs(dy)) cy = clamp(cy + (tries % 2 === 0 ? 24 : -24) * (1 + (tries >> 1)), minY + pillH * 0.5, maxY - pillH * 0.5);
+        else cx = clamp(cx + (tries % 2 === 0 ? pillW + 8 : -(pillW + 8)), minX + pillW * 0.5, maxX - pillW * 0.5);
+      }
+      const box = { x1: cx - pillW * 0.5, y1: cy - pillH * 0.5, x2: cx + pillW * 0.5, y2: cy + pillH * 0.5 };
+      if (placed.some((b) => !(box.x2 + 2 <= b.x1 || box.x1 - 2 >= b.x2 || box.y2 + 2 <= b.y1 || box.y1 - 2 >= b.y2))) continue;
+      placed.push(box);
+      const rgb = ep.kind === "node"
+        ? (typeof nodeRgb255 === "function" ? nodeRgb255(ep.nodeType) : [188, 218, 245])
+        : (typeof palRgb255 === "function" ? palRgb255(ep.cid || 0) : [188, 218, 245]);
+      out.push({
+        id: ep.id, kind: ep.kind, index: ep.index, data: ep.data,
+        text: fitted.text, cx, cy, w: pillW, h: pillH,
+        x1: box.x1, y1: box.y1, x2: box.x2, y2: box.y2, rgb,
+      });
+    }
+    S.offscreenCapsules = out;
+    return out;
+  }
+
+  function drawOffscreenNeighborCapsules(ctx, capsules, isL, isArchivalIvory) {
+    if (!capsules || !capsules.length) return;
+    const fontFamily = resolveHudFontStack();
+    ctx.save();
+    ctx.font = `500 9.60px ${fontFamily}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    for (let i = 0; i < capsules.length; i += 1) {
+      const cap = capsules[i];
+      drawPillRect(ctx, cap.x1, cap.y1, cap.w, cap.h, cap.h * 0.5);
+      ctx.fillStyle = isL
+        ? (isArchivalIvory ? "rgba(249,246,240,0.95)" : "rgba(255,255,255,0.95)")
+        : "rgba(12,16,26,0.90)";
+      ctx.fill();
+      ctx.strokeStyle = rgbaStr(cap.rgb, isL ? 0.62 : 0.72);
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+      ctx.fillStyle = isL
+        ? (isArchivalIvory ? "rgba(31,28,24,0.94)" : "rgba(22,34,56,0.94)")
+        : "rgba(242,246,255,0.94)";
+      ctx.fillText(cap.text, cap.cx, cap.cy + 0.5);
+    }
+    ctx.restore();
+  }
+
+  function drawHudCanvas(ctx, w, h, dpr, S, visible, palRgb255, nodeRgb255) {
     const tokens = S.tokens || {};
     const isArchivalIvory = !!tokens.isArchivalIvory || S.starColorway === "archival_ivory";
     const isL = !!tokens.isLight || isArchivalIvory;
     const isObsv = !isL && S.starColorway === "observatory";
     const arrow = computeOffscreenFocusArrow(S, tokens);
+    const visRight = max(160, w - resolveDrawerRightInset(S));
+    const visBottom = max(160, h - (isFin(S.drawerBottomPx) && S.drawerBottomPx > 0 ? clamp(S.drawerBottomPx, 0, max(0, h - 180)) : 0));
+    const capsules = computeOffscreenNeighborCapsules(S, visRight, visBottom, palRgb255, nodeRgb255, ctx);
 
     // Dirty snapshot guard: skip full-canvas clearRect + redraw (saves ~16MB/frame 2D texture upload)
-    // whenever backing canvas is unchanged and every label & focus arrow moved <0.25px with stable opacity!
+    // whenever backing canvas is unchanged and every label, capsule & focus arrow moved <0.25px!
     const hasBacking = !!(ctx.canvas && ctx.canvas.width > 0 && ctx.canvas.height > 0);
     if (hasBacking) {
       const cW = ctx.canvas.width;
       const cH = ctx.canvas.height;
-      const metaKey = `${w}|${h}|${dpr}|${isL ? 1 : 0}|${isObsv ? 1 : 0}|${isArchivalIvory ? 1 : 0}|${S.mode}|${arrow ? `${Math.round(arrow.ax * 4)},${Math.round(arrow.ay * 4)},${Math.round(arrow.ang * 40)}` : "0"}`;
+      const capKey = capsules.length
+        ? capsules.map((c) => `${c.id}:${Math.round(c.cx)},${Math.round(c.cy)}`).join(";")
+        : "0";
+      const metaKey = `${w}|${h}|${dpr}|${isL ? 1 : 0}|${isObsv ? 1 : 0}|${isArchivalIvory ? 1 : 0}|${S.mode}|${arrow ? `${Math.round(arrow.ax * 4)},${Math.round(arrow.ay * 4)},${Math.round(arrow.ang * 40)}` : "0"}|${capKey}`;
       if (ctx === lastHudCtx && cW === lastHudCw && cH === lastHudCh && metaKey === lastHudSnap && lastHudDraw && lastHudDraw.length === visible.length) {
         let same = true;
         for (let i = 0; i < visible.length; i += 1) {
@@ -1019,22 +1201,23 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
       const isNbr = it.kind === "neighbor";
       const isHub = it.kind === "hub";
       const isMajor = it.tier === "major";
+      const isMicro = it.tier === "micro";
       const col = it.rgb || accent;
       const sc = Math.round(it.dofScale * 20) / 20;
-      const fontSize = (isCluster ? (isMajor ? 12.0 : 10.5) : isFocus ? 11.8 : 10.4) * sc;
+      const fontSize = (isCluster ? (isMajor ? 12.0 : 10.5) : isFocus ? 11.8 : isMicro ? 9.6 : 10.4) * sc;
       const fontWeight = isFocus ? "600" : (isCluster && isMajor ? "500" : "400");
       const fontStr = `${fontWeight} ${fontSize.toFixed(2)}px ${fontFamily}`;
-      const lsStr = isCluster ? (isMajor ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : "0.015em");
+      const lsStr = isCluster ? (isMajor ? "0.06em" : "0.04em") : (isFocus ? "0.03em" : isMicro ? "0.01em" : "0.015em");
       ctx.font = fontStr;
       if ("letterSpacing" in ctx) {
         ctx.letterSpacing = lsStr;
       }
       // Pixel-exact ellipsis truncation via cached measureText (NEVER pass maxWidth to fillText to squish CJK!)
-      const maxTextW = (isCluster ? 158 : isFocus ? 154 : 148) * sc;
+      const maxTextW = (isCluster ? 158 : isFocus ? 154 : isMicro ? 116 : 148) * sc;
       const fitted = fitHudTextCached(ctx, fontStr, lsStr, it.text, maxTextW, fontSize);
       const drawTxt = fitted.text;
       const textW = fitted.width;
-      const pillH = (isCluster ? (isMajor ? 21 : 18) : isFocus ? 21 : 18) * sc;
+      const pillH = (isCluster ? (isMajor ? 21 : 18) : isFocus ? 21 : isMicro ? 16 : 18) * sc;
       const padX = isCluster ? 18 * sc : (isFocus ? 14 * sc : 10 * sc);
       const pillW = textW + padX;
       const pillX = it.sx - pillW * 0.5;
@@ -1081,19 +1264,20 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
           ctx.fillStyle = isMajor ? inkMain : inkSub;
           ctx.fillText(drawTxt, it.sx + 4 * sc, cyMid + 0.5);
         } else {
+          // Disable expensive CPU shadowBlur on micro LOD labels to keep HUD draw <= 1.8ms
           ctx.shadowColor = paperHalo;
-          ctx.shadowBlur = isArchivalIvory ? 4 : 5;
+          ctx.shadowBlur = isMicro ? 0 : (isArchivalIvory ? 4 : 5);
           if (isHub) {
             ctx.beginPath();
             ctx.arc(it.sx - textW * 0.5 - 5 * sc, cyMid, 2.0 * sc, 0, PI * 2);
             ctx.fillStyle = rgbaStr(col, 0.90);
             ctx.fill();
           }
-          ctx.fillStyle = inkMain;
+          ctx.fillStyle = isMicro ? inkSub : inkMain;
           ctx.fillText(drawTxt, it.sx + (isHub ? 3 * sc : 0), cyMid + 0.5);
         }
       } else {
-        // Dark Stage: frameless astronomical catalog typography with crisp 2.5px dark halo stroke
+        // Dark Stage: frameless astronomical catalog typography with crisp dark halo stroke
         const drawDarkText = (txt, tx, ty) => {
           if (typeof ctx.strokeText === "function") {
             ctx.save();
@@ -1101,16 +1285,17 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
             ctx.shadowOffsetY = 0;
             ctx.lineJoin = "round";
             ctx.miterLimit = 2;
-            ctx.lineWidth = 2.5;
+            ctx.lineWidth = isMicro ? 2.0 : 2.5;
             ctx.strokeStyle = "rgba(10,12,18,0.88)";
             ctx.strokeText(txt, tx, ty);
             ctx.restore();
           }
           ctx.fillText(txt, tx, ty);
         };
+        // Micro labels strictly set shadowBlur=0 to keep 60fps across dense CJK label sets
         ctx.shadowColor = isObsv ? "rgba(10,11,14,0.92)" : "rgba(5,7,13,0.96)";
-        ctx.shadowBlur = isObsv ? 4 : (isFocus ? 8 : 6);
-        ctx.shadowOffsetY = 1;
+        ctx.shadowBlur = isMicro ? 0 : (isObsv ? 4 : (isFocus ? 8 : 6));
+        ctx.shadowOffsetY = isMicro ? 0 : 1;
 
         if (isFocus) {
           const lineHalf = min(textW * 0.52, 68 * sc);
@@ -1159,14 +1344,17 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     }
 
     if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
+    drawOffscreenNeighborCapsules(ctx, capsules, isL, isArchivalIvory);
     drawOffscreenFocusArrow(ctx, arrow);
     ctx.restore();
   }
 
   function update(S, nowMs, dt, proj, palRgb255, nodeRgb255, hudCanvas, fallbackDomWriter, opts) {
     // 1. Freeze layout when camera is settled (0.0px idle label jitter!):
-    // ONLY re-run runLayoutPass when layoutDirty or camera/state delta exceeds hysteresis threshold.
-    const phase0 = (S.clPhases && S.clPhases.length) ? S.clPhases[0] : 0;
+    // Include drX/drY off-axis drawer animation & full multi-cluster phaseHash in camDelta
+    const phaseHash = isFin(S.phaseHash) ? S.phaseHash : ((S.clPhases && S.clPhases.length) ? S.clPhases[0] : 0);
+    const drX = S.drX || 0;
+    const drY = S.drY || 0;
     const tx0 = S.tgt ? (S.tgt[0] || 0) : 0;
     const ty0 = S.tgt ? (S.tgt[1] || 0) : 0;
     const tz0 = S.tgt ? (S.tgt[2] || 0) : 0;
@@ -1178,7 +1366,9 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         + abs(tx0 - lastCam.tx) * 300
         + abs(ty0 - lastCam.ty) * 300
         + abs(tz0 - lastCam.tz) * 300
-        + abs(phase0 - lastCam.phase0) * 180;
+        + abs(drX - (lastCam.drX || 0)) * 400
+        + abs(drY - (lastCam.drY || 0)) * 400
+        + abs(phaseHash - (lastCam.phaseHash || 0)) * 180;
     const rightInset = resolveDrawerRightInset(S);
     const visRight = max(160, S.w - rightInset);
     const hctx = hudCanvas && typeof hudCanvas.getContext === "function" ? hudCanvas.getContext("2d") : null;
@@ -1207,6 +1397,8 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         tx: tx0,
         ty: ty0,
         tz: tz0,
+        drX,
+        drY,
         w: S.w,
         h: S.h,
         rightInset,
@@ -1214,7 +1406,7 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
         sel: S.sel,
         hovId: S.hovId,
         hCl: S.hCl,
-        phase0,
+        phaseHash,
       };
       runLayoutPass(S, proj, palRgb255, nodeRgb255, opts, hctx);
     }
@@ -1319,7 +1511,8 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
     });
     const visible = [];
     const acceptedBoxes = [];
-    const liveCap = S.w < 768 ? 6 : 32;
+    // Cap desktop dynamic label count at 36 to keep HUD rendering within 60fps frame budget
+    const liveCap = S.w < 768 ? (S.dist < 1.35 || S.sel ? 10 : 6) : 36;
     for (let i = 0; i < rawVisible.length && visible.length < liveCap; i += 1) {
       const it = rawVisible[i];
       if (it.opacity < 0.03) continue;
@@ -1354,8 +1547,9 @@ export function createHudLabelEngine(cleanLabelFn, rotatePointByFrame) {
 
     const drawDpr = isFin(S.hudDpr) && S.hudDpr > 0 ? S.hudDpr : (S.dpr || 1);
     if (hctx) {
-      drawHudCanvas(hctx, S.w, S.h, drawDpr, S, visible);
+      drawHudCanvas(hctx, S.w, S.h, drawDpr, S, visible, palRgb255, nodeRgb255);
     } else if (typeof fallbackDomWriter === "function") {
+      computeOffscreenNeighborCapsules(S, visRight, max(160, S.h - (isFin(S.drawerBottomPx) ? S.drawerBottomPx : 0)), palRgb255, nodeRgb255, null);
       fallbackDomWriter(visible);
     }
     return settling;

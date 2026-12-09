@@ -10,14 +10,14 @@ const [S3, H3, G3, B3, E3] = await Promise.all([
 ]);
 
 export const { POINT_VERT_SRC, POINT_FRAG_SRC, DUST_VERT_SRC, DUST_FRAG_SRC, SILK_VERT_SRC, SILK_FRAG_SRC, LINE_VERT_SRC, LINE_FRAG_SRC, RIBBON_VERT_SRC, RIBBON_FRAG_SRC, NEBULA_VERT_SRC, NEBULA_FRAG_SRC } = S3;
-export const { perspectiveMatrix, lookAtMatrix, mulMat4, projectPoint3D, selectGraphEdges3D, SpatialPickGrid3D, resolveClusterFrames3D, buildSilkTemplateStrip, buildProceduralSpiralDust3D, buildVectorSilkEdges3D, resolveObsidianGoldColor, rotatePointByFrame, SILK_INSTANCE_STRIDE } = G3;
+export const { perspectiveMatrix, lookAtMatrix, mulMat4, projectPoint3D, selectGraphEdges3D, SpatialPickGrid3D, resolveClusterFrames3D, buildSilkTemplateStrip, buildProceduralSpiralDust3D, buildVectorSilkEdges3D, resolveObsidianGoldColor, rotatePointByFrame, appendRibbonQuad3D: appendRibbon, SILK_INSTANCE_STRIDE } = G3;
 export const { cleanDisplayLabel, ScreenLabelGrid } = H3;
 const { createHudLabelEngine, relaxLabelsContinuous, writeDomFallbackLabels } = H3;
 const { BLOOM_SHADER_SOURCES, detectSoftwareRenderer, createGpuPipelineResources, bindContextResilience, uploadFocusSilk3D, beginBloomOrRelease3D, drawNebulaPass3D, disposeGpuPipelineResources } = B3;
 const {
-  createInline3DLayoutWorker, computeBezierControl3D, pushSilkInstance, packInterleavedPoints3D,
-  buildVectorScene3D, buildGraphScene3D, buildVectorHoverFocus3D,
-  appendProbeSilkInstances3D, updateClusterUniformBuffers3D, collectTerritoryHullItems3D,
+  createInline3DLayoutWorker, packInterleavedPoints3D, buildVectorScene3D, buildGraphScene3D,
+  buildVectorHoverFocus3D, applyVectorSelectionFast3D, appendProbeSilkInstances3D, updateClusterUniformBuffers3D,
+  collectTerritoryHullItems3D, measureDrawerOverlap3D, resolveFlyTarget3D, hitOffscreenCapsule3D, computeCamStamp3D,
 } = G3;
 
 const { abs, min, max, sin, cos, atan2, hypot, sqrt, tan, exp, log2, round, PI } = Math;
@@ -27,17 +27,12 @@ const rgb01 = (a) => (isA(a) && a.length >= 3 ? [a[0] / 255, a[1] / 255, a[2] / 
 const rgba4 = (c, a) => [c[0], c[1], c[2], a], clamp = (v, lo, hi) => max(lo, min(hi, v));
 const mix3 = (a, b, f) => [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
 const easeInOutQuint = (t) => { const x = clamp(t, 0, 1); return x < 0.5 ? 16 * x * x * x * x * x : 1 - Math.pow(-2 * x + 2, 5) * 0.5; };
-const isLeafT = (n) => !!n && (n.node_type === "memory" || n.node_type === "cue");
 const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 const normStyle = (s) => (s === "crisp" || s === "all" ? "crisp" : s === "focus" ? "focus" : "ribbon");
 const normColorway = (c) => { const k = String(c || "").toLowerCase(); return k === "archival_ivory" || k === "ivory" || k === "paper" ? "archival_ivory" : k === "obsidian_gold" || k === "obsidian" ? "obsidian_gold" : k === "spectrum" ? "spectrum" : "observatory"; };
 const shortAngleDelta = (from, to) => ((((to - from) % (PI * 2)) + PI * 3) % (PI * 2)) - PI;
 const OBS_BG_CENTER = new F32([0.0431, 0.0588, 0.1059]), OBS_BG_EDGE = new F32([0.0196, 0.0275, 0.0510]);
 const OBSV_BG_CENTER = OBS_BG_CENTER, OBSV_BG_EDGE = OBS_BG_EDGE;
-
-function appendRibbon(outInst, a, b, cA, cB, bowF, hw, seed, sA = -1, sB = -1) {
-  pushSilkInstance(outInst, a, computeBezierControl3D(a, b, bowF || 0.16, 0), b, cA, cB, hw || 0.85, seed, sA, sB);
-}
 
 export function create(options) {
   const opts = options || {}, canvas = opts.canvas;
@@ -77,12 +72,13 @@ export function create(options) {
     savedCam: null, velYaw: 0, velPitch: 0, velPanX: 0, velPanY: 0, lastDragMs: 0, lastInteractMs: perfNow(),
     fly: null, lastMs: 0, pMat: new F32(16), vMat: new F32(16), mvp: new F32(16),
     eye: new F32([0, 0, 3.15]), vp3: new F32([800, 560, 1]), up3: [0, 1, 0], acc3: new F32(3), surf3: new F32(3), bgC3: new F32(OBSV_BG_CENTER), bgE3: new F32(OBSV_BG_EDGE),
-    drX: 0, drY: 0, tDrX: 0, tDrY: 0,
+    drX: 0, drY: 0, tDrX: 0, tDrY: 0, drawerRightPx: 0, drawerBottomPx: 0, phaseHash: 0,
     ptCnt: 0, ptPos: new F32(0), ptTime: new F32(0), ptSlot: new F32(0), ptMeta: [], clVis: new Map(),
     clFrames: [], clIdToSlot: new Map(), clCenterBuf: new F32(256), clNormalBuf: new F32(256), clPhases: new F32(64),
     frozenSlot: -1, dustCnt: 0, lnCnt: 0, brCnt: 0, filCnt: 0, focCnt: 0, nbCnt: 0, connClCnt: 0, isoClCnt: 0,
     bufUploads: 0, dataStamp: 0, camStamp: "", instancedDrawCalls: 0, lastBloomActive: false, lastBloomStrength: 0, lastSpikeStrength: 0, lastBlendMode: "alpha",
     tlMin: -1, tlMax: 2.0, tlBirth: 0.0, focusWorldX: NaN, focusWorldY: NaN, focusWorldZ: NaN, focusClusterSlot: -1,
+    focusEndpointCoords: [], offscreenCapsules: [], _vecBaseCache: null,
     pickMs: 0, lblPool: [], drag: false, hoveringHit: false, pan: false, moved: false,
     lx: 0, ly: 0, sx: 0, sy: 0, ptrs: new Map(), pDist: 0, lastCompYaw: NaN,
     rect: null, pendHov: null, hovRaf: 0, focScratch: new F32(64 * SILK_INSTANCE_STRIDE),
@@ -105,16 +101,18 @@ export function create(options) {
   const cls = (k, on) => canvas.classList && canvas.classList.toggle(k, on);
 
   const saveCamVantage = () => { if (!S.savedCam) S.savedCam = { tgt: S.tgt.slice(), dist: S.dist, yaw: S.yaw, pitch: S.pitch }; };
-  const setFly = (toT, toD, dur, optYaw, optPitch, savePrev) => {
+  const setFly = (toT, toD, dur, optYaw, optPitch, savePrev, keepAng) => {
     if (savePrev) saveCamVantage();
     touchInteract();
     let destYaw = S.yaw, destPitch = S.pitch;
     if (isFin(optYaw)) destYaw = S.yaw + shortAngleDelta(S.yaw, optYaw);
-    else if (hypot(toT[0], toT[2]) > 0.08) destYaw = S.yaw + shortAngleDelta(S.yaw, atan2(toT[0], toT[2]) + 0.16);
-    destPitch = isFin(optPitch) ? clamp(optPitch, -1.35, 1.35) : clamp(0.24 + toT[1] * 0.34, -0.52, 0.78);
+    else if (!keepAng && hypot(toT[0], toT[2]) > 0.08) destYaw = S.yaw + shortAngleDelta(S.yaw, atan2(toT[0], toT[2]) + 0.16);
+    if (isFin(optPitch)) destPitch = clamp(optPitch, -1.35, 1.35);
+    else if (keepAng) destPitch = abs(S.pitch) > 1.1 ? clamp(S.pitch, -0.95, 0.95) : S.pitch;
+    else destPitch = clamp(0.24 + toT[1] * 0.34, -0.52, 0.78);
     S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0;
     if (S.redM) { S.fly = null; S.tgt = toT.slice(); S.dist = S.tDist = toD; S.yaw = S.tYaw = destYaw; S.pitch = S.tPitch = destPitch; }
-    else S.fly = { fT: S.tgt.slice(), tT: toT.slice(), fD: S.dist, tD: toD, fY: S.yaw, tY: destYaw, fP: S.pitch, tP: destPitch, s: S.lastMs > 0 ? S.lastMs : perfNow(), d: dur || 680 };
+    else S.fly = { fT: S.tgt.slice(), tT: toT.slice(), fD: S.dist, tD: toD, fY: S.yaw, tY: destYaw, fP: S.pitch, tP: destPitch, s: S.lastMs > 0 ? S.lastMs : perfNow(), d: dur || 620 };
     wake();
   };
   const restoreCamVantage = (animated = true) => {
@@ -138,11 +136,8 @@ export function create(options) {
   }
 
   function updateDrawerOff() {
-    S.tDrX = S.tDrY = 0;
-    const d = typeof document !== "undefined" ? document.getElementById("drawer") : null;
-    if (!d || !d.classList.contains("is-open")) { if (S.redM) S.drX = S.drY = 0; return; }
-    if (S.w >= 900) S.tDrX = ((d.getBoundingClientRect().width || 400) / S.w) * 0.55;
-    else if (S.w < 768) S.tDrY = -((d.getBoundingClientRect().height || S.h * 0.5) / S.h) * 0.45;
+    const ov = measureDrawerOverlap3D(canvas, S.w, S.h);
+    S.tDrX = ov.ox; S.tDrY = ov.oy; S.drawerRightPx = ov.rightPx; S.drawerBottomPx = ov.bottomPx;
     if (S.redM) { S.drX = S.tDrX; S.drY = S.tDrY; }
   }
   function resize(w, h, dpr, hudDpr) {
@@ -190,8 +185,10 @@ export function create(options) {
   const upFoc = (foc) => uploadFocusSilk3D(gl, G, S, foc, SILK_INSTANCE_STRIDE);
   const upPts = (pos, col, sz, al, kd, tm, slotArr, meta) => {
     S.ptCnt = meta.length; S.ptPos = new F32(pos); S.ptTime = new F32(tm); S.ptSlot = new F32(slotArr); S.ptMeta = meta; S.dataStamp += 1;
-    upBuf(G.ptBuf, packInterleavedPoints3D(S.ptPos, col, sz, al, kd, S.ptTime, S.ptSlot, S.ptCnt));
+    const packed = packInterleavedPoints3D(S.ptPos, col, sz, al, kd, S.ptTime, S.ptSlot, S.ptCnt);
+    upBuf(G.ptBuf, packed);
     pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false });
+    return packed;
   };
   const upDust = (d) => { S.dustCnt = d.count; upBuf(G.dustBuf, d.data); };
   const upLns = (lP, lC) => { S.lnCnt = (lP.length / 3) | 0; upBuf(G.lpBuf, new F32(lP)); upBuf(G.lcBuf, new F32(lC)); };
@@ -215,21 +212,22 @@ export function create(options) {
   };
 
   function uploadVector() {
-    S.focusWorldX = S.focusWorldY = S.focusWorldZ = NaN; S.focusClusterSlot = -1;
+    S.focusWorldX = S.focusWorldY = S.focusWorldZ = NaN; S.focusClusterSlot = -1; S.focusEndpointCoords = []; S._vecBaseCache = null;
     const sc = buildVectorScene3D(S, { palCol, filCol, ptColor, rgba4, cleanDisplayLabel });
     if (!sc) { S.ptCnt = S.dustCnt = S.lnCnt = S.brCnt = S.filCnt = S.focCnt = S.nbCnt = S.connClCnt = S.isoClCnt = 0; S.ptPos = new F32(0); S.ptTime = new F32(0); S.ptSlot = new F32(0); S.ptMeta = []; S.clFrames = []; pickGrid.invalidate(); hudEngine.invalidate(); syncHulls(); return; }
     S.clFrames = sc.frameInfo.frames; S.clIdToSlot = sc.frameInfo.idToSlot; S.clVis = sc.clVis;
-    S.focusWorldX = sc.focusX; S.focusWorldY = sc.focusY; S.focusWorldZ = sc.focusZ; S.focusClusterSlot = sc.focusSlot;
+    S.focusWorldX = sc.focusX; S.focusWorldY = sc.focusY; S.focusWorldZ = sc.focusZ; S.focusClusterSlot = sc.focusSlot; S.focusEndpointCoords = sc.focusEndpoints || [];
     S.connClCnt = sc.silk.connectedClusterCount || 0; S.isoClCnt = sc.silk.isolatedClusterCount || 0;
-    upPts(sc.pos, sc.col, sc.sz, sc.al, sc.kd, sc.tm, sc.slotArr, sc.meta);
+    const packed = upPts(sc.pos, sc.col, sc.sz, sc.al, sc.kd, sc.tm, sc.slotArr, sc.meta);
+    if (sc.baseCache) { sc.baseCache.interleaved = packed; S._vecBaseCache = sc.baseCache; }
     upNb(sc.nV); upLns(sc.silk.lP, sc.silk.lC); upSilk(sc.silk.bridgeInst, sc.silk.filamentInst, sc.silk.focusInst); upDust(sc.dust); syncHulls();
   }
 
   function uploadGraph() {
-    S.focusWorldX = S.focusWorldY = S.focusWorldZ = NaN; S.focusClusterSlot = -1; S.clFrames = []; S.dustCnt = 0;
+    S.focusWorldX = S.focusWorldY = S.focusWorldZ = NaN; S.focusClusterSlot = -1; S.clFrames = []; S.dustCnt = 0; S.focusEndpointCoords = []; S._vecBaseCache = null;
     const sc = buildGraphScene3D(S, { palCol, filCol, rgb01, rgba4, cleanDisplayLabel });
     if (!sc) { S.ptCnt = S.lnCnt = S.brCnt = S.filCnt = S.focCnt = S.nbCnt = 0; S.ptPos = new F32(0); S.ptTime = new F32(0); S.ptSlot = new F32(0); S.ptMeta = []; pickGrid.invalidate(); hudEngine.invalidate(); syncHulls(); return; }
-    S.focusWorldX = sc.focusX; S.focusWorldY = sc.focusY; S.focusWorldZ = sc.focusZ;
+    S.focusWorldX = sc.focusX; S.focusWorldY = sc.focusY; S.focusWorldZ = sc.focusZ; S.focusEndpointCoords = sc.focusEndpoints || [];
     upPts(sc.pos, sc.col, sc.sz, sc.al, sc.kd, sc.tm, sc.slotArr, sc.meta);
     upNb(sc.nV); upLns(sc.gSilk.lP, sc.gSilk.lC); upSilk(sc.gSilk.brInst, sc.gSilk.filInst, sc.gSilk.focInst); syncHulls();
   }
@@ -303,7 +301,7 @@ export function create(options) {
     perspectiveMatrix(PI / 3.4, S.w / max(1, S.h), 0.02, 42, S.drX, S.drY, S.pMat);
     lookAtMatrix(eye, S.tgt, S.up3, S.vMat); mulMat4(S.pMat, S.vMat, S.mvp);
     updateClusterUniformBuffers3D(S, dt);
-    S.camStamp = `${S.dataStamp}|${S.w}|${S.h}|${S.yaw.toFixed(4)}|${S.pitch.toFixed(4)}|${S.dist.toFixed(4)}|${S.tgt[0].toFixed(3)}|${S.tgt[1].toFixed(3)}|${S.tgt[2].toFixed(3)}|${S.tlMin.toFixed(3)}|${S.tlMax.toFixed(3)}|${S.clFrames.length ? S.clPhases[0].toFixed(3) : "0"}`;
+    S.camStamp = computeCamStamp3D(S);
 
     const isObsv = !isL && S.starColorway === "observatory";
     const isSpec = !isL && S.starColorway === "spectrum";
@@ -342,11 +340,10 @@ export function create(options) {
       uM(G.silkU.uMVP, S.mvp); u3(G.silkU.uCamPos, eye); u3(G.silkU.uViewport, S.vp3);
       u1(G.silkU.uLodDist, max(2.8, S.dist * 2.6)); u1(G.silkU.uTime, tSec); u1(G.silkU.uIsLight, isL ? 1 : 0); u1(G.silkU.uPulseOn, pulseOn); u1(G.silkU.uHaloScale, isL ? 0.15 : isObsv ? 0.32 : 1.0);
       u4fv(G.silkU.uClusterCenter, S.clCenterBuf); u4fv(G.silkU.uClusterNormal, S.clNormalBuf); u1fv(G.silkU.uClusterPhase, S.clPhases);
-      const brProx = S.mode === "vector" ? clamp((S.dist - 0.55) / 1.45, 0.42, 1.0) : 1.0;
-      const ambA = isObsv ? 0.88 : 1, ambW = isObsv ? 0.82 : 1;
-      if (S.filCnt > 0) drawSilk(G.filSilkVao, tpl20.vertexCount, S.filCnt, S.mode === "vector", ambA, ambW, 1);
-      if (S.brCnt > 0) drawSilk(G.brSilkVao, tpl36.vertexCount, S.brCnt, false, brProx * ambA, ambW, 1);
-      if (S.focCnt > 0) drawSilk(G.focSilkVao, tpl48.vertexCount, S.focCnt, false, 1, isObsv ? 0.88 : 1, useBloom ? 1.42 : 1);
+      const brProx = S.mode === "vector" ? clamp((S.dist - 0.35) / 1.15, 0.55, 1.0) : 1.0;
+      if (S.filCnt > 0) drawSilk(G.filSilkVao, tpl20.vertexCount, S.filCnt, S.mode === "vector", 1, 1, 1);
+      if (S.brCnt > 0) drawSilk(G.brSilkVao, tpl36.vertexCount, S.brCnt, false, brProx, 1, 1);
+      if (S.focCnt > 0) drawSilk(G.focSilkVao, tpl48.vertexCount, S.focCnt, false, 1, 1, useBloom ? 1.42 : 1);
     }
     const ptDpr = useBloom && isFn(bloom.getInteractiveScale) ? S.dpr * bloom.getInteractiveScale() : S.dpr;
     if (!isL && S.dustCnt > 0 && S.nbA > 0.002) {
@@ -385,7 +382,7 @@ export function create(options) {
       for (const cl of S.vData.clusters) { const p = proj(cl.cx, cl.cy, cl.cz || 0); if (p) { const d = hypot(p.sx - sx, p.sy - sy); if (d < bd) { bd = d; bestCl = cl; } } }
       if (bestCl) return [bestCl.cx, bestCl.cy, bestCl.cz || 0];
     }
-    const nx = (sx / max(1, S.w)) * 2 - 1, ny = 1 - (sy / max(1, S.h)) * 2, hh = S.dist * tan(PI / 6.8), hw = hh * (S.w / max(1, S.h));
+    const nx = (sx / max(1, S.w)) * 2 - 1 + S.drX, ny = 1 - (sy / max(1, S.h)) * 2 + S.drY, hh = S.dist * tan(PI / 6.8), hw = hh * (S.w / max(1, S.h));
     const syw = sin(S.yaw), cyw = cos(S.yaw), sp = sin(S.pitch), cp = cos(S.pitch);
     const ax = S.tgt[0] + cyw * nx * hw - sp * syw * ny * hh, ay = S.tgt[1] + cp * ny * hh, az = S.tgt[2] - syw * nx * hw - sp * cyw * ny * hh, rad = hypot(ax, ay, az);
     return rad > 1.35 ? [ax * (1.35 / rad), ay * (1.35 / rad), az * (1.35 / rad)] : [ax, ay, az];
@@ -426,16 +423,20 @@ export function create(options) {
     if (S.mode === "vector" && S.vData) uploadVector(); else if (S.mode === "graph" && S.gData) uploadGraph();
     pickGrid.invalidate(); hudEngine.invalidate(); touchInteract(); wake();
   });
-  listen(canvas, "contextmenu", (ev) => ev.preventDefault());
-  listen(canvas, "pointerleave", () => {
+  const clearHoverState = (notify) => {
     cancelHovRaf();
     let dirty = false;
     if (S.hoveringHit) { S.hoveringHit = false; cls("is-hovering", false); dirty = true; }
     if (S.hovId || S.hovIdx >= 0) { S.hovId = ""; S.hovIdx = -1; if (S.mode === "graph") uploadGraph(); else upHoverFocus(); hudEngine.invalidate({ fontDirty: false, soft: true }); dirty = true; }
+    if (notify && isFn(opts.onHover)) opts.onHover(null, 0, 0);
     if (dirty) wake();
+  };
+  listen(canvas, "contextmenu", (ev) => ev.preventDefault());
+  listen(canvas, "pointerleave", () => {
+    clearHoverState(true);
   });
   listen(canvas, "pointerdown", (ev) => {
-    cancelHovRaf(); S.rect = null;
+    clearHoverState(true); S.rect = null;
     canvas.setPointerCapture && canvas.setPointerCapture(ev.pointerId); S.fly = null; S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0; touchInteract();
     const [sx, sy] = relXY(ev); S.ptrs.set(ev.pointerId, { x: sx, y: sy });
     if (S.ptrs.size === 2) { const ps = pVals(); S.pDist = hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y); return; }
@@ -469,7 +470,8 @@ export function create(options) {
     const moved = S.moved, [sx, sy] = relXY(ev); S.drag = false; cls("is-dragging", false);
     if (!moved || perfNow() - S.lastDragMs > 90) S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0;
     if (!moved) {
-      const hit = pickAt(sx, sy, tolOf(ev, 12));
+      const hit = hitOffscreenCapsule3D(S, sx, sy) || pickAt(sx, sy, tolOf(ev, 12));
+      clearHoverState(true);
       if (!hit && !S.sel && S.savedCam) restoreCamVantage(true);
       if (isFn(opts.onSelect)) opts.onSelect(hit);
     }
@@ -512,7 +514,7 @@ export function create(options) {
       if (S.tlMin === nMin && S.tlMax === nMax && S.tlBirth === nB) return;
       S.tlMin = nMin; S.tlMax = nMax; S.tlBirth = nB; pickGrid.invalidate(); hudEngine.invalidate(); touchInteract(); wake();
     },
-    getOrbitState() { return { yaw: S.yaw, pitch: S.pitch, distance: S.dist, target: S.tgt.slice(), hoveringHit: S.hoveringHit, motionEnabled: S.mot, showNebula: S.nbOn, nebulaAlpha: S.nbA, showHulls: S.hullsOn, hullAlpha: S.hullA, starColorway: S.starColorway, savedVantage: !!S.savedCam, frozenClusterSlot: S.frozenSlot }; },
+    getOrbitState() { return { yaw: S.yaw, pitch: S.pitch, distance: S.dist, target: S.tgt.slice(), drX: S.drX, drY: S.drY, drawerRightPx: S.drawerRightPx, hoveringHit: S.hoveringHit, motionEnabled: S.mot, showNebula: S.nbOn, nebulaAlpha: S.nbA, showHulls: S.hullsOn, hullAlpha: S.hullA, starColorway: S.starColorway, savedVantage: !!S.savedCam, frozenClusterSlot: S.frozenSlot, offscreenCapsules: S.offscreenCapsules.length }; },
     getRenderStats() { return { drawMode: hasInst ? "instanced_bezier" : "strip_fallback", instancedDrawCalls: S.instancedDrawCalls, bridgeCount: S.brCnt, filamentCount: S.filCnt, focusCurveCount: S.focCnt, dustCount: S.dustCnt, pointCount: S.ptCnt, clusterFrameCount: S.clFrames.length, connectedClusterCount: S.connClCnt, isolatedClusterCount: S.isoClCnt, bloomAvailable: bloom.isAvailable(), bloomActive: S.lastBloomActive, bloomStrength: S.lastBloomStrength, spikeStrength: S.lastSpikeStrength, bloomFloatHdr: bloom.isFloatHdr(), bloomMsaaActive: isFn(bloom.isMsaaActive) ? bloom.isMsaaActive() : false, bloomChainDims: isFn(bloom.getChainDims) ? bloom.getChainDims() : null, blendMode: S.lastBlendMode, starColorway: S.starColorway, segments: { bridge: tpl36.segments, filament: tpl20.segments, focus: tpl48.segments }, savedVantage: !!S.savedCam, frozenClusterSlot: S.frozenSlot, isSoftwareRenderer: !!S.gpuInfo.isSoftware, rendererName: S.gpuInfo.renderer, contextLost: !!S.ctxLost, restoreCount: S.restoreCnt }; },
     getVisibleLabels() { return hudEngine.getVisibleLabels(); },
     getBufferUploadCount() { return S.bufUploads; },
@@ -533,16 +535,25 @@ export function create(options) {
         const ea = new Int32Array(eI); worker.postMessage({ generation: gen, positions: pos, edges: ea }, [pos.buffer, ea.buffer]);
       }
     },
-    setSelection(sel) { S.sel = sel; if (sel) { S.tYaw = S.yaw; S.velYaw = S.velPitch = 0; } updateDrawerOff(); upActive(); },
+    setSelection(sel) {
+      S.sel = sel; if (sel) { S.tYaw = S.yaw; S.velYaw = S.velPitch = 0; }
+      updateDrawerOff();
+      const fast = S.mode === "vector" && S.batchD === 0 ? applyVectorSelectionFast3D(S, { filCol, ptColor, rgba4, cleanDisplayLabel }) : null;
+      if (fast) {
+        S.focusWorldX = fast.focusX; S.focusWorldY = fast.focusY; S.focusWorldZ = fast.focusZ; S.focusClusterSlot = fast.focusSlot; S.focusEndpointCoords = fast.focusEndpoints;
+        upBuf(G.ptBuf, fast.interleaved); upFoc(fast.focusInst); S.dataStamp += 1;
+        pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false }); syncHulls(); touchInteract(); wake(); return;
+      }
+      upActive();
+    },
     setProbeResult(pr) { S.probe = pr; if (!pr) S.pHov = ""; upVec(); },
     setProbeHover(id) { const nx = id || ""; if (S.pHov === nx) return; S.pHov = nx; hudEngine.invalidate(); upVec(); },
+    clearHover() { clearHoverState(false); },
     flyTo(wx, wy, wz, tz, o) {
-      const opt = o || {}; let tx = wx || 0, ty = wy || 0, tzW = wz || 0;
-      if (S.focusClusterSlot >= 0 && S.focusClusterSlot < S.clFrames.length && abs(S.clPhases[S.focusClusterSlot]) > 1e-5 && opt.applyClusterPhase !== false) {
-        const rp = rotatePointByFrame(tx, ty, tzW, S.clFrames[S.focusClusterSlot], S.clPhases[S.focusClusterSlot]);
-        tx = rp[0]; ty = rp[1]; tzW = rp[2];
-      }
-      setFly([tx, ty, tzW], clamp(3.2 / max(0.5, tz || 1.8), 0.16, 6), opt.durationMs || 720, opt.yaw, opt.pitch, !!opt.savePrev);
+      const opt = o || {}; updateDrawerOff();
+      const ft = resolveFlyTarget3D(S, wx, wy, wz, tz, opt);
+      if (opt.instant) { S.drX = S.tDrX; S.drY = S.tDrY; S.fly = null; S.tgt = ft.target; S.dist = S.tDist = ft.dist; hudEngine.invalidate(); touchInteract(); wake(); return; }
+      setFly(ft.target, ft.dist, ft.dur, opt.yaw, opt.pitch, !!opt.savePrev, ft.keepAng);
     },
     dispose() {
       if (S.disposed) return; S.disposed = true;
