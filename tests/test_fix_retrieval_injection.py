@@ -456,35 +456,39 @@ class InjectionBudgetConstantTests(unittest.TestCase):
 
 
 class ImportanceLexiconTests(unittest.TestCase):
-    """S6：重要度词表外置到 core/lexicon，未命中给中性分，打分可解释。"""
+    """Schema-first 重要度评估：无内置词表 JSON，未带结构化信号给中性分，打分可解释。"""
 
     def test_lexicon_file_is_external(self) -> None:
-        path = Path(ImportanceEvaluator._lexicon_path())
-        self.assertTrue(path.is_file(), str(path))
-        self.assertEqual("lexicon", path.parent.name)
+        # Bundled Chinese lexicon JSON has been retired in favor of structured signals.
+        bundled = ROOT / "core" / "lexicon" / "importance_lexicon.json"
+        self.assertFalse(bundled.exists(), str(bundled))
         evaluator = ImportanceEvaluator()
-        dimensions = evaluator.lexicon.get("dimensions")
-        self.assertIsInstance(dimensions, dict)
-        self.assertEqual(9, len(dimensions))
+        self.assertEqual({}, evaluator.lexicon)
+        self.assertEqual(9, len(evaluator._SIGNAL_DIMENSIONS))
 
     def test_unmatched_dimension_gets_neutral_score(self) -> None:
         evaluator = ImportanceEvaluator()
         neutral = evaluator._neutral_score
         self.assertGreater(neutral, 0.0)
-        self.assertEqual(neutral, evaluator._dimension_score("完全无关的文本", "preference"))
-        self.assertGreater(evaluator._dimension_score("我最喜欢你", "preference"), neutral)
+        plain = _memory("plain", "完全无关的文本", importance=0.4)
+        self.assertEqual(neutral, evaluator.persona_dimensions(plain)["preference_weight"])
+        signaled = _memory(
+            "signaled",
+            "普通句子但有结构化偏好信号",
+            importance=0.4,
+            metadata={"signals": {"dimensions": ["preference"]}},
+        )
+        self.assertGreater(evaluator.persona_dimensions(signaled)["preference_weight"], neutral)
 
     def test_custom_lexicon_is_honoured(self) -> None:
+        # Caller-supplied numeric scoring overrides are honoured without loading any wordlist.
         evaluator = ImportanceEvaluator(
-            lexicon={"dimensions": {"preference": ["测试词"]}}
+            lexicon={"scoring": {"neutral_score": 0.2}, "evaluate_weights": {"base_mix": 0.6}}
         )
-        self.assertGreater(
-            evaluator._dimension_score("这里出现测试词", "preference"),
-            evaluator._neutral_score,
-        )
-        self.assertEqual(
-            evaluator._neutral_score, evaluator._dimension_score("没有命中", "preference")
-        )
+        self.assertAlmostEqual(0.2, evaluator._neutral_score, places=3)
+        self.assertAlmostEqual(0.6, evaluator._base_mix, places=3)
+        plain = _memory("custom", "没有命中任何词表", importance=0.5)
+        self.assertAlmostEqual(0.2, evaluator.persona_dimensions(plain)["preference_weight"], places=3)
 
     def test_explain_lists_feature_contributions(self) -> None:
         evaluator = ImportanceEvaluator()
@@ -508,20 +512,17 @@ class ImportanceLexiconTests(unittest.TestCase):
             },
             set(features),
         )
+        self.assertEqual(0.0, features["markers"])
         self.assertAlmostEqual(evaluator.evaluate(record), explanation["final"], places=3)
         calibrated = evaluator.calibrate(_memory("calibrated", "用户喜欢猫", importance=0.4))
         self.assertEqual(set(features), set(calibrated.metadata["importance_features"]))
 
     def test_missing_lexicon_degrades_to_neutral(self) -> None:
-        cached = ImportanceEvaluator._LEXICON_CACHE
-        ImportanceEvaluator._LEXICON_CACHE = {}
-        try:
-            evaluator = ImportanceEvaluator()
-            self.assertEqual({}, evaluator.lexicon)
-            self.assertEqual(evaluator._neutral_score, evaluator._dimension_score("喜欢", "preference"))
-            self.assertGreaterEqual(evaluator.evaluate(_memory("degraded", "喜欢猫", importance=0.5)), 0.0)
-        finally:
-            ImportanceEvaluator._LEXICON_CACHE = cached
+        evaluator = ImportanceEvaluator(lexicon={})
+        self.assertEqual({}, evaluator.lexicon)
+        rec = _memory("degraded", "喜欢猫", importance=0.5)
+        self.assertEqual(evaluator._neutral_score, evaluator.persona_dimensions(rec)["preference_weight"])
+        self.assertGreaterEqual(evaluator.evaluate(rec), 0.0)
 
 
 class _CoreMemoryStore:

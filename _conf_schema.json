@@ -90,7 +90,7 @@
           "summary_first",
           "explicit_only"
         ],
-        "default": "hybrid"
+        "default": "summary_first"
       },
       "record_relationship_edges": {
         "description": "记录关系边",

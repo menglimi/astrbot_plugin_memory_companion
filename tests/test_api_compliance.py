@@ -48,6 +48,7 @@ EXPECTED_TOOL_PARAMS = {
     },
     "memory_companion_person_weight": {
         "action", "weight", "label", "address", "note", "rationale",
+        "user_explicitly_requested",
     },
     "memory_companion_note": {"action", "title", "content", "query", "limit", "memory_id"},
 }

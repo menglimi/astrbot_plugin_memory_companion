@@ -273,21 +273,14 @@ class MemoryClassifier:
         return f"Bot 在与 {name} 的私聊中回复过：{text}"
 
     def _importance_for_text(self, text: str) -> float:
+        # Neutral length-only baseline for raw timeline events; semantic importance
+        # is authored authoritatively by the summarizer LLM.
         score = 0.25
         if len(text) >= 30:
             score += 0.1
         if len(text) >= 80:
             score += 0.1
-        important_markers = (
-            "记住", "别忘", "喜欢", "讨厌", "生日", "名字", "主人", "朋友", "约定", "以后", "密码", "作品", "写了",
-            "承诺", "答应", "保证", "发誓", "过敏", "不能吃", "习惯", "信任", "在意", "害怕", "担心", "难过",
-            "叫我", "我是", "职业", "从事", "专业", "别问我", "不喜欢别人", "底线",
-            "很重要", "最重要", "特别在意", "舍不得", "不能接受", "雷区", "星座", "血型",
-            "在乎", "珍惜", "依赖", "孤独", "焦虑", "压力大",
-        )
-        if any(marker in text for marker in important_markers):
-            score += 0.25
-        return min(0.85, score)
+        return min(0.45, score)
 
     def _extract_preference_or_profile(self, ctx: SessionContext, text: str) -> dict[str, Any] | None:
         facts = self._extract_profile_facts(ctx, text)
@@ -341,58 +334,6 @@ class MemoryClassifier:
         *,
         high_precision_only: bool = False,
     ) -> dict[str, Any] | None:
-        """Keep non-profile legacy facts while requiring a direct full statement."""
-        name = ctx.user_name or ctx.user_id or "当前用户"
-        patterns = [
-            # 明确要求记住 (retained even in high_precision_only mode)
-            (
-                r"^(?:请)?(?:记住|别忘了?|你要记得|务必记得|一定记得)(.{2,80})$",
-                "explicit_memory",
-                "明确要求",
-                "{name}要求记住：{value}",
-            ),
-        ]
-        if not high_precision_only:
-            patterns.extend(
-                [
-                    # 承诺/约定
-                    (
-                        r"^(?:我|咱|俺)(?:保证|发誓|答应你|跟你约定|说好了)(.{2,60})$",
-                        "explicit_memory",
-                        "承诺/约定",
-                        "{name}承诺约定：{value}",
-                    ),
-                    (
-                        r"^(?:下次|以后|明天|回头|之后)(?:一定|肯定会|一定会|保证)(.{2,40})$",
-                        "explicit_memory",
-                        "承诺",
-                        "{name}承诺：{value}",
-                    ),
-                    # 关系表达
-                    (
-                        r"^(?:你|你呀)(?:是我|是咱)(?:最|特别|很)?(.{2,20})(?:朋友|伙伴|重要的人|信任的人)$",
-                        "relationship_claim",
-                        "关系定位",
-                        "{name}表示关系定位：{value}",
-                    ),
-                    (
-                        r"^(?:我|咱|俺)(?:很|特别|真的|最)?(?:信任|依赖|在意|在乎|珍惜)(.{2,30})$",
-                        "relationship_claim",
-                        "关系表达",
-                        "{name}表达过：{value}",
-                    ),
-                ]
-            )
-        for pattern, memory_type, label, template in patterns:
-            match = re.fullmatch(pattern, text)
-            if not match:
-                continue
-            value = clean_text(match.group(1).strip(" ，。！？!?.：:"), 80)
-            if not value:
-                continue
-            return {
-                "memory_type": memory_type,
-                "content": template.format(name=name, value=value),
-                "tags": ["stable_fact", memory_type, label],
-            }
+        """Retired regex extractor; durable facts are authored by the summarizer LLM or explicit tool."""
+        _ = (ctx, text, high_precision_only)
         return None

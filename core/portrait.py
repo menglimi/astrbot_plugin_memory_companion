@@ -39,6 +39,10 @@ PURPOSE_RESULT_CODES = {
 PORTRAIT_OWNER_SENSITIVITY_OVERRIDE_CONFIG_KEY = (
     "portrait.portrait_allow_owner_sensitivity_override"
 )
+# Hard A-class safety/crisis/credential/PII privacy floor only.  Broad topic
+# classification (food, hobbies, work, daily routines, communication tone) is
+# handled by the summarizer LLM's `sensitivity` and `cross_scene_safe` fields.
+# lexicon-guard: allow(A_SAFETY, reason="Unconditional acute self-harm, non-disclosure, and credential redline")
 _ALWAYS_HARD_SENSITIVE_TOKENS = (
     "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
     "密码", "身份证", "[redacted]", "password", "passwd", "api_key", "api-key",
@@ -65,32 +69,24 @@ _OWNER_OVERRIDE_ALLOWED_DIMENSIONS = frozenset(
         "school",
     }
 )
-_SENSITIVE_TOKENS = (
-    "疾病", "病史", "病情", "病历", "生病", "患病", "看病", "过敏", "治疗", "药物",
-    "用药", "吃药", "服药", "医院", "政治", "宗教", "信仰", "性别", "性取向",
-    "性生活", "性行为", "性经历", "性病", "性侵", "性骚扰", "住址", "地址", "定位",
-    "行程", "财务", "工资", "密码", "账号", "身份证", "创伤", "自杀",
-)
+# lexicon-guard: allow(A_SAFETY, reason="Acute self-harm and explicit non-disclosure privacy redline")
 _HARD_RESTRICTED_TOKENS = (
     "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
 )
-_HARD_PRIVATE_CROSS_SCENE_DENY = (
-    "住址", "地址", "定位", "工资", "月薪", "房贷", "密码", "身份证",
-    "健康", "病史", "疾病", "过敏", "恋人", "前任", "工作", "上班", "学校",
+# lexicon-guard: allow(A_SAFETY, reason="Hard PII, medical, financial, crisis, and sexual-privacy redline floor")
+_HARD_PII_SAFETY_TOKENS = (
+    "疾病", "病史", "病情", "病历", "生病", "患病", "看病", "过敏", "治疗", "药物",
+    "用药", "吃药", "服药", "医院", "政治", "宗教", "信仰", "性别", "性取向",
+    "性生活", "性行为", "性经历", "性病", "性侵", "性骚扰", "住址", "地址", "定位",
+    "行程", "财务", "工资", "月薪", "房贷", "银行卡", "密码", "账号", "身份证",
+    "创伤", "自杀", "轻生", "割腕",
 )
-_CROSS_SCENE_PREFERENCE_MARKERS = (
-    "吃", "喝", "食物", "料理", "烤肉", "火锅", "甜品", "咖啡", "茶",
-    "音乐", "歌曲", "乐队", "电影", "影视", "剧", "动漫", "游戏", "桌游",
-    "画画", "阅读", "摄影", "跑步", "运动",
-)
-_CROSS_SCENE_COMMUNICATION_MARKERS = (
-    "简短", "详细", "直接", "委婉", "表情", "emoji", "中文", "英文", "日文",
-    "语言", "语气", "称呼", "沟通", "回复",
-)
-_CROSS_SCENE_DENY_MARKERS = (
-    "工作", "上班", "学习", "学校", "凌晨", "早上", "晚上", "睡", "作息",
-    "地点", "住", "城市", "家", "朋友", "恋人", "健康",
-)
+_CROSS_SCENE_ALLOWED_DIMENSIONS = frozenset({
+    "preferred_address",
+    "communication_preference",
+    "preference",
+    "dietary_restriction",
+})
 
 
 def _text(value: Any, limit: int = 240) -> str:
@@ -186,7 +182,7 @@ def classify_sensitivity(
     if portrait_allow_owner_sensitivity_override and is_private_portrait_scope(scope):
         return LOW_SENSITIVITY
     text = raw.lower()
-    if any(token.lower() in text for token in _SENSITIVE_TOKENS):
+    if any(token.lower() in text for token in _HARD_PII_SAFETY_TOKENS):
         return "high"
     return LOW_SENSITIVITY
 
@@ -242,7 +238,7 @@ def deterministic_memory_sensitivity(
     if is_private_portrait_scope(scope):
         if portrait_allow_owner_sensitivity_override:
             return "internal"
-        if any(token.lower() in lowered for token in _SENSITIVE_TOKENS):
+        if any(token.lower() in lowered for token in _HARD_PII_SAFETY_TOKENS):
             return "private"
     return "internal"
 
@@ -329,25 +325,10 @@ def cross_scene_whitelisted_fact(
     if classify_sensitivity(raw_summary) != LOW_SENSITIVITY:
         return False
     if llm_cross_scene_safe is True:
-        if any(marker in summary for marker in _HARD_PRIVATE_CROSS_SCENE_DENY):
-            return False
-        if normalized_dimension in {
-            "preferred_address",
-            "communication_preference",
-            "preference",
-            "dietary_restriction",
-        }:
-            return True
-        return False
-    if any(marker in summary for marker in _CROSS_SCENE_DENY_MARKERS):
-        return False
-    if normalized_dimension == "preferred_address":
-        return True
-    if normalized_dimension == "communication_preference":
-        return any(marker in summary for marker in _CROSS_SCENE_COMMUNICATION_MARKERS)
-    if normalized_dimension == "preference":
-        return any(marker in summary for marker in _CROSS_SCENE_PREFERENCE_MARKERS)
-    return False
+        return normalized_dimension in _CROSS_SCENE_ALLOWED_DIMENSIONS
+    # Fail closed when LLM did not explicitly certify cross_scene_safe, except
+    # low-sensitivity preferred_address which carries no private domain payload.
+    return normalized_dimension == "preferred_address"
 
 
 def extract_explicit_candidates(

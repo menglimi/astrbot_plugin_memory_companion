@@ -93,7 +93,26 @@ class Req036PortraitTests(unittest.IsolatedAsyncioTestCase):
                 message_id=f"m-{index}",
                 message_text=text,
             )
-            result = await service.capture_user_message(ctx, event=event)
+            result = await service.record_verified_assertions(
+                ctx,
+                [
+                    {
+                        "assertion": {
+                            "dimension": "preference",
+                            "value": "喜欢烤肉",
+                            "normalized_value": "烤肉",
+                            "polarity": "positive",
+                            "epistemic_stance": "direct_fact",
+                            "about_who": "speaker_self",
+                            "sensitivity": "low",
+                            "cross_scene_safe": True,
+                            "refs": [f"m-{index}"],
+                        },
+                        "evidence": [text],
+                    }
+                ],
+                event=event,
+            )
             self.assertTrue(result["ok"])
 
         batch = await service.run_daily_batch(PERSON_REF["person_id"], run_day="2026-08-05")
@@ -112,19 +131,35 @@ class Req036PortraitTests(unittest.IsolatedAsyncioTestCase):
         event = types.SimpleNamespace(
             private_companion_unified_profile_context=self.dto()
         )
-        for message_id, text in (
-            ("address-old", "以后叫我宝宝"),
-            ("address-new", "以后叫我主人"),
+        for message_id, addr in (
+            ("address-old", "宝宝"),
+            ("address-new", "主人"),
         ):
-            result = await service.capture_user_message(
+            result = await service.record_verified_assertions(
                 SessionContext(
                     session_id="onebot:FriendMessage:10001",
                     scope="private",
                     platform="onebot",
                     user_id="10001",
                     message_id=message_id,
-                    message_text=text,
+                    message_text=f"以后叫我{addr}",
                 ),
+                [
+                    {
+                        "assertion": {
+                            "dimension": "preferred_address",
+                            "value": f"希望被称为 {addr}",
+                            "normalized_value": addr,
+                            "polarity": "positive",
+                            "epistemic_stance": "direct_fact",
+                            "about_who": "speaker_self",
+                            "sensitivity": "low",
+                            "cross_scene_safe": True,
+                            "refs": [message_id],
+                        },
+                        "evidence": [f"以后叫我{addr}"],
+                    }
+                ],
                 event=event,
             )
             self.assertTrue(result["ok"])
@@ -226,7 +261,30 @@ class Req036PortraitTests(unittest.IsolatedAsyncioTestCase):
                 message_id=f"repeat-{index}",
                 message_text="我喜欢烤肉",
             )
-            self.assertTrue((await service.capture_user_message(ctx, event=event))["ok"])
+            self.assertTrue(
+                (
+                    await service.record_verified_assertions(
+                        ctx,
+                        [
+                            {
+                                "assertion": {
+                                    "dimension": "preference",
+                                    "value": "喜欢烤肉",
+                                    "normalized_value": "烤肉",
+                                    "polarity": "positive",
+                                    "epistemic_stance": "direct_fact",
+                                    "about_who": "speaker_self",
+                                    "sensitivity": "low",
+                                    "cross_scene_safe": True,
+                                    "refs": [f"repeat-{index}"],
+                                },
+                                "evidence": ["我喜欢烤肉"],
+                            }
+                        ],
+                        event=event,
+                    )
+                )["ok"]
+            )
         result = await service.run_daily_batch(PERSON_REF["person_id"], run_day="2026-08-05")
         self.assertFalse(result["ok"])
         self.assertEqual("portrait_insufficient_evidence", result["code"])
@@ -384,19 +442,48 @@ class Req036PortraitTests(unittest.IsolatedAsyncioTestCase):
         store = self.make_store()
         service = PortraitService(store, _Config())
         event = types.SimpleNamespace(private_companion_unified_profile_context=self.dto("learn_and_use"))
-        for message_id, text in (("food", "我喜欢烤肉"), ("schedule", "我通常凌晨工作")):
-            result = await service.capture_user_message(
-                SessionContext(
-                    session_id="onebot:FriendMessage:10001",
-                    scope="private",
-                    platform="onebot",
-                    user_id="10001",
-                    message_id=message_id,
-                    message_text=text,
-                ),
-                event=event,
-            )
-            self.assertTrue(result["ok"])
+        result = await service.record_verified_assertions(
+            SessionContext(
+                session_id="onebot:FriendMessage:10001",
+                scope="private",
+                platform="onebot",
+                user_id="10001",
+                message_id="food",
+                message_text="我喜欢烤肉，通常凌晨工作",
+            ),
+            [
+                {
+                    "assertion": {
+                        "dimension": "preference",
+                        "value": "喜欢烤肉",
+                        "normalized_value": "烤肉",
+                        "polarity": "positive",
+                        "epistemic_stance": "direct_fact",
+                        "about_who": "speaker_self",
+                        "sensitivity": "low",
+                        "cross_scene_safe": True,
+                        "refs": ["food"],
+                    },
+                    "evidence": ["我喜欢烤肉"],
+                },
+                {
+                    "assertion": {
+                        "dimension": "habit",
+                        "value": "通常凌晨工作",
+                        "normalized_value": "通常凌晨工作",
+                        "polarity": "positive",
+                        "epistemic_stance": "direct_fact",
+                        "about_who": "speaker_self",
+                        "sensitivity": "low",
+                        "cross_scene_safe": False,
+                        "refs": ["schedule"],
+                    },
+                    "evidence": ["我通常凌晨工作"],
+                },
+            ],
+            event=event,
+        )
+        self.assertTrue(result["ok"])
 
         group_summary = await service.read_summary(self.request(scope="group:onebot:group-a"))
         summaries = [item["summary"] for item in group_summary["items"]]
@@ -430,7 +517,7 @@ class Req036PortraitTests(unittest.IsolatedAsyncioTestCase):
         service = PortraitService(store, _Config())
         event = types.SimpleNamespace(private_companion_unified_profile_context=self.dto())
         for index, text in enumerate(("我喜欢烤肉", "我真的喜欢烤肉", "我最喜欢烤肉")):
-            await service.capture_user_message(
+            await service.record_verified_assertions(
                 SessionContext(
                     session_id="onebot:FriendMessage:10001",
                     scope="private",
@@ -439,6 +526,22 @@ class Req036PortraitTests(unittest.IsolatedAsyncioTestCase):
                     message_id=f"queue-{index}",
                     message_text=text,
                 ),
+                [
+                    {
+                        "assertion": {
+                            "dimension": "preference",
+                            "value": "喜欢烤肉",
+                            "normalized_value": "烤肉",
+                            "polarity": "positive",
+                            "epistemic_stance": "direct_fact",
+                            "about_who": "speaker_self",
+                            "sensitivity": "low",
+                            "cross_scene_safe": True,
+                            "refs": [f"queue-{index}"],
+                        },
+                        "evidence": [text],
+                    }
+                ],
                 event=event,
             )
 

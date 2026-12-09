@@ -293,17 +293,21 @@ class Rule29WeightAdjustmentAndAuthorityTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_visibility_weight_adjustment_authority_prevents_quote_false_positives(self) -> None:
-        # Regex alone would match "没那么熟" inside a third-party quote
+        # Schema-first (zero Chinese weight lexicon): third-party quotes never false-positive
+        # without an authoritative structured weight_adjustment verdict.
         quote_text = "同事说他俩没那么熟，以后按普通朋友相处"
-        self.assertTrue(message_requests_weight_change(quote_text))
-        # Authoritative LLM weight_adjustment={"action": "none"} strictly suppresses false positive
+        self.assertFalse(message_requests_weight_change(quote_text))
         self.assertFalse(
             message_requests_weight_change(quote_text, weight_adjustment={"action": "none"})
         )
-        # rules_only mode restores offline regex fallback
-        self.assertTrue(
+        self.assertFalse(
             message_requests_weight_change(
                 quote_text, weight_adjustment={"action": "none"}, rules_only=True
+            )
+        )
+        self.assertTrue(
+            message_requests_weight_change(
+                "", weight_adjustment={"action": "demote", "target": "u1", "reason": "明确要求疏远"}
             )
         )
         self.assertIsNone(parse_structured_weight_adjustment({"action": "bogus"}))

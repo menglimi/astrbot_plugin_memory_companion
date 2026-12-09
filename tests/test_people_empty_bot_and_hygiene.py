@@ -559,34 +559,19 @@ class IdentityProfileAndClassifierHygieneTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual("历史群友", cards_after["items"][0]["display_name"])
 
     def test_occupation_regex_rejects_dangshi_and_narrative_clauses(self) -> None:
-        for false_positive in (
+        # Schema-first: legacy rule-v2 regex profile extractor is retired; neither
+        # narrative noise nor raw utterances emit regex profile candidates.
+        for sample in (
             "我当时还以为这条支线会直接通关",
             "我当然知道这件事",
             "我当作没看见",
             "我当年也在东京留学",
             "我当初觉得很难",
             "我当一名以为大家都会同意的人",
+            "我从事软件开发",
         ):
-            with self.subTest(false_positive=false_positive):
-                cands = extract_profile_candidates(false_positive)
-                occupations = [c for c in cands if c.get("profile_dimension") == "occupation"]
-                self.assertEqual([], occupations)
-
-        for valid_text, expected in (
-            ("我从事软件开发", "软件开发"),
-            ("我担任项目经理", "项目经理"),
-            ("我当一名钢琴老师", "钢琴老师"),
-            ("我当医生", "医生"),
-            ("我是做前端开发的", "前端开发"),
-        ):
-            with self.subTest(valid_text=valid_text):
-                cands = extract_profile_candidates(valid_text)
-                occupations = [
-                    c.get("profile_value")
-                    for c in cands
-                    if c.get("profile_dimension") == "occupation"
-                ]
-                self.assertEqual([expected], occupations)
+            with self.subTest(sample=sample):
+                self.assertEqual([], extract_profile_candidates(sample))
 
     def test_classifier_removes_redundant_phrasing(self) -> None:
         classifier = MemoryClassifier()
@@ -600,26 +585,8 @@ class IdentityProfileAndClassifierHygieneTests(unittest.IsolatedAsyncioTestCase)
             message_id="m1",
             message_text="记住我周五晚上要练琴",
         )
-        derived = classifier.derived_user_memories(ctx_explicit, source_memory_id="s1")
-        self.assertEqual(1, len(derived))
-        self.assertEqual("小王要求记住：我周五晚上要练琴", derived[0].content)
-        self.assertNotIn("明确表达过：明确要求", derived[0].content)
-
-        ctx_profile = SessionContext(
-            session_id="onebot:FriendMessage:u1",
-            scope="private",
-            platform="onebot",
-            user_id="u1",
-            user_name="小王",
-            bot_id="bot-1",
-            message_id="m2",
-            message_text="我从事软件开发",
-        )
-        derived_profile = classifier.derived_user_memories(
-            ctx_profile, source_memory_id="s2"
-        )
-        self.assertEqual(1, len(derived_profile))
-        self.assertEqual("小王：职业是 软件开发", derived_profile[0].content)
+        # Schema-first: derived_user_memories no longer runs brittle regex extraction.
+        self.assertEqual([], classifier.derived_user_memories(ctx_explicit, source_memory_id="s1"))
 
 
 if __name__ == "__main__":

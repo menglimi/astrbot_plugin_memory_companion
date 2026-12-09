@@ -209,7 +209,9 @@ class PersonMemoryWiringTests(unittest.IsolatedAsyncioTestCase):
         await service.initialize_database()
         await service.store.insert_memory(self.memory("一起熬夜看完了那部片子"))
 
-        result = await service.tool_person_weight(ctx, action="set", weight=6)
+        result = await service.tool_person_weight(
+            ctx, action="set", weight=6, user_request_confirmed=True
+        )
 
         self.assertTrue(result.get("ok"))
         self.assertEqual(6, result.get("weight"))
@@ -230,6 +232,7 @@ class PersonMemoryWiringTests(unittest.IsolatedAsyncioTestCase):
             weight=80,
             label="恋人",
             address="阿哲",
+            user_request_confirmed=True,
         )
 
         self.assertTrue(result.get("profile_updated"))
@@ -248,10 +251,14 @@ class PersonMemoryWiringTests(unittest.IsolatedAsyncioTestCase):
         await service.initialize_database()
         await service.store.insert_memory(self.memory("一起熬夜看完了那部片子"))
         ctx.message_text = "把分量调到 90"
-        await service.tool_person_weight(ctx, action="set", weight=90)
+        await service.tool_person_weight(
+            ctx, action="set", weight=90, user_request_confirmed=True
+        )
 
         ctx.message_text = "把分量重置一下，按你记得的来"
-        result = await service.tool_person_weight(ctx, action="reset")
+        result = await service.tool_person_weight(
+            ctx, action="reset", user_request_confirmed=True
+        )
 
         self.assertTrue(result.get("ok"))
         self.assertEqual(0, result.get("correction"))

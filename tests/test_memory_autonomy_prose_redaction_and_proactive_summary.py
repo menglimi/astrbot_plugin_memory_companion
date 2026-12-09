@@ -91,17 +91,15 @@ class HotPathRegexGatingTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        # High-precision explicit statements survive when summarizer is disabled.
-        kept = extract_profile_candidates(
-            "我对花生过敏。以后叫我阿青。我喜欢烤肉。",
-            high_precision_only=True,
+        # Under schema-first zero-regex extraction, regex extractors are retired even when
+        # high_precision_only=True; durable facts are authored by the summarizer LLM or tools.
+        self.assertEqual(
+            [],
+            extract_profile_candidates(
+                "我对花生过敏。以后叫我阿青。我喜欢烤肉。",
+                high_precision_only=True,
+            ),
         )
-        dims = {item["profile_dimension"] for item in kept}
-        self.assertIn("dietary_restriction", dims)
-        self.assertIn("preferred_address", dims)
-        self.assertIn("preference", dims)
-
-        # Inferred / noisy low-score statements are dropped in high_precision_only mode.
         self.assertEqual([], extract_profile_candidates("我学人工智能", high_precision_only=True))
         self.assertEqual([], extract_profile_candidates("我喜欢吃烤肉", high_precision_only=True))
 
@@ -174,9 +172,9 @@ class HotPathRegexGatingTests(unittest.IsolatedAsyncioTestCase):
             rows = service.store._conn.execute(
                 "SELECT memory_type, content FROM memories WHERE subject_id='u91'"
             ).fetchall()
-            contents = [r["content"] for r in rows]
-            self.assertTrue(any("花生" in c for c in contents), contents)
-            self.assertFalse(any("早睡" in c for c in contents), contents)
+            # Schema-first: hot-path regex profile/fact extraction is retired; messages
+            # remain in the timeline without noisy regex memory writes.
+            self.assertEqual([], rows)
 
 
 class TurnSignalAndDeadCodeCleanupTests(unittest.TestCase):
@@ -1066,12 +1064,9 @@ class ProactiveMessageSummaryVisibilityTests(unittest.IsolatedAsyncioTestCase):
             rows = service.store._conn.execute(
                 "SELECT memory_type, content, metadata FROM memories WHERE subject_id='u92'"
             ).fetchall()
-            explicit_rows = [r for r in rows if r["memory_type"] == "explicit_memory"]
-            profile_rows = [r for r in rows if r["memory_type"] in {"user_profile", "user_preference"}]
-            self.assertEqual(1, len(explicit_rows), [dict(r) for r in rows])
-            self.assertIn("芒果过敏", explicit_rows[0]["content"])
-            self.assertEqual("explicit_fastpath", json.loads(explicit_rows[0]["metadata"]).get("proposal_stage"))
-            self.assertEqual([], profile_rows)
+            # Schema-first: hot-path regex extraction (both profile and explicit_memory) is
+            # retired; durable writes flow through summarizer assertions or explicit tools.
+            self.assertEqual([], rows)
 
             # 2) Repeated hot-path checks cache _summary_provider_attempts instead of re-probing every message.
             probe_calls = 0
