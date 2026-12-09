@@ -1487,7 +1487,11 @@ class SummaryBatchStore:
                         for event_id in owned - consumed:
                             self._conn.execute('DELETE FROM summary_batch_events WHERE event_id=?', (event_id,))
                         if record is not None:
-                            result_memory_id = self._insert_memory_sync(record, _commit=False)
+                            result_memory_id = self._insert_memory_sync(
+                                record,
+                                _commit=False,
+                                _source_event_ids=list(consumed),
+                            )
                         if not no_memory and mark_timeline:
                             self._mark_timeline_summarized_sync(list(consumed), _commit=False)
                         self._conn.execute(
@@ -1496,6 +1500,13 @@ class SummaryBatchStore:
                         )
             if mismatch_error is not None:
                 raise mismatch_error
+            if not no_memory and result_memory_id:
+                refresher = getattr(self, "_refresh_person_weights_for_memory_sync", None)
+                if callable(refresher):
+                    try:
+                        refresher(result_memory_id)
+                    except Exception:
+                        pass
             return result_memory_id
         return await self._run_sync(finish)
 

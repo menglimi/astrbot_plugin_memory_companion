@@ -74,6 +74,7 @@ PROBE_EMPTY_TEXT_FTS_DRIFT = "empty_text_fts_drift"
 PROBE_EMBEDDING_FINGERPRINT_MISMATCH = "embedding_fingerprint_mismatch"
 PROBE_GHOST_PERSON_WEIGHT_ROWS = "ghost_person_weight_rows"
 PROBE_META_NARRATIVE_POLLUTION = "meta_narrative_pollution"
+PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS = "person_links_and_weight_freshness"
 
 HEALTH_CLINIC_PROBES: tuple[str, ...] = (
     PROBE_ONEBOT_ALIAS_CONFLICT,
@@ -82,6 +83,7 @@ HEALTH_CLINIC_PROBES: tuple[str, ...] = (
     PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
     PROBE_GHOST_PERSON_WEIGHT_ROWS,
     PROBE_META_NARRATIVE_POLLUTION,
+    PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS,
 )
 
 HEALTH_CLINIC_PROBE_SET: frozenset[str] = frozenset(HEALTH_CLINIC_PROBES)
@@ -2222,6 +2224,7 @@ def _active_user_memory_index(
     """Build in-memory ``user_id -> [(owner_bot_id, platform, count), ...]``."""
     if not _table_exists(conn, "memories"):
         return {}
+    has_mpl = _table_exists(conn, "memory_person_links")
     index: dict[str, list[tuple[str, str, int]]] = {}
     if user_ids is not None:
         cleaned_ids = sorted({clean_text(uid, 120) for uid in user_ids if clean_text(uid, 120)})
@@ -2229,18 +2232,42 @@ def _active_user_memory_index(
             return {}
         for chunk in _chunked(cleaned_ids):
             marks = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"""
-                SELECT owner_bot_id, platform, subject_id, COUNT(*) AS cnt
-                FROM memories
-                WHERE subject_kind = 'user'
-                  AND subject_id IN ({marks})
-                  AND lifecycle != 'archived'
-                  AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
-                GROUP BY owner_bot_id, platform, subject_id
-                """,
-                tuple(chunk),
-            ).fetchall()
+            if has_mpl:
+                rows = conn.execute(
+                    f"""
+                    SELECT bot_id AS owner_bot_id, platform, user_id AS subject_id, COUNT(DISTINCT memory_id) AS cnt
+                    FROM (
+                        SELECT owner_bot_id AS bot_id, platform, subject_id AS user_id, id AS memory_id
+                        FROM memories
+                        WHERE subject_kind = 'user'
+                          AND subject_id IN ({marks})
+                          AND lifecycle != 'archived'
+                          AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+                        UNION
+                        SELECT mpl.bot_id, mpl.platform, mpl.user_id, mpl.memory_id
+                        FROM memory_person_links mpl
+                        JOIN memories m ON m.id = mpl.memory_id
+                        WHERE mpl.user_id IN ({marks})
+                          AND m.lifecycle != 'archived'
+                          AND COALESCE(m.validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+                    )
+                    GROUP BY bot_id, platform, user_id
+                    """,
+                    (*chunk, *chunk),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT owner_bot_id, platform, subject_id, COUNT(*) AS cnt
+                    FROM memories
+                    WHERE subject_kind = 'user'
+                      AND subject_id IN ({marks})
+                      AND lifecycle != 'archived'
+                      AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+                    GROUP BY owner_bot_id, platform, subject_id
+                    """,
+                    tuple(chunk),
+                ).fetchall()
             for row in rows:
                 uid = clean_text(row["subject_id"], 120)
                 if not uid:
@@ -2254,16 +2281,37 @@ def _active_user_memory_index(
                 )
         return index
 
-    rows = conn.execute(
-        """
-        SELECT owner_bot_id, platform, subject_id, COUNT(*) AS cnt
-        FROM memories
-        WHERE subject_kind = 'user'
-          AND lifecycle != 'archived'
-          AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
-        GROUP BY owner_bot_id, platform, subject_id
-        """
-    ).fetchall()
+    if has_mpl:
+        rows = conn.execute(
+            """
+            SELECT bot_id AS owner_bot_id, platform, user_id AS subject_id, COUNT(DISTINCT memory_id) AS cnt
+            FROM (
+                SELECT owner_bot_id AS bot_id, platform, subject_id AS user_id, id AS memory_id
+                FROM memories
+                WHERE subject_kind = 'user'
+                  AND lifecycle != 'archived'
+                  AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+                UNION
+                SELECT mpl.bot_id, mpl.platform, mpl.user_id, mpl.memory_id
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE m.lifecycle != 'archived'
+                  AND COALESCE(m.validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+            )
+            GROUP BY bot_id, platform, user_id
+            """
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT owner_bot_id, platform, subject_id, COUNT(*) AS cnt
+            FROM memories
+            WHERE subject_kind = 'user'
+              AND lifecycle != 'archived'
+              AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+            GROUP BY owner_bot_id, platform, subject_id
+            """
+        ).fetchall()
     for row in rows:
         uid = clean_text(row["subject_id"], 120)
         if not uid:
@@ -2859,6 +2907,349 @@ def _scan_meta_narrative_pollution(
     return probe, raw
 
 
+# ---------------------------------------------------------------------------
+# Probe 7: Person-Group Memory Links & Weight Freshness
+# ---------------------------------------------------------------------------
+
+def _inspect_person_links_and_weight_freshness(conn: sqlite3.Connection) -> dict[str, Any]:
+    if not _table_exists(conn, "memories"):
+        return {
+            "table_missing": False,
+            "backfill_done": True,
+            "backfill_incomplete": False,
+            "active_memories": 0,
+            "unlinked_user_count": 0,
+            "unlinked_group_count": 0,
+            "missing_weight_people": [],
+            "stale_weight_people": [],
+            "unlinked_samples": [],
+            "manual_weights_preserved": 0,
+        }
+
+    active_memories = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM memories
+            WHERE lifecycle != 'archived'
+              AND COALESCE(validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+            """
+        ).fetchone()[0]
+        or 0
+    )
+    has_mpl = _table_exists(conn, "memory_person_links")
+    has_sup = _table_exists(conn, "memory_person_link_suppressions")
+    has_weights = _table_exists(conn, "person_weights")
+
+    marker_value = ""
+    marker_updated_at = ""
+    if _table_exists(conn, "schema_metadata"):
+        row = conn.execute(
+            "SELECT value, updated_at FROM schema_metadata WHERE key = 'memory_person_links_backfill_v1'"
+        ).fetchone()
+        if row is not None:
+            marker_value = clean_text(row["value"], 240)
+            marker_updated_at = clean_text(row["updated_at"], 80)
+    backfill_done = marker_value == "v1"
+    backfill_incomplete = (not backfill_done) and active_memories > 0
+
+    manual_preserved = 0
+    if has_weights:
+        manual_row = conn.execute(
+            """
+            SELECT COUNT(*) FROM person_weights
+            WHERE LOWER(COALESCE(NULLIF(TRIM(source), ''), 'auto')) = 'user'
+               OR COALESCE(correction, 0) != 0
+            """
+        ).fetchone()
+        manual_preserved = int(manual_row[0] or 0) if manual_row else 0
+
+    if not has_mpl:
+        return {
+            "table_missing": True,
+            "backfill_done": False,
+            "backfill_incomplete": active_memories > 0,
+            "active_memories": active_memories,
+            "unlinked_user_count": 0,
+            "unlinked_group_count": 0,
+            "missing_weight_people": [],
+            "stale_weight_people": [],
+            "unlinked_samples": [],
+            "manual_weights_preserved": manual_preserved,
+        }
+
+    sup_user_clause = (
+        "AND NOT EXISTS (SELECT 1 FROM memory_person_link_suppressions s "
+        "WHERE s.memory_id = m.id AND s.user_id = m.subject_id)"
+        if has_sup
+        else ""
+    )
+    sup_group_clause = (
+        "AND NOT EXISTS (SELECT 1 FROM memory_person_link_suppressions s WHERE s.memory_id = m.id)"
+        if has_sup
+        else ""
+    )
+    unlinked_user_count = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*) FROM memories m
+            WHERE m.subject_kind = 'user'
+              AND TRIM(COALESCE(m.subject_id, '')) NOT IN ('', 'self', 'unknown')
+              AND m.lifecycle != 'archived'
+              AND COALESCE(m.validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_person_links mpl
+                  WHERE mpl.memory_id = m.id AND mpl.link_role = 'subject'
+              )
+              {sup_user_clause}
+            """
+        ).fetchone()[0]
+        or 0
+    )
+
+    group_time_clause = ""
+    group_params: list[Any] = []
+    if backfill_done and marker_updated_at:
+        group_time_clause = "AND COALESCE(NULLIF(m.updated_at, ''), m.created_at) > ?"
+        group_params.append(marker_updated_at)
+    unlinked_group_count = int(
+        conn.execute(
+            f"""
+            SELECT COUNT(*) FROM memories m
+            WHERE m.scope = 'group'
+              AND m.memory_type = 'conversation_summary'
+              AND m.lifecycle != 'archived'
+              AND COALESCE(m.validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_person_links mpl
+                  WHERE mpl.memory_id = m.id
+              )
+              {sup_group_clause}
+              {group_time_clause}
+            """,
+            group_params,
+        ).fetchone()[0]
+        or 0
+    )
+
+    unlinked_samples: list[dict[str, Any]] = []
+    if unlinked_group_count > 0:
+        for row in conn.execute(
+            f"""
+            SELECT m.id, m.group_id, m.occurred_at, m.created_at
+            FROM memories m
+            WHERE m.scope = 'group'
+              AND m.memory_type = 'conversation_summary'
+              AND m.lifecycle != 'archived'
+              AND COALESCE(m.validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_person_links mpl
+                  WHERE mpl.memory_id = m.id
+              )
+              {sup_group_clause}
+              {group_time_clause}
+            ORDER BY COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+            LIMIT 12
+            """,
+            group_params,
+        ).fetchall():
+            unlinked_samples.append(
+                {
+                    "kind": "unlinked_group_summary",
+                    "memory_id": clean_text(row["id"], 120),
+                    "group_id": clean_text(row["group_id"], 120),
+                    "occurred_at": clean_text(row["occurred_at"] or row["created_at"], 40),
+                    "detail_zh": f"群聊摘要 {clean_text(row['id'], 40)} 尚未建立人物关联链接。",
+                }
+            )
+    if unlinked_user_count > 0 and len(unlinked_samples) < 16:
+        for row in conn.execute(
+            f"""
+            SELECT m.id, m.subject_id, m.occurred_at, m.created_at
+            FROM memories m
+            WHERE m.subject_kind = 'user'
+              AND TRIM(COALESCE(m.subject_id, '')) NOT IN ('', 'self', 'unknown')
+              AND m.lifecycle != 'archived'
+              AND COALESCE(m.validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_person_links mpl
+                  WHERE mpl.memory_id = m.id AND mpl.link_role = 'subject'
+              )
+              {sup_user_clause}
+            ORDER BY COALESCE(NULLIF(m.occurred_at, ''), m.created_at) DESC
+            LIMIT 12
+            """
+        ).fetchall():
+            unlinked_samples.append(
+                {
+                    "kind": "unlinked_user_memory",
+                    "memory_id": clean_text(row["id"], 120),
+                    "user_id": clean_text(row["subject_id"], 120),
+                    "occurred_at": clean_text(row["occurred_at"] or row["created_at"], 40),
+                    "detail_zh": f"用户 {clean_text(row['subject_id'], 40)} 的个人记忆 {clean_text(row['id'], 40)} 尚未同步至关联表。",
+                }
+            )
+
+    missing_weight_people: list[dict[str, Any]] = []
+    stale_weight_people: list[dict[str, Any]] = []
+    if has_weights:
+        active_people = conn.execute(
+            """
+            SELECT mpl.bot_id, mpl.platform, mpl.user_id,
+                   COUNT(DISTINCT mpl.memory_id) AS linked_memories,
+                   MAX(mpl.occurred_at) AS latest_occurred_at
+            FROM memory_person_links mpl
+            JOIN memories m ON m.id = mpl.memory_id
+            WHERE mpl.user_id != ''
+              AND m.lifecycle != 'archived'
+              AND COALESCE(m.validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+            GROUP BY mpl.bot_id, mpl.platform, mpl.user_id
+            """
+        ).fetchall()
+        pw_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for pw_row in conn.execute(
+            "SELECT bot_id, platform, user_id, source, correction, updated_at FROM person_weights"
+        ).fetchall():
+            key = (
+                clean_text(pw_row["bot_id"], 120),
+                clean_text(pw_row["platform"], 40),
+                clean_text(pw_row["user_id"], 120),
+            )
+            pw_map[key] = dict(pw_row)
+
+        for row in active_people:
+            key = (
+                clean_text(row["bot_id"], 120),
+                clean_text(row["platform"], 40),
+                clean_text(row["user_id"], 120),
+            )
+            latest_occ = clean_text(row["latest_occurred_at"], 80)
+            linked_cnt = int(row["linked_memories"] or 0)
+            existing = pw_map.get(key)
+            if existing is None:
+                missing_weight_people.append(
+                    {
+                        "kind": "missing_person_weight",
+                        "bot_id": key[0],
+                        "platform": key[1],
+                        "user_id": key[2],
+                        "linked_memories": linked_cnt,
+                        "latest_occurred_at": latest_occ,
+                        "detail_zh": f"人物 {key[2]} 已有 {linked_cnt} 条关联记忆，但尚未建立 person_weights 档案。",
+                    }
+                )
+            else:
+                src = clean_text(existing.get("source"), 40).lower() or "auto"
+                corr = int(existing.get("correction") or 0)
+                if src == "user" or corr != 0:
+                    continue
+                pw_updated = clean_text(existing.get("updated_at"), 80)
+                if latest_occ and pw_updated and latest_occ > pw_updated:
+                    stale_weight_people.append(
+                        {
+                            "kind": "stale_person_weight",
+                            "bot_id": key[0],
+                            "platform": key[1],
+                            "user_id": key[2],
+                            "linked_memories": linked_cnt,
+                            "latest_occurred_at": latest_occ,
+                            "weight_updated_at": pw_updated,
+                            "detail_zh": (
+                                f"人物 {key[2]} 最近互动在 {latest_occ[:10]}，但自动分量仍停留在 {pw_updated[:10]}。"
+                            ),
+                        }
+                    )
+
+    missing_weight_people.sort(key=lambda item: item["latest_occurred_at"], reverse=True)
+    stale_weight_people.sort(key=lambda item: item["latest_occurred_at"], reverse=True)
+    return {
+        "table_missing": False,
+        "backfill_done": backfill_done,
+        "backfill_incomplete": backfill_incomplete,
+        "active_memories": active_memories,
+        "unlinked_user_count": unlinked_user_count,
+        "unlinked_group_count": unlinked_group_count,
+        "missing_weight_people": missing_weight_people,
+        "stale_weight_people": stale_weight_people,
+        "unlinked_samples": unlinked_samples,
+        "manual_weights_preserved": manual_preserved,
+    }
+
+
+def _scan_person_links_and_weight_freshness(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_person_links_and_weight_freshness(conn)
+    unlinked_total = raw["unlinked_user_count"] + raw["unlinked_group_count"]
+    missing_w = len(raw["missing_weight_people"])
+    stale_w = len(raw["stale_weight_people"])
+    affected = unlinked_total + missing_w + stale_w
+    if raw["table_missing"]:
+        affected = max(1, raw["active_memories"])
+    elif raw["backfill_incomplete"] and affected == 0:
+        affected = 1
+
+    samples: list[dict[str, Any]] = []
+    for item in raw["unlinked_samples"][:4]:
+        samples.append(
+            {
+                "label": item.get("group_id") or item.get("user_id") or item.get("memory_id", ""),
+                "kind": item["kind"],
+                "detail_zh": item["detail_zh"],
+            }
+        )
+    for item in raw["missing_weight_people"][: max(0, MAX_SCAN_SAMPLES - len(samples))]:
+        samples.append(
+            {
+                "label": item["user_id"],
+                "kind": item["kind"],
+                "detail_zh": item["detail_zh"],
+            }
+        )
+    for item in raw["stale_weight_people"][: max(0, MAX_SCAN_SAMPLES - len(samples))]:
+        samples.append(
+            {
+                "label": item["user_id"],
+                "kind": item["kind"],
+                "detail_zh": item["detail_zh"],
+            }
+        )
+
+    parts: list[str] = []
+    if raw["table_missing"]:
+        parts.append("缺少 memory_person_links 关联表")
+    elif raw["backfill_incomplete"]:
+        parts.append("尚未完成历史群聊人物关联回溯（memory_person_links_backfill_v1）")
+    if raw["unlinked_group_count"] > 0:
+        parts.append(f"{raw['unlinked_group_count']} 条活跃群聊摘要未关联人物")
+    if raw["unlinked_user_count"] > 0:
+        parts.append(f"{raw['unlinked_user_count']} 条个人记忆未同步至关联表")
+    if missing_w > 0:
+        parts.append(f"{missing_w} 位活跃人物尚未建档进入 person_weights")
+    if stale_w > 0:
+        parts.append(f"{stale_w} 位人物的自动分量落后于最新互动时间")
+
+    issue_summary = "发现 " + "、".join(parts) + "。" if parts else "人物记忆关联与分量新鲜度异常。"
+    severity = "high" if (raw["table_missing"] or raw["unlinked_group_count"] > 0 or missing_w > 0) else "warn"
+    probe = _build_probe_item(
+        probe_id=PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS,
+        title_zh="人物-群聊记忆关联与分量新鲜度",
+        description_zh="检查 memory_person_links 历史回溯是否完备、群聊摘要与个人记忆是否已建立索引关联，以及 person_weights 自动分量是否最新。",
+        action_hint_zh="执行零 Token 幂等回溯 memory_person_links_backfill_v1 并刷新缺失/过期自动分量，严格保留所有人工分量设定（source='user' 或 correction!=0）。",
+        healthy_summary_zh="人物与群聊记忆关联索引完备，人物分量新鲜度正常。",
+        issue_summary_zh=issue_summary,
+        issue_severity=severity,
+        affected_count=affected,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
 def _apply_meta_narrative_pollution_sync(
     store: Any,
     *,
@@ -3121,12 +3512,67 @@ async def prepare_meta_narrative_probe_vectors(
     return {"prototype_ready": True, "evidence_embedded": embedded_count}
 
 
+def _apply_person_links_and_weight_freshness_sync(store: Any) -> dict[str, Any]:
+    with store._read_conn_sync() as conn:
+        pre = _inspect_person_links_and_weight_freshness(conn)
+    needs_backfill = bool(
+        pre["table_missing"]
+        or pre["backfill_incomplete"]
+        or pre["unlinked_user_count"] > 0
+        or pre["unlinked_group_count"] > 0
+    )
+    needs_weights = bool(
+        needs_backfill
+        or pre["missing_weight_people"]
+        or pre["stale_weight_people"]
+    )
+    if not needs_backfill and not needs_weights:
+        return {
+            "affected": 0,
+            "already_healthy": True,
+            "details": {
+                "links_written": 0,
+                "weights_refreshed": 0,
+                "manual_weights_preserved": pre["manual_weights_preserved"],
+            },
+        }
+
+    backfill_res: dict[str, Any] = {}
+    if needs_backfill:
+        backfill_res = store.backfill_memory_person_links_sync(
+            force=True,
+            refresh_weights=False,
+        )
+
+    weights_refreshed = 0
+    if needs_weights:
+        weights_refreshed = int(store._refresh_person_weights_sync(4000, 0) or 0)
+
+    links_written = int(backfill_res.get("links_written") or 0)
+    group_linked = int(backfill_res.get("group_summaries_linked") or 0)
+    affected = max(links_written + weights_refreshed, 1 if (needs_backfill or needs_weights) else 0)
+    return {
+        "affected": affected,
+        "already_healthy": False,
+        "details": {
+            "memories_scanned": int(backfill_res.get("memories_scanned") or 0),
+            "group_summaries_scanned": int(backfill_res.get("group_summaries_scanned") or 0),
+            "group_summaries_linked": group_linked,
+            "links_written": links_written,
+            "weights_refreshed": weights_refreshed,
+            "manual_weights_preserved": int(
+                backfill_res.get("manual_weights_preserved", pre["manual_weights_preserved"])
+            ),
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Public Read-Only Scan & Dry-Run Preview
 # ---------------------------------------------------------------------------
 
 def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str, Any]:
-    """Execute all 6 read-only health clinic probes on a non-blocking read connection."""
+    """Execute all read-only health clinic probes on a non-blocking read connection."""
     started = time.perf_counter()
     with store._read_conn_sync() as conn:
         p1, _ = _scan_onebot_platform_alias_conflict(conn)
@@ -3135,7 +3581,8 @@ def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str,
         p4, _ = _scan_embedding_fingerprint_mismatch(conn, service=service, store=store)
         p5, _ = _scan_ghost_person_weight_rows(conn)
         p6, _ = _scan_meta_narrative_pollution(conn, service=service, store=store)
-    probes = [p1, p2, p3, p4, p5, p6]
+        p7, _ = _scan_person_links_and_weight_freshness(conn)
+    probes = [p1, p2, p3, p4, p5, p6, p7]
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
     issue_count = sum(1 for item in probes if not item["healthy"])
     healthy_count = len(probes) - issue_count
@@ -3390,7 +3837,7 @@ def preview_health_clinic_fix_sync(
                 else ["未发现幽灵人物权重行，无需修改。"]
             )
             counts = {"ghost_rows": len(ghosts)}
-        else:  # PROBE_META_NARRATIVE_POLLUTION
+        elif normalized == PROBE_META_NARRATIVE_POLLUTION:
             probe, raw = _scan_meta_narrative_pollution(conn, service=service, store=store)
             flagged = raw["flagged_rows"]
             affected_items = [
@@ -3419,6 +3866,38 @@ def preview_health_clinic_fix_sync(
                 "flagged_memories": len(flagged),
                 "scanned_memories": int(raw.get("scanned_count") or 0),
                 "prototype_ready": bool(raw.get("prototype_ready")),
+            }
+        else:  # PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS
+            probe, raw = _scan_person_links_and_weight_freshness(conn)
+            affected_items = []
+            for item in raw["unlinked_samples"][:20]:
+                affected_items.append(dict(item))
+            for item in raw["missing_weight_people"][:15]:
+                affected_items.append(dict(item))
+            for item in raw["stale_weight_people"][:15]:
+                affected_items.append(dict(item))
+            planned = []
+            if raw["table_missing"] or raw["backfill_incomplete"] or raw["unlinked_group_count"] > 0 or raw["unlinked_user_count"] > 0:
+                planned.append(
+                    "执行 0-Token 分批幂等回溯 memory_person_links_backfill_v1，综合 participant_user_ids、key_facts_with_refs 与时间线/墓碑无损补建人物关联索引（不复制记忆正文、零向量/FTS 膨胀）。"
+                )
+            if raw["missing_weight_people"] or raw["stale_weight_people"]:
+                planned.append(
+                    f"为 {len(raw['missing_weight_people'])} 位缺失人物补建档案，并刷新 {len(raw['stale_weight_people'])} 位自动分量过期的活跃人物。"
+                )
+            if planned:
+                planned.append(
+                    f"严格保护全部 {raw['manual_weights_preserved']} 条人工分量设定（source='user' 或 correction!=0），保持 0 漂移。"
+                )
+            else:
+                planned.append("人物与群聊记忆关联索引及分量均已处于最新健康状态，无需修改。")
+            counts = {
+                "backfill_done": bool(raw["backfill_done"]),
+                "unlinked_user_memories": int(raw["unlinked_user_count"]),
+                "unlinked_group_summaries": int(raw["unlinked_group_count"]),
+                "missing_weight_people": len(raw["missing_weight_people"]),
+                "stale_weight_people": len(raw["stale_weight_people"]),
+                "manual_weights_preserved": int(raw["manual_weights_preserved"]),
             }
 
     return {
@@ -3611,6 +4090,8 @@ def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> 
         return _apply_ghost_person_weight_rows_sync(store)
     if probe_id == PROBE_META_NARRATIVE_POLLUTION:
         return _apply_meta_narrative_pollution_sync(store, service=service)
+    if probe_id == PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS:
+        return _apply_person_links_and_weight_freshness_sync(store)
     raise ValueError(f"未知的诊断项：{probe_id}")
 
 
@@ -3825,6 +4306,7 @@ __all__ = [
     "PROBE_LEGACY_PARTIAL_EDGE_INDEX",
     "PROBE_META_NARRATIVE_POLLUTION",
     "PROBE_ONEBOT_ALIAS_CONFLICT",
+    "PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS",
     "apply_health_clinic_fix",
     "prepare_meta_narrative_probe_vectors",
     "preview_health_clinic_fix",

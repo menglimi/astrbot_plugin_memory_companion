@@ -1492,6 +1492,7 @@ UI_ENDPOINT_EXPOSURE = {
     "/person": {"exposure": "internal", "reason": "人物面板单人详情，由 people.html 点开卡片时调用"},
     "/person/weight": {"exposure": "internal", "reason": "人物面板里改称呼/关系/分量，由 people.html 的编辑表单调用"},
     "/person/erase": {"exposure": "internal", "reason": "人物面板「擦掉这个人的一切」，由 people.html 二次确认后调用"},
+    "/person/unlink": {"exposure": "internal", "reason": "人物面板对共享群聊记忆执行单人解绑并屏蔽，由 people.html 确认后调用，不影响其他群友"},
     # 2.6.0 页面安全基线：两个端点由 app.js/people.js 在每次写操作前自动调用，
     # 不对应任何按钮，因此登记为 internal。
     "/ui/csrf": {"exposure": "internal", "reason": "写操作前由前端取 CSRF 令牌，用户不可见"},
@@ -1659,6 +1660,7 @@ UI_SENSITIVE_READ_ENDPOINTS = frozenset(
 UI_WRITE_ENDPOINTS = frozenset(
     {
         "/ui/confirm-nonce",
+        "/person/unlink",
         "/memory/update",
         "/memory/remediate",
         "/memory/resummarize",
@@ -1848,6 +1850,7 @@ class PluginPageApi:
             ("/person", self.person, ["GET"], "MemoryCompanion people panel person detail"),
             ("/person/weight", self.person_weight_update, ["POST"], "MemoryCompanion people panel person weight update"),
             ("/person/erase", self.person_erase, ["POST"], "MemoryCompanion people panel erase one person"),
+            ("/person/unlink", self.person_unlink, ["POST"], "MemoryCompanion people panel unlink one shared memory"),
             ("/buckets", self.buckets, ["GET"], "MemoryCompanion Page buckets"),
             ("/memories", self.memories, ["GET"], "MemoryCompanion Page memories"),
             ("/memories/batch", self.memories_batch, ["POST"], "MemoryCompanion Page batch memory actions"),
@@ -3424,6 +3427,35 @@ class PluginPageApi:
             return self._err(f"擦除失败: {reason}", 400)
         self._invalidate_atlas_policy_cache()
         return self._ok({"data": result})
+
+    async def person_unlink(self):
+        """人物面板：单人维度解绑/忘掉一条记忆（共享群聊摘要仅解绑该人并记录单人屏蔽，绝不影响其他群友）。"""
+        payload = await self._json()
+        user_id = clean_text(payload.get("user_id"), 120)
+        memory_id = clean_text(payload.get("memory_id") or payload.get("id"), 120)
+        if not user_id:
+            return self._err("missing user_id", 400)
+        if not memory_id:
+            return self._err("missing memory_id", 400)
+        bot_id = clean_text(payload.get("bot_id"), 120)
+        reason = clean_text(payload.get("reason"), 60) or "user_forget"
+        store = getattr(getattr(self.plugin, "service", None), "store", None)
+        unlinker = getattr(store, "unlink_person_memory", None)
+        if not callable(unlinker):
+            return self._err("store 不支持单人记忆解绑", 501)
+        result = await unlinker(
+            user_id=user_id,
+            memory_id=memory_id,
+            bot_id=bot_id,
+            reason=reason,
+        )
+        if not isinstance(result, dict):
+            result = {"ok": bool(result)}
+        if not result.get("ok"):
+            code = clean_text(result.get("code") or "unlink_failed", 80)
+            return self._err(f"解绑失败: {code}", 404 if code == "not_found" else 400)
+        self._invalidate_atlas_policy_cache()
+        return self._ok(result)
 
     async def stats(self):
         stats = await self.plugin.service.store.stats()

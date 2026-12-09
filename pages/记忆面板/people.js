@@ -88,6 +88,7 @@ const state = {
   botId: BOT_FILTER_ALL,
   selected: null,
   selectedScope: { platform: "", bot_id: "" },
+  drawerMemoryFilter: "all",
   loading: false,
   theme: resolveInitialTheme(),
   palette: resolveInitialPalette(),
@@ -924,6 +925,25 @@ function canUseLocalPeopleSearch() {
   );
 }
 
+function personCardMetaText(item) {
+  const total = Number(item.memory_count) || 0;
+  const direct = Number(item.direct_memory_count || 0);
+  const group = Number(item.group_memory_count || 0);
+  const parts = [`${total} 件事`];
+  if (item.imprint_count) parts.push(`${item.imprint_count} 件刻骨`);
+  if (group > 0 && direct > 0) parts.push(`含 ${group} 条群聊`);
+  else if (group > 0 && direct === 0) parts.push("群聊记忆");
+  return parts.join(" · ");
+}
+
+function personCardTopHtml(entry) {
+  const role = String((entry && entry.link_role) || "subject");
+  const isGroup = role === "fact_subject" || role === "participant";
+  const groupLabel = entry && entry.group_name ? `群 · ${entry.group_name}` : "群聊";
+  const tag = isGroup ? `<span class="card-mem-tag">${esc(groupLabel)}</span>` : "";
+  return `<li${isGroup ? ' class="has-origin-tag"' : ""}>${tag}<span class="card-mem-quote">${esc(entry.content)}</span></li>`;
+}
+
 function personCardHtml(item) {
   const top = Array.isArray(item.top) ? item.top.slice(0, 1) : [];
   const chips = [`<span class="chip band ${bandClass(item.band)}">${esc(item.band_label)}</span>`];
@@ -949,8 +969,8 @@ function personCardHtml(item) {
     </div>
     <div class="chips">${chips.join("")}</div>
     <div class="bar" title="分量 ${esc(item.weight)}"><span style="width:${Math.max(3, Math.min(100, Number(item.weight) || 0))}%"></span></div>
-    <div class="meta">${item.memory_count} 件事${item.imprint_count ? ` · ${item.imprint_count} 件刻骨` : ""}</div>
-    ${top.length ? `<ul class="memories">${top.map((entry) => `<li>${esc(entry.content)}</li>`).join("")}</ul>` : ""}
+    <div class="meta">${esc(personCardMetaText(item))}</div>
+    ${top.length ? `<ul class="memories">${top.map(personCardTopHtml).join("")}</ul>` : ""}
   </div>`;
 }
 
@@ -1399,6 +1419,7 @@ async function openPerson(userId, platform, botId, options) {
   drawer.hidden = false;
   scrim.hidden = false;
   if (!silent) {
+    state.drawerMemoryFilter = "all";
     drawerBody.innerHTML = `<p class="loading">正在翻开她的记忆…</p>`;
     drawer.scrollTop = 0;
   }
@@ -1443,6 +1464,103 @@ function weightText(weight) {
   return value >= 85 ? "刻骨的人" : value >= 65 ? "很重要的人" : value >= 45 ? "亲近的人" : value >= 25 ? "熟人" : value >= 10 ? "认识的人" : "路过的人";
 }
 
+const MEMORY_TYPE_LABELS = {
+  conversation_summary: "对话摘要",
+  assertion: "长期断言",
+  user_preference: "个人偏好",
+  user_habit: "个人习惯",
+  user_profile: "个人画像",
+  relationship_claim: "关系印记",
+  important_event: "重要事件",
+  manual_memory: "显式记住",
+  explicit_memory: "显式记住",
+};
+
+function memoryTypeLabel(rawType) {
+  const key = String(rawType || "").trim();
+  return MEMORY_TYPE_LABELS[key] || key || "记忆";
+}
+
+function isSharedGroupMemoryItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (typeof item.is_shared_group === "boolean") return item.is_shared_group;
+  const role = String(item.link_role || "subject");
+  return role === "fact_subject" || role === "participant";
+}
+
+function memoryOriginBadgesHtml(item) {
+  const role = String((item && item.link_role) || "subject");
+  const scope = String((item && item.scope) || "");
+  const groupName = String((item && item.group_name) || "").trim();
+  const groupLabel = groupName ? `群聊 · ${groupName}` : "群聊";
+  const badges = [];
+  if (role === "fact_subject") {
+    badges.push(`<span class="mem-badge mem-badge--group">${esc(groupLabel)}</span>`);
+    badges.push(`<span class="mem-badge mem-badge--fact">群聊事实</span>`);
+  } else if (role === "participant") {
+    badges.push(`<span class="mem-badge mem-badge--group">${esc(groupLabel)}</span>`);
+    badges.push(`<span class="mem-badge mem-badge--participant">共同聊过</span>`);
+  } else if (item && item.memory_type === "assertion") {
+    badges.push(`<span class="mem-badge mem-badge--assertion">断言</span>`);
+    if (scope === "group") {
+      badges.push(`<span class="mem-badge mem-badge--group">${esc(groupLabel)}</span>`);
+    } else {
+      badges.push(`<span class="mem-badge mem-badge--private">私聊</span>`);
+    }
+  } else if (scope === "group") {
+    badges.push(`<span class="mem-badge mem-badge--group">${esc(groupLabel)}</span>`);
+  } else {
+    badges.push(`<span class="mem-badge mem-badge--private">私聊</span>`);
+  }
+  return `<div class="mem-origin-row">${badges.join("")}</div>`;
+}
+
+function drawerMemoryItemHtml(item) {
+  const tier = item.tier === "imprint" ? "刻骨" : item.tier === "important" ? "重要" : "普通";
+  const role = String(item.link_role || "subject");
+  const excerpt = String(item.fact_excerpt || "").trim();
+  const content = String(item.content || "").trim();
+  const sharedGroup = isSharedGroupMemoryItem(item);
+  const showExcerpt = role === "fact_subject" && Boolean(excerpt);
+  const showFullSummary = showExcerpt && Boolean(content) && content !== excerpt;
+  const bodyHtml = showExcerpt
+    ? `<div class="text fact-excerpt">${esc(excerpt)}</div>${
+      showFullSummary
+        ? `<details class="summary-fold"><summary>展开完整群聊摘要</summary><div class="summary-full">${esc(content)}</div></details>`
+        : ""
+    }`
+    : `<div class="text">${esc(item.content)}</div>`;
+  const forgetTitle = sharedGroup
+    ? "仅解除此人与该群聊记录的关联，不影响群里其他人"
+    : "把这条记忆放轻，不再主动想起";
+  return `<li class="mem-item${sharedGroup ? " mem-item--group" : ""}" data-mem-scope="${sharedGroup ? "group" : "direct"}">
+    ${memoryOriginBadgesHtml(item)}
+    ${bodyHtml}
+    <div class="line"><span>${esc(tier)}</span><span>·</span><span>${esc(memoryTypeLabel(item.memory_type))}</span><span>·</span><span>${esc(item.occurred_at || "")}</span>
+      <button type="button" data-forget="${esc(item.id)}" data-shared-group="${sharedGroup ? "1" : "0"}" title="${esc(forgetTitle)}">让她忘掉这条</button>
+    </div>
+  </li>`;
+}
+
+function renderDrawerMemoryList(data) {
+  const memories = Array.isArray(data.memories) ? data.memories : [];
+  const activeFilter = state.drawerMemoryFilter || "all";
+  const filtered = activeFilter === "direct"
+    ? memories.filter((item) => !isSharedGroupMemoryItem(item))
+    : activeFilter === "group"
+      ? memories.filter((item) => isSharedGroupMemoryItem(item))
+      : memories;
+  if (!filtered.length) {
+    const emptyMsg = activeFilter === "group"
+      ? "这个筛选项下还没有群聊记录。"
+      : activeFilter === "direct"
+        ? "这个筛选项下还没有私聊或断言记录。"
+        : "她还没给这个人写下什么。";
+    return `<li class="mem-empty"><div class="text">${esc(emptyMsg)}</div></li>`;
+  }
+  return filtered.map(drawerMemoryItemHtml).join("");
+}
+
 function renderDrawer(data) {
   const profile = data.profile && typeof data.profile === "object" ? data.profile : {};
   const weight = data.weight && typeof data.weight === "object" ? data.weight : {};
@@ -1450,17 +1568,23 @@ function renderDrawer(data) {
   const name = data.display_name || data.user_id;
   const chips = [`<span class="chip band ${bandClass(weight.band)}">${esc(weight.band_label || weightText(weight.weight))}</span>`];
   if (profile.relation_label) chips.push(`<span class="chip">${esc(profile.relation_label)}</span>`);
-  const memoryItems = memories.length
-    ? memories.map((item) => {
-      const tier = item.tier === "imprint" ? "刻骨" : item.tier === "important" ? "重要" : "普通";
-      return `<li>
-        <div class="text">${esc(item.content)}</div>
-        <div class="line"><span>${esc(tier)}</span><span>·</span><span>${esc(item.memory_type || "")}</span><span>·</span><span>${esc(item.occurred_at || "")}</span>
-          <button type="button" data-forget="${esc(item.id)}">让她忘掉这条</button>
-        </div>
-      </li>`;
-    }).join("")
-    : `<li><div class="text">她还没给这个人写下什么。</div></li>`;
+  const directCount = Number.isFinite(Number(data.direct_count))
+    ? Number(data.direct_count)
+    : memories.filter((item) => !isSharedGroupMemoryItem(item)).length;
+  const groupCount = Number.isFinite(Number(data.group_count))
+    ? Number(data.group_count)
+    : memories.filter((item) => isSharedGroupMemoryItem(item)).length;
+  const totalCount = Number(data.total) || memories.length;
+  const activeFilter = groupCount > 0 ? (state.drawerMemoryFilter || "all") : "all";
+  if (groupCount === 0) state.drawerMemoryFilter = "all";
+  const filterBarHtml = groupCount > 0
+    ? `<div class="mem-filter-bar" role="group" aria-label="按来源筛选记忆">
+        <button type="button" class="mem-filter-pill${activeFilter === "all" ? " is-active" : ""}" data-mem-filter="all" aria-pressed="${activeFilter === "all" ? "true" : "false"}">全部 <span>${totalCount}</span></button>
+        <button type="button" class="mem-filter-pill${activeFilter === "direct" ? " is-active" : ""}" data-mem-filter="direct" aria-pressed="${activeFilter === "direct" ? "true" : "false"}">私聊 / 断言 <span>${directCount}</span></button>
+        <button type="button" class="mem-filter-pill${activeFilter === "group" ? " is-active" : ""}" data-mem-filter="group" aria-pressed="${activeFilter === "group" ? "true" : "false"}">群聊记录 <span>${groupCount}</span></button>
+      </div>`
+    : "";
+  const memoryItems = renderDrawerMemoryList(data);
   const atlasUrl = atlasPersonHref(data.user_id, personScope().bot_id || "");
   drawerBody.innerHTML = `
     <div class="person-head">
@@ -1489,13 +1613,16 @@ function renderDrawer(data) {
       </div>
     </div>
     <div class="block">
-      <h3>她记得这个人的事（${Number(data.total) || memories.length} 条）</h3>
-      <ul class="detail-list">${memoryItems}</ul>
-      <p class="tip">「让她忘掉这条」只是把这条放轻（不再主动想起），原文还在记忆库里，随时能翻回来。</p>
+      <h3>她记得这个人的事（${totalCount} 条）</h3>
+      ${filterBarHtml}
+      <ul id="drawerMemoryList" class="detail-list">${memoryItems}</ul>
+      <p class="tip">${groupCount > 0
+        ? "私聊/断言点击「让她忘掉这条」会把这条放轻（不再主动想起）；群聊记录则会仅解绑 TA 的关联，绝不影响其他群友。"
+        : "「让她忘掉这条」只是把这条放轻（不再主动想起），原文还在记忆库里，随时能翻回来。"}</p>
     </div>
     <div class="block danger">
       <h3>擦掉这个人</h3>
-      <p class="tip">会把她对 ${esc(name)} 的分量、称呼、关系、备注和相关记忆一起删掉，删了找不回来。要是只想让她少提，用上面「让她忘掉这条」就够了。</p>
+      <p class="tip">会把她对 ${esc(name)} 的分量、称呼、关系、备注和相关记忆一起删掉，删了找不回来（共享群聊摘要仅解除与 TA 的关联，不影响其他群友）。要是只想让她少提，用上面「让她忘掉这条」就够了。</p>
       <div class="form">
         <div class="row"><label for="eraseConfirmInput">确认词</label><input id="eraseConfirmInput" type="text" placeholder="输入：擦掉" autocomplete="off" /></div>
       </div>
@@ -1517,8 +1644,30 @@ function renderDrawer(data) {
     if (event && (event.isComposing || event.keyCode === 229)) return;
     if (event.key === "Enter") erasePerson();
   });
-  drawerBody.querySelectorAll("[data-forget]").forEach((button) => {
-    button.addEventListener("click", () => forgetMemory(button.dataset.forget));
+  function bindForgetButtons() {
+    drawerBody.querySelectorAll("[data-forget]").forEach((button) => {
+      button.addEventListener("click", () =>
+        forgetMemory(button.dataset.forget, button.dataset.sharedGroup === "1")
+      );
+    });
+  }
+  bindForgetButtons();
+  drawerBody.querySelectorAll("[data-mem-filter]").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      const next = pill.dataset.memFilter || "all";
+      if (state.drawerMemoryFilter === next) return;
+      state.drawerMemoryFilter = next;
+      drawerBody.querySelectorAll("[data-mem-filter]").forEach((btn) => {
+        const active = btn.dataset.memFilter === next;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      const list = el("drawerMemoryList");
+      if (list) {
+        list.innerHTML = renderDrawerMemoryList(data);
+        bindForgetButtons();
+      }
+    });
   });
 }
 
@@ -1631,10 +1780,33 @@ async function erasePerson() {
   }
 }
 
-async function forgetMemory(memoryId) {
+async function forgetMemory(memoryId, isSharedGroup) {
   if (!memoryId) return;
   const data = state.selected;
   const scope = personScope();
+  if (isSharedGroup && data && data.user_id) {
+    const confirmed = await confirmPersonAction(
+      "从 TA 的档案解绑这条群聊记录",
+      "只会解除这条群聊摘要与 TA 的关联，不会影响群里其他成员看到的记忆，也不会再被自动重新关联。",
+      "解除关联",
+    );
+    if (!confirmed || state.selected !== data) return;
+    try {
+      await request("POST", "person/unlink", null, {
+        user_id: data.user_id,
+        memory_id: memoryId,
+        bot_id: scope.bot_id,
+      });
+      toast("已从 TA 的档案中解绑（不影响群里其他人）");
+      await Promise.all([
+        load({ silent: true }),
+        openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
+      ]);
+    } catch (error) {
+      toast(`没解绑成：${error.message || error}`);
+    }
+    return;
+  }
   const confirmed = await confirmPersonAction(
     "放轻记忆",
     "她以后不会再主动想起这条，仍可在控制台查看原文。",
