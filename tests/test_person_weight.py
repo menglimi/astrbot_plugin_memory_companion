@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -746,22 +747,36 @@ class PersonWeightLiveRefreshServiceTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        key = (BOT_ID, "qq", "u-deb")
+        clock = 100.0
         call_batches: list[list[tuple[str, str, str]]] = []
+        refreshed = asyncio.Event()
         orig_refresh = service.store.refresh_person_weights_for_keys
 
         async def _spy_refresh(keys, **kwargs):
             call_batches.append(list(keys))
-            return await orig_refresh(keys, **kwargs)
+            result = await orig_refresh(keys, **kwargs)
+            refreshed.set()
+            return result
 
-        with patch.object(service.store, "refresh_person_weights_for_keys", side_effect=_spy_refresh):
-            # 5 rapid burst notifications within debounce window must coalesce into 1 store call.
+        with (
+            patch("astrbot_plugin_memory_companion.core.service.time", wraps=time) as clock_module,
+            patch.object(service.store, "refresh_person_weights_for_keys", side_effect=_spy_refresh),
+        ):
+            clock_module.monotonic.side_effect = lambda: clock
             for _ in range(5):
-                service._schedule_person_weight_refresh([(BOT_ID, "qq", "u-deb")])
-            await asyncio.sleep(0.12)
-            self.assertEqual(len(call_batches), 1)
-            first_weight = (await service.store.person_weight(user_id="u-deb", platform="qq", bot_id=BOT_ID))["weight"]
+                service._schedule_person_weight_refresh([key])
+            await asyncio.sleep(0)
+            self.assertEqual([], call_batches)
+            self.assertIn(key, service._person_weight_refresh_pending)
 
-            # Add pinned memories during cooldown window -> must throttle, then apply trailing update.
+            clock += 0.06
+            service._person_weight_refresh_wakeup.set()
+            await asyncio.wait_for(refreshed.wait(), timeout=3)
+            self.assertEqual([[key]], call_batches)
+            first_weight = (await service.store.person_weight(user_id="u-deb", platform="qq", bot_id=BOT_ID))["weight"]
+            refreshed.clear()
+
             for idx in range(5):
                 await service.store.insert_memory(
                     MemoryRecord(
@@ -778,23 +793,24 @@ class PersonWeightLiveRefreshServiceTests(unittest.IsolatedAsyncioTestCase):
                         content=f"刻骨约定 {idx}。",
                     )
                 )
-            service._schedule_person_weight_refresh([(BOT_ID, "qq", "u-deb")])
-            service._schedule_person_weight_refresh([(BOT_ID, "qq", "u-deb")])
-            # Immediately still throttled (no write amplification).
-            await asyncio.sleep(0.06)
-            self.assertEqual(len(call_batches), 1)
-            # After trailing cooldown completes, exactly 1 follow-up refresh runs.
-            await asyncio.sleep(0.24)
-            self.assertEqual(len(call_batches), 2)
+            for _ in range(2):
+                service._schedule_person_weight_refresh([key])
+            clock += 0.10
+            await asyncio.sleep(0)
+            self.assertEqual([[key]], call_batches)
+            self.assertIn(key, service._person_weight_refresh_pending)
 
-        updated_weight = (await service.store.person_weight(user_id="u-deb", platform="qq", bot_id=BOT_ID))["weight"]
-        self.assertGreater(updated_weight, first_weight)
+            clock += 0.15
+            service._person_weight_refresh_wakeup.set()
+            await asyncio.wait_for(refreshed.wait(), timeout=3)
+            self.assertEqual([[key], [key]], call_batches)
+            updated_weight = (await service.store.person_weight(user_id="u-deb", platform="qq", bot_id=BOT_ID))["weight"]
+            self.assertGreater(updated_weight, first_weight)
 
-        # Schedule again with long cooldown and verify aclose() cancels sleeping worker cleanly.
-        service._person_weight_refresh_min_interval_seconds = 30.0
-        service._schedule_person_weight_refresh([(BOT_ID, "qq", "u-deb")])
-        await asyncio.wait_for(service.aclose(), timeout=3.0)
-        self.assertIsNone(service._person_weight_refresh_task)
+            service._person_weight_refresh_min_interval_seconds = 30.0
+            service._schedule_person_weight_refresh([key])
+            await asyncio.wait_for(service.aclose(), timeout=3)
+            self.assertIsNone(service._person_weight_refresh_task)
 
     async def test_sleep_maintenance_refreshes_missing_and_stale_weights_and_respects_switch(self) -> None:
         service = self._make_service()
