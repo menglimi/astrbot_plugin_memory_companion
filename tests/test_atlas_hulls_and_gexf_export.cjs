@@ -637,7 +637,7 @@ test("HUD markup, size gates, lazy loading, and clean-room security invariants",
 
   // 1. HUD markup contracts
   assert.ok(html.includes('id="atlasHullsBtn"'), "View popover must include #atlasHullsBtn");
-  assert.ok(html.includes('id="atlasHullsBtn" aria-pressed="true"') && html.includes("社群疆域"), "#atlasHullsBtn must default aria-pressed=true with label 社群疆域");
+  assert.ok(html.includes('id="atlasHullsBtn" aria-pressed="false"') && html.includes("社群疆域"), "#atlasHullsBtn must default aria-pressed=false with label 社群疆域");
   assert.ok(html.includes('id="atlasPcDownloadGexf"') && html.includes("导出图谱 (GEXF)"), "Export modal must include GEXF button");
   assert.ok(html.includes('id="atlasPcDownloadGraphml"') && html.includes("导出图谱 (GraphML)"), "Export modal must include GraphML button");
   assert.ok(!/<script/i.test(html), "render() must never include raw <script> tags");

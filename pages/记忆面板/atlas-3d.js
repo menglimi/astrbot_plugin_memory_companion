@@ -70,7 +70,7 @@ export function create(options) {
     starColorway: normColorway(opts.starColorway),
     tokens: opts.tokens || { isLight: false, accent: [188, 218, 245], gold: [244, 199, 107], surface: [15, 20, 34], space1: [5, 7, 13], clusterPalette: DEF_PAL },
     redM: !!opts.reducedMotion, mot: opts.motionEnabled !== false, nbOn: opts.showNebula !== false, nbA: opts.showNebula === false ? 0 : 1,
-    hullsOn: opts.showHulls !== false, hullA: opts.showHulls === false ? 0 : 1, hullRen: null, hullMod: opts.hullsModule || E3 || null,
+    hullsOn: Boolean(opts.showHulls), hullA: opts.showHulls ? 1 : 0, hullRen: null, hullMod: opts.hullsModule || E3 || null,
     tier: opts.perfTier || "balanced", eDen: "backbone", eSty: normStyle(opts.edgeStyle), eBri: clamp(Number(opts.edgeBrightness) || 1, 0.4, 1.8), lblDen: opts.labelDensity || "balanced",
     hCl: null, hovId: "", hovIdx: -1, mode: "vector", vData: null, vMask: null, colorBy: "cluster", gData: null, visIds: null, sel: null, probe: null, pHov: "", wGen: 0,
     yaw: 0.48, pitch: 0.34, dist: 3.15, tYaw: 0.48, tPitch: 0.34, tDist: 3.15, tgt: [0, 0, 0],

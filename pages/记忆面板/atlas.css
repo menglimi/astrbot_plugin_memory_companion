@@ -2877,11 +2877,24 @@ body:has(.atlas-root) .toast,
   background: var(--ins-card);
   color: var(--ins-ink-2);
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.72;
   max-height: 176px;
   overflow-y: auto;
-  white-space: pre-wrap;
+  white-space: pre-line;
   word-break: break-word;
+}
+
+.atlas-ins-quote::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 4px;
+  background: var(--accent);
+  opacity: 0.78;
+  pointer-events: none;
 }
 
 .atlas-ins-tags {

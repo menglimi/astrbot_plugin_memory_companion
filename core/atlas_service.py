@@ -43,6 +43,7 @@ from .atlas_spiral_layout import (
     layout_spiral_galaxy_manifold_3d,
     place_incremental_star_in_galaxy,
 )
+from .evidence_sanitize import sanitize_evidence_display_text
 from .models import SessionContext, clean_text, json_loads
 from .sensitive_data import redact_sensitive_text
 from .performance_tuning import (
@@ -6471,14 +6472,14 @@ class AtlasService:
                     "relation_label": _relation_label(rel),
                     "weight": 1,
                     "confidence": round(float(conf or 0.5), 3),
-                    "evidence": clean_text(redact_sensitive_text(evidence), 140),
+                    "evidence": sanitize_evidence_display_text(evidence, limit=140, preserve_newlines=False),
                     "source_memory_id": clean_text(source_memory_id, 120),
                 }
             else:
                 cur["weight"] += 1
                 cur["confidence"] = round(max(cur["confidence"], float(conf or 0.5)), 3)
                 if not cur["evidence"] and evidence:
-                    cur["evidence"] = clean_text(redact_sensitive_text(evidence), 140)
+                    cur["evidence"] = sanitize_evidence_display_text(evidence, limit=140, preserve_newlines=False)
 
         if has_ke and selected_ids:
             edge_where = []
@@ -6856,7 +6857,7 @@ class AtlasService:
                         "relation_label": _relation_label(rel),
                         "weight": 1,
                         "confidence": round(float(row[4] or 0.5), 3),
-                        "evidence": clean_text(redact_sensitive_text(row[5]), 140),
+                        "evidence": sanitize_evidence_display_text(row[5], limit=140, preserve_newlines=False),
                         "source_memory_id": clean_text(row[6], 120),
                     }
                 )
@@ -7055,7 +7056,7 @@ class AtlasService:
                                 "relation_label": _relation_label(rel),
                                 "weight": 1,
                                 "confidence": round(float(row["confidence"] or 0.5), 3),
-                                "evidence": clean_text(row["evidence"], 160),
+                                "evidence": sanitize_evidence_display_text(row["evidence"], limit=160, preserve_newlines=False),
                                 "source_memory_id": clean_text(row["source_memory_id"], 120),
                             }
                             if other not in hop_dist:
@@ -7181,7 +7182,7 @@ class AtlasService:
                             "relation_label": _relation_label(rel),
                             "weight": 1,
                             "confidence": round(float(row["confidence"] or 0.6), 3),
-                            "evidence": clean_text(row["evidence"], 160),
+                            "evidence": sanitize_evidence_display_text(row["evidence"], limit=160, preserve_newlines=False),
                             "source_memory_id": clean_text(row["source_memory_id"], 120),
                         }
 
@@ -8262,7 +8263,7 @@ class AtlasService:
                     "relation_type": rel,
                     "relation_label": _relation_label(rel),
                     "confidence": round(float(row["confidence"] or 0.5), 3),
-                    "evidence": clean_text(redact_sensitive_text(row["evidence"]), 240),
+                    "evidence": sanitize_evidence_display_text(row["evidence"], limit=240, preserve_newlines=False),
                     "source_memory_id": clean_text(row["source_memory_id"], 120),
                 }
 
@@ -8285,7 +8286,7 @@ class AtlasService:
                     "relation_type": rel,
                     "relation_label": _relation_label(rel),
                     "confidence": round(float(row["confidence"] or 0.6), 3),
-                    "evidence": clean_text(redact_sensitive_text(row["evidence"]), 240),
+                    "evidence": sanitize_evidence_display_text(row["evidence"], limit=240, preserve_newlines=False),
                     "source_memory_id": clean_text(row["source_memory_id"], 120),
                 }
         return out

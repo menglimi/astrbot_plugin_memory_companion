@@ -117,6 +117,7 @@
   };
 
   const ATLAS_DEFAULTS_FALLBACK_KEY = "memory_companion_atlas_defaults";
+  const ATLAS_DEFAULTS_SCHEMA_VERSION = 2;
   const ATLAS_EDGE_STYLE_KEY = "memory_companion_atlas_edge_style";
   const ATLAS_EDGE_BRIGHTNESS_KEY = "memory_companion_atlas_edge_brightness";
   const ATLAS_STAR_COLORWAY_KEY = "memory_companion_atlas_star_colorway";
@@ -128,7 +129,7 @@
     star_colorway: "observatory",
     stage_theme: "dark",
     show_nebula: true,
-    show_hulls: true,
+    show_hulls: false,
     motion_enabled: true,
     edge_style: "ribbon",
     edge_brightness: 1.0,
@@ -371,7 +372,13 @@
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? normalizeAtlasDefaults(parsed) : null;
+      if (!parsed || typeof parsed !== "object") return null;
+      const out = normalizeAtlasDefaults(parsed);
+      const savedV = Number.isInteger(parsed._v) ? parsed._v : 1;
+      if (savedV < ATLAS_DEFAULTS_SCHEMA_VERSION && out.show_hulls === true) {
+        out.show_hulls = false;
+      }
+      return out;
     } catch (_) {
       return null;
     }
@@ -379,8 +386,110 @@
 
   function saveAtlasDefaultsFallback(defaults, storage) {
     const clean = normalizeAtlasDefaults(defaults);
-    safeSetStorage(ATLAS_DEFAULTS_FALLBACK_KEY, JSON.stringify(clean), storage);
+    safeSetStorage(
+      ATLAS_DEFAULTS_FALLBACK_KEY,
+      JSON.stringify(Object.assign({}, clean, { _v: ATLAS_DEFAULTS_SCHEMA_VERSION })),
+      storage
+    );
     return clean;
+  }
+
+  const _EV_UNWRAP_RE = new RegExp(
+    "<(" + ["reply", "seg", "voice"].map((s) => "pc_" + s).join("|") + ")\\b[^>]*>([\\s\\S]*?)<\\/\\1\\s*>",
+    "gi"
+  );
+  const _EV_UNWRAP_ORPHAN_RE = new RegExp(
+    "<\\/?(?:" + ["reply", "seg", "voice"].map((s) => "pc_" + s).join("|") + ")\\b[^>]*\\/?>",
+    "gi"
+  );
+  const _EV_META_NAMES = [
+    "meta", "instr", "reaction_expression", "boundary_flag",
+    "member_safety", "history_media", "turn_done", "closing", "no_reply",
+  ].map((s) => "pc_" + s).join("|");
+  const _EV_META_PAIRED_RE = new RegExp("<(" + _EV_META_NAMES + ")\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>", "gi");
+  const _EV_META_TAG_RE = new RegExp("<\\/?(?:" + _EV_META_NAMES + ")\\b[^>]*\\/?>", "gi");
+  const _EV_TTS_PAIRED_RE = new RegExp("<pc_" + "tts\\b[^>]*>([\\s\\S]*?)<\\/pc_" + "tts\\s*>", "gi");
+  const _EV_TTS_ORPHAN_RE = new RegExp("<\\/?pc_" + "tts\\b[^>]*\\/?>", "gi");
+  const _EV_PC_OTHER_PAIRED_RE = /<(pc_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+  const _EV_PC_OTHER_TAG_RE = /<\/?pc_[a-z0-9_]+\b[^>]*\/?>/gi;
+
+  function sanitizeEvidencePreviewText(raw, opts) {
+    if (raw === null || raw === undefined) return "";
+    let text = String(raw);
+    if (!text.trim()) return "";
+    const keepNewlines = !(opts && opts.preserveNewlines === false);
+    const sep = keepNewlines ? "\n" : " ";
+
+    text = text
+      .replace(/<!--\s*private_companion_[\s\S]*?-->/gi, "")
+      .replace(/<(?:think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|reasoning)\s*>/gi, "")
+      .replace(/<(?:think|thinking|reasoning)\b[^>]*\/>/gi, "")
+      .replace(/<\/(?:think|thinking|reasoning)\b[^>]*>/gi, "")
+      .replace(_EV_META_PAIRED_RE, "")
+      .replace(_EV_META_TAG_RE, "")
+      .replace(/<personality_sync\b[^>]*>[\s\S]*?<\/personality_sync\s*>/gi, "")
+      .replace(/<\/?personality_sync\b[^>]*\/?>/gi, "")
+      .replace(/\[\[(?:TTSBLOCK|PCTTS):[^\]]*\]\]/gi, "")
+      .replace(/<timer\b[^>]*>[\s\S]*?<\/timer\s*>/gi, "")
+      .replace(/<tts\b[^>]*>[\s\S]*?<\/tts\s*>/gi, "");
+
+    for (let i = 0; i < 4; i += 1) {
+      const next = text.replace(_EV_UNWRAP_RE, (_, _t, inner) => {
+        const body = String(inner || "").trim();
+        return body ? sep + body + sep : "";
+      });
+      if (next === text) break;
+      text = next;
+    }
+    text = text.replace(_EV_UNWRAP_ORPHAN_RE, "");
+
+    if (_EV_TTS_PAIRED_RE.test(text)) {
+      _EV_TTS_PAIRED_RE.lastIndex = 0;
+      const withoutTts = text.replace(_EV_TTS_PAIRED_RE, "");
+      const probe = withoutTts
+        .replace(_EV_PC_OTHER_PAIRED_RE, "")
+        .replace(_EV_PC_OTHER_TAG_RE, "")
+        .replace(/<<\s*PRIVATE_COMPANION_SPLIT\s*>>/gi, "");
+      text = probe.trim() ? withoutTts : text.replace(_EV_TTS_PAIRED_RE, "$1");
+    }
+    _EV_TTS_PAIRED_RE.lastIndex = 0;
+    text = text
+      .replace(_EV_TTS_ORPHAN_RE, "")
+      .replace(_EV_PC_OTHER_PAIRED_RE, "")
+      .replace(_EV_PC_OTHER_TAG_RE, "")
+      .replace(/<<\s*PRIVATE_COMPANION_SPLIT\s*>>/gi, sep)
+      .replace(/@([^\s@()（）][^\s@]{0,39}?)\s*[(（]\s*\d{5,15}\s*[)）]/g, "@$1");
+
+    if (text.includes("[引用链上下文]")) {
+      const segs = text.split(/\s*\[引用链上下文\]\s*/);
+      const lead = (segs[0] || "").trim();
+      const formatted = [];
+      for (let i = 1; i < segs.length; i += 1) {
+        let seg = String(segs[i] || "").trim()
+          .replace(/^\s*直接被引用\s*[:：]\s*/, "")
+          .replace(/[\s;；]*直接被引用\s*[:：]\s*/g, " / ");
+        const parts = seg.split(/[\s;；]*第\s*\d+\s*层引用\s*[:：]\s*/).map((p) => p.replace(/^[\s;；]+|[\s;；]+$/g, "")).filter(Boolean);
+        if (!parts.length) continue;
+        if (keepNewlines) {
+          formatted.push("引用：" + parts[0]);
+          for (let j = 1; j < parts.length; j += 1) formatted.push("更早引用：" + parts[j]);
+        } else {
+          formatted.push("引用：" + parts.join(" / "));
+        }
+      }
+      if (formatted.length) text = lead ? lead + sep + formatted.join(sep) : formatted.join(sep);
+      else text = lead;
+    }
+
+    if (keepNewlines) {
+      return text
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((line) => line.replace(/[ \t\f\v]+/g, " ").trim())
+        .filter(Boolean)
+        .join("\n");
+    }
+    return text.replace(/\s+/g, " ").trim();
   }
 
   function clearAtlasDefaultsFallback(storage) {
@@ -3209,7 +3318,7 @@
             "</div>" +
             '<div class="atlas-pop-grid">' +
               '<button class="atlas-pill-btn is-active" type="button" id="atlasNebulaBtn" aria-pressed="true"><span class="atlas-toggle-dot" aria-hidden="true"></span><span>星团底雾</span></button>' +
-              '<button class="atlas-pill-btn is-active" type="button" id="atlasHullsBtn" aria-pressed="true"><span class="atlas-toggle-dot" aria-hidden="true"></span><span>社群疆域</span></button>' +
+              '<button class="atlas-pill-btn" type="button" id="atlasHullsBtn" aria-pressed="false"><span class="atlas-toggle-dot" aria-hidden="true"></span><span>社群疆域</span></button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasPerfBtn">高清画质</button>' +
               '<button class="atlas-pill-btn" type="button" id="atlasIndexToggle" aria-expanded="false">全量目录 (I)</button>' +
             "</div>" +
@@ -3467,7 +3576,7 @@
                 "</div>" +
                 '<div class="atlas-defaults-checks">' +
                   '<label class="atlas-check"><input type="checkbox" id="atlasDefShowNebula" checked /> 星团底雾</label>' +
-                  '<label class="atlas-check"><input type="checkbox" id="atlasDefShowHulls" checked /> 社群疆域</label>' +
+                  '<label class="atlas-check"><input type="checkbox" id="atlasDefShowHulls" /> 社群疆域</label>' +
                   '<label class="atlas-check"><input type="checkbox" id="atlasDefMotionEnabled" checked /> 启用缓慢漂移</label>' +
                 "</div>" +
               "</div>" +
@@ -7522,6 +7631,7 @@
         "</div>" +
         probeRouteHtml;
 
+      const cleanEvidencePreview = sanitizeEvidencePreviewText(mem.evidence_preview);
       const html =
         probeBackBar +
         statusStripHtml +
@@ -7535,8 +7645,8 @@
           (tags.length ? '<div class="atlas-ins-tags">' + tags.map((tg) => '<span class="atlas-ins-tag">#' + esc(tg) + "</span>").join("") + "</div>" : "") +
         "</div>" +
         (showSeparateSummary ? '<div class="drawer-section"><h4>凝练摘要</h4><div class="drawer-content">' + esc(cleanSummary) + "</div></div>" : "") +
-        (mem.evidence_preview
-          ? '<div class="drawer-section"><h4>证据原文</h4><div class="atlas-ins-quote">' + esc(mem.evidence_preview) + "</div></div>"
+        (cleanEvidencePreview
+          ? '<div class="drawer-section"><h4>证据原文</h4><div class="atlas-ins-quote">' + esc(cleanEvidencePreview) + "</div></div>"
           : "") +
         '<div class="drawer-section">' +
           '<div class="atlas-mini-card">' +
@@ -8135,6 +8245,7 @@
       st.selected = { kind: "edge", id: edge.id, data: edge };
       const src = st.graphNodeMap.get(edge.source);
       const dst = st.graphNodeMap.get(edge.target);
+      const cleanEdgeEv = sanitizeEvidencePreviewText(edge.evidence, { preserveNewlines: false });
       const html =
         '<div class="drawer-section"><h4>关系详情</h4><dl class="kv">' +
           "<dt>关系类型</dt><dd>" + esc(edge.relation_label || edge.relation_type) + "</dd>" +
@@ -8143,7 +8254,7 @@
           "<dt>置信度</dt><dd>" + esc(Math.round((edge.confidence || 0.5) * 100)) + "%</dd>" +
           "<dt>共现权重</dt><dd>" + esc(edge.weight || 1) + "</dd>" +
         "</dl></div>" +
-        (edge.evidence ? '<div class="drawer-section"><details class="atlas-evidence-fold" open><summary>证据原句</summary><div class="atlas-evidence-box">' + esc(edge.evidence) + "</div></details></div>" : "") +
+        (cleanEdgeEv ? '<div class="drawer-section"><details class="atlas-evidence-fold" open><summary>证据原句</summary><div class="atlas-evidence-box">' + esc(cleanEdgeEv) + "</div></details></div>" : "") +
         '<div class="atlas-drawer-actions-row">' +
           (src ? '<button class="btn is-sm" type="button" data-atlas-fly-node="' + esc(src.id) + '">定位起点</button>' : "") +
           (dst ? '<button class="btn is-sm" type="button" data-atlas-fly-node="' + esc(dst.id) + '">定位终点</button>' : "") +
@@ -13453,7 +13564,9 @@
     safeSetStorage,
     safeRemoveStorage,
     ATLAS_DISPLAY_FACTORY_DEFAULTS,
+    ATLAS_DEFAULTS_SCHEMA_VERSION,
     LABEL_DENSITY_MULTIPLIERS,
+    sanitizeEvidencePreviewText,
     normalizeAtlasDefaults,
     loadAtlasDefaultsFallback,
     saveAtlasDefaultsFallback,

@@ -206,15 +206,15 @@ test("Item #19a: Hubble volumetric pushCloud3D, fixed observatory branch, shader
   // Dead isClassic branch removed
   assert.ok(!geomSrc.includes('starColorway === "classic"'), "Dead starColorway === 'classic' branch must be eliminated");
 
-  // pushCloud3D emits 4 anisotropic billboards (24 vertices * 11 floats = 264 floats) in high/balanced mode
+  // pushCloud3D emits 2 transparent deep-space layers (12 vertices * 11 floats = 132 floats) in dark Observatory mode
   const nV = [];
   const frame = { u: [1, 0, 0], v: [0, 0.8, -0.6], n: [0, 0.6, 0.8] };
-  geomMod.pushCloud3D(nV, 0.1, 0.2, 0.3, 0.24, [0.45, 0.74, 1.0], 0.24, 2, false, false, [0.55, 0.8, 1.0], true, frame);
-  assert.equal(nV.length, 4 * 6 * 11, "Standard pushCloud3D must emit 4 volumetric billboards along cluster plane");
-  // Verify alpha is in the rich Hubble 0.12-0.28 range (not crushed 0.012!)
-  assert.ok(nV[7] >= 0.20 && nV[7] <= 0.28, `Core nebula alpha must be in [0.20, 0.28], got ${nV[7]}`);
+  geomMod.pushCloud3D(nV, 0.1, 0.2, 0.3, 0.24, [0.45, 0.74, 1.0], 0.11, 2, false, false, [0.55, 0.8, 1.0], true, frame);
+  assert.equal(nV.length, 2 * 6 * 11, "Dark Observatory pushCloud3D must emit 2 transparent layers along cluster plane");
+  // Verify alpha is in the clean transparent 0.08-0.18 range (no grey-white haze buildup!)
+  assert.ok(nV[7] >= 0.08 && nV[7] <= 0.18, `Core nebula alpha must be in [0.08, 0.18], got ${nV[7]}`);
   // Verify billboard centers lie in the cluster's 3D (u, v) plane
-  for (let p = 0; p < 4; p += 1) {
+  for (let p = 0; p < 2; p += 1) {
     const off = p * 6 * 11;
     const dx = nV[off] - 0.1, dy = nV[off + 1] - 0.2, dz = nV[off + 2] - 0.3;
     const planeErr = Math.abs(dx * frame.n[0] + dy * frame.n[1] + dz * frame.n[2]);

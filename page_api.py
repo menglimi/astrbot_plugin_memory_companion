@@ -505,6 +505,7 @@ from .core.acl_explain import (
     build_evaluation_context,
     evaluate_window_access,
 )
+from .core.evidence_sanitize import sanitize_evidence_display_text
 from .core.models import SessionContext, clean_text
 from .core.operations import persist_runtime_config, persist_runtime_config_async
 from .core.person_weight import clamp_weight
@@ -534,6 +535,7 @@ UI_DENSITY_VALUES = frozenset({"comfortable", "compact"})
 UI_ATLAS_COLORWAY_VALUES = frozenset(
     {"observatory", "archival_ivory", "spectrum", "obsidian_gold", "classic"}
 )
+ATLAS_DEFAULTS_SCHEMA_VERSION = 2
 ATLAS_DISPLAY_FACTORY_DEFAULTS: dict[str, Any] = {
     "dim_mode": "2d",
     "view_mode": "vector",
@@ -542,7 +544,7 @@ ATLAS_DISPLAY_FACTORY_DEFAULTS: dict[str, Any] = {
     "star_colorway": "observatory",
     "stage_theme": "dark",
     "show_nebula": True,
-    "show_hulls": True,
+    "show_hulls": False,
     "motion_enabled": True,
     "edge_style": "ribbon",
     "edge_brightness": 1.0,
@@ -2695,7 +2697,15 @@ class PluginPageApi:
         )
         raw_atlas_defaults = saved.get("atlas_defaults")
         atlas_defaults_saved = isinstance(raw_atlas_defaults, dict) and len(raw_atlas_defaults) > 0
+        raw_defaults_v = saved.get("atlas_defaults_v")
+        saved_defaults_v = (
+            raw_defaults_v
+            if isinstance(raw_defaults_v, int) and not isinstance(raw_defaults_v, bool)
+            else 1
+        )
         atlas_defaults, _ = normalize_atlas_defaults(raw_atlas_defaults, strict=False)
+        if atlas_defaults_saved and saved_defaults_v < ATLAS_DEFAULTS_SCHEMA_VERSION and atlas_defaults.get("show_hulls") is True:
+            atlas_defaults["show_hulls"] = False
         if atlas_star_colorway and not (
             isinstance(raw_atlas_defaults, dict) and "star_colorway" in raw_atlas_defaults
         ):
@@ -2717,6 +2727,7 @@ class PluginPageApi:
                 "atlas_star_colorway": atlas_star_colorway,
                 "atlas_defaults": atlas_defaults,
                 "atlas_defaults_saved": atlas_defaults_saved,
+                "atlas_defaults_v": ATLAS_DEFAULTS_SCHEMA_VERSION,
                 "available_palettes": list(THEME_NAME_TO_KEY.keys()),
             }
         )
@@ -2780,9 +2791,11 @@ class PluginPageApi:
                 return self._err("reset_atlas_defaults must be a boolean", 400)
             if reset_atlas_defaults:
                 prefs.pop("atlas_defaults", None)
+                prefs["atlas_defaults_v"] = ATLAS_DEFAULTS_SCHEMA_VERSION
                 prefs["atlas_star_colorway"] = ""
                 result["atlas_defaults"] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
                 result["atlas_defaults_saved"] = False
+                result["atlas_defaults_v"] = ATLAS_DEFAULTS_SCHEMA_VERSION
                 result["atlas_star_colorway"] = ""
                 updated = True
 
@@ -2790,24 +2803,42 @@ class PluginPageApi:
             raw_defaults = payload.get("atlas_defaults")
             if raw_defaults is None:
                 prefs.pop("atlas_defaults", None)
+                prefs["atlas_defaults_v"] = ATLAS_DEFAULTS_SCHEMA_VERSION
                 if "atlas_star_colorway" not in payload:
                     prefs["atlas_star_colorway"] = ""
                     result["atlas_star_colorway"] = ""
                 result["atlas_defaults"] = dict(ATLAS_DISPLAY_FACTORY_DEFAULTS)
                 result["atlas_defaults_saved"] = False
+                result["atlas_defaults_v"] = ATLAS_DEFAULTS_SCHEMA_VERSION
                 updated = True
             else:
                 existing_defaults = prefs.get("atlas_defaults")
+                existing_base = dict(existing_defaults) if isinstance(existing_defaults, dict) else None
+                raw_saved_v = prefs.get("atlas_defaults_v")
+                saved_v = (
+                    raw_saved_v
+                    if isinstance(raw_saved_v, int) and not isinstance(raw_saved_v, bool)
+                    else 1
+                )
+                if (
+                    existing_base is not None
+                    and saved_v < ATLAS_DEFAULTS_SCHEMA_VERSION
+                    and existing_base.get("show_hulls") is True
+                    and (not isinstance(raw_defaults, dict) or "show_hulls" not in raw_defaults)
+                ):
+                    existing_base["show_hulls"] = False
                 normalized, err = normalize_atlas_defaults(
                     raw_defaults,
-                    base=existing_defaults if isinstance(existing_defaults, dict) else None,
+                    base=existing_base,
                     strict=True,
                 )
                 if err:
                     return self._err(err, 400)
                 prefs["atlas_defaults"] = normalized
+                prefs["atlas_defaults_v"] = ATLAS_DEFAULTS_SCHEMA_VERSION
                 result["atlas_defaults"] = normalized
                 result["atlas_defaults_saved"] = True
+                result["atlas_defaults_v"] = ATLAS_DEFAULTS_SCHEMA_VERSION
                 if "atlas_star_colorway" not in payload:
                     prefs["atlas_star_colorway"] = normalized["star_colorway"]
                     result["atlas_star_colorway"] = normalized["star_colorway"]
@@ -4657,7 +4688,10 @@ class PluginPageApi:
         payload = serialize_memory(record)
         # 2.6.0：evidence 原文默认不下发，只有显式 include_evidence=1/true 才带。
         if self._bool(request.args.get("include_evidence"), False):
-            payload["evidence"] = record.evidence
+            if self._bool(request.args.get("raw_evidence"), False):
+                payload["evidence"] = record.evidence
+            else:
+                payload["evidence"] = sanitize_evidence_display_text(record.evidence, limit=4000)
         payload["metadata"] = record.metadata
         payload["merged_count"] = record.merged_count
         payload["content_fingerprint"] = record.content_fingerprint

@@ -26,6 +26,7 @@ test("Item #20: Startup defaults schema, markup, CSS guards, localStorage <= 1 &
   assert.equal(Object.keys(atlasView.ATLAS_DISPLAY_FACTORY_DEFAULTS).length, 14);
   assert.equal(atlasView.ATLAS_DISPLAY_FACTORY_DEFAULTS.dim_mode, "2d");
   assert.equal(atlasView.ATLAS_DISPLAY_FACTORY_DEFAULTS.star_colorway, "observatory");
+  assert.equal(atlasView.ATLAS_DISPLAY_FACTORY_DEFAULTS.show_hulls, false);
   assert.equal(atlasView.ATLAS_DISPLAY_FACTORY_DEFAULTS.perf_tier, "auto");
   assert.deepEqual(atlasView.LABEL_DENSITY_MULTIPLIERS, { sparse: 0.6, balanced: 1.0, dense: 1.45 });
 
@@ -402,7 +403,7 @@ test("Item #20 E2E: Synchronous boot hydration (3D/Graph zero wasted fetch), dee
   assert.equal(afterReset.stageTheme, "dark");
   assert.equal(afterReset.starColorway, "observatory");
   assert.equal(afterReset.showNebula, true);
-  assert.equal(afterReset.showHulls, true);
+  assert.equal(afterReset.showHulls, false);
   assert.equal(afterReset.labelDensity, "balanced");
   assert.equal(afterReset.colorBy, "cluster");
   assert.equal(afterReset.perfTierPref, "auto");

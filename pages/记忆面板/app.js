@@ -2020,6 +2020,28 @@ function memoryDetailHtml(memory) {
       .join("") +
     "</dl>";
 
+  const cleanEvidenceText = (raw) => {
+    const atlasApi = typeof window !== "undefined" ? window.MemoryAtlasView : null;
+    if (atlasApi && typeof atlasApi.sanitizeEvidencePreviewText === "function") {
+      return atlasApi.sanitizeEvidencePreviewText(raw);
+    }
+    if (raw === null || raw === undefined) return "";
+    return String(raw)
+      .replace(/<!--\s*private_companion_[\s\S]*?-->/gi, "")
+      .replace(/<(?:think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|reasoning)\s*>/gi, "")
+      .replace(/<(?:think|thinking|reasoning)\b[^>]*\/>/gi, "")
+      .replace(/<(pc_(?:meta|instr|reaction_expression|boundary_flag|member_safety|history_media|turn_done|closing|no_reply))\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+      .replace(/<\/?pc_(?:meta|instr|reaction_expression|boundary_flag|member_safety|history_media|turn_done|closing|no_reply)\b[^>]*\/?>/gi, "")
+      .replace(/<\/?pc_(?:reply|seg|voice|tts)\b[^>]*\/?>/gi, "")
+      .replace(/<personality_sync\b[^>]*>[\s\S]*?<\/personality_sync\s*>/gi, "")
+      .replace(/\[\[(?:TTSBLOCK|PCTTS):[^\]]*\]\]/gi, "")
+      .replace(/<<\s*PRIVATE_COMPANION_SPLIT\s*>>/gi, "\n")
+      .replace(/@([^\s@()（）][^\s@]{0,39}?)\s*[(（]\s*\d{5,15}\s*[)）]/g, "@$1")
+      .replace(/\s*\[引用链上下文\]\s*直接被引用\s*[:：]\s*/g, "\n引用：")
+      .replace(/[\s;；]*第\s*\d+\s*层引用\s*[:：]\s*/g, "\n更早引用：")
+      .trim();
+  };
+  const evidencePreviewSafe = cleanEvidenceText(memory.evidence_preview);
   const rows = [
     section(
       "内容",
@@ -2039,7 +2061,7 @@ function memoryDetailHtml(memory) {
             "</div>"
         )
       : "",
-    section("证据", compact(memory.evidence_preview) ? '<div class="drawer-content">' + esc(memory.evidence_preview) + "</div>" : ""),
+    section("证据", compact(evidencePreviewSafe) ? '<div class="drawer-content">' + esc(evidencePreviewSafe) + "</div>" : ""),
     section(
       "分类与来源",
       kv([
