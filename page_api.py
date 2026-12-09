@@ -924,6 +924,26 @@ UI_SEARCH_CORE_ACTIONS_SPEC: tuple[dict[str, Any], ...] = (
         "intent": {"page": "legacy", "view": "migrate", "target": {"focusTarget": "lmPath"}},
         "aliases": ("livingmemory", "旧库迁移", "旧版迁移", "导入旧库", "内容修复"),
     },
+    {
+        "key": "maintenance.health_clinic",
+        "title": "记忆健康诊所（开箱自检与一键自愈）",
+        "group": "快捷入口 · 维护与迁移",
+        "desc": "6 项只读诊断探针（防出戏旧记忆扫描与一键安全归档、平台别名冲突、旧版局部索引、FTS 漂移、向量指纹冲突、幽灵人物行），先预览影响、自动冷备后一键幂等修复。",
+        "view_id": "migrate",
+        "focus_target": "healthClinicCard",
+        "intent": {"page": "legacy", "view": "migrate", "target": {"focusTarget": "healthClinicCard"}},
+        "aliases": (
+            "记忆健康诊所",
+            "防出戏",
+            "元叙事偏移",
+            "一键归档",
+            "health_clinic",
+            "meta_narrative_pollution",
+            "ooc",
+            "fcx",
+            "jkzs",
+        ),
+    },
 )
 
 
@@ -8580,7 +8600,7 @@ class PluginPageApi:
         return self._ok({"data": result})
 
     async def health_clinic_scan(self):
-        """Run fast read-only Memory Health Clinic diagnostic scan across all 5 probes."""
+        """Run fast read-only Memory Health Clinic diagnostic scan across all 6 probes."""
         if not self._is_bound_dashboard_admin():
             return self._admin_required_response()
         service = self.plugin.service

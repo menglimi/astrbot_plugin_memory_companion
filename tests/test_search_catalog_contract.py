@@ -354,11 +354,16 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
             "acl.matrix",
             "acl.window",
             "chatimport.telegram",
+            "maintenance.health_clinic",
         ]
         if has_readiness_tour:
             required_actions.extend(["overview.readiness", "overview.tour"])
         for required_action in required_actions:
             self.assertIn(required_action, actions_by_key, f"Missing required core action: {required_action}")
+        clinic_action = actions_by_key["maintenance.health_clinic"]
+        self.assertIn("6 项只读诊断探针", clinic_action.get("desc", ""))
+        self.assertIn("防出戏", clinic_action.get("aliases", ()))
+        self.assertIn("一键归档", clinic_action.get("aliases", ()))
 
         if "recall_gate" in schema:
             self.assertIn("recall_gate.mode", fields_by_key)

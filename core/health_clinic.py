@@ -2397,11 +2397,6 @@ def _scan_meta_narrative_pollution(
 
     samples: list[dict[str, Any]] = []
     for item in flagged[:MAX_SCAN_SAMPLES]:
-        ev_part = (
-            f"原文相似度 {item['sim_evidence']:.2f}，"
-            if item["sim_evidence"] is not None
-            else "无原文对照，"
-        )
         samples.append(
             {
                 "label": item["memory_id"],
@@ -2411,28 +2406,27 @@ def _scan_meta_narrative_pollution(
                 "delta": item["delta"],
                 "content_preview": item["content_preview"],
                 "detail_zh": (
-                    f"记忆 {item['memory_id']}（摘要相似度 {item['sim_summary']:.2f}，{ev_part}"
-                    f"差值 Δ={item['delta']:+.2f}）：{item['content_preview']}"
+                    f"记忆 {item['memory_id']}（偏移度 {item['delta']:+.2f}）：{item['content_preview']}"
                 ),
             }
         )
 
     healthy_msg = (
-        f"已完成 {raw['scanned_count']} 条活跃摘要的本地向量原型差值体检，未发现元叙事偏移污染。"
+        f"已检查 {raw['scanned_count']} 条活跃记忆摘要，未发现跳出角色视角的出戏旧记忆。"
         if raw["prototype_ready"]
-        else "当前尚未初始化本地向量原型或无可比对摘要向量，暂未发现元叙事污染。"
+        else "当前尚无可比对的记忆摘要向量，暂未发现出戏旧记忆。"
     )
     probe = _build_probe_item(
         probe_id=PROBE_META_NARRATIVE_POLLUTION,
-        title_zh="存量记忆元叙事偏移体检（向量原型差值）",
+        title_zh="防出戏体检 · 出戏旧记忆扫描",
         description_zh=(
-            "基于本地语义向量原型差值（sim(摘要, 元叙事原型) - sim(原文证据, 元叙事原型)）"
-            "识别跳出戏内视角的存量污染摘要，零词表且不误伤用户主动讨论设定的正常记忆。"
+            "自动排查旧记忆里跳出角色视角、把日常相处写成剧本或设定的出戏摘要"
+            "（不会误伤你主动聊设定或玩小剧场的正常记忆）；一键安全归档移出召回，完整保留原文随时可看。"
         ),
-        action_hint_zh="将高偏移存量摘要安全归档并移出活跃召回，完整保留原始正文与证据以便核对或改写。",
+        action_hint_zh="安全归档：将出戏旧摘要移出日常召回，原文与对话记录 100% 完整保留，随时可核对或恢复。",
         healthy_summary_zh=healthy_msg,
         issue_summary_zh=(
-            f"发现 {affected} 条活跃摘要存在显著的局外元叙事偏移，继续参与召回可能反复放大出戏记忆污染。"
+            f"发现 {affected} 条旧记忆摘要存在跳出角色视角的出戏描述，继续参与召回可能影响聊天代入感，建议先预览后一键安全归档。"
         ),
         issue_severity="warn",
         affected_count=affected,
@@ -2959,24 +2953,19 @@ def preview_health_clinic_fix_sync(
                     "delta": item["delta"],
                     "content_preview": item["content_preview"],
                     "detail_zh": (
-                        f"安全归档元叙事偏移摘要 {item['memory_id']}（摘要相似度 {item['sim_summary']:.2f}，"
-                        + (
-                            f"原文相似度 {item['sim_evidence']:.2f}，"
-                            if item["sim_evidence"] is not None
-                            else "无原文对照，"
-                        )
-                        + f"差值 Δ={item['delta']:+.2f}）。"
+                        f"安全归档出戏旧摘要 {item['memory_id']}（偏移度 {item['delta']:+.2f}）："
+                        f"{item['content_preview']}"
                     ),
                 }
                 for item in flagged[:MAX_PREVIEW_ITEMS]
             ]
             planned = (
                 [
-                    f"将 {len(flagged)} 条高向量原型差值的元叙事偏移摘要标记为 archived，移出活跃召回与 memory_fts 索引。",
-                    "所有原始记忆正文与对话证据 100% 无损保留在数据库中，并在 metadata 写入审计记录，支持随时核对或恢复。",
+                    f"将 {len(flagged)} 条跳出角色视角的出戏旧摘要安全归档，移出活跃回忆与全文检索索引。",
+                    "所有原始记忆正文与对话记录 100% 无损保留在数据库中，并写入审计记录，随时可核对或恢复。",
                 ]
                 if flagged
-                else ["当前未发现元叙事偏移污染摘要，无需修改。"]
+                else ["当前未发现出戏旧记忆摘要，无需处理。"]
             )
             counts = {
                 "flagged_memories": len(flagged),

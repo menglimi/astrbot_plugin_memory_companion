@@ -9614,7 +9614,7 @@ function renderHealthClinicCard(scanRes, lastRepair) {
 
   const scan = scanRes.scan || {};
   const probes = Array.isArray(scan.probes) ? scan.probes : [];
-  const totalProbes = Math.max(probes.length, int(scan.total_probes || 5));
+  const totalProbes = Math.max(probes.length, int(scan.total_probes || 6));
   const issueCount = Math.max(0, int(scan.issue_count));
   const healthyCount = Math.max(0, int(scan.healthy_count != null ? scan.healthy_count : totalProbes - issueCount));
   const totalAffected = Math.max(0, int(scan.total_affected));
@@ -9676,9 +9676,12 @@ function renderHealthClinicCard(scanRes, lastRepair) {
               "</ul>"
             : "";
 
+          const repairLabel =
+            probeId === "meta_narrative_pollution" ? "自动备份并一键归档" : "自动备份并一键修复";
           const repairBtn = !healthy && probe && probe.fixable !== false
-            ? '<button class="btn is-sm is-primary" type="button" data-clinic-repair="' + esc(probeId) + '">自动备份并一键修复</button>'
+            ? '<button class="btn is-sm is-primary" type="button" data-clinic-repair="' + esc(probeId) + '">' + esc(repairLabel) + "</button>"
             : '<button class="btn is-sm" type="button" disabled>当前健康</button>';
+          const actionHintText = compact(probe && probe.action_hint_zh);
 
           return (
             '<article class="health-clinic-item is-' + esc(sevMeta.tone) + '" data-clinic-probe="' + esc(probeId) + '">' +
@@ -9696,6 +9699,9 @@ function renderHealthClinicCard(scanRes, lastRepair) {
               (compact(probe && probe.description_zh)
                 ? '<p class="health-clinic-item-desc">' + esc(compact(probe && probe.description_zh)) + "</p>"
                 : "") +
+              (actionHintText
+                ? '<p class="health-clinic-item-hint">修复方式：' + esc(actionHintText) + "</p>"
+                : "") +
               samplesHtml +
             "</article>"
           );
@@ -9708,7 +9714,7 @@ function renderHealthClinicCard(scanRes, lastRepair) {
     '<div id="healthClinicCard" class="health-clinic-wrap">' +
     card(
       "记忆健康诊所",
-      "5 项纯只读毫秒级诊断探针：先干跑预览、再自动冷备并一键幂等自愈",
+      fmtInt(totalProbes) + " 项纯只读诊断探针：先干跑预览、再自动冷备并一键幂等自愈",
       summaryBar + repairBanner + listHtml,
       actions,
       "health-clinic-card"

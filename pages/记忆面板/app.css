@@ -11227,6 +11227,14 @@ html[data-density="compact"] .kpi {
   overflow-wrap: anywhere;
 }
 
+.health-clinic-item-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .health-clinic-samples {
   margin: 4px 0 0;
   padding: 8px 10px;

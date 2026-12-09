@@ -266,6 +266,11 @@ test("Gate 4: 45+ colloquial Chinese Top-3 regression queries on BOTH legacy.htm
         ]
       : []),
     ["一键瘦身", ["maintenance.db_optimize"]],
+    ["防出戏", ["maintenance.health_clinic"]],
+    ["出戏", ["maintenance.health_clinic"]],
+    ["一键归档", ["maintenance.health_clinic"]],
+    ["元叙事", ["maintenance.health_clinic"]],
+    ["meta_narrative_pollution", ["maintenance.health_clinic"]],
     ["跨群衔接", ["conversation_memory_advanced.cross_window_group_to_group_enabled", "conversation_memory_advanced", "conversation_memory"]],
     ["记忆星图", ["atlas.overview"]],
     ["时光轴回放", ["atlas.timeline"]],

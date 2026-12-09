@@ -3368,7 +3368,7 @@
               '<span class="atlas-dock-sep atlas-desktop-only" aria-hidden="true"></span>' +
               '<button class="atlas-pill-btn" type="button" id="atlasResetCamBtn" data-atlas-tip="回到全景默认视角 (R)">' + atlasIcon("reset") + "<span>复位</span></button>" +
               '<span class="atlas-dock-sep" aria-hidden="true"></span>' +
-              '<button class="atlas-pill-btn" type="button" id="atlasStageThemeBtn" aria-pressed="false" aria-label="当前深色画布，点击切换浅色画布" data-atlas-tip="当前：深色画布 · 点击切换浅色画布"><span class="atlas-lbl-full">' + atlasIcon("sun") + '<span>浅色</span></span><span class="atlas-lbl-short">' + atlasIcon("sun") + "<span>浅色</span></span></button>" +
+              '<button class="atlas-pill-btn" type="button" id="atlasStageThemeBtn" aria-pressed="false" aria-label="当前深色画布（独立于宿主主题），点击切换浅色画布" data-atlas-tip="当前：深色画布（独立于宿主主题）· 点击切换浅色画布"><span class="atlas-lbl-full">' + atlasIcon("sun") + '<span>浅色</span></span><span class="atlas-lbl-short">' + atlasIcon("sun") + "<span>浅色</span></span></button>" +
               '<span class="atlas-dock-sep" aria-hidden="true"></span>' +
               '<button class="atlas-pill-btn" type="button" id="atlasImmersiveBtn" aria-pressed="false" data-atlas-tip="隐藏周边工具栏，全屏浏览 (H)">' + atlasIcon("expand") + "<span>全屏</span></button>" +
             "</div>" +
@@ -3444,7 +3444,7 @@
                 '<div class="atlas-defaults-grid">' +
                   '<label class="atlas-defaults-field"><span>画面风格</span>' +
                     '<select id="atlasDefStarColorway"><option value="observatory">天文星表（默认）</option><option value="archival_ivory">宣纸图版</option><option value="spectrum">语义星彩</option><option value="obsidian_gold">鎏金星河</option></select></label>' +
-                  '<label class="atlas-defaults-field"><span>画布明暗</span>' +
+                  '<label class="atlas-defaults-field"><span>画布明暗（独立于宿主主题）</span>' +
                     '<select id="atlasDefStageTheme"><option value="dark">深色画布</option><option value="light">浅色画布</option></select></label>' +
                   '<label class="atlas-defaults-field"><span>默认着色维度</span>' +
                     '<select id="atlasDefColorBy"><option value="cluster">按主题分组（推荐）</option><option value="scope">按私聊 / 群聊</option><option value="type">按记忆类型</option><option value="time">按时间远近</option><option value="emotion">按情绪印记</option></select></label>' +
@@ -10682,7 +10682,9 @@
           ? '<span class="atlas-lbl-full">' + sunHtml + '</span><span class="atlas-lbl-short">' + sunHtml + "</span>"
           : '<span class="atlas-lbl-full">' + moonHtml + '</span><span class="atlas-lbl-short">' + moonHtml + "</span>";
         els.stageThemeBtn.setAttribute("aria-pressed", isDark ? "false" : "true");
-        const tip = isDark ? "当前：深色画布 · 点击切换浅色画布" : "当前：浅色画布 · 点击切换深色画布";
+        const tip = isDark
+          ? "当前：深色画布（独立于宿主主题）· 点击切换浅色画布"
+          : "当前：浅色画布（独立于宿主主题）· 点击切换深色画布";
         els.stageThemeBtn.setAttribute("aria-label", tip);
         els.stageThemeBtn.dataset.atlasTip = tip;
       }
