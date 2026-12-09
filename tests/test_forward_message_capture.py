@@ -573,6 +573,7 @@ async def test_observer_captures_eight_separate_pure_forwards_with_bounds_and_de
         # Re-observing the same message_id must deduplicate cleanly.
         await svc.handle_group_message(ev)
 
+    await svc.flush_observation_queues()
     rows = await svc.store.recent_timeline(
         limit=20,
         scope="private",
@@ -636,6 +637,7 @@ async def test_third_party_speech_in_forward_never_contaminates_user_profile_or_
         extras={SHARED_EXTRA_KEY: cached},
     )
     await svc.handle_group_message(pure_event)
+    await svc.flush_observation_queues()
     assert portrait_spy.await_count == 0
 
     ctx_pure = await svc.identity.resolve_event_context(pure_event)
@@ -781,6 +783,7 @@ async def test_mixed_text_plus_forward_and_group_at_forward_observer(svc: Memory
         },
     )
     await svc.handle_group_message(mixed_ev)
+    await svc.flush_observation_queues()
     priv_rows = await svc.store.recent_timeline(
         limit=10,
         scope="private",
@@ -822,6 +825,7 @@ async def test_mixed_text_plus_forward_and_group_at_forward_observer(svc: Memory
         },
     )
     await svc.handle_group_message(group_ev)
+    await svc.flush_observation_queues()
     grp_rows = await svc.store.recent_timeline(
         limit=10,
         scope="group",
@@ -1019,6 +1023,7 @@ async def test_shared_cache_failed_flag_and_napcat_same_id_multicard_preservatio
         extras={SHARED_EXTRA_KEY: napcat_payload},
     )
     await svc.handle_group_message(obs_event)
+    await svc.flush_observation_queues()
     obs_rows = await svc.store.recent_timeline(
         limit=10,
         scope="private",
