@@ -2070,6 +2070,103 @@
           "max": 1.0,
           "step": 0.01
         }
+      },
+      "max_block_chars": {
+        "type": "int",
+        "description": "单条核心块字数上限",
+        "default": 0,
+        "hint": "0 表示沿用历史行为不限制单块字数；大于 0 时在写入和渲染单条核心块时按句界安全截断到该字数内。",
+        "min": 0,
+        "max": 4000,
+        "slider": {
+          "min": 0,
+          "max": 4000,
+          "step": 20
+        }
+      },
+      "llm_management_mode": {
+        "type": "string",
+        "description": "对话管理核心记忆模式",
+        "default": "explicit_only",
+        "options": [
+          "explicit_only",
+          "proactive"
+        ],
+        "labels": [
+          "仅用户明确要求时修改：默认保守（explicit_only）",
+          "私聊主动维护档案：允许顺手更新稳定变化（proactive）"
+        ],
+        "hint": "explicit_only（默认）仅在用户本轮明确要求设为核心、纠偏或删除时调用工具；proactive 允许模型在私聊中遇到稳定事实、偏好或近期计划变化时顺手更新对应块，同时保护规则/边界块与防提示词注入约束。"
+      },
+      "include_updated_date": {
+        "type": "bool",
+        "description": "核心块附加更新日期",
+        "default": false,
+        "hint": "开启后在 <block> 标签上附加 updated=\"YYYY-MM-DD\" 属性，辅助跨天日程与状态的新旧判断；默认关闭以保持提示词格式与历史一致。"
+      },
+      "content_filter_patterns": {
+        "type": "string",
+        "description": "核心记忆内容过滤正则",
+        "default": "",
+        "hint": "可选，每行一条正则表达式（或填 JSON 字符串数组），留空表示不启用额外过滤。匹配到的句子或片段会在写入核心块与渲染注入时被自动过滤。"
+      },
+      "consolidator_enabled": {
+        "type": "bool",
+        "description": "启用核心记忆定期整理",
+        "default": false,
+        "hint": "默认关闭。开启后，后台任务按每日时间窗或增量间隔读取近期私聊对话（排除机器人自发与生活记录），调用总结模型生成精简变更并按乐观锁写回核心记忆块。"
+      },
+      "consolidator_window_hour": {
+        "type": "int",
+        "description": "每日跨天整理小时",
+        "default": 4,
+        "hint": "本地时间 0-23 点。每日到达该小时后执行一次跨天整理与状态演进，并持久化水位线防止重启重复执行。",
+        "min": 0,
+        "max": 23,
+        "slider": {
+          "min": 0,
+          "max": 23,
+          "step": 1
+        }
+      },
+      "consolidator_interval_minutes": {
+        "type": "int",
+        "description": "增量整理检查间隔（分钟）",
+        "default": 0,
+        "hint": "0 表示仅在每日时间窗运行；大于 0（如 30）时每隔指定分钟检查是否有新私聊用户消息，无新消息且当日跨天整理已完成时直接跳过、零模型调用。",
+        "min": 0,
+        "max": 1440,
+        "slider": {
+          "min": 0,
+          "max": 1440,
+          "step": 5
+        }
+      },
+      "consolidator_lookback_hours": {
+        "type": "int",
+        "description": "整理回看时间窗（小时）",
+        "default": 48,
+        "hint": "每次整理读取最近多少小时内的私聊对话原文，默认 48 小时。",
+        "min": 1,
+        "max": 336,
+        "slider": {
+          "min": 1,
+          "max": 336,
+          "step": 1
+        }
+      },
+      "consolidator_provider_id": {
+        "type": "string",
+        "description": "核心记忆整理模型提供商",
+        "_special": "select_provider",
+        "default": "",
+        "hint": "留空时自动复用记忆总结配置的模型提供商（或当前会话模型）。"
+      },
+      "consolidator_slot_labels": {
+        "type": "string",
+        "description": "整理器管理的固定槽位标签",
+        "default": "",
+        "hint": "可选，用逗号或换行分隔（或填 JSON 字符串数组）。配置后整理器仅维护这些白名单标签；留空时围绕已有启用的核心块标签进行维护。"
       }
     }
   },

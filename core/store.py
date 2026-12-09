@@ -20994,18 +20994,47 @@ class MemoryStore(SummaryBatchStore):
             merged.append(row)
         return merged
 
-    async def list_core_memories(self, limit: int = 200) -> list[MemoryRecord]:
-        """Read active core blocks without routing them through similarity search."""
+    async def list_core_memories(
+        self,
+        limit: int = 200,
+        *,
+        include_expired: bool = False,
+    ) -> list[MemoryRecord]:
+        """Read core blocks without routing them through similarity search."""
         return await self._run_recoverable_database_operation(
             self._list_core_memories_sync,
             limit,
+            include_expired,
         )
 
-    def _list_core_memories_sync(self, limit: int) -> list[MemoryRecord]:
+    def _list_core_memories_sync(
+        self,
+        limit: int,
+        include_expired: bool = False,
+    ) -> list[MemoryRecord]:
         now = utc_now()
-        with self._read_conn_sync() as conn:
-            rows = conn.execute(
-                """
+        limit_val = max(1, min(1000, int(limit or 200)))
+        if include_expired:
+            sql = """
+                SELECT *
+                FROM memories
+                WHERE memory_type='core_memory'
+                  AND lifecycle!='archived'
+                  AND review_status!='pending'
+                  AND validity_status='active'
+                ORDER BY
+                    CASE
+                        WHEN json_valid(metadata)
+                        THEN COALESCE(CAST(json_extract(metadata, '$.core_priority') AS INTEGER), 50)
+                        ELSE 50
+                    END DESC,
+                    updated_at DESC,
+                    id ASC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (limit_val,)
+        else:
+            sql = """
                 SELECT *
                 FROM memories
                 WHERE memory_type='core_memory'
@@ -21023,9 +21052,10 @@ class MemoryStore(SummaryBatchStore):
                     updated_at DESC,
                     id ASC
                 LIMIT ?
-                """,
-                (now, now, max(1, min(1000, int(limit or 200)))),
-            ).fetchall()
+            """
+            params = (now, now, limit_val)
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
     async def save_core_memory(
@@ -28154,6 +28184,36 @@ class MemoryStore(SummaryBatchStore):
             """,
             (key, value, now_iso),
         )
+
+    async def get_schema_metadata(self, key: str) -> str:
+        """Read a schema_metadata value using the read connection without writer contention."""
+        return await self._run_sync(self._get_schema_metadata_ro_sync, clean_text(key, 120))
+
+    def _get_schema_metadata_ro_sync(self, key: str) -> str:
+        if not key:
+            return ""
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT value FROM schema_metadata WHERE key=?",
+                (key,),
+            ).fetchone()
+        return str(row["value"] or "") if row is not None else ""
+
+    async def set_schema_metadata(self, key: str, value: str) -> None:
+        """Persist a schema_metadata key-value pair atomically."""
+        clean_key = clean_text(key, 120)
+        if not clean_key:
+            return
+        await self._run_recoverable_database_operation(
+            self._set_schema_metadata_tx_sync,
+            clean_key,
+            str(value or ""),
+        )
+
+    def _set_schema_metadata_tx_sync(self, key: str, value: str) -> None:
+        with self._lock:
+            with self._transaction_sync():
+                self._schema_meta_set_sync(key, value, utc_now())
 
     def _decay_reinforcement_heat_sync(
         self,

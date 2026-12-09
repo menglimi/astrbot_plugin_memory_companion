@@ -5368,6 +5368,8 @@ class PluginPageApi:
             "priority": priority,
             "enabled": metadata.get("core_enabled", True) is True,
             "revision": revision,
+            "valid_from": clean_text(record.valid_from, 80),
+            "valid_to": clean_text(record.valid_to, 80),
             "updated_at": clean_text(record.updated_at, 80),
         }
 
