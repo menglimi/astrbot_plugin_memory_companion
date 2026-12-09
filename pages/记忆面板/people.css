@@ -223,6 +223,72 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
   cursor: wait;
 }
 
+.capture-mode-notice[hidden] {
+  display: none;
+}
+.capture-mode-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-width: 0;
+  margin: -6px 0 16px;
+  padding: 9px 14px;
+  border-radius: var(--r-md, 13px);
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  box-shadow: var(--card-shadow);
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.capture-mode-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.capture-mode-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.capture-mode-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.capture-mode-text b {
+  color: var(--text);
+  font-weight: 600;
+}
+.capture-mode-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--r-sm, 9px);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.capture-mode-link:hover {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  text-decoration: none;
+}
+
 .recovery {
   margin: -6px 0 18px;
   padding: 10px 14px;
@@ -576,7 +642,7 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
 html, body {
   transition: background-color 0.25s ease, color 0.25s ease;
 }
-.recovery, .drawer, .detail-list li, .block.danger {
+.capture-mode-notice, .recovery, .drawer, .detail-list li, .block.danger {
   transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
 }
 
@@ -1572,9 +1638,16 @@ html, body {
   .mc-as-bar { padding: 10px 12px; }
   .mc-as-controls { width: 100%; justify-content: space-between; }
   .mc-as-btn, .mc-as-toggle { min-height: 44px; }
+  .capture-mode-notice { padding: 10px 12px; }
+  .capture-mode-link {
+    min-height: 44px;
+    height: auto;
+    padding: 8px 14px;
+  }
 }
 
 .legacy-bot-btn:focus-visible,
+.capture-mode-link:focus-visible,
 .recovery summary:focus-visible,
 .mem-filter-pill:focus-visible,
 .summary-fold summary:focus-visible,
@@ -1597,8 +1670,8 @@ html, body {
 
 @media (prefers-reduced-motion: reduce) {
   .mc-as-dots i { animation: none; opacity: 0.7; }
-  html, body, .card, .card:hover, .recovery, .drawer, .drawer > .close, .detail-list li, .block.danger,
-  .legacy-bot-btn, .mem-filter-pill, .atlas-link, .mc-as-bar, .mc-as-btn, .mc-as-toggle, .mc-as-switch, .mc-as-knob,
+  html, body, .card, .card:hover, .capture-mode-notice, .recovery, .drawer, .drawer > .close, .detail-list li, .block.danger,
+  .legacy-bot-btn, .capture-mode-link, .mem-filter-pill, .atlas-link, .mc-as-bar, .mc-as-btn, .mc-as-toggle, .mc-as-switch, .mc-as-knob,
   .tools input, .tools select, .tools button, .ghost, .row input, .actions button, button.danger,
   .cfg-search-overlay, .cfg-search-dialog, .cfg-search-chip, .cfg-search-modcard, .cfg-search-item,
   .cfg-search-item::before, .cfg-search-scope-pill, .cfg-search-inline-btn, .cfg-search-esc, .cfg-search-clear {

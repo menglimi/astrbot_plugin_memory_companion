@@ -100,6 +100,7 @@ const state = {
   manualThemeToggled: false,
   atlasDefaults: null,
   readinessBarDismissed: false,
+  captureStatus: null,
 };
 let peopleAutoScroll = null;
 
@@ -206,6 +207,14 @@ function atlasPersonHref(userId, botId) {
     }
   } catch (_) {}
   return `${base}?view=atlas&tab=graph&focus_person=${encodeURIComponent(String(userId || ""))}`;
+}
+
+function configFieldHref(moduleId, fieldKey) {
+  return consoleTargetHref({
+    view: "config",
+    module: String(moduleId || ""),
+    field: String(fieldKey || ""),
+  });
 }
 
 function legacyViewHref(viewHash, extraParams) {
@@ -318,6 +327,10 @@ function syncConsoleLinks() {
     if (!link || typeof link.setAttribute !== "function") return;
     if (link.dataset && link.dataset.atlasLink !== undefined) {
       link.setAttribute("href", atlasPersonHref(link.dataset.atlasPerson || "", link.dataset.atlasBot || ""));
+      return;
+    }
+    if (link.dataset && link.dataset.configModule) {
+      link.setAttribute("href", configFieldHref(link.dataset.configModule, link.dataset.configField || ""));
       return;
     }
     link.setAttribute("href", href);
@@ -1044,6 +1057,7 @@ async function load(options) {
     let fetchedRaw = 0;
     let total = 0;
     let bots = state.bots;
+    let captureStatus = state.captureStatus;
     while (fetchedRaw < targetCount) {
       const chunkLimit = Math.min(120, targetCount - fetchedRaw);
       const data = await fetchPeopleSlice(chunkLimit, fetchedRaw, activeQuery, ticket.signal);
@@ -1052,6 +1066,16 @@ async function load(options) {
       if (fetchedRaw === 0) {
         total = Number(data.total || batch.length);
         bots = Array.isArray(data.bots) ? data.bots : [];
+        if (data.capture_status && typeof data.capture_status === "object") {
+          captureStatus = data.capture_status;
+        } else if (typeof data.group_capture_mode === "string" && data.group_capture_mode) {
+          captureStatus = {
+            group_capture_mode: data.group_capture_mode,
+            capture_group_messages: true,
+            group_capture_enabled: true,
+            has_group_records: false,
+          };
+        }
       } else if (data.total != null && Number.isFinite(Number(data.total))) {
         total = Number(data.total);
       }
@@ -1087,11 +1111,13 @@ async function load(options) {
     state.items = items;
     state.total = resolvedTotal;
     state.bots = bots;
+    state.captureStatus = captureStatus;
     state.offset = resolvedOffset;
     state.hasMore = hasMore;
     state.loadError = "";
     state.loading = false;
     renderSummary();
+    renderCaptureModeNotice();
     renderBotFilter();
     renderGrid();
     refreshPeopleAutoScroll();
@@ -1325,6 +1351,34 @@ function renderSummary() {
   subtitle.textContent = state.total
     ? "点开任何一个人，都能改她怎么叫、怎么想这个人。"
     : (state.loading ? "正在想…" : "聊得越多，记住的人会自动出现在这里。");
+}
+
+function renderCaptureModeNotice() {
+  const node = el("captureModeNotice");
+  if (!node) return;
+  const status = state.captureStatus && typeof state.captureStatus === "object"
+    ? state.captureStatus
+    : null;
+  const shouldShow = Boolean(
+    status &&
+    String(status.group_capture_mode || "").trim().toLowerCase() === "directed_only" &&
+    status.has_group_records === true &&
+    status.capture_group_messages !== false &&
+    status.group_capture_enabled !== false
+  );
+  if (!shouldShow) {
+    node.hidden = true;
+    node.innerHTML = "";
+    return;
+  }
+  const settingsHref = configFieldHref("conversation_memory", "group_capture_mode");
+  node.hidden = false;
+  node.innerHTML =
+    `<div class="capture-mode-main">` +
+      `<span class="capture-mode-dot" aria-hidden="true"></span>` +
+      `<span class="capture-mode-text">当前群聊采集处于<b>「仅直呼模式」</b>，仅记录 @ 或回复她的发言；可在设置中切为<b>「互动前后滑窗」</b>记录完整群聊语境。</span>` +
+    `</div>` +
+    `<a id="captureModeSettingsLink" class="capture-mode-link" data-config-module="conversation_memory" data-config-field="group_capture_mode" href="${esc(settingsHref)}">前往设置切换</a>`;
 }
 
 function renderBotFilter() {
@@ -3237,6 +3291,8 @@ document.addEventListener("click", (event) => {
   if (target && typeof target.setAttribute === "function") {
     if (target.dataset && target.dataset.atlasLink !== undefined) {
       target.setAttribute("href", atlasPersonHref(target.dataset.atlasPerson || "", target.dataset.atlasBot || ""));
+    } else if (target.dataset && target.dataset.configModule) {
+      target.setAttribute("href", configFieldHref(target.dataset.configModule, target.dataset.configField || ""));
     } else {
       target.setAttribute("href", pageHref("./legacy.html"));
     }

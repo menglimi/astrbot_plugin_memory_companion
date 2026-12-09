@@ -158,13 +158,34 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, self.timeline_count(service, "qq:GroupMessage:g1"))
 
-    async def test_group_capture_is_off_by_default(self) -> None:
-        service = self.make_service()
-        event = self.fake_event([At("b1"), Plain(" 在吗")])
+    async def test_group_capture_follows_schema_default_and_can_be_disabled(self) -> None:
+        # 代码 fallback 与 _conf_schema.json 对齐：默认开启群聊采集且处于互动滑窗模式，
+        # 静默群普通发言不落库，@Bot 会立即入库；显式关闭 capture_group_messages 后全拒。
+        default_service = self.make_service()
+        await self.observe(
+            default_service,
+            self.group_context(message_id="def-plain", message_text="今天天气不错"),
+            self.fake_event([Plain("今天天气不错")]),
+        )
+        self.assertEqual(0, self.timeline_count(default_service, "qq:GroupMessage:g1"))
 
-        await self.observe(service, self.group_context(message_text="在吗"), event)
+        await self.observe(
+            default_service,
+            self.group_context(message_id="def-at", message_text="在吗"),
+            self.fake_event([At("b1"), Plain(" 在吗")]),
+        )
+        await default_service.flush_observation_queues()
+        self.assertEqual(2, self.timeline_count(default_service, "qq:GroupMessage:g1"))
 
-        self.assertEqual(0, self.timeline_count(service, "qq:GroupMessage:g1"))
+        disabled_service = self.make_service(
+            {"conversation_memory": {"capture_group_messages": False}}
+        )
+        await self.observe(
+            disabled_service,
+            self.group_context(message_id="off-at", message_text="在吗"),
+            self.fake_event([At("b1"), Plain(" 在吗")]),
+        )
+        self.assertEqual(0, self.timeline_count(disabled_service, "qq:GroupMessage:g1"))
 
     async def test_host_conversation_is_only_loaded_for_eligible_group_messages(self) -> None:
         conversation_memory = {"capture_group_messages": False}

@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+import time
+from typing import Any, Callable
+
+from .models import clean_text
+
+GROUP_CAPTURE_MODE_ENGAGED_WINDOW = "engaged_window"
+GROUP_CAPTURE_MODE_ALL_ACTIVE = "all_active"
+GROUP_CAPTURE_MODE_DIRECTED_ONLY = "directed_only"
+
+GROUP_CAPTURE_MODES: tuple[str, ...] = (
+    GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
+    GROUP_CAPTURE_MODE_ALL_ACTIVE,
+    GROUP_CAPTURE_MODE_DIRECTED_ONLY,
+)
+
+DEFAULT_PRE_WINDOW_MAX_MESSAGES = 8
+DEFAULT_PRE_WINDOW_TTL_SECONDS = 300.0
+DEFAULT_TAIL_WINDOW_TTL_SECONDS = 180.0
+DEFAULT_TAIL_WINDOW_MAX_MESSAGES = 6
+DEFAULT_MAX_TRACKED_SESSIONS = 256
+
+_UNSET = object()
+
+
+def normalize_group_capture_mode(
+    raw: Any,
+    *,
+    default: str = GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
+) -> str:
+    """Normalize a raw ``conversation_memory.group_capture_mode`` value."""
+    text = clean_text(raw, 40).lower()
+    if text in GROUP_CAPTURE_MODES:
+        return text
+    fallback = clean_text(default, 40).lower()
+    return fallback if fallback in GROUP_CAPTURE_MODES else GROUP_CAPTURE_MODE_ENGAGED_WINDOW
+
+
+def _read_exact_config(config: Any, dotted: str, default: Any = _UNSET) -> Any:
+    if config is None:
+        return default
+    exact = getattr(config, "_get_exact", None)
+    if callable(exact):
+        return exact(dotted, default)
+    if isinstance(config, dict):
+        cur: Any = config
+        for part in dotted.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return default
+            cur = cur.get(part)
+            if cur is None:
+                return default
+        return cur
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        return getter(dotted, default)
+    return default
+
+
+def resolve_group_capture_mode(config: Any) -> str:
+    """Resolve effective group capture mode with full legacy boolean compatibility.
+
+    Precedence:
+    1. Explicit valid ``conversation_memory.group_capture_mode`` always wins.
+    2. When unset (or invalid) and legacy ``conversation_memory.group_capture_engagement_only``
+       is explicitly configured, map ``True -> directed_only`` and ``False -> all_active``.
+    3. Otherwise default to ``engaged_window`` for fresh or unconfigured installs.
+    """
+    raw_mode = _read_exact_config(config, "conversation_memory.group_capture_mode", _UNSET)
+    if raw_mode is not _UNSET:
+        normalized = clean_text(raw_mode, 40).lower()
+        if normalized in GROUP_CAPTURE_MODES:
+            return normalized
+
+    legacy_raw = _read_exact_config(
+        config, "conversation_memory.group_capture_engagement_only", _UNSET
+    )
+    if legacy_raw is not _UNSET and legacy_raw is not None:
+        bool_getter = getattr(config, "bool", None)
+        if callable(bool_getter):
+            engagement_only = bool(
+                bool_getter("conversation_memory.group_capture_engagement_only", True)
+            )
+        elif isinstance(legacy_raw, str):
+            engagement_only = legacy_raw.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            engagement_only = bool(legacy_raw)
+        return (
+            GROUP_CAPTURE_MODE_DIRECTED_ONLY
+            if engagement_only
+            else GROUP_CAPTURE_MODE_ALL_ACTIVE
+        )
+
+    return GROUP_CAPTURE_MODE_ENGAGED_WINDOW
+
+
+@dataclass(frozen=True, slots=True)
+class BufferedGroupMessage:
+    """Lightweight plain-text snapshot buffered in RAM for silent group periods."""
+
+    session_id: str
+    platform: str
+    bot_id: str
+    group_id: str
+    group_name: str
+    user_id: str
+    user_name: str
+    message_id: str
+    message_text: str
+    observed_at: str
+    recorded_monotonic: float
+
+
+@dataclass(slots=True)
+class _TailWindowState:
+    expires_monotonic: float
+    remaining: int
+
+
+class GroupCaptureWindow:
+    """Bounded per-session pre-context ring buffer + post-engagement tail window.
+
+    In ``engaged_window`` mode:
+    - Silent group messages stay strictly in RAM (bounded deque per session,
+      5-minute TTL, bounded total session LRU) with zero DB writes and zero LLM cost.
+    - Upon any engagement signal (@Bot / reply / wake prefix / keyword, or
+      ``on_llm_request``), the recent non-expired pre-window context is drained
+      in chronological order with deduplication and a 3-minute / 6-message tail
+      window opens to capture immediate follow-up replies.
+    """
+
+    def __init__(
+        self,
+        *,
+        pre_max_messages: int = DEFAULT_PRE_WINDOW_MAX_MESSAGES,
+        pre_ttl_seconds: float = DEFAULT_PRE_WINDOW_TTL_SECONDS,
+        tail_ttl_seconds: float = DEFAULT_TAIL_WINDOW_TTL_SECONDS,
+        tail_max_messages: int = DEFAULT_TAIL_WINDOW_MAX_MESSAGES,
+        max_sessions: int = DEFAULT_MAX_TRACKED_SESSIONS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.pre_max_messages = max(1, int(pre_max_messages))
+        self.pre_ttl_seconds = max(1.0, float(pre_ttl_seconds))
+        self.tail_ttl_seconds = max(1.0, float(tail_ttl_seconds))
+        self.tail_max_messages = max(0, int(tail_max_messages))
+        self.max_sessions = max(1, int(max_sessions))
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._pre_buffers: OrderedDict[str, deque[BufferedGroupMessage]] = OrderedDict()
+        self._tail_windows: OrderedDict[str, _TailWindowState] = OrderedDict()
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _prune_expired(self, now: float) -> None:
+        pre_cutoff = now - self.pre_ttl_seconds
+        empty_sessions: list[str] = []
+        for sid, buf in self._pre_buffers.items():
+            while buf and buf[0].recorded_monotonic < pre_cutoff:
+                buf.popleft()
+            if not buf:
+                empty_sessions.append(sid)
+        for sid in empty_sessions:
+            self._pre_buffers.pop(sid, None)
+
+        expired_tails = [
+            sid
+            for sid, state in self._tail_windows.items()
+            if state.remaining <= 0 or state.expires_monotonic < now
+        ]
+        for sid in expired_tails:
+            self._tail_windows.pop(sid, None)
+
+    def record_silent_message(
+        self,
+        *,
+        session_id: str,
+        platform: str,
+        bot_id: str,
+        group_id: str,
+        group_name: str,
+        user_id: str,
+        user_name: str,
+        message_id: str,
+        message_text: str,
+        observed_at: str,
+    ) -> bool:
+        """Buffer a silent group message in memory without touching SQLite."""
+        sid = clean_text(session_id, 200)
+        text = clean_text(message_text, 2000)
+        if not sid or not text:
+            return False
+        now = self._now()
+        self._prune_expired(now)
+
+        mid = clean_text(message_id, 120)
+        uid = clean_text(user_id, 120)
+        buf = self._pre_buffers.get(sid)
+        if buf is None:
+            buf = deque(maxlen=self.pre_max_messages)
+            self._pre_buffers[sid] = buf
+        else:
+            if mid and any(item.message_id == mid for item in buf):
+                self._pre_buffers.move_to_end(sid)
+                return False
+
+        buf.append(
+            BufferedGroupMessage(
+                session_id=sid,
+                platform=clean_text(platform, 80),
+                bot_id=clean_text(bot_id, 120),
+                group_id=clean_text(group_id, 120),
+                group_name=clean_text(group_name, 160),
+                user_id=uid,
+                user_name=clean_text(user_name, 120),
+                message_id=mid,
+                message_text=text,
+                observed_at=clean_text(observed_at, 64),
+                recorded_monotonic=now,
+            )
+        )
+        self._pre_buffers.move_to_end(sid)
+        while len(self._pre_buffers) > self.max_sessions:
+            self._pre_buffers.popitem(last=False)
+        return True
+
+    def engage(
+        self,
+        session_id: str,
+        *,
+        exclude_message_id: str = "",
+        exclude_user_id: str = "",
+        exclude_text: str = "",
+        self_dedupe_window_seconds: float = 3.0,
+    ) -> list[BufferedGroupMessage]:
+        """Drain non-expired pre-window messages and open/refresh the tail window."""
+        sid = clean_text(session_id, 200)
+        if not sid:
+            return []
+        now = self._now()
+        self._prune_expired(now)
+
+        buf = self._pre_buffers.pop(sid, None)
+        drained: list[BufferedGroupMessage] = []
+        if buf:
+            pre_cutoff = now - self.pre_ttl_seconds
+            excl_mid = clean_text(exclude_message_id, 120)
+            excl_uid = clean_text(exclude_user_id, 120)
+            excl_text = clean_text(exclude_text, 2000)
+            seen_mids: set[str] = set()
+            for entry in buf:
+                if entry.recorded_monotonic < pre_cutoff:
+                    continue
+                if entry.message_id:
+                    if excl_mid and entry.message_id == excl_mid:
+                        continue
+                    if entry.message_id in seen_mids:
+                        continue
+                    seen_mids.add(entry.message_id)
+                elif (
+                    not excl_mid
+                    and excl_uid
+                    and excl_text
+                    and entry.user_id == excl_uid
+                    and entry.message_text == excl_text
+                    and (now - entry.recorded_monotonic) <= max(0.0, float(self_dedupe_window_seconds))
+                ):
+                    continue
+                drained.append(entry)
+
+        if self.tail_max_messages > 0:
+            self._tail_windows[sid] = _TailWindowState(
+                expires_monotonic=now + self.tail_ttl_seconds,
+                remaining=self.tail_max_messages,
+            )
+            self._tail_windows.move_to_end(sid)
+            while len(self._tail_windows) > self.max_sessions:
+                self._tail_windows.popitem(last=False)
+
+        return drained
+
+    def extend_tail_window(self, session_id: str) -> None:
+        """Refresh tail window expiry when Bot delivers a group reply."""
+        sid = clean_text(session_id, 200)
+        if not sid or self.tail_max_messages <= 0:
+            return
+        now = self._now()
+        self._prune_expired(now)
+        existing = self._tail_windows.get(sid)
+        next_expiry = now + self.tail_ttl_seconds
+        if existing is not None:
+            existing.expires_monotonic = max(existing.expires_monotonic, next_expiry)
+            self._tail_windows.move_to_end(sid)
+            return
+        self._tail_windows[sid] = _TailWindowState(
+            expires_monotonic=next_expiry,
+            remaining=self.tail_max_messages,
+        )
+        self._tail_windows.move_to_end(sid)
+        while len(self._tail_windows) > self.max_sessions:
+            self._tail_windows.popitem(last=False)
+
+    def is_tail_active(self, session_id: str) -> bool:
+        """Return True if the session currently has an unexpired tail slot."""
+        sid = clean_text(session_id, 200)
+        if not sid:
+            return False
+        now = self._now()
+        state = self._tail_windows.get(sid)
+        if state is None:
+            return False
+        if state.remaining <= 0 or state.expires_monotonic < now:
+            self._tail_windows.pop(sid, None)
+            return False
+        return True
+
+    def consume_tail_slot(self, session_id: str) -> bool:
+        """Consume one trailing-window capture slot if active."""
+        sid = clean_text(session_id, 200)
+        if not sid:
+            return False
+        now = self._now()
+        state = self._tail_windows.get(sid)
+        if state is None:
+            return False
+        if state.remaining <= 0 or state.expires_monotonic < now:
+            self._tail_windows.pop(sid, None)
+            return False
+        state.remaining -= 1
+        if state.remaining <= 0:
+            self._tail_windows.pop(sid, None)
+        else:
+            self._tail_windows.move_to_end(sid)
+        return True
+
+    def discard_message(self, session_id: str, message_id: str) -> bool:
+        """Remove a withdrawn message from the session's in-memory pre-buffer."""
+        sid = clean_text(session_id, 200)
+        mid = clean_text(message_id, 120)
+        if not sid or not mid:
+            return False
+        buf = self._pre_buffers.get(sid)
+        if not buf:
+            return False
+        kept = deque(
+            (item for item in buf if item.message_id != mid),
+            maxlen=self.pre_max_messages,
+        )
+        removed = len(kept) != len(buf)
+        if not removed:
+            return False
+        if kept:
+            self._pre_buffers[sid] = kept
+        else:
+            self._pre_buffers.pop(sid, None)
+        return True
+
+    def clear_session(self, session_id: str) -> None:
+        """Clear buffered pre-window and tail state for one session."""
+        sid = clean_text(session_id, 200)
+        if not sid:
+            return
+        self._pre_buffers.pop(sid, None)
+        self._tail_windows.pop(sid, None)
+
+    def clear(self) -> None:
+        """Release all buffered messages and active tail windows."""
+        self._pre_buffers.clear()
+        self._tail_windows.clear()
+
+    def stats(self) -> dict[str, int]:
+        """Return bounded-state counters after pruning expired entries."""
+        now = self._now()
+        self._prune_expired(now)
+        return {
+            "buffered_sessions": len(self._pre_buffers),
+            "buffered_messages": sum(len(buf) for buf in self._pre_buffers.values()),
+            "active_tail_sessions": len(self._tail_windows),
+        }

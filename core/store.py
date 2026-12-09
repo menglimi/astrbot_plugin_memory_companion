@@ -13995,6 +13995,29 @@ class MemoryStore(SummaryBatchStore):
             return True, ""
         return True, cleaned
 
+    def _has_group_records_sync(self) -> bool:
+        """索引探针：判断库内是否存在任一群聊时间线或群聊记忆记录。"""
+        with self._read_conn_sync() as conn:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM timeline WHERE scope='group' LIMIT 1"
+                ).fetchone()
+                is not None
+            ):
+                return True
+            if (
+                conn.execute(
+                    "SELECT 1 FROM memories WHERE scope='group' LIMIT 1"
+                ).fetchone()
+                is not None
+            ):
+                return True
+        return False
+
+    async def has_group_records(self) -> bool:
+        """判断库内是否存在任一群聊记录（走 scope 覆盖索引，O(log N)）。"""
+        return await self._run_sync(self._has_group_records_sync)
+
     async def list_person_cards(
         self,
         *,
