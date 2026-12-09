@@ -33,6 +33,7 @@ from astrbot_plugin_memory_companion.core.models import EntityRef, MemoryRecord,
 from astrbot_plugin_memory_companion.core.mutation_ledger import (
     DEFAULT_MUTATION_LEDGER_TTL_DAYS,
     MUTATION_LEDGER_TABLE,
+    MutationRollbackConflictError,
     OP_KIND_DECAY_ARCHIVE,
     OP_KIND_DEDUP_MERGE,
     OP_KIND_ORPHAN_CLAIM,
@@ -130,7 +131,7 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
             int=lambda _k, d=0: d,
             bool=lambda _k, d=False: d,
         )
-        service._provider_runtime_id = MethodType(lambda _s, _p: "fake-provider", service)
+        service._provider_runtime_id = MethodType(lambda _s, _p, **_kw: "fake-provider", service)
         service._record_token_usage = MethodType(lambda _s, **_kw: None, service)
         service._schedule_memory_embedding = MethodType(lambda _s, *_a, **_kw: None, service)
         service.invalidate_retrieval_cache = MethodType(
@@ -155,10 +156,9 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
                 (MUTATION_LEDGER_TABLE,),
             ).fetchone()
             self.assertIsNotNone(table_row)
-            cols = {
-                row["name"]
-                for row in store._conn.execute(f"PRAGMA table_info({MUTATION_LEDGER_TABLE})").fetchall()
-            }
+            raw_cols = store._conn.execute(f"PRAGMA table_info({MUTATION_LEDGER_TABLE})").fetchall()
+            col_names = [row["name"] for row in raw_cols]
+            cols = set(col_names)
             self.assertEqual(
                 {
                     "batch_id",
@@ -166,6 +166,8 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
                     "actor",
                     "summary_text",
                     "affected_count",
+                    "before_count",
+                    "before_ids_json",
                     "before_json",
                     "after_ids_json",
                     "metadata_json",
@@ -175,6 +177,8 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
                 },
                 cols,
             )
+            # Trailing before_json guarantees SQLite list queries skip overflow pages.
+            self.assertEqual("before_json", col_names[-1])
             indexes = {
                 row["name"]
                 for row in store._conn.execute(
@@ -501,6 +505,269 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("resummarize_history", restored.metadata)
         self.assertNotIn("resummarize_count", restored.metadata)
 
+    async def test_list_mutation_batches_200x500kb_benchmark_and_legacy_fallback(self) -> None:
+        import time
+        import tracemalloc
+        from astrbot_plugin_memory_companion.core.mutation_ledger import (
+            ensure_mutation_ledger_schema_sync,
+        )
+
+        store = self._make_store()
+        # Seed 200 batches with ~500 KB before_json each (~100 MB total ledger payload)
+        big_pad = "x" * 250_000
+        big_payload = json.dumps(
+            {
+                "version": 1,
+                "memories": [
+                    {"id": "bench-a", "content": big_pad},
+                    {"id": "bench-b", "content": big_pad},
+                ],
+            }
+        )
+        self.assertGreaterEqual(len(big_payload), 500_000)
+        base_dt = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
+        rows = []
+        for idx in range(200):
+            ts = (base_dt + timedelta(seconds=idx)).isoformat(timespec="seconds")
+            exp = (base_dt + timedelta(days=30, seconds=idx)).isoformat(timespec="seconds")
+            rows.append(
+                (
+                    f"ml_bench_{idx:03d}",
+                    OP_KIND_DECAY_ARCHIVE,
+                    "sleep_decay",
+                    f"批量归档 #{idx}",
+                    2,
+                    2,
+                    '["bench-a","bench-b"]',
+                    "[]",
+                    "{}",
+                    ts,
+                    exp,
+                    None,
+                    big_payload,
+                )
+            )
+        with store._lock, store._transaction_sync():
+            store._conn.executemany(
+                f"""
+                INSERT INTO {MUTATION_LEDGER_TABLE} (
+                    batch_id, op_kind, actor, summary_text, affected_count,
+                    before_count, before_ids_json, after_ids_json, metadata_json,
+                    created_at, expires_at, rolled_back_at, before_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+        now_iso = (base_dt + timedelta(days=1)).isoformat(timespec="seconds")
+        warmup = list_mutation_batches_sync(store, limit=200, now=now_iso)
+        self.assertEqual(200, len(warmup))
+        self.assertTrue(all(item["before_count"] == 2 for item in warmup))
+
+        timings_ms: list[float] = []
+        tracemalloc.start()
+        try:
+            for _ in range(5):
+                t0 = time.perf_counter()
+                listed = list_mutation_batches_sync(store, limit=200, now=now_iso)
+                timings_ms.append((time.perf_counter() - t0) * 1000.0)
+                self.assertEqual(200, len(listed))
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        timings_ms.sort()
+        p95_ms = timings_ms[-1]
+        self.assertLessEqual(
+            p95_ms,
+            30.0,
+            f"Expected list_mutation_batches_sync P95 <= 30ms on 100MB ledger, got {p95_ms:.2f}ms ({timings_ms})",
+        )
+        self.assertLessEqual(
+            peak_bytes,
+            5 * 1024 * 1024,
+            f"Expected incremental traced peak <= 5 MB, got {peak_bytes / (1024 * 1024):.2f} MB",
+        )
+
+        # Legacy table upgrade & before_count=-1 SQL json_array_length fallback
+        legacy_store = self._make_store()
+        with legacy_store._lock, legacy_store._transaction_sync():
+            legacy_store._conn.execute(f"DROP TABLE {MUTATION_LEDGER_TABLE}")
+            legacy_store._conn.execute(
+                f"""
+                CREATE TABLE {MUTATION_LEDGER_TABLE} (
+                    batch_id TEXT PRIMARY KEY,
+                    op_kind TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    affected_count INTEGER NOT NULL DEFAULT 0,
+                    before_json TEXT NOT NULL,
+                    after_ids_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{{}}',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    rolled_back_at TEXT
+                )
+                """
+            )
+            legacy_store._conn.execute(
+                f"""
+                INSERT INTO {MUTATION_LEDGER_TABLE} (
+                    batch_id, op_kind, actor, summary_text, affected_count,
+                    before_json, after_ids_json, metadata_json, created_at, expires_at, rolled_back_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    "ml_legacy_1",
+                    OP_KIND_DECAY_ARCHIVE,
+                    "sleep_decay",
+                    "旧版记录",
+                    3,
+                    json.dumps({"version": 1, "memories": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}),
+                    "[]",
+                    "{}",
+                    now_iso,
+                    (base_dt + timedelta(days=30)).isoformat(timespec="seconds"),
+                ),
+            )
+            ensure_mutation_ledger_schema_sync(legacy_store._conn)
+
+        legacy_items = list_mutation_batches_sync(legacy_store, limit=10, now=now_iso)
+        self.assertEqual(1, len(legacy_items))
+        self.assertEqual(3, legacy_items[0]["before_count"])
+
+    async def test_archive_then_rollback_rebuilds_embeddings_for_vector_search(self) -> None:
+        class _FakeEmbeddingProvider:
+            def __init__(self) -> None:
+                self.model = "fake-embed-v1"
+                self.calls: list[str] = []
+
+            async def get_embedding(self, text: str) -> list[float]:
+                self.calls.append(text)
+                if "桂花乌龙" in text:
+                    return [1.0, 0.0, 0.0, 0.0]
+                return [0.0, 1.0, 0.0, 0.0]
+
+        service, store = self._make_service()
+        fake_provider = _FakeEmbeddingProvider()
+        service.context = SimpleNamespace(
+            get_embedding_provider_by_id=lambda pid: fake_provider if pid == "emb-main" else None,
+            get_all_embedding_providers=lambda: [fake_provider],
+        )
+        service.config = SimpleNamespace(
+            int=lambda _k, d=0: d,
+            float=lambda _k, d=0.0: d,
+            bool=lambda k, d=False: True if k == "retrieval.embedding_enabled" else d,
+            get=lambda k, d="": "emb-main" if k == "retrieval.embedding_provider_id" else d,
+        )
+        import asyncio
+
+        service._embedding_provider_warned = set()
+        service._source_semantic_query_waiters = 0
+        service._embedding_background_semaphore = asyncio.Semaphore(2)
+        service._provider_runtime_id = MethodType(lambda _s, _p, **_kw: "emb-main", service)
+        service._sync_store_vector_precision = MethodType(lambda _s: None, service)
+
+        # 1) Archive via decay compression + archived-vector GC (as performed by
+        # embedding maintenance/transcode): archived row loses its memory_embeddings entry.
+        mem_arch = _make_memory("vec-arch", content="她周末最喜欢喝冰镇桂花乌龙茶。", importance=0.8)
+        await store.insert_memory(mem_arch)
+        self.assertTrue(await service._embed_memory_record(fake_provider, "emb-main", mem_arch))
+
+        async def _vec_search():
+            expected_rev = await store.memory_revision()
+            return await store.search_memory_embeddings(
+                provider_id="emb-main",
+                query=[1.0, 0.0, 0.0, 0.0],
+                expected_revision=expected_rev,
+                authorization_key=("private", "bot-1"),
+                eligible=lambda _m: True,
+                include_pending=False,
+                top_k=5,
+                threshold=0.5,
+                batch_size=32,
+                max_text_chars=1200,
+                selection_time=0.0,
+            )
+
+        hits_before, _, _ = await _vec_search()
+        self.assertEqual(["vec-arch"], [m.id for m in hits_before])
+
+        commit = await store.commit_decay_compression(
+            ["vec-arch"],
+            summary_record=_make_memory("vec-sum-1", content="周末饮品回顾", memory_type="memory_decay_summary"),
+            reason="sleep_decay_consolidated",
+        )
+        batch_id = commit["ledger_batch_id"]
+        self.assertTrue(batch_id)
+        # Archived-embedding purge removes vectors for archived rows (same SQL as store maintenance).
+        with store._lock, store._transaction_sync():
+            store._conn.execute(
+                "DELETE FROM memory_embeddings WHERE memory_id NOT IN "
+                "(SELECT id FROM memories WHERE lifecycle != 'archived')"
+            )
+        with store._lock:
+            emb_after_archive = store._conn.execute(
+                "SELECT memory_id FROM memory_embeddings WHERE memory_id='vec-arch'"
+            ).fetchone()
+        self.assertIsNone(emb_after_archive)
+
+        hits_archived, _, _ = await _vec_search()
+        self.assertNotIn("vec-arch", [m.id for m in hits_archived])
+
+        # Roll back via service -> restores row AND immediately rebuilds missing embedding
+        rb = await service.rollback_mutation_batch(batch_id, actor="panel_admin")
+        self.assertEqual("rolled_back", rb["status"])
+        self.assertEqual(["vec-arch"], rb["embedding_rebuild_ids"])
+        self.assertEqual(1, rb["embedding_rebuild_count"])
+        self.assertEqual(1, rb["embedding_rebuild_completed"])
+
+        hits_after_rollback, _, _ = await _vec_search()
+        self.assertIn("vec-arch", [m.id for m in hits_after_rollback])
+
+        # 2) Resummarize natively deletes memory_embeddings (store.py); rolling back
+        # restores original content and immediately re-embeds it for semantic search.
+        applied_rsum = await store.apply_memory_resummarize(
+            "vec-arch",
+            content="改写为完全无关的天气记录。",
+            evidence="ev",
+            metadata_updates={},
+            topics=[],
+            provider_id="llm",
+            provider_source="summary",
+            source_event_ids=["tl_r1"],
+        )
+        with store._lock:
+            self.assertIsNone(
+                store._conn.execute(
+                    "SELECT memory_id FROM memory_embeddings WHERE memory_id='vec-arch'"
+                ).fetchone()
+            )
+        rb_rsum = await service.rollback_mutation_batch(applied_rsum["ledger_batch_id"], actor="panel_admin")
+        self.assertEqual(["vec-arch"], rb_rsum["embedding_rebuild_ids"])
+        self.assertEqual(1, rb_rsum["embedding_rebuild_completed"])
+        hits_after_rsum_rb, _, _ = await _vec_search()
+        self.assertIn("vec-arch", [m.id for m in hits_after_rsum_rb])
+
+        # 3) Provider-absent fallback schedules async embedding without raising
+        scheduled_ids: list[str] = []
+        service2, store2 = self._make_service()
+        service2.config = SimpleNamespace(
+            int=lambda _k, d=0: d,
+            bool=lambda k, d=False: True if k == "retrieval.embedding_enabled" else d,
+            get=lambda _k, d="": d,
+        )
+        service2._schedule_memory_embedding = MethodType(
+            lambda _s, mid, _rec=None: scheduled_ids.append(mid),
+            service2,
+        )
+        await store2.insert_memory(_make_memory("vec-m2", content="没有即刻 provider 时应入队重建。"))
+        commit2 = await store2.commit_decay_compression(["vec-m2"], summary_record=None, reason="decay")
+        rb2 = await service2.rollback_mutation_batch(commit2["ledger_batch_id"])
+        self.assertEqual(["vec-m2"], rb2["embedding_rebuild_ids"])
+        self.assertEqual(1, rb2["embedding_rebuild_scheduled"])
+        self.assertEqual(["vec-m2"], scheduled_ids)
+
 
 class MutationLedgerPageApiSecurityTests(unittest.IsolatedAsyncioTestCase):
     def _make_stack(self):
@@ -727,6 +994,136 @@ class MutationLedgerPageApiSecurityTests(unittest.IsolatedAsyncioTestCase):
             username="admin",
         )
         self.assertEqual(404, res_404.status_code)
+
+    async def test_out_of_order_overlap_rollback_returns_409_conflict_and_allows_reverse_or_force(self) -> None:
+        api, _service, store = self._make_stack()
+        await store.insert_memory(_make_memory("ov-m1", content="原始版本 V0"))
+        await store.insert_memory(_make_memory("ov-m2", content="无重叠记忆"))
+
+        # B1 mutates ov-m1: V0 -> V1
+        b1_applied = await store.apply_memory_resummarize(
+            "ov-m1",
+            content="第一次重总结 V1",
+            evidence="ev1",
+            metadata_updates={"canonical_summary": "V1"},
+            topics=["t1"],
+            provider_id="llm",
+            provider_source="summary",
+            source_event_ids=["tl_1"],
+        )
+        b1_id = b1_applied["ledger_batch_id"]
+
+        # B2 mutates ov-m1 again: V1 -> V2
+        b2_applied = await store.apply_memory_resummarize(
+            "ov-m1",
+            content="第二次重总结 V2",
+            evidence="ev2",
+            metadata_updates={"canonical_summary": "V2"},
+            topics=["t2"],
+            provider_id="llm",
+            provider_source="summary",
+            source_event_ids=["tl_2"],
+        )
+        b2_id = b2_applied["ledger_batch_id"]
+
+        # B3 mutates independent ov-m2 (no overlap with B1/B2)
+        b3_applied = await store.apply_memory_resummarize(
+            "ov-m2",
+            content="无重叠重总结",
+            evidence="ev3",
+            metadata_updates={"canonical_summary": "M2"},
+            topics=["t3"],
+            provider_id="llm",
+            provider_source="summary",
+            source_event_ids=["tl_3"],
+        )
+        b3_id = b3_applied["ledger_batch_id"]
+
+        csrf_res = await self._invoke(api, "/ui/csrf", method="GET", headers=BROWSER_HEADERS, username="admin")
+        csrf_token = csrf_res.payload["token"]
+
+        async def _post_rollback(bid: str, *, force: bool = False):
+            body: dict[str, object] = {"batch_id": bid}
+            if force:
+                body["force"] = True
+            nonce_res = await self._invoke(
+                api,
+                "/ui/confirm-nonce",
+                method="POST",
+                payload={
+                    "route": "/maintenance/mutation-ledger/rollback",
+                    "payload": dict(body),
+                    "csrf_token": csrf_token,
+                },
+                headers=BROWSER_HEADERS,
+                username="admin",
+            )
+            body["csrf_token"] = csrf_token
+            body["confirm"] = nonce_res.payload["confirm"]
+            return await self._invoke(
+                api,
+                "/maintenance/mutation-ledger/rollback",
+                method="POST",
+                payload=body,
+                headers=BROWSER_HEADERS,
+                username="admin",
+            )
+
+        # 1) Rolling back older B1 while newer overlapping B2 is still active -> 409 Conflict
+        res_conflict = await _post_rollback(b1_id)
+        self.assertEqual(409, res_conflict.status_code)
+        self.assertFalse(res_conflict.payload["success"])
+        self.assertEqual("rollback_conflict", res_conflict.payload["code"])
+        self.assertEqual(["ov-m1"], res_conflict.payload["overlapping_memory_ids"])
+        self.assertEqual(1, res_conflict.payload["conflict_count"])
+        self.assertEqual(b2_id, res_conflict.payload["conflict_batches"][0]["batch_id"])
+        # ov-m1 remains untouched at V2
+        self.assertEqual("第二次重总结 V2", (await store.get_memories_by_ids(["ov-m1"]))["ov-m1"].content)
+
+        # 2) Independent B3 has no newer overlapping batch -> 200 immediately
+        res_b3 = await _post_rollback(b3_id)
+        self.assertEqual(200, res_b3.status_code)
+        self.assertEqual("无重叠记忆", (await store.get_memories_by_ids(["ov-m2"]))["ov-m2"].content)
+
+        # 3) Proper reverse order: rollback B2 first -> 200, then rollback B1 -> 200
+        res_b2 = await _post_rollback(b2_id)
+        self.assertEqual(200, res_b2.status_code)
+        self.assertEqual("第一次重总结 V1", (await store.get_memories_by_ids(["ov-m1"]))["ov-m1"].content)
+
+        res_b1 = await _post_rollback(b1_id)
+        self.assertEqual(200, res_b1.status_code)
+        self.assertEqual("原始版本 V0", (await store.get_memories_by_ids(["ov-m1"]))["ov-m1"].content)
+
+        # 4) Explicit force=True bypasses conflict guard and records audit trail
+        b4_applied = await store.apply_memory_resummarize(
+            "ov-m1",
+            content="强回滚测试 V3",
+            evidence="ev4",
+            metadata_updates={},
+            topics=[],
+            provider_id="llm",
+            provider_source="summary",
+            source_event_ids=["tl_4"],
+        )
+        b5_applied = await store.apply_memory_resummarize(
+            "ov-m1",
+            content="强回滚测试 V4",
+            evidence="ev5",
+            metadata_updates={},
+            topics=[],
+            provider_id="llm",
+            provider_source="summary",
+            source_event_ids=["tl_5"],
+        )
+        with self.assertRaises(MutationRollbackConflictError):
+            await store.rollback_mutation_batch(b4_applied["ledger_batch_id"])
+        res_force = await _post_rollback(b4_applied["ledger_batch_id"], force=True)
+        self.assertEqual(200, res_force.status_code)
+        self.assertEqual(
+            [b5_applied["ledger_batch_id"]],
+            res_force.payload["data"]["forced_over_conflicts"],
+        )
+        self.assertEqual("原始版本 V0", (await store.get_memories_by_ids(["ov-m1"]))["ov-m1"].content)
 
 
 if __name__ == "__main__":
