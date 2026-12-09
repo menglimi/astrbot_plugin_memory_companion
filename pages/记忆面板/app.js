@@ -186,10 +186,18 @@ function icon(name, cls) {
    API 层
    ------------------------------------------------------------ */
 function getBridge() {
+  if (typeof window === "undefined" || !window) return null;
+  if (window.AstrBotPluginView) return window.AstrBotPluginView;
   if (window.AstrBotPluginPage) return window.AstrBotPluginPage;
   try {
-    if (window.parent && window.parent !== window && window.parent.AstrBotPluginPage) {
-      return window.parent.AstrBotPluginPage;
+    if (
+      window.location &&
+      window.location.origin &&
+      window.location.origin !== "null" &&
+      window.parent &&
+      window.parent !== window
+    ) {
+      return window.parent.AstrBotPluginView || window.parent.AstrBotPluginPage || null;
     }
   } catch (error) {
     return null;
@@ -1253,6 +1261,46 @@ function applyPendingOverviewFocus(rootNode) {
   return false;
 }
 
+function execCommandCopyFallback(text) {
+  const value = String(text ?? "");
+  if (!value || typeof document === "undefined" || !document.body) return false;
+  let area = null;
+  try {
+    area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "readonly");
+    area.style.position = "fixed";
+    area.style.top = "-9999px";
+    area.style.left = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    const ok = typeof document.execCommand === "function" && Boolean(document.execCommand("copy"));
+    document.body.removeChild(area);
+    return ok;
+  } catch (error) {
+    if (area && area.parentNode) {
+      try { area.parentNode.removeChild(area); } catch (_) {}
+    }
+    return false;
+  }
+}
+
+function safeCopyTextToClipboard(text) {
+  const value = String(text ?? "");
+  if (!value) return Promise.resolve(false);
+  try {
+    if (typeof navigator !== "undefined" && navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return Promise.resolve(navigator.clipboard.writeText(value)).then(
+        () => true,
+        () => execCommandCopyFallback(value)
+      );
+    }
+  } catch (error) { /* 沙箱禁用 Clipboard API 时降级 execCommand */ }
+  return Promise.resolve(execCommandCopyFallback(value));
+}
+
 function downloadTextFile(filename, content, mime) {
   const text = String(content ?? "");
   try {
@@ -1270,12 +1318,7 @@ function downloadTextFile(filename, content, mime) {
       return true;
     }
   } catch (error) { /* 回退剪贴板 */ }
-  try {
-    if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(text);
-      return false;
-    }
-  } catch (error) { /* 忽略 */ }
+  void safeCopyTextToClipboard(text);
   return false;
 }
 
@@ -5314,6 +5357,8 @@ function buildAtlasMountOptions(opts) {
     }
     if (intent.target.memoryId) mergedOpts.focusMemory = intent.target.memoryId;
     if (intent.target.geoPlaceId) mergedOpts.geoPlaceId = intent.target.geoPlaceId;
+    if (intent.target.placeName) mergedOpts.placeName = intent.target.placeName;
+    if (intent.target.worldId) mergedOpts.worldId = intent.target.worldId;
     if (intent.target.userId) mergedOpts.focusPerson = intent.target.userId;
     if (intent.target.nodeId) mergedOpts.focusNode = intent.target.nodeId;
     if (intent.target.probeQuery) mergedOpts.probeQuery = intent.target.probeQuery;
@@ -17031,11 +17076,24 @@ function parseUrlViewTarget(options) {
     if (memParam) urlOptions.focusMemory = memParam;
     const geoPlaceParam = pick("geo_place_id") || pick("geoPlaceId");
     if (geoPlaceParam) urlOptions.geoPlaceId = geoPlaceParam;
-    if (!urlView && (memParam || geoPlaceParam) && VIEWS.atlas && !VIEWS.atlas.hidden) {
+    const placeNameParam = pick("place_name") || pick("placeName");
+    if (placeNameParam) urlOptions.placeName = placeNameParam;
+    const worldIdParam = pick("world_id") || pick("worldId");
+    if (worldIdParam) urlOptions.worldId = worldIdParam;
+    const hasGeoDeepParam = Boolean(geoPlaceParam || placeNameParam);
+    if (
+      (!urlView || (urlView === "inspect" && hasGeoDeepParam)) &&
+      (memParam || hasGeoDeepParam) &&
+      VIEWS.atlas &&
+      !VIEWS.atlas.hidden
+    ) {
       urlView = "atlas";
       if (!urlOptions.tab) {
         urlOptions.tab = "vector";
         urlOptions.submode = "vector";
+      }
+      if (!urlOptions.dim && hasGeoDeepParam) {
+        urlOptions.dim = "3d";
       }
     }
     if (pick("focus_node")) urlOptions.focusNode = pick("focus_node");
@@ -17065,6 +17123,12 @@ function cleanConsumedDeepLinkQuery() {
       "focus_memory",
       "memory_id",
       "geo_place_id",
+      "geoPlaceId",
+      "place_name",
+      "placeName",
+      "world_id",
+      "worldId",
+      "nav_intent",
       "focus_node",
       "probe",
       "source_plugin",
@@ -17154,14 +17218,20 @@ async function handleCompanionNavigateMessage(event, options) {
   }
   const memoryId = compact(data.memory_id !== undefined ? data.memory_id : data.memoryId);
   const geoPlaceId = compact(data.geo_place_id !== undefined ? data.geo_place_id : data.geoPlaceId);
-  if (!memoryId && !geoPlaceId) return false;
+  const placeName = compact(data.place_name !== undefined ? data.place_name : data.placeName);
+  const worldId = compact(data.world_id !== undefined ? data.world_id : data.worldId);
+  const dim = compact(data.dim).toLowerCase();
+  if (!memoryId && !geoPlaceId && !placeName) return false;
 
   const navOpts = {
     tab: "vector",
     submode: "vector",
+    dim: dim === "2d" || dim === "3d" ? dim : ((geoPlaceId || placeName) ? "3d" : ""),
   };
   if (memoryId) navOpts.focusMemory = memoryId;
   if (geoPlaceId) navOpts.geoPlaceId = geoPlaceId;
+  if (placeName) navOpts.placeName = placeName;
+  if (worldId) navOpts.worldId = worldId;
 
   let ok = true;
   try {
@@ -17169,7 +17239,8 @@ async function handleCompanionNavigateMessage(event, options) {
       await activeAtlasController.applyIntent({
         view: "atlas",
         submode: "vector",
-        target: { memoryId, geoPlaceId },
+        dim: navOpts.dim,
+        target: { memoryId, geoPlaceId, placeName, worldId },
       });
     } else if (VIEWS && VIEWS.atlas && !VIEWS.atlas.hidden && typeof go === "function") {
       await go("atlas", navOpts);
@@ -17185,15 +17256,14 @@ async function handleCompanionNavigateMessage(event, options) {
   const replyTarget = event.source && typeof event.source.postMessage === "function" ? event.source : null;
   if (replyTarget) {
     try {
-      replyTarget.postMessage(
-        {
-          type: "companion:navigate-memory-ack",
-          ok,
-          memory_id: memoryId,
-          geo_place_id: geoPlaceId,
-        },
-        verifiedOrigin
-      );
+      const ackPayload = {
+        type: "companion:navigate-memory-ack",
+        ok,
+        memory_id: memoryId,
+        geo_place_id: geoPlaceId,
+      };
+      if (placeName) ackPayload.place_name = placeName;
+      replyTarget.postMessage(ackPayload, verifiedOrigin);
     } catch (error) { /* 忽略跨窗口回执异常 */ }
   }
   return ok;
@@ -17317,14 +17387,49 @@ async function boot() {
     });
   }
 
+  let effectiveTarget = target;
+  let effectiveOptions = urlView ? Object.assign({}, urlOptions) : null;
+  const hasExplicitUrlGeoOrMem = Boolean(
+    urlOptions && (urlOptions.geoPlaceId || urlOptions.placeName || urlOptions.focusMemory)
+  );
+  try {
+    const pendingRes = await apiGet("/atlas/pending-intent").catch(() => null);
+    const pendingIntent =
+      pendingRes && pendingRes.intent && typeof pendingRes.intent === "object"
+        ? pendingRes.intent
+        : (pendingRes && pendingRes.data && pendingRes.data.intent && typeof pendingRes.data.intent === "object"
+          ? pendingRes.data.intent
+          : null);
+    if (pendingIntent && !hasExplicitUrlGeoOrMem && VIEWS.atlas && !VIEWS.atlas.hidden) {
+      const pGeoId = compact(pendingIntent.geo_place_id || pendingIntent.geoPlaceId);
+      const pPlaceName = compact(pendingIntent.place_name || pendingIntent.placeName);
+      const pMemId = compact(pendingIntent.memory_id || pendingIntent.memoryId);
+      const pWorldId = compact(pendingIntent.world_id || pendingIntent.worldId);
+      if (pGeoId || pPlaceName || pMemId) {
+        const pTab = compact(pendingIntent.tab || pendingIntent.submode).toLowerCase() === "graph" ? "graph" : "vector";
+        const pDim = compact(pendingIntent.dim).toLowerCase() === "2d" ? "2d" : "3d";
+        effectiveTarget = "atlas";
+        effectiveOptions = {
+          tab: pTab,
+          submode: pTab,
+          dim: pDim,
+        };
+        if (pGeoId) effectiveOptions.geoPlaceId = pGeoId;
+        if (pPlaceName) effectiveOptions.placeName = pPlaceName;
+        if (pMemId) effectiveOptions.focusMemory = pMemId;
+        if (pWorldId) effectiveOptions.worldId = pWorldId;
+      }
+    }
+  } catch (error) { /* 忽略待执行意图探测异常 */ }
+
   state.ready = true;
-  if (urlOptions && urlOptions.sourcePlugin && target === "inspect") {
+  if (effectiveOptions && effectiveOptions.sourcePlugin && effectiveTarget === "inspect") {
     state.filters.scope = "external";
-    state.filters.sourcePlugin = urlOptions.sourcePlugin;
+    state.filters.sourcePlugin = effectiveOptions.sourcePlugin;
   }
-  await go(target, urlView ? urlOptions : undefined);
-  if (urlOptions && urlOptions.focusMemory && target === "inspect" && typeof openMemory === "function") {
-    openMemory(urlOptions.focusMemory);
+  await go(effectiveTarget, effectiveOptions || undefined);
+  if (effectiveOptions && effectiveOptions.focusMemory && effectiveTarget === "inspect" && typeof openMemory === "function") {
+    openMemory(effectiveOptions.focusMemory);
   }
   cleanConsumedDeepLinkQuery();
   // 配色放最后：不阻塞首屏，失败也不影响面板可用

@@ -2690,14 +2690,35 @@
     $$("[data-acl-copy-id]", node).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const val = btn.dataset.aclCopyId || "";
+        let copied = false;
         try {
           if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(val);
-            host.toast("已复制窗口 ID：" + val, "ok");
-            return;
+            copied = true;
           }
         } catch (_) {}
-        host.toast("窗口 ID：" + val, "ok");
+        if (!copied && typeof document !== "undefined" && document.body) {
+          let area = null;
+          try {
+            area = document.createElement("textarea");
+            area.value = val;
+            area.setAttribute("readonly", "readonly");
+            area.style.position = "fixed";
+            area.style.top = "-9999px";
+            area.style.left = "-9999px";
+            area.style.opacity = "0";
+            document.body.appendChild(area);
+            area.focus();
+            area.select();
+            copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy"));
+            document.body.removeChild(area);
+          } catch (_) {
+            if (area && area.parentNode) {
+              try { area.parentNode.removeChild(area); } catch (__) {}
+            }
+          }
+        }
+        host.toast((copied ? "已复制窗口 ID：" : "窗口 ID：") + val, "ok");
       });
     });
 

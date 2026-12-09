@@ -12,13 +12,69 @@
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
     function getBridge() {
+      if (window.AstrBotPluginView) return window.AstrBotPluginView;
       if (window.AstrBotPluginPage) return window.AstrBotPluginPage;
       try {
-        if (window.parent && window.parent !== window && window.parent.AstrBotPluginPage) {
-          return window.parent.AstrBotPluginPage;
+        if (
+          window.location &&
+          window.location.origin &&
+          window.location.origin !== "null" &&
+          window.parent &&
+          window.parent !== window
+        ) {
+          return window.parent.AstrBotPluginView || window.parent.AstrBotPluginPage || null;
         }
       } catch (_) {}
       return null;
+    }
+
+    function hasConsoleDeepLinkInUrl() {
+      try {
+        const params = [];
+        if (location.search) params.push(new URLSearchParams(location.search));
+        const rawHash = String(location.hash || "").replace(/^#\/?/, "");
+        const qIdx = rawHash.indexOf("?");
+        if (qIdx >= 0) params.push(new URLSearchParams(rawHash.slice(qIdx + 1)));
+        const headView = (qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash).trim().toLowerCase();
+        if (headView === "atlas" || headView === "inspect" || headView === "microscope" || headView === "config") {
+          return true;
+        }
+        const deepKeys = ["view", "geo_place_id", "geoPlaceId", "place_name", "placeName", "memory_id", "focus_memory", "focus_person", "focus_node", "probe"];
+        for (const sp of params) {
+          for (const k of deepKeys) {
+            const v = String(sp.get(k) || "").trim();
+            if (v) return true;
+          }
+        }
+      } catch (_) {}
+      return false;
+    }
+
+    async function peekPendingAtlasIntent(bridge) {
+      if (bridge && typeof bridge.apiGet === "function") {
+        try {
+          const payload = await Promise.race([
+            bridge.apiGet("page/atlas/pending-intent", { peek: "1" }),
+            wait(1200).then(() => null),
+          ]);
+          const body = payload && payload.data && typeof payload.data === "object" ? payload.data : payload;
+          if (body && body.pending && body.intent) return true;
+        } catch (_) {}
+      }
+      for (const endpoint of [
+        "/api/plug/astrbot_plugin_memory_companion/page/atlas/pending-intent?peek=1",
+        "/api/v1/plugins/extensions/astrbot_plugin_memory_companion/page/atlas/pending-intent?peek=1",
+      ]) {
+        try {
+          const response = await fetch(endpoint, { credentials: "same-origin", cache: "no-store" });
+          if (!response.ok) continue;
+          const payload = await response.json();
+          const body = payload && payload.data && typeof payload.data === "object" ? payload.data : payload;
+          if (body && body.pending && body.intent) return true;
+          return false;
+        } catch (_) {}
+      }
+      return false;
     }
 
     /* 配色必须在跳转前就打到 <html> 上，否则新页面第一帧还是默认色，用户会看到
@@ -40,14 +96,8 @@
       }
     }
 
-    async function resolveStyle() {
-      const bridge = getBridge();
+    async function resolveStyle(bridge) {
       if (bridge && typeof bridge.apiGet === "function") {
-        // Give the bridge a short opportunity to receive its signed context;
-        // apiGet itself remains safe to call when context delivery is delayed.
-        if (typeof bridge.ready === "function") {
-          await Promise.race([bridge.ready(), wait(800)]).catch(() => {});
-        }
         try {
           const payload = await Promise.race([
             bridge.apiGet("page/ui-preferences"),
@@ -76,11 +126,26 @@
     }
 
     (async () => {
-      const style = await resolveStyle();
+      const bridge = getBridge();
+      if (bridge && typeof bridge.ready === "function") {
+        await Promise.race([bridge.ready(), wait(800)]).catch(() => {});
+      }
+      const forceConsole = hasConsoleDeepLinkInUrl();
+      const [style, hasPendingAtlas] = await Promise.all([
+        resolveStyle(bridge),
+        forceConsole ? Promise.resolve(false) : peekPendingAtlasIntent(bridge),
+      ]);
       // AstrBot signs extension page URLs with asset_token. Keep the token
       // when switching from this selector page to the actual UI; mobile
       // WebViews often do not have the dashboard cookie available.
-      const page = style === "modern" ? "./modern.html" : style === "legacy" ? "./legacy.html" : "./people.html";
+      const page =
+        forceConsole || hasPendingAtlas
+          ? "./legacy.html"
+          : style === "modern"
+            ? "./modern.html"
+            : style === "legacy"
+              ? "./legacy.html"
+              : "./people.html";
       const target = new URL(page, location.href);
       target.search = location.search;
       target.hash = location.hash;

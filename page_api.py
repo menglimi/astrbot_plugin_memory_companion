@@ -1163,6 +1163,8 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "session_dict",
         "clusters",
         "knn_links",
+        "geo_index",
+        "geo_name_index",
         "timeline",
         "columns",
     ),
@@ -1218,6 +1220,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "total_searched",
     ),
     "/atlas/preview": ("items", "edges"),
+    "/atlas/pending-intent": ("pending", "intent"),
     "/atlas/rebuild": (
         "rebuilt",
         "vector_count",
@@ -1236,6 +1239,7 @@ ATLAS_GRAPH_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/graph"]
 ATLAS_EGO_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/ego"]
 ATLAS_PROBE_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/probe"]
 ATLAS_PREVIEW_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/preview"]
+ATLAS_PENDING_INTENT_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/pending-intent"]
 ATLAS_REBUILD_FIELDS = ENDPOINT_FIELD_CONTRACT["/atlas/rebuild"]
 
 THEME_NAME_TO_KEY = {
@@ -1305,6 +1309,7 @@ UI_VIEW_ENDPOINTS = {
         "/atlas/ego",
         "/atlas/probe",
         "/atlas/preview",
+        "/atlas/pending-intent",
         "/atlas/rebuild",
     ),
     "microscope": ("/search", "/search/blocked-items", "/memory/remediate"),
@@ -1559,6 +1564,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/atlas/ego",
         "/atlas/probe",
         "/atlas/preview",
+        "/atlas/pending-intent",
         "/threads",
         "/logs",
         "/context/config",
@@ -1853,6 +1859,7 @@ class PluginPageApi:
             ("/atlas/ego", self.atlas_ego, ["GET"], "MemoryCompanion Memory Atlas ego subgraph"),
             ("/atlas/probe", self.atlas_probe, ["GET"], "MemoryCompanion Memory Atlas semantic probe"),
             ("/atlas/preview", self.atlas_preview, ["GET"], "MemoryCompanion Memory Atlas hover preview"),
+            ("/atlas/pending-intent", self.atlas_pending_intent, ["GET"], "MemoryCompanion Memory Atlas pending navigation intent"),
             ("/atlas/rebuild", self.atlas_rebuild, ["POST"], "MemoryCompanion Memory Atlas cache rebuild"),
             ("/threads", self.threads, ["GET"], "MemoryCompanion Page threads"),
             ("/thread/status", self.thread_status, ["POST"], "MemoryCompanion Page thread status"),
@@ -6689,6 +6696,25 @@ class PluginPageApi:
         except Exception as exc:
             logger.warning("[MemoryCompanion] atlas/preview 端点异常: %s", exc, exc_info=True)
             return self._err("atlas_preview_unavailable", 500)
+
+    async def atlas_pending_intent(self):
+        peek_only = self._query_bool("peek", False)
+        try:
+            from .core.atlas_intent import get_pending_atlas_intent_store
+
+            intent_store = get_pending_atlas_intent_store(self.plugin.service)
+            intent = intent_store.peek_intent() if peek_only else intent_store.consume_intent()
+            return self._no_store(
+                self._ok(
+                    self._declared_payload(
+                        {"pending": intent is not None, "intent": intent},
+                        ATLAS_PENDING_INTENT_FIELDS,
+                    )
+                )
+            )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] atlas/pending-intent 端点异常: %s", exc, exc_info=True)
+            return self._err("atlas_pending_intent_unavailable", 500)
 
     async def atlas_rebuild(self):
         payload = await self._json()

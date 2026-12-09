@@ -15,11 +15,17 @@
       const customCssKey = "memory_companion_custom_css";
       const safeLsGet = (key) => {
         try {
-          const store = window.localStorage;
+          const store = typeof window !== "undefined" && window ? window.localStorage : null;
           return store && typeof store.getItem === "function" ? store.getItem(key) : null;
         } catch (_) {
           return null;
         }
+      };
+      const safeLsRemove = (key) => {
+        try {
+          const store = typeof window !== "undefined" && window ? window.localStorage : null;
+          if (store && typeof store.removeItem === "function") store.removeItem(key);
+        } catch (_) {}
       };
       let theme = "";
       try {
@@ -110,10 +116,10 @@
         };
         let boot = { state: "loading", src: "", dataUrl: "", imageUrl: "", etag: "", updatedAt: "", size: 0 };
         try {
-          const raw = window.localStorage.getItem(cacheKey);
+          const raw = safeLsGet(cacheKey);
           if (raw) {
             if (raw.length > 200000) {
-              try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+              safeLsRemove(cacheKey);
             } else {
               const parsed = JSON.parse(raw);
               if (parsed && typeof parsed === "object" && parsed.v === 1) {
@@ -139,18 +145,18 @@
                       size: Math.max(0, Number(parsed.size) || 0),
                     };
                   } else {
-                    try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+                    safeLsRemove(cacheKey);
                   }
                 } else {
-                  try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+                  safeLsRemove(cacheKey);
                 }
               } else {
-                try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+                safeLsRemove(cacheKey);
               }
             }
           }
         } catch (_) {
-          try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+          safeLsRemove(cacheKey);
         }
         root.dataset.mcBrandIcon = boot.state;
         if (boot.state === "custom" && boot.src) {
@@ -187,7 +193,7 @@
             el.classList.remove("has-custom-icon");
             root.style.removeProperty("--mc-brand-icon-boot-img");
             root.dataset.mcBrandIcon = root.dataset.mcBrandIconHydrated === "1" ? "default" : "loading";
-            try { window.localStorage.removeItem(cacheKey); } catch (_) {}
+            safeLsRemove(cacheKey);
           };
           if (img.getAttribute("src") !== boot.src) img.setAttribute("src", boot.src);
           if (createdImg) frame.appendChild(img);
@@ -260,11 +266,15 @@
           drop();
           return;
         }
-        if (sessionStorage.getItem(KEY) === "1") {
+        const sessStore =
+          typeof sessionStorage !== "undefined"
+            ? sessionStorage
+            : (typeof window !== "undefined" && window ? window.sessionStorage : null);
+        if (!sessStore || typeof sessStore.getItem !== "function" || sessStore.getItem(KEY) === "1") {
           drop();
           return;
         }
-        sessionStorage.setItem(KEY, "1");
+        sessStore.setItem(KEY, "1");
       } catch (_) {
         drop();
         return;

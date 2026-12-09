@@ -427,10 +427,17 @@
 
   function getBridge() {
     if (!globalRoot) return null;
+    if (globalRoot.AstrBotPluginView) return globalRoot.AstrBotPluginView;
     if (globalRoot.AstrBotPluginPage) return globalRoot.AstrBotPluginPage;
     try {
-      if (globalRoot.parent && globalRoot.parent !== globalRoot && globalRoot.parent.AstrBotPluginPage) {
-        return globalRoot.parent.AstrBotPluginPage;
+      if (
+        globalRoot.location &&
+        globalRoot.location.origin &&
+        globalRoot.location.origin !== "null" &&
+        globalRoot.parent &&
+        globalRoot.parent !== globalRoot
+      ) {
+        return globalRoot.parent.AstrBotPluginView || globalRoot.parent.AstrBotPluginPage || null;
       }
     } catch (_) {}
     return null;
