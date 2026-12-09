@@ -326,7 +326,7 @@ process.stdout.write(JSON.stringify(res));
             (r"^\.meta\s*\{([^}]*)\}", ("max-width: 100%;", "overflow-wrap: anywhere;")),
             (r"^\.person-head > div\s*\{([^}]*)\}", ("min-width: 0;",)),
             (r"^\.detail-list \.text\s*\{([^}]*)\}", ("overflow-wrap: anywhere;",)),
-            (r"^\.toast\s*\{([^}]*)\}", ("max-width: min(360px, calc(100vw - 24px));", "width: max-content;", "border-radius: 12px;")),
+            (r"^\.toast\s*\{([^}]*)\}", ("max-width: min(360px, calc(100vw - 24px));", "width: max-content;", "border-radius: var(--mc-radius-md);")),
             (r"^\.drawer\s*\{([^}]*)\}", ("width: min(520px, 100%);", "height: 100dvh;")),
         ):
             m = re.search(selector, self.people_css, re.M)

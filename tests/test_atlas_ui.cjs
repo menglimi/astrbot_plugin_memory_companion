@@ -541,7 +541,7 @@ test("atlas-view.js renders complete cinema-grade HUD markup with accessible rol
   assert.ok(html.includes('id="atlasIndexPanel"'), "应包含全量可搜索目录面板");
   assert.ok(html.includes('class="atlas-dock-sep') && html.includes("暂停漂移") && html.includes("复位") && html.includes("全屏") && html.includes('class="atlas-svg-ico"'), "右下角控制坞应使用统一 1.5px 单色 SVG 图标与克制文案");
   assert.ok(!html.includes('class="atlas-pill-btn is-active atlas-desktop-only" type="button" id="atlasMotionBtn"'), "运行态下暂停按钮不得带突兀选中框");
-  assert.ok(atlasCss.includes("@media (hover: none), (pointer: coarse)") && atlasCss.includes("height: 36px;") && atlasCss.includes("border-radius: 6px;"), "atlas.css 应具备同心 6px/8px 精密圆角 36px 基准控制坞与触屏悬停气泡抑制");
+  assert.ok(atlasCss.includes("@media (hover: none), (pointer: coarse)") && atlasCss.includes("height: 36px;") && atlasCss.includes("border-radius: var(--mc-radius-xs, 6px);"), "atlas.css 应具备同心 6px/8px 精密圆角 36px 基准控制坞与触屏悬停气泡抑制");
   assert.ok(html.includes('id="atlasShortcuts"'), "应包含快捷键速查卡片");
   assert.ok(html.includes('aria-live="polite"'), "应包含无障碍播报区");
   assert.ok(html.includes('role="img"'), "Canvas 应声明 role=img 与动态 aria-label");
@@ -968,7 +968,7 @@ test("3D & 2D deep-zoom clarity: zero additive white-out, sub-linear point size,
 
   // 3. High-contrast opaque architectural chips on 3D floating labels (0 #hex, 0 backdrop-filter, 0 999px pill overload)
   const chipRule = atlasCss.match(/\.atlas-label-chip\s*\{([^}]*)\}/);
-  assert.ok(chipRule && chipRule[1].includes("border-radius: 6px") && chipRule[1].includes("--atlas-stage-solid"), "3D 浮标必须具备高对比度不透明舞台底色与克制 6px 建筑圆角");
+  assert.ok(chipRule && chipRule[1].includes("border-radius: var(--mc-radius-xs, 6px)") && chipRule[1].includes("--atlas-stage-solid"), "3D 浮标必须具备高对比度不透明舞台底色与克制 6px 建筑圆角");
   assert.ok(!chipRule[1].includes("background: transparent"), "3D 浮标不得裸露透明无底色");
 
   // 4. 3D wheel zoom-toward-cursor, minDistance=0.10, double-click recenter & resetCamera()

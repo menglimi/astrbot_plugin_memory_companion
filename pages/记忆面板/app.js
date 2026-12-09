@@ -1583,7 +1583,7 @@ async function go(viewId, options) {
   const navTicket = navGuard ? navGuard.next() : null;
   if (!canInPlace) {
     runActiveViewCleanups();
-    host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:13px"></div>';
+    host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:var(--mc-radius-lg)"></div>';
   }
 
   try {
@@ -2226,7 +2226,7 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
           )
           .join("");
         cur.innerHTML =
-          '<svg viewBox="0 0 ' + W + " " + H + '" style="width:100%;height:128px;display:block;border-radius:var(--r-xs);background:var(--space-1)" aria-hidden="true">' +
+          '<svg viewBox="0 0 ' + W + " " + H + '" style="width:100%;height:128px;display:block;border-radius:var(--mc-radius-xs);background:var(--space-1)" aria-hidden="true">' +
           lines + circles + "</svg>";
       })
       .catch(() => {

@@ -149,7 +149,13 @@ test("theme-tokens.css stays 100% in sync with app.css across default dark/light
           `${id} --text-3(${tokBlock["--text-3"]}) on ${surfaceKey}(${tokBlock[surfaceKey]}) WCAG AA 失败: ${ratio.toFixed(2)}:1`
         );
       }
-      assert.ok(contrastRatio(ink, tokBlock["--accent"]) >= 4.5, `${id} accent-ink/accent WCAG AA 失败`);
+      assert.ok(contrastRatio(ink, tokBlock["--accent"]) >= 4.6, `${id} accent-ink/accent WCAG AA >= 4.6:1 失败`);
+      if (mode === "light") {
+        assert.ok(
+          contrastRatio(tokBlock["--bg"], tokBlock["--accent"]) >= 4.6,
+          `${id} --bg(${tokBlock["--bg"]})/--accent(${tokBlock["--accent"]}) WCAG AA >= 4.6:1 失败`
+        );
+      }
       assert.ok(contrastRatio(accentText, card) >= 4.5, `${id} accent-text/card WCAG AA 失败`);
       assert.ok(contrastRatio(tokBlock["--accent"], card) >= 3.0, `${id} accent/card UI WCAG AA 失败`);
     }
@@ -607,7 +613,7 @@ test(
       assert.equal(peopleFirstFrame.bgColor, legacyLightYingying.bgColor, "people.html 与 legacy.html 首帧底色必须 100% 一致");
       assert.equal(peopleFirstFrame.cssAccent, legacyLightYingying.cssAccent, "people.html 与 legacy.html 强调色必须 100% 一致");
       assert.equal(peopleFirstFrame.cssBg, "#f6f3f5");
-      assert.equal(peopleFirstFrame.cssAccent, "#e11f71");
+      assert.equal(peopleFirstFrame.cssAccent, "#cf1c68");
 
       // Wait for cards to render and verify 1280px zero overflow
       await page.waitForSelector(".card", { timeout: 5000 });
@@ -637,7 +643,7 @@ test(
       // 4) Check additional Chinese palettes (huangbaiyou dark, tianpiao light, yuebai dark) for 100% legacy <-> people parity
       for (const [theme, palette, expectedBg, expectedAccent] of [
         ["dark", "huangbaiyou", "#0e0d09", "#fff799"],
-        ["light", "tianpiao", "#f3f6f5", "#3e8364"],
+        ["light", "tianpiao", "#f3f6f5", "#3a795d"],
         ["dark", "yuebai", "#090c0e", "#d4e5ef"],
       ]) {
         config.theme = theme;
