@@ -120,6 +120,7 @@ def _insert_memory(
     if sync_fts and store is not None:
         row = conn.execute("SELECT rowid AS _fts_rowid, * FROM memories WHERE id = ?", (memory_id,)).fetchone()
         store._upsert_memory_fts_row(row)
+        store._sync_memory_person_links_in_tx_sync(row)
     return rowid
 
 
@@ -213,8 +214,8 @@ class HealthClinicCoreTests(unittest.IsolatedAsyncioTestCase):
         scan = await run_health_clinic_scan(self.store)
         self.assertTrue(scan["ok"])
         self.assertEqual("healthy", scan["overall_status"])
-        self.assertEqual(5, scan["total_probes"])
-        self.assertEqual(5, scan["healthy_count"])
+        self.assertEqual(len(HEALTH_CLINIC_PROBES), scan["total_probes"])
+        self.assertEqual(len(HEALTH_CLINIC_PROBES), scan["healthy_count"])
         self.assertEqual(0, scan["issue_count"])
         self.assertEqual(0, scan["total_affected"])
         self.assertEqual(list(HEALTH_CLINIC_PROBES), [p["probe_id"] for p in scan["probes"]])
@@ -275,7 +276,7 @@ class HealthClinicCoreTests(unittest.IsolatedAsyncioTestCase):
 
         scan_after = await run_health_clinic_scan(self.store)
         self.assertEqual("healthy", scan_after["overall_status"])
-        self.assertEqual(5, scan_after["healthy_count"])
+        self.assertEqual(len(HEALTH_CLINIC_PROBES), scan_after["healthy_count"])
         self.assertEqual(0, scan_after["issue_count"])
 
     async def test_probe1_onebot_platform_alias_conflict_preview_repair_and_idempotency(self) -> None:

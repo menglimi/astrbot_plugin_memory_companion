@@ -822,6 +822,10 @@ class MemoryStore(SummaryBatchStore):
     # 2.3.7 给旧库补一次"轻重"：不够格的保持原样，够格的钉住，一条都不删。
     MEMORY_TIER_BACKFILL_VERSION = "memory-tier-v1"
     MEMORY_TIER_BACKFILL_CHUNK = 500
+    # 群聊人物记忆关联表零成本无损历史回溯迁移（幂等分批 500 条）
+    MEMORY_PERSON_LINKS_BACKFILL_KEY = "memory_person_links_backfill_v1"
+    MEMORY_PERSON_LINKS_BACKFILL_VERSION = "v1"
+    MEMORY_PERSON_LINKS_BACKFILL_CHUNK = 500
 
     PROFILE_MEMORY_TYPES = frozenset({"user_profile", "user_preference", "user_habit"})
 
@@ -2611,6 +2615,45 @@ class MemoryStore(SummaryBatchStore):
                     PRIMARY KEY (bot_id, platform, user_id)
                 );
 
+                -- 记忆与人物的规范化关联索引表：不复制 memories 本体，零向量/FTS 膨胀，
+                -- 让私聊摘要、个人断言与群聊摘要中的人物归属统一走复合索引查询。
+                CREATE TABLE IF NOT EXISTS memory_person_links (
+                    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL,
+                    bot_id TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT '',
+                    group_id TEXT NOT NULL DEFAULT '',
+                    link_role TEXT NOT NULL DEFAULT 'participant'
+                        CHECK(link_role IN ('subject', 'fact_subject', 'participant')),
+                    fact_excerpt TEXT NOT NULL DEFAULT '',
+                    occurred_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (memory_id, user_id, link_role)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_mpl_user_bot_occ
+                    ON memory_person_links(user_id, bot_id, occurred_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_mpl_bot_role_user
+                    ON memory_person_links(bot_id, link_role, user_id);
+                CREATE INDEX IF NOT EXISTS idx_mpl_memory
+                    ON memory_person_links(memory_id);
+
+                -- 单人维度的共享群聊记忆解绑/屏蔽记录：忘掉某条共享群聊记忆时只解绑该人，
+                -- 绝不删除其他群友共享的群聊摘要本体，也防止后续回溯重新挂回。
+                CREATE TABLE IF NOT EXISTS memory_person_link_suppressions (
+                    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL,
+                    bot_id TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT 'user_forget',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (memory_id, user_id, bot_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_mpls_user_bot
+                    ON memory_person_link_suppressions(user_id, bot_id);
+
                 CREATE TABLE IF NOT EXISTS timeline (
                     id TEXT PRIMARY KEY,
                     event_type TEXT NOT NULL DEFAULT '',
@@ -3081,6 +3124,7 @@ class MemoryStore(SummaryBatchStore):
             pre_knowledge_indexes = self._table_index_names_sync("knowledge_nodes")
             pre_embedding_indexes = self._table_index_names_sync("memory_embeddings")
             pre_injection_log_indexes = self._table_index_names_sync("injection_logs")
+            pre_mpl_indexes = self._table_index_names_sync("memory_person_links")
             self._ensure_memory_columns_sync()
             try:
                 # 旧库第一次启动时补一次"轻重"；失败也只警告，不能挡住她开机。
@@ -3088,19 +3132,6 @@ class MemoryStore(SummaryBatchStore):
             except Exception as exc:
                 logger.warning(
                     "[MemoryCompanion] 旧记忆轻重补档失败（下次启动再试）: %s", exc
-                )
-            try:
-                # 旧库升级后先按已有记忆把每个人的分量算出来，打开面板就能看到人，
-                # 不用等到下一次聊天。只在分量表为空时做一次。
-                seeded = self._seed_person_weights_if_empty_sync(500)
-                if seeded:
-                    logger.info(
-                        "[MemoryCompanion] 旧记忆里的 %s 个人已先算好分量（人物面板直接能看）",
-                        seeded,
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "[MemoryCompanion] 旧记忆分量初始化失败（不影响记忆本身）: %s", exc
                 )
             self._ensure_timeline_columns_sync()
             self._ensure_acl_columns_sync()
@@ -3507,6 +3538,45 @@ class MemoryStore(SummaryBatchStore):
             self._reload_context_checkpoint_sessions_locked()
             # From here on a reconnect must find this schema, never a fresh file.
             self._schema_ready = True
+        try:
+            # 0-Token 幂等历史回溯：分批 500 条提交并让出锁，打通群聊人物记忆关联。
+            backfill_report = self.backfill_memory_person_links_sync(
+                force=False,
+                refresh_weights=True,
+            )
+            if not backfill_report.get("skipped") and int(backfill_report.get("links_written") or 0) > 0:
+                logger.info(
+                    "[MemoryCompanion] 群聊人物记忆关联历史回溯完成: memories=%s group_summaries=%s/%s links=%s weights_refreshed=%s",
+                    backfill_report.get("memories_scanned", 0),
+                    backfill_report.get("group_summaries_linked", 0),
+                    backfill_report.get("group_summaries_scanned", 0),
+                    backfill_report.get("links_written", 0),
+                    backfill_report.get("weights_refreshed", 0),
+                )
+        except Exception as exc:
+            logger.warning(
+                "[MemoryCompanion] 人物记忆关联回溯失败（不影响正常启动，下次启动重试）: %s",
+                exc,
+            )
+        with self._lock:
+            self._refresh_table_stats_if_needed_sync(
+                "memory_person_links",
+                pre_mpl_indexes,
+                {"idx_mpl_user_bot_occ", "idx_mpl_bot_role_user", "idx_mpl_memory"},
+            )
+            self._conn.commit()
+        try:
+            # 旧库升级后若分量表仍为空，先按已有记忆与关联把每个人的分量算出来。
+            seeded = self._seed_person_weights_if_empty_sync(500)
+            if seeded:
+                logger.info(
+                    "[MemoryCompanion] 旧记忆里的 %s 个人已先算好分量（人物面板直接能看）",
+                    seeded,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[MemoryCompanion] 旧记忆分量初始化失败（不影响记忆本身）: %s", exc
+            )
 
     def _table_index_names_sync(self, table_name: str) -> set[str]:
         return {
@@ -3530,6 +3600,7 @@ class MemoryStore(SummaryBatchStore):
             "knowledge_nodes",
             "memory_embeddings",
             "injection_logs",
+            "memory_person_links",
         }:
             raise ValueError(f"Unsupported stats refresh table: {table_name}")
         post_indexes = self._table_index_names_sync(table_name)
@@ -5157,6 +5228,716 @@ class MemoryStore(SummaryBatchStore):
             if exhausted:
                 break
         return retiered
+
+    # ------------------------------------------------------------------
+    # memory_person_links 原子同步、0-Token 历史回溯与单人解绑
+    # ------------------------------------------------------------------
+    _MPL_ROLE_PRIORITY_SQL = (
+        "CASE link_role WHEN 'subject' THEN 3 WHEN 'fact_subject' THEN 2 ELSE 1 END"
+    )
+    _MPL_SKIP_USER_IDS = frozenset({"", "self", "bot", "unknown"})
+
+    def _resolve_event_speakers_in_tx_sync(
+        self,
+        event_ids: list[str] | tuple[str, ...] | set[str],
+        *,
+        batch_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> tuple[dict[str, str], dict[str, list[str]]]:
+        """在当前事务内批量反查事件说话人（timeline UNION message_source_tombstones）。
+
+        返回 ``(speaker_by_event_id, event_ids_by_batch_id)``；仅统计 ``event_type='user_message'``
+        的真实用户发言，自动按 400 条分块避免 SQLite 绑定参数上限。
+        """
+        batch_event_map: dict[str, list[str]] = {}
+        needed_ids: list[str] = [
+            clean_text(eid, 160) for eid in (event_ids or []) if clean_text(eid, 160)
+        ]
+        cleaned_batches = [
+            clean_text(bid, 160) for bid in (batch_ids or []) if clean_text(bid, 160)
+        ]
+        if cleaned_batches and self._table_exists_sync("summary_batch_events"):
+            for chunk in self._chunk_ids(list(dict.fromkeys(cleaned_batches)), 400):
+                marks = ",".join("?" for _ in chunk)
+                for row in self._conn.execute(
+                    f"SELECT batch_id, event_id FROM summary_batch_events WHERE batch_id IN ({marks})",
+                    chunk,
+                ).fetchall():
+                    bid = clean_text(row["batch_id"], 160)
+                    eid = clean_text(row["event_id"], 160)
+                    if bid and eid:
+                        batch_event_map.setdefault(bid, []).append(eid)
+                        needed_ids.append(eid)
+
+        unique_ids = list(dict.fromkeys(needed_ids))
+        if not unique_ids:
+            return {}, batch_event_map
+
+        speaker_by_event: dict[str, str] = {}
+        has_timeline = self._table_exists_sync("timeline")
+        has_tombstones = self._table_exists_sync("message_source_tombstones")
+        if has_timeline:
+            for chunk in self._chunk_ids(unique_ids, 400):
+                marks = ",".join("?" for _ in chunk)
+                for row in self._conn.execute(
+                    f"SELECT id, subject_id FROM timeline "
+                    f"WHERE id IN ({marks}) AND event_type='user_message'",
+                    chunk,
+                ).fetchall():
+                    eid = clean_text(row["id"], 160)
+                    sid = clean_text(row["subject_id"], 120)
+                    if eid and sid:
+                        speaker_by_event[eid] = sid
+        if has_tombstones:
+            missing_ids = [eid for eid in unique_ids if eid not in speaker_by_event]
+            for chunk in self._chunk_ids(missing_ids, 400):
+                marks = ",".join("?" for _ in chunk)
+                for row in self._conn.execute(
+                    f"SELECT source_id, subject_id FROM message_source_tombstones "
+                    f"WHERE source_id IN ({marks}) AND event_type='user_message'",
+                    chunk,
+                ).fetchall():
+                    eid = clean_text(row["source_id"], 160)
+                    sid = clean_text(row["subject_id"], 120)
+                    if eid and sid:
+                        speaker_by_event[eid] = sid
+        return speaker_by_event, batch_event_map
+
+    def _extract_memory_person_link_specs_in_tx_sync(
+        self,
+        record_or_row: Any,
+        *,
+        rows: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        source_event_ids: list[str] | tuple[str, ...] | None = None,
+        event_speakers: dict[str, str] | None = None,
+        batch_events: dict[str, list[str]] | None = None,
+        now: str = "",
+    ) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+        """从单条 MemoryRecord 或 memories 行提取规范化人物链接。"""
+        if isinstance(record_or_row, MemoryRecord):
+            memory_id = clean_text(record_or_row.id, 120)
+            memory_type = clean_text(record_or_row.memory_type, 80).lower()
+            subject_kind = clean_text(getattr(record_or_row.subject, "kind", ""), 40).lower()
+            subject_id = clean_text(getattr(record_or_row.subject, "id", ""), 120)
+            bot_id = clean_text(record_or_row.owner_bot_id, 120)
+            platform = clean_text(record_or_row.platform, 40)
+            scope = clean_text(record_or_row.scope, 40).lower()
+            group_id = clean_text(record_or_row.group_id, 120)
+            occurred_at = clean_text(
+                record_or_row.occurred_at or record_or_row.created_at or record_or_row.updated_at or now,
+                80,
+            )
+            created_at = clean_text(record_or_row.created_at or now, 80)
+            metadata = record_or_row.metadata if isinstance(record_or_row.metadata, dict) else {}
+        else:
+            raw = dict(record_or_row) if not isinstance(record_or_row, dict) else record_or_row
+            memory_id = clean_text(raw.get("id"), 120)
+            memory_type = clean_text(raw.get("memory_type"), 80).lower()
+            subject_kind = clean_text(raw.get("subject_kind"), 40).lower()
+            subject_id = clean_text(raw.get("subject_id"), 120)
+            bot_id = clean_text(raw.get("owner_bot_id"), 120)
+            platform = clean_text(raw.get("platform"), 40)
+            scope = clean_text(raw.get("scope"), 40).lower()
+            group_id = clean_text(raw.get("group_id"), 120)
+            occurred_at = clean_text(
+                raw.get("occurred_at") or raw.get("created_at") or raw.get("updated_at") or now,
+                80,
+            )
+            created_at = clean_text(raw.get("created_at") or now, 80)
+            raw_meta = raw.get("metadata")
+            metadata = raw_meta if isinstance(raw_meta, dict) else json_loads(raw_meta, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+
+        stamp = clean_text(now, 80) or utc_now()
+        common = {
+            "memory_id": memory_id,
+            "bot_id": bot_id,
+            "platform": platform,
+            "scope": scope,
+            "group_id": group_id,
+            "occurred_at": occurred_at or stamp,
+            "created_at": created_at or stamp,
+            "updated_at": stamp,
+        }
+        if not memory_id:
+            return common, []
+
+        links: list[tuple[str, str, str]] = []
+        subject_users: set[str] = set()
+        if subject_kind == "user" and subject_id and subject_id not in {"self", "unknown"}:
+            links.append((subject_id, "subject", ""))
+            subject_users.add(subject_id)
+
+        if scope == "group" and memory_type == "conversation_summary":
+            bot_skip = set(self._MPL_SKIP_USER_IDS)
+            if bot_id:
+                bot_skip.add(bot_id)
+            if subject_kind == "bot" and subject_id:
+                bot_skip.add(subject_id)
+
+            raw_participants: list[str] = []
+            meta_parts = metadata.get("participant_user_ids")
+            if isinstance(meta_parts, list):
+                for item in meta_parts:
+                    uid = clean_text(item, 120)
+                    if uid and uid not in bot_skip and uid not in raw_participants:
+                        raw_participants.append(uid)
+            single_part = clean_text(metadata.get("participant_user_id"), 120)
+            if single_part and single_part not in bot_skip and single_part not in raw_participants:
+                raw_participants.append(single_part)
+
+            traced_facts = metadata.get("key_facts_with_refs")
+            if not isinstance(traced_facts, list):
+                traced_facts = []
+
+            speaker_map: dict[str, str] = dict(event_speakers or {})
+            row_event_ids: list[str] = []
+            if rows:
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    if clean_text(row.get("event_type"), 40).lower() != "user_message":
+                        continue
+                    eid = clean_text(row.get("id"), 160)
+                    sid = clean_text(row.get("subject_id"), 120)
+                    if eid and sid:
+                        speaker_map[eid] = sid
+                        row_event_ids.append(eid)
+                    elif sid and sid not in bot_skip and sid not in raw_participants:
+                        raw_participants.append(sid)
+
+            meta_source_ids = [
+                clean_text(eid, 160)
+                for eid in (metadata.get("source_event_ids") or [])
+                if clean_text(eid, 160)
+            ] if isinstance(metadata.get("source_event_ids"), list) else []
+            passed_source_ids = [
+                clean_text(eid, 160)
+                for eid in (source_event_ids or [])
+                if clean_text(eid, 160)
+            ]
+            combined_source_ids = list(dict.fromkeys([*meta_source_ids, *passed_source_ids, *row_event_ids]))
+            batch_id = clean_text(metadata.get("summary_batch_id"), 160)
+            if not combined_source_ids and batch_id and batch_events and batch_id in batch_events:
+                combined_source_ids = list(batch_events[batch_id])
+
+            needs_ref_lookup: list[str] = []
+            for item in traced_facts:
+                if not isinstance(item, dict):
+                    continue
+                sids = [
+                    clean_text(s, 120)
+                    for s in (item.get("subject_ids") or [])
+                    if clean_text(s, 120) not in bot_skip
+                ] if isinstance(item.get("subject_ids"), list) else []
+                if not sids and isinstance(item.get("refs"), list):
+                    for ref in item.get("refs") or []:
+                        cleaned_ref = clean_text(ref, 160)
+                        if cleaned_ref and cleaned_ref not in speaker_map:
+                            needs_ref_lookup.append(cleaned_ref)
+
+            needs_part_lookup: list[str] = []
+            needs_batch_lookup: list[str] = []
+            if not raw_participants:
+                for eid in combined_source_ids:
+                    if eid not in speaker_map:
+                        needs_part_lookup.append(eid)
+                if not combined_source_ids and batch_id and not (batch_events and batch_id in batch_events):
+                    needs_batch_lookup.append(batch_id)
+
+            if (needs_ref_lookup or needs_part_lookup or needs_batch_lookup) and event_speakers is None:
+                resolved, resolved_batches = self._resolve_event_speakers_in_tx_sync(
+                    [*needs_ref_lookup, *needs_part_lookup],
+                    batch_ids=needs_batch_lookup,
+                )
+                speaker_map.update(resolved)
+                if batch_id and not combined_source_ids and batch_id in resolved_batches:
+                    combined_source_ids = list(resolved_batches[batch_id])
+
+            # 1) fact_subject: 明确归属给群友的单条事实（支持 subject_ids 与唯一 refs 说话人反查）
+            facts_by_user: dict[str, list[str]] = {}
+            for item in traced_facts:
+                if not isinstance(item, dict):
+                    continue
+                fact_text = clean_text(item.get("fact"), 240)
+                if not fact_text:
+                    continue
+                sids = [
+                    clean_text(s, 120)
+                    for s in (item.get("subject_ids") or [])
+                    if clean_text(s, 120) not in bot_skip
+                ] if isinstance(item.get("subject_ids"), list) else []
+                if not sids and isinstance(item.get("refs"), list):
+                    ref_speakers = list(
+                        dict.fromkeys(
+                            speaker_map[cleaned_ref]
+                            for ref in (item.get("refs") or [])
+                            if (cleaned_ref := clean_text(ref, 160)) in speaker_map
+                            and speaker_map[cleaned_ref] not in bot_skip
+                        )
+                    )
+                    if len(ref_speakers) == 1:
+                        sids = ref_speakers
+                for uid in dict.fromkeys(sids):
+                    if uid in subject_users:
+                        continue
+                    bucket = facts_by_user.setdefault(uid, [])
+                    if fact_text not in bucket:
+                        bucket.append(fact_text)
+
+            for uid, fact_list in facts_by_user.items():
+                excerpt = clean_text("；".join(fact_list[:3]), 280)
+                links.append((uid, "fact_subject", excerpt))
+
+            # 2) participant: 实际发言参与本段群聊的群友
+            if not raw_participants and combined_source_ids:
+                for eid in combined_source_ids:
+                    sid = speaker_map.get(eid, "")
+                    if sid and sid not in bot_skip and sid not in raw_participants:
+                        raw_participants.append(sid)
+
+            for uid in raw_participants[:64]:
+                if uid in subject_users:
+                    continue
+                links.append((uid, "participant", ""))
+
+        return common, links
+
+    def _sync_memory_person_links_in_tx_sync(
+        self,
+        record_or_row: Any,
+        *,
+        rows: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        source_event_ids: list[str] | tuple[str, ...] | None = None,
+        event_speakers: dict[str, str] | None = None,
+        batch_events: dict[str, list[str]] | None = None,
+        now: str = "",
+        replace_existing: bool = True,
+    ) -> int:
+        """单一事务内同步点：将单条记忆的关联关系原子写入 memory_person_links。"""
+        if not self._table_exists_sync("memory_person_links"):
+            return 0
+        common, specs = self._extract_memory_person_link_specs_in_tx_sync(
+            record_or_row,
+            rows=rows,
+            source_event_ids=source_event_ids,
+            event_speakers=event_speakers,
+            batch_events=batch_events,
+            now=now,
+        )
+        memory_id = common["memory_id"]
+        if not memory_id:
+            return 0
+
+        bot_id = common["bot_id"]
+        suppressed_users: set[str] = set()
+        if specs and self._table_exists_sync("memory_person_link_suppressions"):
+            for s_row in self._conn.execute(
+                "SELECT user_id, bot_id FROM memory_person_link_suppressions WHERE memory_id=?",
+                (memory_id,),
+            ).fetchall():
+                s_uid = clean_text(s_row["user_id"], 120)
+                s_bot = clean_text(s_row["bot_id"], 120)
+                if s_uid and (s_bot == "" or s_bot == bot_id):
+                    suppressed_users.add(s_uid)
+
+        filtered_specs = [
+            (uid, role, excerpt)
+            for uid, role, excerpt in specs
+            if uid not in suppressed_users
+        ]
+
+        if replace_existing:
+            self._conn.execute(
+                "DELETE FROM memory_person_links WHERE memory_id=?",
+                (memory_id,),
+            )
+
+        if not filtered_specs:
+            return 0
+
+        self._conn.executemany(
+            """
+            INSERT INTO memory_person_links (
+                memory_id, user_id, bot_id, platform, scope, group_id,
+                link_role, fact_excerpt, occurred_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(memory_id, user_id, link_role) DO UPDATE SET
+                bot_id=excluded.bot_id,
+                platform=excluded.platform,
+                scope=excluded.scope,
+                group_id=excluded.group_id,
+                fact_excerpt=excluded.fact_excerpt,
+                occurred_at=excluded.occurred_at,
+                updated_at=excluded.updated_at
+            """,
+            [
+                (
+                    memory_id,
+                    uid,
+                    bot_id,
+                    common["platform"],
+                    common["scope"],
+                    common["group_id"],
+                    role,
+                    excerpt,
+                    common["occurred_at"],
+                    common["created_at"],
+                    common["updated_at"],
+                )
+                for uid, role, excerpt in filtered_specs
+            ],
+        )
+        return len(filtered_specs)
+
+    def _refresh_person_weights_for_memory_sync(self, memory_id: str) -> int:
+        """在总结批次落库提交后，为本条记忆关联的人物执行轻量增量分量刷新（不覆写人工分量）。"""
+        mid = clean_text(memory_id, 120)
+        if not mid or not self._table_exists_sync("memory_person_links"):
+            return 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT user_id, platform, bot_id "
+                "FROM memory_person_links WHERE memory_id=?",
+                (mid,),
+            ).fetchall()
+        keys = [
+            (
+                clean_text(row["user_id"], 120),
+                clean_text(row["platform"], 40),
+                clean_text(row["bot_id"], 120),
+            )
+            for row in rows
+            if clean_text(row["user_id"], 120)
+        ]
+        if not keys:
+            return 0
+        refreshed = 0
+        for user_id, platform, bot_id in keys:
+            with self._lock:
+                existing = self._conn.execute(
+                    "SELECT source, correction FROM person_weights "
+                    "WHERE bot_id=? AND platform=? AND user_id=?",
+                    (bot_id, platform, user_id),
+                ).fetchone()
+            if existing is not None and (
+                clean_text(existing["source"], 40).lower() == "user"
+                or int(existing["correction"] or 0) != 0
+            ):
+                continue
+            self._refresh_person_weight_sync(user_id, platform, bot_id)
+            refreshed += 1
+        return refreshed
+
+    async def backfill_memory_person_links(
+        self,
+        *,
+        force: bool = False,
+        refresh_weights: bool = True,
+        chunk_size: int = 500,
+    ) -> dict[str, Any]:
+        """0-Token 幂等历史回溯迁移：为历史记忆与群聊摘要补建 memory_person_links 并刷新自动分量。"""
+        return await self._run_sync(
+            self.backfill_memory_person_links_sync,
+            force=bool(force),
+            refresh_weights=bool(refresh_weights),
+            chunk_size=int(chunk_size),
+        )
+
+    def backfill_memory_person_links_sync(
+        self,
+        *,
+        force: bool = False,
+        refresh_weights: bool = True,
+        chunk_size: int = 500,
+    ) -> dict[str, Any]:
+        """分批 500 条让出锁的 0-Token 幂等回溯迁移（memory_person_links_backfill_v1）。
+
+        - 综合 ``participant_user_ids``、``key_facts_with_refs[].subject_ids``、
+          ``source_event_ids`` 与 ``timeline UNION message_source_tombstones`` 无损回溯。
+        - 绝不调用 LLM、绝不复制 memories 行、绝不覆盖任何 ``source='user'`` 或 ``correction!=0`` 分量。
+        """
+        started = time.perf_counter()
+        key = self.MEMORY_PERSON_LINKS_BACKFILL_KEY
+        target_version = self.MEMORY_PERSON_LINKS_BACKFILL_VERSION
+        safe_chunk = max(1, min(self.MEMORY_PERSON_LINKS_BACKFILL_CHUNK, int(chunk_size or 500)))
+
+        with self._lock:
+            if not self._table_exists_sync("memory_person_links"):
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "memory_person_links_table_missing",
+                }
+            marker_row = self._conn.execute(
+                "SELECT value FROM schema_metadata WHERE key=?",
+                (key,),
+            ).fetchone()
+            marker = clean_text(marker_row["value"], 240) if marker_row else ""
+            version, _, cursor = marker.partition("|")
+            if not force and version == target_version and not cursor:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "version": target_version,
+                    "memories_scanned": 0,
+                    "group_summaries_scanned": 0,
+                    "group_summaries_linked": 0,
+                    "links_written": 0,
+                    "subject_links": 0,
+                    "fact_subject_links": 0,
+                    "participant_links": 0,
+                    "weights_refreshed": 0,
+                    "manual_weights_preserved": 0,
+                    "chunks": 0,
+                    "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+            if force or version != target_version:
+                cursor = ""
+
+        memories_scanned = 0
+        group_summaries_scanned = 0
+        group_summaries_linked = 0
+        links_written = 0
+        role_counts = {"subject": 0, "fact_subject": 0, "participant": 0}
+        chunks = 0
+
+        while True:
+            with self._lock, self._transaction_sync():
+                rows = self._conn.execute(
+                    """
+                    SELECT id, memory_type, subject_kind, subject_id, owner_bot_id,
+                           platform, scope, group_id, occurred_at, created_at, updated_at, metadata
+                    FROM memories
+                    WHERE id > ?
+                      AND lifecycle != 'archived'
+                      AND COALESCE(validity_status, 'active') NOT IN
+                          ('archived', 'deleted', 'superseded', 'quarantined')
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (cursor, safe_chunk),
+                ).fetchall()
+                if not rows:
+                    self._conn.execute(
+                        """
+                        INSERT INTO schema_metadata(key, value, updated_at)
+                        VALUES(?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                        """,
+                        (key, target_version, utc_now()),
+                    )
+                    break
+
+                chunks += 1
+                chunk_now = utc_now()
+                # 为本批 500 条中的群聊摘要做一次批量说话人反查（0 N+1）
+                parsed_rows: list[dict[str, Any]] = []
+                batch_event_ids: list[str] = []
+                batch_ids_to_resolve: list[str] = []
+                for mem_row in rows:
+                    item = dict(mem_row)
+                    meta = json_loads(item.get("metadata"), {})
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    item["metadata"] = meta
+                    parsed_rows.append(item)
+                    if (
+                        clean_text(item.get("scope"), 40).lower() == "group"
+                        and clean_text(item.get("memory_type"), 80).lower() == "conversation_summary"
+                    ):
+                        has_parts = bool(
+                            (isinstance(meta.get("participant_user_ids"), list) and meta.get("participant_user_ids"))
+                            or clean_text(meta.get("participant_user_id"), 120)
+                        )
+                        if not has_parts:
+                            src_ids = meta.get("source_event_ids")
+                            if isinstance(src_ids, list) and src_ids:
+                                batch_event_ids.extend(
+                                    clean_text(eid, 160) for eid in src_ids if clean_text(eid, 160)
+                                )
+                            else:
+                                bid = clean_text(meta.get("summary_batch_id"), 160)
+                                if bid:
+                                    batch_ids_to_resolve.append(bid)
+                        traced = meta.get("key_facts_with_refs")
+                        if isinstance(traced, list):
+                            for fact_item in traced:
+                                if not isinstance(fact_item, dict):
+                                    continue
+                                if not (
+                                    isinstance(fact_item.get("subject_ids"), list)
+                                    and fact_item.get("subject_ids")
+                                ) and isinstance(fact_item.get("refs"), list):
+                                    batch_event_ids.extend(
+                                        clean_text(ref, 160)
+                                        for ref in fact_item.get("refs") or []
+                                        if clean_text(ref, 160)
+                                    )
+
+                event_speakers, batch_events = self._resolve_event_speakers_in_tx_sync(
+                    batch_event_ids,
+                    batch_ids=batch_ids_to_resolve,
+                )
+
+                for item in parsed_rows:
+                    cursor = clean_text(item.get("id"), 120)
+                    memories_scanned += 1
+                    is_group_summary = (
+                        clean_text(item.get("scope"), 40).lower() == "group"
+                        and clean_text(item.get("memory_type"), 80).lower() == "conversation_summary"
+                    )
+                    if is_group_summary:
+                        group_summaries_scanned += 1
+                    common, specs = self._extract_memory_person_link_specs_in_tx_sync(
+                        item,
+                        event_speakers=event_speakers,
+                        batch_events=batch_events,
+                        now=chunk_now,
+                    )
+                    written = self._sync_memory_person_links_in_tx_sync(
+                        item,
+                        event_speakers=event_speakers,
+                        batch_events=batch_events,
+                        now=chunk_now,
+                        replace_existing=force,
+                    )
+                    if written > 0:
+                        links_written += written
+                        if is_group_summary:
+                            group_summaries_linked += 1
+                        for _, role, _ in specs:
+                            if role in role_counts:
+                                role_counts[role] += 1
+
+                exhausted = len(rows) < safe_chunk
+                next_marker = target_version if exhausted else f"{target_version}|{cursor}"
+                self._conn.execute(
+                    """
+                    INSERT INTO schema_metadata(key, value, updated_at)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (key, next_marker, utc_now()),
+                )
+            if exhausted:
+                break
+            # 显式让出调度片，避免大库回溯阻塞并发读/写请求
+            time.sleep(0)
+
+        weights_refreshed = 0
+        manual_preserved = 0
+        with self._lock:
+            manual_row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM person_weights "
+                "WHERE LOWER(COALESCE(NULLIF(TRIM(source), ''), 'auto')) = 'user' "
+                "   OR COALESCE(correction, 0) != 0"
+            ).fetchone()
+            manual_preserved = int(manual_row["n"] or 0) if manual_row else 0
+        if refresh_weights and links_written > 0:
+            weights_refreshed = self._refresh_person_weights_sync(4000, 0)
+        if links_written > 0 or weights_refreshed > 0:
+            self.invalidate_registered_caches(reason="backfill_memory_person_links")
+        return {
+            "ok": True,
+            "skipped": False,
+            "version": target_version,
+            "memories_scanned": memories_scanned,
+            "group_summaries_scanned": group_summaries_scanned,
+            "group_summaries_linked": group_summaries_linked,
+            "links_written": links_written,
+            "subject_links": role_counts["subject"],
+            "fact_subject_links": role_counts["fact_subject"],
+            "participant_links": role_counts["participant"],
+            "weights_refreshed": weights_refreshed,
+            "manual_weights_preserved": manual_preserved,
+            "chunks": chunks,
+            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+        }
+
+    async def unlink_person_memory(
+        self,
+        *,
+        user_id: str,
+        memory_id: str,
+        bot_id: str = "",
+        reason: str = "user_forget",
+    ) -> dict[str, Any]:
+        """单人维度忘掉/解绑一条记忆：个人记忆放轻，共享群聊摘要仅解绑该人并屏蔽，绝不影响其他群友。"""
+        return await self._run_recoverable_database_operation(
+            self._unlink_person_memory_sync,
+            user_id,
+            memory_id,
+            bot_id,
+            reason,
+        )
+
+    def _unlink_person_memory_sync(
+        self,
+        user_id: str,
+        memory_id: str,
+        bot_id: str = "",
+        reason: str = "user_forget",
+    ) -> dict[str, Any]:
+        uid = clean_text(user_id, 120)
+        mid = clean_text(memory_id, 120)
+        filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
+        reason_clean = clean_text(reason, 60) or "user_forget"
+        if not uid or not mid:
+            return {"ok": False, "code": "invalid_params"}
+        now = utc_now()
+        with self._lock, self._transaction_sync():
+            row = self._conn.execute(
+                "SELECT id, subject_kind, subject_id, scope, owner_bot_id, durability FROM memories WHERE id=?",
+                (mid,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "code": "not_found"}
+            is_direct_owner = (
+                clean_text(row["subject_kind"], 40).lower() == "user"
+                and clean_text(row["subject_id"], 120) == uid
+            )
+            if is_direct_owner:
+                self._conn.execute(
+                    "UPDATE memories SET durability='short', updated_at=? WHERE id=?",
+                    (now, mid),
+                )
+                return {
+                    "ok": True,
+                    "mode": "softened",
+                    "memory_id": mid,
+                    "user_id": uid,
+                    "unlinked_rows": 0,
+                    "suppressed": False,
+                }
+            # 共享群聊摘要：仅删除该用户的 memory_person_links 并记录单人屏蔽，绝不改写 memories 本体。
+            del_sql = "DELETE FROM memory_person_links WHERE memory_id=? AND user_id=?"
+            del_params: list[Any] = [mid, uid]
+            if filter_by_bot:
+                del_sql += " AND bot_id=?"
+                del_params.append(target_bot_id)
+            cur = self._conn.execute(del_sql, del_params)
+            unlinked_rows = int(cur.rowcount or 0)
+            suppress_bot = target_bot_id if filter_by_bot else ""
+            self._conn.execute(
+                """
+                INSERT INTO memory_person_link_suppressions(memory_id, user_id, bot_id, reason, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(memory_id, user_id, bot_id) DO UPDATE SET
+                    reason=excluded.reason,
+                    created_at=excluded.created_at
+                """,
+                (mid, uid, suppress_bot, reason_clean, now),
+            )
+        self.invalidate_registered_caches(reason="unlink_person_memory")
+        return {
+            "ok": True,
+            "mode": "unlinked",
+            "memory_id": mid,
+            "user_id": uid,
+            "unlinked_rows": unlinked_rows,
+            "suppressed": True,
+        }
 
     def _ensure_timeline_columns_sync(self) -> None:
         existing = {
@@ -7042,6 +7823,8 @@ class MemoryStore(SummaryBatchStore):
         "relationship_edges",
         "memory_vectors_shadow",
         "memory_embeddings",
+        "memory_person_link_suppressions",
+        "memory_person_links",
         "identity_relations",
         "identities",
         "memories",
@@ -7665,6 +8448,7 @@ class MemoryStore(SummaryBatchStore):
             "SELECT * FROM memories WHERE id=?", (record.id,)
         ).fetchone()
         self._upsert_memory_fts_row(row)
+        self._sync_memory_person_links_in_tx_sync(row)
         return row
 
     @staticmethod
@@ -10482,6 +11266,7 @@ class MemoryStore(SummaryBatchStore):
         record: MemoryRecord,
         review_reason: str = "",
         _commit: bool = True,
+        _source_event_ids: list[str] | tuple[str, ...] | None = None,
     ) -> str:
         # _commit=False 用于批量写链：由外层事务统一提交，避免逐次 fsync。
         record.ensure_defaults()
@@ -10657,6 +11442,9 @@ class MemoryStore(SummaryBatchStore):
                 )
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (duplicate["id"],)).fetchone()
                 self._upsert_memory_fts_row(row)
+                self._sync_memory_person_links_in_tx_sync(
+                    row, source_event_ids=_source_event_ids
+                )
                 if dup_before_row is not None:
                     try:
                         from .mutation_ledger import (
@@ -10726,6 +11514,9 @@ class MemoryStore(SummaryBatchStore):
                     self._upsert_review_sync(record.id, review_reason or "待人工确认")
                 row = self._conn.execute("SELECT * FROM memories WHERE id=?", (record.id,)).fetchone()
                 self._upsert_memory_fts_row(row)
+                self._sync_memory_person_links_in_tx_sync(
+                    row, source_event_ids=_source_event_ids
+                )
                 inserted_is_core = self._row_is_core_memory(row)
                 if _commit:
                     self._conn.commit()
@@ -11756,7 +12547,61 @@ class MemoryStore(SummaryBatchStore):
                     vt_row["validity_status"], vt_row["lifecycle"], vt_row["valid_to"]
                 ):
                     expired_valid_to += 1
+
+            # 群聊人物卡（ScopeEnvelope 严格同群隔离）：仅在 env.is_group 且同 group_id 时
+            # 补充最近最多 3 条 fact_subject 事实；严禁跨群泄露，严禁污染私聊人卡。
+            group_fact_rows: list[sqlite3.Row] = []
+            if (
+                env.is_group
+                and env.group_id
+                and self._table_exists_sync("memory_person_links", conn=conn)
+            ):
+                gf_where = (
+                    "mpl.user_id=? AND mpl.link_role='fact_subject' "
+                    "AND mpl.scope='group' AND mpl.group_id=? AND mpl.fact_excerpt!='' "
+                    "AND m.scope='group' AND m.group_id=? "
+                    "AND COALESCE(m.visibility, '') IN ('group_public', 'shareable') "
+                    "AND m.lifecycle!='archived' "
+                    "AND COALESCE(m.validity_status, 'active') = 'active' "
+                    "AND COALESCE(m.sensitivity, 'internal') != 'restricted'"
+                )
+                gf_params: list[Any] = [user_id, env.group_id, env.group_id]
+                if hide_pending:
+                    gf_where += " AND COALESCE(m.review_status, '') != 'pending'"
+                if not include_raw_events:
+                    gf_where += " AND COALESCE(m.lifecycle, '') != 'raw_event'"
+                gf_where += f" AND LOWER(COALESCE(m.platform, '')) IN ({plat_marks})"
+                gf_params.extend(plat_values)
+                if env.strict_session_only and env.session_id:
+                    gf_where += " AND m.session_id=?"
+                    gf_params.append(env.session_id)
+                gf_bot_clause, gf_bot_params = self._bot_scope_clause("m.owner_bot_id", bot_id)
+                if gf_bot_clause:
+                    gf_where += gf_bot_clause
+                    gf_params.extend(gf_bot_params)
+                gf_persona_clause, gf_persona_params = self._metadata_persona_clause(
+                    env.persona_id, include_legacy_persona=include_legacy_persona
+                )
+                if gf_persona_clause:
+                    gf_where += gf_persona_clause.replace("metadata", "m.metadata")
+                    gf_params.extend(gf_persona_params)
+                group_fact_rows = conn.execute(
+                    f"""
+                    SELECT m.id, m.content, m.memory_type, m.importance, m.durability, m.metadata, m.tags,
+                           m.scope, m.visibility, m.sensitivity, m.validity_status, m.valid_to, m.lifecycle,
+                           m.group_id, m.session_id, m.platform, m.owner_bot_id, m.occurred_at, m.created_at,
+                           m.subject_kind, m.subject_id,
+                           mpl.link_role, mpl.fact_excerpt
+                    FROM memory_person_links mpl
+                    JOIN memories m ON m.id = mpl.memory_id
+                    WHERE {gf_where}
+                    ORDER BY mpl.occurred_at DESC
+                    LIMIT 9
+                    """,
+                    gf_params,
+                ).fetchall()
         memories = []
+        seen_memory_ids: set[str] = set()
         for row in rows:
             if not is_active_validity(row["validity_status"], row["lifecycle"], row["valid_to"]):
                 continue
@@ -11768,10 +12613,41 @@ class MemoryStore(SummaryBatchStore):
                 allow_legacy_empty=include_legacy_persona,
             ):
                 continue
-            memories.append(dict(row))
+            item = dict(row)
+            memories.append(item)
+            seen_memory_ids.add(clean_text(item.get("id"), 120))
             if len(memories) >= fetch_limit:
                 break
-        total_count = max(len(memories), int(total_row["total"] or 0) - expired_valid_to) if total_row else len(memories)
+        group_facts_added = 0
+        if group_fact_rows and len(memories) < fetch_limit:
+            max_group_facts = min(3, fetch_limit - len(memories))
+            for row in group_fact_rows:
+                if group_facts_added >= max_group_facts:
+                    break
+                mid = clean_text(row["id"], 120)
+                if not mid or mid in seen_memory_ids:
+                    continue
+                if not is_active_validity(row["validity_status"], row["lifecycle"], row["valid_to"]):
+                    continue
+                row_env = ScopeEnvelope.from_row(row)
+                if row_env.has_attribution_conflict:
+                    continue
+                if not env.persona_matches(
+                    row_env.persona_id,
+                    allow_legacy_empty=include_legacy_persona,
+                ):
+                    continue
+                item = dict(row)
+                excerpt = clean_text(item.get("fact_excerpt"), 280)
+                if excerpt:
+                    item["content"] = excerpt
+                memories.append(item)
+                seen_memory_ids.add(mid)
+                group_facts_added += 1
+        total_count = max(
+            len(memories),
+            int(total_row["total"] or 0) - expired_valid_to + group_facts_added,
+        ) if total_row else len(memories)
         imprint_count = sum(
             1
             for row in memories
@@ -12233,16 +13109,27 @@ class MemoryStore(SummaryBatchStore):
         now = utc_now()
         with self._lock:
             existing = self._conn.execute(
-                "SELECT correction, created_at FROM person_weights"
+                "SELECT weight, correction, band, source, created_at FROM person_weights"
                 " WHERE bot_id=? AND platform=? AND user_id=?",
                 (bot_id, platform, user_id),
             ).fetchone()
+            existing_source = (
+                clean_text(existing["source"], 40).lower() if existing else ""
+            )
             correction = int(existing["correction"] or 0) if existing else 0
             created_at = clean_text(existing["created_at"], 80) if existing else ""
-            weight = self._person_weight_total(
-                computed["weight"], correction, stats["memory_count"]
-            )
-            band = band_of(weight)
+            if existing is not None and existing_source == "user":
+                # 严守人工分量 0 漂移红线：用户亲手设定的目标分量绝不随群聊/记忆增长而偏移。
+                weight = clamp_weight(existing["weight"])
+                correction = max(-100, min(100, weight - int(round(float(computed["weight"] or 0.0)))))
+                band = clean_text(existing["band"], 40) or band_of(weight)
+                final_source = "user"
+            else:
+                weight = self._person_weight_total(
+                    computed["weight"], correction, stats["memory_count"]
+                )
+                band = band_of(weight)
+                final_source = "user" if correction else "auto"
             if (
                 existing is None
                 and int(stats.get("memory_count") or 0) == 0
@@ -12284,7 +13171,7 @@ class MemoryStore(SummaryBatchStore):
                     float(computed["weight"]),
                     correction,
                     band,
-                    "user" if correction else "auto",
+                    final_source,
                     float(computed.get("confidence", 1.0) or 1.0),
                     json_dumps(computed.get("components", {})),
                     created_at or now,
@@ -12299,7 +13186,7 @@ class MemoryStore(SummaryBatchStore):
             "correction": correction,
             "band": band,
             "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
-            "source": "user" if correction else "auto",
+            "source": final_source,
             "confidence": float(computed.get("confidence", 1.0) or 1.0),
             "components": computed.get("components", {}),
             "updated_at": now,
@@ -12314,6 +13201,24 @@ class MemoryStore(SummaryBatchStore):
             has_memory = False
         return max(1, total) if has_memory else total
 
+    _MPL_HIGHEST_ROLE_EXISTS_SQL = (
+        "NOT EXISTS ("
+        "SELECT 1 FROM memory_person_links hi "
+        "WHERE hi.memory_id = mpl.memory_id "
+        "AND hi.user_id = mpl.user_id "
+        "AND ("
+        "(mpl.link_role = 'participant' AND hi.link_role IN ('subject', 'fact_subject')) "
+        "OR (mpl.link_role = 'fact_subject' AND hi.link_role = 'subject')"
+        "))"
+    )
+
+    _MPL_ROLE_WEIGHTS = {
+        "subject": 1.0,
+        "fact_subject": 0.45,
+        "participant": 0.20,
+    }
+    _MPL_PARTICIPANT_EFFECTIVE_CAP = 15.0
+
     def _person_weight_evidence_sync(
         self,
         where: str,
@@ -12322,27 +13227,21 @@ class MemoryStore(SummaryBatchStore):
     ) -> dict[str, Any]:
         """H2：把「这个人对她要紧吗」换成真实证据，而不是关键词计数。
 
-        证据有两路：
-          1) 这个人的记忆本身 —— 越新、越耐久（pinned/durable）、越重要或越带情绪，
-             分量越重；取样上限 PERSON_WEIGHT_EVIDENCE_LIMIT 条，按时间倒序。
-          2) 真实情绪事件 —— 从 emotion_events 里按 actor_ref/target_ref 的 id 精确匹配
-             这个人，窗口 PERSON_WEIGHT_EVIDENCE_WINDOW_DAYS 天。负面事件（hurt/
-             boundary/external_negative/scar_touched 或 valence<0）会压低净证据，
-             修复类事件（apology/comfort/praise/warm_memory/intimacy/play 等）会补回来。
-
-        返回 score（0-1 净证据强度）与各路原始权重，供 compute_person_weight 用；
-        拿不到任何证据时 score=0，行为退化成「只有承诺计数」的老口径。
+        通过 ``memory_person_links`` 复合索引 ``idx_mpl_user_bot_occ`` 采样最近记忆证据：
+          - ``subject`` 权重 1.0、``fact_subject`` 权重 0.45、``participant`` 权重 0.20；
+          - 纯私聊/直属记忆用户口径与旧版 100% 一致；
+          - 叠加 ``emotion_events`` 真实正负情绪事件。
         """
         positive = 0.0
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT content, importance, confidence, durability, memory_type,
-                       occurred_at, created_at, metadata
-                FROM memories
+                SELECT m.content, m.importance, m.confidence, m.durability, m.memory_type,
+                       mpl.occurred_at, m.created_at, m.metadata, mpl.link_role
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
                 WHERE {where}
-                ORDER BY COALESCE(NULLIF(occurred_at, ''),
-                                  NULLIF(created_at, ''), updated_at) DESC
+                ORDER BY mpl.occurred_at DESC
                 LIMIT ?
                 """,
                 [*params, PERSON_WEIGHT_EVIDENCE_LIMIT],
@@ -12386,8 +13285,10 @@ class MemoryStore(SummaryBatchStore):
             except (TypeError, ValueError):
                 importance = 0.0
             importance = max(0.0, min(1.0, importance))
+            role = clean_text(row.get("link_role"), 24) or "subject"
+            role_factor = self._MPL_ROLE_WEIGHTS.get(role, 0.20)
             strength = max(importance, emotional * 0.8)
-            positive += recency * durable * (0.4 + 0.6 * strength)
+            positive += role_factor * recency * durable * (0.4 + 0.6 * strength)
         positive_events = 0.0
         negative_events = 0.0
         positive_count = 0
@@ -12449,61 +13350,88 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str = "",
     ) -> dict[str, Any]:
         where = (
-            "subject_kind='user' AND subject_id=? AND lifecycle!='archived' "
-            "AND COALESCE(validity_status, 'active') NOT IN "
+            "mpl.user_id=? "
+            f"AND {self._MPL_HIGHEST_ROLE_EXISTS_SQL} "
+            "AND m.lifecycle!='archived' "
+            "AND COALESCE(m.validity_status, 'active') NOT IN "
             "('archived', 'deleted', 'superseded', 'quarantined')"
         )
         params: list[Any] = [user_id]
         if platform:
-            where += " AND platform=?"
+            where += " AND mpl.platform=?"
             params.append(platform)
-        bot_clause, bot_params = self._bot_scope_clause(
-            "owner_bot_id", bot_id, allow_all_when_empty=True
-        )
-        if bot_clause:
-            where += bot_clause
-            params.extend(bot_params)
+        cleaned_bot = clean_text(bot_id, 120)
+        if cleaned_bot:
+            where += " AND mpl.bot_id IN (?, '')"
+            params.append(cleaned_bot)
         with self._lock:
             row = self._conn.execute(
                 f"""
                 SELECT COUNT(*) AS total,
-                       SUM(CASE WHEN durability='pinned' THEN 1 ELSE 0 END) AS imprint,
-                       SUM(CASE WHEN durability='durable' THEN 1 ELSE 0 END) AS important,
-                       COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''),
-                                                      NULLIF(created_at, ''), updated_at), 1, 10)) AS active_days,
-                       MIN(COALESCE(NULLIF(occurred_at, ''),
-                                    NULLIF(created_at, ''), updated_at)) AS first_at,
-                       MAX(COALESCE(NULLIF(occurred_at, ''),
-                                    NULLIF(created_at, ''), updated_at)) AS last_at,
-                       SUM(
-                           CASE
-                               WHEN memory_type='relationship_claim' THEN 1
-                               WHEN memory_type='assertion'
-                                    AND json_valid(metadata)
-                                    AND COALESCE(json_extract(metadata, '$.profile_state'), 'active') IN ('active', '')
-                                    AND LOWER(COALESCE(json_extract(metadata, '$.profile_dimension'), '')) IN ('commitment', 'relation')
-                                    AND LOWER(COALESCE(json_extract(metadata, '$.profile_polarity'), 'positive')) != 'negative'
-                               THEN 1
-                               ELSE 0
-                           END
-                       ) AS commitments
-                FROM memories
+                       SUM(CASE WHEN mpl.link_role='subject' THEN 1 ELSE 0 END) AS subject_count,
+                       SUM(CASE WHEN mpl.link_role='fact_subject' THEN 1 ELSE 0 END) AS fact_subject_count,
+                       SUM(CASE WHEN mpl.link_role='participant' THEN 1 ELSE 0 END) AS participant_count,
+                       SUM(CASE WHEN mpl.link_role='subject' AND m.durability='pinned' THEN 1 ELSE 0 END) AS imprint,
+                       SUM(CASE WHEN mpl.link_role='subject' AND m.durability='durable' THEN 1 ELSE 0 END) AS important,
+                       COUNT(DISTINCT substr(mpl.occurred_at, 1, 10)) AS active_days,
+                       MIN(mpl.occurred_at) AS first_at,
+                       MAX(mpl.occurred_at) AS last_at,
+                       SUM(CASE WHEN mpl.link_role='subject' AND m.memory_type='relationship_claim' THEN 1 ELSE 0 END) AS rel_claims
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
                 WHERE {where}
                 """,
                 params,
             ).fetchone()
+            assertion_rows = self._conn.execute(
+                f"""
+                SELECT m.metadata
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE {where}
+                  AND mpl.link_role='subject'
+                  AND m.memory_type='assertion'
+                """,
+                params,
+            ).fetchall()
         data = dict(row) if row else {}
+        commitments = int(data.get("rel_claims") or 0)
+        for a_row in assertion_rows:
+            meta = json_loads(a_row["metadata"], {})
+            if not isinstance(meta, dict):
+                continue
+            state = clean_text(meta.get("profile_state"), 40).lower()
+            dim = clean_text(meta.get("profile_dimension"), 40).lower()
+            pol = clean_text(meta.get("profile_polarity"), 40).lower() or "positive"
+            if state in ("active", "") and dim in ("commitment", "relation") and pol != "negative":
+                commitments += 1
+        subject_count = int(data.get("subject_count") or 0)
+        fact_subject_count = int(data.get("fact_subject_count") or 0)
+        participant_count = int(data.get("participant_count") or 0)
+        raw_total = int(data.get("total") or 0)
+        if fact_subject_count == 0 and participant_count == 0:
+            effective_memory_count = subject_count
+        else:
+            weighted_total = (
+                subject_count * self._MPL_ROLE_WEIGHTS["subject"]
+                + fact_subject_count * self._MPL_ROLE_WEIGHTS["fact_subject"]
+                + min(
+                    self._MPL_PARTICIPANT_EFFECTIVE_CAP,
+                    participant_count * self._MPL_ROLE_WEIGHTS["participant"],
+                )
+            )
+            effective_memory_count = max(1, int(round(weighted_total))) if raw_total > 0 else 0
         # H2：冲突与亲密都来自真实证据（记忆 + 情绪事件），不再用 content LIKE 猜。
         evidence = self._person_weight_evidence_sync(where, params, user_id)
         return {
-            "memory_count": int(data.get("total") or 0),
+            "memory_count": effective_memory_count,
             "imprint_count": int(data.get("imprint") or 0),
             "important_count": int(data.get("important") or 0),
             "active_days": int(data.get("active_days") or 0),
             "days_since_first": self._days_since(data.get("first_at")),
             "days_since_last": self._days_since(data.get("last_at")),
             "conflict_count": int(evidence.get("negative_events") or 0),
-            "commitment_count": int(data.get("commitments") or 0),
+            "commitment_count": commitments,
             "evidence": evidence,
         }
 
@@ -12678,6 +13606,12 @@ class MemoryStore(SummaryBatchStore):
                     (bot_id, platform, user_id),
                 ).fetchone()
             if existing is not None:
+                # 严守红线：绝不覆写任何人工分量（source='user' 或 correction!=0）
+                if (
+                    clean_text(existing["source"], 40).lower() == "user"
+                    or int(existing["correction"] or 0) != 0
+                ):
+                    continue
                 fresh = self._person_weight_is_fresh(
                     dict(existing),
                     self.PERSON_WEIGHT_CACHE_SECONDS
@@ -12725,16 +13659,17 @@ class MemoryStore(SummaryBatchStore):
             placeholders = ",".join("?" for _ in chunk)
             for mem_row in conn.execute(
                 f"""
-                SELECT subject_id AS user_id,
-                       COALESCE(owner_bot_id, '') AS bot_id,
-                       COALESCE(platform, '') AS platform,
-                       COUNT(*) AS memory_count
-                FROM memories
-                WHERE subject_kind='user' AND lifecycle!='archived'
-                  AND COALESCE(validity_status, 'active') NOT IN
+                SELECT mpl.user_id,
+                       mpl.bot_id,
+                       mpl.platform,
+                       COUNT(DISTINCT mpl.memory_id) AS memory_count
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE mpl.user_id IN ({placeholders})
+                  AND m.lifecycle!='archived'
+                  AND COALESCE(m.validity_status, 'active') NOT IN
                       ('archived', 'deleted', 'superseded', 'quarantined')
-                  AND subject_id IN ({placeholders})
-                GROUP BY subject_id, COALESCE(owner_bot_id, ''), COALESCE(platform, '')
+                GROUP BY mpl.user_id, mpl.bot_id, mpl.platform
                 """,
                 chunk,
             ).fetchall():
@@ -12847,7 +13782,7 @@ class MemoryStore(SummaryBatchStore):
         }
 
     def _seed_person_weights_if_empty_sync(self, limit: int = 500) -> int:
-        """分量表还是空的旧库：按已有记忆先把人算一遍（只做一次）。"""
+        """分量表还是空的旧库：按已有记忆与关联先把人算一遍（只做一次）。"""
         with self._lock:
             existing = self._conn.execute(
                 "SELECT COUNT(*) AS total FROM person_weights"
@@ -12855,7 +13790,7 @@ class MemoryStore(SummaryBatchStore):
             if int((dict(existing) if existing else {}).get("total") or 0) > 0:
                 return 0
             rows = self._conn.execute(
-                "SELECT COUNT(*) AS total FROM memories WHERE subject_kind='user'"
+                "SELECT COUNT(*) AS total FROM memory_person_links"
             ).fetchone()
             if int((dict(rows) if rows else {}).get("total") or 0) <= 0:
                 return 0
@@ -12865,14 +13800,17 @@ class MemoryStore(SummaryBatchStore):
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT subject_id AS user_id, platform, owner_bot_id AS bot_id,
-                       MAX(COALESCE(NULLIF(occurred_at, ''),
-                                    NULLIF(created_at, ''), updated_at)) AS last_at
-                FROM memories
-                WHERE subject_kind='user' AND subject_id!='' AND lifecycle!='archived'
-                  AND COALESCE(validity_status, 'active') NOT IN
+                SELECT mpl.user_id,
+                       mpl.platform,
+                       mpl.bot_id,
+                       MAX(mpl.occurred_at) AS last_at
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE mpl.user_id != ''
+                  AND m.lifecycle != 'archived'
+                  AND COALESCE(m.validity_status, 'active') NOT IN
                       ('archived', 'deleted', 'superseded', 'quarantined')
-                GROUP BY subject_id, platform, owner_bot_id
+                GROUP BY mpl.user_id, mpl.platform, mpl.bot_id
                 ORDER BY last_at DESC
                 LIMIT ?
                 """,
@@ -13121,6 +14059,39 @@ class MemoryStore(SummaryBatchStore):
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def _resolve_group_display_names_sync(
+        self, conn: sqlite3.Connection, group_ids: list[str] | set[str]
+    ) -> dict[str, str]:
+        """批量解析群显示名称（走 identities 唯一索引，0 N+1 查询，自动清洗脏群名）。"""
+        cleaned_ids = sorted({clean_text(gid, 120) for gid in (group_ids or []) if clean_text(gid, 120)})
+        if not cleaned_ids:
+            return {}
+        names: dict[str, str] = {}
+        for chunk in self._chunk_ids(cleaned_ids, 400):
+            marks = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"""
+                SELECT entity_id, display_name
+                FROM identities
+                WHERE entity_kind='group' AND entity_id IN ({marks})
+                ORDER BY updated_at DESC
+                """,
+                chunk,
+            ).fetchall():
+                gid = clean_text(row["entity_id"], 120)
+                if not gid or gid in names:
+                    continue
+                raw_name = clean_text(row["display_name"], 120)
+                if not raw_name or is_bloated_group_name_dump(raw_name):
+                    continue
+                nice = clean_text(
+                    clean_group_display_name(raw_name) or sanitize_group_name(raw_name),
+                    48,
+                )
+                if nice:
+                    names[gid] = nice
+        return names
+
     def _person_top_memories_batch_sync(
         self,
         conn: sqlite3.Connection,
@@ -13133,54 +14104,72 @@ class MemoryStore(SummaryBatchStore):
             return grouped
         safe_limit = max(1, int(limit))
         filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
+        group_ids: set[str] = set()
         for chunk in self._chunk_ids(user_ids):
             placeholders = ",".join("?" for _ in chunk)
             where = (
-                f"subject_kind='user' AND subject_id IN ({placeholders}) "
-                "AND lifecycle!='archived' "
-                "AND COALESCE(validity_status, 'active') NOT IN "
+                f"mpl.user_id IN ({placeholders}) "
+                f"AND {self._MPL_HIGHEST_ROLE_EXISTS_SQL} "
+                "AND m.lifecycle!='archived' "
+                "AND COALESCE(m.validity_status, 'active') NOT IN "
                 "('archived', 'deleted', 'superseded', 'quarantined')"
             )
             params: list[Any] = list(chunk)
             if filter_by_bot:
                 if target_bot_id == "":
-                    where += " AND COALESCE(owner_bot_id, '')=''"
+                    where += " AND mpl.bot_id=''"
                 else:
-                    where += (
-                        " AND (COALESCE(owner_bot_id, '')=? OR COALESCE(owner_bot_id, '')='')"
-                    )
+                    where += " AND mpl.bot_id IN (?, '')"
                     params.append(target_bot_id)
             rows = conn.execute(
                 f"""
                 WITH ranked AS (
-                    SELECT subject_id, id, content, memory_type, importance, durability,
-                           metadata, tags, scope, occurred_at, created_at,
+                    SELECT mpl.user_id,
+                           m.id, m.content, m.memory_type, m.importance, m.durability,
+                           m.metadata, m.tags, m.scope, m.group_id, m.occurred_at, m.created_at,
+                           mpl.link_role, mpl.fact_excerpt, mpl.occurred_at AS link_occurred_at,
                            ROW_NUMBER() OVER (
-                               PARTITION BY subject_id
-                               ORDER BY CASE COALESCE(durability, 'normal')
+                               PARTITION BY mpl.user_id
+                               ORDER BY CASE mpl.link_role
+                                            WHEN 'subject' THEN 3
+                                            WHEN 'fact_subject' THEN 2
+                                            ELSE 1
+                                        END DESC,
+                                        CASE COALESCE(m.durability, 'normal')
                                             WHEN 'pinned' THEN 3
                                             WHEN 'durable' THEN 2
                                             ELSE 1
                                         END DESC,
-                                        importance DESC,
-                                        COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                                        m.importance DESC,
+                                        mpl.occurred_at DESC
                            ) AS rn
-                    FROM memories
+                    FROM memory_person_links mpl
+                    JOIN memories m ON m.id = mpl.memory_id
                     WHERE {where}
                 )
-                SELECT subject_id, id, content, memory_type, importance, durability,
-                       metadata, tags, scope, occurred_at, created_at
+                SELECT user_id, id, content, memory_type, importance, durability,
+                       metadata, tags, scope, group_id, occurred_at, created_at,
+                       link_role, fact_excerpt, link_occurred_at
                 FROM ranked
                 WHERE rn <= ?
-                ORDER BY subject_id, rn
+                ORDER BY user_id, rn
                 """,
                 params + [safe_limit],
             ).fetchall()
             for row in rows:
                 item = dict(row)
-                uid = clean_text(item.pop("subject_id", ""), 120)
+                uid = clean_text(item.pop("user_id", ""), 120)
+                gid = clean_text(item.get("group_id"), 120)
+                if gid:
+                    group_ids.add(gid)
                 if uid:
                     grouped.setdefault(uid, []).append(item)
+        if group_ids:
+            group_names = self._resolve_group_display_names_sync(conn, group_ids)
+            for items in grouped.values():
+                for item in items:
+                    gid = clean_text(item.get("group_id"), 120)
+                    item["group_name"] = group_names.get(gid, "") if gid else ""
         return grouped
 
     def _list_person_cards_sync(
@@ -13246,25 +14235,39 @@ class MemoryStore(SummaryBatchStore):
             )
             identities = self._person_identity_rows_sync(conn, user_ids)
             stats: dict[tuple[str, str], dict[str, Any]] = {}
+            stats_bot_clause = ""
+            stats_bot_params: list[Any] = []
+            if filter_by_bot:
+                if target_bot_id == "":
+                    stats_bot_clause = " AND mpl.bot_id=''"
+                else:
+                    stats_bot_clause = " AND mpl.bot_id IN (?, '')"
+                    stats_bot_params = [target_bot_id]
             for chunk in self._chunk_ids(user_ids):
                 placeholders = ",".join("?" for _ in chunk)
                 for row in conn.execute(
                     f"""
-                    SELECT subject_id AS user_id,
-                           COALESCE(owner_bot_id, '') AS bot_id,
-                           COUNT(*) AS memory_count,
-                           SUM(CASE WHEN COALESCE(durability, 'normal') = 'pinned'
-                                    THEN 1 ELSE 0 END) AS imprint_count,
-                           MAX(COALESCE(NULLIF(occurred_at, ''),
-                                        NULLIF(created_at, ''), updated_at)) AS last_at
-                    FROM memories
-                    WHERE subject_kind='user' AND lifecycle!='archived'
-                      AND COALESCE(validity_status, 'active') NOT IN
+                    SELECT mpl.user_id,
+                           mpl.bot_id,
+                           COUNT(DISTINCT mpl.memory_id) AS memory_count,
+                           COUNT(DISTINCT CASE WHEN mpl.link_role='subject'
+                                               THEN mpl.memory_id END) AS direct_memory_count,
+                           COUNT(DISTINCT CASE WHEN mpl.link_role!='subject'
+                                               THEN mpl.memory_id END) AS group_memory_count,
+                           COUNT(DISTINCT CASE WHEN mpl.link_role='subject'
+                                                AND COALESCE(m.durability, 'normal') = 'pinned'
+                                               THEN mpl.memory_id END) AS imprint_count,
+                           MAX(mpl.occurred_at) AS last_at
+                    FROM memory_person_links mpl
+                    JOIN memories m ON m.id = mpl.memory_id
+                    WHERE mpl.user_id IN ({placeholders})
+                      {stats_bot_clause}
+                      AND m.lifecycle!='archived'
+                      AND COALESCE(m.validity_status, 'active') NOT IN
                           ('archived', 'deleted', 'superseded', 'quarantined')
-                      AND subject_id IN ({placeholders})
-                    GROUP BY subject_id, COALESCE(owner_bot_id, '')
+                    GROUP BY mpl.user_id, mpl.bot_id
                     """,
-                    chunk,
+                    [*chunk, *stats_bot_params],
                 ).fetchall():
                     item = dict(row)
                     stats[
@@ -13281,9 +14284,17 @@ class MemoryStore(SummaryBatchStore):
                 for (_, stat_user), item in stats.items():
                     acc = person_stats.setdefault(
                         stat_user,
-                        {"memory_count": 0, "imprint_count": 0, "last_at": ""},
+                        {
+                            "memory_count": 0,
+                            "direct_memory_count": 0,
+                            "group_memory_count": 0,
+                            "imprint_count": 0,
+                            "last_at": "",
+                        },
                     )
                     acc["memory_count"] += int(item.get("memory_count") or 0)
+                    acc["direct_memory_count"] += int(item.get("direct_memory_count") or 0)
+                    acc["group_memory_count"] += int(item.get("group_memory_count") or 0)
                     acc["imprint_count"] += int(item.get("imprint_count") or 0)
                     stat_last = clean_text(item.get("last_at"), 40)
                     if stat_last > acc["last_at"]:
@@ -13350,6 +14361,8 @@ class MemoryStore(SummaryBatchStore):
                 if needle and needle not in haystack:
                     continue
                 memory_count = int(stat.get("memory_count") or 0)
+                direct_memory_count = int(stat.get("direct_memory_count") or 0)
+                group_memory_count = int(stat.get("group_memory_count") or 0)
                 imprint_count = int(stat.get("imprint_count") or 0)
                 last_at = clean_text(stat.get("last_at"), 40)
                 days_since = self._days_since(last_at)
@@ -13371,6 +14384,8 @@ class MemoryStore(SummaryBatchStore):
                         "source": clean_text(row.get("source"), 20) or "auto",
                         "correction": int(row.get("correction") or 0),
                         "memory_count": memory_count,
+                        "direct_memory_count": direct_memory_count,
+                        "group_memory_count": group_memory_count,
                         "imprint_count": imprint_count,
                         "last_seen": last_at,
                         "days_since_last": round(days_since, 1) if days_since is not None else None,
@@ -13416,10 +14431,21 @@ class MemoryStore(SummaryBatchStore):
             card["top"] = [
                 {
                     "id": clean_text(item.get("id"), 120),
-                    "content": clean_text(item.get("content"), 400),
+                    "content": clean_text(
+                        item.get("fact_excerpt")
+                        if clean_text(item.get("link_role"), 24) == "fact_subject"
+                        and clean_text(item.get("fact_excerpt"), 280)
+                        else item.get("content"),
+                        400,
+                    ),
+                    "fact_excerpt": clean_text(item.get("fact_excerpt"), 280),
+                    "link_role": clean_text(item.get("link_role"), 24) or "subject",
+                    "scope": clean_text(item.get("scope"), 20),
+                    "group_id": clean_text(item.get("group_id"), 120),
+                    "group_name": clean_text(item.get("group_name"), 80),
                     "memory_type": clean_text(item.get("memory_type"), 40),
                     "occurred_at": clean_text(
-                        item.get("occurred_at") or item.get("created_at"), 40
+                        item.get("link_occurred_at") or item.get("occurred_at") or item.get("created_at"), 40
                     ),
                     "tier": tier_of(item),
                 }
@@ -13615,6 +14641,28 @@ class MemoryStore(SummaryBatchStore):
                 [target_bot, now, *normalized_sources],
             )
             updated_memories = int(cur.rowcount or 0)
+            updated_person_links = 0
+            if self._table_exists_sync("memory_person_links"):
+                cur_links = self._conn.execute(
+                    "UPDATE memory_person_links SET bot_id=?, updated_at=? "
+                    f"WHERE COALESCE(bot_id, '') IN ({placeholders})",
+                    [target_bot, now, *normalized_sources],
+                )
+                updated_person_links = int(cur_links.rowcount or 0)
+            if self._table_exists_sync("memory_person_link_suppressions"):
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO memory_person_link_suppressions"
+                    "(memory_id, user_id, bot_id, reason, created_at) "
+                    "SELECT memory_id, user_id, ?, reason, created_at "
+                    "FROM memory_person_link_suppressions "
+                    f"WHERE COALESCE(bot_id, '') IN ({placeholders})",
+                    [target_bot, *normalized_sources],
+                )
+                self._conn.execute(
+                    "DELETE FROM memory_person_link_suppressions "
+                    f"WHERE COALESCE(bot_id, '') IN ({placeholders})",
+                    normalized_sources,
+                )
 
         self.invalidate_registered_caches(reason="merge_legacy_person_bots")
         return {
@@ -13627,6 +14675,7 @@ class MemoryStore(SummaryBatchStore):
             "merged_weight_rows": merged_weight_rows,
             "pruned_ghost_rows": deleted_ghost_rows,
             "updated_memories": updated_memories,
+            "updated_person_links": updated_person_links,
         }
 
     async def person_panel_detail(
@@ -13681,39 +14730,74 @@ class MemoryStore(SummaryBatchStore):
             else {}
         )
         where = (
-            "subject_kind='user' AND subject_id=? AND lifecycle!='archived' "
-            "AND COALESCE(validity_status, 'active') NOT IN ('archived', 'deleted')"
+            "mpl.user_id=? "
+            f"AND {self._MPL_HIGHEST_ROLE_EXISTS_SQL} "
+            "AND m.lifecycle!='archived' "
+            "AND COALESCE(m.validity_status, 'active') NOT IN "
+            "('archived', 'deleted', 'superseded', 'quarantined')"
         )
         params: list[Any] = [user_id]
         if filter_by_bot:
-            where += " AND COALESCE(owner_bot_id, '')=?"
+            where += " AND mpl.bot_id=?"
             params.append(target_bot_id)
         elif platform:
-            where += " AND platform=?"
+            where += " AND mpl.platform=?"
             params.append(platform)
         with self._lock:
-            total = self._conn.execute(
-                f"SELECT COUNT(*) FROM memories WHERE {where}", params
-            ).fetchone()[0]
             rows = self._conn.execute(
                 f"""
-                SELECT id, content, memory_type, subject_name, scope, visibility,
-                       durability, validity_status, importance, metadata, tags,
-                       occurred_at, created_at, owner_bot_id, source_plugin
-                FROM memories WHERE {where}
-                ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) DESC
+                SELECT m.id, m.content, m.memory_type, m.subject_name, m.scope, m.group_id,
+                       m.visibility, m.durability, m.validity_status, m.importance,
+                       m.metadata, m.tags, m.occurred_at, m.created_at,
+                       m.owner_bot_id, m.source_plugin,
+                       mpl.link_role, mpl.fact_excerpt, mpl.occurred_at AS link_occurred_at
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE {where}
+                ORDER BY mpl.occurred_at DESC
                 LIMIT ?
                 """,
                 params + [limit],
             ).fetchall()
-            type_rows = self._conn.execute(
-                f"SELECT memory_type, COUNT(*) AS n FROM memories WHERE {where} "
-                "GROUP BY memory_type",
+            stat_rows = self._conn.execute(
+                f"""
+                SELECT m.memory_type, mpl.link_role, COUNT(*) AS n
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE {where}
+                GROUP BY m.memory_type, mpl.link_role
+                """,
                 params,
             ).fetchall()
+            group_ids = {
+                clean_text(row["group_id"], 120)
+                for row in rows
+                if clean_text(row["group_id"], 120)
+            }
+            group_names = (
+                self._resolve_group_display_names_sync(self._conn, group_ids)
+                if group_ids
+                else {}
+            )
+        total = 0
+        type_counts: dict[str, int] = {}
+        link_role_counts: dict[str, int] = {"subject": 0, "fact_subject": 0, "participant": 0}
+        for s_row in stat_rows:
+            cnt = int(s_row["n"] or 0)
+            total += cnt
+            mtype = clean_text(s_row["memory_type"], 40) or "unknown"
+            type_counts[mtype] = type_counts.get(mtype, 0) + cnt
+            role = clean_text(s_row["link_role"], 24)
+            if role in link_role_counts:
+                link_role_counts[role] += cnt
+        direct_count = link_role_counts["subject"]
+        group_count = link_role_counts["fact_subject"] + link_role_counts["participant"]
         memories: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
+            link_role = clean_text(item.get("link_role"), 24) or "subject"
+            scope = clean_text(item.get("scope"), 20)
+            gid = clean_text(item.get("group_id"), 120)
             memories.append(
                 {
                     "id": clean_text(item.get("id"), 120),
@@ -13723,10 +14807,15 @@ class MemoryStore(SummaryBatchStore):
                     "durability": clean_text(item.get("durability"), 20),
                     "validity_status": clean_text(item.get("validity_status"), 20),
                     "visibility": clean_text(item.get("visibility"), 20),
-                    "scope": clean_text(item.get("scope"), 20),
+                    "scope": scope,
+                    "group_id": gid,
+                    "group_name": group_names.get(gid, "") if gid else "",
+                    "link_role": link_role,
+                    "fact_excerpt": clean_text(item.get("fact_excerpt"), 280),
+                    "is_shared_group": bool(link_role != "subject" and scope == "group"),
                     "importance": item.get("importance") or 0,
                     "occurred_at": clean_text(
-                        item.get("occurred_at") or item.get("created_at"), 40
+                        item.get("link_occurred_at") or item.get("occurred_at") or item.get("created_at"), 40
                     ),
                     "source_plugin": clean_text(item.get("source_plugin"), 60),
                 }
@@ -13742,11 +14831,11 @@ class MemoryStore(SummaryBatchStore):
             "profile": identity.get("profile", {}),
             "weight": weight_item,
             "total": int(total or 0),
+            "direct_count": direct_count,
+            "group_count": group_count,
+            "link_role_counts": link_role_counts,
             "state": "ok" if (total or weight_item) else "empty",
-            "type_counts": {
-                clean_text(item["memory_type"], 40) or "unknown": int(item["n"])
-                for item in (dict(row) for row in type_rows)
-            },
+            "type_counts": type_counts,
             "memories": memories,
         }
 
@@ -19761,6 +20850,7 @@ class MemoryStore(SummaryBatchStore):
                     (record.id,),
                 ).fetchone()
                 self._upsert_memory_fts_row(row)
+                self._sync_memory_person_links_in_tx_sync(row)
         if clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
             self._notify_core_memory_mutation_sync(reason="save_core_memory")
         return {"ok": True, "id": record.id, "revision": next_revision}
@@ -24214,6 +25304,10 @@ class MemoryStore(SummaryBatchStore):
                     timeline_ids.update(self._timeline_ids_in_metadata(metadata))
         self._delete_many_by_ids("review_queue", "memory_id", ids, deleted)
         self._delete_many_by_ids("memory_embeddings", "memory_id", ids, deleted)
+        if self._table_exists_sync("memory_person_links"):
+            self._delete_many_by_ids("memory_person_links", "memory_id", ids, deleted)
+        if self._table_exists_sync("memory_person_link_suppressions"):
+            self._delete_many_by_ids("memory_person_link_suppressions", "memory_id", ids, deleted)
         self._delete_many_by_ids("relationship_edges", "source_memory_id", ids, deleted)
         for table, count in self._scrub_knowledge_nodes_for_memories_sync(ids).items():
             deleted[table] = deleted.get(table, 0) + count
@@ -24374,6 +25468,28 @@ class MemoryStore(SummaryBatchStore):
                 deleted["person_weights"] = self._delete_where(
                     "person_weights", weight_where, weight_params
                 )
+                # 仅抹除该人的 memory_person_links 与单人屏蔽记录，绝不删除他人共享的群聊摘要本体！
+                if self._table_exists_sync("memory_person_links"):
+                    link_params: list[Any] = [user_id]
+                    link_where = "user_id=?"
+                    if platform:
+                        link_where += " AND platform=?"
+                        link_params.append(platform)
+                    if filter_by_bot:
+                        link_where += " AND COALESCE(bot_id, '')=?"
+                        link_params.append(target_bot_id)
+                    deleted["memory_person_links"] = self._delete_where(
+                        "memory_person_links", link_where, link_params
+                    )
+                if self._table_exists_sync("memory_person_link_suppressions"):
+                    sup_params: list[Any] = [user_id]
+                    sup_where = "user_id=?"
+                    if filter_by_bot:
+                        sup_where += " AND COALESCE(bot_id, '')=?"
+                        sup_params.append(target_bot_id)
+                    deleted["memory_person_link_suppressions"] = self._delete_where(
+                        "memory_person_link_suppressions", sup_where, sup_params
+                    )
                 if not filter_by_bot and self._table_exists_sync("message_source_tombstones"):
                     deleted["message_source_tombstones"] = self._delete_where(
                         "message_source_tombstones", "subject_id=?", [user_id]
