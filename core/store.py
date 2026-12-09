@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .absorb import RELATION_SOURCE_USER
 from .identity import (
@@ -12185,6 +12185,12 @@ class MemoryStore(SummaryBatchStore):
 
     @staticmethod
     def _person_weight_is_fresh(row: dict[str, Any], max_age_seconds: int) -> bool:
+        try:
+            max_age = int(max_age_seconds)
+        except (TypeError, ValueError):
+            max_age = 0
+        if max_age <= 0:
+            return False
         text = clean_text(row.get("updated_at"), 80)
         if not text:
             return False
@@ -12195,7 +12201,7 @@ class MemoryStore(SummaryBatchStore):
         except (TypeError, ValueError, OverflowError):
             return False
         age = (datetime.now(timezone.utc) - moment.astimezone(timezone.utc)).total_seconds()
-        return age <= max(0, int(max_age_seconds))
+        return age <= max_age
 
     @staticmethod
     def _person_weight_to_dict(row: dict[str, Any]) -> dict[str, Any]:
@@ -12216,29 +12222,72 @@ class MemoryStore(SummaryBatchStore):
             "updated_at": clean_text(row.get("updated_at"), 80),
         }
 
+    @staticmethod
+    def _is_manual_person_weight_row(row: dict[str, Any] | None) -> bool:
+        if not row:
+            return False
+        source = clean_text(row.get("source"), 40).lower()
+        try:
+            correction = int(row.get("correction") or 0)
+        except (TypeError, ValueError):
+            correction = 0
+        return source == "user" or correction != 0
+
     def _refresh_person_weight_sync(
         self,
         user_id: str,
         platform: str = "",
         bot_id: str = "",
     ) -> dict[str, Any]:
-        """照记忆证据重算一遍。只写这一行，不碰记忆本身。"""
+        """照记忆证据重算一遍。只写这一行，不碰记忆本身，绝不覆盖人工分量。"""
+        result, _ = self._refresh_person_weight_with_status_sync(
+            user_id, platform, bot_id
+        )
+        return result
+
+    def _refresh_person_weight_with_status_sync(
+        self,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> tuple[dict[str, Any], bool]:
         user_id = clean_text(user_id, 120)
         platform = clean_text(platform, 40)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
-            return self._empty_person_weight("")
+            return self._empty_person_weight(""), False
+        with self._lock:
+            pre_existing = self._conn.execute(
+                "SELECT * FROM person_weights"
+                " WHERE bot_id=? AND platform=? AND user_id=?",
+                (bot_id, platform, user_id),
+            ).fetchone()
+        if pre_existing is not None:
+            pre_dict = dict(pre_existing)
+            if self._is_manual_person_weight_row(pre_dict):
+                return self._person_weight_to_dict(pre_dict), False
         stats = self._person_weight_stats_sync(user_id, platform, bot_id)
         computed = compute_person_weight(**stats)
         now = utc_now()
         with self._lock:
             existing = self._conn.execute(
-                "SELECT correction, created_at FROM person_weights"
+                "SELECT * FROM person_weights"
                 " WHERE bot_id=? AND platform=? AND user_id=?",
                 (bot_id, platform, user_id),
             ).fetchone()
-            correction = int(existing["correction"] or 0) if existing else 0
-            created_at = clean_text(existing["created_at"], 80) if existing else ""
+            if existing is not None:
+                existing_dict = dict(existing)
+                if self._is_manual_person_weight_row(existing_dict):
+                    return self._person_weight_to_dict(existing_dict), False
+                if (
+                    int(stats.get("memory_count") or 0) == 0
+                    and clamp_weight(existing_dict.get("weight")) > 0
+                ):
+                    return self._person_weight_to_dict(existing_dict), False
+                created_at = clean_text(existing_dict.get("created_at"), 80)
+            else:
+                created_at = ""
+            correction = 0
             weight = self._person_weight_total(
                 computed["weight"], correction, stats["memory_count"]
             )
@@ -12260,7 +12309,7 @@ class MemoryStore(SummaryBatchStore):
                     "confidence": float(computed.get("confidence", 1.0) or 1.0),
                     "components": computed.get("components", {}),
                     "updated_at": now,
-                }
+                }, False
             self._conn.execute(
                 """
                 INSERT INTO person_weights (bot_id, platform, user_id, weight, base, correction,
@@ -12284,7 +12333,7 @@ class MemoryStore(SummaryBatchStore):
                     float(computed["weight"]),
                     correction,
                     band,
-                    "user" if correction else "auto",
+                    "auto",
                     float(computed.get("confidence", 1.0) or 1.0),
                     json_dumps(computed.get("components", {})),
                     created_at or now,
@@ -12299,11 +12348,11 @@ class MemoryStore(SummaryBatchStore):
             "correction": correction,
             "band": band,
             "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
-            "source": "user" if correction else "auto",
+            "source": "auto",
             "confidence": float(computed.get("confidence", 1.0) or 1.0),
             "components": computed.get("components", {}),
             "updated_at": now,
-        }
+        }, True
 
     @staticmethod
     def _person_weight_total(base: Any, correction: Any, memory_count: Any) -> int:
@@ -12652,42 +12701,140 @@ class MemoryStore(SummaryBatchStore):
         )
         return result
 
+    async def refresh_person_weights_for_keys(
+        self,
+        keys: Sequence[tuple[str, str, str]],
+        *,
+        max_age_seconds: int | None = 0,
+    ) -> int:
+        """按指定 (bot_id, platform, user_id) 键集合增量刷新人物分量，绝不覆盖人工分量。"""
+        return await self._run_sync(
+            self._refresh_person_weights_for_keys_sync,
+            list(keys or ()),
+            max_age_seconds,
+        )
+
+    def _refresh_person_weights_for_keys_sync(
+        self,
+        keys: list[tuple[str, str, str]],
+        max_age_seconds: int | None = 0,
+    ) -> int:
+        normalized_keys: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for item in keys or ():
+            if not isinstance(item, (tuple, list)) or len(item) != 3:
+                continue
+            bot_id = clean_text(item[0], 120)
+            platform = clean_text(item[1], 40)
+            user_id = clean_text(item[2], 120)
+            if not user_id or user_id.casefold() == "self":
+                continue
+            key = (bot_id, platform, user_id)
+            if key not in seen:
+                seen.add(key)
+                normalized_keys.append(key)
+        if not normalized_keys:
+            return 0
+        effective_max_age = (
+            self.PERSON_WEIGHT_CACHE_SECONDS
+            if max_age_seconds is None
+            else max(0, int(max_age_seconds))
+        )
+        refreshed = 0
+        for bot_id, platform, user_id in normalized_keys:
+            with self._lock:
+                existing = self._conn.execute(
+                    "SELECT source, correction, updated_at FROM person_weights"
+                    " WHERE bot_id=? AND platform=? AND user_id=?",
+                    (bot_id, platform, user_id),
+                ).fetchone()
+            if existing is not None:
+                existing_dict = dict(existing)
+                if self._is_manual_person_weight_row(existing_dict):
+                    continue
+                if effective_max_age > 0 and self._person_weight_is_fresh(
+                    existing_dict, effective_max_age
+                ):
+                    continue
+            _, written = self._refresh_person_weight_with_status_sync(
+                user_id, platform, bot_id
+            )
+            if written:
+                refreshed += 1
+        return refreshed
+
     async def refresh_person_weights(
         self,
         *,
         limit: int = 200,
         max_age_seconds: int | None = None,
     ) -> int:
-        """把最近说过话的人的分量都刷一遍（维护任务用）。"""
+        """补齐缺失的活跃用户并刷新过期分量（维护任务用，绝不覆盖人工分量）。"""
         return await self._run_sync(
             self._refresh_person_weights_sync, limit, max_age_seconds
         )
 
     def _refresh_person_weights_sync(self, limit: int, max_age_seconds: int | None) -> int:
-        rows = self._person_weight_subject_rows_sync(limit)
-        refreshed = 0
-        for row in rows:
+        capped_limit = max(1, int(limit))
+        effective_max_age = (
+            self.PERSON_WEIGHT_CACHE_SECONDS
+            if max_age_seconds is None
+            else max(0, int(max_age_seconds))
+        )
+        with self._lock:
+            existing_rows = self._conn.execute(
+                "SELECT bot_id, platform, user_id, source, correction, updated_at "
+                "FROM person_weights"
+            ).fetchall()
+        existing_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for item in existing_rows:
+            row_dict = dict(item)
+            key = (
+                clean_text(row_dict.get("bot_id"), 120),
+                clean_text(row_dict.get("platform"), 40),
+                clean_text(row_dict.get("user_id"), 120),
+            )
+            if key[2]:
+                existing_map[key] = row_dict
+
+        subject_rows = self._person_weight_subject_rows_sync(limit=None)
+        missing_keys: list[tuple[str, str, str]] = []
+        stale_entries: list[tuple[str, tuple[str, str, str]]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        for row in subject_rows:
             user_id = clean_text(row.get("user_id"), 120)
-            if not user_id:
+            if not user_id or user_id.casefold() == "self":
                 continue
             platform = clean_text(row.get("platform"), 40)
             bot_id = clean_text(row.get("bot_id"), 120)
-            with self._lock:
-                existing = self._conn.execute(
-                    "SELECT * FROM person_weights WHERE bot_id=? AND platform=? AND user_id=?",
-                    (bot_id, platform, user_id),
-                ).fetchone()
-            if existing is not None:
-                fresh = self._person_weight_is_fresh(
-                    dict(existing),
-                    self.PERSON_WEIGHT_CACHE_SECONDS
-                    if max_age_seconds is None
-                    else max_age_seconds,
-                )
-                if fresh:
-                    continue
-            self._refresh_person_weight_sync(user_id, platform, bot_id)
-            refreshed += 1
+            key = (bot_id, platform, user_id)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            existing_row = existing_map.get(key)
+            if existing_row is None:
+                missing_keys.append(key)
+                continue
+            if self._is_manual_person_weight_row(existing_row):
+                continue
+            if effective_max_age > 0 and self._person_weight_is_fresh(
+                existing_row, effective_max_age
+            ):
+                continue
+            stale_entries.append(
+                (clean_text(existing_row.get("updated_at"), 80), key)
+            )
+
+        stale_entries.sort(key=lambda item: item[0])
+        targets = (missing_keys + [key for _, key in stale_entries])[:capped_limit]
+
+        refreshed = 0
+        for bot_id, platform, user_id in targets:
+            _, written = self._refresh_person_weight_with_status_sync(
+                user_id, platform, bot_id
+            )
+            if written:
+                refreshed += 1
         self._prune_ghost_person_weights_sync(bot_ids=None, dry_run=False)
         return refreshed
 
@@ -12861,23 +13008,24 @@ class MemoryStore(SummaryBatchStore):
                 return 0
         return self._refresh_person_weights_sync(max(1, int(limit)), 0)
 
-    def _person_weight_subject_rows_sync(self, limit: int) -> list[dict[str, Any]]:
+    def _person_weight_subject_rows_sync(self, limit: int | None = None) -> list[dict[str, Any]]:
+        sql = """
+            SELECT subject_id AS user_id, platform, owner_bot_id AS bot_id,
+                   MAX(COALESCE(NULLIF(occurred_at, ''),
+                                NULLIF(created_at, ''), updated_at)) AS last_at
+            FROM memories
+            WHERE subject_kind='user' AND subject_id!='' AND lifecycle!='archived'
+              AND COALESCE(validity_status, 'active') NOT IN
+                  ('archived', 'deleted', 'superseded', 'quarantined')
+            GROUP BY subject_id, platform, owner_bot_id
+            ORDER BY last_at DESC
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (max(1, int(limit)),)
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT subject_id AS user_id, platform, owner_bot_id AS bot_id,
-                       MAX(COALESCE(NULLIF(occurred_at, ''),
-                                    NULLIF(created_at, ''), updated_at)) AS last_at
-                FROM memories
-                WHERE subject_kind='user' AND subject_id!='' AND lifecycle!='archived'
-                  AND COALESCE(validity_status, 'active') NOT IN
-                      ('archived', 'deleted', 'superseded', 'quarantined')
-                GROUP BY subject_id, platform, owner_bot_id
-                ORDER BY last_at DESC
-                LIMIT ?
-                """,
-                (max(1, int(limit)),),
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
