@@ -134,10 +134,16 @@ class _SequencedSummaryProvider:
 
 class DiegeticPromptAndSchemaTests(unittest.TestCase):
     def test_prompts_establish_in_character_framing_without_white_bear_triggers(self) -> None:
-        self.assertIn("戏内第一人称", DEFAULT_SUMMARY_SYSTEM_PROMPT)
-        self.assertIn("第四面墙", DEFAULT_SUMMARY_SYSTEM_PROMPT)
-        self.assertNotIn("角色扮演", DEFAULT_SUMMARY_SYSTEM_PROMPT)
-        self.assertNotIn("角色扮演", DEFAULT_SUMMARY_USER_GUIDANCE)
+        self.assertIn("第一人称", DEFAULT_SUMMARY_SYSTEM_PROMPT)
+        self.assertIn("生活回忆", DEFAULT_SUMMARY_SYSTEM_PROMPT)
+        self.assertIn("亲历者第一人称", DEFAULT_SUMMARY_USER_GUIDANCE)
+        for text in (DEFAULT_SUMMARY_SYSTEM_PROMPT, DEFAULT_SUMMARY_USER_GUIDANCE):
+            self.assertNotIn("角色扮演", text)
+            self.assertNotIn("第四面墙", text)
+            self.assertNotIn("元叙事", text)
+            self.assertNotIn("局外", text)
+            self.assertNotIn("旁观者", text)
+            self.assertNotIn("共同世界", text)
 
         summarizer = MemorySummarizer()
         for is_group in (False, True):
@@ -146,11 +152,17 @@ class DiegeticPromptAndSchemaTests(unittest.TestCase):
                 has_injected_memories=False,
             )
             self.assertNotIn("角色扮演", prefix)
+            self.assertNotIn("第四面墙", prefix)
+            self.assertNotIn("元叙事", prefix)
+            self.assertNotIn("元评论", prefix)
+            self.assertNotIn("局外", prefix)
+            self.assertNotIn("旁观者", prefix)
+            self.assertNotIn("共同世界", prefix)
             self.assertIn("summary_epistemic_stance", prefix)
             # Enum key "roleplay" stays intact for backward schema compatibility,
-            # reframed explicitly as temporary in-world skit / play-acting.
+            # reframed explicitly as temporary playful skit / quoting lines.
             self.assertIn("roleplay（双方明确临时起意演小剧场", prefix)
-            self.assertIn("戏内第一人称", prefix)
+            self.assertIn("亲历者第一人称", prefix)
 
     def test_summarizer_schema_exposes_top_level_summary_epistemic_stance(self) -> None:
         for is_group in (False, True):
@@ -298,6 +310,30 @@ class NarrativeFrameWriteGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(d_rules.needs_repair)
         self.assertEqual("rules_only", d_rules.source)
         self.assertEqual(prev_calls, len(fast.calls))
+
+        # 6. Without Laya (rules_only or unavailable), explicit self-reported
+        # out_of_character_meta safely triggers repair/downgrade closed loop,
+        # while roleplay / direct_fact never false-positive.
+        d_self_meta = await gates.judge_summary_narrative_frame(
+            context=SimpleNamespace(decision=None),
+            engine="rules_only",
+            summary="双方按设定进行了煮圆子对话。",
+            transcript_excerpt="阿林: 今晚给你煮了桂花酒酿圆子",
+            summary_epistemic_stance="out_of_character_meta",
+        )
+        self.assertEqual("meta_ooc", d_self_meta.frame)
+        self.assertTrue(d_self_meta.needs_repair)
+        self.assertEqual("self_stance", d_self_meta.source)
+
+        d_roleplay_no_laya = await gates.judge_summary_narrative_frame(
+            context=SimpleNamespace(decision=None),
+            engine="auto_jev",
+            summary="2026-04-12 晚上阿林和我笑着对了一段小剧场台词。",
+            transcript_excerpt="阿林: 来对一段台词吧",
+            summary_epistemic_stance="roleplay",
+        )
+        self.assertEqual("diegetic", d_roleplay_no_laya.frame)
+        self.assertFalse(d_roleplay_no_laya.needs_repair)
 
     async def test_never_calls_paid_openai_decision_provider(self) -> None:
         gates = MemoryWriteGates()
@@ -448,7 +484,10 @@ class SummaryPipelineNarrativeGuardIntegrationTests(unittest.IsolatedAsyncioTest
         self.assertTrue(memory_id)
         self.assertEqual(2, len(provider.calls))
         self.assertEqual(2, len(fast_gate.calls))
-        self.assertIn("戏内第一人称陪伴视角", provider.calls[1]["prompt"])
+        self.assertIn("亲身经历这段对话的陪伴者第一人称", provider.calls[1]["prompt"])
+        self.assertNotIn("第四面墙", provider.calls[1]["prompt"])
+        self.assertNotIn("元叙事", provider.calls[1]["prompt"])
+        self.assertNotIn("局外", provider.calls[1]["prompt"])
 
         saved = await self.service.store.get_memory(memory_id)
         self.assertIsNotNone(saved)
@@ -540,6 +579,95 @@ class SummaryPipelineNarrativeGuardIntegrationTests(unittest.IsolatedAsyncioTest
         self.assertEqual("stable_memory", saved.lifecycle)
         meta = saved.metadata if isinstance(saved.metadata, dict) else json_loads(saved.metadata, {})
         self.assertEqual("user_discussed_meta", meta.get("narrative_frame"))
+
+    async def test_no_laya_self_reported_out_of_character_meta_repairs_or_downgrades(self) -> None:
+        # Laya completely disabled / unconfigured: decision=None & rules_only
+        self.ctx_obj.decision = None
+        self.service.config = ConfigView(
+            {
+                **self.config,
+                "memory_capture": {"write_gate_engine": "rules_only"},
+            }
+        )
+
+        # Case A: Round 1 self-reports out_of_character_meta -> repairs in Round 2 to direct_fact
+        ctx_a, ids_a = await self._seed_session_and_batch(
+            "onebot_qq:FriendMessage:no_laya_self_meta_repair"
+        )
+        provider_a = _SequencedSummaryProvider(
+            [
+                {
+                    "outcome": "memory",
+                    "summary": "2026-04-12 晚上，阿林与陪伴角色进行了煮桂花酒酿圆子的设定对话。",
+                    "summary_epistemic_stance": "out_of_character_meta",
+                    "canonical_summary": "2026-04-12 晚上阿林煮桂花酒酿圆子互动。",
+                    "summary_refs": ids_a,
+                    "topics": ["饮食"],
+                    "key_facts": [],
+                    "assertions": [],
+                    "importance": 0.72,
+                },
+                {
+                    "outcome": "memory",
+                    "summary": "2026-04-12 晚上外头下着小雨，阿林给我煮了一碗桂花酒酿圆子，我收好伞坐下陪阿林一起趁热喝。",
+                    "summary_epistemic_stance": "direct_fact",
+                    "canonical_summary": "2026-04-12 晚上雨天，阿林煮了桂花酒酿圆子一起吃。",
+                    "summary_refs": ids_a,
+                    "topics": ["饮食", "雨夜"],
+                    "key_facts": [],
+                    "assertions": [],
+                    "importance": 0.72,
+                },
+            ]
+        )
+
+        async def _attempts_a(_ctx):
+            return [{"provider": provider_a, "provider_id": "test_llm", "source": "configured"}]
+
+        with patch.object(self.service, "_summary_provider_attempts", side_effect=_attempts_a):
+            mem_a = await self.service.maybe_summarize_session(ctx_a, force=True)
+
+        self.assertTrue(mem_a)
+        self.assertEqual(2, len(provider_a.calls))
+        saved_a = await self.service.store.get_memory(mem_a)
+        assert saved_a is not None
+        self.assertEqual("stable_memory", saved_a.lifecycle)
+        meta_a = saved_a.metadata if isinstance(saved_a.metadata, dict) else json_loads(saved_a.metadata, {})
+        self.assertEqual("direct_fact", meta_a.get("summary_epistemic_stance"))
+
+        # Case B: Stubborn out_of_character_meta without Laya safely downgrades to candidate
+        ctx_b, ids_b = await self._seed_session_and_batch(
+            "onebot_qq:FriendMessage:no_laya_self_meta_downgrade"
+        )
+        stubborn = {
+            "outcome": "memory",
+            "summary": "2026-04-12 晚上，阿林按虚构框架进行了煮桂花酒酿圆子的对话演绎。",
+            "summary_epistemic_stance": "out_of_character_meta",
+            "canonical_summary": "2026-04-12 晚上阿林煮桂花酒酿圆子。",
+            "summary_refs": ids_b,
+            "topics": ["饮食"],
+            "key_facts": [],
+            "assertions": [],
+            "importance": 0.70,
+        }
+        provider_b = _SequencedSummaryProvider([dict(stubborn), dict(stubborn)])
+
+        async def _attempts_b(_ctx):
+            return [{"provider": provider_b, "provider_id": "test_llm", "source": "configured"}]
+
+        with patch.object(self.service, "_summary_provider_attempts", side_effect=_attempts_b):
+            mem_b = await self.service.maybe_summarize_session(ctx_b, force=True)
+
+        self.assertTrue(mem_b)
+        self.assertEqual(2, len(provider_b.calls))
+        saved_b = await self.service.store.get_memory(mem_b)
+        assert saved_b is not None
+        self.assertEqual("short_term_candidate", saved_b.lifecycle)
+        self.assertEqual("pending", saved_b.review_status)
+        meta_b = saved_b.metadata if isinstance(saved_b.metadata, dict) else json_loads(saved_b.metadata, {})
+        self.assertEqual("out_of_character_meta", meta_b.get("summary_epistemic_stance"))
+        self.assertEqual("meta_ooc", meta_b.get("narrative_frame"))
+        self.assertEqual("self_stance", meta_b.get("narrative_frame_guard", {}).get("source"))
 
 
 class HealthClinicMetaNarrativeProbeTests(unittest.IsolatedAsyncioTestCase):

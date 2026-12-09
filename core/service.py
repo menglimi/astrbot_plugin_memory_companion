@@ -10971,7 +10971,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                         (payload or {}).get("canonical_summary"), 600
                                     ),
                                     summary_epistemic_stance=clean_text(
-                                        (payload or {}).get("summary_epistemic_stance"), 32
+                                        (payload or {}).get("_summary_raw_epistemic_stance")
+                                        or (payload or {}).get("summary_epistemic_stance"),
+                                        40,
                                     ),
                                 )
                                 if isinstance(payload, dict):
@@ -10986,10 +10988,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                     narrative_repair_attempted = True
                                     repair = True
                                     feedback = (
-                                        "摘要跳出了戏内第一人称陪伴视角并加入了原文未出现的局外元叙事定性；"
-                                        "请严格依据原始对话重写 summary、canonical_summary、persona_summary、"
-                                        "key_facts 与 self_experience，始终保持共同生活其中的自然第一人称回忆，"
-                                        "并将常规日常相处的 summary_epistemic_stance 设为 direct_fact。"
+                                        "请完全站在亲身经历这段对话的陪伴者第一人称（“我”）视角，"
+                                        "严格依据原始消息重写 summary、canonical_summary、key_facts 与 self_experience："
+                                        "像翻阅亲历的生活回忆一样温暖、如实地记下彼此聊过的话、做过的事与真实心意，"
+                                        "仅保留对话原文中真实发生的生活内容，并将日常陪伴相处的 summary_epistemic_stance 设为 direct_fact。"
                                     )
                                     previous_response = json_dumps(payload or {})
                                     continue
@@ -11184,7 +11186,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 guard_info = payload.get("_narrative_frame_guard")
                 if isinstance(guard_info, dict) and guard_info.get("needs_repair"):
                     meta_warn = (
-                        "独立视角门控检测到摘要含局外元叙事偏移，已降级为待复核候选以防污染长期记忆"
+                        "视角门控检测到摘要偏离亲历者第一人称生活回忆视角，已降级为待复核候选以防影响长期记忆"
                     )
                     q_warnings = list(payload.get("_quality_warnings") or [])
                     if meta_warn not in q_warnings:
@@ -11656,11 +11658,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """Extract P0-3/P0-5/P1-2 governance metadata (tier, sensitivity, epistemic stance, participant_user_ids)."""
         extra: dict[str, Any] = {}
         if isinstance(payload, dict):
+            raw_meta_stance = clean_text(payload.get("_summary_raw_epistemic_stance"), 40)
             summary_stance = normalize_epistemic_stance(payload.get("summary_epistemic_stance"))
-            if summary_stance:
+            if raw_meta_stance:
+                extra["summary_epistemic_stance"] = raw_meta_stance
+            elif summary_stance:
                 extra["summary_epistemic_stance"] = summary_stance
             guard_info = payload.get("_narrative_frame_guard")
-            if isinstance(guard_info, dict) and guard_info.get("source") == "jev":
+            if isinstance(guard_info, dict) and guard_info.get("source") in {"jev", "self_stance"}:
                 frame = clean_text(guard_info.get("frame"), 32)
                 if frame:
                     extra["narrative_frame"] = frame

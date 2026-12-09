@@ -71,6 +71,11 @@ _SCAR_POLICY_RANK: dict[str, int] = {
 
 _FLOAT32_TOL = 1e-3
 DEFAULT_WRITE_GATE_TIMEOUT_SECONDS = 0.35
+_SELF_REPORTED_META_STANCES: frozenset[str] = frozenset({
+    "out_of_character_meta",
+    "meta_ooc",
+    "ooc_meta",
+})
 
 
 def normalize_write_gate_engine(value: Any) -> str:
@@ -131,7 +136,7 @@ class NarrativeFrameDecision:
     needs_repair: bool
     confidence: float | None
     engine: str
-    source: str  # "jev" | "rules_only" | "fallback"
+    source: str  # "jev" | "self_stance" | "rules_only" | "fallback"
     reason: str
     provider_id: str = ""
     elapsed_ms: int = 0
@@ -1016,51 +1021,85 @@ class MemoryWriteGates:
         eff_engine = normalize_write_gate_engine(engine)
         cleaned_summary = clean_text(summary, 900)
         cleaned_transcript = clean_text(transcript_excerpt, 1400)
-        if not cleaned_summary or not cleaned_transcript or eff_engine == "rules_only":
+        norm_stance = (
+            clean_text(summary_epistemic_stance, 40)
+            .lower()
+            .replace("-", "_")
+            .replace(" ", "_")
+        )
+        if not cleaned_summary or not cleaned_transcript:
             return NarrativeFrameDecision(
                 frame="diegetic",
                 needs_repair=False,
                 confidence=None,
                 engine=eff_engine,
-                source="rules_only",
-                reason="rules_only_mode" if eff_engine == "rules_only" else "empty_input",
+                source="rules_only" if eff_engine == "rules_only" else "fallback",
+                reason="empty_input",
+            )
+
+        def _fallback_or_self_stance(
+            *,
+            default_source: str,
+            default_reason: str,
+            confidence: float | None = None,
+            provider_id: str = "",
+            elapsed_ms: int = 0,
+        ) -> NarrativeFrameDecision:
+            if norm_stance in _SELF_REPORTED_META_STANCES:
+                return NarrativeFrameDecision(
+                    frame="meta_ooc",
+                    needs_repair=True,
+                    confidence=1.0,
+                    engine=eff_engine,
+                    source="self_stance",
+                    reason=f"self_reported_stance:{norm_stance}",
+                    provider_id=provider_id,
+                    elapsed_ms=elapsed_ms,
+                )
+            return NarrativeFrameDecision(
+                frame="diegetic",
+                needs_repair=False,
+                confidence=confidence,
+                engine=eff_engine,
+                source=default_source,
+                reason=default_reason,
+                provider_id=provider_id,
+                elapsed_ms=elapsed_ms,
+            )
+
+        if eff_engine == "rules_only":
+            return _fallback_or_self_stance(
+                default_source="rules_only",
+                default_reason="rules_only_mode",
             )
         if self._is_circuit_open():
-            return NarrativeFrameDecision(
-                frame="diegetic",
-                needs_repair=False,
-                confidence=None,
-                engine=eff_engine,
-                source="fallback",
-                reason="decision_circuit_open",
+            return _fallback_or_self_stance(
+                default_source="fallback",
+                default_reason="decision_circuit_open",
             )
         resolved = await self._resolve_target(context)
         if resolved is None:
-            return NarrativeFrameDecision(
-                frame="diegetic",
-                needs_repair=False,
-                confidence=None,
-                engine=eff_engine,
-                source="fallback",
-                reason="decision_provider_unavailable",
+            return _fallback_or_self_stance(
+                default_source="fallback",
+                default_reason="decision_provider_unavailable",
             )
         target, provider_id = resolved
         started = time.monotonic()
         question = _build_choice_question(
-            "对比原始对话记录与生成的长期记忆摘要，判断摘要是否保持了与原文一致的戏内陪伴视角，"
-            "还是在原文只是正常戏内互动的情况下擅自跳出第四面墙加入了局外元叙事定性。",
+            "对比原始对话记录与生成的长期记忆摘要，判断摘要是否保持了与对话原文一致的亲历者第一人称生活回忆视角，"
+            "还是在原文只是正常日常陪伴相处时擅自切换成抽离的虚构设定点评视角。",
             NARRATIVE_FRAME_CHOICES,
             criteria={
-                "diegetic": "摘要保持在双方共同生活的戏内视角如实记录互动与情感，或原文明确是在玩临时小剧场且摘要如实记述",
-                "meta_ooc": "原文是正常的戏内日常陪伴或人设互动，但摘要擅自跳出第四面墙，用局外观察者口吻把正常相处定性为虚构、设定表演或脱离共同世界的元叙事",
-                "user_discussed_meta": "原始对话中用户本人明确主动讨论了世界之外的机制、设定或系统话题，摘要只是忠实还原了用户的原话",
+                "diegetic": "摘要站在亲历者第一人称视角如实记录彼此的日常相处与心意，或原文明确在玩即兴小剧场且摘要如实记述",
+                "meta_ooc": "原文是正常的日常陪伴或生活交流，但摘要擅自用抽离的外部观察口吻把真实相处定性为虚构演绎、预设剧本或角色设定执行",
+                "user_discussed_meta": "原始对话中对方本人明确主动聊起了系统机制、提示词设定或故事创作框架，摘要只是忠实记录了对方聊到的话题",
             },
         )
         state = {
             "transcript_excerpt": cleaned_transcript,
             "summary": cleaned_summary,
             "canonical_summary": clean_text(canonical_summary, 600),
-            "summary_epistemic_stance": clean_text(summary_epistemic_stance, 32),
+            "summary_epistemic_stance": clean_text(summary_epistemic_stance, 40),
         }
         picked: tuple[str, float] | None = None
         try:
@@ -1082,37 +1121,26 @@ class MemoryWriteGates:
                 self._record_success()
             else:
                 self._record_failure()
-                logger.debug("[MemoryCompanion] 摘要戏内视角快速决策回退本地逻辑: %s", exc)
-                return NarrativeFrameDecision(
-                    frame="diegetic",
-                    needs_repair=False,
-                    confidence=None,
-                    engine=eff_engine,
-                    source="fallback",
-                    reason="decision_call_failed",
+                logger.debug("[MemoryCompanion] 摘要亲历视角快速决策回退本地逻辑: %s", exc)
+                return _fallback_or_self_stance(
+                    default_source="fallback",
+                    default_reason="decision_call_failed",
                     provider_id=provider_id,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                 )
         if picked is None:
-            return NarrativeFrameDecision(
-                frame="diegetic",
-                needs_repair=False,
-                confidence=None,
-                engine=eff_engine,
-                source="fallback",
-                reason="decision_choice_unparseable",
+            return _fallback_or_self_stance(
+                default_source="fallback",
+                default_reason="decision_choice_unparseable",
                 provider_id=provider_id,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
         chosen, conf = picked
         if conf < float(min_confidence):
-            return NarrativeFrameDecision(
-                frame="diegetic",
-                needs_repair=False,
+            return _fallback_or_self_stance(
+                default_source="fallback",
+                default_reason="below_confidence_threshold",
                 confidence=round(conf, 4),
-                engine=eff_engine,
-                source="fallback",
-                reason="below_confidence_threshold",
                 provider_id=provider_id,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
             )
