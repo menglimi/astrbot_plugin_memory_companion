@@ -4031,6 +4031,8 @@
       selected: null,        // { kind: "memory"|"node"|"edge", id, index?, data? }
       hovered: null,         // { kind: "memory"|"node"|"edge"|"cluster", id, index?, sx, sy }
       hoverDwellTimer: 0,
+      pointerOverDrawer: false,
+      legendRefitTimer: 0,
       previewCache: new Map(),
       drawerDirty: false,
       probeResult: null,     // { query, mode, dimension, probe_point, hits, hitSet }
@@ -7188,34 +7190,88 @@
     }
 
     /* ---------- Hover Preview (180ms dwell, zero network on fast sweep) ---------- */
+    function getOpenDrawerWidth() {
+      const { w } = stageSize();
+      if (w <= 768) return 0;
+      const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      if (!drawer || !drawer.classList || !drawer.classList.contains("is-open")) return 0;
+      const measured =
+        (typeof drawer.getBoundingClientRect === "function" ? drawer.getBoundingClientRect().width : 0) ||
+        drawer.offsetWidth ||
+        0;
+      if (measured > 0) return Math.round(measured);
+      return w <= 1024 ? Math.min(360, Math.round(w * 0.44)) : Math.min(480, Math.round(w * 0.92));
+    }
+
+    function isSameAsSelected(hit) {
+      if (!hit || !st.selected) return false;
+      if (hit.kind === st.selected.kind) {
+        if (hit.id !== undefined && st.selected.id !== undefined && hit.id === st.selected.id) return true;
+        if (hit.kind === "memory" && Number.isFinite(hit.index) && hit.index === st.selected.index) return true;
+      }
+      return false;
+    }
+
     function hideTooltip() {
       window.clearTimeout(st.hoverDwellTimer);
       st.hoverDwellTimer = 0;
+      hoverPreviewGuard.next();
       if (els.tooltip) els.tooltip.hidden = true;
+    }
+
+    function clearHoverAndTooltip() {
+      st.pendingHover = null;
+      st.hovered = null;
+      hideTooltip();
+      if (els.canvas2d && els.canvas2d.classList) els.canvas2d.classList.remove("is-hovering");
+      if (els.canvas3d && els.canvas3d.classList) els.canvas3d.classList.remove("is-hovering");
+      if (st.renderer3d && typeof st.renderer3d.clearHover === "function") {
+        st.renderer3d.clearHover();
+      }
     }
 
     function positionTooltip(sx, sy) {
       const tip = els.tooltip;
-      if (!tip) return;
+      if (!tip) return false;
       const { w, h } = stageSize();
-      const left = clamp(sx + 16, 12, Math.max(12, w - 300));
-      const top = clamp(sy + 14, 58, Math.max(58, h - 140));
+      const drawerW = getOpenDrawerWidth();
+      const usableW = drawerW > 0 ? Math.max(0, w - drawerW - 14) : w;
+      const tipW = Math.min(288, Math.max(220, tip.offsetWidth || 288));
+      const tipH = Math.max(120, tip.offsetHeight || 140);
+      if (drawerW > 0 && (usableW < tipW + 24 || sx >= usableW)) {
+        tip.hidden = true;
+        return false;
+      }
+      const preferredLeft = sx + 16 + tipW <= usableW - 10 ? sx + 16 : sx - tipW - 16;
+      const maxLeft = Math.max(12, usableW - tipW - 12);
+      const left = clamp(preferredLeft, 12, maxLeft);
+      const top = clamp(sy + 14, 58, Math.max(58, h - tipH - 56));
       tip.style.left = left + "px";
       tip.style.top = top + "px";
+      return true;
     }
 
     function scheduleHoverPreview(hit, sx, sy) {
       window.clearTimeout(st.hoverDwellTimer);
       st.hoverDwellTimer = 0;
-      if (!hit) {
+      const drawerW = getOpenDrawerWidth();
+      if (!hit || st.pointerOverDrawer || (drawerW > 0 && (isSameAsSelected(hit) || sx >= stageSize().w - drawerW - 14))) {
         hideTooltip();
         return;
       }
       st.hoverDwellTimer = window.setTimeout(async () => {
-        if (st.disposed || !st.hovered || st.hovered.id !== hit.id) return;
+        if (st.disposed || st.pointerOverDrawer || !st.hovered || st.hovered.id !== hit.id) return;
+        const activeDrawerW = getOpenDrawerWidth();
+        if (activeDrawerW > 0 && (isSameAsSelected(hit) || sx >= stageSize().w - activeDrawerW - 14)) {
+          hideTooltip();
+          return;
+        }
         const tip = els.tooltip;
         if (!tip) return;
-        positionTooltip(sx, sy);
+        if (!positionTooltip(sx, sy)) {
+          hideTooltip();
+          return;
+        }
 
         if (hit.kind === "memory") {
           const vs = st.vectorData;
@@ -7305,10 +7361,17 @@
       if (els.root && els.root.classList) {
         els.root.classList.toggle("is-drawer-open", isOpen);
         const rootStyle = els.root.style;
+        const bodyStyle = typeof document !== "undefined" && document.body ? document.body.style : null;
         if (isOpen && drawer && typeof drawer.getBoundingClientRect === "function") {
           const dRect = drawer.getBoundingClientRect();
-          if (dRect && dRect.width > 0 && rootStyle && typeof rootStyle.setProperty === "function") {
-            rootStyle.setProperty("--atlas-drawer-width", Math.round(dRect.width) + "px");
+          if (dRect && dRect.width > 0) {
+            const widthPx = Math.round(dRect.width) + "px";
+            if (rootStyle && typeof rootStyle.setProperty === "function") {
+              rootStyle.setProperty("--atlas-drawer-width", widthPx);
+            }
+            if (bodyStyle && typeof bodyStyle.setProperty === "function") {
+              bodyStyle.setProperty("--atlas-drawer-width", widthPx);
+            }
           }
           const measureHud = () => {
             if (st.disposed || !els.root || !els.root.style || typeof els.root.style.setProperty !== "function") return;
@@ -7319,18 +7382,35 @@
                 els.root.style.setProperty("--atlas-hud-top-h", Math.round(hRect.height) + "px");
               }
             }
+            if (st.legendItems && st.legendItems.length) fitLegendStrip();
           };
           measureHud();
           if (typeof requestAnimationFrame === "function") {
             requestAnimationFrame(measureHud);
           }
-        } else if (!isOpen && rootStyle && typeof rootStyle.removeProperty === "function") {
-          rootStyle.removeProperty("--atlas-drawer-width");
-          rootStyle.removeProperty("--atlas-hud-top-h");
+        } else if (!isOpen) {
+          if (rootStyle && typeof rootStyle.removeProperty === "function") {
+            rootStyle.removeProperty("--atlas-drawer-width");
+            rootStyle.removeProperty("--atlas-hud-top-h");
+          }
+          if (bodyStyle && typeof bodyStyle.removeProperty === "function") {
+            bodyStyle.removeProperty("--atlas-drawer-width");
+          }
         }
       }
       if (typeof document !== "undefined" && document.body && document.body.classList) {
         document.body.classList.toggle("is-drawer-open", isOpen);
+      }
+      if (isOpen) {
+        hideTooltip();
+      }
+      if (st.legendItems && st.legendItems.length) {
+        fitLegendStrip();
+        window.clearTimeout(st.legendRefitTimer);
+        st.legendRefitTimer = window.setTimeout(() => {
+          st.legendRefitTimer = 0;
+          if (!st.disposed && st.legendItems && st.legendItems.length) fitLegendStrip();
+        }, 310);
       }
       if (st.dimMode === "3d" && st.renderer3d) {
         markDirty();
@@ -7338,6 +7418,7 @@
     }
 
     function openPeekDrawer(title, eyebrow, html) {
+      clearHoverAndTooltip();
       if (typeof host.openDrawer === "function") {
         host.openDrawer(title, eyebrow, html, { nonModal: true });
       }
@@ -7504,6 +7585,7 @@
     async function selectMemoryByIdx(idx, options) {
       const o = options || {};
       if (!(await confirmDiscardDirty())) return;
+      clearHoverAndTooltip();
       const vs = st.vectorData;
       if (!vs || idx < 0 || idx >= vs.count) return;
       const cols = vs.columns;
@@ -7955,6 +8037,7 @@
 
     async function selectGraphNode(node) {
       if (!node || !(await confirmDiscardDirty())) return;
+      clearHoverAndTooltip();
       st.selected = { kind: "node", id: node.id, data: node, hopDepth: st.hopDepth };
       announce("已选中节点：" + (node.full_label || node.label || node.id));
 
@@ -8234,6 +8317,7 @@
 
     async function selectGraphEdge(edge) {
       if (!edge || !(await confirmDiscardDirty())) return;
+      clearHoverAndTooltip();
       st.selected = { kind: "edge", id: edge.id, data: edge };
       const src = st.graphNodeMap.get(edge.source);
       const dst = st.graphNodeMap.get(edge.target);
@@ -8649,12 +8733,17 @@
       }
 
       const stageW = stageSize().w;
-      const rowW = (els.bottomRow && els.bottomRow.clientWidth) || Math.max(0, stageW - 28);
+      const drawerW = getOpenDrawerWidth();
+      const targetRowW = drawerW > 0 && stageW > 768
+        ? Math.max(0, stageW - drawerW - 28)
+        : Math.max(0, stageW - 28);
+      const measuredRowW = els.bottomRow && els.bottomRow.clientWidth > 0 ? els.bottomRow.clientWidth : targetRowW;
+      const rowW = drawerW > 0 && stageW > 768 ? Math.min(measuredRowW, targetRowW) : measuredRowW;
       const dockW = (els.dockBar && els.dockBar.offsetWidth) || 268;
       const statW = (els.statCapsule && els.statCapsule.offsetWidth) || 176;
       const syncW = els.syncChip && !els.syncChip.hidden ? ((els.syncChip.offsetWidth || 104) + 6) : 0;
       // Leave comfortable 14px breathing room between left telemetry bar and right dock
-      const availW = Math.max(0, rowW - dockW - statW - syncW - 34);
+      const availW = Math.max(0, rowW - dockW - statW - syncW - 36);
 
       let fit = fitSingleRowLegendItems(items, availW, {
         isolatedKey: st.filters.legendIsolated,
@@ -8686,12 +8775,13 @@
       paintVisible(fit.visible, fit.overflowCount, fit.isolatedInOverflow);
 
       // Exact DOM guard: if custom fonts render slightly wider than estimate, trim until guaranteed 0px overflow
-      if (els.telemetryBar && els.bottomRow && els.dockBar && rowW > 768) {
+      if (els.telemetryBar && els.bottomRow && els.dockBar && stageW > 768) {
         let vis = fit.visible.slice();
+        const maxLeftW = Math.max(120, rowW - dockW - 14);
         while (vis.length > 0) {
           const leftW = els.telemetryBar.scrollWidth;
-          const maxLeftW = Math.max(120, rowW - dockW - 14);
-          if (leftW <= maxLeftW && els.legend.scrollWidth <= els.legend.clientWidth + 1) {
+          const legendClipped = els.legend.clientWidth > 0 && els.legend.scrollWidth > els.legend.clientWidth + 1;
+          if (leftW <= maxLeftW && !legendClipped) {
             break;
           }
           vis.pop();
@@ -10040,6 +10130,7 @@
 
     async function switchDimension(nextDim) {
       if (st.disposed) return;
+      clearHoverAndTooltip();
       const target = nextDim === "3d" ? "3d" : "2d";
       if (target === st.dimMode && (target === "2d" || st.renderer3d)) return;
 
@@ -10112,6 +10203,11 @@
             else if (hit.kind === "node") selectGraphNode(hit.data);
           },
           onHover: (hit, sx, sy) => {
+            if (!hit || st.pointerOverDrawer) {
+              st.hovered = null;
+              hideTooltip();
+              return;
+            }
             st.hovered = hit;
             scheduleHoverPreview(hit, sx, sy);
           },
@@ -10755,6 +10851,7 @@
     }
 
     async function openEgoSubgraph(target) {
+      clearHoverAndTooltip();
       const gen = ++st.generation;
       st.viewMode = "graph";
       st.graphTier = "ego";
@@ -11204,6 +11301,7 @@
           const next = btn.dataset.atlasMode;
           if (next === st.viewMode) return;
           if (!(await confirmDiscardDirty())) return;
+          clearHoverAndTooltip();
           clearProbe();
           st.viewMode = next;
           st.filters.legendIsolated = "";
@@ -12339,6 +12437,7 @@
           announce("已切换至立体 3D 星图");
         } else if (k === "v" || k === "V") {
           if (st.viewMode !== "vector") {
+            clearHoverAndTooltip();
             clearProbe();
             st.viewMode = "vector";
             syncModeButtons();
@@ -12346,6 +12445,7 @@
           }
         } else if (k === "g" || k === "G") {
           if (st.viewMode !== "graph") {
+            clearHoverAndTooltip();
             clearProbe();
             st.viewMode = "graph";
             syncModeButtons();
@@ -12410,6 +12510,11 @@
       // Theme, palette, cinema mode, resize, and visibility listeners
       const refreshTokens = () => {
         st.tokens = readThemeTokens(undefined, st.stageTheme, st.starColorway);
+        const activeDrawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+        if (activeDrawer && activeDrawer.classList && activeDrawer.classList.contains("is-atlas-inspector")) {
+          activeDrawer.dataset.atlasStage = st.stageTheme || "dark";
+          activeDrawer.dataset.atlasStarColorway = st.starColorway || "observatory";
+        }
         if (st.renderer3d && typeof st.renderer3d.setTokens === "function") {
           st.renderer3d.setTokens(st.tokens, st.stageTheme);
         }
@@ -12417,6 +12522,25 @@
         if (els.timeline && !els.timeline.hidden) drawTimelineHistogramCanvas();
         markDirty();
       };
+      const drawerHoverEl = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      if (drawerHoverEl) {
+        on(drawerHoverEl, "pointerenter", () => {
+          st.pointerOverDrawer = true;
+          clearHoverAndTooltip();
+        });
+        on(drawerHoverEl, "pointerleave", () => {
+          st.pointerOverDrawer = false;
+        });
+      }
+      const hudBottomEl = els.root && typeof els.root.querySelector === "function" ? els.root.querySelector(".atlas-hud-bottom") : null;
+      if (hudBottomEl) {
+        on(hudBottomEl, "transitionend", (ev) => {
+          if (st.disposed) return;
+          if (!ev || !ev.propertyName || ev.propertyName === "right" || ev.propertyName === "width") {
+            if (st.legendItems && st.legendItems.length) fitLegendStrip();
+          }
+        });
+      }
       on(window, "mc:theme", refreshTokens);
       on(window, "mc:palette", refreshTokens);
       on(window, "mc:mode", refreshTokens);
@@ -12780,6 +12904,9 @@
       st.spriteCache.clear();
       window.clearTimeout(st.hoverDwellTimer);
       st.hoverDwellTimer = 0;
+      window.clearTimeout(st.legendRefitTimer);
+      st.legendRefitTimer = 0;
+      st.pointerOverDrawer = false;
       if (st.renderer3d && typeof st.renderer3d.dispose === "function") {
         st.renderer3d.dispose();
         st.renderer3d = null;
@@ -12801,6 +12928,9 @@
         document.body.classList.remove("is-atlas-active");
         document.body.classList.remove("is-drawer-open");
         document.body.classList.remove("is-atlas-modal-open");
+        if (document.body.style && typeof document.body.style.removeProperty === "function") {
+          document.body.style.removeProperty("--atlas-drawer-width");
+        }
         const topbarHint = document.querySelector(".topbar-hint");
         if (topbarHint && st._prevTopbarHint !== undefined && topbarHint.textContent === "按语义相近度与人物关联排列的记忆图谱") {
           topbarHint.textContent = st._prevTopbarHint;

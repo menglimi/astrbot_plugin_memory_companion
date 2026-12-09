@@ -2497,66 +2497,129 @@ body:has(.atlas-root) .toast,
 }
 
 /* ---------- 舞台匹配星图检视抽屉（Obsidian 深空曜石 / Rice-Paper 宣纸浅幕） ---------- */
+.atlas-root ::selection {
+  background: color-mix(in srgb, var(--accent) 32%, var(--atlas-glass-soft));
+  color: var(--atlas-ink);
+}
+
 .drawer.is-atlas-peek {
   box-shadow: var(--shadow);
   border-left: 1px solid var(--accent-line);
 }
 
-.drawer.is-atlas-inspector[data-atlas-stage="dark"] {
+.drawer.is-atlas-inspector,
+.drawer.is-atlas-inspector[data-atlas-stage="dark"],
+[data-theme="light"] .drawer.is-atlas-inspector,
+[data-theme="light"] .drawer.is-atlas-inspector[data-atlas-stage="dark"],
+[data-theme="dark"] .drawer.is-atlas-inspector[data-atlas-stage="dark"] {
+  color-scheme: dark;
   --ins-bg: rgb(10, 13, 22);
   --ins-card: rgb(16, 20, 32);
-  --ins-card-soft: rgba(30, 32, 38, 0.78);
-  --ins-card-hover: rgba(40, 42, 50, 0.90);
-  --ins-border: rgba(240, 238, 232, 0.11);
-  --ins-border-accent: color-mix(in srgb, var(--accent) 42%, rgba(240, 238, 232, 0.18));
-  --ins-ink: rgb(236, 235, 231);
-  --ins-ink-2: rgba(196, 194, 188, 0.86);
-  --ins-ink-3: rgba(146, 145, 139, 0.80);
-  --ins-gold: rgb(224, 196, 142);
-  --ins-track: rgba(240, 238, 232, 0.13);
+  --ins-card-soft: rgba(28, 33, 46, 0.88);
+  --ins-card-hover: rgba(38, 44, 60, 0.94);
+  --ins-border: rgba(240, 238, 232, 0.14);
+  --ins-accent: color-mix(in srgb, var(--accent) 52%, rgb(242, 241, 238));
+  --ins-border-accent: color-mix(in srgb, var(--ins-accent) 48%, rgba(240, 238, 232, 0.22));
+  --ins-ink: rgb(238, 237, 233);
+  --ins-ink-2: rgb(202, 204, 212);
+  --ins-ink-3: rgb(160, 165, 178);
+  --ins-gold: rgb(232, 202, 146);
+  --ins-track: rgba(240, 238, 232, 0.15);
   --ins-input-bg: rgba(12, 13, 16, 0.92);
+  --ins-selection-bg: color-mix(in srgb, var(--ins-accent) 34%, rgb(26, 34, 54));
+  /* 彻底隔离宿主全局深/浅主题令牌，杜绝任意页面主题 × 星图模式组合串色 */
+  --surface: var(--ins-bg);
+  --surface-2: var(--ins-card);
+  --surface-3: var(--ins-card-soft);
+  --surface-hover: var(--ins-card-hover);
+  --text: var(--ins-ink);
+  --text-2: var(--ins-ink-2);
+  --text-3: var(--ins-ink-3);
+  --border: var(--ins-border);
+  --border-strong: var(--ins-border-accent);
+  --accent-soft: color-mix(in srgb, var(--ins-accent) 20%, transparent);
+  --accent-line: var(--ins-border-accent);
   background: var(--ins-bg);
   color: var(--ins-ink);
   border-left: 1px solid var(--ins-border);
   box-shadow: -8px 0 24px rgba(0, 0, 0, 0.34);
 }
 
-.drawer.is-atlas-inspector[data-atlas-stage="light"] {
+.drawer.is-atlas-inspector[data-atlas-stage="light"],
+[data-theme="light"] .drawer.is-atlas-inspector[data-atlas-stage="light"],
+[data-theme="dark"] .drawer.is-atlas-inspector[data-atlas-stage="light"] {
+  color-scheme: light;
   --ins-bg: rgb(252, 253, 255);
-  --ins-card: rgb(245, 248, 252);
-  --ins-card-soft: rgba(238, 243, 250, 0.78);
-  --ins-card-hover: rgba(229, 236, 246, 0.88);
-  --ins-border: rgba(46, 68, 104, 0.12);
-  --ins-border-accent: color-mix(in srgb, var(--accent) 42%, rgba(46, 68, 104, 0.18));
-  --ins-ink: rgb(22, 33, 50);
-  --ins-ink-2: rgba(46, 64, 88, 0.84);
-  --ins-ink-3: rgba(94, 112, 136, 0.84);
-  --ins-gold: color-mix(in srgb, rgb(186, 124, 32) 84%, rgb(22, 33, 50));
-  --ins-track: rgba(46, 68, 104, 0.12);
+  --ins-card: rgb(244, 247, 252);
+  --ins-card-soft: rgba(235, 241, 249, 0.86);
+  --ins-card-hover: rgba(226, 234, 246, 0.92);
+  --ins-border: rgba(38, 58, 92, 0.14);
+  --ins-accent: color-mix(in srgb, var(--accent) 36%, rgb(22, 33, 50));
+  --ins-border-accent: color-mix(in srgb, var(--ins-accent) 46%, rgba(38, 58, 92, 0.22));
+  --ins-ink: rgb(20, 30, 46);
+  --ins-ink-2: rgb(46, 62, 86);
+  --ins-ink-3: rgb(74, 91, 114);
+  --ins-gold: rgb(148, 94, 18);
+  --ins-track: rgba(38, 58, 92, 0.14);
   --ins-input-bg: rgb(255, 255, 255);
+  --ins-selection-bg: color-mix(in srgb, var(--ins-accent) 22%, rgb(232, 240, 252));
+  --surface: var(--ins-bg);
+  --surface-2: var(--ins-card);
+  --surface-3: var(--ins-card-soft);
+  --surface-hover: var(--ins-card-hover);
+  --text: var(--ins-ink);
+  --text-2: var(--ins-ink-2);
+  --text-3: var(--ins-ink-3);
+  --border: var(--ins-border);
+  --border-strong: var(--ins-border-accent);
+  --accent-soft: color-mix(in srgb, var(--ins-accent) 16%, transparent);
+  --accent-line: var(--ins-border-accent);
   background: var(--ins-bg);
   color: var(--ins-ink);
   border-left: 1px solid var(--ins-border);
   box-shadow: -8px 0 22px rgba(24, 42, 72, 0.08);
 }
 
-.drawer.is-atlas-inspector[data-atlas-star-colorway="archival_ivory"] {
+.drawer.is-atlas-inspector[data-atlas-star-colorway="archival_ivory"],
+[data-theme="light"] .drawer.is-atlas-inspector[data-atlas-star-colorway="archival_ivory"],
+[data-theme="dark"] .drawer.is-atlas-inspector[data-atlas-star-colorway="archival_ivory"],
+[data-theme="light"] .drawer.is-atlas-inspector[data-atlas-stage="light"][data-atlas-star-colorway="archival_ivory"],
+[data-theme="dark"] .drawer.is-atlas-inspector[data-atlas-stage="light"][data-atlas-star-colorway="archival_ivory"] {
+  color-scheme: light;
   --ins-bg: rgb(249, 246, 240);
   --ins-card: rgb(241, 236, 226);
-  --ins-card-soft: rgba(236, 229, 216, 0.82);
-  --ins-card-hover: rgba(228, 220, 206, 0.90);
-  --ins-border: rgba(58, 49, 38, 0.14);
-  --ins-border-accent: color-mix(in srgb, var(--accent) 44%, rgba(58, 49, 38, 0.22));
+  --ins-card-soft: rgba(236, 229, 216, 0.86);
+  --ins-card-hover: rgba(228, 220, 206, 0.92);
+  --ins-border: rgba(58, 49, 38, 0.16);
+  --ins-accent: color-mix(in srgb, var(--accent) 36%, rgb(31, 28, 24));
+  --ins-border-accent: color-mix(in srgb, var(--ins-accent) 48%, rgba(58, 49, 38, 0.24));
   --ins-ink: rgb(31, 28, 24);
-  --ins-ink-2: rgb(84, 77, 68);
-  --ins-ink-3: rgb(130, 122, 110);
-  --ins-gold: rgb(156, 98, 28);
-  --ins-track: rgba(58, 49, 38, 0.14);
+  --ins-ink-2: rgb(74, 67, 58);
+  --ins-ink-3: rgb(96, 88, 76);
+  --ins-gold: rgb(138, 84, 18);
+  --ins-track: rgba(58, 49, 38, 0.16);
   --ins-input-bg: rgb(252, 250, 245);
+  --ins-selection-bg: color-mix(in srgb, var(--ins-accent) 20%, rgb(232, 225, 212));
+  --surface: var(--ins-bg);
+  --surface-2: var(--ins-card);
+  --surface-3: var(--ins-card-soft);
+  --surface-hover: var(--ins-card-hover);
+  --text: var(--ins-ink);
+  --text-2: var(--ins-ink-2);
+  --text-3: var(--ins-ink-3);
+  --border: var(--ins-border);
+  --border-strong: var(--ins-border-accent);
+  --accent-soft: color-mix(in srgb, var(--ins-accent) 16%, transparent);
+  --accent-line: var(--ins-border-accent);
   background: var(--ins-bg);
   color: var(--ins-ink);
   border-left: 1px solid var(--ins-border);
   box-shadow: -8px 0 22px rgba(42, 34, 24, 0.09);
+}
+
+.drawer.is-atlas-inspector ::selection {
+  background: var(--ins-selection-bg);
+  color: var(--ins-ink);
 }
 
 .drawer.is-atlas-inspector .drawer-head {
@@ -2566,7 +2629,7 @@ body:has(.atlas-root) .toast,
 }
 
 .drawer.is-atlas-inspector .drawer-head .eyebrow {
-  color: color-mix(in srgb, var(--accent) 76%, var(--ins-ink-2));
+  color: var(--ins-accent);
   letter-spacing: 0.06em;
   font-size: 11px;
   font-weight: 600;
@@ -2880,8 +2943,8 @@ body:has(.atlas-root) .toast,
   bottom: 8px;
   width: 3px;
   border-radius: 4px;
-  background: var(--accent);
-  opacity: 0.78;
+  background: var(--ins-accent, var(--accent));
+  opacity: 0.85;
   pointer-events: none;
 }
 
@@ -2895,10 +2958,11 @@ body:has(.atlas-root) .toast,
 .atlas-ins-tag {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 4px;
   font-size: 11px;
-  background: var(--ins-card);
+  font-weight: 500;
+  background: var(--ins-card-soft, var(--ins-card));
   border: 1px solid var(--ins-border);
   color: var(--ins-ink-2);
 }
@@ -3884,6 +3948,32 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 桌面端详情抽屉展开时自动左移右侧 HUD，杜绝遮挡「视图 ▾」与底部微控条 ---------- */
 @media (min-width: 769px) {
+  body.is-atlas-active .topbar {
+    transition: padding-right 0.28s var(--ease-out);
+  }
+
+  body.is-atlas-active:has(#drawer.is-open) .topbar,
+  body.is-atlas-active.is-drawer-open .topbar {
+    padding-right: calc(var(--atlas-drawer-width, min(480px, 92vw)) + 20px);
+  }
+
+  body.is-atlas-active:has(#drawer.is-open) .topbar-tools,
+  body.is-atlas-active.is-drawer-open .topbar-tools {
+    min-width: 0;
+  }
+
+  body.is-atlas-active:has(#drawer.is-open) .topbar-actions,
+  body.is-atlas-active.is-drawer-open .topbar-actions {
+    display: none;
+  }
+
+  body.is-atlas-active:has(#drawer.is-open) .topbar-search,
+  body.is-atlas-active.is-drawer-open .topbar-search {
+    width: clamp(200px, 22vw, 256px);
+    min-width: 0;
+    flex: 0 1 256px;
+  }
+
   body:has(#drawer.is-open) .atlas-hud-top,
   body.is-drawer-open .atlas-hud-top,
   .atlas-root.is-drawer-open .atlas-hud-top {
@@ -3973,6 +4063,10 @@ body:has(.atlas-root) .toast,
   .atlas-root.is-drawer-open {
     --atlas-drawer-width: min(360px, 44vw);
   }
+  body.is-atlas-active:has(#drawer.is-open) .topbar-tools,
+  body.is-atlas-active.is-drawer-open .topbar-tools {
+    display: none;
+  }
   body:has(#drawer.is-open) .atlas-hud-top,
   body.is-drawer-open .atlas-hud-top,
   .atlas-root.is-drawer-open .atlas-hud-top {
@@ -4004,6 +4098,7 @@ body:has(.atlas-root) .toast,
   }
   .atlas-hud-top,
   .atlas-hud-bottom,
+  body.is-atlas-active .topbar,
   .atlas-seg-btn,
   .atlas-edge-seg-btn,
   .atlas-pill-btn,

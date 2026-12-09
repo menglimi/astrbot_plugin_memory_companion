@@ -444,9 +444,10 @@ input, select, textarea { font: inherit; color: inherit; }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: var(--mc-search-pad, 0 12px);
+  padding: var(--mc-search-pad, 0 13px);
   height: var(--mc-search-h, 34px);
-  min-width: var(--mc-search-min-w, 236px);
+  min-width: var(--mc-search-min-w, 256px);
+  width: clamp(256px, 21vw, 296px);
   border: 1px solid var(--border);
   border-radius: 99px;
   background: var(--surface);

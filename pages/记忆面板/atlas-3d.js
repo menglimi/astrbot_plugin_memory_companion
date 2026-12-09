@@ -423,16 +423,20 @@ export function create(options) {
     if (S.mode === "vector" && S.vData) uploadVector(); else if (S.mode === "graph" && S.gData) uploadGraph();
     pickGrid.invalidate(); hudEngine.invalidate(); touchInteract(); wake();
   });
-  listen(canvas, "contextmenu", (ev) => ev.preventDefault());
-  listen(canvas, "pointerleave", () => {
+  const clearHoverState = (notify) => {
     cancelHovRaf();
     let dirty = false;
     if (S.hoveringHit) { S.hoveringHit = false; cls("is-hovering", false); dirty = true; }
     if (S.hovId || S.hovIdx >= 0) { S.hovId = ""; S.hovIdx = -1; if (S.mode === "graph") uploadGraph(); else upHoverFocus(); hudEngine.invalidate({ fontDirty: false, soft: true }); dirty = true; }
+    if (notify && isFn(opts.onHover)) opts.onHover(null, 0, 0);
     if (dirty) wake();
+  };
+  listen(canvas, "contextmenu", (ev) => ev.preventDefault());
+  listen(canvas, "pointerleave", () => {
+    clearHoverState(true);
   });
   listen(canvas, "pointerdown", (ev) => {
-    cancelHovRaf(); S.rect = null;
+    clearHoverState(true); S.rect = null;
     canvas.setPointerCapture && canvas.setPointerCapture(ev.pointerId); S.fly = null; S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0; touchInteract();
     const [sx, sy] = relXY(ev); S.ptrs.set(ev.pointerId, { x: sx, y: sy });
     if (S.ptrs.size === 2) { const ps = pVals(); S.pDist = hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y); return; }
@@ -467,6 +471,7 @@ export function create(options) {
     if (!moved || perfNow() - S.lastDragMs > 90) S.velYaw = S.velPitch = S.velPanX = S.velPanY = 0;
     if (!moved) {
       const hit = hitOffscreenCapsule3D(S, sx, sy) || pickAt(sx, sy, tolOf(ev, 12));
+      clearHoverState(true);
       if (!hit && !S.sel && S.savedCam) restoreCamVantage(true);
       if (isFn(opts.onSelect)) opts.onSelect(hit);
     }
@@ -543,6 +548,7 @@ export function create(options) {
     },
     setProbeResult(pr) { S.probe = pr; if (!pr) S.pHov = ""; upVec(); },
     setProbeHover(id) { const nx = id || ""; if (S.pHov === nx) return; S.pHov = nx; hudEngine.invalidate(); upVec(); },
+    clearHover() { clearHoverState(false); },
     flyTo(wx, wy, wz, tz, o) {
       const opt = o || {}; updateDrawerOff();
       const ft = resolveFlyTarget3D(S, wx, wy, wz, tz, opt);
