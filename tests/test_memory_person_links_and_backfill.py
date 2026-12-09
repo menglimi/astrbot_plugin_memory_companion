@@ -574,6 +574,9 @@ class MemoryPersonLinksAndBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, shared_exists)
         self.assertEqual(0, a_links)
         self.assertEqual(0, a_sups)
+        await self.store.backfill_memory_person_links(force=True, refresh_weights=False)
+        detail_a_after_erase = await self.store.person_panel_detail(user_id="user_a", bot_id=BOT_A)
+        self.assertEqual([], detail_a_after_erase["memories"])
         detail_b_after_erase = await self.store.person_panel_detail(user_id="user_b", bot_id=BOT_A)
         self.assertEqual(["mem-shared-ab"], [m["id"] for m in detail_b_after_erase["memories"]])
 

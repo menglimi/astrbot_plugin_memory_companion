@@ -5510,6 +5510,11 @@ class MemoryStore(SummaryBatchStore):
 
         return common, links
 
+    @staticmethod
+    def _erased_person_link_key(memory_id: str, user_id: str) -> str:
+        digest = hashlib.sha256(f"{memory_id}\0{user_id}".encode("utf-8")).hexdigest()
+        return f"erased:{digest}"
+
     def _sync_memory_person_links_in_tx_sync(
         self,
         record_or_row: Any,
@@ -5552,6 +5557,7 @@ class MemoryStore(SummaryBatchStore):
             (uid, role, excerpt)
             for uid, role, excerpt in specs
             if uid not in suppressed_users
+            and self._erased_person_link_key(memory_id, uid) not in suppressed_users
         ]
 
         if replace_existing:
@@ -25634,6 +25640,7 @@ class MemoryStore(SummaryBatchStore):
         filter_by_bot, target_bot_id = self._normalize_person_bot_filter(bot_id)
         if not user_id:
             return {"ok": False, "code": "user_required", "deleted": {}}
+        now = utc_now()
         deleted: dict[str, int] = {}
         with self._lock:
             with self._transaction_sync():
@@ -25722,26 +25729,43 @@ class MemoryStore(SummaryBatchStore):
                 deleted["person_weights"] = self._delete_where(
                     "person_weights", weight_where, weight_params
                 )
-                # 抹除共享摘要中的人物关联，也要防止后续回溯重新关联。
+                # 保留每条共享摘要的屏蔽标记，避免回溯重新关联。擦除明文人物编号。
                 if self._table_exists_sync("memory_person_links"):
-                    link_params: list[Any] = [user_id]
-                    link_where = "user_id=?"
+                    scope_clause = ""
+                    scope_params: list[Any] = [user_id]
                     if platform:
-                        link_where += " AND platform=?"
-                        link_params.append(platform)
+                        scope_clause += " AND m.platform=?"
+                        scope_params.append(platform)
                     if filter_by_bot:
-                        link_where += " AND COALESCE(bot_id, '')=?"
-                        link_params.append(target_bot_id)
-                    self._conn.execute(
+                        scope_clause += " AND COALESCE(m.owner_bot_id, '')=?"
+                        scope_params.append(target_bot_id)
+                    shared = self._conn.execute(
+                        f"""
+                        SELECT l.memory_id, l.bot_id
+                        FROM memory_person_links l JOIN memories m ON m.id=l.memory_id
+                        WHERE l.user_id=?{scope_clause}
+                        UNION
+                        SELECT l.memory_id, l.bot_id
+                        FROM memory_person_link_suppressions l JOIN memories m ON m.id=l.memory_id
+                        WHERE l.user_id=?{scope_clause}
+                        """,
+                        [*scope_params, *scope_params],
+                    ).fetchall()
+                    self._conn.executemany(
                         "INSERT OR IGNORE INTO memory_person_link_suppressions "
-                        "(memory_id, user_id, bot_id, reason, created_at) "
-                        "SELECT DISTINCT memory_id, user_id, bot_id, 'person_erased', ? "
-                        f"FROM memory_person_links WHERE {link_where}",
-                        [utc_now(), *link_params],
+                        "(memory_id, user_id, bot_id, reason, created_at) VALUES (?, ?, ?, 'person_erased', ?)",
+                        [
+                            (row["memory_id"], self._erased_person_link_key(row["memory_id"], user_id),
+                             row["bot_id"], now)
+                            for row in shared
+                        ],
                     )
-                    deleted["memory_person_links"] = self._delete_where(
-                        "memory_person_links", link_where, link_params
-                    )
+                    for table in ("memory_person_links", "memory_person_link_suppressions"):
+                        deleted[table] = self._delete_where(
+                            table,
+                            f"user_id=? AND memory_id IN (SELECT m.id FROM memories m WHERE 1=1{scope_clause})",
+                            scope_params,
+                        )
                 if not filter_by_bot and self._table_exists_sync("message_source_tombstones"):
                     deleted["message_source_tombstones"] = self._delete_where(
                         "message_source_tombstones", "subject_id=?", [user_id]
