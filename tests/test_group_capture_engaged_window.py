@@ -161,8 +161,8 @@ class GroupCaptureModeConfigTests(unittest.TestCase):
         items = schema["conversation_memory"]["items"]
         self.assertTrue(items["capture_group_messages"]["default"])
         mode_field = items["group_capture_mode"]
-        self.assertEqual("engaged_window", mode_field["default"])
-        self.assertEqual(["engaged_window", "all_active", "directed_only"], mode_field["options"])
+        self.assertEqual("auto", mode_field["default"])
+        self.assertEqual(["auto", "engaged_window", "all_active", "directed_only"], mode_field["options"])
         self.assertEqual(len(mode_field["options"]), len(mode_field["labels"]))
         self.assertTrue(all(any("\u4e00" <= ch <= "\u9fff" for ch in lbl) for lbl in mode_field["labels"]))
         self.assertIn("互动前后滑窗", mode_field["hint"])
@@ -172,6 +172,27 @@ class GroupCaptureModeConfigTests(unittest.TestCase):
 
 class GroupCaptureWindowUnitTests(unittest.TestCase):
     """内存有界环形缓冲、LRU 会话上限与 TTL 淘汰单元校验。"""
+
+    def test_same_group_keeps_bot_windows_isolated(self) -> None:
+        window = GroupCaptureWindow()
+        session = "qq:GroupMessage:g1"
+        for bot in ("b1", "b2"):
+            window.record_silent_message(
+                session_id=session,
+                platform="qq",
+                bot_id=bot,
+                group_id="g1",
+                group_name="测试群",
+                user_id="u1",
+                user_name="甲",
+                message_id="shared-message-id",
+                message_text=f"发给 {bot} 的话",
+                observed_at="2026-12-09T10:00:00+00:00",
+            )
+        self.assertEqual(["b1"], [entry.bot_id for entry in window.engage(session, bot_id="b1")])
+        self.assertTrue(window.is_tail_active(session, bot_id="b1"))
+        self.assertFalse(window.is_tail_active(session, bot_id="b2"))
+        self.assertEqual(["b2"], [entry.bot_id for entry in window.engage(session, bot_id="b2")])
 
     def test_bounded_ring_buffer_and_lru_session_eviction(self) -> None:
         clock = _FakeClock(100.0)
@@ -218,7 +239,7 @@ class GroupCaptureWindowUnitTests(unittest.TestCase):
             )
         stats = window.stats()
         self.assertEqual(3, stats["buffered_sessions"])
-        self.assertEqual([], window.engage("qq:GroupMessage:g1"))
+        self.assertEqual([], window.engage("qq:GroupMessage:g1", bot_id="b1"))
 
         # 5 分钟 TTL 过期后自动清空
         clock.advance(301.0)
@@ -529,7 +550,7 @@ class EngagedWindowServiceTests(unittest.IsolatedAsyncioTestCase):
 
         # /reset 清空当前会话尾窗与缓冲
         service.mark_window_reset("qq:GroupMessage:g1")
-        self.assertFalse(service._group_capture_window.is_tail_active("qq:GroupMessage:g1"))
+        self.assertFalse(service._group_capture_window.is_tail_active("qq:GroupMessage:g1", bot_id="b1"))
 
         # 关闭 scope_control.group_capture_enabled 后不缓冲不入库
         blocked_svc = self.make_service({"scope_control": {"group_capture_enabled": False}}, clock=clock)

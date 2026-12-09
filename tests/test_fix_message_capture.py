@@ -201,7 +201,7 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         service.reply_chain.resolve = AsyncMock(return_value=[])
-        service.portraits.capture_user_message = AsyncMock()
+        service.note_relationships = AsyncMock()
 
         event = self.fake_event([At("b1"), Plain("你好")], message_str="你好")
         event.unified_msg_origin = "qq:GroupMessage:g1"
@@ -219,7 +219,7 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
         conversation_manager.get_conversation.assert_awaited_once_with(
             "qq:GroupMessage:g1", "conversation-1"
         )
-        captured_ctx = service.portraits.capture_user_message.await_args.args[0]
+        captured_ctx = service.note_relationships.await_args_list[-1].args[0]
         self.assertEqual("persona-1", captured_ctx.persona_id)
 
     async def test_group_capture_all_messages_when_engagement_gate_disabled(self) -> None:

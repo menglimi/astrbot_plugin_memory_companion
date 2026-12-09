@@ -862,4 +862,3 @@ def is_synthetic_wakeup_event(event: Any, *, platform_name: str = "") -> bool:
                 return True
 
     return False
-

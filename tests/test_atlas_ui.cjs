@@ -569,7 +569,7 @@ test("atlas-3d.js contains valid GLSL 300 es shaders with Light & Dark dual rend
   assert.ok(src3d.includes("isContextLost"), "atlas-3d.js 必须检测失活的 WebGL2 上下文");
   assert.ok(src3d.includes("console.warn"), "atlas-3d.js 编译或链接异常时应向 console.warn 输出驱动诊断日志");
   assert.ok(atlasJs.includes("function recreateCanvas3D"), "atlas-view.js 必须在重建 3D 时替换画布防止 WEBGL_lose_context 污染二次切入");
-  assert.ok(atlasJs.includes("2.6.15-atlas15") && appJs.includes("2.6.15-atlas15"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
+  assert.ok(atlasJs.includes("2.6.16-atlas16") && appJs.includes("2.6.16-atlas16"), "星图静态资源版本查询参数应统一递增以防旧缓存混用");
   assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css 不得在实时画布上方叠加 backdrop-filter 导致每帧 GPU 回读模糊卡顿");
   assert.ok(atlasCss.includes(".atlas-graph-banner") && atlasCss.includes("text-overflow: ellipsis"), "移动端图谱提示条必须单行紧凑截断不爆成大圆");
   assert.ok(atlasJs.includes("bakeVectorBase2D") && atlasJs.includes("getGlowSprite"), "2D 画布应具备离屏底图缓存与预烘焙星光精灵批处理");

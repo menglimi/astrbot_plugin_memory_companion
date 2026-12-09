@@ -7302,10 +7302,23 @@ class PluginPageApi:
     async def config_schema(self):
         try:
             schema = self._load_config_schema()
+            visible_schema = {
+                module: {
+                    **definition,
+                    "items": {
+                        key: item
+                        for key, item in definition["items"].items()
+                        if not (isinstance(item, dict) and item.get("invisible"))
+                    },
+                }
+                if isinstance(definition, dict) and isinstance(definition.get("items"), dict)
+                else definition
+                for module, definition in schema.items()
+            }
             return self._ok(
                 {
-                    "schema": schema,
-                    "values": self._schema_config_values(schema),
+                    "schema": visible_schema,
+                    "values": self._schema_config_values(visible_schema),
                     # P8：前端据此把安全键渲染成只读，不再随保存提交。
                     "protected_keys": sorted(UI_PROTECTED_CONFIG_KEYS),
                     "protected_modules": sorted(UI_PROTECTED_CONFIG_MODULES),
@@ -7387,17 +7400,19 @@ class PluginPageApi:
                     target.get("write_gate_engine")
                 )
         if module == "conversation_memory":
-            if "group_capture_mode" in target:
-                normalized_mode = normalize_group_capture_mode(target.get("group_capture_mode"))
-                target["group_capture_mode"] = normalized_mode
-                if "group_capture_engagement_only" in target:
-                    target["group_capture_engagement_only"] = (
-                        normalized_mode == GROUP_CAPTURE_MODE_DIRECTED_ONLY
-                    )
-                if normalized_mode != GROUP_CAPTURE_MODE_ENGAGED_WINDOW:
-                    window = getattr(self.plugin.service, "_group_capture_window", None)
-                    if window is not None and callable(getattr(window, "clear", None)):
-                        window.clear()
+            if (
+                "group_capture_mode" in values
+                and target["group_capture_mode"] != "auto"
+                and target.get("group_capture_engagement_only") is not None
+            ):
+                target["group_capture_engagement_only"] = (
+                    target["group_capture_mode"] == GROUP_CAPTURE_MODE_DIRECTED_ONLY
+                )
+            effective_mode = resolve_group_capture_mode({"conversation_memory": target})
+            if effective_mode != GROUP_CAPTURE_MODE_ENGAGED_WINDOW or target.get("capture_group_messages") is False:
+                window = getattr(self.plugin.service, "_group_capture_window", None)
+                if window is not None and callable(getattr(window, "clear", None)):
+                    window.clear()
         if module == "maintenance":
             from .core.backup_manager import (
                 clamp_backup_max_total_mb,
@@ -9634,7 +9649,8 @@ class PluginPageApi:
                 dotted = f"{module}.{key}"
                 default = item_schema.get("default")
                 if dotted == "conversation_memory.group_capture_mode":
-                    value = resolve_group_capture_mode(self.plugin.service.config)
+                    config = self.plugin.service.config
+                    value = config.get(dotted) or resolve_group_capture_mode(config)
                 else:
                     value = self._config_value_with_reverse_alias(dotted, default)
                 result[module][key] = value

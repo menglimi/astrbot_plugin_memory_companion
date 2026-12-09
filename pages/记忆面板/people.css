@@ -377,7 +377,7 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
   flex: 0 0 auto;
   max-width: 44%;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--tag-pinyin-line);
   background: var(--tag-pinyin-bg);
   color: var(--tag-pinyin-text);
@@ -512,7 +512,7 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
   gap: 5px;
   height: 28px;
   padding: 0 11px;
-  border-radius: 999px;
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--line);
   background: var(--control-bg);
   color: var(--dim);
@@ -560,7 +560,7 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
   align-items: center;
   max-width: 100%;
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: var(--mc-radius-xs);
   border: 1px solid var(--line);
   font-size: 11px;
   font-weight: 500;
@@ -596,7 +596,7 @@ main { padding: 8px clamp(18px, 4vw, 48px) 64px; }
 .detail-list .text.fact-excerpt { font-weight: 500; }
 .summary-fold {
   margin-top: 8px;
-  border-radius: var(--radius-sm, var(--r-sm));
+  border-radius: var(--mc-radius-sm);
   border: 1px solid var(--line);
   background: var(--bg-soft);
   padding: 6px 10px;

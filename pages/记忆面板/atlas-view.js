@@ -152,7 +152,7 @@
     all: "crisp",
     focus: "focus",
   });
-  const ATLAS_ASSET_VERSION = "2.6.15-atlas15";
+  const ATLAS_ASSET_VERSION = "2.6.16-atlas16";
   const ATLAS_3D_MODULE_FILES = Object.freeze([
     "./atlas-3d.js",
     "./atlas-3d-shaders.js",
@@ -10263,7 +10263,7 @@
       try {
         const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
         const params = new URLSearchParams(search);
-        params.set("v", ATLAS_ASSET_VERSION || "2.6.15");
+        params.set("v", ATLAS_ASSET_VERSION || "2.6.16");
         const modUrl = new URL("./atlas-hulls-export.js?" + params.toString(), location.href).href;
         hullsExportLoadPromise = import(modUrl)
           .then((mod) => {

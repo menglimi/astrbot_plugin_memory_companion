@@ -782,10 +782,8 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
             from .source_query_v2 import request_schema as batch_schema
             item = copy(item)
             item.parameters = compact_tool_schema(_legacy_source_schema(), strip_descriptions=True)
-            if (
-                service.config.bool("memory_tools.enable_source_query_v2", False)
-                and service._memory_reconstruction_enabled(ctx)
-            ):
+            if (service.config.bool("memory_tools.enable_source_query_v2", False)
+                    and service._memory_reconstruction_enabled(ctx)):
                 legacy = deepcopy(item.parameters)
                 batch = {k: deepcopy(v) for k, v in batch_schema().items() if k not in {"$schema", "$id", "title"}}
                 item.parameters = compact_tool_schema({

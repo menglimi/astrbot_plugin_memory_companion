@@ -712,9 +712,9 @@ def _extract_before_ids_from_ledger_row(
     conn: sqlite3.Connection,
     row: sqlite3.Row | Mapping[str, Any],
 ) -> list[str]:
-    raw_ids = clean_text(row["before_ids_json"], 200000) if _row_has_key(row, "before_ids_json") else ""
+    raw_ids = row["before_ids_json"] if _row_has_key(row, "before_ids_json") else ""
     if raw_ids:
-        parsed = json_loads(raw_ids, [])
+        parsed = json_loads(raw_ids, None)
         if isinstance(parsed, list):
             return _dedupe_clean_ids(parsed)
     bid = clean_text(row["batch_id"], 120)
@@ -906,6 +906,7 @@ def rollback_mutation_batch_sync(
                     existing_row["content"] or ""
                 )
 
+        sync_person_links = getattr(store, "_sync_memory_person_links_in_tx_sync", None)
         embedding_invalidate_ids: list[str] = []
         restored_active_ids: list[str] = []
         for snap in before_rows:
@@ -933,6 +934,10 @@ def rollback_mutation_batch_sync(
             else:
                 sql = f"INSERT OR IGNORE INTO memories ({col_sql}) VALUES ({marks})"
             conn.execute(sql, values)
+            if callable(sync_person_links):
+                restored = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+                if restored is not None:
+                    sync_person_links(restored)
             restored_ids.append(mid)
             snap_lifecycle = clean_text(snap.get("lifecycle"), 40).lower()
             snap_validity = clean_text(snap.get("validity_status"), 40).lower()

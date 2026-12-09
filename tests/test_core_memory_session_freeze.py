@@ -18,11 +18,6 @@ except ImportError:
 
 ROOT = bootstrap_package()
 
-from astrbot_plugin_memory_companion.core.astrbot_compat import (
-    project_sanitized_request_contexts,
-    remove_temp_text,
-    sanitize_request_history,
-)
 from astrbot_plugin_memory_companion.core.injection import (
     InjectionComposer,
     MEMORY_COMPANION_INJECTION_FOOTER,
@@ -142,7 +137,6 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         baseline_hash = ""
         block2_id = ""
         tail_delta_seen_add = False
-        tail_delta_seen_remove = False
 
         for turn in range(1, 51):
             # Mid-session turn 10: background auto-distill creates a new core block
@@ -190,24 +184,6 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(saved2["ok"])
                 block2_id = str(saved2["id"])
 
-            # Mid-session turn 40: disable original block (non-destructive -> stays frozen, delta removes)
-            if turn == 40:
-                disabled = await service.save_core_memory_block(
-                    {
-                        "id": block1_id,
-                        "label": "用户称呼",
-                        "content": "称呼对方为阿明，喜欢黑咖啡。",
-                        "scope": "private",
-                        "target_id": "u1",
-                        "bot_id": "b1",
-                        "platform": "qq",
-                        "persona_id": "p1",
-                        "session_id": "qq:FriendMessage:u1",
-                        "enabled": False,
-                    }
-                )
-                self.assertTrue(disabled["ok"])
-
             msg = "抱抱" if turn == 30 else f"第 {turn} 轮聊聊日常与周末安排"
             ctx = self.private_ctx(msg)
             req = self.make_req(prompt=msg)
@@ -229,11 +205,27 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
             tail_text = "\n".join(getattr(p, "text", str(p)) for p in req.extra_user_content_parts)
             if turn == 26 and "<core_memory_delta>" in tail_text and "周五晚上八点一起看新番" in tail_text:
                 tail_delta_seen_add = True
-            if turn == 41 and "<core_memory_delta>" in tail_text and "[移除]" in tail_text:
-                tail_delta_seen_remove = True
 
         self.assertTrue(tail_delta_seen_add, "Mid-session addition must surface via Zone C tail delta")
-        self.assertTrue(tail_delta_seen_remove, "Mid-session deletion must surface via Zone C tail delta")
+        disabled = await service.save_core_memory_block(
+            {
+                "id": block1_id,
+                "label": "用户称呼",
+                "content": "称呼对方为阿明，喜欢黑咖啡。",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+                "enabled": False,
+            }
+        )
+        self.assertTrue(disabled["ok"])
+        ctx_edit = self.private_ctx("停用后下一轮")
+        req_edit = self.make_req(prompt=ctx_edit.message_text)
+        await service.inject_memories(ctx_edit, req_edit, event=SimpleNamespace())
+        self.assertNotIn("喜欢黑咖啡", req_edit.system_prompt)
 
         # Next day or new session (after idle expiry / reset) cleanly refreshes Layer 2
         service.mark_window_reset("qq:FriendMessage:u1")
@@ -299,64 +291,24 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("skipped_clean_idle", res_after["code"])
             self.assertEqual(1, list_mock.call_count)
 
-    async def test_zero_req_contexts_inplace_mutation_and_zero_context_rebased(self) -> None:
+    async def test_request_history_cleanup_reaches_host_contexts(self) -> None:
         service = self.make_service()
-        original_items = [
-            {"role": "user", "content": "普通历史消息 1"},
-            {
-                "role": "user",
-                "content": (
-                    f"{MEMORY_COMPANION_INJECTION_HEADER}\n"
-                    "旧记忆包\n"
-                    f"{MEMORY_COMPANION_INJECTION_FOOTER}"
-                ),
-            },
-            {
-                "role": "user",
-                "content": "<!-- private_companion_turn_fragments_start -->内部片段<!-- private_companion_turn_fragments_end -->",
-            },
-            {"role": "assistant", "content": "正常回复"},
-        ]
-        snapshot_before = deepcopy(original_items)
-        req = self.make_req(prompt="聊聊今天安排", contexts=original_items)
-        original_list_ref = req.contexts
+        ordinary = {"role": "user", "content": "普通历史消息"}
+        obsolete = {
+            "role": "user",
+            "content": f"{MEMORY_COMPANION_INJECTION_HEADER}\n旧记忆包\n{MEMORY_COMPANION_INJECTION_FOOTER}",
+        }
+        proactive = {
+            "role": "user",
+            "content": "<!-- private_companion_turn_fragments_start -->内部片段<!-- private_companion_turn_fragments_end -->",
+        }
+        original = [ordinary, obsolete, proactive]
+        req = self.make_req(contexts=original)
 
-        await service.inject_memories(self.private_ctx("聊聊今天安排"), req, event=SimpleNamespace())
+        await service.inject_memories(self.private_ctx(), req, event=SimpleNamespace())
 
-        # Zero in-place mutation of req.contexts -> 0 AstrBot context.rebased(origin="plugin")!
-        self.assertIs(original_list_ref, req.contexts)
-        self.assertEqual(snapshot_before, req.contexts)
-        # Read-only wire projection is produced separately when proactive cleanup is enabled
-        wire = getattr(req, "_memory_companion_wire_contexts", None)
-        self.assertIsNotNone(wire)
-        self.assertEqual(3, len(wire))
-
-        # Direct helper verification: object items are never mutated in place
-        obj_item = SimpleNamespace(
-            role="user",
-            content="正文\n<!-- private_companion_turn_fragments_start -->片段<!-- private_companion_turn_fragments_end -->",
-        )
-        orig_content = obj_item.content
-        projected, stats = project_sanitized_request_contexts([obj_item], clean_proactive_guidance=True)
-        self.assertEqual(orig_content, obj_item.content)
-        self.assertEqual(1, stats["cleaned"])
-        self.assertNotIn("private_companion_turn_fragments_start", projected[0].content)
-
-        # remove_temp_text(touch_contexts=False) leaves req.contexts completely untouched
-        req2 = self.make_req(
-            prompt=f"hello\n{MEMORY_COMPANION_INJECTION_HEADER}\nold\n{MEMORY_COMPANION_INJECTION_FOOTER}",
-            contexts=original_items,
-        )
-        list_ref2 = req2.contexts
-        removed = remove_temp_text(
-            req2,
-            MEMORY_COMPANION_INJECTION_HEADER,
-            MEMORY_COMPANION_INJECTION_FOOTER,
-            touch_contexts=False,
-        )
-        self.assertEqual(1, removed)
-        self.assertIs(list_ref2, req2.contexts)
-        self.assertEqual(snapshot_before, req2.contexts)
+        self.assertEqual([ordinary], req.contexts)
+        self.assertEqual(3, len(original))
 
     async def test_offer_query_tool_schema_hash_stable_across_event_and_none_fallback(self) -> None:
         service = self.make_service({"memory_tools": {"enable_query_progress": True}})

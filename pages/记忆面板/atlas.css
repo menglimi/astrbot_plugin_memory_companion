@@ -2954,7 +2954,7 @@ body:has(.atlas-root) .toast,
   top: 8px;
   bottom: 8px;
   width: 3px;
-  border-radius: 4px;
+  border-radius: var(--mc-radius-micro);
   background: var(--ins-accent, var(--accent));
   opacity: 0.85;
   pointer-events: none;
@@ -4133,7 +4133,7 @@ body:has(.atlas-root) .toast,
   flex-wrap: nowrap;
   gap: 8px;
   padding: 5px 10px 5px 12px;
-  border-radius: 6px;
+  border-radius: var(--mc-radius-xs);
   background: var(--atlas-glass-strong);
   border: 1px solid var(--atlas-rim-accent);
   color: var(--atlas-ink);
@@ -4199,7 +4199,7 @@ body:has(.atlas-root) .toast,
   justify-content: center;
   gap: 3px;
   height: 24px;
-  border-radius: 4px;
+  border-radius: var(--mc-radius-micro);
   border: 1px solid var(--atlas-rim);
   background: var(--atlas-active-bg);
   color: var(--atlas-ink);

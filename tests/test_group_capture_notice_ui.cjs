@@ -218,8 +218,8 @@ test("people.css capture-mode-notice obeys token-only, radius-token, and respons
 test("schema & app.js expose Chinese group_capture_mode option labels and Ctrl+K discoverability", () => {
   const modeDef = SCHEMA.conversation_memory.items.group_capture_mode;
   assert.ok(modeDef, "_conf_schema.json must declare conversation_memory.group_capture_mode");
-  assert.equal(modeDef.default, "engaged_window");
-  assert.deepEqual(modeDef.options, ["engaged_window", "all_active", "directed_only"]);
+  assert.equal(modeDef.default, "auto");
+  assert.deepEqual(modeDef.options, ["auto", "engaged_window", "all_active", "directed_only"]);
   assert.equal(modeDef.labels.length, modeDef.options.length);
   assert.ok(APP_JS.includes('"conversation_memory.group_capture_mode"'), "app.js must register option labels");
   assert.ok(APP_JS.includes('"group_capture_mode"'), "app.js must surface group_capture_mode in common keys");

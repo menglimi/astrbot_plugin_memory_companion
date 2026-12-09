@@ -360,6 +360,7 @@ class InjectionComposer:
         recent_fact_context: str = "",
         recent_cross_window_context: str = "",
         core_memory_delta: str = "",
+        core_memory_delta_records: list[MemoryRecord] | None = None,
         included_memory_ids: list[str] | None = None,
         core_memories: list[MemoryRecord] | None = None,
         core_memory_max_chars: int = DEFAULT_CORE_MEMORY_CHARS,
@@ -513,10 +514,10 @@ class InjectionComposer:
                 if is_fact_content:
                     has_dynamic_fact_section = True
 
-        def add_priority_section(tag: str, value: str, value_limit: int, *, is_fact_content: bool = False) -> None:
+        def add_priority_section(tag: str, value: str, value_limit: int, *, is_fact_content: bool = False) -> bool:
             nonlocal has_dynamic_fact_section
             if not clean_text(value, value_limit):
-                return
+                return False
             limits = [value_limit, 720, 520, 360, 240, 160]
             for candidate_limit in dict.fromkeys(min(value_limit, item) for item in limits):
                 text = self._safe_text(self._redact_sensitive_text(value), candidate_limit)
@@ -528,10 +529,14 @@ class InjectionComposer:
                     lines.extend(block)
                     if is_fact_content:
                         has_dynamic_fact_section = True
-                    return
+                    return True
+            return False
 
         add_priority_section("recent_cross_window_context", recent_cross_window_context, 900, is_fact_content=True)
-        add_optional_section("core_memory_delta", core_memory_delta, 600, is_fact_content=True)
+        if add_priority_section("core_memory_delta", core_memory_delta, 600, is_fact_content=True):
+            for record in core_memory_delta_records or []:
+                if record.id not in included_memory_ids:
+                    included_memory_ids.append(record.id)
         add_optional_section("recent_fact_context", recent_fact_context, 700, is_fact_content=True)
         # retrieval_intent 是检索路由/话题提示而非实际召回的记忆事实，
         # 不得在 count==0 时单独撑起空壳 <MemoryCompanion-Context>。
@@ -614,6 +619,7 @@ class InjectionComposer:
             text = self._minimal_body(ctx, inner_limit, has_results=bool(results))
         records = {item.memory.id: item.memory for item in results}
         records.update({item.id: item for item in core_memories})
+        records.update({item.id: item for item in core_memory_delta_records or []})
         records.update(fuzzy_records)
         rendered_refs: list[dict[str, Any]] = []
         for memory_id in included_memory_ids:

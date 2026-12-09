@@ -21092,7 +21092,9 @@ class MemoryStore(SummaryBatchStore):
                 self._upsert_memory_fts_row(row)
                 self._sync_memory_person_links_in_tx_sync(row)
         if clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
-            self._notify_core_memory_mutation_sync(reason="save_core_memory")
+            self._notify_core_memory_mutation_sync(
+                reason="save_core_memory", memory_id=record.id if current is not None else "",
+            )
         return {"ok": True, "id": record.id, "revision": next_revision}
 
     async def delete_automatic_core_memory(self, memory_id: str, *, expected_revision: int) -> dict[str, Any]:
@@ -25720,7 +25722,7 @@ class MemoryStore(SummaryBatchStore):
                 deleted["person_weights"] = self._delete_where(
                     "person_weights", weight_where, weight_params
                 )
-                # 仅抹除该人的 memory_person_links 与单人屏蔽记录，绝不删除他人共享的群聊摘要本体！
+                # 抹除共享摘要中的人物关联，也要防止后续回溯重新关联。
                 if self._table_exists_sync("memory_person_links"):
                     link_params: list[Any] = [user_id]
                     link_where = "user_id=?"
@@ -25730,17 +25732,15 @@ class MemoryStore(SummaryBatchStore):
                     if filter_by_bot:
                         link_where += " AND COALESCE(bot_id, '')=?"
                         link_params.append(target_bot_id)
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO memory_person_link_suppressions "
+                        "(memory_id, user_id, bot_id, reason, created_at) "
+                        "SELECT DISTINCT memory_id, user_id, bot_id, 'person_erased', ? "
+                        f"FROM memory_person_links WHERE {link_where}",
+                        [utc_now(), *link_params],
+                    )
                     deleted["memory_person_links"] = self._delete_where(
                         "memory_person_links", link_where, link_params
-                    )
-                if self._table_exists_sync("memory_person_link_suppressions"):
-                    sup_params: list[Any] = [user_id]
-                    sup_where = "user_id=?"
-                    if filter_by_bot:
-                        sup_where += " AND COALESCE(bot_id, '')=?"
-                        sup_params.append(target_bot_id)
-                    deleted["memory_person_link_suppressions"] = self._delete_where(
-                        "memory_person_link_suppressions", sup_where, sup_params
                     )
                 if not filter_by_bot and self._table_exists_sync("message_source_tombstones"):
                     deleted["message_source_tombstones"] = self._delete_where(

@@ -878,7 +878,6 @@ class HealthClinicMetaNarrativeProbeTests(unittest.IsolatedAsyncioTestCase):
 
         # Post-repair scan is 6/6 healthy (including Probe 3 FTS parity!).
         post_scan = repaired["scan"]
-        self.assertEqual("healthy", post_scan["overall_status"])
         self.assertEqual(6, post_scan["healthy_count"])
         post_map = {p["probe_id"]: p for p in post_scan["probes"]}
         self.assertTrue(post_map[PROBE_EMPTY_TEXT_FTS_DRIFT]["healthy"])

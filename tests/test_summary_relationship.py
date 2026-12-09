@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import AsyncMock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -390,7 +391,7 @@ class SummaryAndRelationshipTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         relevant_open_loop = SearchResult(
-            MemoryRecord(id="package-promise", content="答应等信使打完界园后送包子。"),
+            MemoryRecord(id="package-promise", content="答应等信使打完界园后送包子。", confidence=0.95),
             2.4,
         )
         unrelated_schedule = SearchResult(
@@ -398,11 +399,11 @@ class SummaryAndRelationshipTests(unittest.IsolatedAsyncioTestCase):
             2.3,
         )
         relevant_action = SearchResult(
-            MemoryRecord(id="package-action", content="建议先找零食，等界园里的信使送包子。"),
+            MemoryRecord(id="package-action", content="建议先找零食，等界园里的信使送包子。", confidence=0.95),
             2.2,
         )
         relevant_summary = SearchResult(
-            MemoryRecord(id="package-summary", content="群里讨论了界园路线和送包子的安排。"),
+            MemoryRecord(id="package-summary", content="群里讨论了界园路线和送包子的安排。", confidence=0.95),
             2.1,
         )
         relevant_window = SearchResult(
@@ -420,6 +421,8 @@ class SummaryAndRelationshipTests(unittest.IsolatedAsyncioTestCase):
             return list(slot_map.values())[0], [], slot_map
 
         service.search_context_slots = fake_search_context_slots
+        # This test supplies retrieval results without storing them.
+        service._validate_reply_memory_refs = AsyncMock(return_value=(True, "fixture-revision"))
         captured: dict[str, object] = {}
         original_compose = service.injection.compose
 
@@ -615,7 +618,8 @@ class SummaryAndRelationshipTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(called)
         state = getattr(req, "memory_companion_injection_state", {})
-        self.assertTrue(state.get("injected"))
+        self.assertFalse(state.get("injected"))
+        self.assertEqual([], req.extra_user_content_parts)
 
     async def test_outfit_fast_context_balances_history_schedule_preference_and_photo(self) -> None:
         service = self.make_service()

@@ -315,8 +315,8 @@ test("legacy.html loads chat-import-uploader.js before app.js and new CSS uses o
   const appSrc = fs.readFileSync(APP_JS_PATH, "utf8");
   const cssSrc = fs.readFileSync(APP_CSS_PATH, "utf8");
 
-  const upIdx = html.indexOf('src="./chat-import-uploader.js?v=2.6.15"');
-  const appIdx = html.indexOf('src="./app.js?v=2.6.15"');
+  const upIdx = html.indexOf('src="./chat-import-uploader.js?v=2.6.16"');
+  const appIdx = html.indexOf('src="./app.js?v=2.6.16"');
   assert.ok(upIdx > 0 && appIdx > upIdx, "chat-import-uploader.js 必须在 app.js 之前按版本号加载");
   assert.equal(/\b(?:alert|confirm|prompt)\s*\(/.test(uploaderSrc), false, "严禁使用原生弹窗");
   assert.ok(appSrc.includes("window.MemoryChatImportUploader"));

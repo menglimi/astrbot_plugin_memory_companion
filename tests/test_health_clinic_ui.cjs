@@ -384,13 +384,13 @@ test("renderHealthClinicPreviewHtml 与 showHealthClinicPreviewModal 干跑展�
   assert.equal(true, rt.appended[0].removed);
 });
 
-test("search-engine.js 收录记忆健康诊所 6 项探针（含防出戏/一键归档）且不抢占数据库体检首命中", () => {
+test("search-engine.js 收录记忆健康诊所 7 项探针（含防出戏/一键归档）且不抢占数据库体检首命中", () => {
   const entries = engine.getPanelSearchEntries();
   const clinicEntry = entries.find((item) => item.key === "maintenance.health_clinic");
   assert.ok(clinicEntry, "应注册 maintenance.health_clinic 快捷入口");
   assert.equal("migrate", clinicEntry.viewId);
   assert.equal("healthClinicCard", clinicEntry.focusTarget);
-  assert.match(clinicEntry.desc, /6 项只读诊断探针/);
+  assert.match(clinicEntry.desc, /7 项只读诊断探针/);
   assert.doesNotMatch(clinicEntry.desc, /5 项只读诊断探针/);
 
   const index = engine.prepare(entries);

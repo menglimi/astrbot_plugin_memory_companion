@@ -474,4 +474,3 @@ test("G8 batch delete & prompt reset click flows invoke showInlineConfirmation, 
   assert.match(promptBlock, /恢复默认提示词失败：/);
   assert.match(promptBlock, /重置全部提示词失败：/);
 });
-

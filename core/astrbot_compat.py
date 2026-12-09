@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -582,32 +581,31 @@ def _sanitize_context_content(value: Any) -> tuple[Any, bool, bool]:
             return value, True, True
         if changed:
             try:
-                cloned = copy.copy(value)
-                setattr(cloned, attr, new_value)
+                setattr(value, attr, new_value)
             except Exception:
                 return value, False, False
-            return cloned, True, False
+            return value, True, False
     text = _plain_request_text(value)
     if text and private_companion_proactive_text_is_internal(text):
         return value, True, True
     return value, False, False
 
 
-def project_sanitized_request_contexts(
-    contexts: Any,
-    *,
-    clean_proactive_guidance: bool = False,
-) -> tuple[list[Any], dict[str, int]]:
-    """Build a read-only wire projection of request contexts without mutating callers."""
-    if not isinstance(contexts, list):
-        return [], {"before": 0, "after": 0, "removed": 0, "cleaned": 0}
+def sanitize_request_history(req: Any, *, clean_proactive_guidance: bool = False) -> dict[str, int]:
+    """只清理本插件自己注入到请求历史里的临时片段。
+
+    以前默认开启时，这里会直接改写 req.contexts：删掉含 send_message_to_user 的
+    整行、把【内在约束】等标题块吞到空行——这些内容可能是用户历史或别的插件写
+    的，等于和宿主/其它插件抢上下文。现在只处理能证明是本插件生态写入的条目
+    （见 _is_own_proactive_fragment），其余原样保留；整个开关默认关闭。
+    """
+    zero = {"before": 0, "after": 0, "removed": 0, "cleaned": 0}
     if not clean_proactive_guidance:
-        return list(contexts), {
-            "before": len(contexts),
-            "after": len(contexts),
-            "removed": 0,
-            "cleaned": 0,
-        }
+        return zero
+    contexts = getattr(req, "contexts", None)
+    if not isinstance(contexts, list):
+        return zero
+
     cleaned_contexts: list[Any] = []
     cleaned_count = 0
     removed = 0
@@ -633,7 +631,9 @@ def project_sanitized_request_contexts(
         if changed:
             cleaned_count += 1
         cleaned_contexts.append(cleaned_item)
-    return cleaned_contexts, {
+    if removed or cleaned_count:
+        req.contexts = cleaned_contexts
+    return {
         "before": len(contexts),
         "after": len(cleaned_contexts),
         "removed": removed,
@@ -641,54 +641,7 @@ def project_sanitized_request_contexts(
     }
 
 
-def sanitize_request_history(
-    req: Any,
-    *,
-    clean_proactive_guidance: bool = False,
-    mutate_contexts: bool = True,
-) -> dict[str, int]:
-    """只清理本插件自己注入到请求历史里的临时片段。
-
-    默认关闭；开启时若 ``mutate_contexts=False``（主链路默认），只生成只读投影
-    ``req._memory_companion_wire_contexts`` 而绝不原地改写 ``req.contexts``，
-    避免触发 AstrBot 4.30 ``reconcile_history`` 写出全量 ``context.rebased`` 与
-    击穿长会话 KV-Cache 前缀。
-    """
-    zero = {"before": 0, "after": 0, "removed": 0, "cleaned": 0}
-    if not clean_proactive_guidance:
-        return zero
-    contexts = getattr(req, "contexts", None)
-    if not isinstance(contexts, list):
-        return zero
-
-    cleaned_contexts, stats = project_sanitized_request_contexts(
-        contexts,
-        clean_proactive_guidance=True,
-    )
-    if stats["removed"] or stats["cleaned"]:
-        if mutate_contexts:
-            req.contexts = cleaned_contexts
-        else:
-            try:
-                req._memory_companion_wire_contexts = cleaned_contexts
-            except Exception:
-                pass
-    return stats
-
-
-def remove_temp_text(
-    req: Any,
-    header: str,
-    footer: str,
-    *,
-    touch_contexts: bool = True,
-) -> int:
-    """Strip temporary marked injection blocks from per-turn ephemeral fields.
-
-    Pass ``touch_contexts=False`` on live LLM requests so persistent
-    ``req.contexts`` is never scanned or rewritten (preventing AstrBot 4.30
-    ``context.rebased(origin="plugin")`` and KV-Cache invalidation).
-    """
+def remove_temp_text(req: Any, header: str, footer: str) -> int:
     removed = 0
     parts = getattr(req, "extra_user_content_parts", None)
     if isinstance(parts, list):
@@ -699,8 +652,7 @@ def remove_temp_text(
                 removed += 1
                 continue
             kept.append(part)
-        if len(kept) != len(parts):
-            req.extra_user_content_parts = kept
+        req.extra_user_content_parts = kept
 
     prompt = getattr(req, "prompt", None)
     if isinstance(prompt, str) and header in prompt and footer in prompt:
@@ -709,18 +661,17 @@ def remove_temp_text(
             req.prompt = cleaned
             removed += 1
 
-    if touch_contexts:
-        contexts = getattr(req, "contexts", None)
-        if isinstance(contexts, list):
-            kept = []
-            for item in contexts:
-                text = _plain_request_text(item)
-                if isinstance(text, str) and header in text and footer in text:
-                    removed += 1
-                    continue
-                kept.append(item)
-            if len(kept) != len(contexts):
-                req.contexts = kept
+    contexts = getattr(req, "contexts", None)
+    if isinstance(contexts, list):
+        kept = []
+        for item in contexts:
+            text = _plain_request_text(item)
+            if isinstance(text, str) and header in text and footer in text:
+                removed += 1
+                continue
+            kept.append(item)
+        if len(kept) != len(contexts):
+            req.contexts = kept
     return removed
 
 

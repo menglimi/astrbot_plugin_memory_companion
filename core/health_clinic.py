@@ -18,6 +18,7 @@ semantic vector recall, or clutter person tables:
 6. ``meta_narrative_pollution``: Active summary memories whose local embedding
    jumps sharply toward an out-of-character meta-narrative prototype compared to
    their raw conversation evidence (Semantic Prototype Delta; zero keyword lists).
+7.  Missing person links and stale or absent automatic person weights.
 
 All repair operations enforce a fail-closed cold SQLite backup prior to any write,
 avoid ``executescript()`` inside transactions, chunk ``IN (?)`` queries to <= 450
@@ -4128,7 +4129,7 @@ async def run_health_clinic_scan(
     service: Any = None,
     prepare_meta_vectors: bool | None = None,
 ) -> dict[str, Any]:
-    """Run all 6 read-only health clinic probes asynchronously off the event loop."""
+    """Run health clinic probes off the event loop."""
     should_prepare = bool(prepare_meta_vectors) if prepare_meta_vectors is not None else (
         service is not None
         and callable(getattr(service, "_embed_text_with_provider", None))

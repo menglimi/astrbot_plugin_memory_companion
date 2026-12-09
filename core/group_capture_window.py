@@ -148,15 +148,15 @@ class GroupCaptureWindow:
         self.tail_max_messages = max(0, int(tail_max_messages))
         self.max_sessions = max(1, int(max_sessions))
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._pre_buffers: OrderedDict[str, deque[BufferedGroupMessage]] = OrderedDict()
-        self._tail_windows: OrderedDict[str, _TailWindowState] = OrderedDict()
+        self._pre_buffers: OrderedDict[tuple[str, str], deque[BufferedGroupMessage]] = OrderedDict()
+        self._tail_windows: OrderedDict[tuple[str, str], _TailWindowState] = OrderedDict()
 
     def _now(self) -> float:
         return float(self._clock())
 
     def _prune_expired(self, now: float) -> None:
         pre_cutoff = now - self.pre_ttl_seconds
-        empty_sessions: list[str] = []
+        empty_sessions: list[tuple[str, str]] = []
         for sid, buf in self._pre_buffers.items():
             while buf and buf[0].recorded_monotonic < pre_cutoff:
                 buf.popleft()
@@ -189,6 +189,7 @@ class GroupCaptureWindow:
     ) -> bool:
         """Buffer a silent group message in memory without touching SQLite."""
         sid = clean_text(session_id, 200)
+        key = (sid, clean_text(bot_id, 120))
         text = clean_text(message_text, 2000)
         if not sid or not text:
             return False
@@ -197,13 +198,13 @@ class GroupCaptureWindow:
 
         mid = clean_text(message_id, 120)
         uid = clean_text(user_id, 120)
-        buf = self._pre_buffers.get(sid)
+        buf = self._pre_buffers.get(key)
         if buf is None:
             buf = deque(maxlen=self.pre_max_messages)
-            self._pre_buffers[sid] = buf
+            self._pre_buffers[key] = buf
         else:
             if mid and any(item.message_id == mid for item in buf):
-                self._pre_buffers.move_to_end(sid)
+                self._pre_buffers.move_to_end(key)
                 return False
 
         buf.append(
@@ -221,7 +222,7 @@ class GroupCaptureWindow:
                 recorded_monotonic=now,
             )
         )
-        self._pre_buffers.move_to_end(sid)
+        self._pre_buffers.move_to_end(key)
         while len(self._pre_buffers) > self.max_sessions:
             self._pre_buffers.popitem(last=False)
         return True
@@ -230,6 +231,7 @@ class GroupCaptureWindow:
         self,
         session_id: str,
         *,
+        bot_id: str = "",
         exclude_message_id: str = "",
         exclude_user_id: str = "",
         exclude_text: str = "",
@@ -242,7 +244,8 @@ class GroupCaptureWindow:
         now = self._now()
         self._prune_expired(now)
 
-        buf = self._pre_buffers.pop(sid, None)
+        key = (sid, clean_text(bot_id, 120))
+        buf = self._pre_buffers.pop(key, None)
         drained: list[BufferedGroupMessage] = []
         if buf:
             pre_cutoff = now - self.pre_ttl_seconds
@@ -271,68 +274,71 @@ class GroupCaptureWindow:
                 drained.append(entry)
 
         if self.tail_max_messages > 0:
-            self._tail_windows[sid] = _TailWindowState(
+            self._tail_windows[key] = _TailWindowState(
                 expires_monotonic=now + self.tail_ttl_seconds,
                 remaining=self.tail_max_messages,
             )
-            self._tail_windows.move_to_end(sid)
+            self._tail_windows.move_to_end(key)
             while len(self._tail_windows) > self.max_sessions:
                 self._tail_windows.popitem(last=False)
 
         return drained
 
-    def extend_tail_window(self, session_id: str) -> None:
+    def extend_tail_window(self, session_id: str, *, bot_id: str = "") -> None:
         """Refresh tail window expiry when Bot delivers a group reply."""
         sid = clean_text(session_id, 200)
         if not sid or self.tail_max_messages <= 0:
             return
+        key = (sid, clean_text(bot_id, 120))
         now = self._now()
         self._prune_expired(now)
-        existing = self._tail_windows.get(sid)
+        existing = self._tail_windows.get(key)
         next_expiry = now + self.tail_ttl_seconds
         if existing is not None:
             existing.expires_monotonic = max(existing.expires_monotonic, next_expiry)
-            self._tail_windows.move_to_end(sid)
+            self._tail_windows.move_to_end(key)
             return
-        self._tail_windows[sid] = _TailWindowState(
+        self._tail_windows[key] = _TailWindowState(
             expires_monotonic=next_expiry,
             remaining=self.tail_max_messages,
         )
-        self._tail_windows.move_to_end(sid)
+        self._tail_windows.move_to_end(key)
         while len(self._tail_windows) > self.max_sessions:
             self._tail_windows.popitem(last=False)
 
-    def is_tail_active(self, session_id: str) -> bool:
+    def is_tail_active(self, session_id: str, *, bot_id: str = "") -> bool:
         """Return True if the session currently has an unexpired tail slot."""
         sid = clean_text(session_id, 200)
         if not sid:
             return False
+        key = (sid, clean_text(bot_id, 120))
         now = self._now()
-        state = self._tail_windows.get(sid)
+        state = self._tail_windows.get(key)
         if state is None:
             return False
         if state.remaining <= 0 or state.expires_monotonic < now:
-            self._tail_windows.pop(sid, None)
+            self._tail_windows.pop(key, None)
             return False
         return True
 
-    def consume_tail_slot(self, session_id: str) -> bool:
+    def consume_tail_slot(self, session_id: str, *, bot_id: str = "") -> bool:
         """Consume one trailing-window capture slot if active."""
         sid = clean_text(session_id, 200)
         if not sid:
             return False
+        key = (sid, clean_text(bot_id, 120))
         now = self._now()
-        state = self._tail_windows.get(sid)
+        state = self._tail_windows.get(key)
         if state is None:
             return False
         if state.remaining <= 0 or state.expires_monotonic < now:
-            self._tail_windows.pop(sid, None)
+            self._tail_windows.pop(key, None)
             return False
         state.remaining -= 1
         if state.remaining <= 0:
-            self._tail_windows.pop(sid, None)
+            self._tail_windows.pop(key, None)
         else:
-            self._tail_windows.move_to_end(sid)
+            self._tail_windows.move_to_end(key)
         return True
 
     def discard_message(self, session_id: str, message_id: str) -> bool:
@@ -341,29 +347,31 @@ class GroupCaptureWindow:
         mid = clean_text(message_id, 120)
         if not sid or not mid:
             return False
-        buf = self._pre_buffers.get(sid)
-        if not buf:
-            return False
-        kept = deque(
-            (item for item in buf if item.message_id != mid),
-            maxlen=self.pre_max_messages,
-        )
-        removed = len(kept) != len(buf)
-        if not removed:
-            return False
-        if kept:
-            self._pre_buffers[sid] = kept
-        else:
-            self._pre_buffers.pop(sid, None)
-        return True
+        removed = False
+        for key, buf in list(self._pre_buffers.items()):
+            if key[0] != sid:
+                continue
+            kept = deque(
+                (item for item in buf if item.message_id != mid),
+                maxlen=self.pre_max_messages,
+            )
+            if len(kept) != len(buf):
+                removed = True
+                if kept:
+                    self._pre_buffers[key] = kept
+                else:
+                    self._pre_buffers.pop(key, None)
+        return removed
 
     def clear_session(self, session_id: str) -> None:
         """Clear buffered pre-window and tail state for one session."""
         sid = clean_text(session_id, 200)
         if not sid:
             return
-        self._pre_buffers.pop(sid, None)
-        self._tail_windows.pop(sid, None)
+        for state in (self._pre_buffers, self._tail_windows):
+            for key in list(state):
+                if key[0] == sid:
+                    state.pop(key)
 
     def clear(self) -> None:
         """Release all buffered messages and active tail windows."""

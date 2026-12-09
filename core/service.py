@@ -2083,12 +2083,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # not inherit the previous turn's _last_retrieval_path_info.
         self._last_retrieval_path_info = None
         self._last_recall_gate_trace = {}
-        remove_temp_text(
-            req,
-            MEMORY_COMPANION_INJECTION_HEADER,
-            MEMORY_COMPANION_INJECTION_FOOTER,
-            touch_contexts=False,
-        )
+        remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         if bool(getattr(event, "private_companion_req036_denied", False)):
             # Companion owns the fixed-reply branch. Do not resolve identity,
@@ -2274,18 +2269,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._mark_request_static_prefix_applied(req, True)
         if is_command_event or event_looks_like_command(event, ctx.message_text):
             self._apply_core_memory_prefix_text(req, "")
-            remove_temp_text(
-                req,
-                MEMORY_COMPANION_INJECTION_HEADER,
-                MEMORY_COMPANION_INJECTION_FOOTER,
-                touch_contexts=False,
-            )
-            remove_temp_text(
-                req,
-                _RECONSTRUCTION_DYNAMIC_HEADER,
-                _RECONSTRUCTION_DYNAMIC_FOOTER,
-                touch_contexts=False,
-            )
+            remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
+            remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
             if self.config.bool("memory_injection.debug_log_injection_enabled", False):
                 logger.info(
@@ -2895,12 +2880,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     pre_window_entries = self._engage_group_capture_window(ctx)
                     group_capture_window_tag = "engaged"
                 else:
-                    if self._group_capture_window.is_tail_active(ctx.session_id):
+                    if self._group_capture_window.is_tail_active(ctx.session_id, bot_id=ctx.bot_id):
                         parsed_forwards = await self._extract_event_forwards(event)
                         forwards_extracted = True
                         if not own_text and parsed_forwards is None:
                             return
-                        if self._group_capture_window.consume_tail_slot(ctx.session_id):
+                        if self._group_capture_window.consume_tail_slot(ctx.session_id, bot_id=ctx.bot_id):
                             group_capture_window_tag = "tail"
                         else:
                             if own_text:
@@ -3234,6 +3219,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return []
         return window.engage(
             ctx.session_id,
+            bot_id=ctx.bot_id,
             exclude_message_id=ctx.message_id,
             exclude_user_id=ctx.user_id,
             exclude_text=clean_text(ctx.message_text, 2000),
@@ -3354,7 +3340,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self._message_is_directed_at_bot(ctx, event):
             return True
         window = getattr(self, "_group_capture_window", None)
-        return bool(window is not None and window.is_tail_active(ctx.session_id))
+        return bool(window is not None and window.is_tail_active(ctx.session_id, bot_id=ctx.bot_id))
 
     def _message_is_directed_at_bot(self, ctx: SessionContext, event: Any) -> bool:
         """A2：判断一条群消息是否「指向机器人」。
@@ -4880,7 +4866,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if ctx.scope == "group" and self._group_engaged_window_active(ctx):
                 window = getattr(self, "_group_capture_window", None)
                 if window is not None:
-                    window.extend_tail_window(ctx.session_id)
+                    window.extend_tail_window(ctx.session_id, bot_id=ctx.bot_id)
             self._schedule_session_summary(ctx, reason="after_bot_response")
 
     async def handle_decorating_result(self, event: Any) -> bool:
@@ -15558,7 +15544,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             bump = getattr(self, "_bump_core_memory_mutation_seq", None)
             if callable(bump):
                 bump()
-            return
+            if not norm_mid:
+                return
         invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
         if not callable(invalidate):
             return
@@ -15583,47 +15570,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             out.append((mid, label, digest))
         return tuple(out)
 
-    @staticmethod
+    @classmethod
     def _compose_core_memory_tail_delta(
+        cls,
         frozen_snapshot: _FrozenCoreMemorySnapshot,
         live_core_memories: list[MemoryRecord],
         *,
         max_chars: int = 600,
-    ) -> str:
-        """Build a lightweight Zone C tail delta when core memory changes mid-session.
-
-        Keeps Layer 2 <core_memory> in system_prompt 100% byte-frozen so KV-Cache
-        prefix never invalidates, while still surfacing mid-session additions/updates/removals.
-        """
-        frozen_map: dict[str, tuple[str, str]] = {
+    ) -> tuple[str, list[MemoryRecord]]:
+        """Surface additions to the frozen prefix with their current memory references."""
+        frozen = {
             mid: (label, digest) for mid, label, digest in frozen_snapshot.core_fingerprints
         }
-        live_map: dict[str, tuple[str, str, str]] = {}
-        for record in live_core_memories or []:
-            mid = clean_text(getattr(record, "id", ""), 120)
-            if not mid:
-                continue
-            meta = getattr(record, "metadata", None)
-            label = clean_text(meta.get("core_label") if isinstance(meta, dict) else "", 120) or mid
-            content = clean_text(getattr(record, "content", ""), 400)
-            digest = hashlib.sha256(clean_text(getattr(record, "content", ""), 2000).encode("utf-8")).hexdigest()[:16]
-            live_map[mid] = (label, digest, content)
-
+        records_by_id = {record.id: record for record in live_core_memories}
         lines: list[str] = []
-        for mid, (label, digest, content) in live_map.items():
-            prev = frozen_map.get(mid)
-            if prev is None or prev[1] != digest or prev[0] != label:
-                tag = "新增" if prev is None else "更新"
-                lines.append(f"- [{tag}] {label}：{content}")
-        for mid, (label, _digest) in frozen_map.items():
-            if mid not in live_map:
-                lines.append(f"- [移除] {label}（以本轮最新状态为准，忽略旧前缀中该项）")
-        if not lines:
-            return ""
-        body = "\n".join(lines)
-        if len(body) > max_chars:
-            body = body[: max(64, max_chars - 1)].rstrip() + "…"
-        return body
+        changed: list[MemoryRecord] = []
+        remaining = max_chars
+        for mid, label, digest in cls._core_memory_fingerprints(live_core_memories):
+            previous = frozen.get(mid)
+            if previous == (label, digest):
+                continue
+            if remaining <= 32:
+                break
+            record = records_by_id[mid]
+            tag = "新增" if previous is None else "更新"
+            line = f"- [{tag}] {label}：{clean_text(record.content, 400)}"
+            if len(line) > remaining:
+                line = line[:remaining - 1].rstrip() + "…"
+            lines.append(line)
+            changed.append(record)
+            remaining -= len(line) + 1
+        return "\n".join(lines), changed
 
     def _invalidate_frozen_core_memory_cache(
         self,
@@ -15719,12 +15696,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return None
             now = time.monotonic() if now_mono is None else float(now_mono)
             idle_limit = self._core_memory_freeze_idle_seconds()
-            # Keep Layer-2 prefix byte-frozen across unrelated SQLite writes:
-            # source_revision != _memory_change_counter() drives Zone C <core_memory_delta>
-            # rather than busting the active frozen prefix.
             if (
                 now - snap.last_active_at >= idle_limit
                 or time.time() >= snap.expires_at
+                or (
+                    snap.source_revision is not None
+                    and snap.source_revision != self._memory_change_counter()
+                )
             ):
                 cache.pop(matched_key, None)
                 return None
@@ -16140,12 +16118,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         event: Any = None,
     ) -> None:
         """Attach per-turn dynamic recall guidance and retrieval counts at the prompt tail."""
-        remove_temp_text(
-            req,
-            _RECONSTRUCTION_DYNAMIC_HEADER,
-            _RECONSTRUCTION_DYNAMIC_FOOTER,
-            touch_contexts=False,
-        )
+        remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
         names = self._active_request_tool_names(req)
         if not self._should_offer_memory_reconstruction(ctx):
             if self._memory_reconstruction_enabled(ctx) and names and names.intersection(_RECONSTRUCTION_TOOL_NAMES):
@@ -20339,7 +20312,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             req,
             MEMORY_COMPANION_INJECTION_HEADER,
             MEMORY_COMPANION_INJECTION_FOOTER,
-            touch_contexts=False,
         )
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)
@@ -20403,16 +20375,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             allow_fallback_persona=False,
         )
         core_memory_tail_delta = ""
+        core_memory_delta_records: list[MemoryRecord] = []
         current_core_mutation_seq = int(getattr(self, "_core_memory_mutation_seq", 0))
         need_live_core_for_delta = (
             frozen_core_snapshot is not None
-            and (
-                frozen_core_snapshot.mutation_seq_seen != current_core_mutation_seq
-                or (
-                    frozen_core_snapshot.source_revision is not None
-                    and frozen_core_snapshot.source_revision != self._memory_change_counter()
-                )
-            )
+            and frozen_core_snapshot.mutation_seq_seen != current_core_mutation_seq
         )
         static_core_revision = ""
         if skip_long_memory:
@@ -20453,11 +20420,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx, stage_timer, skip_core_memories=True
                 )
             core_memories, recent_fact_context, recent_cross_window_context = static_context
-            if need_live_core_for_delta and frozen_core_snapshot is not None:
-                core_memory_tail_delta = self._compose_core_memory_tail_delta(
-                    frozen_core_snapshot,
-                    core_memories,
-                )
+        if need_live_core_for_delta and frozen_core_snapshot is not None:
+            core_memory_tail_delta, core_memory_delta_records = self._compose_core_memory_tail_delta(
+                frozen_core_snapshot, core_memories,
+            )
         isolate_low_information = False
         isolate_topic_shift = False
         topic_shift_reason = ""
@@ -20565,6 +20531,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     recent_fact_context=recent_fact_context,
                     recent_cross_window_context=recent_cross_window_context,
                     core_memory_delta=core_memory_tail_delta,
+                    core_memory_delta_records=core_memory_delta_records,
                     core_memories=[],
                     core_memory_max_chars=core_memory_max_chars,
                     included_memory_ids=actual_injected_memory_ids,
@@ -20868,6 +20835,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             recent_fact_context=recent_fact_context,
             recent_cross_window_context=recent_cross_window_context,
             core_memory_delta=core_memory_tail_delta,
+            core_memory_delta_records=core_memory_delta_records,
             included_memory_ids=actual_injected_memory_ids,
             core_memories=[],
             core_memory_max_chars=core_memory_max_chars,
@@ -21164,12 +21132,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         preloaded_core_memories: list[MemoryRecord] | None = None,
         preloaded_core_revision: str = "",
     ) -> bool:
-        remove_temp_text(
-            req,
-            MEMORY_COMPANION_INJECTION_HEADER,
-            MEMORY_COMPANION_INJECTION_FOOTER,
-            touch_contexts=False,
-        )
+        remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
         rendered = getattr(injection, "continuity_snapshot", None)
         refs = getattr(injection, "memory_refs", None)
@@ -21241,12 +21204,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 prompt = str(getattr(req, "prompt", "") or "")
                 req.prompt = f"{prompt}\n\n{injection}" if prompt else str(injection)
         except Exception:
-            remove_temp_text(
-                req,
-                MEMORY_COMPANION_INJECTION_HEADER,
-                MEMORY_COMPANION_INJECTION_FOOTER,
-                touch_contexts=False,
-            )
+            remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
             self._mark_memory_companion_injection_state(
                 event, req, injected=False, conversation_memory=False, slot_map=slot_map,
                 reason_code="memory_append_failed",
@@ -23433,7 +23391,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         sanitized = sanitize_request_history(
             req,
             clean_proactive_guidance=self.config.bool("private_companion_bridge.clean_proactive_history", False),
-            mutate_contexts=False,
         )
         if int(sanitized.get("removed", 0) or 0) or int(sanitized.get("cleaned", 0) or 0):
             logger.info(

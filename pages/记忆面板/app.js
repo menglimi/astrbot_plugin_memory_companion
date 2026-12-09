@@ -2710,7 +2710,7 @@ async function openMemory(memoryId) {
 }
 
 let cinema3DBundlePromise = null;
-const CINEMA_3D_BUNDLE_VERSION = "2.6.15";
+const CINEMA_3D_BUNDLE_VERSION = "2.6.16";
 
 function buildCinema3DBundleUrl() {
   const relPath = "./assets/cinema-3d.bundle.js";
@@ -5209,7 +5209,7 @@ function typeLabel(memory) {
    ============================================================ */
 let atlasAssetsPromise = null;
 
-const ATLAS_ASSET_VERSION = "2.6.15-atlas15";
+const ATLAS_ASSET_VERSION = "2.6.16-atlas16";
 const ATLAS_3D_PRELOAD_MODULES = [
   "./atlas-3d.js",
   "./atlas-3d-shaders.js",
@@ -9936,7 +9936,7 @@ function renderHealthClinicCard(scanRes, lastRepair) {
 
   const scan = scanRes.scan || {};
   const probes = Array.isArray(scan.probes) ? scan.probes : [];
-  const totalProbes = Math.max(probes.length, int(scan.total_probes || 6));
+  const totalProbes = Math.max(probes.length, int(scan.total_probes || 0));
   const issueCount = Math.max(0, int(scan.issue_count));
   const healthyCount = Math.max(0, int(scan.healthy_count != null ? scan.healthy_count : totalProbes - issueCount));
   const totalAffected = Math.max(0, int(scan.total_affected));
@@ -13059,6 +13059,7 @@ const CONFIG_OPTION_LABELS = {
     off: "关闭原生约束（仅提示词 + 解析器）",
   },
   "conversation_memory.group_capture_mode": {
+    auto: "自动（沿用已有设置）",
     engaged_window: "互动前后滑窗（推荐默认 · 静默群零消耗）",
     all_active: "全群旁听模式（记录所有正常群友发言）",
     directed_only: "仅直呼模式（仅记录 @ 或回复她的发言）",

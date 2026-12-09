@@ -93,7 +93,9 @@
         "labels": [
           "混合模式：即时抽取 + 阶段总结（hybrid）",
           "阶段总结优先：由模型统一整理长期记忆（summary_first）",
-          1"summary_first"
+          "仅显式记住：仅保存明确要求记住的内容（explicit_only）"
+        ],
+        "default": "summary_first"
       },
       "record_relationship_edges": {
         "description": "记录关系边",
@@ -1751,16 +1753,24 @@
         "hint": "控制群聊消息的采集范围（仅在已开启「记录群聊消息」时生效）。「互动前后滑窗」（推荐默认）：平时仅在内存轻缓冲最近几句、静默群零落库零消耗，一旦有人 @ 她、回复她或她主动插话，立即按序记录前 5 分钟最多 8 条群聊铺垫与后 3 分钟最多 6 条群友接话；「全群旁听模式」：记录白名单群内所有正常群友发言（受每小时预算保护）；「仅直呼模式」：严格只记 @ 她、回复她、唤醒前缀或关键词命中的发言，适合超大水群极致省流。",
         "type": "string",
         "options": [
+          "auto",
           "engaged_window",
           "all_active",
           "directed_only"
         ],
         "labels": [
+          "自动（沿用已有设置，新安装使用互动前后滑窗）",
           "互动前后滑窗（推荐默认 · 静默群零消耗，互动前后自动补全语境）",
           "全群旁听模式（记录群内所有正常群友发言）",
           "仅直呼模式（仅记录 @ 或回复她的发言，适合超大水群）"
         ],
-        "default": "engaged_window"
+        "default": "auto"
+      },
+      "group_capture_engagement_only": {
+        "description": "旧版群聊采集设置",
+        "type": "bool",
+        "default": null,
+        "invisible": true
       },
       "group_capture_keywords": {
         "description": "群聊采集关键词",
