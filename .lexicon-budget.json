@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "policy": "Zero-lexicon ratchet ceiling: violations and entries may only decrease over time.",
+  "min_container_items": 5,
+  "min_regex_branches": 5,
+  "allowed_categories": [
+    "A_CALENDAR",
+    "A_PROTOCOL",
+    "A_SAFETY"
+  ],
+  "max_violations": 274,
+  "max_total_entries": 4581,
+  "files": {
+    "core/absorb.py": {
+      "hits": 2,
+      "entries": 14
+    },
+    "core/assertions.py": {
+      "hits": 7,
+      "entries": 61
+    },
+    "core/astrbot_compat.py": {
+      "hits": 5,
+      "entries": 32
+    },
+    "core/atlas_service.py": {
+      "hits": 10,
+      "entries": 655
+    },
+    "core/bot_personal_contract.py": {
+      "hits": 1,
+      "entries": 16
+    },
+    "core/chat_import.py": {
+      "hits": 6,
+      "entries": 48
+    },
+    "core/classifier.py": {
+      "hits": 1,
+      "entries": 47
+    },
+    "core/identity.py": {
+      "hits": 1,
+      "entries": 6
+    },
+    "core/injection.py": {
+      "hits": 10,
+      "entries": 85
+    },
+    "core/laya_turn_bundle.py": {
+      "hits": 1,
+      "entries": 37
+    },
+    "core/lexicon/importance_lexicon.json": {
+      "hits": 1,
+      "entries": 277
+    },
+    "core/memory_tier.py": {
+      "hits": 4,
+      "entries": 91
+    },
+    "core/performance_tuning.py": {
+      "hits": 3,
+      "entries": 15
+    },
+    "core/portrait.py": {
+      "hits": 7,
+      "entries": 121
+    },
+    "core/proactive_identity_repair.py": {
+      "hits": 1,
+      "entries": 5
+    },
+    "core/profile_quality.py": {
+      "hits": 33,
+      "entries": 433
+    },
+    "core/recall_gate.py": {
+      "hits": 4,
+      "entries": 169
+    },
+    "core/recall_trace.py": {
+      "hits": 3,
+      "entries": 55
+    },
+    "core/retrieval.py": {
+      "hits": 36,
+      "entries": 462
+    },
+    "core/sensitive_data.py": {
+      "hits": 3,
+      "entries": 52
+    },
+    "core/service.py": {
+      "hits": 68,
+      "entries": 910
+    },
+    "core/store.py": {
+      "hits": 1,
+      "entries": 6
+    },
+    "core/summarizer.py": {
+      "hits": 13,
+      "entries": 141
+    },
+    "core/summary_worthiness_gate.py": {
+      "hits": 2,
+      "entries": 119
+    },
+    "core/target_resolver.py": {
+      "hits": 1,
+      "entries": 115
+    },
+    "core/time_intent.py": {
+      "hits": 3,
+      "entries": 36
+    },
+    "core/turn_signal.py": {
+      "hits": 21,
+      "entries": 373
+    },
+    "core/visibility.py": {
+      "hits": 3,
+      "entries": 52
+    },
+    "page_api.py": {
+      "hits": 23,
+      "entries": 148
+    }
+  }
+}
