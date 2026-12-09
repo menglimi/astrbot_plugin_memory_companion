@@ -271,6 +271,7 @@ class RetrievalEngine:
     # importance-priority and current-window scans are session state, not query
     # evidence, so they stay out of IDF statistics and route agreement.
     _QUERY_AWARE_ROUTE_SOURCES = frozenset({"fts", "keyword", "vector", "time_window"})
+    _QUERY_AWARE_ROUTE_FAMILIES = frozenset({"lexical", "vector", "time"})
     def __init__(
         self,
         store: MemoryStore,
@@ -2188,13 +2189,14 @@ class RetrievalEngine:
                 end = end_at or start_at
                 if start is not None and end is not None:
                     if end <= start:
-                        end = start + timedelta(days=1)
+                        end = start + timedelta(seconds=1)
                     candidate_ranges.append((start, end))
-        valid_from_dt = self._parse_time(getattr(memory, "valid_from", ""))
-        valid_to_dt = self._parse_time(getattr(memory, "valid_to", ""))
+        valid_from_dt = self._parse_time(clean_text(getattr(memory, "valid_from", ""), 80))
+        valid_to_dt = self._parse_time(clean_text(getattr(memory, "valid_to", ""), 80))
         if valid_from_dt is not None and valid_to_dt is not None:
-            end_v = valid_to_dt if valid_to_dt > valid_from_dt else valid_from_dt + timedelta(seconds=1)
-            candidate_ranges.append((valid_from_dt, end_v))
+            if valid_to_dt <= valid_from_dt:
+                valid_to_dt = valid_from_dt + timedelta(seconds=1)
+            candidate_ranges.append((valid_from_dt, valid_to_dt))
         # Match actual event occurrence time (falling back to created_at only
         # when occurred_at is absent). Never include updated_at: background
         # decay/maintenance touches updated_at on old memories and must not
@@ -2803,6 +2805,39 @@ class RetrievalEngine:
         )
         profile = dict(profile)
         profile["intent_profile"] = intent_profile
+        time_window_active = bool(time_intent is not None and time_intent.active)
+        profile["time_window_active"] = time_window_active
+        profile["time_window_widened_stage"] = clean_text(
+            getattr(time_intent, "widened_stage", "") if time_intent is not None else "",
+            24,
+        )
+        target_is_topical = bool(
+            target_filter is not None
+            and hasattr(target_filter, "is_open_ended_query")
+            and not target_filter.is_open_ended_query(query)
+        )
+        time_decision_source = clean_text(
+            getattr(time_intent, "decision_source", "") if time_intent is not None else "",
+            32,
+        )
+        time_granularity = clean_text(
+            getattr(time_intent, "granularity", "") if time_intent is not None else "",
+            32,
+        )
+        time_summary_like = (
+            bool(getattr(time_intent, "summary_like", False))
+            if time_intent is not None
+            else False
+        )
+        profile["time_window_relax_keyword_gate"] = bool(
+            time_window_active
+            and not target_is_topical
+            and (
+                time_summary_like
+                or time_decision_source in {"laya_bundle", "laya_standalone", "aux_llm", "calendar_syntax"}
+                or time_granularity in {"subday", "relative_recent"}
+            )
+        )
         self.last_intent_profile = intent_profile.as_dict()
         graph_term_set = frozenset(
             clean_text(term, 80).lower() for term in (graph_terms or ()) if clean_text(term, 80)
@@ -4982,11 +5017,14 @@ class RetrievalEngine:
         min_hits = int(profile.get("min_hits", 1) or 1)
         vector_relevant = vector_score >= self.embedding_score_threshold if self.embedding_enabled else False
         total_evidence_hits = term_hits + graph_hits
+        time_window_active = bool(profile.get("time_window_active"))
+        time_window_relax_keyword_gate = bool(profile.get("time_window_relax_keyword_gate"))
+        in_time_window = "time" in route_families
         if (
             not terms
             and not normalized_graph_terms
             and not vector_relevant
-            and not (route_families & self._QUERY_AWARE_ROUTE_SOURCES)
+            and not (route_families & self._QUERY_AWARE_ROUTE_FAMILIES)
         ):
             # R2：没有查询词、也没有语义/多路召回证据时，不再用 importance 硬排
             # 兜底。返回 0 分，让 _rank_candidates_sync 的 score <= 0 分支把它
@@ -4998,6 +5036,7 @@ class RetrievalEngine:
             and not profile_hit
             and total_evidence_hits < min_hits
             and not vector_relevant
+            and not (time_window_relax_keyword_gate and in_time_window)
         ):
             return 0.0, f"keyword_hit_too_weak hits={total_evidence_hits}/{min_hits}"
         graph_guard_reason = self._livingmemory_graph_relevance_guard(
@@ -5101,7 +5140,21 @@ class RetrievalEngine:
         # query-supported memories.  Strong lexical/profile evidence keeps
         # the historical weight; weak single-channel candidates are damped.
         strong_query_evidence = exact_hit or profile_hit or (vector_relevant and term_hits >= min_hits)
-        importance_weight = 0.55 if strong_query_evidence else 0.28
+        time_window_fit_bonus = 0.0
+        if time_window_active and in_time_window:
+            widened_stage = str(profile.get("time_window_widened_stage") or "").strip().lower()
+            if widened_stage == "same_day":
+                time_window_fit_bonus = 0.15
+            elif widened_stage == "buffer":
+                time_window_fit_bonus = 0.25
+            else:
+                time_window_fit_bonus = 0.45
+        if strong_query_evidence:
+            importance_weight = 0.55
+        elif time_window_active and in_time_window:
+            importance_weight = 0.35
+        else:
+            importance_weight = 0.28
         base_prior = (
             scope_bonus
             + memory.importance * importance_weight
@@ -5110,6 +5163,7 @@ class RetrievalEngine:
             + dynamics_bonus
             + rrf_bonus
             + person_bonus
+            + time_window_fit_bonus
         )
         pre_score = (
             weighted_lexical
@@ -5167,7 +5221,7 @@ class RetrievalEngine:
             f"decay={lifecycle.decay_factor:.3f};salience={lifecycle.salience:.2f};"
             f"reinforcement={lifecycle.reinforcement:.2f};{lifecycle.reason}"
             f"routes={'+'.join(sorted(route_families)) or '-'};route_bonus={agreement_bonus:.2f};"
-            f"intent={intent_profile.kind};person={person_bonus:.2f}"
+            f"tw_fit={time_window_fit_bonus:.2f};intent={intent_profile.kind};person={person_bonus:.2f}"
             f"{source_reason}"
         )
 

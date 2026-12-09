@@ -252,8 +252,11 @@ from .query_session import (
 )
 from .laya_turn_bundle import (
     evaluate_shared_recall_bundle,
+    extract_laya_turn_bundle,
     extract_raw_laya_turn_bundle,
+    extract_temporal_recall_scope,
 )
+from .recall_gate import classify_temporal_recall_scope_via_laya
 from .scoped_store import ScopedStore
 from .summarizer import (
     MemorySummarizer,
@@ -267,7 +270,16 @@ from .summary_worthiness_gate import (
     SummaryWorthinessGate,
     assess_summary_batch_worthiness,
 )
-from .time_intent import TimeIntent, parse_time_intent
+from .time_intent import (
+    TEMPORAL_RECALL_SCOPE_CHOICES,
+    VALID_TEMPORAL_RECALL_SCOPES,
+    TimeIntent,
+    _now as _time_intent_now,
+    extract_temporal_intent_via_llm,
+    parse_calendar_syntax_time_intent,
+    parse_time_intent,
+    time_intent_from_temporal_scope,
+)
 from .turn_signal import analyze_turn_signal, message_terms
 from .visibility import (
     VisibilityPolicy,
@@ -13718,7 +13730,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def search_for_event(self, event: Any, query: str, top_k: int = 6):
         ctx = await self.identity.resolve_event_context(event)
-        time_intent = parse_time_intent(query or ctx.message_text)
+        time_intent = await self._resolve_turn_time_intent(
+            ctx, query or ctx.message_text, event=event
+        )
         retrieval_query = self._query_for_time_intent(query, time_intent)
         return await self.search(
             retrieval_query,
@@ -13729,7 +13743,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def explain_for_event(self, event: Any, query: str, top_k: int = 6):
         ctx = await self.identity.resolve_event_context(event)
-        time_intent = parse_time_intent(query or ctx.message_text)
+        time_intent = await self._resolve_turn_time_intent(
+            ctx, query or ctx.message_text, event=event
+        )
         retrieval_query = self._query_for_time_intent(query, time_intent)
         return await self.search_with_diagnostics(
             retrieval_query,
@@ -13740,7 +13756,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def explain_context_for_event(self, event: Any, query: str, top_k: int = 6):
         ctx = await self.identity.resolve_event_context(event)
-        time_intent = parse_time_intent(query or ctx.message_text)
+        time_intent = await self._resolve_turn_time_intent(
+            ctx, query or ctx.message_text, event=event
+        )
         intent = self.intent_builder.build(
             ctx,
             event=event,
@@ -13748,15 +13766,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             query_mode=str(self.config.get("context_orchestration.query_mode", "") or ""),
         )
         retrieval_query = self._query_for_time_intent(intent.query, time_intent)
-        selected, blocked, slot_map = await self.search_context_slots(
-            retrieval_query,
-            ctx,
-            top_k,
-            time_intent=time_intent if time_intent.active else None,
-        )
-        await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
         if time_intent.active:
+            selected, blocked, slot_map, time_intent = await self._search_time_window_with_backoff(
+                ctx,
+                retrieval_query,
+                top_k,
+                time_intent,
+            )
             selected = self._flatten_slot_map(slot_map)
+        else:
+            selected, blocked, slot_map = await self.search_context_slots(
+                retrieval_query,
+                ctx,
+                top_k,
+                time_intent=None,
+            )
         return intent, selected, blocked, slot_map
 
     async def add_manual_memory(self, event: Any, content: str) -> str:
@@ -15119,8 +15143,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not text:
             return False
         time_intent = parse_time_intent(text)
+        # Pure calendar syntax dates (e.g. "9月8日", "9月7日到13日") use the
+        # lightweight Recall-Guidance contract so the LLM can call
+        # memory_companion_sources directly without forcing reconstruction state.
+        time_triggers_reconstruction = bool(
+            time_intent.active and time_intent.decision_source != "calendar_syntax"
+        )
         return bool(
-            time_intent.active
+            time_triggers_reconstruction
             or self._message_requests_temporal_aggregate(text)
             or self._message_is_contextual_memory_request(text)
             or self._message_requests_personalized_context(text)
@@ -18841,7 +18871,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             laya_turn_bundle=shared_bundle,
             role_aliases=self._active_role_aliases(ctx, event=event, req=req),
         )
-        time_intent = parse_time_intent(explicit_query or ctx.message_text)
+        time_intent = await self._resolve_turn_time_intent(
+            ctx, explicit_query or ctx.message_text, event=event, req=req
+        )
         route_text = explicit_query or ctx.message_text
         directed_at_bot = ctx.scope == "group" and self._message_is_directed_at_bot(ctx, event)
         decision = self._memory_route_decision(
@@ -18923,7 +18955,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     bot_id=ctx.bot_id,
                 )
             return injection
-        if not retrieval_query and not (time_intent.active and time_intent.summary_like):
+        if not retrieval_query and not time_intent.active:
             retrieval_path_info = {
                 "mode": clean_text(self.config.get("retrieval.mode", "auto"), 40),
                 "path": "skipped",
@@ -18962,28 +18994,42 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
             return injection
 
-        if "search_context_slots" in self.__dict__:
+        effective_top_k = top_k or self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent)
+        if time_intent.active:
+            results, blocked, slot_map, time_intent = await self._search_time_window_with_backoff(
+                ctx,
+                retrieval_query,
+                effective_top_k,
+                time_intent,
+            )
+            timeline_already_added = True
+            retrieval_path_info = dict(self._last_retrieval_path_info or {})
+        elif "search_context_slots" in self.__dict__:
             results, search_blocked, slot_map = await self.search_context_slots(
                 retrieval_query,
                 ctx,
-                top_k or self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent),
-                time_intent=time_intent if time_intent.active else None,
+                effective_top_k,
+                time_intent=None,
             )
             blocked = list(search_blocked)
+            timeline_already_added = False
             retrieval_path_info = dict(self._last_retrieval_path_info or {})
         else:
             search_outcome = await self.search_context_slots_with_trace(
                 retrieval_query,
                 ctx,
-                top_k or self._retrieval_top_k_for_query(ctx, retrieval_query, time_intent=time_intent),
-                time_intent=time_intent if time_intent.active else None,
+                effective_top_k,
+                time_intent=None,
             )
             results = search_outcome.results
             blocked = list(search_outcome.blocked)
             slot_map = search_outcome.slot_map
+            timeline_already_added = False
             retrieval_path_info = dict(search_outcome.path_info or {})
         retrieval_path_info["route_layer"] = decision.layer
-        slot_map, current_state_reasons = self._filter_current_state_memory_slots(ctx, slot_map)
+        slot_map, current_state_reasons = self._filter_current_state_memory_slots(
+            ctx, slot_map, time_intent=time_intent
+        )
         if current_state_reasons:
             blocked.extend({"id": "", "reason": reason, "content": clean_text(ctx.message_text, 180)} for reason in current_state_reasons)
             results = self._flatten_slot_map(slot_map)
@@ -19004,7 +19050,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         results = self._flatten_slot_map(slot_map)
 
-        await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
+        if not timeline_already_added:
+            await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
         slot_map = await self._apply_memory_expression_policy(
             ctx,
             slot_map,
@@ -19355,7 +19402,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             companion_v2_blocked.append(
                 {"id": "", "reason": "companion_v2_dedup:recent_cross_window_suppressed", "content": ""}
             )
-        time_intent = parse_time_intent(ctx.message_text)
+        time_intent = await self._resolve_turn_time_intent(
+            ctx, ctx.message_text, event=event, req=req
+        )
         decision = self._memory_route_decision(
             ctx,
             turn_signal,
@@ -19378,7 +19427,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         retrieval_query = self._query_for_time_intent(intent.query, time_intent)
         if stage_timer:
             stage_timer.mark("intent")
-        if not retrieval_query and not (time_intent.active and time_intent.summary_like):
+        if not retrieval_query and not time_intent.active:
             retrieval_path_info = {
                 "mode": clean_text(self.config.get("retrieval.mode", "auto"), 40),
                 "path": "skipped",
@@ -19473,9 +19522,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         suppress_topic_shift_memory = (
             isolate_topic_shift
             and self._context_bool(ctx, "suppress_memory_on_topic_shift", True)
+            and not time_intent.active
             and not self._message_requests_memory_context(ctx.message_text)
             and not self._message_requests_personalized_context(ctx.message_text)
         )
+        timeline_already_added = False
         if decision.suppress_long_memory:
             results = []
             slot_map = {}
@@ -19523,7 +19574,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             if stage_timer:
                 stage_timer.mark("recall_gate")
-            if recall_gate_decision is not None and not recall_gate_decision.needs_recall:
+            if recall_gate_decision is not None and not recall_gate_decision.needs_recall and not time_intent.active:
                 results = []
                 slot_map = {}
                 gate_trace = recall_gate_decision.as_dict()
@@ -19554,13 +19605,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     time_intent=time_intent,
                     recall_depth=recall_depth,
                 )
-                if "search_context_slots" in self.__dict__:
+                if time_intent.active:
+                    results, search_blocked, slot_map, time_intent = await self._await_profiled_stage(
+                        self._search_time_window_with_backoff(
+                            ctx,
+                            retrieval_query,
+                            retrieval_top_k,
+                            time_intent,
+                        ),
+                        stage_timer,
+                        "retrieve",
+                    )
+                    blocked.extend(search_blocked)
+                    timeline_already_added = True
+                    retrieval_path_info = dict(self._last_retrieval_path_info or {})
+                elif "search_context_slots" in self.__dict__:
                     results, search_blocked, slot_map = await self._await_profiled_stage(
                         self.search_context_slots(
                             retrieval_query,
                             ctx,
                             retrieval_top_k,
-                            time_intent=time_intent if time_intent.active else None,
+                            time_intent=None,
                             recall_depth=recall_depth,
                         ),
                         stage_timer,
@@ -19574,7 +19639,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             retrieval_query,
                             ctx,
                             retrieval_top_k,
-                            time_intent=time_intent if time_intent.active else None,
+                            time_intent=None,
                             recall_depth=recall_depth,
                         ),
                         stage_timer,
@@ -19585,6 +19650,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     slot_map = search_outcome.slot_map
                     retrieval_path_info = dict(search_outcome.path_info or {})
                 retrieval_path_info["route_layer"] = decision.layer
+                if time_intent.active:
+                    retrieval_path_info["time_intent"] = time_intent.to_dict()
                 if recall_gate_decision is not None:
                     gate_trace = recall_gate_decision.as_dict()
                     retrieval_path_info["recall_gate"] = gate_trace
@@ -19593,7 +19660,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self._last_retrieval_path_info = dict(retrieval_path_info)
         if stage_timer:
             stage_timer.mark("retrieve")
-        slot_map, current_state_reasons = self._filter_current_state_memory_slots(ctx, slot_map)
+        slot_map, current_state_reasons = self._filter_current_state_memory_slots(
+            ctx, slot_map, time_intent=time_intent
+        )
         if current_state_reasons:
             blocked.extend({"id": "", "reason": reason, "content": clean_text(ctx.message_text, 180)} for reason in current_state_reasons)
             results = self._flatten_slot_map(slot_map)
@@ -19610,7 +19679,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         results = self._flatten_slot_map(slot_map)
 
-        await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
+        if not timeline_already_added:
+            await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
         slot_map = await self._apply_memory_expression_policy(
             ctx,
             slot_map,
@@ -20939,6 +21009,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             clean_text(getattr(turn_signal, "kind", ""), 40) == "correction"
             or self._looks_like_user_correction_text(text)
         )
+        if time_intent.active and time_intent.decision_source in {
+            "laya_bundle",
+            "laya_standalone",
+            "aux_llm",
+            "explicit_scope",
+        }:
+            return MemoryRouteDecision(
+                layer="time_window",
+                query_mode="current_message",
+                allow_contextual_expansion=False,
+                guard_lines=[f"- 当前消息包含时间窗口：{time_intent.display_range}；只围绕该时间范围组织记忆。"],
+            )
         if self._message_is_future_arrangement_question(text, bot_id=ctx.bot_id):
             return MemoryRouteDecision(
                 layer="future_arrangement_chat",
@@ -21969,7 +22051,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self,
         ctx: SessionContext,
         slot_map: dict[str, list[Any]],
+        *,
+        time_intent: TimeIntent | None = None,
     ) -> tuple[dict[str, list[Any]], list[str]]:
+        if time_intent is not None and time_intent.active:
+            return slot_map, []
         if not self.config.bool("context_orchestration.current_state_relevance_guard_enabled", True):
             return slot_map, []
         anchors = self._current_state_query_anchors(ctx.message_text)
@@ -22016,8 +22102,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             anchors.update({"吃", "饭", "餐"})
         elif any(token in compact for token in ("吃什么", "吃了", "吃饭", "喝什么", "喝了")):
             anchors.update({"吃", "喝", "饭", "餐"})
-        if any(token in compact for token in ("在干嘛", "干什么", "做什么", "在做啥", "在干啥", "忙什么")):
-            anchors.update({"做", "忙", "上课", "学习", "写", "画", "玩", "睡", "工作"})
         if any(token in compact for token in ("心情", "状态", "感觉怎么样", "累不累", "困不困")):
             anchors.update({"心情", "状态", "感觉", "累", "困", "开心", "难过"})
         if not anchors:
@@ -22210,6 +22294,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "persona_life",
                 "schedule_fragment",
                 "companion_note",
+                "conversation_summary",
                 "conversation_event",
                 "timeline_event",
                 "explicit_memory",
@@ -23054,9 +23139,223 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return payload
         return {}
 
+    async def _resolve_temporal_llm_provider(self, ctx: SessionContext) -> Any:
+        provider_id = clean_text(self.config.get("retrieval.temporal_llm_provider_id", ""), 160)
+        if provider_id and self.context is not None:
+            getter = getattr(self.context, "get_provider_by_id", None)
+            if callable(getter):
+                try:
+                    found = await maybe_await(getter(provider_id))
+                    if found is not None:
+                        return found
+                except Exception:
+                    pass
+        return await self._current_session_provider(ctx)
+
+    async def _resolve_turn_time_intent(
+        self,
+        ctx: SessionContext,
+        query: str = "",
+        *,
+        event: Any = None,
+        req: Any = None,
+        now: datetime | None = None,
+        explicit_temporal_scope: str | None = None,
+        allow_standalone_laya: bool = True,
+        allow_aux_llm: bool = True,
+    ) -> TimeIntent:
+        """Resolve turn ``TimeIntent`` via Contract A (Laya) -> calendar syntax -> optional LLM."""
+        text = clean_text(query or ctx.message_text, 1000)
+
+        # 0. Explicit caller override (e.g. panel /search temporal_recall_scope)
+        if explicit_temporal_scope is not None:
+            norm = clean_text(explicit_temporal_scope, 40).lower()
+            if norm in VALID_TEMPORAL_RECALL_SCOPES:
+                return time_intent_from_temporal_scope(
+                    norm,
+                    now=now,
+                    text=text,
+                    decision_source="explicit_scope",
+                )
+
+        # 1. Shared Contract A from authoritative Laya TurnIntentBundle on event/req
+        bundle_scope, bundle = extract_temporal_recall_scope(event, req)
+        if bundle_scope is not None:
+            ti = time_intent_from_temporal_scope(
+                bundle_scope,
+                now=now,
+                text=text,
+                focus_query=bundle.temporal_focus_query if bundle is not None else "",
+                decision_source="laya_bundle",
+            )
+            if bundle_scope == "specific_past" and not ti.active and allow_aux_llm:
+                if self.config.bool("retrieval.temporal_llm_fallback_enabled", False):
+                    provider = await self._resolve_temporal_llm_provider(ctx)
+                    llm_ti = await extract_temporal_intent_via_llm(text, provider, now=now)
+                    if llm_ti is not None:
+                        return llm_ti
+            return ti
+
+        # 2. Standalone Laya decision port / DecisionService fallback (no paid LLM)
+        if allow_standalone_laya and text:
+            standalone_scope, standalone_src = await classify_temporal_recall_scope_via_laya(
+                text,
+                event=event,
+                req=req,
+                context=self.context,
+                now=now,
+            )
+            if standalone_scope is not None:
+                ti = time_intent_from_temporal_scope(
+                    standalone_scope,
+                    now=now,
+                    text=text,
+                    decision_source=standalone_src or "laya_standalone",
+                )
+                if standalone_scope == "specific_past" and not ti.active and allow_aux_llm:
+                    if self.config.bool("retrieval.temporal_llm_fallback_enabled", False):
+                        provider = await self._resolve_temporal_llm_provider(ctx)
+                        llm_ti = await extract_temporal_intent_via_llm(text, provider, now=now)
+                        if llm_ti is not None:
+                            return llm_ti
+                return ti
+
+        # 3. Deterministic pure calendar/numeric syntax (YYYY-MM-DD / M月D日 / N小时/分钟/天前)
+        cal_ti = parse_calendar_syntax_time_intent(text, now=now)
+        if cal_ti.active:
+            return cal_ti
+
+        # 4. Optional lightweight auxiliary LLM structured extraction (opt-in)
+        if allow_aux_llm and text and self.config.bool("retrieval.temporal_llm_fallback_enabled", False):
+            provider = await self._resolve_temporal_llm_provider(ctx)
+            llm_ti = await extract_temporal_intent_via_llm(text, provider, now=now)
+            if llm_ti is not None:
+                return llm_ti
+
+        # 4b. Respect authoritative Laya recall=none verdict before legacy calendar keywords
+        # (prevents casual turns like "今天好热" from bypassing recall_gate via "今天").
+        laya_bundle = extract_laya_turn_bundle(event, req)
+        if (
+            laya_bundle is not None
+            and laya_bundle.has_recall_decision
+            and laya_bundle.memory_recall_need == "none"
+        ):
+            return TimeIntent(temporal_scope="none", decision_source="laya_bundle")
+
+        # 5. Backward-compatible calendar anchors on main
+        return parse_time_intent(text, now=now)
+
+    @staticmethod
+    def _slot_map_has_hits(slot_map: dict[str, list[Any]]) -> bool:
+        return any(bool(items) for items in (slot_map or {}).values())
+
+    def _same_day_fallback_time_intent(
+        self,
+        time_intent: TimeIntent,
+        *,
+        now: datetime | None = None,
+    ) -> TimeIntent | None:
+        if (
+            not time_intent.active
+            or time_intent.granularity != "subday"
+            or time_intent.temporal_scope not in {"today_morning", "today_noon", "today_afternoon", "today_evening"}
+        ):
+            return None
+        start_utc = self._parse_utc_datetime(time_intent.start_at)
+        if start_utc is None:
+            return None
+        tz = local_tz()
+        local_start = start_utc.astimezone(tz)
+        day_start = local_start.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
+        current = now or _time_intent_now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=tz)
+        current_local = current.astimezone(tz)
+        if current_local.date() == day_start.date() and current_local > day_start:
+            day_end = min(day_end, current_local)
+        if day_end <= day_start:
+            return None
+        return time_intent.with_window(
+            start_at=day_start.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            end_at=day_end.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            display_start=day_start.strftime("%Y-%m-%d %H:%M"),
+            display_end=day_end.strftime("%Y-%m-%d %H:%M"),
+            widened_stage="same_day",
+            label=f"{time_intent.label or '该时段'}（精确时段无记录，参考当日其他时段）",
+        )
+
+    async def _search_time_window_with_backoff(
+        self,
+        ctx: SessionContext,
+        query: str,
+        top_k: int,
+        time_intent: TimeIntent,
+        *,
+        admin_read_all: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]], TimeIntent]:
+        """Run dual-source (memories + timeline) search with strict in-day buffer backoff.
+
+        Never widens across calendar days into unrelated older memories.
+        """
+        results, blocked, slot_map = await self.search_context_slots(
+            query,
+            ctx,
+            top_k,
+            admin_read_all=admin_read_all,
+            time_intent=time_intent,
+        )
+        await self._add_time_window_timeline_slot(ctx, slot_map, time_intent)
+        if self._slot_map_has_hits(slot_map):
+            return self._flatten_slot_map(slot_map), blocked, slot_map, time_intent
+
+        # Backoff stage 1: smooth in-window buffer (e.g. 04:00-13:00 for morning)
+        if time_intent.buffer_start_at and time_intent.buffer_end_at:
+            buf_start_dt = self._parse_utc_datetime(time_intent.buffer_start_at)
+            buf_end_dt = self._parse_utc_datetime(time_intent.buffer_end_at)
+            tz = local_tz()
+            ds = buf_start_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M") if buf_start_dt else time_intent.display_start
+            de = buf_end_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M") if buf_end_dt else time_intent.display_end
+            buffer_intent = time_intent.with_window(
+                start_at=time_intent.buffer_start_at,
+                end_at=time_intent.buffer_end_at,
+                display_start=ds,
+                display_end=de,
+                widened_stage="buffer",
+            )
+            results, blocked, slot_map = await self.search_context_slots(
+                query,
+                ctx,
+                top_k,
+                admin_read_all=admin_read_all,
+                time_intent=buffer_intent,
+            )
+            await self._add_time_window_timeline_slot(ctx, slot_map, buffer_intent)
+            if self._slot_map_has_hits(slot_map):
+                return self._flatten_slot_map(slot_map), blocked, slot_map, buffer_intent
+
+        # Backoff stage 2: same calendar day ONLY (strictly never cross-day)
+        same_day_intent = self._same_day_fallback_time_intent(time_intent, now=now)
+        if same_day_intent is not None:
+            results, blocked, slot_map = await self.search_context_slots(
+                query,
+                ctx,
+                top_k,
+                admin_read_all=admin_read_all,
+                time_intent=same_day_intent,
+            )
+            await self._add_time_window_timeline_slot(ctx, slot_map, same_day_intent)
+            if self._slot_map_has_hits(slot_map):
+                return self._flatten_slot_map(slot_map), blocked, slot_map, same_day_intent
+
+        return results, blocked, slot_map, time_intent
+
     def _query_for_time_intent(self, query: str, time_intent: TimeIntent) -> str:
         if time_intent.active and time_intent.summary_like:
             return ""
+        if time_intent.active and time_intent.stripped_query:
+            return clean_text(time_intent.stripped_query, 1400)
         return clean_text(query, 1400)
 
     def _retrieval_top_k_for_query(
@@ -23319,7 +23618,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         if time_intent is not None and time_intent.active:
             line = f"- 时间窗口：{time_intent.display_range}（{time_intent.label or time_intent.source}）"
-            if time_intent.summary_like:
+            if time_intent.widened_stage == "same_day":
+                line += "；精确时段无记录，以下为当日其他时段供参考。"
+            elif time_intent.summary_like:
                 line += "；本轮按时间聚合摘要优先。"
             return f"{line}\n{base}" if base else line
         return base
@@ -23438,14 +23739,47 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     return ts, clean_text(item.get("created_at"), 80), clean_text(item.get("id"), 160)
 
                 rows = sorted(merged_by_id.values(), key=_row_sort_key, reverse=True)[:limit]
+        # Collect time intervals already covered by selected conversation summaries
+        # so raw timeline rows inside summarized ranges do not duplicate budget.
+        covered_ranges: list[tuple[datetime, datetime]] = []
+        for slot_items in (slot_map or {}).values():
+            for item in slot_items or []:
+                mem = getattr(item, "memory", None)
+                if mem is None:
+                    continue
+                if clean_text(getattr(mem, "memory_type", ""), 80).lower() != "conversation_summary":
+                    continue
+                meta = getattr(mem, "metadata", None)
+                if not isinstance(meta, dict):
+                    continue
+                for s_key, e_key in (("source_start_at", "source_end_at"), ("start_at", "end_at")):
+                    s_dt = self._parse_utc_datetime(clean_text(meta.get(s_key), 80))
+                    e_dt = self._parse_utc_datetime(clean_text(meta.get(e_key), 80))
+                    if s_dt is not None and e_dt is not None:
+                        if e_dt < s_dt:
+                            e_dt = s_dt
+                        covered_ranges.append((s_dt, e_dt))
+
+        existing = list(slot_map.get("time_window_timeline") or [])
+        existing_ids = {
+            clean_text(getattr(getattr(item, "memory", None), "id", ""), 160)
+            for item in existing
+            if getattr(item, "memory", None) is not None
+        }
         items: list[SearchResult] = []
         for row in reversed(rows):
+            if covered_ranges:
+                row_dt = self._parse_utc_datetime(
+                    clean_text(row.get("occurred_at") or row.get("created_at"), 80)
+                )
+                if row_dt is not None and any(s_dt <= row_dt <= e_dt for s_dt, e_dt in covered_ranges):
+                    continue
             record = self._timeline_row_as_memory(ctx, row)
-            if record is not None:
+            if record is not None and record.id not in existing_ids:
+                existing_ids.add(record.id)
                 items.append(SearchResult(memory=record, score=1.0, reason="time_window_timeline"))
         if not items:
             return
-        existing = list(slot_map.get("time_window_timeline") or [])
         slot_map["time_window_timeline"] = [*existing, *items]
 
     def _timeline_row_as_memory(self, ctx: SessionContext, row: dict[str, Any]) -> MemoryRecord | None:
