@@ -17,7 +17,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .astrbot_compat import (
     _plain_request_text,
@@ -1183,6 +1183,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.store.register_invalidation("injection", self._injection_cache.clear)
         self._person_card_cache: dict[tuple[Any, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
+        self._person_weight_refresh_pending: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._person_weight_refresh_last_at: dict[tuple[str, str, str], float] = {}
+        self._person_weight_refresh_task: asyncio.Task[Any] | None = None
+        self._person_weight_refresh_wakeup: asyncio.Event | None = None
+        self._person_weight_refresh_flush_requested: bool = False
+        self._person_weight_refresh_total_refreshed: int = 0
+        self._person_weight_refresh_debounce_seconds: float = 0.25
+        self._person_weight_refresh_min_interval_seconds: float = 5.0
         self._frozen_core_memory_lock = threading.RLock()
         self._frozen_core_memory_cache: OrderedDict[tuple[Any, ...], _FrozenCoreMemorySnapshot] = OrderedDict()
         self._frozen_core_session_personas: OrderedDict[str, set[str]] = OrderedDict()
@@ -9097,6 +9105,264 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if injection_log_kwargs is not None:
             await self.store.add_injection_log(**injection_log_kwargs)
 
+    def _ensure_person_weight_refresh_state(self) -> OrderedDict[tuple[str, str, str], float]:
+        pending = self.__dict__.get("_person_weight_refresh_pending")
+        if not isinstance(pending, OrderedDict):
+            pending = OrderedDict()
+            self._person_weight_refresh_pending = pending
+        if not isinstance(self.__dict__.get("_person_weight_refresh_last_at"), dict):
+            self._person_weight_refresh_last_at = {}
+        if "_person_weight_refresh_task" not in self.__dict__:
+            self._person_weight_refresh_task = None
+        if "_person_weight_refresh_wakeup" not in self.__dict__:
+            self._person_weight_refresh_wakeup = None
+        if "_person_weight_refresh_flush_requested" not in self.__dict__:
+            self._person_weight_refresh_flush_requested = False
+        if "_person_weight_refresh_total_refreshed" not in self.__dict__:
+            self._person_weight_refresh_total_refreshed = 0
+        if "_person_weight_refresh_debounce_seconds" not in self.__dict__:
+            self._person_weight_refresh_debounce_seconds = 0.25
+        if "_person_weight_refresh_min_interval_seconds" not in self.__dict__:
+            self._person_weight_refresh_min_interval_seconds = 5.0
+        return pending
+
+    def _collect_summary_person_weight_keys(
+        self,
+        ctx: SessionContext,
+        record: MemoryRecord | None,
+        rows: list[dict[str, Any]] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> list[tuple[str, str, str]]:
+        owner_bot_id = clean_text(
+            (getattr(record, "owner_bot_id", "") if record is not None else "")
+            or self._bot_subject_id(ctx),
+            120,
+        )
+        platform = clean_text(
+            (getattr(record, "platform", "") if record is not None else "")
+            or getattr(ctx, "platform", ""),
+            40,
+        )
+        bot_cf = owner_bot_id.casefold()
+        keys: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        def _add(raw_uid: Any) -> None:
+            uid = clean_text(raw_uid, 120)
+            if not uid or uid.casefold() == "self" or (bot_cf and uid.casefold() == bot_cf):
+                return
+            key = (owner_bot_id, platform, uid)
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+        if record is not None and getattr(record, "subject", None) is not None:
+            if clean_text(getattr(record.subject, "kind", ""), 24).lower() == "user":
+                _add(getattr(record.subject, "id", ""))
+            meta = record.metadata if isinstance(record.metadata, dict) else {}
+            raw_participants = meta.get("participant_user_ids")
+            if isinstance(raw_participants, (list, tuple, set)):
+                for participant_id in raw_participants:
+                    _add(participant_id)
+            raw_facts = meta.get("key_facts_with_refs")
+            if isinstance(raw_facts, list):
+                for item in raw_facts:
+                    if not isinstance(item, dict):
+                        continue
+                    subject_ids = item.get("subject_ids")
+                    if isinstance(subject_ids, (list, tuple, set)):
+                        for sid in subject_ids:
+                            _add(sid)
+
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            if clean_text(row.get("event_type"), 40).lower() == "bot_response":
+                continue
+            _add(row.get("subject_id"))
+
+        if isinstance(payload, dict):
+            raw_payload_participants = payload.get("participant_user_ids")
+            if isinstance(raw_payload_participants, (list, tuple, set)):
+                for participant_id in raw_payload_participants:
+                    _add(participant_id)
+        return keys
+
+    def _schedule_person_weight_refresh(
+        self,
+        keys: Iterable[tuple[str, str, str]],
+    ) -> bool:
+        """按批次去重防抖异步刷新人物分量，不阻塞主链路也不造成写放大。"""
+        if getattr(self, "_closing", False) or getattr(self, "_closed", False):
+            return False
+        if not self.config.bool("persona_memory.weight_enabled", True):
+            return False
+        pending = self._ensure_person_weight_refresh_state()
+        now = time.monotonic()
+        added = False
+        added_new = False
+        for item in keys or ():
+            if not isinstance(item, (tuple, list)) or len(item) != 3:
+                continue
+            bot_id = clean_text(item[0], 120)
+            platform = clean_text(item[1], 40)
+            user_id = clean_text(item[2], 120)
+            if not user_id or user_id.casefold() == "self":
+                continue
+            key = (bot_id, platform, user_id)
+            if key not in pending:
+                pending[key] = now
+                added_new = True
+            added = True
+            while len(pending) > 1024:
+                pending.popitem(last=False)
+        if not added or not pending:
+            return False
+        if added_new:
+            wakeup = self._person_weight_refresh_wakeup
+            if isinstance(wakeup, asyncio.Event):
+                wakeup.set()
+        task = self._person_weight_refresh_task
+        if task is not None and not task.done():
+            return True
+        try:
+            loop = asyncio.get_running_loop()
+            with detach_memory_hook_budget():
+                self._person_weight_refresh_wakeup = asyncio.Event()
+                self._person_weight_refresh_task = loop.create_task(
+                    self._run_person_weight_refresh_worker(),
+                    name="memory_companion:person-weight-refresh",
+                )
+        except RuntimeError:
+            return False
+        return True
+
+    async def _run_person_weight_refresh_worker(self) -> None:
+        current_task = asyncio.current_task()
+        pending = self._ensure_person_weight_refresh_state()
+        try:
+            while (
+                not getattr(self, "_closing", False)
+                and not getattr(self, "_closed", False)
+                and not getattr(self.store, "_closed", False)
+            ):
+                if not pending:
+                    break
+                flush_now = bool(getattr(self, "_person_weight_refresh_flush_requested", False))
+                debounce = 0.0 if flush_now else max(
+                    0.0,
+                    float(getattr(self, "_person_weight_refresh_debounce_seconds", 0.25) or 0.0),
+                )
+                min_interval = 0.0 if flush_now else max(
+                    0.0,
+                    float(getattr(self, "_person_weight_refresh_min_interval_seconds", 5.0) or 0.0),
+                )
+                now = time.monotonic()
+                due_keys: list[tuple[str, str, str]] = []
+                next_wait: float | None = None
+                last_at_map = self._person_weight_refresh_last_at
+                for key, queued_at in list(pending.items()):
+                    debounce_remaining = debounce - (now - queued_at)
+                    last_run = last_at_map.get(key)
+                    throttle_remaining = (
+                        min_interval - (now - last_run)
+                        if last_run is not None and min_interval > 0.0
+                        else 0.0
+                    )
+                    wait = max(debounce_remaining, throttle_remaining)
+                    if wait <= 0.0:
+                        due_keys.append(key)
+                        if len(due_keys) >= 64:
+                            break
+                    elif next_wait is None or wait < next_wait:
+                        next_wait = wait
+                if not due_keys:
+                    wakeup = self._person_weight_refresh_wakeup
+                    sleep_for = max(0.01, next_wait if next_wait is not None else 0.05)
+                    if isinstance(wakeup, asyncio.Event):
+                        wakeup.clear()
+                        try:
+                            await asyncio.wait_for(wakeup.wait(), timeout=sleep_for)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(sleep_for)
+                    continue
+                for key in due_keys:
+                    pending.pop(key, None)
+                try:
+                    refreshed = await self.store.refresh_person_weights_for_keys(
+                        due_keys,
+                        max_age_seconds=0,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if (
+                        getattr(self, "_closing", False)
+                        or getattr(self, "_closed", False)
+                        or getattr(self.store, "_closed", False)
+                    ):
+                        break
+                    logger.warning(
+                        "[MemoryCompanion] 人物分量增量刷新失败，已跳过本批: count=%s error=%s",
+                        len(due_keys),
+                        self._describe_exception(exc),
+                    )
+                    continue
+                finished_at = time.monotonic()
+                for key in due_keys:
+                    last_at_map[key] = finished_at
+                if len(last_at_map) > 2048:
+                    oldest_keys = sorted(last_at_map.items(), key=lambda item: item[1])[:512]
+                    for old_key, _ in oldest_keys:
+                        last_at_map.pop(old_key, None)
+                if refreshed:
+                    self._person_weight_refresh_total_refreshed += int(refreshed)
+                    self._invalidate_person_card_cache()
+        finally:
+            if self._person_weight_refresh_task is current_task:
+                self._person_weight_refresh_task = None
+                self._person_weight_refresh_flush_requested = False
+
+    async def flush_person_weight_refreshes(self) -> int:
+        """立即排空待刷新的增量人物分量队列（测试与显式收口使用）。"""
+        pending = self._ensure_person_weight_refresh_state()
+        before = int(self._person_weight_refresh_total_refreshed or 0)
+        task = self._person_weight_refresh_task
+        if task is not None and not task.done():
+            self._person_weight_refresh_flush_requested = True
+            wakeup = self._person_weight_refresh_wakeup
+            if isinstance(wakeup, asyncio.Event):
+                wakeup.set()
+            await asyncio.gather(task, return_exceptions=True)
+        if pending and not getattr(self, "_closed", False) and not getattr(self.store, "_closed", False):
+            due_keys = list(pending.keys())
+            pending.clear()
+            refreshed = await self.store.refresh_person_weights_for_keys(
+                due_keys,
+                max_age_seconds=0,
+            )
+            finished_at = time.monotonic()
+            for key in due_keys:
+                self._person_weight_refresh_last_at[key] = finished_at
+            if refreshed:
+                self._person_weight_refresh_total_refreshed += int(refreshed)
+                self._invalidate_person_card_cache()
+        return int(self._person_weight_refresh_total_refreshed or 0) - before
+
+    def _cancel_person_weight_refresh_task(self) -> asyncio.Task[Any] | None:
+        task = self.__dict__.get("_person_weight_refresh_task")
+        self._person_weight_refresh_task = None
+        self._person_weight_refresh_flush_requested = False
+        pending = self.__dict__.get("_person_weight_refresh_pending")
+        if isinstance(pending, OrderedDict):
+            pending.clear()
+        if isinstance(task, asyncio.Task) and not task.done():
+            task.cancel()
+            return task
+        return None
+
     def _schedule_memory_embedding(self, memory_id: str, record: MemoryRecord | None = None) -> None:
         if not self.config.bool("retrieval.embedding_enabled", False):
             return
@@ -12179,6 +12445,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 rows,
                 evidence_gate_passed=evidence_gate_passed,
             )
+            self._schedule_person_weight_refresh(
+                self._collect_summary_person_weight_keys(
+                    summary_ctx, record, rows, payload or {}
+                )
+            )
             await self._record_verified_group_bot_self_facts(summary_ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(summary_ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(summary_ctx, record, payload or {}, memory_id)
@@ -12877,6 +13148,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return ""
         await self._persist_assertions(ctx, payload or {}, memory_id, rows)
+        self._schedule_person_weight_refresh(
+            self._collect_summary_person_weight_keys(ctx, record, rows, payload or {})
+        )
         logger.warning(
             "[MemoryCompanion] 阶段总结已降级为待复核候选: session=%s batch=%s memory=%s",
             ctx.session_id, batch_id, memory_id,
@@ -12925,6 +13199,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         stored: list[str] = []
         promoted = 0
         portrait_batches: dict[str, tuple[SessionContext, list[dict[str, Any]]]] = {}
+        assertion_weight_keys: list[tuple[str, str, str]] = []
         for item in raw[:limit]:
             assertion = normalize_assertion(item)
             if not assertion:
@@ -13004,6 +13279,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             stored_id = clean_text(result.get("memory_id"), 120)
             if stored_id:
                 stored.append(stored_id)
+                if clean_text(getattr(record.subject, "kind", ""), 24).lower() == "user":
+                    assertion_uid = clean_text(getattr(record.subject, "id", ""), 120)
+                    if assertion_uid and assertion_uid.casefold() != "self":
+                        assertion_weight_keys.append(
+                            (
+                                clean_text(record.owner_bot_id, 120),
+                                clean_text(record.platform, 40),
+                                assertion_uid,
+                            )
+                        )
                 if result.get("created") or result.get("semantic_merged") or result.get("content_changed"):
                     try:
                         stored_record = await self.store.get_memory(stored_id)
@@ -13031,6 +13316,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         clean_text(subject_ctx.user_id, 120),
                         self._describe_exception(exc),
                     )
+        if assertion_weight_keys:
+            self._schedule_person_weight_refresh(assertion_weight_keys)
         if stored:
             logger.info(
                 "[MemoryCompanion] 已提炼断言: session=%s stored=%s promoted=%s",
@@ -17211,6 +17498,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         knowledge_graph = await self._backfill_knowledge_graph()
         reinforcement_heat_decay = await self._run_reinforcement_heat_decay()
         decay = await self._run_memory_decay()
+        if self.config.bool("persona_memory.weight_enabled", True):
+            try:
+                refreshed_weights = await self.store.refresh_person_weights(limit=500)
+                person_weights: dict[str, Any] = {"refreshed": int(refreshed_weights or 0)}
+                if refreshed_weights:
+                    self._invalidate_person_card_cache()
+            except Exception as exc:
+                person_weights = {"error": self._describe_exception(exc)}
+        else:
+            person_weights = {"skipped": "weight_disabled"}
         try:
             embedding_transcode = await self.store.transcode_memory_embeddings(
                 target_precision=self._configured_vector_precision(),
@@ -17283,6 +17580,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "knowledge_graph": knowledge_graph,
             "reinforcement_heat_decay": reinforcement_heat_decay,
             "decay": decay,
+            "person_weights": person_weights,
             "embedding_transcode": embedding_transcode,
             "timeline_metadata_scrub": timeline_metadata_scrub,
             "scoped_pruned": scoped_pruned,
@@ -20052,6 +20350,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         _msg_snippet = clean_text(ctx.message_text, 280)
         _include_current_msg = bool(_msg_snippet and _msg_snippet not in _req_prompt_text)
         _static_rules_hoisted = MEMORY_CONTEXT_RULES_HEADER in str(getattr(req, "system_prompt", "") or "")
+        # Main reply injection intentionally composes Layer 2 frozen <core_memory> + Layer 4
+        # InjectionComposer (under N9 memory_refs continuity & companion V2 dedup) rather than
+        # duplicating _compose_person_card_block() (used by bridge_compose_injection and 0ms
+        # timeout fallback). person_weights freshness is maintained independently via
+        # post-summary/post-assertion incremental refresh and sleep_maintenance().
         injection = self.injection.compose(
             ctx,
             results,
@@ -25051,6 +25354,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if callable(cancel_warmup):
             cancel_warmup()
         self._cancel_hook_persistence_tasks()
+        self._cancel_person_weight_refresh_task()
         observe_workers = getattr(self, "_observe_workers", None)
         if isinstance(observe_workers, dict):
             for task in list(observe_workers.values()):
@@ -25174,6 +25478,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if warmup_tasks:
             await asyncio.gather(*warmup_tasks, return_exceptions=True)
         await self.flush_hook_persistence()
+        weight_refresh_task = self._cancel_person_weight_refresh_task()
+        if weight_refresh_task is not None and weight_refresh_task is not current:
+            await asyncio.gather(weight_refresh_task, return_exceptions=True)
         observe_workers = getattr(self, "_observe_workers", None)
         if isinstance(observe_workers, dict):
             obs_tasks = [
