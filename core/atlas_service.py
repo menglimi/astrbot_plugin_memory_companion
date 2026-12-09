@@ -366,304 +366,72 @@ BAND_LABELS: dict[str, str] = {
     "stranger": "路过的人",
 }
 
-_CLUSTER_STOPWORDS = frozenset(
-    {
-        "的", "了", "是", "在", "我", "你", "他", "她", "它", "们", "这", "那", "就", "都",
-        "也", "和", "与", "或", "但", "而", "对", "把", "被", "让", "给", "到", "从", "去",
-        "来", "说", "看", "想", "做", "有", "没有", "不是", "可以", "因为", "所以", "如果",
-        "虽然", "但是", "然后", "随后", "接着", "后来", "不过", "于是", "其实", "应该", "可能",
-        "就是", "只是", "或者", "而且", "这个", "那个", "这么", "那么", "这样", "那样", "一点",
-        "有些", "有点", "时候", "时间", "事情", "问题", "地方", "方面", "情况", "今天", "昨天",
-        "明天", "现在", "最近", "平时", "经常", "总是", "偶尔", "突然", "终于", "已经", "一直",
-        "一起", "一下", "一些", "一个", "一样", "非常", "比较", "还是", "觉得", "感觉", "发现",
-        "以为", "想要", "希望", "知道", "记得", "忘记", "表示", "提到", "说起", "聊到", "讨论",
-        "聊天", "对话", "消息", "回复", "内容", "记录", "记忆", "提醒", "主动", "用户", "群聊",
-        "私聊", "自己", "对方", "大家", "我们", "你们", "他们", "她们", "别人", "什么", "怎么",
-        "为什么", "这里", "那里", "关于", "相关", "以及", "同时", "另外", "此外", "进行",
-        "我在", "你在", "他在", "她在", "我是", "你是", "他是", "她是", "我有", "你有", "我也",
-        "你也", "我都", "我就", "我觉", "我感", "我说", "我想", "我看",
-        "凌晨", "上午", "下午", "晚上", "早上", "中午", "深夜", "昨晚", "今晚", "前天", "刚才",
-        "此时", "当时", "之后", "之前", "其中", "开始", "结束", "继续", "准备", "打算", "认为",
-        "主动向", "发送", "发送了", "发了", "分享", "分享了", "近况", "日常", "私聊中", "群聊里",
-        "群聊中", "私聊里", "询问", "交流", "交流了", "进行了", "聊天中", "对话中", "消息中",
-        "问候了", "向其", "对方发", "对方聊", "一次", "一条", "一段", "一些事", "这个事",
-        "喜欢", "轻松", "整体", "整体上", "互动", "互动中", "氛围", "气氛", "话题", "主题",
-        "状态", "愉快", "开心", "高兴", "有趣", "好玩", "温馨", "自然", "平和", "安静",
-        "热闹", "活跃", "积极", "友好", "融洽", "随和", "随意", "随便", "不错", "挺好",
-        "很好", "特别", "稍微", "基本", "大概", "主要", "通常", "正常", "一般", "普通",
-        "明显", "简单", "复杂", "聊了", "聊起", "聊着", "说着", "说道", "谈论", "谈到",
-        "谈及", "参与", "参加", "回应", "反馈", "关注", "关心", "表达", "表现", "体现",
-        "展现", "显示", "产生", "发生", "出现", "存在", "保持", "维持", "变化", "影响",
-        "过程", "结果", "效果", "方式", "方法", "形式", "行为", "举动", "语气", "态度",
-        "风格", "特点", "特征", "程度", "范围", "部分", "全部", "各种", "各类", "多种",
-        "许多", "很多", "不少", "大量", "少量", "多次", "频繁", "持续", "短暂", "有时",
-        "常常", "往往", "围绕", "涉及", "包含", "包括", "属于", "作为", "成为", "并且",
-        "不仅", "共同", "互相", "彼此", "之间", "左右", "上下", "前后", "内外", "当中",
-        "里面", "外面", "这边", "那边", "其他", "其余", "其它", "某某", "某人", "某个",
-        "某些", "闲聊", "一阵", "一种", "群里", "聊天记录",
-        "the", "and", "for", "with", "that", "this", "from", "have", "were", "been", "about",
-        "summary", "memory", "memories", "chat", "chats", "user", "users", "bot", "group",
-        "groups", "private", "unknown", "none", "null", "other", "general", "default",
-    }
-)
-
-_TECHNICAL_TERMS = frozenset(
-    {
-        "long_term", "short_term", "short_term_candidate", "private_companion",
-        "together_companion", "bot_action", "bot_self_fact", "bot_self", "group_origin",
-        "self_experience", "self_action", "assertion", "relation", "positive", "negative",
-        "neutral", "stable_memory", "stable_fact", "stable_state", "current_state",
-        "conversation_summary", "conversation_event", "important_event", "timeline_event",
-        "daily_digest", "companion_note", "internal_note", "manual_memory", "explicit_memory",
-        "user_fact", "user_profile", "user_habit", "user_preference", "relationship_claim",
-        "relationship_phase_summary", "promise_memory", "schedule_fragment",
-        "pinned", "durable", "normal", "short", "ephemeral", "active", "archived",
-        "deleted", "quarantined", "pending", "internal", "public", "private", "group",
-        "groups", "self", "user", "users", "bot", "assistant", "agent", "system", "memory",
-        "memories", "fact", "facts", "topic", "topics", "tag", "tags", "cue", "profile",
-        "event", "events", "state", "status", "context", "session", "window", "emotion",
-        "mood", "feeling", "preference", "preferences", "habit", "habits", "opinion", "intent",
-        "promise", "commitment", "commitments", "schedule", "thought", "relationship", "contact", "person", "people",
-        "entity", "entities", "action", "actions", "proactive", "like", "likes", "dislike",
-        "dislikes", "document", "documents", "doc", "docs", "reply", "replies", "response",
-        "prompt", "model", "trigger", "task", "tasks", "webchat", "qq", "onebot", "aiocqhttp",
-        "napcat", "astrbot", "default", "null", "none", "unknown", "other", "true", "false",
-        "general", "misc", "auto", "manual", "enabled", "disabled", "done", "summary", "digest",
-        "note", "notes", "log", "record", "records", "item", "items", "entry", "entries",
-        "data", "info", "detail", "details", "text", "content", "title", "label", "type",
-        "kind", "mode", "level", "score", "count", "index", "value", "msg", "message",
-        "messages", "chat", "chats", "friend", "friendmessage", "groupmessage",
-        "private_pair", "group_public", "bot_personal_bridge",
-    }
-)
-
 _FALLBACK_CLUSTER_TITLES = (
     "日常交流",
     "生活点滴",
     "共同回忆",
-    "灵感随笔",
-    "趣闻闲聊",
     "心事札记",
 )
 
-# Natural Chinese equivalents for common English category/topic tokens so
-# cluster labels never leak raw English words like "food · 加餐".
-_ENGLISH_CLUSTER_TOKEN_ZH: dict[str, str] = {
-    "food": "美食",
-    "foods": "美食",
-    "meal": "餐饮",
-    "meals": "餐饮",
-    "diet": "饮食",
-    "eat": "饮食",
-    "eating": "饮食",
-    "dining": "餐饮",
-    "cuisine": "美食",
-    "cooking": "下厨",
-    "cook": "下厨",
-    "recipe": "食谱",
-    "drink": "饮品",
-    "drinks": "饮品",
-    "coffee": "咖啡",
-    "tea": "茶饮",
-    "snack": "零食",
-    "snacks": "零食",
-    "dessert": "甜品",
-    "desserts": "甜品",
-    "work": "工作",
-    "job": "职场",
-    "career": "职业",
-    "office": "办公",
-    "project": "项目",
-    "projects": "项目",
-    "coding": "编程",
-    "code": "编程",
-    "programming": "编程",
-    "dev": "开发",
-    "tech": "技术",
-    "software": "软件",
-    "hardware": "硬件",
-    "game": "游戏",
-    "games": "游戏",
-    "gaming": "游戏",
-    "esports": "电竞",
-    "music": "音乐",
-    "song": "音乐",
-    "songs": "音乐",
-    "sing": "唱歌",
-    "singing": "唱歌",
-    "band": "乐队",
-    "concert": "演出",
-    "study": "学习",
-    "studying": "学习",
-    "learn": "学习",
-    "learning": "学习",
-    "school": "校园",
-    "college": "校园",
-    "university": "校园",
-    "class": "课程",
-    "course": "课程",
-    "exam": "考试",
-    "exams": "考试",
-    "homework": "作业",
-    "reading": "阅读",
-    "book": "阅读",
-    "books": "阅读",
-    "novel": "小说",
-    "sleep": "睡眠",
-    "sleeping": "睡眠",
-    "rest": "休息",
-    "nap": "午休",
-    "dream": "梦境",
-    "dreams": "梦境",
-    "night": "深夜",
-    "midnight": "深夜",
-    "health": "健康",
-    "medical": "健康",
-    "medicine": "用药",
-    "hospital": "就医",
-    "fitness": "健身",
-    "exercise": "运动",
-    "workout": "运动",
-    "sport": "运动",
-    "sports": "运动",
-    "running": "跑步",
-    "travel": "旅行",
-    "trip": "出游",
-    "trips": "出游",
-    "vacation": "假期",
-    "holiday": "假期",
-    "holidays": "假期",
-    "outing": "出游",
-    "movie": "电影",
-    "movies": "电影",
-    "film": "电影",
-    "films": "电影",
-    "cinema": "观影",
-    "drama": "剧集",
-    "series": "剧集",
-    "video": "视频",
-    "videos": "视频",
-    "show": "节目",
-    "anime": "动漫",
-    "manga": "漫画",
-    "comic": "漫画",
-    "comics": "漫画",
-    "acg": "二次元",
-    "cosplay": "漫展",
-    "daily": "日常",
-    "life": "生活",
-    "lifestyle": "生活",
-    "routine": "日常",
-    "everyday": "日常",
-    "living": "生活",
-    "family": "家庭",
-    "home": "居家",
-    "house": "居家",
-    "friends": "朋友",
-    "social": "社交",
-    "party": "聚会",
-    "pet": "宠物",
-    "pets": "宠物",
-    "cat": "猫咪",
-    "cats": "猫咪",
-    "dog": "小狗",
-    "dogs": "小狗",
-    "shopping": "购物",
-    "shop": "购物",
-    "fashion": "穿搭",
-    "clothes": "穿搭",
-    "clothing": "穿搭",
-    "beauty": "美妆",
-    "makeup": "美妆",
-    "art": "艺术",
-    "draw": "绘画",
-    "drawing": "绘画",
-    "paint": "绘画",
-    "painting": "绘画",
-    "photo": "摄影",
-    "photos": "摄影",
-    "photography": "摄影",
-    "design": "设计",
-    "craft": "手作",
-    "weather": "天气",
-    "season": "季节",
-    "rain": "雨天",
-    "snow": "雪景",
-    "flower": "花卉",
-    "nature": "自然",
-    "hobby": "爱好",
-    "hobbies": "爱好",
-    "interest": "兴趣",
-    "interests": "兴趣",
-    "finance": "理财",
-    "money": "财务",
-    "budget": "预算",
-    "plan": "计划",
-    "plans": "计划",
-    "planning": "计划",
-    "goal": "目标",
-    "goals": "目标",
-    "todo": "待办",
-    "reminder": "提醒",
-    "milestone": "纪念",
-    "birthday": "生日",
-    "festival": "节日",
-    "boundary": "边界",
-    "boundaries": "边界",
-    "privacy": "隐私",
-    "safety": "安全",
-    "trust": "信任",
-    "care": "关心",
-    "comfort": "安慰",
-    "support": "支持",
-    "warmth": "温暖",
-    "conflict": "分歧",
-    "apology": "致歉",
-    "gratitude": "感谢",
-    # Also map legacy cached category words so existing v3 caches localize cleanly
-    "chat": "闲聊",
-    "chats": "闲聊",
-    "emotion": "情绪",
-    "mood": "心情",
-    "feeling": "感受",
-    "relationship": "关系",
-    "commitment": "约定",
-    "commitments": "约定",
-    "preference": "偏好",
-    "preferences": "偏好",
-    "habit": "习惯",
-    "habits": "习惯",
-    "schedule": "日程",
-}
+# Structural DB/schema enum tokens excluded from human cluster labels (ASCII only;
+# zero Chinese stopword or English-to-Chinese translation lexicons).
+_SCHEMA_ASCII_TAGS: frozenset[str] = frozenset(
+    {
+        *MEMORY_TYPE_ZH.keys(),
+        *DURABILITY_ORDER,
+        *EMOTION_DICT,
+        "private",
+        "group",
+        "groups",
+        "summary",
+        "summaries",
+        "memory",
+        "memories",
+        "positive",
+        "negative",
+        "neutral",
+        "like",
+        "dislike",
+        "action",
+        "actions",
+        "proactive",
+        "document",
+        "documents",
+        "active",
+        "archived",
+        "deleted",
+        "quarantined",
+        "pending",
+        "internal",
+        "public",
+        "self",
+        "user",
+        "users",
+        "bot",
+        "unknown",
+        "none",
+        "null",
+        "other",
+        "default",
+        "auto",
+        "manual",
+        "true",
+        "false",
+    }
+)
 
 
 def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
-def _translate_cluster_token(term: str) -> str:
-    """Normalize a candidate cluster term, translating English category tokens into natural Chinese."""
+def _normalize_cluster_term(term: str) -> str:
+    """Clean a structured topic/tag candidate without dictionary translation."""
     cleaned = _strip_leading_datetime(term).strip()
-    if not cleaned:
+    if not cleaned or _is_technical_term(cleaned):
         return ""
-    if _is_technical_term(cleaned):
-        return ""
-    if cleaned.isascii():
-        mapped = _ENGLISH_CLUSTER_TOKEN_ZH.get(cleaned.lower())
-        if mapped:
-            return mapped
     return cleaned
 
-
-_TEMPLATE_NOISE_SEGMENTS = frozenset(
-    {
-        "主动向", "主动", "发送", "发送了", "分享", "分享了", "近况", "日常",
-        "私聊中", "群聊里", "群聊中", "私聊里", "提到", "进行", "表示", "认为",
-        "觉得", "时候", "一些", "什么", "今天", "昨天", "凌晨", "上午", "下午",
-        "晚上", "对话", "聊天", "消息", "记录", "回复", "询问",
-        "喜欢", "轻松", "整体", "互动", "氛围", "气氛", "状态", "话题", "愉快", "热闹", "自然",
-    }
-)
 
 _SCOPE_ZH: dict[str, str] = {
     "private": "私聊",
@@ -672,14 +440,20 @@ _SCOPE_ZH: dict[str, str] = {
     "unknown": "综合",
 }
 
-_ORDINAL_ZH: tuple[str, ...] = (
-    "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
-    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
-)
-
 _BOT_SELF_GENERIC_NAMES = frozenset({"小助手", "助手", "机器人", "bot", "assistant", "ai助手"})
 
 
+def _zh_ordinal(index: int) -> str:
+    digits = "零一二三四五六七八九"
+    if 1 <= index <= 9:
+        return digits[index]
+    if index == 10:
+        return "十"
+    if 11 <= index <= 19:
+        return "十" + digits[index - 10]
+    if index == 20:
+        return "二十"
+    return str(index)
 def _restore_sliced_person_name(token: str, known_names: tuple[str, ...] | list[str] | set[str]) -> str:
     """Restore a broken 2-char CJK prefix/suffix back to its unique full person display name."""
     if not token or not known_names or len(token) != 2 or not _has_cjk(token):
@@ -695,69 +469,61 @@ def _restore_sliced_person_name(token: str, known_names: tuple[str, ...] | list[
     return token
 
 
+def _is_proper_ascii_term(token: str) -> bool:
+    """Allow proper/branded ASCII nouns (e.g. Python, SQL, AI) while dropping bare generic lowercase tags."""
+    if not token.isascii() or len(token) < 2:
+        return False
+    return any(ch.isupper() for ch in token)
+
+
 def _humanize_cluster_label(
     label: str,
     fallback: str = "日常交流星团",
     *,
     known_names: tuple[str, ...] | list[str] | set[str] | None = None,
 ) -> str:
-    """Ensure any cluster label (fresh or v3-cached) renders as harmonious pure Chinese without template noise or sliced names."""
+    """Ensure any cluster label renders cleanly without technical tags or sliced person names."""
     raw = clean_text(label, 80).strip()
     if not raw:
         return fallback
     parts = [p.strip() for p in re.split(r"\s*[·•|/]\s*", raw) if p.strip()]
     if not parts:
         return fallback
-    names = tuple(n for n in (known_names or ()) if isinstance(n, str) and len(n) >= 2 and not _is_numeric_like_id(n))
+    names = tuple(
+        n for n in (known_names or ())
+        if isinstance(n, str) and len(n) >= 2 and not _is_numeric_like_id(n)
+    )
     out: list[str] = []
     for part in parts:
-        tok = part
+        tok = _strip_leading_datetime(part).strip()
+        if not tok or _is_technical_term(tok):
+            continue
         if tok.isascii():
-            mapped = _ENGLISH_CLUSTER_TOKEN_ZH.get(tok.lower())
-            if mapped:
-                tok = mapped
-            elif _is_technical_term(tok):
+            # Bare lowercase English tags (e.g. "food", "work") never leak into Chinese cluster pills.
+            if not _is_proper_ascii_term(tok):
                 continue
-        else:
-            if tok in _TEMPLATE_NOISE_SEGMENTS:
-                continue
-            if names:
-                tok = _restore_sliced_person_name(tok, names)
+        elif names:
+            tok = _restore_sliced_person_name(tok, names)
         if any(tok in prev or prev in tok for prev in out):
             continue
         out.append(tok)
     if not out:
         return fallback
-    # If Chinese parts exist alongside untranslated generic lowercase ASCII tokens, prefer the Chinese parts
     cjk_parts = [p for p in out if _has_cjk(p)]
     if cjk_parts:
-        filtered = [p for p in out if _has_cjk(p) or (len(p) >= 2 and any(ch.isupper() for ch in p))]
+        filtered = [p for p in out if _has_cjk(p) or _is_proper_ascii_term(p)]
         out = filtered or cjk_parts
     return " · ".join(out[:2])
 
-_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_-]{2,20}")
-_CJK_PARTICLE_SPLIT_RE = re.compile(
-    r"[的了着过吗呢吧啊呀哇哦嗯嘛啦呗哈把被向给让从将曾已正刚很太挺都就也还又再只仅跟和与及或但而却]"
-)
-_CJK_STOP_PHRASES_SORTED = tuple(
-    sorted(
-        (w for w in _CLUSTER_STOPWORDS if len(w) >= 2 and all("\u4e00" <= ch <= "\u9fff" for ch in w)),
-        key=lambda s: (-len(s), s),
-    )
-)
-_CJK_STOP_PHRASE_RE = re.compile(
-    "|".join(re.escape(w) for w in _CJK_STOP_PHRASES_SORTED)
-)
-_CJK_LEAD_GLUE = frozenset(
-    "去来看听吃喝买玩聊谈说问发做找用带帮请写画学练打开关进出在到对于为以按照当每各某本该此其我你他她它们有是会能要想不没别第"
-)
-_CJK_TAIL_GLUE = frozenset("中里内上下前后时间等类们者")
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,6}|[A-Za-z][A-Za-z0-9_-]{2,20}")
 _SNAKE_TECH_RE = re.compile(r"^[a-z0-9]+(?:[_:-][a-z0-9]+)+$")
 _NUMERIC_ID_RE = re.compile(r"^(?:(?:qq|user|group|bot|uid|gid)[:_-]?)?\d{4,}$", re.IGNORECASE)
+# lexicon-guard: allow(A_CALENDAR, reason="Pure calendar date/time token filter for star and cluster labels")
 _DATE_TOKEN_RE = re.compile(
     r"^(?:\d{2,4}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|\d{1,2}月\d{1,2}[日号]?|\d{1,2}[点时分秒]+|"
     r"星期[一二三四五六日天]|周[一二三四五六日天])$"
 )
+# lexicon-guard: allow(A_CALENDAR, reason="Strip leading absolute date/time prefix from memory star labels")
 _LEADING_DATETIME_RE = re.compile(
     r"^(?:[\[\(【]?\s*(?:在\s*)?"
     r"(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?|\d{1,2}[-/.月]\d{1,2}[日号]?)"
@@ -779,7 +545,7 @@ def _is_technical_term(term: str) -> bool:
     if len(cleaned) < 2:
         return True
     lower = cleaned.lower()
-    if lower in _CLUSTER_STOPWORDS or lower in _TECHNICAL_TERMS:
+    if lower in _SCHEMA_ASCII_TAGS:
         return True
     if _SNAKE_TECH_RE.match(lower):
         return True
@@ -787,7 +553,6 @@ def _is_technical_term(term: str) -> bool:
         return True
     if _DATE_TOKEN_RE.match(cleaned):
         return True
-    # Filter pure ASCII uppercase/lowercase internal tags like BOT_SELF or v1
     if cleaned.isascii() and (len(cleaned) <= 2 or cleaned.isdigit()):
         return True
     return False
@@ -963,22 +728,13 @@ def _extract_tokens(
             if len(term) >= 2 and term in masked:
                 tokens.append(term)
                 masked = masked.replace(term, " ")
-    # Break sentences on multi-char stopwords and structural particles instead of arbitrary 2-char edge slicing
-    masked = _CJK_STOP_PHRASE_RE.sub(" ", masked)
-    masked = _CJK_PARTICLE_SPLIT_RE.sub(" ", masked)
     blocked_frags = sliced_fragments or set()
     for match in _TOKEN_RE.findall(masked):
         if _is_technical_term(match) or match in blocked_frags:
             continue
         if all("\u4e00" <= ch <= "\u9fff" for ch in match):
-            span = match
-            while len(span) > 4 and span[0] in _CJK_LEAD_GLUE:
-                span = span[1:]
-            while len(span) > 4 and span[-1] in _CJK_TAIL_GLUE:
-                span = span[:-1]
-            # Keep natural 2-6 char CJK noun phrases intact; never blindly slice >4 char spans into 2-char edge scraps
-            if 2 <= len(span) <= 6 and not _is_technical_term(span) and span not in blocked_frags:
-                tokens.append(span)
+            if 2 <= len(match) <= 6:
+                tokens.append(match)
         else:
             tokens.append(match)
     return tokens
@@ -3073,6 +2829,7 @@ class AtlasService:
             f"FROM memories WHERE {' AND '.join(where)} ORDER BY id ASC"
         )
         meta_map: dict[str, dict[str, Any]] = {}
+        topic_map: dict[str, list[str]] = defaultdict(list)
         for row in conn.execute(sql, params):
             mid = str(row["id"])
             raw_tags_str = row["tags"]
@@ -3098,11 +2855,18 @@ class AtlasService:
                     "bot_id" in raw_meta_str
                     or "geo_" in raw_meta_str
                     or '"scope"' in raw_meta_str
+                    or '"topics"' in raw_meta_str
                 )
             ):
                 parsed_meta = json_loads(raw_meta_str, {})
                 if isinstance(parsed_meta, dict):
                     raw_meta = parsed_meta
+            raw_topics = raw_meta.get("topics") if raw_meta else None
+            if isinstance(raw_topics, list):
+                for topic in raw_topics[:6]:
+                    t_lbl = clean_text(redact_sensitive_text(topic), 40)
+                    if t_lbl and t_lbl not in topic_map[mid] and len(topic_map[mid]) < 6:
+                        topic_map[mid].append(t_lbl)
             eff_owner_bot = clean_text(row["owner_bot_id"], 120)
             if not eff_owner_bot and raw_meta:
                 eff_owner_bot = clean_text(raw_meta.get("owner_bot_id") or raw_meta.get("bot_id") or "", 120)
@@ -3139,8 +2903,7 @@ class AtlasService:
                 "content_snippet": clean_text(safe_content, 160),
             }
 
-        # Map memory_id -> linked topic labels from knowledge_edges + knowledge_nodes
-        topic_map: dict[str, list[str]] = defaultdict(list)
+        # Supplement with linked topic labels from knowledge_edges + knowledge_nodes
         if meta_map and self._table_exists(conn, "knowledge_edges") and self._table_exists(conn, "knowledge_nodes"):
             try:
                 for row in conn.execute(
@@ -3158,7 +2921,7 @@ class AtlasService:
                 ):
                     mid = str(row[0] or "")
                     lbl = clean_text(redact_sensitive_text(row[1]), 40)
-                    if mid in meta_map and lbl and len(topic_map[mid]) < 6:
+                    if mid in meta_map and lbl and lbl not in topic_map[mid] and len(topic_map[mid]) < 6:
                         topic_map[mid].append(lbl)
             except sqlite3.OperationalError:
                 pass
@@ -4753,8 +4516,8 @@ class AtlasService:
             fb = f"{_FALLBACK_CLUSTER_TITLES[(fallback_idx + offset) % len(_FALLBACK_CLUSTER_TITLES)]}星团"
             if fb not in used_labels:
                 return fb
-        for ordinal in _ORDINAL_ZH:
-            cand = f"{primary} · {ordinal}"
+        for idx_ord in range(1, 21):
+            cand = f"{primary} · {_zh_ordinal(idx_ord)}"
             if cand not in used_labels:
                 return cand
         suffix = len(used_labels) + 1
@@ -4776,8 +4539,9 @@ class AtlasService:
         max_links: int = 7500,
         galaxy_meta: dict[int, dict[str, Any]] | None = None,
         z_proj: Any = None,
+        embeddings: Any = None,
     ) -> tuple[list[dict[str, Any]], list[list[Any]]]:
-        """Compute globally unique c-TF-IDF Chinese cluster titles, centroids, hulls, and constellation links."""
+        """Name clusters via Embedding Medoid + Summarizer topics + unique c-TF-IDF allocation (zero lexicons)."""
         n = len(ids)
         id_names = identity_names or {}
         known_name_set: set[str] = set()
@@ -4800,89 +4564,116 @@ class AtlasService:
             cn = clean_text(info.get("subject_name"), 40).strip()
             if len(cn) >= 2 and not _is_numeric_like_id(cn) and not _is_technical_term(cn):
                 known_name_set.add(cn)
-        # Longest-first matching guarantees full display names and structured topic/tag terms stay intact
         known_names_ordered = sorted(known_name_set, key=lambda s: (-len(s), s))
         sliced_name_frags = _build_sliced_name_fragments(known_name_set)
-
-        structured_term_set: set[str] = set()
-        for mid in ids:
-            for t in topic_map.get(mid, ()):
-                tc = _translate_cluster_token(t)
-                if len(tc) >= 2 and tc not in sliced_name_frags:
-                    structured_term_set.add(tc)
-            for t in (meta_map.get(mid) or {}).get("tags") or ():
-                tc = _translate_cluster_token(t)
-                if len(tc) >= 2 and tc not in sliced_name_frags:
-                    structured_term_set.add(tc)
-        known_terms_ordered = sorted(structured_term_set - known_name_set, key=lambda s: (-len(s), s))[:240]
 
         members_by_cluster: dict[int, list[int]] = defaultdict(list)
         for i, cid in enumerate(cluster_ids):
             members_by_cluster[cid].append(i)
 
-        # Compute document frequency of candidate terms across clusters for true c-TF-IDF
+        coords_list = coords.tolist() if hasattr(coords, "tolist") else coords
+        np = _numpy()
+        embed_src = z_proj if z_proj is not None else embeddings
+        embed_matrix = (
+            embed_src
+            if np is not None
+            and embed_src is not None
+            and hasattr(embed_src, "shape")
+            and len(embed_src.shape) == 2
+            and int(embed_src.shape[0]) == n
+            and int(embed_src.shape[1]) > 0
+            else None
+        )
+
+        # Pass 1: locate each cluster's embedding medoid (or geometric medoid when offline)
+        # and gather medoid-weighted structured topics, human tags, and full person display names.
         cluster_terms: dict[int, Counter[str]] = {}
         cluster_entity_terms: dict[int, set[str]] = {}
         cluster_topic_terms: dict[int, set[str]] = {}
+        cluster_medoids: dict[int, tuple[int, str, set[str]]] = {}
         df: Counter[str] = Counter()
+
         for cid, indices in members_by_cluster.items():
+            # Compute per-member centrality weights and medoid index
+            if embed_matrix is not None and len(indices) > 1:
+                sub = np.asarray(embed_matrix[indices], dtype=np.float32)
+                norms = np.linalg.norm(sub, axis=1, keepdims=True)
+                norms = np.where(norms > 1e-8, norms, 1.0)
+                sub_unit = sub / norms
+                centroid = sub_unit.mean(axis=0)
+                c_norm = float(np.linalg.norm(centroid))
+                if c_norm > 1e-8:
+                    sims = (sub_unit @ (centroid / c_norm)).tolist()
+                else:
+                    sims = [1.0] * len(indices)
+                medoid_pos = max(range(len(indices)), key=lambda k: (sims[k], -indices[k]))
+                prox_weights = [max(0.25, float(s)) for s in sims]
+            else:
+                pts_c = [coords_list[i] for i in indices]
+                c_x = sum(p[0] for p in pts_c) / len(pts_c)
+                c_y = sum(p[1] for p in pts_c) / len(pts_c)
+                c_z = sum(p[2] for p in pts_c) / len(pts_c)
+                d3 = [
+                    math.sqrt((p[0] - c_x) ** 2 + (p[1] - c_y) ** 2 + (p[2] - c_z) ** 2)
+                    for p in pts_c
+                ]
+                medoid_pos = min(range(len(indices)), key=lambda k: (d3[k], indices[k]))
+                prox_weights = [1.0 / (1.0 + dist) for dist in d3]
+
+            medoid_idx = indices[medoid_pos]
+            medoid_id = ids[medoid_idx]
+            medoid_topic_terms: set[str] = set()
             term_scores: Counter[str] = Counter()
             ent_terms: set[str] = set()
             top_terms: set[str] = set()
-            m_len = len(indices)
-            # For large clusters, stride-sample up to 250 members for regex snippet tokenization
-            # while still counting 100% of structured topics, tags, and subjects across every member.
-            snippet_stride = max(1, m_len // 250)
-            for pos_in_c, i in enumerate(indices):
+
+            for local_pos, i in enumerate(indices):
                 mid = ids[i]
                 info = meta_map.get(mid) or {}
+                w_prox = prox_weights[local_pos]
+                is_medoid = i == medoid_idx
+                # 1) Authoritative summarizer `topics` (medoid topics get 2.0x anchor boost)
                 for topic in topic_map.get(mid, ()):
-                    t_clean = _translate_cluster_token(topic)
-                    if t_clean and t_clean not in sliced_name_frags:
-                        term_scores[t_clean] += 4.2
-                        top_terms.add(t_clean)
+                    t_clean = _normalize_cluster_term(topic)
+                    if not t_clean or t_clean in sliced_name_frags:
+                        continue
+                    if t_clean.isascii() and not _is_proper_ascii_term(t_clean):
+                        continue
+                    term_scores[t_clean] += (5.0 * (2.0 if is_medoid else 1.0)) * w_prox
+                    top_terms.add(t_clean)
+                    if is_medoid:
+                        medoid_topic_terms.add(t_clean)
+                # 2) Non-technical human tags
                 for tag in info.get("tags") or ():
-                    t_clean = _translate_cluster_token(tag)
-                    if t_clean and t_clean not in sliced_name_frags:
-                        term_scores[t_clean] += 3.0
-                        top_terms.add(t_clean)
+                    t_clean = _normalize_cluster_term(tag)
+                    if not t_clean or t_clean in sliced_name_frags:
+                        continue
+                    if t_clean.isascii() and not _is_proper_ascii_term(t_clean):
+                        continue
+                    term_scores[t_clean] += (3.2 * (1.5 if is_medoid else 1.0)) * w_prox
+                    top_terms.add(t_clean)
+                    if is_medoid:
+                        medoid_topic_terms.add(t_clean)
+                # 3) Full resolved person display name (never sliced)
                 raw_subj_id = clean_text(info.get("subject_id"), 120)
                 raw_subj_name = clean_text(info.get("subject_name"), 40)
                 subj = self._resolve_person_display_name(
                     raw_subj_id, raw_subj_name, id_names, mask_numeric=False
                 )
-                subj_clean = _translate_cluster_token(subj) if subj else ""
+                subj_clean = _normalize_cluster_term(subj) if subj else ""
                 if subj_clean and subj_clean not in sliced_name_frags:
-                    term_scores[subj_clean] += 1.25
-                    ent_terms.add(subj_clean)
-                if (
-                    snippet_stride == 1
-                    or (pos_in_c % snippet_stride) == 0
-                    or float(info.get("importance") or 0.0) >= 0.85
-                ):
-                    w_tok = float(snippet_stride) if snippet_stride > 1 and (pos_in_c % snippet_stride) == 0 else 1.0
-                    seen_in_doc: set[str] = {subj_clean} if subj_clean else set()
-                    for tok in _extract_tokens(
-                        info.get("content_snippet") or "",
-                        known_names=known_names_ordered,
-                        sliced_fragments=sliced_name_frags,
-                        known_terms=known_terms_ordered,
-                    ):
-                        tok_clean = _translate_cluster_token(tok)
-                        if not tok_clean or tok_clean in sliced_name_frags or tok_clean in seen_in_doc:
-                            continue
-                        seen_in_doc.add(tok_clean)
-                        term_scores[tok_clean] += w_tok
-                        if tok_clean in known_name_set:
-                            ent_terms.add(tok_clean)
+                    if not subj_clean.isascii() or _is_proper_ascii_term(subj_clean):
+                        term_scores[subj_clean] += 1.4 * w_prox
+                        ent_terms.add(subj_clean)
+
             cluster_terms[cid] = term_scores
             cluster_entity_terms[cid] = ent_terms
             cluster_topic_terms[cid] = top_terms
+            cluster_medoids[cid] = (medoid_idx, medoid_id, medoid_topic_terms)
             for term in term_scores:
                 df[term] += 1
 
         num_clusters = max(1, len(members_by_cluster))
-        coords_list = coords.tolist() if hasattr(coords, "tolist") else coords
 
         # Stage 1: Compute cluster geometry & true c-TF-IDF ranked term candidates per cluster
         cluster_drafts: dict[int, dict[str, Any]] = {}
@@ -4901,7 +4692,9 @@ class AtlasService:
             core_2d = [(p[0], p[1]) for p, d in zip(pts, dists) if d <= cutoff] or [(p[0], p[1]) for p in pts]
             hull = _convex_hull_2d(core_2d)
 
-            # True c-TF-IDF (no +0.45 floor): strongly suppress ubiquitous terms (>40% of clusters -> 0.15x) & bot names
+            _medoid_idx, medoid_id, medoid_topics = cluster_medoids[cid]
+
+            # True c-TF-IDF over medoid-weighted structured topics/tags/entities
             scored_terms: list[tuple[float, str]] = []
             ent_set = cluster_entity_terms[cid]
             top_set = cluster_topic_terms[cid]
@@ -4934,6 +4727,8 @@ class AtlasService:
 
             cluster_drafts[cid] = {
                 "id": cid,
+                "medoid_id": medoid_id,
+                "medoid_topics": medoid_topics,
                 "count": len(indices),
                 "cx": round(cx, 4),
                 "cy": round(cy, 4),
@@ -5041,10 +4836,21 @@ class AtlasService:
         for cid in sorted(cluster_drafts.keys()):
             draft = cluster_drafts[cid]
             label, keywords = allocated[cid]
+            medoid_topics = draft.get("medoid_topics") or set()
+            if keywords:
+                naming_source = (
+                    "medoid_topics"
+                    if any(term in medoid_topics for term in keywords[:2])
+                    else "cluster_tags"
+                )
+            else:
+                naming_source = "medoid_fallback"
             cl_entry: dict[str, Any] = {
                 "id": cid,
                 "label": label,
                 "keywords": keywords,
+                "medoid_id": draft["medoid_id"],
+                "naming_source": naming_source,
                 "count": draft["count"],
                 "cx": draft["cx"],
                 "cy": draft["cy"],

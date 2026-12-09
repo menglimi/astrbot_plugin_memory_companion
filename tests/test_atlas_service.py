@@ -884,13 +884,13 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fresh["is_stale"])
 
     async def test_english_cluster_tokens_translated_to_pure_chinese_and_v3_cache_humanized(self) -> None:
-        """English category tags like food/work/game/travel must translate to pure Chinese cleanly."""
+        """Bare lowercase English tags are dropped in favor of Medoid/Chinese topics (no translation lexicon)."""
         self.assertEqual(3, atlas_service.ATLAS_SCHEMA_VERSION)
-        self.assertEqual("美食 · 加餐", atlas_service._humanize_cluster_label("food · 加餐"))
+        self.assertEqual("加餐", atlas_service._humanize_cluster_label("food · 加餐"))
         self.assertEqual("美食", atlas_service._humanize_cluster_label("food · 美食"))
-        self.assertEqual("工作 · 日程", atlas_service._humanize_cluster_label("work · schedule"))
-        self.assertEqual("动漫 · 番剧", atlas_service._humanize_cluster_label("anime · 番剧"))
-        self.assertEqual("边界 · 信任", atlas_service._humanize_cluster_label("boundary · trust"))
+        self.assertEqual("日常交流星团", atlas_service._humanize_cluster_label("work · schedule"))
+        self.assertEqual("番剧", atlas_service._humanize_cluster_label("anime · 番剧"))
+        self.assertEqual("Python · 架构", atlas_service._humanize_cluster_label("Python · 架构"))
 
         # Seed 3 distinct clusters carrying common English category tags alongside Chinese terms
         bases = [
@@ -918,17 +918,20 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         for bad in ("food", "work", "travel"):
             self.assertNotIn(bad, joined.lower(), f"raw English category token leaked: {labels}")
         self.assertTrue(
-            any(k in joined for k in ("美食", "加餐")),
+            any("加餐" in lbl for lbl in labels),
             f"expected Chinese food/snack cluster label, got: {labels}",
         )
         self.assertTrue(
-            any(k in joined for k in ("工作", "加班")),
+            any("加班" in lbl for lbl in labels),
             f"expected Chinese work cluster label, got: {labels}",
         )
         self.assertTrue(
-            any(k in joined for k in ("旅行", "京都")),
+            any("京都" in lbl for lbl in labels),
             f"expected Chinese travel cluster label, got: {labels}",
         )
+        for cl in vs["clusters"]:
+            self.assertTrue(cl.get("medoid_id"), f"cluster missing medoid_id: {cl}")
+            self.assertIn(cl.get("naming_source"), {"medoid_topics", "cluster_tags", "medoid_fallback"})
 
         # Simulate pre-existing schema_version=3 sidecar cache containing legacy "food · 加餐"
         policy = atlas.tier_policy()
@@ -945,16 +948,90 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         warm = AtlasService(self.store, cache_path=self.cache_path)
         warm_vs = await warm.get_vector_space(allow_stale=True)
         self.assertTrue(warm_vs["cache_hit"], "existing v3 cache must stay warm without forced rebuild")
-        self.assertEqual("美食 · 加餐", warm_vs["clusters"][0]["label"])
+        self.assertEqual("加餐", warm_vs["clusters"][0]["label"])
 
         # Verify smooth monotonic PCA coordinates stay finite & strictly inside (-1.22, 1.22) without hard box clipping
         vs_pca = await warm.get_vector_space(mode="pca", allow_stale=True)
         self.assertTrue(all(abs(v) < 1.221 for v in vs_pca["columns"]["x"]))
         self.assertTrue(all(abs(v) < 1.221 for v in vs_pca["columns"]["y"]))
 
+    async def test_embedding_medoid_topics_drive_cluster_naming_without_lexicon_tables(self) -> None:
+        """Medoid memory's summarizer topics name the cluster cleanly with zero legacy wordlists."""
+        for deleted_attr in (
+            "_CLUSTER_STOPWORDS",
+            "_TECHNICAL_TERMS",
+            "_ENGLISH_CLUSTER_TOKEN_ZH",
+            "_TEMPLATE_NOISE_SEGMENTS",
+        ):
+            self.assertFalse(hasattr(atlas_service, deleted_attr), f"legacy lexicon {deleted_attr} must be deleted")
+
+        # Build 2 orthogonal clusters where the central embedding medoid carries clean summarizer topics
+        base_jazz = [1.0 if i < 16 else 0.0 for i in range(32)]
+        base_hike = [0.0 if i < 16 else 1.0 for i in range(32)]
+        with self.store._lock, self.store._conn:
+            # Central medoid for jazz cluster (exact centroid direction)
+            medoid_jazz = self._make_record(
+                "mem_jazz_center",
+                content="周末在唱片店挑黑胶唱片听爵士乐",
+                tags=["long_term", "private_companion"],
+            )
+            medoid_jazz.metadata = {"topics": ["黑胶唱片", "爵士乐"]}
+            self.store._insert_memory_sync(medoid_jazz, _commit=False)
+            self.store._conn.execute(
+                "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("mem_jazz_center", "test_embed", memory_embedding_text_hash(medoid_jazz), 32, _pack_embedding_vector(base_jazz), medoid_jazz.created_at, medoid_jazz.created_at),
+            )
+            for idx in range(5):
+                mid = f"mem_jazz_periph_{idx}"
+                vec = [v + (0.08 if j == idx else 0.0) for j, v in enumerate(base_jazz)]
+                rec = self._make_record(
+                    mid,
+                    content=f"主动向朋友发送私聊中分享近况日常记录 {idx}",
+                    tags=["long_term"],
+                )
+                rec.metadata = {"topics": ["黑胶唱片"]}
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), 32, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+
+            # Second cluster with no topics/tags at all -> graceful medoid_fallback
+            for idx in range(5):
+                mid = f"mem_bare_{idx}"
+                vec = [v + (0.04 if j == 16 + idx else 0.0) for j, v in enumerate(base_hike)]
+                rec = self._make_record(
+                    mid,
+                    content=f"纯粹没有标签的日常随笔 {idx}",
+                    tags=[],
+                    subject_id="900099999",
+                    subject_name="",
+                )
+                self.store._insert_memory_sync(rec, _commit=False)
+                self.store._conn.execute(
+                    "INSERT INTO memory_embeddings(memory_id, provider_id, text_hash, dimension, vector, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (mid, "test_embed", memory_embedding_text_hash(rec), 32, _pack_embedding_vector(vec), rec.created_at, rec.created_at),
+                )
+
+        atlas = AtlasService(self.store, cache_path=self.cache_path)
+        vs = await atlas.get_vector_space(force_rebuild=True)
+        jazz_cluster = next((c for c in vs["clusters"] if "黑胶唱片" in c["label"]), None)
+        self.assertIsNotNone(jazz_cluster, f"expected medoid topic cluster, got: {vs['clusters']}")
+        self.assertEqual("medoid_topics", jazz_cluster["naming_source"])
+        self.assertEqual("mem_jazz_center", jazz_cluster["medoid_id"])
+        self.assertIn("爵士乐", jazz_cluster["label"])
+        for noise in ("主动向", "发送", "私聊中", "近况", "long_term"):
+            self.assertNotIn(noise, jazz_cluster["label"])
+
+        fallback_cluster = next((c for c in vs["clusters"] if c["naming_source"] == "medoid_fallback"), None)
+        self.assertIsNotNone(fallback_cluster, f"expected graceful fallback cluster: {vs['clusters']}")
+        self.assertTrue(fallback_cluster["label"].endswith("星团"))
+
     async def test_cluster_naming_preserves_full_person_names_and_filters_template_noise(self) -> None:
         """Full person names must never be sliced into 2-char prefixes and template boilerplate must be filtered."""
-        self.assertEqual("日常交流星团", atlas_service._humanize_cluster_label("主动向 · 发送"))
         self.assertEqual(
             "星澜若 · 交响乐",
             atlas_service._humanize_cluster_label("星澜 · 交响乐", known_names=("星澜若", "慕青岚")),
@@ -996,14 +1073,14 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("星澜", parts, f"person name sliced in label: {lbl}")
             self.assertNotIn("慕青", parts, f"person name sliced in label: {lbl}")
 
-        # Verify warm v3 cache read heals cached noise & sliced prefixes using stored person_dict
+        # Verify warm v3 cache read heals sliced prefixes using stored person_dict
         policy = atlas.tier_policy()
         cache_key = AtlasService._vector_cache_key(
             scope="", bot_id="", provider_id="", include_archived=False, max_stars=policy.max_stars
         )
         legacy_payload = dict(vs)
         legacy_payload["clusters"] = [
-            dict(vs["clusters"][0], label="主动向 · 发送"),
+            dict(vs["clusters"][0], label="long_term · action"),
             dict(vs["clusters"][1], label="星澜 · 交响乐"),
             *vs["clusters"][2:],
         ]
@@ -1012,7 +1089,7 @@ class AtlasServiceTests(unittest.IsolatedAsyncioTestCase):
         warm = AtlasService(self.store, cache_path=self.cache_path)
         warm_vs = await warm.get_vector_space(allow_stale=True)
         self.assertTrue(warm_vs["cache_hit"])
-        self.assertNotIn("主动向", warm_vs["clusters"][0]["label"])
+        self.assertTrue(warm_vs["clusters"][0]["label"].endswith("星团"))
         self.assertEqual("星澜若 · 交响乐", warm_vs["clusters"][1]["label"])
 
     async def test_full_graph_widescreen_elliptical_hub_and_filament_layout(self) -> None:
