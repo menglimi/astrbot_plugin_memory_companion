@@ -20994,18 +20994,47 @@ class MemoryStore(SummaryBatchStore):
             merged.append(row)
         return merged
 
-    async def list_core_memories(self, limit: int = 200) -> list[MemoryRecord]:
-        """Read active core blocks without routing them through similarity search."""
+    async def list_core_memories(
+        self,
+        limit: int = 200,
+        *,
+        include_expired: bool = False,
+    ) -> list[MemoryRecord]:
+        """Read core blocks without routing them through similarity search."""
         return await self._run_recoverable_database_operation(
             self._list_core_memories_sync,
             limit,
+            include_expired,
         )
 
-    def _list_core_memories_sync(self, limit: int) -> list[MemoryRecord]:
+    def _list_core_memories_sync(
+        self,
+        limit: int,
+        include_expired: bool = False,
+    ) -> list[MemoryRecord]:
         now = utc_now()
-        with self._read_conn_sync() as conn:
-            rows = conn.execute(
-                """
+        limit_val = max(1, min(1000, int(limit or 200)))
+        if include_expired:
+            sql = """
+                SELECT *
+                FROM memories
+                WHERE memory_type='core_memory'
+                  AND lifecycle!='archived'
+                  AND review_status!='pending'
+                  AND validity_status='active'
+                ORDER BY
+                    CASE
+                        WHEN json_valid(metadata)
+                        THEN COALESCE(CAST(json_extract(metadata, '$.core_priority') AS INTEGER), 50)
+                        ELSE 50
+                    END DESC,
+                    updated_at DESC,
+                    id ASC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (limit_val,)
+        else:
+            sql = """
                 SELECT *
                 FROM memories
                 WHERE memory_type='core_memory'
@@ -21023,9 +21052,10 @@ class MemoryStore(SummaryBatchStore):
                     updated_at DESC,
                     id ASC
                 LIMIT ?
-                """,
-                (now, now, max(1, min(1000, int(limit or 200)))),
-            ).fetchall()
+            """
+            params = (now, now, limit_val)
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
     async def save_core_memory(
@@ -23208,14 +23238,20 @@ class MemoryStore(SummaryBatchStore):
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
-    async def read_authorized_linked_memories(self, authorization, *, limit=8):
+    async def read_authorized_linked_memories(
+        self,
+        authorization,
+        *,
+        limit=8,
+        exclude_core: bool = False,
+    ):
         """Exact native sessions + bot + persona; one predicate for rows/counts.
 
         The caller must validate the host lease before and after this await.
         No aliases, identity rewriting, group expansion or fallback search.
         """
         return await self._run_recoverable_database_operation(
-            self._read_authorized_linked_memories_sync, authorization, limit)
+            self._read_authorized_linked_memories_sync, authorization, limit, exclude_core)
 
     async def read_authorized_linked_memories_by_ids(
         self,
@@ -23238,61 +23274,178 @@ class MemoryStore(SummaryBatchStore):
         persona = authorization.get("persona_id")
         reader = authorization.get("reader_user_id")
         if (authorization.get("schema") != "companion.linked-memory-read.v1"
-                or not isinstance(persona, str) or not persona or not reader
+                or not isinstance(persona, str) or not persona.strip()
+                or not isinstance(reader, str) or not reader.strip()
                 or not isinstance(members, list) or not 1 <= len(members) <= 16):
             raise ValueError("invalid authorized memory scope")
         from .linked_memory_scope import member_predicate
         clauses, params = [], []
         for member in members:
-            session = member["session_id"]
+            if not isinstance(member, dict):
+                raise ValueError("incomplete native private route")
+            session = member.get("session_id")
+            native_account = member.get("native_account_id")
+            bot_id = member.get("bot_id")
+            account_id = member.get("account_id")
+            platform = member.get("platform")
+            if (
+                not isinstance(session, str) or not session.strip()
+                or not isinstance(native_account, str) or not native_account.strip()
+                or not isinstance(bot_id, str) or not bot_id.strip()
+                or not isinstance(account_id, str) or not account_id.strip()
+                or not isinstance(platform, str) or not platform.strip()
+            ):
+                raise ValueError("incomplete native private route")
             scope, target = parse_scope_from_session(session)
-            if (scope != "private" or not target or not member["native_account_id"]
-                    or not member["bot_id"] or not member["account_id"]
-                    or not session.startswith(member["platform"] + ":")):
+            if (scope != "private" or not target or not session.startswith(platform + ":")):
                 raise ValueError("incomplete native private route")
             clause, values = member_predicate(member, persona, reader)
             clauses.append(clause)
             params.extend(values)
-        validity, validity_params = validity_where_clause(valid_at=utc_now())
+        now = utc_now()
+        validity, validity_params = validity_where_clause(valid_at=now, table_alias="m")
         where = ("m.scope='private' AND m.visibility IN ('private_pair','shareable') "
-                 "AND m.review_status!='pending' AND m.lifecycle='stable_memory' "
+                 "AND m.review_status NOT IN ('pending','rejected') AND m.lifecycle='stable_memory' "
+                 "AND (m.memory_type!='core_memory' OR m.source_plugin!='memory_companion_core_auto') "
                  "AND (m.memory_type!='core_memory' OR NOT json_valid(m.metadata) "
                  "OR json_type(m.metadata,'$.core_enabled') IS NULL "
                  "OR json_type(m.metadata,'$.core_enabled')='true') "
+                 "AND (m.memory_type!='core_memory' OR NOT json_valid(m.metadata) "
+                 "OR COALESCE(json_extract(m.metadata,'$.expires_at'),'')='' "
+                 "OR (julianday(json_extract(m.metadata,'$.expires_at')) IS NOT NULL "
+                 "AND julianday(json_extract(m.metadata,'$.expires_at'))>julianday(?))) "
                  "AND (" + " OR ".join(clauses) + ") AND " + validity)
-        params.extend(validity_params)
+        params = [now, *params, *validity_params]
         return where, params, members
 
     @staticmethod
     def _authorized_linked_provenance(
         records: list[MemoryRecord],
         members: list[dict[str, Any]],
+        *,
+        persona_id: str = "",
     ) -> dict[str, dict[str, Any]]:
+        from .linked_memory_scope import sessionless_core_platform_values
+
         provenance: dict[str, dict[str, Any]] = {}
+        expected_persona = persona_id.strip() if isinstance(persona_id, str) else ""
+        if records and not expected_persona:
+            raise ValueError("unauthorized_linked_record_provenance")
         for record in records:
-            member = next(m for m in members if m["session_id"] == record.session_id)
-            identity = member.get("memory_identity", {})
+            if (
+                record.memory_type == "core_memory"
+                and clean_text(record.source_plugin, 80) == "memory_companion_core_auto"
+            ):
+                raise ValueError("unauthorized_linked_record_provenance")
+            member = None
+            if isinstance(record.session_id, str) and record.session_id.strip():
+                member = next(
+                    (
+                        m
+                        for m in members
+                        if isinstance(m, dict)
+                        and isinstance(m.get("session_id"), str)
+                        and m["session_id"].strip()
+                        and m["session_id"] == record.session_id
+                    ),
+                    None,
+                )
+            if (
+                member is None
+                and record.memory_type == "core_memory"
+                and record.session_id == ""
+                and record.scope == "private"
+                and not record.group_id
+                and record.subject.kind == "user"
+                and isinstance(record.subject.id, str)
+                and record.subject.id.strip()
+                and (record.object.kind != "user" or record.object.id in ("", record.subject.id))
+            ):
+                rec_meta = record.metadata if isinstance(record.metadata, dict) else {}
+                rec_persona = clean_text(rec_meta.get("persona_id"), 120)
+                rec_core_scope = clean_text(rec_meta.get("core_scope"), 24).lower()
+                rec_target_id = clean_text(rec_meta.get("target_id"), 160)
+                rec_meta_owner = clean_text(rec_meta.get("owner_bot_id"), 120)
+                rec_platform = clean_text(record.platform, 80).casefold()
+                if (
+                    rec_persona == expected_persona
+                    and rec_core_scope in ("", "private")
+                    and rec_target_id in ("", record.subject.id)
+                    and rec_meta_owner in ("", record.owner_bot_id)
+                ):
+                    for candidate in members:
+                        if not isinstance(candidate, dict):
+                            continue
+                        cand_identity = candidate.get("memory_identity")
+                        cand_identity = cand_identity if isinstance(cand_identity, dict) else {}
+                        cand_owner = cand_identity.get("owner_bot_id", candidate.get("account_id"))
+                        cand_peer = candidate.get("native_account_id")
+                        cand_session = candidate.get("session_id")
+                        if (
+                            not isinstance(cand_session, str)
+                            or not cand_session.strip()
+                            or not isinstance(cand_owner, str)
+                            or not cand_owner.strip()
+                            or cand_owner.strip() == "self"
+                            or not isinstance(cand_peer, str)
+                            or not cand_peer.strip()
+                            or cand_peer != record.subject.id
+                            or cand_owner != record.owner_bot_id
+                        ):
+                            continue
+                        allowed_platforms = sessionless_core_platform_values(candidate)
+                        if allowed_platforms and rec_platform not in allowed_platforms:
+                            continue
+                        member = candidate
+                        break
+            if not isinstance(member, dict):
+                raise ValueError("unauthorized_linked_record_provenance")
+            identity = member.get("memory_identity")
+            identity = identity if isinstance(identity, dict) else {}
+            member_session = member.get("session_id")
+            user_id = member.get("native_account_id")
+            owner_id = identity.get("owner_bot_id", member.get("account_id"))
+            if (
+                not isinstance(member_session, str)
+                or not member_session.strip()
+                or not isinstance(user_id, str)
+                or not user_id.strip()
+                or not isinstance(owner_id, str)
+                or not owner_id.strip()
+                or owner_id.strip() == "self"
+            ):
+                raise ValueError("unauthorized_linked_record_provenance")
             provenance[record.id] = {
-                "user_id": member["native_account_id"],
-                "owner_bot_id": identity.get("owner_bot_id", member["account_id"]),
+                "user_id": user_id,
+                "owner_bot_id": owner_id,
                 "original_owner_bot_id": record.owner_bot_id,
             }
         return provenance
 
-    def _read_authorized_linked_memories_sync(self, authorization, limit):
+    def _read_authorized_linked_memories_sync(
+        self,
+        authorization,
+        limit,
+        exclude_core: bool = False,
+    ):
         where, params, members = self._authorized_linked_where(authorization)
         safe_limit = max(0, min(20, int(limit)))
+        row_where = f"{where} AND m.memory_type!='core_memory'" if exclude_core else where
         with self._lock:
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
-            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where +
+            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + row_where +
                 " ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT ?", [*params, safe_limit]).fetchall()
             counts = self._conn.execute("SELECT m.memory_type,COUNT(*) AS n FROM memories m WHERE " +
                 where + " GROUP BY m.memory_type", params).fetchall()
             if (self._memory_revision_sync() != revision or self._source_revision_sync() != source_revision):
                 raise RuntimeError("memory_summary_snapshot_changed")
         records = [MemoryRecord.from_row(row) for row in rows]
-        provenance = self._authorized_linked_provenance(records, members)
+        provenance = self._authorized_linked_provenance(
+            records,
+            members,
+            persona_id=authorization.get("persona_id", ""),
+        )
         return {"records": records, "provenance": provenance,
                 "type_counts": {row["memory_type"]: int(row["n"]) for row in counts},
                 "memory_revision": int(revision), "source_revision": source_revision}
@@ -23305,7 +23458,7 @@ class MemoryStore(SummaryBatchStore):
     ) -> dict[str, Any]:
         where, params, members = self._authorized_linked_where(authorization)
         ordered_ids = list(dict.fromkeys(clean_text(item, 120) for item in memory_ids if clean_text(item, 120)))[:64]
-        safe_core_limit = max(0, min(8, int(include_core_limit or 0)))
+        safe_core_limit = max(0, min(50, int(include_core_limit or 0)))
         with self._lock:
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
@@ -23339,7 +23492,11 @@ class MemoryStore(SummaryBatchStore):
         matched_by_id = {row["id"]: MemoryRecord.from_row(row) for row in matched_rows}
         matched_records = [matched_by_id[mid] for mid in ordered_ids if mid in matched_by_id]
         core_records = [MemoryRecord.from_row(row) for row in core_rows]
-        provenance = self._authorized_linked_provenance([*core_records, *matched_records], members)
+        provenance = self._authorized_linked_provenance(
+            [*core_records, *matched_records],
+            members,
+            persona_id=authorization.get("persona_id", ""),
+        )
         return {
             "records": matched_records,
             "core_records": core_records,
@@ -28154,6 +28311,36 @@ class MemoryStore(SummaryBatchStore):
             """,
             (key, value, now_iso),
         )
+
+    async def get_schema_metadata(self, key: str) -> str:
+        """Read a schema_metadata value using the read connection without writer contention."""
+        return await self._run_sync(self._get_schema_metadata_ro_sync, clean_text(key, 120))
+
+    def _get_schema_metadata_ro_sync(self, key: str) -> str:
+        if not key:
+            return ""
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
+                "SELECT value FROM schema_metadata WHERE key=?",
+                (key,),
+            ).fetchone()
+        return str(row["value"] or "") if row is not None else ""
+
+    async def set_schema_metadata(self, key: str, value: str) -> None:
+        """Persist a schema_metadata key-value pair atomically."""
+        clean_key = clean_text(key, 120)
+        if not clean_key:
+            return
+        await self._run_recoverable_database_operation(
+            self._set_schema_metadata_tx_sync,
+            clean_key,
+            str(value or ""),
+        )
+
+    def _set_schema_metadata_tx_sync(self, key: str, value: str) -> None:
+        with self._lock:
+            with self._transaction_sync():
+                self._schema_meta_set_sync(key, value, utc_now())
 
     def _decay_reinforcement_heat_sync(
         self,

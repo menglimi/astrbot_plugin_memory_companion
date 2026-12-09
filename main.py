@@ -811,6 +811,8 @@ class MemoryCompanionPlugin(Star):
         kind: str = "fact",
         priority: int = 50,
         enabled: bool = True,
+        valid_from: str = "",
+        valid_to: str = "",
     ) -> str:
         """管理当前私聊用户常驻核心记忆块（list/set/delete；普通记忆用 remember）。
 
@@ -821,6 +823,8 @@ class MemoryCompanionPlugin(Star):
             kind(string): rule/boundary/preference/profile/fact/state。
             priority(number): 0-100 优先级。
             enabled(boolean): set 后是否立即启用。
+            valid_from(string): 可选生效起点（YYYY-MM-DD 或 ISO 时间，留空立即生效）。
+            valid_to(string): 可选有效期截止（YYYY-MM-DD 或 ISO 时间，留空长期有效）。
         """
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
@@ -834,6 +838,8 @@ class MemoryCompanionPlugin(Star):
                 kind=kind,
                 priority=priority,
                 enabled=enabled,
+                valid_from=valid_from,
+                valid_to=valid_to,
             )
         except Exception as exc:
             logger.warning("[MemoryCompanion] 核心记忆工具调用失败: %s", exc, exc_info=True)

@@ -17,12 +17,22 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import json
+import re
 import time
 from typing import Any
 
 from .astrbot_compat import logger
+from .core_memory_guard import (
+    compile_filter_patterns,
+    enforce_block_char_limit,
+    filter_core_memory_text,
+    format_core_updated_date,
+)
 from .identity import session_target_id
+from .injection import DEFAULT_CORE_MEMORY_CHARS, InjectionComposer
 from .laya_turn_bundle import evaluate_shared_recall_bundle
+from .memory_revision import current_memory
 from .models import SessionContext
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
@@ -33,6 +43,71 @@ SUMMARY_CATEGORIES = ("profile", "preference", "relationship", "private_conversa
 _QUERY_SEARCH_TIMEOUT_SECONDS = 3.0
 _PLACEHOLDER_IDS = frozenset({"", "self", "bot", "bot_self", "unknown", "role", "none", "null"})
 _SYNTHETIC_PROACTIVE_PREFIX = "private_companion_v2:proactive:"
+_CORE_MEMORY_BUNDLE_ID = "core_memory_bundle"
+_CORE_MEMORY_TAG_RE = re.compile(r"(?i)</?core_memory\b[^>]*>")
+
+
+def _config_bool(config: Any, key: str, default: bool) -> bool:
+    if config is None:
+        return default
+    fn = getattr(config, "bool", None)
+    if callable(fn):
+        try:
+            return bool(fn(key, default))
+        except Exception:
+            return default
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        try:
+            value = getter(key, default)
+        except Exception:
+            return default
+        return default if value is None else bool(value)
+    return default
+
+
+def _config_int(config: Any, key: str, default: int, low: int, high: int) -> int:
+    if config is None:
+        return default
+    fn = getattr(config, "int", None)
+    if callable(fn):
+        try:
+            return max(low, min(high, int(fn(key, default))))
+        except Exception:
+            return default
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        try:
+            value = getter(key, default)
+        except Exception:
+            return default
+        return _int(value, default, low, high)
+    return default
+
+
+def _config_raw(config: Any, key: str, default: Any = "") -> Any:
+    if config is None:
+        return default
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        try:
+            value = getter(key, default)
+        except Exception:
+            return default
+        return default if value is None else value
+    return default
+
+
+def _neutralize_core_tags(text: str) -> str:
+    return _CORE_MEMORY_TAG_RE.sub(
+        lambda match: match.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+    )
+
+
+def _serialized_item_chars(item: Mapping[str, Any]) -> int:
+    """Measure exact compact JSON length matching private_companion external_memory bounds."""
+    return len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
 
 
 def _clean(value: Any, limit: int = 200) -> str:
@@ -421,7 +496,7 @@ class CompanionMemoryLinkage:
         if recent_only:
             if limit >= 4:
                 continuity_reserve = min(2, len(recent_only))
-            elif limit >= 3:
+            elif limit >= 2:
                 continuity_reserve = 1
 
         topic_cap = max(len(selected), limit - continuity_reserve)
@@ -444,6 +519,171 @@ class CompanionMemoryLinkage:
 
         return selected
 
+    @staticmethod
+    def _build_core_memory_bundle_item(
+        core_records: list[Any],
+        *,
+        provenance_map: Mapping[str, Mapping[str, Any]],
+        config: Any,
+        max_chars: int,
+    ) -> tuple[dict[str, str] | None, int]:
+        """Bundle active private core_memory blocks into 1 pinned <core_memory> item.
+
+        Applies ``core_memory_guard`` (regex filtering, per-block char limit,
+        total core char budget, optional updated date) and verifies the exact
+        compact JSON item length fits within ``max_chars`` so downstream
+        ``private_companion`` bounds never clip or drop the bundle.
+        """
+        if not core_records or max_chars <= 0:
+            return None, 0
+        if not _config_bool(config, "core_memory.enabled", True):
+            return None, 0
+
+        max_blocks = _config_int(config, "core_memory.max_blocks", 12, 1, 50)
+        core_max_chars_cfg = _config_int(
+            config,
+            "core_memory.max_chars",
+            DEFAULT_CORE_MEMORY_CHARS,
+            0,
+            5000,
+        )
+        core_char_budget = core_max_chars_cfg if core_max_chars_cfg > 0 else DEFAULT_CORE_MEMORY_CHARS
+        max_block_chars = _config_int(config, "core_memory.max_block_chars", 0, 0, 4000)
+        include_updated_date = _config_bool(config, "core_memory.include_updated_date", False)
+        compiled_patterns = compile_filter_patterns(
+            _config_raw(config, "core_memory.content_filter_patterns", "")
+        )
+
+        prepared: list[tuple[Any, str, str, str]] = []
+        seen_ids: set[str] = set()
+        for record in core_records:
+            if len(prepared) >= max_blocks:
+                break
+            if getattr(record, "memory_type", "") != "core_memory":
+                continue
+            if _clean(getattr(record, "source_plugin", ""), 80) == "memory_companion_core_auto":
+                continue
+            record_id = _clean(getattr(record, "id", ""), 120)
+            if not record_id or record_id in seen_ids:
+                continue
+            metadata = getattr(record, "metadata", None)
+            metadata = metadata if isinstance(metadata, Mapping) else {}
+            if metadata.get("core_enabled", True) is not True:
+                continue
+            if not current_memory(record):
+                continue
+
+            raw_content = InjectionComposer._redact_sensitive_text(getattr(record, "content", ""))
+            if compiled_patterns:
+                raw_content, _ = filter_core_memory_text(raw_content, compiled_patterns)
+                if not raw_content:
+                    continue
+            if max_block_chars > 0:
+                raw_content, _ = enforce_block_char_limit(raw_content, max_block_chars)
+                if not raw_content:
+                    continue
+            raw_content = _neutralize_core_tags(raw_content).strip()
+            if not raw_content:
+                continue
+
+            label = _neutralize_core_tags(
+                _clean(metadata.get("core_label"), 80) or record_id
+            ).strip() or record_id
+            updated_suffix = ""
+            if include_updated_date:
+                updated_date = format_core_updated_date(
+                    getattr(record, "updated_at", "") or getattr(record, "created_at", "")
+                )
+                if updated_date:
+                    updated_suffix = f' (updated="{updated_date}")'
+            seen_ids.add(record_id)
+            prepared.append((record, label, updated_suffix, raw_content))
+
+        if not prepared:
+            return None, 0
+
+        def _make_item(inc_records: list[Any], inc_lines: list[str]) -> tuple[dict[str, str], int]:
+            primary = inc_records[0]
+            primary_id = _clean(getattr(primary, "id", ""), 120)
+            prov = provenance_map.get(primary_id, {})
+            bundle_id = primary_id if len(inc_records) == 1 else _CORE_MEMORY_BUNDLE_ID
+            occurred_at = max(
+                (
+                    _clean(
+                        getattr(rec, "updated_at", "")
+                        or getattr(rec, "occurred_at", "")
+                        or getattr(rec, "created_at", ""),
+                        40,
+                    )
+                    for rec in inc_records
+                ),
+                default="",
+            )
+            subject = getattr(primary, "subject", None)
+            obj = getattr(primary, "object", None)
+            fallback_user = (
+                getattr(subject, "id", "")
+                if getattr(subject, "kind", "") == "user"
+                else getattr(obj, "id", "")
+            )
+            owner_bot = getattr(primary, "owner_bot_id", "")
+            content = "\n".join(("<core_memory>", *inc_lines, "</core_memory>"))
+            item = {
+                "id": bundle_id,
+                "content": content,
+                "occurred_at": occurred_at,
+                "source": "memory_companion",
+                "source_session_id": _clean(getattr(primary, "session_id", ""), 200),
+                "source_user_id": _clean(prov.get("user_id") or fallback_user, 120),
+                "source_bot_id": _clean(prov.get("owner_bot_id", owner_bot), 120),
+                "source_original_bot_id": _clean(owner_bot, 120),
+            }
+            return item, _serialized_item_chars(item)
+
+        included_records: list[Any] = []
+        included_lines: list[str] = []
+        best_item: dict[str, str] | None = None
+        best_size = 0
+
+        for record, label, updated_suffix, raw_content in prepared:
+            prefix = f"[{label}]{updated_suffix} "
+            candidates: list[str] = [raw_content]
+            if best_item is None:
+                shell_item, shell_size = _make_item([record], [prefix])
+                remaining_content = core_char_budget - len(shell_item["content"])
+                remaining_json = max_chars - shell_size
+            else:
+                remaining_content = core_char_budget - len(best_item["content"]) - len(prefix) - 1
+                remaining_json = max_chars - best_size - len(prefix) - 4
+            dynamic_cap = min(remaining_content, remaining_json)
+            if 24 <= dynamic_cap < len(raw_content):
+                clamped, _ = enforce_block_char_limit(raw_content, dynamic_cap)
+                if clamped and clamped not in candidates:
+                    candidates.append(clamped)
+            for clamp_limit in (480, 240, 120, 60, 32):
+                if clamp_limit < len(raw_content):
+                    clamped, _ = enforce_block_char_limit(raw_content, clamp_limit)
+                    if clamped and clamped not in candidates:
+                        candidates.append(clamped)
+
+            for text in candidates:
+                line = f"{prefix}{text}"
+                candidate_item, candidate_size = _make_item(
+                    [*included_records, record],
+                    [*included_lines, line],
+                )
+                if (
+                    len(candidate_item["content"]) <= core_char_budget
+                    and candidate_size <= max_chars
+                ):
+                    included_records.append(record)
+                    included_lines.append(line)
+                    best_item = candidate_item
+                    best_size = candidate_size
+                    break
+
+        return best_item, best_size
+
     async def _authorized_records(self, request, *, limit, query: str = ""):
         """Resolve opaque host authority; never trust member IDs supplied in JSON."""
         authorize, config, scope = self._authorize_scope(request)
@@ -451,20 +691,44 @@ class CompanionMemoryLinkage:
         reader = getattr(store, "read_authorized_linked_memories", None)
         if not callable(reader):
             raise ValueError("scoped_memory_reader_unavailable")
+        if limit <= 0:
+            raw = await reader(scope, limit=0)
+            revision = await store.memory_revision()
+            source_revision = await store.source_revision()
+            if (str(raw.get("memory_revision")) != revision
+                    or raw.get("source_revision") != source_revision):
+                raise ValueError("memory_read_snapshot_changed")
+            if not _config_bool(config, "private_companion_bridge.enabled", True):
+                raise ValueError("bridge_disabled")
+            if authorize(request) != scope:
+                raise ValueError("memory_read_authorization_changed")
+            return raw
+
         clean_query = _clean(query, 1000)
+        core_enabled = _config_bool(config, "core_memory.enabled", True)
+        core_block_limit = (
+            _config_int(config, "core_memory.max_blocks", 12, 1, 50)
+            if core_enabled
+            else 0
+        )
         matched_raw: dict[str, Any] | None = None
-        if clean_query and limit > 0:
-            by_ids_reader = getattr(store, "read_authorized_linked_memories_by_ids", None)
-            if callable(by_ids_reader):
-                candidate_ids = await self._search_authorized_candidate_ids(scope, clean_query, limit=limit)
-                core_quota = min(2, max(1, limit // 4)) if limit >= 2 else 0
-                if candidate_ids or core_quota > 0:
-                    matched_raw = await by_ids_reader(
-                        scope,
-                        candidate_ids,
-                        include_core_limit=core_quota,
-                    )
-        raw = await reader(scope, limit=limit)
+        by_ids_reader = getattr(store, "read_authorized_linked_memories_by_ids", None)
+        if callable(by_ids_reader):
+            candidate_ids = (
+                await self._search_authorized_candidate_ids(scope, clean_query, limit=limit)
+                if clean_query
+                else []
+            )
+            if candidate_ids or core_block_limit > 0:
+                matched_raw = await by_ids_reader(
+                    scope,
+                    candidate_ids,
+                    include_core_limit=core_block_limit,
+                )
+        try:
+            raw = await reader(scope, limit=limit, exclude_core=True)
+        except TypeError:
+            raw = await reader(scope, limit=limit)
         revision = await store.memory_revision()
         source_revision = await store.source_revision()
         if (str(raw.get("memory_revision")) != revision
@@ -475,22 +739,49 @@ class CompanionMemoryLinkage:
             or matched_raw.get("source_revision") != source_revision
         ):
             raise ValueError("memory_read_snapshot_changed")
-        if not config.bool("private_companion_bridge.enabled", True):
+        if not _config_bool(config, "private_companion_bridge.enabled", True):
             raise ValueError("bridge_disabled")
         if authorize(request) != scope:
             raise ValueError("memory_read_authorization_changed")
         if matched_raw is None:
-            return raw
+            raw_records = list(raw.get("records") or ())
+            core_records = (
+                [r for r in raw_records if getattr(r, "memory_type", "") == "core_memory"]
+                if core_enabled
+                else []
+            )
+            episodic_records = [
+                r for r in raw_records if getattr(r, "memory_type", "") != "core_memory"
+            ]
+            return {
+                **raw,
+                "records": episodic_records,
+                "matched_records": [],
+                "recent_records": episodic_records,
+                "core_records": core_records,
+            }
+        core_records = list(matched_raw.get("core_records") or ()) if core_enabled else []
+        matched_episodic = [
+            r for r in (matched_raw.get("records") or ())
+            if getattr(r, "memory_type", "") != "core_memory"
+        ]
+        recent_episodic = [
+            r for r in (raw.get("records") or ())
+            if getattr(r, "memory_type", "") != "core_memory"
+        ]
         composed = self._compose_query_records(
-            core_records=list(matched_raw.get("core_records") or ()),
-            matched_records=list(matched_raw.get("records") or ()),
-            recent_records=list(raw.get("records") or ()),
+            core_records=[],
+            matched_records=matched_episodic,
+            recent_records=recent_episodic,
             limit=limit,
         )
         provenance = {**(raw.get("provenance") or {}), **(matched_raw.get("provenance") or {})}
         return {
             **raw,
             "records": composed,
+            "matched_records": matched_episodic,
+            "recent_records": recent_episodic,
+            "core_records": core_records,
             "provenance": provenance,
         }
 
@@ -520,23 +811,72 @@ class CompanionMemoryLinkage:
         except Exception as exc:
             logger.debug("[MemoryCompanion] scoped recall unavailable: %s", type(exc).__name__)
             return {"items": [], "reason": "memory_read_authorization_unavailable"}
-        records = raw.get("records") if isinstance(raw, Mapping) else None
-        if not isinstance(records, (list, tuple)):
+        if not isinstance(raw, Mapping) or max_chars <= 0:
+            if bundle_eval.handled:
+                return {
+                    "items": [],
+                    "recall_need": bundle_eval.recall_need,
+                    "source": bundle_eval.source,
+                }
             return {"items": []}
-        items, used = [], 0
+
+        provenance_map = raw.get("provenance") if isinstance(raw.get("provenance"), Mapping) else {}
+        items: list[dict[str, str]] = []
+        used = 0
+
+        core_records = raw.get("core_records")
+        if isinstance(core_records, (list, tuple)) and core_records:
+            bundle_item, bundle_size = self._build_core_memory_bundle_item(
+                list(core_records),
+                provenance_map=provenance_map,
+                config=getattr(self._service, "config", None),
+                max_chars=max_chars,
+            )
+            if bundle_item is not None and len(items) < limit:
+                items.append(bundle_item)
+                used += bundle_size
+
+        episodic_limit = max(0, limit - len(items))
+        if episodic_limit > 0:
+            if "matched_records" in raw and "recent_records" in raw:
+                records = self._compose_query_records(
+                    core_records=[],
+                    matched_records=list(raw.get("matched_records") or ()),
+                    recent_records=list(raw.get("recent_records") or ()),
+                    limit=episodic_limit,
+                )
+            else:
+                raw_records = raw.get("records")
+                records = list(raw_records)[:episodic_limit] if isinstance(raw_records, (list, tuple)) else []
+        else:
+            records = []
+
         for record in records:
+            if len(items) >= limit:
+                break
             content = _clean(getattr(record, "content", ""), 1200)
-            if not content or used + len(content) > max_chars:
+            if not content:
                 continue
-            used += len(content)
-            provenance = raw.get("provenance", {}).get(record.id, {})
-            items.append({"id": _clean(record.id, 120), "content": content,
+            provenance = provenance_map.get(record.id, {})
+            item = {
+                "id": _clean(record.id, 120),
+                "content": content,
                 "occurred_at": _clean(record.occurred_at or record.created_at, 40),
-                "source": "memory_companion", "source_session_id": record.session_id,
-                "source_user_id": provenance.get("user_id") or (
-                    record.subject.id if record.subject.kind == "user" else record.object.id),
-                "source_bot_id": provenance.get("owner_bot_id", record.owner_bot_id),
-                "source_original_bot_id": record.owner_bot_id})
+                "source": "memory_companion",
+                "source_session_id": _clean(getattr(record, "session_id", ""), 200),
+                "source_user_id": _clean(
+                    provenance.get("user_id")
+                    or (record.subject.id if record.subject.kind == "user" else record.object.id),
+                    120,
+                ),
+                "source_bot_id": _clean(provenance.get("owner_bot_id", record.owner_bot_id), 120),
+                "source_original_bot_id": _clean(record.owner_bot_id, 120),
+            }
+            item_size = _serialized_item_chars(item)
+            if used + item_size > max_chars:
+                continue
+            used += item_size
+            items.append(item)
         if bundle_eval.handled:
             return {
                 "items": items,

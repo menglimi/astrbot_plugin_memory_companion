@@ -45,6 +45,7 @@ EXPECTED_TOOL_PARAMS = {
     },
     "memory_companion_core_memory": {
         "action", "label", "content", "kind", "priority", "enabled",
+        "valid_from", "valid_to",
     },
     "memory_companion_person_weight": {
         "action", "weight", "label", "address", "note", "rationale",

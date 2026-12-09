@@ -2818,6 +2818,8 @@ def _serialize_core_memory_record(record: Any) -> dict[str, Any]:
         "priority": priority,
         "enabled": metadata.get("core_enabled", True) is True,
         "revision": revision,
+        "valid_from": clean_text(getattr(record, "valid_from", ""), 80),
+        "valid_to": clean_text(getattr(record, "valid_to", ""), 80),
         "updated_at": clean_text(getattr(record, "updated_at", "") or getattr(record, "created_at", ""), 80),
     }
 
@@ -2990,6 +2992,8 @@ def resolve_core_memory_params(
         return False, 422, "invalid_priority", "priority 必须是 0 到 100 的整数", {}
 
     enabled = _parse_bool_flag(payload.get("enabled"), True)
+    valid_from = clean_text(payload.get("valid_from"), 80)
+    valid_to = clean_text(payload.get("valid_to") or payload.get("expires_at"), 80)
     idem_key = clean_text(header_idempotency_key or payload.get("idempotency_key"), 128)
     canonical = {
         "action": "core_upsert",
@@ -3002,6 +3006,10 @@ def resolve_core_memory_params(
         "priority": priority,
         "enabled": enabled,
     }
+    if valid_from:
+        canonical["valid_from"] = valid_from
+    if valid_to:
+        canonical["valid_to"] = valid_to
     request_hash = hashlib.sha256(json_dumps(canonical).encode("utf-8")).hexdigest()
 
     return (
@@ -3023,6 +3031,8 @@ def resolve_core_memory_params(
             "kind": kind,
             "priority": priority,
             "enabled": enabled,
+            "valid_from": valid_from,
+            "valid_to": valid_to,
             "expected_revision": payload.get("expected_revision"),
             "idempotency_key": idem_key,
             "request_hash": request_hash,
@@ -3098,6 +3108,8 @@ async def execute_external_core_memory(
         "kind": params["kind"],
         "priority": params["priority"],
         "enabled": params["enabled"],
+        "valid_from": params.get("valid_from", ""),
+        "valid_to": params.get("valid_to", ""),
     }
     requested_id = clean_text(params.get("id"), 120)
     if requested_id:
@@ -3138,7 +3150,10 @@ async def execute_external_core_memory(
         list_core_fn = getattr(service, "list_core_memory_blocks", None)
         if callable(list_core_fn):
             try:
-                existing_records = await list_core_fn()
+                try:
+                    existing_records = await list_core_fn(include_expired=True)
+                except TypeError:
+                    existing_records = await list_core_fn()
             except Exception:
                 existing_records = []
             target_bot = clean_text(params.get("bot_id"), 120) or "self"
