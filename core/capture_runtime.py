@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import secrets
 import time
+from typing import Any
 
 from .astrbot_compat import event_capture_observed_at, logger
 from .identity import event_looks_like_command, is_synthetic_wakeup_event
-from .models import SessionContext
+from .models import SessionContext, clean_text
 from .source_capture import SourceCapture, digest
 from .forward_extractor import (
     DEFAULT_CARD_MAX_CHARS,
@@ -21,6 +23,172 @@ from .forward_extractor import (
     group_separate_card_entries,
     split_distinct_card_entries,
 )
+
+INCOMING_CAPTURE_RECEIPT_ATTR = "_memory_incoming_capture_receipt"
+INCOMING_CAPTURE_RECEIPTS_ATTR = "_memory_incoming_capture_receipts"
+OUTGOING_CAPTURE_RECEIPT_ATTR = "_memory_outgoing_capture_receipt"
+LEGACY_CAPTURE_RECEIPT_ATTR = "_memory_capture_receipt"
+LEGACY_CAPTURE_RECEIPTS_ATTR = "_memory_capture_receipts"
+OUTGOING_SEGMENTS_EXTRA_KEY = "_memory_outgoing_segments"
+
+
+def _read_event_extra_or_attr(event: Any, key: str) -> Any:
+    if event is None:
+        return None
+    get_extra = getattr(event, "get_extra", None)
+    if callable(get_extra):
+        try:
+            value = get_extra(key)
+            if value is not None:
+                return value
+        except Exception:
+            pass
+    extra = getattr(event, "extra", None)
+    if isinstance(extra, Mapping) and key in extra:
+        value = extra.get(key)
+        if value is not None:
+            return value
+    return getattr(event, key, None)
+
+
+def _receipt_direction(receipt: Any) -> str:
+    if isinstance(receipt, Mapping):
+        return str(receipt.get("direction") or "").strip().lower()
+    return ""
+
+
+def get_incoming_capture_receipt(event: Any) -> Any:
+    """Return the incoming capture receipt, with legacy single-attribute fallback."""
+    if event is None:
+        return None
+    receipt = getattr(event, INCOMING_CAPTURE_RECEIPT_ATTR, None)
+    if receipt is not None:
+        return receipt
+    legacy = getattr(event, LEGACY_CAPTURE_RECEIPT_ATTR, None)
+    if legacy is not None and _receipt_direction(legacy) != "outgoing":
+        return legacy
+    return None
+
+
+def get_incoming_capture_receipts(event: Any) -> Any:
+    """Return the incoming multi-unit capture receipts, with legacy fallback."""
+    if event is None:
+        return None
+    receipts = getattr(event, INCOMING_CAPTURE_RECEIPTS_ATTR, None)
+    if receipts is not None:
+        return receipts
+    return getattr(event, LEGACY_CAPTURE_RECEIPTS_ATTR, None)
+
+
+def set_incoming_capture_receipt(
+    event: Any,
+    receipt: Any,
+    *,
+    receipts: list[dict[str, Any]] | None = None,
+) -> None:
+    """Attach incoming capture receipt(s) while preserving legacy reader compatibility."""
+    if event is None:
+        return
+    setattr(event, INCOMING_CAPTURE_RECEIPT_ATTR, receipt)
+    existing_legacy = getattr(event, LEGACY_CAPTURE_RECEIPT_ATTR, None)
+    if _receipt_direction(existing_legacy) != "outgoing":
+        setattr(event, LEGACY_CAPTURE_RECEIPT_ATTR, receipt)
+    if receipts is not None:
+        setattr(event, INCOMING_CAPTURE_RECEIPTS_ATTR, receipts)
+        setattr(event, LEGACY_CAPTURE_RECEIPTS_ATTR, receipts)
+
+
+def clear_incoming_capture_receipt(event: Any) -> None:
+    """Clear incoming capture receipts without disturbing an explicit outgoing receipt."""
+    if event is None:
+        return
+    prior_incoming = getattr(event, INCOMING_CAPTURE_RECEIPT_ATTR, None)
+    setattr(event, INCOMING_CAPTURE_RECEIPT_ATTR, None)
+    if getattr(event, INCOMING_CAPTURE_RECEIPTS_ATTR, None) is not None:
+        setattr(event, INCOMING_CAPTURE_RECEIPTS_ATTR, None)
+    legacy = getattr(event, LEGACY_CAPTURE_RECEIPT_ATTR, None)
+    if legacy is not None and _receipt_direction(legacy) != "outgoing":
+        if prior_incoming is None or legacy is prior_incoming or legacy == prior_incoming:
+            setattr(event, LEGACY_CAPTURE_RECEIPT_ATTR, None)
+    if getattr(event, LEGACY_CAPTURE_RECEIPTS_ATTR, None) is not None:
+        setattr(event, LEGACY_CAPTURE_RECEIPTS_ATTR, None)
+
+
+def set_outgoing_capture_receipt(event: Any, receipt: Any) -> None:
+    """Attach an explicit outgoing delivery capture receipt to ``event``."""
+    if event is None:
+        return
+    setattr(event, OUTGOING_CAPTURE_RECEIPT_ATTR, receipt)
+
+
+def get_outgoing_capture_receipt(event: Any) -> Any:
+    """Return an outgoing capture receipt if an external delivery owner recorded one.
+
+    Explicit ``_memory_outgoing_capture_receipt`` (on ``event`` or ``event.extra``)
+    takes precedence. For backward compatibility with legacy delivery owners that
+    only write ``_memory_capture_receipt``, a legacy receipt is treated as outgoing
+    only when it is explicitly tagged ``direction == 'outgoing'`` or differs from
+    the incoming receipt captured on this event.
+    """
+    if event is None:
+        return None
+    explicit = _read_event_extra_or_attr(event, OUTGOING_CAPTURE_RECEIPT_ATTR)
+    if explicit is not None:
+        return explicit
+    legacy = getattr(event, LEGACY_CAPTURE_RECEIPT_ATTR, None)
+    if legacy is None:
+        return None
+    direction = _receipt_direction(legacy)
+    if direction == "outgoing":
+        return legacy
+    if direction == "incoming":
+        return None
+    incoming = getattr(event, INCOMING_CAPTURE_RECEIPT_ATTR, None)
+    if incoming is None:
+        return legacy
+    if legacy is not incoming and legacy != incoming:
+        return legacy
+    return None
+
+
+def has_outgoing_capture_receipt(event: Any) -> bool:
+    """Return True only when an outgoing delivery receipt is present on ``event``."""
+    return get_outgoing_capture_receipt(event) is not None
+
+
+def extract_outgoing_capture_segments(
+    event: Any,
+    *,
+    max_segments: int = 16,
+) -> list[dict[str, str]]:
+    """Read neutral multi-target outgoing segments from ``event.extra`` without XML coupling.
+
+    Expected neutral shape:
+    ``[{"target_sender_id": "...", "quote_msg_id": "...", "text": "..."}]``
+    (optional ``target_sender_name`` is also preserved when supplied).
+    """
+    raw = _read_event_extra_or_attr(event, OUTGOING_SEGMENTS_EXTRA_KEY)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    segments: list[dict[str, str]] = []
+    limit = max(1, int(max_segments))
+    for item in raw:
+        if len(segments) >= limit:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        text = clean_text(item.get("text"), 2000)
+        if not text:
+            continue
+        segments.append(
+            {
+                "target_sender_id": clean_text(item.get("target_sender_id"), 120),
+                "target_sender_name": clean_text(item.get("target_sender_name"), 120),
+                "quote_msg_id": clean_text(item.get("quote_msg_id"), 120),
+                "text": text,
+            }
+        )
+    return segments
 
 
 async def _in_thread(function, *args, **kwargs):
@@ -86,7 +254,7 @@ class CaptureRuntime:
                     audience=ctx.user_id if ctx.scope=='private' else ctx.group_id,direction=direction,message=message)
 
     async def incoming(self, event, ctx=None):
-        old=getattr(event,'_memory_capture_receipt',None)
+        old=get_incoming_capture_receipt(event)
         if old is not None:
             return old
         observed_at = event_capture_observed_at(event)
@@ -137,19 +305,19 @@ class CaptureRuntime:
             result=await _in_thread(self.store.stage,prepared,generation=self.generation,authorize=authorize)
             if result['status'] in {'staged','uncertain','retry_due'}:
                 result=await _in_thread(self.store.commit,prepared['operation'],generation=self.generation,authorize=authorize)
-            setattr(event,'_memory_capture_receipt',result)
+            set_incoming_capture_receipt(event,result)
             self.wake.set()
             return result
         except (ValueError,UnicodeError) as exc:
             result={'status':'held','reason':str(exc),'durably_staged':False}
         except Exception as exc:
             result={'status':'uncertain','reason':type(exc).__name__}
-        setattr(event,'_memory_capture_receipt',result)
+        set_incoming_capture_receipt(event,result)
         self.last_error=result['reason']
         self.wake.set()
         return result
 
-    async def submit(self, identity, request, *, authorize=lambda: True):
+    async def submit(self, identity, request, *, authorize=lambda: True, event=None):
         if not self.allowed(identity) or not authorize():
             return {'status':'excluded','reason':'capture_disabled'}
         prepared=await _in_thread(self.store.prepare,identity,**request)
@@ -157,17 +325,26 @@ class CaptureRuntime:
         result=await _in_thread(self.store.stage,prepared,generation=self.generation,authorize=check)
         if result['status'] in {'staged','uncertain','retry_due'}:
             result=await _in_thread(self.store.commit,prepared['operation'],generation=self.generation,authorize=check)
-        if result.get('status')=='committed' and identity['direction']=='outgoing' and hasattr(self.service,'_summary_workers'):
-            ctx=SessionContext(scope=identity['scope'],session_id=identity['session'],platform=identity['platform'],
-                               bot_id=identity['bot'],persona_id=identity['persona'],
-                               user_id=identity['audience'] if identity['scope']=='private' else '',
-                               group_id=identity['audience'] if identity['scope']=='group' else '')
-            try:
-                self.service._schedule_session_summary(ctx,reason='confirmed_source')
-            except Exception as exc:
-                # Submission already committed; an optional summary must not
-                # turn its receipt into an uncertain source-write result.
-                self.last_error=type(exc).__name__
+        if result.get('status')=='committed' and identity['direction']=='outgoing':
+            if event is not None:
+                set_outgoing_capture_receipt(event, result)
+            remember_dedupe = getattr(self.service, '_remember_outgoing_capture_dedupe', None)
+            if callable(remember_dedupe):
+                try:
+                    remember_dedupe(identity.get('session', ''), str(request.get('body') or ''))
+                except Exception:
+                    pass
+            if hasattr(self.service,'_summary_workers'):
+                ctx=SessionContext(scope=identity['scope'],session_id=identity['session'],platform=identity['platform'],
+                                   bot_id=identity['bot'],persona_id=identity['persona'],
+                                   user_id=identity['audience'] if identity['scope']=='private' else '',
+                                   group_id=identity['audience'] if identity['scope']=='group' else '')
+                try:
+                    self.service._schedule_session_summary(ctx,reason='confirmed_source')
+                except Exception as exc:
+                    # Submission already committed; an optional summary must not
+                    # turn its receipt into an uncertain source-write result.
+                    self.last_error=type(exc).__name__
         self.wake.set()
         return result
 
@@ -248,7 +425,7 @@ class CaptureRuntime:
 
         try:
             result=await asyncio.to_thread(run_sync)
-            setattr(event,'_memory_capture_receipt',result)
+            set_incoming_capture_receipt(event,result)
             if not isinstance(result, dict) or result.get('status') not in {'committed', 'excluded'}:
                 self.wake.set()
             return result
@@ -256,7 +433,7 @@ class CaptureRuntime:
             result={'status':'held','reason':str(exc),'durably_staged':False}
         except Exception as exc:
             result={'status':'uncertain','reason':type(exc).__name__}
-        setattr(event,'_memory_capture_receipt',result)
+        set_incoming_capture_receipt(event,result)
         self.last_error=result['reason']
         self.wake.set()
         return result
@@ -337,8 +514,7 @@ class CaptureRuntime:
             (r for r in reversed(receipts) if isinstance(r, dict) and r.get('status') == 'committed'),
             receipts[-1],
         )
-        setattr(event, '_memory_capture_receipts', receipts)
-        setattr(event, '_memory_capture_receipt', primary)
+        set_incoming_capture_receipt(event, primary, receipts=receipts)
         if any(not isinstance(r, dict) or r.get('status') not in {'committed', 'excluded'} for r in receipts):
             self.wake.set()
         return primary

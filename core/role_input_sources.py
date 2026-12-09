@@ -315,7 +315,8 @@ class RoleSourceSession:
             if (ctx is None or read_context_key(ctx) != read_context_key(self.ctx)
                     or scope != self.context.scope.to_dict()):
                 raise ValueError('memory_role_identity_changed')
-        receipt = getattr(event, '_memory_capture_receipt', None)
+        from .capture_runtime import get_incoming_capture_receipt
+        receipt = get_incoming_capture_receipt(event)
         operation = receipt.get('operation') if isinstance(receipt, dict) else None
         text = getattr(event, 'message_str', '')
         if not isinstance(operation, str) or not operation or not isinstance(text, str):
