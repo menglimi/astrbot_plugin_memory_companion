@@ -285,11 +285,33 @@ async def build_operational_report(service: Any) -> dict[str, Any]:
     high_conflicts = [item for item in conflicts if item.get("level") == "high"]
     mode = clean_text(service.config.get("retrieval.mode", "auto"), 40) or "auto"
     embedding_enabled = service.config.bool("retrieval.embedding_enabled", False)
+    rerank_diag: dict[str, Any] = {}
+    diagnose_rerank = getattr(service, "diagnose_rerank_provider_status", None)
+    if callable(diagnose_rerank):
+        try:
+            rerank_diag = dict(await diagnose_rerank() or {})
+        except Exception:
+            rerank_diag = {}
+    rerank_reason = clean_text(rerank_diag.get("reason"), 60)
+    configured_rerank_id = clean_text(service.config.get("retrieval.rerank_provider_id", ""), 160)
     warnings: list[str] = []
     if high_conflicts:
         warnings.append(f"检测到 {len(high_conflicts)} 个高风险记忆插件目录，请确认未重复启用注入。")
-    if mode == "rerank" and not clean_text(service.config.get("retrieval.rerank_provider_id", ""), 160):
-        warnings.append("当前强制 rerank 但未指定 Provider；失败时会回退 basic。")
+    if rerank_reason == "no_rerank_configured":
+        warnings.append("当前检索模式启用了 Rerank，但 AstrBot 尚未配置任何可用重排 Provider；召回将回退 basic。")
+    elif rerank_reason == "rerank_disabled_in_astrbot":
+        warnings.append("指定的 Rerank Provider 在 AstrBot 模型配置中处于未启用状态（enable=false）；召回将回退 basic。")
+    elif rerank_reason == "rerank_session_terminated":
+        warnings.append("检测到已失效的旧 Rerank Provider 会话（热重载残留），当前无存活重排实例；请检查 AstrBot 重排 Provider 状态。")
+    elif rerank_reason == "rerank_id_not_found":
+        warnings.append(f"配置的重排 Provider ID（{configured_rerank_id}）未匹配任何存活实例；请在记忆面板下拉列表中选择正式 Provider ID。")
+    elif rerank_reason == "rerank_model_ambiguous":
+        warnings.append(f"配置的重排标识（{configured_rerank_id}）同时匹配到多个重排模型，请改填唯一的 Provider ID。")
+    elif rerank_reason == "ready_via_model_name":
+        resolved_id = clean_text(rerank_diag.get("resolved_provider_id"), 160)
+        warnings.append(f"当前通过模型名兼容命中了重排 Provider（{resolved_id}），建议将 rerank_provider_id 改为正式 ID。")
+    elif mode == "rerank" and not configured_rerank_id and not rerank_diag:
+        warnings.append("当前强制 rerank 但未指定 Provider；将尝试自动探测，失败时回退 basic。")
     if embedding_enabled and not clean_text(service.config.get("retrieval.embedding_provider_id", ""), 160):
         warnings.append("Embedding 已启用但未指定 Provider，将依赖自动发现。")
     if calls <= 0:
@@ -311,6 +333,7 @@ async def build_operational_report(service: Any) -> dict[str, Any]:
             "embedding_enabled": embedding_enabled,
             "zero_external_retrieval_calls": mode == "basic" and not embedding_enabled,
             "last_path": dict(getattr(service, "_last_retrieval_path_info", {}) or {}),
+            "rerank_diagnostics": rerank_diag,
         },
         "cache": {
             **cache,
