@@ -213,6 +213,7 @@ def _build_summarizer_schema_cached(
         "summary_refs": _str_array(),
         "no_memory_reason": _str_field(),
         "summary": _str_field(),
+        "summary_epistemic_stance": _str_field(enum=_EPISTEMIC_STANCES),
         "canonical_summary": _str_field(),
         "topics": _str_array(),
         "key_facts": _arr_field(key_fact_item),

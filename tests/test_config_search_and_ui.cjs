@@ -348,9 +348,30 @@ test("module config: all 31 schema modules have pure-Chinese labels and fallback
   assert.equal(moduleLabel("unmapped_future_mod", { description: "未来新模块" }), "未来新模块");
   assert.equal(moduleLabel("unmapped_bare_mod", {}), "unmapped_bare_mod");
 
-  // 副标题优先 hint，不再回落暴露英文 key
+  // 副标题优先 hint，无 hint 时不再回落暴露英文 key
   assert.equal(moduleSubtitle("memory_humanization", realSchema.memory_humanization), realSchema.memory_humanization.hint);
-  assert.equal(moduleSubtitle("identity", realSchema.identity), "");
+  assert.equal(moduleSubtitle("identity", realSchema.identity), realSchema.identity.hint);
+  assert.equal(moduleSubtitle("identity", { description: "跨平台身份" }), "");
+
+  // 全部含英文枚举值的下拉项必须配备等长中文 labels 数组（AstrBot 原生配置页免猜英文）
+  let englishEnumCount = 0;
+  for (const [modId, modDef] of Object.entries(realSchema)) {
+    assert.ok(String(modDef.hint || "").trim().length > 0, `模块 ${modId} 缺少中文 hint`);
+    for (const [fieldKey, fieldDef] of Object.entries(modDef.items || {})) {
+      if (!Array.isArray(fieldDef.options) || fieldDef.options.length === 0) continue;
+      const hasAsciiOption = fieldDef.options.some((opt) => /[A-Za-z_]/.test(String(opt)));
+      if (!hasAsciiOption) continue;
+      englishEnumCount += 1;
+      assert.ok(
+        Array.isArray(fieldDef.labels) && fieldDef.labels.length === fieldDef.options.length,
+        `_conf_schema.json ${modId}.${fieldKey} 含英文 options，必须配齐等长中文 labels`
+      );
+      for (const lbl of fieldDef.labels) {
+        assert.ok(/[\u4e00-\u9fff]/.test(String(lbl)), `${modId}.${fieldKey} 的 labels 条目应含中文: ${lbl}`);
+      }
+    }
+  }
+  assert.ok(englishEnumCount >= 12, `预期至少校验 12 个英文枚举项，实际为 ${englishEnumCount}`);
 
   // CONFIG_COMMON_KEYS 补齐核验
   assert.ok(CONFIG_COMMON_KEYS.identity.includes("merge_platform_accounts"));

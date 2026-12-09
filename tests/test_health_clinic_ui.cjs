@@ -88,7 +88,7 @@ function loadHealthClinicRuntime(overrides) {
     prefersReducedMotion: () => true,
     apiGet: async (url) => {
       calls.push({ method: "GET", url });
-      return { ok: true, scan: { probes: [], healthy_count: 5, issue_count: 0, total_probes: 5 } };
+      return { ok: true, scan: { probes: [], healthy_count: 6, issue_count: 0, total_probes: 6 } };
     },
     apiPost: async (url, body) => {
       calls.push({ method: "POST", url, body });
@@ -226,7 +226,7 @@ test("健康诊所 CSS 严守纯设计令牌：0 #hex、0 rgb/rgba、0 backdrop-
   }
 });
 
-test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS 严格转义", () => {
+test("renderHealthClinicCard 正确展示 6/6 健康、动态探针数、第 6 探针防出戏归档与 XSS 严格转义", () => {
   const { renderHealthClinicCard } = loadHealthClinicRuntime();
 
   const healthyHtml = renderHealthClinicCard(
@@ -234,9 +234,9 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
       ok: true,
       scan: {
         overall_status: "healthy",
-        healthy_count: 5,
+        healthy_count: 6,
         issue_count: 0,
-        total_probes: 5,
+        total_probes: 6,
         total_affected: 0,
         duration_ms: 2.4,
         probes: [
@@ -247,6 +247,7 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
             title_zh: "OneBot 平台别名冲突",
             summary_zh: "未发现冲突",
             description_zh: "检查平台别名",
+            action_hint_zh: "合并平台别名映射",
             affected_count: 0,
             sample_items: [],
             fixable: false,
@@ -257,8 +258,11 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
     null
   );
   assert.match(healthyHtml, /id="healthClinicCard"/);
-  assert.match(healthyHtml, /5\/5 项全部健康/);
+  assert.match(healthyHtml, /6 项纯只读诊断探针/);
+  assert.doesNotMatch(healthyHtml, /5 项纯只读/);
+  assert.match(healthyHtml, /6\/6 项全部健康/);
   assert.match(healthyHtml, /data-clinic-preview="onebot_platform_alias_conflict"/);
+  assert.match(healthyHtml, /修复方式：合并平台别名映射/);
   assert.match(healthyHtml, /当前健康<\/button>/);
 
   const dirtyHtml = renderHealthClinicCard(
@@ -267,9 +271,9 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
       scan: {
         overall_status: "needs_attention",
         healthy_count: 4,
-        issue_count: 1,
-        total_probes: 5,
-        total_affected: 2,
+        issue_count: 2,
+        total_probes: 6,
+        total_affected: 3,
         duration_ms: 3.1,
         probes: [
           {
@@ -279,6 +283,7 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
             title_zh: '幽灵人物 <img src=x onerror="alert(1)">',
             summary_zh: '发现 2 条幽灵行 <script>evil()</script>',
             description_zh: "检查 memory_count=0",
+            action_hint_zh: '清理残留 <script>hint()</script>',
             affected_count: 2,
             sample_items: [
               {
@@ -286,6 +291,18 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
                 detail_zh: "自动残留行",
               },
             ],
+            fixable: true,
+          },
+          {
+            probe_id: "meta_narrative_pollution",
+            healthy: false,
+            severity: "warn",
+            title_zh: "防出戏体检 · 出戏旧记忆扫描",
+            summary_zh: "发现 1 条出戏旧摘要",
+            description_zh: "自动排查跳出角色视角的出戏旧摘要，一键安全归档移出召回并完整保留原文。",
+            action_hint_zh: "安全归档：将出戏旧摘要移出日常召回，原文与对话记录 100% 完整保留。",
+            affected_count: 1,
+            sample_items: [],
             fixable: true,
           },
         ],
@@ -297,9 +314,12 @@ test("renderHealthClinicCard 正确展示 5/5 健康与待处理项，并对 XSS
       backup: { filename: 'mem.<script>x</script>.db' },
     }
   );
-  assert.match(dirtyHtml, /发现 1 项待处理（共 2 处）/);
+  assert.match(dirtyHtml, /发现 2 项待处理（共 3 处）/);
   assert.match(dirtyHtml, /data-clinic-repair="ghost_person_weight_rows"/);
   assert.match(dirtyHtml, /自动备份并一键修复/);
+  assert.match(dirtyHtml, /data-clinic-repair="meta_narrative_pollution"[^>]*>自动备份并一键归档<\/button>/);
+  assert.match(dirtyHtml, /防出戏体检 · 出戏旧记忆扫描/);
+  assert.match(dirtyHtml, /修复方式：安全归档：将出戏旧摘要移出日常召回/);
   assert.doesNotMatch(dirtyHtml, /<script>/i, "禁止未转义 script 标签");
   assert.doesNotMatch(dirtyHtml, /<img src=x/i, "禁止未转义 img 注入");
   assert.doesNotMatch(dirtyHtml, /<svg onload=/i, "禁止未转义 svg 注入");
@@ -364,21 +384,39 @@ test("renderHealthClinicPreviewHtml 与 showHealthClinicPreviewModal 干跑展�
   assert.equal(true, rt.appended[0].removed);
 });
 
-test("search-engine.js 收录记忆健康诊所快捷入口且不抢占数据库体检首命中", () => {
+test("search-engine.js 收录记忆健康诊所 6 项探针（含防出戏/一键归档）且不抢占数据库体检首命中", () => {
   const entries = engine.getPanelSearchEntries();
   const clinicEntry = entries.find((item) => item.key === "maintenance.health_clinic");
   assert.ok(clinicEntry, "应注册 maintenance.health_clinic 快捷入口");
   assert.equal("migrate", clinicEntry.viewId);
   assert.equal("healthClinicCard", clinicEntry.focusTarget);
+  assert.match(clinicEntry.desc, /6 项只读诊断探针/);
+  assert.doesNotMatch(clinicEntry.desc, /5 项只读诊断探针/);
 
   const index = engine.prepare(entries);
-  for (const query of ["记忆健康诊所", "健康诊所", "jkzs"]) {
+  for (const query of [
+    "记忆健康诊所",
+    "健康诊所",
+    "jkzs",
+    "防出戏",
+    "出戏",
+    "戏内",
+    "元叙事",
+    "角色扮演污染",
+    "一键归档",
+    "meta_narrative_pollution",
+    "fcx",
+  ]) {
     const clinicHit = engine.search(index, query, { limit: 3 });
+    assert.ok(clinicHit.length > 0, `搜「${query}」应有命中结果`);
     assert.equal("maintenance.health_clinic", clinicHit[0].item.key, `搜「${query}」应首条命中 maintenance.health_clinic`);
   }
 
   const dbHit = engine.search(index, "数据库体检", { limit: 3 });
   assert.equal("maintenance.db_optimize", dbHit[0].item.key, "不得破坏数据库体检首命中排序");
+
+  const batchHit = engine.search(index, "批量操作", { limit: 3 });
+  assert.equal("inspect.batch", batchHit[0].item.key, "不得破坏记忆批量操作首命中排序");
 
   // Repair flow refreshes shadow embedding card alongside backups & DB health
   const appSource = fs.readFileSync(APP_JS_PATH, "utf8");

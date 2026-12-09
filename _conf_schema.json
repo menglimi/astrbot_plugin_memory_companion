@@ -90,7 +90,10 @@
           "summary_first",
           "explicit_only"
         ],
-        "default": "summary_first"
+        "labels": [
+          "混合模式：即时抽取 + 阶段总结（hybrid）",
+          "阶段总结优先：由模型统一整理长期记忆（summary_first）",
+          1"summary_first"
       },
       "record_relationship_edges": {
         "description": "记录关系边",
@@ -118,11 +121,15 @@
       },
       "write_gate_engine": {
         "description": "写入与伤痕智能门控引擎",
-        "hint": "控制写入显著性、记忆反应分类与伤痕场景敏感度门控。auto_jev 在 AstrBot 配置了 Laya / Gemini Decision 快速决策模型时自动启用，未配置或仅配置付费决策模型时零延迟静默回退本地规则。",
+        "hint": "控制写入显著性、记忆反应分类与伤痕场景敏感度门控。auto_jev（推荐）在 AstrBot 配置了 Laya / Gemini Decision 快速决策模型时自动启用，未配置或仅配置付费决策模型时零延迟静默回退本地规则；rules_only 强制仅使用本地确定性规则，不发起任何外部模型调用。",
         "type": "string",
         "options": [
           "auto_jev",
           "rules_only"
+        ],
+        "labels": [
+          "智能自动：有快速决策模型时自动启用，否则回退本地规则（auto_jev · 推荐）",
+          "仅本地规则：纯本地零网络调用（rules_only）"
         ],
         "default": "auto_jev"
       }
@@ -537,13 +544,19 @@
       },
       "structured_output_mode": {
         "description": "结构化输出模式",
-        "hint": "控制记忆总结、睡眠衰减、审计与历史导入调用模型时的 JSON 结构化输出协议。auto 会按服务商自动探测 L1 严格 Schema → L2 JSON 对象 / Gemini JSON / Anthropic 工具 → L3 提示词解析，并用 30 分钟负能力缓存避免重复报错。",
+        "hint": "控制记忆总结、睡眠衰减、审计与历史导入调用模型时的 JSON 结构化输出协议。auto（推荐）按服务商自动探测 L1 严格 Schema → L2 JSON 对象 / Gemini JSON / Anthropic 工具 → L3 提示词解析，并用 30 分钟负能力缓存避免重复报错；json_schema 优先启用严格 Schema 字段约束；json_object 强制使用广泛兼容的 JSON 对象模式；off 关闭原生结构化约束，仅依赖提示词与本地解析器。",
         "type": "string",
         "options": [
           "auto",
           "json_schema",
           "json_object",
           "off"
+        ],
+        "labels": [
+          "智能自动：按服务商逐级探测并缓存能力（auto · 推荐）",
+          "严格 Schema 约束（json_schema）",
+          "通用 JSON 对象模式（json_object）",
+          "关闭原生约束：仅靠提示词与解析器（off）"
         ],
         "default": "auto"
       },
@@ -958,6 +971,11 @@
           "basic",
           "rerank"
         ],
+        "labels": [
+          "智能自动：有重排模型时自动启用（auto · 推荐）",
+          "基础检索：语义 + 关键词，不调用重排（basic）",
+          "强制重排：优先调用重排模型（rerank）"
+        ],
         "default": "auto"
       },
       "rerank_provider_id": {
@@ -1051,6 +1069,11 @@
           "equal",
           "minecraft",
           "qq"
+        ],
+        "labels": [
+          "不分主次（equal · 默认）",
+          "游戏内记忆优先（minecraft）",
+          "QQ 聊天记忆优先（qq）"
         ],
         "default": "equal"
       },
@@ -1308,6 +1331,10 @@
         "options": [
           "float32",
           "float16"
+        ],
+        "labels": [
+          "标准精度：精度无损、空间减半（float32 · 推荐）",
+          "半精度省流：空间直降 75%、适合低配机（float16）"
         ]
       },
       "vector_snapshot_cache_mb": {
@@ -2046,6 +2073,11 @@
           "guarded_companion",
           "companion_augmented"
         ],
+        "labels": [
+          "按当前消息检索：默认最稳妥（current_message）",
+          "带保护的陪伴协同：主题相关时扩展（guarded_companion）",
+          "陪伴上下文增强：旧式直接拼接（companion_augmented）"
+        ],
         "default": "current_message"
       },
       "include_intent_diagnostics": {
@@ -2612,6 +2644,10 @@
         "options": [
           "auto",
           "pending"
+        ],
+        "labels": [
+          "直接生效：导入后立即参与召回（auto）",
+          "进入待复核：人工确认后再召回（pending）"
         ],
         "default": "auto"
       }
@@ -3205,7 +3241,7 @@
       "profile": {
         "type": "string",
         "description": "性能档位",
-        "hint": "控制数据库缓存、内存映射、读连接池、向量精度与回复等待保护。auto 会自动识别本机与容器 cgroup 内存限额并推荐最稳妥档位。",
+        "hint": "控制数据库缓存、内存映射、读连接池、向量精度与回复等待保护。auto（推荐）自动识别本机与容器内存限额并匹配稳妥档位；eco 省资源防爆内存（1–2G 低配/容器）；balanced 均衡流畅（4–8G 日常主机）；turbo 全开缓存与并发（16G+ 大库）；compat 慢盘稳妥兼容（机械硬盘/NAS/弱网）。",
         "default": "auto",
         "options": [
           "auto",
@@ -3213,6 +3249,13 @@
           "balanced",
           "turbo",
           "compat"
+        ],
+        "labels": [
+          "智能自动：按本机与容器内存自动推荐（auto · 推荐）",
+          "省资源：适合 1–2G 低配云服 / Docker 容器（eco）",
+          "均衡推荐：适合 4–8G 日常主机（balanced）",
+          "高性能：适合 16G+ 桌面机与大记忆库（turbo）",
+          "慢盘稳妥兼容：适合机械硬盘 / NAS / 弱网（compat）"
         ]
       },
       "sqlite_cache_size_mb": {
@@ -3263,6 +3306,11 @@
           "auto",
           "NORMAL",
           "FULL"
+        ],
+        "labels": [
+          "跟随性能档位（auto · 默认）",
+          "速度与安全兼顾（NORMAL · 推荐）",
+          "每次提交强刷磁盘防断电（FULL）"
         ]
       }
     }
@@ -3270,6 +3318,7 @@
   "identity": {
     "type": "object",
     "description": "跨平台身份",
+    "hint": "控制同一人物在不同聊天平台或账号下的身份识别与合并策略。",
     "items": {
       "merge_platform_accounts": {
         "type": "bool",
@@ -3359,7 +3408,7 @@
       "perf_tier": {
         "type": "string",
         "description": "记忆星图性能档位",
-        "hint": "follow_global 表示自动跟随全局「性能调优」档位（推荐）；也可单独为记忆星图指定省资源 / 均衡推荐 / 高性能 / 慢盘兼容档位，互不影响主记忆检索。",
+        "hint": "follow_global（推荐）自动跟随全局「性能调优」档位；也可单独为记忆星图指定 eco（省资源）/ balanced（均衡推荐）/ turbo（高性能）/ compat（慢盘兼容），互不影响主记忆检索。",
         "default": "follow_global",
         "options": [
           "follow_global",
@@ -3367,6 +3416,13 @@
           "balanced",
           "turbo",
           "compat"
+        ],
+        "labels": [
+          "跟随全局性能档位（follow_global · 推荐）",
+          "省资源：低配机 / 容器（eco）",
+          "均衡推荐：日常主机（balanced）",
+          "高性能：高配机 / 大记忆库（turbo）",
+          "慢盘稳妥兼容（compat）"
         ]
       },
       "max_vector_points": {
@@ -3432,6 +3488,12 @@
           "laya_only",
           "rules_only",
           "off"
+        ],
+        "labels": [
+          "智能自动：复用决策总线并安全降级（auto · 推荐）",
+          "仅用语义决策模型（laya_only）",
+          "仅用本地快速规则（rules_only）",
+          "关闭语义召回门控（off）"
         ]
       },
       "timeout_seconds": {

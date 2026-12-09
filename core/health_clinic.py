@@ -15,6 +15,9 @@ semantic vector recall, or clutter person tables:
    fingerprints or non-finite (``NaN``/``Inf``) / all-zero / malformed vectors.
 5. ``ghost_person_weight_rows``: Auto-generated ``person_weights`` rows with
    ``memory_count == 0`` and no manual edits (``source == 'auto'``, ``correction == 0``).
+6. ``meta_narrative_pollution``: Active summary memories whose local embedding
+   jumps sharply toward an out-of-character meta-narrative prototype compared to
+   their raw conversation evidence (Semantic Prototype Delta; zero keyword lists).
 
 All repair operations enforce a fail-closed cold SQLite backup prior to any write,
 avoid ``executescript()`` inside transactions, chunk ``IN (?)`` queries to <= 450
@@ -27,6 +30,8 @@ import asyncio
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
+import inspect
 import logging
 import math
 import os
@@ -68,6 +73,7 @@ PROBE_LEGACY_PARTIAL_EDGE_INDEX = "legacy_partial_edge_index"
 PROBE_EMPTY_TEXT_FTS_DRIFT = "empty_text_fts_drift"
 PROBE_EMBEDDING_FINGERPRINT_MISMATCH = "embedding_fingerprint_mismatch"
 PROBE_GHOST_PERSON_WEIGHT_ROWS = "ghost_person_weight_rows"
+PROBE_META_NARRATIVE_POLLUTION = "meta_narrative_pollution"
 
 HEALTH_CLINIC_PROBES: tuple[str, ...] = (
     PROBE_ONEBOT_ALIAS_CONFLICT,
@@ -75,11 +81,30 @@ HEALTH_CLINIC_PROBES: tuple[str, ...] = (
     PROBE_EMPTY_TEXT_FTS_DRIFT,
     PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
     PROBE_GHOST_PERSON_WEIGHT_ROWS,
+    PROBE_META_NARRATIVE_POLLUTION,
 )
 
 HEALTH_CLINIC_PROBE_SET: frozenset[str] = frozenset(HEALTH_CLINIC_PROBES)
 
 EMBEDDING_REBUILD_HINT_KEY = "health_clinic_embedding_rebuild_ready"
+META_OOC_PROTOTYPE_METADATA_KEY = "health_clinic_meta_ooc_prototype_v1"
+
+# Semantic prototype concept anchors used ONLY for local vector centroid
+# projection (never substring- or regex-matched against memory text).
+META_OOC_PROTOTYPE_ANCHORS: tuple[str, ...] = (
+    "这段对话被标注为脱离现实的虚构情景演绎与预设剧本互动",
+    "旁观者跳出共同生活语境，将日常相处评判为按设定执行的台词表演",
+    "对语言模型人设框架、提示词约束与元叙事边界的局外抽离评述",
+)
+DIEGETIC_PROTOTYPE_ANCHORS: tuple[str, ...] = (
+    "我们今天在日常相处里一起聊天、分享生活细节和彼此的真实心情",
+    "记下对方喜欢的饮食、作息习惯、约好的安排以及相处时的温暖瞬间",
+    "两个人自然陪伴对话中产生的真实情绪回应与后续约定",
+)
+
+DEFAULT_META_OOC_MIN_SIMILARITY = 0.62
+DEFAULT_META_OOC_MIN_DELTA = 0.14
+DEFAULT_META_OOC_NO_EVIDENCE_SIMILARITY = 0.78
 
 _ONEBOT_EXACT_ALIASES: frozenset[str] = frozenset(
     {
@@ -284,7 +309,11 @@ def _has_all_triggers(conn: sqlite3.Connection, trigger_names: Sequence[str]) ->
 def _clear_store_clinic_caches(store: Any) -> None:
     if store is None:
         return
-    for attr in ("_health_clinic_probe3_cache", "_health_clinic_probe4_cache"):
+    for attr in (
+        "_health_clinic_probe3_cache",
+        "_health_clinic_probe4_cache",
+        "_health_clinic_meta_evidence_cache",
+    ):
         if hasattr(store, attr):
             try:
                 setattr(store, attr, None)
@@ -2418,11 +2447,686 @@ def _apply_ghost_person_weight_rows_sync(store: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Probe 6: Meta-narrative / out-of-character pollution via Semantic Prototype Delta
+# ---------------------------------------------------------------------------
+
+def _l2_normalize_vector(vec: Sequence[float] | Any) -> list[float]:
+    """Return a finite L2-normalized float list, or [] if invalid/zero-norm."""
+    if vec is None:
+        return []
+    try:
+        values = [float(x) for x in vec]
+    except Exception:
+        return []
+    if not values:
+        return []
+    if any(not math.isfinite(x) for x in values):
+        return []
+    norm = math.hypot(*values)
+    if not math.isfinite(norm) or norm <= 1e-12:
+        return []
+    return [x / norm for x in values]
+
+
+def _decode_unit_embedding_vector(raw_vector: Any, declared_dim: int) -> list[float]:
+    """Decode a stored ``memory_embeddings.vector`` blob into a unit-norm vector."""
+    dim = int(declared_dim or 0)
+    if dim <= 0 or raw_vector is None:
+        return []
+    if _np is not None and isinstance(raw_vector, (bytes, bytearray, memoryview)):
+        nbytes = len(raw_vector)
+        if nbytes == dim * 4:
+            arr = _np.frombuffer(raw_vector, dtype=_NP_F32).astype(_NP_F64)
+        elif nbytes == dim * 2:
+            arr = _np.frombuffer(raw_vector, dtype=_NP_F16).astype(_NP_F64)
+        elif nbytes == dim * 8:
+            arr = _np.frombuffer(raw_vector, dtype=_NP_F64)
+        else:
+            return []
+        if not bool(_np.isfinite(arr).all()):
+            return []
+        norm = float(math.sqrt(float(_np.dot(arr, arr))))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            return []
+        return (arr / norm).tolist()
+    try:
+        vec = _unpack_embedding_vector(raw_vector)
+    except Exception:
+        return []
+    if not vec or len(vec) != dim:
+        return []
+    return _l2_normalize_vector(vec)
+
+
+def _cosine_similarity(unit_a: Sequence[float], unit_b: Sequence[float]) -> float:
+    """Compute cosine similarity between two equal-length unit vectors."""
+    if not unit_a or len(unit_a) != len(unit_b):
+        return 0.0
+    if _np is not None:
+        val = float(_np.dot(_np.asarray(unit_a, dtype=_NP_F64), _np.asarray(unit_b, dtype=_NP_F64)))
+    else:
+        val = float(sum(a * b for a, b in zip(unit_a, unit_b)))
+    if not math.isfinite(val):
+        return 0.0
+    return max(-1.0, min(1.0, val))
+
+
+def _compute_unit_centroid(vectors: Sequence[Sequence[float]]) -> list[float]:
+    """Average L2-normalized vectors into a single unit-norm prototype centroid."""
+    normalized = [_l2_normalize_vector(vec) for vec in vectors]
+    normalized = [vec for vec in normalized if vec]
+    if not normalized:
+        return []
+    dim = len(normalized[0])
+    compatible = [vec for vec in normalized if len(vec) == dim]
+    if not compatible:
+        return []
+    summed = [0.0] * dim
+    for vec in compatible:
+        for idx, value in enumerate(vec):
+            summed[idx] += value
+    return _l2_normalize_vector(summed)
+
+
+def _evidence_text_hash(evidence: str) -> str:
+    return hashlib.sha256(evidence.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def _normalize_meta_prototype_payload(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    ooc = _l2_normalize_vector(raw.get("ooc_centroid"))
+    if not ooc:
+        return None
+    dim = int(raw.get("dimension") or len(ooc))
+    if dim != len(ooc):
+        return None
+    diegetic = _l2_normalize_vector(raw.get("diegetic_centroid"))
+    if diegetic and len(diegetic) != dim:
+        diegetic = []
+    return {
+        "provider_id": clean_text(raw.get("provider_id"), 160),
+        "dimension": dim,
+        "ooc_centroid": ooc,
+        "diegetic_centroid": diegetic,
+        "updated_at": clean_text(raw.get("updated_at"), 64),
+    }
+
+
+def _read_meta_ooc_prototype(
+    conn: sqlite3.Connection,
+    *,
+    service: Any = None,
+) -> dict[str, Any] | None:
+    override = getattr(service, "_health_clinic_meta_prototype", None) if service is not None else None
+    parsed_override = _normalize_meta_prototype_payload(override)
+    if parsed_override is not None:
+        return parsed_override
+    if not _table_exists(conn, "schema_metadata"):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT value FROM schema_metadata WHERE key = ?",
+            (META_OOC_PROTOTYPE_METADATA_KEY,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    raw_val = row["value"] if isinstance(row, sqlite3.Row) else row[0]
+    return _normalize_meta_prototype_payload(json_loads(raw_val, {}))
+
+
+def save_meta_ooc_prototype_sync(
+    store: Any,
+    *,
+    ooc_centroid: Sequence[float],
+    provider_id: str = "",
+    diegetic_centroid: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Persist a unit-normalized local meta-OOC prototype vector in ``schema_metadata``."""
+    ooc_unit = _l2_normalize_vector(ooc_centroid)
+    if not ooc_unit:
+        raise ValueError("ooc_centroid must be a non-zero finite vector")
+    diegetic_unit = _l2_normalize_vector(diegetic_centroid) if diegetic_centroid else []
+    if diegetic_unit and len(diegetic_unit) != len(ooc_unit):
+        raise ValueError("diegetic_centroid dimension must match ooc_centroid")
+    now = utc_now()
+    payload = {
+        "provider_id": clean_text(provider_id, 160),
+        "dimension": len(ooc_unit),
+        "ooc_centroid": [round(val, 6) for val in ooc_unit],
+        "diegetic_centroid": [round(val, 6) for val in diegetic_unit] if diegetic_unit else [],
+        "updated_at": now,
+    }
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            if not _table_exists(conn, "schema_metadata"):
+                raise HealthClinicError("缺少 schema_metadata 表，无法持久化语义原型向量")
+            conn.execute(
+                """
+                INSERT INTO schema_metadata(key, value, updated_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (META_OOC_PROTOTYPE_METADATA_KEY, json_dumps(payload), now),
+            )
+    return payload
+
+
+def _get_meta_evidence_cache(store: Any, service: Any = None) -> dict[tuple[str, int, str], list[float]]:
+    for holder in (store, service):
+        if holder is None:
+            continue
+        existing = getattr(holder, "_health_clinic_meta_evidence_cache", None)
+        if isinstance(existing, dict):
+            return existing
+    if store is not None:
+        fresh: dict[tuple[str, int, str], list[float]] = {}
+        try:
+            setattr(store, "_health_clinic_meta_evidence_cache", fresh)
+            return fresh
+        except Exception:
+            return fresh
+    return {}
+
+
+def _meta_probe_thresholds(service: Any = None) -> tuple[float, float, float]:
+    min_sim = DEFAULT_META_OOC_MIN_SIMILARITY
+    min_delta = DEFAULT_META_OOC_MIN_DELTA
+    no_ev_sim = DEFAULT_META_OOC_NO_EVIDENCE_SIMILARITY
+    cfg = getattr(service, "config", None) if service is not None else None
+    getter = getattr(cfg, "float", None)
+    if callable(getter):
+        try:
+            min_sim = max(0.1, min(0.99, float(getter("health_clinic.meta_ooc_min_similarity", min_sim))))
+            min_delta = max(0.01, min(0.95, float(getter("health_clinic.meta_ooc_min_delta", min_delta))))
+            no_ev_sim = max(
+                min_sim,
+                min(0.99, float(getter("health_clinic.meta_ooc_no_evidence_similarity", no_ev_sim))),
+            )
+        except Exception:
+            pass
+    return min_sim, min_delta, no_ev_sim
+
+
+def _inspect_meta_narrative_pollution(
+    conn: sqlite3.Connection,
+    *,
+    service: Any = None,
+    store: Any = None,
+    embed_fn: Any = None,
+    min_similarity: float | None = None,
+    min_delta: float | None = None,
+    no_evidence_similarity: float | None = None,
+) -> dict[str, Any]:
+    """Detect active summary memories with high Semantic Prototype Delta toward meta-OOC framing."""
+    if not _table_exists(conn, "memories") or not _table_exists(conn, "memory_embeddings"):
+        return {
+            "prototype_ready": False,
+            "provider_id": "",
+            "dimension": 0,
+            "scanned_count": 0,
+            "pending_evidence": [],
+            "flagged_rows": [],
+        }
+
+    prototype = _read_meta_ooc_prototype(conn, service=service)
+    if prototype is None:
+        return {
+            "prototype_ready": False,
+            "provider_id": "",
+            "dimension": 0,
+            "scanned_count": 0,
+            "pending_evidence": [],
+            "flagged_rows": [],
+        }
+
+    proto_provider = prototype["provider_id"]
+    proto_dim = int(prototype["dimension"])
+    ooc_centroid = prototype["ooc_centroid"]
+    diegetic_centroid = prototype.get("diegetic_centroid") or []
+
+    default_min_sim, default_min_delta, default_no_ev_sim = _meta_probe_thresholds(service)
+    eff_min_sim = float(default_min_sim if min_similarity is None else min_similarity)
+    eff_min_delta = float(default_min_delta if min_delta is None else min_delta)
+    eff_no_ev_sim = float(
+        default_no_ev_sim if no_evidence_similarity is None else no_evidence_similarity
+    )
+
+    sync_embed = embed_fn or (
+        getattr(service, "_health_clinic_meta_embed_sync", None) if service is not None else None
+    )
+    evidence_cache = _get_meta_evidence_cache(store, service)
+
+    sql = """
+        SELECT m.rowid AS _rowid, m.id, m.memory_type, m.content, m.evidence, m.metadata,
+               e.provider_id, e.dimension, e.vector
+        FROM memories m
+        JOIN memory_embeddings e ON e.memory_id = m.id
+        WHERE m.lifecycle != 'archived'
+          AND COALESCE(m.validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'quarantined')
+          AND (m.memory_type = 'conversation_summary' OR m.reality_level = 'llm_summary')
+          AND e.dimension = ?
+    """
+    params: list[Any] = [proto_dim]
+    if proto_provider:
+        sql += " AND e.provider_id = ?"
+        params.append(proto_provider)
+    sql += " ORDER BY m.rowid ASC"
+
+    flagged_rows: list[dict[str, Any]] = []
+    pending_evidence: list[dict[str, Any]] = []
+    scanned_count = 0
+
+    cursor = conn.execute(sql, tuple(params))
+    while True:
+        batch = cursor.fetchmany(200)
+        if not batch:
+            break
+        for row in batch:
+            scanned_count += 1
+            v_summary = _decode_unit_embedding_vector(row["vector"], int(row["dimension"] or 0))
+            if not v_summary or len(v_summary) != proto_dim:
+                continue
+            sim_summary = _cosine_similarity(v_summary, ooc_centroid)
+            if sim_summary < eff_min_sim:
+                continue
+
+            mid = str(row["id"])
+            row_provider = clean_text(row["provider_id"], 160)
+            content_text = clean_text(row["content"], 600)
+            evidence_text = clean_text(row["evidence"], 1200)
+            sim_evidence: float | None = None
+            delta: float | None = None
+
+            if evidence_text:
+                ev_hash = _evidence_text_hash(evidence_text)
+                cache_key = (row_provider, proto_dim, ev_hash)
+                v_evidence = evidence_cache.get(cache_key)
+                if v_evidence is None and proto_provider != row_provider:
+                    v_evidence = evidence_cache.get((proto_provider, proto_dim, ev_hash))
+                if v_evidence is None and callable(sync_embed):
+                    try:
+                        raw_ev = sync_embed(evidence_text)
+                        norm_ev = _l2_normalize_vector(raw_ev)
+                        if len(norm_ev) == proto_dim:
+                            v_evidence = norm_ev
+                            evidence_cache[cache_key] = norm_ev
+                    except Exception:
+                        v_evidence = None
+                if v_evidence is None:
+                    pending_evidence.append(
+                        {
+                            "memory_id": mid,
+                            "provider_id": row_provider,
+                            "dimension": proto_dim,
+                            "evidence_hash": ev_hash,
+                            "evidence": evidence_text,
+                            "sim_summary": round(sim_summary, 4),
+                        }
+                    )
+                    continue
+                sim_evidence = _cosine_similarity(v_evidence, ooc_centroid)
+                delta = sim_summary - sim_evidence
+                if delta < eff_min_delta:
+                    continue
+            else:
+                if sim_summary < eff_no_ev_sim:
+                    continue
+                if diegetic_centroid:
+                    sim_diegetic = _cosine_similarity(v_summary, diegetic_centroid)
+                    delta = sim_summary - sim_diegetic
+                    if delta < eff_min_delta:
+                        continue
+                else:
+                    delta = sim_summary
+
+            flagged_rows.append(
+                {
+                    "memory_id": mid,
+                    "rowid": int(row["_rowid"]),
+                    "memory_type": clean_text(row["memory_type"], 40),
+                    "provider_id": row_provider,
+                    "dimension": proto_dim,
+                    "sim_summary": round(sim_summary, 4),
+                    "sim_evidence": round(sim_evidence, 4) if sim_evidence is not None else None,
+                    "delta": round(float(delta), 4),
+                    "content_preview": clean_text(content_text, 120),
+                    "evidence_preview": clean_text(evidence_text, 120),
+                }
+            )
+
+    flagged_rows.sort(key=lambda item: (-float(item["delta"]), -float(item["sim_summary"]), item["memory_id"]))
+    return {
+        "prototype_ready": True,
+        "provider_id": proto_provider,
+        "dimension": proto_dim,
+        "scanned_count": scanned_count,
+        "pending_evidence": pending_evidence,
+        "flagged_rows": flagged_rows,
+    }
+
+
+def _scan_meta_narrative_pollution(
+    conn: sqlite3.Connection,
+    *,
+    service: Any = None,
+    store: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_meta_narrative_pollution(conn, service=service, store=store)
+    flagged = raw["flagged_rows"]
+    affected = len(flagged)
+
+    samples: list[dict[str, Any]] = []
+    for item in flagged[:MAX_SCAN_SAMPLES]:
+        samples.append(
+            {
+                "label": item["memory_id"],
+                "memory_id": item["memory_id"],
+                "sim_summary": item["sim_summary"],
+                "sim_evidence": item["sim_evidence"],
+                "delta": item["delta"],
+                "content_preview": item["content_preview"],
+                "detail_zh": (
+                    f"记忆 {item['memory_id']}（偏移度 {item['delta']:+.2f}）：{item['content_preview']}"
+                ),
+            }
+        )
+
+    healthy_msg = (
+        f"已检查 {raw['scanned_count']} 条活跃记忆摘要，未发现跳出角色视角的出戏旧记忆。"
+        if raw["prototype_ready"]
+        else "当前尚无可比对的记忆摘要向量，暂未发现出戏旧记忆。"
+    )
+    probe = _build_probe_item(
+        probe_id=PROBE_META_NARRATIVE_POLLUTION,
+        title_zh="防出戏体检 · 出戏旧记忆扫描",
+        description_zh=(
+            "自动排查旧记忆里跳出角色视角、把日常相处写成剧本或设定的出戏摘要"
+            "（不会误伤你主动聊设定或玩小剧场的正常记忆）；一键安全归档移出召回，完整保留原文随时可看。"
+        ),
+        action_hint_zh="安全归档：将出戏旧摘要移出日常召回，原文与对话记录 100% 完整保留，随时可核对或恢复。",
+        healthy_summary_zh=healthy_msg,
+        issue_summary_zh=(
+            f"发现 {affected} 条旧记忆摘要存在跳出角色视角的出戏描述，继续参与召回可能影响聊天代入感，建议先预览后一键安全归档。"
+        ),
+        issue_severity="warn",
+        affected_count=affected,
+        sample_items=samples,
+    )
+    return probe, raw
+
+
+def _apply_meta_narrative_pollution_sync(
+    store: Any,
+    *,
+    service: Any = None,
+    rewrite_fn: Any = None,
+) -> dict[str, Any]:
+    with store._lock:
+        with store._transaction_sync():
+            conn = store._conn
+            raw = _inspect_meta_narrative_pollution(conn, service=service, store=store)
+            flagged = raw["flagged_rows"]
+            if not flagged:
+                return {
+                    "affected": 0,
+                    "already_healthy": True,
+                    "details": {
+                        "archived_count": 0,
+                        "rewritten_count": 0,
+                        "fts_removed": 0,
+                        "memory_ids": [],
+                    },
+                }
+
+            now = utc_now()
+            archived_ids: list[str] = []
+            archived_rowids: list[int] = []
+            rewritten_ids: list[str] = []
+            has_fts = _table_exists(conn, "memory_fts")
+
+            for item in flagged:
+                mid = item["memory_id"]
+                rid = int(item["rowid"])
+                row = conn.execute(
+                    "SELECT rowid AS _fts_rowid, * FROM memories WHERE id = ?",
+                    (mid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                meta = json_loads(row["metadata"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                audit_info = {
+                    "probe_id": PROBE_META_NARRATIVE_POLLUTION,
+                    "sim_summary": item["sim_summary"],
+                    "sim_evidence": item["sim_evidence"],
+                    "delta": item["delta"],
+                    "processed_at": now,
+                }
+                rewritten_text = ""
+                if callable(rewrite_fn):
+                    try:
+                        candidate_rewrite = rewrite_fn(dict(row), dict(item))
+                        rewritten_text = clean_text(candidate_rewrite, 1200)
+                    except Exception:
+                        rewritten_text = ""
+                if rewritten_text:
+                    meta["health_clinic_meta_ooc_audit"] = {**audit_info, "action": "rewritten"}
+                    meta["health_clinic_original_content_preview"] = clean_text(row["content"], 400)
+                    meta["persona_summary"] = rewritten_text
+                    conn.execute(
+                        "UPDATE memories SET content = ?, metadata = ?, updated_at = ? WHERE id = ?",
+                        (rewritten_text, json_dumps(meta), now, mid),
+                    )
+                    if has_fts:
+                        updated_row = conn.execute(
+                            "SELECT rowid AS _fts_rowid, * FROM memories WHERE id = ?",
+                            (mid,),
+                        ).fetchone()
+                        if updated_row is not None:
+                            conn.execute("DELETE FROM memory_fts WHERE rowid = ?", (rid,))
+                            conn.execute(
+                                "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
+                                (rid, store._memory_fts_text(updated_row)),
+                            )
+                    rewritten_ids.append(mid)
+                else:
+                    meta["health_clinic_archived_reason"] = PROBE_META_NARRATIVE_POLLUTION
+                    meta["health_clinic_meta_ooc_audit"] = {**audit_info, "action": "archived"}
+                    conn.execute(
+                        """
+                        UPDATE memories
+                        SET lifecycle = 'archived',
+                            validity_status = 'archived',
+                            metadata = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (json_dumps(meta), now, mid),
+                    )
+                    archived_ids.append(mid)
+                    archived_rowids.append(rid)
+
+            fts_removed = 0
+            if archived_rowids and has_fts:
+                for chunk in _chunked(archived_rowids):
+                    marks = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"DELETE FROM memory_fts WHERE rowid IN ({marks})",
+                        tuple(chunk),
+                    )
+                    fts_removed += max(0, int(cur.rowcount or 0))
+
+            _clear_store_clinic_caches(store)
+            affected = len(archived_ids) + len(rewritten_ids)
+            return {
+                "affected": affected,
+                "already_healthy": affected == 0,
+                "details": {
+                    "archived_count": len(archived_ids),
+                    "rewritten_count": len(rewritten_ids),
+                    "fts_removed": fts_removed,
+                    "memory_ids": [*archived_ids, *rewritten_ids],
+                },
+            }
+
+
+async def _resolve_clinic_embedder(
+    store: Any,
+    service: Any = None,
+    *,
+    embed_fn: Any = None,
+    provider_id: str = "",
+) -> tuple[Any | None, str]:
+    """Resolve an async text-embedding callable and provider_id without touching any paid LLM."""
+    if callable(embed_fn):
+        async def _call_custom(text: str) -> list[float]:
+            res = embed_fn(text)
+            if inspect.isawaitable(res):
+                res = await res
+            return list(res or [])
+        return _call_custom, clean_text(provider_id, 160)
+
+    if service is None:
+        return None, ""
+    embed_with_provider = getattr(service, "_embed_text_with_provider", None)
+    if not callable(embed_with_provider):
+        return None, ""
+
+    target_pid = clean_text(provider_id, 160) or _configured_embedding_provider(service)
+    if not target_pid and store is not None:
+        try:
+            with store._read_conn_sync() as conn:
+                fp = _read_active_fingerprint(conn)
+                if fp is not None and fp.provider_id:
+                    target_pid = fp.provider_id
+        except Exception:
+            target_pid = ""
+
+    provider = None
+    resolved_pid = target_pid
+    by_id = getattr(service, "_embedding_provider_by_id", None)
+    if target_pid and callable(by_id):
+        try:
+            provider = await by_id(target_pid)
+        except Exception:
+            provider = None
+    if provider is None:
+        first_fn = getattr(service, "_first_embedding_provider", None)
+        if callable(first_fn):
+            try:
+                provider, resolved_pid = await first_fn()
+            except Exception:
+                provider = None
+    if provider is None:
+        return None, ""
+
+    async def _call_service(text: str) -> list[float]:
+        return list(
+            await embed_with_provider(
+                provider,
+                text,
+                provider_id=resolved_pid,
+                usage_task="health_clinic_meta_probe",
+            )
+            or []
+        )
+
+    return _call_service, clean_text(resolved_pid, 160)
+
+
+async def warm_meta_ooc_prototype(
+    store: Any,
+    service: Any = None,
+    *,
+    embed_fn: Any = None,
+    provider_id: str = "",
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Compute and cache the local meta-OOC & diegetic prototype centroids in ``schema_metadata``."""
+    embedder, resolved_pid = await _resolve_clinic_embedder(
+        store, service=service, embed_fn=embed_fn, provider_id=provider_id
+    )
+    if embedder is None:
+        return None
+
+    if not force:
+        with store._read_conn_sync() as conn:
+            existing = _read_meta_ooc_prototype(conn, service=service)
+            if existing is not None and (
+                not resolved_pid or existing["provider_id"] == resolved_pid
+            ):
+                return existing
+
+    ooc_vecs = [await embedder(anchor) for anchor in META_OOC_PROTOTYPE_ANCHORS]
+    diegetic_vecs = [await embedder(anchor) for anchor in DIEGETIC_PROTOTYPE_ANCHORS]
+    ooc_centroid = _compute_unit_centroid(ooc_vecs)
+    diegetic_centroid = _compute_unit_centroid(diegetic_vecs)
+    if not ooc_centroid:
+        return None
+    return await _run_store_op(
+        store,
+        save_meta_ooc_prototype_sync,
+        store,
+        ooc_centroid=ooc_centroid,
+        provider_id=resolved_pid,
+        diegetic_centroid=diegetic_centroid or None,
+    )
+
+
+async def prepare_meta_narrative_probe_vectors(
+    store: Any,
+    service: Any = None,
+    *,
+    embed_fn: Any = None,
+    provider_id: str = "",
+    max_evidence_embeds: int = 32,
+) -> dict[str, Any]:
+    """Warm meta-OOC prototype centroid and embed evidence ONLY for high-similarity candidates."""
+    prototype = await warm_meta_ooc_prototype(
+        store, service=service, embed_fn=embed_fn, provider_id=provider_id
+    )
+    if prototype is None:
+        return {"prototype_ready": False, "evidence_embedded": 0}
+
+    with store._read_conn_sync() as conn:
+        raw = _inspect_meta_narrative_pollution(conn, service=service, store=store)
+    pending = raw.get("pending_evidence") or []
+    if not pending:
+        return {"prototype_ready": True, "evidence_embedded": 0}
+
+    embedder, _resolved_pid = await _resolve_clinic_embedder(
+        store, service=service, embed_fn=embed_fn, provider_id=prototype.get("provider_id", "")
+    )
+    if embedder is None:
+        return {"prototype_ready": True, "evidence_embedded": 0}
+
+    cache = _get_meta_evidence_cache(store, service)
+    embedded_count = 0
+    for item in pending[: max(1, int(max_evidence_embeds))]:
+        key = (item["provider_id"], int(item["dimension"]), item["evidence_hash"])
+        if key in cache:
+            continue
+        try:
+            vec = _l2_normalize_vector(await embedder(item["evidence"]))
+        except Exception:
+            continue
+        if len(vec) == int(item["dimension"]):
+            cache[key] = vec
+            embedded_count += 1
+    return {"prototype_ready": True, "evidence_embedded": embedded_count}
+
+
+# ---------------------------------------------------------------------------
 # Public Read-Only Scan & Dry-Run Preview
 # ---------------------------------------------------------------------------
 
 def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str, Any]:
-    """Execute all 5 read-only health clinic probes on a non-blocking read connection."""
+    """Execute all 6 read-only health clinic probes on a non-blocking read connection."""
     started = time.perf_counter()
     with store._read_conn_sync() as conn:
         p1, _ = _scan_onebot_platform_alias_conflict(conn)
@@ -2430,7 +3134,8 @@ def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str,
         p3, _ = _scan_empty_text_fts_drift(store, conn)
         p4, _ = _scan_embedding_fingerprint_mismatch(conn, service=service, store=store)
         p5, _ = _scan_ghost_person_weight_rows(conn)
-    probes = [p1, p2, p3, p4, p5]
+        p6, _ = _scan_meta_narrative_pollution(conn, service=service, store=store)
+    probes = [p1, p2, p3, p4, p5, p6]
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
     issue_count = sum(1 for item in probes if not item["healthy"])
     healthy_count = len(probes) - issue_count
@@ -2658,7 +3363,7 @@ def preview_health_clinic_fix_sync(
                 "total_vectors": raw["total_rows"],
                 "groups": raw["group_summary"],
             }
-        else:  # PROBE_GHOST_PERSON_WEIGHT_ROWS
+        elif normalized == PROBE_GHOST_PERSON_WEIGHT_ROWS:
             probe, raw = _scan_ghost_person_weight_rows(conn)
             ghosts = raw["ghost_rows"]
             affected_items = [
@@ -2685,6 +3390,36 @@ def preview_health_clinic_fix_sync(
                 else ["未发现幽灵人物权重行，无需修改。"]
             )
             counts = {"ghost_rows": len(ghosts)}
+        else:  # PROBE_META_NARRATIVE_POLLUTION
+            probe, raw = _scan_meta_narrative_pollution(conn, service=service, store=store)
+            flagged = raw["flagged_rows"]
+            affected_items = [
+                {
+                    "memory_id": item["memory_id"],
+                    "sim_summary": item["sim_summary"],
+                    "sim_evidence": item["sim_evidence"],
+                    "delta": item["delta"],
+                    "content_preview": item["content_preview"],
+                    "detail_zh": (
+                        f"安全归档出戏旧摘要 {item['memory_id']}（偏移度 {item['delta']:+.2f}）："
+                        f"{item['content_preview']}"
+                    ),
+                }
+                for item in flagged[:MAX_PREVIEW_ITEMS]
+            ]
+            planned = (
+                [
+                    f"将 {len(flagged)} 条跳出角色视角的出戏旧摘要安全归档，移出活跃回忆与全文检索索引。",
+                    "所有原始记忆正文与对话记录 100% 无损保留在数据库中，并写入审计记录，随时可核对或恢复。",
+                ]
+                if flagged
+                else ["当前未发现出戏旧记忆摘要，无需处理。"]
+            )
+            counts = {
+                "flagged_memories": len(flagged),
+                "scanned_memories": int(raw.get("scanned_count") or 0),
+                "prototype_ready": bool(raw.get("prototype_ready")),
+            }
 
     return {
         "ok": True,
@@ -2818,7 +3553,11 @@ async def _create_pre_repair_backup(
 
 def _invalidate_caches_after_repair(store: Any, service: Any, probe_id: str) -> list[str]:
     invalidated: list[str] = []
-    if probe_id in {PROBE_EMBEDDING_FINGERPRINT_MISMATCH, PROBE_EMPTY_TEXT_FTS_DRIFT}:
+    if probe_id in {
+        PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
+        PROBE_EMPTY_TEXT_FTS_DRIFT,
+        PROBE_META_NARRATIVE_POLLUTION,
+    }:
         with store._lock:
             cache = getattr(store, "_embedding_candidate_cache", None)
             if isinstance(cache, dict):
@@ -2870,6 +3609,8 @@ def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> 
         return _apply_embedding_fingerprint_mismatch_sync(store, service=service)
     if probe_id == PROBE_GHOST_PERSON_WEIGHT_ROWS:
         return _apply_ghost_person_weight_rows_sync(store)
+    if probe_id == PROBE_META_NARRATIVE_POLLUTION:
+        return _apply_meta_narrative_pollution_sync(store, service=service)
     raise ValueError(f"未知的诊断项：{probe_id}")
 
 
@@ -2889,8 +3630,37 @@ def _get_clinic_lock(store: Any, service: Any) -> asyncio.Lock:
 # Async Public API
 # ---------------------------------------------------------------------------
 
-async def run_health_clinic_scan(store: Any, *, service: Any = None) -> dict[str, Any]:
-    """Run all 5 read-only health clinic probes asynchronously off the event loop."""
+def _has_any_memory_embeddings_sync(store: Any) -> bool:
+    try:
+        with store._read_conn_sync() as conn:
+            if not _table_exists(conn, "memory_embeddings"):
+                return False
+            row = conn.execute("SELECT 1 FROM memory_embeddings LIMIT 1").fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
+async def run_health_clinic_scan(
+    store: Any,
+    *,
+    service: Any = None,
+    prepare_meta_vectors: bool | None = None,
+) -> dict[str, Any]:
+    """Run all 6 read-only health clinic probes asynchronously off the event loop."""
+    should_prepare = bool(prepare_meta_vectors) if prepare_meta_vectors is not None else (
+        service is not None
+        and callable(getattr(service, "_embed_text_with_provider", None))
+        and await _run_store_op(store, _has_any_memory_embeddings_sync, store)
+    )
+    if should_prepare:
+        try:
+            await asyncio.wait_for(
+                prepare_meta_narrative_probe_vectors(store, service=service),
+                timeout=5.0,
+            )
+        except Exception:
+            logger.debug("[MemoryCompanion] 元叙事原型向量预热跳过（回退快速扫描）", exc_info=True)
     return await _run_store_op(store, run_health_clinic_scan_sync, store, service=service)
 
 
@@ -3037,20 +3807,30 @@ async def apply_health_clinic_fix(
 
 
 __all__ = [
+    "DEFAULT_META_OOC_MIN_DELTA",
+    "DEFAULT_META_OOC_MIN_SIMILARITY",
+    "DEFAULT_META_OOC_NO_EVIDENCE_SIMILARITY",
+    "DIEGETIC_PROTOTYPE_ANCHORS",
     "EMBEDDING_REBUILD_HINT_KEY",
     "HEALTH_CLINIC_PROBES",
     "HEALTH_CLINIC_PROBE_SET",
     "HealthClinicBackupError",
     "HealthClinicError",
     "IN_CLAUSE_CHUNK_SIZE",
+    "META_OOC_PROTOTYPE_ANCHORS",
+    "META_OOC_PROTOTYPE_METADATA_KEY",
     "PROBE_EMBEDDING_FINGERPRINT_MISMATCH",
     "PROBE_EMPTY_TEXT_FTS_DRIFT",
     "PROBE_GHOST_PERSON_WEIGHT_ROWS",
     "PROBE_LEGACY_PARTIAL_EDGE_INDEX",
+    "PROBE_META_NARRATIVE_POLLUTION",
     "PROBE_ONEBOT_ALIAS_CONFLICT",
     "apply_health_clinic_fix",
+    "prepare_meta_narrative_probe_vectors",
     "preview_health_clinic_fix",
     "preview_health_clinic_fix_sync",
     "run_health_clinic_scan",
     "run_health_clinic_scan_sync",
+    "save_meta_ooc_prototype_sync",
+    "warm_meta_ooc_prototype",
 ]
