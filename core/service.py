@@ -95,6 +95,14 @@ from .forward_extractor import (
     strip_forward_digest_segments,
     timeline_row_has_forward,
 )
+from .group_capture_window import (
+    BufferedGroupMessage,
+    GROUP_CAPTURE_MODE_ALL_ACTIVE,
+    GROUP_CAPTURE_MODE_DIRECTED_ONLY,
+    GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
+    GroupCaptureWindow,
+    resolve_group_capture_mode,
+)
 from .portrait import (
     cross_scene_whitelisted_fact,
     escalate_memory_sensitivity,
@@ -1167,6 +1175,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             register_core_inv("frozen_core_memory", self._on_store_core_memory_mutation)
         self._observe_queues: dict[str, asyncio.Queue[tuple[Any, asyncio.Future[None]]]] = {}
         self._observe_workers: dict[str, asyncio.Task[Any]] = {}
+        self._group_capture_window = GroupCaptureWindow()
         self._sleep_state_cache: dict[str, Any] | None = None
         self.store.register_invalidation("query_vector", self._query_vector_cache.clear)
         self.store.register_invalidation("retrieval_result", self._retrieval_result_cache.clear)
@@ -2270,6 +2279,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             _TURN_TIMELINE_CACHE.reset(turn_cache_token)
 
         if capture_enabled:
+            pre_window_entries: list[BufferedGroupMessage] | None = None
+            if ctx.scope == "group" and self._group_engaged_window_active(ctx):
+                pre_window_entries = self._engage_group_capture_window(ctx)
             # 关于本轮回复的采集写入（写时间线、写关系、抽取事实、调度向量化等）
             # 对"本轮要不要出回复"毫无贡献，移入后台执行，不阻塞请求关键路径。
             # 对应 optimization_plan.md §3.2「把写操作移出请求关键路径」。
@@ -2277,7 +2289,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             # SQLite store.  An untracked task may otherwise continue writing
             # while the store is being torn down.
             self._spawn_background(
-                self._capture_async(ctx, event, req, reply_chain),
+                self._capture_async(
+                    ctx,
+                    event,
+                    req,
+                    reply_chain,
+                    pre_window_entries=pre_window_entries,
+                ),
                 label="capture-async",
                 defer_during_grace=True,
             )
@@ -2407,6 +2425,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         event: Any,
         req: Any,
         reply_chain: list[dict[str, Any]] | None,
+        *,
+        pre_window_entries: list[BufferedGroupMessage] | None = None,
     ) -> None:
         """后台执行：采集写入链，不阻塞本轮 LLM 请求。
 
@@ -2425,6 +2445,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return
             if event_looks_like_command(event, ctx.message_text):
                 return
+            if ctx.scope == "group" and self._group_engaged_window_active(ctx):
+                if pre_window_entries is None:
+                    pre_window_entries = self._engage_group_capture_window(ctx)
+                if pre_window_entries:
+                    await self._flush_engaged_pre_window_messages(
+                        pre_window_entries,
+                        trigger_ctx=ctx,
+                    )
             record = self.classifier.from_user_message(ctx)
             parsed_forwards = await self._extract_event_forwards(event)
             raw_receipts = getattr(event, "_memory_capture_receipts", None)
@@ -2747,13 +2775,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def handle_group_message(self, event: Any) -> None:
         """群聊/私聊共用的消息观察入口（A2）。
 
-        群聊默认**不**采集（conversation_memory.capture_group_messages 默认
-        False）；即使打开，也只采集「明确指向机器人」的消息（@ 机器人 / 唤醒前缀 /
-        回复机器人 / group_capture_keywords 关键词）。私聊天然指向机器人，另有
-        conversation_memory.capture_private_messages 开关可彻底关闭。
+        群聊默认按 ``conversation_memory.group_capture_mode`` 采集（默认
+        ``engaged_window`` 互动前后滑窗，兼容旧布尔 ``group_capture_engagement_only``）：
+        静默群仅在内存轻缓冲最近语境（0 落库、0 Token），一旦触发 @Bot/回复/
+        唤醒前缀/关键词或 ``on_llm_request`` 即顺序去重冲刷前 5 分钟最多 8 条上下文，
+        并开启 3 分钟最多 6 条的后向尾窗。私聊天然指向机器人，另有
+        ``conversation_memory.capture_private_messages`` 开关可单独关闭。
 
         落库前统一用 message_id + 3 秒同文本去重（_timeline_already_has_message），
-        因此私聊不会被「观察入口」和 on_llm_request 采集链各写一条。
+        因此私聊与群聊都不会被「观察入口」和 on_llm_request 采集链各写一条。
 
         持久化写入按 session_id 进入有界保序异步队列：若 SQLite 写锁繁忙或队列已有积压
         立即退让后台，否则在极短预算内等待完成；超时仅解除前台等待而不取消后台保序写入，
@@ -2761,7 +2791,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """
         if self._private_companion_internal_generation_event(event) or await self._event_platform_name(event) == "cron":
             return
-        observed_at = event_capture_observed_at(event)
+        observed_at = self._event_source_occurred_at(event, event_capture_observed_at(event))
         if self._event_is_stopped(event):
             return
         self._ensure_lifecycle_maintenance_dispatcher()
@@ -2776,28 +2806,88 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id):
             return
         self._sanitize_session_context_message_text(ctx)
-        if not self._message_capture_allowed(ctx, event):
-            return
-        if not self._scope_feature_enabled(ctx, "capture"):
-            return
-        own_text = clean_text(ctx.message_text, 2000)
-        if event_looks_like_command(event, own_text):
-            return
-        parsed_forwards = await self._extract_event_forwards(event)
+
+        scope = clean_text(ctx.scope, 40).lower()
+        pre_window_entries: list[BufferedGroupMessage] = []
+        group_capture_window_tag = ""
+        parsed_forwards: Any = None
+        forwards_extracted = False
+
+        if scope == "group":
+            if not self.config.bool("conversation_memory.capture_group_messages", True):
+                return
+            if not self._scope_feature_enabled(ctx, "capture"):
+                return
+            if ctx.bot_id and ctx.user_id and ctx.bot_id == ctx.user_id:
+                return
+            own_text = clean_text(ctx.message_text, 2000)
+            if event_looks_like_command(event, own_text):
+                return
+            mode = self.resolve_group_capture_mode()
+            if mode == GROUP_CAPTURE_MODE_DIRECTED_ONLY:
+                if not self._message_is_directed_at_bot(ctx, event):
+                    return
+            elif mode == GROUP_CAPTURE_MODE_ENGAGED_WINDOW:
+                if self._message_is_directed_at_bot(ctx, event):
+                    pre_window_entries = self._engage_group_capture_window(ctx)
+                    group_capture_window_tag = "engaged"
+                else:
+                    if self._group_capture_window.is_tail_active(ctx.session_id):
+                        parsed_forwards = await self._extract_event_forwards(event)
+                        forwards_extracted = True
+                        if not own_text and parsed_forwards is None:
+                            return
+                        if self._group_capture_window.consume_tail_slot(ctx.session_id):
+                            group_capture_window_tag = "tail"
+                        else:
+                            if own_text:
+                                self._record_silent_group_window_message(
+                                    ctx,
+                                    event=event,
+                                    message_text=own_text,
+                                    observed_at=observed_at,
+                                )
+                            return
+                    else:
+                        if own_text:
+                            self._record_silent_group_window_message(
+                                ctx,
+                                event=event,
+                                message_text=own_text,
+                                observed_at=observed_at,
+                            )
+                        return
+        else:
+            if not self._message_capture_allowed(ctx, event):
+                return
+            if not self._scope_feature_enabled(ctx, "capture"):
+                return
+            own_text = clean_text(ctx.message_text, 2000)
+            if event_looks_like_command(event, own_text):
+                return
+            if ctx.bot_id and ctx.user_id and ctx.bot_id == ctx.user_id:
+                return
+
+        if not forwards_extracted:
+            parsed_forwards = await self._extract_event_forwards(event)
         if not own_text and parsed_forwards is None:
-            return
-        if ctx.bot_id and ctx.user_id and ctx.bot_id == ctx.user_id:
             return
         if not ctx.persona_id:
             ctx.persona_id = await self.identity.resolve_persona_id(event)
 
         async def _work() -> None:
+            if pre_window_entries:
+                await self._flush_engaged_pre_window_messages(
+                    pre_window_entries,
+                    trigger_ctx=ctx,
+                )
             await self._persist_observed_message(
                 ctx,
                 event,
                 observed_at=observed_at,
                 parsed_forwards=parsed_forwards,
                 own_text=own_text,
+                group_capture_window=group_capture_window_tag,
             )
 
         await self._enqueue_session_observation(ctx.session_id, _work)
@@ -2933,6 +3023,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         observed_at: str,
         parsed_forwards: Any,
         own_text: str,
+        group_capture_window: str = "",
     ) -> None:
         if parsed_forwards is not None:
             await self._observe_forward_message(ctx, event, parsed_forwards, own_text=own_text)
@@ -2988,6 +3079,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "message_id": ctx.message_id,
             }
         )
+        if group_capture_window:
+            event_metadata["group_capture_window"] = group_capture_window
         if checkpoint_id:
             event_metadata["llm_checkpoint_id"] = checkpoint_id
         event_metadata.update(self._cross_window_event_metadata(ctx))
@@ -3019,18 +3112,186 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._ensure_portrait_daily_dispatcher()
         self._schedule_session_summary(ctx, reason="group_conversation")
 
+    def resolve_group_capture_mode(self) -> str:
+        """返回当前生效的群聊采集模式（兼容旧布尔 group_capture_engagement_only）。"""
+        return resolve_group_capture_mode(self.config)
+
+    def _group_engaged_window_active(self, ctx: SessionContext) -> bool:
+        if clean_text(getattr(ctx, "scope", ""), 40).lower() != "group":
+            return False
+        if not self.config.bool("memory_capture.enabled", True):
+            return False
+        if not self.config.bool("conversation_memory.enabled", True):
+            return False
+        if not self.config.bool("conversation_memory.capture_group_messages", True):
+            return False
+        if self.resolve_group_capture_mode() != GROUP_CAPTURE_MODE_ENGAGED_WINDOW:
+            return False
+        return self._scope_feature_enabled(ctx, "capture")
+
+    @staticmethod
+    def _event_source_occurred_at(event: Any, fallback_observed_at: str) -> str:
+        """与 CaptureRuntime 对齐：优先取宿主 message_obj.timestamp，缺失时回退首次观察时间。"""
+        obj = getattr(event, "message_obj", None)
+        stamp = getattr(obj, "timestamp", None)
+        if stamp:
+            try:
+                return datetime.fromtimestamp(float(stamp), timezone.utc).isoformat()
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        return fallback_observed_at
+
+    def _record_silent_group_window_message(
+        self,
+        ctx: SessionContext,
+        *,
+        event: Any = None,
+        message_text: str,
+        observed_at: str,
+    ) -> bool:
+        window = getattr(self, "_group_capture_window", None)
+        if window is None:
+            return False
+        return window.record_silent_message(
+            session_id=ctx.session_id,
+            platform=ctx.platform,
+            bot_id=ctx.bot_id,
+            group_id=ctx.group_id,
+            group_name=ctx.group_name,
+            user_id=ctx.user_id,
+            user_name=ctx.user_name,
+            message_id=ctx.message_id,
+            message_text=message_text,
+            observed_at=self._event_source_occurred_at(event, observed_at),
+        )
+
+    def _engage_group_capture_window(self, ctx: SessionContext) -> list[BufferedGroupMessage]:
+        window = getattr(self, "_group_capture_window", None)
+        if window is None:
+            return []
+        return window.engage(
+            ctx.session_id,
+            exclude_message_id=ctx.message_id,
+            exclude_user_id=ctx.user_id,
+            exclude_text=clean_text(ctx.message_text, 2000),
+        )
+
+    async def _flush_engaged_pre_window_messages(
+        self,
+        entries: list[BufferedGroupMessage],
+        *,
+        trigger_ctx: SessionContext,
+    ) -> int:
+        """按时间顺序去重冲刷前向滑窗缓存消息进入 timeline。"""
+        if not entries or getattr(self, "_closing", False) or getattr(self, "_closed", False):
+            return 0
+        recent_timeline_rows = await self.store.recent_timeline(
+            limit=20,
+            scope="group",
+            session_id=trigger_ctx.session_id,
+            entity_id=trigger_ctx.current_target_id,
+        )
+        written = 0
+        seen_ids: set[str] = set()
+        record_relationships = self.config.bool("memory_capture.record_relationship_edges", True)
+        for entry in entries:
+            if entry.message_id and entry.message_id in seen_ids:
+                continue
+            if self._is_recently_withdrawn_message(entry.session_id, entry.message_id):
+                continue
+            entry_ctx = SessionContext(
+                session_id=entry.session_id,
+                scope="group",
+                platform=entry.platform or trigger_ctx.platform,
+                user_id=entry.user_id,
+                user_name=entry.user_name,
+                group_id=entry.group_id or trigger_ctx.group_id,
+                group_name=entry.group_name or trigger_ctx.group_name,
+                bot_id=entry.bot_id or trigger_ctx.bot_id,
+                persona_id=trigger_ctx.persona_id,
+                message_id=entry.message_id,
+                message_text=entry.message_text,
+            )
+            if not self._scope_feature_enabled(entry_ctx, "capture"):
+                continue
+            if self.classifier.from_user_message(entry_ctx) is None:
+                continue
+            existing_id = await self._existing_timeline_message_id(
+                entry_ctx, "user_message", recent_rows=recent_timeline_rows
+            )
+            if existing_id:
+                if entry.message_id:
+                    seen_ids.add(entry.message_id)
+                continue
+            await self.note_identity(entry_ctx)
+            event_metadata = await self._conversation_memory_metadata(
+                entry_ctx,
+                source="group_engaged_window",
+                recent_rows=recent_timeline_rows,
+            )
+            event_metadata.update(
+                {
+                    "memory_id": "",
+                    "sender_name": entry_ctx.user_name,
+                    "message_id": entry_ctx.message_id,
+                    "group_capture_window": "pre",
+                }
+            )
+            event_metadata.update(self._cross_window_event_metadata(entry_ctx))
+            content = clean_text(entry.message_text, 1600)
+            captured_id = await self.store.add_timeline_event(
+                event_type="user_message",
+                session_id=entry_ctx.session_id,
+                scope="group",
+                subject_id=entry_ctx.user_id,
+                object_id=entry_ctx.current_target_id,
+                content=content,
+                metadata=event_metadata,
+                occurred_at=entry.observed_at or utc_now(),
+            )
+            if not captured_id:
+                continue
+            written += 1
+            if entry.message_id:
+                seen_ids.add(entry.message_id)
+            recent_timeline_rows.insert(
+                0,
+                {
+                    "id": captured_id,
+                    "event_type": "user_message",
+                    "subject_id": entry_ctx.user_id,
+                    "message_id": entry_ctx.message_id,
+                    "content": content,
+                    "occurred_at": entry.observed_at or utc_now(),
+                    "created_at": entry.observed_at or utc_now(),
+                    "metadata": event_metadata,
+                },
+            )
+            self._schedule_source_semantic_maintenance(entry_ctx, captured_id)
+            if record_relationships:
+                await self.note_relationships(entry_ctx)
+        if written > 0:
+            self._schedule_session_summary(trigger_ctx, reason="group_conversation")
+        return written
+
     def _message_capture_allowed(self, ctx: SessionContext, event: Any) -> bool:
-        """A2：消息观察采集的统一门槛（群聊需指向机器人，私聊另有开关）。"""
+        """A2：消息观察采集的统一门槛（群聊按 group_capture_mode，私聊另有开关）。"""
         scope = clean_text(ctx.scope, 40).lower()
         if scope == "private":
             return self.config.bool("conversation_memory.capture_private_messages", True)
         if scope != "group":
             return False
-        if not self.config.bool("conversation_memory.capture_group_messages", False):
+        if not self.config.bool("conversation_memory.capture_group_messages", True):
             return False
-        if not self.config.bool("conversation_memory.group_capture_engagement_only", True):
+        mode = self.resolve_group_capture_mode()
+        if mode == GROUP_CAPTURE_MODE_ALL_ACTIVE:
             return True
-        return self._message_is_directed_at_bot(ctx, event)
+        if mode == GROUP_CAPTURE_MODE_DIRECTED_ONLY:
+            return self._message_is_directed_at_bot(ctx, event)
+        if self._message_is_directed_at_bot(ctx, event):
+            return True
+        window = getattr(self, "_group_capture_window", None)
+        return bool(window is not None and window.is_tail_active(ctx.session_id))
 
     def _message_is_directed_at_bot(self, ctx: SessionContext, event: Any) -> bool:
         """A2：判断一条群消息是否「指向机器人」。
@@ -4007,6 +4268,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         cache[(sid, mid)] = now
         while len(cache) > self._RECENT_WITHDRAWN_MAX_ENTRIES:
             cache.pop(next(iter(cache)))
+        window = getattr(self, "_group_capture_window", None)
+        if window is not None:
+            window.discard_message(sid, mid)
 
     def _is_recently_withdrawn_message(self, session_id: str, message_id: Any) -> bool:
         sid = clean_text(session_id, 200)
@@ -4284,6 +4548,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             metadata=response_metadata,
         )
         if captured_id:
+            if ctx.scope == "group" and self._group_engaged_window_active(ctx):
+                window = getattr(self, "_group_capture_window", None)
+                if window is not None:
+                    window.extend_tail_window(ctx.session_id)
             self._schedule_source_semantic_maintenance(ctx, captured_id)
             self._schedule_session_summary(ctx, reason="after_bot_response")
 
@@ -4357,6 +4625,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
         if callable(invalidate):
             invalidate(session_id=normalized_session)
+        window = getattr(self, "_group_capture_window", None)
+        if window is not None:
+            window.clear_session(normalized_session)
 
         # Purge pre-reset in-memory emotional cues for this session.
         queue = self._emotional_event_queue.get(normalized_session)
@@ -23882,6 +24153,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         observe_queues = getattr(self, "_observe_queues", None)
         if isinstance(observe_queues, dict):
             observe_queues.clear()
+        window = getattr(self, "_group_capture_window", None)
+        if window is not None:
+            window.clear()
         for task in list(self._summary_workers.values()):
             task.cancel()
         self._summary_workers.clear()
@@ -24010,6 +24284,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         observe_queues = getattr(self, "_observe_queues", None)
         if isinstance(observe_queues, dict):
             observe_queues.clear()
+        window = getattr(self, "_group_capture_window", None)
+        if window is not None:
+            window.clear()
         # Summary workers are tracked separately from _background_tasks.
         # Cancel and await them before closing SQLite connections.
         summary_tasks = [

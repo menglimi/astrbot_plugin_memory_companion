@@ -469,6 +469,12 @@ from .core.structured_llm import (
     tier_label_zh,
 )
 from .core.write_gates import normalize_write_gate_engine
+from .core.group_capture_window import (
+    GROUP_CAPTURE_MODE_DIRECTED_ONLY,
+    GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
+    normalize_group_capture_mode,
+    resolve_group_capture_mode,
+)
 from .core.external_api import (
     DEFAULT_MAX_RESULTS_CAP,
     DEFAULT_WRITE_LIMIT_RPM,
@@ -3223,6 +3229,38 @@ class PluginPageApi:
         if isinstance(data, dict):
             data = dict(data)
             data["bots"] = self._decorate_people_bots(data.get("bots") or [])
+            service = getattr(self.plugin, "service", None)
+            config = getattr(service, "config", None)
+            mode_resolver = getattr(service, "resolve_group_capture_mode", None)
+            if callable(mode_resolver):
+                group_capture_mode = normalize_group_capture_mode(mode_resolver())
+            else:
+                group_capture_mode = resolve_group_capture_mode(config)
+            capture_group_messages = (
+                config.bool("conversation_memory.capture_group_messages", True)
+                if config is not None and callable(getattr(config, "bool", None))
+                else True
+            )
+            group_capture_enabled = (
+                config.bool("scope_control.group_capture_enabled", True)
+                if config is not None and callable(getattr(config, "bool", None))
+                else True
+            )
+            has_group_records = False
+            store = getattr(service, "store", None)
+            group_checker = getattr(store, "has_group_records", None)
+            if callable(group_checker):
+                try:
+                    has_group_records = bool(await group_checker())
+                except Exception:
+                    has_group_records = False
+            data["group_capture_mode"] = group_capture_mode
+            data["capture_status"] = {
+                "group_capture_mode": group_capture_mode,
+                "capture_group_messages": capture_group_messages,
+                "group_capture_enabled": group_capture_enabled,
+                "has_group_records": has_group_records,
+            }
         return self._ok(data)
 
     async def people_merge_legacy_bots(self):
@@ -6676,10 +6714,11 @@ class PluginPageApi:
                 },
                 "conversation_memory": {
                     "enabled": config.bool("conversation_memory.enabled", True),
-                    "capture_group_messages": config.bool("conversation_memory.capture_group_messages", False),
+                    "capture_group_messages": config.bool("conversation_memory.capture_group_messages", True),
                     "capture_private_messages": config.bool("conversation_memory.capture_private_messages", True),
-                    "group_capture_engagement_only": config.bool(
-                        "conversation_memory.group_capture_engagement_only", True
+                    "group_capture_mode": resolve_group_capture_mode(config),
+                    "group_capture_engagement_only": (
+                        resolve_group_capture_mode(config) == GROUP_CAPTURE_MODE_DIRECTED_ONLY
                     ),
                     "group_capture_keywords": _split_capture_keywords(
                         config.get("conversation_memory.group_capture_keywords", "")
@@ -7146,6 +7185,18 @@ class PluginPageApi:
                 target["write_gate_engine"] = normalize_write_gate_engine(
                     target.get("write_gate_engine")
                 )
+        if module == "conversation_memory":
+            if "group_capture_mode" in target:
+                normalized_mode = normalize_group_capture_mode(target.get("group_capture_mode"))
+                target["group_capture_mode"] = normalized_mode
+                if "group_capture_engagement_only" in target:
+                    target["group_capture_engagement_only"] = (
+                        normalized_mode == GROUP_CAPTURE_MODE_DIRECTED_ONLY
+                    )
+                if normalized_mode != GROUP_CAPTURE_MODE_ENGAGED_WINDOW:
+                    window = getattr(self.plugin.service, "_group_capture_window", None)
+                    if window is not None and callable(getattr(window, "clear", None)):
+                        window.clear()
         if module == "maintenance":
             from .core.backup_manager import (
                 clamp_backup_max_total_mb,
@@ -9351,7 +9402,10 @@ class PluginPageApi:
                     continue
                 dotted = f"{module}.{key}"
                 default = item_schema.get("default")
-                value = self._config_value_with_reverse_alias(dotted, default)
+                if dotted == "conversation_memory.group_capture_mode":
+                    value = resolve_group_capture_mode(self.plugin.service.config)
+                else:
+                    value = self._config_value_with_reverse_alias(dotted, default)
                 result[module][key] = value
         return result
 

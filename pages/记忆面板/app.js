@@ -12594,7 +12594,13 @@ const CONFIG_COMMON_KEYS = {
   source_semantic: ["enabled", "provider_id"],
   memory_injection: ["enabled", "top_k", "max_chars", "enable_injection_logs"],
   memory_humanization: ["enabled", "vivid_full_days", "no_recall_hint_enabled"],
-  conversation_memory: ["enabled", "capture_private_messages", "capture_group_messages", "idle_gap_minutes"],
+  conversation_memory: [
+    "enabled",
+    "capture_private_messages",
+    "capture_group_messages",
+    "group_capture_mode",
+    "idle_gap_minutes",
+  ],
   conversation_memory_advanced: [
     "cross_window_group_to_private_enabled",
     "cross_window_private_to_group_enabled",
@@ -12670,6 +12676,11 @@ const CONFIG_OPTION_LABELS = {
     json_schema: "严格 JSON Schema（L1 优先）",
     json_object: "JSON 对象模式（L2 兼容）",
     off: "关闭原生约束（仅提示词 + 解析器）",
+  },
+  "conversation_memory.group_capture_mode": {
+    engaged_window: "互动前后滑窗（推荐默认 · 静默群零消耗）",
+    all_active: "全群旁听模式（记录所有正常群友发言）",
+    directed_only: "仅直呼模式（仅记录 @ 或回复她的发言）",
   },
   "context_orchestration.query_mode": {
     current_message: "按当前消息检索",
@@ -12964,8 +12975,9 @@ defineView("config", {
             input =
               '<select id="cfg_' + esc(key) + '">' +
               item.options
-                .map((opt) => {
-                  const text = (optionLabelMap && optionLabelMap[String(opt)]) || String(opt);
+                .map((opt, idx) => {
+                  const schemaLabel = Array.isArray(item.labels) ? compact(item.labels[idx]) : "";
+                  const text = (optionLabelMap && optionLabelMap[String(opt)]) || schemaLabel || String(opt);
                   return '<option value="' + esc(opt) + '"' + (String(value) === String(opt) ? " selected" : "") + ">" + esc(text) + "</option>";
                 })
                 .join("") +
