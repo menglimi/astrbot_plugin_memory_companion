@@ -359,6 +359,7 @@ class InjectionComposer:
         address_hint: str = "",
         recent_fact_context: str = "",
         recent_cross_window_context: str = "",
+        core_memory_delta: str = "",
         included_memory_ids: list[str] | None = None,
         core_memories: list[MemoryRecord] | None = None,
         core_memory_max_chars: int = DEFAULT_CORE_MEMORY_CHARS,
@@ -379,12 +380,15 @@ class InjectionComposer:
         self._current_group_id = clean_text(getattr(ctx, "group_id", ""), 120)
         results, slot_sections = self._filter_injection_results(results, slot_sections)
         core_memories = list(core_memories or [])
+        has_recent_fact = bool(clean_text(recent_fact_context, 16))
+        has_cross_window = bool(clean_text(recent_cross_window_context, 16))
+        has_core_delta = bool(clean_text(core_memory_delta, 16))
         if (
             not results
             and not core_memories
-            and not intent_context
-            and not recent_fact_context
-            and not recent_cross_window_context
+            and not has_recent_fact
+            and not has_cross_window
+            and not has_core_delta
             # A2：整轮只剩模糊印象时不提前返回空包，否则模糊印象永远无法注入。
             and not self.humanize_pending
             # 诊断开关打开时要能看见「这轮什么都没检索到」，否则这个开关等于没有。
@@ -527,8 +531,11 @@ class InjectionComposer:
                     return
 
         add_priority_section("recent_cross_window_context", recent_cross_window_context, 900, is_fact_content=True)
+        add_optional_section("core_memory_delta", core_memory_delta, 600, is_fact_content=True)
         add_optional_section("recent_fact_context", recent_fact_context, 700, is_fact_content=True)
-        add_optional_section("retrieval_intent", intent_context, 240, is_fact_content=True)
+        # retrieval_intent 是检索路由/话题提示而非实际召回的记忆事实，
+        # 不得在 count==0 时单独撑起空壳 <MemoryCompanion-Context>。
+        add_optional_section("retrieval_intent", intent_context, 240, is_fact_content=False)
         if time_context:
             add_optional_section("time_window", f"以下资料限定在 {clean_text(time_context, 80)} 的相关记忆与时间线。", 120)
         if compact_memory:
@@ -590,7 +597,13 @@ class InjectionComposer:
         )
         if fuzzy_lines:
             lines.extend(fuzzy_lines)
-        if skip_empty_context and not memory_lines and not fuzzy_lines and not has_dynamic_fact_section and not fallback:
+        if (
+            (skip_empty_context or not results)
+            and not memory_lines
+            and not fuzzy_lines
+            and not has_dynamic_fact_section
+            and not fallback
+        ):
             return ""
         lines.extend(closing_lines)
 
