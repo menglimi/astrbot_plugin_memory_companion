@@ -136,7 +136,7 @@ test("migrate view renders proactiveIdentityRepairCard with preview/apply/revert
       ["/maintenance/repair-proactive-identity", "revert"],
     ]
   );
-  assert.equal(1, confirmCalls, "回滚操作必须先弹窗确认");
+  assert.equal(2, confirmCalls, "执行修复与回滚操作均必须先弹窗确认");
   assert.equal(2, invalidated, "apply 与 revert 后应失效前端记忆缓存");
   assert.ok(toastCalls.some((t) => t.msg.includes("发现 4 条")));
   assert.ok(toastCalls.some((t) => t.msg.includes("已处理 4 条")));

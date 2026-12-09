@@ -5041,6 +5041,10 @@ class PluginPageApi:
                     updated_ids.append(mid)
                 else:
                     failed_ids.append(mid)
+            if updated_ids:
+                invalidate = getattr(store, "invalidate_registered_caches", None)
+                if callable(invalidate):
+                    await asyncio.to_thread(invalidate, reason="memories_batch_archive")
             return self._ok(
                 {
                     "action": "archive",
@@ -5093,6 +5097,10 @@ class PluginPageApi:
                     updated_ids.append(mid)
                 else:
                     failed_ids.append(mid)
+            if updated_ids:
+                invalidate = getattr(store, "invalidate_registered_caches", None)
+                if callable(invalidate):
+                    await asyncio.to_thread(invalidate, reason="memories_batch_set_importance")
             return self._ok(
                 {
                     "action": "set_importance",
@@ -5138,6 +5146,10 @@ class PluginPageApi:
                     deleted_ids.append(mid)
                 else:
                     failed_ids.append(mid)
+            if deleted_ids:
+                invalidate = getattr(store, "invalidate_registered_caches", None)
+                if callable(invalidate):
+                    await asyncio.to_thread(invalidate, reason="memories_batch_delete")
             return self._ok(
                 {
                     "action": "delete",
@@ -8885,8 +8897,20 @@ class PluginPageApi:
         # _confirmation_text 会剥掉一次性 nonce 后缀，直调时传 canonical 串也成立。
         if self._confirmation_text(payload) != "CLEAR:all":
             return self._err("confirmation mismatch", 400)
-        self._shutdown_atlas_service(clear_disk=True)
-        result = await self.plugin.service.clear_all_memory_data()
+        lock_getter = getattr(self.plugin.service, "_get_clear_memory_lock", None)
+        clear_lock = lock_getter() if callable(lock_getter) else None
+        if clear_lock is not None and clear_lock.locked():
+            return self._err("已有清空任务正在执行，请勿重复提交", 409)
+        try:
+            if clear_lock is not None:
+                async with clear_lock:
+                    self._shutdown_atlas_service(clear_disk=True)
+                    result = await self.plugin.service.clear_all_memory_data()
+            else:
+                self._shutdown_atlas_service(clear_disk=True)
+                result = await self.plugin.service.clear_all_memory_data()
+        except ValueError as exc:
+            return self._err(clean_text(exc, 300), 400)
         return self._ok({"data": result})
 
     async def clear_scope(self):
@@ -8906,11 +8930,23 @@ class PluginPageApi:
                 # 统一确认口径：CLEAR:<scope>（_wrap_route 已校验，这里防直调绕过）。
                 if self._confirmation_text(payload) != f"CLEAR:{target_type}":
                     return self._err("confirmation mismatch", 400)
-                result = await self.plugin.service.clear_scoped_memory(
-                    target_type=target_type,
-                    group_id=group_id,
-                    user_id=user_id,
-                )
+                lock_getter = getattr(self.plugin.service, "_get_clear_memory_lock", None)
+                clear_lock = lock_getter() if callable(lock_getter) else None
+                if clear_lock is not None and clear_lock.locked():
+                    return self._err("已有清空任务正在执行，请勿重复提交", 409)
+                if clear_lock is not None:
+                    async with clear_lock:
+                        result = await self.plugin.service.clear_scoped_memory(
+                            target_type=target_type,
+                            group_id=group_id,
+                            user_id=user_id,
+                        )
+                else:
+                    result = await self.plugin.service.clear_scoped_memory(
+                        target_type=target_type,
+                        group_id=group_id,
+                        user_id=user_id,
+                    )
         except ValueError as exc:
             return self._err(str(exc), 400)
         return self._ok({"data": result})

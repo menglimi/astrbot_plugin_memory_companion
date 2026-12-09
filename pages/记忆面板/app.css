@@ -18,6 +18,19 @@
   --rail-w: 236px;
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 语义化 z-index 分层：确认弹窗永远高于业务弹窗与加载遮罩，Toast 永远置顶可见 */
+  --z-scrim: 40;
+  --z-drawer: 50;
+  --z-mobile-sheet: 66;
+  --z-acl-modal: 75;
+  --z-busy-layer: 90;
+  --z-feature-modal: 100;
+  --z-brand-modal: 120;
+  --z-confirm-modal: 150;
+  --z-toast: 180;
+  --z-intro: 200;
+  --z-tour: 260;
 }
 
 /* ---------- 深色（默认） ---------- */
@@ -1007,13 +1020,13 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   inset: 0;
   background: rgba(4, 6, 12, 0.5);
   backdrop-filter: blur(2px);
-  z-index: 40;
+  z-index: var(--z-scrim, 40);
   animation: fadeIn 0.24s var(--ease);
 }
 .inline-confirm-overlay {
   position: fixed;
   inset: 0;
-  z-index: 95;
+  z-index: var(--z-confirm-modal, 150);
   display: grid;
   place-items: center;
   padding: 20px;
@@ -1031,6 +1044,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
 .inline-confirm p { margin: 10px 0 18px; color: var(--text-2); font-size: 13px; line-height: 1.6; }
 .inline-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .inline-confirm-actions button { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text); cursor: pointer; }
+.inline-confirm-actions button.is-primary { border-color: var(--accent-line); color: var(--accent-2); background: var(--accent-soft); }
 .inline-confirm-actions button.is-danger { border-color: rgba(248, 113, 113, 0.4); color: var(--danger); background: rgba(248, 113, 113, 0.08); }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 
@@ -1043,7 +1057,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   background: var(--surface);
   border-left: 1px solid var(--border);
   box-shadow: var(--shadow);
-  z-index: 50;
+  z-index: var(--z-drawer, 50);
   display: flex;
   flex-direction: column;
   transform: translateX(100%);
@@ -1104,7 +1118,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.24s var(--ease), transform 0.28s var(--ease-out);
-  z-index: 80;
+  z-index: var(--z-toast, 180);
 }
 .toast.is-on { opacity: 1; transform: translate(-50%, 0); }
 .toast[data-tone="ok"] { border-color: rgba(52, 211, 153, 0.35); }
@@ -1120,12 +1134,13 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   gap: 14px;
   background: rgba(6, 8, 14, 0.42);
   backdrop-filter: blur(3px);
-  z-index: 90;
+  z-index: var(--z-busy-layer, 90);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.26s var(--ease);
 }
 .busy-layer.is-on { opacity: 1; pointer-events: auto; }
+.busy-layer.is-suspended { opacity: 0; pointer-events: none; }
 .busy-layer b { font-size: 13px; font-weight: 500; color: #fff; }
 .busy-ring {
   width: 34px; height: 34px;
@@ -2851,7 +2866,7 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
 .lightbox {
   position: fixed;
   inset: 0;
-  z-index: 95;
+  z-index: var(--z-feature-modal, 100);
   background: rgba(4, 6, 12, 0.88);
   display: grid;
   place-items: center;
@@ -5964,7 +5979,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   --search-selected-border: var(--accent-line);
   position: fixed;
   inset: 0;
-  z-index: 95;
+  z-index: var(--z-feature-modal, 100);
   display: flex;
   align-items: flex-start;
   justify-content: center;

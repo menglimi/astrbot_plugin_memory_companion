@@ -643,10 +643,28 @@ function invalidateCsrfTokenCache() {
   csrfTokenCache = { token: "", expiresAt: 0 };
 }
 
-function isCsrfRequiredError(error) {
-  if (!error || typeof error !== "object") return false;
-  if (error.code === "csrf_required" || error.error === "csrf_required") return true;
-  return typeof error.message === "string" && error.message.includes("csrf_required");
+function isCsrfRequiredError(error, data) {
+  const matchesCsrfText = (text, status) => {
+    const raw = String(text || "");
+    if (!raw) return false;
+    if (/admin_required|只允许.*管理员|面板的管理员/i.test(raw)) return false;
+    if (/csrf_required|csrf\s*令牌|跨站|x-csrf-token/i.test(raw)) return true;
+    if (Number(status) === 403 && /(请刷新|令牌)/.test(raw)) return true;
+    return false;
+  };
+  if (data && typeof data === "object") {
+    if (data.error === "csrf_required" || data.code === "csrf_required") return true;
+    if (data.error === "admin_required" || data.code === "admin_required") return false;
+    const st = data.status_code || data.http_status || 0;
+    if (matchesCsrfText(data.message, st) || matchesCsrfText(data.error, st)) return true;
+  }
+  if (error && typeof error === "object") {
+    if (error.code === "csrf_required" || error.error === "csrf_required") return true;
+    if (error.code === "admin_required" || error.error === "admin_required") return false;
+    const st = error.status || error.statusCode || 0;
+    if (matchesCsrfText(error.message, st)) return true;
+  }
+  return false;
 }
 
 async function ensureCsrfToken(force) {
@@ -671,12 +689,16 @@ async function requestNonce(route, payload, token, forceRefresh) {
   let currentToken = token || "";
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      if (attempt > 0 || forceRefresh) {
+      if (attempt > 0 || (forceRefresh && !currentToken)) {
         currentToken = await ensureCsrfToken(true);
       }
       const body = { route: "/" + route, payload: payload || {} };
       if (currentToken) body.csrf_token = currentToken;
       const data = await rawRequest("POST", "ui/confirm-nonce", null, body);
+      if (attempt === 0 && isCsrfRequiredError(null, data)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
       return data && typeof data.confirm === "string" ? data.confirm : "";
     } catch (error) {
       if (attempt === 0 && isCsrfRequiredError(error)) {
@@ -714,7 +736,12 @@ async function request(method, path, params, body, options) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const payload = await secureWriteBody(path, body, attempt > 0);
     try {
-      return await rawRequest(verb, path, params, payload, options);
+      const data = await rawRequest(verb, path, params, payload, options);
+      if (attempt === 0 && isCsrfRequiredError(null, data)) {
+        invalidateCsrfTokenCache();
+        continue;
+      }
+      return data;
     } catch (error) {
       if (attempt === 0 && isCsrfRequiredError(error)) {
         invalidateCsrfTokenCache();

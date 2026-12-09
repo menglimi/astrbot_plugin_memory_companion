@@ -125,7 +125,7 @@ class UiBackendContractTests(unittest.TestCase):
         # 移动端 WebView 走 `/api/plug` 才能在同源请求下拿到插件页。
         self.assertIn('const API = "/api/plug/astrbot_plugin_memory_companion/page";', self.frontend_source)
         self.assertIn('const PAGE_ENDPOINT_PREFIX = "page"', self.frontend_source)
-        self.assertIn("data = await bridgeRequest(bridge, path, method, options.body);", self.frontend_source)
+        self.assertIn("data = await bridgeRequest(bridge, path, method, options.body, timeoutMs);", self.frontend_source)
         self.assertIn("const bridge = getBridge() || await waitForBridge();", self.frontend_source)
         self.assertIn("url.pathname.replace(/^\\/+/, \"\")", self.frontend_source)
         self.assertIn("Object.fromEntries(url.searchParams.entries())", self.frontend_source)

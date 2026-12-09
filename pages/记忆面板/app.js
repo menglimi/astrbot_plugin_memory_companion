@@ -267,6 +267,63 @@ if (typeof window !== "undefined") {
   window.__MC_CREATE_LATEST_REQUEST_GUARD__ = createLatestRequestGuard;
 }
 
+const DEFAULT_API_TIMEOUT_MS = 45000;
+const LONG_API_TIMEOUT_MS = 300000;
+const LONG_API_TIMEOUT_ROUTES = new Set([
+  "/maintenance/clear_all",
+  "/maintenance/clear_scope",
+  "/maintenance",
+  "/maintenance/db-shrink",
+  "/maintenance/backups/create",
+  "/maintenance/backups/restore",
+  "/maintenance/backups/verify",
+  "/data/export",
+  "/data/import/run",
+  "/import/livingmemory/run",
+  "/maintenance/repair_livingmemory_content",
+  "/conversation-import/upload",
+  "/conversation-import/start",
+  "/conversation-import/rollback",
+]);
+
+function apiTimeoutMsFor(path) {
+  const route = String(path || "").split("?")[0];
+  return LONG_API_TIMEOUT_ROUTES.has(route) ? LONG_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS;
+}
+
+function withRequestTimeout(promise, timeoutMs, onTimeout) {
+  const ms = Number(timeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) return promise;
+  const setTimer =
+    typeof window !== "undefined" && window && typeof window.setTimeout === "function"
+      ? window.setTimeout.bind(window)
+      : typeof setTimeout === "function"
+        ? setTimeout
+        : null;
+  const clearTimer =
+    typeof window !== "undefined" && window && typeof window.clearTimeout === "function"
+      ? window.clearTimeout.bind(window)
+      : typeof clearTimeout === "function"
+        ? clearTimeout
+        : null;
+  if (!setTimer) return promise;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimer(() => {
+      if (typeof onTimeout === "function") {
+        try { onTimeout(); } catch (_err) { /* 忽略中止异常 */ }
+      }
+      const err = new Error("操作响应超时，后台可能仍在处理，请稍后刷新页面核对状态");
+      err.code = "REQUEST_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null && clearTimer) clearTimer(timer);
+  });
+}
+
 function isAbortError(error) {
   return Boolean(error && (error.name === "AbortError" || error.code === 20));
 }
@@ -339,6 +396,12 @@ async function apiRequest(path, options) {
   options = options || {};
   const signal = options.signal || activeScopedRequestSignal || undefined;
   const method = (options.method || "GET").toUpperCase();
+  const timeoutMs =
+    options.timeoutMs !== undefined
+      ? options.timeoutMs
+      : typeof apiTimeoutMsFor === "function"
+        ? apiTimeoutMsFor(path)
+        : 0;
   const baseBody = method !== "GET" ? Object.assign({}, options.body || {}) : options.body;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const forceCsrfRefresh = attempt > 0;
@@ -355,9 +418,9 @@ async function apiRequest(path, options) {
     let data;
     try {
       if (bridge && typeof bridge.apiGet === "function" && typeof bridge.apiPost === "function") {
-        data = await bridgeRequest(bridge, path, method, options.body);
+        data = await bridgeRequest(bridge, path, method, options.body, timeoutMs);
       } else if (httpAvailable) {
-        data = await httpRequest(path, method, options.body, signal);
+        data = await httpRequest(path, method, options.body, signal, timeoutMs);
       } else {
         throw new Error("未检测到 AstrBot 页面桥接，且当前页面不能使用同源 Web API");
       }
@@ -381,9 +444,15 @@ async function apiRequest(path, options) {
       continue;
     }
     if (data && data.status === "error") {
-      throw new Error(data.message || data.error || "请求失败");
+      const err = new Error(data.message || data.error || "请求失败");
+      if (typeof data.error === "string") err.code = data.error;
+      throw err;
     }
-    if (!data || data.success === false) throw new Error(data && data.error ? data.error : "请求失败");
+    if (!data || data.success === false) {
+      const err = new Error(data && (data.message || data.error) ? (data.message || data.error) : "请求失败");
+      if (data && typeof data.error === "string") err.code = data.error;
+      throw err;
+    }
     return guardPayload(data.data !== undefined ? data.data : data, path);
   }
 }
@@ -475,7 +544,8 @@ async function requestConfirmationNonce(route, payload, forceRefresh) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let data = null;
     try {
-      const token = await ensureCsrfToken(Boolean(forceRefresh) || attempt > 0);
+      const shouldForce = attempt > 0 || (Boolean(forceRefresh) && !csrfTokenCache.token);
+      const token = await ensureCsrfToken(shouldForce);
       const requestBody = { route: route, payload: payload || {} };
       if (token) requestBody.csrf_token = token;
       data = await rawApiRequest("/ui/confirm-nonce", "POST", requestBody);
@@ -509,27 +579,52 @@ async function withConfirmation(path, body, forceRefresh) {
   return payload;
 }
 
-async function bridgeRequest(bridge, path, method, body) {
+async function bridgeRequest(bridge, path, method, body, timeoutMs) {
   const url = new URL(String(path || ""), "https://astrbot-plugin-page.local/");
   const endpoint = (PAGE_ENDPOINT_PREFIX + "/" + url.pathname.replace(/^\/+/, ""))
     .replace(/\/{2,}/g, "/");
-  if (method === "GET") {
-    const params = Object.fromEntries(url.searchParams.entries());
-    return bridge.apiGet(endpoint, Object.keys(params).length ? params : undefined);
-  }
-  return bridge.apiPost(endpoint, body || {});
+  const reqPromise = method === "GET"
+    ? (() => {
+        const params = Object.fromEntries(url.searchParams.entries());
+        return bridge.apiGet(endpoint, Object.keys(params).length ? params : undefined);
+      })()
+    : bridge.apiPost(endpoint, body || {});
+  const effectiveTimeout =
+    timeoutMs !== undefined
+      ? timeoutMs
+      : typeof apiTimeoutMsFor === "function"
+        ? apiTimeoutMsFor(path)
+        : 0;
+  return typeof withRequestTimeout === "function"
+    ? withRequestTimeout(reqPromise, effectiveTimeout)
+    : reqPromise;
 }
 
-async function httpRequest(path, method, body, signal) {
-  const fetchOpts = {
+async function httpRequest(path, method, body, signal, timeoutMs) {
+  const effectiveTimeout =
+    timeoutMs !== undefined
+      ? timeoutMs
+      : typeof apiTimeoutMsFor === "function"
+        ? apiTimeoutMsFor(path)
+        : 0;
+  const controller = !signal && typeof AbortController === "function" ? new AbortController() : null;
+  const fetchInit = {
     method,
     cache: "no-store",
     credentials: "same-origin",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   };
-  if (signal) fetchOpts.signal = signal;
-  const response = await fetch(API + path, fetchOpts);
+  if (signal) fetchInit.signal = signal;
+  else if (controller) fetchInit.signal = controller.signal;
+  const fetchPromise = fetch(API + path, fetchInit);
+  const response = await (
+    typeof withRequestTimeout === "function"
+      ? withRequestTimeout(fetchPromise, effectiveTimeout, () => {
+          if (controller) controller.abort();
+        })
+      : fetchPromise
+  );
   let data = null;
   try {
     data = await response.json();
@@ -720,8 +815,9 @@ function prefersReducedMotion() {
 function toast(message, tone) {
   const node = $("#toast");
   if (!node) return;
+  const normalizedTone = tone === "bad" ? "error" : (tone || "");
   node.textContent = message;
-  node.dataset.tone = tone || "";
+  node.dataset.tone = normalizedTone;
   node.classList.add("is-on");
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => node.classList.remove("is-on"), 2600);
@@ -746,6 +842,16 @@ async function withBusy(text, fn, minMs) {
     const remaining = (Number(minMs) || 0) - (Date.now() - startedAt);
     if (remaining > 0) await new Promise((resolve) => window.setTimeout(resolve, remaining));
     busy(false);
+  }
+}
+
+async function withBusySafe(text, fn, errorPrefix, minMs) {
+  try {
+    return await withBusy(text, fn, minMs);
+  } catch (error) {
+    const msg = (error && error.message) || String(error || "请稍后重试");
+    toast((errorPrefix ? errorPrefix + "：" : "操作失败：") + msg, "error");
+    return undefined;
   }
 }
 
@@ -831,16 +937,36 @@ function closeDrawer() {
   }
 }
 
-function showInlineConfirmation(title, message, confirmLabel) {
+function showInlineConfirmation(title, message, confirmLabel, options) {
+  // 单实例防重入：已有确认弹窗处于打开态时拒绝重复叠窗
+  if (typeof document !== "undefined" && document.querySelector && document.querySelector(".inline-confirm-overlay:not(.is-closing)")) {
+    return Promise.resolve(false);
+  }
+  const opts = typeof options === "boolean" ? { danger: options } : (options && typeof options === "object" ? options : {});
+  const isDanger = opts.danger !== false;
+  const confirmBtnClass = isDanger ? "is-danger" : "is-primary";
   return new Promise((resolve) => {
     const prevFocus = document.activeElement;
+    // 运行时防死锁护栏：若意外在 withBusy 内部调起确认框，自动暂挂 #busyLayer 避免遮挡锁死
+    let suspendedBusyLayer = null;
+    if (busyCount > 0) {
+      const layer = $("#busyLayer");
+      if (layer && layer.classList) {
+        layer.classList.add("is-suspended");
+        suspendedBusyLayer = layer;
+      }
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("[记忆面板] showInlineConfirmation 不应在 withBusy 内部调用，已自动暂挂加载遮罩以防死锁");
+      }
+    }
     const overlay = document.createElement("div");
     overlay.className = "inline-confirm-overlay";
     overlay.innerHTML =
       '<section class="inline-confirm" role="dialog" aria-modal="true" aria-labelledby="inlineConfirmTitle">' +
       '<h2 id="inlineConfirmTitle">' + esc(title || "请确认") + "</h2>" +
       '<p>' + esc(message || "确认继续此操作？") + "</p>" +
-      '<div class="inline-confirm-actions"><button type="button" data-confirm-cancel>取消</button><button type="button" class="is-danger" data-confirm-ok>' +
+      '<div class="inline-confirm-actions"><button type="button" data-confirm-cancel>取消</button><button type="button" class="' +
+      confirmBtnClass + '" data-confirm-ok>' +
       esc(confirmLabel || "继续") + "</button></div></section>";
     let settled = false;
     const onKeyDown = (event) => {
@@ -856,6 +982,11 @@ function showInlineConfirmation(title, message, confirmLabel) {
       if (settled) return;
       settled = true;
       document.removeEventListener("keydown", onKeyDown);
+      if (suspendedBusyLayer && suspendedBusyLayer.classList) {
+        suspendedBusyLayer.classList.remove("is-suspended");
+        suspendedBusyLayer = null;
+      }
+      overlay.classList.add("is-closing");
       overlay.classList.remove("is-open");
       if (prefersReducedMotion()) {
         overlay.remove();
@@ -881,8 +1012,9 @@ function showInlineConfirmation(title, message, confirmLabel) {
         if (!settled) overlay.classList.add("is-open");
       });
     }
-    const ok = $("[data-confirm-ok]", overlay);
-    if (ok) ok.focus();
+    // 危险确认弹窗默认聚焦「取消」键，杜绝误按 Enter/Space 误删数据
+    const cancelBtn = $("[data-confirm-cancel]", overlay);
+    if (cancelBtn) cancelBtn.focus();
   });
 }
 
@@ -2241,19 +2373,23 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
     btn.addEventListener("click", async () => {
       const action = compact(btn.dataset.drawerRemediate);
       if (!action) return;
-      await withBusy("正在修复记忆…", async () => {
-        const res = await apiPost("/memory/remediate", { id: memoryId, action });
-        microState.lastRemediation = {
-          id: memoryId,
-          action,
-          summary: compact(res && res.summary) || "记忆已修复",
-          previousState: (res && res.previous_state) || null,
-          title: memory ? clip(memoryTitle(memory), 42) : memoryId,
-        };
-        invalidatePool();
-        toast(microState.lastRemediation.summary, "ok");
-        await openMemory(memoryId);
-      });
+      try {
+        await withBusy("正在修复记忆…", async () => {
+          const res = await apiPost("/memory/remediate", { id: memoryId, action });
+          microState.lastRemediation = {
+            id: memoryId,
+            action,
+            summary: compact(res && res.summary) || "记忆已修复",
+            previousState: (res && res.previous_state) || null,
+            title: memory ? clip(memoryTitle(memory), 42) : memoryId,
+          };
+          invalidatePool();
+          toast(microState.lastRemediation.summary, "ok");
+          await openMemory(memoryId);
+        });
+      } catch (error) {
+        toast("修复记忆失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     });
   });
 
@@ -2262,17 +2398,21 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
     undoBtn.addEventListener("click", async () => {
       const undo = microState.lastRemediation;
       if (!undo || undo.id !== memoryId || !undo.previousState) return;
-      await withBusy("正在撤销修改…", async () => {
-        const res = await apiPost("/memory/remediate", {
-          id: memoryId,
-          action: "revert",
-          previous_state: undo.previousState,
+      try {
+        await withBusy("正在撤销修改…", async () => {
+          const res = await apiPost("/memory/remediate", {
+            id: memoryId,
+            action: "revert",
+            previous_state: undo.previousState,
+          });
+          microState.lastRemediation = null;
+          invalidatePool();
+          toast(compact(res && res.summary) || "已撤销修复", "ok");
+          await openMemory(memoryId);
         });
-        microState.lastRemediation = null;
-        invalidatePool();
-        toast(compact(res && res.summary) || "已撤销修复", "ok");
-        await openMemory(memoryId);
-      });
+      } catch (error) {
+        toast("撤销修改失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     });
   }
 
@@ -2438,13 +2578,17 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
         visibility: $("#editVisibility").value,
         lifecycle: $("#editLifecycle").value,
       };
-      await withBusy("正在保存…", async () => {
-        await apiPost("/memory/update", payload);
-        invalidatePool();
-        toast("记忆已更新", "ok");
-        closeDrawer();
-        refresh();
-      });
+      try {
+        await withBusy("正在保存…", async () => {
+          await apiPost("/memory/update", payload);
+          invalidatePool();
+          toast("记忆已更新", "ok");
+          closeDrawer();
+          refresh();
+        });
+      } catch (error) {
+        toast("保存记忆失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     });
   }
   const delBtn = $("#deleteMemoryBtn");
@@ -2452,43 +2596,52 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
     delBtn.addEventListener("click", async () => {
       const confirmed = await showInlineConfirmation("删除记忆", "确定删除这条记忆？该操作不可撤销。", "删除");
       if (!confirmed) return;
-      await withBusy("正在删除…", async () => {
-        await apiPost("/memory/delete", { id: memoryId });
-        invalidatePool();
-        toast("记忆已删除", "ok");
-        closeDrawer();
-        refresh();
-      });
+      try {
+        await withBusy("正在删除…", async () => {
+          await apiPost("/memory/delete", { id: memoryId });
+          invalidatePool();
+          toast("记忆已删除", "ok");
+          closeDrawer();
+          refresh();
+        });
+      } catch (error) {
+        toast("删除记忆失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     });
   }
 }
 
 async function openMemory(memoryId) {
   const ticket = openMemoryGuard.next();
-  await withBusy("正在读取记忆…", async () => {
-    let response;
-    try {
-      response = await withRequestSignal(ticket.signal, (_scopedSignal, scopedApiGet) => {
-        const apiGet = scopedApiGet;
-        const req = (async () => {
-          const response = await apiGet("/memory?id=" + encodeURIComponent(memoryId));
-          return response;
-        })();
-        return req;
-      });
-    } catch (error) {
-      if (isAbortError(error) || !openMemoryGuard.isCurrent(ticket)) return;
-      throw error;
-    }
-    if (!openMemoryGuard.isCurrent(ticket)) return;
-    // The page API wraps detail responses as { memory: ... }; normalize it
-    // here so all detail renderers receive the actual memory object.
-    const memory = response && response.memory ? response.memory : response;
-    if (!memory || typeof memory !== "object") throw new Error("记忆详情为空");
-    currentDrawerMemory = memory;
-    openDrawer(clip(memoryTitle(memory), 42), "记忆详情", memoryDetailHtml(memory));
-    bindMemoryActions(memoryId);
-  });
+  try {
+    await withBusy("正在读取记忆…", async () => {
+      let response;
+      try {
+        response = await withRequestSignal(ticket.signal, (_scopedSignal, scopedApiGet) => {
+          const apiGet = scopedApiGet;
+          const req = (async () => {
+            const response = await apiGet("/memory?id=" + encodeURIComponent(memoryId));
+            return response;
+          })();
+          return req;
+        });
+      } catch (error) {
+        if (isAbortError(error) || !openMemoryGuard.isCurrent(ticket)) return;
+        throw error;
+      }
+      if (!openMemoryGuard.isCurrent(ticket)) return;
+      // The page API wraps detail responses as { memory: ... }; normalize it
+      // here so all detail renderers receive the actual memory object.
+      const memory = response && response.memory ? response.memory : response;
+      if (!memory || typeof memory !== "object") throw new Error("记忆详情为空");
+      currentDrawerMemory = memory;
+      openDrawer(clip(memoryTitle(memory), 42), "记忆详情", memoryDetailHtml(memory));
+      bindMemoryActions(memoryId);
+    });
+  } catch (error) {
+    if (isAbortError(error) || !openMemoryGuard.isCurrent(ticket)) return;
+    toast("读取记忆失败：" + ((error && error.message) || "请稍后重试"), "error");
+  }
 }
 
 let cinema3DBundlePromise = null;
@@ -4066,6 +4219,7 @@ defineView("inspect", {
       });
     });
 
+    let batchBusy = false;
     $$("[data-batch-action]", barScope).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const action = compact(btn.dataset.batchAction);
@@ -4084,76 +4238,101 @@ defineView("inspect", {
           toast("请先勾选至少一条记忆", "warn");
           return;
         }
-        if (action === "archive") {
-          await withBusy("正在批量归档…", async () => {
-            const res = await apiPost("/memories/batch", { action: "archive", ids });
-            toast("已归档 " + fmtInt(res.succeeded) + " 条记忆" + (res.failed ? "（" + fmtInt(res.failed) + " 条未找到）" : ""), "ok");
-            state.inspectSelected.clear();
-            invalidatePool();
-            await go("inspect");
-          });
-          return;
-        }
-        if (action === "apply-tune") {
-          const rawImp = compact($("#batchImpInput", barScope)?.value);
-          const lifecycle = compact($("#batchLifecycleSelect", barScope)?.value);
-          const body = { action: "set_importance", ids };
-          if (rawImp !== "") {
-            const val = Number(rawImp);
-            if (!Number.isFinite(val) || val < 0 || val > 1) {
-              toast("重要度需在 0.00 到 1.00 之间", "bad");
-              return;
+        if (batchBusy) return;
+        batchBusy = true;
+        try {
+          if (action === "archive") {
+            try {
+              await withBusy("正在批量归档…", async () => {
+                const res = await apiPost("/memories/batch", { action: "archive", ids });
+                toast("已归档 " + fmtInt(res.succeeded) + " 条记忆" + (res.failed ? "（" + fmtInt(res.failed) + " 条未找到）" : ""), "ok");
+                state.inspectSelected.clear();
+                invalidatePool();
+                await go("inspect");
+              });
+            } catch (error) {
+              toast("批量归档失败：" + ((error && error.message) || "请稍后重试"), "error");
             }
-            body.importance = val;
-          }
-          if (lifecycle) body.lifecycle = lifecycle;
-          if (body.importance === undefined && !body.lifecycle) {
-            toast("请填写目标重要度或选择目标生命周期", "warn");
             return;
           }
-          await withBusy("正在批量调整…", async () => {
-            const res = await apiPost("/memories/batch", { ...body });
-            toast("已调整 " + fmtInt(res.succeeded) + " 条记忆", "ok");
-            state.inspectSelected.clear();
-            invalidatePool();
-            await go("inspect");
-          });
-          return;
-        }
-        if (action === "export-json" || action === "export-md") {
-          const fmt = action === "export-md" ? "markdown" : "json";
-          await withBusy("正在导出勾选记忆…", async () => {
-            const res = await apiPost("/memories/batch", { action: "export", ids, format: fmt });
-            const downloaded = downloadTextFile(res.filename || ("memories." + (fmt === "markdown" ? "md" : "json")), res.content || "", res.mime);
-            toast(
-              downloaded
-                ? "已导出 " + fmtInt(res.count) + " 条记忆（" + (fmt === "markdown" ? "Markdown" : "JSON") + "）"
-                : "导出内容已复制到剪贴板（" + fmtInt(res.count) + " 条）",
-              "ok"
+          if (action === "apply-tune") {
+            const rawImp = compact($("#batchImpInput", barScope)?.value);
+            const lifecycle = compact($("#batchLifecycleSelect", barScope)?.value);
+            const body = { action: "set_importance", ids };
+            if (rawImp !== "") {
+              const val = Number(rawImp);
+              if (!Number.isFinite(val) || val < 0 || val > 1) {
+                toast("重要度需在 0.00 到 1.00 之间", "error");
+                return;
+              }
+              body.importance = val;
+            }
+            if (lifecycle) body.lifecycle = lifecycle;
+            if (body.importance === undefined && !body.lifecycle) {
+              toast("请填写目标重要度或选择目标生命周期", "warn");
+              return;
+            }
+            try {
+              await withBusy("正在批量调整…", async () => {
+                const res = await apiPost("/memories/batch", { ...body });
+                toast("已调整 " + fmtInt(res.succeeded) + " 条记忆" + (res.failed ? "（" + fmtInt(res.failed) + " 条未找到）" : ""), "ok");
+                state.inspectSelected.clear();
+                invalidatePool();
+                await go("inspect");
+              });
+            } catch (error) {
+              toast("批量调整失败：" + ((error && error.message) || "请稍后重试"), "error");
+            }
+            return;
+          }
+          if (action === "export-json" || action === "export-md") {
+            const fmt = action === "export-md" ? "markdown" : "json";
+            try {
+              await withBusy("正在导出勾选记忆…", async () => {
+                const res = await apiPost("/memories/batch", { action: "export", ids, format: fmt });
+                const downloaded = downloadTextFile(res.filename || ("memories." + (fmt === "markdown" ? "md" : "json")), res.content || "", res.mime);
+                toast(
+                  downloaded
+                    ? "已导出 " + fmtInt(res.count) + " 条记忆（" + (fmt === "markdown" ? "Markdown" : "JSON") + "）"
+                    : "导出内容已复制到剪贴板（" + fmtInt(res.count) + " 条）",
+                  "ok"
+                );
+              });
+            } catch (error) {
+              toast("导出勾选记忆失败：" + ((error && error.message) || "请稍后重试"), "error");
+            }
+            return;
+          }
+          if (action === "delete") {
+            const confirmed = await showInlineConfirmation(
+              "确认批量删除 " + fmtInt(ids.length) + " 条记忆？",
+              "此操作将永久删除当前勾选的 " + fmtInt(ids.length) + " 条长期记忆及其索引记录，不可撤销。建议先点击「导出 JSON」留档。",
+              "确认永久删除",
+              true
             );
-          });
-          return;
-        }
-        if (action === "delete") {
-          const confirmed = await confirmAction(
-            "确认批量删除 " + fmtInt(ids.length) + " 条记忆？",
-            "此操作将永久删除当前勾选的 " + fmtInt(ids.length) + " 条长期记忆及其索引记录，不可撤销。建议先点击「导出 JSON」留档。",
-            "确认永久删除",
-            true
-          );
-          if (!confirmed) return;
-          await withBusy("正在批量删除…", async () => {
-            const res = await apiPost("/memories/batch", {
-              action: "delete",
-              ids,
-              confirm_delete: true,
-              confirm_count: ids.length,
-            });
-            toast("已删除 " + fmtInt(res.succeeded) + " 条记忆", "ok");
-            state.inspectSelected.clear();
-            invalidatePool();
-            await go("inspect");
-          });
+            if (!confirmed) return;
+            try {
+              await withBusy("正在批量删除…", async () => {
+                const res = await apiPost("/memories/batch", {
+                  action: "delete",
+                  ids,
+                  confirm_delete: true,
+                  confirm_count: ids.length,
+                });
+                toast(
+                  "已删除 " + fmtInt(res.succeeded) + " 条记忆" + (res.failed ? "（" + fmtInt(res.failed) + " 条未找到）" : ""),
+                  "ok"
+                );
+                state.inspectSelected.clear();
+                invalidatePool();
+                await go("inspect");
+              });
+            } catch (error) {
+              toast("批量删除失败：" + ((error && error.message) || "请稍后重试"), "error");
+            }
+          }
+        } finally {
+          batchBusy = false;
         }
       });
     });
@@ -4386,6 +4565,7 @@ defineView("prompts", {
       });
     });
 
+    let promptBusy = false;
     $$("[data-prompt-save]", node).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const tplId = compact(btn.dataset.promptSave);
@@ -4393,56 +4573,80 @@ defineView("prompts", {
         if (!editor) return;
         const check = updateGuard(tplId);
         if (!check.ok) {
-          toast(check.error || "提示词校验未通过", "bad");
+          toast(check.error || "提示词校验未通过", "error");
           return;
         }
-        await withBusy("正在保存提示词模板…", async () => {
-          const res = await apiPost("/maintenance/prompt-templates", {
-            action: "save",
-            template_id: tplId,
-            content: editor.value,
+        if (promptBusy) return;
+        promptBusy = true;
+        try {
+          await withBusy("正在保存提示词模板…", async () => {
+            const res = await apiPost("/maintenance/prompt-templates", {
+              action: "save",
+              template_id: tplId,
+              content: editor.value,
+            });
+            const warnCount = Array.isArray(res.warnings) ? res.warnings.length : 0;
+            toast(warnCount ? "提示词已保存（含 " + warnCount + " 条契约提醒）" : "提示词模板已保存并生效", "ok");
+            await go("prompts");
           });
-          const warnCount = Array.isArray(res.warnings) ? res.warnings.length : 0;
-          toast(warnCount ? "提示词已保存（含 " + warnCount + " 条契约提醒）" : "提示词模板已保存并生效", "ok");
-          await go("prompts");
-        });
+        } catch (error) {
+          toast("保存提示词模板失败：" + ((error && error.message) || "请稍后重试"), "error");
+        } finally {
+          promptBusy = false;
+        }
       });
     });
 
     $$("[data-prompt-reset]", node).forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (promptBusy) return;
         const tplId = compact(btn.dataset.promptReset);
         const tpl = byId[tplId];
-        const ok = await confirmAction(
-          "恢复默认提示词？",
-          "将清除「" + (tpl ? tpl.title : tplId) + "」的自定义覆盖并恢复插件内置默认模板。",
-          "恢复默认",
-          false
-        );
-        if (!ok) return;
-        await withBusy("正在恢复默认…", async () => {
-          await apiPost("/maintenance/prompt-templates", { action: "reset", template_id: tplId });
-          toast("已恢复默认提示词模板", "ok");
-          await go("prompts");
-        });
+        promptBusy = true;
+        try {
+          const ok = await showInlineConfirmation(
+            "恢复默认提示词？",
+            "将清除「" + (tpl ? tpl.title : tplId) + "」的自定义覆盖并恢复插件内置默认模板。",
+            "恢复默认",
+            false
+          );
+          if (!ok) return;
+          await withBusy("正在恢复默认…", async () => {
+            await apiPost("/maintenance/prompt-templates", { action: "reset", template_id: tplId });
+            toast("已恢复默认提示词模板", "ok");
+            await go("prompts");
+          });
+        } catch (error) {
+          toast("恢复默认提示词失败：" + ((error && error.message) || "请稍后重试"), "error");
+        } finally {
+          promptBusy = false;
+        }
       });
     });
 
     const resetAllBtn = $("#promptResetAllBtn", node);
     if (resetAllBtn) {
       resetAllBtn.addEventListener("click", async () => {
-        const ok = await confirmAction(
-          "全部提示词恢复默认？",
-          "将清除 prompt_overrides.json 中的全部自定义覆盖内容。",
-          "全部恢复默认",
-          true
-        );
-        if (!ok) return;
-        await withBusy("正在重置全部模板…", async () => {
-          await apiPost("/maintenance/prompt-templates", { action: "reset", reset_all: true });
-          toast("已恢复全部默认提示词模板", "ok");
-          await go("prompts");
-        });
+        if (promptBusy) return;
+        promptBusy = true;
+        try {
+          const ok = await showInlineConfirmation(
+            "全部提示词恢复默认？",
+            "将清除 prompt_overrides.json 中的全部自定义覆盖内容。",
+            "全部恢复默认",
+            true
+          );
+          if (!ok) return;
+          await withBusy("正在重置全部模板…", async () => {
+            await apiPost("/maintenance/prompt-templates", { action: "reset", reset_all: true });
+            toast("已恢复全部默认提示词模板", "ok");
+            await go("prompts");
+          });
+        } catch (error) {
+          toast("重置全部提示词失败：" + ((error && error.message) || "请稍后重试"), "error");
+        } finally {
+          promptBusy = false;
+        }
       });
     }
   },
@@ -4559,17 +4763,21 @@ defineView("core", {
       }
       const confirmed = await showInlineConfirmation("删除核心记忆块", "删除后该块不再参与注入，且不可恢复。确定删除？", "删除");
       if (!confirmed) return;
-      await withBusy("正在删除…", async () => {
-        const result = await apiPost("/core-memory/delete", { id: id });
-        if (result && result.ok === false) {
-          toast("删除失败：" + (result.code || "未知原因"), "error");
-          return;
-        }
-        invalidatePool();
-        toast("核心记忆块已删除", "ok");
-        fill(null);
-        refresh();
-      }, 3000);
+      try {
+        await withBusy("正在删除…", async () => {
+          const result = await apiPost("/core-memory/delete", { id: id });
+          if (result && result.ok === false) {
+            toast("删除失败：" + (result.code || "未知原因"), "error");
+            return;
+          }
+          invalidatePool();
+          toast("核心记忆块已删除", "ok");
+          fill(null);
+          refresh();
+        }, 3000);
+      } catch (error) {
+        toast("删除核心记忆块失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     });
 
     $("#coreForm", node).addEventListener("submit", async (event) => {
@@ -6763,41 +6971,49 @@ defineView("microscope", {
         $("#microGroup", node).focus();
         return;
       }
-      await withBusy("正在召回…", async () => {
-        const searchBody = {
-          query: microState.query,
-          scope: microState.scope === "all" ? "unknown" : microState.scope,
-          user_id: microState.scope === "private" ? microState.userId : "",
-          group_id: microState.scope === "group" ? microState.groupId : "",
-          bot_id: microState.botId,
-          persona_id: microState.personaId,
-          top_k: microState.topK,
-          context_mode: microState.scope === "all" ? "all" : "session",
-        };
-        if (compact(microState.focusMemoryId)) {
-          searchBody.focus_memory_id = compact(microState.focusMemoryId);
-        }
-        microState.drillCache = {};
-        microResult = await apiPost("/search", searchBody);
-        toast("召回完成", "ok");
-        go("microscope", { inPlace: true });
-      });
+      try {
+        await withBusy("正在召回…", async () => {
+          const searchBody = {
+            query: microState.query,
+            scope: microState.scope === "all" ? "unknown" : microState.scope,
+            user_id: microState.scope === "private" ? microState.userId : "",
+            group_id: microState.scope === "group" ? microState.groupId : "",
+            bot_id: microState.botId,
+            persona_id: microState.personaId,
+            top_k: microState.topK,
+            context_mode: microState.scope === "all" ? "all" : "session",
+          };
+          if (compact(microState.focusMemoryId)) {
+            searchBody.focus_memory_id = compact(microState.focusMemoryId);
+          }
+          microState.drillCache = {};
+          microResult = await apiPost("/search", searchBody);
+          toast("召回完成", "ok");
+          go("microscope", { inPlace: true });
+        });
+      } catch (error) {
+        toast("召回测试失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     };
 
     const runUndoRemediation = async (undoRec) => {
       const rec = undoRec || microState.lastRemediation;
       if (!rec || !compact(rec.id) || !rec.previousState) return;
-      await withBusy("正在撤销修改…", async () => {
-        const res = await apiPost("/memory/remediate", {
-          id: rec.id,
-          action: "revert",
-          previous_state: rec.previousState,
+      try {
+        await withBusy("正在撤销修改…", async () => {
+          const res = await apiPost("/memory/remediate", {
+            id: rec.id,
+            action: "revert",
+            previous_state: rec.previousState,
+          });
+          microState.lastRemediation = null;
+          invalidatePool();
+          toast(compact(res && res.summary) || "已撤销刚才修改", "ok");
+          go("microscope", { inPlace: true });
         });
-        microState.lastRemediation = null;
-        invalidatePool();
-        toast(compact(res && res.summary) || "已撤销刚才修改", "ok");
-        go("microscope", { inPlace: true });
-      });
+      } catch (error) {
+        toast("撤销修改失败：" + ((error && error.message) || "请稍后重试"), "error");
+      }
     };
 
     const loadDrillPage = async (drillEl, opts) => {
@@ -8266,7 +8482,13 @@ function mountExternalApiConsole(node, data) {
 
     const refreshBtn = $("[data-ext-refresh]", slot);
     if (refreshBtn) {
-      refreshBtn.addEventListener("click", () => withBusy("刷新外部 API 状态…", refreshFromServer));
+      refreshBtn.addEventListener("click", async () => {
+        try {
+          await withBusy("刷新外部 API 状态…", refreshFromServer);
+        } catch (error) {
+          toast("刷新外部 API 状态失败：" + ((error && error.message) || "请稍后重试"), "error");
+        }
+      });
     }
 
     $$("[data-ext-config-tab]", slot).forEach((tabBtn) => {
@@ -8362,20 +8584,24 @@ function mountExternalApiConsole(node, data) {
         };
         if (expiresRaw) payload.expires_in_days = int(expiresRaw);
 
-        await withBusy("创建 API Key…", async () => {
-          const created = await apiPost("/maintenance/external-api-keys", payload);
-          externalApiState.createOpen = false;
-          await refreshFromServer();
-          openExternalKeyRevealModal(
-            created,
-            externalApiEndpointUrl(created || externalApiState.data),
-            (created && created.script_path) || (externalApiState.data && externalApiState.data.script_path),
-            {
-              mcpHttpUrl: externalApiMcpUrl(created || externalApiState.data),
-              openapiUrl: externalApiOpenApiUrl(created || externalApiState.data),
-            }
-          );
-        });
+        try {
+          await withBusy("创建 API Key…", async () => {
+            const created = await apiPost("/maintenance/external-api-keys", payload);
+            externalApiState.createOpen = false;
+            await refreshFromServer();
+            openExternalKeyRevealModal(
+              created,
+              externalApiEndpointUrl(created || externalApiState.data),
+              (created && created.script_path) || (externalApiState.data && externalApiState.data.script_path),
+              {
+                mcpHttpUrl: externalApiMcpUrl(created || externalApiState.data),
+                openapiUrl: externalApiOpenApiUrl(created || externalApiState.data),
+              }
+            );
+          });
+        } catch (error) {
+          toast("创建 API Key 失败：" + ((error && error.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -8389,11 +8615,15 @@ function mountExternalApiConsole(node, data) {
           "确认吊销"
         );
         if (!confirmed) return;
-        await withBusy("吊销 API Key…", async () => {
-          await apiPost("/maintenance/external-api-keys", { action: "revoke", key_id: keyId });
-          toast("已吊销密钥 " + keyName);
-          await refreshFromServer();
-        });
+        try {
+          await withBusy("吊销 API Key…", async () => {
+            await apiPost("/maintenance/external-api-keys", { action: "revoke", key_id: keyId });
+            toast("已吊销密钥 " + keyName);
+            await refreshFromServer();
+          });
+        } catch (error) {
+          toast("吊销 API Key 失败：" + ((error && error.message) || "请稍后重试"), "error");
+        }
       });
     });
   };
@@ -9141,15 +9371,19 @@ defineView("chatimport", {
     const recentRefresh = $("#recentRefreshBtn", node);
     if (recentRefresh) {
       recentRefresh.addEventListener("click", async () => {
-        await withBusy("正在读取状态…", async () => {
-          const result = await apiTry(() => apiGet("/conversation-import/status"), null);
-          const list = $("#recentList", node);
-          const payload = result && result.result ? result.result : result;
-          list.innerHTML =
-            '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' +
-            esc(jsonPreview(payload)) +
-            "</pre>";
-        });
+        try {
+          await withBusy("正在读取状态…", async () => {
+            const result = await apiTry(() => apiGet("/conversation-import/status"), null);
+            const list = $("#recentList", node);
+            const payload = result && result.result ? result.result : result;
+            list.innerHTML =
+              '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' +
+              esc(jsonPreview(payload)) +
+              "</pre>";
+          });
+        } catch (error) {
+          toast("读取导入状态失败：" + ((error && error.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -9180,15 +9414,19 @@ defineView("chatimport", {
           toast("请填写目标用户 ID 与 Bot ID", "error");
           return;
         }
-        await withBusy("正在生成记忆…", async () => {
-          const result = await apiPost("/conversation-import/start", payload);
-          const body = result.result || result;
-          importState.batchId = compact(body.batch_id) || compact(body.id);
-          importState.preview = null;
-          invalidatePool();
-          toast("导入已启动", "ok");
-          go("chatimport");
-        });
+        try {
+          await withBusy("正在生成记忆…", async () => {
+            const result = await apiPost("/conversation-import/start", payload);
+            const body = result.result || result;
+            importState.batchId = compact(body.batch_id) || compact(body.id);
+            importState.preview = null;
+            invalidatePool();
+            toast("导入已启动", "ok");
+            go("chatimport");
+          });
+        } catch (error) {
+          toast("启动导入失败：" + ((error && error.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -9204,11 +9442,28 @@ defineView("chatimport", {
       const button = $(id, node);
       if (!button) return;
       button.addEventListener("click", async () => {
-        await withBusy("正在处理…", async () => {
-          await apiPost("/conversation-import/" + action, { batch_id: importState.batchId });
-          toast("操作已提交", "ok");
-          go("chatimport");
-        });
+        if (action === "rollback") {
+          const confirmed = await showInlineConfirmation(
+            "回滚导入批次",
+            "将撤销该聊天导入批次生成的全部记忆记录，且无法自动还原。确定回滚？",
+            "确认回滚",
+            true
+          );
+          if (!confirmed) return;
+        }
+        try {
+          await withBusy("正在处理…", async () => {
+            await apiPost("/conversation-import/" + action, { batch_id: importState.batchId });
+            invalidatePool();
+            toast(action === "rollback" ? "导入批次已回滚" : "操作已提交", "ok");
+            go("chatimport");
+          });
+        } catch (error) {
+          toast(
+            (action === "rollback" ? "回滚批次失败：" : "批次操作失败：") + ((error && error.message) || "请稍后重试"),
+            "error"
+          );
+        }
       });
     };
     bindBatch("#impPauseBtn", "pause");
@@ -12069,22 +12324,45 @@ defineView("migrate", {
       if (!path) throw new Error("请先填写 JSONL 路径");
       return apiGet("/data/import/preview?path=" + encodeURIComponent(path));
     }, "预览导入");
-    bind("#portableImportBtn", () => {
-      const path = $("#portablePath", node).value.trim();
-      if (!path) throw new Error("请先填写 JSONL 路径");
-      return apiPost("/data/import/run", { path });
-    }, "导入数据");
+    const portableImportBtn = $("#portableImportBtn", node);
+    if (portableImportBtn) {
+      portableImportBtn.addEventListener("click", async () => {
+        const path = $("#portablePath", node).value.trim();
+        if (!path) {
+          toast("请先填写 JSONL 路径", "error");
+          return;
+        }
+        const confirmed = await showInlineConfirmation(
+          "导入可移植数据",
+          "将把指定 JSONL 文件中的记忆、身份与时间线写入当前记忆库。建议先点击「预览」核对，确定继续导入？",
+          "确认导入",
+          false
+        );
+        if (!confirmed) return;
+        await run("导入数据", () => apiPost("/data/import/run", { path }));
+      });
+    }
     bind("#lmPreviewBtn", () => {
       const input = $("#lmPath", node);
       const path = input ? input.value.trim() : "";
       return apiGet("/import/livingmemory/preview?path=" + encodeURIComponent(path));
     }, "预览迁移");
-    bind("#lmRunBtn", () => {
-      const payload = { path: $("#lmPath", node).value.trim() };
-      const bindingTarget = resolveLmImportBindingTarget();
-      if (bindingTarget) payload.binding_target = bindingTarget;
-      return apiPost("/import/livingmemory/run", payload);
-    }, "执行迁移");
+    const lmRunBtn = $("#lmRunBtn", node);
+    if (lmRunBtn) {
+      lmRunBtn.addEventListener("click", async () => {
+        const payload = { path: $("#lmPath", node).value.trim() };
+        const bindingTarget = resolveLmImportBindingTarget();
+        if (bindingTarget) payload.binding_target = bindingTarget;
+        const confirmed = await showInlineConfirmation(
+          "执行 LivingMemory 迁移",
+          "将把 LivingMemory 数据迁移写入当前记忆库。建议先点击「预览」核对，确定立即执行迁移？",
+          "确认迁移",
+          false
+        );
+        if (!confirmed) return;
+        await run("执行迁移", () => apiPost("/import/livingmemory/run", payload));
+      });
+    }
     bind("#lmRepairBtn", () => apiPost("/maintenance/repair_livingmemory_content", { path: $("#lmRepairPath", node).value.trim() }), "修复内容");
     bind("#maintenanceBtn", () => apiPost("/maintenance", {}), "运行维护");
     bind("#releaseRetryBtn", () => {
@@ -12111,14 +12389,56 @@ defineView("migrate", {
     }
     bind("#auditPreviewBtn", () => apiPost("/maintenance/audit/preview", { limit: int($("#auditLimit", node).value) }), "生成审计预览");
     bind("#auditStatusBtn", () => apiGet("/maintenance/audit/status?batch_id=" + encodeURIComponent($("#auditBatch", node).value.trim())), "读取审计状态");
-    bind("#auditApplyBtn", () => apiPost("/maintenance/audit/apply", { batch_id: $("#auditBatch", node).value.trim(), confirm: "应用" }), "应用审计");
-    bind("#auditRollbackBtn", () => apiPost("/maintenance/audit/rollback", { batch_id: $("#auditBatch", node).value.trim(), confirm: "回滚" }), "回滚审计");
+    const auditApplyBtn = $("#auditApplyBtn", node);
+    if (auditApplyBtn) {
+      auditApplyBtn.addEventListener("click", async () => {
+        const batchId = $("#auditBatch", node).value.trim();
+        if (!batchId) {
+          toast("请先填写审计批次 ID", "error");
+          return;
+        }
+        const confirmed = await showInlineConfirmation(
+          "应用记忆审计变更",
+          "将把审计批次「" + batchId + "」的变更正式写入记忆库。确定继续应用？",
+          "确认应用",
+          true
+        );
+        if (!confirmed) return;
+        await run("应用审计", () => apiPost("/maintenance/audit/apply", { batch_id: batchId, confirm: "应用" }));
+      });
+    }
+    const auditRollbackBtn = $("#auditRollbackBtn", node);
+    if (auditRollbackBtn) {
+      auditRollbackBtn.addEventListener("click", async () => {
+        const batchId = $("#auditBatch", node).value.trim();
+        if (!batchId) {
+          toast("请先填写审计批次 ID", "error");
+          return;
+        }
+        const confirmed = await showInlineConfirmation(
+          "回滚记忆审计变更",
+          "将把审计批次「" + batchId + "」已应用的变更回滚至应用前状态。确定继续回滚？",
+          "确认回滚",
+          true
+        );
+        if (!confirmed) return;
+        await run("回滚审计", () => apiPost("/maintenance/audit/rollback", { batch_id: batchId, confirm: "回滚" }));
+      });
+    }
     const runProactiveIdentityRepair = async (action) => {
       if (action === "revert") {
         const confirmed = await showInlineConfirmation(
           "确认回滚主动消息身份修复",
           "将把此前无损修复过的记忆、知识节点与时间线记录逐字节恢复到修复前状态，并标记为已手动回滚（下次启动不会再次自动修复）。确定继续？",
           "确认回滚"
+        );
+        if (!confirmed) return;
+      } else if (action === "apply") {
+        const confirmed = await showInlineConfirmation(
+          "确认执行主动消息身份无损修复",
+          "将批量修复历史主动消息的异常身份字段（保留逐字节回滚记录，可随时一键回滚）。确定继续执行？",
+          "确认修复",
+          false
         );
         if (!confirmed) return;
       }
@@ -12381,11 +12701,7 @@ const batchesView = (fixedTab, viewId) => {
         const qRetryAllBtn = $("#qRetryAllBtn", node);
         if (qRetryAllBtn) {
           qRetryAllBtn.addEventListener("click", async () => {
-            const confirmed = await showInlineConfirmation(
-              "全部重新排队",
-              "把全部待修复批次的事件交还，交给后续会话重新总结。确定继续？",
-              "重新排队"
-            );
+            const confirmed = await showInlineConfirmation("全部重新排队", "把全部待修复批次的事件交还，交给后续会话重新总结。确定继续？", "重新排队", false);
             if (!confirmed) return;
             await run("全部重新排队", () => bulkRelease("retry", "已重新排队"), 800);
           });
@@ -12393,11 +12709,7 @@ const batchesView = (fixedTab, viewId) => {
         const qDiscardAllBtn = $("#qDiscardAllBtn", node);
         if (qDiscardAllBtn) {
           qDiscardAllBtn.addEventListener("click", async () => {
-            const confirmed = await showInlineConfirmation(
-              "全部放弃",
-              "全部待修复批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
-              "全部放弃"
-            );
+            const confirmed = await showInlineConfirmation("全部放弃", "全部待修复批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？", "全部放弃");
             if (!confirmed) return;
             await run("全部放弃", () => bulkRelease("discard", "已放弃"), 800);
           });
@@ -12411,11 +12723,7 @@ const batchesView = (fixedTab, viewId) => {
           if (!button) return;
           const batchId = button.dataset.qBatch;
           if (button.dataset.qAction === "discard") {
-            const confirmed = await showInlineConfirmation(
-              "放弃该批次",
-              "该批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？",
-              "放弃"
-            );
+            const confirmed = await showInlineConfirmation("放弃该批次", "该批次的原始消息将被永久删除，不会进入长期记忆，且无法通过重新排队恢复。确定继续？", "放弃");
             if (!confirmed) return;
             await run("放弃批次", () => apiPost("/maintenance/release_summary_batches", { batch_ids: [batchId], mode: "discard" }));
           } else {
@@ -13118,29 +13426,33 @@ defineView("config", {
             values[key] = el.value.trim() === "" ? [] : el.value.split(",").map((v) => v.trim());
           } else values[key] = el.value;
         });
-        await withBusy("正在保存…", async () => {
-          const saved = await apiPost("/config/module/update", { module: moduleId, values });
-          if (state.configSchema && state.configSchema.values) {
-            state.configSchema.values[moduleId] =
-              saved && saved.values && typeof saved.values === "object"
-                ? saved.values
-                : Object.assign({}, state.configSchema.values[moduleId] || {}, values);
-            if (saved && saved.structured_output_status) {
-              state.configSchema.structured_output_status = saved.structured_output_status;
+        try {
+          await withBusy("正在保存…", async () => {
+            const saved = await apiPost("/config/module/update", { module: moduleId, values });
+            if (state.configSchema && state.configSchema.values) {
+              state.configSchema.values[moduleId] =
+                saved && saved.values && typeof saved.values === "object"
+                  ? saved.values
+                  : Object.assign({}, state.configSchema.values[moduleId] || {}, values);
+              if (saved && saved.structured_output_status) {
+                state.configSchema.structured_output_status = saved.structured_output_status;
+              }
             }
-          }
-          toast("已保存 " + moduleLabel(moduleId, schema[moduleId]), "ok");
-          invalidatePool();
-          // 配色改完当场生效，不用刷新页面——不然用户会以为这项又没生效
-          if (moduleId === "appearance") syncPalette();
-          if (moduleId === "atlas" || moduleId === "performance") {
-            if (typeof clearAtlasClientCaches === "function") clearAtlasClientCaches();
-            else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
-              window.MemoryAtlasView.clearAllAtlasClientCaches();
+            toast("已保存 " + moduleLabel(moduleId, schema[moduleId]), "ok");
+            invalidatePool();
+            // 配色改完当场生效，不用刷新页面——不然用户会以为这项又没生效
+            if (moduleId === "appearance") syncPalette();
+            if (moduleId === "atlas" || moduleId === "performance") {
+              if (typeof clearAtlasClientCaches === "function") clearAtlasClientCaches();
+              else if (window.MemoryAtlasView && typeof window.MemoryAtlasView.clearAllAtlasClientCaches === "function") {
+                window.MemoryAtlasView.clearAllAtlasClientCaches();
+              }
             }
-          }
-          await go("config");
-        });
+            await go("config");
+          });
+        } catch (error) {
+          toast("保存配置失败：" + ((error && error.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -13363,7 +13675,7 @@ function mountAppearanceStudioSection(node, data) {
         if (typeof applyDensity === "function") applyDensity(prevDensity, { persist: false });
         else state.density = prevDensity;
         syncDensityBtns(prevDensity);
-        toast("保存界面密度失败：" + ((error && error.message) || "请稍后重试"), "bad");
+        toast("保存界面密度失败：" + ((error && error.message) || "请稍后重试"), "error");
       }
     });
   });
@@ -13446,7 +13758,7 @@ function mountAppearanceStudioSection(node, data) {
         });
         toast(cleaned ? "自定义 CSS 已保存并同步至全部面板" : "自定义 CSS 已清空并保存", "ok");
       } catch (error) {
-        toast("保存自定义 CSS 失败：" + ((error && error.message) || "请稍后重试"), "bad");
+        toast("保存自定义 CSS 失败：" + ((error && error.message) || "请稍后重试"), "error");
       }
     });
   }
@@ -13469,7 +13781,7 @@ function mountAppearanceStudioSection(node, data) {
       } catch (error) {
         if (typeof applyCustomCss === "function") applyCustomCss(prevCss, { persist: false });
         else state.customCss = prevCss;
-        toast("清空自定义 CSS 失败：" + ((error && error.message) || "请稍后重试"), "bad");
+        toast("清空自定义 CSS 失败：" + ((error && error.message) || "请稍后重试"), "error");
       }
     });
   }
@@ -13492,11 +13804,11 @@ function mountAppearanceStudioSection(node, data) {
     try {
       parsed = JSON.parse(String(rawText || ""));
     } catch (error) {
-      toast("主题配置 JSON 格式无效，请检查后重试", "bad");
+      toast("主题配置 JSON 格式无效，请检查后重试", "error");
       return;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      toast("主题配置必须是 JSON 对象", "bad");
+      toast("主题配置必须是 JSON 对象", "error");
       return;
     }
     const nextTheme = parsed.theme === "light" ? "light" : parsed.theme === "dark" ? "dark" : "";
@@ -13545,7 +13857,7 @@ function mountAppearanceStudioSection(node, data) {
       });
       toast("主题配置已导入并生效", "ok");
     } catch (error) {
-      toast("导入主题配置失败：" + ((error && error.message) || "请检查权限或网络连接"), "bad");
+      toast("导入主题配置失败：" + ((error && error.message) || "请检查权限或网络连接"), "error");
     }
   };
 
@@ -13557,7 +13869,7 @@ function mountAppearanceStudioSection(node, data) {
       const file = fileInput.files && fileInput.files[0];
       if (!file) return;
       if (file.size > 65536) {
-        toast("主题配置文件过大（上限 64 KB）", "bad");
+        toast("主题配置文件过大（上限 64 KB）", "error");
         fileInput.value = "";
         return;
       }
@@ -13567,7 +13879,7 @@ function mountAppearanceStudioSection(node, data) {
         fileInput.value = "";
       };
       reader.onerror = () => {
-        toast("读取文件失败", "bad");
+        toast("读取文件失败", "error");
         fileInput.value = "";
       };
       reader.readAsText(file, "utf-8");
@@ -16944,6 +17256,18 @@ async function boot() {
   }
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    if (!window.__MC_UNHANDLED_REJECTION_BOUND__) {
+      window.__MC_UNHANDLED_REJECTION_BOUND__ = true;
+      window.addEventListener("unhandledrejection", (event) => {
+        const reason = event && event.reason;
+        if (reason && (reason.name === "AbortError" || reason.code === "ABORT_ERR")) return;
+        const msg = (reason && reason.message) || String(reason || "未知错误");
+        if (typeof console !== "undefined" && typeof console.error === "function") {
+          console.error("[记忆面板] 未捕获异步异常：", reason);
+        }
+        toast("操作未完成：" + msg, "error");
+      });
+    }
     window.addEventListener("hashchange", () => {
       if (!state.ready) return;
       const nextDeep = parseDeepLinkParams({ preferHash: true });

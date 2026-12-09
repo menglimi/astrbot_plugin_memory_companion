@@ -16156,6 +16156,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def rollback_memory_audit(self, batch_id: str, confirm: str) -> dict[str, Any]:
         return await self.memory_audit.rollback(batch_id, confirm)
 
+    def _get_clear_memory_lock(self) -> asyncio.Lock:
+        lock = self.__dict__.get("_clear_memory_lock")
+        if not isinstance(lock, asyncio.Lock):
+            lock = asyncio.Lock()
+            self._clear_memory_lock = lock
+        return lock
+
     async def clear_all_memory_data(self) -> dict[str, Any]:
         await self._cancel_background_tasks_for_clear()
         relationship_observations = await self.chat_importer.clear_relationship_observations()

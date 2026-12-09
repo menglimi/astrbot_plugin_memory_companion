@@ -64,14 +64,29 @@ test("app.js has valid syntax and fixes 2. 运维诊断 button schema to actions
   assert.doesNotMatch(diagSlice, /\baction:\s*"diagnosticsBtn"/);
 });
 
+function resolveCssZIndex(cssText, selectorRegex) {
+  const m = cssText.match(selectorRegex);
+  if (!m) return null;
+  const raw = m[1].trim();
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const varMatch = raw.match(/^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*(\d+))?\s*\)$/i);
+  if (varMatch) {
+    const tokenRe = new RegExp(`${varMatch[1]}\\s*:\\s*(\\d+)`);
+    const rootMatch = cssText.match(tokenRe);
+    if (rootMatch) return Number(rootMatch[1]);
+    if (varMatch[2]) return Number(varMatch[2]);
+  }
+  return null;
+}
+
 test(".inline-confirm-overlay z-index is strictly above .busy-layer z-index", () => {
-  const confirmMatch = appCss.match(/\.inline-confirm-overlay\s*\{[^}]*z-index:\s*(\d+)/);
-  const busyMatch = appCss.match(/\.busy-layer\s*\{[^}]*z-index:\s*(\d+)/);
-  assert.ok(confirmMatch, "应定义 .inline-confirm-overlay z-index");
-  assert.ok(busyMatch, "应定义 .busy-layer z-index");
+  const confirmZ = resolveCssZIndex(appCss, /\.inline-confirm-overlay\s*\{[^}]*z-index:\s*([^;]+)/);
+  const busyZ = resolveCssZIndex(appCss, /\.busy-layer\s*\{[^}]*z-index:\s*([^;]+)/);
+  assert.ok(confirmZ !== null, "应定义 .inline-confirm-overlay z-index");
+  assert.ok(busyZ !== null, "应定义 .busy-layer z-index");
   assert.ok(
-    Number(confirmMatch[1]) > Number(busyMatch[1]),
-    `确认弹窗 z-index (${confirmMatch[1]}) 必须大于 #busyLayer (${busyMatch[1]})`
+    confirmZ > busyZ,
+    `确认弹窗 z-index (${confirmZ}) 必须大于 #busyLayer (${busyZ})`
   );
 });
 

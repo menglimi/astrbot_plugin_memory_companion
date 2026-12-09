@@ -2133,11 +2133,15 @@
       if (!btn) return;
       btn.addEventListener("click", async () => {
         close();
-        await host.withBusy("正在原子应用权限变更…", async () => {
-          await host.api.aclBatch(Object.assign({ dry_run: false }, plan));
-          host.toast("权限方案已生效", "ok");
-          await host.refreshInPlace();
-        });
+        try {
+          await host.withBusy("正在原子应用权限变更…", async () => {
+            await host.api.aclBatch(Object.assign({ dry_run: false }, plan));
+            host.toast("权限方案已生效", "ok");
+            await host.refreshInPlace();
+          });
+        } catch (err) {
+          host.toast("应用权限变更失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     });
   }
@@ -2702,27 +2706,31 @@
       const o = parseWinKey(ownerKey);
       const r = parseWinKey(readerKey);
       if (!o.scope || !o.id || !r.scope || !r.id) return;
-      await host.withBusy("正在更新权限…", async () => {
-        if (action === "default" || action === "delete_rule") {
-          if (ruleId) {
-            await host.api.aclDelete({ id: ruleId });
-            host.toast("已恢复跟随默认策略", "ok");
+      try {
+        await host.withBusy("正在更新权限…", async () => {
+          if (action === "default" || action === "delete_rule") {
+            if (ruleId) {
+              await host.api.aclDelete({ id: ruleId });
+              host.toast("已恢复跟随默认策略", "ok");
+            }
+          } else {
+            const effect = action === "deny" ? "deny" : "allow";
+            await host.api.aclUpsert({
+              owner_scope: o.scope,
+              owner_id: o.id,
+              reader_scope: r.scope,
+              reader_id: r.id,
+              effect,
+              enabled: true,
+            });
+            host.toast(effect === "deny" ? "已设为显式拒绝" : "已设为显式允许", "ok");
           }
-        } else {
-          const effect = action === "deny" ? "deny" : "allow";
-          await host.api.aclUpsert({
-            owner_scope: o.scope,
-            owner_id: o.id,
-            reader_scope: r.scope,
-            reader_id: r.id,
-            effect,
-            enabled: true,
-          });
-          host.toast(effect === "deny" ? "已设为显式拒绝" : "已设为显式允许", "ok");
-        }
-        uiState.checkerResult = null;
-        await host.refreshInPlace();
-      });
+          uiState.checkerResult = null;
+          await host.refreshInPlace();
+        });
+      } catch (err) {
+        host.toast("更新权限失败：" + ((err && err.message) || "请稍后重试"), "error");
+      }
     };
 
     $$("[data-acl-set]", node).forEach((btn) => {
@@ -2759,19 +2767,23 @@
         if (!cur.scope || !cur.id) return;
         const capVal = triStateToValue(($("#aclCaptureTri", node) || {}).value || "inherit");
         const recVal = triStateToValue(($("#aclRecallTri", node) || {}).value || "inherit");
-        await host.withBusy("正在保存窗口策略…", async () => {
-          await host.api.aclPolicy({
-            window_scope: cur.scope,
-            window_id: cur.id,
-            read_mode: ($("#aclReadMode", node) || {}).value || "",
-            share_mode: ($("#aclShareMode", node) || {}).value || "",
-            capture_enabled: capVal,
-            recall_enabled: recVal,
+        try {
+          await host.withBusy("正在保存窗口策略…", async () => {
+            await host.api.aclPolicy({
+              window_scope: cur.scope,
+              window_id: cur.id,
+              read_mode: ($("#aclReadMode", node) || {}).value || "",
+              share_mode: ($("#aclShareMode", node) || {}).value || "",
+              capture_enabled: capVal,
+              recall_enabled: recVal,
+            });
+            uiState.checkerResult = null;
+            host.toast("窗口策略已保存", "ok");
+            await host.refreshInPlace();
           });
-          uiState.checkerResult = null;
-          host.toast("窗口策略已保存", "ok");
-          await host.refreshInPlace();
-        });
+        } catch (err) {
+          host.toast("保存窗口策略失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -2780,15 +2792,19 @@
       policyReset.addEventListener("click", async () => {
         const cur = parseWinKey(uiState.selected);
         if (!cur.scope || !cur.id) return;
-        await host.withBusy("正在恢复范围默认…", async () => {
-          await host.api.aclPolicyDelete({
-            window_scope: cur.scope,
-            window_id: cur.id,
+        try {
+          await host.withBusy("正在恢复范围默认…", async () => {
+            await host.api.aclPolicyDelete({
+              window_scope: cur.scope,
+              window_id: cur.id,
+            });
+            uiState.checkerResult = null;
+            host.toast("已恢复沿用范围默认策略", "ok");
+            await host.refreshInPlace();
           });
-          uiState.checkerResult = null;
-          host.toast("已恢复沿用范围默认策略", "ok");
-          await host.refreshInPlace();
-        });
+        } catch (err) {
+          host.toast("恢复范围默认失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -2965,11 +2981,15 @@
           const input = $('[data-scope-control="' + row[0] + '"]', node);
           if (input) values[row[0]] = input.checked;
         });
-        await host.withBusy("正在保存范围开关…", async () => {
-          await host.api.updateScopeControl(values);
-          host.toast("范围开关已保存", "ok");
-          await host.refreshInPlace();
-        });
+        try {
+          await host.withBusy("正在保存范围开关…", async () => {
+            await host.api.updateScopeControl(values);
+            host.toast("范围开关已保存", "ok");
+            await host.refreshInPlace();
+          });
+        } catch (err) {
+          host.toast("保存范围开关失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     }
   }
