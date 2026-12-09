@@ -759,3 +759,107 @@ def event_looks_like_command(event: Any, text: str = "") -> bool:
     return looks_like_command(text) or any(
         has_command_prefix(candidate) for candidate in extract_raw_event_message_texts(event)
     )
+
+
+SYNTHETIC_BOT_IDS = frozenset({"astrbot", "self", "bot", "bot_self", "unknown"})
+
+
+def is_synthetic_bot_id(value: Any) -> bool:
+    """Return True when ``value`` is empty or a known synthetic/placeholder bot identifier."""
+    cleaned = clean_text(value, 160).casefold()
+    return not cleaned or cleaned in SYNTHETIC_BOT_IDS
+
+
+def is_cron_system_prompt_text(text: Any) -> bool:
+    """Return True when ``text`` matches AstrBot's scheduler wakeup template."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if "# CRON JOB CONTEXT" in raw:
+        return True
+    if raw == "Task complete" or raw == "Task complete.":
+        return True
+    return False
+
+
+def _event_self_id_quick(event: Any) -> str:
+    if event is None:
+        return ""
+    getter = getattr(event, "get_self_id", None)
+    if callable(getter):
+        try:
+            val = clean_text(getter(), 160)
+            if val:
+                return val
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None:
+        val = clean_text(getattr(msg_obj, "self_id", ""), 160)
+        if val:
+            return val
+    return clean_text(getattr(event, "self_id", ""), 160)
+
+
+def _event_sender_name_quick(event: Any) -> str:
+    if event is None:
+        return ""
+    getter = getattr(event, "get_sender_name", None)
+    if callable(getter):
+        try:
+            val = clean_text(getter(), 120)
+            if val:
+                return val
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    sender = getattr(msg_obj, "sender", None) if msg_obj is not None else None
+    if sender is not None:
+        return clean_text(getattr(sender, "nickname", "") or getattr(sender, "name", ""), 120)
+    return ""
+
+
+def is_synthetic_wakeup_event(event: Any, *, platform_name: str = "") -> bool:
+    """Return True for synthetic scheduler/wakeup events that must never enter memory capture.
+
+    Covers both legacy AstrBot (<= 4.29.4, ``platform == "cron"``) and AstrBot 4.30+
+    ``AgentWakeupEvent`` (which carries the target adapter's real ``platform_meta`` such
+    as ``aiocqhttp`` while hardcoding ``self_id="astrbot"``).
+    """
+    if clean_text(platform_name, 80).casefold() == "cron":
+        return True
+    if event is None:
+        return False
+
+    platform_meta = getattr(event, "platform_meta", None)
+    if platform_meta is not None:
+        meta_name = clean_text(getattr(platform_meta, "name", ""), 80).casefold()
+        if meta_name == "cron":
+            return True
+
+    event_kind = clean_text(getattr(event, "event_kind", ""), 80).casefold()
+    type_name = type(event).__name__
+    is_wakeup_type = event_kind == "agent_wakeup" or type_name == "AgentWakeupEvent"
+    self_id = _event_self_id_quick(event)
+    self_id_cf = self_id.casefold()
+
+    if is_wakeup_type:
+        source = clean_text(getattr(event, "source", ""), 80).casefold()
+        if source == "cron":
+            return True
+        if source in {"background_task", "plugin", ""} and (not self_id_cf or self_id_cf in SYNTHETIC_BOT_IDS):
+            return True
+
+    if self_id_cf == "astrbot":
+        sender_name = _event_sender_name_quick(event).casefold()
+        if sender_name == "system":
+            return True
+        msg_text = clean_text(getattr(event, "message_str", ""), 2000)
+        if is_cron_system_prompt_text(msg_text):
+            return True
+        for raw_candidate in extract_raw_event_message_texts(event):
+            if is_cron_system_prompt_text(raw_candidate):
+                return True
+
+    return False
+
