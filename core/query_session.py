@@ -343,11 +343,39 @@ def _v3_binding_matches(service: Any, event: Any, ctx: Any) -> bool:
         return False
 
 
-def _invalid_arguments_feedback(operation: Any, params: Any, *, status_with_notes: bool = False) -> dict[str, str]:
+_RANGE_BATCH_DESC = (
+    " range_batch 按消息观察时间正序连续读 [start_at,end_at)，next_batch_cursor 仅传 cursor 续读；coverage 区分遍历与未证明范围。"
+)
+
+
+def source_range_batch_offered(service: Any, ctx: Any = None, event: Any = None) -> bool:
+    """Return True only when source_query_v2 (`range_batch`) is actively offered."""
+    config = getattr(service, "config", None)
+    if config is None or not config.bool("memory_tools.enable_source_query_v2", False):
+        return False
+    if ctx is not None:
+        checker = getattr(service, "_memory_reconstruction_enabled", None)
+        if callable(checker) and not checker(ctx):
+            return False
+    if event is not None and hasattr(event, "_memory_source_query_v2"):
+        return bool(getattr(event, "_memory_source_query_v2", False))
+    return True
+
+
+def _invalid_arguments_feedback(
+    operation: Any,
+    params: Any,
+    *,
+    status_with_notes: bool = False,
+    range_batch_enabled: bool = False,
+) -> dict[str, str]:
     """Produce concise self-correcting detail/hint for invalid_query_arguments."""
     if operation == "sources":
         from .source_query import diagnose_source_query_parameters
-        detail, hint = diagnose_source_query_parameters(params)
+        detail, hint = diagnose_source_query_parameters(
+            params,
+            range_batch_enabled=range_batch_enabled,
+        )
         return {"detail": detail[:240], "hint": hint[:240]}
     hint_map = {
         "recall": "recall 需要非空字符串 query 与可选 1-10 的整数 top_k。",
@@ -404,7 +432,11 @@ async def execute(service: Any, event: Any, operation: str = "status", parameter
         return {
             **result,
             "error": "invalid_query_arguments",
-            **_invalid_arguments_feedback(operation, params),
+            **_invalid_arguments_feedback(
+                operation,
+                params,
+                range_batch_enabled=source_range_batch_offered(service, event=event),
+            ),
         }
     raw_ctx = await service.identity.resolve_event_context(event)
     ctx = service._normalized_session_context(raw_ctx)
@@ -510,7 +542,11 @@ async def execute_v3(service: Any, event: Any, operation: str = "status", parame
         return {
             **result,
             "error": "invalid_query_arguments",
-            **_invalid_arguments_feedback(operation, params),
+            **_invalid_arguments_feedback(
+                operation,
+                params,
+                range_batch_enabled=source_range_batch_offered(service, event=event),
+            ),
         }
 
     raw_ctx = await service.identity.resolve_event_context(event)
@@ -781,6 +817,8 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         if item.name == "memory_companion_sources" and _marked_source_v2_handler(item):
             from .source_query_v2 import request_schema as batch_schema
             item = copy(item)
+            if isinstance(getattr(item, "description", None), str) and _RANGE_BATCH_DESC in item.description:
+                item.description = item.description.replace(_RANGE_BATCH_DESC, "")
             item.parameters = compact_tool_schema(_legacy_source_schema(), strip_descriptions=True)
             if (service.config.bool("memory_tools.enable_source_query_v2", False)
                     and service._memory_reconstruction_enabled(ctx)):
@@ -791,11 +829,8 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
                     "properties": deepcopy(legacy["properties"]), "anyOf": [legacy, batch],
                 }, strip_descriptions=True)
                 item.parameters["properties"]["action"]["enum"].append("range_batch")
-                range_batch_desc = (
-                    " range_batch 按消息观察时间正序连续读 [start_at,end_at)，next_batch_cursor 仅传 cursor 续读；coverage 区分遍历与未证明范围。"
-                )
-                if range_batch_desc not in item.description:
-                    item.description += range_batch_desc
+                if _RANGE_BATCH_DESC not in item.description:
+                    item.description += _RANGE_BATCH_DESC
                 if event is not None:
                     event._memory_source_query_v2 = True
                     event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)

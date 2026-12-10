@@ -14,12 +14,17 @@ from typing import Any
 
 from .models import clean_text, stable_fingerprint
 from .source_evidence import record_source_read
-from .query_session import query_context
+from .query_session import query_context, source_range_batch_offered
 
 
 PROFILE = "memory.local-source-query.v1"
-_EMPTY_SEARCH_HINT = "未命中，可换2-4字短词/同义词，或改用 range/range_batch 按时间段重试。"
+_EMPTY_SEARCH_HINT = "未命中，可换2-4字短词/同义词，或改用 range 按时间段重试。"
+_EMPTY_SEARCH_HINT_V2 = "未命中，可换2-4字短词/同义词，或改用 range/range_batch 按时间段重试。"
 _EMPTY_RANGE_HINT = "该时间段无消息，可扩大起止时间或换关键词 search 重试。"
+
+
+def empty_search_hint(*, range_batch_enabled: bool = False) -> str:
+    return _EMPTY_SEARCH_HINT_V2 if range_batch_enabled else _EMPTY_SEARCH_HINT
 _ALLOWED_QUERY_FIELDS = frozenset({"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset", "cursor", "limit"})
 _LEGACY_TOGETHER_SESSION_PREFIX = "together_companion:"
 _LEGACY_TOGETHER_SHARED_EVENTS = frozenset({"shared_call", "shared_watch", "shared_activity"})
@@ -42,11 +47,14 @@ def _is_valid_tz_iso8601(value: Any) -> bool:
 def explain_source_query_error(
     error_code: str,
     parameters: dict[str, Any] | None = None,
+    *,
+    range_batch_enabled: bool = False,
 ) -> tuple[str, str]:
     """Return concise self-correcting (detail, hint) for source query rejections."""
     params = parameters if isinstance(parameters, dict) else {}
     action = params.get("action", "search")
-    if action not in ("search", "range", "range_batch", "context", "read"):
+    allowed_actions = ("search", "range", "range_batch", "context", "read") if range_batch_enabled else ("search", "range", "context", "read")
+    if action not in allowed_actions:
         action = "search"
     code = str(error_code or "").strip()
 
@@ -106,14 +114,25 @@ def explain_source_query_error(
             "翻页时请只传 cursor 字段，不要同时传 action、terms、start_at、end_at、source_ref 或 limit。",
         )
     if code == "cursor_invalid":
+        retry_actions = "search/range/range_batch" if range_batch_enabled else "search/range"
         return (
             "翻页 cursor 无效、已过期或数据源已变化",
-            "请去掉 cursor，重新发起一次 search/range/range_batch 查询。",
+            f"请去掉 cursor，重新发起一次 {retry_actions} 查询。",
         )
     if code == "unsupported_action":
+        supported_label = (
+            "'search'、'range'、'range_batch'、'context' 或 'read'"
+            if range_batch_enabled
+            else "'search'、'range'、'context' 或 'read'"
+        )
         return (
             "不支持的 action 参数值",
-            "action 仅支持 'search'、'range'、'range_batch'、'context' 或 'read'。",
+            f"action 仅支持 {supported_label}。",
+        )
+    if code == "source_query_v2_not_offered":
+        return (
+            "当前未开启原文范围批读，不支持该批量区间查询动作",
+            "请改用 action='range' 传入带时区的 start_at 按时间段读取，或用 action='search' 按关键词搜索。",
         )
     if code == "unsupported_direction":
         return (
@@ -148,15 +167,20 @@ def explain_source_query_error(
     return ("", "")
 
 
-def diagnose_source_query_parameters(parameters: Any) -> tuple[str, str]:
+def diagnose_source_query_parameters(
+    parameters: Any,
+    *,
+    range_batch_enabled: bool | None = None,
+) -> tuple[str, str]:
     """Inspect invalid raw sources parameters and return a clear (detail, hint)."""
+    advertise_batch = bool(range_batch_enabled)
     if not isinstance(parameters, dict):
         return (
             "sources 参数必须是 JSON 对象",
             "请传入对象参数，例如 {'action': 'search', 'terms': ['关键词']} 或 {'action': 'range', 'start_at': '2026-11-25T00:00:00+08:00'}。",
         )
     if any(key not in _ALLOWED_QUERY_FIELDS for key in parameters):
-        return explain_source_query_error("unknown_parameter")
+        return explain_source_query_error("unknown_parameter", range_batch_enabled=advertise_batch)
     cursor = parameters.get("cursor")
     if isinstance(cursor, str) and cursor.strip():
         has_extra = (
@@ -165,20 +189,38 @@ def diagnose_source_query_parameters(parameters: Any) -> tuple[str, str]:
             or parameters.get("direction", "around") != "around"
         )
         if has_extra:
-            return explain_source_query_error("cursor_requires_no_query_parameters", parameters)
+            return explain_source_query_error(
+                "cursor_requires_no_query_parameters",
+                parameters,
+                range_batch_enabled=advertise_batch,
+            )
     raw_action = parameters.get("action", "search")
-    if not isinstance(raw_action, str) or raw_action.strip() not in {"search", "range", "range_batch", "context", "read"}:
-        return explain_source_query_error("unsupported_action", parameters)
+    if isinstance(raw_action, str) and raw_action.strip() == "range_batch" and range_batch_enabled is False:
+        return explain_source_query_error(
+            "source_query_v2_not_offered",
+            parameters,
+            range_batch_enabled=False,
+        )
+    allow_batch = advertise_batch or (
+        range_batch_enabled is None and isinstance(raw_action, str) and raw_action.strip() == "range_batch"
+    )
+    allowed_actions = {"search", "range", "range_batch", "context", "read"} if allow_batch else {"search", "range", "context", "read"}
+    if not isinstance(raw_action, str) or raw_action.strip() not in allowed_actions:
+        return explain_source_query_error(
+            "unsupported_action",
+            parameters,
+            range_batch_enabled=advertise_batch,
+        )
     action = raw_action.strip()
     limit = parameters.get("limit", 0)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-        return explain_source_query_error("invalid_limit", parameters)
+        return explain_source_query_error("invalid_limit", parameters, range_batch_enabled=advertise_batch)
     offset = parameters.get("excerpt_offset", 0)
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        return explain_source_query_error("invalid_excerpt_offset", parameters)
+        return explain_source_query_error("invalid_excerpt_offset", parameters, range_batch_enabled=advertise_batch)
     direction = parameters.get("direction", "around")
     if not isinstance(direction, str) or direction not in {"around", "before", "after"}:
-        return explain_source_query_error("unsupported_direction", parameters)
+        return explain_source_query_error("unsupported_direction", parameters, range_batch_enabled=advertise_batch)
 
     terms = parameters.get("terms")
     if terms is not None and (
@@ -186,48 +228,49 @@ def diagnose_source_query_parameters(parameters: Any) -> tuple[str, str]:
         or len(terms) > 6
         or any(not isinstance(item, str) or not item.strip() or len(item) > 80 for item in terms)
     ):
-        return explain_source_query_error("terms_must_be_array_up_to_6", parameters)
+        return explain_source_query_error("terms_must_be_array_up_to_6", parameters, range_batch_enabled=advertise_batch)
 
     start_at = parameters.get("start_at", "")
     end_at = parameters.get("end_at", "")
     source_ref = parameters.get("source_ref", "")
     if start_at not in ("", None) and not _is_valid_tz_iso8601(start_at):
-        return explain_source_query_error("time_requires_iso8601_with_timezone", parameters)
+        return explain_source_query_error("time_requires_iso8601_with_timezone", parameters, range_batch_enabled=advertise_batch)
     if end_at not in ("", None) and not _is_valid_tz_iso8601(end_at):
-        return explain_source_query_error("time_requires_iso8601_with_timezone", parameters)
+        return explain_source_query_error("time_requires_iso8601_with_timezone", parameters, range_batch_enabled=advertise_batch)
 
     if action in {"range", "range_batch"}:
         if action == "range_batch" and limit:
-            return explain_source_query_error("range_batch_uses_server_budget", parameters)
+            return explain_source_query_error("range_batch_uses_server_budget", parameters, range_batch_enabled=True)
         if terms:
-            return explain_source_query_error("range_requires_start_end_without_terms", parameters)
+            return explain_source_query_error("range_requires_start_end_without_terms", parameters, range_batch_enabled=allow_batch)
         if source_ref or direction != "around" or offset:
             code = "range_batch_requires_time_range_only" if action == "range_batch" else "source_ref_direction_require_context"
-            return explain_source_query_error(code, parameters)
+            return explain_source_query_error(code, parameters, range_batch_enabled=allow_batch)
         if not isinstance(start_at, str) or not start_at.strip():
-            return explain_source_query_error("range_requires_start_end_without_terms", parameters)
+            return explain_source_query_error("range_requires_start_end_without_terms", parameters, range_batch_enabled=allow_batch)
         if isinstance(end_at, str) and end_at.strip():
             start_dt = datetime.fromisoformat(start_at.strip().replace("Z", "+00:00"))
             end_dt = datetime.fromisoformat(end_at.strip().replace("Z", "+00:00"))
             if start_dt >= end_dt:
-                return explain_source_query_error("time_range_reversed_or_empty", parameters)
+                return explain_source_query_error("time_range_reversed_or_empty", parameters, range_batch_enabled=allow_batch)
     elif action == "search":
         if source_ref or direction != "around":
-            return explain_source_query_error("source_ref_direction_require_context", parameters)
+            return explain_source_query_error("source_ref_direction_require_context", parameters, range_batch_enabled=advertise_batch)
         if offset:
-            return explain_source_query_error("excerpt_offset_requires_read", parameters)
+            return explain_source_query_error("excerpt_offset_requires_read", parameters, range_batch_enabled=advertise_batch)
         if not terms:
-            return explain_source_query_error("search_requires_terms", parameters)
+            return explain_source_query_error("search_requires_terms", parameters, range_batch_enabled=advertise_batch)
     elif action in {"context", "read"}:
         if not isinstance(source_ref, str) or not source_ref.startswith("timeline:tl_") or terms or start_at or end_at:
-            return explain_source_query_error("context_requires_source_ref_only", parameters)
+            return explain_source_query_error("context_requires_source_ref_only", parameters, range_batch_enabled=advertise_batch)
         if action == "read" and direction != "around":
-            return explain_source_query_error("read_requires_source_ref_and_offset", parameters)
+            return explain_source_query_error("read_requires_source_ref_and_offset", parameters, range_batch_enabled=advertise_batch)
         if action == "context" and offset:
-            return explain_source_query_error("excerpt_offset_requires_read", parameters)
+            return explain_source_query_error("excerpt_offset_requires_read", parameters, range_batch_enabled=advertise_batch)
+    range_label = "range/range_batch" if advertise_batch else "range"
     return (
         f"sources 参数组合不符合 action='{action}' 的要求",
-        "search 传 terms；range/range_batch 传带时区 start_at（end_at 可省）；context/read 传 timeline:tl_... source_ref；翻页只传 cursor。",
+        f"search 传 terms；{range_label} 传带时区 start_at（end_at 可省）；context/read 传 timeline:tl_... source_ref；翻页只传 cursor。",
     )
 
 
@@ -598,6 +641,7 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
         from .source_query_v2 import query_range_batch
         return await query_range_batch(service, event, cursor=cursor, limit=limit, **parameters)
     started = time.monotonic()
+    ctx = None
     empty = {"profile": PROFILE, "ok": False, "status": "rejected", "error": "",
              "sources": [], "next_cursor": None, "context_cursors": {}, "coverage": {}, "usage": {}}
     try:
@@ -704,12 +748,20 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
             "context_cursors": {key: value for key, value in cursors.items() if key != "next"},
         }
         if not sources and budget["remaining_steps"] > 0:
-            result["hint"] = _EMPTY_SEARCH_HINT if query.action == "search" else _EMPTY_RANGE_HINT
+            result["hint"] = (
+                empty_search_hint(range_batch_enabled=source_range_batch_offered(service, ctx, event))
+                if query.action == "search"
+                else _EMPTY_RANGE_HINT
+            )
         return result
     except SourceQueryError as exc:
         error_code = str(exc)
         rejected_payload = {**empty, "error": error_code}
-        detail, hint = explain_source_query_error(error_code, parameters)
+        detail, hint = explain_source_query_error(
+            error_code,
+            parameters,
+            range_batch_enabled=source_range_batch_offered(service, ctx, event),
+        )
         if detail:
             rejected_payload["detail"] = clean_text(detail, 240)
         if hint:
