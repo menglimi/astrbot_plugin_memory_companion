@@ -37,6 +37,7 @@ from .recall_trace import (
     build_stage_timings,
     compute_channel_agreement_bonus,
     detect_query_intent,
+    evaluate_evt_small_talk_gate,
 )
 from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
 
@@ -428,6 +429,7 @@ class RetrievalEngine:
         self._stage_timings_raw: dict[str, float] = {}
         self.last_stage_timings_ms: dict[str, float] = {}
         self.last_intent_profile: dict[str, Any] = {}
+        self.last_evt_gate: dict[str, Any] | None = None
         # haystack 缓存：同一 (memory.id, updated_at) 在一次召回内会被
         # _term_document_stats/_score/MMR features 多次重建，按键复用可省去
         # 重复的字段拼接与 lower()。以锁保护以便在线程池中安全访问。
@@ -2797,11 +2799,27 @@ class RetrievalEngine:
             visible_ids=visible_ids,
         )
         profile = self._query_profile(query, expanded_terms)
+        max_vec_score = max((float(v or 0.0) for v in vector_scores.values()), default=0.0) if vector_scores else 0.0
+        graph_evidence = min(1.0, len(graph_terms or ()) * 0.25 + (0.45 if target_candidates else 0.0))
+        time_evidence = 0.65 if (time_window_candidates and time_intent is not None and time_intent.active) else 0.0
+        bm25_evidence = min(1.0, len(fts_candidates) * 0.15) if fts_candidates else 0.0
+        channel_evidence = {
+            "graph": graph_evidence,
+            "time": time_evidence,
+            "vector": max(0.0, min(1.0, max_vec_score)),
+            "bm25": bm25_evidence,
+        }
         intent_profile = detect_query_intent(
             query,
             time_intent_active=bool(time_intent is not None and time_intent.active),
             temporal_aggregate=bool(profile.get("temporal_aggregate")),
             contextual_recall=bool(profile.get("contextual_recall")),
+            target_person_active=bool(target_candidates or target_filter is not None),
+            memory_query_focus=clean_text(
+                getattr(ctx, "laya_memory_query_focus", "") or profile.get("memory_query_focus", ""),
+                40,
+            ),
+            channel_evidence=channel_evidence,
         )
         profile = dict(profile)
         profile["intent_profile"] = intent_profile
@@ -2998,14 +3016,52 @@ class RetrievalEngine:
                         )
                     )
         results.sort(key=lambda item: item.score, reverse=True)
+        evt_gate_info: dict[str, Any] | None = None
+        self.last_evt_gate = None
+        if (
+            results
+            and self.embedding_enabled
+            and vector_scores
+            and len(vector_scores) >= 4
+            and not (time_intent is not None and time_intent.active)
+            and target_filter is None
+            and not target_candidates
+        ):
+            has_lexical_anchor = bool(fts_candidates) or any(
+                isinstance(item.score_breakdown, dict)
+                and float(item.score_breakdown.get("bm25", 0.0) or 0.0) > 0.0
+                for item in results[:3]
+            )
+            evt_decision = evaluate_evt_small_talk_gate(
+                list(vector_scores.values()),
+                effective_n=max(len(vector_scores), len(searchable)),
+                min_confidence=max(0.30, float(self.embedding_score_threshold or 0.34)),
+                strong_lexical_evidence=has_lexical_anchor,
+            )
+            evt_gate_info = evt_decision.as_dict()
+            self.last_evt_gate = evt_gate_info
+            if not evt_decision.allow:
+                blocked.append(
+                    {
+                        "id": "",
+                        "reason": f"evt_small_talk_gate:{evt_decision.reason}",
+                        "content": clean_text(query, 180),
+                        "stage": "evt_gate",
+                        "rule_code": evt_decision.reason,
+                    }
+                )
+                results = []
         self.last_blocked_index = blocked_index
-        return results, blocked, {
+        stats: dict[str, Any] = {
             "candidate_count": len(candidates),
             "searchable_count": len(searchable),
             "prefiltered_count": sum(prefiltered.values()),
             "time_filtered_count": time_filtered,
             "prefilter_ms": round(prefilter_ms, 2),
         }
+        if evt_gate_info is not None:
+            stats["evt_gate"] = evt_gate_info
+        return results, blocked, stats
 
     async def _embedding_candidate_memories(
         self,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -581,10 +582,11 @@ def _sanitize_context_content(value: Any) -> tuple[Any, bool, bool]:
             return value, True, True
         if changed:
             try:
-                setattr(value, attr, new_value)
+                cloned = copy.copy(value)
+                setattr(cloned, attr, new_value)
             except Exception:
                 return value, False, False
-            return value, True, False
+            return cloned, True, False
     text = _plain_request_text(value)
     if text and private_companion_proactive_text_is_internal(text):
         return value, True, True

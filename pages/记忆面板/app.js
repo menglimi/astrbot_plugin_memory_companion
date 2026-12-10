@@ -299,23 +299,40 @@ function apiTimeoutMsFor(path) {
   return LONG_API_TIMEOUT_ROUTES.has(route) ? LONG_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS;
 }
 
-function withRequestTimeout(promise, timeoutMs, onTimeout) {
+function withRequestTimeout(promise, timeoutMs, onTimeout, signal) {
   const ms = Number(timeoutMs);
-  if (!Number.isFinite(ms) || ms <= 0) return promise;
-  const setTimer =
-    typeof window !== "undefined" && window && typeof window.setTimeout === "function"
+  const hasTimeout = Number.isFinite(ms) && ms > 0;
+  const setTimer = hasTimeout
+    ? (typeof window !== "undefined" && window && typeof window.setTimeout === "function"
       ? window.setTimeout.bind(window)
       : typeof setTimeout === "function"
         ? setTimeout
-        : null;
-  const clearTimer =
-    typeof window !== "undefined" && window && typeof window.clearTimeout === "function"
+        : null)
+    : null;
+  const clearTimer = hasTimeout
+    ? (typeof window !== "undefined" && window && typeof window.clearTimeout === "function"
       ? window.clearTimeout.bind(window)
       : typeof clearTimeout === "function"
         ? clearTimeout
-        : null;
-  if (!setTimer) return promise;
+        : null)
+    : null;
+  if (!setTimer) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(makeAbortError());
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(makeAbortError());
+      if (typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      Promise.resolve(promise).then(resolve, reject).finally(() => {
+        if (typeof signal.removeEventListener === "function") {
+          try { signal.removeEventListener("abort", onAbort); } catch (_err) { /* 忽略清理异常 */ }
+        }
+      });
+    });
+  }
   let timer = null;
+  let onAbort = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimer(() => {
       if (typeof onTimeout === "function") {
@@ -326,9 +343,20 @@ function withRequestTimeout(promise, timeoutMs, onTimeout) {
       reject(err);
     }, ms);
     if (timer && typeof timer.unref === "function") timer.unref();
+    if (signal) {
+      if (signal.aborted) {
+        reject(makeAbortError());
+      } else if (typeof signal.addEventListener === "function") {
+        onAbort = () => reject(makeAbortError());
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
   });
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timer !== null && clearTimer) clearTimer(timer);
+    if (signal && onAbort && typeof signal.removeEventListener === "function") {
+      try { signal.removeEventListener("abort", onAbort); } catch (_err) { /* 忽略清理异常 */ }
+    }
   });
 }
 
@@ -587,7 +615,7 @@ async function withConfirmation(path, body, forceRefresh) {
   return payload;
 }
 
-async function bridgeRequest(bridge, path, method, body, timeoutMs) {
+async function bridgeRequest(bridge, path, method, body, timeoutMs, signal) {
   const url = new URL(String(path || ""), "https://astrbot-plugin-page.local/");
   const endpoint = (PAGE_ENDPOINT_PREFIX + "/" + url.pathname.replace(/^\/+/, ""))
     .replace(/\/{2,}/g, "/");
@@ -603,8 +631,9 @@ async function bridgeRequest(bridge, path, method, body, timeoutMs) {
       : typeof apiTimeoutMsFor === "function"
         ? apiTimeoutMsFor(path)
         : 0;
+  const effectiveSignal = signal || activeScopedRequestSignal || undefined;
   return typeof withRequestTimeout === "function"
-    ? withRequestTimeout(reqPromise, effectiveTimeout)
+    ? withRequestTimeout(reqPromise, effectiveTimeout, null, effectiveSignal)
     : reqPromise;
 }
 
@@ -630,7 +659,7 @@ async function httpRequest(path, method, body, signal, timeoutMs) {
     typeof withRequestTimeout === "function"
       ? withRequestTimeout(fetchPromise, effectiveTimeout, () => {
           if (controller) controller.abort();
-        })
+        }, signal)
       : fetchPromise
   );
   let data = null;
