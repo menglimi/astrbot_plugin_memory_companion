@@ -19360,6 +19360,16 @@ class MemoryStore(SummaryBatchStore):
                 """,
                 params,
             ).fetchone()
+            last = conn.execute(
+                f"""
+                SELECT occurred_at
+                FROM timeline
+                WHERE {where}
+                ORDER BY {event_time_sql} DESC, created_at DESC, id DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
             rows = conn.execute(
                 f"""
                 SELECT *
@@ -19408,14 +19418,17 @@ class MemoryStore(SummaryBatchStore):
                 if isolated_rows:
                     row_dicts = isolated_rows
                     first_ts = clean_text(row_dicts[0].get("occurred_at"), 80)
+                    last_ts = clean_text(row_dicts[-1].get("occurred_at"), 80)
                     return {
                         "total": len(row_dicts),
                         "first_occurred_at": first_ts or (first["occurred_at"] if first else ""),
+                        "last_occurred_at": last_ts or (last["occurred_at"] if last else ""),
                         "rows": row_dicts,
                     }
         return {
             "total": int(total or 0),
             "first_occurred_at": first["occurred_at"] if first else "",
+            "last_occurred_at": last["occurred_at"] if last else "",
             "rows": row_dicts,
         }
 

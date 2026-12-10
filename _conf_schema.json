@@ -492,6 +492,48 @@
           "step": 1
         }
       },
+      "thinking_mode": {
+        "description": "总结思考强度",
+        "hint": "控制阶段性记忆总结的推理思考档位：low（推荐，大幅降低后台思考 Token 且校验失败自动升档重试）、off（关闭/最低思考）、inherit（沿用模型默认配置）。",
+        "type": "string",
+        "default": "low",
+        "options": [
+          "low",
+          "off",
+          "inherit"
+        ],
+        "labels": [
+          "低档思考（推荐，兼顾质量与省流）",
+          "关闭思考（最低延迟）",
+          "沿用模型默认配置"
+        ]
+      },
+      "group_coalesce_quiet_seconds": {
+        "description": "活跃群静默合批等待（秒）",
+        "hint": "活跃群聊达到按条数触发门槛但未满单次事件上限时，若仍在持续聊天则等待静默该秒数再合批总结，避免几分钟内高频碎裂调用且不丢消息；0 表示关闭。",
+        "type": "int",
+        "default": 180,
+        "min": 0,
+        "max": 1800,
+        "slider": {
+          "min": 0,
+          "max": 1800,
+          "step": 10
+        }
+      },
+      "group_coalesce_max_wait_seconds": {
+        "description": "活跃群合批最长等待（秒）",
+        "hint": "活跃群动态合批时，自最早未总结消息起超过该秒数后强制触发总结，确保消息及时沉淀。",
+        "type": "int",
+        "default": 600,
+        "min": 60,
+        "max": 3600,
+        "slider": {
+          "min": 60,
+          "max": 3600,
+          "step": 30
+        }
+      },
       "max_input_chars": {
         "description": "总结输入字数",
         "hint": "单次总结最多发送给模型的时间线消息字符数。",

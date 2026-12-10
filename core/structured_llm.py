@@ -49,6 +49,13 @@ logger = logging.getLogger("astrbot")
 STRUCTURED_OUTPUT_MODES = frozenset({"auto", "json_schema", "json_object", "off"})
 DEFAULT_STRUCTURED_OUTPUT_MODE = "auto"
 
+THINKING_MODE_OFF = "off"
+THINKING_MODE_LOW = "low"
+THINKING_MODE_INHERIT = "inherit"
+THINKING_MODES = frozenset({THINKING_MODE_OFF, THINKING_MODE_LOW, THINKING_MODE_INHERIT})
+
+_GEMINI_MODEL_VERSION_RE = re.compile(r"gemini[-_\s]*(\d+)(?:\.(\d+))?", re.IGNORECASE)
+
 TIER_L1_JSON_SCHEMA = "L1_json_schema"
 TIER_L2_JSON_OBJECT = "L2_json_object"
 TIER_L2_GEMINI_JSON = "L2_gemini_json"
@@ -161,6 +168,7 @@ _THINKING_UNSUPPORTED_HINTS = (
     "reasoning",
     "thinking_config",
     "thinking_budget",
+    "thinking_level",
     "thinking",
     "budget 0",
     "budget_tokens",
@@ -172,6 +180,109 @@ def normalize_structured_output_mode(value: Any) -> str:
     if raw in STRUCTURED_OUTPUT_MODES:
         return raw
     return DEFAULT_STRUCTURED_OUTPUT_MODE
+
+
+def normalize_thinking_mode(value: Any, *, default: str = THINKING_MODE_INHERIT) -> str:
+    raw = clean_text(value, 32).lower()
+    if raw in THINKING_MODES:
+        return raw
+    return default if default in THINKING_MODES else THINKING_MODE_INHERIT
+
+
+def resolve_thinking_mode(thinking_mode: Any = "", *, disable_thinking: bool = False) -> str:
+    raw = clean_text(thinking_mode, 32).lower()
+    if raw in THINKING_MODES:
+        return raw
+    if disable_thinking:
+        return THINKING_MODE_OFF
+    return THINKING_MODE_INHERIT
+
+
+def _is_gemini_3_or_newer(model_name: str) -> bool:
+    match = _GEMINI_MODEL_VERSION_RE.search(str(model_name or ""))
+    if not match:
+        return False
+    try:
+        return int(match.group(1)) >= 3
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_gemini_flash_or_lite(model_name: str) -> bool:
+    lowered = str(model_name or "").lower()
+    return "flash" in lowered or "lite" in lowered
+
+
+def _gemini_thinking_level_name(model_name: str, thinking_mode: str) -> str:
+    if thinking_mode == THINKING_MODE_OFF and _is_gemini_flash_or_lite(model_name):
+        return "MINIMAL"
+    return "LOW"
+
+
+def _reasoning_effort_for_mode(dialect: str, model_name: str, thinking_mode: str) -> str | None:
+    if thinking_mode == THINKING_MODE_INHERIT:
+        return None
+    if dialect == "gemini":
+        if _is_gemini_3_or_newer(model_name):
+            return _gemini_thinking_level_name(model_name, thinking_mode).lower()
+        return "none" if thinking_mode == THINKING_MODE_OFF else "low"
+    if dialect in {"openai", "openai_responses"}:
+        return "none" if thinking_mode == THINKING_MODE_OFF else "low"
+    if dialect == "anthropic":
+        return "none" if thinking_mode == THINKING_MODE_OFF else "low"
+    return "none" if thinking_mode == THINKING_MODE_OFF else "low"
+
+
+def _apply_gemini_thinking_config(cfg: Any, *, model_name: str, thinking_mode: str) -> bool:
+    """Apply Gemini 3/4 ThinkingLevel or Gemini 2.5 thinking_budget safely on ``cfg``."""
+    if not hasattr(cfg, "thinking_config"):
+        return False
+    is_v3_plus = _is_gemini_3_or_newer(model_name)
+    budget = 0 if thinking_mode == THINKING_MODE_OFF else 512
+    level_name = _gemini_thinking_level_name(model_name, thinking_mode)
+    try:
+        from google.genai import types as genai_types  # type: ignore[import-not-found]
+    except Exception:
+        genai_types = None
+
+    if is_v3_plus:
+        if genai_types is not None:
+            level_enum = getattr(genai_types, "ThinkingLevel", None)
+            level_value = (
+                getattr(level_enum, level_name, None)
+                if level_enum is not None
+                else None
+            )
+            if level_value is None and level_enum is not None:
+                level_value = getattr(level_enum, "LOW", None)
+            if level_value is None:
+                level_value = level_name
+            try:
+                cfg.thinking_config = genai_types.ThinkingConfig(thinking_level=level_value)
+                return True
+            except Exception:
+                pass
+        tc = getattr(cfg, "thinking_config", None)
+        if tc is not None and hasattr(tc, "thinking_level"):
+            try:
+                tc.thinking_level = level_name
+                if hasattr(tc, "thinking_budget"):
+                    tc.thinking_budget = None
+                return True
+            except Exception:
+                pass
+
+    if genai_types is not None:
+        try:
+            cfg.thinking_config = genai_types.ThinkingConfig(thinking_budget=budget)
+            return True
+        except Exception:
+            pass
+    tc = getattr(cfg, "thinking_config", None)
+    if tc is not None and hasattr(tc, "thinking_budget"):
+        tc.thinking_budget = budget
+        return True
+    return False
 
 
 def tier_label_zh(tier: str) -> str:
@@ -969,6 +1080,7 @@ async def _call_text_chat_filtered(
     response_format: dict[str, Any] | None = None,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    reasoning_effort: str | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: dict[str, Any] | str | None = None,
 ) -> Any:
@@ -985,6 +1097,8 @@ async def _call_text_chat_filtered(
         kwargs["max_tokens"] = int(max_tokens)
     if temperature is not None and ("temperature" in names or has_var_kw):
         kwargs["temperature"] = float(temperature)
+    if reasoning_effort is not None and "reasoning_effort" in names:
+        kwargs["reasoning_effort"] = str(reasoning_effort)
     if tools is not None and ("tools" in names or has_var_kw):
         kwargs["tools"] = tools
     if tool_choice is not None and ("tool_choice" in names or has_var_kw):
@@ -1004,7 +1118,8 @@ async def _dispatch_native_query(
     request_max_retries: int,
     max_tokens: int | None,
     temperature: float | None,
-    disable_thinking: bool,
+    disable_thinking: bool = False,
+    thinking_mode: str = "",
     strict: bool,
 ) -> tuple[Any, bool, dict[str, Any]]:
     """Dispatch via a shallow copy of AstrBot's native provider on unpatched hosts.
@@ -1027,8 +1142,16 @@ async def _dispatch_native_query(
 
     model = _provider_model_name(native)
     native_tools: Any = None
-    thinking_override_active = bool(disable_thinking)
+    effective_thinking_mode = resolve_thinking_mode(
+        thinking_mode, disable_thinking=disable_thinking
+    )
+    thinking_override_active = effective_thinking_mode in {
+        THINKING_MODE_OFF,
+        THINKING_MODE_LOW,
+    }
+    thinking_override_failed = False
     applied_thinking_override = False
+    orig_anthropic_thinking = getattr(native, "thinking_config", None) if dialect == "anthropic" else None
     gemini_schema = (
         normalize_schema_for_gemini(schema)
         if dialect == "gemini" and tier == TIER_L1_JSON_SCHEMA
@@ -1054,9 +1177,11 @@ async def _dispatch_native_query(
             if temperature is not None:
                 req["temperature"] = float(temperature)
             if thinking_override_active:
-                req["reasoning_effort"] = "none"
+                req["reasoning_effort"] = (
+                    "none" if effective_thinking_mode == THINKING_MODE_OFF else "low"
+                )
                 applied_thinking_override = True
-            else:
+            elif thinking_override_failed:
                 req.pop("reasoning_effort", None)
 
         elif dialect == "openai_responses":
@@ -1073,9 +1198,11 @@ async def _dispatch_native_query(
             if temperature is not None:
                 req["temperature"] = float(temperature)
             if thinking_override_active:
-                req["reasoning"] = {"effort": "none"}
+                req["reasoning"] = {
+                    "effort": "none" if effective_thinking_mode == THINKING_MODE_OFF else "low"
+                }
                 applied_thinking_override = True
-            else:
+            elif thinking_override_failed:
                 req.pop("reasoning", None)
 
         elif dialect == "gemini":
@@ -1089,10 +1216,20 @@ async def _dispatch_native_query(
                 if gemini_schema is not None:
                     req["response_schema"] = gemini_schema
                 if thinking_override_active:
-                    req["thinking_budget"] = 0
+                    if _is_gemini_3_or_newer(model):
+                        level_name = _gemini_thinking_level_name(model, effective_thinking_mode)
+                        req["thinking_level"] = level_name
+                        req["reasoning_effort"] = level_name.lower()
+                        req.pop("thinking_budget", None)
+                    else:
+                        req["thinking_budget"] = (
+                            0 if effective_thinking_mode == THINKING_MODE_OFF else 512
+                        )
                     applied_thinking_override = True
-                else:
+                elif thinking_override_failed:
                     req.pop("thinking_budget", None)
+                    req.pop("thinking_level", None)
+                    req.pop("reasoning_effort", None)
 
         elif dialect == "anthropic":
             resolved_max = _resolve_anthropic_max_tokens(native, max_tokens)
@@ -1106,8 +1243,31 @@ async def _dispatch_native_query(
                 req["tool_choice"] = {"type": "tool", "name": _ANTHROPIC_EMIT_TOOL_NAME}
                 if hasattr(native, "thinking_config"):
                     native.thinking_config = {}
-            elif thinking_override_active and hasattr(native, "thinking_config"):
-                native.thinking_config = {}
+                req.pop("thinking", None)
+            elif thinking_override_active:
+                if effective_thinking_mode == THINKING_MODE_OFF:
+                    if hasattr(native, "thinking_config"):
+                        native.thinking_config = {}
+                    req.pop("thinking", None)
+                    applied_thinking_override = True
+                elif effective_thinking_mode == THINKING_MODE_LOW:
+                    if isinstance(orig_anthropic_thinking, Mapping) and (
+                        orig_anthropic_thinking.get("type") == "enabled"
+                        or orig_anthropic_thinking.get("budget_tokens")
+                    ):
+                        try:
+                            existing_budget = int(orig_anthropic_thinking.get("budget_tokens") or 1024)
+                        except (TypeError, ValueError):
+                            existing_budget = 1024
+                        capped = max(1024, min(existing_budget, 1024))
+                        native.thinking_config = {
+                            **dict(orig_anthropic_thinking),
+                            "type": "enabled",
+                            "budget_tokens": capped,
+                        }
+                        applied_thinking_override = True
+            elif thinking_override_failed and hasattr(native, "thinking_config"):
+                native.thinking_config = orig_anthropic_thinking
         return req
 
     try:
@@ -1130,20 +1290,12 @@ async def _dispatch_native_query(
                             cfg.response_mime_type = "application/json"
                         if gemini_schema is not None and hasattr(cfg, "response_schema"):
                             cfg.response_schema = gemini_schema
-                    if thinking_override_active and hasattr(cfg, "thinking_config"):
-                        applied_here = False
-                        try:
-                            from google.genai import types as genai_types  # type: ignore[import-not-found]
-
-                            cfg.thinking_config = genai_types.ThinkingConfig(thinking_budget=0)
-                            applied_here = True
-                        except Exception:
-                            tc = getattr(cfg, "thinking_config", None)
-                            if tc is not None and hasattr(tc, "thinking_budget"):
-                                tc.thinking_budget = 0
-                                applied_here = True
-                        if applied_here:
-                            applied_thinking_override = True
+                    if thinking_override_active and _apply_gemini_thinking_config(
+                        cfg,
+                        model_name=model,
+                        thinking_mode=effective_thinking_mode,
+                    ):
+                        applied_thinking_override = True
                 return cfg
 
             native._prepare_query_config = _wrapped_prepare_query_config
@@ -1164,7 +1316,7 @@ async def _dispatch_native_query(
             *q_args: Any,
             **q_kwargs: Any,
         ) -> Any:
-            nonlocal wrapped_query_called, thinking_override_active, applied_thinking_override
+            nonlocal wrapped_query_called, thinking_override_active, thinking_override_failed, applied_thinking_override
             wrapped_query_called = True
             injected = _apply_payload_overrides(req_payloads if isinstance(req_payloads, dict) else {})
             try:
@@ -1172,6 +1324,7 @@ async def _dispatch_native_query(
             except Exception as exc:
                 if applied_thinking_override and _is_thinking_param_error(exc):
                     thinking_override_active = False
+                    thinking_override_failed = True
                     applied_thinking_override = False
                     retry_injected = _apply_payload_overrides(
                         req_payloads if isinstance(req_payloads, dict) else {}
@@ -1265,11 +1418,15 @@ async def _dispatch_native_query(
     except Exception as exc:
         if applied_thinking_override and _is_thinking_param_error(exc):
             thinking_override_active = False
+            thinking_override_failed = True
             applied_thinking_override = False
             retry_payloads = dict(payloads)
             retry_payloads.pop("reasoning_effort", None)
             retry_payloads.pop("reasoning", None)
             retry_payloads.pop("thinking_budget", None)
+            retry_payloads.pop("thinking_level", None)
+            if dialect == "anthropic" and hasattr(native, "thinking_config"):
+                native.thinking_config = orig_anthropic_thinking
             resp = await _invoke_query(retry_payloads)
             return resp, True, dispatch_meta
         raise
@@ -1314,6 +1471,7 @@ async def call_structured_json(
     max_tokens: int | None = None,
     temperature: float | None = None,
     disable_thinking: bool = False,
+    thinking_mode: str = "",
     max_response_chars: int = 0,
     usage_recorder: Callable[..., Any] | None = None,
     capability_cache: StructuredCapabilityCache | None = None,
@@ -1322,7 +1480,18 @@ async def call_structured_json(
 ) -> StructuredJsonResult:
     """Invoke ``provider`` with cross-vendor structured JSON enforcement & graceful downgrade."""
     effective_mode = normalize_structured_output_mode(mode)
+    effective_thinking_mode = resolve_thinking_mode(
+        thinking_mode, disable_thinking=disable_thinking
+    )
+    thinking_override_requested = effective_thinking_mode in {
+        THINKING_MODE_OFF,
+        THINKING_MODE_LOW,
+    }
     dialect = detect_provider_dialect(provider)
+    model_name = _provider_model_name(provider)
+    desired_reasoning_effort = _reasoning_effort_for_mode(
+        dialect, model_name, effective_thinking_mode
+    )
     cap_key = compute_provider_capability_key(provider, provider_id)
     effective_provider_id = cap_key[0]
     cache = capability_cache if capability_cache is not None else DEFAULT_CAPABILITY_CACHE
@@ -1331,6 +1500,7 @@ async def call_structured_json(
     patched_text_chat = _text_chat_declares_response_format(provider)
     has_native = _has_native_query(provider, dialect)
     tc_names, tc_var_kw = _text_chat_param_info(provider)
+    text_chat_accepts_reasoning = "reasoning_effort" in tc_names
 
     # On unpatched Anthropic native providers, L1 OpenAI json_schema isn't a native
     # Anthropic field — go straight to L2 Anthropic typed tool so we never waste a 400.
@@ -1398,8 +1568,50 @@ async def call_structured_json(
 
         async def _dispatch_once() -> Any:
             nonlocal dispatch_meta
+
+            async def _call_text_chat_with_thinking(
+                *,
+                response_format: dict[str, Any] | None,
+                max_tok: int | None,
+                tools: list[dict[str, Any]] | None = None,
+                tool_choice: dict[str, Any] | str | None = None,
+            ) -> Any:
+                eff_effort = desired_reasoning_effort if text_chat_accepts_reasoning else None
+                try:
+                    return await _call_text_chat_filtered(
+                        provider,
+                        prompt=eff_prompt,
+                        system_prompt=eff_system_prompt,
+                        request_max_retries=request_max_retries,
+                        response_format=response_format,
+                        max_tokens=max_tok,
+                        temperature=temperature,
+                        reasoning_effort=eff_effort,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                    )
+                except Exception as exc:
+                    if eff_effort is not None and _is_thinking_param_error(exc):
+                        return await _call_text_chat_filtered(
+                            provider,
+                            prompt=eff_prompt,
+                            system_prompt=eff_system_prompt,
+                            request_max_retries=request_max_retries,
+                            response_format=response_format,
+                            max_tokens=max_tok,
+                            temperature=temperature,
+                            reasoning_effort=None,
+                            tools=tools,
+                            tool_choice=tool_choice,
+                        )
+                    raise
+
             if tier == TIER_L3_PROMPT_ONLY:
-                if disable_thinking and has_native and not patched_text_chat:
+                if (
+                    thinking_override_requested
+                    and has_native
+                    and not (patched_text_chat and text_chat_accepts_reasoning)
+                ):
                     native_resp, used_native, meta = await _dispatch_native_query(
                         provider,
                         dialect=dialect,
@@ -1411,20 +1623,15 @@ async def call_structured_json(
                         request_max_retries=request_max_retries,
                         max_tokens=max_tokens,
                         temperature=temperature,
-                        disable_thinking=True,
+                        thinking_mode=effective_thinking_mode,
                         strict=strict,
                     )
                     if used_native:
                         dispatch_meta = meta
                         return native_resp
-                return await _call_text_chat_filtered(
-                    provider,
-                    prompt=eff_prompt,
-                    system_prompt=eff_system_prompt,
-                    request_max_retries=request_max_retries,
+                return await _call_text_chat_with_thinking(
                     response_format=None,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
+                    max_tok=max_tokens,
                 )
 
             # L1 or L2
@@ -1443,43 +1650,35 @@ async def call_structured_json(
                         request_max_retries=request_max_retries,
                         max_tokens=max_tokens,
                         temperature=temperature,
-                        disable_thinking=disable_thinking,
+                        thinking_mode=effective_thinking_mode,
                         strict=strict,
                     )
                     if used_native:
                         dispatch_meta = meta
                         return native_resp
                 tool_def = to_anthropic_tool_definition(_ANTHROPIC_EMIT_TOOL_NAME, schema)
-                return await _call_text_chat_filtered(
-                    provider,
-                    prompt=eff_prompt,
-                    system_prompt=eff_system_prompt,
-                    request_max_retries=request_max_retries,
+                return await _call_text_chat_with_thinking(
                     response_format=None,
-                    max_tokens=_resolve_anthropic_max_tokens(provider, max_tokens),
-                    temperature=temperature,
+                    max_tok=_resolve_anthropic_max_tokens(provider, max_tokens),
                     tools=[tool_def],
                     tool_choice={"type": "tool", "name": _ANTHROPIC_EMIT_TOOL_NAME},
                 )
 
             # 1) Patched AstrBot host: text_chat declares response_format explicitly
             # (preserves AstrBot multi-API-key rotation & failover natively).
-            if patched_text_chat and not (disable_thinking and has_native):
+            if patched_text_chat and not (
+                thinking_override_requested and has_native and not text_chat_accepts_reasoning
+            ):
                 if tier == TIER_L1_JSON_SCHEMA:
                     rf = to_openai_response_format(schema_name, schema, strict=strict)
                 else:
                     rf = {"type": "json_object"}
-                return await _call_text_chat_filtered(
-                    provider,
-                    prompt=eff_prompt,
-                    system_prompt=eff_system_prompt,
-                    request_max_retries=request_max_retries,
+                return await _call_text_chat_with_thinking(
                     response_format=rf,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
+                    max_tok=max_tokens,
                 )
 
-            # 2) Unpatched AstrBot native provider (or disable_thinking requested on native provider).
+            # 2) Unpatched AstrBot native provider (or thinking override requested on native provider).
             if has_native:
                 native_resp, used_native, meta = await _dispatch_native_query(
                     provider,
@@ -1492,7 +1691,7 @@ async def call_structured_json(
                     request_max_retries=request_max_retries,
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    disable_thinking=disable_thinking,
+                    thinking_mode=effective_thinking_mode,
                     strict=strict,
                 )
                 if used_native:
@@ -1505,14 +1704,9 @@ async def call_structured_json(
                 if tier == TIER_L1_JSON_SCHEMA
                 else {"type": "json_object"}
             )
-            return await _call_text_chat_filtered(
-                provider,
-                prompt=eff_prompt,
-                system_prompt=eff_system_prompt,
-                request_max_retries=request_max_retries,
+            return await _call_text_chat_with_thinking(
                 response_format=rf,
-                max_tokens=max_tokens,
-                temperature=temperature,
+                max_tok=max_tokens,
             )
 
         try:
@@ -1697,6 +1891,10 @@ __all__ = [
     "DEFAULT_CAPABILITY_CACHE_TTL_SECONDS",
     "DEFAULT_STRUCTURED_OUTPUT_MODE",
     "STRUCTURED_OUTPUT_MODES",
+    "THINKING_MODES",
+    "THINKING_MODE_INHERIT",
+    "THINKING_MODE_LOW",
+    "THINKING_MODE_OFF",
     "StructuredCapabilityCache",
     "StructuredJsonResult",
     "StructuredOutputError",
@@ -1716,7 +1914,9 @@ __all__ = [
     "inspect_response_stop_and_refusal",
     "is_capability_unsupported_error",
     "normalize_structured_output_mode",
+    "normalize_thinking_mode",
     "parse_boolean_json_text",
     "parse_json_object_text",
+    "resolve_thinking_mode",
     "tier_label_zh",
 ]

@@ -763,8 +763,167 @@ def _discovery_available(service: Any, ctx: Any, tools: list[Any], wrapper: Any)
     )
 
 
+_RANGE_BATCH_DESC = (
+    " range_batch 按消息观察时间正序连续读 [start_at,end_at)，next_batch_cursor 仅传 cursor 续读；coverage 区分遍历与未证明范围。"
+)
+_QUERY_BASE_DESC = "查看本轮查询进度与有效续页（status 不检索、不总结，进度无需写入回复）。"
+_QUERY_DISCOVER_DESC = (
+    " discover 按语义索引找候选来源（非查全，时间按消息观察时间）；读原文用 memory_companion_sources。"
+)
+_QUERY_NOTES_DESC = " sources 可附 query_note 记简短理解，status 可用 note_ids 回看（细节以原文为准）。"
+
+
+def _compile_sources_parameters(*, v2_enabled: bool, include_query_note: bool) -> dict[str, Any]:
+    """Compile static ``memory_companion_sources`` JSON schema once per config state."""
+    base = compact_tool_schema(_legacy_source_schema(), strip_descriptions=True)
+    if v2_enabled:
+        from .source_query_v2 import request_schema as batch_schema
+
+        legacy = deepcopy(base)
+        batch = {k: deepcopy(v) for k, v in batch_schema().items() if k not in {"$schema", "$id", "title"}}
+        schema = compact_tool_schema(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": deepcopy(legacy["properties"]),
+                "anyOf": [legacy, batch],
+            },
+            strip_descriptions=True,
+        )
+        action_enum = schema.get("properties", {}).get("action", {}).get("enum")
+        if isinstance(action_enum, list) and "range_batch" not in action_enum:
+            action_enum.append("range_batch")
+    else:
+        schema = base
+    props = schema.setdefault("properties", {})
+    if include_query_note:
+        note_schema = deepcopy(query_notes.schema("request")["properties"]["query_note"])
+        query_notes.schema("result")
+        props["query_note"] = note_schema
+        for branch in schema.get("anyOf", []):
+            branch.setdefault("properties", {})["query_note"] = deepcopy(note_schema)
+        schema = compact_tool_schema(schema, strip_descriptions=True)
+    else:
+        props.pop("query_note", None)
+        if "required" in schema:
+            schema["required"] = [k for k in schema["required"] if k != "query_note"]
+    return schema
+
+
+def _compile_query_parameters(*, discover_available: bool, include_query_note: bool) -> dict[str, Any]:
+    """Compile static ``memory_companion_query`` JSON schema once per config state."""
+    params_prop = (
+        compact_tool_schema(query_notes.status_parameters(), strip_descriptions=True)
+        if include_query_note
+        else {"type": "object", "additionalProperties": False, "properties": {}}
+    )
+    return compact_tool_schema(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["status", "discover"] if discover_available else ["status"],
+                    "default": "status",
+                },
+                "parameters": params_prop,
+            },
+        },
+        strip_descriptions=True,
+    )
+
+
+def _compile_query_description(*, discover_available: bool, include_query_note: bool) -> str:
+    desc = _QUERY_BASE_DESC
+    if discover_available:
+        desc += _QUERY_DISCOVER_DESC
+    if include_query_note:
+        desc += _QUERY_NOTES_DESC
+    return desc
+
+
+def _tool_schema_config_signature(service: Any) -> tuple[bool, bool, bool, bool, bool]:
+    """Compute a deterministic config signature that drives static tool schema compilation."""
+    config = getattr(service, "config", None)
+    if config is None:
+        return (False, False, False, False, False)
+    return (
+        bool(config.bool("memory_tools.enable_source_query_v2", False)),
+        bool(query_notes.enabled(service)),
+        bool(_source_discovery_config_enabled(service)),
+        bool(enabled(service)),
+        bool(
+            config.bool("memory_reconstruction.enabled", True)
+            and config.bool("memory_tools.enable_reconstruction_tool", True)
+        ),
+    )
+
+
+def precompile_query_tool_schemas(service: Any) -> dict[str, Any]:
+    """Precompile static ``memory_companion_sources`` & ``memory_companion_query`` schemas.
+
+    Called on service init and lazily refreshed only when the relevant config
+    signature changes, eliminating per-turn schema mutation/deep-copying and
+    guaranteeing deterministic tool schema hashes for KV prefix caching.
+    """
+    sig = _tool_schema_config_signature(service)
+    cached = getattr(service, "_compiled_query_tool_schemas", None)
+    if isinstance(cached, dict) and cached.get("signature") == sig:
+        return cached
+    v2_cfg, notes_cfg, _disc_cfg, _prog_cfg, _recon_cfg = sig
+    notes_ready = False
+    if notes_cfg:
+        try:
+            query_notes.schema("request")
+            query_notes.schema("result")
+            notes_ready = True
+        except (OSError, ValueError, KeyError):
+            notes_ready = False
+    sources_schemas: dict[tuple[bool, bool], dict[str, Any]] = {}
+    for v2_flag in ((False, True) if v2_cfg else (False,)):
+        sources_schemas[(v2_flag, False)] = _compile_sources_parameters(
+            v2_enabled=v2_flag, include_query_note=False
+        )
+        if notes_ready:
+            sources_schemas[(v2_flag, True)] = _compile_sources_parameters(
+                v2_enabled=v2_flag, include_query_note=True
+            )
+    query_schemas: dict[tuple[bool, bool], tuple[dict[str, Any], str]] = {}
+    for disc_flag in (False, True):
+        for note_flag in ((False, True) if notes_ready else (False,)):
+            query_schemas[(disc_flag, note_flag)] = (
+                _compile_query_parameters(
+                    discover_available=disc_flag, include_query_note=note_flag
+                ),
+                _compile_query_description(
+                    discover_available=disc_flag, include_query_note=note_flag
+                ),
+            )
+    bundle = {
+        "signature": sig,
+        "notes_ready": notes_ready,
+        "sources": sources_schemas,
+        "query": query_schemas,
+    }
+    try:
+        setattr(service, "_compiled_query_tool_schemas", bundle)
+    except Exception:
+        pass
+    return bundle
+
+
+def invalidate_query_tool_schemas(service: Any) -> None:
+    """Force recompilation of precompiled query/source tool schemas on next use."""
+    if hasattr(service, "_compiled_query_tool_schemas"):
+        try:
+            delattr(service, "_compiled_query_tool_schemas")
+        except Exception:
+            setattr(service, "_compiled_query_tool_schemas", None)
+
+
 def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
-    """Keep familiar query tools; expose only a small optional status entry."""
+    """Keep familiar query tools; apply precompiled static schemas without per-turn mutation."""
     toolset = getattr(req, "func_tool", None)
     tools = getattr(toolset, "tools", None)
     if not isinstance(tools, list):
@@ -776,113 +935,109 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         event._memory_query_v3_key = None
         event._memory_source_query_v2 = False
         event._memory_source_query_v2_key = None
-    cleaned = []
-    for item in tools:
-        if item.name == "memory_companion_sources" and _marked_source_v2_handler(item):
-            from .source_query_v2 import request_schema as batch_schema
-            item = copy(item)
-            item.parameters = compact_tool_schema(_legacy_source_schema(), strip_descriptions=True)
-            if (service.config.bool("memory_tools.enable_source_query_v2", False)
-                    and service._memory_reconstruction_enabled(ctx)):
-                legacy = deepcopy(item.parameters)
-                batch = {k: deepcopy(v) for k, v in batch_schema().items() if k not in {"$schema", "$id", "title"}}
-                item.parameters = compact_tool_schema({
-                    "type": "object", "additionalProperties": False,
-                    "properties": deepcopy(legacy["properties"]), "anyOf": [legacy, batch],
-                }, strip_descriptions=True)
-                item.parameters["properties"]["action"]["enum"].append("range_batch")
-                range_batch_desc = (
-                    " range_batch 按消息观察时间正序连续读 [start_at,end_at)，next_batch_cursor 仅传 cursor 续读；coverage 区分遍历与未证明范围。"
-                )
-                if range_batch_desc not in item.description:
-                    item.description += range_batch_desc
-                if event is not None:
-                    event._memory_source_query_v2 = True
-                    event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
-        if item.name == "memory_companion_sources" and "query_note" in item.parameters.get("properties", {}):
-            item = copy(item)
-            item.parameters = deepcopy(item.parameters)
-            item.parameters["properties"].pop("query_note", None)
-            if "required" in item.parameters:
-                item.parameters["required"] = [k for k in item.parameters["required"] if k != "query_note"]
-        cleaned.append(item)
-    if any(old is not new for old, new in zip(tools, cleaned)):
-        tools = cleaned
-        clone = copy(toolset)
-        clone.tools = tools
-        req.func_tool = clone
+    compiled = precompile_query_tool_schemas(service)
+    recon_enabled = service._memory_reconstruction_enabled(ctx)
+    v2_offered = bool(
+        service.config.bool("memory_tools.enable_source_query_v2", False) and recon_enabled
+    )
+
     wrapper = next((t for t in tools if t.name == TOOL_NAME and getattr(t, "active", True)), None)
-    if wrapper is None:
-        if any(getattr(t, "name", "") == DISCOVER_TOOL_NAME for t in tools):
-            clone = copy(toolset)
-            clone.tools = [t for t in tools if getattr(t, "name", "") != DISCOVER_TOOL_NAME]
-            req.func_tool = clone
-        return
-    bound = wrapper.parameters.get("properties", {}).get("operation", {}).get("enum", [])
-    source_tools = tools
-    if not enabled(service) or not service._memory_reconstruction_enabled(ctx) or "status" not in bound:
-        clone = copy(toolset)
-        clone.tools = [
-            t for t in source_tools if getattr(t, "name", "") not in {TOOL_NAME, DISCOVER_TOOL_NAME}
+    wrapper_bound = (
+        wrapper.parameters.get("properties", {}).get("operation", {}).get("enum", [])
+        if wrapper is not None and isinstance(getattr(wrapper, "parameters", None), dict)
+        else []
+    )
+    wrapper_active = (
+        wrapper is not None
+        and enabled(service)
+        and recon_enabled
+        and "status" in wrapper_bound
+    )
+    allowed: list[str] = []
+    discover_available = False
+    if wrapper_active:
+        allowed = [
+            op
+            for op in OPERATIONS
+            if any(
+                t.name == "memory_companion_" + op
+                and getattr(t, "active", True)
+                and t.handler_module_path
+                and t.handler_module_path == wrapper.handler_module_path
+                for t in tools
+            )
         ]
-        req.func_tool = clone
-        return
-    allowed = [op for op in OPERATIONS if any(t.name == "memory_companion_" + op and getattr(t, "active", True)
-               and t.handler_module_path and t.handler_module_path == wrapper.handler_module_path for t in source_tools)]
-    if not service.config.bool("memory_tools.enable_recall_tool", True) and "recall" in allowed:
-        allowed.remove("recall")
-    discover_available = _discovery_available(service, ctx, source_tools, wrapper)
-    if discover_available:
-        allowed.append("discover")
-    if not allowed:
-        clone = copy(toolset)
-        clone.tools = [
-            t for t in source_tools if getattr(t, "name", "") not in {TOOL_NAME, DISCOVER_TOOL_NAME}
-        ]
-        req.func_tool = clone
-        return
-    projected = copy(wrapper)
-    projected.description = "查看本轮查询进度与有效续页（status 不检索、不总结，进度无需写入回复）。"
-    projected.parameters = compact_tool_schema({"type": "object", "additionalProperties": False, "properties": {
-        "operation": {"type": "string", "enum": ["status", "discover"] if discover_available else ["status"], "default": "status"},
-        "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
-    }}, strip_descriptions=True)
-    if discover_available:
-        projected.description += " discover 按语义索引找候选来源（非查全，时间按消息观察时间）；读原文用 memory_companion_sources。"
-    source = next((t for t in tools if t.name == "memory_companion_sources" and getattr(t, "active", True)
-                   and t.handler_module_path == wrapper.handler_module_path), None)
-    if query_notes.enabled(service) and source is not None:
-        handler = getattr(source, "handler", None)
+        if not service.config.bool("memory_tools.enable_recall_tool", True) and "recall" in allowed:
+            allowed.remove("recall")
+        discover_available = _discovery_available(service, ctx, tools, wrapper)
+        if discover_available:
+            allowed.append("discover")
+        if not allowed:
+            wrapper_active = False
+
+    source_item = (
+        next(
+            (
+                t
+                for t in tools
+                if t.name == "memory_companion_sources"
+                and getattr(t, "active", True)
+                and t.handler_module_path == wrapper.handler_module_path
+            ),
+            None,
+        )
+        if wrapper_active and wrapper is not None
+        else None
+    )
+    notes_active = False
+    if wrapper_active and compiled["notes_ready"] and source_item is not None:
+        handler = getattr(source_item, "handler", None)
         if handler is not None and "query_note" in inspect.signature(inspect.unwrap(handler)).parameters:
-            try:
-                note_schema = deepcopy(query_notes.schema("request")["properties"]["query_note"])
-                query_notes.schema("result")
-            except (OSError, ValueError, KeyError):
-                note_schema = None
-            if note_schema is not None:
-                note_source = copy(source)
-                note_source.parameters = compact_tool_schema(source.parameters, strip_descriptions=True)
-                note_source.parameters.setdefault("properties", {})["query_note"] = note_schema
-                for branch in note_source.parameters.get("anyOf", []):
-                    branch.setdefault("properties", {})["query_note"] = deepcopy(note_schema)
-                note_source.parameters = compact_tool_schema(note_source.parameters, strip_descriptions=True)
-                tools = [note_source if t is source else t for t in tools]
-                projected.parameters["properties"]["parameters"] = compact_tool_schema(
-                    query_notes.status_parameters(), strip_descriptions=True
-                )
-                projected.description += " sources 可附 query_note 记简短理解，status 可用 note_ids 回看（细节以原文为准）。"
-                if event is not None:
-                    event._memory_query_notes = service._reconstruction_budget_key(event, ctx)
-    projected.parameters = compact_tool_schema(projected.parameters, strip_descriptions=True)
-    clone = copy(toolset)
-    clone.tools = [
-        projected if t is wrapper else t
-        for t in tools
-        if discover_available or getattr(t, "name", "") != DISCOVER_TOOL_NAME
-    ]
-    req.func_tool = clone
-    if event is not None:
+            notes_active = True
+
+    cleaned: list[Any] = []
+    for item in tools:
+        name = getattr(item, "name", "")
+        if not wrapper_active and name in {TOOL_NAME, DISCOVER_TOOL_NAME}:
+            continue
+        if wrapper_active and not discover_available and name == DISCOVER_TOOL_NAME:
+            continue
+        if name == "memory_companion_sources":
+            is_v2_marked = _marked_source_v2_handler(item)
+            include_notes = notes_active and item is source_item
+            if is_v2_marked:
+                item = copy(item)
+                item.parameters = compiled["sources"][(v2_offered, include_notes)]
+                if v2_offered:
+                    if _RANGE_BATCH_DESC not in item.description:
+                        item.description += _RANGE_BATCH_DESC
+                    if event is not None:
+                        event._memory_source_query_v2 = True
+                        event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
+                elif isinstance(getattr(item, "description", None), str) and _RANGE_BATCH_DESC in item.description:
+                    item.description = item.description.replace(_RANGE_BATCH_DESC, "")
+            elif include_notes:
+                item = copy(item)
+                item.parameters = compiled["sources"][(False, True)]
+            elif isinstance(getattr(item, "parameters", None), dict) and "query_note" in item.parameters.get("properties", {}):
+                item = copy(item)
+                item.parameters = compiled["sources"][(False, False)]
+        elif wrapper_active and item is wrapper:
+            item = copy(wrapper)
+            compiled_params, compiled_desc = compiled["query"][(discover_available, notes_active)]
+            item.parameters = compiled_params
+            item.description = compiled_desc
+        cleaned.append(item)
+
+    if len(cleaned) != len(tools) or any(old is not new for old, new in zip(tools, cleaned)):
+        clone = copy(toolset)
+        clone.tools = cleaned
+        req.func_tool = clone
+
+    if wrapper_active and event is not None:
         turn_key = service._reconstruction_budget_key(event, ctx)
+        if notes_active:
+            event._memory_query_notes = turn_key
         event._memory_query_operations = (turn_key, {"status", *allowed})
         if discover_available:
             event._memory_query_v3 = True
