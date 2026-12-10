@@ -17,20 +17,24 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import dataclass
+import inspect
 import time
 from typing import Any
 
 from .astrbot_compat import logger
 from .identity import session_target_id
 from .laya_turn_bundle import evaluate_shared_recall_bundle
-from .models import SessionContext
+from .models import SearchResult, SessionContext
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
 PROVIDER_API_VERSION = "companion.external-memory.v1"
+LINKED_MEMORY_SCOPE_SCHEMA = "companion.linked-memory-read.v1"
 PROVIDER_ID = "memory_companion"
 DISPLAY_NAME = "我会牢牢记住你"
 SUMMARY_CATEGORIES = ("profile", "preference", "relationship", "private_conversation", "other")
 _QUERY_SEARCH_TIMEOUT_SECONDS = 3.0
+_FOREGROUND_LINKED_SEARCH_TIMEOUT_SECONDS = 1.5
 _PLACEHOLDER_IDS = frozenset({"", "self", "bot", "bot_self", "unknown", "role", "none", "null"})
 _SYNTHETIC_PROACTIVE_PREFIX = "private_companion_v2:proactive:"
 
@@ -831,4 +835,506 @@ class CompanionMemoryLinkage:
             return {"state": "unavailable", "ok": False, "reason": "memory_read_authorization_unavailable"}
 
 
-__all__ = ["CompanionMemoryLinkage", "PROVIDER_ID", "PROVIDER_API_VERSION", "REGISTRY_ATTRIBUTE"]
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _discover_linked_scope_host(context: Any) -> Any | None:
+    """Locate a pure-dict ``acquire_linked_memory_scope`` host on registry or extension_api."""
+    if context is None:
+        return None
+    registry = getattr(context, REGISTRY_ATTRIBUTE, None)
+    if callable(getattr(registry, "acquire_linked_memory_scope", None)):
+        return registry
+    get_stars = getattr(context, "get_all_stars", None)
+    if callable(get_stars):
+        try:
+            stars = get_stars() or ()
+        except Exception:
+            stars = ()
+        for star in stars:
+            star_obj = getattr(star, "star_cls", None) or star
+            ext_api = getattr(star_obj, "extension_api", None)
+            if callable(getattr(ext_api, "acquire_linked_memory_scope", None)):
+                return ext_api
+    return None
+
+
+def _scope_expires_at(scope: Mapping[str, Any]) -> float | None:
+    raw = scope.get("expires_at")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val
+
+
+def _scope_is_expired(scope: Mapping[str, Any], *, now: float | None = None) -> bool:
+    expires_at = _scope_expires_at(scope)
+    if expires_at is None:
+        return False
+    current = time.time() if now is None else now
+    return current >= expires_at
+
+
+def _normalize_linked_scope(
+    raw: Any,
+    *,
+    current_session_id: str,
+    now: float | None = None,
+) -> tuple[dict[str, Any], tuple[Any, ...]] | None:
+    """Validate pure-dict ``companion.linked-memory-read.v1`` lease scope and compute fingerprint."""
+    if not isinstance(raw, Mapping):
+        return None
+    if raw.get("schema") != LINKED_MEMORY_SCOPE_SCHEMA:
+        return None
+    if _scope_is_expired(raw, now=now):
+        return None
+    persona_id = _clean(raw.get("persona_id"), 96)
+    reader_user_id = _clean(raw.get("reader_user_id"), 120)
+    raw_members = raw.get("members")
+    if not persona_id or not reader_user_id or not isinstance(raw_members, (list, tuple)):
+        return None
+    if not 1 <= len(raw_members) <= 16:
+        return None
+
+    normalized_members: list[dict[str, Any]] = []
+    member_signatures: list[tuple[Any, ...]] = []
+    has_current_session = False
+    for item in raw_members:
+        if not isinstance(item, Mapping):
+            return None
+        session_id = _clean(item.get("session_id"), 200)
+        platform = _clean(item.get("platform"), 80)
+        native_account_id = _clean(item.get("native_account_id"), 120)
+        bot_id = _clean(item.get("bot_id"), 120)
+        account_id = _clean(item.get("account_id"), 120)
+        if (
+            not session_id
+            or not platform
+            or not native_account_id
+            or not bot_id
+            or not account_id
+            or not session_id.startswith(platform + ":")
+        ):
+            return None
+        raw_since = item.get("since")
+        since = _clean(raw_since, 80) if isinstance(raw_since, str) and raw_since.strip() else None
+        raw_identity = item.get("memory_identity")
+        identity_map = dict(raw_identity) if isinstance(raw_identity, Mapping) else {}
+        owner_bot_id = _clean(
+            identity_map.get("owner_bot_id") or account_id or bot_id, 120
+        )
+        platform_name = _clean(identity_map.get("platform_name"), 80)
+        if not owner_bot_id or owner_bot_id == "self":
+            return None
+        clean_identity: dict[str, Any] = {"owner_bot_id": owner_bot_id}
+        if platform_name:
+            clean_identity["platform_name"] = platform_name
+        clean_member: dict[str, Any] = {
+            "session_id": session_id,
+            "platform": platform,
+            "native_account_id": native_account_id,
+            "bot_id": bot_id,
+            "account_id": account_id,
+            "since": since,
+            "memory_identity": clean_identity,
+        }
+        normalized_members.append(clean_member)
+        member_signatures.append(
+            (session_id, platform, native_account_id, bot_id, account_id, since or "", owner_bot_id, platform_name)
+        )
+        if session_id == current_session_id:
+            has_current_session = True
+
+    if not has_current_session:
+        return None
+
+    lease_id = _clean(raw.get("lease_id"), 160)
+    group_id = _clean(raw.get("group_id"), 120)
+    acl_revision = raw.get("acl_revision")
+    acl_rev_str = "" if acl_revision is None else str(acl_revision).strip()[:120]
+    revision = raw.get("revision")
+    rev_str = "" if revision is None else str(revision).strip()[:120]
+
+    normalized_scope: dict[str, Any] = {
+        "schema": LINKED_MEMORY_SCOPE_SCHEMA,
+        "persona_id": persona_id,
+        "reader_user_id": reader_user_id,
+        "members": normalized_members,
+    }
+    if lease_id:
+        normalized_scope["lease_id"] = lease_id
+    expires_at = _scope_expires_at(raw)
+    if expires_at is not None:
+        normalized_scope["expires_at"] = expires_at
+    if acl_rev_str:
+        normalized_scope["acl_revision"] = acl_revision
+    if rev_str:
+        normalized_scope["revision"] = revision
+    if group_id:
+        normalized_scope["group_id"] = group_id
+
+    fingerprint = (
+        LINKED_MEMORY_SCOPE_SCHEMA,
+        persona_id,
+        reader_user_id,
+        acl_rev_str,
+        rev_str,
+        tuple(sorted(member_signatures)),
+    )
+    return normalized_scope, fingerprint
+
+
+async def _search_sibling_candidate_ids(
+    service: Any,
+    members: list[dict[str, Any]],
+    persona_id: str,
+    query: str,
+    *,
+    limit: int,
+    timeout_seconds: float = _FOREGROUND_LINKED_SEARCH_TIMEOUT_SECONDS,
+) -> tuple[list[str], dict[str, float]]:
+    """Run bounded strict-session semantic/keyword search across authorized sibling members."""
+    search = getattr(service, "search_context_slots", None)
+    if not callable(search) or not query or not persona_id:
+        return [], {}
+    deadline = time.monotonic() + max(0.2, float(timeout_seconds))
+    scored: dict[str, float] = {}
+    seen_sessions: set[str] = set()
+    per_member_top_k = max(limit, 6)
+    for member in members[:8]:
+        session_id = _clean(member.get("session_id"), 200)
+        user_id = _clean(member.get("native_account_id"), 120)
+        platform = _clean(member.get("platform"), 80)
+        identity = member.get("memory_identity") if isinstance(member.get("memory_identity"), Mapping) else {}
+        owner_bot_id = _clean(identity.get("owner_bot_id") or member.get("account_id") or member.get("bot_id"), 120)
+        if not session_id or session_id in seen_sessions or not user_id or not owner_bot_id or owner_bot_id == "self":
+            continue
+        seen_sessions.add(session_id)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.08:
+            break
+        member_ctx = SessionContext(
+            session_id=session_id,
+            scope="private",
+            platform=platform,
+            user_id=user_id,
+            bot_id=owner_bot_id,
+            persona_id=persona_id,
+            message_text=query,
+            strict_session_only=True,
+        )
+        try:
+            results, _blocked, _slot_map = await asyncio.wait_for(
+                search(query, member_ctx, per_member_top_k),
+                timeout=remaining,
+            )
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.debug("[MemoryCompanion] foreground linked search skipped: %s", type(exc).__name__)
+            continue
+        for item in results or ():
+            memory = getattr(item, "memory", None)
+            memory_id = _clean(getattr(memory, "id", ""), 120)
+            if not memory_id:
+                continue
+            try:
+                score = float(getattr(item, "score", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            if memory_id not in scored or score > scored[memory_id]:
+                scored[memory_id] = score
+    ranked = sorted(scored.items(), key=lambda pair: (-pair[1], pair[0]))
+    return [memory_id for memory_id, _score in ranked[: min(32, max(limit * 2, 12))]], scored
+
+
+async def _revalidate_linked_scope(
+    host: Any,
+    session_id: str,
+    scope: Mapping[str, Any],
+    expected_fingerprint: tuple[Any, ...],
+    *,
+    purpose: str,
+) -> bool:
+    """Re-verify lease validity and scope fingerprint after async DB reads."""
+    if _scope_is_expired(scope):
+        return False
+    lease_id = _clean(scope.get("lease_id"), 160)
+    validator = getattr(host, "validate_linked_memory_scope", None)
+    try:
+        if lease_id and callable(validator):
+            rechecked = await _maybe_await(validator(lease_id))
+        else:
+            acquirer = getattr(host, "acquire_linked_memory_scope", None)
+            if not callable(acquirer):
+                return False
+            rechecked = await _maybe_await(acquirer(session_id, purpose=purpose))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+    parsed = _normalize_linked_scope(rechecked, current_session_id=session_id)
+    if parsed is None:
+        return False
+    _scope_after, fp_after = parsed
+    return fp_after == expected_fingerprint
+
+
+@dataclass(frozen=True, slots=True)
+class ForegroundLinkedLeaseVerification:
+    """In-memory verification handle proving sibling memory IDs remain lease-authorized at publish time."""
+
+    host: Any
+    session_id: str
+    purpose: str
+    scope: dict[str, Any]
+    sibling_auth: dict[str, Any]
+    fingerprint: tuple[Any, ...]
+    authorized_ids: frozenset[str]
+
+    async def revalidate(self, store: Any, config: Any, required_ids: set[str] | frozenset[str]) -> bool:
+        if not required_ids:
+            return True
+        if not required_ids.issubset(self.authorized_ids):
+            return False
+        if config is None or not config.bool("private_companion_bridge.enabled", True):
+            return False
+        if not await _revalidate_linked_scope(
+            self.host,
+            self.session_id,
+            self.scope,
+            self.fingerprint,
+            purpose=self.purpose,
+        ):
+            return False
+        by_ids_reader = getattr(store, "read_authorized_linked_memories_by_ids", None)
+        if not callable(by_ids_reader):
+            return False
+        try:
+            checked = await by_ids_reader(
+                self.sibling_auth,
+                sorted(required_ids),
+                include_core_limit=0,
+            )
+            current_rev = await store.memory_revision()
+            current_src_rev = await store.source_revision()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        if (
+            str(checked.get("memory_revision")) != str(current_rev)
+            or checked.get("source_revision") != current_src_rev
+        ):
+            return False
+        verified_ids = {
+            _clean(getattr(rec, "id", ""), 120)
+            for rec in (checked.get("records") or ())
+            if _clean(getattr(rec, "id", ""), 120)
+        }
+        if not required_ids.issubset(verified_ids):
+            return False
+        return await _revalidate_linked_scope(
+            self.host,
+            self.session_id,
+            self.scope,
+            self.fingerprint,
+            purpose=self.purpose,
+        )
+
+
+async def pull_foreground_linked_memories(
+    service: Any,
+    ctx: SessionContext,
+    *,
+    query: str,
+    limit: int = 4,
+    exclude_ids: set[str] | frozenset[str] = frozenset(),
+    purpose: str = "recall",
+) -> tuple[list[SearchResult], dict[str, Any]]:
+    """Pull authorized sibling-account private memories on foreground ``on_llm_request``.
+
+    Bridges the gap when ``handles_model_memory=True`` (where the companion host
+    defers foreground memory injection to MemoryCompanion). Uses the pure-dict
+    ``acquire_linked_memory_scope`` / ``validate_linked_memory_scope`` contract
+    and revalidates both DB snapshot revisions and lease state after async I/O
+    so revocations take effect immediately with zero stale leakage.
+    """
+    results, meta, _verification = await pull_foreground_linked_memories_with_verification(
+        service,
+        ctx,
+        query=query,
+        limit=limit,
+        exclude_ids=exclude_ids,
+        purpose=purpose,
+    )
+    return results, meta
+
+
+async def pull_foreground_linked_memories_with_verification(
+    service: Any,
+    ctx: SessionContext,
+    *,
+    query: str,
+    limit: int = 4,
+    exclude_ids: set[str] | frozenset[str] = frozenset(),
+    purpose: str = "recall",
+) -> tuple[list[SearchResult], dict[str, Any], ForegroundLinkedLeaseVerification | None]:
+    """Pull sibling private memories along with a publish-time lease verification handle."""
+    if ctx.scope != "private" or not ctx.session_id or limit <= 0:
+        return [], {}, None
+    config = getattr(service, "config", None)
+    if config is None:
+        return [], {}, None
+    if not config.bool("private_companion_bridge.enabled", True):
+        return [], {}, None
+    if not config.bool("memory_injection.enabled", True):
+        return [], {}, None
+    host = _discover_linked_scope_host(getattr(service, "context", None))
+    if host is None:
+        return [], {}, None
+
+    try:
+        raw_scope = await _maybe_await(
+            host.acquire_linked_memory_scope(ctx.session_id, purpose=purpose)
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("[MemoryCompanion] acquire_linked_memory_scope failed: %s", type(exc).__name__)
+        return [], {}, None
+
+    parsed = _normalize_linked_scope(raw_scope, current_session_id=ctx.session_id)
+    if parsed is None:
+        return [], {}, None
+    scope, scope_fingerprint = parsed
+    sibling_members = [m for m in scope["members"] if m["session_id"] != ctx.session_id]
+    if not sibling_members:
+        return [], {"state": "self_only", "member_count": 1}, None
+
+    store = getattr(service, "store", None)
+    reader = getattr(store, "read_authorized_linked_memories", None)
+    if not callable(reader):
+        return [], {}, None
+
+    sibling_auth = {**scope, "members": sibling_members}
+    clean_query = _clean(query, 1000)
+    safe_limit = max(1, min(12, int(limit)))
+    score_by_id: dict[str, float] = {}
+    matched_raw: dict[str, Any] | None = None
+    try:
+        by_ids_reader = getattr(store, "read_authorized_linked_memories_by_ids", None)
+        if clean_query and callable(by_ids_reader):
+            candidate_ids, score_by_id = await _search_sibling_candidate_ids(
+                service,
+                sibling_members,
+                scope["persona_id"],
+                clean_query,
+                limit=safe_limit,
+            )
+            core_quota = min(2, max(1, safe_limit // 2))
+            if candidate_ids or core_quota > 0:
+                matched_raw = await by_ids_reader(
+                    sibling_auth,
+                    candidate_ids,
+                    include_core_limit=core_quota,
+                )
+        recent_raw = await reader(sibling_auth, limit=safe_limit)
+        revision = await store.memory_revision()
+        source_revision = await store.source_revision()
+        if (
+            str(recent_raw.get("memory_revision")) != str(revision)
+            or recent_raw.get("source_revision") != source_revision
+        ):
+            return [], {"state": "snapshot_changed"}, None
+        if matched_raw is not None and (
+            str(matched_raw.get("memory_revision")) != str(revision)
+            or matched_raw.get("source_revision") != source_revision
+        ):
+            return [], {"state": "snapshot_changed"}, None
+        if not config.bool("private_companion_bridge.enabled", True):
+            return [], {"state": "bridge_disabled"}, None
+        still_valid = await _revalidate_linked_scope(
+            host,
+            ctx.session_id,
+            scope,
+            scope_fingerprint,
+            purpose=purpose,
+        )
+        if not still_valid:
+            return [], {"state": "revoked_or_changed"}, None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("[MemoryCompanion] foreground linked memory pull skipped: %s", type(exc).__name__)
+        return [], {"state": "unavailable"}, None
+
+    if matched_raw is not None:
+        composed = CompanionMemoryLinkage._compose_query_records(
+            core_records=list(matched_raw.get("core_records") or ()),
+            matched_records=list(matched_raw.get("records") or ()),
+            recent_records=list(recent_raw.get("records") or ()),
+            limit=safe_limit + len(exclude_ids),
+        )
+    else:
+        composed = list(recent_raw.get("records") or ())
+
+    linked_results: list[SearchResult] = []
+    seen = set(exclude_ids)
+    for idx, record in enumerate(composed):
+        record_id = _clean(getattr(record, "id", ""), 120)
+        if not record_id or record_id in seen:
+            continue
+        seen.add(record_id)
+        base_score = score_by_id.get(record_id)
+        if base_score is None:
+            base_score = max(1.2, 1.45 - idx * 0.05)
+        linked_results.append(
+            SearchResult(
+                memory=record,
+                score=float(base_score),
+                reason="linked_account_scope",
+            )
+        )
+        if len(linked_results) >= safe_limit:
+            break
+
+    meta = {
+        "state": "active",
+        "member_count": len(scope["members"]),
+        "sibling_count": len(sibling_members),
+        "added_count": len(linked_results),
+        "group_id": scope.get("group_id", ""),
+    }
+    verification = (
+        ForegroundLinkedLeaseVerification(
+            host=host,
+            session_id=ctx.session_id,
+            purpose=purpose,
+            scope=scope,
+            sibling_auth=sibling_auth,
+            fingerprint=scope_fingerprint,
+            authorized_ids=frozenset(r.memory.id for r in linked_results),
+        )
+        if linked_results
+        else None
+    )
+    return linked_results, meta, verification
+
+
+__all__ = [
+    "CompanionMemoryLinkage",
+    "ForegroundLinkedLeaseVerification",
+    "LINKED_MEMORY_SCOPE_SCHEMA",
+    "PROVIDER_API_VERSION",
+    "PROVIDER_ID",
+    "REGISTRY_ATTRIBUTE",
+    "pull_foreground_linked_memories",
+    "pull_foreground_linked_memories_with_verification",
+]

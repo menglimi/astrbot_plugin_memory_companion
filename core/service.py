@@ -256,6 +256,10 @@ from .source_semantic import (
     store_semantic_document,
     validate_semantic_snapshot,
 )
+from .companion_linkage import (
+    ForegroundLinkedLeaseVerification,
+    pull_foreground_linked_memories_with_verification,
+)
 from .event_query import query_events, rejected as event_query_rejected
 from .query_session import (
     PROFILE_V3 as QUERY_SESSION_PROFILE_V3,
@@ -20603,7 +20607,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             and not self._message_requests_personalized_context(ctx.message_text)
         )
         timeline_already_added = False
+        recall_suppressed = False
         if decision.suppress_long_memory:
+            recall_suppressed = True
             results = []
             slot_map = {}
             blocked.append(
@@ -20620,6 +20626,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "route_layer": decision.layer,
             }
         elif suppress_topic_shift_memory:
+            recall_suppressed = True
             results = []
             slot_map = {}
             blocked.append(
@@ -20651,6 +20658,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if stage_timer:
                 stage_timer.mark("recall_gate")
             if recall_gate_decision is not None and not recall_gate_decision.needs_recall and not time_intent.active:
+                recall_suppressed = True
                 results = []
                 slot_map = {}
                 gate_trace = recall_gate_decision.as_dict()
@@ -20734,6 +20742,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     retrieval_path_info["recall_depth"] = recall_depth
                     retrieval_path_info["retrieval_top_k"] = retrieval_top_k
                 self._last_retrieval_path_info = dict(retrieval_path_info)
+        linked_verification: ForegroundLinkedLeaseVerification | None = None
+        if (
+            ctx.scope == "private"
+            and not skip_long_memory
+            and not isolate_request_context
+            and not recall_suppressed
+        ):
+            linked_limit = min(6, max(2, int(retrieval_path_info.get("retrieval_top_k") or 4)))
+            results, slot_map, linked_verification = await self._merge_foreground_linked_memories(
+                ctx,
+                retrieval_query=retrieval_query,
+                slot_map=slot_map,
+                results=results,
+                core_memories=core_memories,
+                retrieval_path_info=retrieval_path_info,
+                limit=linked_limit,
+            )
+            self._last_retrieval_path_info = dict(retrieval_path_info)
         if stage_timer:
             stage_timer.mark("retrieve")
         slot_map, current_state_reasons = self._filter_current_state_memory_slots(
@@ -20891,6 +20917,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 retrieval_info=retrieval_path_info,
                 preloaded_core_memories=core_memories if static_core_revision else None,
                 preloaded_core_revision=static_core_revision,
+                linked_verification=linked_verification,
             )
         else:
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
@@ -20994,6 +21021,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *, timeline_reads: list[dict[str, str]] | None = None,
         preloaded_core_memories: list[MemoryRecord] | None = None,
         preloaded_core_revision: str = "",
+        linked_verification: ForegroundLinkedLeaseVerification | None = None,
     ) -> tuple[bool, str]:
         timeline_items = {
             item.memory.id: item.memory for items in slot_map.values() for item in items
@@ -21026,9 +21054,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 for row in rows.values()
             )
         )
+        linked_authorized_ids = (
+            linked_verification.authorized_ids
+            if linked_verification is not None
+            else frozenset()
+        )
+        linked_ref_ids = {
+            ref["id"] for ref in refs if ref["id"] in linked_authorized_ids
+        }
         core_ids = {
             key for key, record in records.items()
-            if record.memory_type == "core_memory" or (record.metadata or {}).get("core_memory") is True
+            if (record.memory_type == "core_memory" or (record.metadata or {}).get("core_memory") is True)
+            and key not in linked_ref_ids
         }
         need_core_fetch = bool(
             core_ids
@@ -21086,7 +21123,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if persona_id not in {None, "", "legacy", ctx.persona_id}:
                 return False, revision
         if refs:
-            non_timeline_records = [record for key, record in records.items() if key not in timeline_ids]
+            if linked_ref_ids:
+                if linked_verification is None or not await linked_verification.revalidate(
+                    self.store, self.config, linked_ref_ids
+                ):
+                    return False, revision
+            non_timeline_records = [
+                record
+                for key, record in records.items()
+                if key not in timeline_ids and key not in linked_ref_ids
+            ]
+            local_expected_ids = {
+                ref["id"] for ref in refs if ref["id"] not in linked_ref_ids
+            }
             if timeline_ids:
                 # Explicit timeline evidence is separate from raw Memory rows; run both visibility checks concurrently.
                 mem_engine = self._retrieval_validation_engine()
@@ -21106,7 +21155,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ),
                 )
                 visible = [*visible, *timeline_visible]
-            else:
+            elif non_timeline_records:
                 engine = self._retrieval_validation_engine()
                 visible, _ = await engine.filter_visible_candidates(
                     non_timeline_records,
@@ -21114,7 +21163,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     reason="reply_injection",
                     include_core_memory=True,
                 )
-            if {item.memory.id for item in visible} != {ref["id"] for ref in refs}:
+            else:
+                visible = []
+            if {item.memory.id for item in visible} != local_expected_ids:
                 return False, revision
         # A concurrent write must not combine rows and ACL from different revisions.
         current = revision == await self._turn_memory_revision(fresh_if_untracked=True)
@@ -21131,6 +21182,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         retrieval_info: dict[str, Any] | None = None,
         preloaded_core_memories: list[MemoryRecord] | None = None,
         preloaded_core_revision: str = "",
+        linked_verification: ForegroundLinkedLeaseVerification | None = None,
     ) -> bool:
         remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
@@ -21159,6 +21211,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             timeline_reads=timeline_reads,
             preloaded_core_memories=preloaded_core_memories,
             preloaded_core_revision=preloaded_core_revision,
+            linked_verification=linked_verification,
         )
         if not current:
             self._mark_memory_companion_injection_state(
@@ -23837,6 +23890,58 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if reaction == "corrected":
             return {"mention": -0.15, "confidence": -0.08, "emotional": 0.0}
         return {"mention": 0.0, "confidence": 0.0, "emotional": 0.0}
+
+    async def _merge_foreground_linked_memories(
+        self,
+        ctx: SessionContext,
+        *,
+        retrieval_query: str,
+        slot_map: dict[str, list[Any]],
+        results: list[Any],
+        core_memories: list[Any],
+        retrieval_path_info: dict[str, Any],
+        limit: int = 4,
+    ) -> tuple[list[Any], dict[str, list[Any]], ForegroundLinkedLeaseVerification | None]:
+        """Merge lease-authorized sibling-account private memories into Layer-4 slots.
+
+        Keeps sibling memories strictly out of the Layer-2 frozen system prefix so
+        KV cache stability is preserved and scope revocations take effect in 0ms.
+        """
+        exclude_ids: set[str] = set()
+        for item in results or ():
+            mid = clean_text(getattr(getattr(item, "memory", None), "id", ""), 120)
+            if mid:
+                exclude_ids.add(mid)
+        for rec in core_memories or ():
+            mid = clean_text(getattr(rec, "id", ""), 120)
+            if mid:
+                exclude_ids.add(mid)
+        linked_results, linked_meta, verification = await pull_foreground_linked_memories_with_verification(
+            self,
+            ctx,
+            query=retrieval_query,
+            limit=limit,
+            exclude_ids=exclude_ids,
+            purpose="recall",
+        )
+        if linked_meta:
+            retrieval_path_info["linked_scope"] = linked_meta
+        if not linked_results:
+            return results, slot_map, None
+        updated_slots = {key: list(items) for key, items in (slot_map or {}).items()}
+        for item in linked_results:
+            memory = getattr(item, "memory", None)
+            mtype = clean_text(getattr(memory, "memory_type", ""), 60).lower()
+            if mtype == "conversation_summary":
+                target_slot = "conversation_summary"
+            elif mtype == "open_loop":
+                target_slot = "open_loop"
+            elif mtype == "user_profile":
+                target_slot = "user_profile"
+            else:
+                target_slot = "stable_memory"
+            updated_slots.setdefault(target_slot, []).append(item)
+        return self._flatten_slot_map(updated_slots), updated_slots, verification
 
     def _flatten_slot_map(self, slot_map: dict[str, list[Any]]) -> list[Any]:
         items: list[Any] = []

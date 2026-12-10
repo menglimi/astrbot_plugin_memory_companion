@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+
+import pytest
+
+from core.companion_linkage import (
+    CompanionMemoryLinkage,
+    LINKED_MEMORY_SCOPE_SCHEMA,
+    REGISTRY_ATTRIBUTE,
+    pull_foreground_linked_memories,
+)
+from core.models import EntityRef, MemoryRecord, SessionContext, utc_now
+from core.service import MemoryCompanionService
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_private_memory(
+    memory_id: str,
+    content: str,
+    *,
+    session_id: str,
+    user_id: str,
+    bot_id: str,
+    persona_id: str,
+    memory_type: str = "fact",
+    occurred_at: str = "",
+) -> MemoryRecord:
+    ts = occurred_at or utc_now()
+    return MemoryRecord(
+        id=memory_id,
+        memory_type=memory_type,
+        scope="private",
+        session_id=session_id,
+        subject=EntityRef(kind="user", id=user_id, name="Alice"),
+        object=EntityRef(kind="bot", id=bot_id, name="Bot"),
+        content=content,
+        importance=0.8,
+        confidence=0.85,
+        occurred_at=ts,
+        created_at=ts,
+        updated_at=ts,
+        visibility="private_pair",
+        review_status="auto",
+        lifecycle="stable_memory",
+        owner_bot_id=bot_id,
+        metadata={
+            "persona_id": persona_id,
+            "owner_bot_id": bot_id,
+            "user_id": user_id,
+            **({"core_enabled": True} if memory_type == "core_memory" else {}),
+        },
+    )
+
+
+def _linked_scope_payload(
+    *,
+    session_a: str,
+    session_b: str,
+    user_a: str,
+    user_b: str,
+    bot_a: str,
+    bot_b: str,
+    persona_id: str,
+    reader_user_id: str,
+    since_a: str | None = None,
+    lease_id: str = "lease_001",
+    expires_at: float | None = None,
+    acl_revision: str = "rev_1",
+) -> dict:
+    return {
+        "schema": LINKED_MEMORY_SCOPE_SCHEMA,
+        "group_id": "grp_link_1",
+        "revision": 1,
+        "acl_revision": acl_revision,
+        "persona_id": persona_id,
+        "reader_user_id": reader_user_id,
+        "lease_id": lease_id,
+        "expires_at": (time.time() + 30.0) if expires_at is None else expires_at,
+        "members": [
+            {
+                "session_id": session_a,
+                "platform": "qq",
+                "native_account_id": user_a,
+                "bot_id": bot_a,
+                "account_id": bot_a,
+                "since": since_a,
+                "memory_identity": {"owner_bot_id": bot_a},
+            },
+            {
+                "session_id": session_b,
+                "platform": "qq",
+                "native_account_id": user_b,
+                "bot_id": bot_b,
+                "account_id": bot_b,
+                "since": None,
+                "memory_identity": {"owner_bot_id": bot_b},
+            },
+        ],
+    }
+
+
+class _FakeLinkedScopeHost:
+    def __init__(self, scope: dict | None):
+        self.scope = scope
+        self.acquire_calls: list[tuple[str, str]] = []
+        self.validate_calls: list[str] = []
+        self.revoke_on_validate = False
+        self.revoke_after_validate_calls: int | None = None
+        self.mutate_acl_on_validate = False
+
+    def register(self, provider_id, **kwargs):
+        self.registered_kwargs = kwargs
+        return "reg_1"
+
+    def unregister(self, reg_id):
+        pass
+
+    def acquire_linked_memory_scope(self, session_id: str, *, purpose: str = "recall"):
+        self.acquire_calls.append((session_id, purpose))
+        return dict(self.scope) if isinstance(self.scope, dict) else None
+
+    def validate_linked_memory_scope(self, lease_id: str):
+        self.validate_calls.append(lease_id)
+        if self.revoke_on_validate:
+            return None
+        if (
+            self.revoke_after_validate_calls is not None
+            and len(self.validate_calls) > self.revoke_after_validate_calls
+        ):
+            return None
+        if not isinstance(self.scope, dict):
+            return None
+        copy_scope = dict(self.scope)
+        if self.mutate_acl_on_validate:
+            copy_scope["acl_revision"] = "rev_changed"
+        return copy_scope
+
+
+@pytest.mark.asyncio
+async def test_foreground_inject_memories_pulls_sibling_account_memories_when_handles_model_memory_true():
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        session_a = "qq:FriendMessage:u_a"
+        session_b = "qq:FriendMessage:u_b"
+        scope_doc = _linked_scope_payload(
+            session_a=session_a,
+            session_b=session_b,
+            user_a="u_a",
+            user_b="u_b",
+            bot_a="bot_a",
+            bot_b="bot_b",
+            persona_id="persona_shared",
+            reader_user_id="u_b",
+        )
+        host = _FakeLinkedScopeHost(scope_doc)
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: host})
+        service = MemoryCompanionService(
+            context=context,
+            config={
+                "private_companion_bridge": {
+                    "enabled": True,
+                    "dedupe_prompt_context": True,
+                    "prefer_memory_companion_memory": True,
+                },
+                "memory_injection": {"enabled": True},
+                "recall_gate": {"enabled": False},
+            },
+            plugin_root=ROOT,
+            data_dir=Path(tmp),
+        )
+        try:
+            assert await service.initialize_database()
+            plugin = SimpleNamespace(context=context, service=service)
+            linkage = CompanionMemoryLinkage(plugin)
+            assert linkage.register() is True
+            assert host.registered_kwargs["handles_model_memory"] is True
+
+            # Insert stable + core memory strictly on Account A
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_a_coffee",
+                    "Alice 非常喜欢喝无糖冰美式和抹茶拿铁",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                    memory_type="fact",
+                )
+            )
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_a_core",
+                    "Alice 对花生严重过敏",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                    memory_type="core_memory",
+                )
+            )
+
+            # Foreground on_llm_request on Account B!
+            ctx_b = SessionContext(
+                session_id=session_b,
+                scope="private",
+                platform="qq",
+                user_id="u_b",
+                user_name="Alice",
+                bot_id="bot_b",
+                persona_id="persona_shared",
+                message_text="你还记得我平时喜欢喝什么咖啡以及对什么过敏吗？",
+            )
+            req = SimpleNamespace(system_prompt="BASE_SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            event = SimpleNamespace()
+            await service.inject_memories(ctx_b, req, event=event)
+
+            rendered = str(req.prompt) + "".join(str(getattr(p, "text", p)) for p in req.extra_user_content_parts)
+            assert "无糖冰美式" in rendered
+            assert "花生严重过敏" in rendered
+            # Layer-1/2 system_prompt must NOT cache sibling memories (instant revocation + KV stability)
+            assert "花生严重过敏" not in req.system_prompt
+            assert host.acquire_calls == [(session_b, "recall")]
+            assert len(host.validate_calls) >= 2
+            assert set(host.validate_calls) == {"lease_001"}
+
+            # 0ms instant revocation: disable sharing -> next turn immediately stops recalling Account A!
+            host.scope = None
+            req2 = SimpleNamespace(system_prompt="BASE_SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            await service.inject_memories(ctx_b, req2, event=SimpleNamespace())
+            rendered2 = str(req2.prompt) + "".join(str(getattr(p, "text", p)) for p in req2.extra_user_content_parts)
+            assert "无糖冰美式" not in rendered2
+            assert "花生严重过敏" not in rendered2
+
+            # Publish-time revocation: pull succeeds (1st validate passes), then lease is revoked
+            # right before _publish_reply_memory_context validates refs -> fail-closed zero leakage!
+            host.scope = scope_doc
+            host.validate_calls.clear()
+            host.revoke_after_validate_calls = 1
+            req3 = SimpleNamespace(system_prompt="BASE_SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            await service.inject_memories(ctx_b, req3, event=SimpleNamespace())
+            rendered3 = str(req3.prompt) + "".join(str(getattr(p, "text", p)) for p in req3.extra_user_content_parts)
+            assert "无糖冰美式" not in rendered3
+            assert "花生严重过敏" not in rendered3
+            assert len(host.validate_calls) >= 2
+        finally:
+            await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_foreground_linked_scope_discovery_via_extension_api_revocation_expiry_and_boundaries():
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        session_a = "qq:FriendMessage:u_a"
+        session_b = "qq:FriendMessage:u_b"
+        scope_doc = _linked_scope_payload(
+            session_a=session_a,
+            session_b=session_b,
+            user_a="u_a",
+            user_b="u_b",
+            bot_a="bot_a",
+            bot_b="bot_b",
+            persona_id="persona_shared",
+            reader_user_id="u_b",
+            since_a="2026-12-05T00:00:00+00:00",
+        )
+        ext_host = _FakeLinkedScopeHost(scope_doc)
+        # Discover via star.star_cls.extension_api (no registry attribute set!)
+        fake_star = SimpleNamespace(star_cls=SimpleNamespace(extension_api=ext_host))
+        context = SimpleNamespace(get_all_stars=lambda: [fake_star])
+        service = MemoryCompanionService(
+            context=context,
+            config={"private_companion_bridge": {"enabled": True}, "memory_injection": {"enabled": True}},
+            plugin_root=ROOT,
+            data_dir=Path(tmp),
+        )
+        try:
+            assert await service.initialize_database()
+            # Before `since_a` -> must NOT be recalled
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_old",
+                    "很久以前的老记忆不应跨时间线边界召回",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                    occurred_at="2026-12-01T10:00:00+00:00",
+                )
+            )
+            # After `since_a` -> MUST be recalled
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_new",
+                    "十二月之后在账号A约好一起去京都看红叶",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                    occurred_at="2026-12-08T10:00:00+00:00",
+                )
+            )
+            ctx_b = SessionContext(
+                session_id=session_b,
+                scope="private",
+                platform="qq",
+                user_id="u_b",
+                bot_id="bot_b",
+                persona_id="persona_shared",
+                message_text="京都红叶",
+            )
+
+            # 1) Normal pull via extension_api honors `since` cutoff
+            results, meta = await pull_foreground_linked_memories(service, ctx_b, query="京都红叶", limit=4)
+            ids = [r.memory.id for r in results]
+            assert ids == ["mem_new"]
+            assert meta["state"] == "active"
+
+            # 2) Mid-query revocation discards all results!
+            ext_host.revoke_on_validate = True
+            revoked_results, revoked_meta = await pull_foreground_linked_memories(service, ctx_b, query="京都红叶", limit=4)
+            assert revoked_results == []
+            assert revoked_meta["state"] == "revoked_or_changed"
+
+            # 3) Mid-query acl_revision change discards all results!
+            ext_host.revoke_on_validate = False
+            ext_host.mutate_acl_on_validate = True
+            mutated_results, mutated_meta = await pull_foreground_linked_memories(service, ctx_b, query="京都红叶", limit=4)
+            assert mutated_results == []
+            assert mutated_meta["state"] == "revoked_or_changed"
+
+            # 4) Expired lease is rejected immediately without DB read!
+            ext_host.mutate_acl_on_validate = False
+            ext_host.scope = {**scope_doc, "expires_at": time.time() - 5.0}
+            expired_results, _ = await pull_foreground_linked_memories(service, ctx_b, query="京都红叶", limit=4)
+            assert expired_results == []
+
+            # 5) Group chat NEVER pulls linked private memories!
+            ext_host.scope = scope_doc
+            group_ctx = SessionContext(
+                session_id="qq:GroupMessage:g1",
+                scope="group",
+                platform="qq",
+                group_id="g1",
+                user_id="u_b",
+                bot_id="bot_b",
+                persona_id="persona_shared",
+                message_text="京都红叶",
+            )
+            group_results, group_meta = await pull_foreground_linked_memories(service, group_ctx, query="京都红叶", limit=4)
+            assert group_results == [] and group_meta == {}
+        finally:
+            await service.aclose()
