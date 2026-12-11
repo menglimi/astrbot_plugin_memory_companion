@@ -16,6 +16,7 @@
   --sp-6: 30px;
 
   --rail-w: 236px;
+  --mc-sticky-clearance: 76px;
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
@@ -4903,6 +4904,7 @@ html, body { transition: background-color 0.3s var(--ease), color 0.3s var(--eas
     --mc-btn-sm-pad: 0 12px;
     --mc-card-pad: 13px 14px;
     --mc-kpi-cols: repeat(2, minmax(0, 1fr));
+    --mc-sticky-clearance: 124px;
   }
 
   html, body {
@@ -5469,6 +5471,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   margin-top: 16px;
   border-top: 1px dashed var(--line, rgba(255, 255, 255, 0.12));
   padding-top: 12px;
+  scroll-margin-top: var(--mc-sticky-clearance, 76px);
 }
 .config-advanced > summary {
   cursor: pointer;
@@ -5872,7 +5875,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
 /* ---------- 3. 搜索命中定位 2.2s 呼吸脉冲高亮 ---------- */
 .config-field {
   border-radius: var(--mc-radius-sm);
-  scroll-margin-top: 76px;
+  scroll-margin-top: var(--mc-sticky-clearance, 76px);
   transition: background-color 0.25s var(--ease), box-shadow 0.25s var(--ease);
 }
 .config-field.is-search-hit {
@@ -5908,6 +5911,12 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   .config-field.is-search-hit {
     animation: none;
     box-shadow: 0 0 0 1.5px var(--accent);
+  }
+}
+
+@media (max-width: 760px) {
+  :root {
+    --mc-sticky-clearance: 124px;
   }
 }
 
@@ -7707,10 +7716,15 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
 
 /* 数据库体检与一键瘦身卡片（导入 -> 维护与迁移） */
 .perf-tier-card,
+.perf-group,
 .perf-param,
 .db-health-wrap,
-.tool-block {
-  scroll-margin-top: 76px;
+.backup-panel-wrap,
+.ledger-card-wrap,
+.lm-orphan-wrap,
+.tool-block,
+.is-search-hit {
+  scroll-margin-top: var(--mc-sticky-clearance, 76px);
 }
 
 .perf-param.is-search-hit,
@@ -8728,7 +8742,7 @@ html[data-ui-mode="cinema"] .mc-as-knob {
    ------------------------------------------------------------ */
 .shadow-embed-wrap {
   margin-bottom: 14px;
-  scroll-margin-top: 72px;
+  scroll-margin-top: var(--mc-sticky-clearance, 76px);
   border-radius: var(--mc-radius-lg);
   transition: box-shadow 0.25s var(--mc-ease-out);
 }
@@ -11039,7 +11053,7 @@ html[data-density="compact"] .kpi {
 .health-clinic-wrap {
   margin-bottom: 14px;
   border-radius: var(--mc-radius-lg);
-  scroll-margin-top: 76px;
+  scroll-margin-top: var(--mc-sticky-clearance, 76px);
   transition: box-shadow 0.22s var(--ease-out);
 }
 

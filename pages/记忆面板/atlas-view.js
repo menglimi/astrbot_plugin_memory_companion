@@ -7743,7 +7743,7 @@
       const memGeoLabel = memGeoPlaceName || memGeoCity || "";
       if (memGeoLabel) metaTiles.push(["关联地点", memGeoLabel]);
       const mapJumpBtnHtml =
-        memGeoPlaceId || memGeoPlaceName
+        memGeoPlaceId || memGeoPlaceName || memGeoCity
           ? '<button class="btn is-sm" type="button" id="atlasJumpMapBtn" title="在陪伴地图中查看此地点">' + atlasIcon("mapPin", "is-xs") + "<span>地图定位</span></button>"
           : "";
 

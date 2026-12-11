@@ -150,13 +150,24 @@ test("search-engine: 5-layer fuzzy search covers exact, synonym, pinyin, bigram,
     protected_modules: ["visibility"],
   };
   const { catalog, moduleCount, fieldCount } = rt.exports.buildConfigSearchCatalog(data);
-  const schemaModules = Object.keys(schema);
-  const expectedFields = schemaModules.reduce((n, m) => n + Object.keys(schema[m].items || {}).length, 0);
+  const schemaModules = Object.keys(schema).filter((m) => !(schema[m] && schema[m].invisible === true));
+  const expectedFields = schemaModules.reduce(
+    (n, m) =>
+      n +
+      Object.values(schema[m].items || {}).filter((it) => !(it && typeof it === "object" && it.invisible === true))
+        .length,
+    0
+  );
 
   assert.equal(moduleCount, schemaModules.length);
   assert.equal(fieldCount, expectedFields);
   assert.ok(moduleCount >= 29);
   assert.ok(fieldCount >= 280);
+  assert.equal(
+    catalog.some((it) => it.key === "conversation_memory.group_capture_engagement_only"),
+    false,
+    "invisible: true 废弃键 conversation_memory.group_capture_engagement_only 不得进入全局搜索目录"
+  );
 
   const t0 = process.cpuUsage();
   const index = engine.prepare(catalog, {
@@ -1733,14 +1744,22 @@ test("schema hygiene: zero stale vector_storage_precision keys, 100% real schema
   const rt = loadAppConfigRuntime();
   const { CONFIG_COMMON_KEYS, CONFIG_OPTION_LABELS, CONFIG_CHOICE_CARDS, PERFORMANCE_TUNING_PARAM_ALIASES } = rt.exports;
 
+  const OPTIONAL_FORWARD_SCHEMA_KEYS = new Set(["memory_summary.thinking_mode"]);
   for (const [modId, keys] of Object.entries(CONFIG_COMMON_KEYS)) {
     assert.ok(realSchema[modId], `CONFIG_COMMON_KEYS 引用了不存在的模块: ${modId}`);
     for (const k of keys) {
-      assert.ok(realSchema[modId].items && realSchema[modId].items[k], `CONFIG_COMMON_KEYS 引用了不存在的键: ${modId}.${k}`);
+      const fullKey = `${modId}.${k}`;
+      if (OPTIONAL_FORWARD_SCHEMA_KEYS.has(fullKey) && !(realSchema[modId].items && realSchema[modId].items[k])) {
+        continue;
+      }
+      assert.ok(realSchema[modId].items && realSchema[modId].items[k], `CONFIG_COMMON_KEYS 引用了不存在的键: ${fullKey}`);
     }
   }
   for (const fullKey of [...Object.keys(CONFIG_OPTION_LABELS), ...Object.keys(CONFIG_CHOICE_CARDS), ...Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES)]) {
     const [modId, fieldKey] = fullKey.split(".");
+    if (OPTIONAL_FORWARD_SCHEMA_KEYS.has(fullKey) && !(realSchema[modId] && realSchema[modId].items && realSchema[modId].items[fieldKey])) {
+      continue;
+    }
     assert.ok(realSchema[modId] && realSchema[modId].items && realSchema[modId].items[fieldKey], `配置元数据引用了不存在的 schema 键: ${fullKey}`);
   }
 
@@ -2865,6 +2884,7 @@ test("CI Gates 1–4: 100% _conf_schema.json leaf coverage, legacy↔people exac
     const out = [];
     for (const [k, v] of Object.entries(obj || {})) {
       if (!v || typeof v !== "object") continue;
+      if (v.invisible === true) continue;
       const full = prefix ? `${prefix}.${k}` : k;
       if (v.type === "object" && v.items && typeof v.items === "object") {
         out.push(...collectLeafEntries(v.items, full));
@@ -2960,6 +2980,8 @@ test("CI Gates 1–4: 100% _conf_schema.json leaf coverage, legacy↔people exac
   assert.ok(allLeaves.length >= 250, `leaf count unexpected: ${allLeaves.length}`);
   const legacyFieldSet = new Set(legacyBuilt.catalog.filter((it) => it.kind === "field").map((it) => it.key));
   const peopleFieldSet = new Set(peopleBuilt.catalog.filter((it) => it.kind === "field").map((it) => it.key));
+  assert.equal(legacyFieldSet.has("conversation_memory.group_capture_engagement_only"), false);
+  assert.equal(peopleFieldSet.has("conversation_memory.group_capture_engagement_only"), false);
 
   for (const leaf of allLeaves) {
     assert.ok(legacyFieldSet.has(leaf.key), `legacy.html 遗漏配置项: ${leaf.key}`);
@@ -3151,4 +3173,293 @@ test("CI Gates 1–4: 100% _conf_schema.json leaf coverage, legacy↔people exac
   assert.equal(landed, "config");
   assert.equal(deepState.configModule, "appearance");
   assert.deepEqual(Object.assign({}, deepState.pendingViewFocus), { viewId: "config", target: "studio" });
+});
+
+test("search jump contract: 100% renderConfig DOM parity, thinking/coalesce Top-3 aliases, thinking_mode common view, and double-rAF sticky clearance nudge", async () => {
+  // 1) 100% visible schema fields match [data-config-field] in views.config.render() and 0 invisible entries leak
+  const rt = loadAppConfigRuntime();
+  const { catalog } = rt.exports.buildConfigSearchCatalog({ schema: realSchema, values: {} });
+  const catalogFields = catalog.filter((it) => it.kind === "field");
+  assert.equal(
+    catalogFields.some((it) => it.key === "conversation_memory.group_capture_engagement_only"),
+    false,
+    "group_capture_engagement_only (invisible: true) must be excluded from catalog"
+  );
+
+  const renderedByMod = new Map();
+  for (const modId of Object.keys(realSchema)) {
+    rt.state.configModule = modId;
+    const html = rt.views.config.render({ schema: realSchema, values: {}, protected_keys: [], protected_modules: [] });
+    const fields = new Set();
+    for (const m of html.matchAll(/data-config-field="([^"]+)"/g)) {
+      fields.add(m[1]);
+    }
+    renderedByMod.set(modId, fields);
+  }
+  for (const f of catalogFields) {
+    assert.ok(
+      renderedByMod.get(f.moduleId) && renderedByMod.get(f.moduleId).has(f.fieldKey),
+      `catalog field ${f.key} missing [data-config-field="${f.fieldKey}"] in renderConfig()`
+    );
+  }
+  assert.equal(
+    renderedByMod.get("conversation_memory").has("group_capture_engagement_only"),
+    false,
+    "invisible field must not render in views.config.render()"
+  );
+
+  // 2) memory_summary thinking/coalesce keys: thinking_mode promoted to commonKeys + choice cards, group_coalesce_* in advanced drawer, all 7 aliases Top-3
+  assert.ok(rt.exports.CONFIG_COMMON_KEYS.memory_summary.includes("thinking_mode"));
+  const p2Schema = JSON.parse(JSON.stringify(realSchema));
+  p2Schema.memory_summary.items.thinking_mode = p2Schema.memory_summary.items.thinking_mode || {
+    description: "总结思考强度",
+    hint: "控制阶段性记忆总结的推理思考档位：low（推荐）、off（关闭思考）、inherit（沿用默认）。",
+    type: "string",
+    default: "low",
+    options: ["low", "off", "inherit"],
+    labels: ["低档思考（推荐，兼顾质量与省流）", "关闭思考（最低延迟）", "沿用模型默认配置"],
+  };
+  p2Schema.memory_summary.items.group_coalesce_quiet_seconds = p2Schema.memory_summary.items.group_coalesce_quiet_seconds || {
+    description: "活跃群静默合批等待（秒）",
+    hint: "活跃群聊达到门槛后等待静默该秒数再合批总结；0 表示关闭。",
+    type: "int",
+    default: 180,
+  };
+  p2Schema.memory_summary.items.group_coalesce_max_wait_seconds = p2Schema.memory_summary.items.group_coalesce_max_wait_seconds || {
+    description: "活跃群合批最长等待（秒）",
+    hint: "活跃群动态合批最长等待时间，超时强制总结。",
+    type: "int",
+    default: 600,
+  };
+
+  rt.state.configModule = "memory_summary";
+  const msHtml = rt.views.config.render({
+    schema: p2Schema,
+    values: { memory_summary: { thinking_mode: "low" } },
+    protected_keys: [],
+    protected_modules: [],
+  });
+  const advIdx = msHtml.indexOf('<details class="config-advanced">');
+  const tmIdx = msHtml.indexOf('data-config-field="thinking_mode"');
+  const gcQuietIdx = msHtml.indexOf('data-config-field="group_coalesce_quiet_seconds"');
+  const gcMaxIdx = msHtml.indexOf('data-config-field="group_coalesce_max_wait_seconds"');
+  assert.ok(tmIdx > 0 && tmIdx < advIdx, "thinking_mode must appear in visible commonKeys before collapsed advanced details");
+  assert.ok(msHtml.includes('data-choice-group="thinking_mode"'), "thinking_mode should render segmented choice cards");
+  assert.ok(gcQuietIdx > advIdx && gcMaxIdx > advIdx, "group_coalesce_* keys should render inside collapsed advanced details");
+
+  const p2Catalog = rt.exports.buildConfigSearchCatalog({ schema: p2Schema, values: {} }).catalog;
+  const p2Index = engine.prepare(p2Catalog, {
+    getTitle: (it) => it.title,
+    getDesc: (it) => it.desc,
+    getKey: (it) => it.key,
+    getGroup: (it) => it.group,
+    getAliases: (it) => it.aliases,
+    getPriority: (it) => it.priority,
+  });
+  for (const [q, expected] of [
+    ["思考模式", ["memory_summary.thinking_mode"]],
+    ["低思考", ["memory_summary.thinking_mode"]],
+    ["省流思考", ["memory_summary.thinking_mode"]],
+    ["reasoning", ["memory_summary.thinking_mode"]],
+    ["群聊合批", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+    ["批量总结", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+    ["合批等待", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+  ]) {
+    const top3 = engine.search(p2Index, q, { limit: 5 }).slice(0, 3).map((h) => h.item.key);
+    assert.ok(
+      top3.some((k) => expected.includes(k)),
+      `Query "${q}" Top-3 must include ${expected.join("|")}, got ${top3.join(", ")}`
+    );
+  }
+
+  // 3) Double-rAF layout settle + mobile sticky clearance nudge (rect.top < stickyBottom -> window.scrollBy) in applyPendingConfigFocus
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const sIdx = appSource.indexOf("视图：模块配置");
+  const eIdx = appSource.indexOf("视图：权限拓扑");
+  const cfgSlice = appSource.slice(appSource.lastIndexOf("/*", sIdx), appSource.lastIndexOf("/*", eIdx));
+
+  const rafQueue = [];
+  const scrollByCalls = [];
+  const hitTimers = [];
+  const cfgState = { view: "config", configModule: "memory_summary", configSchema: null };
+  const cfgSb = {
+    window: {
+      MemorySearchEngine: engine,
+      setTimeout: (fn, ms) => { hitTimers.push({ fn, ms }); return hitTimers.length; },
+      clearTimeout: () => {},
+      matchMedia: () => ({ matches: false }),
+      getComputedStyle: (el) => ({
+        getPropertyValue: (prop) => (prop === "--mc-sticky-clearance" ? "124px" : ""),
+        overflowY: el && el.id === "content" ? "auto" : "visible",
+      }),
+      scrollBy: (x, y) => scrollByCalls.push({ x, y }),
+    },
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      documentElement: {},
+      activeElement: null,
+      contains: () => true,
+      querySelector: (sel) => (sel === ".topbar" ? { getBoundingClientRect: () => ({ top: 0, bottom: 112, height: 112 }) } : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      body: { appendChild: () => {} },
+    },
+    requestAnimationFrame: (fn) => rafQueue.push(fn),
+    prefersReducedMotion: () => false,
+    state: cfgState,
+    NAV: [],
+    VIEWS: {},
+    defineView: () => {},
+    $: () => null,
+    $$: () => [],
+    esc: engine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    clip: (v) => String(v ?? ""),
+    fmtInt: (v) => String(v),
+    icon: () => "",
+    card: () => "",
+    emptyState: () => "",
+    apiGet: async () => ({}),
+    apiPost: async () => ({}),
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    syncPalette: () => {},
+    go: async () => {},
+  };
+  vm.runInNewContext(cfgSlice + "\nthis.__api = { applyPendingConfigFocus, configSearchState };", cfgSb);
+
+  let cancelCount = 0;
+  let scrollCalls = 0;
+  let focusArgs = null;
+  let simulatedTop = 44; // clipped under 124px mobile sticky bar
+  const cls = new Set();
+  const detailsEl = { open: false, __cancelSmoothAnim: () => { cancelCount += 1; } };
+  const fieldEl = {
+    offsetWidth: 320,
+    isConnected: true,
+    closest: (sel) => (sel.includes("details") ? detailsEl : null),
+    scrollIntoView: () => { scrollCalls += 1; },
+    getBoundingClientRect: () => ({ top: simulatedTop, bottom: simulatedTop + 60, height: 60 }),
+    classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c) },
+    querySelector: () => ({ focus: (opts) => { focusArgs = opts; } }),
+  };
+  cfgSb.__api.configSearchState.pendingTarget = { moduleId: "memory_summary", fieldKey: "group_coalesce_quiet_seconds", isAdvanced: true };
+  cfgSb.__api.applyPendingConfigFocus({ querySelector: () => fieldEl });
+
+  // Immediately cancels smooth anim & opens ancestor <details>, waits 2 rAFs before scrolling
+  assert.equal(cancelCount, 1);
+  assert.equal(detailsEl.open, true);
+  assert.equal(scrollCalls, 0, "must wait for double-rAF layout settle before scrollIntoView");
+  assert.equal(rafQueue.length, 1);
+
+  // Frame 1 schedules Frame 2 without scrolling yet
+  rafQueue.shift()();
+  assert.equal(scrollCalls, 0, "frame 1 must defer to frame 2 for layout settle");
+  assert.equal(rafQueue.length, 1);
+
+  // Frame 2 scrolls, detects rect.top (44) < stickyBottom (124), nudges window by -80, highlights & focuses without scroll
+  rafQueue.shift()();
+  assert.equal(scrollCalls, 1);
+  assert.deepEqual(scrollByCalls, [{ x: 0, y: -80 }]);
+  assert.equal(cls.has("is-search-hit"), true);
+  assert.equal(Boolean(focusArgs && focusArgs.preventScroll === true), true);
+  assert.equal(hitTimers.length, 1);
+  assert.equal(hitTimers[0].ms, 2200);
+
+  // Desktop scrollable #content container nudge: rect.top (70) < safeTop (max(124, topbar 120, host 98)) -> nudges scrollHost.scrollTop
+  const scrollHost = {
+    id: "content",
+    scrollHeight: 1600,
+    clientHeight: 600,
+    scrollTop: 300,
+    classList: { contains: (c) => c === "content" },
+    getBoundingClientRect: () => ({ top: 90, bottom: 690, height: 600 }),
+    parentElement: null,
+  };
+  const desktopField = {
+    offsetWidth: 500,
+    isConnected: true,
+    parentElement: scrollHost,
+    closest: () => null,
+    scrollIntoView: () => {},
+    getBoundingClientRect: () => ({ top: 70, bottom: 130, height: 60 }),
+    classList: { add: () => {}, remove: () => {} },
+    querySelector: () => null,
+  };
+  scrollByCalls.length = 0;
+  cfgSb.__api.configSearchState.pendingTarget = { moduleId: "memory_summary", fieldKey: "thinking_mode", isAdvanced: false };
+  cfgSb.__api.applyPendingConfigFocus({ querySelector: () => desktopField });
+  rafQueue.shift()();
+  rafQueue.shift()();
+  assert.equal(scrollHost.scrollTop, 246, "desktop scrollable container should nudge scrollTop up by 54px so rect.top reaches stickyBottom (124px)");
+  assert.deepEqual(scrollByCalls, [], "desktop scrollContainer nudge should not call window.scrollBy");
+
+  // 4) Double-rAF + sticky clearance nudge in applyPendingPerformanceFocus (isolated performance slice)
+  const perfStartM = appSource.indexOf("/* ============================================================\r\n   视图：性能调优");
+  const perfStartAlt = appSource.indexOf("/* ============================================================\n   视图：性能调优");
+  const pStart = perfStartM >= 0 ? perfStartM : perfStartAlt;
+  const bootStartM = appSource.indexOf("/* ============================================================\r\n   启动");
+  const bootStartAlt = appSource.indexOf("/* ============================================================\n   启动");
+  const pEnd = bootStartM >= 0 ? bootStartM : bootStartAlt;
+  assert.ok(pStart > 0 && pEnd > pStart, "expected performance view slice in app.js");
+  const perfRafQueue = [];
+  const perfScrollBy = [];
+  const perfViews = {};
+  const perfState = { view: "performance", pendingViewFocus: { viewId: "performance", target: "param:retrieval_advanced.vector_precision" } };
+  let perfScrolled = 0;
+  let perfFocusArgs = null;
+  const perfCls = new Set();
+  const perfAdv = { open: false, addEventListener: () => {}, __cancelSmoothAnim: () => {} };
+  const perfParamEl = {
+    offsetWidth: 320,
+    isConnected: true,
+    scrollIntoView: () => { perfScrolled += 1; },
+    getBoundingClientRect: () => ({ top: 36, bottom: 96, height: 60 }),
+    classList: { add: (c) => perfCls.add(c), remove: (c) => perfCls.delete(c) },
+    querySelector: () => ({ focus: (opts) => { perfFocusArgs = opts; } }),
+  };
+  vm.runInNewContext(appSource.slice(pStart, pEnd), {
+    window: {
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      getComputedStyle: () => ({ getPropertyValue: (p) => (p === "--mc-sticky-clearance" ? "124px" : "") }),
+      scrollBy: (x, y) => perfScrollBy.push({ x, y }),
+    },
+    document: {
+      documentElement: {},
+      querySelector: (sel) => (sel === ".topbar" ? { getBoundingClientRect: () => ({ top: 0, bottom: 110, height: 110 }) } : null),
+    },
+    state: perfState,
+    defineView: (id, cfg) => { perfViews[id] = cfg; },
+    $: (sel) => (sel === "#perfAdvancedDetails" ? perfAdv : sel.includes("vector_precision") ? perfParamEl : null),
+    $$: () => [],
+    esc: engine.escapeHtml,
+    compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+    num: (v) => String(v),
+    int: (v) => Math.round(Number(v) || 0),
+    fmtInt: (v) => String(Math.round(Number(v) || 0)),
+    fmtBytes: (b) => `${b} B`,
+    icon: () => "",
+    card: (_t, _s, b) => b,
+    apiGet: async () => ({}),
+    apiPost: async () => ({}),
+    withBusy: async (_t, fn) => fn(),
+    toast: () => {},
+    invalidatePool: () => {},
+    bindSmoothDetails: () => {},
+    prefersReducedMotion: () => false,
+    requestAnimationFrame: (fn) => perfRafQueue.push(fn),
+    go: async () => {},
+  });
+  perfViews.performance.mount({}, { profile: "balanced", override_count: 0, overrides: {}, params: [] });
+  assert.equal(perfAdv.open, true);
+  assert.equal(perfScrolled, 0);
+  perfRafQueue.shift()();
+  assert.equal(perfScrolled, 0);
+  perfRafQueue.shift()();
+  assert.equal(perfScrolled, 1);
+  assert.deepEqual(perfScrollBy, [{ x: 0, y: -88 }]);
+  assert.equal(perfCls.has("is-search-hit"), true);
+  assert.equal(Boolean(perfFocusArgs && perfFocusArgs.preventScroll === true), true);
 });

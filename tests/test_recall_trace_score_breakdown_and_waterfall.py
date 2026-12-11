@@ -133,20 +133,31 @@ class RecallTraceScoreBreakdownAndWaterfallTests(unittest.IsolatedAsyncioTestCas
         return status, await resp_obj.get_json()
 
     def test_detect_query_intent_adaptive_weights(self) -> None:
-        person = detect_query_intent("林知夏和她朋友的关系怎么样？")
+        # Zero-wordlist structured / statistical / embedding-confidence intent detection
+        person = detect_query_intent("林知夏", target_person_active=True)
         self.assertEqual(person.kind, "person_relation")
         self.assertGreater(person.weights.graph, 1.2)
 
-        time_ev = detect_query_intent("昨天约好什么时候见面？")
+        person_evidence = detect_query_intent(
+            "任意语言查询",
+            channel_evidence={"graph": 0.72, "vector": 0.30, "bm25": 0.25, "time": 0.0},
+        )
+        self.assertEqual(person_evidence.kind, "person_relation")
+
+        time_ev = detect_query_intent("任意时间查询", time_intent_active=True)
         self.assertEqual(time_ev.kind, "time_event")
         self.assertGreater(time_ev.weights.time, 1.2)
 
-        concept = detect_query_intent("为什么推荐这种手冲方案，偏好是什么？")
+        concept = detect_query_intent(
+            "手冲方案偏好",
+            channel_evidence={"vector": 0.84, "bm25": 0.35, "graph": 0.0, "time": 0.0},
+        )
         self.assertEqual(concept.kind, "conceptual")
         self.assertGreater(concept.weights.vector, 1.2)
         self.assertGreater(concept.weights.bm25, 1.0)
 
-        balanced = detect_query_intent("蓝山手冲咖啡")
+        # Raw text with no structured/statistical/embedding signals stays balanced (zero wordlists!)
+        balanced = detect_query_intent("林知夏和她朋友昨天为什么推荐蓝山手冲咖啡")
         self.assertEqual(balanced.kind, "balanced")
         self.assertEqual(balanced.weights.as_dict(), {"bm25": 1.0, "vector": 1.0, "graph": 1.0, "time": 1.0})
 
@@ -205,7 +216,12 @@ class RecallTraceScoreBreakdownAndWaterfallTests(unittest.IsolatedAsyncioTestCas
             mem,
             ["林知夏", "咖啡"],
             ctx,
-            {"query_text": "林知夏的朋友关系是谁", "exact_phrases": [], "min_hits": 1, "intent_profile": detect_query_intent("林知夏的朋友关系是谁")},
+            {
+                "query_text": "林知夏的朋友关系是谁",
+                "exact_phrases": [],
+                "min_hits": 1,
+                "intent_profile": detect_query_intent("林知夏", target_person_active=True),
+            },
             term_stats,
             vector_score=0.82,
             route_families=frozenset({"lexical", "vector"}),
@@ -224,7 +240,15 @@ class RecallTraceScoreBreakdownAndWaterfallTests(unittest.IsolatedAsyncioTestCas
             mem,
             ["林知夏", "咖啡"],
             ctx,
-            {"query_text": "为什么推荐这个方案偏好", "exact_phrases": [], "min_hits": 1, "intent_profile": detect_query_intent("为什么推荐这个方案偏好")},
+            {
+                "query_text": "手冲方案偏好",
+                "exact_phrases": [],
+                "min_hits": 1,
+                "intent_profile": detect_query_intent(
+                    "手冲方案偏好",
+                    channel_evidence={"vector": 0.82, "bm25": 0.30, "graph": 0.0, "time": 0.0},
+                ),
+            },
             term_stats,
             vector_score=0.82,
             route_families=frozenset({"lexical", "vector"}),

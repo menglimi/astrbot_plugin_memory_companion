@@ -204,7 +204,17 @@ function loadLegacyAndPeopleCatalogBuilders(engine, realSchema) {
 test("Gate 4: 45+ colloquial Chinese Top-3 regression queries on BOTH legacy.html and people.html + decay-key dedup + prefixes/RouteIntent", () => {
   const engine = loadSearchEngine();
   const realSchema = JSON.parse(fs.readFileSync(SCHEMA_PATH, "utf8"));
-  const { legacyIdx, peopleIdx } = loadLegacyAndPeopleCatalogBuilders(engine, realSchema);
+  const { legacyIdx, peopleIdx, legacyCatalog, peopleCatalog } = loadLegacyAndPeopleCatalogBuilders(engine, realSchema);
+  assert.equal(
+    legacyCatalog.some((it) => it.key === "conversation_memory.group_capture_engagement_only"),
+    false,
+    "legacy.html catalog must exclude invisible group_capture_engagement_only"
+  );
+  assert.equal(
+    peopleCatalog.some((it) => it.key === "conversation_memory.group_capture_engagement_only"),
+    false,
+    "people.html catalog must exclude invisible group_capture_engagement_only"
+  );
 
   const hasRecallGate = Boolean(realSchema && realSchema.recall_gate);
   const hasPortraitOverride = Boolean(
@@ -212,6 +222,19 @@ test("Gate 4: 45+ colloquial Chinese Top-3 regression queries on BOTH legacy.htm
       realSchema.portrait &&
       realSchema.portrait.items &&
       realSchema.portrait.items.portrait_allow_owner_sensitivity_override
+  );
+  const hasThinkingMode = Boolean(
+    realSchema &&
+      realSchema.memory_summary &&
+      realSchema.memory_summary.items &&
+      realSchema.memory_summary.items.thinking_mode
+  );
+  const hasGroupCoalesce = Boolean(
+    realSchema &&
+      realSchema.memory_summary &&
+      realSchema.memory_summary.items &&
+      realSchema.memory_summary.items.group_coalesce_quiet_seconds &&
+      realSchema.memory_summary.items.group_coalesce_max_wait_seconds
   );
   const hasReadinessTour = fs.existsSync(path.join(PANEL_DIR, "companion-tour.js"));
   const colloquialCases = [
@@ -227,6 +250,21 @@ test("Gate 4: 45+ colloquial Chinese Top-3 regression queries on BOTH legacy.htm
           ["过敏不能记", ["portrait.portrait_allow_owner_sensitivity_override"]],
           ["私聊画像敏感度", ["portrait.portrait_allow_owner_sensitivity_override"]],
           ["放宽画像", ["portrait.portrait_allow_owner_sensitivity_override"]],
+        ]
+      : []),
+    ...(hasThinkingMode
+      ? [
+          ["思考模式", ["memory_summary.thinking_mode"]],
+          ["低思考", ["memory_summary.thinking_mode"]],
+          ["省流思考", ["memory_summary.thinking_mode"]],
+          ["reasoning", ["memory_summary.thinking_mode"]],
+        ]
+      : []),
+    ...(hasGroupCoalesce
+      ? [
+          ["群聊合批", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+          ["批量总结", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+          ["合批等待", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
         ]
       : []),
     ["星图默认设置", ["atlas.defaults"]],
