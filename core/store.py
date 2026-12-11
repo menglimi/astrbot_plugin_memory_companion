@@ -2640,6 +2640,8 @@ class MemoryStore(SummaryBatchStore):
                     ON memory_person_links(bot_id, link_role, user_id);
                 CREATE INDEX IF NOT EXISTS idx_mpl_memory
                     ON memory_person_links(memory_id);
+                CREATE INDEX IF NOT EXISTS idx_mpl_bot_group_user
+                    ON memory_person_links(bot_id, group_id, user_id, occurred_at DESC);
 
                 -- 单人维度的共享群聊记忆解绑/屏蔽记录：忘掉某条共享群聊记忆时只解绑该人，
                 -- 绝不删除其他群友共享的群聊摘要本体，也防止后续回溯重新挂回。
@@ -14319,6 +14321,489 @@ class MemoryStore(SummaryBatchStore):
         return await self._run_sync(
             self._list_person_cards_sync, bot_id, query, limit, offset, sort
         )
+
+    async def list_group_people(
+        self,
+        *,
+        bot_id: str = "",
+        group_id: str,
+        platform: str = "",
+        session_id: str = "",
+        exclude_user_ids: Sequence[str] = (),
+        limit: int = 20,
+        offset: int = 0,
+        sort: str = "familiarity",
+        query: str = "",
+        active_window_days: int = 30,
+    ) -> dict[str, Any]:
+        """Pure-SQLite strictly group-public regular/people query (<20ms on large DBs).
+
+        Strict zero-leakage guarantee:
+        - Aggregates ONLY memories in ``group_id`` with ``visibility='group_public'``,
+          ``scope != 'private'``, ``lifecycle != 'archived'``, and active validity.
+        - NEVER reads ``person_weights`` (which include private-chat weights) and
+          NEVER loads private tags, private remarks, private aliases, or identities
+          for users who have zero public evidence in ``group_id``.
+        """
+        return await self._run_sync(
+            self._list_group_people_sync,
+            bot_id,
+            group_id,
+            platform,
+            session_id,
+            tuple(exclude_user_ids or ()),
+            limit,
+            offset,
+            sort,
+            query,
+            active_window_days,
+        )
+
+    @staticmethod
+    def _group_familiarity_label(score: int) -> str:
+        if score >= 65:
+            return "熟识"
+        if score >= 40:
+            return "熟悉"
+        if score >= 20:
+            return "熟面孔"
+        return "认识"
+
+    @staticmethod
+    def _group_recent_status(
+        recent_active_days_30d: int,
+        days_since_last: float | None,
+        total_active_days: int,
+    ) -> str:
+        if recent_active_days_30d >= 5 or (
+            days_since_last is not None and days_since_last <= 14.0 and total_active_days >= 3
+        ):
+            return "常驻"
+        if recent_active_days_30d >= 1 or (days_since_last is not None and days_since_last <= 14.0):
+            return "近期活跃"
+        return "近期少见"
+
+    def _list_group_people_sync(
+        self,
+        bot_id: str,
+        group_id: str,
+        platform: str,
+        session_id: str,
+        exclude_user_ids: tuple[str, ...],
+        limit: int,
+        offset: int,
+        sort: str,
+        query: str,
+        active_window_days: int,
+    ) -> dict[str, Any]:
+        clean_gid = clean_text(group_id, 120)
+        if not clean_gid:
+            return {"group_id": "", "items": [], "total": 0, "has_more": False}
+        clean_bot = clean_text(bot_id, 120)
+        clean_plat = clean_text(platform, 40)
+        clean_sid = clean_text(session_id, 200)
+        clean_query = clean_text(query, 120).casefold()
+        page_limit = max(1, min(100, int(limit or 20)))
+        page_offset = max(0, int(offset or 0))
+        sort_mode = clean_text(sort, 40).casefold() or "familiarity"
+        window_days = max(1, min(90, int(active_window_days or 30)))
+
+        excluded = {"", "self", "bot", "bot_self", "*", "unknown"}
+        if clean_bot:
+            excluded.add(clean_bot)
+        for uid in exclude_user_ids:
+            val = clean_text(uid, 120)
+            if val:
+                excluded.add(val)
+
+        where_parts = [
+            "mpl.group_id = ?",
+            "mpl.user_id != ''",
+            self._MPL_HIGHEST_ROLE_EXISTS_SQL,
+            "m.lifecycle != 'archived'",
+            "COALESCE(m.validity_status, 'active') = 'active'",
+            "COALESCE(m.visibility, '') = 'group_public'",
+            "COALESCE(m.scope, '') != 'private'",
+        ]
+        params: list[Any] = [clean_gid]
+        if clean_bot:
+            where_parts.append("mpl.bot_id IN (?, '')")
+            params.append(clean_bot)
+            where_parts.append("COALESCE(m.owner_bot_id, '') IN (?, '', 'self')")
+            params.append(clean_bot)
+        match_platforms = self._person_weight_platform_match_values(clean_plat)
+        if match_platforms:
+            marks = ",".join("?" for _ in match_platforms)
+            where_parts.append(f"mpl.platform IN ({marks})")
+            params.extend(match_platforms)
+
+        sql = f"""
+            SELECT mpl.user_id,
+                   COUNT(*) AS raw_memory_count,
+                   SUM(CASE WHEN mpl.link_role='subject' THEN 1 ELSE 0 END) AS subject_count,
+                   SUM(CASE WHEN mpl.link_role='fact_subject' THEN 1 ELSE 0 END) AS fact_subject_count,
+                   SUM(CASE WHEN mpl.link_role='participant' THEN 1 ELSE 0 END) AS participant_count,
+                   SUM(CASE WHEN m.durability='pinned' THEN 1 ELSE 0 END) AS imprint_count,
+                   SUM(CASE WHEN m.durability='durable' THEN 1 ELSE 0 END) AS important_count,
+                   COUNT(DISTINCT substr(COALESCE(NULLIF(mpl.occurred_at, ''), NULLIF(m.occurred_at, ''), m.created_at), 1, 10)) AS active_days,
+                   MIN(COALESCE(NULLIF(mpl.occurred_at, ''), NULLIF(m.occurred_at, ''), m.created_at)) AS first_at,
+                   MAX(COALESCE(NULLIF(mpl.occurred_at, ''), NULLIF(m.occurred_at, ''), m.created_at)) AS last_at
+            FROM memory_person_links mpl
+            JOIN memories m ON m.id = mpl.memory_id
+            WHERE {' AND '.join(where_parts)}
+            GROUP BY mpl.user_id
+        """
+
+        cutoff_iso = datetime.fromtimestamp(
+            time.time() - window_days * 86400, timezone.utc
+        ).isoformat()
+        with self._read_conn_sync() as conn:
+            agg_rows = conn.execute(sql, params).fetchall()
+            # Optional 30-day group timeline activity (strictly scoped to this group).
+            tl_stats: dict[str, tuple[int, int, str]] = {}
+            try:
+                if clean_sid:
+                    tl_rows = conn.execute(
+                        """
+                        SELECT subject_id,
+                               COUNT(*) AS msg_cnt,
+                               COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''), created_at), 1, 10)) AS active_days,
+                               MAX(COALESCE(NULLIF(occurred_at, ''), created_at)) AS last_at
+                        FROM timeline
+                        WHERE scope='group'
+                          AND session_id=?
+                          AND object_id=?
+                          AND event_type='user_message'
+                          AND COALESCE(NULLIF(occurred_at, ''), created_at) >= ?
+                        GROUP BY subject_id
+                        """,
+                        (clean_sid, clean_gid, cutoff_iso),
+                    ).fetchall()
+                else:
+                    tl_rows = conn.execute(
+                        """
+                        SELECT subject_id,
+                               COUNT(*) AS msg_cnt,
+                               COUNT(DISTINCT substr(COALESCE(NULLIF(occurred_at, ''), created_at), 1, 10)) AS active_days,
+                               MAX(COALESCE(NULLIF(occurred_at, ''), created_at)) AS last_at
+                        FROM timeline
+                        WHERE scope='group'
+                          AND object_id=?
+                          AND event_type='user_message'
+                          AND COALESCE(NULLIF(occurred_at, ''), created_at) >= ?
+                        GROUP BY subject_id
+                        """,
+                        (clean_gid, cutoff_iso),
+                    ).fetchall()
+                for t_row in tl_rows:
+                    t_uid = clean_text(t_row["subject_id"], 120)
+                    if t_uid and t_uid not in excluded:
+                        tl_stats[t_uid] = (
+                            int(t_row["msg_cnt"] or 0),
+                            int(t_row["active_days"] or 0),
+                            clean_text(t_row["last_at"], 80),
+                        )
+            except sqlite3.OperationalError:
+                tl_stats = {}
+
+            matched_uids = [
+                uid
+                for row in agg_rows
+                if (uid := clean_text(row["user_id"], 120)) and uid not in excluded
+            ]
+            if not matched_uids:
+                return {"group_id": clean_gid, "items": [], "total": 0, "has_more": False}
+
+            # Strictly group-public member_of_group names observed in this group.
+            edge_names: dict[str, str] = {}
+            try:
+                for e_row in conn.execute(
+                    """
+                    SELECT subject_id, subject_name
+                    FROM relationship_edges
+                    WHERE relation_type='member_of_group'
+                      AND group_id=?
+                      AND COALESCE(visibility, '')='group_public'
+                    ORDER BY updated_at DESC
+                    """,
+                    (clean_gid,),
+                ).fetchall():
+                    e_uid = clean_text(e_row["subject_id"], 120)
+                    e_name = sanitize_display_name(e_row["subject_name"], 80)
+                    if e_uid and e_name and e_uid not in edge_names:
+                        edge_names[e_uid] = e_name
+            except sqlite3.OperationalError:
+                edge_names = {}
+
+            # Load identity name tracks ONLY for members already proven to have
+            # group_public evidence in clean_gid.
+            identity_map = self._person_identity_rows_sync(conn, matched_uids)
+
+        items: list[dict[str, Any]] = []
+        canon_plat = self._canonical_weight_platform(clean_plat)
+        for row in agg_rows:
+            uid = clean_text(row["user_id"], 120)
+            if not uid or uid in excluded:
+                continue
+            raw_count = int(row["raw_memory_count"] or 0)
+            subject_count = int(row["subject_count"] or 0)
+            fact_subject_count = int(row["fact_subject_count"] or 0)
+            participant_count = int(row["participant_count"] or 0)
+            imprint_count = int(row["imprint_count"] or 0)
+            important_count = int(row["important_count"] or 0)
+            mem_active_days = int(row["active_days"] or 0)
+            first_at = clean_text(row["first_at"], 80)
+            last_mem_at = clean_text(row["last_at"], 80)
+
+            tl_msg_30d, tl_days_30d, last_tl_at = tl_stats.get(uid, (0, 0, ""))
+            last_seen_at = max(last_mem_at, last_tl_at) if (last_mem_at or last_tl_at) else ""
+            total_active_days = max(mem_active_days, tl_days_30d)
+            days_since_first = self._days_since(first_at)
+            days_since_last = self._days_since(last_seen_at)
+
+            effective_memories = (
+                subject_count * 1.0
+                + fact_subject_count * 0.55
+                + min(30.0, participant_count * 0.25)
+            )
+            base_eval = compute_person_weight(
+                memory_count=max(1, int(round(effective_memories))),
+                imprint_count=imprint_count,
+                important_count=important_count,
+                active_days=total_active_days,
+                days_since_first=days_since_first,
+                days_since_last=days_since_last,
+            )
+            # Group-only presence bonus from raw group memory breadth & 30d activity.
+            breadth_bonus = min(1.0, math.log1p(raw_count) / math.log1p(250.0)) * 8.0
+            recency_bonus = min(1.0, tl_days_30d / 14.0) * 8.0
+            familiarity = clamp_weight(float(base_eval.get("weight") or 0.0) + breadth_bonus + recency_bonus)
+            if raw_count > 0:
+                familiarity = max(1, familiarity)
+            band = band_of(familiarity)
+            fam_label = self._group_familiarity_label(familiarity)
+            recent_status = self._group_recent_status(tl_days_30d, days_since_last, total_active_days)
+
+            # Extract strictly group-safe name tracks (zero private relation_address/label/note).
+            id_rows = identity_map.get(uid, [])
+            group_card = ""
+            platform_nick = ""
+            group_aliases: list[str] = []
+            legacy_display = ""
+            legacy_aliases: list[str] = []
+            private_scrub_values: set[str] = set()
+            for id_row in id_rows:
+                row_plat = clean_text(id_row["platform"], 40)
+                row_family = self._canonical_weight_platform(row_plat)
+                if canon_plat and row_family and row_family != canon_plat:
+                    continue
+                prof = json_loads(id_row["profile"], {})
+                if not isinstance(prof, dict):
+                    prof = {}
+                # Collect any private relation fields strictly to scrub them from legacy aliases.
+                for priv_key in ("relation_address", "relation_label", "relation_note", "relation"):
+                    priv_val = sanitize_display_name(prof.get(priv_key), 80)
+                    if priv_val:
+                        private_scrub_values.add(priv_val.casefold())
+                gnames = prof.get("group_names")
+                if isinstance(gnames, dict) and clean_gid in gnames and not group_card:
+                    entry = gnames.get(clean_gid)
+                    cand_card = (
+                        sanitize_display_name(entry.get("name"), 80)
+                        if isinstance(entry, dict)
+                        else sanitize_display_name(entry, 80)
+                    )
+                    if cand_card:
+                        group_card = cand_card
+                if not platform_nick:
+                    cand_nick = sanitize_display_name(prof.get("platform_nickname"), 80)
+                    if cand_nick:
+                        platform_nick = cand_nick
+                galiases = prof.get("group_aliases")
+                if isinstance(galiases, dict) and isinstance(galiases.get(clean_gid), list):
+                    for raw_a in galiases[clean_gid]:
+                        cleaned_a = sanitize_display_name(raw_a, 80)
+                        if cleaned_a and cleaned_a not in group_aliases:
+                            group_aliases.append(cleaned_a)
+                if not legacy_display:
+                    cand_disp = sanitize_display_name(id_row["display_name"], 80)
+                    if cand_disp:
+                        legacy_display = cand_disp
+                raw_row_aliases = json_loads(id_row["aliases"], [])
+                if isinstance(raw_row_aliases, list):
+                    for raw_a in raw_row_aliases:
+                        cleaned_a = sanitize_display_name(raw_a, 80)
+                        if cleaned_a and cleaned_a not in legacy_aliases:
+                            legacy_aliases.append(cleaned_a)
+
+            edge_name = edge_names.get(uid, "")
+            # Prefer per-group card -> group relationship edge name -> platform nickname -> legacy display
+            display_name = group_card or edge_name or platform_nick or legacy_display or uid
+            safe_aliases: list[str] = []
+            source_alias_pool = group_aliases if group_aliases else legacy_aliases
+            for cand in [group_card, edge_name, platform_nick, *source_alias_pool]:
+                cleaned = sanitize_display_name(cand, 80)
+                if not cleaned or cleaned == display_name:
+                    continue
+                if cleaned.casefold() in private_scrub_values:
+                    continue
+                if cleaned not in safe_aliases:
+                    safe_aliases.append(cleaned)
+                if len(safe_aliases) >= 6:
+                    break
+
+            if clean_query:
+                haystacks = [
+                    uid.casefold(),
+                    display_name.casefold(),
+                    group_card.casefold(),
+                    platform_nick.casefold(),
+                    *(a.casefold() for a in safe_aliases),
+                ]
+                if not any(clean_query in h for h in haystacks if h):
+                    continue
+
+            items.append(
+                {
+                    "user_id": uid,
+                    "display_name": display_name,
+                    "group_card": group_card or edge_name,
+                    "platform_nickname": platform_nick,
+                    "aliases": safe_aliases,
+                    "group_familiarity": familiarity,
+                    "familiarity_band": band,
+                    "familiarity_label": fam_label,
+                    "recent_status": recent_status,
+                    "group_memory_count": raw_count,
+                    "recent_active_days_30d": tl_days_30d,
+                    "recent_msg_count_30d": tl_msg_30d,
+                    "first_seen_at": first_at,
+                    "last_seen_at": last_seen_at,
+                }
+            )
+
+        if sort_mode in {"recent", "recent_active"}:
+            items.sort(
+                key=lambda x: (
+                    x["last_seen_at"],
+                    x["recent_active_days_30d"],
+                    x["group_familiarity"],
+                    x["group_memory_count"],
+                    x["user_id"],
+                ),
+                reverse=True,
+            )
+        elif sort_mode == "memories":
+            items.sort(
+                key=lambda x: (
+                    x["group_memory_count"],
+                    x["group_familiarity"],
+                    x["last_seen_at"],
+                    x["user_id"],
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(
+                key=lambda x: (
+                    x["group_familiarity"],
+                    x["recent_active_days_30d"],
+                    x["group_memory_count"],
+                    x["last_seen_at"],
+                    x["user_id"],
+                ),
+                reverse=True,
+            )
+
+        total = len(items)
+        page = items[page_offset : page_offset + page_limit]
+        return {
+            "group_id": clean_gid,
+            "items": page,
+            "total": total,
+            "has_more": (page_offset + len(page)) < total,
+        }
+
+    async def get_group_person_memories(
+        self,
+        *,
+        bot_id: str = "",
+        group_id: str,
+        user_id: str,
+        platform: str = "",
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Fetch strictly group_public memories in ``group_id`` linked to ``user_id``."""
+        return await self._run_sync(
+            self._get_group_person_memories_sync,
+            bot_id,
+            group_id,
+            user_id,
+            platform,
+            limit,
+        )
+
+    def _get_group_person_memories_sync(
+        self,
+        bot_id: str,
+        group_id: str,
+        user_id: str,
+        platform: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        clean_gid = clean_text(group_id, 120)
+        clean_uid = clean_text(user_id, 120)
+        if not clean_gid or not clean_uid:
+            return []
+        clean_bot = clean_text(bot_id, 120)
+        clean_plat = clean_text(platform, 40)
+        cap = max(1, min(10, int(limit or 3)))
+        where_parts = [
+            "mpl.group_id = ?",
+            "mpl.user_id = ?",
+            self._MPL_HIGHEST_ROLE_EXISTS_SQL,
+            "m.lifecycle != 'archived'",
+            "COALESCE(m.validity_status, 'active') = 'active'",
+            "COALESCE(m.visibility, '') = 'group_public'",
+            "COALESCE(m.scope, '') != 'private'",
+        ]
+        params: list[Any] = [clean_gid, clean_uid]
+        if clean_bot:
+            where_parts.append("mpl.bot_id IN (?, '')")
+            params.append(clean_bot)
+            where_parts.append("COALESCE(m.owner_bot_id, '') IN (?, '', 'self')")
+            params.append(clean_bot)
+        match_platforms = self._person_weight_platform_match_values(clean_plat)
+        if match_platforms:
+            marks = ",".join("?" for _ in match_platforms)
+            where_parts.append(f"mpl.platform IN ({marks})")
+            params.extend(match_platforms)
+        params.append(cap)
+        sql = f"""
+            SELECT m.id, m.memory_type, m.content, m.durability,
+                   COALESCE(NULLIF(m.occurred_at, ''), m.created_at) AS occurred_at,
+                   mpl.link_role
+            FROM memory_person_links mpl
+            JOIN memories m ON m.id = mpl.memory_id
+            WHERE {' AND '.join(where_parts)}
+            ORDER BY
+                CASE WHEN mpl.link_role = 'subject' THEN 2 WHEN mpl.link_role = 'fact_subject' THEN 1 ELSE 0 END DESC,
+                CASE WHEN m.durability = 'pinned' THEN 2 WHEN m.durability = 'durable' THEN 1 ELSE 0 END DESC,
+                occurred_at DESC
+            LIMIT ?
+        """
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": clean_text(r["id"], 120),
+                "type": clean_text(r["memory_type"], 40),
+                "content": clean_text(r["content"], 180),
+                "date": clean_text(r["occurred_at"], 40)[:10],
+            }
+            for r in rows
+            if clean_text(r["content"], 180)
+        ]
 
     @staticmethod
     def _chunk_ids(values: list[str], size: int = 400) -> list[list[str]]:

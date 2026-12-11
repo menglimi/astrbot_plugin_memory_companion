@@ -755,6 +755,44 @@ class _HookStageTimer:
         return int(round((time.perf_counter_ns() - self._started) / 1_000_000))
 
 
+GROUP_REGULARS_PREFIX_HEADER = '<group_regulars scope="current_group_public">'
+GROUP_REGULARS_PREFIX_FOOTER = "</group_regulars>"
+_GROUP_PROMPT_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def sanitize_group_prompt_token(value: Any, limit: int = 48) -> str:
+    """Sanitize untrusted group nicknames/cards/titles/aliases for prompt & tool safety.
+
+    Strips ASCII controls and Unicode BiDi override/isolate marks, redacts sensitive
+    tokens, escapes `<`/`>` against tag-breakout injection, collapses whitespace,
+    and clamps length cleanly.
+    """
+    from .sensitive_data import redact_sensitive_text
+
+    raw = redact_sensitive_text(str(value or ""))
+    raw = _GROUP_PROMPT_CONTROL_RE.sub("", raw)
+    raw = " ".join(raw.split())
+    if not raw:
+        return ""
+    raw = raw.replace("<", "&lt;").replace(">", "&gt;")
+    cap = max(1, int(limit or 48))
+    return raw[:cap]
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenGroupRegularsSnapshot:
+    """Daily-frozen Layer 2 <group_regulars> snapshot for KV-Cache byte stability."""
+
+    prefix_text: str
+    user_ids: tuple[str, ...]
+    frozen_at: float
+    last_active_at: float
+    window_reset_wall_ts: float
+    frozen_local_date: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class _FrozenCoreMemorySnapshot:
     """Session-level frozen Layer 2 <core_memory> snapshot for KV-Cache stability."""
@@ -1213,6 +1251,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._person_weight_refresh_min_interval_seconds: float = 5.0
         self._frozen_core_memory_lock = threading.RLock()
         self._frozen_core_memory_cache: OrderedDict[tuple[Any, ...], _FrozenCoreMemorySnapshot] = OrderedDict()
+        self._frozen_group_regulars_cache: OrderedDict[tuple[Any, ...], _FrozenGroupRegularsSnapshot] = OrderedDict()
         self._frozen_core_session_personas: OrderedDict[str, set[str]] = OrderedDict()
         self._frozen_core_generation = 0
         register_core_inv = getattr(self.store, "register_core_memory_invalidation", None)
@@ -2269,6 +2308,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._mark_request_static_prefix_applied(req, True)
         if is_command_event or event_looks_like_command(event, ctx.message_text):
             self._apply_core_memory_prefix_text(req, "")
+            self._apply_group_regulars_prefix_text(req, "")
             remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
             remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
@@ -15611,13 +15651,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         with self._frozen_core_lock():
             self._frozen_core_generation = getattr(self, "_frozen_core_generation", 0) + 1
             cache = getattr(self, "_frozen_core_memory_cache", None)
+            reg_cache = getattr(self, "_frozen_group_regulars_cache", None)
             if not isinstance(cache, OrderedDict):
+                if isinstance(reg_cache, OrderedDict):
+                    if session_id:
+                        norm_sid = clean_text(session_id, 200)
+                        for key in [k for k in list(reg_cache.keys()) if k[0] == norm_sid]:
+                            reg_cache.pop(key, None)
+                    elif not memory_id:
+                        reg_cache.clear()
                 return
             session_personas = getattr(self, "_frozen_core_session_personas", None)
             if session_id:
                 norm_sid = clean_text(session_id, 200)
                 for key in [k for k in list(cache.keys()) if k[0] == norm_sid]:
                     cache.pop(key, None)
+                if isinstance(reg_cache, OrderedDict):
+                    for key in [k for k in list(reg_cache.keys()) if k[0] == norm_sid]:
+                        reg_cache.pop(key, None)
                 if isinstance(session_personas, dict):
                     session_personas.pop(norm_sid, None)
                 return
@@ -15628,6 +15679,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         cache.pop(key, None)
                 return
             cache.clear()
+            if isinstance(reg_cache, OrderedDict):
+                reg_cache.clear()
             if isinstance(session_personas, dict):
                 session_personas.clear()
 
@@ -15810,6 +15863,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             or not self._scope_feature_enabled(ctx, "recall")
         ):
             self._apply_core_memory_prefix_text(req, "")
+            self._apply_group_regulars_prefix_text(req, "")
             return
         # Reuse the session-frozen Layer 2 <core_memory> snapshot in 0ms without touching
         # SQLite so hook-budget timeouts never strip Layer 2 or bust KV-Cache.
@@ -15824,6 +15878,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._apply_core_memory_prefix_text(req, frozen_core.prefix_text)
         else:
             self._apply_core_memory_prefix_text(req, "")
+        frozen_regulars = self._get_frozen_group_regulars_snapshot(
+            ctx,
+            touch=True,
+            allow_fallback_persona=True,
+        )
+        if frozen_regulars is not None and frozen_regulars.prefix_text:
+            self._apply_group_regulars_prefix_text(req, frozen_regulars.prefix_text)
+        else:
+            self._apply_group_regulars_prefix_text(req, "")
         try:
             self._append_cached_person_card_on_fallback(ctx, req)
         except Exception:
@@ -15863,6 +15926,355 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             req.system_prompt = f"{current}\n\n{prefix_text}" if current else prefix_text
         else:
             req.system_prompt = current
+
+    @staticmethod
+    def _apply_group_regulars_prefix_text(req: Any, prefix_text: str) -> None:
+        current = getattr(req, "system_prompt", "") or ""
+        if not isinstance(current, str):
+            current = str(current)
+        current = remove_marked_text(
+            current,
+            GROUP_REGULARS_PREFIX_HEADER,
+            GROUP_REGULARS_PREFIX_FOOTER,
+        )
+        if prefix_text:
+            req.system_prompt = f"{current}\n\n{prefix_text}" if current else prefix_text
+        else:
+            req.system_prompt = current
+
+    def _group_regulars_settings(self) -> tuple[bool, int, int]:
+        enabled = bool(self.config.bool("persona_memory.group_regulars_enabled", True))
+        limit = max(1, min(25, int(self.config.int("persona_memory.group_regulars_limit", 12) or 12)))
+        max_chars = max(
+            120,
+            min(1200, int(self.config.int("persona_memory.group_regulars_max_chars", 480) or 480)),
+        )
+        return enabled, limit, max_chars
+
+    def _frozen_group_regulars_key(
+        self,
+        ctx: SessionContext,
+        *,
+        limit: int,
+        max_chars: int,
+    ) -> tuple[Any, ...]:
+        from .scope_envelope import normalize_platform_family
+
+        norm_ctx = self._normalized_session_context(ctx)
+        # Deliberately excludes ctx.user_id so every speaker in the same group on
+        # the same local day receives the exact byte-identical KV-Cache prefix.
+        return (
+            clean_text(norm_ctx.session_id, 200),
+            clean_text(norm_ctx.group_id, 120),
+            self._bot_subject_id(norm_ctx),
+            normalize_platform_family(norm_ctx.platform),
+            clean_text(norm_ctx.persona_id, 96),
+            int(limit),
+            int(max_chars),
+        )
+
+    def _get_frozen_group_regulars_snapshot(
+        self,
+        ctx: SessionContext,
+        *,
+        touch: bool = True,
+        now_mono: float | None = None,
+        local_date: str | None = None,
+        allow_fallback_persona: bool = False,
+    ) -> _FrozenGroupRegularsSnapshot | None:
+        enabled, limit, max_chars = self._group_regulars_settings()
+        norm_ctx = self._normalized_session_context(ctx)
+        if not enabled or norm_ctx.scope != "group" or not norm_ctx.group_id:
+            return None
+        key = self._frozen_group_regulars_key(norm_ctx, limit=limit, max_chars=max_chars)
+        today_str = local_date or self._current_local_date_str()
+        with self._frozen_core_lock():
+            cache = getattr(self, "_frozen_group_regulars_cache", None)
+            if not isinstance(cache, OrderedDict):
+                return None
+            matched_key = key
+            snap = cache.get(key)
+            if snap is None and allow_fallback_persona and key[0] and not key[4]:
+                matches = [
+                    (cand_key, cand_snap)
+                    for cand_key, cand_snap in list(cache.items())
+                    if cand_key[4] and cand_key[:4] == key[:4] and cand_key[5:] == key[5:]
+                ]
+                if len(matches) == 1:
+                    matched_key, snap = matches[0]
+            if snap is None:
+                return None
+            current_reset_ts = self._window_reset_wall_ts_for_session(matched_key[0])
+            if abs(snap.window_reset_wall_ts - current_reset_ts) > 1e-6:
+                cache.pop(matched_key, None)
+                return None
+            if snap.frozen_local_date and snap.frozen_local_date != today_str:
+                cache.pop(matched_key, None)
+                return None
+            now = time.monotonic() if now_mono is None else float(now_mono)
+            if touch:
+                updated = replace(snap, last_active_at=now)
+                cache[matched_key] = updated
+                cache.move_to_end(matched_key)
+                return updated
+            return snap
+
+    def _store_frozen_group_regulars_snapshot(
+        self,
+        ctx: SessionContext,
+        *,
+        limit: int,
+        max_chars: int,
+        prefix_text: str,
+        user_ids: Sequence[str],
+        now_mono: float | None = None,
+        local_date: str | None = None,
+        expected_generation: int | None = None,
+    ) -> _FrozenGroupRegularsSnapshot | None:
+        key = self._frozen_group_regulars_key(ctx, limit=limit, max_chars=max_chars)
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        today_str = local_date or self._current_local_date_str()
+        with self._frozen_core_lock():
+            if expected_generation is not None and expected_generation != self._frozen_core_generation:
+                return None
+            snap = _FrozenGroupRegularsSnapshot(
+                prefix_text=str(prefix_text or ""),
+                user_ids=tuple(clean_text(uid, 120) for uid in user_ids if clean_text(uid, 120)),
+                frozen_at=now,
+                last_active_at=now,
+                window_reset_wall_ts=self._window_reset_wall_ts_for_session(key[0]),
+                frozen_local_date=today_str,
+            )
+            cache = getattr(self, "_frozen_group_regulars_cache", None)
+            if not isinstance(cache, OrderedDict):
+                cache = OrderedDict()
+                self._frozen_group_regulars_cache = cache
+            cache[key] = snap
+            cache.move_to_end(key)
+            max_entries = max(16, int(getattr(self, "_FROZEN_CORE_MEMORY_MAX", 512)))
+            while len(cache) > max_entries:
+                cache.popitem(last=False)
+        return snap
+
+    async def _read_optional_cep_group_person_clues(
+        self,
+        group_id: str,
+        user_ids: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Fail-Open pure-dict read of optional group-public person clues via CEP registry."""
+        clean_gid = clean_text(group_id, 120)
+        if not clean_gid:
+            return {}
+        context = getattr(self, "context", None)
+        registry = getattr(context, "_private_companion_memory_providers", None) if context is not None else None
+        reader = getattr(registry, "read_group_person_clues", None) if registry is not None else None
+        if not callable(reader):
+            return {}
+        uid_list = [clean_text(u, 120) for u in (user_ids or ()) if clean_text(u, 120)] or None
+        try:
+            raw = reader(clean_gid, uid_list)
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=1.5)
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        sanitized: dict[str, dict[str, Any]] = {}
+        allowed_keys = {
+            "admin_nickname",
+            "platform_nickname",
+            "group_card",
+            "known_names",
+            "recent_renames",
+            "group_active_days",
+        }
+        for uid, entry in raw.items():
+            clean_uid = clean_text(uid, 120)
+            if not clean_uid or not isinstance(entry, dict):
+                continue
+            filtered = {k: v for k, v in entry.items() if k in allowed_keys}
+            if filtered:
+                sanitized[clean_uid] = filtered
+        return sanitized
+
+    @classmethod
+    def _compose_group_regulars_prefix(
+        cls,
+        items: Sequence[dict[str, Any]],
+        *,
+        max_chars: int = 480,
+        clues_by_uid: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Compose a zero-counter, injection-safe Layer-2 <group_regulars> block."""
+        if not items:
+            return "", []
+        budget = max(120, min(1200, int(max_chars or 480)))
+        intro = "本群常见熟人（按本群共同记忆与常驻印象，不含私聊关系，仅作自然认知参考，勿机械背名单）："
+        footer_hint = "（查群人数、群主管理、其他群友或某人详情可调用 memory_companion_people）"
+        overhead = (
+            len(GROUP_REGULARS_PREFIX_HEADER)
+            + 1
+            + len(intro)
+            + 1
+            + len(footer_hint)
+            + 1
+            + len(GROUP_REGULARS_PREFIX_FOOTER)
+        )
+        if overhead + 12 >= budget:
+            intro = "本群常见熟人（仅本群公开印象）："
+            footer_hint = "（详情用 memory_companion_people）"
+            overhead = (
+                len(GROUP_REGULARS_PREFIX_HEADER)
+                + 1
+                + len(intro)
+                + 1
+                + len(footer_hint)
+                + 1
+                + len(GROUP_REGULARS_PREFIX_FOOTER)
+            )
+        clues = clues_by_uid if isinstance(clues_by_uid, dict) else {}
+        lines: list[str] = []
+        included_uids: list[str] = []
+        used = overhead
+        for item in items:
+            uid = clean_text(item.get("user_id"), 120)
+            if not uid:
+                continue
+            clue = clues.get(uid) if isinstance(clues.get(uid), dict) else {}
+            primary_raw = (
+                item.get("group_card")
+                or clue.get("group_card")
+                or item.get("display_name")
+                or clue.get("platform_nickname")
+                or uid
+            )
+            primary = sanitize_group_prompt_token(primary_raw, limit=32)
+            if not primary:
+                primary = sanitize_group_prompt_token(uid, limit=32)
+            alias_candidates: list[str] = []
+            for raw_alias in (
+                clue.get("admin_nickname"),
+                item.get("platform_nickname"),
+                clue.get("platform_nickname"),
+                *(item.get("aliases") or ()),
+                *(clue.get("known_names") or ()),
+            ):
+                cleaned = sanitize_group_prompt_token(raw_alias, limit=24)
+                if cleaned and cleaned.casefold() != primary.casefold() and cleaned not in alias_candidates:
+                    alias_candidates.append(cleaned)
+                if len(alias_candidates) >= 1:
+                    break
+            fam_label = sanitize_group_prompt_token(item.get("familiarity_label") or "熟人", limit=12)
+            recent_status = sanitize_group_prompt_token(item.get("recent_status") or "常驻", limit=12)
+            tag = f"{fam_label}·{recent_status}" if recent_status else fam_label
+            if alias_candidates:
+                line = f"- {primary}｜也叫：{alias_candidates[0]}（{tag}）"
+            else:
+                line = f"- {primary}（{tag}）"
+            cost = len(line) + 1
+            if used + cost > budget:
+                # Try dropping alias if line barely exceeds remaining budget.
+                short_line = f"- {primary}（{tag}）"
+                short_cost = len(short_line) + 1
+                if used + short_cost <= budget:
+                    line = short_line
+                    cost = short_cost
+                else:
+                    break
+            lines.append(line)
+            included_uids.append(uid)
+            used += cost
+        if not lines:
+            return "", []
+        body = "\n".join(
+            [
+                GROUP_REGULARS_PREFIX_HEADER,
+                intro,
+                *lines,
+                footer_hint,
+                GROUP_REGULARS_PREFIX_FOOTER,
+            ]
+        )
+        if len(body) > budget:
+            # Hard defensive clamp should never trigger because of exact accounting above.
+            while lines and len(body) > budget:
+                lines.pop()
+                included_uids.pop()
+                body = "\n".join(
+                    [
+                        GROUP_REGULARS_PREFIX_HEADER,
+                        intro,
+                        *lines,
+                        footer_hint,
+                        GROUP_REGULARS_PREFIX_FOOTER,
+                    ]
+                )
+            if not lines:
+                return "", []
+        return body, included_uids
+
+    async def _publish_group_regulars_prefix(
+        self,
+        ctx: SessionContext,
+        req: Any,
+        *,
+        freeze_generation: int | None = None,
+    ) -> tuple[bool, int]:
+        """Publish daily-frozen Layer-2 <group_regulars> in group chats (0ms on cache hit)."""
+        enabled, limit, max_chars = self._group_regulars_settings()
+        norm_ctx = self._normalized_session_context(ctx)
+        if not enabled or norm_ctx.scope != "group" or not norm_ctx.group_id:
+            self._apply_group_regulars_prefix_text(req, "")
+            return False, 0
+        cached = self._get_frozen_group_regulars_snapshot(norm_ctx, touch=True)
+        if cached is not None:
+            self._apply_group_regulars_prefix_text(req, cached.prefix_text)
+            return bool(cached.prefix_text), len(cached.prefix_text)
+        try:
+            bot_id = self._bot_subject_id(norm_ctx)
+            listing = await self.store.list_group_people(
+                bot_id=bot_id,
+                group_id=norm_ctx.group_id,
+                platform=norm_ctx.platform,
+                session_id=norm_ctx.session_id,
+                exclude_user_ids=(bot_id,) if bot_id else (),
+                limit=limit,
+                offset=0,
+                sort="familiarity",
+            )
+            items = list(listing.get("items") or [])
+        except Exception:
+            logger.debug("[MemoryCompanion] list_group_people failed for Layer-2 regulars", exc_info=True)
+            self._apply_group_regulars_prefix_text(req, "")
+            return False, 0
+        if not items:
+            self._store_frozen_group_regulars_snapshot(
+                norm_ctx,
+                limit=limit,
+                max_chars=max_chars,
+                prefix_text="",
+                user_ids=(),
+                expected_generation=freeze_generation,
+            )
+            self._apply_group_regulars_prefix_text(req, "")
+            return False, 0
+        uids = [clean_text(it.get("user_id"), 120) for it in items if clean_text(it.get("user_id"), 120)]
+        clues = await self._read_optional_cep_group_person_clues(norm_ctx.group_id, uids)
+        prefix_text, included_uids = self._compose_group_regulars_prefix(
+            items,
+            max_chars=max_chars,
+            clues_by_uid=clues,
+        )
+        self._store_frozen_group_regulars_snapshot(
+            norm_ctx,
+            limit=limit,
+            max_chars=max_chars,
+            prefix_text=prefix_text,
+            user_ids=included_uids,
+            expected_generation=freeze_generation,
+        )
+        self._apply_group_regulars_prefix_text(req, prefix_text)
+        return bool(prefix_text), len(prefix_text)
 
     async def _publish_core_memory_prefix(
         self,
@@ -20473,6 +20885,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def _inject_memories_body(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         stage_timer = _HOOK_STAGE_TIMER.get() or getattr(self, "_hook_stage_timer", None)
         self._apply_core_memory_prefix_text(req, "")
+        self._apply_group_regulars_prefix_text(req, "")
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         removed = remove_temp_text(
             req,
@@ -20739,7 +21152,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     layer4_published=published, actual_injected_memory_ids=actual_injected_memory_ids,
                 )
                 published = True
-            total_injected_chars = (len(injection) if injection and published else 0) + (core_prefix_chars if core_published else 0)
+            _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
+                ctx, req, freeze_generation=freeze_generation
+            )
+            total_injected_chars = (
+                (len(injection) if injection and published else 0)
+                + (core_prefix_chars if core_published else 0)
+                + (reg_prefix_chars if _reg_pub else 0)
+            )
             if self.config.bool("memory_injection.enable_injection_logs", True):
                 self._enqueue_hook_persistence(
                     self.store.add_injection_log(
@@ -21072,13 +21492,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 layer4_published=layer4_published, actual_injected_memory_ids=actual_injected_memory_ids,
             )
             published = True
+        _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
+            ctx, req, freeze_generation=freeze_generation
+        )
         if stage_timer:
             stage_timer.mark("publish")
         if not published:
             reason = self._memory_companion_injection_payload(req).get("reason_code")
             if reason:
                 blocked.append({"id": "", "reason": reason, "content": ""})
-        total_injected_chars = (len(injection) if layer4_published else 0) + (core_prefix_chars if core_published else 0)
+        total_injected_chars = (
+            (len(injection) if layer4_published else 0)
+            + (core_prefix_chars if core_published else 0)
+            + (reg_prefix_chars if _reg_pub else 0)
+        )
         log_kwargs: dict[str, Any] | None = None
         if self.config.bool("memory_injection.enable_injection_logs", True):
             log_kwargs = {
