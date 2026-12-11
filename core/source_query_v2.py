@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from .models import json_dumps, stable_fingerprint
-from .query_session import query_context
+from .query_session import query_context, source_range_batch_offered
 from .source_evidence import record_source_read
 from .source_query import (
     SourceQueryError,
@@ -120,6 +120,7 @@ def _meter(result: dict[str, Any]) -> int:
 async def query_range_batch(service: Any, event: Any, *, cursor: str = "", limit: int = 0,
                             **parameters: Any) -> dict[str, Any]:
     started = time.monotonic()
+    ctx = None
     try:
         if (not service.config.bool("memory_reconstruction.enabled", True)
                 or not service.config.bool("memory_tools.enable_reconstruction_tool", True)):
@@ -352,5 +353,9 @@ async def query_range_batch(service: Any, event: Any, *, cursor: str = "", limit
         return result
     except SourceQueryError as exc:
         error_code = str(exc)
-        detail, hint = explain_source_query_error(error_code, parameters)
+        detail, hint = explain_source_query_error(
+            error_code,
+            parameters,
+            range_batch_enabled=source_range_batch_offered(service, ctx, event),
+        )
         return rejected(error_code, detail=detail, hint=hint)
