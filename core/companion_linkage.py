@@ -882,6 +882,15 @@ _SAFE_DENIAL_REASONS = frozenset({
     "revoked_or_changed",
     "host_stopped",
     "non_private_session",
+    "session_unconfirmed",
+    "session_mismatch",
+    "account_instance_mismatch",
+    "account_instance_unavailable",
+    "account_instance_changed",
+    "role_mismatch",
+    "host_session_unverified",
+    "scope_ambiguous",
+    "access_denied",
 })
 
 
@@ -947,6 +956,12 @@ def _remember_linked_scope_lease(service: Any, session_id: str, scope: Mapping[s
     role_id = _clean(scope.get("role_id"), 120)
     if role_id:
         entry["role_id"] = role_id
+    account_id = _clean(scope.get("account_id"), 120)
+    if account_id:
+        entry["account_id"] = account_id
+    owner_bot_id = _clean(scope.get("owner_bot_id"), 120)
+    if owner_bot_id:
+        entry["owner_bot_id"] = owner_bot_id
     expires_at = _scope_expires_at(scope)
     if expires_at is not None:
         entry["expires_at"] = expires_at
@@ -983,6 +998,8 @@ async def _invoke_acquire_linked_scope(
     purpose: str,
     caller_provider_id: str,
     registration_id: str,
+    account_id: str = "",
+    role_id: str = "",
 ) -> Any:
     acquirer = getattr(host, "acquire_linked_memory_scope", None)
     if not callable(acquirer):
@@ -992,6 +1009,10 @@ async def _invoke_acquire_linked_scope(
         kwargs["caller_provider_id"] = caller_provider_id
     if _callable_accepts_kwarg(acquirer, "registration_id"):
         kwargs["registration_id"] = registration_id
+    if account_id and _callable_accepts_kwarg(acquirer, "account_id"):
+        kwargs["account_id"] = account_id
+    if role_id and _callable_accepts_kwarg(acquirer, "role_id"):
+        kwargs["role_id"] = role_id
     return await _maybe_await(acquirer(session_id, **kwargs))
 
 
@@ -1001,6 +1022,9 @@ async def _invoke_validate_linked_scope(
     *,
     caller_provider_id: str,
     registration_id: str,
+    session_id: str = "",
+    account_id: str = "",
+    role_id: str = "",
 ) -> Any:
     validator = getattr(host, "validate_linked_memory_scope", None)
     if not callable(validator):
@@ -1010,6 +1034,12 @@ async def _invoke_validate_linked_scope(
         kwargs["caller_provider_id"] = caller_provider_id
     if _callable_accepts_kwarg(validator, "registration_id"):
         kwargs["registration_id"] = registration_id
+    if session_id and _callable_accepts_kwarg(validator, "session_id"):
+        kwargs["session_id"] = session_id
+    if account_id and _callable_accepts_kwarg(validator, "account_id"):
+        kwargs["account_id"] = account_id
+    if role_id and _callable_accepts_kwarg(validator, "role_id"):
+        kwargs["role_id"] = role_id
     return await _maybe_await(validator(lease_id, **kwargs))
 
 
@@ -1063,6 +1093,7 @@ def _normalize_linked_scope(
     raw: Any,
     *,
     current_session_id: str,
+    expected_account_id: str = "",
     now: float | None = None,
 ) -> tuple[dict[str, Any], tuple[Any, ...]] | None:
     """Validate pure-dict ``companion.linked-memory-read.v1`` lease scope and compute fingerprint."""
@@ -1071,6 +1102,9 @@ def _normalize_linked_scope(
     if raw.get("schema") != LINKED_MEMORY_SCOPE_SCHEMA:
         return None
     if _scope_is_expired(raw, now=now):
+        return None
+    top_session_id = _clean(raw.get("session_id"), 200)
+    if top_session_id and top_session_id != current_session_id:
         return None
     persona_id = _clean(raw.get("persona_id"), 96)
     reader_user_id = _clean(raw.get("reader_user_id"), 120)
@@ -1082,7 +1116,7 @@ def _normalize_linked_scope(
 
     normalized_members: list[dict[str, Any]] = []
     member_signatures: list[tuple[Any, ...]] = []
-    has_current_session = False
+    current_session_members: list[dict[str, Any]] = []
     for item in raw_members:
         if not isinstance(item, Mapping):
             return None
@@ -1127,14 +1161,38 @@ def _normalize_linked_scope(
             (session_id, platform, native_account_id, bot_id, account_id, since or "", owner_bot_id, platform_name)
         )
         if session_id == current_session_id:
-            has_current_session = True
+            current_session_members.append(clean_member)
 
-    if not has_current_session:
+    if not current_session_members:
         return None
 
     lease_id = _clean(raw.get("lease_id"), 160)
     group_id = _clean(raw.get("group_id"), 120)
     role_id = _clean(raw.get("role_id"), 120)
+    top_account_id = _clean(raw.get("account_id"), 120)
+    top_bot_id = _clean(raw.get("bot_id"), 120)
+    top_owner_bot_id = _clean(raw.get("owner_bot_id"), 120)
+
+    if top_account_id and not any(m["account_id"] == top_account_id for m in current_session_members):
+        return None
+    if top_bot_id and not any(m["bot_id"] == top_bot_id for m in current_session_members):
+        return None
+    if top_owner_bot_id and not any(
+        m["memory_identity"]["owner_bot_id"] == top_owner_bot_id for m in current_session_members
+    ):
+        return None
+    clean_expected_account = _clean(expected_account_id, 120)
+    if clean_expected_account:
+        top_ids = {x for x in (top_account_id, top_owner_bot_id, top_bot_id) if x}
+        if top_ids and clean_expected_account not in top_ids:
+            return None
+        if not any(
+            clean_expected_account
+            in (m["account_id"], m["bot_id"], m["memory_identity"]["owner_bot_id"])
+            for m in current_session_members
+        ):
+            return None
+
     acl_revision = raw.get("acl_revision")
     acl_rev_str = "" if acl_revision is None else str(acl_revision).strip()[:120]
     revision = raw.get("revision")
@@ -1146,6 +1204,8 @@ def _normalize_linked_scope(
         "reader_user_id": reader_user_id,
         "members": normalized_members,
     }
+    if top_session_id:
+        normalized_scope["session_id"] = top_session_id
     if lease_id:
         normalized_scope["lease_id"] = lease_id
     expires_at = _scope_expires_at(raw)
@@ -1159,9 +1219,19 @@ def _normalize_linked_scope(
         normalized_scope["group_id"] = group_id
     if role_id:
         normalized_scope["role_id"] = role_id
+    if top_account_id:
+        normalized_scope["account_id"] = top_account_id
+    if top_bot_id:
+        normalized_scope["bot_id"] = top_bot_id
+    if top_owner_bot_id:
+        normalized_scope["owner_bot_id"] = top_owner_bot_id
 
     fingerprint = (
         LINKED_MEMORY_SCOPE_SCHEMA,
+        top_session_id or current_session_id,
+        top_account_id,
+        top_bot_id,
+        top_owner_bot_id,
         persona_id,
         role_id,
         reader_user_id,
@@ -1245,6 +1315,9 @@ async def _revalidate_linked_scope(
     purpose: str,
     caller_provider_id: str = PROVIDER_ID,
     registration_id: str = "",
+    account_id: str = "",
+    role_id: str = "",
+    expected_account_id: str = "",
     linkage: Any = None,
 ) -> tuple[bool, str]:
     """Re-verify lease validity, caller registration, and scope fingerprint after async DB reads."""
@@ -1264,6 +1337,9 @@ async def _revalidate_linked_scope(
                 lease_id,
                 caller_provider_id=caller_provider_id,
                 registration_id=registration_id,
+                session_id=session_id,
+                account_id=account_id,
+                role_id=role_id,
             )
         else:
             acquirer = getattr(host, "acquire_linked_memory_scope", None)
@@ -1275,19 +1351,31 @@ async def _revalidate_linked_scope(
                 purpose=purpose,
                 caller_provider_id=caller_provider_id,
                 registration_id=registration_id,
+                account_id=account_id,
+                role_id=role_id,
             )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         err_code = _clean(str(exc), 80)
         return False, (err_code if err_code in _SAFE_DENIAL_REASONS else "revoked_or_changed")
-    parsed = _normalize_linked_scope(rechecked, current_session_id=session_id)
+    parsed = _normalize_linked_scope(
+        rechecked,
+        current_session_id=session_id,
+        expected_account_id=expected_account_id,
+    )
     if parsed is None:
         return False, _extract_denial_reason(rechecked, "revoked_or_changed")
     _scope_after, fp_after = parsed
     if fp_after != expected_fingerprint:
         if _scope_after.get("persona_id") != scope.get("persona_id") or _scope_after.get("role_id") != scope.get("role_id"):
             return False, "persona_switched"
+        if (
+            _scope_after.get("account_id") != scope.get("account_id")
+            or _scope_after.get("owner_bot_id") != scope.get("owner_bot_id")
+            or _scope_after.get("bot_id") != scope.get("bot_id")
+        ):
+            return False, "account_instance_changed"
         return False, "revoked_or_changed"
     return True, ""
 
@@ -1305,6 +1393,9 @@ class ForegroundLinkedLeaseVerification:
     authorized_ids: frozenset[str]
     caller_provider_id: str = PROVIDER_ID
     registration_id: str = ""
+    account_id: str = ""
+    role_id: str = ""
+    expected_account_id: str = ""
     linkage: Any = None
     service: Any = None
 
@@ -1325,6 +1416,9 @@ class ForegroundLinkedLeaseVerification:
             purpose=self.purpose,
             caller_provider_id=self.caller_provider_id,
             registration_id=self.registration_id,
+            account_id=self.account_id,
+            role_id=self.role_id,
+            expected_account_id=self.expected_account_id,
             linkage=self.linkage,
         )
         if not still_valid:
@@ -1369,6 +1463,9 @@ class ForegroundLinkedLeaseVerification:
             purpose=self.purpose,
             caller_provider_id=self.caller_provider_id,
             registration_id=self.registration_id,
+            account_id=self.account_id,
+            role_id=self.role_id,
+            expected_account_id=self.expected_account_id,
             linkage=self.linkage,
         )
         if not final_valid:
@@ -1436,6 +1533,7 @@ async def pull_foreground_linked_memories_with_verification(
         _clear_cached_linked_scope_lease(service, ctx.session_id)
         return [], {"state": "unregistered_provider"}, None
 
+    caller_account_id = _clean_bot_id(getattr(ctx, "bot_id", ""), getattr(ctx, "platform", ""))
     try:
         raw_scope = await _invoke_acquire_linked_scope(
             host,
@@ -1443,6 +1541,7 @@ async def pull_foreground_linked_memories_with_verification(
             purpose=purpose,
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            account_id=caller_account_id,
         )
     except asyncio.CancelledError:
         raise
@@ -1452,12 +1551,18 @@ async def pull_foreground_linked_memories_with_verification(
         err_code = _clean(str(exc), 80)
         return [], ({"state": err_code} if err_code in _SAFE_DENIAL_REASONS else {}), None
 
-    parsed = _normalize_linked_scope(raw_scope, current_session_id=ctx.session_id)
+    parsed = _normalize_linked_scope(
+        raw_scope,
+        current_session_id=ctx.session_id,
+        expected_account_id=caller_account_id,
+    )
     if parsed is None:
         _clear_cached_linked_scope_lease(service, ctx.session_id)
         denial_reason = _extract_denial_reason(raw_scope, "")
         return [], ({"state": denial_reason} if denial_reason else {}), None
     scope, scope_fingerprint = parsed
+    verified_account_id = _clean(scope.get("account_id") or scope.get("owner_bot_id") or caller_account_id, 120)
+    verified_role_id = _clean(scope.get("role_id"), 120)
     sibling_members = [m for m in scope["members"] if m["session_id"] != ctx.session_id]
     if not sibling_members:
         _clear_cached_linked_scope_lease(service, ctx.session_id)
@@ -1517,6 +1622,9 @@ async def pull_foreground_linked_memories_with_verification(
             purpose=purpose,
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            account_id=verified_account_id,
+            role_id=verified_role_id,
+            expected_account_id=caller_account_id,
             linkage=linkage,
         )
         if not still_valid:
@@ -1579,6 +1687,9 @@ async def pull_foreground_linked_memories_with_verification(
             authorized_ids=frozenset(r.memory.id for r in linked_results),
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            account_id=verified_account_id,
+            role_id=verified_role_id,
+            expected_account_id=caller_account_id,
             linkage=linkage,
             service=service,
         )

@@ -231,12 +231,38 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
             resolve_linked_memory_scope_for_application,
         )
 
+        active_roles = {"a": "role", "b": "role", "c": "role"}
+        active_accounts = {"a": "native-bot-a", "b": "native-bot-b", "c": "native-bot-c"}
+        confirmed_sessions = {"a": True, "b": True, "c": True}
+        conn_generations = {"a": 1, "b": 1, "c": 1}
+
+        def _active_binding(m):
+            name = m["native_account_id"]
+            if not confirmed_sessions.get(name, False):
+                return None
+            ctx = self.contexts[name]
+            return {
+                "ok": True,
+                "session_id": f"{ctx.scope.platform}:FriendMessage:{ctx.scope.session_id}",
+                "platform": ctx.scope.platform,
+                "account_id": active_accounts[name],
+                "bot_id": ctx.scope.bot_id,
+                "owner_bot_id": active_accounts[name],
+                "native_account_id": name,
+                "role_id": active_roles[name],
+                "role_binding_revision": 1,
+                "scope_key": f"scope:{name}:{active_roles[name]}",
+                "conversation_id": f"conv:{name}:{active_roles[name]}",
+                "connection_generation": conn_generations[name],
+            }
+
+        self.app.private_account_link_active_binding = _active_binding
         self.registry.bind_linked_scope_resolver(
-            lambda sid, *, purpose="recall": resolve_linked_memory_scope_for_application(
-                self.app, sid, purpose=purpose,
+            lambda sid, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_for_application(
+                self.app, sid, purpose=purpose, account_id=account_id, role_id=role_id,
             ),
-            checked_resolver=lambda sid, *, purpose="recall": resolve_linked_memory_scope_checked(
-                self.app, sid, purpose=purpose,
+            checked_resolver=lambda sid, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_checked(
+                self.app, sid, purpose=purpose, account_id=account_id, role_id=role_id,
             ),
         )
         self.configure(history="all")
@@ -251,20 +277,53 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
             persona_id="persona",
             message_text="synthetic",
         )
-        # 1) Registered memory_companion with linked_memory_read=True succeeds end-to-end.
+        # 1) Registered memory_companion with host-verified session + account instance + role succeeds end-to-end.
         results, meta = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
         self.assertEqual(meta["state"], "active")
         self.assertEqual({"memory-b", "old-b"}, {r.memory.id for r in results})
-        self.assertIsNotNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
+        cached = get_cached_linked_scope_lease(service, ctx_a.session_id)
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["account_id"], "native-bot-a")
+        self.assertEqual(cached["role_id"], "role")
 
-        # 2) Persona switch immediately invalidates and clears cached lease with zero leakage.
+        # 2) Unconfirmed session fails closed (never trusts raw session_id string).
+        confirmed_sessions["a"] = False
+        unconf_results, _ = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
+        self.assertEqual(unconf_results, [])
+        self.assertEqual(self.registry.last_linked_scope_denial_reason, "session_unconfirmed")
+        self.assertIsNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
+        confirmed_sessions["a"] = True
+
+        # 3) Mismatched caller account instance fails closed.
+        ctx_wrong_account = SessionContext(
+            session_id="adapter-a:FriendMessage:a",
+            scope="private",
+            platform="adapter-a",
+            user_id="a",
+            bot_id="native-bot-foreign",
+            persona_id="persona",
+            message_text="synthetic",
+        )
+        wrong_acct_results, _ = await pull_foreground_linked_memories(service, ctx_wrong_account, query="", limit=6)
+        self.assertEqual(wrong_acct_results, [])
+        self.assertEqual(self.registry.last_linked_scope_denial_reason, "account_instance_mismatch")
+
+        # 4) Active role switch immediately invalidates and clears cached lease with zero leakage.
+        active_roles["a"] = "other-role"
+        switched_role_results, _ = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
+        self.assertEqual(switched_role_results, [])
+        self.assertEqual(self.registry.last_linked_scope_denial_reason, "persona_switched")
+        self.assertIsNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
+        active_roles["a"] = "role"
+
+        # 5) Peer persona switch immediately invalidates and clears cached lease with zero leakage.
         self.personas["b"] = "other-persona"
         switched_results, _ = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
         self.assertEqual(switched_results, [])
         self.assertIsNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
         self.personas["b"] = "persona"
 
-        # 3) Unregistering provider immediately blocks pull and clears cached lease.
+        # 6) Unregistering provider immediately blocks pull and clears cached lease.
         results2, _ = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
         self.assertEqual({"memory-b", "old-b"}, {r.memory.id for r in results2})
         self.linkage.unregister()

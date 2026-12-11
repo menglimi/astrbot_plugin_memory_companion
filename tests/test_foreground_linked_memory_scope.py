@@ -632,3 +632,146 @@ async def test_backward_compatible_caller_provider_id_only_host_signature():
             assert seen_validate == [("lease_compat_1", PROVIDER_ID)]
         finally:
             await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_session_account_instance_and_role_bound_lease_forwarding_and_mismatch_denial():
+    """Forward account_id on acquire and (session_id, account_id, role_id) on validate; reject mismatched scope."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        session_a = "qq:FriendMessage:u_a"
+        session_b = "qq:FriendMessage:u_b"
+        scope_doc = {
+            **_linked_scope_payload(
+                session_a=session_a,
+                session_b=session_b,
+                user_a="u_a",
+                user_b="u_b",
+                bot_a="bot_a",
+                bot_b="bot_b",
+                persona_id="persona_shared",
+                reader_user_id="u_b",
+                lease_id="lease_scoped_1",
+            ),
+            "session_id": session_b,
+            "account_id": "bot_b",
+            "bot_id": "bot_b",
+            "owner_bot_id": "bot_b",
+            "role_id": "role_shared",
+        }
+        acquire_log: list[dict] = []
+        validate_log: list[dict] = []
+        mutate_account_on_validate = {"value": ""}
+        override_acquire_payload = {"value": None}
+
+        class _ScopedHost:
+            def register(self, provider_id, **kwargs):
+                return "reg_scoped_secret"
+
+            def unregister(self, reg_id):
+                pass
+
+            def acquire_linked_memory_scope(
+                self,
+                session_id: str,
+                *,
+                purpose: str = "recall",
+                caller_provider_id: str = "",
+                registration_id: str = "",
+                account_id: str = "",
+                role_id: str = "",
+            ):
+                acquire_log.append({
+                    "session_id": session_id,
+                    "purpose": purpose,
+                    "caller_provider_id": caller_provider_id,
+                    "registration_id": registration_id,
+                    "account_id": account_id,
+                    "role_id": role_id,
+                })
+                if override_acquire_payload["value"] is not None:
+                    return dict(override_acquire_payload["value"])
+                return dict(scope_doc)
+
+            def validate_linked_memory_scope(
+                self,
+                lease_id: str,
+                *,
+                caller_provider_id: str = "",
+                registration_id: str = "",
+                session_id: str = "",
+                account_id: str = "",
+                role_id: str = "",
+            ):
+                validate_log.append({
+                    "lease_id": lease_id,
+                    "caller_provider_id": caller_provider_id,
+                    "registration_id": registration_id,
+                    "session_id": session_id,
+                    "account_id": account_id,
+                    "role_id": role_id,
+                })
+                doc = dict(scope_doc)
+                if mutate_account_on_validate["value"]:
+                    doc["account_id"] = mutate_account_on_validate["value"]
+                    doc["owner_bot_id"] = mutate_account_on_validate["value"]
+                return doc
+
+        host = _ScopedHost()
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: host})
+        service = MemoryCompanionService(
+            context=context,
+            config={"private_companion_bridge": {"enabled": True}, "memory_injection": {"enabled": True}},
+            plugin_root=ROOT,
+            data_dir=Path(tmp),
+        )
+        try:
+            assert await service.initialize_database()
+            plugin = SimpleNamespace(context=context, service=service)
+            linkage = CompanionMemoryLinkage(plugin)
+            assert linkage.register() is True
+
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_scoped_a",
+                    "账号A的宿主绑定作用域记忆",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                )
+            )
+            ctx_b = SessionContext(
+                session_id=session_b,
+                scope="private",
+                platform="qq",
+                user_id="u_b",
+                bot_id="bot_b",
+                persona_id="persona_shared",
+                message_text="宿主绑定作用域",
+            )
+            results, meta = await pull_foreground_linked_memories(service, ctx_b, query="宿主绑定作用域", limit=4)
+            assert [r.memory.id for r in results] == ["mem_scoped_a"]
+            assert meta["state"] == "active"
+            assert acquire_log[-1]["account_id"] == "bot_b"
+            assert acquire_log[-1]["caller_provider_id"] == PROVIDER_ID
+            assert acquire_log[-1]["registration_id"] == "reg_scoped_secret"
+            assert validate_log[-1]["session_id"] == session_b
+            assert validate_log[-1]["account_id"] == "bot_b"
+            assert validate_log[-1]["role_id"] == "role_shared"
+            cached = get_cached_linked_scope_lease(service, session_b)
+            assert cached is not None and cached["account_id"] == "bot_b" and cached["role_id"] == "role_shared"
+
+            # Host returning a scope for a different account instance is rejected fail-closed!
+            override_acquire_payload["value"] = {**scope_doc, "account_id": "bot_other", "owner_bot_id": "bot_other"}
+            bad_res, _ = await pull_foreground_linked_memories(service, ctx_b, query="宿主绑定作用域", limit=4)
+            assert bad_res == []
+            assert get_cached_linked_scope_lease(service, session_b) is None
+            override_acquire_payload["value"] = None
+
+            # Account instance changing during validate fails closed and clears cached lease!
+            mutate_account_on_validate["value"] = "bot_rotated"
+            rot_res, _ = await pull_foreground_linked_memories(service, ctx_b, query="宿主绑定作用域", limit=4)
+            assert rot_res == []
+            assert get_cached_linked_scope_lease(service, session_b) is None
+        finally:
+            await service.aclose()
