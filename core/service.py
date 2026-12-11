@@ -15640,6 +15640,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         now_mono: float | None = None,
         local_date: str | None = None,
         allow_fallback_persona: bool = False,
+        allow_idle_stale: bool = False,
     ) -> _FrozenCoreMemorySnapshot | None:
         if not self.config.bool("core_memory.enabled", True):
             return None
@@ -15695,16 +15696,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 cache.pop(matched_key, None)
                 return None
             now = time.monotonic() if now_mono is None else float(now_mono)
-            idle_limit = self._core_memory_freeze_idle_seconds()
             if (
-                now - snap.last_active_at >= idle_limit
-                or time.time() >= snap.expires_at
+                time.time() >= snap.expires_at
                 or (
                     snap.source_revision is not None
                     and snap.source_revision != self._memory_change_counter()
                 )
             ):
                 cache.pop(matched_key, None)
+                return None
+            idle_limit = self._core_memory_freeze_idle_seconds()
+            if now - snap.last_active_at >= idle_limit:
+                # Idle expiry is a soft refresh boundary, not a privacy/validity invalidation.
+                # Retain the entry until a refreshed snapshot overwrites it so an early
+                # hook-budget timeout before SQLite refresh still preserves Layer 2 without
+                # extending last_active_at.
+                if allow_idle_stale:
+                    return snap
                 return None
             if touch:
                 updated = replace(snap, last_active_at=now)
@@ -15819,6 +15827,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_chars=core_memory_max_chars,
             touch=True,
             allow_fallback_persona=True,
+            allow_idle_stale=True,
         )
         if frozen_core is not None and frozen_core.prefix_text:
             self._apply_core_memory_prefix_text(req, frozen_core.prefix_text)
@@ -15979,6 +15988,35 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return [], [], False, 0
             self._apply_core_memory_prefix_text(req, prefix_text)
         return core_ids, core_refs, True, len(prefix_text)
+
+    def _reconcile_early_core_memory_prefix(
+        self,
+        ctx: SessionContext,
+        req: Any,
+        *,
+        core_memory_max_chars: int,
+        core_published: bool,
+    ) -> tuple[list[str], list[dict[str, str]], bool, int]:
+        """Re-verify early-published Layer 2 prefix against current hard-validity and re-freeze state."""
+        if not core_published:
+            return [], [], False, 0
+        still_valid = self._get_frozen_core_memory_snapshot(
+            ctx,
+            max_chars=core_memory_max_chars,
+            touch=False,
+            allow_fallback_persona=False,
+            allow_idle_stale=True,
+        )
+        if still_valid is None or not still_valid.prefix_text:
+            self._apply_core_memory_prefix_text(req, "")
+            return [], [], False, 0
+        self._apply_core_memory_prefix_text(req, still_valid.prefix_text)
+        return (
+            list(still_valid.core_ids),
+            [dict(ref) for ref in still_valid.core_refs],
+            True,
+            len(still_valid.prefix_text),
+        )
 
     def _prune_disallowed_scope_tools(self, req: Any, ctx: SessionContext) -> None:
         """Deterministically omit scope-disallowed tools (e.g. remember in group) per scope.
@@ -20424,6 +20462,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             core_memory_tail_delta, core_memory_delta_records = self._compose_core_memory_tail_delta(
                 frozen_core_snapshot, core_memories,
             )
+        # Publish and freeze Layer 2 <core_memory> as soon as core_memories are loaded
+        # (before slow recall_gate / embedding / rerank I/O) so a hook-budget timeout
+        # during Layer 4 retrieval never strips core memory on cold-start or idle-refresh turns.
+        core_ids, core_refs, core_published, core_prefix_chars = await self._await_profiled_stage(
+            self._publish_core_memory_prefix(
+                ctx,
+                req,
+                core_memories,
+                core_memory_max_chars,
+                preloaded_core_revision=static_core_revision,
+                frozen_snapshot=frozen_core_snapshot,
+                freeze_generation=freeze_generation,
+            ),
+            stage_timer,
+            "core_memory_publish",
+        )
         isolate_low_information = False
         isolate_topic_shift = False
         topic_shift_reason = ""
@@ -20562,10 +20616,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx, req, event=event, injection=injection, slot_map={},
                     strategy_id="existing.core_and_recent_context",
                 )
-            core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
-                ctx, req, core_memories, core_memory_max_chars,
-                preloaded_core_revision=static_core_revision,
-                frozen_snapshot=frozen_core_snapshot, freeze_generation=freeze_generation,
+            core_ids, core_refs, core_published, core_prefix_chars = self._reconcile_early_core_memory_prefix(
+                ctx,
+                req,
+                core_memory_max_chars=core_memory_max_chars,
+                core_published=core_published,
             )
             if core_published:
                 await self._merge_core_memory_publication(
@@ -20895,10 +20950,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
         layer4_published = published
-        core_ids, core_refs, core_published, core_prefix_chars = await self._publish_core_memory_prefix(
-            ctx, req, core_memories, core_memory_max_chars,
-            preloaded_core_revision=static_core_revision,
-            frozen_snapshot=frozen_core_snapshot, freeze_generation=freeze_generation,
+        core_ids, core_refs, core_published, core_prefix_chars = self._reconcile_early_core_memory_prefix(
+            ctx,
+            req,
+            core_memory_max_chars=core_memory_max_chars,
+            core_published=core_published,
         )
         if core_published:
             await self._merge_core_memory_publication(

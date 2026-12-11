@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
+import time
 import json
 from pathlib import Path
 import tempfile
@@ -19,6 +22,7 @@ except ImportError:
 ROOT = bootstrap_package()
 
 from astrbot_plugin_memory_companion.core.injection import (
+    CORE_MEMORY_PREFIX_HEADER,
     InjectionComposer,
     MEMORY_COMPANION_INJECTION_FOOTER,
     MEMORY_COMPANION_INJECTION_HEADER,
@@ -385,6 +389,419 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         tail = "\n".join(getattr(p, "text", str(p)) for p in req.extra_user_content_parts)
         self.assertNotIn(MEMORY_COMPANION_INJECTION_HEADER, tail)
         self.assertNotIn(MEMORY_COMPANION_INJECTION_HEADER, req.prompt)
+
+    async def test_idle_expired_session_retrieval_timeout_preserves_and_re_freezes_core_memory(self) -> None:
+        service = self.make_service({"memory_injection": {"hook_request_budget_seconds": 0.2}})
+        saved = await service.save_core_memory_block(
+            {
+                "label": "作息约定",
+                "content": "当前为中晚班，下班后不会立刻睡。",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved["ok"])
+
+        ctx1 = self.private_ctx("早安呀")
+        req1 = self.make_req(prompt=ctx1.message_text)
+        ev1 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx1.message_text)
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx1)):
+            await service.handle_llm_request(ev1, req1)
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req1.system_prompt)
+        self.assertIn("中晚班", req1.system_prompt)
+        sha1 = _sha256(req1.system_prompt)
+
+        # Simulate idle >= 30 minutes (soft expiry of frozen snapshot).
+        for k, snap in list(service._frozen_core_memory_cache.items()):
+            service._frozen_core_memory_cache[k] = replace(
+                snap, last_active_at=snap.last_active_at - 1805.0
+            )
+
+        # Turn 2: slow Layer 4 retrieval gets cancelled by hook budget timeout.
+        ctx2 = self.private_ctx("看看宝宝呀")
+        req2 = self.make_req(prompt=ctx2.message_text)
+        ev2 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx2.message_text)
+
+        async def _slow_retrieve(*_args, **_kwargs):
+            await asyncio.sleep(5.0)
+            return ([], [], {})
+
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx2)):
+            with patch.object(service, "search_context_slots", new=_slow_retrieve):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(service.handle_llm_request(ev2, req2), timeout=0.3)
+        service.ensure_request_prefix_contracts_on_fallback(ev2, req2)
+
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req2.system_prompt)
+        self.assertEqual(1, req2.system_prompt.count(CORE_MEMORY_PREFIX_HEADER))
+        self.assertEqual(sha1, _sha256(req2.system_prompt))
+
+        # Turn 3: normal non-timeout turn must remain byte-for-byte identical (zero KV-Cache drift).
+        ctx3 = self.private_ctx("现在不饿呢")
+        req3 = self.make_req(prompt=ctx3.message_text)
+        ev3 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx3.message_text)
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx3)):
+            await service.handle_llm_request(ev3, req3)
+        self.assertEqual(sha1, _sha256(req3.system_prompt))
+
+    async def test_cold_start_first_turn_retrieval_timeout_publishes_and_preserves_core_memory(self) -> None:
+        service = self.make_service()
+        saved = await service.save_core_memory_block(
+            {
+                "label": "饮食习惯",
+                "content": "习惯不吃早餐，爱做家常菜。",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved["ok"])
+        service._invalidate_frozen_core_memory_cache()
+        self.assertEqual(0, len(service._frozen_core_memory_cache))
+
+        # Cold-start Turn 1 times out during Layer 4 retrieval.
+        ctx1 = self.private_ctx("重启后第一句话")
+        req1 = self.make_req(prompt=ctx1.message_text)
+        ev1 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx1.message_text)
+
+        async def _slow_retrieve(*_args, **_kwargs):
+            await asyncio.sleep(5.0)
+            return ([], [], {})
+
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx1)):
+            with patch.object(service, "search_context_slots", new=_slow_retrieve):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(service.handle_llm_request(ev1, req1), timeout=0.3)
+        service.ensure_request_prefix_contracts_on_fallback(ev1, req1)
+
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req1.system_prompt)
+        self.assertIn("习惯不吃早餐", req1.system_prompt)
+        self.assertEqual(1, req1.system_prompt.count(CORE_MEMORY_PREFIX_HEADER))
+        sha1 = _sha256(req1.system_prompt)
+
+        # Turn 2 succeeds normally -> byte-for-byte identical to Turn 1.
+        ctx2 = self.private_ctx("重启后第二句话")
+        req2 = self.make_req(prompt=ctx2.message_text)
+        ev2 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx2.message_text)
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx2)):
+            await service.handle_llm_request(ev2, req2)
+        self.assertEqual(sha1, _sha256(req2.system_prompt))
+
+    async def test_idle_expired_early_timeout_before_core_load_preserves_prefix_without_blocking_next_refresh(self) -> None:
+        service = self.make_service()
+        saved1 = await service.save_core_memory_block(
+            {
+                "label": "规则A",
+                "content": "原始规则A",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved1["ok"])
+
+        ctx1 = self.private_ctx("先热身")
+        req1 = self.make_req(prompt=ctx1.message_text)
+        ev1 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx1.message_text)
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx1)):
+            await service.handle_llm_request(ev1, req1)
+        sha1 = _sha256(req1.system_prompt)
+
+        # Add a second core memory block during the idle window (new ID does not hard-invalidate existing block A).
+        saved2 = await service.save_core_memory_block(
+            {
+                "label": "规则B",
+                "content": "闲置期间新增规则B",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved2["ok"])
+
+        for k, snap in list(service._frozen_core_memory_cache.items()):
+            service._frozen_core_memory_cache[k] = replace(
+                snap, last_active_at=snap.last_active_at - 1805.0
+            )
+
+        # Turn 2 times out BEFORE _load_static_memory_context (e.g. during feedback).
+        ctx2 = self.private_ctx("提前超时")
+        req2 = self.make_req(prompt=ctx2.message_text)
+        ev2 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx2.message_text)
+
+        async def _slow_feedback(*_args, **_kwargs):
+            await asyncio.sleep(5.0)
+
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx2)):
+            with patch.object(service, "_apply_user_reaction_feedback", new=_slow_feedback):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(service.handle_llm_request(ev2, req2), timeout=0.3)
+        service.ensure_request_prefix_contracts_on_fallback(ev2, req2)
+
+        # Prior valid same-day snapshot is preserved on Turn 2 instead of dropping Layer 2.
+        self.assertEqual(sha1, _sha256(req2.system_prompt))
+        self.assertIn("原始规则A", req2.system_prompt)
+
+        # Turn 3 succeeds normally -> because Turn 2 did not extend last_active_at, Turn 3 cleanly refreshes to include B.
+        ctx3 = self.private_ctx("下一轮正常刷新")
+        req3 = self.make_req(prompt=ctx3.message_text)
+        ev3 = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str=ctx3.message_text)
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=ctx3)):
+            await service.handle_llm_request(ev3, req3)
+        self.assertIn("原始规则A", req3.system_prompt)
+        self.assertIn("闲置期间新增规则B", req3.system_prompt)
+
+    async def test_normal_turn_publishes_core_memory_once_without_duplicate_logs_or_marks(self) -> None:
+        service = self.make_service({"memory_injection": {"enable_injection_logs": True}})
+        saved = await service.save_core_memory_block(
+            {
+                "label": "唯一记账",
+                "content": "每轮只发布和记录一次。",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved["ok"])
+        core_id = saved["id"]
+
+        marked_calls: list[list[str]] = []
+        orig_mark = service._mark_injected_memories
+
+        async def _spy_mark(ids: list[str]) -> None:
+            marked_calls.append(list(ids))
+            await orig_mark(ids)
+
+        service._mark_injected_memories = _spy_mark  # type: ignore[method-assign]
+        ctx = self.private_ctx("聊聊今天的工作")
+        req = self.make_req(prompt=ctx.message_text)
+        with patch.object(service, "_publish_core_memory_prefix", wraps=service._publish_core_memory_prefix) as pub_spy:
+            with patch.object(service.store, "add_injection_log", wraps=service.store.add_injection_log) as log_spy:
+                await service.inject_memories(ctx, req, event=SimpleNamespace())
+                await service.flush_hook_persistence()
+
+        self.assertEqual(1, pub_spy.call_count)
+        self.assertEqual(1, log_spy.call_count)
+        self.assertEqual(1, req.system_prompt.count(CORE_MEMORY_PREFIX_HEADER))
+        core_mark_hits = [call for call in marked_calls if core_id in call]
+        self.assertEqual(1, len(core_mark_hits))
+
+    async def test_hard_invalidation_and_empty_core_never_bypassed_by_idle_stale_fallback(self) -> None:
+        service = self.make_service()
+        saved = await service.save_core_memory_block(
+            {
+                "label": "敏感边界",
+                "content": "删除或过期后严禁残留。",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved["ok"])
+        core_id = saved["id"]
+        ctx = self.private_ctx("初始热身")
+
+        def _warm_and_age() -> None:
+            service._store_frozen_core_memory_snapshot(
+                ctx,
+                max_chars=1200,
+                prefix_text=f"{CORE_MEMORY_PREFIX_HEADER}\n<core_memory>敏感边界</core_memory>\n</MemoryCompanion-Core-Memory>",
+                core_ids=[core_id],
+                core_refs=[{"id": core_id}],
+            )
+            for k, snap in list(service._frozen_core_memory_cache.items()):
+                service._frozen_core_memory_cache[k] = replace(
+                    snap, last_active_at=snap.last_active_at - 1805.0
+                )
+
+        # 1) /reset hard-invalidates even when allow_idle_stale=True
+        _warm_and_age()
+        service.mark_window_reset(ctx.session_id)
+        self.assertIsNone(
+            service._get_frozen_core_memory_snapshot(ctx, max_chars=1200, allow_idle_stale=True)
+        )
+
+        # 2) Calendar day rollover hard-invalidates even when allow_idle_stale=True
+        _warm_and_age()
+        self.assertIsNone(
+            service._get_frozen_core_memory_snapshot(
+                ctx, max_chars=1200, local_date="2099-01-01", allow_idle_stale=True
+            )
+        )
+
+        # 3) expires_at (valid_to) expiry hard-invalidates even when allow_idle_stale=True
+        _warm_and_age()
+        for k, snap in list(service._frozen_core_memory_cache.items()):
+            service._frozen_core_memory_cache[k] = replace(snap, expires_at=time.time() - 10.0)
+        self.assertIsNone(
+            service._get_frozen_core_memory_snapshot(ctx, max_chars=1200, allow_idle_stale=True)
+        )
+
+        # 4) Concurrent deletion during Layer 4 retrieval revokes early-published Layer 2 prefix
+        service._invalidate_frozen_core_memory_cache()
+        req_race = self.make_req(prompt="并发删除测试")
+        ev_race = SimpleNamespace()
+
+        async def _delete_during_retrieve(*_args, **_kwargs):
+            await service.delete_core_memory_block(core_id)
+            return ([], [], {})
+
+        with patch.object(service, "search_context_slots", new=_delete_during_retrieve):
+            await service.inject_memories(self.private_ctx("并发删除测试"), req_race, event=ev_race)
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_race.system_prompt)
+        self.assertNotIn("删除或过期后严禁残留", req_race.system_prompt)
+
+        # 5) Empty core memory clears leftover prefix on a reused req even if retrieval times out
+        req_empty = self.make_req(prompt="清空后超时")
+        req_empty.system_prompt = (
+            f"你是温柔的陪伴助手。\n\n{CORE_MEMORY_PREFIX_HEADER}\n旧残留\n</MemoryCompanion-Core-Memory>"
+        )
+        ev_empty = SimpleNamespace(unified_msg_origin="qq:FriendMessage:u1", message_str="清空后超时")
+
+        async def _slow_retrieve(*_args, **_kwargs):
+            await asyncio.sleep(5.0)
+            return ([], [], {})
+
+        with patch.object(service.identity, "resolve_event_context", new=AsyncMock(return_value=self.private_ctx("清空后超时"))):
+            with patch.object(service, "search_context_slots", new=_slow_retrieve):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(service.handle_llm_request(ev_empty, req_empty), timeout=0.3)
+        service.ensure_request_prefix_contracts_on_fallback(ev_empty, req_empty)
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_empty.system_prompt)
+        self.assertNotIn("旧残留", req_empty.system_prompt)
+
+    async def test_concurrent_delete_and_refreeze_during_retrieval_syncs_system_prompt(self) -> None:
+        service = self.make_service({"memory_injection": {"enable_injection_logs": True}})
+        saved1 = await service.save_core_memory_block(
+            {
+                "label": "保留块",
+                "content": "继续保留的设定M1",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        saved2 = await service.save_core_memory_block(
+            {
+                "label": "待删块",
+                "content": "并发删除的敏感设定M2",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved1["ok"] and saved2["ok"])
+        id1, id2 = saved1["id"], saved2["id"]
+
+        ctx_a = self.private_ctx("请求A并发测试")
+        req_a = self.make_req(prompt=ctx_a.message_text)
+        ev_a = SimpleNamespace()
+
+        async def _delete_and_refreeze_during_retrieve(*_args, **_kwargs):
+            # Delete M2 (evicts old snapshot P1) and immediately run concurrent request B to re-freeze P2=[M1].
+            await service.delete_core_memory_block(id2)
+            req_b = self.make_req(prompt="并发请求B重冻结")
+            with patch.object(service, "search_context_slots", new=AsyncMock(return_value=([], [], {}))):
+                await service.inject_memories(self.private_ctx("并发请求B重冻结"), req_b, event=SimpleNamespace())
+            return ([], [], {})
+
+        with patch.object(service, "search_context_slots", new=_delete_and_refreeze_during_retrieve):
+            await service.inject_memories(ctx_a, req_a, event=ev_a)
+            await service.flush_hook_persistence()
+
+        # Request A's system_prompt MUST be synced to P2 ([M1] only), never leaking deleted M2!
+        self.assertIn("继续保留的设定M1", req_a.system_prompt)
+        self.assertNotIn("并发删除的敏感设定M2", req_a.system_prompt)
+        self.assertEqual(1, req_a.system_prompt.count(CORE_MEMORY_PREFIX_HEADER))
+        ref_ids = [r["id"] for r in ev_a.memory_companion_injection_state["memory_refs"]]
+        self.assertIn(id1, ref_ids)
+        self.assertNotIn(id2, ref_ids)
+
+    async def test_non_generation_hard_invalidations_during_retrieval_revoke_early_prefix(self) -> None:
+        # 1) expires_at expires mid-retrieval (no _frozen_core_generation bump)
+        service = self.make_service()
+        saved = await service.save_core_memory_block(
+            {
+                "label": "短期安排",
+                "content": "今晚到期不可残留",
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+            }
+        )
+        self.assertTrue(saved["ok"])
+
+        async def _expire_mid_retrieve(*_args, **_kwargs):
+            for k, snap in list(service._frozen_core_memory_cache.items()):
+                service._frozen_core_memory_cache[k] = replace(snap, expires_at=time.time() - 5.0)
+            return ([], [], {})
+
+        req_exp = self.make_req(prompt="到期测试")
+        with patch.object(service, "search_context_slots", new=_expire_mid_retrieve):
+            await service.inject_memories(self.private_ctx("到期测试"), req_exp, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_exp.system_prompt)
+        self.assertNotIn("今晚到期不可残留", req_exp.system_prompt)
+
+        # 2) Calendar day rollover mid-retrieval (no _frozen_core_generation bump)
+        async def _rollover_day_mid_retrieve(*_args, **_kwargs):
+            for k, snap in list(service._frozen_core_memory_cache.items()):
+                service._frozen_core_memory_cache[k] = replace(snap, frozen_local_date="2000-01-01")
+            return ([], [], {})
+
+        req_day = self.make_req(prompt="跨日测试")
+        with patch.object(service, "search_context_slots", new=_rollover_day_mid_retrieve):
+            await service.inject_memories(self.private_ctx("跨日测试"), req_day, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_day.system_prompt)
+
+        # 3) source_revision mismatch mid-retrieval (no _frozen_core_generation bump)
+        async def _bump_source_rev_mid_retrieve(*_args, **_kwargs):
+            for k, snap in list(service._frozen_core_memory_cache.items()):
+                service._frozen_core_memory_cache[k] = replace(snap, source_revision=-999)
+            return ([], [], {})
+
+        req_rev = self.make_req(prompt="源修订测试")
+        with patch.object(service, "search_context_slots", new=_bump_source_rev_mid_retrieve):
+            await service.inject_memories(self.private_ctx("源修订测试"), req_rev, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_rev.system_prompt)
+
+        # 4) Hot-reload core_memory.enabled=False mid-retrieval (no _frozen_core_generation bump)
+        async def _disable_core_mid_retrieve(*_args, **_kwargs):
+            from astrbot_plugin_memory_companion.core.config import ConfigView
+            service.config = ConfigView({"core_memory": {"enabled": False}})
+            return ([], [], {})
+
+        req_dis = self.make_req(prompt="热关开关测试")
+        with patch.object(service, "search_context_slots", new=_disable_core_mid_retrieve):
+            await service.inject_memories(self.private_ctx("热关开关测试"), req_dis, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_dis.system_prompt)
 
 
 if __name__ == "__main__":
