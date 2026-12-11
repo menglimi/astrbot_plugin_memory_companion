@@ -149,7 +149,7 @@ class ToolSchemaSlimmingTests(unittest.IsolatedAsyncioTestCase):
                 return self._by_name.get(name)
 
         tools = [_Tool(spec) for spec in _parse_main_tools()]
-        self.assertEqual(10, len(tools))
+        self.assertEqual(11, len(tools))
         mgr = _Mgr(tools)
         self.assertTrue(bind_event_tool_schema(mgr, "mc.slim.main"))
         self.assertTrue(bind_query_tool_schema(mgr, "mc.slim.main"))
@@ -199,7 +199,8 @@ class ToolSchemaSlimmingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("memory_companion_note_delete", sizes)
         self.assertLess(sizes["memory_companion_events"], 2500)
         self.assertLess(sizes["memory_companion_sources"], 900)
-        self.assertLess(sum(sizes.values()), 8000)
+        self.assertLess(sizes["memory_companion_people"], 900)
+        self.assertLess(sum(sizes.values()), 8400)
 
     async def test_consolidated_memory_companion_note_dispatches_all_actions_and_gates(self) -> None:
         main_mod = importlib.import_module("astrbot_plugin_memory_companion.main")

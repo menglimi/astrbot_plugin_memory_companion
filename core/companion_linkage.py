@@ -189,16 +189,46 @@ class CompanionMemoryLinkage:
             return False
         return bool(config.bool("private_companion_bridge.prefer_memory_companion_memory", True))
 
+    def _handles_group_people(self) -> bool:
+        """MC 开启群成员/熟人工具与锚点时宣告接管，避免双装重复挂群查人工具与重复注入。"""
+        config = getattr(self._service, "config", None)
+        if config is None:
+            return False
+        if not config.bool("private_companion_bridge.enabled", True):
+            return False
+        if not config.bool("memory_tools.enable_people_tool", True):
+            return False
+        return bool(
+            config.bool("memory_injection.enabled", True)
+            or config.bool("persona_memory.group_regulars_enabled", True)
+        )
+
     def status(self) -> dict[str, Any]:
         return {
             "registered": bool(self._registration_id),
             "provider_id": PROVIDER_ID if self._registration_id else "",
             "registry_present": self._registry is not None,
             "handles_model_memory": self._handles_model_memory() if self._registration_id else False,
+            "handles_group_people": self._handles_group_people() if self._registration_id else False,
             "last_reason": getattr(self, "_last_reason", ""),
         }
 
     # -- 注册 / 注销 --------------------------------------------------------
+
+    @staticmethod
+    def _register_accepts_kwarg(register_fn: Any, kwarg_name: str) -> bool:
+        import inspect
+
+        try:
+            sig = inspect.signature(register_fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if param.name == kwarg_name:
+                return True
+        return False
 
     def register(self) -> bool:
         """尝试注册。注册表不存在（private_companion 未加载）时返回 False。"""
@@ -214,19 +244,21 @@ class CompanionMemoryLinkage:
         if not callable(register):
             self._last_reason = "no_registry"
             return False
+        register_kwargs: dict[str, Any] = {
+            "plugin": self.plugin,
+            "read": self._read,
+            "write": self._write,
+            "summary": self._summary,
+            "display_name": DISPLAY_NAME,
+            "priority": 10,
+            "handles_model_memory": self._handles_model_memory(),
+            "timeout_seconds": 5.0,
+            "linked_memory_read": True,
+        }
+        if self._register_accepts_kwarg(register, "handles_group_people"):
+            register_kwargs["handles_group_people"] = self._handles_group_people()
         try:
-            registration_id = register(
-                PROVIDER_ID,
-                plugin=self.plugin,
-                read=self._read,
-                write=self._write,
-                summary=self._summary,
-                display_name=DISPLAY_NAME,
-                priority=10,
-                handles_model_memory=self._handles_model_memory(),
-                timeout_seconds=5.0,
-                linked_memory_read=True,
-            )
+            registration_id = register(PROVIDER_ID, **register_kwargs)
         except Exception as exc:  # 旧宿主不支持范围授权时不注册，禁止降级为按裸用户 ID 召回
             self._last_reason = "register_exc: %s" % (exc,)
             logger.info("[MemoryCompanion] private_companion provider 注册失败: %s", exc)

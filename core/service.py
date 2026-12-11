@@ -1254,6 +1254,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._frozen_group_regulars_cache: OrderedDict[tuple[Any, ...], _FrozenGroupRegularsSnapshot] = OrderedDict()
         self._frozen_core_session_personas: OrderedDict[str, set[str]] = OrderedDict()
         self._frozen_core_generation = 0
+        from .group_roster import GroupRosterProvider
+
+        self.group_roster = GroupRosterProvider()
         register_core_inv = getattr(self.store, "register_core_memory_invalidation", None)
         if callable(register_core_inv):
             register_core_inv("frozen_core_memory", self._on_store_core_memory_mutation)
@@ -2276,6 +2279,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 remember_source_reads(event, ctx, committed_receipts)
             stage_timer.mark("capture_incoming")
         self._sanitize_session_context_message_text(ctx)
+        if ctx.scope == "group" and ctx.group_id and ctx.user_id:
+            try:
+                self.group_roster.patch_member_from_context(
+                    platform=ctx.platform,
+                    bot_id=self._bot_subject_id(ctx),
+                    group_id=ctx.group_id,
+                    user_id=ctx.user_id,
+                    card=ctx.group_card or ctx.user_name,
+                    nickname=ctx.platform_nickname,
+                )
+            except Exception:
+                pass
         self._apply_companion_relationship_projection(ctx, event=event, req=req)
         self._apply_companion_expression_decision(ctx, event=event, req=req)
         relation_started = time.perf_counter_ns()
@@ -16410,6 +16425,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         drop_names: set[str] = set()
         if is_group and not self.config.bool("memory_tools.allow_group_remember", False):
             drop_names.add("memory_companion_remember")
+        if not is_group or not self.config.bool("memory_tools.enable_people_tool", True):
+            drop_names.add("memory_companion_people")
         if not drop_names:
             return
         if not any(getattr(tool, "name", "") in drop_names for tool in tools):
@@ -17012,6 +17029,515 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not results and "unsummarized_notice" not in payload and self._remaining_reconstruction_steps(event, ctx) > 0:
             payload["hint"] = _RECALL_EMPTY_HINT
         return payload
+
+    async def _read_optional_cep_group_roster(
+        self,
+        event: Any,
+        *,
+        fresh: bool = False,
+        user_id: str = "",
+    ) -> tuple[Any, Any, bool | None]:
+        """Fail-Open pure-dict read of shared CEP GroupRosterService snapshot."""
+        from .group_roster import snapshot_from_cep_dict
+
+        context = getattr(self, "context", None)
+        registry = getattr(context, "_private_companion_memory_providers", None) if context is not None else None
+        reader = getattr(registry, "read_group_roster", None) if registry is not None else None
+        if not callable(reader):
+            return None, None, None
+        try:
+            raw = reader(event, fresh=bool(fresh), user_id=clean_text(user_id, 120))
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=4.5)
+        except Exception:
+            return None, None, None
+        if raw is None:
+            return None, None, None
+        return snapshot_from_cep_dict(raw)
+
+    async def tool_people(
+        self,
+        event: Any,
+        *,
+        action: str = "summary",
+        query: str = "",
+        user_id: str = "",
+        role: str = "",
+        filter: str = "",
+        sort: str = "",
+        limit: int = 15,
+        offset: int = 0,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
+        """Unified read-only group roster + group-public regulars query tool.
+
+        NEVER vetoed by pre-turn Laya `memory_recall_need=none`, locks `group_id`
+        to `event.get_group_id()`, enforces strict group_public privacy boundaries,
+        and clamps compact UTF-8 output strictly to <= 25 items and <= 2,500 bytes.
+        """
+        from .group_roster import (
+            DEFAULT_PEOPLE_LIMIT,
+            MAX_PEOPLE_LIMIT,
+            MAX_PEOPLE_PAYLOAD_BYTES,
+            RosterMember,
+            compact_member_summary,
+            enforce_people_payload_budget,
+            format_member_detail,
+            role_rank,
+            sanitize_roster_text,
+            score_candidate_match,
+        )
+
+        if not self.config.bool("memory_tools.enable_people_tool", True):
+            return {"ok": False, "error": "people_tool_disabled"}
+
+        ctx = self._normalized_session_context(await query_context(self, event))
+        if ctx.scope != "group" or not ctx.group_id:
+            return {"ok": False, "error": "group_scope_required"}
+
+        group_id = clean_text(ctx.group_id, 120)
+        bot_id = self._bot_subject_id(ctx)
+        act = clean_text(action, 32).casefold() or "summary"
+        if act not in {"summary", "regulars", "search", "member", "list"}:
+            return {
+                "ok": False,
+                "error": "unsupported_action",
+                "allowed_actions": ["summary", "regulars", "search", "member", "list"],
+            }
+
+        clean_q = clean_text(query, 120)
+        clean_uid = clean_text(user_id, 120)
+        role_filter = clean_text(role, 24).casefold()
+        filt = clean_text(filter, 32).casefold()
+        sort_mode = clean_text(sort, 32).casefold()
+        try:
+            eff_limit = max(1, min(MAX_PEOPLE_LIMIT, int(limit or DEFAULT_PEOPLE_LIMIT)))
+        except (TypeError, ValueError):
+            eff_limit = DEFAULT_PEOPLE_LIMIT
+        try:
+            eff_offset = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            eff_offset = 0
+        now_ts = int(time.time())
+
+        # Layer B: strictly group_public regulars (pure SQLite <20ms, zero private leak)
+        layer_b_res = await self.store.list_group_people(
+            bot_id=bot_id,
+            group_id=group_id,
+            platform=ctx.platform,
+            session_id=ctx.session_id,
+            exclude_user_ids=(bot_id,) if bot_id else (),
+            limit=100,
+            offset=0,
+            sort="familiarity",
+        )
+        layer_b_list = list(layer_b_res.get("items") or [])
+        layer_b_by_id: dict[str, dict[str, Any]] = {
+            clean_text(it.get("user_id"), 120): it
+            for it in layer_b_list
+            if clean_text(it.get("user_id"), 120)
+        }
+        clues_by_id = await self._read_optional_cep_group_person_clues(group_id)
+
+        # Layer A: CEP shared warm roster first (zero duplicate platform API calls),
+        # else standalone MIT GroupRosterProvider (Tier-1/2/3).
+        probe_uid = clean_uid if act == "member" and clean_uid else ""
+        cep_snap, cep_probed_member, cep_probed_in_group = await self._read_optional_cep_group_roster(
+            event,
+            fresh=bool(fresh),
+            user_id=probe_uid,
+        )
+        probed_member: RosterMember | None = cep_probed_member
+        probed_in_group: bool | None = cep_probed_in_group
+        if cep_snap is not None:
+            snap = cep_snap
+        else:
+            if probe_uid and not fresh:
+                # Try O(1) probe first when cache isn't warm or platform is partial (e.g. Telegram).
+                cached_snap = self.group_roster._cache.get(
+                    self.group_roster._cache_key(ctx.platform, bot_id, group_id)
+                )
+                if cached_snap is None or cached_snap.completeness != "full":
+                    probed_member, probed_in_group = await self.group_roster.probe_member(
+                        event,
+                        platform=ctx.platform,
+                        bot_id=bot_id,
+                        group_id=group_id,
+                        user_id=probe_uid,
+                        fresh=bool(fresh),
+                    )
+            elif probe_uid and fresh:
+                probed_member, probed_in_group = await self.group_roster.probe_member(
+                    event,
+                    platform=ctx.platform,
+                    bot_id=bot_id,
+                    group_id=group_id,
+                    user_id=probe_uid,
+                    fresh=True,
+                )
+            snap = await self.group_roster.get_snapshot(
+                event,
+                platform=ctx.platform,
+                bot_id=bot_id,
+                group_id=group_id,
+                group_name=ctx.group_name,
+                fresh=bool(fresh),
+            )
+            if probed_member is not None and probed_member.user_id not in snap.by_id:
+                snap.by_id[probed_member.user_id] = probed_member
+
+        base_meta: dict[str, Any] = {
+            "ok": True,
+            "action": act,
+            "group_id": group_id,
+            "completeness": snap.completeness,
+            "platform_roster_supported": bool(snap.platform_roster_supported),
+            "source": snap.source,
+            "cache_age_sec": int(snap.cache_age_sec),
+        }
+        if snap.stale:
+            base_meta["stale"] = True
+
+        # --- Action 1: summary ---
+        if act == "summary":
+            owner_dict: dict[str, Any] | None = None
+            if snap.owner_id:
+                om = snap.by_id.get(snap.owner_id)
+                owner_dict = compact_member_summary(
+                    user_id=snap.owner_id,
+                    roster=om,
+                    layer_b=layer_b_by_id.get(snap.owner_id),
+                    clue=clues_by_id.get(snap.owner_id),
+                    now_ts=now_ts,
+                )
+            admins_out: list[dict[str, Any]] = []
+            for aid in snap.admin_ids[:20]:
+                if aid == snap.owner_id:
+                    continue
+                admins_out.append(
+                    compact_member_summary(
+                        user_id=aid,
+                        roster=snap.by_id.get(aid),
+                        layer_b=layer_b_by_id.get(aid),
+                        clue=clues_by_id.get(aid),
+                        now_ts=now_ts,
+                    )
+                )
+            muted_count = sum(1 for m in snap.members if m.shut_up_until > now_ts)
+            payload: dict[str, Any] = {
+                **base_meta,
+                "group_name": sanitize_roster_text(snap.group_name or ctx.group_name, 48),
+                "member_count": snap.member_count,
+                "muted_count": muted_count,
+                "regulars_count": int(layer_b_res.get("total") or len(layer_b_list)),
+            }
+            if snap.max_member_count is not None:
+                payload["max_member_count"] = snap.max_member_count
+            if owner_dict is not None:
+                payload["owner"] = owner_dict
+            if admins_out:
+                payload["admins"] = admins_out
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        # --- Action 2: regulars ---
+        if act == "regulars":
+            reg_sort = "recent_active" if sort_mode in {"recent", "recent_active"} else (
+                "memories" if sort_mode == "memories" else "familiarity"
+            )
+            reg_page = await self.store.list_group_people(
+                bot_id=bot_id,
+                group_id=group_id,
+                platform=ctx.platform,
+                session_id=ctx.session_id,
+                exclude_user_ids=(bot_id,) if bot_id else (),
+                limit=eff_limit,
+                offset=eff_offset,
+                sort=reg_sort,
+            )
+            items_out = [
+                compact_member_summary(
+                    user_id=clean_text(it.get("user_id"), 120),
+                    roster=snap.by_id.get(clean_text(it.get("user_id"), 120)),
+                    layer_b=it,
+                    clue=clues_by_id.get(clean_text(it.get("user_id"), 120)),
+                    now_ts=now_ts,
+                )
+                for it in (reg_page.get("items") or [])
+                if clean_text(it.get("user_id"), 120)
+            ]
+            payload = {
+                **base_meta,
+                "items": items_out,
+                "total": int(reg_page.get("total") or 0),
+                "has_more": bool(reg_page.get("has_more")),
+            }
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        def _matches_role_and_filter(
+            uid: str,
+            roster: RosterMember | None,
+            lb: dict[str, Any] | None,
+        ) -> bool:
+            m_role = roster.role if roster is not None else "member"
+            if role_filter == "owner" and m_role != "owner":
+                return False
+            if role_filter == "admin" and m_role != "admin":
+                return False
+            if role_filter == "staff" and m_role not in {"owner", "admin"}:
+                return False
+            if role_filter == "member" and m_role != "member":
+                return False
+
+            if filt == "muted":
+                return roster is not None and roster.shut_up_until > now_ts
+            if filt == "titled":
+                return roster is not None and bool(roster.title)
+            if filt == "recent_joined":
+                return roster is not None and roster.join_time > 0 and (now_ts - roster.join_time) <= 30 * 86400
+            if filt == "recent_active":
+                if roster is not None and roster.last_sent_time > 0 and (now_ts - roster.last_sent_time) <= 7 * 86400:
+                    return True
+                return bool(lb and int(lb.get("recent_active_days_30d") or 0) > 0)
+            if filt == "inactive":
+                if roster is None:
+                    return False
+                return roster.last_sent_time == 0 or (now_ts - roster.last_sent_time) >= 30 * 86400
+            if filt == "bots":
+                return roster is not None and bool(roster.is_robot)
+            if filt == "known_only":
+                return lb is not None
+            return True
+
+        def _candidate_name_pools(
+            uid: str,
+            roster: RosterMember | None,
+            lb: dict[str, Any] | None,
+            clue: dict[str, Any] | None,
+        ) -> tuple[list[str], list[str]]:
+            primaries: list[str] = []
+            aliases: list[str] = []
+            if roster is not None:
+                if roster.card:
+                    primaries.append(roster.card)
+                if roster.nickname:
+                    primaries.append(roster.nickname)
+                if roster.title:
+                    aliases.append(roster.title)
+            if lb is not None:
+                for p in (lb.get("group_card"), lb.get("display_name"), lb.get("platform_nickname")):
+                    if p:
+                        primaries.append(str(p))
+                for a in (lb.get("aliases") or ()):
+                    if a:
+                        aliases.append(str(a))
+            if clue is not None:
+                for p in (clue.get("admin_nickname"), clue.get("group_card"), clue.get("platform_nickname")):
+                    if p:
+                        primaries.append(str(p))
+                for a in (clue.get("known_names") or ()):
+                    if a:
+                        aliases.append(str(a))
+                for r in (clue.get("recent_renames") or ()):
+                    if isinstance(r, dict):
+                        if r.get("old"):
+                            aliases.append(str(r["old"]))
+                        if r.get("new"):
+                            aliases.append(str(r["new"]))
+            return primaries, aliases
+
+        # Candidate universe: STRICTLY union of live roster in THIS group, Layer-B group_public
+        # regulars in THIS group, and CEP group-observed clues in THIS group.
+        # Private-only users outside this group are 100% absent from candidate_uids!
+        candidate_uids: list[str] = list(
+            dict.fromkeys(
+                [
+                    *(m.user_id for m in snap.members),
+                    *layer_b_by_id.keys(),
+                    *clues_by_id.keys(),
+                ]
+            )
+        )
+
+        # --- Action 3: search ---
+        if act == "search":
+            if not clean_q:
+                return {"ok": False, "error": "search_requires_query", "group_id": group_id}
+            scored: list[tuple[tuple[int, int, int, int, int], str]] = []
+            for uid in candidate_uids:
+                roster = snap.by_id.get(uid)
+                lb = layer_b_by_id.get(uid)
+                clue = clues_by_id.get(uid)
+                if not _matches_role_and_filter(uid, roster, lb):
+                    continue
+                primaries, aliases = _candidate_name_pools(uid, roster, lb, clue)
+                mscore = score_candidate_match(
+                    clean_q,
+                    user_id=uid,
+                    primary_names=primaries,
+                    alias_names=aliases,
+                )
+                if mscore <= 0:
+                    continue
+                in_grp = 1 if roster is not None else 0
+                fam = int(lb.get("group_familiarity") or 0) if lb else 0
+                last_sent = roster.last_sent_time if roster is not None else 0
+                r_neg = -role_rank(roster.role if roster is not None else "member")
+                scored.append(((mscore, in_grp, fam, last_sent, r_neg), uid))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            total_matched = len(scored)
+            page_uids = [uid for _, uid in scored[eff_offset : eff_offset + eff_limit]]
+            items_out = [
+                compact_member_summary(
+                    user_id=uid,
+                    roster=snap.by_id.get(uid),
+                    layer_b=layer_b_by_id.get(uid),
+                    clue=clues_by_id.get(uid),
+                    now_ts=now_ts,
+                    include_known_flag=True,
+                )
+                for uid in page_uids
+            ]
+            payload = {
+                **base_meta,
+                "query": sanitize_roster_text(clean_q, 64),
+                "items": items_out,
+                "total_matched": total_matched,
+                "has_more": (eff_offset + len(items_out)) < total_matched,
+            }
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        # --- Action 4: member ---
+        if act == "member":
+            target_uid = clean_uid
+            if not target_uid and clean_q:
+                best_key: tuple[int, int, int, int, int] | None = None
+                for uid in candidate_uids:
+                    roster = snap.by_id.get(uid)
+                    lb = layer_b_by_id.get(uid)
+                    clue = clues_by_id.get(uid)
+                    primaries, aliases = _candidate_name_pools(uid, roster, lb, clue)
+                    mscore = score_candidate_match(
+                        clean_q,
+                        user_id=uid,
+                        primary_names=primaries,
+                        alias_names=aliases,
+                    )
+                    if mscore <= 0:
+                        continue
+                    key = (
+                        mscore,
+                        1 if roster is not None else 0,
+                        int(lb.get("group_familiarity") or 0) if lb else 0,
+                        roster.last_sent_time if roster is not None else 0,
+                        -role_rank(roster.role if roster is not None else "member"),
+                    )
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        target_uid = uid
+            if not target_uid:
+                return enforce_people_payload_budget(
+                    {**base_meta, "found": False, "member": None},
+                    max_bytes=MAX_PEOPLE_PAYLOAD_BYTES,
+                )
+            roster_member = probed_member if (probed_member and probed_member.user_id == target_uid) else snap.by_id.get(target_uid)
+            lb = layer_b_by_id.get(target_uid)
+            clue = clues_by_id.get(target_uid)
+            if roster_member is None and lb is None and clue is None:
+                # Strictly NOT in this group and ZERO group_public memories in this group:
+                # never probe global/private identities!
+                return enforce_people_payload_budget(
+                    {
+                        **base_meta,
+                        "found": False,
+                        "in_group": False if probed_in_group is False else (False if snap.completeness == "full" else None),
+                        "known_in_this_group": False,
+                        "member": None,
+                    },
+                    max_bytes=MAX_PEOPLE_PAYLOAD_BYTES,
+                )
+            group_mems = (
+                await self.store.get_group_person_memories(
+                    bot_id=bot_id,
+                    group_id=group_id,
+                    user_id=target_uid,
+                    platform=ctx.platform,
+                    limit=3,
+                )
+                if lb is not None
+                else []
+            )
+            detail = format_member_detail(
+                user_id=target_uid,
+                roster=roster_member,
+                in_group=probed_in_group if probed_in_group is not None else (True if roster_member is not None else (False if snap.completeness == "full" else None)),
+                layer_b=lb,
+                clue=clue,
+                group_memories=group_mems,
+                now_ts=now_ts,
+            )
+            payload = {**base_meta, "found": True, "member": detail}
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        # --- Action 5: list ---
+        filtered_uids = [
+            uid
+            for uid in candidate_uids
+            if _matches_role_and_filter(uid, snap.by_id.get(uid), layer_b_by_id.get(uid))
+        ]
+        eff_sort = sort_mode or (
+            "recent_joined"
+            if filt == "recent_joined"
+            else (
+                "inactive"
+                if filt == "inactive"
+                else (
+                    "recent_active"
+                    if filt == "recent_active"
+                    else ("role" if role_filter in {"staff", "owner", "admin"} else "familiarity")
+                )
+            )
+        )
+
+        def _list_sort_key(uid: str) -> tuple[Any, ...]:
+            roster = snap.by_id.get(uid)
+            lb = layer_b_by_id.get(uid)
+            fam = int(lb.get("group_familiarity") or 0) if lb else 0
+            last_sent = roster.last_sent_time if roster is not None else 0
+            join_t = roster.join_time if roster is not None else 0
+            r_neg = -role_rank(roster.role if roster is not None else "member")
+            in_grp = 1 if roster is not None else 0
+            if eff_sort == "role":
+                return (r_neg, fam, last_sent, in_grp)
+            if eff_sort == "recent_joined":
+                return (join_t, in_grp, fam)
+            if eff_sort == "recent_active":
+                return (last_sent, fam, in_grp)
+            if eff_sort == "inactive":
+                # Oldest/zero last_sent first -> negate timestamp (0 -> oldest)
+                return (-last_sent if last_sent > 0 else 1, -fam, in_grp)
+            return (fam, in_grp, last_sent, r_neg)
+
+        filtered_uids.sort(key=_list_sort_key, reverse=True)
+        total_matched = len(filtered_uids)
+        page_uids = filtered_uids[eff_offset : eff_offset + eff_limit]
+        items_out = [
+            compact_member_summary(
+                user_id=uid,
+                roster=snap.by_id.get(uid),
+                layer_b=layer_b_by_id.get(uid),
+                clue=clues_by_id.get(uid),
+                now_ts=now_ts,
+                include_known_flag=True,
+            )
+            for uid in page_uids
+        ]
+        payload = {
+            **base_meta,
+            "items": items_out,
+            "total_matched": total_matched,
+            "has_more": (eff_offset + len(items_out)) < total_matched,
+        }
+        return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
 
     _RECALL_TOOL_MAX_JSON_CHARS = 12000
     _RECALL_TOOL_ITEM_CONTENT_MAX_CHARS = 600

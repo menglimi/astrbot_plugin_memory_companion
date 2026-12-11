@@ -189,7 +189,22 @@ class GhostPersonWeightStoreTests(unittest.IsolatedAsyncioTestCase):
         secondary = await self.store.person_weight(
             user_id="u-bridge", platform="onebot_qq", bot_id="bot-main"
         )
-        self.assertGreater(primary["weight"], secondary["weight"])
+        # aiocqhttp and onebot_qq coalesce into canonical platform "qq" (single row, equal weight).
+        self.assertEqual(primary["weight"], secondary["weight"])
+        # An unrelated platform family (e.g. telegram) stays isolated with its own lower weight.
+        await self.store.insert_memory(
+            _record(
+                "m-tg-0",
+                "u-bridge",
+                "跨平台一条记忆。",
+                owner_bot_id="bot-main",
+                platform="telegram",
+            )
+        )
+        tg_weight = await self.store.person_weight(
+            user_id="u-bridge", platform="telegram", bot_id="bot-main"
+        )
+        self.assertGreater(primary["weight"], tg_weight["weight"])
         before_rows = self._weight_rows("u-bridge")
         self.assertEqual(2, len(before_rows))
 
@@ -286,7 +301,7 @@ class GhostPersonWeightStoreTests(unittest.IsolatedAsyncioTestCase):
         keys = {(r["bot_id"], r["platform"], r["user_id"]) for r in rows}
         self.assertNotIn(("", "android", "u-real"), keys)
         self.assertNotIn(("bot-main", "android", "u-real"), keys)
-        self.assertIn(("bot-main", "aiocqhttp", "u-real"), keys)
+        self.assertIn(("bot-main", "qq", "u-real"), keys)
         self.assertIn(("bot-main", "qq", "u-legacy"), keys)
         self.assertIn(("bot-main", "qq", "u-manual"), keys)
 
