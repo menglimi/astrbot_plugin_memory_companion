@@ -3627,6 +3627,66 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if task is not None:
             self._acl_reconcile_status["state"] = "scheduled"
 
+    _MAINTENANCE_BARRIER_INFO_DELAY_SECONDS: float = 60.0
+    _MAINTENANCE_BARRIER_INFO_INTERVAL_SECONDS: float = 60.0
+
+    @staticmethod
+    def _is_maintenance_barrier_error(exc: BaseException | None) -> bool:
+        """Return True when *exc* (or its cause chain) is a routine DB maintenance barrier."""
+        current: BaseException | None = exc
+        seen: set[int] = set()
+        for _ in range(6):
+            if current is None or id(current) in seen:
+                break
+            seen.add(id(current))
+            if "maintenance barrier active" in str(current).lower():
+                return True
+            current = current.__cause__ or current.__context__
+        return False
+
+    def _clear_maintenance_barrier_backoff(self, task_label: str) -> None:
+        state = getattr(self, "_barrier_backoff_log_state", None)
+        if isinstance(state, dict):
+            state.pop(task_label, None)
+
+    def _log_maintenance_barrier_backoff(
+        self,
+        task_label: str,
+        exc: BaseException,
+        *,
+        detail: str = "",
+    ) -> None:
+        """Downgrade routine maintenance-barrier backoff logs to DEBUG (rate-limited INFO if prolonged)."""
+        now = time.monotonic()
+        state = getattr(self, "_barrier_backoff_log_state", None)
+        if not isinstance(state, dict):
+            state = {}
+            self._barrier_backoff_log_state = state
+        first_seen, last_info = state.get(task_label, (now, None))
+        elapsed = max(0.0, now - first_seen)
+        suffix = f" ({detail})" if detail else ""
+        desc = self._describe_exception(exc)
+        info_delay = float(getattr(self, "_MAINTENANCE_BARRIER_INFO_DELAY_SECONDS", 60.0))
+        info_interval = float(getattr(self, "_MAINTENANCE_BARRIER_INFO_INTERVAL_SECONDS", 60.0))
+        if elapsed >= info_delay and (last_info is None or (now - last_info) >= info_interval):
+            state[task_label] = (first_seen, now)
+            logger.info(
+                "[MemoryCompanion] %s 等待维护屏障释放已持续 %.0fs%s，继续安静退避: %s",
+                task_label,
+                elapsed,
+                suffix,
+                desc,
+            )
+            return
+        if task_label not in state:
+            state[task_label] = (first_seen, last_info)
+        logger.debug(
+            "[MemoryCompanion] %s 遇维护屏障，安静退避等待下轮%s: %s",
+            task_label,
+            suffix,
+            desc,
+        )
+
     async def _acl_projection_reconcile_loop(self) -> None:
         interval_seconds = float(self._ACL_RECONCILE_INTERVAL_SECONDS)
         await asyncio.sleep(max(5.0, interval_seconds / 4))
@@ -3634,6 +3694,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             try:
                 self._acl_reconcile_status["state"] = "running"
                 result = await self._run_store_sync(self.store.reconcile_caches_sync)
+                self._clear_maintenance_barrier_backoff("ACL 投影对账")
                 self._acl_reconcile_status.update(
                     {
                         "state": "scheduled",
@@ -3646,14 +3707,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._acl_reconcile_status.update(
-                    {
-                        "state": "degraded",
-                        "last_error": self._describe_exception(exc),
-                        "last_completed_at": utc_now(),
-                    }
-                )
-                logger.warning("[MemoryCompanion] ACL 投影对账失败: %s", exc, exc_info=True)
+                if self._is_maintenance_barrier_error(exc):
+                    self._acl_reconcile_status.update(
+                        {
+                            "state": "scheduled",
+                            "last_error": "",
+                        }
+                    )
+                    self._log_maintenance_barrier_backoff("ACL 投影对账", exc)
+                else:
+                    self._clear_maintenance_barrier_backoff("ACL 投影对账")
+                    self._acl_reconcile_status.update(
+                        {
+                            "state": "degraded",
+                            "last_error": self._describe_exception(exc),
+                            "last_completed_at": utc_now(),
+                        }
+                    )
+                    logger.warning("[MemoryCompanion] ACL 投影对账失败: %s", exc, exc_info=True)
             await asyncio.sleep(interval_seconds)
 
     def _ensure_wal_checkpoint_loop(self) -> None:
@@ -3697,6 +3768,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             try:
                 self._wal_checkpoint_status["state"] = "running"
                 result = await self.store.wal_checkpoint_truncate(min_wal_bytes=min_wal_bytes)
+                self._clear_maintenance_barrier_backoff("WAL checkpoint")
                 self._wal_checkpoint_status.update(
                     {
                         "state": "scheduled",
@@ -3708,14 +3780,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._wal_checkpoint_status.update(
-                    {
-                        "state": "degraded",
-                        "last_error": self._describe_exception(exc),
-                        "last_completed_at": utc_now(),
-                    }
-                )
-                logger.warning("[MemoryCompanion] WAL checkpoint 任务失败: %s", exc, exc_info=True)
+                if self._is_maintenance_barrier_error(exc):
+                    self._wal_checkpoint_status.update(
+                        {
+                            "state": "scheduled",
+                            "last_error": "",
+                        }
+                    )
+                    self._log_maintenance_barrier_backoff("WAL checkpoint", exc)
+                else:
+                    self._clear_maintenance_barrier_backoff("WAL checkpoint")
+                    self._wal_checkpoint_status.update(
+                        {
+                            "state": "degraded",
+                            "last_error": self._describe_exception(exc),
+                            "last_completed_at": utc_now(),
+                        }
+                    )
+                    logger.warning("[MemoryCompanion] WAL checkpoint 任务失败: %s", exc, exc_info=True)
             await asyncio.sleep(interval_seconds)
 
     def _ensure_lifecycle_maintenance_dispatcher(self) -> None:
@@ -4015,11 +4097,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 try:
                     await self.auto_distill_core_memory(only_if_dirty=True)
                 except Exception as exc:
-                    logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
+                    if self._is_maintenance_barrier_error(exc):
+                        self._log_maintenance_barrier_backoff("核心记忆自动沉淀", exc)
+                    else:
+                        logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
                 try:
                     await self.recover_transient_quarantined_batches()
                 except Exception as exc:
-                    logger.warning("[MemoryCompanion] 自动解冻瞬时错误隔离批次失败: %s", exc)
+                    if self._is_maintenance_barrier_error(exc):
+                        self._log_maintenance_barrier_backoff("自动解冻瞬时错误隔离批次", exc)
+                    else:
+                        logger.warning("[MemoryCompanion] 自动解冻瞬时错误隔离批次失败: %s", exc)
                 quarantine_days = self.config.int("memory_summary.quarantine_auto_retry_days", 7)
                 if quarantine_days > 0:
                     await self.store.reap_stale_quarantined_batches(
@@ -4029,7 +4117,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 try:
                     await self.maybe_run_daily_backup()
                 except Exception as exc:
-                    logger.warning("[MemoryCompanion] 每日自动滚动备份失败: %s", exc)
+                    if self._is_maintenance_barrier_error(exc):
+                        self._log_maintenance_barrier_backoff("每日自动滚动备份", exc)
+                    else:
+                        logger.warning("[MemoryCompanion] 每日自动滚动备份失败: %s", exc)
+                self._clear_maintenance_barrier_backoff("自动自然遗忘维护")
                 self._maintenance_dispatch_status.update(
                     {
                         "state": "scheduled",
@@ -4040,14 +4132,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._maintenance_dispatch_status.update(
-                    {
-                        "state": "degraded",
-                        "last_error": self._describe_exception(exc),
-                        "last_completed_at": utc_now(),
-                    }
-                )
-                logger.warning("[MemoryCompanion] 自动自然遗忘维护失败: %s", exc, exc_info=True)
+                if self._is_maintenance_barrier_error(exc):
+                    self._maintenance_dispatch_status.update(
+                        {
+                            "state": "scheduled",
+                            "last_error": "",
+                        }
+                    )
+                    self._log_maintenance_barrier_backoff("自动自然遗忘维护", exc)
+                else:
+                    self._clear_maintenance_barrier_backoff("自动自然遗忘维护")
+                    self._maintenance_dispatch_status.update(
+                        {
+                            "state": "degraded",
+                            "last_error": self._describe_exception(exc),
+                            "last_completed_at": utc_now(),
+                        }
+                    )
+                    logger.warning("[MemoryCompanion] 自动自然遗忘维护失败: %s", exc, exc_info=True)
             await asyncio.sleep(interval_hours * 3600)
 
     def _ensure_summary_drain_dispatcher(self) -> None:
@@ -4076,22 +4178,34 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         retired = await self.store.close_orphan_retry_batches()
                         if retired:
                             logger.info("[MemoryCompanion] 清理无原文的排队批次: %s 条", retired)
+                        self._clear_maintenance_barrier_backoff("清理无原文批次")
+                        orphan_cleaned = True
                     except Exception as exc:
-                        logger.warning("[MemoryCompanion] 清理无原文批次失败: %s", exc)
-                    orphan_cleaned = True
+                        if self._is_maintenance_barrier_error(exc):
+                            self._log_maintenance_barrier_backoff("清理无原文批次", exc)
+                        else:
+                            self._clear_maintenance_barrier_backoff("清理无原文批次")
+                            logger.warning("[MemoryCompanion] 清理无原文批次失败: %s", exc)
+                            orphan_cleaned = True
                 try:
                     distilled = await self.auto_distill_core_memory(only_if_dirty=True)
+                    self._clear_maintenance_barrier_backoff("核心记忆自动沉淀")
                     if distilled and distilled.get("created"):
                         logger.info(
                             "[MemoryCompanion] 核心记忆自动沉淀: %s 块", distilled.get("created")
                         )
                 except Exception as exc:
-                    logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
+                    if self._is_maintenance_barrier_error(exc):
+                        self._log_maintenance_barrier_backoff("核心记忆自动沉淀", exc)
+                    else:
+                        self._clear_maintenance_barrier_backoff("核心记忆自动沉淀")
+                        logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
                 per_round = max(1, self.config.int("memory_summary.auto_drain_sessions_per_round", 5))
                 sessions = await self.store.list_summary_backlog_sessions(limit=per_round)
                 self._summary_drain_status.update(
                     {"state": "running", "last_result": "backlog=%d" % len(sessions), "last_error": ""}
                 )
+                barrier_hit = False
                 for item in sessions:
                     if self._closing or self._closed:
                         break
@@ -4107,6 +4221,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         continue
                     try:
                         memory_id = await self.maybe_summarize_session(ctx, allow_aged_backlog=True)
+                        self._clear_maintenance_barrier_backoff("自动消化")
                         if memory_id:
                             logger.info(
                                 "[MemoryCompanion] 自动消化完成: session=%s memory=%s", session_id, memory_id
@@ -4119,22 +4234,36 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        if self._is_maintenance_barrier_error(exc):
+                            barrier_hit = True
+                            self._log_maintenance_barrier_backoff(
+                                "自动消化", exc, detail=f"session={session_id}"
+                            )
+                            break
+                        self._clear_maintenance_barrier_backoff("自动消化")
                         logger.warning(
                             "[MemoryCompanion] 自动消化失败: session=%s error=%s",
                             session_id,
                             self._describe_exception(exc),
                         )
                     await asyncio.sleep(2)
+                if not barrier_hit:
+                    self._clear_maintenance_barrier_backoff("自动消化循环")
                 self._summary_drain_status.update(
                     {"state": "scheduled", "last_completed_at": utc_now()}
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._summary_drain_status.update(
-                    {"state": "degraded", "last_error": self._describe_exception(exc)}
-                )
-                logger.warning("[MemoryCompanion] 自动消化循环异常: %s", exc, exc_info=True)
+                if self._is_maintenance_barrier_error(exc):
+                    self._summary_drain_status.update({"state": "scheduled", "last_error": ""})
+                    self._log_maintenance_barrier_backoff("自动消化循环", exc)
+                else:
+                    self._clear_maintenance_barrier_backoff("自动消化循环")
+                    self._summary_drain_status.update(
+                        {"state": "degraded", "last_error": self._describe_exception(exc)}
+                    )
+                    logger.warning("[MemoryCompanion] 自动消化循环异常: %s", exc, exc_info=True)
             await asyncio.sleep(
                 max(60, self.config.int("memory_summary.auto_drain_interval_minutes", 10) * 60)
             )
@@ -11026,12 +11155,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     if not transient_unfrozen:
                         try:
                             await self.recover_transient_quarantined_batches()
+                            self._clear_maintenance_barrier_backoff("恢复巡检自动解冻隔离批次")
+                            transient_unfrozen = True
                         except Exception as exc:
-                            logger.warning(
-                                "[MemoryCompanion] 恢复巡检自动解冻瞬时错误隔离批次失败: error=%s",
-                                self._describe_exception(exc),
-                            )
-                        transient_unfrozen = True
+                            if self._is_maintenance_barrier_error(exc):
+                                self._log_maintenance_barrier_backoff("恢复巡检自动解冻隔离批次", exc)
+                            else:
+                                self._clear_maintenance_barrier_backoff("恢复巡检自动解冻隔离批次")
+                                logger.warning(
+                                    "[MemoryCompanion] 恢复巡检自动解冻瞬时错误隔离批次失败: error=%s",
+                                    self._describe_exception(exc),
+                                )
+                                transient_unfrozen = True
                     if self.config.int("memory_summary.max_calls_per_session_hour", 24) == 0:
                         await self.store.release_summary_budget_deferrals()
                     active_sessions = {
@@ -11163,6 +11298,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             continue
                         self._summary_workers[session_id] = task
                         scheduled += 1
+                    self._clear_maintenance_barrier_backoff("摘要恢复调度器")
                     self._summary_recovery_status.update(
                         state="running",
                         last_error="",
@@ -11173,13 +11309,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    message = self._describe_exception(exc)
-                    self._summary_recovery_status.update(state="degraded", last_error=message)
-                    logger.warning(
-                        "[MemoryCompanion] 摘要恢复调度器本轮失败: error=%s",
-                        message,
-                        exc_info=True,
-                    )
+                    if self._is_maintenance_barrier_error(exc):
+                        self._summary_recovery_status.update(state="scheduled", last_error="")
+                        self._log_maintenance_barrier_backoff("摘要恢复调度器", exc)
+                    else:
+                        self._clear_maintenance_barrier_backoff("摘要恢复调度器")
+                        message = self._describe_exception(exc)
+                        self._summary_recovery_status.update(state="degraded", last_error=message)
+                        logger.warning(
+                            "[MemoryCompanion] 摘要恢复调度器本轮失败: error=%s",
+                            message,
+                            exc_info=True,
+                        )
                 await asyncio.sleep(poll_interval)
         except asyncio.CancelledError:
             self._summary_recovery_status.update(state="stopped")

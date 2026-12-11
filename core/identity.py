@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -18,38 +19,189 @@ except ImportError:  # Existing standalone core.* test/import compatibility.
 from .models import EntityRef, SessionContext, clean_text, normalize_explicit_person_binding
 
 
+_IDENTITY_CACHE_TTL_SECONDS: float = 5.0
 _IDENTITY_CACHE_LOCK = threading.RLock()
-_ALIAS_CACHE: dict[str, Any] = {"path": "", "mtime": None, "size": None, "map": {}}
-_CONFIG_CACHE: dict[str, Any] = {"path": "", "mtime": None, "size": None, "enabled": False}
+
+
+class _IdentityCacheDict(dict):
+    """Dict backing identity caches; external mutations invalidate TTL freshness."""
+
+    __slots__ = ("_checked_at", "_checked_key")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._checked_at: float | None = None
+        self._checked_key: Any = None
+
+    def _invalidate_ttl(self) -> None:
+        self._checked_at = None
+        self._checked_key = None
+
+    def _commit(
+        self, values: Mapping[str, Any], *, checked_at: float | None, checked_key: Any
+    ) -> None:
+        super().update(values)
+        self._checked_at = checked_at
+        self._checked_key = checked_key
+
+    def clear(self) -> None:
+        super().clear()
+        self._invalidate_ttl()
+
+    def pop(self, *args: Any) -> Any:
+        self._invalidate_ttl()
+        return super().pop(*args)
+
+    def popitem(self) -> Any:
+        self._invalidate_ttl()
+        return super().popitem()
+
+    def setdefault(self, *args: Any) -> Any:
+        self._invalidate_ttl()
+        return super().setdefault(*args)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        super().update(*args, **kwargs)
+        self._invalidate_ttl()
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        self._invalidate_ttl()
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self._invalidate_ttl()
+
+
+_ALIAS_CACHE: _IdentityCacheDict = _IdentityCacheDict(
+    {"path": "", "mtime": None, "size": None, "map": {}}
+)
+_CONFIG_CACHE: _IdentityCacheDict = _IdentityCacheDict(
+    {"path": "", "mtime": None, "size": None, "enabled": False}
+)
+_DATA_ROOT_CACHE: dict[str, Any] = {"key": None, "checked_at": None, "value": None}
+_PATH_CACHE: dict[str, tuple[Any, float, str]] = {}
+_PLUGIN_DIR_INFO_CACHE: tuple[str, tuple[str, str, str]] | None = None
 _DEFAULT_PLUGIN_DIR_NAME = "astrbot_plugin_memory_companion"
+
+
+def _identity_cache_ttl() -> float:
+    try:
+        ttl = float(_IDENTITY_CACHE_TTL_SECONDS)
+    except (TypeError, ValueError):
+        return 0.0
+    return ttl if ttl > 0.0 else 0.0
+
+
+def _astrbot_data_path_callable() -> Any:
+    mod = sys.modules.get("astrbot.core.utils.astrbot_path")
+    return getattr(mod, "get_astrbot_data_path", None) if mod is not None else None
+
+
+def _path_cache_key() -> tuple[Any, ...]:
+    return (
+        str(os.environ.get("ASTRBOT_ROOT") or "").strip(),
+        _resolve_astrbot_data_root,
+        _astrbot_data_path_callable(),
+        __file__,
+    )
+
+
+def _config_cache_key() -> tuple[Any, ...]:
+    return (
+        _identity_config_path,
+        _resolve_astrbot_data_root,
+        str(os.environ.get("ASTRBOT_ROOT") or "").strip(),
+        _astrbot_data_path_callable(),
+        __file__,
+    )
+
+
+def _alias_cache_key() -> tuple[Any, ...]:
+    return (
+        _identity_alias_path,
+        _resolve_astrbot_data_root,
+        str(os.environ.get("ASTRBOT_ROOT") or "").strip(),
+        _astrbot_data_path_callable(),
+        __file__,
+    )
+
+
+def clear_identity_cache() -> None:
+    """Clear all cached identity paths, merge flags, and alias mappings."""
+    global _PLUGIN_DIR_INFO_CACHE
+    with _IDENTITY_CACHE_LOCK:
+        _PLUGIN_DIR_INFO_CACHE = None
+        _DATA_ROOT_CACHE["key"] = None
+        _DATA_ROOT_CACHE["checked_at"] = None
+        _DATA_ROOT_CACHE["value"] = None
+        _PATH_CACHE.clear()
+        _CONFIG_CACHE._commit(
+            {"path": "", "mtime": None, "size": None, "enabled": False},
+            checked_at=None,
+            checked_key=None,
+        )
+        _ALIAS_CACHE._commit(
+            {"path": "", "mtime": None, "size": None, "map": {}},
+            checked_at=None,
+            checked_key=None,
+        )
 
 
 def _resolve_astrbot_data_root() -> str | None:
     """Resolve AstrBot's active data directory (desktop / custom ASTRBOT_ROOT aware)."""
+    ttl = _identity_cache_ttl()
+    env_root = str(os.environ.get("ASTRBOT_ROOT") or "").strip()
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        checked_at = _DATA_ROOT_CACHE["checked_at"]
+        if ttl > 0.0 and checked_at is not None:
+            lookup_key = (env_root, _astrbot_data_path_callable())
+            if _DATA_ROOT_CACHE["key"] == lookup_key and (now - checked_at) < ttl:
+                return _DATA_ROOT_CACHE["value"]
+    resolved_root: str | None = None
     try:
         from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
         resolved = str(get_astrbot_data_path() or "").strip()
         if resolved:
-            return os.path.realpath(resolved)
+            resolved_root = os.path.realpath(resolved)
     except Exception:
         pass
-    env_root = str(os.environ.get("ASTRBOT_ROOT") or "").strip()
-    if env_root:
-        return os.path.realpath(os.path.join(env_root, "data"))
-    return None
+    if resolved_root is None and env_root:
+        resolved_root = os.path.realpath(os.path.join(env_root, "data"))
+    with _IDENTITY_CACHE_LOCK:
+        _DATA_ROOT_CACHE["key"] = (env_root, _astrbot_data_path_callable())
+        _DATA_ROOT_CACHE["checked_at"] = now
+        _DATA_ROOT_CACHE["value"] = resolved_root
+    return resolved_root
 
 
 def _plugin_dir_and_name() -> tuple[str, str, str]:
-    here = os.path.abspath(__file__)
+    global _PLUGIN_DIR_INFO_CACHE
+    file_path = __file__
+    cached = _PLUGIN_DIR_INFO_CACHE
+    if cached is not None and cached[0] == file_path:
+        return cached[1]
+    here = os.path.abspath(file_path)
     plugin_dir = os.path.dirname(os.path.dirname(here))          # .../data/plugins/<name>
     legacy_data_root = os.path.dirname(os.path.dirname(plugin_dir))  # .../data
     name = os.path.basename(plugin_dir) or _DEFAULT_PLUGIN_DIR_NAME
-    return plugin_dir, legacy_data_root, name
+    info = (plugin_dir, legacy_data_root, name)
+    _PLUGIN_DIR_INFO_CACHE = (file_path, info)
+    return info
 
 
 def _identity_alias_path() -> str:
     """插件数据目录下的身份映射表。"""
+    ttl = _identity_cache_ttl()
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        cached = _PATH_CACHE.get("alias")
+        if ttl > 0.0 and cached is not None:
+            c_key, c_at, c_val = cached
+            if c_key == _path_cache_key() and (now - c_at) < ttl:
+                return c_val
     plugin_dir, legacy_data_root, name = _plugin_dir_and_name()
     candidates: list[str] = []
     data_root = _resolve_astrbot_data_root()
@@ -63,14 +215,26 @@ def _identity_alias_path() -> str:
             )
     candidates.append(os.path.join(legacy_data_root, "plugin_data", name, "identity_alias.json"))
     candidates.append(os.path.join(plugin_dir, "identity_alias.json"))
+    selected = candidates[0]
     for path in candidates:
         if os.path.exists(path):
-            return path
-    return candidates[0]
+            selected = path
+            break
+    with _IDENTITY_CACHE_LOCK:
+        _PATH_CACHE["alias"] = (_path_cache_key(), now, selected)
+    return selected
 
 
 def _identity_config_path() -> str:
     """插件配置：优先基于 get_astrbot_data_path() 解析 <data>/config/<plugin>_config.json。"""
+    ttl = _identity_cache_ttl()
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        cached = _PATH_CACHE.get("config")
+        if ttl > 0.0 and cached is not None:
+            c_key, c_at, c_val = cached
+            if c_key == _path_cache_key() and (now - c_at) < ttl:
+                return c_val
     _plugin_dir, legacy_data_root, name = _plugin_dir_and_name()
     candidates: list[str] = []
     data_root = _resolve_astrbot_data_root()
@@ -81,10 +245,14 @@ def _identity_config_path() -> str:
                 os.path.join(data_root, "config", f"{_DEFAULT_PLUGIN_DIR_NAME}_config.json")
             )
     candidates.append(os.path.join(legacy_data_root, "config", f"{name}_config.json"))
+    selected = candidates[0]
     for path in candidates:
         if os.path.exists(path):
-            return path
-    return candidates[0]
+            selected = path
+            break
+    with _IDENTITY_CACHE_LOCK:
+        _PATH_CACHE["config"] = (_path_cache_key(), now, selected)
+    return selected
 
 
 def _stat_file_signature(path: str) -> tuple[str, int | None, int | None]:
@@ -143,32 +311,56 @@ def save_identity_aliases(mapping: Mapping[str, Any], path: str | None = None) -
         if str(k).strip() and str(v).strip()
     }
     with _IDENTITY_CACHE_LOCK:
-        target = str(path) if path else _identity_alias_path()
+        now = time.monotonic()
+        default_target = _identity_alias_path()
+        target = str(path) if path else default_target
         written = _atomic_write_json_file(target, cleaned)
         sig_path, mtime_ns, size = _stat_file_signature(written)
-        _ALIAS_CACHE["path"] = sig_path
-        _ALIAS_CACHE["mtime"] = mtime_ns
-        _ALIAS_CACHE["size"] = size
-        _ALIAS_CACHE["map"] = dict(cleaned)
+        fresh_key = _alias_cache_key()
+        same_target = (
+            not path
+            or os.path.normcase(os.path.abspath(sig_path))
+            == os.path.normcase(os.path.abspath(default_target))
+        )
+        if same_target:
+            _PATH_CACHE["alias"] = (_path_cache_key(), now, sig_path)
+        _ALIAS_CACHE._commit(
+            {"path": sig_path, "mtime": mtime_ns, "size": size, "map": dict(cleaned)},
+            checked_at=now if same_target else None,
+            checked_key=fresh_key if same_target else None,
+        )
         return written
 
 
 def identity_merge_enabled() -> bool:
     """跨平台身份归一开关，默认关闭（不配置就不改变任何行为）。"""
     try:
+        ttl = _identity_cache_ttl()
+        now = time.monotonic()
         with _IDENTITY_CACHE_LOCK:
+            if (
+                ttl > 0.0
+                and _CONFIG_CACHE._checked_at is not None
+                and _CONFIG_CACHE._checked_key == _config_cache_key()
+                and (now - _CONFIG_CACHE._checked_at) < ttl
+            ):
+                return bool(_CONFIG_CACHE.get("enabled", False))
             path = _identity_config_path()
             sig_path, mtime_ns, size = _stat_file_signature(path)
             cached_path = _CONFIG_CACHE.get("path")
             cached_mtime = _CONFIG_CACHE.get("mtime")
             cached_size = _CONFIG_CACHE.get("size")
+            fresh_key = _config_cache_key()
             if cached_path == sig_path and cached_mtime == mtime_ns and cached_size == size:
+                _CONFIG_CACHE._checked_at = now
+                _CONFIG_CACHE._checked_key = fresh_key
                 return bool(_CONFIG_CACHE.get("enabled", False))
             if mtime_ns is None:
-                _CONFIG_CACHE["path"] = sig_path
-                _CONFIG_CACHE["mtime"] = None
-                _CONFIG_CACHE["size"] = None
-                _CONFIG_CACHE["enabled"] = False
+                _CONFIG_CACHE._commit(
+                    {"path": sig_path, "mtime": None, "size": None, "enabled": False},
+                    checked_at=now,
+                    checked_key=fresh_key,
+                )
                 return False
             with open(sig_path, encoding="utf-8-sig") as fh:
                 cfg = json.load(fh)
@@ -179,10 +371,11 @@ def identity_merge_enabled() -> bool:
                     enabled = bool(section.get("merge_platform_accounts", False))
                 if "merge_platform_accounts" in cfg:
                     enabled = bool(cfg.get("merge_platform_accounts"))
-            _CONFIG_CACHE["path"] = sig_path
-            _CONFIG_CACHE["mtime"] = mtime_ns
-            _CONFIG_CACHE["size"] = size
-            _CONFIG_CACHE["enabled"] = enabled
+            _CONFIG_CACHE._commit(
+                {"path": sig_path, "mtime": mtime_ns, "size": size, "enabled": enabled},
+                checked_at=now,
+                checked_key=fresh_key,
+            )
             return enabled
     except Exception:
         return False
@@ -192,7 +385,7 @@ def canonical_user_id(user_id):
     """把同一人在不同平台的账号归一到主 id（补丁）。
 
     映射表放在插件数据目录：data/plugin_data/astrbot_plugin_memory_companion/identity_alias.json
-    形如 {"ou_xxx": "302578963"}；文件改动后下一条消息生效。
+    形如 {"ou_xxx": "302578963"}；文件改动后会在短 TTL 刷新周期内生效。
     """
     value = clean_text(user_id, 120)
     if not value:
@@ -200,19 +393,32 @@ def canonical_user_id(user_id):
     if not identity_merge_enabled():
         return value
     try:
+        ttl = _identity_cache_ttl()
+        now = time.monotonic()
         with _IDENTITY_CACHE_LOCK:
+            if (
+                ttl > 0.0
+                and _ALIAS_CACHE._checked_at is not None
+                and _ALIAS_CACHE._checked_key == _alias_cache_key()
+                and (now - _ALIAS_CACHE._checked_at) < ttl
+            ):
+                return _ALIAS_CACHE["map"].get(value, value)
             path = _identity_alias_path()
             sig_path, mtime_ns, size = _stat_file_signature(path)
             cached_path = _ALIAS_CACHE.get("path")
             cached_mtime = _ALIAS_CACHE.get("mtime")
             cached_size = _ALIAS_CACHE.get("size")
+            fresh_key = _alias_cache_key()
             if cached_path == sig_path and cached_mtime == mtime_ns and cached_size == size:
+                _ALIAS_CACHE._checked_at = now
+                _ALIAS_CACHE._checked_key = fresh_key
                 return _ALIAS_CACHE["map"].get(value, value)
             if mtime_ns is None:
-                _ALIAS_CACHE["path"] = sig_path
-                _ALIAS_CACHE["mtime"] = None
-                _ALIAS_CACHE["size"] = None
-                _ALIAS_CACHE["map"] = {}
+                _ALIAS_CACHE._commit(
+                    {"path": sig_path, "mtime": None, "size": None, "map": {}},
+                    checked_at=now,
+                    checked_key=fresh_key,
+                )
                 return value
             with open(sig_path, "r", encoding="utf-8-sig") as fh:
                 raw = json.load(fh)
@@ -223,10 +429,11 @@ def canonical_user_id(user_id):
                     for k, v in raw.items()
                     if str(k).strip() and str(v).strip()
                 }
-            _ALIAS_CACHE["path"] = sig_path
-            _ALIAS_CACHE["mtime"] = mtime_ns
-            _ALIAS_CACHE["size"] = size
-            _ALIAS_CACHE["map"] = mapping
+            _ALIAS_CACHE._commit(
+                {"path": sig_path, "mtime": mtime_ns, "size": size, "map": mapping},
+                checked_at=now,
+                checked_key=fresh_key,
+            )
             return mapping.get(value, value)
     except Exception:
         return value
