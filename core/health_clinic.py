@@ -3098,6 +3098,8 @@ def _inspect_person_links_and_weight_freshness(conn: sqlite3.Connection) -> dict
     missing_weight_people: list[dict[str, Any]] = []
     stale_weight_people: list[dict[str, Any]] = []
     if has_weights:
+        from .scope_envelope import normalize_platform_family
+
         active_people = conn.execute(
             """
             SELECT mpl.bot_id, mpl.platform, mpl.user_id,
@@ -3116,22 +3118,42 @@ def _inspect_person_links_and_weight_freshness(conn: sqlite3.Connection) -> dict
         for pw_row in conn.execute(
             "SELECT bot_id, platform, user_id, source, correction, updated_at FROM person_weights"
         ).fetchall():
+            row_dict = dict(pw_row)
             key = (
-                clean_text(pw_row["bot_id"], 120),
-                clean_text(pw_row["platform"], 40),
-                clean_text(pw_row["user_id"], 120),
+                clean_text(row_dict.get("bot_id"), 120),
+                normalize_platform_family(clean_text(row_dict.get("platform"), 40)),
+                clean_text(row_dict.get("user_id"), 120),
             )
-            pw_map[key] = dict(pw_row)
+            prev = pw_map.get(key)
+            if prev is None:
+                pw_map[key] = row_dict
+                continue
+            prev_manual = (clean_text(prev.get("source"), 40).lower() == "user") or (int(prev.get("correction") or 0) != 0)
+            curr_manual = (clean_text(row_dict.get("source"), 40).lower() == "user") or (int(row_dict.get("correction") or 0) != 0)
+            if curr_manual and not prev_manual:
+                pw_map[key] = row_dict
+            elif curr_manual == prev_manual and clean_text(row_dict.get("updated_at"), 80) > clean_text(prev.get("updated_at"), 80):
+                pw_map[key] = row_dict
 
+        coalesced_active: dict[tuple[str, str, str], tuple[int, str]] = {}
         for row in active_people:
             key = (
                 clean_text(row["bot_id"], 120),
-                clean_text(row["platform"], 40),
+                normalize_platform_family(clean_text(row["platform"], 40)),
                 clean_text(row["user_id"], 120),
             )
             latest_occ = clean_text(row["latest_occurred_at"], 80)
             linked_cnt = int(row["linked_memories"] or 0)
+            prev_cnt, prev_occ = coalesced_active.get(key, (0, ""))
+            coalesced_active[key] = (
+                prev_cnt + linked_cnt,
+                max(prev_occ, latest_occ) if (prev_occ or latest_occ) else "",
+            )
+
+        for key, (linked_cnt, latest_occ) in coalesced_active.items():
             existing = pw_map.get(key)
+            if existing is None and key[1]:
+                existing = pw_map.get((key[0], "", key[2]))
             if existing is None:
                 missing_weight_people.append(
                     {

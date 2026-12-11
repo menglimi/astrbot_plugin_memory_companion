@@ -201,6 +201,8 @@ class SessionContext:
     companion_expression_topic_initiative: str = ""
     subject_person_id: str = ""
     identity_assurance: str = ""
+    group_card: str = ""
+    platform_nickname: str = ""
 
     @property
     def current_target_id(self) -> str:

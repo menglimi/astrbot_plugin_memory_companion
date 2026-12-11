@@ -636,6 +636,15 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
             event, ctx, signature, allow_source_fallback=True,
         )
         if not budget["accepted"]:
+            if budget.get("retryable") is False or budget.get("error") == "navigation step budget exhausted":
+                return {
+                    **empty,
+                    "error": budget["error"],
+                    "retryable": False,
+                    "retry_allowed": False,
+                    "next_action": str(budget.get("next_action") or "stop_navigating_and_answer_now"),
+                    "hint": "本轮检索步数预算已用尽，禁止再次调用 memory_companion_sources，请立即根据已有信息作答。",
+                }
             raise SourceQueryError(budget["error"])
         # Cursor pages cannot refresh this deadline. Different queries still
         # consume the shared per-turn navigation step/row/character ceilings.

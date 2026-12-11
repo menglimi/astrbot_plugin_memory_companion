@@ -17,7 +17,10 @@
     },
     "batch": {"type": "object"}, "coverage": {"type": "object"}, "usage": {"type": "object"},
     "detail": {"type": "string", "maxLength": 240},
-    "hint": {"type": "string", "maxLength": 240}
+    "hint": {"type": "string", "maxLength": 240},
+    "retryable": {"type": "boolean"},
+    "retry_allowed": {"type": "boolean"},
+    "next_action": {"type": "string", "maxLength": 120}
   },
   "allOf": [
     {

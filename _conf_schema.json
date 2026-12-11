@@ -2304,6 +2304,38 @@
         "hint": "关系插件（如 user_tag）会在请求里说明「她在这人面前是谁」。默认开：只把它记进这个人的档案，不写进记忆、不当事实讲出去；用户本人亲口说的关系更硬，不会被覆盖。",
         "type": "bool",
         "default": true
+      },
+      "group_regulars_enabled": {
+        "description": "群聊熟人锚点",
+        "hint": "默认开启。在群聊系统前缀中按日冻结一小段本群常见熟人（仅基于本群公开记忆，不含私聊关系，不破 KV-Cache 缓存）。",
+        "type": "bool",
+        "default": true
+      },
+      "group_regulars_limit": {
+        "description": "群聊熟人展示人数",
+        "hint": "群聊熟人锚点最多列出的本群常见熟人数量。默认 12。",
+        "type": "int",
+        "default": 12,
+        "min": 1,
+        "max": 25,
+        "slider": {
+          "min": 1,
+          "max": 25,
+          "step": 1
+        }
+      },
+      "group_regulars_max_chars": {
+        "description": "群聊熟人锚点字数上限",
+        "hint": "群聊熟人锚点块的总字数上限，超限自动截断以控制提示词体积。默认 480。",
+        "type": "int",
+        "default": 480,
+        "min": 120,
+        "max": 1200,
+        "slider": {
+          "min": 120,
+          "max": 1200,
+          "step": 20
+        }
       }
     }
   },
@@ -2455,6 +2487,12 @@
       "enable_person_weight_tool": {
         "description": "启用分量工具",
         "hint": "开启后模型可查看、纠正自己心里对当前这个人的分量（memory_companion_person_weight）；只影响当前发言者，不写聊天记录。",
+        "type": "bool",
+        "default": true
+      },
+      "enable_people_tool": {
+        "description": "启用群成员与熟人查询工具",
+        "hint": "开启后模型在群聊中可调用 memory_companion_people 查询本群人数、群主管理、熟人与成员信息（私聊自动隐藏，严格隔离私聊隐私）。",
         "type": "bool",
         "default": true
       },

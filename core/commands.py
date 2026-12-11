@@ -23,6 +23,7 @@ READ_ONLY_COMMANDS = frozenset(
         "recent",
         "timeline",
         "relations",
+        "people",
         "logs",
         "diagnostics",
         "help",
@@ -119,6 +120,125 @@ class MemoryCompanionCommandHandler:
             lines.append(
                 f"- {memory.id}｜{memory.scope}｜{memory.visibility}｜{memory.content[:180]}"
             )
+        return "\n".join(lines)
+
+    async def people(self, event: Any, query: str = "") -> str:
+        """Read-only group member & regulars lookup: /mcomp people [query|--admins|--muted|--fresh]."""
+        raw_tokens = [tok for tok in str(query or "").split() if tok]
+        fresh = False
+        admins_only = False
+        muted_only = False
+        regulars_only = False
+        search_terms: list[str] = []
+        for tok in raw_tokens:
+            low = tok.casefold()
+            if low == "--fresh":
+                fresh = True
+            elif low in {"--admins", "--admin", "--staff"}:
+                admins_only = True
+            elif low == "--muted":
+                muted_only = True
+            elif low == "--regulars":
+                regulars_only = True
+            else:
+                search_terms.append(tok)
+        needle = " ".join(search_terms).strip()
+
+        started = time.perf_counter()
+        if needle:
+            res = await self.service.tool_people(
+                event,
+                action="search",
+                query=needle,
+                role="staff" if admins_only else "",
+                filter="muted" if muted_only else "",
+                limit=15,
+                fresh=fresh,
+            )
+        elif admins_only:
+            res = await self.service.tool_people(
+                event,
+                action="list",
+                role="staff",
+                sort="role",
+                limit=20,
+                fresh=fresh,
+            )
+        elif muted_only:
+            res = await self.service.tool_people(
+                event,
+                action="list",
+                filter="muted",
+                limit=20,
+                fresh=fresh,
+            )
+        elif regulars_only:
+            res = await self.service.tool_people(
+                event,
+                action="regulars",
+                limit=15,
+                fresh=fresh,
+            )
+        else:
+            res = await self.service.tool_people(
+                event,
+                action="summary",
+                fresh=fresh,
+            )
+        elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+
+        if not res.get("ok"):
+            err = clean_text(res.get("error"), 80)
+            if err == "group_scope_required":
+                return "该命令仅支持在群聊中使用：/mcomp people [关键词|--admins|--muted|--regulars|--fresh]"
+            return f"群成员查询不可用：{err or 'unknown'}"
+
+        header_meta = f"来源={res.get('source') or 'local'}｜完整度={res.get('completeness') or 'unknown'}｜耗时={elapsed_ms}ms"
+        if not needle and not admins_only and not muted_only and not regulars_only:
+            gname = res.get("group_name") or res.get("group_id") or "当前群"
+            count = res.get("member_count")
+            max_cnt = res.get("max_member_count")
+            count_text = (
+                f"{count}/{max_cnt}" if (count is not None and max_cnt) else (str(count) if count is not None else "未知")
+            )
+            lines = [
+                f"群名录概况：{gname}（人数：{count_text}｜本群熟人：{res.get('regulars_count', 0)}｜禁言中：{res.get('muted_count', 0)}）",
+                header_meta,
+            ]
+            owner = res.get("owner")
+            if isinstance(owner, dict) and owner.get("uid"):
+                lines.append(f"群主：{owner.get('name') or owner.get('uid')}（{owner.get('uid')}）")
+            admins = res.get("admins") if isinstance(res.get("admins"), list) else []
+            if admins:
+                admin_labels = [
+                    f"{a.get('name') or a.get('uid')}({a.get('uid')})"
+                    for a in admins[:10]
+                    if isinstance(a, dict)
+                ]
+                suffix = f" 等 {len(admins)} 人" if len(admins) > 10 else ""
+                lines.append(f"管理员：{'、'.join(admin_labels)}{suffix}")
+            lines.append("用法：/mcomp people 关键词｜--admins｜--muted｜--regulars｜--fresh")
+            return "\n".join(lines)
+
+        items = res.get("items") if isinstance(res.get("items"), list) else []
+        if not items:
+            return f"未找到匹配群成员。\n{header_meta}"
+        title = "群成员搜索" if needle else ("群主与管理员" if admins_only else ("当前禁言成员" if muted_only else "本群常见熟人"))
+        lines = [f"{title}（展示 {len(items)} 人，共匹配 {res.get('total_matched', res.get('total', len(items)))} 人）：", header_meta]
+        for item in items[:15]:
+            if not isinstance(item, dict):
+                continue
+            uid = item.get("uid") or ""
+            name = item.get("name") or uid
+            nick = item.get("nick") or ""
+            role = item.get("role") or ""
+            role_zh = "群主" if role == "owner" else ("管理" if role == "admin" else "")
+            tags = [t for t in (role_zh, item.get("title") or "", item.get("band") or "", "禁言中" if item.get("muted") else "") if t]
+            nick_part = f"({nick})" if (nick and nick != name) else ""
+            tag_part = f"[{'/'.join(tags)}]" if tags else ""
+            lines.append(f"- {name}{nick_part} ({uid}) {tag_part}".rstrip())
+        if res.get("has_more"):
+            lines.append("…更多结果已分页截断，请加关键词精确查找。")
         return "\n".join(lines)
 
     async def add(self, event: Any, content: str = "") -> str:
@@ -855,6 +975,7 @@ class MemoryCompanionCommandHandler:
             "/mcomp archive <memory_id>\n"
             "/mcomp timeline 10\n"
             "/mcomp relations [数量] [用户或群ID]\n"
+            "/mcomp people [关键词|--admins|--muted|--regulars|--fresh]\n"
             "/mcomp threads list|close <thread_id>\n"
             "/mcomp logs 5\n"
             "/mcomp maintenance\n"

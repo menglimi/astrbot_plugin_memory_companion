@@ -154,6 +154,15 @@ async def query_range_batch(service: Any, event: Any, *, cursor: str = "", limit
             event, ctx, signature, allow_source_fallback=True,
         )
         if not budget["accepted"]:
+            if budget.get("retryable") is False or budget.get("error") == "navigation step budget exhausted":
+                payload = rejected(
+                    budget["error"],
+                    hint="本轮检索步数预算已用尽，禁止再次调用 memory_companion_sources，请立即根据已有信息作答。",
+                )
+                payload["retryable"] = False
+                payload["retry_allowed"] = False
+                payload["next_action"] = str(budget.get("next_action") or "stop_navigating_and_answer_now")
+                return payload
             raise SourceQueryError(budget["error"])
         expires_at = previous["expires_at"] if previous else started + 120.0
         expires_label = previous["expires_label"] if previous else datetime.fromtimestamp(

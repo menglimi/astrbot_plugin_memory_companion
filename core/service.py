@@ -755,6 +755,44 @@ class _HookStageTimer:
         return int(round((time.perf_counter_ns() - self._started) / 1_000_000))
 
 
+GROUP_REGULARS_PREFIX_HEADER = '<group_regulars scope="current_group_public">'
+GROUP_REGULARS_PREFIX_FOOTER = "</group_regulars>"
+_GROUP_PROMPT_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def sanitize_group_prompt_token(value: Any, limit: int = 48) -> str:
+    """Sanitize untrusted group nicknames/cards/titles/aliases for prompt & tool safety.
+
+    Strips ASCII controls and Unicode BiDi override/isolate marks, redacts sensitive
+    tokens, escapes `<`/`>` against tag-breakout injection, collapses whitespace,
+    and clamps length cleanly.
+    """
+    from .sensitive_data import redact_sensitive_text
+
+    raw = redact_sensitive_text(str(value or ""))
+    raw = _GROUP_PROMPT_CONTROL_RE.sub("", raw)
+    raw = " ".join(raw.split())
+    if not raw:
+        return ""
+    raw = raw.replace("<", "&lt;").replace(">", "&gt;")
+    cap = max(1, int(limit or 48))
+    return raw[:cap]
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenGroupRegularsSnapshot:
+    """Daily-frozen Layer 2 <group_regulars> snapshot for KV-Cache byte stability."""
+
+    prefix_text: str
+    user_ids: tuple[str, ...]
+    frozen_at: float
+    last_active_at: float
+    window_reset_wall_ts: float
+    frozen_local_date: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class _FrozenCoreMemorySnapshot:
     """Session-level frozen Layer 2 <core_memory> snapshot for KV-Cache stability."""
@@ -1213,8 +1251,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._person_weight_refresh_min_interval_seconds: float = 5.0
         self._frozen_core_memory_lock = threading.RLock()
         self._frozen_core_memory_cache: OrderedDict[tuple[Any, ...], _FrozenCoreMemorySnapshot] = OrderedDict()
+        self._frozen_group_regulars_cache: OrderedDict[tuple[Any, ...], _FrozenGroupRegularsSnapshot] = OrderedDict()
         self._frozen_core_session_personas: OrderedDict[str, set[str]] = OrderedDict()
         self._frozen_core_generation = 0
+        from .group_roster import GroupRosterProvider
+
+        self.group_roster = GroupRosterProvider()
         register_core_inv = getattr(self.store, "register_core_memory_invalidation", None)
         if callable(register_core_inv):
             register_core_inv("frozen_core_memory", self._on_store_core_memory_mutation)
@@ -2237,6 +2279,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 remember_source_reads(event, ctx, committed_receipts)
             stage_timer.mark("capture_incoming")
         self._sanitize_session_context_message_text(ctx)
+        if ctx.scope == "group" and ctx.group_id and ctx.user_id:
+            try:
+                self.group_roster.patch_member_from_context(
+                    platform=ctx.platform,
+                    bot_id=self._bot_subject_id(ctx),
+                    group_id=ctx.group_id,
+                    user_id=ctx.user_id,
+                    card=ctx.group_card or ctx.user_name,
+                    nickname=ctx.platform_nickname,
+                )
+            except Exception:
+                pass
         self._apply_companion_relationship_projection(ctx, event=event, req=req)
         self._apply_companion_expression_decision(ctx, event=event, req=req)
         relation_started = time.perf_counter_ns()
@@ -2269,6 +2323,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._mark_request_static_prefix_applied(req, True)
         if is_command_event or event_looks_like_command(event, ctx.message_text):
             self._apply_core_memory_prefix_text(req, "")
+            self._apply_group_regulars_prefix_text(req, "")
             remove_temp_text(req, MEMORY_COMPANION_INJECTION_HEADER, MEMORY_COMPANION_INJECTION_FOOTER)
             remove_temp_text(req, _RECONSTRUCTION_DYNAMIC_HEADER, _RECONSTRUCTION_DYNAMIC_FOOTER)
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
@@ -15611,13 +15666,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         with self._frozen_core_lock():
             self._frozen_core_generation = getattr(self, "_frozen_core_generation", 0) + 1
             cache = getattr(self, "_frozen_core_memory_cache", None)
+            reg_cache = getattr(self, "_frozen_group_regulars_cache", None)
             if not isinstance(cache, OrderedDict):
+                if isinstance(reg_cache, OrderedDict):
+                    if session_id:
+                        norm_sid = clean_text(session_id, 200)
+                        for key in [k for k in list(reg_cache.keys()) if k[0] == norm_sid]:
+                            reg_cache.pop(key, None)
+                    elif not memory_id:
+                        reg_cache.clear()
                 return
             session_personas = getattr(self, "_frozen_core_session_personas", None)
             if session_id:
                 norm_sid = clean_text(session_id, 200)
                 for key in [k for k in list(cache.keys()) if k[0] == norm_sid]:
                     cache.pop(key, None)
+                if isinstance(reg_cache, OrderedDict):
+                    for key in [k for k in list(reg_cache.keys()) if k[0] == norm_sid]:
+                        reg_cache.pop(key, None)
                 if isinstance(session_personas, dict):
                     session_personas.pop(norm_sid, None)
                 return
@@ -15628,6 +15694,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         cache.pop(key, None)
                 return
             cache.clear()
+            if isinstance(reg_cache, OrderedDict):
+                reg_cache.clear()
             if isinstance(session_personas, dict):
                 session_personas.clear()
 
@@ -15810,6 +15878,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             or not self._scope_feature_enabled(ctx, "recall")
         ):
             self._apply_core_memory_prefix_text(req, "")
+            self._apply_group_regulars_prefix_text(req, "")
             return
         # Reuse the session-frozen Layer 2 <core_memory> snapshot in 0ms without touching
         # SQLite so hook-budget timeouts never strip Layer 2 or bust KV-Cache.
@@ -15824,6 +15893,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._apply_core_memory_prefix_text(req, frozen_core.prefix_text)
         else:
             self._apply_core_memory_prefix_text(req, "")
+        frozen_regulars = self._get_frozen_group_regulars_snapshot(
+            ctx,
+            touch=True,
+            allow_fallback_persona=True,
+        )
+        if frozen_regulars is not None and frozen_regulars.prefix_text:
+            self._apply_group_regulars_prefix_text(req, frozen_regulars.prefix_text)
+        else:
+            self._apply_group_regulars_prefix_text(req, "")
         try:
             self._append_cached_person_card_on_fallback(ctx, req)
         except Exception:
@@ -15863,6 +15941,355 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             req.system_prompt = f"{current}\n\n{prefix_text}" if current else prefix_text
         else:
             req.system_prompt = current
+
+    @staticmethod
+    def _apply_group_regulars_prefix_text(req: Any, prefix_text: str) -> None:
+        current = getattr(req, "system_prompt", "") or ""
+        if not isinstance(current, str):
+            current = str(current)
+        current = remove_marked_text(
+            current,
+            GROUP_REGULARS_PREFIX_HEADER,
+            GROUP_REGULARS_PREFIX_FOOTER,
+        )
+        if prefix_text:
+            req.system_prompt = f"{current}\n\n{prefix_text}" if current else prefix_text
+        else:
+            req.system_prompt = current
+
+    def _group_regulars_settings(self) -> tuple[bool, int, int]:
+        enabled = bool(self.config.bool("persona_memory.group_regulars_enabled", True))
+        limit = max(1, min(25, int(self.config.int("persona_memory.group_regulars_limit", 12) or 12)))
+        max_chars = max(
+            120,
+            min(1200, int(self.config.int("persona_memory.group_regulars_max_chars", 480) or 480)),
+        )
+        return enabled, limit, max_chars
+
+    def _frozen_group_regulars_key(
+        self,
+        ctx: SessionContext,
+        *,
+        limit: int,
+        max_chars: int,
+    ) -> tuple[Any, ...]:
+        from .scope_envelope import normalize_platform_family
+
+        norm_ctx = self._normalized_session_context(ctx)
+        # Deliberately excludes ctx.user_id so every speaker in the same group on
+        # the same local day receives the exact byte-identical KV-Cache prefix.
+        return (
+            clean_text(norm_ctx.session_id, 200),
+            clean_text(norm_ctx.group_id, 120),
+            self._bot_subject_id(norm_ctx),
+            normalize_platform_family(norm_ctx.platform),
+            clean_text(norm_ctx.persona_id, 96),
+            int(limit),
+            int(max_chars),
+        )
+
+    def _get_frozen_group_regulars_snapshot(
+        self,
+        ctx: SessionContext,
+        *,
+        touch: bool = True,
+        now_mono: float | None = None,
+        local_date: str | None = None,
+        allow_fallback_persona: bool = False,
+    ) -> _FrozenGroupRegularsSnapshot | None:
+        enabled, limit, max_chars = self._group_regulars_settings()
+        norm_ctx = self._normalized_session_context(ctx)
+        if not enabled or norm_ctx.scope != "group" or not norm_ctx.group_id:
+            return None
+        key = self._frozen_group_regulars_key(norm_ctx, limit=limit, max_chars=max_chars)
+        today_str = local_date or self._current_local_date_str()
+        with self._frozen_core_lock():
+            cache = getattr(self, "_frozen_group_regulars_cache", None)
+            if not isinstance(cache, OrderedDict):
+                return None
+            matched_key = key
+            snap = cache.get(key)
+            if snap is None and allow_fallback_persona and key[0] and not key[4]:
+                matches = [
+                    (cand_key, cand_snap)
+                    for cand_key, cand_snap in list(cache.items())
+                    if cand_key[4] and cand_key[:4] == key[:4] and cand_key[5:] == key[5:]
+                ]
+                if len(matches) == 1:
+                    matched_key, snap = matches[0]
+            if snap is None:
+                return None
+            current_reset_ts = self._window_reset_wall_ts_for_session(matched_key[0])
+            if abs(snap.window_reset_wall_ts - current_reset_ts) > 1e-6:
+                cache.pop(matched_key, None)
+                return None
+            if snap.frozen_local_date and snap.frozen_local_date != today_str:
+                cache.pop(matched_key, None)
+                return None
+            now = time.monotonic() if now_mono is None else float(now_mono)
+            if touch:
+                updated = replace(snap, last_active_at=now)
+                cache[matched_key] = updated
+                cache.move_to_end(matched_key)
+                return updated
+            return snap
+
+    def _store_frozen_group_regulars_snapshot(
+        self,
+        ctx: SessionContext,
+        *,
+        limit: int,
+        max_chars: int,
+        prefix_text: str,
+        user_ids: Sequence[str],
+        now_mono: float | None = None,
+        local_date: str | None = None,
+        expected_generation: int | None = None,
+    ) -> _FrozenGroupRegularsSnapshot | None:
+        key = self._frozen_group_regulars_key(ctx, limit=limit, max_chars=max_chars)
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        today_str = local_date or self._current_local_date_str()
+        with self._frozen_core_lock():
+            if expected_generation is not None and expected_generation != self._frozen_core_generation:
+                return None
+            snap = _FrozenGroupRegularsSnapshot(
+                prefix_text=str(prefix_text or ""),
+                user_ids=tuple(clean_text(uid, 120) for uid in user_ids if clean_text(uid, 120)),
+                frozen_at=now,
+                last_active_at=now,
+                window_reset_wall_ts=self._window_reset_wall_ts_for_session(key[0]),
+                frozen_local_date=today_str,
+            )
+            cache = getattr(self, "_frozen_group_regulars_cache", None)
+            if not isinstance(cache, OrderedDict):
+                cache = OrderedDict()
+                self._frozen_group_regulars_cache = cache
+            cache[key] = snap
+            cache.move_to_end(key)
+            max_entries = max(16, int(getattr(self, "_FROZEN_CORE_MEMORY_MAX", 512)))
+            while len(cache) > max_entries:
+                cache.popitem(last=False)
+        return snap
+
+    async def _read_optional_cep_group_person_clues(
+        self,
+        group_id: str,
+        user_ids: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Fail-Open pure-dict read of optional group-public person clues via CEP registry."""
+        clean_gid = clean_text(group_id, 120)
+        if not clean_gid:
+            return {}
+        context = getattr(self, "context", None)
+        registry = getattr(context, "_private_companion_memory_providers", None) if context is not None else None
+        reader = getattr(registry, "read_group_person_clues", None) if registry is not None else None
+        if not callable(reader):
+            return {}
+        uid_list = [clean_text(u, 120) for u in (user_ids or ()) if clean_text(u, 120)] or None
+        try:
+            raw = reader(clean_gid, uid_list)
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=1.5)
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        sanitized: dict[str, dict[str, Any]] = {}
+        allowed_keys = {
+            "admin_nickname",
+            "platform_nickname",
+            "group_card",
+            "known_names",
+            "recent_renames",
+            "group_active_days",
+        }
+        for uid, entry in raw.items():
+            clean_uid = clean_text(uid, 120)
+            if not clean_uid or not isinstance(entry, dict):
+                continue
+            filtered = {k: v for k, v in entry.items() if k in allowed_keys}
+            if filtered:
+                sanitized[clean_uid] = filtered
+        return sanitized
+
+    @classmethod
+    def _compose_group_regulars_prefix(
+        cls,
+        items: Sequence[dict[str, Any]],
+        *,
+        max_chars: int = 480,
+        clues_by_uid: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Compose a zero-counter, injection-safe Layer-2 <group_regulars> block."""
+        if not items:
+            return "", []
+        budget = max(120, min(1200, int(max_chars or 480)))
+        intro = "本群常见熟人（按本群共同记忆与常驻印象，不含私聊关系，仅作自然认知参考，勿机械背名单）："
+        footer_hint = "（查群人数、群主管理、其他群友或某人详情可调用 memory_companion_people）"
+        overhead = (
+            len(GROUP_REGULARS_PREFIX_HEADER)
+            + 1
+            + len(intro)
+            + 1
+            + len(footer_hint)
+            + 1
+            + len(GROUP_REGULARS_PREFIX_FOOTER)
+        )
+        if overhead + 12 >= budget:
+            intro = "本群常见熟人（仅本群公开印象）："
+            footer_hint = "（详情用 memory_companion_people）"
+            overhead = (
+                len(GROUP_REGULARS_PREFIX_HEADER)
+                + 1
+                + len(intro)
+                + 1
+                + len(footer_hint)
+                + 1
+                + len(GROUP_REGULARS_PREFIX_FOOTER)
+            )
+        clues = clues_by_uid if isinstance(clues_by_uid, dict) else {}
+        lines: list[str] = []
+        included_uids: list[str] = []
+        used = overhead
+        for item in items:
+            uid = clean_text(item.get("user_id"), 120)
+            if not uid:
+                continue
+            clue = clues.get(uid) if isinstance(clues.get(uid), dict) else {}
+            primary_raw = (
+                item.get("group_card")
+                or clue.get("group_card")
+                or item.get("display_name")
+                or clue.get("platform_nickname")
+                or uid
+            )
+            primary = sanitize_group_prompt_token(primary_raw, limit=32)
+            if not primary:
+                primary = sanitize_group_prompt_token(uid, limit=32)
+            alias_candidates: list[str] = []
+            for raw_alias in (
+                clue.get("admin_nickname"),
+                item.get("platform_nickname"),
+                clue.get("platform_nickname"),
+                *(item.get("aliases") or ()),
+                *(clue.get("known_names") or ()),
+            ):
+                cleaned = sanitize_group_prompt_token(raw_alias, limit=24)
+                if cleaned and cleaned.casefold() != primary.casefold() and cleaned not in alias_candidates:
+                    alias_candidates.append(cleaned)
+                if len(alias_candidates) >= 1:
+                    break
+            fam_label = sanitize_group_prompt_token(item.get("familiarity_label") or "熟人", limit=12)
+            recent_status = sanitize_group_prompt_token(item.get("recent_status") or "常驻", limit=12)
+            tag = f"{fam_label}·{recent_status}" if recent_status else fam_label
+            if alias_candidates:
+                line = f"- {primary}｜也叫：{alias_candidates[0]}（{tag}）"
+            else:
+                line = f"- {primary}（{tag}）"
+            cost = len(line) + 1
+            if used + cost > budget:
+                # Try dropping alias if line barely exceeds remaining budget.
+                short_line = f"- {primary}（{tag}）"
+                short_cost = len(short_line) + 1
+                if used + short_cost <= budget:
+                    line = short_line
+                    cost = short_cost
+                else:
+                    break
+            lines.append(line)
+            included_uids.append(uid)
+            used += cost
+        if not lines:
+            return "", []
+        body = "\n".join(
+            [
+                GROUP_REGULARS_PREFIX_HEADER,
+                intro,
+                *lines,
+                footer_hint,
+                GROUP_REGULARS_PREFIX_FOOTER,
+            ]
+        )
+        if len(body) > budget:
+            # Hard defensive clamp should never trigger because of exact accounting above.
+            while lines and len(body) > budget:
+                lines.pop()
+                included_uids.pop()
+                body = "\n".join(
+                    [
+                        GROUP_REGULARS_PREFIX_HEADER,
+                        intro,
+                        *lines,
+                        footer_hint,
+                        GROUP_REGULARS_PREFIX_FOOTER,
+                    ]
+                )
+            if not lines:
+                return "", []
+        return body, included_uids
+
+    async def _publish_group_regulars_prefix(
+        self,
+        ctx: SessionContext,
+        req: Any,
+        *,
+        freeze_generation: int | None = None,
+    ) -> tuple[bool, int]:
+        """Publish daily-frozen Layer-2 <group_regulars> in group chats (0ms on cache hit)."""
+        enabled, limit, max_chars = self._group_regulars_settings()
+        norm_ctx = self._normalized_session_context(ctx)
+        if not enabled or norm_ctx.scope != "group" or not norm_ctx.group_id:
+            self._apply_group_regulars_prefix_text(req, "")
+            return False, 0
+        cached = self._get_frozen_group_regulars_snapshot(norm_ctx, touch=True)
+        if cached is not None:
+            self._apply_group_regulars_prefix_text(req, cached.prefix_text)
+            return bool(cached.prefix_text), len(cached.prefix_text)
+        try:
+            bot_id = self._bot_subject_id(norm_ctx)
+            listing = await self.store.list_group_people(
+                bot_id=bot_id,
+                group_id=norm_ctx.group_id,
+                platform=norm_ctx.platform,
+                session_id=norm_ctx.session_id,
+                exclude_user_ids=(bot_id,) if bot_id else (),
+                limit=limit,
+                offset=0,
+                sort="familiarity",
+            )
+            items = list(listing.get("items") or [])
+        except Exception:
+            logger.debug("[MemoryCompanion] list_group_people failed for Layer-2 regulars", exc_info=True)
+            self._apply_group_regulars_prefix_text(req, "")
+            return False, 0
+        if not items:
+            self._store_frozen_group_regulars_snapshot(
+                norm_ctx,
+                limit=limit,
+                max_chars=max_chars,
+                prefix_text="",
+                user_ids=(),
+                expected_generation=freeze_generation,
+            )
+            self._apply_group_regulars_prefix_text(req, "")
+            return False, 0
+        uids = [clean_text(it.get("user_id"), 120) for it in items if clean_text(it.get("user_id"), 120)]
+        clues = await self._read_optional_cep_group_person_clues(norm_ctx.group_id, uids)
+        prefix_text, included_uids = self._compose_group_regulars_prefix(
+            items,
+            max_chars=max_chars,
+            clues_by_uid=clues,
+        )
+        self._store_frozen_group_regulars_snapshot(
+            norm_ctx,
+            limit=limit,
+            max_chars=max_chars,
+            prefix_text=prefix_text,
+            user_ids=included_uids,
+            expected_generation=freeze_generation,
+        )
+        self._apply_group_regulars_prefix_text(req, prefix_text)
+        return bool(prefix_text), len(prefix_text)
 
     async def _publish_core_memory_prefix(
         self,
@@ -15998,6 +16425,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         drop_names: set[str] = set()
         if is_group and not self.config.bool("memory_tools.allow_group_remember", False):
             drop_names.add("memory_companion_remember")
+        if not is_group or not self.config.bool("memory_tools.enable_people_tool", True):
+            drop_names.add("memory_companion_people")
         if not drop_names:
             return
         if not any(getattr(tool, "name", "") in drop_names for tool in tools):
@@ -16467,24 +16896,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memories": [],
             }
 
-        bundle_eval = evaluate_shared_recall_bundle(
-            laya_turn_bundle=laya_turn_bundle,
-            turn_intent_bundle=turn_intent_bundle,
-            sources=(event,),
-            text=query,
-            config=self.config,
-        )
-        if bundle_eval.handled and not bundle_eval.allow:
-            return {
-                "ok": True,
-                "state": p5_gate.get("state", "legacy"),
-                "usage": "",
-                "memories": [],
-                "skipped": True,
-                "reason": bundle_eval.reason,
-                "recall_source": bundle_eval.source,
-                "memory_recall_need": "none",
-            }
+        # Explicit LLM invocation of memory_companion_recall must NEVER be vetoed
+        # by pre-turn automatic injection gates (laya_bundle:memory_recall_need=none).
+        # Keep laya_turn_bundle / turn_intent_bundle in signature for compatibility.
+        _ = (laya_turn_bundle, turn_intent_bundle)
 
         target_filter = None
         target_needle = clean_text(target_person, 120)
@@ -16531,11 +16946,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             target_filter = resolution.target
 
         limit = max(1, min(10, int(top_k or 5)))
-        if bundle_eval.handled:
-            if bundle_eval.recall_need == "light":
-                limit = max(1, min(limit, max(2, int(round(limit * 0.6)))))
-            elif bundle_eval.recall_need == "deep":
-                limit = min(10, max(limit, int(round(limit * 1.25))))
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,
@@ -16567,6 +16977,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     pass
         from .memory_revision import memory_ref
         self._remember_observed_refs(event, [memory_ref(item.memory) for item in results])
+        serialized_memories, memories_truncated, omitted_count = self._serialize_recall_tool_memories(
+            results,
+            max_total_chars=self._RECALL_TOOL_MAX_JSON_CHARS,
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "state": p5_gate.get("state", "legacy"),
@@ -16576,8 +16990,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if acl_private_candidate
                 else ""
             ),
-            "memories": [serialize_memory(item.memory, item.score, item.reason) for item in results],
+            "memories": serialized_memories,
         }
+        if memories_truncated:
+            payload["truncated"] = True
+            if omitted_count > 0:
+                payload["omitted_count"] = omitted_count
+            payload["detail_hint"] = "部分记忆已按预算精简；如需完整原文请使用 memory_companion_sources。"
         if target_filter is not None:
             payload["target_resolution"] = {
                 "status": "resolved",
@@ -16610,6 +17029,665 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not results and "unsummarized_notice" not in payload and self._remaining_reconstruction_steps(event, ctx) > 0:
             payload["hint"] = _RECALL_EMPTY_HINT
         return payload
+
+    async def _read_optional_cep_group_roster(
+        self,
+        event: Any,
+        *,
+        fresh: bool = False,
+        user_id: str = "",
+    ) -> tuple[Any, Any, bool | None]:
+        """Fail-Open pure-dict read of shared CEP GroupRosterService snapshot."""
+        from .group_roster import snapshot_from_cep_dict
+
+        context = getattr(self, "context", None)
+        registry = getattr(context, "_private_companion_memory_providers", None) if context is not None else None
+        reader = getattr(registry, "read_group_roster", None) if registry is not None else None
+        if not callable(reader):
+            return None, None, None
+        try:
+            raw = reader(event, fresh=bool(fresh), user_id=clean_text(user_id, 120))
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=4.5)
+        except Exception:
+            return None, None, None
+        if raw is None:
+            return None, None, None
+        return snapshot_from_cep_dict(raw)
+
+    async def tool_people(
+        self,
+        event: Any,
+        *,
+        action: str = "summary",
+        query: str = "",
+        user_id: str = "",
+        role: str = "",
+        filter: str = "",
+        sort: str = "",
+        limit: int = 15,
+        offset: int = 0,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
+        """Unified read-only group roster + group-public regulars query tool.
+
+        NEVER vetoed by pre-turn Laya `memory_recall_need=none`, locks `group_id`
+        to `event.get_group_id()`, enforces strict group_public privacy boundaries,
+        and clamps compact UTF-8 output strictly to <= 25 items and <= 2,500 bytes.
+        """
+        from .group_roster import (
+            DEFAULT_PEOPLE_LIMIT,
+            MAX_PEOPLE_LIMIT,
+            MAX_PEOPLE_PAYLOAD_BYTES,
+            RosterMember,
+            compact_member_summary,
+            enforce_people_payload_budget,
+            format_member_detail,
+            role_rank,
+            sanitize_roster_text,
+            score_candidate_match,
+        )
+
+        if not self.config.bool("memory_tools.enable_people_tool", True):
+            return {"ok": False, "error": "people_tool_disabled"}
+
+        ctx = self._normalized_session_context(await query_context(self, event))
+        if ctx.scope != "group" or not ctx.group_id:
+            return {"ok": False, "error": "group_scope_required"}
+
+        group_id = clean_text(ctx.group_id, 120)
+        bot_id = self._bot_subject_id(ctx)
+        act = clean_text(action, 32).casefold() or "summary"
+        if act not in {"summary", "regulars", "search", "member", "list"}:
+            return {
+                "ok": False,
+                "error": "unsupported_action",
+                "allowed_actions": ["summary", "regulars", "search", "member", "list"],
+            }
+
+        clean_q = clean_text(query, 120)
+        clean_uid = clean_text(user_id, 120)
+        role_filter = clean_text(role, 24).casefold()
+        filt = clean_text(filter, 32).casefold()
+        sort_mode = clean_text(sort, 32).casefold()
+        try:
+            eff_limit = max(1, min(MAX_PEOPLE_LIMIT, int(limit or DEFAULT_PEOPLE_LIMIT)))
+        except (TypeError, ValueError):
+            eff_limit = DEFAULT_PEOPLE_LIMIT
+        try:
+            eff_offset = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            eff_offset = 0
+        now_ts = int(time.time())
+
+        # Layer B: strictly group_public regulars (pure SQLite <20ms, zero private leak)
+        layer_b_res = await self.store.list_group_people(
+            bot_id=bot_id,
+            group_id=group_id,
+            platform=ctx.platform,
+            session_id=ctx.session_id,
+            exclude_user_ids=(bot_id,) if bot_id else (),
+            limit=100,
+            offset=0,
+            sort="familiarity",
+        )
+        layer_b_list = list(layer_b_res.get("items") or [])
+        layer_b_by_id: dict[str, dict[str, Any]] = {
+            clean_text(it.get("user_id"), 120): it
+            for it in layer_b_list
+            if clean_text(it.get("user_id"), 120)
+        }
+        clues_by_id = await self._read_optional_cep_group_person_clues(group_id)
+
+        # Layer A: CEP shared warm roster first (zero duplicate platform API calls),
+        # else standalone MIT GroupRosterProvider (Tier-1/2/3).
+        probe_uid = clean_uid if act == "member" and clean_uid else ""
+        cep_snap, cep_probed_member, cep_probed_in_group = await self._read_optional_cep_group_roster(
+            event,
+            fresh=bool(fresh),
+            user_id=probe_uid,
+        )
+        probed_member: RosterMember | None = cep_probed_member
+        probed_in_group: bool | None = cep_probed_in_group
+        if cep_snap is not None:
+            snap = cep_snap
+        else:
+            if probe_uid and not fresh:
+                # Try O(1) probe first when cache isn't warm or platform is partial (e.g. Telegram).
+                cached_snap = self.group_roster._cache.get(
+                    self.group_roster._cache_key(ctx.platform, bot_id, group_id)
+                )
+                if cached_snap is None or cached_snap.completeness != "full":
+                    probed_member, probed_in_group = await self.group_roster.probe_member(
+                        event,
+                        platform=ctx.platform,
+                        bot_id=bot_id,
+                        group_id=group_id,
+                        user_id=probe_uid,
+                        fresh=bool(fresh),
+                    )
+            elif probe_uid and fresh:
+                probed_member, probed_in_group = await self.group_roster.probe_member(
+                    event,
+                    platform=ctx.platform,
+                    bot_id=bot_id,
+                    group_id=group_id,
+                    user_id=probe_uid,
+                    fresh=True,
+                )
+            snap = await self.group_roster.get_snapshot(
+                event,
+                platform=ctx.platform,
+                bot_id=bot_id,
+                group_id=group_id,
+                group_name=ctx.group_name,
+                fresh=bool(fresh),
+            )
+            if probed_member is not None and probed_member.user_id not in snap.by_id:
+                snap.by_id[probed_member.user_id] = probed_member
+
+        base_meta: dict[str, Any] = {
+            "ok": True,
+            "action": act,
+            "group_id": group_id,
+            "completeness": snap.completeness,
+            "platform_roster_supported": bool(snap.platform_roster_supported),
+            "source": snap.source,
+            "cache_age_sec": int(snap.cache_age_sec),
+        }
+        if snap.stale:
+            base_meta["stale"] = True
+
+        # --- Action 1: summary ---
+        if act == "summary":
+            owner_dict: dict[str, Any] | None = None
+            if snap.owner_id:
+                om = snap.by_id.get(snap.owner_id)
+                owner_dict = compact_member_summary(
+                    user_id=snap.owner_id,
+                    roster=om,
+                    layer_b=layer_b_by_id.get(snap.owner_id),
+                    clue=clues_by_id.get(snap.owner_id),
+                    now_ts=now_ts,
+                )
+            admins_out: list[dict[str, Any]] = []
+            for aid in snap.admin_ids[:20]:
+                if aid == snap.owner_id:
+                    continue
+                admins_out.append(
+                    compact_member_summary(
+                        user_id=aid,
+                        roster=snap.by_id.get(aid),
+                        layer_b=layer_b_by_id.get(aid),
+                        clue=clues_by_id.get(aid),
+                        now_ts=now_ts,
+                    )
+                )
+            muted_count = sum(1 for m in snap.members if m.shut_up_until > now_ts)
+            payload: dict[str, Any] = {
+                **base_meta,
+                "group_name": sanitize_roster_text(snap.group_name or ctx.group_name, 48),
+                "member_count": snap.member_count,
+                "muted_count": muted_count,
+                "regulars_count": int(layer_b_res.get("total") or len(layer_b_list)),
+            }
+            if snap.max_member_count is not None:
+                payload["max_member_count"] = snap.max_member_count
+            if owner_dict is not None:
+                payload["owner"] = owner_dict
+            if admins_out:
+                payload["admins"] = admins_out
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        # --- Action 2: regulars ---
+        if act == "regulars":
+            reg_sort = "recent_active" if sort_mode in {"recent", "recent_active"} else (
+                "memories" if sort_mode == "memories" else "familiarity"
+            )
+            reg_page = await self.store.list_group_people(
+                bot_id=bot_id,
+                group_id=group_id,
+                platform=ctx.platform,
+                session_id=ctx.session_id,
+                exclude_user_ids=(bot_id,) if bot_id else (),
+                limit=eff_limit,
+                offset=eff_offset,
+                sort=reg_sort,
+            )
+            items_out = [
+                compact_member_summary(
+                    user_id=clean_text(it.get("user_id"), 120),
+                    roster=snap.by_id.get(clean_text(it.get("user_id"), 120)),
+                    layer_b=it,
+                    clue=clues_by_id.get(clean_text(it.get("user_id"), 120)),
+                    now_ts=now_ts,
+                )
+                for it in (reg_page.get("items") or [])
+                if clean_text(it.get("user_id"), 120)
+            ]
+            payload = {
+                **base_meta,
+                "items": items_out,
+                "total": int(reg_page.get("total") or 0),
+                "has_more": bool(reg_page.get("has_more")),
+            }
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        def _matches_role_and_filter(
+            uid: str,
+            roster: RosterMember | None,
+            lb: dict[str, Any] | None,
+        ) -> bool:
+            m_role = roster.role if roster is not None else "member"
+            if role_filter == "owner" and m_role != "owner":
+                return False
+            if role_filter == "admin" and m_role != "admin":
+                return False
+            if role_filter == "staff" and m_role not in {"owner", "admin"}:
+                return False
+            if role_filter == "member" and m_role != "member":
+                return False
+
+            if filt == "muted":
+                return roster is not None and roster.shut_up_until > now_ts
+            if filt == "titled":
+                return roster is not None and bool(roster.title)
+            if filt == "recent_joined":
+                return roster is not None and roster.join_time > 0 and (now_ts - roster.join_time) <= 30 * 86400
+            if filt == "recent_active":
+                if roster is not None and roster.last_sent_time > 0 and (now_ts - roster.last_sent_time) <= 7 * 86400:
+                    return True
+                return bool(lb and int(lb.get("recent_active_days_30d") or 0) > 0)
+            if filt == "inactive":
+                if roster is None:
+                    return False
+                return roster.last_sent_time == 0 or (now_ts - roster.last_sent_time) >= 30 * 86400
+            if filt == "bots":
+                return roster is not None and bool(roster.is_robot)
+            if filt == "known_only":
+                return lb is not None
+            return True
+
+        def _candidate_name_pools(
+            uid: str,
+            roster: RosterMember | None,
+            lb: dict[str, Any] | None,
+            clue: dict[str, Any] | None,
+        ) -> tuple[list[str], list[str]]:
+            primaries: list[str] = []
+            aliases: list[str] = []
+            if roster is not None:
+                if roster.card:
+                    primaries.append(roster.card)
+                if roster.nickname:
+                    primaries.append(roster.nickname)
+                if roster.title:
+                    aliases.append(roster.title)
+            if lb is not None:
+                for p in (lb.get("group_card"), lb.get("display_name"), lb.get("platform_nickname")):
+                    if p:
+                        primaries.append(str(p))
+                for a in (lb.get("aliases") or ()):
+                    if a:
+                        aliases.append(str(a))
+            if clue is not None:
+                for p in (clue.get("admin_nickname"), clue.get("group_card"), clue.get("platform_nickname")):
+                    if p:
+                        primaries.append(str(p))
+                for a in (clue.get("known_names") or ()):
+                    if a:
+                        aliases.append(str(a))
+                for r in (clue.get("recent_renames") or ()):
+                    if isinstance(r, dict):
+                        if r.get("old"):
+                            aliases.append(str(r["old"]))
+                        if r.get("new"):
+                            aliases.append(str(r["new"]))
+            return primaries, aliases
+
+        # Candidate universe: STRICTLY union of live roster in THIS group, Layer-B group_public
+        # regulars in THIS group, and CEP group-observed clues in THIS group.
+        # Private-only users outside this group are 100% absent from candidate_uids!
+        candidate_uids: list[str] = list(
+            dict.fromkeys(
+                [
+                    *(m.user_id for m in snap.members),
+                    *layer_b_by_id.keys(),
+                    *clues_by_id.keys(),
+                ]
+            )
+        )
+
+        # --- Action 3: search ---
+        if act == "search":
+            if not clean_q:
+                return {"ok": False, "error": "search_requires_query", "group_id": group_id}
+            scored: list[tuple[tuple[int, int, int, int, int], str]] = []
+            for uid in candidate_uids:
+                roster = snap.by_id.get(uid)
+                lb = layer_b_by_id.get(uid)
+                clue = clues_by_id.get(uid)
+                if not _matches_role_and_filter(uid, roster, lb):
+                    continue
+                primaries, aliases = _candidate_name_pools(uid, roster, lb, clue)
+                mscore = score_candidate_match(
+                    clean_q,
+                    user_id=uid,
+                    primary_names=primaries,
+                    alias_names=aliases,
+                )
+                if mscore <= 0:
+                    continue
+                in_grp = 1 if roster is not None else 0
+                fam = int(lb.get("group_familiarity") or 0) if lb else 0
+                last_sent = roster.last_sent_time if roster is not None else 0
+                r_neg = -role_rank(roster.role if roster is not None else "member")
+                scored.append(((mscore, in_grp, fam, last_sent, r_neg), uid))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            total_matched = len(scored)
+            page_uids = [uid for _, uid in scored[eff_offset : eff_offset + eff_limit]]
+            items_out = [
+                compact_member_summary(
+                    user_id=uid,
+                    roster=snap.by_id.get(uid),
+                    layer_b=layer_b_by_id.get(uid),
+                    clue=clues_by_id.get(uid),
+                    now_ts=now_ts,
+                    include_known_flag=True,
+                )
+                for uid in page_uids
+            ]
+            payload = {
+                **base_meta,
+                "query": sanitize_roster_text(clean_q, 64),
+                "items": items_out,
+                "total_matched": total_matched,
+                "has_more": (eff_offset + len(items_out)) < total_matched,
+            }
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        # --- Action 4: member ---
+        if act == "member":
+            target_uid = clean_uid
+            if not target_uid and clean_q:
+                best_key: tuple[int, int, int, int, int] | None = None
+                for uid in candidate_uids:
+                    roster = snap.by_id.get(uid)
+                    lb = layer_b_by_id.get(uid)
+                    clue = clues_by_id.get(uid)
+                    primaries, aliases = _candidate_name_pools(uid, roster, lb, clue)
+                    mscore = score_candidate_match(
+                        clean_q,
+                        user_id=uid,
+                        primary_names=primaries,
+                        alias_names=aliases,
+                    )
+                    if mscore <= 0:
+                        continue
+                    key = (
+                        mscore,
+                        1 if roster is not None else 0,
+                        int(lb.get("group_familiarity") or 0) if lb else 0,
+                        roster.last_sent_time if roster is not None else 0,
+                        -role_rank(roster.role if roster is not None else "member"),
+                    )
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        target_uid = uid
+            if not target_uid:
+                return enforce_people_payload_budget(
+                    {**base_meta, "found": False, "member": None},
+                    max_bytes=MAX_PEOPLE_PAYLOAD_BYTES,
+                )
+            roster_member = probed_member if (probed_member and probed_member.user_id == target_uid) else snap.by_id.get(target_uid)
+            lb = layer_b_by_id.get(target_uid)
+            clue = clues_by_id.get(target_uid)
+            if roster_member is None and lb is None and clue is None:
+                # Strictly NOT in this group and ZERO group_public memories in this group:
+                # never probe global/private identities!
+                return enforce_people_payload_budget(
+                    {
+                        **base_meta,
+                        "found": False,
+                        "in_group": False if probed_in_group is False else (False if snap.completeness == "full" else None),
+                        "known_in_this_group": False,
+                        "member": None,
+                    },
+                    max_bytes=MAX_PEOPLE_PAYLOAD_BYTES,
+                )
+            group_mems = (
+                await self.store.get_group_person_memories(
+                    bot_id=bot_id,
+                    group_id=group_id,
+                    user_id=target_uid,
+                    platform=ctx.platform,
+                    limit=3,
+                )
+                if lb is not None
+                else []
+            )
+            detail = format_member_detail(
+                user_id=target_uid,
+                roster=roster_member,
+                in_group=probed_in_group if probed_in_group is not None else (True if roster_member is not None else (False if snap.completeness == "full" else None)),
+                layer_b=lb,
+                clue=clue,
+                group_memories=group_mems,
+                now_ts=now_ts,
+            )
+            payload = {**base_meta, "found": True, "member": detail}
+            return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+        # --- Action 5: list ---
+        filtered_uids = [
+            uid
+            for uid in candidate_uids
+            if _matches_role_and_filter(uid, snap.by_id.get(uid), layer_b_by_id.get(uid))
+        ]
+        eff_sort = sort_mode or (
+            "recent_joined"
+            if filt == "recent_joined"
+            else (
+                "inactive"
+                if filt == "inactive"
+                else (
+                    "recent_active"
+                    if filt == "recent_active"
+                    else ("role" if role_filter in {"staff", "owner", "admin"} else "familiarity")
+                )
+            )
+        )
+
+        def _list_sort_key(uid: str) -> tuple[Any, ...]:
+            roster = snap.by_id.get(uid)
+            lb = layer_b_by_id.get(uid)
+            fam = int(lb.get("group_familiarity") or 0) if lb else 0
+            last_sent = roster.last_sent_time if roster is not None else 0
+            join_t = roster.join_time if roster is not None else 0
+            r_neg = -role_rank(roster.role if roster is not None else "member")
+            in_grp = 1 if roster is not None else 0
+            if eff_sort == "role":
+                return (r_neg, fam, last_sent, in_grp)
+            if eff_sort == "recent_joined":
+                return (join_t, in_grp, fam)
+            if eff_sort == "recent_active":
+                return (last_sent, fam, in_grp)
+            if eff_sort == "inactive":
+                # Oldest/zero last_sent first -> negate timestamp (0 -> oldest)
+                return (-last_sent if last_sent > 0 else 1, -fam, in_grp)
+            return (fam, in_grp, last_sent, r_neg)
+
+        filtered_uids.sort(key=_list_sort_key, reverse=True)
+        total_matched = len(filtered_uids)
+        page_uids = filtered_uids[eff_offset : eff_offset + eff_limit]
+        items_out = [
+            compact_member_summary(
+                user_id=uid,
+                roster=snap.by_id.get(uid),
+                layer_b=layer_b_by_id.get(uid),
+                clue=clues_by_id.get(uid),
+                now_ts=now_ts,
+                include_known_flag=True,
+            )
+            for uid in page_uids
+        ]
+        payload = {
+            **base_meta,
+            "items": items_out,
+            "total_matched": total_matched,
+            "has_more": (eff_offset + len(items_out)) < total_matched,
+        }
+        return enforce_people_payload_budget(payload, max_bytes=MAX_PEOPLE_PAYLOAD_BYTES)
+
+    _RECALL_TOOL_MAX_JSON_CHARS = 12000
+    _RECALL_TOOL_ITEM_CONTENT_MAX_CHARS = 600
+    _RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS = 240
+
+    @classmethod
+    def _serialize_recall_tool_item(
+        cls,
+        item: SearchResult,
+        *,
+        content_limit: int = 600,
+        evidence_limit: int = 240,
+        include_facts: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
+        """Serialize one recalled memory compactly for LLM tool output.
+
+        Avoids dumping nested evidence-quote blobs and internal weight matrices
+        that inflate routine recall responses past 32k spill thresholds, while
+        keeping source_refs so the LLM can fetch raw messages via sources.
+        """
+        full = serialize_memory(item.memory, item.score, item.reason)
+        trimmed = False
+        raw_content = str(full.get("content") or "")
+        if len(raw_content) > content_limit:
+            content = raw_content[: max(40, content_limit - 1)].rstrip() + "…"
+            trimmed = True
+        else:
+            content = raw_content
+        compact: dict[str, Any] = {
+            "id": full.get("id", ""),
+            "memory_ref": full.get("memory_ref", ""),
+            "memory_type": full.get("memory_type", ""),
+            "scope": full.get("scope", ""),
+            "visibility": full.get("visibility", ""),
+            "sayability": full.get("sayability", ""),
+            "reality_level": full.get("reality_level", ""),
+            "lifecycle": full.get("lifecycle", ""),
+            "durability": full.get("durability", ""),
+            "content": content,
+        }
+        if trimmed:
+            compact["content_truncated"] = True
+        for opt_key in ("session_id", "group_id", "occurred_at", "occurred_at_local", "created_at_local"):
+            val = full.get(opt_key)
+            if val:
+                compact[opt_key] = val
+        subject = full.get("subject")
+        if isinstance(subject, dict) and (subject.get("id") or subject.get("name")):
+            compact["subject"] = {
+                k: subject.get(k, "")
+                for k in ("kind", "id", "name")
+                if subject.get(k)
+            }
+        if evidence_limit > 0:
+            evidence_preview = clean_text(full.get("evidence_preview"), evidence_limit)
+            if evidence_preview:
+                if len(str(full.get("evidence_preview") or "")) > evidence_limit:
+                    trimmed = True
+                compact["evidence_preview"] = evidence_preview
+            canonical_summary = clean_text(full.get("canonical_summary"), min(240, evidence_limit))
+            if canonical_summary and canonical_summary != content:
+                compact["canonical_summary"] = canonical_summary
+        if include_facts:
+            key_facts = [
+                clean_text(fact, 140)
+                for fact in (full.get("key_facts") or [])
+                if clean_text(fact, 140)
+            ][:4]
+            if key_facts:
+                compact["key_facts"] = key_facts
+        # Extract compact timeline refs so LLM can call memory_companion_sources
+        # without duplicating 20KB+ of nested evidence quotes.
+        source_refs: list[str] = []
+        for entry in (full.get("key_facts_with_refs") or [])[:6]:
+            if not isinstance(entry, dict):
+                continue
+            for ref in (entry.get("refs") or [])[:4]:
+                ref_str = clean_text(ref, 120)
+                if ref_str and ref_str not in source_refs:
+                    source_refs.append(ref_str)
+                if len(source_refs) >= 4:
+                    break
+            if len(source_refs) >= 4:
+                break
+        if len(source_refs) < 4:
+            meta = item.memory.metadata if isinstance(item.memory.metadata, dict) else {}
+            raw_ids = meta.get("source_event_ids")
+            if isinstance(raw_ids, list):
+                for raw_id in raw_ids:
+                    ref_str = clean_text(raw_id, 120)
+                    if ref_str and ref_str not in source_refs:
+                        source_refs.append(ref_str)
+                    if len(source_refs) >= 4:
+                        break
+        if source_refs:
+            compact["source_refs"] = source_refs
+        for list_key, cap in (("topics", 4), ("participants", 5), ("tags", 6)):
+            vals = [clean_text(v, 60) for v in (full.get(list_key) or []) if clean_text(v, 60)][:cap]
+            if vals:
+                compact[list_key] = vals
+        if full.get("score") is not None:
+            compact["score"] = round(float(full["score"]), 4)
+        if full.get("reason"):
+            compact["reason"] = clean_text(full["reason"], 180)
+        return compact, trimmed
+
+    @classmethod
+    def _serialize_recall_tool_memories(
+        cls,
+        results: list[SearchResult],
+        *,
+        max_total_chars: int = 12000,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        if not results:
+            return [], False, 0
+        budget = max(1200, int(max_total_chars or cls._RECALL_TOOL_MAX_JSON_CHARS))
+        # Progressive pass: normal -> tighter per-item -> minimal per-item
+        profiles = (
+            (cls._RECALL_TOOL_ITEM_CONTENT_MAX_CHARS, cls._RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS, True),
+            (360, 120, False),
+            (200, 0, False),
+        )
+        serialized: list[dict[str, Any]] = []
+        any_trimmed = False
+        for content_lim, ev_lim, inc_facts in profiles:
+            serialized = []
+            any_trimmed = False
+            for item in results:
+                entry, trimmed = cls._serialize_recall_tool_item(
+                    item,
+                    content_limit=content_lim,
+                    evidence_limit=ev_lim,
+                    include_facts=inc_facts,
+                )
+                serialized.append(entry)
+                if trimmed:
+                    any_trimmed = True
+            if len(json_dumps(serialized)) <= budget:
+                return serialized, any_trimmed, 0
+        # Still exceeds budget: retain as many top items as fit within budget.
+        kept: list[dict[str, Any]] = []
+        running = 2  # "[]"
+        for entry in serialized:
+            encoded_len = len(json_dumps(entry)) + (1 if kept else 0)
+            if kept and running + encoded_len > budget:
+                break
+            kept.append(entry)
+            running += encoded_len
+        omitted = max(0, len(serialized) - len(kept))
+        return kept, True, omitted
 
     async def tool_query(self, event: Any, operation: str = "status", parameters: Any = None) -> dict[str, Any]:
         return await execute_query(self, event, operation, parameters)
@@ -16675,6 +17753,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return {"profile": "memory.local-source-query.v1", "ok": False, "status": "rejected",
                     "error": "source_query_failed", "sources": [], "next_cursor": None,
                     "context_cursors": {}, "coverage": {}, "usage": {}}
+        if (
+            isinstance(result, dict)
+            and not result.get("ok")
+            and result.get("error") == "navigation step budget exhausted"
+            and "retryable" not in result
+        ):
+            result["retryable"] = False
+            result["retry_allowed"] = False
+            result.setdefault("next_action", "stop_navigating_and_answer_now")
+            result.setdefault(
+                "hint",
+                "本轮检索步数预算已用尽，禁止再次调用 memory_companion_sources，请立即根据已有信息作答。",
+            )
         logger.info(
             "[MemoryCompanion] source query: status=%s error=%s returned=%s more=%s elapsed_ms=%s",
             result["status"], result["error"], len(result["sources"]),
@@ -16797,7 +17888,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         budget = await self._reserve_reconstruction_step(event, ctx, signature)
         if not budget["accepted"]:
-            return {
+            rejected_nav: dict[str, Any] = {
                 "ok": False,
                 "error": budget["error"],
                 "action": action,
@@ -16806,6 +17897,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "max_steps": budget["max_steps"],
                 "remaining_steps": budget["remaining_steps"],
             }
+            if budget.get("retryable") is False or budget.get("error") == "navigation step budget exhausted":
+                rejected_nav["retryable"] = False
+                rejected_nav["retry_allowed"] = False
+                rejected_nav["next_action"] = str(
+                    budget.get("next_action") or "stop_navigating_and_answer_now"
+                )
+                rejected_nav["hint"] = (
+                    "本轮检索步数预算已用尽，禁止再次调用导航/原文工具，请立即根据已有信息作答。"
+                )
+            return rejected_nav
 
         try:
             source_read_version = None
@@ -17045,6 +18146,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "step": steps,
                     "max_steps": max_steps,
                     "remaining_steps": 0,
+                    "retryable": False,
+                    "retry_allowed": False,
+                    "next_action": "stop_navigating_and_answer_now",
                 }
             signatures.add(signature)
             steps += 1
@@ -20307,6 +21411,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def _inject_memories_body(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         stage_timer = _HOOK_STAGE_TIMER.get() or getattr(self, "_hook_stage_timer", None)
         self._apply_core_memory_prefix_text(req, "")
+        self._apply_group_regulars_prefix_text(req, "")
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         removed = remove_temp_text(
             req,
@@ -20573,7 +21678,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     layer4_published=published, actual_injected_memory_ids=actual_injected_memory_ids,
                 )
                 published = True
-            total_injected_chars = (len(injection) if injection and published else 0) + (core_prefix_chars if core_published else 0)
+            _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
+                ctx, req, freeze_generation=freeze_generation
+            )
+            total_injected_chars = (
+                (len(injection) if injection and published else 0)
+                + (core_prefix_chars if core_published else 0)
+                + (reg_prefix_chars if _reg_pub else 0)
+            )
             if self.config.bool("memory_injection.enable_injection_logs", True):
                 self._enqueue_hook_persistence(
                     self.store.add_injection_log(
@@ -20906,13 +22018,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 layer4_published=layer4_published, actual_injected_memory_ids=actual_injected_memory_ids,
             )
             published = True
+        _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
+            ctx, req, freeze_generation=freeze_generation
+        )
         if stage_timer:
             stage_timer.mark("publish")
         if not published:
             reason = self._memory_companion_injection_payload(req).get("reason_code")
             if reason:
                 blocked.append({"id": "", "reason": reason, "content": ""})
-        total_injected_chars = (len(injection) if layer4_published else 0) + (core_prefix_chars if core_published else 0)
+        total_injected_chars = (
+            (len(injection) if layer4_published else 0)
+            + (core_prefix_chars if core_published else 0)
+            + (reg_prefix_chars if _reg_pub else 0)
+        )
         log_kwargs: dict[str, Any] | None = None
         if self.config.bool("memory_injection.enable_injection_logs", True):
             log_kwargs = {
@@ -24974,12 +26093,43 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def note_identity(self, ctx: SessionContext) -> None:
         identities: list[dict[str, Any]] = []
         if ctx.user_id:
+            now = utc_now()
+            is_group = ctx.scope == "group" and bool(ctx.group_id)
+            group_card = sanitize_display_name(ctx.group_card or (ctx.user_name if is_group else ""), 80)
+            platform_nick = sanitize_display_name(ctx.platform_nickname, 80)
+            user_aliases = list(
+                dict.fromkeys(
+                    cleaned
+                    for raw in (ctx.user_name, group_card, platform_nick)
+                    if (cleaned := sanitize_display_name(raw, 80))
+                )
+            )
+            user_profile: dict[str, Any] = {
+                "last_session": ctx.session_id,
+                "last_scope": ctx.scope,
+            }
+            if platform_nick:
+                user_profile["platform_nickname"] = platform_nick
+            if is_group:
+                if group_card:
+                    user_profile["group_names"] = {
+                        ctx.group_id: {"name": group_card, "updated_at": now}
+                    }
+                group_observed_aliases = list(
+                    dict.fromkeys(
+                        cleaned
+                        for raw in (group_card, platform_nick, ctx.user_name)
+                        if (cleaned := sanitize_display_name(raw, 80))
+                    )
+                )
+                if group_observed_aliases:
+                    user_profile["group_aliases"] = {ctx.group_id: group_observed_aliases}
             identities.append(
                 {
                     "platform": ctx.platform,
                     "entity": EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="current_sender"),
-                    "aliases": [ctx.user_name] if ctx.user_name else [],
-                    "profile": {"last_session": ctx.session_id, "last_scope": ctx.scope},
+                    "aliases": user_aliases,
+                    "profile": user_profile,
                     "confidence": 0.7,
                 }
             )
@@ -25048,6 +26198,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             strict_session_only=bool(payload.get("strict_session_only", False)),
             preferred_address=str(payload.get("preferred_address") or ""),
             preferred_address_locked=bool(payload.get("preferred_address_locked", False)),
+            group_card=str(payload.get("group_card") or ""),
+            platform_nickname=str(payload.get("platform_nickname") or ""),
         )
 
     def _normalized_session_context(self, ctx: SessionContext) -> SessionContext:
@@ -25075,6 +26227,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             strict_session_only=ctx.strict_session_only,
             preferred_address=ctx.preferred_address,
             preferred_address_locked=ctx.preferred_address_locked,
+            group_card=ctx.group_card,
+            platform_nickname=ctx.platform_nickname,
         )
 
     def stable_id(self, *parts: Any) -> str:

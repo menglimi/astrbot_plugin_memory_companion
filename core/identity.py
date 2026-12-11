@@ -410,6 +410,137 @@ def _tail_after_token(original: str, normalized: str, token: str) -> str:
     return original[index + len(token) :]
 
 
+def _extract_sender_name_tracks(
+    event: Any,
+    *,
+    scope: str = "",
+    fallback_sender_name: str = "",
+) -> tuple[str, str, str]:
+    """Duck-typed extraction of (display_name, group_card, platform_nickname).
+
+    Safely inspects common adapter shapes (OneBot dict sender, Discord Member,
+    Telegram User, AstrBot MessageMember) without importing platform SDKs.
+    """
+    is_group = str(scope or "").strip().lower() == "group"
+    fallback = sanitize_display_name(fallback_sender_name)
+    group_card = ""
+    platform_nickname = ""
+
+    def _clean_candidate(val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        return sanitize_display_name(val)
+
+    def _read_mapping_sender(sender: Mapping[str, Any]) -> None:
+        nonlocal group_card, platform_nickname
+        card = _clean_candidate(
+            sender.get("card")
+            or sender.get("group_card")
+            or sender.get("nick")
+            or sender.get("display_name")
+        )
+        nick = _clean_candidate(
+            sender.get("nickname")
+            or sender.get("global_name")
+            or sender.get("username")
+            or sender.get("name")
+        )
+        if not nick:
+            first = _clean_candidate(sender.get("first_name"))
+            last = _clean_candidate(sender.get("last_name"))
+            if first or last:
+                nick = _clean_candidate(f"{first} {last}".strip())
+        if is_group and card and not group_card:
+            group_card = card
+        if nick and not platform_nickname:
+            platform_nickname = nick
+
+    def _read_obj_sender(sender: Any) -> None:
+        nonlocal group_card, platform_nickname
+        if sender is None:
+            return
+        if isinstance(sender, Mapping):
+            _read_mapping_sender(sender)
+            return
+        card = _clean_candidate(
+            getattr(sender, "card", "")
+            or getattr(sender, "group_card", "")
+            or getattr(sender, "nick", "")
+        )
+        nick = _clean_candidate(
+            getattr(sender, "nickname", "")
+            or getattr(sender, "global_name", "")
+        )
+        if not nick:
+            first = _clean_candidate(getattr(sender, "first_name", ""))
+            last = _clean_candidate(getattr(sender, "last_name", ""))
+            if first or last:
+                nick = _clean_candidate(f"{first} {last}".strip())
+        if not nick:
+            nick = _clean_candidate(
+                getattr(sender, "username", "")
+                or getattr(sender, "name", "")
+            )
+        if is_group and card and not group_card:
+            group_card = card
+        if nick and not platform_nickname:
+            platform_nickname = nick
+
+    if event is not None:
+        direct_card = _clean_candidate(
+            getattr(event, "sender_card", "") or getattr(event, "group_card", "")
+        )
+        direct_nick = _clean_candidate(
+            getattr(event, "platform_nickname", "") or getattr(event, "sender_nickname", "")
+        )
+        if is_group and direct_card:
+            group_card = direct_card
+        if direct_nick:
+            platform_nickname = direct_nick
+
+        message_obj = getattr(event, "message_obj", None)
+        raw_message = getattr(message_obj, "raw_message", None) if message_obj is not None else None
+        if isinstance(raw_message, Mapping):
+            raw_sender = raw_message.get("sender")
+            if raw_sender is not None:
+                _read_obj_sender(raw_sender)
+            if not platform_nickname:
+                raw_from = raw_message.get("from") or raw_message.get("author")
+                if raw_from is not None:
+                    _read_obj_sender(raw_from)
+        elif raw_message is not None:
+            for attr in ("sender", "author", "from_user", "member"):
+                candidate_sender = getattr(raw_message, attr, None)
+                if candidate_sender is not None:
+                    _read_obj_sender(candidate_sender)
+                    if (not is_group or group_card) and platform_nickname:
+                        break
+
+        if message_obj is not None:
+            msg_sender = getattr(message_obj, "sender", None)
+            if msg_sender is not None:
+                # AstrBot's MessageMember.nickname already collapses (card or nickname),
+                # so only use its explicit card field or fallback nickname when missing.
+                msg_card = _clean_candidate(getattr(msg_sender, "card", "") or getattr(msg_sender, "nick", ""))
+                if is_group and msg_card and not group_card:
+                    group_card = msg_card
+                if not platform_nickname:
+                    msg_nick = _clean_candidate(getattr(msg_sender, "nickname", ""))
+                    if msg_nick and (not is_group or not group_card or msg_nick != group_card):
+                        platform_nickname = msg_nick
+
+    if is_group:
+        if not group_card and fallback:
+            group_card = fallback
+        display_name = group_card or fallback or platform_nickname
+    else:
+        if not platform_nickname and fallback:
+            platform_nickname = fallback
+        display_name = fallback or platform_nickname
+        group_card = ""
+    return display_name, group_card, platform_nickname
+
+
 class IdentityResolver:
     def __init__(
         self,
@@ -465,7 +596,12 @@ class IdentityResolver:
         if not user_id and scope == "private" and parsed_target:
             user_id = parsed_target
 
-        user_name = sanitize_display_name(await self._call(event, "get_sender_name"))
+        raw_sender_name = sanitize_display_name(await self._call(event, "get_sender_name"))
+        user_name, group_card, platform_nickname = _extract_sender_name_tracks(
+            event,
+            scope=scope,
+            fallback_sender_name=raw_sender_name,
+        )
         bot_id = await self._call(event, "get_self_id")
         if not bot_id and callable(self.bot_id_fallback):
             try:
@@ -510,6 +646,8 @@ class IdentityResolver:
             identity_assurance=identity_assurance,
             message_id=clean_text(message_id, 120),
             message_text=clean_text(text, 2000),
+            group_card=clean_text(group_card, 80),
+            platform_nickname=clean_text(platform_nickname, 80),
         )
 
     async def resolve_persona_id(self, event: Any) -> str:

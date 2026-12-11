@@ -231,6 +231,8 @@ class MemoryCompanionPlugin(Star):
             disabled.append("memory_companion_remember")
         if not config.bool("memory_tools.enable_person_weight_tool", True):
             disabled.append("memory_companion_person_weight")
+        if not config.bool("memory_tools.enable_people_tool", True):
+            disabled.append("memory_companion_people")
         if not config.bool("memory_tools.enable_note_tools", True):
             disabled.append("memory_companion_note")
         if disabled:
@@ -886,6 +888,56 @@ class MemoryCompanionPlugin(Star):
             result = {"ok": False, "error": "person weight failed"}
         return json_dumps(result)
 
+    @filter.llm_tool(name="memory_companion_people")
+    async def memory_companion_people_tool(
+        self,
+        event: AstrMessageEvent,
+        action: str = "summary",
+        query: str = "",
+        user_id: str = "",
+        role: str = "",
+        filter: str = "",
+        sort: str = "",
+        limit: int = 15,
+        offset: int = 0,
+        fresh: bool = False,
+    ) -> str:
+        """查询当前群成员与熟人（仅群聊只读，不泄露私聊）。
+
+        Args:
+            action(string): summary|regulars|search|member|list。
+            query(string): 名片/昵称/别名/头衔/ID。
+            user_id(string): 精确用户ID。
+            role(string): owner|admin|staff|member。
+            filter(string): muted|titled|recent_joined|recent_active|inactive|bots|known_only。
+            sort(string): familiarity|recent_active|recent_joined|inactive|role。
+            limit(number): 上限（默认15，最大25）。
+            offset(number): 偏移（默认0）。
+            fresh(boolean): 强制刷新缓存。
+        """
+        blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
+        if blocked is not None:
+            return blocked
+        if not self.service.config.bool("memory_tools.enable_people_tool", True):
+            return json.dumps({"ok": False, "error": "people_tool_disabled"}, ensure_ascii=False, separators=(",", ":"))
+        try:
+            result = await self.service.tool_people(
+                event,
+                action=str(action or "summary"),
+                query=str(query or ""),
+                user_id=str(user_id or ""),
+                role=str(role or ""),
+                filter=str(filter or ""),
+                sort=str(sort or ""),
+                limit=int(limit or 15),
+                offset=int(offset or 0),
+                fresh=bool(fresh),
+            )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 群成员与熟人工具调用失败: %s", exc, exc_info=True)
+            result = {"ok": False, "error": "people_query_failed"}
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
     @filter.llm_tool(name="memory_companion_note")
     async def memory_companion_note_tool(
         self,
@@ -1053,6 +1105,14 @@ class MemoryCompanionPlugin(Star):
         self, event: AstrMessageEvent, limit: int = 20, entity_id: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
         yield event.plain_result(await self.commands.relations(limit, entity_id))
+
+    @permission_type(PermissionType.MEMBER)
+    @mcomp.command("people", priority=10)
+    async def cmd_mcomp_people(
+        self, event: AstrMessageEvent, query: str = "", extra: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        combined = " ".join(part for part in (query, extra) if part).strip()
+        yield event.plain_result(await self.commands.people(event, combined))
 
     @permission_type(PermissionType.ADMIN)
     @mcomp.command("threads", priority=10)
