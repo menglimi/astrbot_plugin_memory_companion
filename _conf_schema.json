@@ -492,6 +492,52 @@
           "step": 1
         }
       },
+      "thinking_mode": {
+        "description": "总结思考强度",
+        "hint": "控制阶段性记忆总结的推理思考档位。默认 inherit（跟随模型提供商设置），不会改动你在 AstrBot 模型提供商页配置的思考参数；若未单独配置总结模型、直接复用高思考主对话模型，推荐改选 smart（仅在复用未手配思考参数的主/回退模型时自动降为 low，尊重专用总结模型与 custom_extra_body）或 low（复用高思考主模型时的省流建议，校验失败自动升档重试）。",
+        "type": "string",
+        "default": "inherit",
+        "options": [
+          "inherit",
+          "smart",
+          "low",
+          "minimal",
+          "off"
+        ],
+        "labels": [
+          "跟随模型提供商设置（inherit · 默认）",
+          "智能省流（smart · 复用高思考主模型推荐）",
+          "低档思考（low · 复用高思考主模型省流建议）",
+          "极简思考（minimal · 更低延迟与思考开销）",
+          "关闭思考（off · 最低延迟）"
+        ]
+      },
+      "group_coalesce_quiet_seconds": {
+        "description": "活跃群静默合批等待（秒）",
+        "hint": "活跃群聊达到按条数触发门槛但未满单次事件上限时，若仍在持续聊天则等待静默该秒数再合批总结，避免几分钟内高频碎裂调用且不丢消息；0 表示关闭。",
+        "type": "int",
+        "default": 180,
+        "min": 0,
+        "max": 1800,
+        "slider": {
+          "min": 0,
+          "max": 1800,
+          "step": 10
+        }
+      },
+      "group_coalesce_max_wait_seconds": {
+        "description": "活跃群合批最长等待（秒）",
+        "hint": "活跃群动态合批时，自最早未总结消息起超过该秒数后强制触发总结，确保消息及时沉淀。",
+        "type": "int",
+        "default": 600,
+        "min": 60,
+        "max": 3600,
+        "slider": {
+          "min": 60,
+          "max": 3600,
+          "step": 30
+        }
+      },
       "max_input_chars": {
         "description": "总结输入字数",
         "hint": "单次总结最多发送给模型的时间线消息字符数。",

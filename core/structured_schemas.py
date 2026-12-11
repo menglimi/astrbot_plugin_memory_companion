@@ -254,18 +254,20 @@ def _build_summarizer_schema_cached(
             )
         )
 
-    if has_injected_memories:
-        properties["memory_feedback"] = _arr_field(
-            _strict_object(
-                {
-                    "memory_id": _str_field(),
-                    "reaction": _str_field(
-                        enum=["corrected", "denied", "awkward", "touched", "accepted"]
-                    ),
-                    "refs": _str_array(),
-                }
-            )
+    # Always include memory_feedback in the unified schema (returns [] when no
+    # memories were injected in this batch) so L1 response_schema stays
+    # byte-identical across consecutive batches for KV prefix caching.
+    properties["memory_feedback"] = _arr_field(
+        _strict_object(
+            {
+                "memory_id": _str_field(),
+                "reaction": _str_field(
+                    enum=["corrected", "denied", "awkward", "touched", "accepted"]
+                ),
+                "refs": _str_array(),
+            }
         )
+    )
 
     properties["memory_tier"] = _str_field(enum=["normal", "important", "imprint"])
     properties["tier_reason"] = _str_field()

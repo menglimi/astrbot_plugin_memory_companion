@@ -172,11 +172,13 @@ from .prompt_overrides import DEFAULT_DECAY_SYSTEM_PROMPT, PromptOverrideStore
 from .structured_llm import (
     DEFAULT_CAPABILITY_CACHE,
     DEFAULT_STRUCTURED_OUTPUT_MODE,
+    DEFAULT_SUMMARY_THINKING_MODE,
     StructuredParseError,
     StructuredRefusalError,
     StructuredTruncationError,
     call_structured_json,
     normalize_structured_output_mode,
+    normalize_thinking_mode,
     parse_json_object_text,
 )
 from .structured_schemas import get_decay_summary_schema
@@ -264,6 +266,7 @@ from .query_session import (
     execute_v3 as execute_query_v3,
     note_budget,
     offer_query_tool,
+    precompile_query_tool_schemas,
     query_context,
     track_query,
 )
@@ -1078,6 +1081,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             request_max_retries=self.config.int("memory_summary.request_max_retries", 2),
             prompt_override_provider=self.prompt_overrides.get_effective,
             structured_output_mode_provider=self._structured_output_mode,
+            thinking_mode_provider=self._summary_thinking_mode,
         )
         self.importance = ImportanceEvaluator(
             mention_policy_relax=self.config.bool("memory_capture.relax_mention_policy", False)
@@ -1086,6 +1090,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._summary_admission = SummaryAdmission(self.data_dir / "summary_admission.json")
         self._summary_lock_ts: dict[str, float] = {}
         self._summary_workers: dict[str, asyncio.Task[Any]] = {}
+        self._summary_coalesce_timers: dict[str, asyncio.Task[Any]] = {}
+        precompile_query_tool_schemas(self)
         self._summary_recovery_task: asyncio.Task[Any] | None = None
         self._summary_recovery_cursor: str = ""
         self._summary_prefer_old: dict[str, bool] = {}
@@ -1497,6 +1503,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 return DEFAULT_STRUCTURED_OUTPUT_MODE
         return DEFAULT_STRUCTURED_OUTPUT_MODE
+
+    def _summary_thinking_mode(self) -> str:
+        cfg = getattr(self, "config", None)
+        getter = getattr(cfg, "get", None)
+        if callable(getter):
+            try:
+                return normalize_thinking_mode(
+                    getter("memory_summary.thinking_mode", DEFAULT_SUMMARY_THINKING_MODE),
+                    default=DEFAULT_SUMMARY_THINKING_MODE,
+                )
+            except Exception:
+                return DEFAULT_SUMMARY_THINKING_MODE
+        return DEFAULT_SUMMARY_THINKING_MODE
 
     def _write_gate_engine(self) -> str:
         cfg = getattr(self, "config", None)
@@ -11846,12 +11865,123 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         cooldown = self._summary_transient_cooldown_seconds()
         return min(base * (2**exponent), cooldown) if cooldown > 0 else base * (2**exponent)
 
+    @staticmethod
+    def _elapsed_seconds_since(timestamp_iso: str) -> float | None:
+        raw = str(timestamp_iso or "").strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+        return (datetime.now(timezone.utc) - dt).total_seconds()
+
+    def _group_coalesce_defer_seconds(
+        self,
+        window: dict[str, Any],
+        *,
+        scope: str,
+        force: bool,
+        allow_aged_backlog: bool = False,
+    ) -> float:
+        """Return >0 seconds to coalesce an active group burst before summarizing.
+
+        When a high-activity group reaches ``trigger_event_count`` but has not
+        yet filled ``max_events_per_summary`` and messages are still actively
+        arriving (last message newer than ``group_coalesce_quiet_seconds``),
+        deferring briefly lets incoming turns merge into one richer batch
+        without dropping a single message.
+        """
+        if force or allow_aged_backlog or scope != "group":
+            return 0.0
+        quiet_seconds = max(
+            0, self.config.int("memory_summary.group_coalesce_quiet_seconds", 180)
+        )
+        if quiet_seconds <= 0:
+            return 0.0
+        total = int(window.get("total") or 0)
+        min_events = self.config.int("memory_summary.min_events", 20)
+        trigger_count = max(min_events, self.config.int("memory_summary.trigger_event_count", 20))
+        max_events = max(1, self.config.int("memory_summary.max_events_per_summary", 40))
+        if total < trigger_count or total >= max_events:
+            return 0.0
+        first_ts = str(window.get("first_occurred_at") or "")
+        trigger_minutes = self.config.int("memory_summary.trigger_interval_minutes", 60)
+        if trigger_minutes > 0 and self.summarizer.interval_elapsed(first_ts, trigger_minutes):
+            return 0.0
+        last_ts = str(window.get("last_occurred_at") or "")
+        if not last_ts:
+            rows = window.get("rows")
+            if isinstance(rows, list) and rows and isinstance(rows[-1], dict):
+                last_ts = str(rows[-1].get("occurred_at") or rows[-1].get("created_at") or "")
+        since_last = self._elapsed_seconds_since(last_ts)
+        if since_last is None or since_last < 0.0 or since_last >= quiet_seconds:
+            return 0.0
+        max_wait = max(
+            quiet_seconds,
+            self.config.int("memory_summary.group_coalesce_max_wait_seconds", 600),
+        )
+        since_first = self._elapsed_seconds_since(first_ts)
+        if since_first is not None and since_first >= max_wait:
+            return 0.0
+        remaining_quiet = max(1.0, float(quiet_seconds) - since_last)
+        if since_first is not None and since_first >= 0.0:
+            remaining_cap = max(1.0, float(max_wait) - since_first)
+            return min(remaining_quiet, remaining_cap)
+        return remaining_quiet
+
+    def _cancel_group_coalesce_timer(self, session_id: str) -> None:
+        timers = getattr(self, "_summary_coalesce_timers", None)
+        if not isinstance(timers, dict):
+            return
+        task = timers.pop(session_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_group_coalesce_flush(self, ctx: SessionContext, *, delay_seconds: float) -> None:
+        if self._closing or self._closed or delay_seconds <= 0.0:
+            return
+        snapshot = self._snapshot_context(ctx)
+        session_id = snapshot.session_id
+        if not session_id:
+            return
+        timers = getattr(self, "_summary_coalesce_timers", None)
+        if not isinstance(timers, dict):
+            timers = {}
+            self._summary_coalesce_timers = timers
+        prev = timers.pop(session_id, None)
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        async def _flush_after_quiet() -> None:
+            current = asyncio.current_task()
+            try:
+                await asyncio.sleep(max(0.05, float(delay_seconds)))
+                if not self._closing and not self._closed:
+                    self._schedule_session_summary(snapshot, reason="group_coalesce_quiet_flush")
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if timers.get(session_id) is current:
+                    timers.pop(session_id, None)
+
+        task = self._spawn_background(
+            _flush_after_quiet(),
+            label=f"summary:group_coalesce:{session_id}",
+            defer_during_grace=True,
+        )
+        if task is not None:
+            timers[session_id] = task
+
     def _summary_window_ready(
         self,
         window: dict[str, Any],
         *,
         force: bool,
         allow_aged_backlog: bool = False,
+        scope: str = "",
     ) -> bool:
         total = int(window.get("total") or 0)
         # Old automatic work may relax the event threshold, but must keep
@@ -11867,6 +11997,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return True
         trigger_count = self.config.int("memory_summary.trigger_event_count", 20)
         if total >= max(min_events, trigger_count):
+            if self._group_coalesce_defer_seconds(
+                window,
+                scope=scope,
+                force=force,
+                allow_aged_backlog=allow_aged_backlog,
+            ) > 0.0:
+                return False
             return True
         return self.summarizer.interval_elapsed(
             str(window.get("first_occurred_at") or ""),
@@ -12002,9 +12139,26 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     bot_id="" if recover_unassigned else ctx.bot_id,
                 )
                 # Alternate old batches and fresh windows when both are ready.
-                if batch is None and self._summary_window_ready(
-                    window, force=force, allow_aged_backlog=allow_aged_backlog,
-                ):
+                window_ready = (
+                    batch is None
+                    and self._summary_window_ready(
+                        window,
+                        force=force,
+                        allow_aged_backlog=allow_aged_backlog,
+                        scope=ctx.scope,
+                    )
+                )
+                if batch is None and not window_ready and not recover_unassigned:
+                    defer_seconds = self._group_coalesce_defer_seconds(
+                        window,
+                        scope=ctx.scope,
+                        force=force,
+                        allow_aged_backlog=allow_aged_backlog,
+                    )
+                    if defer_seconds > 0.0:
+                        self._schedule_group_coalesce_flush(ctx, delay_seconds=defer_seconds)
+                if window_ready:
+                    self._cancel_group_coalesce_timer(ctx.session_id)
                     window_rows = list(window.get("rows") or [])
                     if recover_unassigned:
                         confirmed, _ = self._summary_context_from_sources(
@@ -12277,6 +12431,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             self.summarizer.summarize_with_provider(
                                 attempt["provider"], rows=prompt_rows, session_label=summary_ctx.label,
                                 provider_id=attempt["provider_id"] or attempt["source"],
+                                provider_source=clean_text(attempt.get("source"), 40),
                                 usage_recorder=self._record_token_usage,
                                 usage_task="memory_summary_repair" if repair else "memory_summary",
                                 repair_feedback=feedback, previous_response=previous_response,
@@ -25830,6 +25985,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         window = getattr(self, "_group_capture_window", None)
         if window is not None:
             window.clear()
+        coalesce_timers = getattr(self, "_summary_coalesce_timers", None)
+        if isinstance(coalesce_timers, dict):
+            for task in list(coalesce_timers.values()):
+                task.cancel()
+            coalesce_timers.clear()
         for task in list(self._summary_workers.values()):
             task.cancel()
         self._summary_workers.clear()
@@ -25964,6 +26124,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         window = getattr(self, "_group_capture_window", None)
         if window is not None:
             window.clear()
+        coalesce_timers = getattr(self, "_summary_coalesce_timers", None)
+        if isinstance(coalesce_timers, dict):
+            c_tasks = [
+                task
+                for task in coalesce_timers.values()
+                if task is not current and not task.done()
+            ]
+            for task in c_tasks:
+                task.cancel()
+            if c_tasks:
+                await asyncio.gather(*c_tasks, return_exceptions=True)
+            coalesce_timers.clear()
         # Summary workers are tracked separately from _background_tasks.
         # Cancel and await them before closing SQLite connections.
         summary_tasks = [
@@ -26215,6 +26387,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         rows=prompt_rows,
                         session_label=summary_ctx.label,
                         provider_id=attempt.get("provider_id") or attempt.get("source") or "",
+                        provider_source=clean_text(attempt.get("source"), 40),
                         usage_recorder=self._record_token_usage,
                         usage_task="memory_resummarize_repair" if round_idx > 0 else "memory_resummarize",
                         repair_feedback=feedback,

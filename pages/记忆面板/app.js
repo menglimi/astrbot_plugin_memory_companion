@@ -12956,6 +12956,7 @@ const CONFIG_COMMON_KEYS = {
   memory_summary: [
     "enabled",
     "structured_output_mode",
+    "thinking_mode",
     "provider_id",
     "private_provider_id",
     "group_provider_id",
@@ -13057,6 +13058,13 @@ const CONFIG_OPTION_LABELS = {
     json_schema: "严格 JSON Schema（L1 优先）",
     json_object: "JSON 对象模式（L2 兼容）",
     off: "关闭原生约束（仅提示词 + 解析器）",
+  },
+  "memory_summary.thinking_mode": {
+    inherit: "默认 · 跟随模型提供商设置（inherit）",
+    smart: "智能省流 · 复用未手配主模型时自动 low（smart）",
+    low: "低档思考 · 复用高思考主模型省流建议（low）",
+    minimal: "极简思考 · 更低延迟与思考开销（minimal）",
+    off: "关闭思考 · 最低延迟（off）",
   },
   "conversation_memory.group_capture_mode": {
     auto: "自动（沿用已有设置）",
@@ -13172,10 +13180,44 @@ const STRUCTURED_OUTPUT_MODE_CHOICES = {
   },
 };
 
+const THINKING_MODE_CHOICES = {
+  inherit: {
+    title: "跟随提供商设置",
+    tag: "默认",
+    code: "inherit",
+    desc: "不传递思考覆盖参数，完全保留 AstrBot 模型提供商页与 custom_extra_body 配置",
+  },
+  smart: {
+    title: "智能省流",
+    tag: "复用主模型推荐",
+    code: "smart",
+    desc: "仅在未配专用总结模型且主/回退模型未手配思考参数时用 low，尊重专用模型与 custom_extra_body",
+  },
+  low: {
+    title: "低档思考",
+    tag: "省流建议",
+    code: "low",
+    desc: "复用高思考主模型时显著降低后台总结 Token 消耗，校验失败自动升档重试",
+  },
+  minimal: {
+    title: "极简思考",
+    tag: "更低延迟",
+    code: "minimal",
+    desc: "以最低可用思考预算执行总结，不支持 minimal 的模型自动平滑回落至 low",
+  },
+  off: {
+    title: "关闭思考",
+    tag: "最低延迟",
+    code: "off",
+    desc: "尽量关闭后台推理思考，追求最快返回（推理模型遇拒自动回退不报错）",
+  },
+};
+
 const CONFIG_CHOICE_CARDS = {
   "retrieval_advanced.vector_precision": VECTOR_PRECISION_CHOICES,
   "performance.profile": PERFORMANCE_PROFILE_CHOICES,
   "memory_summary.structured_output_mode": STRUCTURED_OUTPUT_MODE_CHOICES,
+  "memory_summary.thinking_mode": THINKING_MODE_CHOICES,
 };
 
 function renderStructuredOutputStatusStrip(status) {

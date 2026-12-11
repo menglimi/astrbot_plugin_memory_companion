@@ -11,9 +11,36 @@
   <script>
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+    function isOpaqueOrigin() {
+      try {
+        if (typeof window.origin === "string" && window.origin === "null") return true;
+        if (
+          window.location &&
+          typeof window.location.origin === "string" &&
+          window.location.origin === "null"
+        ) {
+          return true;
+        }
+      } catch (_) {
+        return true;
+      }
+      return false;
+    }
+
+    function canUseSameOriginFetch() {
+      if (isOpaqueOrigin()) return false;
+      try {
+        const proto = window.location && window.location.protocol;
+        return (proto === "http:" || proto === "https:") && typeof fetch === "function";
+      } catch (_) {
+        return false;
+      }
+    }
+
     function getBridge() {
       if (window.AstrBotPluginView) return window.AstrBotPluginView;
       if (window.AstrBotPluginPage) return window.AstrBotPluginPage;
+      if (isOpaqueOrigin()) return null;
       try {
         if (
           window.location &&
@@ -57,9 +84,14 @@
             bridge.apiGet("page/atlas/pending-intent", { peek: "1" }),
             wait(1200).then(() => null),
           ]);
-          const body = payload && payload.data && typeof payload.data === "object" ? payload.data : payload;
-          if (body && body.pending && body.intent) return true;
+          if (payload && typeof payload === "object") {
+            const body = payload.data && typeof payload.data === "object" ? payload.data : payload;
+            return Boolean(body && body.pending && body.intent);
+          }
         } catch (_) {}
+      }
+      if (!canUseSameOriginFetch()) {
+        return false;
       }
       for (const endpoint of [
         "/api/plug/astrbot_plugin_memory_companion/page/atlas/pending-intent?peek=1",
@@ -106,6 +138,10 @@
           applyPalette(payload);
           return styleTarget(payload?.ui_style ?? payload?.data?.ui_style);
         } catch (_) {}
+      }
+
+      if (!canUseSameOriginFetch()) {
+        return "people";
       }
 
       // Desktop builds expose the authenticated extension endpoint directly;

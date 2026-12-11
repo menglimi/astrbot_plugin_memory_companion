@@ -26,9 +26,11 @@ class _CapturingProvider:
     def __init__(self, payload: dict):
         self.payload = payload
         self.prompt = ""
+        self.system_prompt = ""
 
     async def text_chat(self, **kwargs):
         self.prompt = str(kwargs.get("prompt") or "")
+        self.system_prompt = str(kwargs.get("system_prompt") or "")
         return _Response(json.dumps(self.payload, ensure_ascii=False))
 
 
@@ -68,11 +70,12 @@ class SummaryAssociationTests(unittest.IsolatedAsyncioTestCase):
             session_label="私聊 小王",
         )
 
-        self.assertIn('"associations"', provider.prompt)
-        self.assertIn("联想路由提示", provider.prompt)
-        self.assertIn("episodic|semantic|abstraction", provider.prompt)
-        self.assertIn("重复独立证据", provider.prompt)
-        self.assertIn("不按新旧自动覆盖", provider.prompt)
+        contract_prompt = provider.system_prompt or provider.prompt
+        self.assertIn('"associations"', contract_prompt)
+        self.assertIn("联想路由提示", contract_prompt)
+        self.assertIn("episodic|semantic|abstraction", contract_prompt)
+        self.assertIn("重复独立证据", contract_prompt)
+        self.assertIn("不按新旧自动覆盖", contract_prompt)
         self.assertEqual(
             [
                 {
