@@ -10,7 +10,9 @@ import pytest
 from core.companion_linkage import (
     CompanionMemoryLinkage,
     LINKED_MEMORY_SCOPE_SCHEMA,
+    PROVIDER_ID,
     REGISTRY_ATTRIBUTE,
+    get_cached_linked_scope_lease,
     pull_foreground_linked_memories,
 )
 from core.models import EntityRef, MemoryRecord, SessionContext, utc_now
@@ -352,5 +354,281 @@ async def test_foreground_linked_scope_discovery_via_extension_api_revocation_ex
             )
             group_results, group_meta = await pull_foreground_linked_memories(service, group_ctx, query="京都红叶", limit=4)
             assert group_results == [] and group_meta == {}
+        finally:
+            await service.aclose()
+
+
+class _StrictCallerBoundHost:
+    """Host requiring exact registered (caller_provider_id, registration_id) on acquire & validate."""
+
+    def __init__(self, scope: dict | None):
+        self.scope = scope
+        self.registered: dict[str, tuple[str, bool]] = {}
+        self.acquire_calls: list[tuple[str, str, str, str]] = []
+        self.validate_calls: list[tuple[str, str, str]] = []
+        self.acquire_denial: dict | None = None
+        self.validate_denial: dict | None = None
+        self.mutate_persona_on_validate: str = ""
+
+    def register(self, provider_id, **kwargs):
+        reg_id = f"reg-secret-{provider_id}"
+        self.registered[provider_id] = (reg_id, bool(kwargs.get("linked_memory_read", False)))
+        self.registered_kwargs = kwargs
+        return reg_id
+
+    def unregister(self, reg_id):
+        for pid, (stored_reg, _perm) in list(self.registered.items()):
+            if stored_reg == reg_id:
+                del self.registered[pid]
+
+    def _authorized(self, caller_provider_id: str, registration_id: str) -> str:
+        entry = self.registered.get(caller_provider_id)
+        if entry is None:
+            return "unregistered_provider"
+        stored_reg, has_perm = entry
+        if not registration_id or stored_reg != registration_id:
+            return "caller_credential_mismatch"
+        if not has_perm:
+            return "provider_permission_denied"
+        return ""
+
+    def acquire_linked_memory_scope(
+        self,
+        session_id: str,
+        *,
+        purpose: str = "recall",
+        caller_provider_id: str = "",
+        registration_id: str = "",
+    ):
+        self.acquire_calls.append((session_id, purpose, caller_provider_id, registration_id))
+        denial = self._authorized(caller_provider_id, registration_id)
+        if denial:
+            return {"ok": False, "reason": denial}
+        if self.acquire_denial is not None:
+            return dict(self.acquire_denial)
+        return dict(self.scope) if isinstance(self.scope, dict) else None
+
+    def validate_linked_memory_scope(
+        self,
+        lease_id: str,
+        *,
+        caller_provider_id: str = "",
+        registration_id: str = "",
+    ):
+        self.validate_calls.append((lease_id, caller_provider_id, registration_id))
+        denial = self._authorized(caller_provider_id, registration_id)
+        if denial:
+            return {"ok": False, "reason": denial}
+        if self.validate_denial is not None:
+            return dict(self.validate_denial)
+        if not isinstance(self.scope, dict):
+            return None
+        copy_scope = dict(self.scope)
+        if self.mutate_persona_on_validate:
+            copy_scope["persona_id"] = self.mutate_persona_on_validate
+        return copy_scope
+
+
+@pytest.mark.asyncio
+async def test_caller_provider_id_and_registration_id_passed_and_fail_closed_clears_cached_lease():
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        session_a = "qq:FriendMessage:u_a"
+        session_b = "qq:FriendMessage:u_b"
+        scope_doc = _linked_scope_payload(
+            session_a=session_a,
+            session_b=session_b,
+            user_a="u_a",
+            user_b="u_b",
+            bot_a="bot_a",
+            bot_b="bot_b",
+            persona_id="persona_shared",
+            reader_user_id="u_b",
+            lease_id="lease_strict_1",
+        )
+        host = _StrictCallerBoundHost(scope_doc)
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: host})
+        service = MemoryCompanionService(
+            context=context,
+            config={
+                "private_companion_bridge": {
+                    "enabled": True,
+                    "dedupe_prompt_context": True,
+                    "prefer_memory_companion_memory": True,
+                },
+                "memory_injection": {"enabled": True},
+                "recall_gate": {"enabled": False},
+            },
+            plugin_root=ROOT,
+            data_dir=Path(tmp),
+        )
+        try:
+            assert await service.initialize_database()
+            plugin = SimpleNamespace(context=context, service=service)
+            linkage = CompanionMemoryLinkage(plugin)
+            assert linkage.register() is True
+            expected_reg = linkage.registration_id
+            assert expected_reg == f"reg-secret-{PROVIDER_ID}"
+
+            # Local Account B memory + sibling Account A memory
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_b_local",
+                    "Alice 在账号B平时喜欢喝热洋甘菊茶",
+                    session_id=session_b,
+                    user_id="u_b",
+                    bot_id="bot_b",
+                    persona_id="persona_shared",
+                )
+            )
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_a_sibling",
+                    "Alice 在账号A说过下周去大阪看海游馆",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                )
+            )
+            ctx_b = SessionContext(
+                session_id=session_b,
+                scope="private",
+                platform="qq",
+                user_id="u_b",
+                user_name="Alice",
+                bot_id="bot_b",
+                persona_id="persona_shared",
+                message_text="你还记得我平时喜欢喝什么茶，以及下周去大阪看什么吗？",
+            )
+
+            # 1) Authorized registered caller passes caller_provider_id + registration_id on acquire & validate.
+            req1 = SimpleNamespace(system_prompt="SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            await service.inject_memories(ctx_b, req1, event=SimpleNamespace())
+            rendered1 = str(req1.prompt) + "".join(str(getattr(p, "text", p)) for p in req1.extra_user_content_parts)
+            assert "热洋甘菊茶" in rendered1
+            assert "大阪看海游馆" in rendered1
+            assert host.acquire_calls == [(session_b, "recall", PROVIDER_ID, expected_reg)]
+            assert len(host.validate_calls) >= 2
+            assert all(call == ("lease_strict_1", PROVIDER_ID, expected_reg) for call in host.validate_calls)
+            cached = get_cached_linked_scope_lease(service, session_b)
+            assert cached is not None and cached["lease_id"] == "lease_strict_1"
+
+            # 2) Host rejects with provider_permission_denied -> falls back cleanly to single-account B, clears cached lease!
+            host.registered[PROVIDER_ID] = (expected_reg, False)
+            req2 = SimpleNamespace(system_prompt="SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            await service.inject_memories(ctx_b, req2, event=SimpleNamespace())
+            rendered2 = str(req2.prompt) + "".join(str(getattr(p, "text", p)) for p in req2.extra_user_content_parts)
+            assert "热洋甘菊茶" in rendered2
+            assert "大阪看海游馆" not in rendered2
+            assert get_cached_linked_scope_lease(service, session_b) is None
+            assert service._last_retrieval_path_info.get("linked_scope", {}).get("state") == "provider_permission_denied"
+
+            # Restore permission and re-populate cached lease
+            host.registered[PROVIDER_ID] = (expected_reg, True)
+            results_ok, meta_ok = await pull_foreground_linked_memories(service, ctx_b, query="大阪海游馆", limit=4)
+            assert [r.memory.id for r in results_ok] == ["mem_a_sibling"]
+            assert meta_ok["state"] == "active"
+            assert get_cached_linked_scope_lease(service, session_b) is not None
+
+            # 3) Host rejects due to persona_switched -> 0 sibling memories leaked, cached lease cleared!
+            host.validate_denial = {"ok": False, "reason": "persona_switched"}
+            req3 = SimpleNamespace(system_prompt="SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            await service.inject_memories(ctx_b, req3, event=SimpleNamespace())
+            rendered3 = str(req3.prompt) + "".join(str(getattr(p, "text", p)) for p in req3.extra_user_content_parts)
+            assert "热洋甘菊茶" in rendered3
+            assert "大阪看海游馆" not in rendered3
+            assert get_cached_linked_scope_lease(service, session_b) is None
+            assert service._last_retrieval_path_info.get("linked_scope", {}).get("state") == "persona_switched"
+
+            # 4) Persona mutation detected directly on validate payload -> persona_switched & lease cleared!
+            host.validate_denial = None
+            host.mutate_persona_on_validate = "persona_other"
+            res_mut, meta_mut = await pull_foreground_linked_memories(service, ctx_b, query="大阪海游馆", limit=4)
+            assert res_mut == []
+            assert meta_mut["state"] == "persona_switched"
+            assert get_cached_linked_scope_lease(service, session_b) is None
+
+            # 5) Revocation (link_revoked / unregister) -> falls back to local single-account, clears cached lease!
+            host.mutate_persona_on_validate = ""
+            res_ok2, _ = await pull_foreground_linked_memories(service, ctx_b, query="大阪海游馆", limit=4)
+            assert [r.memory.id for r in res_ok2] == ["mem_a_sibling"]
+            assert get_cached_linked_scope_lease(service, session_b) is not None
+
+            linkage.unregister()
+            assert get_cached_linked_scope_lease(service, session_b) is None
+            req4 = SimpleNamespace(system_prompt="SYS", prompt=ctx_b.message_text, contexts=[], extra_user_content_parts=[])
+            await service.inject_memories(ctx_b, req4, event=SimpleNamespace())
+            rendered4 = str(req4.prompt) + "".join(str(getattr(p, "text", p)) for p in req4.extra_user_content_parts)
+            assert "热洋甘菊茶" in rendered4
+            assert "大阪看海游馆" not in rendered4
+            assert get_cached_linked_scope_lease(service, session_b) is None
+            assert service._last_retrieval_path_info.get("linked_scope", {}).get("state") == "unregistered_provider"
+        finally:
+            await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_backward_compatible_caller_provider_id_only_host_signature():
+    """Host accepting caller_provider_id (without registration_id) receives exact registered provider ID."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        session_a = "qq:FriendMessage:u_a"
+        session_b = "qq:FriendMessage:u_b"
+        scope_doc = _linked_scope_payload(
+            session_a=session_a,
+            session_b=session_b,
+            user_a="u_a",
+            user_b="u_b",
+            bot_a="bot_a",
+            bot_b="bot_b",
+            persona_id="persona_shared",
+            reader_user_id="u_b",
+            lease_id="lease_compat_1",
+        )
+        seen_acquire: list[tuple[str, str, str]] = []
+        seen_validate: list[tuple[str, str]] = []
+
+        class _CallerIdOnlyHost:
+            def acquire_linked_memory_scope(self, session_id: str, *, purpose: str = "recall", caller_provider_id: str = ""):
+                seen_acquire.append((session_id, purpose, caller_provider_id))
+                return dict(scope_doc)
+
+            def validate_linked_memory_scope(self, lease_id: str, *, caller_provider_id: str = ""):
+                seen_validate.append((lease_id, caller_provider_id))
+                return dict(scope_doc)
+
+        host = _CallerIdOnlyHost()
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: host})
+        service = MemoryCompanionService(
+            context=context,
+            config={"private_companion_bridge": {"enabled": True}, "memory_injection": {"enabled": True}},
+            plugin_root=ROOT,
+            data_dir=Path(tmp),
+        )
+        try:
+            assert await service.initialize_database()
+            await service.store.insert_memory(
+                _make_private_memory(
+                    "mem_compat_a",
+                    "账号A的兼容租约记忆",
+                    session_id=session_a,
+                    user_id="u_a",
+                    bot_id="bot_a",
+                    persona_id="persona_shared",
+                )
+            )
+            ctx_b = SessionContext(
+                session_id=session_b,
+                scope="private",
+                platform="qq",
+                user_id="u_b",
+                bot_id="bot_b",
+                persona_id="persona_shared",
+                message_text="兼容租约",
+            )
+            results, meta = await pull_foreground_linked_memories(service, ctx_b, query="兼容租约", limit=4)
+            assert [r.memory.id for r in results] == ["mem_compat_a"]
+            assert meta["state"] == "active"
+            assert seen_acquire == [(session_b, "recall", PROVIDER_ID)]
+            assert seen_validate == [("lease_compat_1", PROVIDER_ID)]
         finally:
             await service.aclose()

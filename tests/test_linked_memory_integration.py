@@ -16,7 +16,12 @@ import unittest
 from .package_bootstrap import bootstrap_package
 bootstrap_package()
 from .test_linked_memory_store import member, record, AFTER, BEFORE
-from astrbot_plugin_memory_companion.core.companion_linkage import CompanionMemoryLinkage
+from astrbot_plugin_memory_companion.core.companion_linkage import (
+    CompanionMemoryLinkage,
+    get_cached_linked_scope_lease,
+    pull_foreground_linked_memories,
+)
+from astrbot_plugin_memory_companion.core.models import SessionContext
 from astrbot_plugin_memory_companion.core.store import MemoryStore
 
 COMPANION = os.environ.get("PRIVATE_COMPANION_CHECKOUT")
@@ -219,3 +224,51 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return result
         self.store.read_authorized_linked_memories=raced
         self.assertEqual([], (await self.read("a"))["items"])
+
+    async def test_foreground_pull_end_to_end_with_real_registry_caller_binding_and_revocation(self):
+        from astrbot_host.external_memory import (
+            resolve_linked_memory_scope_checked,
+            resolve_linked_memory_scope_for_application,
+        )
+
+        self.registry.bind_linked_scope_resolver(
+            lambda sid, *, purpose="recall": resolve_linked_memory_scope_for_application(
+                self.app, sid, purpose=purpose,
+            ),
+            checked_resolver=lambda sid, *, purpose="recall": resolve_linked_memory_scope_checked(
+                self.app, sid, purpose=purpose,
+            ),
+        )
+        self.configure(history="all")
+        service = self.plugin.service
+        service.context = self.native
+        ctx_a = SessionContext(
+            session_id="adapter-a:FriendMessage:a",
+            scope="private",
+            platform="adapter-a",
+            user_id="a",
+            bot_id="native-bot-a",
+            persona_id="persona",
+            message_text="synthetic",
+        )
+        # 1) Registered memory_companion with linked_memory_read=True succeeds end-to-end.
+        results, meta = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
+        self.assertEqual(meta["state"], "active")
+        self.assertEqual({"memory-b", "old-b"}, {r.memory.id for r in results})
+        self.assertIsNotNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
+
+        # 2) Persona switch immediately invalidates and clears cached lease with zero leakage.
+        self.personas["b"] = "other-persona"
+        switched_results, _ = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
+        self.assertEqual(switched_results, [])
+        self.assertIsNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
+        self.personas["b"] = "persona"
+
+        # 3) Unregistering provider immediately blocks pull and clears cached lease.
+        results2, _ = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
+        self.assertEqual({"memory-b", "old-b"}, {r.memory.id for r in results2})
+        self.linkage.unregister()
+        self.assertIsNone(get_cached_linked_scope_lease(service, ctx_a.session_id))
+        unreg_results, unreg_meta = await pull_foreground_linked_memories(service, ctx_a, query="", limit=6)
+        self.assertEqual(unreg_results, [])
+        self.assertEqual(unreg_meta["state"], "unregistered_provider")

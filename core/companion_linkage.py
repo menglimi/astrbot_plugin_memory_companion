@@ -167,8 +167,10 @@ class CompanionMemoryLinkage:
         self.plugin = plugin
         self._registration_id = ""
         self._registry: Any = None
+        self._unregister_attr = "unregister"
         self._task: asyncio.Task | None = None
         self._last_reason = ""
+        self._bind_service_linkage()
 
     # -- 状态 ---------------------------------------------------------------
 
@@ -177,8 +179,24 @@ class CompanionMemoryLinkage:
         return bool(self._registration_id)
 
     @property
+    def provider_id(self) -> str:
+        return PROVIDER_ID
+
+    @property
+    def registration_id(self) -> str:
+        return self._registration_id
+
+    @property
     def _service(self) -> Any:
         return getattr(self.plugin, "service", None)
+
+    def _bind_service_linkage(self) -> None:
+        service = self._service
+        if service is not None:
+            try:
+                setattr(service, "_companion_linkage", self)
+            except Exception:
+                pass
 
     def _handles_model_memory(self) -> bool:
         """MC 主动执行模型记忆注入时声明接管，避免 V2 前台重复召回与重复注入。"""
@@ -215,6 +233,14 @@ class CompanionMemoryLinkage:
             return False
         registry = getattr(context, REGISTRY_ATTRIBUTE, None)
         register = getattr(registry, "register", None)
+        unregister_attr = "unregister"
+        if not callable(register):
+            ext_host = _discover_linked_scope_host(context)
+            ext_register = getattr(ext_host, "register_memory_provider", None) if ext_host is not None else None
+            if callable(ext_register):
+                registry = ext_host
+                register = ext_register
+                unregister_attr = "unregister_memory_provider"
         if not callable(register):
             self._last_reason = "no_registry"
             return False
@@ -241,6 +267,8 @@ class CompanionMemoryLinkage:
         self._last_reason = ""
         self._registration_id = registration_id
         self._registry = registry
+        self._unregister_attr = unregister_attr
+        self._bind_service_linkage()
         logger.info(
             "[MemoryCompanion] 已向 private_companion 注册外部记忆 provider id=%s",
             PROVIDER_ID,
@@ -249,12 +277,15 @@ class CompanionMemoryLinkage:
 
     def unregister(self) -> None:
         registry, registration_id = self._registry, self._registration_id
+        unregister_attr = getattr(self, "_unregister_attr", "unregister")
         self._registry = None
         self._registration_id = ""
+        self._unregister_attr = "unregister"
+        _clear_cached_linked_scope_leases(self._service)
         if registry is None or not registration_id:
             return
         try:
-            unregister = getattr(registry, "unregister", None)
+            unregister = getattr(registry, unregister_attr, None) or getattr(registry, "unregister", None)
             if callable(unregister):
                 unregister(registration_id)
         except Exception as exc:
@@ -835,6 +866,153 @@ class CompanionMemoryLinkage:
             return {"state": "unavailable", "ok": False, "reason": "memory_read_authorization_unavailable"}
 
 
+_SAFE_DENIAL_REASONS = frozenset({
+    "unregistered_provider",
+    "caller_credential_required",
+    "caller_credential_mismatch",
+    "provider_inactive",
+    "provider_permission_denied",
+    "provider_revoked",
+    "caller_mismatch",
+    "lease_not_found",
+    "lease_expired",
+    "link_revoked",
+    "persona_switched",
+    "scope_changed",
+    "revoked_or_changed",
+    "host_stopped",
+    "non_private_session",
+})
+
+
+def _extract_denial_reason(raw: Any, default: str = "") -> str:
+    if isinstance(raw, Mapping):
+        for key in ("reason", "error", "code"):
+            candidate = _clean(raw.get(key), 80)
+            if candidate in _SAFE_DENIAL_REASONS:
+                return candidate
+    return default
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _resolve_caller_credentials(service: Any) -> tuple[str, str, Any | None]:
+    linkage = getattr(service, "_companion_linkage", None)
+    if linkage is not None:
+        provider_id = _clean(getattr(linkage, "provider_id", ""), 120) or PROVIDER_ID
+        registration_id = _clean(getattr(linkage, "registration_id", ""), 160)
+        return provider_id, registration_id, linkage
+    return PROVIDER_ID, "", None
+
+
+def _linked_scope_lease_cache(service: Any, *, create: bool = False) -> dict[str, dict[str, Any]] | None:
+    if service is None:
+        return None
+    cache = getattr(service, "_linked_scope_leases", None)
+    if isinstance(cache, dict):
+        return cache
+    if not create:
+        return None
+    cache = {}
+    try:
+        setattr(service, "_linked_scope_leases", cache)
+    except Exception:
+        return None
+    return cache
+
+
+def _remember_linked_scope_lease(service: Any, session_id: str, scope: Mapping[str, Any]) -> None:
+    cache = _linked_scope_lease_cache(service, create=True)
+    if cache is None or not session_id:
+        return
+    entry: dict[str, Any] = {
+        "lease_id": _clean(scope.get("lease_id"), 160),
+        "group_id": _clean(scope.get("group_id"), 120),
+        "persona_id": _clean(scope.get("persona_id"), 96),
+    }
+    role_id = _clean(scope.get("role_id"), 120)
+    if role_id:
+        entry["role_id"] = role_id
+    expires_at = _scope_expires_at(scope)
+    if expires_at is not None:
+        entry["expires_at"] = expires_at
+    cache[session_id] = entry
+    while len(cache) > 128:
+        cache.pop(next(iter(cache)), None)
+
+
+def _clear_cached_linked_scope_lease(service: Any, session_id: str) -> None:
+    cache = _linked_scope_lease_cache(service, create=False)
+    if cache is not None and session_id:
+        cache.pop(session_id, None)
+
+
+def _clear_cached_linked_scope_leases(service: Any) -> None:
+    cache = _linked_scope_lease_cache(service, create=False)
+    if cache is not None:
+        cache.clear()
+
+
+def get_cached_linked_scope_lease(service: Any, session_id: str) -> dict[str, Any] | None:
+    """Return a shallow copy of the currently cached active linked lease metadata for ``session_id``."""
+    cache = _linked_scope_lease_cache(service, create=False)
+    if cache is None or not session_id:
+        return None
+    entry = cache.get(session_id)
+    return dict(entry) if isinstance(entry, dict) else None
+
+
+async def _invoke_acquire_linked_scope(
+    host: Any,
+    session_id: str,
+    *,
+    purpose: str,
+    caller_provider_id: str,
+    registration_id: str,
+) -> Any:
+    acquirer = getattr(host, "acquire_linked_memory_scope", None)
+    if not callable(acquirer):
+        return None
+    kwargs: dict[str, Any] = {"purpose": purpose}
+    if _callable_accepts_kwarg(acquirer, "caller_provider_id"):
+        kwargs["caller_provider_id"] = caller_provider_id
+    if _callable_accepts_kwarg(acquirer, "registration_id"):
+        kwargs["registration_id"] = registration_id
+    return await _maybe_await(acquirer(session_id, **kwargs))
+
+
+async def _invoke_validate_linked_scope(
+    host: Any,
+    lease_id: str,
+    *,
+    caller_provider_id: str,
+    registration_id: str,
+) -> Any:
+    validator = getattr(host, "validate_linked_memory_scope", None)
+    if not callable(validator):
+        return None
+    kwargs: dict[str, Any] = {}
+    if _callable_accepts_kwarg(validator, "caller_provider_id"):
+        kwargs["caller_provider_id"] = caller_provider_id
+    if _callable_accepts_kwarg(validator, "registration_id"):
+        kwargs["registration_id"] = registration_id
+    return await _maybe_await(validator(lease_id, **kwargs))
+
+
 async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
@@ -956,6 +1134,7 @@ def _normalize_linked_scope(
 
     lease_id = _clean(raw.get("lease_id"), 160)
     group_id = _clean(raw.get("group_id"), 120)
+    role_id = _clean(raw.get("role_id"), 120)
     acl_revision = raw.get("acl_revision")
     acl_rev_str = "" if acl_revision is None else str(acl_revision).strip()[:120]
     revision = raw.get("revision")
@@ -978,10 +1157,13 @@ def _normalize_linked_scope(
         normalized_scope["revision"] = revision
     if group_id:
         normalized_scope["group_id"] = group_id
+    if role_id:
+        normalized_scope["role_id"] = role_id
 
     fingerprint = (
         LINKED_MEMORY_SCOPE_SCHEMA,
         persona_id,
+        role_id,
         reader_user_id,
         acl_rev_str,
         rev_str,
@@ -1061,29 +1243,53 @@ async def _revalidate_linked_scope(
     expected_fingerprint: tuple[Any, ...],
     *,
     purpose: str,
-) -> bool:
-    """Re-verify lease validity and scope fingerprint after async DB reads."""
+    caller_provider_id: str = PROVIDER_ID,
+    registration_id: str = "",
+    linkage: Any = None,
+) -> tuple[bool, str]:
+    """Re-verify lease validity, caller registration, and scope fingerprint after async DB reads."""
+    if linkage is not None:
+        if not getattr(linkage, "registered", False):
+            return False, "unregistered_provider"
+        if registration_id and _clean(getattr(linkage, "registration_id", ""), 160) != registration_id:
+            return False, "provider_revoked"
     if _scope_is_expired(scope):
-        return False
+        return False, "lease_expired"
     lease_id = _clean(scope.get("lease_id"), 160)
     validator = getattr(host, "validate_linked_memory_scope", None)
     try:
         if lease_id and callable(validator):
-            rechecked = await _maybe_await(validator(lease_id))
+            rechecked = await _invoke_validate_linked_scope(
+                host,
+                lease_id,
+                caller_provider_id=caller_provider_id,
+                registration_id=registration_id,
+            )
         else:
             acquirer = getattr(host, "acquire_linked_memory_scope", None)
             if not callable(acquirer):
-                return False
-            rechecked = await _maybe_await(acquirer(session_id, purpose=purpose))
+                return False, "revoked_or_changed"
+            rechecked = await _invoke_acquire_linked_scope(
+                host,
+                session_id,
+                purpose=purpose,
+                caller_provider_id=caller_provider_id,
+                registration_id=registration_id,
+            )
     except asyncio.CancelledError:
         raise
-    except Exception:
-        return False
+    except Exception as exc:
+        err_code = _clean(str(exc), 80)
+        return False, (err_code if err_code in _SAFE_DENIAL_REASONS else "revoked_or_changed")
     parsed = _normalize_linked_scope(rechecked, current_session_id=session_id)
     if parsed is None:
-        return False
+        return False, _extract_denial_reason(rechecked, "revoked_or_changed")
     _scope_after, fp_after = parsed
-    return fp_after == expected_fingerprint
+    if fp_after != expected_fingerprint:
+        if _scope_after.get("persona_id") != scope.get("persona_id") or _scope_after.get("role_id") != scope.get("role_id"):
+            return False, "persona_switched"
+        return False, "revoked_or_changed"
+    return True, ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1097,24 +1303,36 @@ class ForegroundLinkedLeaseVerification:
     sibling_auth: dict[str, Any]
     fingerprint: tuple[Any, ...]
     authorized_ids: frozenset[str]
+    caller_provider_id: str = PROVIDER_ID
+    registration_id: str = ""
+    linkage: Any = None
+    service: Any = None
 
     async def revalidate(self, store: Any, config: Any, required_ids: set[str] | frozenset[str]) -> bool:
         if not required_ids:
             return True
         if not required_ids.issubset(self.authorized_ids):
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
         if config is None or not config.bool("private_companion_bridge.enabled", True):
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
-        if not await _revalidate_linked_scope(
+        still_valid, _reason = await _revalidate_linked_scope(
             self.host,
             self.session_id,
             self.scope,
             self.fingerprint,
             purpose=self.purpose,
-        ):
+            caller_provider_id=self.caller_provider_id,
+            registration_id=self.registration_id,
+            linkage=self.linkage,
+        )
+        if not still_valid:
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
         by_ids_reader = getattr(store, "read_authorized_linked_memories_by_ids", None)
         if not callable(by_ids_reader):
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
         try:
             checked = await by_ids_reader(
@@ -1127,11 +1345,13 @@ class ForegroundLinkedLeaseVerification:
         except asyncio.CancelledError:
             raise
         except Exception:
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
         if (
             str(checked.get("memory_revision")) != str(current_rev)
             or checked.get("source_revision") != current_src_rev
         ):
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
         verified_ids = {
             _clean(getattr(rec, "id", ""), 120)
@@ -1139,14 +1359,22 @@ class ForegroundLinkedLeaseVerification:
             if _clean(getattr(rec, "id", ""), 120)
         }
         if not required_ids.issubset(verified_ids):
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
             return False
-        return await _revalidate_linked_scope(
+        final_valid, _final_reason = await _revalidate_linked_scope(
             self.host,
             self.session_id,
             self.scope,
             self.fingerprint,
             purpose=self.purpose,
+            caller_provider_id=self.caller_provider_id,
+            registration_id=self.registration_id,
+            linkage=self.linkage,
         )
+        if not final_valid:
+            _clear_cached_linked_scope_lease(self.service, self.session_id)
+            return False
+        return True
 
 
 async def pull_foreground_linked_memories(
@@ -1193,34 +1421,52 @@ async def pull_foreground_linked_memories_with_verification(
     if config is None:
         return [], {}, None
     if not config.bool("private_companion_bridge.enabled", True):
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         return [], {}, None
     if not config.bool("memory_injection.enabled", True):
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         return [], {}, None
     host = _discover_linked_scope_host(getattr(service, "context", None))
     if host is None:
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         return [], {}, None
 
+    caller_provider_id, registration_id, linkage = _resolve_caller_credentials(service)
+    if linkage is not None and not getattr(linkage, "registered", False):
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
+        return [], {"state": "unregistered_provider"}, None
+
     try:
-        raw_scope = await _maybe_await(
-            host.acquire_linked_memory_scope(ctx.session_id, purpose=purpose)
+        raw_scope = await _invoke_acquire_linked_scope(
+            host,
+            ctx.session_id,
+            purpose=purpose,
+            caller_provider_id=caller_provider_id,
+            registration_id=registration_id,
         )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         logger.debug("[MemoryCompanion] acquire_linked_memory_scope failed: %s", type(exc).__name__)
-        return [], {}, None
+        err_code = _clean(str(exc), 80)
+        return [], ({"state": err_code} if err_code in _SAFE_DENIAL_REASONS else {}), None
 
     parsed = _normalize_linked_scope(raw_scope, current_session_id=ctx.session_id)
     if parsed is None:
-        return [], {}, None
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
+        denial_reason = _extract_denial_reason(raw_scope, "")
+        return [], ({"state": denial_reason} if denial_reason else {}), None
     scope, scope_fingerprint = parsed
     sibling_members = [m for m in scope["members"] if m["session_id"] != ctx.session_id]
     if not sibling_members:
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         return [], {"state": "self_only", "member_count": 1}, None
 
     store = getattr(service, "store", None)
     reader = getattr(store, "read_authorized_linked_memories", None)
     if not callable(reader):
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         return [], {}, None
 
     sibling_auth = {**scope, "members": sibling_members}
@@ -1252,28 +1498,38 @@ async def pull_foreground_linked_memories_with_verification(
             str(recent_raw.get("memory_revision")) != str(revision)
             or recent_raw.get("source_revision") != source_revision
         ):
+            _clear_cached_linked_scope_lease(service, ctx.session_id)
             return [], {"state": "snapshot_changed"}, None
         if matched_raw is not None and (
             str(matched_raw.get("memory_revision")) != str(revision)
             or matched_raw.get("source_revision") != source_revision
         ):
+            _clear_cached_linked_scope_lease(service, ctx.session_id)
             return [], {"state": "snapshot_changed"}, None
         if not config.bool("private_companion_bridge.enabled", True):
+            _clear_cached_linked_scope_lease(service, ctx.session_id)
             return [], {"state": "bridge_disabled"}, None
-        still_valid = await _revalidate_linked_scope(
+        still_valid, revalidate_reason = await _revalidate_linked_scope(
             host,
             ctx.session_id,
             scope,
             scope_fingerprint,
             purpose=purpose,
+            caller_provider_id=caller_provider_id,
+            registration_id=registration_id,
+            linkage=linkage,
         )
         if not still_valid:
-            return [], {"state": "revoked_or_changed"}, None
+            _clear_cached_linked_scope_lease(service, ctx.session_id)
+            return [], {"state": revalidate_reason or "revoked_or_changed"}, None
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        _clear_cached_linked_scope_lease(service, ctx.session_id)
         logger.debug("[MemoryCompanion] foreground linked memory pull skipped: %s", type(exc).__name__)
         return [], {"state": "unavailable"}, None
+
+    _remember_linked_scope_lease(service, ctx.session_id, scope)
 
     if matched_raw is not None:
         composed = CompanionMemoryLinkage._compose_query_records(
@@ -1321,6 +1577,10 @@ async def pull_foreground_linked_memories_with_verification(
             sibling_auth=sibling_auth,
             fingerprint=scope_fingerprint,
             authorized_ids=frozenset(r.memory.id for r in linked_results),
+            caller_provider_id=caller_provider_id,
+            registration_id=registration_id,
+            linkage=linkage,
+            service=service,
         )
         if linked_results
         else None
@@ -1335,6 +1595,7 @@ __all__ = [
     "PROVIDER_API_VERSION",
     "PROVIDER_ID",
     "REGISTRY_ATTRIBUTE",
+    "get_cached_linked_scope_lease",
     "pull_foreground_linked_memories",
     "pull_foreground_linked_memories_with_verification",
 ]
