@@ -287,6 +287,58 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
         self.assertIn('identity: ["merge_platform_accounts"]', body)
         self.assertIn('"cross_window_group_to_group_enabled"', body)
         self.assertIn('"vector_precision"', body)
+        self.assertIn('"thinking_mode"', body)
+
+    def test_summary_aliases_invisible_filter_sticky_clearance_and_double_raf_contract(self) -> None:
+        """永久契约守卫：invisible 过滤、思考模式与群聊合批别名/同义词覆盖、响应式吸顶安全距与双 rAF 聚焦校验。"""
+        page_api_src = (ROOT / "page_api.py").read_text(encoding="utf-8")
+
+        # 1) page_api.py _walk_schema_leaves_with_depth 必须跳过 invisible: True
+        walk_m = re.search(
+            r"def _walk_schema_leaves_with_depth\([\s\S]*?return leaves",
+            page_api_src,
+        )
+        self.assertIsNotNone(walk_m)
+        self.assertIn('val.get("invisible") is True', walk_m.group(0))
+
+        # 2) page_api.py UI_SEARCH_FIELD_EXTRA_ALIASES 与 search-engine.js DEFAULT_SYNONYMS/PANEL_FIELD_ALIASES 必须覆盖思考模式与群聊合批 3 键
+        aliases_m = re.search(
+            r"UI_SEARCH_FIELD_EXTRA_ALIASES:\s*dict\[str,\s*tuple\[str,\s*\.\.\.\]\]\s*=\s*\{([\s\S]*?)\n\}",
+            page_api_src,
+        )
+        self.assertIsNotNone(aliases_m)
+        aliases_block = aliases_m.group(1)
+        for key in (
+            "memory_summary.thinking_mode",
+            "memory_summary.group_coalesce_quiet_seconds",
+            "memory_summary.group_coalesce_max_wait_seconds",
+        ):
+            self.assertIn(f'"{key}"', aliases_block)
+            self.assertIn(f'"{key}"', self.search_js)
+
+        syn_m = re.search(r"const DEFAULT_SYNONYMS = \[([\s\S]*?)\n  \];", self.search_js)
+        self.assertIsNotNone(syn_m)
+        syn_block = syn_m.group(1)
+        for term in ("思考模式", "低思考", "省流思考", "reasoning", "群聊合批", "批量总结", "合批等待"):
+            self.assertIn(f'"{term}"', aliases_block, f"page_api.py UI_SEARCH_FIELD_EXTRA_ALIASES 缺少别名: {term}")
+            self.assertIn(f'"{term}"', syn_block, f"search-engine.js DEFAULT_SYNONYMS 缺少同义词: {term}")
+
+        # 3) app.css 统一采用响应式 --mc-sticky-clearance，消灭写死 76px/72px
+        self.assertIn("--mc-sticky-clearance: 76px;", self.app_css)
+        self.assertNotRegex(self.app_css, r"scroll-margin-top:\s*(?:76|72)px\s*;")
+        self.assertIn("scroll-margin-top: var(--mc-sticky-clearance, 76px);", self.app_css)
+        mobile_clearance = re.search(
+            r"@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?--mc-sticky-clearance:\s*124px\s*;[\s\S]*?\}",
+            self.app_css,
+        )
+        self.assertIsNotNone(mobile_clearance, "app.css 必须在 @media (max-width: 760px) 下定义 --mc-sticky-clearance: 124px")
+
+        # 4) app.js 搜索跳转必须包含双 rAF 与吸顶遮挡校验
+        self.assertIn("function resolveStickyHeaderBottom()", self.app_js)
+        self.assertIn("function nudgeElementBelowStickyHeader(", self.app_js)
+        self.assertIn("function scheduleDoubleRaf(", self.app_js)
+        self.assertIn("requestAnimationFrame(() => requestAnimationFrame(", self.app_js)
+        self.assertIn("--mc-sticky-clearance", self.app_js)
 
     def test_all_14_light_palettes_derive_accent_soft_and_line_from_light_accent_with_wcag_contrast(self) -> None:
         for key in PALETTE_KEYS:

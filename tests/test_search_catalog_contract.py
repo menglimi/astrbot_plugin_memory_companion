@@ -65,11 +65,13 @@ def _make_request(*, args=None, method: str = "GET", payload=None, headers=None)
     return stub
 
 
-def _walk_schema_leaves(schema: dict) -> list[tuple[str, str, dict, int]]:
+def _walk_schema_leaves(schema: dict, *, include_invisible: bool = False) -> list[tuple[str, str, dict, int]]:
     leaves: list[tuple[str, str, dict, int]] = []
 
     def _visit(mod_id: str, node: dict, prefix: str, depth: int) -> None:
         if not isinstance(node, dict):
+            return
+        if not include_invisible and node.get("invisible") is True:
             return
         if node.get("type") == "object" and isinstance(node.get("items"), dict):
             for k, child in node["items"].items():
@@ -81,6 +83,8 @@ def _walk_schema_leaves(schema: dict) -> list[tuple[str, str, dict, int]]:
 
     for mod_id, mod_meta in schema.items():
         if not isinstance(mod_meta, dict):
+            continue
+        if not include_invisible and mod_meta.get("invisible") is True:
             continue
         items = mod_meta.get("items")
         if isinstance(items, dict):
@@ -279,8 +283,11 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(elapsed_ms, 25.0, f"Warm /ui-search-catalog cache too slow: {elapsed_ms:.2f}ms")
 
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-        leaves = _walk_schema_leaves(schema)
+        all_leaves = _walk_schema_leaves(schema, include_invisible=True)
+        leaves = _walk_schema_leaves(schema, include_invisible=False)
+        invisible_keys = {full_key for _, full_key, meta, _ in all_leaves if meta.get("invisible") is True}
         self.assertGreater(len(leaves), 250)
+        self.assertIn("conversation_memory.group_capture_engagement_only", invisible_keys)
         for _, full_key, meta, depth in leaves:
             self.assertLessEqual(depth, 2, f"Schema nesting depth exceeded 2: {full_key}")
             self.assertTrue(str(meta.get("description") or "").strip(), f"Empty description: {full_key}")
@@ -300,7 +307,11 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
         actions_by_key = {e["key"]: e for e in actions}
         views_by_key = {e.get("key") or e.get("view_id") or e.get("id"): e for e in views}
 
-        # Gate 1: 100% schema leaf coverage accounting for duplicate decay key logical dedup
+        # Gate 1: 100% visible schema leaf coverage accounting for duplicate decay key logical dedup, 0 invisible entries
+        for inv_key in sorted(invisible_keys):
+            self.assertNotIn(inv_key, fields_by_key, f"invisible:true key must be excluded from /ui-search-catalog: {inv_key}")
+            self.assertNotIn(inv_key, payload.get("deduplicated_aliases", {}))
+
         dedup_map = page_api_module.SCHEMA_DUPLICATE_KEY_CANONICAL_MAP
         for dup_key, canonical_key in dedup_map.items():
             self.assertNotIn(dup_key, fields_by_key, f"Duplicate decay key must be deduplicated in catalog: {dup_key}")
@@ -938,6 +949,239 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
 
         pid_a = await _query("place_kamo_01", bot_id=bot_a)
         self.assertEqual([m["id"] for m in pid_a["memories"]], ["cap_kyoto_wish_01"])
+
+    async def test_invisible_exclusion_render_config_dom_parity_and_summary_top3_ranking(self) -> None:
+        """Contract guard: 0 invisible entries in catalog, 100% schema_fields match renderConfig() DOM, and thinking/coalesce keys hit Top-3."""
+        import shutil
+        import subprocess
+
+        # 1) Unconditionally verify thinking_mode & group_coalesce_* aliases in backend UI_SEARCH_FIELD_EXTRA_ALIASES
+        extra_aliases = page_api_module.UI_SEARCH_FIELD_EXTRA_ALIASES
+        for full_key in (
+            "memory_summary.thinking_mode",
+            "memory_summary.group_coalesce_quiet_seconds",
+            "memory_summary.group_coalesce_max_wait_seconds",
+        ):
+            self.assertIn(full_key, extra_aliases, f"Missing UI_SEARCH_FIELD_EXTRA_ALIASES entry: {full_key}")
+            self.assertTrue(len(extra_aliases[full_key]) >= 5, f"Too few aliases for {full_key}")
+
+        thinking_aliases = set(extra_aliases["memory_summary.thinking_mode"])
+        for req in ("思考模式", "低思考", "省流思考", "reasoning"):
+            self.assertIn(req, thinking_aliases, f"memory_summary.thinking_mode missing alias: {req}")
+
+        for coal_key in (
+            "memory_summary.group_coalesce_quiet_seconds",
+            "memory_summary.group_coalesce_max_wait_seconds",
+        ):
+            coal_aliases = set(extra_aliases[coal_key])
+            for req in ("群聊合批", "批量总结", "合批等待"):
+                self.assertIn(req, coal_aliases, f"{coal_key} missing alias: {req}")
+
+        # 2) Live /ui-search-catalog + /config/schema
+        with patch.object(page_api_module, "jsonify", _fake_jsonify), patch.object(
+            page_api_module, "request", _make_request(headers=BROWSER_HEADERS)
+        ):
+            cat_resp = await self.api.ui_search_catalog()
+            self.assertEqual(cat_resp.status_code, 200)
+            live_catalog = cat_resp.payload.get("data", cat_resp.payload)
+
+            cfg_resp = await self.api.config_schema()
+            self.assertEqual(cfg_resp.status_code, 200)
+            live_cfg = cfg_resp.payload.get("data", cfg_resp.payload)
+
+        live_fields = live_catalog["schema_fields"]
+        live_field_keys = {e["key"] for e in live_fields}
+        self.assertNotIn("conversation_memory.group_capture_engagement_only", live_field_keys)
+        self.assertNotIn(
+            "group_capture_engagement_only",
+            (live_cfg["schema"].get("conversation_memory", {}).get("items") or {}),
+        )
+
+        # Synthetic invisible entry is also filtered out by _walk_schema_leaves_with_depth
+        synthetic_leaves = PluginPageApi._walk_schema_leaves_with_depth(
+            {
+                "visible_flag": {"type": "bool", "description": "可见开关"},
+                "legacy_hidden": {"type": "bool", "description": "废弃开关", "invisible": True},
+                "hidden_group": {
+                    "type": "object",
+                    "invisible": True,
+                    "items": {"nested_hidden": {"type": "string", "description": "隐藏子项"}},
+                },
+            }
+        )
+        self.assertEqual([rel for rel, _, _, _ in synthetic_leaves], ["visible_flag"])
+
+        # 3) Build fixture-augmented catalog (ensuring thinking_mode & group_coalesce_* keys are always tested even on standalone branch)
+        real_schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        ms_items = real_schema.get("memory_summary", {}).get("items", {})
+        has_live_phase2 = all(
+            k in ms_items
+            for k in ("thinking_mode", "group_coalesce_quiet_seconds", "group_coalesce_max_wait_seconds")
+        )
+
+        fixture_schema = json.loads(json.dumps(real_schema))
+        fixture_ms = fixture_schema.setdefault("memory_summary", {}).setdefault("items", {})
+        fixture_ms.setdefault(
+            "thinking_mode",
+            {
+                "description": "总结思考强度",
+                "hint": "控制阶段性记忆总结的推理思考档位：low（推荐）、off（关闭思考）、inherit（沿用默认）。",
+                "type": "string",
+                "default": "low",
+                "options": ["low", "off", "inherit"],
+                "labels": ["低档思考（推荐，兼顾质量与省流）", "关闭思考（最低延迟）", "沿用模型默认配置"],
+            },
+        )
+        fixture_ms.setdefault(
+            "group_coalesce_quiet_seconds",
+            {
+                "description": "活跃群静默合批等待（秒）",
+                "hint": "活跃群聊持续聊天时等待静默该秒数再合批总结；0 表示关闭。",
+                "type": "int",
+                "default": 180,
+            },
+        )
+        fixture_ms.setdefault(
+            "group_coalesce_max_wait_seconds",
+            {
+                "description": "活跃群合批最长等待（秒）",
+                "hint": "活跃群动态合批时超过该秒数强制触发总结。",
+                "type": "int",
+                "default": 600,
+            },
+        )
+        self.api._search_catalog_cache = None
+        with patch.object(self.api, "_load_config_schema", return_value=fixture_schema):
+            fixture_catalog = self.api._build_ui_search_catalog_payload()
+        self.api._search_catalog_cache = None
+
+        # 4) Verify via Node: 100% of live schema_fields match [data-config-field="<field_key>"] in views.config.render()
+        #    AND Top-3 search ranking of thinking_mode & group_coalesce_* keys using backend ui_search_catalog payload + search-engine.js!
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            probe_payload = {
+                "panelDir": str(PANEL_DIR),
+                "liveSchema": live_cfg["schema"],
+                "liveSchemaFields": live_fields,
+                "fixtureSchemaFields": fixture_catalog["schema_fields"],
+                "hasLivePhase2": has_live_phase2,
+            }
+            node_script = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const engine = require(path.join(payload.panelDir, "search-engine.js"));
+const appSource = fs.readFileSync(path.join(payload.panelDir, "app.js"), "utf8");
+
+const sIdx = appSource.indexOf("视图：模块配置");
+const eIdx = appSource.indexOf("视图：权限拓扑");
+const slice = appSource.slice(appSource.lastIndexOf("/*", sIdx), appSource.lastIndexOf("/*", eIdx));
+
+const views = {};
+const state = { view: "config", group: "settings", theme: "light", mode: "standard", configSchema: null, configModule: "" };
+vm.runInNewContext(slice, {
+  window: { MemorySearchEngine: engine, setTimeout: () => 1, clearTimeout: () => {}, matchMedia: () => ({ matches: false }) },
+  navigator: { platform: "Win32", userAgent: "Win64" },
+  document: { activeElement: null, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {}, body: { appendChild: () => {} } },
+  requestAnimationFrame: (fn) => fn(),
+  prefersReducedMotion: () => false,
+  state,
+  NAV: [],
+  VIEWS: views,
+  defineView: (id, cfg) => { views[id] = Object.assign({ id }, cfg); },
+  $: () => null,
+  $$: () => [],
+  esc: engine.escapeHtml,
+  compact: (v, f) => String(v ?? "").trim() || (f === undefined ? "" : f),
+  clip: (v) => String(v ?? ""),
+  fmtInt: (v) => String(v),
+  icon: () => "",
+  card: (_t, _s, b) => b || "",
+  emptyState: () => "",
+  apiGet: async () => ({}),
+  apiPost: async () => ({}),
+  withBusy: async (_t, fn) => fn(),
+  toast: () => {},
+  invalidatePool: () => {},
+  syncPalette: () => {},
+  go: async () => {},
+});
+
+// Render every module and collect [data-config-field="..."]
+const renderedByModule = new Map();
+for (const modId of Object.keys(payload.liveSchema)) {
+  state.configModule = modId;
+  const html = views.config.render({ schema: payload.liveSchema, values: {}, protected_keys: [], protected_modules: [] });
+  const found = new Set();
+  for (const m of html.matchAll(/data-config-field="([^"]+)"/g)) {
+    found.add(m[1]);
+  }
+  renderedByModule.set(modId, found);
+}
+
+const missingDom = [];
+for (const f of payload.liveSchemaFields) {
+  const modSet = renderedByModule.get(f.module_id);
+  if (!modSet || !modSet.has(f.field_key)) {
+    missingDom.push(`${f.module_id}.${f.field_key}`);
+  }
+}
+assert.deepEqual(missingDom, [], `schema_fields missing [data-config-field] in renderConfig(): ${missingDom.join(", ")}`);
+assert.equal(
+  (renderedByModule.get("conversation_memory") || new Set()).has("group_capture_engagement_only"),
+  false,
+  "invisible group_capture_engagement_only must NOT be rendered in DOM"
+);
+
+// Top-3 ranking verification on backend catalog payload fed into MemorySearchEngine
+function verifyPhase2Top3(fields, label) {
+  const idx = engine.prepare(fields, {
+    getTitle: (it) => it.title,
+    getDesc: (it) => it.desc,
+    getKey: (it) => it.key,
+    getGroup: (it) => it.module_label,
+    getAliases: (it) => it.aliases,
+    getPriority: () => 12,
+  });
+  const queries = [
+    ["思考模式", ["memory_summary.thinking_mode"]],
+    ["低思考", ["memory_summary.thinking_mode"]],
+    ["省流思考", ["memory_summary.thinking_mode"]],
+    ["reasoning", ["memory_summary.thinking_mode"]],
+    ["thinking_mode", ["memory_summary.thinking_mode"]],
+    ["群聊合批", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+    ["批量总结", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+    ["合批等待", ["memory_summary.group_coalesce_quiet_seconds", "memory_summary.group_coalesce_max_wait_seconds"]],
+    ["group_coalesce_quiet_seconds", ["memory_summary.group_coalesce_quiet_seconds"]],
+    ["group_coalesce_max_wait_seconds", ["memory_summary.group_coalesce_max_wait_seconds"]],
+  ];
+  for (const [q, expected] of queries) {
+    const top3 = engine.search(idx, q, { limit: 5 }).slice(0, 3).map((h) => h.item.key);
+    assert.ok(
+      top3.some((k) => expected.includes(k)),
+      `[${label}] query "${q}" Top-3 expected one of [${expected.join(", ")}], got [${top3.join(", ")}]`
+    );
+  }
+}
+
+verifyPhase2Top3(payload.fixtureSchemaFields, "fixture_catalog");
+if (payload.hasLivePhase2) {
+  verifyPhase2Top3(payload.liveSchemaFields, "live_catalog");
+}
+"""
+            res = subprocess.run(
+                [node_bin, "-e", node_script],
+                input=json.dumps(probe_payload, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

@@ -8825,10 +8825,14 @@ defineView("external", {
       const targetId = state.pendingViewFocus.target;
       state.pendingViewFocus = null;
       const el = targetId ? $("#" + targetId, node) : null;
-      if (el && typeof el.scrollIntoView === "function") {
-        try {
-          el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
-        } catch (error) { /* 忽略 */ }
+      if (el) {
+        if (typeof scrollSearchTargetSettled === "function") {
+          scrollSearchTargetSettled(el, { block: "start", highlight: false });
+        } else if (typeof el.scrollIntoView === "function") {
+          try {
+            el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+          } catch (error) { /* 忽略 */ }
+        }
       }
     }
   },
@@ -9456,12 +9460,16 @@ defineView("chatimport", {
       state.pendingViewFocus = null;
       const focusEl = focusId ? $("#" + focusId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null;
       if (focusEl) {
-        requestAnimationFrame(() => {
-          if (!focusEl.isConnected) return;
-          try { focusEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (_) {}
-          focusEl.classList.add("is-search-hit");
-          window.setTimeout(() => focusEl.classList.remove("is-search-hit"), 2200);
-        });
+        if (typeof scrollSearchTargetSettled === "function") {
+          scrollSearchTargetSettled(focusEl, { block: "center", highlight: true });
+        } else {
+          requestAnimationFrame(() => {
+            if (!focusEl.isConnected) return;
+            try { focusEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (_) {}
+            focusEl.classList.add("is-search-hit");
+            window.setTimeout(() => focusEl.classList.remove("is-search-hit"), 2200);
+          });
+        }
       }
     }
     const recentRefresh = $("#recentRefreshBtn", node);
@@ -12366,27 +12374,17 @@ defineView("migrate", {
       state.pendingViewFocus = null;
       const targetEl = targetId ? $("#" + targetId, node) : null;
       if (targetEl) {
-        requestAnimationFrame(() => {
-          const scrollTarget =
-            typeof targetEl.closest === "function"
-              ? targetEl.closest(".health-clinic-wrap, .backup-panel-wrap, .db-health-wrap, .ledger-card-wrap, .shadow-embed-wrap, .lm-orphan-wrap, .tool-block") || targetEl
-              : targetEl;
-          const highlightEl =
-            typeof targetEl.closest === "function"
-              ? targetEl.closest(".health-clinic-wrap, .backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .ledger-card-wrap, .shadow-embed-wrap, .lm-orphan-wrap, .tool-block") || targetEl
-              : targetEl;
-          const isBackupTarget =
-            typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
-          try {
-            scrollTarget.scrollIntoView({
-              behavior: prefersReducedMotion() ? "auto" : "smooth",
-              block: isBackupTarget ? "start" : "center",
-            });
-          } catch (err) { /* 忽略 */ }
-          highlightEl.classList.remove("is-search-hit");
-          void highlightEl.offsetWidth;
-          highlightEl.classList.add("is-search-hit");
-          window.setTimeout(() => highlightEl.classList.remove("is-search-hit"), 2200);
+        const scrollTarget =
+          typeof targetEl.closest === "function"
+            ? targetEl.closest(".health-clinic-wrap, .backup-panel-wrap, .db-health-wrap, .ledger-card-wrap, .shadow-embed-wrap, .lm-orphan-wrap, .tool-block") || targetEl
+            : targetEl;
+        const highlightEl =
+          typeof targetEl.closest === "function"
+            ? targetEl.closest(".health-clinic-wrap, .backup-policy-bar, .backup-panel-wrap, .db-health-wrap, .ledger-card-wrap, .shadow-embed-wrap, .lm-orphan-wrap, .tool-block") || targetEl
+            : targetEl;
+        const isBackupTarget =
+          typeof targetEl.closest === "function" && Boolean(targetEl.closest(".backup-panel-wrap"));
+        const focusTargetControl = () => {
           if (typeof targetEl.focus === "function") {
             const isFormControl = /^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/i.test(String(targetEl.tagName || ""));
             if (!isFormControl && typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex")) {
@@ -12399,7 +12397,32 @@ defineView("migrate", {
               try { targetEl.select(); } catch (err) { /* 忽略 */ }
             }
           }
-        });
+        };
+        if (typeof scrollSearchTargetSettled === "function") {
+          scrollSearchTargetSettled(scrollTarget, {
+            block: isBackupTarget ? "start" : "center",
+            highlightEl,
+            onSettled: focusTargetControl,
+          });
+        } else {
+          const raf2 = (fn) => {
+            if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => requestAnimationFrame(fn));
+            else fn();
+          };
+          raf2(() => {
+            try {
+              scrollTarget.scrollIntoView({
+                behavior: prefersReducedMotion() ? "auto" : "smooth",
+                block: isBackupTarget ? "start" : "center",
+              });
+            } catch (err) { /* 忽略 */ }
+            highlightEl.classList.remove("is-search-hit");
+            void highlightEl.offsetWidth;
+            highlightEl.classList.add("is-search-hit");
+            window.setTimeout(() => highlightEl.classList.remove("is-search-hit"), 2200);
+            focusTargetControl();
+          });
+        }
       }
     }
 
@@ -12985,6 +13008,7 @@ const CONFIG_COMMON_KEYS = {
   memory_summary: [
     "enabled",
     "structured_output_mode",
+    "thinking_mode",
     "provider_id",
     "private_provider_id",
     "group_provider_id",
@@ -13086,6 +13110,11 @@ const CONFIG_OPTION_LABELS = {
     json_schema: "严格 JSON Schema（L1 优先）",
     json_object: "JSON 对象模式（L2 兼容）",
     off: "关闭原生约束（仅提示词 + 解析器）",
+  },
+  "memory_summary.thinking_mode": {
+    low: "低档思考（推荐 · 兼顾质量与省流）",
+    off: "关闭思考（最低延迟）",
+    inherit: "沿用模型默认配置",
   },
   "conversation_memory.group_capture_mode": {
     auto: "自动（沿用已有设置）",
@@ -13201,10 +13230,32 @@ const STRUCTURED_OUTPUT_MODE_CHOICES = {
   },
 };
 
+const THINKING_MODE_CHOICES = {
+  low: {
+    title: "低档思考",
+    tag: "推荐",
+    code: "low",
+    desc: "大幅降低后台总结思考 Token 消耗，且校验失败时自动升档重试",
+  },
+  off: {
+    title: "关闭思考",
+    tag: "最低延迟",
+    code: "off",
+    desc: "关闭或压至最低推理深度，追求最快总结响应与最低成本",
+  },
+  inherit: {
+    title: "沿用默认",
+    tag: "模型原样",
+    code: "inherit",
+    desc: "不附加额外思考强度参数，完全沿用模型服务商默认配置",
+  },
+};
+
 const CONFIG_CHOICE_CARDS = {
   "retrieval_advanced.vector_precision": VECTOR_PRECISION_CHOICES,
   "performance.profile": PERFORMANCE_PROFILE_CHOICES,
   "memory_summary.structured_output_mode": STRUCTURED_OUTPUT_MODE_CHOICES,
+  "memory_summary.thinking_mode": THINKING_MODE_CHOICES,
 };
 
 function renderStructuredOutputStatusStrip(status) {
@@ -13316,6 +13367,19 @@ function orderedCommonKeys(moduleId, items) {
   return out;
 }
 
+function visibleSchemaItems(moduleSchema) {
+  const raw = (moduleSchema && moduleSchema.items) || {};
+  const out = {};
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const item = raw[k];
+    if (item && typeof item === "object" && item.invisible === true) continue;
+    out[k] = item;
+  }
+  return out;
+}
+
 defineView("config", {
   title: "模块配置",
   navLabel: "模块配置",
@@ -13333,14 +13397,14 @@ defineView("config", {
   render(data) {
     const schema = data.schema || {};
     const values = data.values || {};
-    const modules = Object.keys(schema);
+    const modules = Object.keys(schema).filter((m) => !(schema[m] && schema[m].invisible === true));
     if (!modules.includes(state.configModule)) state.configModule = modules[0] || "appearance";
     const moduleId = state.configModule;
     const moduleSchema = schema[moduleId] || { items: {} };
     const moduleValues = values[moduleId] || {};
-    const items = moduleSchema.items || {};
+    const items = visibleSchemaItems(moduleSchema);
     const guard = protectedConfigSets(data);
-    const totalFields = modules.reduce((sum, key) => sum + Object.keys((schema[key] || {}).items || {}).length, 0);
+    const totalFields = modules.reduce((sum, key) => sum + Object.keys(visibleSchemaItems(schema[key])).length, 0);
 
     const navSearch =
       '<button type="button" class="config-nav-search" data-open-config-search aria-label="全局搜索所有配置项">' +
@@ -13359,7 +13423,7 @@ defineView("config", {
             (active ? ' aria-current="page"' : "") +
             ' data-module="' + esc(key) + '">' +
             "<span>" + esc(moduleLabel(key, schema[key])) + "</span>" +
-            "<em>" + Object.keys((schema[key] || {}).items || {}).length + "</em></button>"
+            "<em>" + Object.keys(visibleSchemaItems(schema[key])).length + "</em></button>"
           );
         })
         .join("");
@@ -14030,14 +14094,8 @@ function mountAppearanceStudioSection(node, data) {
     const section = focusTarget
       ? studio.querySelector('[data-studio-section="' + focusTarget.replace(/["\\]/g, "") + '"]') || studio
       : studio;
-    if (section && typeof section.scrollIntoView === "function") {
-      try {
-        section.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
-      } catch (error) { /* 忽略 */ }
-    }
-    if (section && section.classList) {
-      section.classList.add("is-search-hit");
-      window.setTimeout(() => section.classList.remove("is-search-hit"), 2200);
+    if (section) {
+      scrollSearchTargetSettled(section, { block: "center", highlight: true });
     }
   }
 }
@@ -14450,8 +14508,9 @@ function buildConfigSearchCatalog(data) {
     for (let m = 0; m < moduleIds.length; m += 1) {
       const moduleId = moduleIds[m];
       const modSchema = schema[moduleId] || {};
+      if (modSchema.invisible === true) continue;
       const modLabel = moduleLabel(moduleId, modSchema);
-      const items = modSchema.items || {};
+      const items = visibleSchemaItems(modSchema);
       const fieldKeys = Object.keys(items);
       catalog.push({
         kind: "module",
@@ -15809,6 +15868,193 @@ async function activateConfigSearchHit(hit, options) {
   }
 }
 
+function expandAncestorDetails(targetEl) {
+  if (!targetEl || typeof targetEl.closest !== "function") return;
+  let details = targetEl.closest("details.config-advanced") || targetEl.closest("details");
+  while (details) {
+    if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
+    if (!details.open) details.open = true;
+    details =
+      details.parentElement && typeof details.parentElement.closest === "function"
+        ? details.parentElement.closest("details")
+        : null;
+  }
+}
+
+function resolveStickyHeaderBottom() {
+  let clearance = 76;
+  const hasWin = typeof window !== "undefined" && window;
+  const hasDoc = typeof document !== "undefined" && document;
+  if (hasWin && typeof window.getComputedStyle === "function" && hasDoc && document.documentElement) {
+    try {
+      const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--mc-sticky-clearance");
+      const parsed = parseFloat(raw);
+      if (Number.isFinite(parsed) && parsed > 0) clearance = parsed;
+    } catch (error) { /* 忽略 */ }
+  }
+  if (hasDoc && typeof document.querySelector === "function") {
+    try {
+      const topbar = document.querySelector(".topbar");
+      if (topbar && typeof topbar.getBoundingClientRect === "function") {
+        const tbRect = topbar.getBoundingClientRect();
+        if (tbRect && Number.isFinite(tbRect.bottom) && tbRect.bottom > 0 && tbRect.top <= 4 && tbRect.bottom <= 220) {
+          clearance = Math.max(clearance, Math.ceil(tbRect.bottom) + 8);
+        }
+      }
+    } catch (error) { /* 忽略 */ }
+  }
+  return clearance;
+}
+
+function findVerticalScrollContainer(targetEl) {
+  const hasWin = typeof window !== "undefined" && window;
+  let node = targetEl && targetEl.parentElement ? targetEl.parentElement : null;
+  while (node) {
+    const scrollableHeight = Number(node.scrollHeight || 0) > Number(node.clientHeight || 0) + 1;
+    if (scrollableHeight) {
+      let overflowY = "";
+      if (hasWin && typeof window.getComputedStyle === "function") {
+        try {
+          overflowY = String((window.getComputedStyle(node) || {}).overflowY || "");
+        } catch (error) { /* 忽略 */ }
+      }
+      if (
+        overflowY === "auto" ||
+        overflowY === "scroll" ||
+        overflowY === "overlay" ||
+        (!overflowY && (node.id === "content" || (node.classList && typeof node.classList.contains === "function" && node.classList.contains("content"))))
+      ) {
+        return node;
+      }
+    }
+    node = node.parentElement || null;
+  }
+  return null;
+}
+
+function nudgeElementBelowStickyHeader(targetEl, stickyBottom, reducedMotion) {
+  if (!targetEl || typeof targetEl.getBoundingClientRect !== "function") return false;
+  const rect = targetEl.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.top)) return false;
+
+  const scrollHost = findVerticalScrollContainer(targetEl);
+  let safeTop = stickyBottom;
+  if (scrollHost && typeof scrollHost.getBoundingClientRect === "function") {
+    const hostRect = scrollHost.getBoundingClientRect();
+    if (hostRect && Number.isFinite(hostRect.top)) {
+      safeTop = Math.max(safeTop, Math.ceil(hostRect.top) + 8);
+    }
+  }
+  if (rect.top >= safeTop) return false;
+
+  // 若平滑滚动刚从远处起步（目标仍在视口上方极远处）且环境支持 scrollend，待平滑滚动收敛后再校准
+  const hasWin = typeof window !== "undefined" && window;
+  const supportsScrollEnd = Boolean(hasWin && "onscrollend" in window);
+  if (!reducedMotion && supportsScrollEnd && rect.top < -Math.max(240, safeTop * 2)) {
+    return false;
+  }
+
+  const delta = rect.top - safeTop;
+  if (scrollHost && typeof scrollHost.scrollTop === "number") {
+    scrollHost.scrollTop = Math.max(0, scrollHost.scrollTop + delta);
+    return true;
+  }
+  if (hasWin && typeof window.scrollBy === "function") {
+    try {
+      window.scrollBy(0, delta);
+      return true;
+    } catch (error) { /* 忽略 */ }
+  }
+  if (typeof document !== "undefined" && document && document.scrollingElement && typeof document.scrollingElement.scrollTop === "number") {
+    document.scrollingElement.scrollTop = Math.max(0, document.scrollingElement.scrollTop + delta);
+    return true;
+  }
+  return false;
+}
+
+function scheduleDoubleRaf(fn) {
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => requestAnimationFrame(fn));
+  } else {
+    fn();
+  }
+}
+
+function scrollSearchTargetSettled(targetEl, options) {
+  if (!targetEl) return;
+  const opts = options && typeof options === "object" ? options : {};
+  expandAncestorDetails(targetEl);
+
+  let reducedMotion = false;
+  try {
+    if (typeof prefersReducedMotion === "function") {
+      reducedMotion = Boolean(prefersReducedMotion());
+    } else if (typeof window !== "undefined" && window && window.matchMedia) {
+      reducedMotion = Boolean(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    }
+  } catch (error) { /* 忽略 */ }
+
+  const block = opts.block || "center";
+  const highlightEl = opts.highlightEl || targetEl;
+  const shouldHighlight = opts.highlight !== false;
+
+  scheduleDoubleRaf(() => {
+    if (targetEl.isConnected === false) return;
+    if (typeof targetEl.scrollIntoView === "function") {
+      try {
+        targetEl.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block });
+      } catch (error) {
+        try { targetEl.scrollIntoView(); } catch (_err) { /* 忽略 */ }
+      }
+    }
+
+    const stickyBottom = resolveStickyHeaderBottom();
+    nudgeElementBelowStickyHeader(targetEl, stickyBottom, reducedMotion);
+
+    if (!reducedMotion) {
+      const scrollHost = findVerticalScrollContainer(targetEl);
+      const scrollEndTarget = scrollHost || (typeof window !== "undefined" ? window : null);
+      if (scrollEndTarget && typeof scrollEndTarget.addEventListener === "function" && typeof window !== "undefined" && window && "onscrollend" in window) {
+        try {
+          scrollEndTarget.addEventListener(
+            "scrollend",
+            () => {
+              if (targetEl.isConnected !== false) {
+                nudgeElementBelowStickyHeader(targetEl, resolveStickyHeaderBottom(), true);
+              }
+            },
+            { once: true }
+          );
+        } catch (error) { /* 忽略 */ }
+      }
+    }
+
+    if (shouldHighlight && highlightEl && highlightEl.classList) {
+      if (opts.clearSelector && opts.scope) {
+        $$(opts.clearSelector, opts.scope).forEach((el) => el.classList.remove("is-search-hit"));
+      } else {
+        highlightEl.classList.remove("is-search-hit");
+      }
+      void highlightEl.offsetWidth;
+      highlightEl.classList.add("is-search-hit");
+      if (opts.useConfigHitTimer) {
+        window.clearTimeout(configSearchState.hitTimer);
+        configSearchState.hitTimer = window.setTimeout(() => {
+          highlightEl.classList.remove("is-search-hit");
+        }, 2200);
+      } else if (typeof window !== "undefined" && window && typeof window.setTimeout === "function") {
+        window.setTimeout(() => {
+          highlightEl.classList.remove("is-search-hit");
+        }, 2200);
+      }
+    }
+
+    if (typeof opts.onSettled === "function") {
+      opts.onSettled(targetEl);
+    }
+  });
+}
+
 function applyPendingConfigFocus(rootNode) {
   const target = configSearchState.pendingTarget;
   if (!target || target.moduleId !== state.configModule) return;
@@ -15820,43 +16066,19 @@ function applyPendingConfigFocus(rootNode) {
   const fieldEl = scope.querySelector('[data-config-field="' + safeKey + '"]');
   if (!fieldEl) return;
 
-  let details = fieldEl.closest("details.config-advanced") || fieldEl.closest("details");
-  while (details) {
-    if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
-    if (!details.open) details.open = true;
-    details =
-      details.parentElement && typeof details.parentElement.closest === "function"
-        ? details.parentElement.closest("details")
-        : null;
-  }
-
-  let reducedMotion = false;
-  try {
-    reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  } catch (error) { /* 忽略 */ }
-
-  requestAnimationFrame(() => {
-    if (typeof fieldEl.scrollIntoView === "function") {
-      try {
-        fieldEl.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
-      } catch (error) {
-        fieldEl.scrollIntoView();
+  scrollSearchTargetSettled(fieldEl, {
+    block: "center",
+    scope,
+    clearSelector: ".config-field.is-search-hit",
+    useConfigHitTimer: true,
+    onSettled: () => {
+      const focusable =
+        fieldEl.querySelector('.cfg-choice-card.is-active:not([disabled])') ||
+        fieldEl.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), button:not([disabled])');
+      if (focusable && typeof focusable.focus === "function") {
+        try { focusable.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
       }
-    }
-    $$(".config-field.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
-    void fieldEl.offsetWidth;
-    fieldEl.classList.add("is-search-hit");
-    window.clearTimeout(configSearchState.hitTimer);
-    configSearchState.hitTimer = window.setTimeout(() => {
-      fieldEl.classList.remove("is-search-hit");
-    }, 2200);
-
-    const focusable =
-      fieldEl.querySelector('.cfg-choice-card.is-active:not([disabled])') ||
-      fieldEl.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), button:not([disabled])');
-    if (focusable && typeof focusable.focus === "function") {
-      try { focusable.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
-    }
+    },
   });
 }
 
@@ -16078,11 +16300,23 @@ defineView("acl", {
           ? $("#aclScopeSave", node)
           : null;
       if (target) {
-        requestAnimationFrame(() => {
-          if (!target.isConnected) return;
-          target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
-          target.focus({ preventScroll: true });
-        });
+        if (typeof scrollSearchTargetSettled === "function") {
+          scrollSearchTargetSettled(target, {
+            block: "center",
+            highlight: false,
+            onSettled: () => {
+              if (typeof target.focus === "function") {
+                try { target.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+              }
+            },
+          });
+        } else {
+          requestAnimationFrame(() => {
+            if (target.isConnected === false) return;
+            target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+            target.focus({ preventScroll: true });
+          });
+        }
       }
     }
   },
@@ -16747,16 +16981,78 @@ function applyPendingPerformanceFocus(rootNode, opts) {
   const scope = rootNode || $("#content");
   if (!scope || !target) return;
 
+  const focusSettled = (el, extraOpts) => {
+    if (!el) return;
+    if (typeof scrollSearchTargetSettled === "function") {
+      scrollSearchTargetSettled(el, Object.assign({ block: "center", scope }, extraOpts || {}));
+      return;
+    }
+    // 独立子模块测试回退路径：与 scrollSearchTargetSettled 保持完全一致的双 rAF 与吸顶避让语义
+    const o = extraOpts || {};
+    if (typeof el.closest === "function") {
+      let d = el.closest("details.config-advanced") || el.closest("details");
+      while (d) {
+        if (typeof d.__cancelSmoothAnim === "function") d.__cancelSmoothAnim();
+        if (!d.open) d.open = true;
+        d = d.parentElement && typeof d.parentElement.closest === "function" ? d.parentElement.closest("details") : null;
+      }
+    }
+    const reduced = typeof prefersReducedMotion === "function" && Boolean(prefersReducedMotion());
+    const run = () => {
+      if (el.isConnected === false) return;
+      if (typeof el.scrollIntoView === "function") {
+        try { el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: o.block || "center" }); } catch (err) { /* 忽略 */ }
+      }
+      if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        let stickyBottom = 76;
+        const hasWin = typeof window !== "undefined" && window;
+        const hasDoc = typeof document !== "undefined" && document;
+        if (hasWin && typeof window.getComputedStyle === "function" && hasDoc && document.documentElement) {
+          try {
+            const parsed = parseFloat(window.getComputedStyle(document.documentElement).getPropertyValue("--mc-sticky-clearance"));
+            if (Number.isFinite(parsed) && parsed > 0) stickyBottom = parsed;
+          } catch (err) { /* 忽略 */ }
+        }
+        if (hasDoc && typeof document.querySelector === "function") {
+          try {
+            const tb = document.querySelector(".topbar");
+            if (tb && typeof tb.getBoundingClientRect === "function") {
+              const tbRect = tb.getBoundingClientRect();
+              if (tbRect && Number.isFinite(tbRect.bottom) && tbRect.bottom > 0 && tbRect.top <= 4 && tbRect.bottom <= 220) {
+                stickyBottom = Math.max(stickyBottom, Math.ceil(tbRect.bottom) + 8);
+              }
+            }
+          } catch (err) { /* 忽略 */ }
+        }
+        if (rect && Number.isFinite(rect.top) && rect.top < stickyBottom) {
+          const delta = rect.top - stickyBottom;
+          if (hasWin && typeof window.scrollBy === "function") {
+            try { window.scrollBy(0, delta); } catch (err) { /* 忽略 */ }
+          }
+        }
+      }
+      if (o.clearSelector) {
+        $$(o.clearSelector, scope).forEach((node) => node.classList.remove("is-search-hit"));
+      } else {
+        el.classList.remove("is-search-hit");
+      }
+      void el.offsetWidth;
+      el.classList.add("is-search-hit");
+      window.setTimeout(() => el.classList.remove("is-search-hit"), 2200);
+      if (typeof o.onSettled === "function") o.onSettled(el);
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(run));
+    } else {
+      run();
+    }
+  };
+
   if (target === "perfTierGrid") {
     const gridEl = $("#perfTierGrid", scope);
     if (gridEl) {
-      requestAnimationFrame(() => {
-        try { gridEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-        gridEl.classList.remove("is-search-hit");
-        void gridEl.offsetWidth;
-        gridEl.classList.add("is-search-hit");
-        window.setTimeout(() => gridEl.classList.remove("is-search-hit"), 2200);
-      });
+      focusSettled(gridEl);
     }
     return;
   }
@@ -16765,15 +17061,12 @@ function applyPendingPerformanceFocus(rootNode, opts) {
     const tierId = target.slice(5);
     const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', scope);
     if (cardEl) {
-      requestAnimationFrame(() => {
-        try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-        cardEl.classList.remove("is-search-hit");
-        void cardEl.offsetWidth;
-        cardEl.classList.add("is-search-hit");
-        window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
-        if (typeof cardEl.focus === "function") {
-          try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
-        }
+      focusSettled(cardEl, {
+        onSettled: () => {
+          if (typeof cardEl.focus === "function") {
+            try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
+        },
       });
     }
     return;
@@ -16790,13 +17083,7 @@ function applyPendingPerformanceFocus(rootNode, opts) {
     const safeGroup = groupId.replace(/["\\]/g, "\\$&");
     const groupEl = $('[data-perf-group="' + safeGroup + '"]', scope) || advDetails;
     if (groupEl) {
-      requestAnimationFrame(() => {
-        try { groupEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-        groupEl.classList.remove("is-search-hit");
-        void groupEl.offsetWidth;
-        groupEl.classList.add("is-search-hit");
-        window.setTimeout(() => groupEl.classList.remove("is-search-hit"), 2200);
-      });
+      focusSettled(groupEl);
     }
     return;
   }
@@ -16812,19 +17099,17 @@ function applyPendingPerformanceFocus(rootNode, opts) {
     const safeKey = paramKey.replace(/["\\]/g, "\\$&");
     const paramEl = $('[data-perf-param="' + safeKey + '"]', scope);
     if (paramEl) {
-      requestAnimationFrame(() => {
-        try { paramEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
-        $$(".perf-param.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
-        void paramEl.offsetWidth;
-        paramEl.classList.add("is-search-hit");
-        window.setTimeout(() => paramEl.classList.remove("is-search-hit"), 2200);
-        const focusable =
-          typeof paramEl.querySelector === "function"
-            ? paramEl.querySelector("[data-perf-input]:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled])")
-            : null;
-        if (focusable && typeof focusable.focus === "function") {
-          try { focusable.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
-        }
+      focusSettled(paramEl, {
+        clearSelector: ".perf-param.is-search-hit",
+        onSettled: () => {
+          const focusable =
+            typeof paramEl.querySelector === "function"
+              ? paramEl.querySelector("[data-perf-input]:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled])")
+              : null;
+          if (focusable && typeof focusable.focus === "function") {
+            try { focusable.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
+        },
       });
     }
   }

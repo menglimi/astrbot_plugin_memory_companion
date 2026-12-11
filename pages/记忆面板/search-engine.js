@@ -766,6 +766,33 @@
       "livingmemory认领",
       "livingmemory-orphans",
     ],
+    [
+      "总结思考强度",
+      "思考模式",
+      "低思考",
+      "低档思考",
+      "省流思考",
+      "关闭思考",
+      "推理思考",
+      "思考强度",
+      "reasoning",
+      "reasoning_effort",
+      "thinking_mode",
+    ],
+    [
+      "群聊合批",
+      "批量总结",
+      "合批等待",
+      "静默合批",
+      "动态合批",
+      "活跃群合批",
+      "活跃群静默合批",
+      "合批最长等待",
+      "防碎裂总结",
+      "group_coalesce",
+      "group_coalesce_quiet_seconds",
+      "group_coalesce_max_wait_seconds",
+    ],
   ];
 
   let charPinyinMap = null;
@@ -2091,6 +2118,48 @@
       "语义召回门控超时（秒）",
       "门控超时",
       "召回门控超时",
+    ],
+    "memory_summary.thinking_mode": [
+      "总结思考强度",
+      "思考模式",
+      "低思考",
+      "低档思考",
+      "省流思考",
+      "关闭思考",
+      "推理思考",
+      "思考强度",
+      "reasoning",
+      "reasoning_effort",
+      "thinking_mode",
+      "低档思考（推荐，兼顾质量与省流）",
+      "关闭思考（最低延迟）",
+      "沿用模型默认配置",
+    ],
+    "memory_summary.group_coalesce_quiet_seconds": [
+      "活跃群静默合批等待",
+      "活跃群静默合批",
+      "群聊合批",
+      "批量总结",
+      "合批等待",
+      "静默合批",
+      "动态合批",
+      "活跃群合批",
+      "防碎裂总结",
+      "group_coalesce",
+      "group_coalesce_quiet_seconds",
+    ],
+    "memory_summary.group_coalesce_max_wait_seconds": [
+      "活跃群合批最长等待",
+      "合批最长等待",
+      "群聊合批",
+      "批量总结",
+      "合批等待",
+      "静默合批",
+      "动态合批",
+      "活跃群合批",
+      "防碎裂总结",
+      "group_coalesce",
+      "group_coalesce_max_wait_seconds",
     ],
   });
 
@@ -3731,6 +3800,7 @@
       const key = keys[i];
       const item = itemsObj[key];
       if (!item || typeof item !== "object") continue;
+      if (item.invisible === true) continue;
       const relKey = relPrefix ? relPrefix + "." + key : key;
       if (item.type === "object" && item.items && typeof item.items === "object") {
         collectSchemaLeafItems(item.items, relKey, out);
@@ -3768,6 +3838,7 @@
     for (let m = 0; m < moduleIds.length; m += 1) {
       const moduleId = moduleIds[m];
       const modSchema = schema[moduleId] || {};
+      if (modSchema.invisible === true) continue;
       const modLabel = resolvePanelModuleLabel(moduleId, modSchema, moduleLabels);
       const rawHint = String(modSchema.hint || "").trim();
       const rawDesc = String(modSchema.description || "").trim();

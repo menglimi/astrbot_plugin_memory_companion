@@ -673,6 +673,31 @@ UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
         "0跟随档位",
         "自动预算",
     ),
+    "memory_summary.thinking_mode": (
+        "思考模式",
+        "低思考",
+        "省流思考",
+        "总结思考强度",
+        "reasoning",
+        "reasoning_effort",
+        "thinking_mode",
+    ),
+    "memory_summary.group_coalesce_quiet_seconds": (
+        "群聊合批",
+        "批量总结",
+        "合批等待",
+        "活跃群静默合批",
+        "group_coalesce",
+        "group_coalesce_quiet_seconds",
+    ),
+    "memory_summary.group_coalesce_max_wait_seconds": (
+        "群聊合批",
+        "批量总结",
+        "合批等待",
+        "合批最长等待",
+        "group_coalesce",
+        "group_coalesce_max_wait_seconds",
+    ),
 }
 
 # 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）
@@ -2960,6 +2985,8 @@ class PluginPageApi:
         for key, val in (items_obj or {}).items():
             if not isinstance(val, dict):
                 continue
+            if val.get("invisible") is True:
+                continue
             rel = f"{prefix}.{key}" if prefix else str(key)
             if val.get("type") == "object" and isinstance(val.get("items"), dict):
                 leaves.extend(cls._walk_schema_leaves_with_depth(val["items"], rel, depth + 1))
@@ -2985,6 +3012,8 @@ class PluginPageApi:
         shadow_leaves: list[tuple[str, str, str, dict[str, Any], int]] = []
         for mod_id, mod_schema in schema.items():
             if not isinstance(mod_schema, dict):
+                continue
+            if mod_schema.get("invisible") is True:
                 continue
             mod_label = UI_SEARCH_MODULE_LABELS.get(mod_id) or clean_text(mod_schema.get("description"), 80) or mod_id
             mod_hint = clean_text(mod_schema.get("hint") or mod_schema.get("description"), 220)
