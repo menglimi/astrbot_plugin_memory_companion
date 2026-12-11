@@ -704,74 +704,291 @@ def _numpy() -> Any:
         return None
 
 
+def _block_scores_array(block: VectorBlock, query: list[float]) -> Any:
+    """Compute 1D NumPy similarity scores for a block without Python list conversion."""
+    if not block.refs or block.dimension <= 0:
+        return None
+    np = _numpy()
+    if np is None:
+        return None
+    if block.is_view:
+        parent = block.parent_block
+        assert parent is not None
+        parent_mat = parent.matrix
+        indices = block.row_indices
+        count = len(block.refs)
+        if parent.dtype == "<f8":
+            q64 = np.asarray(query, dtype=np.float64)
+            if isinstance(indices, slice) or count <= _SCORE_STRIP_ROWS:
+                return parent_mat[indices] @ q64
+            out64 = np.empty(count, dtype=np.float64)
+            for start in range(0, count, _SCORE_STRIP_ROWS):
+                end = min(count, start + _SCORE_STRIP_ROWS)
+                out64[start:end] = parent_mat[indices[start:end]] @ q64
+            return out64
+
+        q32 = np.asarray(query, dtype=np.float32)
+        if isinstance(indices, slice):
+            sub = parent_mat[indices]
+            if sub.dtype == np.float32:
+                return sub @ q32
+            if count <= _SCORE_STRIP_ROWS:
+                return sub.astype(np.float32, copy=False) @ q32
+            out32 = np.empty(count, dtype=np.float32)
+            for start in range(0, count, _SCORE_STRIP_ROWS):
+                end = min(count, start + _SCORE_STRIP_ROWS)
+                out32[start:end] = sub[start:end].astype(np.float32, copy=False) @ q32
+            return out32
+
+        if count <= _SCORE_STRIP_ROWS:
+            strip = parent_mat[indices]
+            if strip.dtype != np.float32:
+                strip = strip.astype(np.float32, copy=False)
+            return strip @ q32
+        out32 = np.empty(count, dtype=np.float32)
+        for start in range(0, count, _SCORE_STRIP_ROWS):
+            end = min(count, start + _SCORE_STRIP_ROWS)
+            strip = parent_mat[indices[start:end]]
+            if strip.dtype != np.float32:
+                strip = strip.astype(np.float32, copy=False)
+            out32[start:end] = strip @ q32
+        return out32
+
+    mat = block.matrix
+    if mat.dtype == np.float32:
+        q32 = np.asarray(query, dtype=np.float32)
+        return mat @ q32
+    if mat.dtype == np.float16:
+        q32 = np.asarray(query, dtype=np.float32)
+        count = int(mat.shape[0])
+        if count <= _SCORE_STRIP_ROWS:
+            return mat.astype(np.float32, copy=False) @ q32
+        out32 = np.empty(count, dtype=np.float32)
+        for start in range(0, count, _SCORE_STRIP_ROWS):
+            end = min(count, start + _SCORE_STRIP_ROWS)
+            out32[start:end] = mat[start:end].astype(np.float32, copy=False) @ q32
+        return out32
+    q64 = np.asarray(query, dtype=np.float64)
+    return mat @ q64
+
+
 def block_scores(block: VectorBlock, query: list[float]) -> list[float]:
     if not block.refs or block.dimension <= 0:
         return []
-    np = _numpy()
-    if np is not None:
-        if block.is_view:
-            parent = block.parent_block
-            assert parent is not None
-            parent_mat = parent.matrix
-            indices = block.row_indices
-            count = len(block.refs)
-            if parent.dtype == "<f8":
-                q64 = np.asarray(query, dtype=np.float64)
-                if isinstance(indices, slice) or count <= _SCORE_STRIP_ROWS:
-                    return (parent_mat[indices] @ q64).tolist()
-                out64 = np.empty(count, dtype=np.float64)
-                for start in range(0, count, _SCORE_STRIP_ROWS):
-                    end = min(count, start + _SCORE_STRIP_ROWS)
-                    out64[start:end] = parent_mat[indices[start:end]] @ q64
-                return out64.tolist()
-
-            q32 = np.asarray(query, dtype=np.float32)
-            if isinstance(indices, slice):
-                sub = parent_mat[indices]
-                if sub.dtype == np.float32:
-                    return (sub @ q32).tolist()
-                if count <= _SCORE_STRIP_ROWS:
-                    return (sub.astype(np.float32, copy=False) @ q32).tolist()
-                out32 = np.empty(count, dtype=np.float32)
-                for start in range(0, count, _SCORE_STRIP_ROWS):
-                    end = min(count, start + _SCORE_STRIP_ROWS)
-                    out32[start:end] = sub[start:end].astype(np.float32, copy=False) @ q32
-                return out32.tolist()
-
-            if count <= _SCORE_STRIP_ROWS:
-                strip = parent_mat[indices]
-                if strip.dtype != np.float32:
-                    strip = strip.astype(np.float32, copy=False)
-                return (strip @ q32).tolist()
-            out32 = np.empty(count, dtype=np.float32)
-            for start in range(0, count, _SCORE_STRIP_ROWS):
-                end = min(count, start + _SCORE_STRIP_ROWS)
-                strip = parent_mat[indices[start:end]]
-                if strip.dtype != np.float32:
-                    strip = strip.astype(np.float32, copy=False)
-                out32[start:end] = strip @ q32
-            return out32.tolist()
-
-        mat = block.matrix
-        if mat.dtype == np.float32:
-            q32 = np.asarray(query, dtype=np.float32)
-            return (mat @ q32).tolist()
-        if mat.dtype == np.float16:
-            q32 = np.asarray(query, dtype=np.float32)
-            count = int(mat.shape[0])
-            if count <= _SCORE_STRIP_ROWS:
-                return (mat.astype(np.float32, copy=False) @ q32).tolist()
-            out32 = np.empty(count, dtype=np.float32)
-            for start in range(0, count, _SCORE_STRIP_ROWS):
-                end = min(count, start + _SCORE_STRIP_ROWS)
-                out32[start:end] = mat[start:end].astype(np.float32, copy=False) @ q32
-            return out32.tolist()
-        q64 = np.asarray(query, dtype=np.float64)
-        return (mat @ q64).tolist()
+    arr = _block_scores_array(block, query)
+    if arr is not None:
+        return arr.tolist()
 
     code = _DTYPE_STRUCT_CODE.get(block.dtype, "f")
     rows = struct.iter_unpack(f"<{block.dimension}{code}", block.values)
     return [math.fsum(a * b for a, b in zip(row, query)) for row in rows]
+
+
+_DEFAULT_BLOCK_SCORES = block_scores
+
+
+def _threshold_for_dtype(np: Any, dtype: Any, threshold: float) -> tuple[bool, Any]:
+    """Return ``(possible, typed_threshold)`` matching ``float(x) >= threshold`` exactly."""
+    try:
+        thresh = float(threshold)
+    except (TypeError, ValueError):
+        return False, None
+    if math.isnan(thresh):
+        return False, None
+    if dtype == np.float32:
+        finfo = np.finfo(np.float32)
+        if thresh > float(finfo.max):
+            return False, None
+        if thresh <= float(finfo.min):
+            return True, None
+        t32 = np.float32(thresh)
+        if float(t32) < thresh:
+            t32 = np.nextafter(t32, np.float32(np.inf))
+        return True, t32
+    if math.isinf(thresh):
+        if thresh > 0.0:
+            return False, None
+        return True, None
+    return True, np.float64(thresh)
+
+
+def _select_top_k_from_scores(
+    scores: Any,
+    refs: tuple[VectorRef, ...],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[VectorRef], bool] | None = None,
+) -> list[tuple[float, VectorRef]]:
+    if top_k <= 0 or not refs:
+        return []
+    return heapq.nsmallest(
+        top_k,
+        (
+            (max(-1.0, min(1.0, float(score))), ref)
+            for score, ref in zip(scores, refs)
+            if math.isfinite(score)
+            and score >= threshold
+            and not (excluded_types and ref.memory_type in excluded_types)
+            and (ref_filter is None or ref_filter(ref))
+        ),
+        key=lambda item: (-item[0], item[1].memory_id),
+    )
+
+
+def _select_top_k_numpy(
+    raw_scores: Any,
+    refs: tuple[VectorRef, ...],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[VectorRef], bool] | None = None,
+) -> list[tuple[float, VectorRef]]:
+    np = _numpy()
+    if np is None:
+        return _select_top_k_from_scores(
+            raw_scores,
+            refs,
+            top_k=top_k,
+            threshold=threshold,
+            excluded_types=excluded_types,
+            ref_filter=ref_filter,
+        )
+    if top_k <= 0 or not refs:
+        return []
+    count = min(len(refs), int(raw_scores.shape[0]))
+    if count <= 0:
+        return []
+    scores_view = raw_scores[:count]
+    possible, typed_threshold = _threshold_for_dtype(np, scores_view.dtype, threshold)
+    if not possible:
+        return []
+
+    mask = np.isfinite(scores_view)
+    if typed_threshold is not None:
+        mask &= scores_view >= typed_threshold
+    valid_indices = np.flatnonzero(mask)
+    valid_count = int(valid_indices.size)
+    if valid_count <= 0:
+        return []
+
+    lo = scores_view.dtype.type(-1.0)
+    hi = scores_view.dtype.type(1.0)
+    valid_scores = np.clip(scores_view[valid_indices], lo, hi)
+    has_filter = bool(excluded_types) or ref_filter is not None
+
+    if valid_count <= top_k:
+        raw_vals = valid_scores.tolist()
+        raw_idxs = valid_indices.tolist()
+        out: list[tuple[float, VectorRef]] = []
+        for score_val, idx in zip(raw_vals, raw_idxs):
+            ref = refs[idx]
+            if excluded_types and ref.memory_type in excluded_types:
+                continue
+            if ref_filter is not None and not ref_filter(ref):
+                continue
+            out.append((score_val, ref))
+        out.sort(key=lambda item: (-item[0], item[1].memory_id))
+        return out
+
+    collected: list[tuple[float, VectorRef]] = []
+    rem_scores = valid_scores
+    rem_orig_idx = valid_indices
+    window = min(valid_count, max(top_k * 4, 64)) if has_filter else top_k
+
+    while len(collected) < top_k and rem_scores.size > 0:
+        rem_n = int(rem_scores.size)
+        if rem_n <= window:
+            batch_vals = rem_scores.tolist()
+            batch_idxs = rem_orig_idx.tolist()
+            for score_val, idx in zip(batch_vals, batch_idxs):
+                ref = refs[idx]
+                if excluded_types and ref.memory_type in excluded_types:
+                    continue
+                if ref_filter is not None and not ref_filter(ref):
+                    continue
+                collected.append((score_val, ref))
+            break
+
+        kth = rem_n - window
+        part = np.argpartition(rem_scores, kth)
+        cutoff = rem_scores[part[kth]]
+        right = part[kth:]
+        left = part[:kth]
+        left_scores = rem_scores[left]
+        tied_mask = left_scores == cutoff
+        if bool(np.any(tied_mask)):
+            batch_pos = np.concatenate((right, left[tied_mask]))
+            next_pos = left[~tied_mask]
+        else:
+            batch_pos = right
+            next_pos = left
+
+        batch_vals = rem_scores[batch_pos].tolist()
+        batch_idxs = rem_orig_idx[batch_pos].tolist()
+        for score_val, idx in zip(batch_vals, batch_idxs):
+            ref = refs[idx]
+            if excluded_types and ref.memory_type in excluded_types:
+                continue
+            if ref_filter is not None and not ref_filter(ref):
+                continue
+            collected.append((score_val, ref))
+
+        if len(collected) >= top_k:
+            break
+        rem_scores = rem_scores[next_pos]
+        rem_orig_idx = rem_orig_idx[next_pos]
+        window = min(int(rem_scores.size), max(window * 4, top_k * 4))
+
+    if len(collected) > top_k:
+        return heapq.nsmallest(
+            top_k,
+            collected,
+            key=lambda item: (-item[0], item[1].memory_id),
+        )
+    collected.sort(key=lambda item: (-item[0], item[1].memory_id))
+    return collected
+
+
+def block_top_k(
+    block: VectorBlock,
+    query: list[float],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[VectorRef], bool] | None = None,
+) -> list[tuple[float, VectorRef]]:
+    """Return exact top-k ``(clamped_score, VectorRef)`` pairs for a block.
+
+    Selects top-k indices inside NumPy via ``np.argpartition`` before
+    materializing Python objects, cutting GIL hold time and list churn while
+    preserving exact tie-breaking on ``(-score, memory_id)``.
+    """
+    if top_k <= 0 or not block.refs or block.dimension <= 0:
+        return []
+    if _numpy() is not None:
+        raw_scores = _block_scores_array(block, query)
+        if raw_scores is None:
+            return []
+        return _select_top_k_numpy(
+            raw_scores,
+            block.refs,
+            top_k=top_k,
+            threshold=threshold,
+            excluded_types=excluded_types,
+            ref_filter=ref_filter,
+        )
+    return _select_top_k_from_scores(
+        block_scores(block, query),
+        block.refs,
+        top_k=top_k,
+        threshold=threshold,
+        excluded_types=excluded_types,
+        ref_filter=ref_filter,
+    )
 
 
 def _normalized_bytes(
@@ -2355,17 +2572,31 @@ def search_embeddings_sync(
 
     def accept(block: VectorBlock) -> None:
         check_cancelled()
-        scores = block_scores(block, query)
-        best = heapq.nsmallest(
-            top_k,
-            ((max(-1.0, min(1.0, score)), ref) for score, ref in zip(scores, block.refs)
-             if math.isfinite(score) and score >= threshold
-             and not (excluded_types and ref.memory_type in excluded_types)
-             and (ref_filter is None or ref_filter(ref))),
-            key=lambda item: (-item[0], item[1].memory_id),
-        )
-        selected[:] = heapq.nsmallest(top_k, selected + best,
-                                     key=lambda item: (-item[0], item[1].memory_id))
+        if block_scores is _DEFAULT_BLOCK_SCORES:
+            best = block_top_k(
+                block,
+                query,
+                top_k=top_k,
+                threshold=threshold,
+                excluded_types=excluded_types,
+                ref_filter=ref_filter,
+            )
+        else:
+            scores = block_scores(block, query)
+            best = _select_top_k_from_scores(
+                scores,
+                block.refs,
+                top_k=top_k,
+                threshold=threshold,
+                excluded_types=excluded_types,
+                ref_filter=ref_filter,
+            )
+        if best:
+            selected[:] = heapq.nsmallest(
+                top_k,
+                selected + best,
+                key=lambda item: (-item[0], item[1].memory_id),
+            )
 
     def _materialize_selected_rows(conn: Any) -> tuple[list[MemoryRecord], dict[str, float], int]:
         ids = [ref.memory_id for _, ref in selected]
