@@ -465,7 +465,9 @@ from .core.chat_import_upload import (
 from .core.coordination_status import build_coordination_status, project_p6_status
 from .core.structured_llm import (
     DEFAULT_CAPABILITY_CACHE,
+    DEFAULT_SUMMARY_THINKING_MODE,
     normalize_structured_output_mode,
+    normalize_thinking_mode,
     tier_label_zh,
 )
 from .core.write_gates import normalize_write_gate_engine
@@ -7055,6 +7057,10 @@ class PluginPageApi:
                     "structured_output_mode": normalize_structured_output_mode(
                         config.get("memory_summary.structured_output_mode", "auto")
                     ),
+                    "thinking_mode": normalize_thinking_mode(
+                        config.get("memory_summary.thinking_mode", DEFAULT_SUMMARY_THINKING_MODE),
+                        default=DEFAULT_SUMMARY_THINKING_MODE,
+                    ),
                 },
                 "memory_capture": {
                     "write_gate_engine": normalize_write_gate_engine(
@@ -7393,6 +7399,11 @@ class PluginPageApi:
             if "structured_output_mode" in target:
                 target["structured_output_mode"] = normalize_structured_output_mode(
                     target.get("structured_output_mode")
+                )
+            if "thinking_mode" in target:
+                target["thinking_mode"] = normalize_thinking_mode(
+                    target.get("thinking_mode"),
+                    default=DEFAULT_SUMMARY_THINKING_MODE,
                 )
         if module == "memory_capture":
             if "write_gate_engine" in target:

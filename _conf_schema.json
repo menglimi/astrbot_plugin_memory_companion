@@ -494,18 +494,22 @@
       },
       "thinking_mode": {
         "description": "总结思考强度",
-        "hint": "控制阶段性记忆总结的推理思考档位：low（推荐，大幅降低后台思考 Token 且校验失败自动升档重试）、off（关闭/最低思考）、inherit（沿用模型默认配置）。",
+        "hint": "控制阶段性记忆总结的推理思考档位。默认 inherit（跟随模型提供商设置），不会改动你在 AstrBot 模型提供商页配置的思考参数；若未单独配置总结模型、直接复用高思考主对话模型，推荐改选 smart（仅在复用未手配思考参数的主/回退模型时自动降为 low，尊重专用总结模型与 custom_extra_body）或 low（复用高思考主模型时的省流建议，校验失败自动升档重试）。",
         "type": "string",
-        "default": "low",
+        "default": "inherit",
         "options": [
+          "inherit",
+          "smart",
           "low",
-          "off",
-          "inherit"
+          "minimal",
+          "off"
         ],
         "labels": [
-          "低档思考（推荐，兼顾质量与省流）",
-          "关闭思考（最低延迟）",
-          "沿用模型默认配置"
+          "跟随模型提供商设置（inherit · 默认）",
+          "智能省流（smart · 复用高思考主模型推荐）",
+          "低档思考（low · 复用高思考主模型省流建议）",
+          "极简思考（minimal · 更低延迟与思考开销）",
+          "关闭思考（off · 最低延迟）"
         ]
       },
       "group_coalesce_quiet_seconds": {

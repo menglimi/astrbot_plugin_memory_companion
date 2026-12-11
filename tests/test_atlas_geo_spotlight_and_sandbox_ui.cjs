@@ -625,3 +625,108 @@ test("navigateToCompanionMap stages pending_map_intent fallback across legacy ho
   assert.equal(opaqueToasts.length, 1);
   assert.ok(opaqueToasts[0].msg.includes("陪伴地图") && opaqueToasts[0].msg.includes("旧钟楼"));
 });
+
+test("index.html skips opaque-origin relative fetch (0 CORS errors) while preserving bridge and same-origin fallback routing", async () => {
+  const indexHtml = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+  const scripts = [...indexHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 1, "index.html should contain its inline selector script");
+  const inlineScript = scripts[0];
+
+  async function runIndexSelector({ origin, href, bridge, fetchImpl }) {
+    const fetchCalls = [];
+    let replacedHref = "";
+    let resolveNav;
+    const navPromise = new Promise((r) => {
+      resolveNav = r;
+    });
+    const loc = {
+      origin,
+      protocol: "http:",
+      href: href || "http://127.0.0.1:6185/api/plug/astrbot_plugin_memory_companion/page/index.html?asset_token=abc",
+      search: "?asset_token=abc",
+      hash: "",
+      replace(nextHref) {
+        replacedHref = String(nextHref);
+        resolveNav(replacedHref);
+      },
+    };
+    const docEl = { dataset: {} };
+    const ctx = {
+      origin,
+      location: loc,
+      document: { documentElement: docEl },
+      URL,
+      URLSearchParams,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      fetch: async (url, opts) => {
+        fetchCalls.push({ url: String(url), opts });
+        if (typeof fetchImpl === "function") {
+          return fetchImpl(String(url), opts);
+        }
+        throw new Error("CORS blocked in opaque sandbox");
+      },
+    };
+    if (bridge) ctx.AstrBotPluginView = bridge;
+    ctx.window = ctx;
+    vm.runInNewContext(inlineScript, ctx);
+    await Promise.race([navPromise, new Promise((r) => setTimeout(r, 300))]);
+    return { replacedHref, fetchCalls, palette: docEl.dataset.palette || "" };
+  }
+
+  // 1) Opaque sandbox iframe (origin === "null") with bridge returning pending:false -> redirects to people.html with ZERO fetch() calls
+  const opaqueNoIntent = await runIndexSelector({
+    origin: "null",
+    bridge: {
+      ready: () => Promise.resolve(),
+      apiGet: async (path) => {
+        if (path === "page/ui-preferences") return { data: { ui_style: "people", palette: "warm" } };
+        if (path === "page/atlas/pending-intent") return { data: { pending: false, intent: null } };
+        return {};
+      },
+    },
+  });
+  assert.equal(opaqueNoIntent.fetchCalls.length, 0, "opaque sandbox must NEVER invoke relative fetch()");
+  assert.ok(opaqueNoIntent.replacedHref.includes("/people.html?asset_token=abc"), opaqueNoIntent.replacedHref);
+  assert.equal(opaqueNoIntent.palette, "warm");
+
+  // 2) Opaque sandbox iframe with bridge returning pending:true -> redirects to legacy.html with ZERO fetch() calls
+  const opaqueWithIntent = await runIndexSelector({
+    origin: "null",
+    bridge: {
+      ready: () => Promise.resolve(),
+      apiGet: async (path) => {
+        if (path === "page/ui-preferences") return { data: { ui_style: "people" } };
+        if (path === "page/atlas/pending-intent") return { data: { pending: true, intent: { place_id: "p1" } } };
+        return {};
+      },
+    },
+  });
+  assert.equal(opaqueWithIntent.fetchCalls.length, 0, "opaque sandbox with pending intent must NEVER invoke relative fetch()");
+  assert.ok(opaqueWithIntent.replacedHref.includes("/legacy.html?asset_token=abc"), opaqueWithIntent.replacedHref);
+
+  // 3) Opaque sandbox iframe with NO bridge (or bridge error) -> gracefully redirects to people.html with ZERO fetch() calls
+  const opaqueNoBridge = await runIndexSelector({
+    origin: "null",
+    bridge: null,
+  });
+  assert.equal(opaqueNoBridge.fetchCalls.length, 0, "opaque sandbox without bridge must skip relative fetch()");
+  assert.ok(opaqueNoBridge.replacedHref.includes("/people.html?asset_token=abc"), opaqueNoBridge.replacedHref);
+
+  // 4) Same-origin desktop/browser WITHOUT bridge -> still uses relative fetch fallback cleanly!
+  const sameOriginFallback = await runIndexSelector({
+    origin: "http://127.0.0.1:6185",
+    bridge: null,
+    fetchImpl: async (url) => ({
+      ok: true,
+      json: async () =>
+        url.includes("pending-intent")
+          ? { data: { pending: true, intent: { place_id: "p2" } } }
+          : { data: { ui_style: "people", palette: "sage" } },
+    }),
+  });
+  assert.equal(sameOriginFallback.fetchCalls.length, 2, "same-origin without bridge should use direct fetch fallback");
+  assert.ok(sameOriginFallback.replacedHref.includes("/legacy.html?asset_token=abc"), sameOriginFallback.replacedHref);
+  assert.equal(sameOriginFallback.palette, "sage");
+});

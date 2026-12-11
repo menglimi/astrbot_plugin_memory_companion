@@ -67,13 +67,14 @@ from .prompt_overrides import (
 )
 from .structured_llm import (
     DEFAULT_STRUCTURED_OUTPUT_MODE,
+    DEFAULT_SUMMARY_THINKING_MODE,
     StructuredParseError,
     THINKING_MODE_INHERIT,
-    THINKING_MODE_LOW,
     call_structured_json,
     normalize_structured_output_mode,
     normalize_thinking_mode,
     parse_json_object_text,
+    resolve_thinking_mode,
 )
 from .structured_schemas import get_summarizer_schema
 from .assertions import (
@@ -202,12 +203,12 @@ class MemorySummarizer:
         provider = self._thinking_mode_provider
         if callable(provider):
             try:
-                return normalize_thinking_mode(provider(), default=THINKING_MODE_LOW)
+                return normalize_thinking_mode(provider(), default=DEFAULT_SUMMARY_THINKING_MODE)
             except Exception:
-                return THINKING_MODE_LOW
+                return DEFAULT_SUMMARY_THINKING_MODE
         if isinstance(provider, str) and provider.strip():
-            return normalize_thinking_mode(provider, default=THINKING_MODE_LOW)
-        return THINKING_MODE_LOW
+            return normalize_thinking_mode(provider, default=DEFAULT_SUMMARY_THINKING_MODE)
+        return DEFAULT_SUMMARY_THINKING_MODE
 
     def _compose_system_prompt(self, static_prefix: str) -> str:
         """Place byte-stable rules & schema inside system_prompt for KV cache reuse."""
@@ -257,6 +258,7 @@ class MemorySummarizer:
         active_assertions: list[dict[str, Any]] | None = None,
         structured_output_mode: str = "",
         thinking_mode: str = "",
+        provider_source: str = "",
     ) -> dict[str, Any] | None:
         if not rows:
             return None
@@ -290,16 +292,23 @@ class MemorySummarizer:
             if structured_output_mode
             else self._structured_output_mode()
         )
-        # Normal summary calls default to low thinking for high token efficiency;
-        # validation repair retries auto-escalate to inherit so quality never drops.
+        # Default summary thinking_mode is "inherit" (respects AstrBot Provider
+        # page thinking settings). When "smart", "low", "minimal", or "off" is
+        # selected, validation repair retries auto-escalate to "inherit" so
+        # summary quality never drops.
         if repair_feedback:
             effective_thinking_mode = THINKING_MODE_INHERIT
-        elif thinking_mode:
-            effective_thinking_mode = normalize_thinking_mode(
-                thinking_mode, default=THINKING_MODE_LOW
-            )
         else:
-            effective_thinking_mode = self._thinking_mode()
+            raw_thinking_mode = (
+                normalize_thinking_mode(thinking_mode, default=DEFAULT_SUMMARY_THINKING_MODE)
+                if thinking_mode
+                else self._thinking_mode()
+            )
+            effective_thinking_mode = resolve_thinking_mode(
+                raw_thinking_mode,
+                provider=provider,
+                provider_source=provider_source,
+            )
         timeout_msg = (
             f"总结模型在 {self.provider_timeout_seconds:g} 秒内未返回"
             if self.provider_timeout_seconds > 0
@@ -318,6 +327,7 @@ class MemorySummarizer:
                 timeout_seconds=self.provider_timeout_seconds,
                 request_max_retries=self.request_max_retries,
                 thinking_mode=effective_thinking_mode,
+                provider_source=provider_source,
                 max_response_chars=self._provider_response_limit(),
                 usage_recorder=usage_recorder,
                 timeout_message=timeout_msg,

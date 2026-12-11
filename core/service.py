@@ -172,11 +172,13 @@ from .prompt_overrides import DEFAULT_DECAY_SYSTEM_PROMPT, PromptOverrideStore
 from .structured_llm import (
     DEFAULT_CAPABILITY_CACHE,
     DEFAULT_STRUCTURED_OUTPUT_MODE,
+    DEFAULT_SUMMARY_THINKING_MODE,
     StructuredParseError,
     StructuredRefusalError,
     StructuredTruncationError,
     call_structured_json,
     normalize_structured_output_mode,
+    normalize_thinking_mode,
     parse_json_object_text,
 )
 from .structured_schemas import get_decay_summary_schema
@@ -1079,7 +1081,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             request_max_retries=self.config.int("memory_summary.request_max_retries", 2),
             prompt_override_provider=self.prompt_overrides.get_effective,
             structured_output_mode_provider=self._structured_output_mode,
-            thinking_mode_provider=lambda: self.config.str("memory_summary.thinking_mode", "low"),
+            thinking_mode_provider=self._summary_thinking_mode,
         )
         self.importance = ImportanceEvaluator(
             mention_policy_relax=self.config.bool("memory_capture.relax_mention_policy", False)
@@ -1501,6 +1503,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 return DEFAULT_STRUCTURED_OUTPUT_MODE
         return DEFAULT_STRUCTURED_OUTPUT_MODE
+
+    def _summary_thinking_mode(self) -> str:
+        cfg = getattr(self, "config", None)
+        getter = getattr(cfg, "get", None)
+        if callable(getter):
+            try:
+                return normalize_thinking_mode(
+                    getter("memory_summary.thinking_mode", DEFAULT_SUMMARY_THINKING_MODE),
+                    default=DEFAULT_SUMMARY_THINKING_MODE,
+                )
+            except Exception:
+                return DEFAULT_SUMMARY_THINKING_MODE
+        return DEFAULT_SUMMARY_THINKING_MODE
 
     def _write_gate_engine(self) -> str:
         cfg = getattr(self, "config", None)
@@ -12416,6 +12431,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             self.summarizer.summarize_with_provider(
                                 attempt["provider"], rows=prompt_rows, session_label=summary_ctx.label,
                                 provider_id=attempt["provider_id"] or attempt["source"],
+                                provider_source=clean_text(attempt.get("source"), 40),
                                 usage_recorder=self._record_token_usage,
                                 usage_task="memory_summary_repair" if repair else "memory_summary",
                                 repair_feedback=feedback, previous_response=previous_response,
@@ -26371,6 +26387,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         rows=prompt_rows,
                         session_label=summary_ctx.label,
                         provider_id=attempt.get("provider_id") or attempt.get("source") or "",
+                        provider_source=clean_text(attempt.get("source"), 40),
                         usage_recorder=self._record_token_usage,
                         usage_task="memory_resummarize_repair" if round_idx > 0 else "memory_resummarize",
                         repair_feedback=feedback,

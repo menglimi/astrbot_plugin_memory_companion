@@ -112,6 +112,7 @@ class ConfigView:
             "maintenance_decay.memory_decay_llm_timeout_seconds",
         ),
         "memory_summary.structured_output_mode": ("structured_output_mode",),
+        "memory_summary.thinking_mode": ("thinking_mode",),
         "memory_capture.write_gate_engine": ("write_gate_engine",),
         # 2.6.0 新增的渐进淡出四个键：service 仍按老前缀读，靠别名接到新 schema 域，
         # 否则面板上的控件是假的（L2 同类问题）。
@@ -171,3 +172,10 @@ class ConfigView:
             return float(self.get(dotted, default))
         except Exception:
             return default
+
+    def str(self, dotted: str, default: str = "") -> str:
+        value = self.get(dotted, default)
+        if value is None:
+            return default
+        text = str(value).strip()
+        return text if text else default

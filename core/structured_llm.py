@@ -49,10 +49,53 @@ logger = logging.getLogger("astrbot")
 STRUCTURED_OUTPUT_MODES = frozenset({"auto", "json_schema", "json_object", "off"})
 DEFAULT_STRUCTURED_OUTPUT_MODE = "auto"
 
-THINKING_MODE_OFF = "off"
-THINKING_MODE_LOW = "low"
 THINKING_MODE_INHERIT = "inherit"
-THINKING_MODES = frozenset({THINKING_MODE_OFF, THINKING_MODE_LOW, THINKING_MODE_INHERIT})
+THINKING_MODE_SMART = "smart"
+THINKING_MODE_LOW = "low"
+THINKING_MODE_MINIMAL = "minimal"
+THINKING_MODE_OFF = "off"
+DEFAULT_SUMMARY_THINKING_MODE = THINKING_MODE_INHERIT
+THINKING_MODES = frozenset({
+    THINKING_MODE_INHERIT,
+    THINKING_MODE_SMART,
+    THINKING_MODE_LOW,
+    THINKING_MODE_MINIMAL,
+    THINKING_MODE_OFF,
+})
+_ACTIVE_OVERRIDE_THINKING_MODES = frozenset({
+    THINKING_MODE_OFF,
+    THINKING_MODE_MINIMAL,
+    THINKING_MODE_LOW,
+})
+DEDICATED_SUMMARY_PROVIDER_SOURCES = frozenset({
+    "primary",
+    "fallback",
+    "scene_primary",
+    "scene_fallback",
+    "dedicated",
+    "summary_primary",
+    "summary_fallback",
+})
+_EXPLICIT_THINKING_KEYS = frozenset({
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "thinking_config",
+    "thinkingconfig",
+    "thinking_budget",
+    "thinkingbudget",
+    "thinking_level",
+    "thinkinglevel",
+    "enable_thinking",
+    "budget_tokens",
+    "include_thoughts",
+})
+_NESTED_THINKING_CONTAINERS = frozenset({
+    "google",
+    "extra_body",
+    "generation_config",
+    "generationconfig",
+})
 
 _GEMINI_MODEL_VERSION_RE = re.compile(r"gemini[-_\s]*(\d+)(?:\.(\d+))?", re.IGNORECASE)
 
@@ -189,8 +232,98 @@ def normalize_thinking_mode(value: Any, *, default: str = THINKING_MODE_INHERIT)
     return default if default in THINKING_MODES else THINKING_MODE_INHERIT
 
 
-def resolve_thinking_mode(thinking_mode: Any = "", *, disable_thinking: bool = False) -> str:
+def _has_explicit_thinking_value(key: str, value: Any) -> bool:
+    if value is None:
+        return False
+    lowered_key = str(key or "").strip().lower()
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return False
+        if lowered_key in {"level", "thinking_level", "thinkinglevel", "effort"} and cleaned == "auto":
+            return False
+        return True
+    if isinstance(value, Mapping):
+        if not value:
+            return False
+        return any(_has_explicit_thinking_value(str(k), v) for k, v in value.items())
+    return False
+
+
+def _mapping_has_explicit_thinking(mapping: Any, *, depth: int = 0) -> bool:
+    if not isinstance(mapping, Mapping) or depth > 3:
+        return False
+    for raw_key, val in mapping.items():
+        key = str(raw_key or "").strip().lower()
+        if key in _EXPLICIT_THINKING_KEYS and _has_explicit_thinking_value(key, val):
+            return True
+        if key in _NESTED_THINKING_CONTAINERS and isinstance(val, Mapping):
+            if _mapping_has_explicit_thinking(val, depth=depth + 1):
+                return True
+    return False
+
+
+def _provider_section_has_explicit_thinking(section: Any) -> bool:
+    if not isinstance(section, Mapping) or not section:
+        return False
+    for raw_key, val in section.items():
+        key = str(raw_key or "").strip().lower()
+        if key in {"type", "budget", "budget_tokens", "thinking_budget", "level", "thinking_level", "effort", "enabled", "enable_thinking"}:
+            if _has_explicit_thinking_value(key, val):
+                return True
+    return _mapping_has_explicit_thinking(section)
+
+
+def provider_has_explicit_thinking_config(provider: Any) -> bool:
+    """Return True when the AstrBot Provider page explicitly configures thinking/reasoning."""
+    if provider is None:
+        return False
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        if _mapping_has_explicit_thinking(cfg.get("custom_extra_body")):
+            return True
+        if _provider_section_has_explicit_thinking(cfg.get("gm_thinking_config")):
+            return True
+        if _provider_section_has_explicit_thinking(cfg.get("anth_thinking_config")):
+            return True
+        if _mapping_has_explicit_thinking(cfg):
+            return True
+    attr_thinking = getattr(provider, "thinking_config", None)
+    if _provider_section_has_explicit_thinking(attr_thinking):
+        return True
+    return False
+
+
+def resolve_smart_thinking_mode(provider: Any, *, provider_source: str = "") -> str:
+    """Resolve ``thinking_mode='smart'`` without overriding dedicated or pre-configured providers.
+
+    Applies ``low`` ONLY when reusing a default/fallback chat provider that has
+    no explicit thinking/reasoning configuration on the AstrBot Provider page.
+    Dedicated summary providers and providers with explicit ``custom_extra_body``
+    or native thinking settings keep ``inherit`` untouched.
+    """
+    source = clean_text(provider_source, 48).lower()
+    if source in DEDICATED_SUMMARY_PROVIDER_SOURCES:
+        return THINKING_MODE_INHERIT
+    if provider_has_explicit_thinking_config(provider):
+        return THINKING_MODE_INHERIT
+    return THINKING_MODE_LOW
+
+
+def resolve_thinking_mode(
+    thinking_mode: Any = "",
+    *,
+    disable_thinking: bool = False,
+    provider: Any = None,
+    provider_source: str = "",
+) -> str:
     raw = clean_text(thinking_mode, 32).lower()
+    if raw == THINKING_MODE_SMART:
+        return resolve_smart_thinking_mode(provider, provider_source=provider_source)
     if raw in THINKING_MODES:
         return raw
     if disable_thinking:
@@ -214,31 +347,45 @@ def _is_gemini_flash_or_lite(model_name: str) -> bool:
 
 
 def _gemini_thinking_level_name(model_name: str, thinking_mode: str) -> str:
-    if thinking_mode == THINKING_MODE_OFF and _is_gemini_flash_or_lite(model_name):
+    if thinking_mode in {THINKING_MODE_OFF, THINKING_MODE_MINIMAL} and _is_gemini_flash_or_lite(model_name):
         return "MINIMAL"
     return "LOW"
 
 
+def _gemini_25_thinking_budget(thinking_mode: str) -> int:
+    if thinking_mode == THINKING_MODE_OFF:
+        return 0
+    if thinking_mode == THINKING_MODE_MINIMAL:
+        return 128
+    return 512
+
+
 def _reasoning_effort_for_mode(dialect: str, model_name: str, thinking_mode: str) -> str | None:
-    if thinking_mode == THINKING_MODE_INHERIT:
+    if thinking_mode in {THINKING_MODE_INHERIT, THINKING_MODE_SMART}:
         return None
     if dialect == "gemini":
         if _is_gemini_3_or_newer(model_name):
             return _gemini_thinking_level_name(model_name, thinking_mode).lower()
-        return "none" if thinking_mode == THINKING_MODE_OFF else "low"
-    if dialect in {"openai", "openai_responses"}:
-        return "none" if thinking_mode == THINKING_MODE_OFF else "low"
-    if dialect == "anthropic":
-        return "none" if thinking_mode == THINKING_MODE_OFF else "low"
-    return "none" if thinking_mode == THINKING_MODE_OFF else "low"
+        if thinking_mode == THINKING_MODE_OFF:
+            return "none"
+        if thinking_mode == THINKING_MODE_MINIMAL:
+            return "minimal"
+        return "low"
+    if thinking_mode == THINKING_MODE_OFF:
+        return "none"
+    if thinking_mode == THINKING_MODE_MINIMAL:
+        return "minimal"
+    return "low"
 
 
 def _apply_gemini_thinking_config(cfg: Any, *, model_name: str, thinking_mode: str) -> bool:
     """Apply Gemini 3/4 ThinkingLevel or Gemini 2.5 thinking_budget safely on ``cfg``."""
+    if thinking_mode not in _ACTIVE_OVERRIDE_THINKING_MODES:
+        return False
     if not hasattr(cfg, "thinking_config"):
         return False
     is_v3_plus = _is_gemini_3_or_newer(model_name)
-    budget = 0 if thinking_mode == THINKING_MODE_OFF else 512
+    budget = _gemini_25_thinking_budget(thinking_mode)
     level_name = _gemini_thinking_level_name(model_name, thinking_mode)
     try:
         from google.genai import types as genai_types  # type: ignore[import-not-found]
@@ -1120,6 +1267,7 @@ async def _dispatch_native_query(
     temperature: float | None,
     disable_thinking: bool = False,
     thinking_mode: str = "",
+    provider_source: str = "",
     strict: bool,
 ) -> tuple[Any, bool, dict[str, Any]]:
     """Dispatch via a shallow copy of AstrBot's native provider on unpatched hosts.
@@ -1143,12 +1291,12 @@ async def _dispatch_native_query(
     model = _provider_model_name(native)
     native_tools: Any = None
     effective_thinking_mode = resolve_thinking_mode(
-        thinking_mode, disable_thinking=disable_thinking
+        thinking_mode,
+        disable_thinking=disable_thinking,
+        provider=provider,
+        provider_source=provider_source,
     )
-    thinking_override_active = effective_thinking_mode in {
-        THINKING_MODE_OFF,
-        THINKING_MODE_LOW,
-    }
+    thinking_override_active = effective_thinking_mode in _ACTIVE_OVERRIDE_THINKING_MODES
     thinking_override_failed = False
     applied_thinking_override = False
     orig_anthropic_thinking = getattr(native, "thinking_config", None) if dialect == "anthropic" else None
@@ -1177,10 +1325,10 @@ async def _dispatch_native_query(
             if temperature is not None:
                 req["temperature"] = float(temperature)
             if thinking_override_active:
-                req["reasoning_effort"] = (
-                    "none" if effective_thinking_mode == THINKING_MODE_OFF else "low"
-                )
-                applied_thinking_override = True
+                effort = _reasoning_effort_for_mode(dialect, model, effective_thinking_mode)
+                if effort is not None:
+                    req["reasoning_effort"] = effort
+                    applied_thinking_override = True
             elif thinking_override_failed:
                 req.pop("reasoning_effort", None)
 
@@ -1198,10 +1346,10 @@ async def _dispatch_native_query(
             if temperature is not None:
                 req["temperature"] = float(temperature)
             if thinking_override_active:
-                req["reasoning"] = {
-                    "effort": "none" if effective_thinking_mode == THINKING_MODE_OFF else "low"
-                }
-                applied_thinking_override = True
+                effort = _reasoning_effort_for_mode(dialect, model, effective_thinking_mode)
+                if effort is not None:
+                    req["reasoning"] = {"effort": effort}
+                    applied_thinking_override = True
             elif thinking_override_failed:
                 req.pop("reasoning", None)
 
@@ -1222,8 +1370,8 @@ async def _dispatch_native_query(
                         req["reasoning_effort"] = level_name.lower()
                         req.pop("thinking_budget", None)
                     else:
-                        req["thinking_budget"] = (
-                            0 if effective_thinking_mode == THINKING_MODE_OFF else 512
+                        req["thinking_budget"] = _gemini_25_thinking_budget(
+                            effective_thinking_mode
                         )
                     applied_thinking_override = True
                 elif thinking_override_failed:
@@ -1250,13 +1398,18 @@ async def _dispatch_native_query(
                         native.thinking_config = {}
                     req.pop("thinking", None)
                     applied_thinking_override = True
-                elif effective_thinking_mode == THINKING_MODE_LOW:
+                elif effective_thinking_mode in {THINKING_MODE_LOW, THINKING_MODE_MINIMAL}:
                     if isinstance(orig_anthropic_thinking, Mapping) and (
                         orig_anthropic_thinking.get("type") == "enabled"
                         or orig_anthropic_thinking.get("budget_tokens")
+                        or orig_anthropic_thinking.get("budget")
                     ):
                         try:
-                            existing_budget = int(orig_anthropic_thinking.get("budget_tokens") or 1024)
+                            existing_budget = int(
+                                orig_anthropic_thinking.get("budget_tokens")
+                                or orig_anthropic_thinking.get("budget")
+                                or 1024
+                            )
                         except (TypeError, ValueError):
                             existing_budget = 1024
                         capped = max(1024, min(existing_budget, 1024))
@@ -1264,6 +1417,15 @@ async def _dispatch_native_query(
                             **dict(orig_anthropic_thinking),
                             "type": "enabled",
                             "budget_tokens": capped,
+                        }
+                        applied_thinking_override = True
+                    elif (
+                        isinstance(orig_anthropic_thinking, Mapping)
+                        and orig_anthropic_thinking.get("type") == "adaptive"
+                    ):
+                        native.thinking_config = {
+                            **dict(orig_anthropic_thinking),
+                            "effort": "low",
                         }
                         applied_thinking_override = True
             elif thinking_override_failed and hasattr(native, "thinking_config"):
@@ -1472,6 +1634,7 @@ async def call_structured_json(
     temperature: float | None = None,
     disable_thinking: bool = False,
     thinking_mode: str = "",
+    provider_source: str = "",
     max_response_chars: int = 0,
     usage_recorder: Callable[..., Any] | None = None,
     capability_cache: StructuredCapabilityCache | None = None,
@@ -1481,12 +1644,12 @@ async def call_structured_json(
     """Invoke ``provider`` with cross-vendor structured JSON enforcement & graceful downgrade."""
     effective_mode = normalize_structured_output_mode(mode)
     effective_thinking_mode = resolve_thinking_mode(
-        thinking_mode, disable_thinking=disable_thinking
+        thinking_mode,
+        disable_thinking=disable_thinking,
+        provider=provider,
+        provider_source=provider_source,
     )
-    thinking_override_requested = effective_thinking_mode in {
-        THINKING_MODE_OFF,
-        THINKING_MODE_LOW,
-    }
+    thinking_override_requested = effective_thinking_mode in _ACTIVE_OVERRIDE_THINKING_MODES
     dialect = detect_provider_dialect(provider)
     model_name = _provider_model_name(provider)
     desired_reasoning_effort = _reasoning_effort_for_mode(
@@ -1624,6 +1787,7 @@ async def call_structured_json(
                         max_tokens=max_tokens,
                         temperature=temperature,
                         thinking_mode=effective_thinking_mode,
+                        provider_source=provider_source,
                         strict=strict,
                     )
                     if used_native:
@@ -1651,6 +1815,7 @@ async def call_structured_json(
                         max_tokens=max_tokens,
                         temperature=temperature,
                         thinking_mode=effective_thinking_mode,
+                        provider_source=provider_source,
                         strict=strict,
                     )
                     if used_native:
@@ -1692,6 +1857,7 @@ async def call_structured_json(
                     max_tokens=max_tokens,
                     temperature=temperature,
                     thinking_mode=effective_thinking_mode,
+                    provider_source=provider_source,
                     strict=strict,
                 )
                 if used_native:
@@ -1887,14 +2053,18 @@ async def call_boolean_gate_json(
 
 
 __all__ = [
+    "DEDICATED_SUMMARY_PROVIDER_SOURCES",
     "DEFAULT_CAPABILITY_CACHE",
     "DEFAULT_CAPABILITY_CACHE_TTL_SECONDS",
     "DEFAULT_STRUCTURED_OUTPUT_MODE",
+    "DEFAULT_SUMMARY_THINKING_MODE",
     "STRUCTURED_OUTPUT_MODES",
     "THINKING_MODES",
     "THINKING_MODE_INHERIT",
     "THINKING_MODE_LOW",
+    "THINKING_MODE_MINIMAL",
     "THINKING_MODE_OFF",
+    "THINKING_MODE_SMART",
     "StructuredCapabilityCache",
     "StructuredJsonResult",
     "StructuredOutputError",
@@ -1917,6 +2087,8 @@ __all__ = [
     "normalize_thinking_mode",
     "parse_boolean_json_text",
     "parse_json_object_text",
+    "provider_has_explicit_thinking_config",
+    "resolve_smart_thinking_mode",
     "resolve_thinking_mode",
     "tier_label_zh",
 ]

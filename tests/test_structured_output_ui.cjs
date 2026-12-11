@@ -56,23 +56,26 @@ function loadConfigSlice() {
     go: async () => {},
   };
   vm.runInNewContext(
-    slice + "\nthis.__exports = { CONFIG_COMMON_KEYS, CONFIG_CHOICE_CARDS, STRUCTURED_OUTPUT_MODE_CHOICES, renderStructuredOutputStatusStrip, buildConfigSearchCatalog, runConfigSearchQuery };",
+    slice + "\nthis.__exports = { CONFIG_COMMON_KEYS, CONFIG_CHOICE_CARDS, STRUCTURED_OUTPUT_MODE_CHOICES, THINKING_MODE_CHOICES, renderStructuredOutputStatusStrip, buildConfigSearchCatalog, runConfigSearchQuery };",
     sandbox
   );
   return { exports: sandbox.__exports, views, state };
 }
 
-test("memory_summary view renders structured_output_mode choice cards and live per-provider resolved tier badges", () => {
+test("memory_summary view renders structured_output_mode and thinking_mode choice cards and live per-provider resolved tier badges", () => {
   const { exports: ex, views, state } = loadConfigSlice();
   assert.ok(ex.CONFIG_COMMON_KEYS.memory_summary.includes("structured_output_mode"));
+  assert.ok(ex.CONFIG_COMMON_KEYS.memory_summary.includes("thinking_mode"));
   assert.ok(ex.CONFIG_COMMON_KEYS.memory_capture.includes("write_gate_engine"));
   assert.ok(ex.CONFIG_COMMON_KEYS.maintenance_decay.includes("memory_decay_timeout_seconds"));
   assert.ok(ex.CONFIG_CHOICE_CARDS["memory_summary.structured_output_mode"]);
+  assert.ok(ex.CONFIG_CHOICE_CARDS["memory_summary.thinking_mode"]);
+  assert.equal(realSchema.memory_summary.items.thinking_mode.default, "inherit");
 
   state.configModule = "memory_summary";
   const html = views.config.render({
     schema: realSchema,
-    values: { memory_summary: { structured_output_mode: "auto" } },
+    values: { memory_summary: { structured_output_mode: "auto", thinking_mode: "inherit" } },
     protected_keys: [],
     protected_modules: [],
     structured_output_status: {
@@ -86,6 +89,9 @@ test("memory_summary view renders structured_output_mode choice cards and live p
   });
 
   assert.match(html, /data-choice-group="structured_output_mode"/);
+  assert.match(html, /data-choice-group="thinking_mode"/);
+  assert.match(html, /跟随提供商设置/);
+  assert.match(html, /智能省流/);
   assert.match(html, /data-structured-status-panel/);
   assert.match(html, /L1 严格 Schema/);
   assert.match(html, /L2 JSON 对象 · 已自动降级/);
@@ -114,6 +120,8 @@ test("Ctrl+K global search resolves structured_output_mode, write_gate_engine, a
   const checks = [
     ["结构化输出模式", "memory_summary.structured_output_mode"],
     ["json_schema", "memory_summary.structured_output_mode"],
+    ["总结思考强度", "memory_summary.thinking_mode"],
+    ["thinking_mode", "memory_summary.thinking_mode"],
     ["write_gate_engine", "memory_capture.write_gate_engine"],
     ["写入门控", "memory_capture.write_gate_engine"],
     ["衰减超时", "maintenance_decay.memory_decay_timeout_seconds"],
