@@ -16467,24 +16467,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memories": [],
             }
 
-        bundle_eval = evaluate_shared_recall_bundle(
-            laya_turn_bundle=laya_turn_bundle,
-            turn_intent_bundle=turn_intent_bundle,
-            sources=(event,),
-            text=query,
-            config=self.config,
-        )
-        if bundle_eval.handled and not bundle_eval.allow:
-            return {
-                "ok": True,
-                "state": p5_gate.get("state", "legacy"),
-                "usage": "",
-                "memories": [],
-                "skipped": True,
-                "reason": bundle_eval.reason,
-                "recall_source": bundle_eval.source,
-                "memory_recall_need": "none",
-            }
+        # Explicit LLM invocation of memory_companion_recall must NEVER be vetoed
+        # by pre-turn automatic injection gates (laya_bundle:memory_recall_need=none).
+        # Keep laya_turn_bundle / turn_intent_bundle in signature for compatibility.
+        _ = (laya_turn_bundle, turn_intent_bundle)
 
         target_filter = None
         target_needle = clean_text(target_person, 120)
@@ -16531,11 +16517,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             target_filter = resolution.target
 
         limit = max(1, min(10, int(top_k or 5)))
-        if bundle_eval.handled:
-            if bundle_eval.recall_need == "light":
-                limit = max(1, min(limit, max(2, int(round(limit * 0.6)))))
-            elif bundle_eval.recall_need == "deep":
-                limit = min(10, max(limit, int(round(limit * 1.25))))
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,
@@ -16567,6 +16548,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     pass
         from .memory_revision import memory_ref
         self._remember_observed_refs(event, [memory_ref(item.memory) for item in results])
+        serialized_memories, memories_truncated, omitted_count = self._serialize_recall_tool_memories(
+            results,
+            max_total_chars=self._RECALL_TOOL_MAX_JSON_CHARS,
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "state": p5_gate.get("state", "legacy"),
@@ -16576,8 +16561,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if acl_private_candidate
                 else ""
             ),
-            "memories": [serialize_memory(item.memory, item.score, item.reason) for item in results],
+            "memories": serialized_memories,
         }
+        if memories_truncated:
+            payload["truncated"] = True
+            if omitted_count > 0:
+                payload["omitted_count"] = omitted_count
+            payload["detail_hint"] = "部分记忆已按预算精简；如需完整原文请使用 memory_companion_sources。"
         if target_filter is not None:
             payload["target_resolution"] = {
                 "status": "resolved",
@@ -16610,6 +16600,156 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not results and "unsummarized_notice" not in payload and self._remaining_reconstruction_steps(event, ctx) > 0:
             payload["hint"] = _RECALL_EMPTY_HINT
         return payload
+
+    _RECALL_TOOL_MAX_JSON_CHARS = 12000
+    _RECALL_TOOL_ITEM_CONTENT_MAX_CHARS = 600
+    _RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS = 240
+
+    @classmethod
+    def _serialize_recall_tool_item(
+        cls,
+        item: SearchResult,
+        *,
+        content_limit: int = 600,
+        evidence_limit: int = 240,
+        include_facts: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
+        """Serialize one recalled memory compactly for LLM tool output.
+
+        Avoids dumping nested evidence-quote blobs and internal weight matrices
+        that inflate routine recall responses past 32k spill thresholds, while
+        keeping source_refs so the LLM can fetch raw messages via sources.
+        """
+        full = serialize_memory(item.memory, item.score, item.reason)
+        trimmed = False
+        raw_content = str(full.get("content") or "")
+        if len(raw_content) > content_limit:
+            content = raw_content[: max(40, content_limit - 1)].rstrip() + "…"
+            trimmed = True
+        else:
+            content = raw_content
+        compact: dict[str, Any] = {
+            "id": full.get("id", ""),
+            "memory_ref": full.get("memory_ref", ""),
+            "memory_type": full.get("memory_type", ""),
+            "scope": full.get("scope", ""),
+            "visibility": full.get("visibility", ""),
+            "sayability": full.get("sayability", ""),
+            "reality_level": full.get("reality_level", ""),
+            "lifecycle": full.get("lifecycle", ""),
+            "durability": full.get("durability", ""),
+            "content": content,
+        }
+        if trimmed:
+            compact["content_truncated"] = True
+        for opt_key in ("session_id", "group_id", "occurred_at", "occurred_at_local", "created_at_local"):
+            val = full.get(opt_key)
+            if val:
+                compact[opt_key] = val
+        subject = full.get("subject")
+        if isinstance(subject, dict) and (subject.get("id") or subject.get("name")):
+            compact["subject"] = {
+                k: subject.get(k, "")
+                for k in ("kind", "id", "name")
+                if subject.get(k)
+            }
+        if evidence_limit > 0:
+            evidence_preview = clean_text(full.get("evidence_preview"), evidence_limit)
+            if evidence_preview:
+                if len(str(full.get("evidence_preview") or "")) > evidence_limit:
+                    trimmed = True
+                compact["evidence_preview"] = evidence_preview
+            canonical_summary = clean_text(full.get("canonical_summary"), min(240, evidence_limit))
+            if canonical_summary and canonical_summary != content:
+                compact["canonical_summary"] = canonical_summary
+        if include_facts:
+            key_facts = [
+                clean_text(fact, 140)
+                for fact in (full.get("key_facts") or [])
+                if clean_text(fact, 140)
+            ][:4]
+            if key_facts:
+                compact["key_facts"] = key_facts
+        # Extract compact timeline refs so LLM can call memory_companion_sources
+        # without duplicating 20KB+ of nested evidence quotes.
+        source_refs: list[str] = []
+        for entry in (full.get("key_facts_with_refs") or [])[:6]:
+            if not isinstance(entry, dict):
+                continue
+            for ref in (entry.get("refs") or [])[:4]:
+                ref_str = clean_text(ref, 120)
+                if ref_str and ref_str not in source_refs:
+                    source_refs.append(ref_str)
+                if len(source_refs) >= 4:
+                    break
+            if len(source_refs) >= 4:
+                break
+        if len(source_refs) < 4:
+            meta = item.memory.metadata if isinstance(item.memory.metadata, dict) else {}
+            raw_ids = meta.get("source_event_ids")
+            if isinstance(raw_ids, list):
+                for raw_id in raw_ids:
+                    ref_str = clean_text(raw_id, 120)
+                    if ref_str and ref_str not in source_refs:
+                        source_refs.append(ref_str)
+                    if len(source_refs) >= 4:
+                        break
+        if source_refs:
+            compact["source_refs"] = source_refs
+        for list_key, cap in (("topics", 4), ("participants", 5), ("tags", 6)):
+            vals = [clean_text(v, 60) for v in (full.get(list_key) or []) if clean_text(v, 60)][:cap]
+            if vals:
+                compact[list_key] = vals
+        if full.get("score") is not None:
+            compact["score"] = round(float(full["score"]), 4)
+        if full.get("reason"):
+            compact["reason"] = clean_text(full["reason"], 180)
+        return compact, trimmed
+
+    @classmethod
+    def _serialize_recall_tool_memories(
+        cls,
+        results: list[SearchResult],
+        *,
+        max_total_chars: int = 12000,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        if not results:
+            return [], False, 0
+        budget = max(1200, int(max_total_chars or cls._RECALL_TOOL_MAX_JSON_CHARS))
+        # Progressive pass: normal -> tighter per-item -> minimal per-item
+        profiles = (
+            (cls._RECALL_TOOL_ITEM_CONTENT_MAX_CHARS, cls._RECALL_TOOL_ITEM_EVIDENCE_MAX_CHARS, True),
+            (360, 120, False),
+            (200, 0, False),
+        )
+        serialized: list[dict[str, Any]] = []
+        any_trimmed = False
+        for content_lim, ev_lim, inc_facts in profiles:
+            serialized = []
+            any_trimmed = False
+            for item in results:
+                entry, trimmed = cls._serialize_recall_tool_item(
+                    item,
+                    content_limit=content_lim,
+                    evidence_limit=ev_lim,
+                    include_facts=inc_facts,
+                )
+                serialized.append(entry)
+                if trimmed:
+                    any_trimmed = True
+            if len(json_dumps(serialized)) <= budget:
+                return serialized, any_trimmed, 0
+        # Still exceeds budget: retain as many top items as fit within budget.
+        kept: list[dict[str, Any]] = []
+        running = 2  # "[]"
+        for entry in serialized:
+            encoded_len = len(json_dumps(entry)) + (1 if kept else 0)
+            if kept and running + encoded_len > budget:
+                break
+            kept.append(entry)
+            running += encoded_len
+        omitted = max(0, len(serialized) - len(kept))
+        return kept, True, omitted
 
     async def tool_query(self, event: Any, operation: str = "status", parameters: Any = None) -> dict[str, Any]:
         return await execute_query(self, event, operation, parameters)
@@ -16675,6 +16815,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return {"profile": "memory.local-source-query.v1", "ok": False, "status": "rejected",
                     "error": "source_query_failed", "sources": [], "next_cursor": None,
                     "context_cursors": {}, "coverage": {}, "usage": {}}
+        if (
+            isinstance(result, dict)
+            and not result.get("ok")
+            and result.get("error") == "navigation step budget exhausted"
+            and "retryable" not in result
+        ):
+            result["retryable"] = False
+            result["retry_allowed"] = False
+            result.setdefault("next_action", "stop_navigating_and_answer_now")
+            result.setdefault(
+                "hint",
+                "本轮检索步数预算已用尽，禁止再次调用 memory_companion_sources，请立即根据已有信息作答。",
+            )
         logger.info(
             "[MemoryCompanion] source query: status=%s error=%s returned=%s more=%s elapsed_ms=%s",
             result["status"], result["error"], len(result["sources"]),
@@ -16797,7 +16950,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         budget = await self._reserve_reconstruction_step(event, ctx, signature)
         if not budget["accepted"]:
-            return {
+            rejected_nav: dict[str, Any] = {
                 "ok": False,
                 "error": budget["error"],
                 "action": action,
@@ -16806,6 +16959,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "max_steps": budget["max_steps"],
                 "remaining_steps": budget["remaining_steps"],
             }
+            if budget.get("retryable") is False or budget.get("error") == "navigation step budget exhausted":
+                rejected_nav["retryable"] = False
+                rejected_nav["retry_allowed"] = False
+                rejected_nav["next_action"] = str(
+                    budget.get("next_action") or "stop_navigating_and_answer_now"
+                )
+                rejected_nav["hint"] = (
+                    "本轮检索步数预算已用尽，禁止再次调用导航/原文工具，请立即根据已有信息作答。"
+                )
+            return rejected_nav
 
         try:
             source_read_version = None
@@ -17045,6 +17208,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "step": steps,
                     "max_steps": max_steps,
                     "remaining_steps": 0,
+                    "retryable": False,
+                    "retry_allowed": False,
+                    "next_action": "stop_navigating_and_answer_now",
                 }
             signatures.add(signature)
             steps += 1
@@ -24974,12 +25140,43 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     async def note_identity(self, ctx: SessionContext) -> None:
         identities: list[dict[str, Any]] = []
         if ctx.user_id:
+            now = utc_now()
+            is_group = ctx.scope == "group" and bool(ctx.group_id)
+            group_card = sanitize_display_name(ctx.group_card or (ctx.user_name if is_group else ""), 80)
+            platform_nick = sanitize_display_name(ctx.platform_nickname, 80)
+            user_aliases = list(
+                dict.fromkeys(
+                    cleaned
+                    for raw in (ctx.user_name, group_card, platform_nick)
+                    if (cleaned := sanitize_display_name(raw, 80))
+                )
+            )
+            user_profile: dict[str, Any] = {
+                "last_session": ctx.session_id,
+                "last_scope": ctx.scope,
+            }
+            if platform_nick:
+                user_profile["platform_nickname"] = platform_nick
+            if is_group:
+                if group_card:
+                    user_profile["group_names"] = {
+                        ctx.group_id: {"name": group_card, "updated_at": now}
+                    }
+                group_observed_aliases = list(
+                    dict.fromkeys(
+                        cleaned
+                        for raw in (group_card, platform_nick, ctx.user_name)
+                        if (cleaned := sanitize_display_name(raw, 80))
+                    )
+                )
+                if group_observed_aliases:
+                    user_profile["group_aliases"] = {ctx.group_id: group_observed_aliases}
             identities.append(
                 {
                     "platform": ctx.platform,
                     "entity": EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="current_sender"),
-                    "aliases": [ctx.user_name] if ctx.user_name else [],
-                    "profile": {"last_session": ctx.session_id, "last_scope": ctx.scope},
+                    "aliases": user_aliases,
+                    "profile": user_profile,
                     "confidence": 0.7,
                 }
             )
@@ -25048,6 +25245,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             strict_session_only=bool(payload.get("strict_session_only", False)),
             preferred_address=str(payload.get("preferred_address") or ""),
             preferred_address_locked=bool(payload.get("preferred_address_locked", False)),
+            group_card=str(payload.get("group_card") or ""),
+            platform_nickname=str(payload.get("platform_nickname") or ""),
         )
 
     def _normalized_session_context(self, ctx: SessionContext) -> SessionContext:
@@ -25075,6 +25274,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             strict_session_only=ctx.strict_session_only,
             preferred_address=ctx.preferred_address,
             preferred_address_locked=ctx.preferred_address_locked,
+            group_card=ctx.group_card,
+            platform_nickname=ctx.platform_nickname,
         )
 
     def stable_id(self, *parts: Any) -> str:

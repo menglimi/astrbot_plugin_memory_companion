@@ -11742,10 +11742,13 @@ class MemoryStore(SummaryBatchStore):
             ]
             merged_aliases = list(dict.fromkeys(old_aliases + aliases))
             merged_profile = json_loads(old["profile"], {})
-            merged_profile.update(profile)
+            if not isinstance(merged_profile, dict):
+                merged_profile = {}
+            self._merge_identity_profile_fields(merged_profile, profile, now=now)
         else:
             merged_aliases = list(dict.fromkeys(aliases))
-            merged_profile = profile
+            merged_profile = {}
+            self._merge_identity_profile_fields(merged_profile, profile, now=now)
         self._conn.execute(
             """
             INSERT INTO identities(
@@ -11779,6 +11782,76 @@ class MemoryStore(SummaryBatchStore):
             ),
         )
         return row_id
+
+    @staticmethod
+    def _merge_identity_profile_fields(
+        target: dict[str, Any],
+        incoming: dict[str, Any],
+        *,
+        now: str,
+    ) -> None:
+        """Merge identity profile while deep-merging per-group cards/aliases safely."""
+        if not isinstance(incoming, dict):
+            return
+        for key, value in incoming.items():
+            if key == "group_names":
+                if not isinstance(value, dict):
+                    continue
+                existing_groups = target.get("group_names")
+                merged_groups = dict(existing_groups) if isinstance(existing_groups, dict) else {}
+                for raw_gid, raw_entry in value.items():
+                    gid = clean_text(raw_gid, 120)
+                    if not gid:
+                        continue
+                    if isinstance(raw_entry, dict):
+                        gname = sanitize_display_name(raw_entry.get("name"), 80)
+                        updated = clean_text(raw_entry.get("updated_at"), 80) or now
+                    else:
+                        gname = sanitize_display_name(raw_entry, 80)
+                        updated = now
+                    if gname:
+                        merged_groups[gid] = {"name": gname, "updated_at": updated}
+                if len(merged_groups) > 64:
+                    ordered = sorted(
+                        merged_groups.items(),
+                        key=lambda item: clean_text(
+                            item[1].get("updated_at") if isinstance(item[1], dict) else "", 80
+                        ),
+                        reverse=True,
+                    )[:64]
+                    merged_groups = dict(ordered)
+                target["group_names"] = merged_groups
+            elif key == "group_aliases":
+                if not isinstance(value, dict):
+                    continue
+                existing_ga = target.get("group_aliases")
+                merged_ga = dict(existing_ga) if isinstance(existing_ga, dict) else {}
+                for raw_gid, raw_names in value.items():
+                    gid = clean_text(raw_gid, 120)
+                    if not gid or not isinstance(raw_names, (list, tuple)):
+                        continue
+                    prev_list = merged_ga.get(gid)
+                    combined: list[str] = [
+                        cleaned
+                        for item in (prev_list if isinstance(prev_list, list) else [])
+                        if (cleaned := sanitize_display_name(item, 80))
+                    ]
+                    for item in raw_names:
+                        cleaned = sanitize_display_name(item, 80)
+                        if cleaned and cleaned not in combined:
+                            combined.append(cleaned)
+                    if combined:
+                        merged_ga[gid] = combined[-8:]
+                if len(merged_ga) > 64:
+                    keep_keys = list(merged_ga.keys())[-64:]
+                    merged_ga = {k: merged_ga[k] for k in keep_keys}
+                target["group_aliases"] = merged_ga
+            elif key == "platform_nickname":
+                cleaned_nick = sanitize_display_name(value, 80)
+                if cleaned_nick:
+                    target["platform_nickname"] = cleaned_nick
+            else:
+                target[key] = value
 
     def _upsert_identity_sync(
         self,
@@ -12709,6 +12782,95 @@ class MemoryStore(SummaryBatchStore):
             self._person_weight_sync, user_id, platform, bot_id, max_age_seconds
         )
 
+    @staticmethod
+    def _canonical_weight_platform(platform: str = "") -> str:
+        from .scope_envelope import normalize_platform_family
+
+        return normalize_platform_family(clean_text(platform, 40))
+
+    @classmethod
+    def _person_weight_platform_match_values(cls, platform: str = "") -> tuple[str, ...]:
+        from .visibility import _platform_family_sql_values
+
+        cleaned = clean_text(platform, 40)
+        if not cleaned:
+            return ()
+        return _platform_family_sql_values(cleaned)
+
+    def _person_weight_family_rows_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        user_id: str,
+        platform: str = "",
+        bot_id: str = "",
+    ) -> list[dict[str, Any]]:
+        match_values = self._person_weight_platform_match_values(platform)
+        if match_values:
+            placeholders = ",".join("?" for _ in match_values)
+            rows = conn.execute(
+                f"SELECT * FROM person_weights WHERE bot_id=? AND user_id=? AND platform IN ({placeholders})",
+                [bot_id, user_id, *match_values],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM person_weights WHERE bot_id=? AND user_id=?",
+                (bot_id, user_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @classmethod
+    def _select_best_person_weight_row(
+        cls,
+        rows: list[dict[str, Any]],
+        *,
+        canonical_platform: str = "",
+        raw_platform: str = "",
+    ) -> dict[str, Any] | None:
+        if not rows:
+            return None
+        canon_cf = canonical_platform.casefold()
+        raw_cf = clean_text(raw_platform, 40).casefold()
+
+        def _row_mem_count(item: dict[str, Any]) -> int:
+            comps = json_loads(item.get("components"), {})
+            if isinstance(comps, dict):
+                try:
+                    return max(0, int(comps.get("memory_count") or 0))
+                except (TypeError, ValueError):
+                    return 0
+            return 0
+
+        def _manual_rank(item: dict[str, Any]) -> tuple[int, int, int, str]:
+            r_plat = clean_text(item.get("platform"), 40)
+            r_plat_cf = r_plat.casefold()
+            r_family = cls._canonical_weight_platform(r_plat)
+            same_family = 1 if (canon_cf and r_family == canon_cf) else 0
+            exact_plat = 2 if (canon_cf and r_plat_cf == canon_cf) else (1 if (raw_cf and r_plat_cf == raw_cf) else 0)
+            non_empty_plat = 1 if r_plat_cf else 0
+            return (same_family, exact_plat, non_empty_plat, clean_text(item.get("updated_at"), 80))
+
+        manual_rows = [item for item in rows if cls._is_manual_person_weight_row(item)]
+        if manual_rows:
+            return max(manual_rows, key=_manual_rank)
+
+        def _auto_rank(item: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
+            r_plat = clean_text(item.get("platform"), 40)
+            r_plat_cf = r_plat.casefold()
+            r_family = cls._canonical_weight_platform(r_plat)
+            weight = clamp_weight(item.get("weight"))
+            mem_cnt = _row_mem_count(item)
+            has_evidence = 1 if (mem_cnt > 0 or weight > 0) else 0
+            # When caller asks for a specific platform family (e.g. telegram or qq),
+            # prefer rows belonging to that concrete family over unattributed "" rows
+            # so a wildcard "" row from another platform never leaks into telegram,
+            # while all aliases inside the same family (aiocqhttp/onebot_qq/qq) compete equally by weight.
+            same_family = 1 if (canon_cf and r_family == canon_cf) else 0
+            exact_canon = 1 if (canon_cf and r_plat_cf == canon_cf) else 0
+            return (has_evidence, same_family, weight, mem_cnt, exact_canon, clean_text(item.get("updated_at"), 80))
+
+        return max(rows, key=_auto_rank)
+
     def _person_weight_sync(
         self,
         user_id: str,
@@ -12717,7 +12879,8 @@ class MemoryStore(SummaryBatchStore):
         max_age_seconds: int | None = None,
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
-        platform = clean_text(platform, 40)
+        raw_platform = clean_text(platform, 40)
+        canon_platform = self._canonical_weight_platform(raw_platform)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
             return self._empty_person_weight("")
@@ -12727,23 +12890,32 @@ class MemoryStore(SummaryBatchStore):
             else max(0, int(max_age_seconds))
         )
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM person_weights WHERE bot_id=? AND platform=? AND user_id=?",
-                (bot_id, platform, user_id),
-            ).fetchone()
-        if row is not None:
-            current = dict(row)
-            if self._person_weight_is_fresh(current, max_age):
-                return self._person_weight_to_dict(current)
-        refreshed = self._refresh_person_weight_sync(user_id, platform, bot_id)
+            family_rows = self._person_weight_family_rows_locked(
+                self._conn,
+                user_id=user_id,
+                platform=raw_platform,
+                bot_id=bot_id,
+            )
+        best_existing = self._select_best_person_weight_row(
+            family_rows,
+            canonical_platform=canon_platform,
+            raw_platform=raw_platform,
+        )
+        if best_existing is not None:
+            if self._is_manual_person_weight_row(best_existing):
+                return self._person_weight_to_dict(best_existing)
+            if self._person_weight_is_fresh(best_existing, max_age):
+                return self._person_weight_to_dict(best_existing)
+        refreshed = self._refresh_person_weight_sync(user_id, canon_platform, bot_id)
         if (
-            row is None
-            and clamp_weight(refreshed.get("weight")) == 0
+            clamp_weight(refreshed.get("weight")) == 0
             and int(refreshed.get("correction") or 0) == 0
             and int((refreshed.get("components") or {}).get("memory_count") or 0) == 0
         ):
+            if best_existing is not None and clamp_weight(best_existing.get("weight")) > 0:
+                return self._person_weight_to_dict(best_existing)
             fallback = self._best_existing_person_weight_fallback_sync(
-                user_id, platform, bot_id
+                user_id, canon_platform, bot_id
             )
             if fallback is not None:
                 return fallback
@@ -12860,14 +13032,14 @@ class MemoryStore(SummaryBatchStore):
             where_parts.append(f"platform IN ({plat_placeholders})")
             params.extend(platform_values)
         sql = (
-            "SELECT user_id, bot_id, platform, weight "
+            "SELECT user_id, bot_id, platform, weight, source, correction "
             "FROM person_weights "
             f"WHERE {' AND '.join(where_parts)}"
         )
         with self._read_conn_sync() as conn:
             rows = conn.execute(sql, params).fetchall()
         result: dict[str, float] = {}
-        best_rank: dict[str, tuple[int, int]] = {}
+        best_rank: dict[str, tuple[int, int, int, float]] = {}
         platform_cf = platform.casefold()
         for row in rows:
             row_bot = clean_text(row["bot_id"], 120)
@@ -12885,20 +13057,25 @@ class MemoryStore(SummaryBatchStore):
                 else:
                     continue
             else:
-                plat_spec = 2 if (row_platform == "" or row_family == "") else 0
+                plat_spec = 2 if (row_platform == "" or row_family == "") else 1
             bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
-            rank = (bot_spec, plat_spec)
+            is_manual = 1 if self._is_manual_person_weight_row(dict(row)) else 0
+            weight_val = float(row["weight"] or 0.0)
+            same_family = 1 if (caller_family and row_family == caller_family) else 0
+            rank = (bot_spec, is_manual, same_family, weight_val)
             user_id = str(row["user_id"])
             prev = best_rank.get(user_id)
             if prev is not None and prev >= rank:
                 continue
             best_rank[user_id] = rank
-            result[user_id] = float(row["weight"] or 0.0)
+            result[user_id] = weight_val
         return result
 
     def _person_weight_map_sync(
         self, user_ids: list[str], platform: str = "", bot_id: str = ""
     ) -> dict[str, float]:
+        from .visibility import _platform_family
+
         ids = [
             key
             for key in dict.fromkeys(
@@ -12908,29 +13085,48 @@ class MemoryStore(SummaryBatchStore):
         if not ids:
             return {}
         platform = clean_text(platform, 40)
+        caller_family = _platform_family(platform)
+        platform_cf = platform.casefold()
         bot_id = clean_text(bot_id, 120)
         placeholders = ",".join("?" for _ in ids)
         with self._read_conn_sync() as conn:
             rows = conn.execute(
                 f"""
-                SELECT user_id, bot_id, platform, weight
+                SELECT user_id, bot_id, platform, weight, source, correction
                 FROM person_weights
                 WHERE user_id IN ({placeholders})
                 """,
                 ids,
             ).fetchall()
         result: dict[str, float] = {}
+        best_rank: dict[str, tuple[int, int, int, float]] = {}
         for row in rows:
-            if platform and clean_text(row["platform"], 40) not in {"", platform}:
-                continue
+            row_plat = clean_text(row["platform"], 40)
+            row_family = _platform_family(row_plat)
+            if platform:
+                if row_plat.casefold() == platform_cf:
+                    plat_spec = 2
+                elif caller_family and row_family == caller_family:
+                    plat_spec = 1
+                elif row_plat == "" or row_family == "":
+                    plat_spec = 0
+                else:
+                    continue
+            else:
+                plat_spec = 2 if (row_plat == "" or row_family == "") else 1
             user_id = str(row["user_id"])
             row_bot = clean_text(row["bot_id"], 120)
             if row_bot not in {"", bot_id}:
                 continue
+            bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
+            is_manual = 1 if self._is_manual_person_weight_row(dict(row)) else 0
             weight = float(row["weight"] or 0.0)
-            # 同一个人的行可能分属不同 bot：优先当前 bot 的那一行。
-            if user_id in result and row_bot != bot_id:
+            same_family = 1 if (caller_family and row_family == caller_family) else 0
+            rank = (bot_spec, is_manual, same_family, weight)
+            prev = best_rank.get(user_id)
+            if prev is not None and prev >= rank:
                 continue
+            best_rank[user_id] = rank
             result[user_id] = weight
         return result
 
@@ -12966,14 +13162,16 @@ class MemoryStore(SummaryBatchStore):
                 cached_rows.extend(
                     conn.execute(
                         f"""
-                        SELECT bot_id, platform, user_id, weight
+                        SELECT bot_id, platform, user_id, weight, source, correction
                         FROM person_weights
                         WHERE user_id IN ({placeholders})
                         """,
                         chunk,
                     ).fetchall()
                 )
-            rows_by_uid: dict[str, list[tuple[str, str, float]]] = {}
+            from .visibility import _platform_family
+
+            rows_by_uid: dict[str, list[tuple[str, str, float, int]]] = {}
             for row in cached_rows:
                 uid = str(row["user_id"])
                 rows_by_uid.setdefault(uid, []).append(
@@ -12981,21 +13179,36 @@ class MemoryStore(SummaryBatchStore):
                         clean_text(row["bot_id"], 120),
                         clean_text(row["platform"], 40),
                         float(row["weight"] or 0.0),
+                        1 if self._is_manual_person_weight_row(dict(row)) else 0,
                     )
                 )
             result: dict[tuple[str, str, str], float] = {}
             missing_subjects: list[tuple[str, str, str]] = []
             for key in normalized_subjects:
                 bot_id, platform, uid = key
+                caller_family = _platform_family(platform)
+                platform_cf = platform.casefold()
                 best_weight: float | None = None
-                best_rank = -1
-                for row_bot, row_plat, weight in rows_by_uid.get(uid, ()):
-                    if platform and row_plat not in {"", platform}:
-                        continue
+                best_rank: tuple[int, int, int, float] | None = None
+                for row_bot, row_plat, weight, is_manual in rows_by_uid.get(uid, ()):
+                    row_family = _platform_family(row_plat)
+                    if platform:
+                        if row_plat.casefold() == platform_cf:
+                            plat_spec = 2
+                        elif caller_family and row_family == caller_family:
+                            plat_spec = 1
+                        elif row_plat == "" or row_family == "":
+                            plat_spec = 0
+                        else:
+                            continue
+                    else:
+                        plat_spec = 2 if (row_plat == "" or row_family == "") else 1
                     if row_bot not in {"", bot_id}:
                         continue
-                    rank = (2 if row_bot == bot_id else 0) + (1 if row_plat == platform else 0)
-                    if rank > best_rank:
+                    bot_spec = 2 if (bot_id and row_bot == bot_id) else (1 if row_bot == "" else 0)
+                    same_family = 1 if (caller_family and row_family == caller_family) else 0
+                    rank = (bot_spec, is_manual, same_family, weight)
+                    if best_rank is None or rank > best_rank:
                         best_rank = rank
                         best_weight = weight
                 if best_weight is not None:
@@ -13161,33 +13374,48 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str = "",
     ) -> tuple[dict[str, Any], bool]:
         user_id = clean_text(user_id, 120)
-        platform = clean_text(platform, 40)
+        raw_platform = clean_text(platform, 40)
+        platform = self._canonical_weight_platform(raw_platform)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
             return self._empty_person_weight(""), False
         with self._lock:
-            pre_existing = self._conn.execute(
-                "SELECT * FROM person_weights"
-                " WHERE bot_id=? AND platform=? AND user_id=?",
-                (bot_id, platform, user_id),
-            ).fetchone()
-        if pre_existing is not None:
-            pre_dict = dict(pre_existing)
-            if self._is_manual_person_weight_row(pre_dict):
-                return self._person_weight_to_dict(pre_dict), False
+            pre_family = self._person_weight_family_rows_locked(
+                self._conn,
+                user_id=user_id,
+                platform=raw_platform or platform,
+                bot_id=bot_id,
+            )
+        pre_manual = self._select_best_person_weight_row(
+            [row for row in pre_family if self._is_manual_person_weight_row(row)],
+            canonical_platform=platform,
+            raw_platform=raw_platform,
+        )
+        if pre_manual is not None:
+            return self._person_weight_to_dict(pre_manual), False
         stats = self._person_weight_stats_sync(user_id, platform, bot_id)
         computed = compute_person_weight(**stats)
         now = utc_now()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM person_weights"
-                " WHERE bot_id=? AND platform=? AND user_id=?",
-                (bot_id, platform, user_id),
-            ).fetchone()
+            family_now = self._person_weight_family_rows_locked(
+                self._conn,
+                user_id=user_id,
+                platform=raw_platform or platform,
+                bot_id=bot_id,
+            )
+            manual_now = self._select_best_person_weight_row(
+                [row for row in family_now if self._is_manual_person_weight_row(row)],
+                canonical_platform=platform,
+                raw_platform=raw_platform,
+            )
+            if manual_now is not None:
+                return self._person_weight_to_dict(manual_now), False
+            existing = next(
+                (row for row in family_now if clean_text(row.get("platform"), 40) == platform),
+                None,
+            )
             if existing is not None:
                 existing_dict = dict(existing)
-                if self._is_manual_person_weight_row(existing_dict):
-                    return self._person_weight_to_dict(existing_dict), False
                 if (
                     int(stats.get("memory_count") or 0) == 0
                     and clamp_weight(existing_dict.get("weight")) > 0
@@ -13196,6 +13424,18 @@ class MemoryStore(SummaryBatchStore):
                 created_at = clean_text(existing_dict.get("created_at"), 80)
             else:
                 created_at = ""
+            best_legacy_auto = self._select_best_person_weight_row(
+                family_now,
+                canonical_platform=platform,
+                raw_platform=raw_platform,
+            )
+            if (
+                existing is None
+                and best_legacy_auto is not None
+                and int(stats.get("memory_count") or 0) == 0
+                and clamp_weight(best_legacy_auto.get("weight")) > 0
+            ):
+                return self._person_weight_to_dict(best_legacy_auto), False
             correction = 0
             weight = self._person_weight_total(
                 computed["weight"], correction, stats["memory_count"]
@@ -13428,9 +13668,11 @@ class MemoryStore(SummaryBatchStore):
             "('archived', 'deleted', 'superseded', 'quarantined')"
         )
         params: list[Any] = [user_id]
-        if platform:
-            where += " AND mpl.platform=?"
-            params.append(platform)
+        match_platforms = self._person_weight_platform_match_values(platform)
+        if match_platforms:
+            plat_placeholders = ",".join("?" for _ in match_platforms)
+            where += f" AND mpl.platform IN ({plat_placeholders})"
+            params.extend(match_platforms)
         cleaned_bot = clean_text(bot_id, 120)
         if cleaned_bot:
             where += " AND mpl.bot_id IN (?, '')"
@@ -13543,13 +13785,16 @@ class MemoryStore(SummaryBatchStore):
         bot_id: str,
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
-        platform = clean_text(platform, 40)
+        platform = self._canonical_weight_platform(platform)
         bot_id = clean_text(bot_id, 120)
         if not user_id:
             return self._empty_person_weight("")
         with self._lock:
             known_keys = {
-                (clean_text(row["bot_id"], 120), clean_text(row["platform"], 40))
+                (
+                    clean_text(row["bot_id"], 120),
+                    self._canonical_weight_platform(row["platform"]),
+                )
                 for row in self._conn.execute(
                     "SELECT bot_id, platform FROM person_weights WHERE user_id=?",
                     (user_id,),
@@ -13675,7 +13920,7 @@ class MemoryStore(SummaryBatchStore):
             if not isinstance(item, (tuple, list)) or len(item) != 3:
                 continue
             bot_id = clean_text(item[0], 120)
-            platform = clean_text(item[1], 40)
+            platform = self._canonical_weight_platform(item[1])
             user_id = clean_text(item[2], 120)
             if not user_id or user_id.casefold() == "self":
                 continue
@@ -13741,10 +13986,16 @@ class MemoryStore(SummaryBatchStore):
             row_dict = dict(item)
             key = (
                 clean_text(row_dict.get("bot_id"), 120),
-                clean_text(row_dict.get("platform"), 40),
+                self._canonical_weight_platform(row_dict.get("platform")),
                 clean_text(row_dict.get("user_id"), 120),
             )
-            if key[2]:
+            if not key[2]:
+                continue
+            prev = existing_map.get(key)
+            if prev is None or (
+                self._is_manual_person_weight_row(row_dict)
+                and not self._is_manual_person_weight_row(prev)
+            ):
                 existing_map[key] = row_dict
 
         subject_rows = self._person_weight_subject_rows_sync(limit=None)
@@ -13977,7 +14228,38 @@ class MemoryStore(SummaryBatchStore):
             params = (max(1, int(limit)),)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [dict(row) for row in rows]
+        by_user_bot: dict[tuple[str, str], dict[str, str]] = {}
+        for row in rows:
+            uid = clean_text(row["user_id"], 120)
+            bid = clean_text(row["bot_id"], 120)
+            if not uid:
+                continue
+            canon_plat = self._canonical_weight_platform(row["platform"])
+            last_at = clean_text(row["last_at"], 80)
+            plats = by_user_bot.setdefault((uid, bid), {})
+            if canon_plat not in plats or last_at > plats[canon_plat]:
+                plats[canon_plat] = last_at
+        coalesced: list[dict[str, Any]] = []
+        for (uid, bid), plats in by_user_bot.items():
+            non_empty = [p for p in plats if p]
+            if "" in plats and len(non_empty) == 1:
+                only_plat = non_empty[0]
+                if plats[""] > plats[only_plat]:
+                    plats[only_plat] = plats[""]
+                plats.pop("", None)
+            for plat, last_at in plats.items():
+                coalesced.append(
+                    {
+                        "user_id": uid,
+                        "platform": plat,
+                        "bot_id": bid,
+                        "last_at": last_at,
+                    }
+                )
+        coalesced.sort(key=lambda item: item["last_at"], reverse=True)
+        if limit is not None:
+            coalesced = coalesced[: max(1, int(limit))]
+        return coalesced
 
     # ------------------------------------------------------------------
     # 人物面板（page API 用）：她记得的人
