@@ -902,7 +902,7 @@ def precompile_query_tool_schemas(service: Any) -> dict[str, Any]:
     cached = getattr(service, "_compiled_query_tool_schemas", None)
     if isinstance(cached, dict) and cached.get("signature") == sig:
         return cached
-    v2_cfg, notes_cfg, _disc_cfg, _prog_cfg, _recon_cfg = sig
+    v2_cfg, notes_cfg, disc_cfg, _prog_cfg, _recon_cfg = sig
     notes_ready = False
     if notes_cfg:
         try:
@@ -931,11 +931,22 @@ def precompile_query_tool_schemas(service: Any) -> dict[str, Any]:
                     discover_available=disc_flag, include_query_note=note_flag
                 ),
             )
+    # Frozen static wire schemas keyed strictly by static plugin config so
+    # memory_companion_query and memory_companion_sources NEVER mutate mid-session
+    # due to per-turn runtime flags (eliminating foreground KV-cache busts).
+    frozen_query_params, frozen_query_desc = query_schemas[(bool(disc_cfg), notes_ready)]
+    frozen_sources_params = sources_schemas[(bool(v2_cfg), notes_ready)]
+    frozen_sources_v1_params = sources_schemas[(False, notes_ready)]
     bundle = {
         "signature": sig,
         "notes_ready": notes_ready,
+        "v2_cfg": bool(v2_cfg),
+        "disc_cfg": bool(disc_cfg),
         "sources": sources_schemas,
         "query": query_schemas,
+        "frozen_query": (frozen_query_params, frozen_query_desc),
+        "frozen_sources_v2": frozen_sources_params,
+        "frozen_sources_v1": frozen_sources_v1_params,
     }
     try:
         setattr(service, "_compiled_query_tool_schemas", bundle)
@@ -954,7 +965,7 @@ def invalidate_query_tool_schemas(service: Any) -> None:
 
 
 def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
-    """Keep familiar query tools; apply precompiled static schemas without per-turn mutation."""
+    """Keep familiar query tools; apply config-frozen static schemas without mid-session mutation."""
     toolset = getattr(req, "func_tool", None)
     tools = getattr(toolset, "tools", None)
     if not isinstance(tools, list):
@@ -968,9 +979,9 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         event._memory_source_query_v2_key = None
     compiled = precompile_query_tool_schemas(service)
     recon_enabled = service._memory_reconstruction_enabled(ctx)
-    v2_offered = bool(
-        service.config.bool("memory_tools.enable_source_query_v2", False) and recon_enabled
-    )
+    v2_cfg = bool(compiled.get("v2_cfg", False))
+    disc_cfg = bool(compiled.get("disc_cfg", False))
+    v2_offered = bool(v2_cfg and recon_enabled)
 
     wrapper = next((t for t in tools if t.name == TOOL_NAME and getattr(t, "active", True)), None)
     wrapper_bound = (
@@ -1026,38 +1037,53 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         if handler is not None and "query_note" in inspect.signature(inspect.unwrap(handler)).parameters:
             notes_active = True
 
+    frozen_query_params, frozen_query_desc = compiled["frozen_query"]
+    wrapper_v3_bound = False
+    if wrapper is not None and disc_cfg:
+        wh = getattr(wrapper, "handler", None)
+        if wh is not None:
+            try:
+                wrapper_v3_bound = getattr(inspect.unwrap(wh), "_memory_query_session_profile", None) == PROFILE_V3
+            except (TypeError, ValueError):
+                wrapper_v3_bound = False
+    if wrapper_active and not wrapper_v3_bound:
+        frozen_query_params, frozen_query_desc = compiled["query"][(False, bool(compiled["notes_ready"] and notes_active))]
+    elif wrapper_active:
+        frozen_query_params, frozen_query_desc = compiled["query"][(True, bool(compiled["notes_ready"] and notes_active))]
     cleaned: list[Any] = []
     for item in tools:
         name = getattr(item, "name", "")
         if not wrapper_active and name in {TOOL_NAME, DISCOVER_TOOL_NAME}:
             continue
-        if wrapper_active and not discover_available and name == DISCOVER_TOOL_NAME:
+        if wrapper_active and not (disc_cfg and wrapper_v3_bound) and name == DISCOVER_TOOL_NAME:
             continue
         if name == "memory_companion_sources":
             is_v2_marked = _marked_source_v2_handler(item)
-            include_notes = notes_active and item is source_item
             if is_v2_marked:
                 item = copy(item)
-                item.parameters = compiled["sources"][(v2_offered, include_notes)]
-                if v2_offered:
+                # Static schema driven purely by static plugin config + active wrapper binding
+                item.parameters = compiled["sources"][(v2_cfg, notes_active)]
+                if v2_cfg:
                     if _RANGE_BATCH_DESC not in item.description:
                         item.description += _RANGE_BATCH_DESC
-                    if event is not None:
-                        event._memory_source_query_v2 = True
-                        event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
                 elif isinstance(getattr(item, "description", None), str) and _RANGE_BATCH_DESC in item.description:
                     item.description = item.description.replace(_RANGE_BATCH_DESC, "")
-            elif include_notes:
+                if v2_offered and event is not None:
+                    event._memory_source_query_v2 = True
+                    event._memory_source_query_v2_key = service._reconstruction_budget_key(event, ctx)
+            elif notes_active:
                 item = copy(item)
                 item.parameters = compiled["sources"][(False, True)]
-            elif isinstance(getattr(item, "parameters", None), dict) and "query_note" in item.parameters.get("properties", {}):
+            elif isinstance(getattr(item, "parameters", None), dict) and "query_note" in (
+                item.parameters.get("properties") or {}
+            ):
                 item = copy(item)
                 item.parameters = compiled["sources"][(False, False)]
         elif wrapper_active and item is wrapper:
             item = copy(wrapper)
-            compiled_params, compiled_desc = compiled["query"][(discover_available, notes_active)]
-            item.parameters = compiled_params
-            item.description = compiled_desc
+            # Frozen static superset schema & description (zero mid-session mutation)
+            item.parameters = frozen_query_params
+            item.description = frozen_query_desc
         cleaned.append(item)
 
     if len(cleaned) != len(tools) or any(old is not new for old, new in zip(tools, cleaned)):

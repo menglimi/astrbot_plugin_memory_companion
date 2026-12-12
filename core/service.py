@@ -9261,6 +9261,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         payload = self._normalize_token_usage(json_loads(json_dumps(usage), {}))
         if not isinstance(payload, dict):
             payload = {}
+        diagnostics: dict[str, Any] = {}
+        by_task = payload.get("by_task") if isinstance(payload.get("by_task"), dict) else {}
+        summary_stats = by_task.get("memory_summary") if isinstance(by_task.get("memory_summary"), dict) else {}
+        repair_stats = (
+            by_task.get("memory_summary_repair")
+            if isinstance(by_task.get("memory_summary_repair"), dict)
+            else {}
+        )
+        summary_calls = max(0, self._safe_int(summary_stats.get("calls"))) + max(
+            0, self._safe_int(repair_stats.get("calls"))
+        )
+        summary_out = max(0, self._safe_int(summary_stats.get("output_tokens"))) + max(
+            0, self._safe_int(repair_stats.get("output_tokens"))
+        )
+        avg_summary_out = round(summary_out / summary_calls, 1) if summary_calls > 0 else 0.0
+        current_thinking_mode = self._summary_thinking_mode()
+        diagnostics["summary_avg_output_tokens"] = avg_summary_out
+        diagnostics["summary_thinking_mode"] = current_thinking_mode
+        if summary_calls >= 3 and avg_summary_out >= 4000.0 and current_thinking_mode == "inherit":
+            diagnostics["summary_output_advisory"] = {
+                "code": "high_summary_output_tokens",
+                "avg_output_tokens": avg_summary_out,
+                "threshold": 4000,
+                "calls": summary_calls,
+                "current_thinking_mode": current_thinking_mode,
+                "tip": (
+                    f"记忆总结近期平均输出 {avg_summary_out:.0f} Token/次（高于 4000），"
+                    "通常是因为所选总结模型默认开启高强度思考链。当前保持你的 inherit 设置不变；"
+                    "如需节省后台输出开销，可在配置中按需选择 memory_summary.thinking_mode = smart / low / minimal。"
+                ),
+            }
         payload.update(
             {
                 "token_usage_schema_version": 2,
@@ -9268,6 +9299,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "display_name": "我会牢牢记住你",
                 "plugin_name": "astrbot_plugin_memory_companion",
                 "counted_in_private_companion_budget": False,
+                "diagnostics": diagnostics,
                 "note": "仅展示记忆插件自身模型调用；已确认 Token 来自 Provider 用量，估算 Token 只用于标记无用量返回或失败请求，不计入陪伴插件每日 Token 限额。",
             }
         )
@@ -11002,19 +11034,41 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         resolved_provider_id = provider_id or self._provider_runtime_id(provider) or "<auto>"
         query_cache_ttl = 0.0
-        if not strict_input and usage_task == "memory_embedding_query":
-            from .vector_search import get_shared_query_embedding, put_shared_query_embedding
-
-            query_cache_ttl = max(
-                0.0,
-                self.config.float("retrieval_advanced.query_vector_cache_ttl_seconds", 30.0),
+        short_msg_cache_ttl = 0.0
+        if not strict_input and text:
+            from .vector_search import (
+                SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
+                SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
+                get_shared_query_embedding,
+                get_short_message_embedding,
+                put_shared_query_embedding,
+                put_short_message_embedding,
             )
-            if query_cache_ttl > 0.0 and text:
-                cached_vec = get_shared_query_embedding(
-                    provider, resolved_provider_id, text, query_cache_ttl
+
+            short_msg_cache_ttl = max(
+                0.0,
+                self.config.float(
+                    "retrieval_advanced.short_message_embedding_cache_ttl_seconds",
+                    SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
+                ),
+            )
+            if short_msg_cache_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
+                l1_vec = get_short_message_embedding(
+                    provider, resolved_provider_id, text, ttl_seconds=short_msg_cache_ttl
                 )
-                if cached_vec:
-                    return cached_vec
+                if l1_vec:
+                    return l1_vec
+            if usage_task == "memory_embedding_query":
+                query_cache_ttl = max(
+                    0.0,
+                    self.config.float("retrieval_advanced.query_vector_cache_ttl_seconds", 30.0),
+                )
+                if query_cache_ttl > 0.0:
+                    cached_vec = get_shared_query_embedding(
+                        provider, resolved_provider_id, text, query_cache_ttl
+                    )
+                    if cached_vec:
+                        return cached_vec
 
         emb_breaker = self._configured_embedding_circuit_breaker() if not strict_input else None
         emb_is_probe = False
@@ -11067,6 +11121,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if emb_breaker is not None:
                 emb_breaker.record_success(resolved_provider_id)
                 emb_probe_settled = True
+            if short_msg_cache_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
+                put_short_message_embedding(provider, resolved_provider_id, text, normalized_vec)
             if query_cache_ttl > 0.0:
                 put_shared_query_embedding(provider, resolved_provider_id, text, normalized_vec)
                 return normalized_vec
@@ -11135,6 +11191,121 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     error=error,
                 )
+
+    async def _embed_texts_batch_with_provider(
+        self,
+        provider: Any,
+        texts: list[str],
+        *,
+        provider_id: str = "",
+        usage_task: str = "memory_embedding",
+    ) -> list[list[float]]:
+        """Batch-embed texts with L1 short-message cache lookup and in-batch deduplication."""
+        if not texts:
+            return []
+        from .vector_search import (
+            SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
+            SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
+            get_short_message_embedding,
+            normalize_query_embedding_text,
+            put_short_message_embedding,
+        )
+
+        max_text_chars = max(200, self.config.int("retrieval.embedding_max_text_chars", 1200))
+        resolved_provider_id = provider_id or self._provider_runtime_id(provider) or "<auto>"
+        short_ttl = max(
+            0.0,
+            self.config.float(
+                "retrieval_advanced.short_message_embedding_cache_ttl_seconds",
+                SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
+            ),
+        )
+        cleaned_texts = [clean_text(t, max_text_chars) for t in texts]
+        results: list[list[float]] = [[] for _ in cleaned_texts]
+        miss_groups: dict[str, list[int]] = {}
+        miss_order: list[tuple[str, str]] = []
+
+        for idx, text in enumerate(cleaned_texts):
+            if not text:
+                continue
+            if short_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
+                cached = get_short_message_embedding(
+                    provider, resolved_provider_id, text, ttl_seconds=short_ttl
+                )
+                if cached:
+                    results[idx] = cached
+                    continue
+            norm_key = normalize_query_embedding_text(text) or text
+            if norm_key not in miss_groups:
+                miss_groups[norm_key] = [idx]
+                miss_order.append((norm_key, text))
+            else:
+                miss_groups[norm_key].append(idx)
+
+        if not miss_order:
+            return results
+
+        unique_texts = [text for _, text in miss_order]
+        batch_vectors: list[list[float]] | None = None
+        get_embeddings = getattr(provider, "get_embeddings", None)
+        get_embeddings_batch = getattr(provider, "get_embeddings_batch", None)
+        if len(unique_texts) > 1 and (callable(get_embeddings) or callable(get_embeddings_batch)):
+            timeout_ms = self._embedding_timeout_ms()
+            started = time.monotonic()
+            payload: Any = None
+            success = False
+            error = ""
+            try:
+                method = get_embeddings if callable(get_embeddings) else get_embeddings_batch
+                is_async = inspect.iscoroutinefunction(method) or inspect.iscoroutinefunction(
+                    getattr(method, "__call__", None)
+                )
+                if is_async:
+                    res = method(unique_texts)
+                    payload = await await_with_timeout(res, timeout_ms / 1000.0)
+                else:
+                    payload = await await_with_timeout(
+                        asyncio.to_thread(method, unique_texts), timeout_ms / 1000.0
+                    )
+                if isinstance(payload, list) and len(payload) == len(unique_texts):
+                    coerced = [self._normalize_embedding_vector(self._coerce_embedding_vector(v)) for v in payload]
+                    if all(coerced):
+                        batch_vectors = coerced
+                        success = True
+            except Exception as exc:
+                error = self._describe_exception(exc)
+                batch_vectors = None
+            finally:
+                self._record_token_usage(
+                    task=usage_task,
+                    provider_id=resolved_provider_id,
+                    prompt="\n".join(unique_texts)[:4000],
+                    completion="",
+                    resp=payload,
+                    success=success,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                    error=error,
+                )
+
+        if batch_vectors is None:
+            batch_vectors = []
+            for text in unique_texts:
+                vec = await self._embed_text_with_provider(
+                    provider,
+                    text,
+                    provider_id=resolved_provider_id,
+                    usage_task=usage_task,
+                )
+                batch_vectors.append(self._normalize_embedding_vector(vec) if vec else [])
+        else:
+            for (_norm_key, text), vec in zip(miss_order, batch_vectors):
+                if vec and short_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
+                    put_short_message_embedding(provider, resolved_provider_id, text, vec)
+
+        for (norm_key, _text), vec in zip(miss_order, batch_vectors):
+            for idx in miss_groups[norm_key]:
+                results[idx] = list(vec) if vec else []
+        return results
 
     def _embedding_timeout_ms(self) -> int:
         return bounded_model_call_timeout_ms(
@@ -25328,6 +25499,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         sanitized = sanitize_request_history(
             req,
             clean_proactive_guidance=self.config.bool("private_companion_bridge.clean_proactive_history", False),
+            allow_context_mutation=False,
         )
         if int(sanitized.get("removed", 0) or 0) or int(sanitized.get("cleaned", 0) or 0):
             logger.info(

@@ -51,21 +51,27 @@ DEFAULT_STRUCTURED_OUTPUT_MODE = "auto"
 
 THINKING_MODE_INHERIT = "inherit"
 THINKING_MODE_SMART = "smart"
-THINKING_MODE_LOW = "low"
-THINKING_MODE_MINIMAL = "minimal"
 THINKING_MODE_OFF = "off"
+THINKING_MODE_MINIMAL = "minimal"
+THINKING_MODE_LOW = "low"
+THINKING_MODE_MEDIUM = "medium"
+THINKING_MODE_HIGH = "high"
 DEFAULT_SUMMARY_THINKING_MODE = THINKING_MODE_INHERIT
 THINKING_MODES = frozenset({
     THINKING_MODE_INHERIT,
     THINKING_MODE_SMART,
-    THINKING_MODE_LOW,
-    THINKING_MODE_MINIMAL,
     THINKING_MODE_OFF,
+    THINKING_MODE_MINIMAL,
+    THINKING_MODE_LOW,
+    THINKING_MODE_MEDIUM,
+    THINKING_MODE_HIGH,
 })
 _ACTIVE_OVERRIDE_THINKING_MODES = frozenset({
     THINKING_MODE_OFF,
     THINKING_MODE_MINIMAL,
     THINKING_MODE_LOW,
+    THINKING_MODE_MEDIUM,
+    THINKING_MODE_HIGH,
 })
 DEDICATED_SUMMARY_PROVIDER_SOURCES = frozenset({
     "primary",
@@ -367,6 +373,10 @@ def _is_gemini_flash_or_lite(model_name: str) -> bool:
 
 
 def _gemini_thinking_level_name(model_name: str, thinking_mode: str) -> str:
+    if thinking_mode == THINKING_MODE_HIGH:
+        return "HIGH"
+    if thinking_mode == THINKING_MODE_MEDIUM:
+        return "MEDIUM"
     if thinking_mode in {THINKING_MODE_OFF, THINKING_MODE_MINIMAL} and _is_gemini_flash_or_lite(model_name):
         return "MINIMAL"
     return "LOW"
@@ -377,6 +387,12 @@ def _gemini_25_thinking_budget(thinking_mode: str) -> int:
         return 0
     if thinking_mode == THINKING_MODE_MINIMAL:
         return 128
+    if thinking_mode == THINKING_MODE_LOW:
+        return 512
+    if thinking_mode == THINKING_MODE_MEDIUM:
+        return 2048
+    if thinking_mode == THINKING_MODE_HIGH:
+        return 8192
     return 512
 
 
@@ -390,11 +406,19 @@ def _reasoning_effort_for_mode(dialect: str, model_name: str, thinking_mode: str
             return "none"
         if thinking_mode == THINKING_MODE_MINIMAL:
             return "minimal"
+        if thinking_mode == THINKING_MODE_MEDIUM:
+            return "medium"
+        if thinking_mode == THINKING_MODE_HIGH:
+            return "high"
         return "low"
     if thinking_mode == THINKING_MODE_OFF:
         return "none"
     if thinking_mode == THINKING_MODE_MINIMAL:
         return "minimal"
+    if thinking_mode == THINKING_MODE_MEDIUM:
+        return "medium"
+    if thinking_mode == THINKING_MODE_HIGH:
+        return "high"
     return "low"
 
 
@@ -1635,8 +1659,33 @@ async def _dispatch_native_query(
                         native.thinking_config = {}
                     req.pop("thinking", None)
                     applied_thinking_override = True
-                elif effective_thinking_mode in {THINKING_MODE_LOW, THINKING_MODE_MINIMAL}:
-                    if isinstance(orig_anthropic_thinking, Mapping) and (
+                elif effective_thinking_mode in {
+                    THINKING_MODE_LOW,
+                    THINKING_MODE_MINIMAL,
+                    THINKING_MODE_MEDIUM,
+                    THINKING_MODE_HIGH,
+                }:
+                    target_effort = (
+                        "low"
+                        if effective_thinking_mode in {THINKING_MODE_LOW, THINKING_MODE_MINIMAL}
+                        else effective_thinking_mode
+                    )
+                    target_budget = {
+                        THINKING_MODE_MINIMAL: 1024,
+                        THINKING_MODE_LOW: 1024,
+                        THINKING_MODE_MEDIUM: 4096,
+                        THINKING_MODE_HIGH: 10240,
+                    }[effective_thinking_mode]
+                    if (
+                        isinstance(orig_anthropic_thinking, Mapping)
+                        and orig_anthropic_thinking.get("type") == "adaptive"
+                    ):
+                        native.thinking_config = {
+                            **dict(orig_anthropic_thinking),
+                            "effort": target_effort,
+                        }
+                        applied_thinking_override = True
+                    elif isinstance(orig_anthropic_thinking, Mapping) and (
                         orig_anthropic_thinking.get("type") == "enabled"
                         or orig_anthropic_thinking.get("budget_tokens")
                         or orig_anthropic_thinking.get("budget")
@@ -1645,15 +1694,25 @@ async def _dispatch_native_query(
                             existing_budget = int(
                                 orig_anthropic_thinking.get("budget_tokens")
                                 or orig_anthropic_thinking.get("budget")
-                                or 1024
+                                or target_budget
                             )
                         except (TypeError, ValueError):
-                            existing_budget = 1024
-                        capped = max(1024, min(existing_budget, 1024))
+                            existing_budget = target_budget
+                        budget_value = (
+                            max(1024, min(existing_budget, target_budget))
+                            if effective_thinking_mode in {THINKING_MODE_LOW, THINKING_MODE_MINIMAL}
+                            else max(1024, target_budget)
+                        )
                         native.thinking_config = {
                             **dict(orig_anthropic_thinking),
                             "type": "enabled",
-                            "budget_tokens": capped,
+                            "budget_tokens": budget_value,
+                        }
+                        applied_thinking_override = True
+                    elif effective_thinking_mode in {THINKING_MODE_MEDIUM, THINKING_MODE_HIGH}:
+                        native.thinking_config = {
+                            "type": "enabled",
+                            "budget_tokens": target_budget,
                         }
                         applied_thinking_override = True
                     elif (

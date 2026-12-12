@@ -227,6 +227,8 @@
       "inherit",
       "smart",
       "minimal",
+      "medium",
+      "high",
     ],
     [
       "写入与伤痕智能门控引擎",
