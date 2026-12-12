@@ -51,4 +51,25 @@ following permissively licensed projects:
 
 ---
 
+## Conceptual & Algorithmic References (Independent MIT Clean-Room Implementations)
+
+The retrieval, graph diffusion, and score calibration modules in this repository are 100%
+original MIT clean-room code tailored natively to `astrbot_plugin_memory_companion`'s
+relational SQLite schema and `ScopeEnvelope` privacy model. No source code, prompts, or
+licensed assets from GPL/AGPL projects are copied or redistributed.
+
+- **Personalized PageRank (PPR) & Multi-Hop Associative Diffusion** (`core/graph_ppr.py`):
+  Inspired by classic Personalized PageRank (Page et al., 1999; Haveliwala, 2002) and
+  contemporary graph-augmented conversational memory architectures (such as HippoRAG and
+  open-source companion memory designs including `Mai-with-u/MaiBot` / `A_memorix` at the
+  high-level conceptual level of multi-hop PPR + posterior coverage-gap filling).
+- **Scale-Invariant MAD Robust Standardization & Weighted Reciprocal Rank Fusion**
+  (`core/score_fusion.py`): Based on standard Median Absolute Deviation (`1.4826 * MAD`)
+  robust statistics and Reciprocal Rank Fusion (Cormack, Clarke & Buettcher, SIGIR 2009).
+- **Programmatic Group Participant Anchors** (`core/summarizer.py`): Deterministic `[P1]` /
+  `[P2]` / `[BOT]` session-local speaker tagging to eliminate same-nickname attribution
+  ambiguity in multi-party chat summarization.
+
+---
+
 For additional bundled UI asset notices, see `pages/记忆面板/licenses/`.

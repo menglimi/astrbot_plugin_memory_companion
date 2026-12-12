@@ -12,6 +12,19 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from .astrbot_compat import logger
+from .graph_ppr import (
+    DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD,
+    DEFAULT_MAX_GRAPH_SLOTS,
+    DEFAULT_PPR_DAMPING,
+    DEFAULT_PPR_MAX_HOPS,
+    DEFAULT_PPR_MAX_ITERS,
+    GraphEdge,
+    GraphNode,
+    PPRDiffusionResult,
+    SparseGraphPPR,
+    match_seed_nodes,
+    posterior_coverage_fill,
+)
 from .identity import session_target_id
 from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
@@ -40,6 +53,7 @@ from .recall_trace import (
     evaluate_evt_small_talk_gate,
 )
 from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
+from .score_fusion import DEFAULT_RRF_K, fuse_channel_scores
 
 from .store import MemoryStore
 from .time_intent import TimeIntent
@@ -319,6 +333,15 @@ class RetrievalEngine:
         source_surface_names: Iterable[str] | None = None,
         bm25_k1: float = 1.2,
         bm25_b: float = 0.75,
+        graph_ppr_enabled: bool = True,
+        graph_ppr_damping: float = DEFAULT_PPR_DAMPING,
+        graph_ppr_max_iters: int = DEFAULT_PPR_MAX_ITERS,
+        graph_ppr_max_hops: int = DEFAULT_PPR_MAX_HOPS,
+        graph_ppr_max_slots: int = DEFAULT_MAX_GRAPH_SLOTS,
+        graph_ppr_coverage_threshold: float = DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD,
+        mad_rrf_fusion_enabled: bool = True,
+        mad_rrf_blend: float = 0.35,
+        mad_rrf_k: int = DEFAULT_RRF_K,
     ):
         self.store = store
         self.policy = policy
@@ -424,6 +447,21 @@ class RetrievalEngine:
         # 长文档会靠「什么词都有」占便宜，所以默认 b=0.75。
         self.bm25_k1 = max(0.0, min(8.0, float(bm25_k1 if bm25_k1 is not None else 1.2)))
         self.bm25_b = max(0.0, min(1.0, float(bm25_b if bm25_b is not None else 0.75)))
+        self.graph_ppr_enabled = bool(graph_ppr_enabled)
+        self.graph_ppr_damping = max(0.05, min(0.98, float(graph_ppr_damping or DEFAULT_PPR_DAMPING)))
+        self.graph_ppr_max_iters = max(1, min(30, int(graph_ppr_max_iters or DEFAULT_PPR_MAX_ITERS)))
+        self.graph_ppr_max_hops = max(1, min(5, int(graph_ppr_max_hops or DEFAULT_PPR_MAX_HOPS)))
+        self.graph_ppr_max_slots = max(0, min(4, int(graph_ppr_max_slots if graph_ppr_max_slots is not None else DEFAULT_MAX_GRAPH_SLOTS)))
+        self.graph_ppr_coverage_threshold = max(
+            0.1,
+            min(1.0, float(graph_ppr_coverage_threshold if graph_ppr_coverage_threshold is not None else DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD)),
+        )
+        self.mad_rrf_fusion_enabled = bool(mad_rrf_fusion_enabled)
+        self.mad_rrf_blend = max(0.0, min(1.0, float(mad_rrf_blend if mad_rrf_blend is not None else 0.35)))
+        self.mad_rrf_k = max(1, int(mad_rrf_k or DEFAULT_RRF_K))
+        self.last_ppr_trace: dict[str, Any] = {}
+        self._last_ppr_result: PPRDiffusionResult | None = None
+        self._last_ppr_seed_labels: list[str] = []
         self._rank_path_info: dict[str, Any] = {}
         self.last_blocked_index: dict[str, list[dict[str, str]]] = {}
         self._stage_timings_raw: dict[str, float] = {}
@@ -691,6 +729,13 @@ class RetrievalEngine:
         selected, source_blocked = self._collapse_redundant_source_results(selected)
         blocked.extend(source_blocked)
         self._append_blocked_index_items(source_blocked, default_stage="scoring")
+        selected = await self._apply_posterior_graph_fill(
+            query,
+            ctx,
+            selected,
+            top_k=max(1, int(top_k or 1)),
+            time_intent=time_intent,
+        )
         budget_ms = (time.perf_counter() - budget_started) * 1000.0
         self._finalize_stage_timings(
             rerank_ms=rerank_ms,
@@ -844,6 +889,19 @@ class RetrievalEngine:
         selected, source_blocked, slot_map = self._collapse_redundant_source_slots(selected, slot_map)
         blocked.extend(source_blocked)
         self._append_blocked_index_items(source_blocked, default_stage="scoring")
+        before_fill_ids = {item.memory.id for item in selected}
+        selected = await self._apply_posterior_graph_fill(
+            query,
+            ctx,
+            selected,
+            top_k=total,
+            time_intent=time_intent,
+        )
+        for item in selected:
+            if item.memory.id not in before_fill_ids:
+                fill_slot = self._slot_for_memory(item.memory, ctx)
+                item.reason = self._with_slot_reason(item.reason, fill_slot)
+                slot_map.setdefault(fill_slot, []).append(item)
         selected_ids = {item.memory.id for item in selected}
         slot_capped: list[dict[str, Any]] = []
         for slot in sorted(slot_limits):
@@ -2271,6 +2329,11 @@ class RetrievalEngine:
         graph_terms: list[str] = []
         expanded_terms: list[str] = list(terms)
         graph_ms = 0.0
+        ppr_result: PPRDiffusionResult | None = None
+        ppr_seed_labels: list[str] = []
+        self._last_ppr_result = None
+        self._last_ppr_seed_labels = []
+        self.last_ppr_trace = {}
         bundle_error_type = ""
         fts_ms = 0.0
         vector_ms = 0.0
@@ -2286,7 +2349,7 @@ class RetrievalEngine:
             bool,
             dict[str, Any] | None,
         ]:
-            nonlocal graph_terms, expanded_terms, graph_ms, bundle_error_type, fts_ms
+            nonlocal graph_terms, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, bundle_error_type, fts_ms
             if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
                 from .scope_envelope import ScopeEnvelope
 
@@ -2310,7 +2373,72 @@ class RetrievalEngine:
                     seed_terms=terms,
                     limit=self.knowledge_graph_expansion_limit,
                 )
+                if self.graph_ppr_enabled and callable(
+                    getattr(self.store, "fetch_scoped_knowledge_subgraph", None)
+                ):
+                    try:
+                        subgraph = await self.store.fetch_scoped_knowledge_subgraph(
+                            scope=ctx.scope,
+                            session_id=ctx.session_id,
+                            group_id=ctx.group_id,
+                            owner_bot_id=graph_env.owner_bot_id,
+                            persona_id=graph_env.persona_id,
+                            user_id=graph_env.user_id,
+                            strict_session_only=graph_env.strict_session_only,
+                            allow_group_public_in_private=self.policy.allow_group_public_in_private,
+                            envelope=graph_env,
+                        )
+                        raw_nodes = subgraph.get("nodes") if isinstance(subgraph, dict) else None
+                        raw_edges = subgraph.get("edges") if isinstance(subgraph, dict) else None
+                        if raw_nodes and raw_edges:
+                            g_nodes = [
+                                GraphNode(
+                                    id=str(n["id"]),
+                                    label=str(n.get("label") or ""),
+                                    node_type=str(n.get("node_type") or ""),
+                                    node_key=str(n.get("node_key") or ""),
+                                    confidence=float(n.get("confidence") or 0.5),
+                                )
+                                for n in raw_nodes
+                            ]
+                            g_edges = [
+                                GraphEdge(
+                                    source_node_id=str(e["source_node_id"]),
+                                    target_node_id=str(e["target_node_id"]),
+                                    relation_type=str(e.get("relation_type") or ""),
+                                    source_memory_id=str(e.get("source_memory_id") or ""),
+                                    confidence=float(e.get("confidence") or 0.5),
+                                    evidence=str(e.get("evidence") or ""),
+                                )
+                                for e in raw_edges
+                            ]
+                            seed_weights = match_seed_nodes(g_nodes, terms, raw_query=query)
+                            if seed_weights:
+                                ppr_engine = SparseGraphPPR(
+                                    g_nodes,
+                                    g_edges,
+                                    person_memory_links=subgraph.get("person_links") or (),
+                                    cross_window_threads=subgraph.get("cross_window_threads") or (),
+                                    damping=self.graph_ppr_damping,
+                                    max_iters=self.graph_ppr_max_iters,
+                                    max_hops=self.graph_ppr_max_hops,
+                                )
+                                ppr_result = ppr_engine.diffuse(
+                                    seed_weights,
+                                    top_memories=24,
+                                    top_labels=max(4, self.knowledge_graph_expansion_limit),
+                                )
+                                ppr_seed_labels = [
+                                    ppr_engine.nodes_by_id[sid].label
+                                    for sid in ppr_result.seed_node_ids
+                                    if sid in ppr_engine.nodes_by_id and ppr_engine.nodes_by_id[sid].label
+                                ]
+                    except Exception:
+                        ppr_result = None
+                        ppr_seed_labels = []
                 graph_ms = (time.perf_counter() - graph_started) * 1000.0
+            self._last_ppr_result = ppr_result
+            self._last_ppr_seed_labels = list(ppr_seed_labels)
             expanded_terms = self._merge_terms(terms, graph_terms)
             keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
 
@@ -2613,6 +2741,7 @@ class RetrievalEngine:
             emotion_mood,
             target_person_candidates,
             target_filter,
+            ppr_result.memory_scores if ppr_result is not None else None,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -2678,6 +2807,7 @@ class RetrievalEngine:
         emotion_mood: dict[str, object] | None = None,
         target_person_candidates: list[MemoryRecord] | None = None,
         target_filter: Any = None,
+        ppr_memory_scores: Mapping[str, float] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
@@ -3015,6 +3145,49 @@ class RetrievalEngine:
                             reason=f"{visibility_reason};{source_reason};target_person_subpool_fallback",
                         )
                     )
+        if self.mad_rrf_fusion_enabled and results:
+            bm25_chan: dict[str, float] = {}
+            vec_chan: dict[str, float] = {}
+            graph_chan: dict[str, float] = {}
+            ppr_map = ppr_memory_scores or {}
+            for item in results:
+                mid = clean_text(item.memory.id, 120)
+                if not mid:
+                    continue
+                bd = item.score_breakdown or {}
+                b_val = float(bd.get("bm25", 0.0) or 0.0)
+                if b_val > 0.0:
+                    bm25_chan[mid] = b_val
+                v_val = float(vector_scores.get(mid, 0.0) or 0.0)
+                if v_val > 0.0:
+                    vec_chan[mid] = v_val
+                g_val = float(ppr_map.get(mid, 0.0) or 0.0) + float(bd.get("graph", 0.0) or 0.0)
+                if g_val > 0.0:
+                    graph_chan[mid] = g_val
+            fused_scores, fusion_diag = fuse_channel_scores(
+                {"bm25": bm25_chan, "vector": vec_chan, "graph": graph_chan},
+                weights={
+                    "bm25": 1.0,
+                    "vector": max(0.4, float(self.embedding_weight or 0.55)),
+                    "graph": 0.75,
+                },
+                k=self.mad_rrf_k,
+                blend_robust_sigmoid=self.mad_rrf_blend,
+            )
+            for item in results:
+                mid = clean_text(item.memory.id, 120)
+                if mid not in fused_scores:
+                    continue
+                diag = fusion_diag.get(mid) or {}
+                if item.score_breakdown is not None:
+                    item.score_breakdown["mad_rrf_fusion"] = diag
+                active_channels = diag.get("channels") or {}
+                if len(active_channels) >= 2:
+                    item.score = round(item.score + 0.10 * fused_scores[mid], 6)
+                elif float(ppr_map.get(mid, 0.0) or 0.0) > 0.0:
+                    item.score = round(item.score + 0.08 * fused_scores[mid], 6)
+                if item.score_breakdown is not None:
+                    item.score_breakdown["final_score"] = round(float(item.score), 6)
         results.sort(key=lambda item: item.score, reverse=True)
         evt_gate_info: dict[str, Any] | None = None
         self.last_evt_gate = None
@@ -3062,6 +3235,156 @@ class RetrievalEngine:
         if evt_gate_info is not None:
             stats["evt_gate"] = evt_gate_info
         return results, blocked, stats
+
+    async def _apply_posterior_graph_fill(
+        self,
+        query: str,
+        ctx: SessionContext,
+        selected: list[SearchResult],
+        *,
+        top_k: int,
+        time_intent: TimeIntent | None = None,
+    ) -> list[SearchResult]:
+        """Run restraint-first Posterior Graph coverage-gap fill after primary Top-K."""
+        ppr_result = self._last_ppr_result
+        seed_labels = list(self._last_ppr_seed_labels)
+        trace: dict[str, Any] = {
+            "enabled": bool(self.knowledge_graph_enabled and self.graph_ppr_enabled),
+            "seed_node_count": len(ppr_result.seed_node_ids) if ppr_result else 0,
+            "expanded_labels": list(ppr_result.expanded_labels[:6]) if ppr_result else [],
+            "ppr_iterations": int(ppr_result.iterations) if ppr_result else 0,
+            "ppr_ms": float(ppr_result.elapsed_ms) if ppr_result else 0.0,
+            "primary_coverage_ratio": 1.0,
+            "filled_memory_ids": [],
+            "skipped_reason": "",
+        }
+        if (
+            not self.knowledge_graph_enabled
+            or not self.graph_ppr_enabled
+            or self.graph_ppr_max_slots <= 0
+            or ppr_result is None
+            or not ppr_result.memory_hits
+        ):
+            trace["skipped_reason"] = "disabled_or_no_ppr_hits"
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        primary_ids = [clean_text(item.memory.id, 120) for item in selected if clean_text(item.memory.id, 120)]
+        primary_set = set(primary_ids)
+        primary_texts = {
+            clean_text(item.memory.id, 120): (
+                f"{clean_text(getattr(item.memory, 'content', ''), 400)} "
+                f"{clean_text(getattr(item.memory, 'evidence', ''), 200)}"
+            ).strip()
+            for item in selected
+            if clean_text(item.memory.id, 120)
+        }
+        unseen_hit_ids = [
+            hit.memory_id for hit in ppr_result.memory_hits if hit.memory_id and hit.memory_id not in primary_set
+        ]
+        if not unseen_hit_ids:
+            trace["skipped_reason"] = "all_ppr_hits_in_primary"
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        fetched_map = await self.store.get_memories_by_ids(unseen_hit_ids[:24])
+        fetched_records = [fetched_map[mid] for mid in unseen_hit_ids if mid in fetched_map]
+        if time_intent is not None and time_intent.active:
+            fetched_records = [
+                rec for rec in fetched_records if self._memory_overlaps_time_window(rec, time_intent)
+            ]
+        visible_candidates, _vis_blocked = await self.filter_visible_candidates(
+            fetched_records,
+            ctx,
+            reason="ppr_posterior_fill",
+        )
+        visible_by_id = {clean_text(item.memory.id, 120): item for item in visible_candidates}
+        if not visible_by_id:
+            trace["skipped_reason"] = "no_visible_ppr_candidates"
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        candidate_texts = {
+            mid: (
+                f"{clean_text(getattr(item.memory, 'content', ''), 400)} "
+                f"{clean_text(getattr(item.memory, 'evidence', ''), 200)}"
+            ).strip()
+            for mid, item in visible_by_id.items()
+        }
+        fill_res = posterior_coverage_fill(
+            ppr_result=ppr_result,
+            primary_memory_ids=primary_ids,
+            primary_memory_texts=primary_texts,
+            candidate_memory_texts=candidate_texts,
+            seed_labels=seed_labels,
+            max_graph_slots=self.graph_ppr_max_slots,
+            coverage_threshold=self.graph_ppr_coverage_threshold,
+        )
+        trace["primary_coverage_ratio"] = fill_res.primary_coverage_ratio
+        trace["covered_seed_labels"] = list(fill_res.covered_seed_labels)
+        trace["missing_seed_labels"] = list(fill_res.missing_seed_labels)
+        trace["skipped_reason"] = fill_res.skipped_reason
+
+        if not fill_res.selected_hits:
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        base_floor = min((float(item.score) for item in selected), default=0.55)
+        added_results: list[SearchResult] = []
+        for idx, hit in enumerate(fill_res.selected_hits):
+            vis_item = visible_by_id.get(hit.memory_id)
+            if vis_item is None:
+                continue
+            fill_score = round(max(0.15, min(0.95, base_floor * 0.92 + hit.score * 0.25 - idx * 0.01)), 6)
+            vis_item.score = fill_score
+            vis_item.reason = (
+                f"{vis_item.reason};ppr_posterior_fill;hops={hit.hop_distance};"
+                f"path={clean_text(hit.path_summary, 160)}"
+            )
+            vis_item.score_breakdown = {
+                "graph": round(hit.score, 6),
+                "final_score": fill_score,
+                "ppr_fill": True,
+                "ppr_hop_distance": hit.hop_distance,
+                "ppr_path_summary": hit.path_summary,
+                "ppr_reliability": hit.reliability,
+                "channels": ["graph_ppr"],
+            }
+            added_results.append(vis_item)
+
+        if not added_results:
+            self.last_ppr_trace = trace
+            if isinstance(self.last_path_info, dict):
+                self.last_path_info["graph_ppr"] = dict(trace)
+            return selected
+
+        safe_top_k = max(1, int(top_k or 1))
+        merged = list(selected)
+        if len(merged) < safe_top_k:
+            room = safe_top_k - len(merged)
+            merged.extend(added_results[:room])
+            chosen_added = added_results[:room]
+        elif safe_top_k >= 2:
+            # Replace only lowest-ranked primary tail slots (never evicting #1)
+            replace_n = min(len(added_results), self.graph_ppr_max_slots, safe_top_k - 1)
+            merged = merged[: safe_top_k - replace_n] + added_results[:replace_n]
+            chosen_added = added_results[:replace_n]
+        else:
+            chosen_added = []
+
+        trace["filled_memory_ids"] = [clean_text(item.memory.id, 120) for item in chosen_added]
+        self.last_ppr_trace = trace
+        if isinstance(self.last_path_info, dict):
+            self.last_path_info["graph_ppr"] = dict(trace)
+        return merged
 
     async def _embedding_candidate_memories(
         self,

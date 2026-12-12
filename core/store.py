@@ -3650,18 +3650,29 @@ class MemoryStore(SummaryBatchStore):
 
     def _refresh_memories_stats_if_needed_sync(self, pre_memory_indexes: set[str]) -> None:
         """Run ANALYZE memories only when indexes were newly added or stats are missing."""
+        required_stats = {
+            "idx_memories_session_order",
+            "idx_memories_list_order",
+            "idx_memories_validity_list_order",
+            "idx_memories_time_order_updated_nullif",
+            "idx_memories_archive_time_order_nullif",
+            "idx_memories_archive_importance_time_nullif",
+        }
+        try:
+            has_bitemporal_rows = (
+                self._conn.execute(
+                    "SELECT 1 FROM memories WHERE valid_from != '' AND valid_to != '' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            if has_bitemporal_rows:
+                required_stats.add("idx_memories_bitemporal_window")
+        except sqlite3.OperationalError:
+            pass
         self._refresh_table_stats_if_needed_sync(
             "memories",
             pre_memory_indexes,
-            {
-                "idx_memories_session_order",
-                "idx_memories_list_order",
-                "idx_memories_validity_list_order",
-                "idx_memories_time_order_updated_nullif",
-                "idx_memories_archive_time_order_nullif",
-                "idx_memories_archive_importance_time_nullif",
-                "idx_memories_bitemporal_window",
-            },
+            required_stats,
         )
 
     def _refresh_knowledge_nodes_stats_if_needed_sync(self, pre_knowledge_indexes: set[str]) -> None:
@@ -17501,6 +17512,323 @@ class MemoryStore(SummaryBatchStore):
             if len(labels) >= limit:
                 break
         return labels[:limit]
+
+    async def fetch_scoped_knowledge_subgraph(
+        self,
+        *,
+        scope: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        user_id: str = "",
+        strict_session_only: bool = False,
+        allow_group_public_in_private: bool = False,
+        envelope: ScopeEnvelope | None = None,
+        max_nodes: int = 400,
+        max_edges: int = 800,
+        max_person_links: int = 300,
+        max_threads: int = 64,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch a bounded, ScopeEnvelope-isolated subgraph for sparse PPR diffusion.
+
+        Reuses existing ``knowledge_nodes``, ``knowledge_edges``,
+        ``memory_person_links``, and ``cross_window_threads`` tables with zero
+        schema migration and enforces both SQL-level and envelope-level ACL checks.
+        """
+        return await self._run_sync(
+            self._fetch_scoped_knowledge_subgraph_sync,
+            scope,
+            session_id,
+            group_id,
+            owner_bot_id,
+            persona_id,
+            user_id,
+            strict_session_only,
+            allow_group_public_in_private,
+            envelope,
+            max_nodes,
+            max_edges,
+            max_person_links,
+            max_threads,
+        )
+
+    def _fetch_scoped_knowledge_subgraph_sync(
+        self,
+        scope: str,
+        session_id: str,
+        group_id: str,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        user_id: str = "",
+        strict_session_only: bool = False,
+        allow_group_public_in_private: bool = False,
+        envelope: ScopeEnvelope | None = None,
+        max_nodes: int = 400,
+        max_edges: int = 800,
+        max_person_links: int = 300,
+        max_threads: int = 64,
+    ) -> dict[str, list[dict[str, Any]]]:
+        empty: dict[str, list[dict[str, Any]]] = {
+            "nodes": [],
+            "edges": [],
+            "person_links": [],
+            "cross_window_threads": [],
+        }
+        env = envelope or ScopeEnvelope.from_fields(
+            owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            scope=scope,
+            group_id=group_id,
+            session_id=session_id,
+            user_id=user_id,
+            strict_session_only=strict_session_only,
+        )
+        if env.has_attribution_conflict:
+            return empty
+
+        node_cap = max(16, min(1000, int(max_nodes or 400)))
+        edge_cap = max(16, min(2000, int(max_edges or 800)))
+        link_cap = max(0, min(600, int(max_person_links or 300)))
+        thread_cap = max(0, min(128, int(max_threads or 64)))
+
+        node_filter, node_params = self._knowledge_entity_sql_filter(
+            "n",
+            env,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=True,
+        )
+        edge_filter, edge_params = self._knowledge_entity_sql_filter(
+            "e",
+            env,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=False,
+        )
+
+        with self._read_conn_sync() as conn:
+            node_rows = conn.execute(
+                f"""
+                SELECT n.id, n.node_type, n.node_key, n.label, n.confidence,
+                       n.scope, n.session_id, n.group_id, n.owner_bot_id,
+                       n.persona_id, n.visibility, n.metadata
+                FROM knowledge_nodes n
+                WHERE 1 = 1 {node_filter}
+                ORDER BY n.updated_at DESC
+                LIMIT ?
+                """,
+                [*node_params, node_cap],
+            ).fetchall()
+            if not node_rows:
+                return empty
+
+            nodes: list[dict[str, Any]] = []
+            node_env_map: dict[str, ScopeEnvelope] = {}
+            for row in node_rows:
+                n_env = ScopeEnvelope.from_row(row)
+                if not env.allows_knowledge_node(
+                    n_env,
+                    allow_group_public_in_private=allow_group_public_in_private,
+                    allow_shared_seed=True,
+                ):
+                    continue
+                nid = str(row["id"])
+                node_env_map[nid] = n_env
+                nodes.append(
+                    {
+                        "id": nid,
+                        "node_type": clean_text(row["node_type"], 64),
+                        "node_key": clean_text(row["node_key"], 160),
+                        "label": clean_text(row["label"], 120),
+                        "confidence": float(row["confidence"] or 0.5),
+                    }
+                )
+            if not nodes:
+                return empty
+
+            edge_rows = conn.execute(
+                f"""
+                SELECT e.source_node_id, e.target_node_id, e.relation_type,
+                       e.source_memory_id, e.evidence, e.confidence,
+                       e.scope AS edge_scope, e.session_id AS edge_session_id,
+                       e.group_id AS edge_group_id, e.owner_bot_id AS edge_owner_bot_id,
+                       e.persona_id AS edge_persona_id, e.visibility AS edge_visibility,
+                       e.metadata AS edge_metadata,
+                       m.id AS mem_id, m.lifecycle AS mem_lifecycle,
+                       m.validity_status AS mem_validity_status, m.valid_to AS mem_valid_to,
+                       m.sensitivity AS mem_sensitivity, m.visibility AS mem_visibility,
+                       m.scope AS mem_scope, m.group_id AS mem_group_id,
+                       m.session_id AS mem_session_id, m.owner_bot_id AS mem_owner_bot_id,
+                       m.platform AS mem_platform, m.metadata AS mem_metadata
+                FROM knowledge_edges e
+                LEFT JOIN memories m ON m.id = e.source_memory_id AND e.source_memory_id != ''
+                WHERE 1 = 1 {edge_filter}
+                  AND (
+                      e.source_memory_id = ''
+                      OR (
+                          m.id IS NOT NULL
+                          AND m.lifecycle != 'archived'
+                          AND COALESCE(m.validity_status, 'active') = 'active'
+                          AND COALESCE(m.sensitivity, 'internal') != 'restricted'
+                          AND COALESCE(m.visibility, '') != 'internal'
+                      )
+                  )
+                ORDER BY e.updated_at DESC
+                LIMIT ?
+                """,
+                [*edge_params, edge_cap],
+            ).fetchall()
+
+            edges: list[dict[str, Any]] = []
+            for row in edge_rows:
+                src_id = str(row["source_node_id"])
+                dst_id = str(row["target_node_id"])
+                if src_id not in node_env_map or dst_id not in node_env_map:
+                    continue
+                edge_env = ScopeEnvelope.from_record(
+                    {
+                        "owner_bot_id": row["edge_owner_bot_id"],
+                        "persona_id": row["edge_persona_id"],
+                        "scope": row["edge_scope"],
+                        "visibility": row["edge_visibility"],
+                        "group_id": row["edge_group_id"],
+                        "session_id": row["edge_session_id"],
+                        "metadata": row["edge_metadata"],
+                    }
+                )
+                src_mem_id = clean_text(row["source_memory_id"], 120)
+                mem_present = bool(row["mem_id"])
+                mem_active = (
+                    is_active_validity(
+                        row["mem_validity_status"], row["mem_lifecycle"], row["mem_valid_to"]
+                    )
+                    if mem_present
+                    else False
+                )
+                mem_env = (
+                    ScopeEnvelope.from_record(
+                        {
+                            "owner_bot_id": row["mem_owner_bot_id"],
+                            "scope": row["mem_scope"],
+                            "visibility": row["mem_visibility"],
+                            "platform": row["mem_platform"],
+                            "group_id": row["mem_group_id"],
+                            "session_id": row["mem_session_id"],
+                            "metadata": row["mem_metadata"],
+                        }
+                    )
+                    if mem_present
+                    else None
+                )
+                if not env.allows_knowledge_edge(
+                    edge_env,
+                    node_env_map[dst_id],
+                    source_memory_id=src_mem_id,
+                    source_memory_env=mem_env,
+                    source_memory_present=mem_present,
+                    source_memory_active=mem_active,
+                    source_memory_sensitivity=clean_text(row["mem_sensitivity"], 32),
+                    allow_group_public_in_private=allow_group_public_in_private,
+                ):
+                    continue
+                if not env.allows_knowledge_edge(
+                    edge_env,
+                    node_env_map[src_id],
+                    source_memory_id=src_mem_id,
+                    source_memory_env=mem_env,
+                    source_memory_present=mem_present,
+                    source_memory_active=mem_active,
+                    source_memory_sensitivity=clean_text(row["mem_sensitivity"], 32),
+                    allow_group_public_in_private=allow_group_public_in_private,
+                ):
+                    continue
+                edges.append(
+                    {
+                        "source_node_id": src_id,
+                        "target_node_id": dst_id,
+                        "relation_type": clean_text(row["relation_type"], 64),
+                        "source_memory_id": src_mem_id,
+                        "evidence": clean_text(row["evidence"], 160),
+                        "confidence": float(row["confidence"] or 0.5),
+                    }
+                )
+
+            person_links: list[dict[str, Any]] = []
+            if link_cap > 0 and env.owner_bot_id:
+                try:
+                    link_rows = conn.execute(
+                        """
+                        SELECT l.memory_id, l.user_id, l.link_role,
+                               m.lifecycle, m.validity_status, m.valid_to,
+                               m.sensitivity, m.visibility, m.scope,
+                               m.group_id, m.session_id, m.owner_bot_id,
+                               m.platform, m.metadata
+                        FROM memory_person_links l
+                        JOIN memories m ON m.id = l.memory_id
+                        WHERE m.owner_bot_id = ?
+                          AND m.lifecycle != 'archived'
+                          AND COALESCE(m.validity_status, 'active') = 'active'
+                          AND COALESCE(m.sensitivity, 'internal') != 'restricted'
+                          AND COALESCE(m.visibility, '') != 'internal'
+                        ORDER BY l.updated_at DESC
+                        LIMIT ?
+                        """,
+                        (env.owner_bot_id, link_cap),
+                    ).fetchall()
+                    for lrow in link_rows:
+                        if not is_active_validity(
+                            lrow["validity_status"], lrow["lifecycle"], lrow["valid_to"]
+                        ):
+                            continue
+                        m_env = ScopeEnvelope.from_row(lrow)
+                        if not env.allows_knowledge_node(
+                            m_env,
+                            allow_group_public_in_private=allow_group_public_in_private,
+                            allow_shared_seed=False,
+                        ):
+                            continue
+                        person_links.append(
+                            {
+                                "memory_id": str(lrow["memory_id"]),
+                                "user_id": clean_text(lrow["user_id"], 120),
+                                "link_role": clean_text(lrow["link_role"], 32),
+                            }
+                        )
+                except sqlite3.OperationalError:
+                    person_links = []
+
+            cross_window_threads: list[dict[str, Any]] = []
+            if thread_cap > 0 and env.session_id:
+                try:
+                    t_rows = conn.execute(
+                        """
+                        SELECT id, topic, from_session, to_session, visibility
+                        FROM cross_window_threads
+                        WHERE status = 'open'
+                          AND (from_session = ? OR to_session = ?)
+                          AND lower(COALESCE(visibility, '')) IN ('shareable', 'group_public')
+                        ORDER BY updated_at DESC
+                        LIMIT ?
+                        """,
+                        (env.session_id, env.session_id, thread_cap),
+                    ).fetchall()
+                    for trow in t_rows:
+                        cross_window_threads.append(
+                            {
+                                "id": str(trow["id"]),
+                                "topic": clean_text(trow["topic"], 120),
+                                "from_session": clean_text(trow["from_session"], 120),
+                                "to_session": clean_text(trow["to_session"], 120),
+                            }
+                        )
+                except sqlite3.OperationalError:
+                    cross_window_threads = []
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "person_links": person_links,
+            "cross_window_threads": cross_window_threads,
+        }
 
     async def add_timeline_event(
         self,
