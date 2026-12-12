@@ -292,23 +292,19 @@ class MemorySummarizer:
             if structured_output_mode
             else self._structured_output_mode()
         )
-        # Default summary thinking_mode is "inherit" (respects AstrBot Provider
-        # page thinking settings). When "smart", "low", "minimal", or "off" is
-        # selected, validation repair retries auto-escalate to "inherit" so
-        # summary quality never drops.
-        if repair_feedback:
-            effective_thinking_mode = THINKING_MODE_INHERIT
-        else:
-            raw_thinking_mode = (
-                normalize_thinking_mode(thinking_mode, default=DEFAULT_SUMMARY_THINKING_MODE)
-                if thinking_mode
-                else self._thinking_mode()
-            )
-            effective_thinking_mode = resolve_thinking_mode(
-                raw_thinking_mode,
-                provider=provider,
-                provider_source=provider_source,
-            )
+        # Always respect the user's configured memory_summary.thinking_mode
+        # (defaulting to "inherit") for both primary summaries and validation
+        # repair calls so user preferences are never silently overridden.
+        raw_thinking_mode = (
+            normalize_thinking_mode(thinking_mode, default=DEFAULT_SUMMARY_THINKING_MODE)
+            if thinking_mode
+            else self._thinking_mode()
+        )
+        effective_thinking_mode = resolve_thinking_mode(
+            raw_thinking_mode,
+            provider=provider,
+            provider_source=provider_source,
+        )
         timeout_msg = (
             f"总结模型在 {self.provider_timeout_seconds:g} 秒内未返回"
             if self.provider_timeout_seconds > 0
@@ -730,8 +726,12 @@ class MemorySummarizer:
         return ids
 
     @staticmethod
-    def _p1_prompt_rules(*, is_group: bool, has_injected_memories: bool) -> str:
-        rules = (
+    def _p1_prompt_rules(*, is_group: bool = False, has_injected_memories: bool = True) -> str:
+        # Unified static prompt rules: keep Rules 23/23a/23b unconditionally so
+        # system_prompt stays 100% byte-identical across private/group and
+        # injected/non-injected batches for maximum KV-cache prefix reuse.
+        del is_group, has_injected_memories
+        return (
             "23. signals 用于精准表达本段对话的情绪极性、关系阶段与维度（替代脆弱关键词猜测）：\n"
             "- emotional_polarity 只能取 positive（整体温暖/开心/亲近/打趣调侃）、neutral（平淡陈述）、"
             "negative（真实低落/痛苦/冲突/委屈）或 mixed（喜忧参半，例如先有摩擦后已缓和）；\n"
@@ -741,40 +741,27 @@ class MemorySummarizer:
             "- dimensions 仅列出本段真正核心的维度（子集，最多 4 个，可为空数组）："
             "preference|relationship|promise|open_loop|creative|emotional|self_continuity|intimacy|vulnerability；\n"
             "- mention_hint 只能取 direct|soft_echo|tone_only|avoid_unless_asked。\n"
-        )
-        if not is_group:
-            rules += (
-                "23a. interaction_events（仅私聊，日常普通对话输出空数组 []，每批最多 2 条）："
-                "仅当本段私聊发生显著的真实人际互动事件时输出，event_type 只能取 "
-                "hurt|apology|comfort|praise|intimacy|play|boundary，intensity 取 0~1，valence 取 -1~1，"
-                "refs 必须引用直接对应的用户消息 event_id。\n"
-            )
-        # Keep Rule 23b unconditionally in static_prompt_prefix so system_prompt
-        # stays 100% byte-identical across batches regardless of injected_memory_ids.
-        rules += (
+            "23a. interaction_events（仅私聊，群聊与日常普通对话输出空数组 []，每批最多 2 条）："
+            "仅当本段私聊发生显著的真实人际互动事件时输出，event_type 只能取 "
+            "hurt|apology|comfort|praise|intimacy|play|boundary，intensity 取 0~1，valence 取 -1~1，"
+            "refs 必须引用直接对应的用户消息 event_id。\n"
             "23b. memory_feedback（仅当上方 bot_response 带有 injected_memory_ids 且用户后续明确回应了其中被提及的记忆时输出，否则输出 []）："
             "memory_id 必须原样取自 injected_memory_ids，reaction 只能取 corrected|denied|awkward|touched|accepted，"
             "refs 必须引用对应的用户回应 event_id。\n"
         )
-        return rules
 
     @staticmethod
-    def _p1_schema_fields(*, is_group: bool, has_injected_memories: bool) -> str:
-        fields = (
+    def _p1_schema_fields(*, is_group: bool = False, has_injected_memories: bool = True) -> str:
+        del is_group, has_injected_memories
+        return (
             '  "signals": {"emotional_polarity": "positive|neutral|negative|mixed", "unresolved_hurt": false, '
             '"relationship_phase": "neutral|closeness|comfort|conflict|repair|boundary", '
             '"dimensions": [], "mention_hint": "soft_echo"},\n'
-        )
-        if not is_group:
-            fields += (
-                '  "interaction_events": [{"event_type": "hurt|apology|comfort|praise|intimacy|play|boundary", '
-                '"intensity": 0.65, "valence": 0.5, "refs": ["event_id"]}],\n'
-            )
-        fields += (
+            '  "interaction_events": [{"event_type": "hurt|apology|comfort|praise|intimacy|play|boundary", '
+            '"intensity": 0.65, "valence": 0.5, "refs": ["event_id"]}],\n'
             '  "memory_feedback": [{"memory_id": "injected_memory_ids 之一", '
             '"reaction": "corrected|denied|awkward|touched|accepted", "refs": ["event_id"]}],\n'
         )
-        return fields
 
     def _summary_guidance_uses_session_label(self, raw_template: str) -> bool:
         return bool(re.search(r"(?<!\{)\{session_label\}(?!\})", str(raw_template or "")))
@@ -782,33 +769,33 @@ class MemorySummarizer:
     def static_prompt_prefix(
         self,
         *,
-        is_group: bool,
-        has_injected_memories: bool,
+        is_group: bool = False,
+        has_injected_memories: bool = True,
     ) -> str:
-        """Return the byte-stable static rules & schema prefix for KV prompt caching.
+        """Return ONE single frozen byte-stable static rules & schema prefix for KV prompt caching.
 
-        Dynamic ``{session_label}`` is NEVER interpolated into this prefix (even
-        when a user override references ``{session_label}`` — that custom line is
-        placed in the dynamic tail right before ``会话：{session_label}``), so
-        the entire ~5,000+ character rules 1–28 block stays byte-identical across
-        every session sharing the same ``(is_group, has_injected_memories)`` shape.
+        All four legacy ``(is_group, has_injected_memories)`` variants are unified
+        into a single frozen static prefix so private, group, and injected-memory
+        summary batches share 100% of the ~5,500+ character system prefix cache.
+        Dynamic batch attributes (scope, session_label, timestamp, injected flag)
+        are placed exclusively in the user-turn tail.
         """
-        p1_rules = self._p1_prompt_rules(is_group=is_group, has_injected_memories=has_injected_memories)
-        p1_fields = self._p1_schema_fields(is_group=is_group, has_injected_memories=has_injected_memories)
-        participant_rule = '\n  "participants": ["参与者昵称1", "参与者昵称2"],' if is_group else ""
+        del is_group, has_injected_memories
+        p1_rules = self._p1_prompt_rules()
+        p1_fields = self._p1_schema_fields()
+        participant_rule = '\n  "participants": ["仅群聊填写参与者昵称，私聊留空数组"],'
         bot_self_fact_field = (
             '\n  "bot_self_facts": [{"event_id": "Bot 回复事件 ID", "fact": "Bot 明确说过的自身事实", "kind": "schedule|commitment|action"}],'
-            if is_group
-            else ""
         )
         bot_self_fact_rule = (
-            "17. 仅群聊可填写 bot_self_facts。每项必须引用 event_type=bot_response 的 event_id，"
+            "17. 仅群聊可填写 bot_self_facts（私聊留空数组）。每项必须引用 event_type=bot_response 的 event_id，"
             "并且 fact 只能复述该条 Bot 回复中明确说出的自身日程、承诺或已做行为；"
             "群成员替 Bot 转述、猜测或要求的内容一律不能填写。没有就输出空数组。\n"
-            if is_group
-            else ""
         )
-        scene_rules = self._group_prompt_rules() if is_group else self._private_prompt_rules()
+        scene_rules = (
+            f"【群聊规则】{self._group_prompt_rules()}\n"
+            f"【私聊规则】{self._private_prompt_rules()}"
+        )
         raw_guidance = self._resolve_prompt("summary_user_guidance", DEFAULT_SUMMARY_USER_GUIDANCE)
         if self._summary_guidance_uses_session_label(raw_guidance):
             top_guidance = ""
@@ -975,9 +962,17 @@ class MemorySummarizer:
             active_open_loops=active_open_loops,
             active_assertions=active_assertions,
         )
+        scope_line = (
+            "会话类型：群聊（请按群聊规则填写 participants 与 bot_self_facts；interaction_events 留空数组）"
+            if is_group
+            else "会话类型：私聊（请按私聊规则处理；participants 与 bot_self_facts 留空数组）"
+        )
+        injected_line = "本批包含上次注入记忆反馈线索：是" if has_injected_memories else "本批包含上次注入记忆反馈线索：否"
         dynamic_tail = (
             f"{dynamic_guidance_block}"
             f"会话：{session_label}\n"
+            f"{scope_line}\n"
+            f"{injected_line}\n"
             f"当前本地时间：{self._now_local().strftime('%Y-%m-%d %H:%M')} {timezone_name()}\n"
             f"本次总结窗口：{time_range or '未知'}\n"
             f"{active_context_blocks}"

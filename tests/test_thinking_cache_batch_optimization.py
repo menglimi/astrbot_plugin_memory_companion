@@ -22,8 +22,10 @@ from core.service import MemoryCompanionService
 from core.structured_llm import (
     DEFAULT_SUMMARY_THINKING_MODE,
     StructuredCapabilityCache,
+    THINKING_MODE_HIGH,
     THINKING_MODE_INHERIT,
     THINKING_MODE_LOW,
+    THINKING_MODE_MEDIUM,
     THINKING_MODE_MINIMAL,
     THINKING_MODE_OFF,
     THINKING_MODE_SMART,
@@ -99,7 +101,7 @@ def test_resolve_thinking_mode_precedence_and_defaults():
     schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
     tm = schema["memory_summary"]["items"]["thinking_mode"]
     assert tm["default"] == THINKING_MODE_INHERIT
-    assert tm["options"] == ["inherit", "smart", "low", "minimal", "off"]
+    assert tm["options"] == ["inherit", "smart", "off", "minimal", "low", "medium", "high"]
     assert len(tm["labels"]) == len(tm["options"])
 
     # ConfigView.str() & alias support
@@ -488,11 +490,11 @@ async def test_summarizer_defaults_to_inherit_supports_smart_and_low_repair_esca
         )
 
     assert len(captured_calls) == 7
-    # 1) Default thinking_mode="inherit" on normal calls; explicit "low" escalates to "inherit" on repair retry; "smart" respects dedicated & custom_extra_body
+    # 1) Default thinking_mode="inherit"; explicit "low" is respected on BOTH primary summary AND repair retry; "smart" respects dedicated & custom_extra_body
     assert captured_calls[0]["thinking_mode"] == THINKING_MODE_INHERIT
     assert captured_calls[1]["thinking_mode"] == THINKING_MODE_INHERIT
     assert captured_calls[2]["thinking_mode"] == THINKING_MODE_LOW
-    assert captured_calls[3]["thinking_mode"] == THINKING_MODE_INHERIT
+    assert captured_calls[3]["thinking_mode"] == THINKING_MODE_LOW
     assert captured_calls[4]["thinking_mode"] == THINKING_MODE_LOW
     assert captured_calls[5]["thinking_mode"] == THINKING_MODE_INHERIT
     assert captured_calls[6]["thinking_mode"] == THINKING_MODE_INHERIT
@@ -798,3 +800,121 @@ async def test_boolean_gate_defaults_to_inherit_and_guards_tiny_max_tokens_on_th
     assert len(rej.calls) == 2
     assert "reasoning_effort" not in rej.calls[1]
     assert "max_tokens" not in rej.calls[1]
+
+
+@pytest.mark.asyncio
+async def test_explicit_medium_high_thinking_propagation_and_unified_single_static_prefix():
+    cache = StructuredCapabilityCache()
+    schema = get_recall_worthiness_schema()
+
+    g4_pro = _FakeGeminiProvider("gemini-4-pro")
+    for mode in (THINKING_MODE_MEDIUM, THINKING_MODE_HIGH):
+        await call_structured_json(
+            g4_pro,
+            task="summary",
+            schema_name="gate",
+            schema=schema,
+            system_prompt="JSON",
+            prompt="hi",
+            thinking_mode=mode,
+            capability_cache=cache,
+        )
+    assert "MEDIUM" in str(getattr(g4_pro.seen_configs[0].thinking_config, "thinking_level", "")).upper()
+    assert "HIGH" in str(getattr(g4_pro.seen_configs[1].thinking_config, "thinking_level", "")).upper()
+
+    g25 = _FakeGeminiProvider("gemini-2.5-pro", initial_budget=1024)
+    for mode in (THINKING_MODE_MEDIUM, THINKING_MODE_HIGH):
+        await call_structured_json(
+            g25,
+            task="summary",
+            schema_name="gate",
+            schema=schema,
+            system_prompt="JSON",
+            prompt="hi",
+            thinking_mode=mode,
+            capability_cache=cache,
+        )
+    assert [c.thinking_config.thinking_budget for c in g25.seen_configs] == [2048, 8192]
+
+    oai = _FakeOpenAIProvider(dialect_type="openai")
+    for mode in (THINKING_MODE_MEDIUM, THINKING_MODE_HIGH):
+        await call_structured_json(
+            oai,
+            task="summary",
+            schema_name="gate",
+            schema=schema,
+            system_prompt="JSON",
+            prompt="hi",
+            thinking_mode=mode,
+            capability_cache=cache,
+        )
+    assert [p["reasoning_effort"] for p in oai.seen_payloads] == ["medium", "high"]
+
+    # Unified single frozen static prefix across all 4 (is_group x has_injected_memories) combinations
+    summarizer = MemorySummarizer(provider_timeout_seconds=10)
+    p_priv_no = summarizer.static_prompt_prefix(is_group=False, has_injected_memories=False)
+    p_priv_yes = summarizer.static_prompt_prefix(is_group=False, has_injected_memories=True)
+    p_grp_no = summarizer.static_prompt_prefix(is_group=True, has_injected_memories=False)
+    p_grp_yes = summarizer.static_prompt_prefix(is_group=True, has_injected_memories=True)
+    assert p_priv_no == p_priv_yes == p_grp_no == p_grp_yes
+
+
+@pytest.mark.asyncio
+async def test_l1_short_message_embedding_cache_and_batch_coalescing_and_advisory():
+    from core.vector_search import clear_short_message_embedding_cache, short_message_embedding_cache_stats
+
+    clear_short_message_embedding_cache()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        service = MemoryCompanionService(context=None, config={}, plugin_root=ROOT, data_dir=Path(tmp))
+        service._background_grace_seconds = 0.0
+        try:
+            class _BatchEmbProvider:
+                def __init__(self):
+                    self.provider_config = {"id": "emb-1", "model": "qwen3-emb"}
+                    self.single_calls = 0
+                    self.batch_calls = 0
+                    self.seen_batches: list[list[str]] = []
+
+                async def get_embedding(self, text: str):
+                    self.single_calls += 1
+                    return [1.0, 0.0, float(len(text))]
+
+                async def get_embeddings(self, texts: list[str]):
+                    self.batch_calls += 1
+                    self.seen_batches.append(list(texts))
+                    return [[1.0, 0.0, float(len(t))] for t in texts]
+
+            prov = _BatchEmbProvider()
+            v1 = await service._embed_text_with_provider(prov, "周末去吃火锅", provider_id="emb-1", usage_task="memory_embedding")
+            v2 = await service._embed_text_with_provider(prov, "  周末去吃火锅 ", provider_id="emb-1", usage_task="memory_embedding")
+            assert prov.single_calls == 1
+            assert len(v1) == 3 and len(v2) == 3
+            stats = short_message_embedding_cache_stats()
+            assert stats["hits"] >= 1
+
+            # Batch coalescing: "周末去吃火锅" is an L1 hit; duplicated "明天见" sent only once!
+            batch_vecs = await service._embed_texts_batch_with_provider(
+                prov,
+                ["周末去吃火锅", "明天见", "明天见", "一起看电影"],
+                provider_id="emb-1",
+            )
+            assert len(batch_vecs) == 4
+            assert prov.batch_calls == 1
+            assert prov.seen_batches == [["明天见", "一起看电影"]]
+            assert batch_vecs[1] == batch_vecs[2]
+
+            # High summary output advisory (purely informational, keeps inherit default untouched)
+            service._token_usage = {
+                "by_task": {
+                    "memory_summary": {"calls": 5, "output_tokens": 45000, "total_tokens": 60000}
+                }
+            }
+            summary = service.token_usage_summary()
+            advisory = summary["diagnostics"].get("summary_output_advisory")
+            assert advisory is not None
+            assert advisory["code"] == "high_summary_output_tokens"
+            assert advisory["current_thinking_mode"] == "inherit"
+            assert service._summary_thinking_mode() == "inherit"
+        finally:
+            await service.aclose()
+            clear_short_message_embedding_cache()

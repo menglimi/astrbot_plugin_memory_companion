@@ -593,13 +593,17 @@ def _sanitize_context_content(value: Any) -> tuple[Any, bool, bool]:
     return value, False, False
 
 
-def sanitize_request_history(req: Any, *, clean_proactive_guidance: bool = False) -> dict[str, int]:
-    """只清理本插件自己注入到请求历史里的临时片段。
+def sanitize_request_history(
+    req: Any,
+    *,
+    clean_proactive_guidance: bool = False,
+    allow_context_mutation: bool | None = None,
+) -> dict[str, int]:
+    """清理或只读检查历史残留；传入 ``allow_context_mutation=False`` 时严禁改写/重排 ``req.contexts``。
 
-    以前默认开启时，这里会直接改写 req.contexts：删掉含 send_message_to_user 的
-    整行、把【内在约束】等标题块吞到空行——这些内容可能是用户历史或别的插件写
-    的，等于和宿主/其它插件抢上下文。现在只处理能证明是本插件生态写入的条目
-    （见 _is_own_proactive_fragment），其余原样保留；整个开关默认关闭。
+    默认 ``clean_proactive_guidance=False`` 不触碰任何历史；直接测试/维护显式开启
+    ``clean_proactive_guidance=True`` 时沿用历史清理语义，而前台 ``on_llm_request``
+    热路径固定传入 ``allow_context_mutation=False`` 以消除 ``order_drift`` KV-Cache 击穿。
     """
     zero = {"before": 0, "after": 0, "removed": 0, "cleaned": 0}
     if not clean_proactive_guidance:
@@ -608,6 +612,7 @@ def sanitize_request_history(req: Any, *, clean_proactive_guidance: bool = False
     if not isinstance(contexts, list):
         return zero
 
+    mutate = bool(clean_proactive_guidance) if allow_context_mutation is None else bool(allow_context_mutation)
     cleaned_contexts: list[Any] = []
     cleaned_count = 0
     removed = 0
@@ -626,6 +631,9 @@ def sanitize_request_history(req: Any, *, clean_proactive_guidance: bool = False
         if not _is_own_proactive_fragment(item):
             cleaned_contexts.append(item)
             continue
+        if not mutate:
+            cleaned_contexts.append(item)
+            continue
         cleaned_item, changed, drop = _sanitize_context_content(item)
         if drop:
             removed += 1
@@ -633,7 +641,7 @@ def sanitize_request_history(req: Any, *, clean_proactive_guidance: bool = False
         if changed:
             cleaned_count += 1
         cleaned_contexts.append(cleaned_item)
-    if removed or cleaned_count:
+    if mutate and (removed or cleaned_count):
         req.contexts = cleaned_contexts
     return {
         "before": len(contexts),
@@ -643,7 +651,19 @@ def sanitize_request_history(req: Any, *, clean_proactive_guidance: bool = False
     }
 
 
-def remove_temp_text(req: Any, header: str, footer: str) -> int:
+def remove_temp_text(
+    req: Any,
+    header: str,
+    footer: str,
+    *,
+    strip_contexts: bool = False,
+) -> int:
+    """Strip marked temporary blocks from current-turn surfaces without mutating ``req.contexts``.
+
+    Historical ``req.contexts`` MUST stay index-stable across turns to preserve
+    provider KV-cache prefixes (eliminating mid-history ``order_drift``). Callers
+    that genuinely require legacy history stripping must pass ``strip_contexts=True``.
+    """
     removed = 0
     parts = getattr(req, "extra_user_content_parts", None)
     if isinstance(parts, list):
@@ -663,17 +683,18 @@ def remove_temp_text(req: Any, header: str, footer: str) -> int:
             req.prompt = cleaned
             removed += 1
 
-    contexts = getattr(req, "contexts", None)
-    if isinstance(contexts, list):
-        kept = []
-        for item in contexts:
-            text = _plain_request_text(item)
-            if isinstance(text, str) and header in text and footer in text:
-                removed += 1
-                continue
-            kept.append(item)
-        if len(kept) != len(contexts):
-            req.contexts = kept
+    if strip_contexts:
+        contexts = getattr(req, "contexts", None)
+        if isinstance(contexts, list):
+            kept = []
+            for item in contexts:
+                text = _plain_request_text(item)
+                if isinstance(text, str) and header in text and footer in text:
+                    removed += 1
+                    continue
+                kept.append(item)
+            if len(kept) != len(contexts):
+                req.contexts = kept
     return removed
 
 

@@ -10,7 +10,7 @@ import os
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 import shutil
 import sqlite3
@@ -2835,6 +2835,31 @@ class MemoryStore(SummaryBatchStore):
                     updated_at TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS memory_image_assets (
+                    id TEXT PRIMARY KEY,
+                    content_sha256 TEXT NOT NULL DEFAULT '',
+                    dhash64 TEXT NOT NULL DEFAULT '',
+                    scope TEXT NOT NULL DEFAULT '',
+                    owner_bot_id TEXT NOT NULL DEFAULT '',
+                    persona_id TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    group_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT 'private_pair',
+                    caption TEXT NOT NULL DEFAULT '',
+                    embedding_blob BLOB,
+                    linked_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    first_seen_at TEXT NOT NULL DEFAULT '',
+                    last_seen_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_mia_scope_dhash
+                    ON memory_image_assets(owner_bot_id, persona_id, scope, group_id, session_id, dhash64);
+                CREATE INDEX IF NOT EXISTS idx_mia_sha256
+                    ON memory_image_assets(content_sha256);
+                CREATE INDEX IF NOT EXISTS idx_mia_last_seen
+                    ON memory_image_assets(last_seen_at DESC);
+
                 CREATE TABLE IF NOT EXISTS review_queue (
                     id TEXT PRIMARY KEY,
                     memory_id TEXT NOT NULL DEFAULT '',
@@ -3650,18 +3675,29 @@ class MemoryStore(SummaryBatchStore):
 
     def _refresh_memories_stats_if_needed_sync(self, pre_memory_indexes: set[str]) -> None:
         """Run ANALYZE memories only when indexes were newly added or stats are missing."""
+        required_stats = {
+            "idx_memories_session_order",
+            "idx_memories_list_order",
+            "idx_memories_validity_list_order",
+            "idx_memories_time_order_updated_nullif",
+            "idx_memories_archive_time_order_nullif",
+            "idx_memories_archive_importance_time_nullif",
+        }
+        try:
+            has_bitemporal_rows = (
+                self._conn.execute(
+                    "SELECT 1 FROM memories WHERE valid_from != '' AND valid_to != '' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            if has_bitemporal_rows:
+                required_stats.add("idx_memories_bitemporal_window")
+        except sqlite3.OperationalError:
+            pass
         self._refresh_table_stats_if_needed_sync(
             "memories",
             pre_memory_indexes,
-            {
-                "idx_memories_session_order",
-                "idx_memories_list_order",
-                "idx_memories_validity_list_order",
-                "idx_memories_time_order_updated_nullif",
-                "idx_memories_archive_time_order_nullif",
-                "idx_memories_archive_importance_time_nullif",
-                "idx_memories_bitemporal_window",
-            },
+            required_stats,
         )
 
     def _refresh_knowledge_nodes_stats_if_needed_sync(self, pre_knowledge_indexes: set[str]) -> None:
@@ -17502,6 +17538,663 @@ class MemoryStore(SummaryBatchStore):
                 break
         return labels[:limit]
 
+    # ------------------------------------------------------------------
+    # Multimodal Visual Image Memory (memory_image_assets, ScopeEnvelope-gated)
+    # ------------------------------------------------------------------
+
+    async def upsert_image_asset(
+        self,
+        *,
+        content_sha256: str,
+        dhash64: str = "",
+        scope: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        user_id: str = "",
+        visibility: str = "private_pair",
+        caption: str = "",
+        embedding_blob: bytes | None = None,
+        memory_id: str = "",
+        max_hamming: int = 6,
+    ) -> dict[str, Any]:
+        return await self._run_sync(
+            self._upsert_image_asset_sync,
+            content_sha256,
+            dhash64,
+            scope,
+            owner_bot_id,
+            persona_id,
+            session_id,
+            group_id,
+            user_id,
+            visibility,
+            caption,
+            embedding_blob,
+            memory_id,
+            max_hamming,
+        )
+
+    def _upsert_image_asset_sync(
+        self,
+        content_sha256: str,
+        dhash64: str = "",
+        scope: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        user_id: str = "",
+        visibility: str = "private_pair",
+        caption: str = "",
+        embedding_blob: bytes | None = None,
+        memory_id: str = "",
+        max_hamming: int = 6,
+    ) -> dict[str, Any]:
+        sha = clean_text(content_sha256, 128).lower()
+        dhash = clean_text(dhash64, 32).lower()
+        norm_scope = clean_text(scope, 32).lower() or "private"
+        norm_bot = clean_text(owner_bot_id, 120)
+        norm_persona = clean_text(persona_id, 120)
+        norm_session = clean_text(session_id, 160)
+        norm_group = clean_text(group_id, 120) if norm_scope == "group" else ""
+        norm_user = clean_text(user_id, 120)
+        norm_vis = clean_text(visibility, 32).lower() or (
+            "group_public" if norm_scope == "group" else "private_pair"
+        )
+        norm_caption = clean_text(caption, 400)
+        norm_mem_id = clean_text(memory_id, 120)
+        now = utc_now()
+
+        with self._lock:
+            existing: sqlite3.Row | None = None
+            # Only deduplicate inside the EXACT same domain (never merge private <-> group!)
+            if norm_scope == "group":
+                domain_sql = (
+                    "owner_bot_id = ? AND persona_id = ? AND scope = 'group' AND group_id = ?"
+                )
+                domain_params: list[Any] = [norm_bot, norm_persona, norm_group]
+            else:
+                domain_sql = (
+                    "owner_bot_id = ? AND persona_id = ? AND scope = ? AND session_id = ?"
+                )
+                domain_params = [norm_bot, norm_persona, norm_scope, norm_session]
+
+            if sha:
+                existing = self._conn.execute(
+                    f"""
+                    SELECT id, content_sha256, dhash64, caption, embedding_blob,
+                           linked_memory_ids_json, seen_count, first_seen_at, last_seen_at
+                    FROM memory_image_assets
+                    WHERE {domain_sql} AND content_sha256 = ?
+                    LIMIT 1
+                    """,
+                    [*domain_params, sha],
+                ).fetchone()
+
+            if existing is None and dhash:
+                cand_rows = self._conn.execute(
+                    f"""
+                    SELECT id, content_sha256, dhash64, caption, embedding_blob,
+                           linked_memory_ids_json, seen_count, first_seen_at, last_seen_at
+                    FROM memory_image_assets
+                    WHERE {domain_sql} AND dhash64 != ''
+                    ORDER BY last_seen_at DESC
+                    LIMIT 200
+                    """,
+                    domain_params,
+                ).fetchall()
+                try:
+                    probe_int = int(dhash, 16)
+                except ValueError:
+                    probe_int = None
+                if probe_int is not None:
+                    best_dist = max(0, int(max_hamming)) + 1
+                    for crow in cand_rows:
+                        cdh = str(crow["dhash64"] or "")
+                        if not cdh:
+                            continue
+                        try:
+                            dist = (probe_int ^ int(cdh, 16)).bit_count()
+                        except ValueError:
+                            continue
+                        if dist <= max(0, int(max_hamming)) and dist < best_dist:
+                            best_dist = dist
+                            existing = crow
+
+            if existing is not None:
+                aid = str(existing["id"])
+                prev_links = json_loads(existing["linked_memory_ids_json"], [])
+                if not isinstance(prev_links, list):
+                    prev_links = []
+                links = list(dict.fromkeys(clean_text(x, 120) for x in prev_links if clean_text(x, 120)))
+                if norm_mem_id and norm_mem_id not in links:
+                    links.append(norm_mem_id)
+                links = links[-16:]
+                prev_caption = clean_text(existing["caption"], 400)
+                merged_caption = norm_caption or prev_caption
+                caption_changed = bool(norm_caption and norm_caption != prev_caption)
+                merged_blob = embedding_blob if embedding_blob is not None else existing["embedding_blob"]
+                merged_dhash = clean_text(existing["dhash64"], 32) or dhash
+                new_count = int(existing["seen_count"] or 1) + 1
+                self._conn.execute(
+                    """
+                    UPDATE memory_image_assets
+                    SET dhash64 = ?,
+                        caption = ?,
+                        embedding_blob = ?,
+                        linked_memory_ids_json = ?,
+                        seen_count = ?,
+                        last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        merged_dhash,
+                        merged_caption,
+                        merged_blob,
+                        json_dumps(links),
+                        new_count,
+                        now,
+                        aid,
+                    ),
+                )
+                self._conn.commit()
+                return {
+                    "id": aid,
+                    "deduplicated": True,
+                    "content_sha256": str(existing["content_sha256"] or sha),
+                    "dhash64": merged_dhash,
+                    "caption": merged_caption,
+                    "caption_changed": caption_changed,
+                    "has_embedding": merged_blob is not None,
+                    "linked_memory_ids": links,
+                    "seen_count": new_count,
+                    "first_seen_at": str(existing["first_seen_at"] or now),
+                    "last_seen_at": now,
+                }
+
+            aid = new_id("img")
+            links = [norm_mem_id] if norm_mem_id else []
+            self._conn.execute(
+                """
+                INSERT INTO memory_image_assets (
+                    id, content_sha256, dhash64, scope, owner_bot_id, persona_id,
+                    session_id, group_id, user_id, visibility, caption,
+                    embedding_blob, linked_memory_ids_json, seen_count,
+                    first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    aid,
+                    sha,
+                    dhash,
+                    norm_scope,
+                    norm_bot,
+                    norm_persona,
+                    norm_session,
+                    norm_group,
+                    norm_user,
+                    norm_vis,
+                    norm_caption,
+                    embedding_blob,
+                    json_dumps(links),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return {
+                "id": aid,
+                "deduplicated": False,
+                "content_sha256": sha,
+                "dhash64": dhash,
+                "caption": norm_caption,
+                "caption_changed": bool(norm_caption),
+                "has_embedding": embedding_blob is not None,
+                "linked_memory_ids": links,
+                "seen_count": 1,
+                "first_seen_at": now,
+                "last_seen_at": now,
+            }
+
+    async def update_image_asset_embedding(
+        self,
+        asset_id: str,
+        embedding_blob: bytes,
+        *,
+        expected_caption: str = "",
+    ) -> bool:
+        return await self._run_sync(
+            self._update_image_asset_embedding_sync,
+            asset_id,
+            embedding_blob,
+            expected_caption,
+        )
+
+    def _update_image_asset_embedding_sync(
+        self,
+        asset_id: str,
+        embedding_blob: bytes,
+        expected_caption: str = "",
+    ) -> bool:
+        aid = clean_text(asset_id, 120)
+        if not aid or not embedding_blob:
+            return False
+        exp_cap = clean_text(expected_caption, 400)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT caption FROM memory_image_assets WHERE id = ? LIMIT 1",
+                (aid,),
+            ).fetchone()
+            if row is None:
+                return False
+            if exp_cap and clean_text(row["caption"], 400) != exp_cap:
+                return False
+            cur = self._conn.execute(
+                "UPDATE memory_image_assets SET embedding_blob = ? WHERE id = ?",
+                (bytes(embedding_blob), aid),
+            )
+            self._conn.commit()
+            return bool(cur.rowcount)
+
+    async def bind_image_assets_to_memory(
+        self,
+        *,
+        memory_id: str,
+        scope: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        user_id: str = "",
+        asset_ids: list[str] | tuple[str, ...] = (),
+        caption: str = "",
+        captions_by_asset_id: dict[str, str] | None = None,
+        caption_resolver: Any = None,
+        window_start: str = "",
+        window_end: str = "",
+        window_slack_seconds: int = 120,
+        overwrite_caption: bool = False,
+    ) -> list[dict[str, Any]]:
+        return await self._run_sync(
+            self._bind_image_assets_to_memory_sync,
+            memory_id,
+            scope,
+            owner_bot_id,
+            persona_id,
+            session_id,
+            group_id,
+            user_id,
+            list(asset_ids or ()),
+            caption,
+            dict(captions_by_asset_id) if isinstance(captions_by_asset_id, dict) else None,
+            caption_resolver,
+            window_start,
+            window_end,
+            window_slack_seconds,
+            overwrite_caption,
+        )
+
+    def _bind_image_assets_to_memory_sync(
+        self,
+        memory_id: str,
+        scope: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        user_id: str = "",
+        asset_ids: list[str] | None = None,
+        caption: str = "",
+        captions_by_asset_id: dict[str, str] | None = None,
+        caption_resolver: Any = None,
+        window_start: str = "",
+        window_end: str = "",
+        window_slack_seconds: int = 120,
+        overwrite_caption: bool = False,
+    ) -> list[dict[str, Any]]:
+        from .image_memory import (
+            DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+            parse_iso_utc,
+            sanitize_image_caption,
+        )
+
+        norm_mem_id = clean_text(memory_id, 120)
+        if not norm_mem_id:
+            return []
+        norm_scope = clean_text(scope, 32).lower() or "private"
+        norm_bot = clean_text(owner_bot_id, 120)
+        norm_persona = clean_text(persona_id, 120)
+        norm_session = clean_text(session_id, 160)
+        norm_group = clean_text(group_id, 120) if norm_scope == "group" else ""
+        norm_user = clean_text(user_id, 120)
+        norm_caption = sanitize_image_caption(
+            caption,
+            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+        )
+
+        env = ScopeEnvelope.from_fields(
+            owner_bot_id=norm_bot,
+            persona_id=norm_persona,
+            scope=norm_scope,
+            group_id=norm_group,
+            session_id=norm_session,
+            user_id=norm_user,
+        )
+        if env.has_attribution_conflict:
+            return []
+        if norm_scope == "group":
+            if not norm_group:
+                return []
+            domain_sql = (
+                "owner_bot_id = ? AND persona_id = ? AND scope = 'group' AND group_id = ?"
+            )
+            domain_params: list[Any] = [norm_bot, norm_persona, norm_group]
+        else:
+            if not norm_session:
+                return []
+            domain_sql = (
+                "owner_bot_id = ? AND persona_id = ? AND scope = ? AND session_id = ?"
+            )
+            domain_params = [norm_bot, norm_persona, norm_scope, norm_session]
+
+        explicit_ids = list(
+            dict.fromkeys(
+                clean_text(x, 120)
+                for x in (asset_ids or ())
+                if clean_text(x, 120)
+            )
+        )[:16]
+        start_dt = parse_iso_utc(window_start)
+        end_dt = parse_iso_utc(window_end)
+        if start_dt is not None and end_dt is None:
+            end_dt = start_dt
+        elif end_dt is not None and start_dt is None:
+            start_dt = end_dt
+        if start_dt is not None and end_dt is not None and end_dt < start_dt:
+            start_dt, end_dt = end_dt, start_dt
+        slack = timedelta(seconds=max(0, int(window_slack_seconds or 0)))
+
+        if not explicit_ids and start_dt is None:
+            return []
+
+        with self._lock:
+            if not self._table_exists_sync("memory_image_assets"):
+                return []
+            matched_rows: dict[str, sqlite3.Row] = {}
+            if explicit_ids:
+                placeholders = ",".join("?" for _ in explicit_ids)
+                rows_by_id = self._conn.execute(
+                    f"""
+                    SELECT id, scope, owner_bot_id, persona_id, session_id, group_id, user_id,
+                           visibility, caption, embedding_blob, linked_memory_ids_json,
+                           seen_count, first_seen_at, last_seen_at
+                    FROM memory_image_assets
+                    WHERE {domain_sql} AND id IN ({placeholders})
+                    """,
+                    [*domain_params, *explicit_ids],
+                ).fetchall()
+                for r in rows_by_id:
+                    matched_rows[str(r["id"])] = r
+
+            if start_dt is not None and end_dt is not None:
+                lo = start_dt - slack
+                hi = end_dt + slack
+                cand_rows = self._conn.execute(
+                    f"""
+                    SELECT id, scope, owner_bot_id, persona_id, session_id, group_id, user_id,
+                           visibility, caption, embedding_blob, linked_memory_ids_json,
+                           seen_count, first_seen_at, last_seen_at
+                    FROM memory_image_assets
+                    WHERE {domain_sql}
+                    ORDER BY last_seen_at DESC
+                    LIMIT 200
+                    """,
+                    domain_params,
+                ).fetchall()
+                for r in cand_rows:
+                    aid = str(r["id"])
+                    if aid in matched_rows:
+                        continue
+                    seen_candidates = (
+                        parse_iso_utc(r["last_seen_at"]),
+                        parse_iso_utc(r["first_seen_at"]),
+                    )
+                    if any(dt is not None and lo <= dt <= hi for dt in seen_candidates):
+                        matched_rows[aid] = r
+
+            if not matched_rows:
+                return []
+
+            total_matched = len(matched_rows)
+            updated: list[dict[str, Any]] = []
+            for aid, row in matched_rows.items():
+                row_env = ScopeEnvelope.from_record(
+                    {
+                        "owner_bot_id": row["owner_bot_id"],
+                        "persona_id": row["persona_id"],
+                        "scope": row["scope"],
+                        "visibility": row["visibility"],
+                        "group_id": row["group_id"],
+                        "session_id": row["session_id"],
+                    }
+                )
+                if not env.allows_knowledge_node(
+                    row_env,
+                    allow_group_public_in_private=False,
+                    allow_shared_seed=False,
+                ):
+                    continue
+                prev_links = json_loads(row["linked_memory_ids_json"], [])
+                if not isinstance(prev_links, list):
+                    prev_links = []
+                links = list(
+                    dict.fromkeys(clean_text(x, 120) for x in prev_links if clean_text(x, 120))
+                )
+                link_added = norm_mem_id not in links
+                if link_added:
+                    links.append(norm_mem_id)
+                links = links[-16:]
+
+                prev_caption = clean_text(row["caption"], 400)
+                if overwrite_caption or not prev_caption:
+                    if isinstance(captions_by_asset_id, dict) and aid in captions_by_asset_id:
+                        candidate_caption = sanitize_image_caption(
+                            captions_by_asset_id.get(aid),
+                            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+                        )
+                    elif callable(caption_resolver):
+                        try:
+                            resolved_raw = caption_resolver(
+                                {
+                                    "id": aid,
+                                    "user_id": str(row["user_id"] or ""),
+                                    "scope": str(row["scope"] or norm_scope),
+                                    "group_id": str(row["group_id"] or norm_group),
+                                    "session_id": str(row["session_id"] or norm_session),
+                                    "first_seen_at": str(row["first_seen_at"] or ""),
+                                    "last_seen_at": str(row["last_seen_at"] or ""),
+                                    "total_bound_assets": total_matched,
+                                }
+                            )
+                        except Exception:
+                            resolved_raw = ""
+                        candidate_caption = sanitize_image_caption(
+                            resolved_raw,
+                            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+                        )
+                    else:
+                        candidate_caption = norm_caption
+                    if candidate_caption:
+                        merged_caption = candidate_caption
+                        caption_updated = merged_caption != prev_caption
+                    else:
+                        merged_caption = prev_caption
+                        caption_updated = False
+                else:
+                    merged_caption = prev_caption
+                    caption_updated = False
+
+                if link_added or caption_updated:
+                    self._conn.execute(
+                        """
+                        UPDATE memory_image_assets
+                        SET caption = ?,
+                            linked_memory_ids_json = ?
+                        WHERE id = ?
+                        """,
+                        (merged_caption, json_dumps(links), aid),
+                    )
+                updated.append(
+                    {
+                        "id": aid,
+                        "caption": merged_caption,
+                        "caption_updated": caption_updated,
+                        "has_embedding": row["embedding_blob"] is not None,
+                        "linked_memory_ids": links,
+                        "seen_count": max(1, int(row["seen_count"] or 1)),
+                    }
+                )
+            if updated:
+                self._conn.commit()
+            return updated
+
+    async def list_scoped_image_assets(
+        self,
+        *,
+        scope: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        user_id: str = "",
+        strict_session_only: bool = False,
+        allow_group_public_in_private: bool = False,
+        envelope: ScopeEnvelope | None = None,
+        limit: int = 256,
+    ) -> list[dict[str, Any]]:
+        return await self._run_sync(
+            self._list_scoped_image_assets_sync,
+            scope,
+            session_id,
+            group_id,
+            owner_bot_id,
+            persona_id,
+            user_id,
+            strict_session_only,
+            allow_group_public_in_private,
+            envelope,
+            limit,
+        )
+
+    def _list_scoped_image_assets_sync(
+        self,
+        scope: str = "",
+        session_id: str = "",
+        group_id: str = "",
+        owner_bot_id: str = "",
+        persona_id: str = "",
+        user_id: str = "",
+        strict_session_only: bool = False,
+        allow_group_public_in_private: bool = False,
+        envelope: ScopeEnvelope | None = None,
+        limit: int = 256,
+    ) -> list[dict[str, Any]]:
+        env = envelope or ScopeEnvelope.from_fields(
+            owner_bot_id=owner_bot_id,
+            persona_id=persona_id,
+            scope=scope,
+            group_id=group_id,
+            session_id=session_id,
+            user_id=user_id,
+            strict_session_only=strict_session_only,
+        )
+        if env.has_attribution_conflict:
+            return []
+        safe_limit = max(1, min(1000, int(limit or 256)))
+        sql_filter, params = self._knowledge_entity_sql_filter(
+            "a",
+            env,
+            allow_group_public_in_private=allow_group_public_in_private,
+            allow_shared_seed=False,
+        )
+        with self._read_conn_sync() as conn:
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT a.id, a.content_sha256, a.dhash64, a.scope, a.owner_bot_id,
+                           a.persona_id, a.session_id, a.group_id, a.user_id,
+                           a.visibility, a.caption, a.embedding_blob,
+                           a.linked_memory_ids_json, a.seen_count,
+                           a.first_seen_at, a.last_seen_at
+                    FROM memory_image_assets a
+                    WHERE 1 = 1 {sql_filter}
+                    ORDER BY a.last_seen_at DESC
+                    LIMIT ?
+                    """,
+                    [*params, safe_limit],
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            row_env = ScopeEnvelope.from_record(
+                {
+                    "owner_bot_id": row["owner_bot_id"],
+                    "persona_id": row["persona_id"],
+                    "scope": row["scope"],
+                    "visibility": row["visibility"],
+                    "group_id": row["group_id"],
+                    "session_id": row["session_id"],
+                }
+            )
+            if not env.allows_knowledge_node(
+                row_env,
+                allow_group_public_in_private=allow_group_public_in_private,
+                allow_shared_seed=False,
+            ):
+                continue
+            links = json_loads(row["linked_memory_ids_json"], [])
+            if not isinstance(links, list):
+                links = []
+            results.append(
+                {
+                    "id": str(row["id"]),
+                    "content_sha256": str(row["content_sha256"] or ""),
+                    "dhash64": str(row["dhash64"] or ""),
+                    "scope": str(row["scope"] or ""),
+                    "owner_bot_id": str(row["owner_bot_id"] or ""),
+                    "persona_id": str(row["persona_id"] or ""),
+                    "session_id": str(row["session_id"] or ""),
+                    "group_id": str(row["group_id"] or ""),
+                    "user_id": str(row["user_id"] or ""),
+                    "visibility": str(row["visibility"] or ""),
+                    "caption": clean_text(row["caption"], 400),
+                    "embedding_blob": row["embedding_blob"],
+                    "linked_memory_ids": [clean_text(x, 120) for x in links if clean_text(x, 120)],
+                    "seen_count": max(1, int(row["seen_count"] or 1)),
+                    "first_seen_at": str(row["first_seen_at"] or ""),
+                    "last_seen_at": str(row["last_seen_at"] or ""),
+                }
+            )
+        return results
+
+    async def delete_image_assets_for_session(self, session_id: str) -> int:
+        return await self._run_sync(self._delete_image_assets_for_session_sync, session_id)
+
+    def _delete_image_assets_for_session_sync(self, session_id: str) -> int:
+        sid = clean_text(session_id, 160)
+        if not sid:
+            return 0
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM memory_image_assets WHERE session_id = ?",
+                (sid,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     async def add_timeline_event(
         self,
         *,
@@ -17535,6 +18228,8 @@ class MemoryStore(SummaryBatchStore):
         "source_group_id",
         "source_group_name",
         "reply_chain",
+        "image_asset_ids",
+        "image_refs",
     )
 
     @staticmethod
@@ -26862,6 +27557,15 @@ class MemoryStore(SummaryBatchStore):
                         identity_params.append(platform)
                     deleted["identities"] = self._delete_where(
                         "identities", identity_where, identity_params
+                    )
+                if self._table_exists_sync("memory_image_assets"):
+                    img_params: list[Any] = [user_id]
+                    img_where = "user_id=?"
+                    if filter_by_bot:
+                        img_where += " AND COALESCE(owner_bot_id, '')=?"
+                        img_params.append(target_bot_id)
+                    deleted["memory_image_assets"] = self._delete_where(
+                        "memory_image_assets", img_where, img_params
                     )
                 if self._table_exists_sync("identity_relations"):
                     rel_params: list[Any] = [user_id]

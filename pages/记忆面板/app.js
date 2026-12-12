@@ -13211,9 +13211,11 @@ const CONFIG_OPTION_LABELS = {
   "memory_summary.thinking_mode": {
     inherit: "默认 · 跟随模型提供商设置（inherit）",
     smart: "智能省流 · 复用未手配主模型时自动 low（smart）",
-    low: "低档思考 · 复用高思考主模型省流建议（low）",
-    minimal: "极简思考 · 更低延迟与思考开销（minimal）",
     off: "关闭思考 · 最低延迟（off）",
+    minimal: "极简思考 · 更低延迟与思考开销（minimal）",
+    low: "低档思考 · 复用高思考主模型省流建议（low）",
+    medium: "中档思考 · 平衡推理与成本（medium）",
+    high: "高档思考 · 最高推理深度（high）",
   },
   "conversation_memory.group_capture_mode": {
     auto: "自动（沿用已有设置）",
@@ -13342,11 +13344,11 @@ const THINKING_MODE_CHOICES = {
     code: "smart",
     desc: "仅在未配专用总结模型且主/回退模型未手配思考参数时用 low，尊重专用模型与 custom_extra_body",
   },
-  low: {
-    title: "低档思考",
-    tag: "省流建议",
-    code: "low",
-    desc: "复用高思考主模型时显著降低后台总结 Token 消耗，校验失败自动升档重试",
+  off: {
+    title: "关闭思考",
+    tag: "最低延迟",
+    code: "off",
+    desc: "尽量关闭后台推理思考，追求最快返回（推理模型遇拒自动回退不报错）",
   },
   minimal: {
     title: "极简思考",
@@ -13354,11 +13356,23 @@ const THINKING_MODE_CHOICES = {
     code: "minimal",
     desc: "以最低可用思考预算执行总结，不支持 minimal 的模型自动平滑回落至 low",
   },
-  off: {
-    title: "关闭思考",
-    tag: "最低延迟",
-    code: "off",
-    desc: "尽量关闭后台推理思考，追求最快返回（推理模型遇拒自动回退不报错）",
+  low: {
+    title: "低档思考",
+    tag: "省流建议",
+    code: "low",
+    desc: "复用高思考主模型时显著降低后台总结 Token 消耗，校验失败自动升档重试",
+  },
+  medium: {
+    title: "中档思考",
+    tag: "平衡",
+    code: "medium",
+    desc: "以中等推理预算执行后台总结，适合复杂多轮长对话提炼",
+  },
+  high: {
+    title: "高档思考",
+    tag: "深度推理",
+    code: "high",
+    desc: "显式要求高档推理深度（Token 开销最高，仅在特别需要时选用）",
   },
 };
 

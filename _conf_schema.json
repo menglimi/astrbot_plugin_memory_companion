@@ -519,22 +519,26 @@
       },
       "thinking_mode": {
         "description": "总结思考强度",
-        "hint": "控制阶段性记忆总结的推理思考档位。默认 inherit（跟随模型提供商设置），不会改动你在 AstrBot 模型提供商页配置的思考参数；若未单独配置总结模型、直接复用高思考主对话模型，推荐改选 smart（仅在复用未手配思考参数的主/回退模型时自动降为 low，尊重专用总结模型与 custom_extra_body）或 low（复用高思考主模型时的省流建议，校验失败自动升档重试）。",
+        "hint": "控制阶段性记忆总结与校验修复的推理思考档位。默认 inherit（跟随模型提供商设置），不会改动你在 AstrBot 模型提供商页配置的思考参数；显式选择 smart/off/minimal/low/medium/high 时将对总结与校验修复统一生效。",
         "type": "string",
         "default": "inherit",
         "options": [
           "inherit",
           "smart",
-          "low",
+          "off",
           "minimal",
-          "off"
+          "low",
+          "medium",
+          "high"
         ],
         "labels": [
           "跟随模型提供商设置（inherit · 默认）",
-          "智能省流（smart · 复用高思考主模型推荐）",
-          "低档思考（low · 复用高思考主模型省流建议）",
-          "极简思考（minimal · 更低延迟与思考开销）",
-          "关闭思考（off · 最低延迟）"
+          "智能省流（smart · 复用未手配主模型时降为 low）",
+          "关闭思考（off · 最低延迟）",
+          "极简思考（minimal · 极低思考开销）",
+          "低档思考（low · 兼顾质量与省流）",
+          "中档思考（medium · 较深推理）",
+          "高档思考（high · 深度推理）"
         ]
       },
       "group_coalesce_quiet_seconds": {
@@ -1543,6 +1547,19 @@
           "min": 5.0,
           "max": 600.0,
           "step": 5.0
+        }
+      },
+      "short_message_embedding_cache_ttl_seconds": {
+        "description": "短消息向量缓存有效期（秒）",
+        "hint": "高频短句的进程内 L1 Embedding 向量缓存保留秒数，减少重复向量请求；填 0 关闭缓存，默认 600 秒。",
+        "type": "float",
+        "default": 600.0,
+        "min": 0.0,
+        "max": 86400.0,
+        "slider": {
+          "min": 0.0,
+          "max": 86400.0,
+          "step": 30.0
         }
       }
     }

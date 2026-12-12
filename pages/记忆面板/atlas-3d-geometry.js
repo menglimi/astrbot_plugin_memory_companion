@@ -278,9 +278,9 @@ export function resolveClusterFrames3D(clusters, columns, count) {
       ? clamp(cl.spiral_log_c, 0.5, 12.0)
       : 4.0;
     const spinDir = isFin(cl.spin_dir) && cl.spin_dir !== 0 ? (cl.spin_dir > 0 ? 1 : -1) : (i % 2 === 0 ? 1 : -1);
-    const spinSpeed = isFin(cl.spin_speed) && cl.spin_speed > 0
+    const spinSpeed = serenSpinSpeed3D(isFin(cl.spin_speed) && cl.spin_speed > 0
       ? clamp(cl.spin_speed, 0.008, 0.14)
-      : clamp(0.044 / (0.65 + diskR * 2.1), 0.016, 0.052);
+      : clamp(0.044 / (0.65 + diskR * 2.1), 0.016, 0.052));
 
     const frame = {
       slot: frames.length,
@@ -1618,6 +1618,45 @@ export function buildGraphSilkEdges3D(edges, nPos, nMap, opts, helpers) {
 }
 
 /**
+ * Serene idle drift (shared by 语义分布 3D AND 关系图谱 3D).
+ * All speeds are rad per REAL elapsed second (dt clamped <= 0.05 s), so 60/120/144/165 Hz displays drift at the same pace.
+ *   - Camera yaw orbit: 0.0075 rad/s (~0.43 deg/s, ~14 min per revolution; was 0.013 rad/s, vector mode only).
+ *   - Galaxy swirl: layout spin_speed x 0.3, clamped to [0.005, 0.02] rad/s (was raw 0.022-0.078, clamp up to 0.14).
+ *   - Resume after drag / glide / hover / selection / fly / pause: normalized exponential ramp (tau 0.45 s) reaching exactly 1 at 1.5 s
+ *     (first 60Hz frame ~4% speed: never jerks, never a dead frozen plateau).
+ * Pitch is never touched (no nausea-inducing bobbing).
+ */
+export const DRIFT_YAW_RAD_S = 0.0075;
+export const DRIFT_SPIN_SCALE = 0.3;
+export const DRIFT_SPIN_MIN = 0.005;
+export const DRIFT_SPIN_MAX = 0.02;
+export const DRIFT_EASE_S = 1.5;
+export const DRIFT_EASE_TAU = 0.45;
+export const DRIFT_DT_MAX = 0.05;
+const DRIFT_EASE_NORM = 1 - exp(-DRIFT_EASE_S / DRIFT_EASE_TAU);
+export const driftEase3D = (sec) => { const t = isFin(sec) ? clamp(sec, 0, DRIFT_EASE_S) : 0; return t >= DRIFT_EASE_S ? 1 : (1 - exp(-t / DRIFT_EASE_TAU)) / DRIFT_EASE_NORM; };
+export const serenSpinSpeed3D = (raw) => clamp((isFin(raw) ? raw : 0) * DRIFT_SPIN_SCALE, DRIFT_SPIN_MIN, DRIFT_SPIN_MAX);
+
+/**
+ * Advance idle drift by dt seconds. Mode-agnostic: works for S.mode "vector" and "graph" alike.
+ * Updates S.driftT/S.driftGain (camera) and S.spinT/S.spinGain (galaxy swirl). Returns the yaw delta applied.
+ */
+export function stepIdleDrift3D(S, dt) {
+  const d = isFin(dt) ? clamp(dt, 0, DRIFT_DT_MAX) : 0;
+  const live = !!S.mot && !S.redM;
+  const glide = abs(S.velYaw || 0) + abs(S.velPitch || 0) > 1e-4;
+  const camOk = live && !S.drag && !S.fly && !S.hoveringHit && !S.sel && !glide;
+  S.driftT = camOk ? min(DRIFT_EASE_S, (S.driftT || 0) + d) : 0;
+  S.spinT = live ? min(DRIFT_EASE_S, (S.spinT || 0) + d) : 0;
+  S.driftGain = driftEase3D(S.driftT);
+  S.spinGain = driftEase3D(S.spinT);
+  if (!camOk || d <= 0) return 0;
+  const dy = d * DRIFT_YAW_RAD_S * S.driftGain;
+  S.yaw += dy; S.tYaw += dy;
+  return dy;
+}
+
+/**
  * Update per-galaxy uniform buffers (differential spin phase, proximity filament cross-fade, unrelated galaxy dim).
  * Zero per-frame VBO upload!
  */
@@ -1652,7 +1691,7 @@ export function updateClusterUniformBuffers3D(S, dt) {
     }
     const f = frames[i];
     if (S.mot && !S.redM && dt > 0 && S.mode === "vector" && frames.length > 0 && i !== activeSlot) {
-      S.clPhases[i] = (S.clPhases[i] + dt * f.spinSpeed * f.spinDir) % (PI * 2);
+      S.clPhases[i] = (S.clPhases[i] + min(dt, DRIFT_DT_MAX) * f.spinSpeed * f.spinDir * (isFin(S.spinGain) ? S.spinGain : 1)) % (PI * 2);
     }
     phaseHash += S.clPhases[i] * (1 + i * 0.37);
     const dTgt = hypot(S.tgt[0] - f.cx, S.tgt[1] - f.cy, S.tgt[2] - f.cz);

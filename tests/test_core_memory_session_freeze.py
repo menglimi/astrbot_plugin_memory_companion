@@ -295,7 +295,7 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("skipped_clean_idle", res_after["code"])
             self.assertEqual(1, list_mock.call_count)
 
-    async def test_request_history_cleanup_reaches_host_contexts(self) -> None:
+    async def test_request_history_cleanup_preserves_host_contexts_for_kv_cache(self) -> None:
         service = self.make_service()
         ordinary = {"role": "user", "content": "普通历史消息"}
         obsolete = {
@@ -311,8 +311,9 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
 
         await service.inject_memories(self.private_ctx(), req, event=SimpleNamespace())
 
-        self.assertEqual([ordinary], req.contexts)
-        self.assertEqual(3, len(original))
+        # req.contexts MUST remain untouched/unreordered to prevent mid-history order_drift KV cache misses
+        self.assertEqual(original, req.contexts)
+        self.assertEqual(3, len(req.contexts))
 
     async def test_offer_query_tool_schema_hash_stable_across_event_and_none_fallback(self) -> None:
         service = self.make_service({"memory_tools": {"enable_query_progress": True}})

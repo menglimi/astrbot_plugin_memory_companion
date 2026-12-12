@@ -153,6 +153,16 @@ _SHARED_QUERY_VECTOR_CACHE_LOCK = threading.Lock()
 _SHARED_QUERY_VECTOR_CACHE: OrderedDict[tuple[int, str, str, str], tuple[Any, float, tuple[float, ...]]] = OrderedDict()
 _SHARED_QUERY_VECTOR_CACHE_MAX_ENTRIES = 256
 
+# Local L1 LRU/TTL cache for short messages & frequent phrases across ALL
+# embedding tasks (recall queries, indexing short facts, turn probes) to avoid
+# redundant embedding RPC round-trips.
+_SHORT_MSG_EMBED_CACHE_LOCK = threading.Lock()
+_SHORT_MSG_EMBED_CACHE: OrderedDict[tuple[int, str, str, str, str], tuple[Any, float, tuple[float, ...]]] = OrderedDict()
+SHORT_MESSAGE_EMBEDDING_CACHE_MAX_ENTRIES = 1024
+SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS = 256
+SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS = 600.0
+_SHORT_MSG_EMBED_STATS = {"hits": 0, "misses": 0, "puts": 0}
+
 
 def _target_corpus_precision(store: Any) -> str:
     from .store import DEFAULT_VECTOR_PRECISION, normalize_vector_precision
@@ -280,10 +290,132 @@ def put_shared_query_embedding(
             _SHARED_QUERY_VECTOR_CACHE.popitem(last=False)
 
 
+def _embedding_provider_model_key(provider: Any) -> str:
+    """Extract a stable model identifier string for L1 embedding cache isolation."""
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, dict):
+        model = str(cfg.get("model") or "").strip()
+        if model:
+            return model
+    getter = getattr(provider, "get_model", None)
+    if callable(getter):
+        try:
+            model = str(getter() or "").strip()
+            if model:
+                return model
+        except Exception:
+            pass
+    return str(getattr(provider, "model_name", "") or getattr(provider, "model", "") or "").strip()
+
+
+def get_short_message_embedding(
+    provider: Any,
+    provider_id: str,
+    text: str,
+    *,
+    ttl_seconds: float = SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
+    max_chars: int = SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
+) -> list[float]:
+    """Look up a cached normalized embedding for a short message (L1 LRU+TTL)."""
+    norm_text = normalize_query_embedding_text(text)
+    if provider is None or ttl_seconds <= 0 or not norm_text or len(norm_text) > max(1, int(max_chars)):
+        return []
+    model_key = _embedding_provider_model_key(provider)
+    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), model_key, norm_text)
+    now = time.monotonic()
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        entry = _SHORT_MSG_EMBED_CACHE.get(cache_key)
+        if entry is None:
+            _SHORT_MSG_EMBED_STATS["misses"] += 1
+            return []
+        provider_ref, stored_at, vector = entry
+        if provider_ref is not None and provider_ref() is not provider:
+            _SHORT_MSG_EMBED_CACHE.pop(cache_key, None)
+            _SHORT_MSG_EMBED_STATS["misses"] += 1
+            return []
+        if now - stored_at > ttl_seconds:
+            _SHORT_MSG_EMBED_CACHE.pop(cache_key, None)
+            _SHORT_MSG_EMBED_STATS["misses"] += 1
+            return []
+        _SHORT_MSG_EMBED_CACHE.move_to_end(cache_key)
+        _SHORT_MSG_EMBED_STATS["hits"] += 1
+        return list(vector)
+
+
+def put_short_message_embedding(
+    provider: Any,
+    provider_id: str,
+    text: str,
+    vector: Iterable[float],
+    *,
+    max_chars: int = SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
+) -> None:
+    """Store a normalized short-message embedding in the bounded L1 LRU cache."""
+    norm_text = normalize_query_embedding_text(text)
+    if provider is None or not norm_text or len(norm_text) > max(1, int(max_chars)):
+        return
+    try:
+        provider_ref: Any = weakref.ref(provider)
+    except TypeError:
+        provider_ref = None
+    try:
+        items = iter(vector)
+    except TypeError:
+        return
+    values_list: list[float] = []
+    for v in items:
+        if isinstance(v, bool):
+            return
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(fv):
+            return
+        values_list.append(fv)
+    if not values_list:
+        return
+    norm = math.hypot(*values_list)
+    if not math.isfinite(norm) or norm <= 0.0:
+        return
+    values = tuple(values_list)
+    model_key = _embedding_provider_model_key(provider)
+    cache_key = (id(provider), type(provider).__qualname__, str(provider_id or ""), model_key, norm_text)
+    now = time.monotonic()
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        _SHORT_MSG_EMBED_CACHE[cache_key] = (provider_ref, now, values)
+        _SHORT_MSG_EMBED_CACHE.move_to_end(cache_key)
+        _SHORT_MSG_EMBED_STATS["puts"] += 1
+        while len(_SHORT_MSG_EMBED_CACHE) > SHORT_MESSAGE_EMBEDDING_CACHE_MAX_ENTRIES:
+            _SHORT_MSG_EMBED_CACHE.popitem(last=False)
+
+
+def short_message_embedding_cache_stats() -> dict[str, int]:
+    """Return a snapshot of L1 short-message embedding cache counters."""
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        return {
+            "size": len(_SHORT_MSG_EMBED_CACHE),
+            "max_entries": SHORT_MESSAGE_EMBEDDING_CACHE_MAX_ENTRIES,
+            "hits": int(_SHORT_MSG_EMBED_STATS["hits"]),
+            "misses": int(_SHORT_MSG_EMBED_STATS["misses"]),
+            "puts": int(_SHORT_MSG_EMBED_STATS["puts"]),
+        }
+
+
+def clear_short_message_embedding_cache() -> None:
+    """Clear the L1 short-message embedding cache and reset counters."""
+    with _SHORT_MSG_EMBED_CACHE_LOCK:
+        _SHORT_MSG_EMBED_CACHE.clear()
+        _SHORT_MSG_EMBED_STATS["hits"] = 0
+        _SHORT_MSG_EMBED_STATS["misses"] = 0
+        _SHORT_MSG_EMBED_STATS["puts"] = 0
+
+
 def clear_shared_query_embedding_cache() -> None:
-    """Clear the process-wide shared query embedding cache."""
+    """Clear the process-wide shared query and short-message embedding caches."""
     with _SHARED_QUERY_VECTOR_CACHE_LOCK:
         _SHARED_QUERY_VECTOR_CACHE.clear()
+    clear_short_message_embedding_cache()
 
 
 def bounded_cache_bytes(megabytes: Any) -> int:

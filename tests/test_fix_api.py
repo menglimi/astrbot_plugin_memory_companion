@@ -246,18 +246,32 @@ def test_dead_manage_request_contexts_is_gone():
     assert offenders == []
 
 
-def test_strip_marked_request_text_still_handles_contexts():
-    """A5 回归：真正在用的上下文清理入口没被误删。"""
+def test_strip_marked_request_text_preserves_contexts_by_default_and_supports_explicit_opt_in():
+    """KV-Cache 保护：remove_temp_text 默认只清本轮临时区，不改写/重排 req.contexts 避免 order_drift。"""
 
+    original_ctx = [{"role": "user", "content": "<!-- private_companion_state_v1 -->状态\n<!-- private_companion_state_end_v1 -->"}]
     req = SimpleNamespace(
-        prompt="用户原始请求",
-        extra_user_content_parts=[],
-        contexts=[{"role": "user", "content": "<!-- private_companion_state_v1 -->状态\n<!-- private_companion_state_end_v1 -->"}],
+        prompt="用户原始请求\n<!-- private_companion_state_v1 -->临时\n<!-- private_companion_state_end_v1 -->",
+        extra_user_content_parts=[SimpleNamespace(text="<!-- private_companion_state_v1 -->part\n<!-- private_companion_state_end_v1 -->")],
+        contexts=list(original_ctx),
     )
     removed = astrbot_compat.remove_temp_text(
         req, "<!-- private_companion_state_v1 -->", "<!-- private_companion_state_end_v1 -->",
     )
-    assert removed >= 1
+    assert removed >= 2
+    assert req.extra_user_content_parts == []
+    assert "<!-- private_companion_state_v1 -->" not in req.prompt
+    # req.contexts stays byte-identical & index-stable by default
+    assert req.contexts == original_ctx
+
+    # Explicit opt-in strip_contexts=True still cleans historical contexts when requested
+    removed_ctx = astrbot_compat.remove_temp_text(
+        req,
+        "<!-- private_companion_state_v1 -->",
+        "<!-- private_companion_state_end_v1 -->",
+        strip_contexts=True,
+    )
+    assert removed_ctx == 1
     assert req.contexts == []
 
 
