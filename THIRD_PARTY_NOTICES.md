@@ -51,4 +51,17 @@ following permissively licensed projects:
 
 ---
 
+## Perceptual Hashing & Offline Evaluation References (MIT Clean-Room)
+
+- **64-bit Difference Perceptual Hashing (dHash)** (`core/image_memory.py`): Independent MIT
+  clean-room implementation of the classic 9x8 grayscale horizontal-gradient dHash technique
+  (Neal Krawetz, 2013) tailored natively to `memory_image_assets` and `ScopeEnvelope` privacy
+  isolation, conceptually inspired by perceptual image deduplication in conversational
+  companion systems.
+- **Offline Retrieval Evaluation & Coordinate Auto-Tuning** (`scripts/tune_retrieval.py`):
+  Independent MIT clean-room evaluation harness measuring `Recall@5`, `MRR`, and `p95_ms`
+  with rollback snapshots.
+
+---
+
 For additional bundled UI asset notices, see `pages/记忆面板/licenses/`.

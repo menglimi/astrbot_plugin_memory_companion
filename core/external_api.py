@@ -3608,6 +3608,286 @@ async def execute_external_context(
 
 
 # ---------------------------------------------------------------------------
+# Endpoint 8b: GET /ext/memory/summary (Read-Only Scoped Companion Summary)
+# ---------------------------------------------------------------------------
+
+def _image_asset_owner_user_ids(asset: Mapping[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    direct = clean_text(asset.get("user_id"), 120)
+    if direct:
+        ids.add(direct)
+    parsed_scope, parsed_target = parse_scope_from_session(
+        clean_text(asset.get("session_id"), 200)
+    )
+    if parsed_scope == "private" and parsed_target:
+        ids.add(parsed_target)
+    return ids
+
+
+def is_image_asset_accessible_by_key(
+    key: ExternalApiKey,
+    asset: Mapping[str, Any] | None,
+    *,
+    req_scope: str = "",
+    req_persona: str = "",
+    req_user: str = "",
+    req_group: str = "",
+    req_session: str = "",
+    req_bot: str = "",
+) -> bool:
+    """Fail-closed single-asset ACL gate mirroring is_memory_accessible_by_key()."""
+    if not isinstance(asset, Mapping):
+        return False
+    visibility = clean_text(asset.get("visibility"), 40).lower()
+    if visibility in FORBIDDEN_EXTERNAL_VISIBILITIES:
+        return False
+    asset_scope = clean_text(asset.get("scope"), 40).lower()
+    asset_session = clean_text(asset.get("session_id"), 200)
+    if asset_scope in FORBIDDEN_EXTERNAL_SCOPES or asset_scope not in VALID_MEMORY_SCOPES:
+        return False
+    if asset_session.lower().startswith(FORBIDDEN_EXTERNAL_SESSION_PREFIXES):
+        return False
+
+    if key.allowed_scopes and asset_scope not in key.allowed_scopes:
+        return False
+    if req_scope and asset_scope != req_scope:
+        return False
+    if req_scope == "group" and visibility == "private_pair":
+        return False
+
+    asset_persona = clean_text(asset.get("persona_id"), 120)
+    if key.allowed_personas and asset_persona not in key.allowed_personas:
+        return False
+    if req_persona and asset_persona != req_persona:
+        return False
+
+    if key.allowed_user_ids or req_user:
+        owners = _image_asset_owner_user_ids(asset)
+        if key.allowed_user_ids and not (owners & set(key.allowed_user_ids)):
+            return False
+        if req_user and req_user not in owners:
+            return False
+
+    if req_group and clean_text(asset.get("group_id"), 120) != req_group:
+        return False
+    if req_session and asset_session != req_session:
+        return False
+    if req_bot and clean_text(asset.get("owner_bot_id"), 120) != req_bot:
+        return False
+    return True
+
+
+def resolve_ext_memory_summary_params(
+    key: ExternalApiKey,
+    payload: Mapping[str, Any],
+) -> tuple[bool, int, str, str, dict[str, Any]]:
+    if not key.has_scope("read"):
+        return False, 403, "insufficient_scope", "该 API Key 不具备 read 权限", {}
+    acl_payload = dict(payload)
+    if not clean_text(acl_payload.get("bot_id"), 120):
+        owner_bot = clean_text(acl_payload.get("owner_bot_id"), 120)
+        if owner_bot:
+            acl_payload["bot_id"] = owner_bot
+    ok, status, err_code, err_msg, bound = _resolve_scope_acl_bindings(key, acl_payload)
+    if not ok:
+        return False, status, err_code, err_msg, {}
+    try:
+        limit = max(1, min(20, int(payload.get("limit") or 6)))
+    except (TypeError, ValueError):
+        limit = 6
+    return True, 200, "ok", "", {
+        "scope": bound["scope"],
+        "persona_id": bound["persona_id"],
+        "user_id": bound["user_id"],
+        "group_id": bound["group_id"],
+        "session_id": bound["session_id"],
+        "owner_bot_id": bound["bot_id"],
+        "limit": limit,
+    }
+
+
+async def execute_external_memory_summary(
+    service: Any,
+    key: ExternalApiKey,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build a compact read-only memory summary strictly respecting API key ACL & ScopeEnvelope."""
+    from .scope_envelope import ScopeEnvelope
+
+    req_scope = clean_text(params.get("scope"), 32).lower()
+    if not req_scope and len(key.allowed_scopes) == 1:
+        req_scope = key.allowed_scopes[0]
+    req_persona = clean_text(params.get("persona_id"), 120)
+    if not req_persona and len(key.allowed_personas) == 1:
+        req_persona = key.allowed_personas[0]
+    req_user = clean_text(params.get("user_id"), 120)
+    if not req_user and len(key.allowed_user_ids) == 1:
+        req_user = key.allowed_user_ids[0]
+    req_group = clean_text(params.get("group_id"), 120)
+    req_session = clean_text(params.get("session_id"), 160)
+    req_bot = clean_text(params.get("owner_bot_id") or params.get("bot_id"), 120)
+    limit = max(1, min(20, int(params.get("limit") or 6)))
+
+    env = (
+        ScopeEnvelope.from_fields(
+            owner_bot_id=req_bot,
+            persona_id=req_persona,
+            scope=req_scope,
+            group_id=req_group,
+            session_id=req_session,
+            user_id=req_user,
+        )
+        if req_scope
+        else None
+    )
+
+    records: list[Any] = []
+    try:
+        direct = await _run_store_sync(
+            service.store,
+            _fetch_active_memories_for_scopes_sync,
+            service.store,
+            limit=1000,
+        )
+    except Exception:
+        direct = None
+    if direct is not None:
+        records = direct
+    else:
+        list_mem_fn = getattr(service.store, "list_memories", None)
+        if callable(list_mem_fn):
+            try:
+                records = list(await list_mem_fn(limit=500, include_pending=False) or [])
+            except Exception:
+                records = []
+
+    recent: list[dict[str, Any]] = []
+    scope_counts: dict[str, int] = {}
+    recent_topics: list[str] = []
+    seen_topics: set[str] = set()
+    open_loops_count = 0
+    total_accessible = 0
+
+    for mem in records:
+        if not is_memory_accessible_by_key(key, mem):
+            continue
+        mtype = clean_text(getattr(mem, "memory_type", ""), 60).lower()
+        if mtype == "core_memory":
+            continue
+        mvis = clean_text(getattr(mem, "visibility", ""), 32).lower()
+        msens = clean_text(getattr(mem, "sensitivity", ""), 32).lower()
+        if mvis == "internal" or msens == "restricted":
+            continue
+        mscope = clean_text(getattr(mem, "scope", ""), 32).lower()
+        mpersona = _memory_persona_id(mem)
+        mbot = _memory_owner_bot_id(mem)
+        mgroup = clean_text(getattr(mem, "group_id", ""), 120)
+        msession = clean_text(getattr(mem, "session_id", ""), 160)
+        mowners = _memory_owner_user_ids(mem)
+
+        # Strict caller-requested ScopeEnvelope / filter enforcement
+        if req_scope and mscope != req_scope:
+            continue
+        if req_scope == "group" and mvis == "private_pair":
+            continue
+        if req_persona and mpersona != req_persona:
+            continue
+        if req_bot and mbot != req_bot:
+            continue
+        if req_group and mgroup != req_group:
+            continue
+        if req_session and msession != req_session:
+            continue
+        if req_user and req_user not in mowners:
+            continue
+        if env is not None and not env.has_attribution_conflict and req_bot:
+            mem_env = ScopeEnvelope.from_record(mem)
+            if not env.allows_knowledge_node(
+                mem_env,
+                allow_group_public_in_private=False,
+                allow_shared_seed=False,
+            ):
+                continue
+
+        total_accessible += 1
+        if mscope:
+            scope_counts[mscope] = scope_counts.get(mscope, 0) + 1
+        if mtype == "open_loop":
+            open_loops_count += 1
+        for tag in getattr(mem, "tags", None) or ():
+            ctag = clean_text(tag, 40)
+            if ctag and ctag not in seen_topics and len(recent_topics) < 8:
+                seen_topics.add(ctag)
+                recent_topics.append(ctag)
+        if len(recent) < limit:
+            recent.append(
+                {
+                    "id": clean_text(getattr(mem, "id", ""), 120),
+                    "memory_type": mtype,
+                    "scope": mscope,
+                    "visibility": mvis,
+                    "content": clean_text(getattr(mem, "content", ""), 220),
+                    "occurred_at": clean_text(
+                        getattr(mem, "occurred_at", "") or getattr(mem, "created_at", ""), 64
+                    ),
+                }
+            )
+
+    image_assets_count = 0
+    list_img_fn = getattr(service.store, "list_scoped_image_assets", None)
+    if callable(list_img_fn) and req_scope and req_bot:
+        try:
+            assets = await list_img_fn(
+                scope=req_scope,
+                session_id=req_session,
+                group_id=req_group,
+                owner_bot_id=req_bot,
+                persona_id=req_persona,
+                user_id=req_user,
+                limit=1000,
+            )
+            image_assets_count = sum(
+                1
+                for asset in (assets or ())
+                if is_image_asset_accessible_by_key(
+                    key,
+                    asset,
+                    req_scope=req_scope,
+                    req_persona=req_persona,
+                    req_user=req_user,
+                    req_group=req_group,
+                    req_session=req_session,
+                    req_bot=req_bot,
+                )
+            )
+        except Exception:
+            image_assets_count = 0
+
+    return {
+        "available": True,
+        "read_only": True,
+        "total_memories": total_accessible,
+        "highlights": recent,
+        "recent_topics": recent_topics,
+        "updated_at": round(time.time(), 3),
+        "filter": {
+            "scope": req_scope,
+            "persona_id": req_persona,
+            "group_id": req_group,
+            "session_id": req_session,
+            "user_id": req_user,
+        },
+        "counts": {
+            "accessible_memories": total_accessible,
+            "open_loops": open_loops_count,
+            "image_assets": image_assets_count,
+            "by_scope": scope_counts,
+        },
+        "recent_memories": recent,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Endpoint 8: GET /external/v1/scopes (ACL-Bounded Discovery)
 # ---------------------------------------------------------------------------
 
@@ -4553,6 +4833,12 @@ def build_external_openapi_spec(
             "/external/v1/openapi.json": {
                 "get": _json_op("OpenAPI 3.1.0 machine-readable schema", method_has_body=False)
             },
+            "/ext/memory/summary": {
+                "get": _json_op(
+                    "Read-only ACL & ScopeEnvelope-bounded memory summary for companion linkage",
+                    method_has_body=False,
+                )
+            },
             "/mcp": {
                 "post": _json_op(
                     "Native Streamable HTTP MCP (2025-06-18) JSON-RPC 2.0 endpoint",
@@ -4978,6 +5264,18 @@ async def dispatch_external_api_request(
             detail=detail_fn(result),
         )
         return ExternalApiDispatchResult(200, {"success": True, **result, "rate_limit_remaining": remaining})
+
+    if endpoint in {"/ext/memory/summary", "/external/v1/memory/summary"}:
+        return await _run_simple(
+            resolve_ext_memory_summary_params,
+            execute_external_memory_summary,
+            err_code="memory_summary_failed",
+            err_msg="外部只读记忆摘要查询失败",
+            detail_fn=lambda r: (
+                f"accessible={(r.get('counts') or {}).get('accessible_memories', 0)} "
+                f"recent={len(r.get('recent_memories') or ())}"
+            ),
+        )
 
     if endpoint == "/external/v1/scopes":
         return await _run_simple(

@@ -2673,10 +2673,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if capture_receipt is not None and (capture_receipt.get("status") != "committed" or capture_receipt.get("source_state") != "current"):
                 return
             checkpoint_id = extract_llm_checkpoint_id(event, req)
+            observed_image_ids = self._event_observed_image_asset_ids(event)
             memory_id = (capture_receipt.get("source_ref", "").removeprefix("timeline:") if capture_receipt
                          else await self._existing_timeline_message_id(ctx, "user_message", recent_rows=recent_timeline_rows))
             if memory_id and checkpoint_id and capture_receipt is None:
                 await self.store.attach_timeline_checkpoint(memory_id, checkpoint_id)
+            if memory_id and observed_image_ids:
+                await self.store.backfill_timeline_display_metadata(
+                    memory_id,
+                    {
+                        "image_asset_ids": observed_image_ids,
+                        "image_refs": observed_image_ids,
+                    },
+                )
             if not memory_id and parsed_forwards is not None:
                 written_ids = await self._write_forward_timeline_entries(
                     ctx,
@@ -2695,6 +2704,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "source": "llm_request",
                     "conversation_memory": ctx.scope == "group",
                 }
+                if observed_image_ids:
+                    event_metadata["image_asset_ids"] = observed_image_ids
+                    event_metadata["image_refs"] = observed_image_ids
                 if checkpoint_id:
                     event_metadata["llm_checkpoint_id"] = checkpoint_id
                 event_metadata.update(self._cross_window_event_metadata(ctx))
@@ -13351,6 +13363,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx.scope
                 ),
             )
+            batch_image_refs = self._collect_batch_image_refs(rows, payload)
             record = MemoryRecord(
                 id=self.stable_id("summary_batch", batch_id),
                 memory_type="conversation_summary",
@@ -13384,6 +13397,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 metadata={
                     "summary_batch_id": batch_id,
                     "summary_refs": payload.get("summary_refs", []),
+                    **({"image_refs": batch_image_refs} if batch_image_refs else {}),
                     **aggregate_source_surface(rows, **self._source_surface_rules()),
                     "summary_event_count": len(rows),
                     "unsummarized_total": total,
@@ -13528,6 +13542,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             await self._record_verified_group_bot_self_facts(summary_ctx, rows, payload or {}, memory_id)
             await self._record_self_experience(summary_ctx, rows, payload or {}, memory_id)
             await self._index_summary_knowledge_graph(summary_ctx, record, payload or {}, memory_id)
+            await self._bind_summary_image_assets(
+                summary_ctx,
+                rows,
+                payload or {},
+                memory_id,
+                fallback_content=content,
+            )
             marked = len(rows)
             logger.info(
                 "[MemoryCompanion] 已生成阶段性长期记忆: session=%s memory=%s events=%s marked=%s",
@@ -14161,6 +14182,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 ctx.scope
             ),
         )
+        batch_image_refs = self._collect_batch_image_refs(rows, payload)
         record = MemoryRecord(
             id=self.stable_id("summary_batch", batch_id),
             memory_type="conversation_summary",
@@ -14190,6 +14212,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             metadata={
                 "summary_batch_id": batch_id,
                 "summary_event_count": len(rows),
+                **({"image_refs": batch_image_refs} if batch_image_refs else {}),
                 **aggregate_source_surface(rows, **self._source_surface_rules()),
                 "degraded_summary": True,
                 "evidence_gate_passed": False,
@@ -14236,6 +14259,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         await self._persist_assertions(ctx, payload or {}, memory_id, rows)
         self._schedule_person_weight_refresh(
             self._collect_summary_person_weight_keys(ctx, record, rows, payload or {})
+        )
+        await self._bind_summary_image_assets(
+            ctx,
+            rows,
+            payload or {},
+            memory_id,
+            fallback_content=body,
         )
         logger.warning(
             "[MemoryCompanion] 阶段总结已降级为待复核候选: session=%s batch=%s memory=%s",
@@ -22301,6 +22331,517 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             memo.setdefault("core_memories", {})[cache_key] = (counter, list(records))
         return records
 
+    @staticmethod
+    def _event_observed_image_asset_ids(event: Any) -> list[str]:
+        if event is None:
+            return []
+        from .image_memory import EVENT_OBSERVED_IMAGE_REFS_ATTR
+
+        raw = getattr(event, EVENT_OBSERVED_IMAGE_REFS_ATTR, None)
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return list(dict.fromkeys(clean_text(x, 120) for x in raw if clean_text(x, 120)))
+
+    @staticmethod
+    def _event_observed_new_image_asset_ids(event: Any) -> list[str]:
+        if event is None:
+            return []
+        from .image_memory import EVENT_OBSERVED_NEW_IMAGE_REFS_ATTR
+
+        raw = getattr(event, EVENT_OBSERVED_NEW_IMAGE_REFS_ATTR, None)
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return list(dict.fromkeys(clean_text(x, 120) for x in raw if clean_text(x, 120)))
+
+    @classmethod
+    def _remember_event_observed_images(
+        cls,
+        event: Any,
+        saved: list[dict[str, Any]],
+    ) -> list[str]:
+        ids = list(
+            dict.fromkeys(
+                clean_text(rec.get("id"), 120)
+                for rec in (saved or ())
+                if isinstance(rec, dict) and clean_text(rec.get("id"), 120)
+            )
+        )
+        if not ids or event is None:
+            return ids
+        from .image_memory import (
+            EVENT_OBSERVED_IMAGE_REFS_ATTR,
+            EVENT_OBSERVED_NEW_IMAGE_REFS_ATTR,
+        )
+
+        merged = list(dict.fromkeys([*cls._event_observed_image_asset_ids(event), *ids]))
+        new_ids = list(
+            dict.fromkeys(
+                [
+                    *cls._event_observed_new_image_asset_ids(event),
+                    *(
+                        clean_text(rec.get("id"), 120)
+                        for rec in (saved or ())
+                        if isinstance(rec, dict)
+                        and clean_text(rec.get("id"), 120)
+                        and not bool(rec.get("deduplicated"))
+                    ),
+                ]
+            )
+        )
+        try:
+            setattr(event, EVENT_OBSERVED_IMAGE_REFS_ATTR, merged)
+            if new_ids:
+                setattr(event, EVENT_OBSERVED_NEW_IMAGE_REFS_ATTR, new_ids)
+        except (AttributeError, TypeError):
+            pass
+        return merged
+
+    @staticmethod
+    def _collect_batch_image_refs(
+        rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        payload: dict[str, Any] | None = None,
+    ) -> list[str]:
+        from .image_memory import extract_image_refs_from_metadata
+
+        refs: list[str] = []
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            for aid in extract_image_refs_from_metadata(row.get("metadata")):
+                if aid not in refs:
+                    refs.append(aid)
+        if isinstance(payload, dict):
+            for aid in extract_image_refs_from_metadata(payload):
+                if aid not in refs:
+                    refs.append(aid)
+        return refs[:16]
+
+    def _lookup_cached_text_embedding(self, text: str) -> list[float]:
+        """Synchronously reuse a cached normalized embedding vector (0ms, zero I/O)."""
+        if not text:
+            return []
+        cache = self.__dict__.get("_query_vector_cache")
+        if not isinstance(cache, dict) or not cache:
+            return []
+        from .vector_search import normalize_query_embedding_text
+
+        norm_text = normalize_query_embedding_text(text)
+        if not norm_text:
+            return []
+        ttl = max(
+            0.0,
+            float(
+                self.config.float("retrieval_advanced.query_vector_cache_ttl_seconds", 30.0)
+                if getattr(self, "config", None) is not None
+                else 30.0
+            ),
+        )
+        if ttl <= 0.0:
+            return []
+        now = time.monotonic()
+        configured_pid = (
+            clean_text(self.config.get("retrieval.embedding_provider_id", ""), 160)
+            if getattr(self, "config", None) is not None
+            else ""
+        )
+        if configured_pid:
+            entry = cache.get((configured_pid, norm_text))
+            if isinstance(entry, tuple) and len(entry) == 2:
+                stored_at, vec = entry
+                if now - float(stored_at) <= ttl and vec:
+                    return list(vec)
+        for key, entry in list(cache.items()):
+            if not (isinstance(key, tuple) and len(key) == 2 and key[1] == norm_text):
+                continue
+            if not (isinstance(entry, tuple) and len(entry) == 2):
+                continue
+            stored_at, vec = entry
+            if now - float(stored_at) <= ttl and vec:
+                return list(vec)
+        return []
+
+    async def _compute_text_embedding_best_effort(
+        self,
+        ctx: SessionContext,
+        text: str,
+        *,
+        usage_task: str = "image_caption_embedding",
+    ) -> list[float]:
+        """Compute or reuse a normalized embedding via the existing gateway; graceful empty fallback."""
+        cleaned = clean_text(text, 400)
+        if not cleaned:
+            return []
+        cached = self._lookup_cached_text_embedding(cleaned)
+        if cached:
+            return cached
+        cfg = getattr(self, "config", None)
+        if cfg is None or not cfg.bool("retrieval.embedding_enabled", False):
+            return []
+        resolver = getattr(self, "_resolve_embedding_provider", None)
+        embedder = getattr(self, "_embed_text_with_provider", None)
+        if not callable(resolver) or not callable(embedder):
+            return []
+        try:
+            provider, provider_id = await resolver(ctx)
+            if provider is None:
+                return []
+            resolved_pid = clean_text(provider_id, 160) or self._provider_runtime_id(provider) or "<auto>"
+            raw_vec = await embedder(
+                provider,
+                cleaned,
+                provider_id=resolved_pid,
+                usage_task=usage_task,
+            )
+            vec = self._normalize_embedding_vector(raw_vec)
+            if not vec:
+                return []
+            from .vector_search import normalize_query_embedding_text, put_shared_query_embedding
+
+            norm_text = normalize_query_embedding_text(cleaned)
+            cache = self.__dict__.get("_query_vector_cache")
+            if isinstance(cache, dict) and norm_text:
+                cache[(resolved_pid, norm_text)] = (time.monotonic(), list(vec))
+                if len(cache) > 64:
+                    oldest = min(cache.items(), key=lambda item: item[1][0])[0]
+                    cache.pop(oldest, None)
+            if norm_text:
+                put_shared_query_embedding(provider, resolved_pid, norm_text, vec)
+            return vec
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] 图片说明向量计算回落为空: %s", exc)
+            return []
+
+    def _schedule_image_asset_embedding(
+        self,
+        ctx: SessionContext,
+        *,
+        asset_id: str,
+        caption: str,
+    ) -> None:
+        """Asynchronously compute and backfill embedding_blob for a visual asset without blocking turns."""
+        aid = clean_text(asset_id, 120)
+        cleaned_caption = clean_text(caption, 400)
+        if not aid or not cleaned_caption:
+            return
+        cfg = getattr(self, "config", None)
+        if cfg is None or not cfg.bool("retrieval.embedding_enabled", False):
+            return
+        if not callable(getattr(self.store, "update_image_asset_embedding", None)):
+            return
+        inflight = self.__dict__.setdefault("_image_embedding_inflight", set())
+        if aid in inflight:
+            return
+        inflight.add(aid)
+
+        async def _run() -> None:
+            try:
+                from .image_memory import pack_embedding_f32
+
+                vec = await self._compute_text_embedding_best_effort(
+                    ctx,
+                    cleaned_caption,
+                    usage_task="image_caption_embedding",
+                )
+                blob = pack_embedding_f32(vec)
+                if blob:
+                    await self.store.update_image_asset_embedding(
+                        aid,
+                        blob,
+                        expected_caption=cleaned_caption,
+                    )
+            except Exception as exc:
+                logger.debug("[MemoryCompanion] 图片说明向量异步回填失败: asset=%s error=%s", aid, exc)
+            finally:
+                inflight.discard(aid)
+
+        task = self._enqueue_hook_persistence(_run(), label=f"image-embed:{aid[:12]}")
+        if task is None:
+            inflight.discard(aid)
+
+    async def _backfill_event_image_refs(self, event: Any, asset_ids: list[str]) -> None:
+        """Attach observed image asset IDs onto already-committed incoming timeline rows."""
+        if event is None or not asset_ids:
+            return
+        if not callable(getattr(self.store, "backfill_timeline_display_metadata", None)):
+            return
+        raw_receipts = get_incoming_capture_receipts(event)
+        receipt = get_incoming_capture_receipt(event)
+        receipts = (
+            list(raw_receipts)
+            if isinstance(raw_receipts, list) and raw_receipts
+            else ([receipt] if isinstance(receipt, dict) else [])
+        )
+        for item in receipts:
+            if (
+                not isinstance(item, dict)
+                or item.get("status") != "committed"
+                or item.get("source_state") != "current"
+            ):
+                continue
+            tl_id = clean_text(str(item.get("source_ref") or "").removeprefix("timeline:"), 160)
+            if not tl_id:
+                continue
+            try:
+                await self.store.backfill_timeline_display_metadata(
+                    tl_id,
+                    {
+                        "image_asset_ids": list(asset_ids),
+                        "image_refs": list(asset_ids),
+                    },
+                )
+            except Exception as exc:
+                logger.debug("[MemoryCompanion] 回填时间线图片引用失败: tl=%s error=%s", tl_id, exc)
+
+    async def _bind_summary_image_assets(
+        self,
+        ctx: SessionContext,
+        rows: list[dict[str, Any]],
+        payload: dict[str, Any] | None,
+        memory_id: str,
+        *,
+        fallback_content: str = "",
+    ) -> list[dict[str, Any]]:
+        """Bind observed image assets from a summarized batch onto the new summary memory_id."""
+        mid = clean_text(memory_id, 120)
+        binder = getattr(self.store, "bind_image_assets_to_memory", None)
+        if not mid or not callable(binder):
+            return []
+        from .image_memory import build_summary_image_caption, parse_iso_utc
+
+        explicit_ids = self._collect_batch_image_refs(rows, payload)
+        occurred_dts = [
+            dt
+            for row in (rows or ())
+            if isinstance(row, dict)
+            for dt in (parse_iso_utc(row.get("occurred_at")),)
+            if dt is not None
+        ]
+        if not occurred_dts:
+            occurred_dts = [
+                dt
+                for row in (rows or ())
+                if isinstance(row, dict)
+                for dt in (parse_iso_utc(row.get("created_at")),)
+                if dt is not None
+            ]
+        window_start = min(occurred_dts).isoformat() if occurred_dts else ""
+        window_end = max(occurred_dts).isoformat() if occurred_dts else ""
+        if not explicit_ids and not window_start:
+            return []
+
+        env = ScopeEnvelope.from_context(ctx)
+        if env.has_attribution_conflict:
+            return []
+        summary_caption = build_summary_image_caption(
+            payload,
+            fallback_content=fallback_content,
+            max_chars=240,
+        )
+        try:
+            bound = await binder(
+                memory_id=mid,
+                scope=env.scope or clean_text(ctx.scope, 32),
+                owner_bot_id=env.owner_bot_id or clean_text(ctx.bot_id, 120),
+                persona_id=env.persona_id or clean_text(ctx.persona_id, 120),
+                session_id=env.session_id or clean_text(ctx.session_id, 160),
+                group_id=env.group_id or clean_text(ctx.group_id, 120),
+                user_id=env.user_id or clean_text(ctx.user_id, 120),
+                asset_ids=explicit_ids,
+                caption=summary_caption,
+                window_start=window_start,
+                window_end=window_end,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[MemoryCompanion] 摘要写回绑定视觉资产失败: session=%s memory=%s error=%s",
+                ctx.session_id,
+                mid,
+                exc,
+            )
+            return []
+        for item in bound or ():
+            if not isinstance(item, dict):
+                continue
+            item_caption = clean_text(item.get("caption"), 400)
+            if item_caption and (item.get("caption_updated") or not item.get("has_embedding")):
+                self._schedule_image_asset_embedding(
+                    ctx,
+                    asset_id=str(item.get("id") or ""),
+                    caption=item_caption,
+                )
+        return list(bound or ())
+
+    async def observe_inbound_images(
+        self,
+        ctx: SessionContext,
+        *,
+        event: Any = None,
+        req: Any = None,
+        image_bytes_list: list[bytes] | None = None,
+        caption: str = "",
+        captions: list[str] | None = None,
+        memory_id: str = "",
+        embedding: list[float] | None = None,
+        embeddings: list[list[float] | None] | None = None,
+        compute_embedding: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Persist perceptual dHash signatures, real captions, and async embeddings within ScopeEnvelope."""
+        from .image_memory import (
+            extract_inbound_image_captions,
+            extract_inbound_image_entries,
+            record_image_observation,
+        )
+
+        if image_bytes_list is None:
+            entries = extract_inbound_image_entries(event=event, req=req)
+            payloads = [blob for blob, _cap in entries]
+            extracted_captions = [cap for _blob, cap in entries]
+        else:
+            payloads = list(image_bytes_list)
+            extracted_captions = (
+                list(captions)
+                if captions is not None
+                else (
+                    []
+                    if caption
+                    else extract_inbound_image_captions(event=event, req=req)
+                )
+            )
+        if not payloads:
+            return []
+
+        saved: list[dict[str, Any]] = []
+        for idx, blob in enumerate(payloads[:4]):
+            item_caption = ""
+            if captions is not None and idx < len(captions) and clean_text(captions[idx], 400):
+                item_caption = clean_text(captions[idx], 400)
+            elif caption:
+                item_caption = clean_text(caption, 400)
+            elif idx < len(extracted_captions) and clean_text(extracted_captions[idx], 400):
+                item_caption = clean_text(extracted_captions[idx], 400)
+            elif len(extracted_captions) == 1 and clean_text(extracted_captions[0], 400):
+                item_caption = clean_text(extracted_captions[0], 400)
+
+            item_embedding: list[float] | None = None
+            if embeddings is not None and idx < len(embeddings) and embeddings[idx]:
+                item_embedding = list(embeddings[idx] or [])
+            elif embedding is not None and (idx == 0 or len(payloads) == 1 or bool(caption)):
+                item_embedding = list(embedding)
+            elif item_caption and compute_embedding:
+                cached_vec = self._lookup_cached_text_embedding(item_caption)
+                if cached_vec:
+                    item_embedding = cached_vec
+
+            try:
+                rec = await record_image_observation(
+                    self.store,
+                    image_bytes=blob,
+                    ctx=ctx,
+                    caption=item_caption,
+                    memory_id=memory_id,
+                    embedding=item_embedding,
+                )
+                if rec:
+                    saved.append(rec)
+                    effective_caption = clean_text(rec.get("caption"), 400)
+                    if (
+                        compute_embedding
+                        and effective_caption
+                        and item_embedding is None
+                        and (not rec.get("has_embedding") or rec.get("caption_changed"))
+                    ):
+                        self._schedule_image_asset_embedding(
+                            ctx,
+                            asset_id=str(rec.get("id") or ""),
+                            caption=effective_caption,
+                        )
+            except Exception as exc:
+                logger.debug("[MemoryCompanion] 记录图片感知指纹失败: %s", exc)
+
+        if saved and event is not None:
+            saved_ids = self._remember_event_observed_images(event, saved)
+            if saved_ids:
+                self._enqueue_hook_persistence(
+                    self._backfill_event_image_refs(event, saved_ids),
+                    label="image-ref-backfill",
+                )
+        return saved
+
+    async def recall_and_inject_visual_hints(
+        self,
+        ctx: SessionContext,
+        req: Any,
+        *,
+        event: Any = None,
+        query_embedding: list[float] | None = None,
+        observe_images: bool = True,
+    ) -> list[Any]:
+        """Recall scoped visual memories (<1ms dHash / caption vector) and inject into Zone C only."""
+        from .image_memory import (
+            extract_inbound_image_entries,
+            inject_visual_memory_hints,
+            recall_visual_memories,
+        )
+
+        entries = extract_inbound_image_entries(event=event, req=req)
+        payloads = [blob for blob, _cap in entries]
+        captions = [cap for _blob, cap in entries]
+        effective_query_embedding = (
+            list(query_embedding)
+            if query_embedding
+            else (
+                self._lookup_cached_text_embedding(ctx.message_text)
+                if getattr(ctx, "message_text", "")
+                else []
+            )
+        )
+        if not payloads and not effective_query_embedding:
+            return []
+        try:
+            allow_group_pub = bool(
+                getattr(getattr(self, "policy", None), "allow_group_public_in_private", False)
+            )
+            already_observed = bool(self._event_observed_image_asset_ids(event))
+            exclude_ids = self._event_observed_new_image_asset_ids(event)
+            matches, elapsed_ms = await recall_visual_memories(
+                self.store,
+                ctx=ctx,
+                image_bytes_list=payloads,
+                query_embedding=effective_query_embedding or None,
+                limit=2,
+                allow_group_public_in_private=allow_group_pub,
+                exclude_asset_ids=exclude_ids,
+            )
+            if matches:
+                inject_visual_memory_hints(req, matches, max_items=2)
+                logger.debug(
+                    "[MemoryCompanion] 注入视觉记忆提示: session=%s matches=%d elapsed_ms=%.2f",
+                    ctx.session_id,
+                    len(matches),
+                    elapsed_ms,
+                )
+            if payloads and observe_images and not already_observed:
+                primary_caption = next((c for c in captions if c), "")
+                initial_embeddings: list[list[float] | None] = [
+                    (self._lookup_cached_text_embedding(c) or None) if c else None
+                    for c in captions
+                ]
+                primary_embedding = next((vec for vec in initial_embeddings if vec), None)
+                await self.observe_inbound_images(
+                    ctx,
+                    event=event,
+                    req=req,
+                    image_bytes_list=payloads,
+                    caption=primary_caption,
+                    captions=captions,
+                    embedding=primary_embedding,
+                    embeddings=initial_embeddings,
+                )
+            return matches
+        except Exception as exc:
+            logger.debug("[MemoryCompanion] 视觉记忆召回跳过: %s", exc)
+            return []
+
     async def inject_memories(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         timeline_token = None
         memo_token = None
@@ -22335,6 +22876,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             MEMORY_COMPANION_INJECTION_HEADER,
             MEMORY_COMPANION_INJECTION_FOOTER,
         )
+        from .image_memory import VISUAL_MEMORY_HINTS_FOOTER, VISUAL_MEMORY_HINTS_HEADER
+        remove_temp_text(req, VISUAL_MEMORY_HINTS_HEADER, VISUAL_MEMORY_HINTS_FOOTER)
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)
         if not self.config.bool("memory_injection.enabled", True):
@@ -22375,6 +22918,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return
         self._sanitize_request_history_for_companion(ctx, req)
+        visual_matches = await self.recall_and_inject_visual_hints(ctx, req, event=event)
         shared_bundle = self._extract_optional_laya_turn_bundle(event, req)
         turn_signal = analyze_turn_signal(
             ctx.message_text,
@@ -22808,6 +23352,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._last_retrieval_path_info = dict(retrieval_path_info)
         if stage_timer:
             stage_timer.mark("retrieve")
+        if not visual_matches:
+            cached_visual_query_vec = (
+                self._lookup_cached_text_embedding(retrieval_query)
+                or self._lookup_cached_text_embedding(ctx.message_text)
+            )
+            if cached_visual_query_vec:
+                visual_matches = await self.recall_and_inject_visual_hints(
+                    ctx,
+                    req,
+                    event=event,
+                    query_embedding=cached_visual_query_vec,
+                    observe_images=False,
+                )
         slot_map, current_state_reasons = self._filter_current_state_memory_slots(
             ctx, slot_map, time_intent=time_intent
         )
