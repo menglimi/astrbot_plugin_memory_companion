@@ -305,6 +305,24 @@ class MemoryCompanionPlugin(Star):
                 return fresh
         return dict(self.bot_personal_capabilities)
 
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """只读暴露本插件的 Laya 决策门控配置与就绪摘要（无副作用、零写依赖）。"""
+        service = getattr(self, "service", None)
+        getter = getattr(service, "laya_gate_status_snapshot", None) if service is not None else None
+        if callable(getter):
+            try:
+                snap = getter()
+                if isinstance(snap, dict):
+                    return dict(snap)
+            except Exception:
+                pass
+        from .core.recall_gate import build_laya_gate_status_snapshot
+
+        return build_laya_gate_status_snapshot(
+            getattr(service, "config", None) if service is not None else getattr(self, "config", None),
+            context=getattr(self, "context", None),
+        )
+
     def _register_page_api_if_available(self) -> None:
         if not hasattr(self.context, "register_web_api"):
             return

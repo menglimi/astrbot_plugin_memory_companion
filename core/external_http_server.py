@@ -302,7 +302,11 @@ class ExternalApiHttpServer:
 
         async def _handle(endpoint: str, request: web.Request) -> web.Response:
             payload: dict[str, Any] = {}
-            if request.method.upper() != "GET":
+            if request.method.upper() == "GET":
+                for qk, qv in request.query.items():
+                    if qk:
+                        payload[str(qk)] = str(qv)
+            else:
                 raw_bytes = await request.read()
                 if raw_bytes:
                     try:
@@ -500,11 +504,16 @@ class ExternalApiHttpServer:
         async def _remember(req: web.Request) -> web.Response:
             return await _handle("/external/v1/remember", req)
 
+        async def _ext_memory_summary(req: web.Request) -> web.Response:
+            return await _handle("/ext/memory/summary", req)
+
         async def _openapi(req: web.Request) -> web.Response:
             return await _handle("/external/v1/openapi.json", req)
 
         app.router.add_get("/external/v1/health", _health)
         app.router.add_get("/external/v1/scopes", _scopes)
+        app.router.add_get("/ext/memory/summary", _ext_memory_summary)
+        app.router.add_get("/external/v1/memory/summary", _ext_memory_summary)
         app.router.add_post("/external/v1/recall", _recall)
         app.router.add_post("/external/v1/context", _context)
         app.router.add_post("/external/v1/timeline", _timeline)

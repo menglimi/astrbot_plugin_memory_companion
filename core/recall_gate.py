@@ -704,6 +704,154 @@ def _build_gate_state(
     return state
 
 
+def is_laya_port_breaker_open(port: Any) -> bool:
+    """Return True when a cross-plugin ``LayaDecisionPort`` reports an open circuit breaker."""
+    if port is None:
+        return False
+    breaker_fn = getattr(port, "breaker_state", None)
+    if not callable(breaker_fn):
+        return False
+    try:
+        state = breaker_fn()
+    except Exception:
+        return False
+    return isinstance(state, Mapping) and str(state.get("state") or "").strip().lower() == "open"
+
+
+def invoke_laya_port_classify_questions(
+    port: Any,
+    *,
+    state_text: str,
+    questions: Mapping[str, Mapping[str, Any]],
+    logical_source: str,
+    timeout_seconds: float | None = None,
+) -> Any:
+    """Invoke ``LayaDecisionPort.classify_questions`` with signature-aware optional kwargs."""
+    classify_fn = getattr(port, "classify_questions", None)
+    if not callable(classify_fn):
+        raise AttributeError("LayaDecisionPort missing classify_questions")
+    optional_kwargs: dict[str, Any] = {
+        "logical_source": str(logical_source or "memory_companion")[:64],
+    }
+    if timeout_seconds is not None:
+        optional_kwargs["timeout_seconds"] = float(timeout_seconds)
+    try:
+        sig = inspect.signature(classify_fn)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_var_kw:
+            kwargs = optional_kwargs
+        else:
+            kwargs = {k: v for k, v in optional_kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        kwargs = optional_kwargs
+    return classify_fn(state_text, dict(questions), **kwargs)
+
+
+def _config_bool(config: Any, dotted: str, default: bool) -> bool:
+    if config is None:
+        return bool(default)
+    bool_getter = getattr(config, "bool", None)
+    if callable(bool_getter):
+        try:
+            return bool(bool_getter(dotted, default))
+        except Exception:
+            pass
+    raw = _config_get(config, dotted, default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    return bool(default)
+
+
+def build_laya_gate_status_snapshot(
+    config: Any,
+    *,
+    context: Any = None,
+    write_gates: Any = None,
+) -> dict[str, Any]:
+    """Build a strictly read-only, secret-free Laya gate configuration & readiness snapshot.
+
+    Designed for low-coupling cross-plugin status inspection (e.g. companion control
+    center) with zero disk I/O, zero config mutation, and guaranteed no-throw behavior.
+    """
+    from .write_gates import DEFAULT_WRITE_GATE_ENGINE, normalize_write_gate_engine
+
+    try:
+        recall_mode = resolve_recall_gate_mode(config)
+    except Exception:
+        recall_mode = DEFAULT_RECALL_GATE_MODE
+    try:
+        recall_timeout = round(float(resolve_recall_gate_timeout(config)), 3)
+    except Exception:
+        recall_timeout = DEFAULT_RECALL_GATE_TIMEOUT_SECONDS
+    try:
+        raw_write_engine = _config_get(
+            config,
+            "memory_capture.write_gate_engine",
+            DEFAULT_WRITE_GATE_ENGINE,
+        )
+        write_engine = normalize_write_gate_engine(raw_write_engine)
+    except Exception:
+        write_engine = DEFAULT_WRITE_GATE_ENGINE
+    try:
+        p5_recall_gate = _config_bool(
+            config,
+            "private_companion_bridge.enable_p5_b1_recall_gate",
+            False,
+        )
+    except Exception:
+        p5_recall_gate = False
+    try:
+        worthiness_enabled = _config_bool(
+            config,
+            "memory_summary.worthiness_gate_enabled",
+            True,
+        )
+    except Exception:
+        worthiness_enabled = True
+
+    port = resolve_laya_decision_port(context=context) if context is not None else None
+    port_attached = port is not None
+    port_ready = False
+    if port is not None and not is_laya_port_breaker_open(port):
+        is_ready_fn = getattr(port, "is_ready", None)
+        if callable(is_ready_fn):
+            try:
+                port_ready = bool(is_ready_fn())
+            except Exception:
+                port_ready = False
+        else:
+            port_ready = True
+
+    write_circuit_open = False
+    if write_gates is not None:
+        cb_fn = getattr(write_gates, "_is_circuit_open", None)
+        if callable(cb_fn):
+            try:
+                write_circuit_open = bool(cb_fn())
+            except Exception:
+                write_circuit_open = False
+
+    return {
+        "recall_gate_mode": recall_mode,
+        "recall_gate_timeout_seconds": recall_timeout,
+        "write_gate_engine": write_engine,
+        "enable_p5_b1_recall_gate": p5_recall_gate,
+        "summary_worthiness_gate_enabled": worthiness_enabled,
+        "laya_port_attached": port_attached,
+        "laya_port_ready": port_ready,
+        "write_gate_circuit_open": write_circuit_open,
+    }
+
+
 def _invoke_port_ask_boolean(
     port: Any,
     *,
@@ -1257,14 +1405,7 @@ class HybridRecallGate:
 
     @staticmethod
     def _port_breaker_is_open(port: Any) -> bool:
-        breaker_fn = getattr(port, "breaker_state", None)
-        if not callable(breaker_fn):
-            return False
-        try:
-            state = breaker_fn()
-        except Exception:
-            return False
-        return isinstance(state, Mapping) and str(state.get("state") or "").strip().lower() == "open"
+        return is_laya_port_breaker_open(port)
 
     async def _try_astrbot_decision_provider(
         self,
@@ -1485,6 +1626,16 @@ def _extract_temporal_choice_value(answer: Any) -> str | None:
         norm = clean_text(answer, 40).lower()
         return norm if norm in VALID_TEMPORAL_RECALL_SCOPES else None
     if isinstance(answer, Mapping):
+        answers_map = answer.get("answers")
+        if isinstance(answers_map, Mapping) and "temporal_recall_scope" in answers_map:
+            nested = _extract_temporal_choice_value(answers_map.get("temporal_recall_scope"))
+            if nested is not None:
+                return nested
+        summary_map = answer.get("summary")
+        if isinstance(summary_map, Mapping) and "temporal_recall_scope" in summary_map:
+            nested = _extract_temporal_choice_value(summary_map.get("temporal_recall_scope"))
+            if nested is not None:
+                return nested
         for key in ("choice", "temporal_recall_scope", "value", "label"):
             val = answer.get(key)
             if isinstance(val, str):
@@ -1541,46 +1692,104 @@ async def classify_temporal_recall_scope_via_laya(
         return None, ""
 
     state_text = _build_temporal_state_text(clean_msg, now=now)
-    question_spec = {
+    eff_timeout = max(0.2, float(timeout_seconds))
+    port_question_spec = {
         "type": "choice",
         "instructions": TEMPORAL_RECALL_SCOPE_INSTRUCTIONS,
         "criteria": dict(TEMPORAL_RECALL_SCOPE_CRITERIA),
+    }
+    legacy_question_spec = {
+        **port_question_spec,
         "choices": list(TEMPORAL_RECALL_SCOPE_CHOICES),
     }
 
     # Tier 2: Shared cross-plugin LayaDecisionPort
+    # Real LayaDecisionPort exposes ``classify_questions(state, questions, ...)``;
+    # keep legacy choice-method fallback strictly for custom/future adapters when
+    # ``classify_questions`` is absent or unsupported.
     port = resolve_laya_decision_port(context=context, event=event)
     if port is not None:
-        for method_name in ("classify_choice", "decide_choice", "ask_choice"):
-            fn = getattr(port, method_name, None)
-            if not callable(fn):
-                continue
+        if is_laya_port_breaker_open(port):
+            return None, ""
+        port_ready = True
+        is_ready_fn = getattr(port, "is_ready", None)
+        if callable(is_ready_fn):
             try:
-                sig = inspect.signature(fn)
-                if "head" in sig.parameters:
-                    call_coro = fn(
-                        "temporal_recall_scope",
-                        question_spec,
-                        state_text,
-                    )
-                elif "criteria" in sig.parameters:
-                    call_coro = fn(
-                        instructions=TEMPORAL_RECALL_SCOPE_INSTRUCTIONS,
-                        criteria=dict(TEMPORAL_RECALL_SCOPE_CRITERIA),
-                        state=state_text,
-                    )
-                else:
-                    call_coro = fn(question_spec, state_text)
-                raw = (
-                    await asyncio.wait_for(call_coro, timeout=max(0.2, float(timeout_seconds)))
-                    if inspect.isawaitable(call_coro)
-                    else call_coro
-                )
-                choice = _extract_temporal_choice_value(raw)
-                if choice is not None:
-                    return choice, "laya_standalone"
+                port_ready = bool(is_ready_fn())
             except Exception:
-                break
+                port_ready = False
+
+        if port_ready:
+            allow_legacy_choice_probe = True
+            if callable(getattr(port, "classify_questions", None)):
+                allow_legacy_choice_probe = False
+                inner_timeout = max(0.2, round(eff_timeout - 0.15, 3)) if eff_timeout > 0.35 else eff_timeout
+                outer_timeout = round(eff_timeout + 0.05, 3)
+                try:
+                    call_coro = invoke_laya_port_classify_questions(
+                        port,
+                        state_text=state_text,
+                        questions={"temporal_recall_scope": port_question_spec},
+                        logical_source="memory_companion.temporal_recall_scope",
+                        timeout_seconds=inner_timeout,
+                    )
+                    if inspect.isawaitable(call_coro):
+                        async with exclude_model_call_wait():
+                            raw = await asyncio.wait_for(call_coro, timeout=outer_timeout)
+                    else:
+                        raw = call_coro
+                    if isinstance(raw, Mapping):
+                        status = str(raw.get("status") or "").strip().lower()
+                        reason = str(raw.get("reason") or "").strip().lower()
+                        if status == "ok" or not status:
+                            choice = _extract_temporal_choice_value(raw)
+                            if choice is not None:
+                                return choice, "laya_standalone"
+                        elif status == "skipped":
+                            if any(marker in reason for marker in _PORT_TRANSIENT_SKIP_MARKERS):
+                                return None, ""
+                            if reason == "laya_custom_questions_unsupported":
+                                allow_legacy_choice_probe = True
+                        else:
+                            return None, ""
+                    else:
+                        choice = _extract_temporal_choice_value(raw)
+                        if choice is not None:
+                            return choice, "laya_standalone"
+                except Exception:
+                    return None, ""
+
+            if allow_legacy_choice_probe:
+                for method_name in ("classify_choice", "decide_choice", "ask_choice"):
+                    fn = getattr(port, method_name, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        sig = inspect.signature(fn)
+                        if "head" in sig.parameters:
+                            call_coro = fn(
+                                "temporal_recall_scope",
+                                legacy_question_spec,
+                                state_text,
+                            )
+                        elif "criteria" in sig.parameters:
+                            call_coro = fn(
+                                instructions=TEMPORAL_RECALL_SCOPE_INSTRUCTIONS,
+                                criteria=dict(TEMPORAL_RECALL_SCOPE_CRITERIA),
+                                state=state_text,
+                            )
+                        else:
+                            call_coro = fn(legacy_question_spec, state_text)
+                        if inspect.isawaitable(call_coro):
+                            async with exclude_model_call_wait():
+                                raw = await asyncio.wait_for(call_coro, timeout=eff_timeout)
+                        else:
+                            raw = call_coro
+                        choice = _extract_temporal_choice_value(raw)
+                        if choice is not None:
+                            return choice, "laya_standalone"
+                    except Exception:
+                        break
 
     # Tier 3: Standalone AstrBot DecisionService / SystemOneDecisionProvider
     # Strictly blocks paid OpenAIDecisionProvider via _resolve_astrbot_decision_target.
