@@ -312,9 +312,13 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   overflow-y: auto;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(210px, 0.85fr);
+  grid-auto-rows: max-content;
+  align-content: start;
   gap: 18px;
   align-items: start;
   min-width: 0;
+  min-height: 0;
+  overscroll-behavior: contain;
 }
 
 .mc-bi-stage-col,
