@@ -96,96 +96,12 @@ _FOLDED_BOOLEAN_INSTRUCTIONS = (
     f"回答为假（无需检索）：{_FALSE_CRITERIA}"
 )
 
-_EXPLICIT_RECALL_MARKERS = (
-    "还记得",
-    "记得",
-    "记不记得",
-    "还记不记得",
-    "以前",
-    "之前",
-    "上次",
-    "那次",
-    "当时",
-    "当年",
-    "从前",
-    "过去",
-    "往事",
-    "回忆",
-    "记忆",
-    "我说过",
-    "你说过",
-    "我们说过",
-    "你忘了",
-    "昨天",
-    "前天",
-    "上周",
-    "上个月",
-    "去年",
-    "什么时候",
-    "哪天",
-    "那天",
-    "老样子",
-    "沿用",
-    "我的偏好",
-    "我喜欢",
-    "我讨厌",
-    "我常用",
-    "我的设定",
-    "我的人设",
-    "我叫什么",
-    "你知道我",
-    "remember",
-    "yesterday",
-    "lasttime",
-    "asbefore",
-)
-
 _INTERROGATIVE_CHARS = ("?", "？")
-_INTERROGATIVE_TOKENS = (
-    "什么",
-    "啥",
-    "怎么",
-    "咋",
-    "为什么",
-    "为啥",
-    "哪",
-    "谁",
-    "几",
-    "多少",
-    "吗",
-    "嘛",
-    "是不是",
-    "有没有",
-    "能不能",
-    "会不会",
-)
-
-_PHATIC_EXACT_TOKENS = frozenset({
-    # Acknowledgements & reactions
-    "嗯", "嗯嗯", "嗯嗯嗯", "嗯呢", "嗯哼", "嗯呐", "嗯哪", "嗯哦",
-    "好", "好的", "好哒", "好滴", "好嘞", "好呀", "好啊", "好喔", "好哦", "好吧", "行", "行吧", "行呀",
-    "可以", "ok", "okay", "kk", "okok", "yes", "yep", "yeah", "yup",
-    "收到", "了解", "明白", "知道了", "知道啦", "知道咯", "懂了", "懂啦", "没错", "对", "对对", "对对对",
-    "是的", "是呀", "是啊", "是呢",
-    "哦", "哦哦", "哦哦哦", "噢", "噢噢", "啊", "啊啊", "哇", "哇哦", "草", "乐", "6", "666",
-    # Laughter & short interjections
-    "哈", "哈哈", "哈哈哈", "哈哈哈哈", "哈哈哈哈哈",
-    "嘿", "嘿嘿", "嘿嘿嘿", "嘻", "嘻嘻", "嘻嘻嘻", "呵呵", "噗", "噗嗤", "笑死", "太逗了",
-    "hh", "hhh", "hhhh", "lol", "lmao", "xd", "www", "233", "2333",
-    # Greetings & farewells
-    "早", "早安", "早上好", "早呀", "早啊", "午安", "中午好", "下午好", "晚上好",
-    "晚安", "晚安安", "晚安啦", "晚安呀", "晚安哦", "晚安喔", "晚安咯", "安安",
-    "睡了", "去睡了", "我去睡了", "拜拜", "拜", "再见", "回头见", "明天见", "回见", "先走了", "下线了",
-    "hi", "hey", "hello", "bye", "byebye", "goodnight", "gn", "morning",
-    # Polite thanks & brief responses
-    "谢谢", "谢谢你", "多谢", "感谢", "辛苦了", "辛苦啦", "不客气", "没事", "没事啦", "没关系",
-    "thanks", "thx", "ty",
-})
-
-_PHATIC_PATTERNS = (
-    re.compile(r"^[哈嘿嘻嗯哦噢啊哇]{1,10}[呀啊啦哦喔哒呢咯嘛吧]?$"),
-    re.compile(r"^(?:早安|午安|晚安|拜拜|再见|谢谢|辛苦|好的|收到|明白|了解|知道|哈哈)[呀啊啦哦喔哒呢咯嘛吧安]{0,2}$"),
-    re.compile(r"^(?:h{2,10}|w{2,10}|23{2,8}|6{2,6})$", re.IGNORECASE),
+_ASCII_PHATIC_PATTERNS = (
+    re.compile(
+        r"^(?:[hw]{2,10}|23{2,8}|6{2,6}|ok|okay|kk|okok|yes|yep|yeah|yup|hi|hey|hello|bye|byebye|goodnight|gn|morning|lol|lmao|xd|thanks|thx|ty)$",
+        re.IGNORECASE,
+    ),
 )
 
 _TRAILING_PUNCT_RE = re.compile(r"^[\s,，。.!！~～…、:：;；\"'“”‘’()（）\[\]【】<>《》·\-_=+]+|[\s,，。.!！~～…、:：;；\"'“”‘’()（）\[\]【】<>《》·\-_=+]+$")
@@ -298,14 +214,21 @@ def _compact_message_text(text: Any) -> str:
 
 
 def _has_explicit_recall_cue(text: Any) -> bool:
-    compact = _compact_message_text(text).lower()
-    if not compact:
-        return False
-    return any(marker in compact for marker in _EXPLICIT_RECALL_MARKERS)
+    """Delegate structural explicit recall checks to ``core/laya_turn_bundle.py`` (zero duplication)."""
+    from .laya_turn_bundle import has_explicit_recall_cue
+
+    return has_explicit_recall_cue(text)
 
 
 def is_obvious_phatic_turn(text: Any, *, max_chars: int = SHORT_CASUAL_MAX_CHARS) -> bool:
-    """Return True strictly for unmistakable short phatic messages (0ms, fail-open)."""
+    """Return True strictly for structurally unmistakable zero-semantic inputs (0ms, zero CJK wordlists).
+
+    Semantic greeting/small-talk classification is handled by Tier 1–3 Laya/JEV
+    intent bundles, embedding prototypes, and downstream Gumbel EVT statistical
+    gating; this 0ms structural filter only intercepts empty text, pure
+    punctuation, single-character repetitions (e.g. ``嗯嗯``, ``哈哈哈``, ``666``),
+    and minimal ASCII acknowledgements — strictly fail-open for everything else.
+    """
     raw = str(text or "").strip()
     compact = _compact_message_text(raw)
     if not compact:
@@ -316,17 +239,14 @@ def is_obvious_phatic_turn(text: Any, *, max_chars: int = SHORT_CASUAL_MAX_CHARS
         return False
     if any(ch in raw for ch in _INTERROGATIVE_CHARS):
         return False
-    lowered = compact.lower()
-    if any(token in lowered for token in _INTERROGATIVE_TOKENS):
-        return False
     if _PURE_PUNCT_RE.match(compact):
         return True
     stripped = _TRAILING_PUNCT_RE.sub("", compact).lower()
     if not stripped:
         return True
-    if stripped in _PHATIC_EXACT_TOKENS:
+    if len(stripped) <= 10 and len(set(stripped)) == 1:
         return True
-    return any(pattern.match(stripped) for pattern in _PHATIC_PATTERNS)
+    return any(pattern.match(stripped) for pattern in _ASCII_PHATIC_PATTERNS)
 
 
 def _read_event_extra(event: Any, key: str) -> Any:

@@ -1426,6 +1426,9 @@ function syncPeopleLinks() {
 function applyTheme(theme, options = {}) {
   state.theme = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = state.theme;
+  if (document.documentElement.style) {
+    document.documentElement.style.colorScheme = state.theme;
+  }
   const label = $("#themeToggleLabel");
   if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
   const topbarThemeBtn = $("#topbarThemeBtn");
@@ -1748,6 +1751,18 @@ function removeFloatingBatchBar() {
   }
 }
 
+function hasPendingFocusForView(targetView) {
+  if (state.pendingViewFocus && String(state.pendingViewFocus.viewId || "").trim() === targetView) {
+    return true;
+  }
+  return Boolean(
+    typeof configSearchState !== "undefined" &&
+    configSearchState &&
+    configSearchState.pendingTarget &&
+    targetView === "config"
+  );
+}
+
 async function go(viewId, options) {
   const view = VIEWS[viewId];
   if (!view || view.hidden) return;
@@ -1758,6 +1773,9 @@ async function go(viewId, options) {
   const isSameView = state.view === viewId;
   const hasMountedChild = Boolean(host && (host.firstElementChild || (host.children && host.children.length > 0)));
   const canInPlace = Boolean(opts.inPlace) && isSameView && hasMountedChild;
+  const hadPendingFocusAtStart = Boolean(
+    opts.preserveScroll === false || hasPendingFocusForView(viewId)
+  );
   if (!canInPlace && prevView && typeof prevView.unmount === "function") {
     try { prevView.unmount(); } catch (error) { /* 忽略卸载异常 */ }
   }
@@ -1805,6 +1823,9 @@ async function go(viewId, options) {
     if (canInPlace && node.classList && typeof node.classList.add === "function") {
       node.classList.add("is-inplace-refresh");
     }
+    const skipInPlaceScrollRestore = Boolean(
+      hadPendingFocusAtStart || hasPendingFocusForView(viewId)
+    );
     node.innerHTML = view.render(payload, opts);
     if (typeof wrapResponsiveTables === "function") wrapResponsiveTables(node);
     host.appendChild(node);
@@ -1812,7 +1833,10 @@ async function go(viewId, options) {
       const cleanup = view.mount(node, payload, opts);
       registerViewCleanup(cleanup);
     }
-    if (canInPlace) {
+    if (typeof applyPendingViewFocus === "function") {
+      applyPendingViewFocus(view, node, opts);
+    }
+    if (canInPlace && !skipInPlaceScrollRestore) {
       host.scrollTop = prevScrollTop;
       if (prevWinScrollY && typeof window !== "undefined" && typeof window.scrollTo === "function") {
         window.scrollTo(0, prevWinScrollY);
@@ -3827,6 +3851,7 @@ defineView("inspect", {
   navLabel: "记忆检视",
   eyebrow: "Library · Inspect",
   hint: "按范围、类型、可见性和生命周期筛选，逐条核对 46 项记忆参数",
+  primaryFocusSelector: "#inspectBulkStrip, #inspectList .empty, #inspectList, .card",
   async load(options, reqCtx) {
     const opts = options || {};
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
@@ -4433,13 +4458,56 @@ defineView("inspect", {
 
 
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "inspect") {
-      const target = state.pendingViewFocus.target;
+      const target = compact(state.pendingViewFocus.target);
       state.pendingViewFocus = null;
+      const settleInspectHit = (el) => {
+        if (!el) return;
+        if (typeof scrollSearchTargetSettled === "function") {
+          scrollSearchTargetSettled(el, { block: "center", highlight: true, scope: node });
+          return;
+        }
+        const run = () => {
+          if (el.isConnected === false) return;
+          if (typeof el.scrollIntoView === "function") {
+            try {
+              el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+            } catch (error) { /* 忽略 */ }
+          }
+          if (el.classList) {
+            el.classList.remove("is-search-hit");
+            void el.offsetWidth;
+            el.classList.add("is-search-hit");
+            if (typeof window !== "undefined" && window && typeof window.setTimeout === "function") {
+              window.setTimeout(() => el.classList.remove("is-search-hit"), 2200);
+            }
+          }
+        };
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => requestAnimationFrame(run));
+        else run();
+      };
       if (target === "batch") {
         const strip = $("#inspectBulkStrip", node);
-        if (strip && typeof strip.scrollIntoView === "function") {
-          strip.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+        if (strip) {
+          settleInspectHit(strip);
+        } else {
+          const emptyTarget = $("#inspectList .empty", node) || $("#inspectList", node) || $(".card", node);
+          settleInspectHit(emptyTarget);
+          if (typeof toast === "function") {
+            toast("暂无可批量操作的记忆，先勾选或筛选出记忆后再批量处理", "info");
+          }
         }
+      } else {
+        const targetEl =
+          typeof resolveSearchFocusTarget === "function"
+            ? resolveSearchFocusTarget(target, node, {
+                fallbackSelectors: ["#inspectBulkStrip", "#inspectList .empty", "#inspectList", ".card"],
+              })
+            : (target ? $("#" + target.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null) ||
+              $("#inspectBulkStrip", node) ||
+              $("#inspectList .empty", node) ||
+              $("#inspectList", node) ||
+              $(".card", node);
+        settleInspectHit(targetEl);
       }
     }
     syncBatchUi();
@@ -4505,6 +4573,7 @@ defineView("prompts", {
   navLabel: "提示词模板",
   eyebrow: "Settings · Prompts",
   hint: "可视化微调总结与提取提示词，覆盖内容独立保存在插件数据目录，升级插件不丢失",
+  primaryFocusSelector: "#promptsHeroCard, .card",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const result = await apiPost("/maintenance/prompt-templates", { action: "list" }, reqOpts);
@@ -4578,7 +4647,7 @@ defineView("prompts", {
 
     return (
       '<div class="grid" style="gap:14px">' +
-        '<section class="card is-tight">' +
+        '<section class="card is-tight" id="promptsHeroCard">' +
           '<div class="prompt-hero">' +
             '<div class="prompt-hero-meta">' +
               groupPills +
@@ -4757,6 +4826,7 @@ defineView("core", {
   navLabel: "核心记忆",
   eyebrow: "Library · Core",
   hint: "始终参与注入的稳定事实、规则与边界，按作用域与优先级排序",
+  primaryFocusSelector: "#coreManageCard, #coreForm, .card",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const result = await apiTry(() => apiGet("/core-memory", reqOpts), { blocks: [] });
@@ -4809,6 +4879,7 @@ defineView("core", {
 
     return (
       '<div class="grid split-2">' +
+        '<div id="coreManageCard" style="display:grid">' +
         card(
           "核心记忆块",
           (data.blocks || []).length + " 个 · 按优先级排序",
@@ -4818,6 +4889,7 @@ defineView("core", {
           "</div>" +
           '<div class="row-list">' + rows + "</div>"
         ) +
+        "</div>" +
         card("编辑核心块", "留空 ID 表示新建", form) +
       "</div>"
     );
@@ -6672,6 +6744,7 @@ defineView("microscope", {
   navLabel: "记忆显微镜",
   eyebrow: "Insight · Microscope",
   hint: "模拟一次真实召回：看哪些记忆被选中、拿到多少分，以及哪些被过滤掉",
+  primaryFocusSelector: "#microConsoleCard, .micro-console-card, .card",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     if (!Array.isArray(state.bots) && typeof apiTry === "function" && typeof apiGet === "function") {
@@ -6963,6 +7036,7 @@ defineView("microscope", {
 
     return (
       '<div class="micro-lab">' +
+        '<div id="microConsoleCard">' +
         card(
           "召回控制台",
           "模拟一次真实提问 · 观察评分、槽位编排与权限拦截链路",
@@ -6970,6 +7044,7 @@ defineView("microscope", {
           badge("Ctrl + Enter 快速检索", ""),
           "micro-console-card"
         ) +
+        "</div>" +
         remBannerHtml +
         focusBannerHtml +
         waterfallHtml +
@@ -8734,6 +8809,7 @@ defineView("external", {
   navLabel: "外部接口",
   eyebrow: "Bridge · External & MCP",
   hint: "管理本机受限外部记忆 API Key / MCP 桥接，并按来源查看外部写入的记忆",
+  primaryFocusSelector: "#externalApiCard, .card",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     let externalApi = null;
@@ -8822,16 +8898,29 @@ defineView("external", {
       row.addEventListener("click", () => openMemory(row.dataset.memory));
     });
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "external") {
-      const targetId = state.pendingViewFocus.target;
+      const targetId = compact(state.pendingViewFocus.target);
       state.pendingViewFocus = null;
-      const el = targetId ? $("#" + targetId, node) : null;
+      const el =
+        typeof resolveSearchFocusTarget === "function"
+          ? resolveSearchFocusTarget(targetId, node, { fallbackSelectors: ["#externalApiCard", ".card"] })
+          : (targetId ? $("#" + targetId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null) || $("#externalApiCard", node) || $(".card", node);
       if (el) {
         if (typeof scrollSearchTargetSettled === "function") {
-          scrollSearchTargetSettled(el, { block: "start", highlight: false });
-        } else if (typeof el.scrollIntoView === "function") {
-          try {
-            el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
-          } catch (error) { /* 忽略 */ }
+          scrollSearchTargetSettled(el, { block: "start", highlight: true, scope: node });
+        } else {
+          if (typeof el.scrollIntoView === "function") {
+            try {
+              el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+            } catch (error) { /* 忽略 */ }
+          }
+          if (el.classList) {
+            el.classList.remove("is-search-hit");
+            void el.offsetWidth;
+            el.classList.add("is-search-hit");
+            if (typeof window !== "undefined" && window && typeof window.setTimeout === "function") {
+              window.setTimeout(() => el.classList.remove("is-search-hit"), 2200);
+            }
+          }
         }
       }
     }
@@ -8970,6 +9059,7 @@ defineView("chatimport", {
   navLabel: "历史聊天",
   eyebrow: "Import · Chat",
   hint: "支持 QQ 直接读取、TXT/LOG/Markdown、QQChatExporter JSON、Telegram Desktop result.json 与 data/ 白名单本地直读",
+  primaryFocusSelector: "#chatImportPrimaryCard, .card",
   async load(options, reqCtx) {
     const apiGet = createScopedApiGet(reqCtx && reqCtx.signal);
     const opts = options || {};
@@ -9119,11 +9209,13 @@ defineView("chatimport", {
       '<div class="section-label"><h2>选择来源</h2><span class="section-note">QQ、Telegram 与文本文件共用身份确认与记忆整理流程</span></div>' +
       '<div class="pill-row">' + tabs + "</div>" +
       '<div class="grid split-2">' +
+        '<div id="chatImportPrimaryCard" style="display:grid">' +
         card(
           data.tab === "qq" ? "QQ 直接读取" : data.tab === "file" ? "文件 / Telegram 导入" : "最近任务",
           data.tab === "qq" ? "通过 NapCat / aiocqhttp 好友历史接口读取" : data.tab === "file" ? "支持大文件自动分片上传与 data/ 本地直读" : "查看、继续或回滚批次",
           data.tab === "qq" ? qqPanel : data.tab === "file" ? filePanel : recentPanel
         ) +
+        "</div>" +
         '<div style="display:grid;gap:16px">' + output + statusCard + "</div>" +
       "</div>" +
       "</div>"
@@ -9458,10 +9550,15 @@ defineView("chatimport", {
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "chatimport") {
       const focusId = compact(state.pendingViewFocus.target);
       state.pendingViewFocus = null;
-      const focusEl = focusId ? $("#" + focusId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null;
+      const focusEl =
+        typeof resolveSearchFocusTarget === "function"
+          ? resolveSearchFocusTarget(focusId, node, { fallbackSelectors: ["#chatImportPrimaryCard", ".card"] })
+          : (focusId ? $("#" + focusId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null) ||
+            $("#chatImportPrimaryCard", node) ||
+            $(".card", node);
       if (focusEl) {
         if (typeof scrollSearchTargetSettled === "function") {
-          scrollSearchTargetSettled(focusEl, { block: "center", highlight: true });
+          scrollSearchTargetSettled(focusEl, { block: "center", highlight: true, scope: node });
         } else {
           requestAnimationFrame(() => {
             if (!focusEl.isConnected) return;
@@ -13662,8 +13759,8 @@ defineView("config", {
     }
 
     const activeNav = $(".config-nav button.is-active", node);
-    if (activeNav && typeof activeNav.scrollIntoView === "function") {
-      try { activeNav.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+    if (activeNav && !configSearchState.pendingTarget && typeof activeNav.scrollIntoView === "function") {
+      try { activeNav.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (error) { /* 忽略 */ }
     }
     applyPendingConfigFocus(node);
   },
@@ -14100,16 +14197,22 @@ function mountAppearanceStudioSection(node, data) {
     });
   }
 
-  // 处理 Ctrl+K 直达外观工坊子区的滚动与呼吸高亮
+  // 处理 Ctrl+K 直达外观工坊子区或全局主题按钮（如 #themeToggle）的滚动与呼吸高亮
   const pendingFocus = state.pendingViewFocus;
   if (pendingFocus && compact(pendingFocus.viewId) === "config") {
     const focusTarget = compact(pendingFocus.target);
     state.pendingViewFocus = null;
-    const section = focusTarget
-      ? studio.querySelector('[data-studio-section="' + focusTarget.replace(/["\\]/g, "") + '"]') || studio
-      : studio;
-    if (section) {
-      scrollSearchTargetSettled(section, { block: "center", highlight: true });
+    const targetEl = resolveSearchFocusTarget(focusTarget, studio, {
+      studioAttr: true,
+      secondaryScope: node,
+      fallbackEl: studio,
+    });
+    if (targetEl) {
+      focusSettledSearchTarget(targetEl, {
+        block: "center",
+        highlight: true,
+        focusInteractive: targetEl !== studio,
+      });
     }
   }
 }
@@ -15821,19 +15924,34 @@ async function activateConfigSearchHit(hit, options) {
       await activeAtlasController.applyIntent(normalized);
       return;
     }
-    // Already mounted in ACL -> switch mode in place and focus target search box
+    // Already mounted in ACL -> switch mode only when explicitly requested; preserve current submode otherwise (e.g. acl.scope)
     if (targetView === "acl" && state.view === "acl" && window.MemoryAclView && typeof window.MemoryAclView.setMode === "function") {
-      const wantMatrix = item.focusTarget === "aclMxSearch" || (item.intent && item.intent.submode === "matrix");
-      window.MemoryAclView.setMode(wantMatrix ? "matrix" : "window");
-      state.pendingViewFocus = { viewId: "acl", target: item.focusTarget || (wantMatrix ? "aclMxSearch" : "aclPickerSearch") };
-      await go("acl", { inPlace: true, submode: wantMatrix ? "matrix" : "window" });
+      const explicitSubmode = compact(item.intent && item.intent.submode).toLowerCase();
+      const desiredSubmode =
+        explicitSubmode === "matrix" || item.focusTarget === "aclMxSearch"
+          ? "matrix"
+          : explicitSubmode === "window" || item.focusTarget === "aclPickerSearch"
+          ? "window"
+          : "";
+      if (desiredSubmode) {
+        window.MemoryAclView.setMode(desiredSubmode);
+      }
+      state.pendingViewFocus = {
+        viewId: "acl",
+        target: item.focusTarget || (desiredSubmode === "matrix" ? "aclMxSearch" : desiredSubmode === "window" ? "aclPickerSearch" : ""),
+        isViewLanding: !item.focusTarget && !desiredSubmode,
+      };
+      const aclOpts = { inPlace: true, preserveScroll: false };
+      if (desiredSubmode) aclOpts.submode = desiredSubmode;
+      await go("acl", aclOpts);
       return;
     }
-    if (item.focusTarget || item.atlasDefaultKey || item.intent) {
+    if (item.focusTarget || item.atlasDefaultKey || item.intent || item.kind === "action") {
       state.pendingViewFocus = {
         viewId: item.viewId,
         target: item.focusTarget || (item.atlasDefaultKey ? "focus:defaults" : ""),
         intent: item.intent || (item.atlasDefaultKey ? { view: "atlas", action: "defaults", target: { atlasDefaultKey: item.atlasDefaultKey } } : null),
+        isViewLanding: !item.focusTarget && !item.atlasDefaultKey && !item.intent,
       };
     }
     if (
@@ -15883,16 +16001,21 @@ async function activateConfigSearchHit(hit, options) {
 }
 
 function expandAncestorDetails(targetEl) {
-  if (!targetEl || typeof targetEl.closest !== "function") return;
+  if (!targetEl || typeof targetEl.closest !== "function") return false;
+  let expanded = false;
   let details = targetEl.closest("details.config-advanced") || targetEl.closest("details");
   while (details) {
     if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
-    if (!details.open) details.open = true;
+    if (!details.open) {
+      details.open = true;
+      expanded = true;
+    }
     details =
       details.parentElement && typeof details.parentElement.closest === "function"
         ? details.parentElement.closest("details")
         : null;
   }
+  return expanded;
 }
 
 function resolveStickyHeaderBottom() {
@@ -15986,6 +16109,53 @@ function nudgeElementBelowStickyHeader(targetEl, stickyBottom, reducedMotion) {
   return false;
 }
 
+function ensureSearchTargetInViewport(targetEl, stickyBottom, isImmediateScroll) {
+  if (!isImmediateScroll || !targetEl || typeof targetEl.getBoundingClientRect !== "function") return false;
+  const hasWin = typeof window !== "undefined" && window;
+  const vh = hasWin && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+  if (vh <= 0) return false;
+  const rect = targetEl.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) return false;
+
+  const scrollHost = findVerticalScrollContainer(targetEl);
+  let safeTop = stickyBottom;
+  let safeBottom = vh;
+  if (scrollHost && typeof scrollHost.getBoundingClientRect === "function") {
+    const hostRect = scrollHost.getBoundingClientRect();
+    if (hostRect && Number.isFinite(hostRect.top) && Number.isFinite(hostRect.bottom)) {
+      safeTop = Math.max(safeTop, Math.ceil(hostRect.top) + 8);
+      safeBottom = Math.min(safeBottom, Math.floor(hostRect.bottom) - 8);
+    }
+  }
+  const margin = 12;
+  const inBounds = rect.top >= safeTop && rect.top < safeBottom - margin && rect.bottom > safeTop + margin;
+  if (inBounds) return false;
+
+  const targetCenterY = safeTop + Math.max(0, (safeBottom - safeTop) * 0.42);
+  const elHeight = Number.isFinite(rect.height) ? rect.height : Math.max(0, rect.bottom - rect.top);
+  const desiredTop = elHeight > safeBottom - safeTop - margin * 2
+    ? safeTop + margin
+    : Math.max(safeTop + margin, targetCenterY - elHeight / 2);
+  const delta = rect.top - desiredTop;
+  if (!Number.isFinite(delta) || Math.abs(delta) < 1) return false;
+
+  if (scrollHost && typeof scrollHost.scrollTop === "number") {
+    scrollHost.scrollTop = Math.max(0, scrollHost.scrollTop + delta);
+    return true;
+  }
+  if (hasWin && typeof window.scrollBy === "function") {
+    try {
+      window.scrollBy(0, delta);
+      return true;
+    } catch (error) { /* 忽略 */ }
+  }
+  if (typeof document !== "undefined" && document && document.scrollingElement && typeof document.scrollingElement.scrollTop === "number") {
+    document.scrollingElement.scrollTop = Math.max(0, document.scrollingElement.scrollTop + delta);
+    return true;
+  }
+  return false;
+}
+
 function scheduleDoubleRaf(fn) {
   if (typeof requestAnimationFrame === "function") {
     requestAnimationFrame(() => requestAnimationFrame(fn));
@@ -15997,7 +16167,7 @@ function scheduleDoubleRaf(fn) {
 function scrollSearchTargetSettled(targetEl, options) {
   if (!targetEl) return;
   const opts = options && typeof options === "object" ? options : {};
-  expandAncestorDetails(targetEl);
+  const expandedDetails = expandAncestorDetails(targetEl);
 
   let reducedMotion = false;
   try {
@@ -16014,18 +16184,41 @@ function scrollSearchTargetSettled(targetEl, options) {
 
   scheduleDoubleRaf(() => {
     if (targetEl.isConnected === false) return;
+    void targetEl.offsetHeight;
+
+    const vh = typeof window !== "undefined" && window && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+    const preRect = typeof targetEl.getBoundingClientRect === "function" ? targetEl.getBoundingClientRect() : null;
+    const isFarJump = Boolean(
+      vh > 0 &&
+      preRect &&
+      Number.isFinite(preRect.top) &&
+      Number.isFinite(preRect.bottom) &&
+      (preRect.top > vh * 1.25 || preRect.bottom < -vh * 0.25)
+    );
+    const scrollBehavior = reducedMotion
+      ? "auto"
+      : (opts.behavior === "instant" || expandedDetails || isFarJump)
+      ? "instant"
+      : (opts.behavior || "smooth");
+
     if (typeof targetEl.scrollIntoView === "function") {
       try {
-        targetEl.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block });
+        targetEl.scrollIntoView({ behavior: scrollBehavior, block });
       } catch (error) {
-        try { targetEl.scrollIntoView(); } catch (_err) { /* 忽略 */ }
+        try {
+          targetEl.scrollIntoView({ behavior: "auto", block });
+        } catch (_err) {
+          try { targetEl.scrollIntoView(); } catch (_err2) { /* 忽略 */ }
+        }
       }
     }
 
     const stickyBottom = resolveStickyHeaderBottom();
-    nudgeElementBelowStickyHeader(targetEl, stickyBottom, reducedMotion);
+    const isImmediateScroll = reducedMotion || scrollBehavior === "instant" || scrollBehavior === "auto";
+    nudgeElementBelowStickyHeader(targetEl, stickyBottom, isImmediateScroll);
+    ensureSearchTargetInViewport(targetEl, stickyBottom, isImmediateScroll);
 
-    if (!reducedMotion) {
+    if (!isImmediateScroll) {
       const scrollHost = findVerticalScrollContainer(targetEl);
       const scrollEndTarget = scrollHost || (typeof window !== "undefined" ? window : null);
       if (scrollEndTarget && typeof scrollEndTarget.addEventListener === "function" && typeof window !== "undefined" && window && "onscrollend" in window) {
@@ -16069,6 +16262,168 @@ function scrollSearchTargetSettled(targetEl, options) {
   });
 }
 
+const RESPONSIVE_FOCUS_TARGET_CANDIDATES = {
+  themeToggle: ["#themeToggle", "#topbarThemeBtn"],
+  topbarThemeBtn: ["#topbarThemeBtn", "#themeToggle"],
+  configSearchBtn: ["#configSearchBtn", "#topbarConfigSearchBtn"],
+  topbarConfigSearchBtn: ["#topbarConfigSearchBtn", "#configSearchBtn"],
+};
+
+function isSearchFocusTargetVisible(el) {
+  if (!el || el.isConnected === false || el.hidden) return false;
+  const hasWin = typeof window !== "undefined" && window;
+  if (hasWin && typeof window.getComputedStyle === "function") {
+    let cur = el;
+    while (cur && cur.nodeType !== 9) {
+      try {
+        const cs = window.getComputedStyle(cur);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      } catch (error) { /* 忽略 */ }
+      cur = cur.parentElement || null;
+    }
+  }
+  if (typeof el.getClientRects === "function") {
+    try {
+      const rects = el.getClientRects();
+      if (!rects || rects.length === 0) return false;
+    } catch (error) { /* 忽略 */ }
+  }
+  if (typeof el.getBoundingClientRect === "function") {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width <= 0 && r.height <= 0) {
+        return false;
+      }
+    } catch (error) { /* 忽略 */ }
+  }
+  return true;
+}
+
+function queryFirstVisibleCandidate(selectors, roots, allowDocumentFallback) {
+  let firstAny = null;
+  for (let i = 0; i < selectors.length; i += 1) {
+    const sel = selectors[i];
+    const found = [];
+    for (let j = 0; j < roots.length; j += 1) {
+      const r = roots[j];
+      if (!r || typeof r.querySelector !== "function") continue;
+      const hit = r.querySelector(sel);
+      if (hit) found.push(hit);
+    }
+    if (allowDocumentFallback) {
+      if (typeof document !== "undefined" && document) {
+        if (sel.startsWith("#") && typeof document.getElementById === "function") {
+          const byId = document.getElementById(sel.slice(1));
+          if (byId) found.push(byId);
+        }
+        if (typeof document.querySelector === "function") {
+          const bySel = document.querySelector(sel);
+          if (bySel) found.push(bySel);
+        }
+      }
+      if (typeof $ === "function") {
+        const byDollar = $(sel);
+        if (byDollar) found.push(byDollar);
+      }
+    }
+    for (let k = 0; k < found.length; k += 1) {
+      const el = found[k];
+      if (!firstAny) firstAny = el;
+      if (isSearchFocusTargetVisible(el)) return el;
+    }
+  }
+  return firstAny;
+}
+
+function parseFocusSelectorList(raw) {
+  if (Array.isArray(raw)) return raw.map((s) => compact(s)).filter(Boolean);
+  return compact(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function resolveSearchFocusTarget(targetId, scope, options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const raw = compact(targetId);
+  const roots = [];
+  if (scope) roots.push(scope);
+  if (opts.secondaryScope && opts.secondaryScope !== scope) roots.push(opts.secondaryScope);
+  const allowDoc = opts.allowDocumentFallback !== false;
+
+  if (raw) {
+    const responsiveCandidates = RESPONSIVE_FOCUS_TARGET_CANDIDATES[raw];
+    if (responsiveCandidates && responsiveCandidates.length) {
+      const resolvedResponsive = queryFirstVisibleCandidate(responsiveCandidates, roots, allowDoc);
+      if (resolvedResponsive) return resolvedResponsive;
+    }
+
+    const safeAttr = raw.replace(/["\\]/g, "\\$&");
+    const safeId = raw.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+    if (opts.studioAttr) {
+      const studioSel = '[data-studio-section="' + safeAttr + '"]';
+      for (let i = 0; i < roots.length; i += 1) {
+        const r = roots[i];
+        if (!r) continue;
+        if (typeof r.matches === "function") {
+          try { if (r.matches(studioSel)) return r; } catch (error) { /* 忽略 */ }
+        }
+        if (typeof r.querySelector === "function") {
+          const hit = r.querySelector(studioSel);
+          if (hit) return hit;
+        }
+      }
+    }
+    const idHit = queryFirstVisibleCandidate(["#" + safeId], roots, allowDoc);
+    if (idHit) return idHit;
+  }
+
+  const fallbacks = parseFocusSelectorList(opts.fallbackSelectors);
+  if (fallbacks.length) {
+    const fbHit = queryFirstVisibleCandidate(fallbacks, roots, false);
+    if (fbHit) return fbHit;
+  }
+  return opts.fallbackEl || null;
+}
+
+function focusSettledSearchTarget(targetEl, options) {
+  if (!targetEl) return false;
+  const opts = options && typeof options === "object" ? options : {};
+  const scrollOpts = Object.assign({ block: "center", highlight: true }, opts);
+  if (opts.focusInteractive && !opts.onSettled) {
+    scrollOpts.onSettled = (el) => {
+      if (el && typeof el.focus === "function" && !el.disabled) {
+        const tag = String(el.tagName || "");
+        if (/^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/i.test(tag)) {
+          try { el.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+        }
+      }
+    };
+  }
+  scrollSearchTargetSettled(targetEl, scrollOpts);
+  return true;
+}
+
+function applyPendingViewFocus(view, rootNode) {
+  const pending = state.pendingViewFocus;
+  const viewId = compact(view && view.id);
+  if (!pending || !viewId || compact(pending.viewId) !== viewId) return false;
+  const targetId = compact(pending.target);
+  state.pendingViewFocus = null;
+  const scope = rootNode || $("#content");
+  if (!scope) return false;
+  const fallbackSelectors = parseFocusSelectorList(view && view.primaryFocusSelector)
+    .concat(["[data-search-landing]", ".card"]);
+  const targetEl = resolveSearchFocusTarget(targetId, scope, { fallbackSelectors });
+  if (!targetEl) return false;
+  return focusSettledSearchTarget(targetEl, {
+    block: "center",
+    highlight: true,
+    scope,
+    focusInteractive: Boolean(targetId),
+  });
+}
+
 function applyPendingConfigFocus(rootNode) {
   const target = configSearchState.pendingTarget;
   if (!target || target.moduleId !== state.configModule) return;
@@ -16081,6 +16436,7 @@ function applyPendingConfigFocus(rootNode) {
   if (!fieldEl) return;
 
   scrollSearchTargetSettled(fieldEl, {
+    behavior: "instant",
     block: "center",
     scope,
     clearSelector: ".config-field.is-search-hit",
@@ -16274,6 +16630,7 @@ defineView("acl", {
   navLabel: "权限拓扑",
   eyebrow: "Settings · ACL",
   hint: "决定在某个窗口聊天时，她能否想起其他窗口的事 —— 所见即实际生效结果",
+  primaryFocusSelector: ".acl-root .card, .card",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     const result = await apiTry(() => apiGet("/acl/matrix", reqOpts), null);
@@ -16305,19 +16662,28 @@ defineView("acl", {
     if (state.pendingViewFocus?.viewId === "acl") {
       const targetId = compact(state.pendingViewFocus.target);
       state.pendingViewFocus = null;
-      const target =
-        targetId === "aclMxSearch" || targetId === "matrix"
-          ? $("#aclMxSearch", node) || $("#aclPickerSearch", node)
-          : targetId === "aclQuery" || targetId === "aclPickerSearch"
-          ? $("#aclPickerSearch", node) || $("#aclMxSearch", node)
-          : targetId === "aclScopeSave"
-          ? $("#aclScopeSave", node)
-          : null;
+      const resolveAclTarget = () => {
+        if (targetId === "aclMxSearch" || targetId === "matrix") {
+          return typeof resolveSearchFocusTarget === "function"
+            ? resolveSearchFocusTarget("aclMxSearch", node, { fallbackSelectors: ["#aclPickerSearch", ".acl-root .card", ".card"] })
+            : $("#aclMxSearch", node) || $("#aclPickerSearch", node) || $(".acl-root .card", node) || $(".card", node);
+        }
+        if (targetId === "aclQuery" || targetId === "aclPickerSearch") {
+          return typeof resolveSearchFocusTarget === "function"
+            ? resolveSearchFocusTarget("aclPickerSearch", node, { fallbackSelectors: ["#aclMxSearch", ".acl-root .card", ".card"] })
+            : $("#aclPickerSearch", node) || $("#aclMxSearch", node) || $(".acl-root .card", node) || $(".card", node);
+        }
+        return typeof resolveSearchFocusTarget === "function"
+          ? resolveSearchFocusTarget(targetId, node, { fallbackSelectors: [".acl-root .card", ".card"] })
+          : (targetId ? $("#" + targetId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node) : null) || $(".acl-root .card", node) || $(".card", node);
+      };
+      const target = resolveAclTarget();
       if (target) {
         if (typeof scrollSearchTargetSettled === "function") {
           scrollSearchTargetSettled(target, {
             block: "center",
-            highlight: false,
+            highlight: true,
+            scope: node,
             onSettled: () => {
               if (typeof target.focus === "function") {
                 try { target.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
@@ -16328,7 +16694,17 @@ defineView("acl", {
           requestAnimationFrame(() => {
             if (target.isConnected === false) return;
             target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
-            target.focus({ preventScroll: true });
+            if (target.classList) {
+              target.classList.remove("is-search-hit");
+              void target.offsetWidth;
+              target.classList.add("is-search-hit");
+              if (typeof window !== "undefined" && window && typeof window.setTimeout === "function") {
+                window.setTimeout(() => target.classList.remove("is-search-hit"), 2200);
+              }
+            }
+            if (typeof target.focus === "function") {
+              try { target.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+            }
           });
         }
       }
@@ -16412,6 +16788,7 @@ defineView("performance", {
   navLabel: "性能调优",
   eyebrow: "Settings · Performance",
   hint: "按机器配置选择 5 档统一性能策略，也可展开微调数据库与检索底层参数",
+  primaryFocusSelector: "#perfTierGrid, .card",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     perfUiState.draftProfile = "";
@@ -16985,11 +17362,12 @@ defineView("performance", {
 });
 
 function applyPendingPerformanceFocus(rootNode, opts) {
+  const hasPerfPending = Boolean(state.pendingViewFocus && state.pendingViewFocus.viewId === "performance");
   const target =
-    (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance"
-      ? compact(state.pendingViewFocus.target)
-      : "") || compact(opts && opts.focusAction);
-  if (state.pendingViewFocus && state.pendingViewFocus.viewId === "performance") {
+    (hasPerfPending ? compact(state.pendingViewFocus.target) : "") ||
+    compact(opts && opts.focusAction) ||
+    (hasPerfPending ? "perfTierGrid" : "");
+  if (hasPerfPending) {
     state.pendingViewFocus = null;
   }
   const scope = rootNode || $("#content");

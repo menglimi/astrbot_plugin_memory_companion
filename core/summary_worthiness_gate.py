@@ -49,20 +49,16 @@ _MIN_CASCADE_REMAINING_TIMEOUT_SECONDS = 0.05
 _BOT_EVENT_TYPES = frozenset({"bot_response", "proactive_message"})
 _EXPLICIT_CHATTER_SIGNAL_KINDS = frozenset({"empty", "reaction", "affection"})
 
+# lexicon-guard: allow(A_PROTOCOL, reason="OneBot/IM protocol media bracket placeholders")
 _MEDIA_PLACEHOLDER_RE = re.compile(
     r"(?:\[(?:图片|图像|照片|表情|动画表情|语音|视频|文件|卡片|小程序|音乐|位置|戳一戳|红包|"
     r"image|img|photo|sticker|emoji|face|audio|voice|video|file|record|poke)(?:[:：][^\]]{0,80})?\])",
     re.IGNORECASE,
 )
-_SUMMARY_WORTHY_CUE_RE = re.compile(
-    r"(?:记住|记一下|别忘了|不要忘|以后|约定|答应|承诺|计划|安排|日程|提醒|截止|deadline|"
-    r"喜欢|讨厌|最爱|偏爱|不吃|忌口|过敏|爱吃|爱喝|习惯|平时|经常|一直|"
-    r"生日|纪念日|名字|叫我|称呼|住在|搬家|出差|旅游|旅行|面试|考试|上班|辞职|入职|毕业|学校|公司|项目|"
-    r"生病|感冒|发烧|住院|医院|难过|崩溃|焦虑|抑郁|失眠|委屈|吵架|道歉|和好|分手|表白|结婚|"
-    r"例行检查|日常检查|晚间检查|密码|账号|地址|手机号|邮箱|猫|狗|宠物|"
-    r"20\d{2}[-/年]\d{1,2}|\d{1,2}月\d{1,2}[日号]|(?:明天|后天|下周|下个月|周末|昨晚|昨天|前天|上周)|"
-    r"\d{1,2}点(?:\d{1,2}分)?|\d+(?:块钱|元|万|岁|公斤|斤|公里))",
-    re.IGNORECASE,
+# Pure structural numeric/date/time anchor (zero Chinese semantic keyword enumeration).
+# lexicon-guard: allow(A_CALENDAR, reason="Numeric ISO/date/clock/quantity anchor")
+_STRUCTURAL_FACT_ANCHOR_RE = re.compile(
+    r"(?:20\d{2}[-/年]\d{1,2}|\d{1,2}月\d{1,2}[日号]|\d{1,2}:\d{2}|\d{1,2}点\d{0,2}分?|\d+(?:\.\d+)?)",
 )
 
 _SUMMARY_QUESTION_NAME = "batch_memory_worthy"
@@ -190,13 +186,13 @@ def assess_summary_batch_worthiness(rows: Sequence[Mapping[str, Any]]) -> Summar
         stripped, compact = _strip_media_and_compact(clean_text(row.get("content"), 1200))
         compact_len = len(compact)
         signal = analyze_turn_signal(stripped)
-        row_has_cue = bool(compact and _SUMMARY_WORTHY_CUE_RE.search(compact))
+        row_has_cue = bool(compact and _STRUCTURAL_FACT_ANCHOR_RE.search(compact))
         if not row_has_cue and signal.emotional_tone in {"vulnerable", "distressed", "nostalgic", "serious"}:
             if not signal.low_information and compact_len >= 6:
                 row_has_cue = True
         if row_has_cue:
             has_fact_cue = True
-            fact_cue_reason = fact_cue_reason or "explicit_memory_or_fact_cue"
+            fact_cue_reason = fact_cue_reason or "structural_date_or_quantity_anchor"
 
         if not row_has_cue and _is_explicit_pure_chatter(stripped, compact, signal):
             continue

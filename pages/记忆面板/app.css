@@ -6978,8 +6978,6 @@ html:has(.cfg-search-overlay.is-open),
 body:has(.cfg-search-overlay.is-open),
 html:has(.health-clinic-modal-overlay.is-open),
 body:has(.health-clinic-modal-overlay.is-open),
-html:has(.acl-modal-backdrop.is-open),
-body:has(.acl-modal-backdrop.is-open),
 html:has(.mc-bi-overlay.is-open),
 body:has(.mc-bi-overlay.is-open),
 html:has(dialog[open]),
@@ -7005,6 +7003,33 @@ body:has(dialog[open]) {
     padding-top: 10px;
     padding-bottom: 10px;
   }
+}
+
+/* Modal scroll-lock */
+html:has(.cfg-search-overlay.is-open),
+body:has(.cfg-search-overlay.is-open),
+html:has(.health-clinic-modal-overlay.is-open),
+body:has(.health-clinic-modal-overlay.is-open),
+html:has(.acl-modal-overlay),
+body:has(.acl-modal-overlay),
+html:has(.mc-bi-overlay.is-open),
+body:has(.mc-bi-overlay.is-open),
+html:has(dialog[open]),
+body:has(dialog[open]) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+/* 桌面壳 body 本就 overflow:hidden，真正的滚动容器是 .content；
+   弹层均挂在 body 下，故以 body:has(...) .content 锁住背景滚动。
+   ACL 弹层（.acl-modal-overlay）只在打开期间存在于 DOM，无需 .is-open。
+   scrollbar-gutter: stable 保留滚动条槽位，避免锁定瞬间内容横向跳动。 */
+body:has(.cfg-search-overlay.is-open) .content,
+body:has(.health-clinic-modal-overlay.is-open) .content,
+body:has(.acl-modal-overlay) .content,
+body:has(.mc-bi-overlay.is-open) .content {
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  overscroll-behavior: none;
 }
 
 /* ---------- 7. 全站弹窗 / 抽屉 / 折叠框双向丝滑过渡 ---------- */
@@ -7769,7 +7794,9 @@ body:has(dialog[open]) {
 
 .perf-param.is-search-hit,
 .db-health-wrap.is-search-hit,
-.tool-block.is-search-hit {
+.tool-block.is-search-hit,
+.theme-toggle.is-search-hit,
+.topbar-theme-btn.is-search-hit {
   background: var(--accent-soft);
   box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
   animation: cfg-search-pulse 2.2s var(--ease) both;
@@ -7909,6 +7936,54 @@ body:has(dialog[open]) {
 .backup-policy-bar.is-search-hit {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent);
+}
+
+/* 搜索跳转的卡片级落点：只做外圈光环脉冲，不改背景/圆角以外的版式，
+   避免卡片底色在 2.2s 内闪成透明。无自身圆角的包裹层补上大圆角令牌。 */
+#coreManageCard,
+#microConsoleCard,
+#chatImportPrimaryCard,
+#externalApiCard,
+.ledger-card-wrap {
+  border-radius: var(--mc-radius-lg);
+}
+#promptsHeroCard.is-search-hit,
+#coreManageCard.is-search-hit,
+#microConsoleCard.is-search-hit,
+#chatImportPrimaryCard.is-search-hit,
+#externalApiCard.is-search-hit,
+#inspectBulkStrip.is-search-hit,
+.perf-group.is-search-hit,
+.ledger-card-wrap.is-search-hit {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  animation: mc-search-ring-pulse 2.2s var(--ease) both;
+}
+@keyframes mc-search-ring-pulse {
+  0% {
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 8px var(--accent-soft);
+  }
+  38% {
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px var(--accent-soft);
+  }
+  72% {
+    box-shadow: 0 0 0 1.5px var(--accent-line), 0 0 0 2px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent, 0 0 0 0 transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #promptsHeroCard.is-search-hit,
+  #coreManageCard.is-search-hit,
+  #microConsoleCard.is-search-hit,
+  #chatImportPrimaryCard.is-search-hit,
+  #externalApiCard.is-search-hit,
+  #inspectBulkStrip.is-search-hit,
+  .perf-group.is-search-hit,
+  .ledger-card-wrap.is-search-hit {
+    animation: none;
+    box-shadow: 0 0 0 2px var(--accent);
+  }
 }
 
 .backup-cap-box {
@@ -11654,7 +11729,9 @@ html[data-density="compact"] .kpi {
   .perf-param.is-search-hit,
   .db-health-wrap.is-search-hit,
   .lm-orphan-wrap.is-search-hit,
-  .tool-block.is-search-hit {
+  .tool-block.is-search-hit,
+  .theme-toggle.is-search-hit,
+  .topbar-theme-btn.is-search-hit {
     animation: none;
     box-shadow: 0 0 0 2px var(--accent);
   }

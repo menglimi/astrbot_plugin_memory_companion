@@ -475,3 +475,88 @@ test("global quick-strategy plans and bulk window actions produce accurate dry-r
   });
   assert.deepEqual(bulkReset.delete_rule_ids.sort(), ["r1", "r3"]);
 });
+
+test("acl-view.js UMD passes root into factory so mount() uses window.MemorySearchEngine IME guards with zero ReferenceError in strict mode", () => {
+  const vm = require("node:vm");
+  const searchEngine = require(path.join(PANEL_DIR, "search-engine.js"));
+  const aclSrc = fs.readFileSync(ACL_VIEW_PATH, "utf8");
+
+  const imeCalls = { create: 0, start: 0, end: 0, check: 0 };
+  const spyEngine = Object.assign({}, searchEngine, {
+    createImeState() {
+      imeCalls.create += 1;
+      return searchEngine.createImeState();
+    },
+    markImeCompositionStart(st) {
+      imeCalls.start += 1;
+      return searchEngine.markImeCompositionStart(st);
+    },
+    markImeCompositionEnd(st) {
+      imeCalls.end += 1;
+      return searchEngine.markImeCompositionEnd(st);
+    },
+    isImeComposing(ev, st) {
+      imeCalls.check += 1;
+      return searchEngine.isImeComposing(ev, st);
+    },
+  });
+
+  const makeMockInput = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      value: "",
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, ev) {
+        for (const fn of listeners.get(type) || []) fn(ev || {});
+      },
+    };
+  };
+
+  const sandbox = {
+    window: { MemorySearchEngine: spyEngine, setTimeout, clearTimeout },
+    document: { addEventListener() {}, removeEventListener() {} },
+    console,
+    performance,
+    Date,
+    Map,
+    WeakMap,
+    Set,
+    Array,
+    Object,
+  };
+  vm.runInNewContext('"use strict";\n' + aclSrc, sandbox);
+  const mod = sandbox.window.MemoryAclView;
+  assert.ok(mod && typeof mod.mount === "function", "MemoryAclView must attach onto root/window");
+
+  const data = makeSyntheticFixture();
+  for (const mode of ["window", "matrix"]) {
+    mod.setMode(mode);
+    const pickerInput = mode === "window" ? makeMockInput("aclPickerSearch") : null;
+    const mxInput = mode === "matrix" ? makeMockInput("aclMxSearch") : null;
+    const host = Object.assign(makeHost(), {
+      $: (sel) => {
+        if (sel === "#aclPickerSearch") return pickerInput;
+        if (sel === "#aclMxSearch") return mxInput;
+        return null;
+      },
+      $$: () => [],
+    });
+    const fakeNode = { addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
+    assert.doesNotThrow(() => mod.mount(fakeNode, data, host), `${mode} mode mount() must not throw ReferenceError: root is not defined`);
+    const activeInput = mode === "window" ? pickerInput : mxInput;
+    assert.ok(activeInput, `${mode} mode must have search input`);
+    activeInput.dispatch("compositionstart", {});
+    activeInput.dispatch("input", { target: activeInput });
+    activeInput.dispatch("compositionend", { target: activeInput });
+    activeInput.dispatch("keydown", { key: "Enter" });
+  }
+
+  assert.ok(imeCalls.create >= 2, `createImeState must run for both window and matrix search inputs, got ${imeCalls.create}`);
+  assert.ok(imeCalls.start >= 2, `markImeCompositionStart must run via root.MemorySearchEngine, got ${imeCalls.start}`);
+  assert.ok(imeCalls.end >= 2, `markImeCompositionEnd must run via root.MemorySearchEngine, got ${imeCalls.end}`);
+  assert.ok(imeCalls.check >= 2, `isImeComposing must run via root.MemorySearchEngine, got ${imeCalls.check}`);
+});

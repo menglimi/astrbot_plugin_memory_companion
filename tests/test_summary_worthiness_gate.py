@@ -73,14 +73,21 @@ def _row(
 class LexicalSummaryWorthinessTests(unittest.TestCase):
     def test_pure_phatic_and_media_chatter_skips_cleanly(self) -> None:
         chatter_rows = [
-            _row(1, "晚安呀"),
-            _row(2, "晚安，好梦哦", event_type="bot_response", subject_id="self"),
+            _row(1, "嗯嗯"),
+            _row(2, "哈哈", event_type="bot_response", subject_id="self"),
             _row(3, "[图片] [表情]"),
             _row(4, "哈哈哈哈"),
         ]
         res = assess_summary_batch_worthiness(chatter_rows)
         self.assertEqual("skip_chatter", res.tier)
         self.assertEqual(0, res.substantive_user_rows)
+
+        # Natural Chinese greetings without Laya bundle are borderline (delegated to Tier 2 Laya, never hardcoded wordlist)
+        greeting_rows = [
+            _row(1, "晚安呀"),
+            _row(2, "晚安，好梦哦", event_type="bot_response", subject_id="self"),
+        ]
+        self.assertEqual("borderline", assess_summary_batch_worthiness(greeting_rows).tier)
 
     def test_three_char_life_events_are_never_killed_by_skip_chatter(self) -> None:
         for phrase in ("我阳了", "买房了", "确诊了", "改名了", "领证了"):
@@ -108,7 +115,7 @@ class LexicalSummaryWorthinessTests(unittest.TestCase):
     def test_proactive_message_recognized_as_bot_in_assessment_and_transcript(self) -> None:
         rows = [
             _row(1, "早安呀，今天也要元气满满", event_type="proactive_message", subject_id="bot-1"),
-            _row(2, "早安", event_type="user_message", subject_id="u1"),
+            _row(2, "嗯嗯", event_type="user_message", subject_id="u1"),
             _row(3, "哈哈", event_type="user_message", subject_id="u1"),
         ]
         res = assess_summary_batch_worthiness(rows)
@@ -121,7 +128,7 @@ class LexicalSummaryWorthinessTests(unittest.TestCase):
 
     def test_substantive_cues_and_forwards_are_worthy(self) -> None:
         rows = [
-            _row(1, "我下周三要去北京出差，顺便见老同学。"),
+            _row(1, "我2026-12-18要去北京出差，顺便见老同学。"),
             _row(2, "好的路上注意安全", event_type="bot_response", subject_id="self"),
         ]
         res = assess_summary_batch_worthiness(rows)
@@ -343,8 +350,8 @@ class SummaryWorthinessLeaseAndServiceIntegrationTests(unittest.IsolatedAsyncioT
                     store,
                     sid,
                     [
-                        ("user_message", "u1", "晚安"),
-                        ("bot_response", "self", "晚安好梦呀"),
+                        ("user_message", "u1", "哈哈哈哈"),
+                        ("bot_response", "self", "哈哈"),
                         ("user_message", "u1", "嗯嗯"),
                     ],
                 )

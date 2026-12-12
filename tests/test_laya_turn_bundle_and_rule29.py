@@ -178,11 +178,11 @@ class UnifiedLayaBundleContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dec_off.needs_recall)
         self.assertEqual("recall_gate_off", dec_off.reason)
 
-        # 2) Explicit recall question strictly overrides memory_recall_need="none"
+        # 2) Explicit structural date/ID recall reference overrides memory_recall_need="none"
         cfg_auto = ConfigView({"recall_gate": {"mode": "auto"}})
         ev_explicit = evaluate_shared_recall_bundle(
             laya_turn_bundle=none_bundle,
-            text="还记得我上次说的话吗？",
+            text="2026-11-18 那天聊的内容？",
             config=cfg_auto,
         )
         self.assertTrue(ev_explicit.handled)
@@ -191,7 +191,7 @@ class UnifiedLayaBundleContractTests(unittest.IsolatedAsyncioTestCase):
 
         gate_auto = HybridRecallGate(cfg_auto)
         dec_explicit = await gate_auto.evaluate(
-            "还记得我上次说的话吗？",
+            "2026-11-18 那天聊的内容？",
             event=_FakeEvent(extras={"_companion_v2_laya_turn_bundle": none_bundle}),
         )
         self.assertTrue(dec_explicit.needs_recall)

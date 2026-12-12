@@ -656,3 +656,145 @@ def test_query_session_precompiles_static_tool_schemas_without_per_turn_recompil
             assert "range_batch" in req3.func_tool.get_tool("memory_companion_sources").parameters["properties"]["action"]["enum"]
         finally:
             service.close()
+
+
+@pytest.mark.asyncio
+async def test_boolean_gate_defaults_to_inherit_and_guards_tiny_max_tokens_on_thinking_models():
+    from core.structured_llm import call_boolean_gate_json
+
+    cache = StructuredCapabilityCache()
+
+    # 1) Default call_boolean_gate_json inherits provider thinking and omits max_tokens/max_output_tokens
+    gem4 = _FakeOpenAIProvider(dialect_type="openai", model="gemini-4-neon")
+    verdict = await call_boolean_gate_json(
+        gem4,
+        task="recall_gate",
+        json_key="needs_recall",
+        system_prompt="judge",
+        prompt="hi",
+        provider_id="gem4",
+        capability_cache=cache,
+    )
+    assert verdict is True
+    assert "reasoning_effort" not in gem4.seen_payloads[0]
+    assert "max_tokens" not in gem4.seen_payloads[0]
+
+    # 2) Explicit tiny max_tokens=32 is guarded (omitted) when thinking remains active or cannot be disabled
+    for model, mode in (
+        ("gemini-4-neon", THINKING_MODE_INHERIT),
+        ("gemini-4-neon", THINKING_MODE_OFF),
+        ("gemini-3-pro", THINKING_MODE_OFF),
+        ("gemini-2.5-pro", THINKING_MODE_OFF),
+        ("o3", THINKING_MODE_OFF),
+        ("gpt-5", THINKING_MODE_INHERIT),
+        ("qwen3-32b", THINKING_MODE_INHERIT),
+        ("glm-4.6", THINKING_MODE_INHERIT),
+        ("deepseek-v4", THINKING_MODE_INHERIT),
+        ("mimo-v2-flash", THINKING_MODE_INHERIT),
+    ):
+        prov = _FakeOpenAIProvider(dialect_type="openai", model=model)
+        await call_boolean_gate_json(
+            prov,
+            task="recall_gate",
+            json_key="needs_recall",
+            system_prompt="judge",
+            prompt="hi",
+            provider_id=f"p-{model}-{mode}",
+            max_tokens=32,
+            thinking_mode=mode,
+            capability_cache=cache,
+        )
+        assert "max_tokens" not in prov.seen_payloads[0], f"tiny cap must not starve model={model} mode={mode}"
+
+    # 3) Non-thinking model OR disable-able thinking model with explicit thinking_mode='off' honors explicit max_tokens=32
+    fast_prov = _FakeOpenAIProvider(dialect_type="openai", model="gpt-4o-mini")
+    await call_boolean_gate_json(
+        fast_prov,
+        task="recall_gate",
+        json_key="needs_recall",
+        system_prompt="judge",
+        prompt="hi",
+        provider_id="p-4o-mini",
+        max_tokens=32,
+        thinking_mode=THINKING_MODE_INHERIT,
+        capability_cache=cache,
+    )
+    assert fast_prov.seen_payloads[0]["max_tokens"] == 32
+
+    qwen_off = _FakeOpenAIProvider(dialect_type="openai", model="qwen3-32b")
+    await call_boolean_gate_json(
+        qwen_off,
+        task="recall_gate",
+        json_key="needs_recall",
+        system_prompt="judge",
+        prompt="hi",
+        provider_id="p-qwen-off",
+        max_tokens=32,
+        thinking_mode=THINKING_MODE_OFF,
+        capability_cache=cache,
+    )
+    assert qwen_off.seen_payloads[0]["reasoning_effort"] == "none"
+    assert qwen_off.seen_payloads[0]["max_tokens"] == 32
+
+    # 4) Anthropic adaptive thinking (non-tool native prompt tier) lifts tiny max_tokens=32 instead of starving
+    from core.structured_llm import TIER_L3_PROMPT_ONLY, _dispatch_native_query
+
+    class _AnthropicAdaptivePromptOnly:
+        provider_config = {"id": "anth-adaptive", "type": "anthropic", "model": "claude-sonnet-4-6"}
+
+        def __init__(self):
+            self.thinking_config = {"type": "adaptive"}
+            self.seen_payloads: list[dict] = []
+
+        async def _query(self, payloads, tools=None, *, request_max_retries=1):
+            self.seen_payloads.append(dict(payloads))
+            return SimpleNamespace(completion_text='{"needs_recall": true}')
+
+    anth = _AnthropicAdaptivePromptOnly()
+    _resp, used_native, _meta = await _dispatch_native_query(
+        anth,
+        dialect="anthropic",
+        tier=TIER_L3_PROMPT_ONLY,
+        schema_name="recall_gate",
+        schema=get_recall_worthiness_schema(),
+        system_prompt="judge",
+        prompt="hi",
+        request_max_retries=1,
+        max_tokens=32,
+        temperature=0.0,
+        thinking_mode=THINKING_MODE_INHERIT,
+        strict=True,
+    )
+    assert used_native is True
+    assert anth.seen_payloads[0]["max_tokens"] >= 16384
+
+    # 5) When thinking_mode='off' fails with thinking param error and retries without override,
+    # tiny max_tokens=32 is also stripped on retry so thinking does not starve.
+    class _RejectOffProvider:
+        provider_config = {"id": "rej-off", "type": "openai", "model": "qwen3-32b"}
+
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        async def _query(self, payloads, tools=None, *, request_max_retries=1):
+            self.calls.append(dict(payloads))
+            if "reasoning_effort" in payloads:
+                raise RuntimeError("unsupported parameter: reasoning_effort")
+            return SimpleNamespace(completion_text='{"needs_recall": true}')
+
+    rej = _RejectOffProvider()
+    verdict_retry = await call_boolean_gate_json(
+        rej,
+        task="recall_gate",
+        json_key="needs_recall",
+        system_prompt="judge",
+        prompt="hi",
+        provider_id="rej-off",
+        max_tokens=32,
+        thinking_mode=THINKING_MODE_OFF,
+        capability_cache=cache,
+    )
+    assert verdict_retry is True
+    assert len(rej.calls) == 2
+    assert "reasoning_effort" not in rej.calls[1]
+    assert "max_tokens" not in rej.calls[1]

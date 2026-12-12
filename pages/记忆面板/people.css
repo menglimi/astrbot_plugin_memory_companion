@@ -848,7 +848,9 @@ html, body {
 }
 .cfg-search-body {
   flex: 1 1 auto;
-  min-height: 0;
+  /* 与 app.css 桌面端保持一致的防跳动下限：结果数变化时弹窗底边不再上下跳；
+     窄屏（≤768px）与矮屏（≤620px）下回落为 min-height: 0。 */
+  min-height: 360px;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 8px 10px 10px;
@@ -1675,6 +1677,11 @@ body:has(dialog[open]) {
   }
 }
 
+@media (max-height: 620px) {
+  .cfg-search-body {
+    min-height: 0;
+  }
+}
 .legacy-bot-btn:focus-visible,
 .capture-mode-link:focus-visible,
 .recovery summary:focus-visible,

@@ -6,14 +6,15 @@
    纯依赖注入（通过 host 传入 API 与基础组件），同时兼容浏览器与 Node 单测。
    ============================================================ */
 (function (root, factory) {
-  const api = factory();
+  const globalRoot = root || (typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : null);
+  const api = factory(globalRoot);
   if (typeof module === "object" && module && typeof module.exports === "object") {
     module.exports = api;
   }
-  if (root) {
-    root.MemoryAclView = api;
+  if (globalRoot) {
+    globalRoot.MemoryAclView = api;
   }
-})(typeof window !== "undefined" ? window : globalThis, function () {
+})(typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : null, function (root) {
   "use strict";
 
   const SCOPE_SWITCHES = [

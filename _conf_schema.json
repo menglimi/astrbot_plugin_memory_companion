@@ -134,6 +134,31 @@
           "仅本地规则：纯本地零网络调用（rules_only）"
         ],
         "default": "auto_jev"
+      },
+      "hybrid_demote_regex_to_candidate": {
+        "description": "混合模式下正则命中降级为候选",
+        "hint": "仅在 hybrid 捕获模式下生效：开启后将规则提取的画像条目降级为候选再交语义显著性复核，减少口语误捕直接写入正式画像。",
+        "type": "bool",
+        "default": true
+      },
+      "source_capture_enabled": {
+        "description": "启用原始对话源片段捕获",
+        "hint": "开启后保留近期原始对话源片段用于精确回溯与证据查证；可由运行时面板动态覆盖，默认开启。",
+        "type": "bool",
+        "default": true
+      },
+      "source_retention_days": {
+        "description": "原始对话源片段保留天数",
+        "hint": "原始对话源片段自动清理前的保留天数；填 0 表示不按天自动清理，默认 7 天。",
+        "type": "int",
+        "default": 7,
+        "min": 0,
+        "max": 365,
+        "slider": {
+          "min": 0,
+          "max": 365,
+          "step": 1
+        }
       }
     }
   },
@@ -801,6 +826,57 @@
           "max": 1000,
           "step": 10
         }
+      },
+      "worthiness_gate_enabled": {
+        "description": "启用总结前价值门控",
+        "hint": "开启后，批量长期记忆总结前先经轻量价值门控筛选，跳过纯表情与无营养寒暄批次，节省总结模型 Token；默认开启。",
+        "type": "bool",
+        "default": true
+      },
+      "enable_style_repair": {
+        "description": "启用总结文风自动修复",
+        "hint": "当总结草稿触发文风告警（如人称错乱、机械腔）时，是否额外调用一次模型润色重写；默认关闭以节省 Token。",
+        "type": "bool",
+        "default": false
+      },
+      "auto_drain_startup_delay_seconds": {
+        "description": "启动后自动清理积压总结延迟（秒）",
+        "hint": "插件启动后等待多少秒再开始排空待总结队列，避开开机初始化高峰；默认 120 秒（最低 10 秒）。",
+        "type": "int",
+        "default": 120,
+        "min": 10,
+        "max": 3600,
+        "slider": {
+          "min": 10,
+          "max": 3600,
+          "step": 10
+        }
+      },
+      "max_total_attempts_per_run": {
+        "description": "单轮总结最大总尝试次数",
+        "hint": "单次总结调度允许调用模型的总次数上限，防止异常重试消耗额度；填 0 表示按单轮上限自动推导。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 50,
+        "slider": {
+          "min": 0,
+          "max": 50,
+          "step": 1
+        }
+      },
+      "run_total_budget_seconds": {
+        "description": "单轮总结总时间预算（秒）",
+        "hint": "单次总结调度的最大总耗时上限，超时即停止重试留待下轮；填 0 表示按单次超时自动推导（30–180 秒）。",
+        "type": "float",
+        "default": 0.0,
+        "min": 0.0,
+        "max": 1800.0,
+        "slider": {
+          "min": 0.0,
+          "max": 1800.0,
+          "step": 10.0
+        }
       }
     }
   },
@@ -1063,6 +1139,19 @@
         "hint": "关闭时 review_status=pending 的记忆不进向量索引，召回时也不会因为它被跳过。默认关闭。",
         "type": "bool",
         "default": false
+      },
+      "temporal_llm_fallback_enabled": {
+        "description": "启用时间表达 LLM 兜底解析",
+        "hint": "当 Laya 与日历规则均未能解析复杂相对时间（如「上次去漫展前一周」）时，是否调用轻量 LLM 兜底提取时间范围；默认关闭。",
+        "type": "bool",
+        "default": false
+      },
+      "temporal_llm_provider_id": {
+        "description": "时间表达解析专用模型",
+        "hint": "留空则沿用当前会话模型；指定轻量 AstrBot Provider ID 可单独承担相对时间表达的兜底解析。",
+        "_special": "select_provider",
+        "type": "string",
+        "default": ""
       }
     }
   },
@@ -1420,6 +1509,32 @@
       "rerank_failure_cooldown_seconds": {
         "description": "重排熔断冷却秒数",
         "hint": "触发重排熔断后跳过重排请求的时间窗口（秒），到期后放行单次探针尝试恢复，成功即解除熔断。",
+        "type": "float",
+        "default": 30.0,
+        "min": 5.0,
+        "max": 600.0,
+        "slider": {
+          "min": 5.0,
+          "max": 600.0,
+          "step": 5.0
+        }
+      },
+      "embedding_failure_cooldown_threshold": {
+        "description": "向量接口连续失败熔断阈值",
+        "hint": "Embedding 向量接口连续失败达到此次数后触发熔断降级，避免每条消息都卡超时；填 0 表示关闭熔断，默认 2 次。",
+        "type": "int",
+        "default": 2,
+        "min": 0,
+        "max": 20,
+        "slider": {
+          "min": 0,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "embedding_failure_cooldown_seconds": {
+        "description": "向量接口熔断冷却时长（秒）",
+        "hint": "Embedding 向量接口触发熔断后暂停请求的冷却秒数，期满后自动尝试恢复；默认 30 秒。",
         "type": "float",
         "default": 30.0,
         "min": 5.0,
@@ -1836,6 +1951,19 @@
           "max": 100,
           "step": 1
         }
+      },
+      "observe_inline_timeout_seconds": {
+        "description": "消息入库内联观察超时（秒）",
+        "hint": "收到消息时同步等待观察流程完成的毫秒级预算（0–0.15 秒），超时即无缝转入后台有序队列防卡回复；默认 0.04 秒。",
+        "type": "float",
+        "default": 0.04,
+        "min": 0.0,
+        "max": 0.15,
+        "slider": {
+          "min": 0.0,
+          "max": 0.15,
+          "step": 0.01
+        }
       }
     }
   },
@@ -2213,6 +2341,19 @@
         "description": "整理器管理的固定槽位标签",
         "default": "",
         "hint": "可选，用逗号或换行分隔（或填 JSON 字符串数组）。配置后整理器仅维护这些白名单标签；留空时围绕已有启用的核心块标签进行维护。"
+      },
+      "session_freeze_idle_seconds": {
+        "description": "核心记忆会话冻结空闲超时（秒）",
+        "hint": "活跃会话内核心记忆前缀会被冻结以稳定 KV-Cache 命中；超过该空闲秒数未对话后再刷新核心记忆，默认 1800 秒（30 分钟）。",
+        "type": "float",
+        "default": 1800.0,
+        "min": 60.0,
+        "max": 86400.0,
+        "slider": {
+          "min": 60.0,
+          "max": 86400.0,
+          "step": 60.0
+        }
       }
     }
   },
@@ -3126,6 +3267,51 @@
         "hint": "默认只衰减用户相关记忆，Bot 自己的时间线不参与。",
         "type": "bool",
         "default": false
+      },
+      "reinforcement_heat_decay_enabled": {
+        "description": "启用召回强化热度自动衰减",
+        "hint": "开启后定期按半衰期平滑降温高频召回积累的记忆热度，避免早期老梗或旧记忆长期霸占召回前列；默认开启。",
+        "type": "bool",
+        "default": true
+      },
+      "reinforcement_heat_half_life_days": {
+        "description": "强化热度衰减半衰期（天）",
+        "hint": "记忆召回强化热度衰减到一半所需的天数，数值越小降温越快；默认 30 天。",
+        "type": "int",
+        "default": 30,
+        "min": 1,
+        "max": 365,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        }
+      },
+      "reinforcement_heat_min_interval_hours": {
+        "description": "强化热度衰减最小间隔（小时）",
+        "hint": "两次执行强化热度降温维护之间的最短冷却小时数，避免频繁扫描；默认 24 小时。",
+        "type": "int",
+        "default": 24,
+        "min": 0,
+        "max": 720,
+        "slider": {
+          "min": 0,
+          "max": 720,
+          "step": 1
+        }
+      },
+      "reinforcement_heat_max_rows": {
+        "description": "单次热度衰减最大处理条数",
+        "hint": "每次定时降温维护最多扫描更新的记忆条数，防止大记忆库阻塞 SQLite；默认 5000 条。",
+        "type": "int",
+        "default": 5000,
+        "min": 100,
+        "max": 100000,
+        "slider": {
+          "min": 100,
+          "max": 100000,
+          "step": 100
+        }
       }
     }
   },

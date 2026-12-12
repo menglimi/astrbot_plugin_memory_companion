@@ -102,7 +102,10 @@ class EpistemicCalibrationTests(unittest.TestCase):
             bot_id="bot-1",
             message_text="给我讲个冷笑话",
         )
-        turn_signal = analyze_turn_signal(ctx.message_text)
+        turn_signal = analyze_turn_signal(
+            ctx.message_text,
+            laya_turn_bundle={"source": "laya_bundle", "turn_posture": "practical", "memory_recall_need": "none"},
+        )
         decision = service._memory_route_decision(
             ctx,
             turn_signal,
@@ -115,7 +118,7 @@ class EpistemicCalibrationTests(unittest.TestCase):
         self.assertEqual("standalone_generation_request", decision.suppress_reason)
         for statement in ("这个故事很好笑", "这张自拍很好看", "你的解释很清楚", "这部漫画不错"):
             self.assertFalse(analyze_turn_signal(statement).standalone_request, statement)
-        for request in ("帮我生成一张图片", "搜索一下天气", "解释一下这个报错"):
+        for request in ("```python\nprint(1)\n```", "https://example.com/status", "/help"):
             self.assertTrue(analyze_turn_signal(request).standalone_request, request)
 
     def test_personalized_story_request_keeps_long_term_retrieval_available(self) -> None:

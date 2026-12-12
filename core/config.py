@@ -120,6 +120,8 @@ class ConfigView:
         "maintenance.memory_decay_fade_floor_percent": ("maintenance_decay.memory_decay_fade_floor_percent",),
         "maintenance.memory_decay_fade_ratio_percent": ("maintenance_decay.memory_decay_fade_ratio_percent",),
         "maintenance.memory_decay_fade_interval_days": ("maintenance_decay.memory_decay_fade_interval_days",),
+        # privacy_guard 旧前缀归一到 visibility 单源真理开关，防止跨窗隐私配置漂移。
+        "privacy_guard.allow_group_public_in_private": ("visibility.allow_group_public_in_private",),
     }
 
     def __init__(self, raw: Any):

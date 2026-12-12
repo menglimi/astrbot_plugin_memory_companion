@@ -439,8 +439,9 @@ class StructuredLlmLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(resp_p.captured_payloads))
         seen_resp = resp_p.captured_payloads[0]
         self.assertEqual("json_schema", seen_resp["text"]["format"]["type"])
-        self.assertEqual({"effort": "none"}, seen_resp["reasoning"])
-        self.assertEqual(32, seen_resp["max_output_tokens"])
+        # Default inherits provider thinking and omits artificial tiny max_output_tokens
+        self.assertNotIn("reasoning", seen_resp)
+        self.assertNotIn("max_output_tokens", seen_resp)
 
     async def test_truncation_and_refusal_guard_before_json_parse(self) -> None:
         cache = StructuredCapabilityCache()

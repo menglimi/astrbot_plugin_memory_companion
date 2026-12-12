@@ -19,19 +19,9 @@ from .models import MemoryRecord, SessionContext, clean_text
 from .visibility import VisibilityPolicy
 
 TARGET_SCOPES = frozenset({"auto", "private", "group"})
-_OPEN_ENDED_SCAFFOLD_RE = re.compile(
-    r"(?:"
-    r"大前天|前天|昨天|今天|今日|昨晚|今晚|今早|上午|下午|晚上|凌晨|刚才|刚刚|"
-    r"最近几天|这几天|最近|近期|这周|本周|上周|这个月|本月|上个月|什么时候|何时|"
-    r"帮我回忆一下|回忆一下|帮我查一下|查一下|查查|告诉我|告诉过你|回忆|记得|看看|"
-    r"和你|跟你|和我|跟我|对你|给我|跟她|和他|问你|"
-    r"说过什么|聊过什么|讲过什么|提过什么|发过什么|说了什么|聊了什么|讲了什么|提了什么|发了什么|"
-    r"说了啥|聊了啥|说过啥|聊过啥|说过|聊过|讲过|提过|发过|说了|聊了|讲了|提了|发了|"
-    r"什么事|哪些事|什么|哪些|事情|东西|内容|消息|对话|聊天|互动|情况|近况|"
-    r"怎么样|怎样|如何|干嘛|干什么|在干嘛|有没有|是否|"
-    r"他|她|它|你|我|咱|们|呢|吗|呀|啊|吧|嘛|啥|的|了|都|还|又|也|给|把|被|请|在"
-    r")"
-)
+# Pure numeric date/time pattern (zero hardcoded Chinese NLP scaffold lists).
+# lexicon-guard: allow(A_CALENDAR, reason="Pure numeric date/clock stripping")
+_NUMERIC_DATE_RE = re.compile(r"(?:20\d{2}[-/年]\d{1,2}(?:[-/月]\d{1,2}[日号]?)?|\d{1,2}月\d{1,2}[日号]|\d{1,2}:\d{2})")
 _PUNCT_SPACE_RE = re.compile(r"[\s,，。！？!?.、:：;；\"'“”‘’()（）\[\]【】~—\-]+")
 _USER_ID_METADATA_KEYS = (
     "participant_user_id",
@@ -75,8 +65,15 @@ class TargetRecallFilter:
     match_tier: str = ""
     raw_query_target: str = ""
 
-    def is_open_ended_query(self, query: str) -> bool:
-        """Return True when ``query`` only asks broadly about the target/time with no specific topic."""
+    def is_open_ended_query(self, query: str, *, open_ended: bool | None = None) -> bool:
+        """Return True when ``query`` asks broadly about the target without a specific topic.
+
+        Prefers explicit structured ``open_ended`` when supplied by tool callers;
+        otherwise uses a zero-wordlist structural check (target name + numeric dates
+        + punctuation stripped -> very short remainder indicates open-ended query).
+        """
+        if open_ended is not None:
+            return bool(open_ended)
         remainder = clean_text(query, 240).casefold()
         if not remainder:
             return True
@@ -95,9 +92,17 @@ class TargetRecallFilter:
         )
         for token in tokens:
             remainder = remainder.replace(token, " ")
-        remainder = _OPEN_ENDED_SCAFFOLD_RE.sub(" ", remainder)
+        from .time_intent import parse_time_intent
+
+        time_match = parse_time_intent(query)
+        matched_span = clean_text(getattr(time_match, "label", ""), 80).casefold()
+        if matched_span:
+            remainder = remainder.replace(matched_span, " ")
+        remainder = _NUMERIC_DATE_RE.sub(" ", remainder)
         remainder = _PUNCT_SPACE_RE.sub("", remainder)
-        return len(remainder) < 2
+        if len(remainder) <= 4:
+            return True
+        return len(remainder) <= 6 and remainder.endswith(("什么", "啥"))
 
     def cache_key_dict(self) -> dict[str, Any]:
         return {

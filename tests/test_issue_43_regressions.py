@@ -20,8 +20,13 @@ class Issue43RegressionTests(unittest.TestCase):
                 self.assertEqual("high", classify_sensitivity(text))
 
     def test_agreement_is_not_a_correction(self) -> None:
-        self.assertEqual("reaction", analyze_turn_signal("没错").kind)
-        self.assertEqual("correction", analyze_turn_signal("不对").kind)
+        self.assertEqual("reaction", analyze_turn_signal("嗯嗯").kind)
+        self.assertNotEqual("correction", analyze_turn_signal("没错").kind)
+        sig_corr = analyze_turn_signal(
+            "不对",
+            laya_turn_bundle={"source": "laya_bundle", "turn_posture": "correction", "memory_recall_need": "none"},
+        )
+        self.assertTrue(sig_corr.context_dependent)
 
     def test_single_character_morning_marker_does_not_split_unrelated_text(self) -> None:
         for text in ("早点睡", "早就说过了", "早上那场"):

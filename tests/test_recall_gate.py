@@ -286,7 +286,7 @@ class HybridRecallGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_recall_cue_overrides_bundle_none(self) -> None:
         event = _EventWithExtras({TURN_INTENT_BUNDLE_EXTRA: _FakeTurnIntentBundle(memory_recall_need="none")})
         gate = HybridRecallGate(ConfigView({"recall_gate": {"mode": "auto"}}))
-        verdict = await gate.evaluate("还记得上次的事吗", event=event)
+        verdict = await gate.evaluate("2026-11-18 那天聊的事", event=event)
         self.assertTrue(verdict.needs_recall)
         self.assertEqual("explicit_recall_bypass", verdict.source)
 
@@ -403,7 +403,7 @@ class HybridRecallGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("laya_decision_port_fallback", verdict_race_sub.source)
         self.assertEqual("laya_circuit_open", verdict_race_sub.fallback_reason)
 
-        verdict_race_phatic = await gate.evaluate("晚安", context=ctx_race)
+        verdict_race_phatic = await gate.evaluate("哈哈哈", context=ctx_race)
         self.assertFalse(verdict_race_phatic.needs_recall)
         self.assertEqual("local_rules", verdict_race_phatic.source)
         self.assertEqual("laya_circuit_open_local_phatic", verdict_race_phatic.fallback_reason)
@@ -567,10 +567,10 @@ class HybridRecallGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("disabled", v_off.source)
         port.ask_boolean.assert_not_awaited()
 
-        # rules_only: ignores port & bundle, runs 0ms local rules
+        # rules_only: ignores port & bundle, runs 0ms structural rules
         bundle_event = _EventWithExtras({TURN_INTENT_BUNDLE_EXTRA: _FakeTurnIntentBundle(memory_recall_need="deep")})
         gate_rules = HybridRecallGate(ConfigView({"recall_gate": {"mode": "rules_only"}}), context=ctx)
-        v_rules_skip = await gate_rules.evaluate("晚安啦", event=bundle_event)
+        v_rules_skip = await gate_rules.evaluate("哈哈哈", event=bundle_event)
         self.assertFalse(v_rules_skip.needs_recall)
         self.assertEqual("local_rules", v_rules_skip.source)
         v_rules_keep = await gate_rules.evaluate("明天去哪吃火锅")
@@ -595,7 +595,7 @@ class HybridRecallGateTests(unittest.IsolatedAsyncioTestCase):
         )
         gate = HybridRecallGate(ConfigView({"recall_gate": {"mode": "auto"}}), context=bare_ctx)
 
-        for phatic in ("嗯嗯", "哈哈哈", "晚安", "晚安啦！", "好的", "早安呀", "拜拜", "收到"):
+        for phatic in ("嗯嗯", "哈哈哈", "666", "ok", "hhh", "拜拜", "哦哦", "..."):
             with self.subTest(phatic=phatic):
                 self.assertTrue(is_obvious_phatic_turn(phatic))
                 verdict = await gate.evaluate(phatic)
@@ -678,7 +678,7 @@ class HybridRecallGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("astrbot_decision_fallback", v_timeout.source)
         self.assertEqual("astrbot_decision_timeout", v_timeout.fallback_reason)
 
-        v_timeout_phatic = await gate.evaluate("晚安")
+        v_timeout_phatic = await gate.evaluate("哈哈哈")
         self.assertFalse(v_timeout_phatic.needs_recall)
         self.assertEqual("local_rules", v_timeout_phatic.source)
         self.assertEqual("astrbot_decision_timeout_local_phatic", v_timeout_phatic.fallback_reason)
@@ -865,7 +865,7 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
         service = self._make_service(context=None)
         service.search_context_slots = AsyncMock(wraps=service.search_context_slots)
 
-        await service.inject_memories(self._ctx("晚安啦"), self._req(), event=None)
+        await service.inject_memories(self._ctx("哈哈哈"), self._req(), event=None)
 
         service.search_context_slots.assert_not_awaited()
         self.assertEqual("skipped", service._last_retrieval_path_info["path"])
@@ -915,7 +915,7 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         service_auto = self._make_service(context=SimpleNamespace(**{LAYA_DECISION_PORT_ATTR: port}))
         service_auto.search_context_slots = AsyncMock(return_value=([], [], {}))
-        await service_auto.inject_memories(self._ctx("你还记得上次吗"), self._req(), event=None)
+        await service_auto.inject_memories(self._ctx("2026-11-18 那天聊过什么"), self._req(), event=None)
         service_auto.search_context_slots.assert_awaited_once()
         self.assertEqual("explicit_recall_bypass", service_auto._last_recall_gate_trace["source"])
         port.ask_boolean.assert_not_awaited()
@@ -943,8 +943,8 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("laya_circuit_open", service._last_recall_gate_trace["fallback_reason"])
         self.assertTrue(service._last_recall_gate_trace["needs_recall"])
 
-        # Pure phatic in auto mode drops to 0ms local rule skip when breaker is open.
-        await service.inject_memories(self._ctx("晚安"), self._req(), event=None)
+        # Pure phatic in auto mode drops to 0ms structural skip when breaker is open.
+        await service.inject_memories(self._ctx("嗯嗯"), self._req(), event=None)
         self.assertEqual(1, service.search_context_slots.await_count)
         self.assertEqual("laya_circuit_open_local_phatic", service._last_recall_gate_trace["fallback_reason"])
         self.assertFalse(service._last_recall_gate_trace["needs_recall"])
@@ -1001,7 +1001,7 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
             bot_id="bot-rg",
             persona_id="persona-rg",
             message_id="msg-A",
-            message_text="晚安啦",
+            message_text="哈哈哈",
         )
         ctx_b = SessionContext(
             scope="private",
@@ -1021,7 +1021,7 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         async def _run_a():
             await asyncio.wait_for(gate_started_b.wait(), timeout=2.0)
-            await service.inject_memories(ctx_a, self._req("晚安啦"), event=None)
+            await service.inject_memories(ctx_a, self._req("哈哈哈"), event=None)
             trace_a = dict(service._last_recall_gate_trace)
             info_a = dict(service._last_retrieval_path_info or {})
             release_b.set()
@@ -1208,8 +1208,8 @@ class ServiceRecallGateIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, calls)
         self.assertLess(elapsed_open, 0.08)
 
-        # Phatic message while open uses 0ms local rules.
-        v_open_phatic = await gate.evaluate("晚安")
+        # Structural phatic message while open uses 0ms local rules.
+        v_open_phatic = await gate.evaluate("哈哈哈")
         self.assertFalse(v_open_phatic.needs_recall)
         self.assertEqual("local_rules", v_open_phatic.source)
         self.assertEqual("astrbot_circuit_open_local_phatic", v_open_phatic.fallback_reason)

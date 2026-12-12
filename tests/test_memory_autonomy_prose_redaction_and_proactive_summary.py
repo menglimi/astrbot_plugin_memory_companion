@@ -44,7 +44,7 @@ from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
 from astrbot_plugin_memory_companion.core.store import MemoryStore
 from astrbot_plugin_memory_companion.core.summarizer import MemorySummarizer
 from astrbot_plugin_memory_companion.core.turn_signal import (
-    AFFECTION_TARGETS,
+    EmbeddingTonePrototypes,
     analyze_turn_signal,
 )
 from astrbot_plugin_memory_companion.unified_profile_contract import (
@@ -179,28 +179,25 @@ class HotPathRegexGatingTests(unittest.IsolatedAsyncioTestCase):
 
 class TurnSignalAndDeadCodeCleanupTests(unittest.TestCase):
     def test_zero_hardcoded_persona_names_and_dynamic_role_aliases(self) -> None:
-        expected_generic_targets = {
-            "你",
-            "你呀",
-            "你哦",
-            "宝宝",
-            "宝贝",
-            "老婆",
-            "姐姐",
-            "妹妹",
-            "头",
-            "脑袋",
-        }
-        self.assertEqual(expected_generic_targets, AFFECTION_TARGETS)
+        from astrbot_plugin_memory_companion.core import turn_signal
 
-        # Without role_aliases, a custom role nickname is not hardcoded as affection_only.
+        # PR-MC1 zero-lexicon guarantee: no hardcoded AFFECTION_TARGETS CJK wordlist.
+        self.assertFalse(hasattr(turn_signal, "AFFECTION_TARGETS"))
+
+        # Without a semantic bundle or embedding prototype, plain text stays neutral.
         sig_without = analyze_turn_signal("摸摸小晴")
         self.assertNotEqual("affection", sig_without.kind)
 
-        # Passing active role_aliases dynamically classifies affection turns.
-        sig_with = analyze_turn_signal("摸摸小晴", role_aliases=["小晴", "晴晴"])
-        self.assertEqual("affection", sig_with.kind)
-        self.assertTrue(sig_with.low_information)
+        # Tone & intimacy are routed via Laya bundle or embedding prototypes (not wordlists).
+        proto = EmbeddingTonePrototypes({"warm": [1.0, 0.0]}, min_similarity=0.5)
+        sig_with = analyze_turn_signal(
+            "摸摸小晴",
+            role_aliases=["小晴", "晴晴"],
+            query_vector=[0.99, 0.05],
+            tone_prototypes=proto,
+        )
+        self.assertEqual("warm", sig_with.emotional_tone)
+        self.assertEqual("embedding_prototypes", sig_with.signal_source)
 
     def test_optional_laya_turn_bundle_controls_turn_signal_cleanly(self) -> None:
         # Passing memory_recall_need="none" must only pass through the hint and NEVER

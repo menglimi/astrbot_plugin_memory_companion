@@ -8,24 +8,20 @@
     "A_PROTOCOL",
     "A_SAFETY"
   ],
-  "max_violations": 274,
-  "max_total_entries": 4581,
+  "max_violations": 166,
+  "max_total_entries": 1784,
   "files": {
     "core/absorb.py": {
       "hits": 2,
       "entries": 14
-    },
-    "core/assertions.py": {
-      "hits": 7,
-      "entries": 61
     },
     "core/astrbot_compat.py": {
       "hits": 5,
       "entries": 32
     },
     "core/atlas_service.py": {
-      "hits": 10,
-      "entries": 655
+      "hits": 3,
+      "entries": 37
     },
     "core/bot_personal_contract.py": {
       "hits": 1,
@@ -35,10 +31,6 @@
       "hits": 6,
       "entries": 48
     },
-    "core/classifier.py": {
-      "hits": 1,
-      "entries": 47
-    },
     "core/identity.py": {
       "hits": 1,
       "entries": 6
@@ -47,53 +39,29 @@
       "hits": 10,
       "entries": 85
     },
-    "core/laya_turn_bundle.py": {
-      "hits": 1,
-      "entries": 37
-    },
-    "core/lexicon/importance_lexicon.json": {
-      "hits": 1,
-      "entries": 277
-    },
-    "core/memory_tier.py": {
-      "hits": 4,
-      "entries": 91
-    },
     "core/performance_tuning.py": {
       "hits": 3,
       "entries": 15
     },
-    "core/portrait.py": {
-      "hits": 7,
-      "entries": 121
-    },
     "core/proactive_identity_repair.py": {
       "hits": 1,
       "entries": 5
-    },
-    "core/profile_quality.py": {
-      "hits": 33,
-      "entries": 433
-    },
-    "core/recall_gate.py": {
-      "hits": 4,
-      "entries": 169
     },
     "core/recall_trace.py": {
       "hits": 3,
       "entries": 55
     },
     "core/retrieval.py": {
-      "hits": 36,
-      "entries": 462
+      "hits": 31,
+      "entries": 332
     },
     "core/sensitive_data.py": {
       "hits": 3,
       "entries": 52
     },
     "core/service.py": {
-      "hits": 68,
-      "entries": 910
+      "hits": 58,
+      "entries": 767
     },
     "core/store.py": {
       "hits": 1,
@@ -103,25 +71,9 @@
       "hits": 13,
       "entries": 141
     },
-    "core/summary_worthiness_gate.py": {
-      "hits": 2,
-      "entries": 119
-    },
-    "core/target_resolver.py": {
-      "hits": 1,
-      "entries": 115
-    },
     "core/time_intent.py": {
-      "hits": 3,
-      "entries": 36
-    },
-    "core/turn_signal.py": {
-      "hits": 21,
-      "entries": 373
-    },
-    "core/visibility.py": {
-      "hits": 3,
-      "entries": 52
+      "hits": 2,
+      "entries": 25
     },
     "page_api.py": {
       "hits": 23,

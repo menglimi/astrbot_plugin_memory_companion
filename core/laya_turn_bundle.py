@@ -51,6 +51,11 @@ VALID_BUNDLE_TURN_POSTURES = frozenset(
         "serious",
         "distressed",
         "hostile",
+        "practical",
+        "task",
+        "tool_request",
+        "followup",
+        "correction",
     }
 )
 NON_AUTHORITATIVE_SOURCES = frozenset(
@@ -95,48 +100,13 @@ _BUNDLE_NESTED_KEYS = (
     "metadata",
 )
 
-_EXPLICIT_RECALL_MARKERS = (
-    "还记得",
-    "记得",
-    "记不记得",
-    "还记不记得",
-    "以前",
-    "之前",
-    "上次",
-    "那次",
-    "当时",
-    "当年",
-    "从前",
-    "过去",
-    "往事",
-    "回忆",
-    "记忆",
-    "我说过",
-    "你说过",
-    "我们说过",
-    "你忘了",
-    "昨天",
-    "前天",
-    "上周",
-    "上个月",
-    "去年",
-    "什么时候",
-    "哪天",
-    "那天",
-    "老样子",
-    "沿用",
-    "我的偏好",
-    "我喜欢",
-    "我讨厌",
-    "我常用",
-    "我的设定",
-    "我的人设",
-    "我叫什么",
-    "你知道我",
-    "remember",
-    "yesterday",
-    "lasttime",
-    "asbefore",
+# Pure structural explicit recall anchors (ISO/numeric dates or explicit memory IDs;
+# zero hardcoded Chinese NLP semantic keyword lists — semantic recall intent is owned
+# by Laya/JEV memory_recall_need and explicit tool invocations).
+# lexicon-guard: allow(A_CALENDAR, reason="Pure numeric date format anchor")
+_STRUCTURAL_EXPLICIT_DATE_RE = re.compile(
+    r"(?:20\d{2}[-/年]\d{1,2}(?:[-/月]\d{1,2}[日号]?)?|\b\d{1,2}月\d{1,2}[日号]|\b#?mem_[a-z0-9_-]{4,})",
+    re.IGNORECASE,
 )
 
 
@@ -151,6 +121,8 @@ class SharedTurnIntentBundle:
     temporal_recall_scope: str = "none"
     temporal_scope_evaluated: bool = False
     temporal_focus_query: str = ""
+    context_dependent: bool | None = None
+    standalone_request: bool | None = None
     source: str = "laya_bundle"
     authoritative: bool = True
 
@@ -382,6 +354,8 @@ def _normalize_single_candidate(
         except (TypeError, ValueError):
             intimacy = None
 
+    raw_ctx_dep = _read_field(candidate, "context_dependent")
+    raw_standalone = _read_field(candidate, "standalone_request")
     return SharedTurnIntentBundle(
         memory_recall_need=recall_need,
         turn_tone=turn_tone,
@@ -390,6 +364,8 @@ def _normalize_single_candidate(
         temporal_recall_scope=temporal_scope,
         temporal_scope_evaluated=temporal_scope_evaluated,
         temporal_focus_query=temporal_focus_query,
+        context_dependent=raw_ctx_dep if isinstance(raw_ctx_dep, bool) else None,
+        standalone_request=raw_standalone if isinstance(raw_standalone, bool) else None,
         source="laya_bundle",
         authoritative=True,
     )
@@ -587,11 +563,11 @@ def map_bundle_tone_and_intimacy(
 
 
 def has_explicit_recall_cue(text: Any) -> bool:
-    """Return True when ``text`` explicitly asks to recall past memories/facts."""
-    compact = re.sub(r"\s+", "", str(text or "")).strip().lower()
+    """Return True only for structural explicit date/memory-ID recall references (zero NLP wordlists)."""
+    compact = re.sub(r"\s+", "", str(text or "")).strip()
     if not compact:
         return False
-    return any(marker in compact for marker in _EXPLICIT_RECALL_MARKERS)
+    return bool(_STRUCTURAL_EXPLICIT_DATE_RE.search(compact))
 
 
 def _resolve_gate_mode(recall_gate_mode: str = "", config: Any = None) -> str:

@@ -3686,62 +3686,15 @@ class RetrievalEngine:
 
     @staticmethod
     def _trim_graph_anchor(term: str) -> str:
+        """Normalize a graph anchor structurally without hardcoded Chinese wordlists."""
         text = clean_text(term, 80).lower()
         if not text:
             return ""
-        leading_units = (
-            "为什么",
-            "怎么",
-            "什么",
-            "称呼",
-            "叫做",
-            "起因",
-            "原因",
-            "因为",
-            "所以",
-            "关于",
-            "相关",
-            "不爱吃",
-            "爱吃",
-            "不吃",
-            "好吃",
-            "难吃",
-            "吃",
-            "喝",
-            "提到",
-            "提起",
-            "念叨",
-            "当前",
-            "记忆",
-            "总结",
-            "阶段",
-            "会话",
-            "用户",
-            "消息",
-            "回复",
-            "绰号",
-        )
-        trailing_units = leading_units
-        changed = True
-        while changed and len(text) > 1:
-            changed = False
-            for unit in leading_units:
-                if text.startswith(unit) and len(text) > len(unit) + 1:
-                    text = text[len(unit) :]
-                    changed = True
-                    break
-            if changed:
-                continue
-            for unit in trailing_units:
-                if text.endswith(unit) and len(text) > len(unit) + 1:
-                    text = text[: -len(unit)]
-                    changed = True
-                    break
-        edge_chars = "的是了嘛吗呢吧呀哦啊嗯哈我你他她它这那才又还再就和与或但把被给让在对向从到为问说叫想地"
-        return text.strip(edge_chars)
+        return text.strip(" \t\r\n,，。.!！?？~～…、:：;；\"'“”‘’()（）[]【】<>《》-_")
 
     @staticmethod
     def _graph_anchor_quality(term: str) -> float:
+        """Score graph anchor specificity purely by length and character diversity."""
         if not term:
             return 0.0
         score = 1.0 + min(2.0, len(term) * 0.18)
@@ -3751,30 +3704,20 @@ class RetrievalEngine:
             score += 0.65
         if len(term) >= 7:
             score -= 0.55
-        edge_chars = "的是了嘛吗呢吧呀哦啊嗯哈我你他她它这那才又还再就和与或但把被给让在对向从到为问说叫想地"
-        if term[0] in edge_chars:
-            score -= 1.0
-        if term[-1] in edge_chars:
-            score -= 0.7
-        if re.search(r"为什么|怎么|什么|称呼|起因|原因|因为|所以|当前|记忆|总结|会话|用户|消息|回复", term):
-            score -= 1.2
-        if len(term) >= 3 and not re.search(r"[的是了嘛吗呢吧呀哦啊嗯哈我你他她它这那才又还再就和与或但把被给让在对向从到为问说叫想地]", term):
-            score += 0.35
+        unique_ratio = len(set(term)) / max(1, len(term))
         if len(set(term)) <= 1:
             score -= 1.0
+        elif len(term) >= 3 and unique_ratio >= 0.75:
+            score += 0.35
         return score
 
     @staticmethod
     def _is_graph_anchor_noise(term: str) -> bool:
         if not term or len(term) < 2:
             return True
-        if re.fullmatch(r"[的是了嘛吗呢吧呀哦啊嗯哈]+", term):
+        if len(set(term)) <= 1:
             return True
-        if re.fullmatch(
-            r"(?:为什么|怎么|什么|称呼|叫做|起因|原因|因为|所以|关于|相关|当前|记忆|总结|阶段|会话|用户|消息|回复|"
-            r"来源|可见性|现实层|置信|绰号|id|bot)+",
-            term,
-        ):
+        if term in {"id", "bot"}:
             return True
         return False
 
@@ -3794,82 +3737,8 @@ class RetrievalEngine:
 
     @staticmethod
     def _trim_query_scaffold_phrase(phrase: str) -> str:
-        text = clean_text(phrase, 120)
-        prefixes = (
-            "就是当时你一直提什么我才说你是",
-            "就是当时你一直提什么我才说我是",
-            "当时你一直提什么我才说你是",
-            "当时你一直提什么我才说我是",
-            "就是当时你一直提什么才说你是",
-            "就是当时你一直提什么才说我是",
-            "当时你一直提什么才说你是",
-            "当时你一直提什么才说我是",
-            "就是当时你一直提什么",
-            "当时你一直提什么",
-            "我才说你是",
-            "我才说我是",
-            "才说你是",
-            "才说我是",
-            "你再想想为什么说你是",
-            "你再想想为什么说我是",
-            "再想想为什么说你是",
-            "再想想为什么说我是",
-            "你想想为什么说你是",
-            "你想想为什么说我是",
-            "想想为什么说你是",
-            "想想为什么说我是",
-            "你再想一下为什么说你是",
-            "你再想一下为什么说我是",
-            "再想一下为什么说你是",
-            "再想一下为什么说我是",
-            "还记得我为什么说你是",
-            "还记得我为什么说我是",
-            "记得我为什么说你是",
-            "记得我为什么说我是",
-            "为什么说你是",
-            "为什么说我是",
-            "为什么叫你",
-            "为什么叫我",
-            "你再想想",
-            "再想想",
-            "你想想",
-            "想想",
-            "你再想一下",
-            "再想一下",
-            "你想一下",
-            "想一下",
-            "你想一想",
-            "想一想",
-            "你还记得",
-            "我还记得",
-            "还记得",
-            "记得",
-            "明明是",
-            "就是",
-            "原来是",
-            "是",
-        )
-        suffixes = ("是什么", "是啥", "了吗", "吗", "呢", "啊", "呀")
-        changed = True
-        while changed and text:
-            changed = False
-            for prefix in prefixes:
-                if text == prefix:
-                    text = ""
-                    changed = True
-                    break
-                if text.startswith(prefix) and len(text) > len(prefix):
-                    text = text[len(prefix) :]
-                    changed = True
-                    break
-            if changed:
-                continue
-            for suffix in suffixes:
-                if text.endswith(suffix) and len(text) > len(suffix):
-                    text = text[: -len(suffix)]
-                    changed = True
-                    break
-        return text
+        """Return structurally normalized query phrase (semantic matching delegated to Embedding+Rerank)."""
+        return clean_text(phrase, 120).strip(" \t\r\n,，。.!！?？~～…、:：;；\"'“”‘’()（）[]【】<>《》")
 
     @staticmethod
     def _reciprocal_rank_scores(
