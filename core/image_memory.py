@@ -41,6 +41,7 @@ except Exception:  # pragma: no cover - optional runtime dependency fallback
 DEFAULT_DHASH_MAX_HAMMING = 6
 DEFAULT_CAPTION_MIN_SIMILARITY = 0.72
 DEFAULT_VISUAL_HINT_LIMIT = 2
+DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS = 200
 MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB safety cap for local read
 
 VISUAL_MEMORY_HINTS_HEADER = "<visual_memory_hints>"
@@ -55,6 +56,18 @@ _IMAGE_CAPTION_TAG_RE = re.compile(
     r"<image_caption>(.*?)</image_caption>",
     re.IGNORECASE | re.DOTALL,
 )
+_SUMMARY_ANCHOR_WITH_NAME_RE = re.compile(
+    r"\[(?:P\d+|BOT)\]\s*[（(]([^()（）]{1,48})[）)]",
+    re.IGNORECASE,
+)
+_SUMMARY_ANCHOR_TAG_RE = re.compile(
+    r"\[(?:P\d+|BOT)\]\s*[:：]?\s*",
+    re.IGNORECASE,
+)
+_CQ_CODE_RE = re.compile(r"\[CQ:[^\]]+\]", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？!?])\s*|\n+|(?<=[.;])\s+")
+_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _GENERIC_IMAGE_PLACEHOLDERS: frozenset[str] = frozenset(
     {
         "[图片]",
@@ -406,19 +419,317 @@ def extract_inbound_image_payloads(
     return [blob for blob, _caption in extract_inbound_image_entries(event=event, req=req, max_images=max_images)]
 
 
+def _strip_summary_anchor_tags(text: str) -> str:
+    """Strip internal summarizer participant/priority tags like ``[P0]``/``[P1]``/``[P2]``/``[BOT]``."""
+    if not text:
+        return ""
+    stripped = _SUMMARY_ANCHOR_WITH_NAME_RE.sub(r"\1", text)
+    stripped = _SUMMARY_ANCHOR_TAG_RE.sub("", stripped)
+    return stripped
+
+
+def _strip_inline_media_placeholders(text: str) -> str:
+    """Remove raw CQ codes and bracketed generic image placeholders from turn text."""
+    if not text:
+        return ""
+    cleaned = _CQ_CODE_RE.sub(" ", text)
+    for placeholder in _GENERIC_IMAGE_PLACEHOLDERS:
+        if placeholder.startswith("[") and placeholder.endswith("]"):
+            if placeholder in cleaned:
+                cleaned = cleaned.replace(placeholder, " ")
+            elif placeholder.casefold() in cleaned.casefold():
+                cleaned = re.sub(re.escape(placeholder), " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def sanitize_image_caption(
+    value: Any,
+    *,
+    max_chars: int = DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+) -> str:
+    """Normalize a summary/turn image caption, stripping ``[P0]``/``[P1]``/``[P2]`` tags and placeholders."""
+    if not isinstance(value, str):
+        return ""
+    cap = max(1, min(int(max_chars or DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS), 400))
+    text = _strip_inline_media_placeholders(_strip_summary_anchor_tags(value))
+    return _clean_image_caption_candidate(text, max_chars=cap)
+
+
+def _split_summary_clauses(text: str) -> list[str]:
+    """Split a summary paragraph into individual sentence clauses without NLP wordlists."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    parts = [part.strip() for part in _CLAUSE_SPLIT_RE.split(text.strip()) if part and part.strip()]
+    return parts
+
+
+def _structural_overlap_tokens(text: str) -> set[str]:
+    """Extract structural ASCII tokens and CJK bigrams for matching turn text to summary clauses."""
+    if not isinstance(text, str) or not text.strip():
+        return set()
+    cleaned = _strip_inline_media_placeholders(_strip_summary_anchor_tags(text))
+    tokens: set[str] = {m.group(0).casefold() for m in _ALNUM_TOKEN_RE.finditer(cleaned)}
+    for m in _CJK_RUN_RE.finditer(cleaned):
+        run = m.group(0)
+        for idx in range(len(run) - 1):
+            tokens.add(run[idx : idx + 2])
+    return tokens
+
+
+def _parse_row_metadata_dict(metadata: Any) -> dict[str, Any]:
+    if isinstance(metadata, Mapping):
+        return dict(metadata)
+    if isinstance(metadata, str):
+        raw = metadata.strip()
+        if raw and raw != "{}":
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, Mapping):
+                    return dict(parsed)
+            except Exception:
+                return {}
+    return {}
+
+
+def _select_matched_key_fact(
+    payload: Mapping[str, Any] | None,
+    *,
+    matched_row_ids: Sequence[str] = (),
+    max_chars: int = DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    ref_set = {clean_text(rid, 160) for rid in (matched_row_ids or ()) if clean_text(rid, 160)}
+    if not ref_set:
+        return ""
+    candidate_lists = []
+    for key in ("key_facts_with_refs", "key_facts"):
+        raw_facts = payload.get(key)
+        if isinstance(raw_facts, (list, tuple)):
+            candidate_lists.extend(raw_facts)
+    if not candidate_lists:
+        return ""
+    best_fact = ""
+    best_overlap = 0
+    for item in candidate_lists:
+        if not isinstance(item, Mapping):
+            continue
+        fact_refs: set[str] = set()
+        for ref in item.get("refs") or ():
+            val = clean_text(ref, 160)
+            if val:
+                fact_refs.add(val)
+        for ev in item.get("evidence") or ():
+            if isinstance(ev, Mapping):
+                val = clean_text(ev.get("ref"), 160)
+                if val:
+                    fact_refs.add(val)
+        overlap = len(ref_set & fact_refs)
+        if overlap <= 0:
+            continue
+        candidate = sanitize_image_caption(item.get("fact"), max_chars=max_chars)
+        if not candidate:
+            continue
+        if overlap > best_overlap or (overlap == best_overlap and (not best_fact or len(candidate) < len(best_fact))):
+            best_overlap = overlap
+            best_fact = candidate
+    return best_fact
+
+
+def _select_best_summary_clause(
+    raw_summary: str,
+    *,
+    scope: str = "",
+    sender_name: str = "",
+    turn_text: str = "",
+    multi_asset_batch: bool = False,
+    max_chars: int = DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+) -> str:
+    clauses = _split_summary_clauses(raw_summary)
+    if not clauses:
+        return ""
+    is_group = clean_text(scope, 32).lower() == "group"
+    norm_sender = clean_text(sender_name, 80)
+    turn_tokens = _structural_overlap_tokens(turn_text)
+
+    def _clause_score(clause: str) -> tuple[int, int]:
+        score = 0
+        if norm_sender and norm_sender.casefold() in clause.casefold():
+            score += 10
+        if turn_tokens:
+            clause_tokens = _structural_overlap_tokens(clause)
+            overlap = len(turn_tokens & clause_tokens)
+            if overlap > 0:
+                score += min(overlap * 2, 12)
+        return score, -len(clause)
+
+    if len(clauses) == 1:
+        sanitized = sanitize_image_caption(clauses[0], max_chars=max_chars)
+        if not sanitized:
+            return ""
+        score, _ = _clause_score(clauses[0])
+        if is_group and (multi_asset_batch or (len(sanitize_image_caption(turn_text, max_chars=max_chars)) >= 4 and score == 0)):
+            return sanitized if score > 0 else ""
+        return sanitized
+
+    # Multiple clauses / potentially multi-topic summary: NEVER dump the entire paragraph!
+    scored = [(idx, _clause_score(clause), clause) for idx, clause in enumerate(clauses)]
+    best_idx, (best_score, _), best_clause = max(scored, key=lambda item: (item[1][0], item[1][1], -item[0]))
+    if best_score > 0:
+        return sanitize_image_caption(best_clause, max_chars=max_chars)
+    if is_group or multi_asset_batch:
+        # Unmatched image in a multi-topic group batch: keep summary in linked_memory_ids only.
+        return ""
+    # Single-asset non-group fallback: prefer turn caption if present, otherwise first concise clause.
+    if len(sanitize_image_caption(turn_text, max_chars=max_chars)) >= 4:
+        return ""
+    return sanitize_image_caption(clauses[0], max_chars=max_chars)
+
+
 def build_summary_image_caption(
     payload: Mapping[str, Any] | None,
     *,
     fallback_content: str = "",
-    max_chars: int = 240,
+    max_chars: int = DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+    scope: str = "",
+    turn_text: str = "",
+    sender_name: str = "",
+    matched_row_ids: Sequence[str] = (),
+    multi_asset_batch: bool = False,
 ) -> str:
-    """Derive a concise historical image caption from a landed memory summary payload."""
+    """Derive a concise, clean historical image caption (<=200 chars, no ``[P#]`` tags or multi-topic dumps)."""
+    cap = max(1, min(int(max_chars or DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS), DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS))
+
+    # 1. Prefer a traced key_fact directly referencing this image's turn/reply rows.
+    matched_fact = _select_matched_key_fact(
+        payload,
+        matched_row_ids=matched_row_ids,
+        max_chars=cap,
+    )
+    if matched_fact:
+        return matched_fact
+
+    cleaned_turn = sanitize_image_caption(turn_text, max_chars=cap)
+
+    # 2. Select a single matched/concise clause from the summary (strip [P0]/[P1]/[P2], never dump multi-topic group text).
+    raw_summary = ""
     if isinstance(payload, Mapping):
         for key in ("canonical_summary", "persona_summary", "summary"):
-            candidate = _clean_image_caption_candidate(payload.get(key), max_chars=max_chars)
-            if candidate:
-                return candidate
-    return _clean_image_caption_candidate(fallback_content, max_chars=max_chars)
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_summary = val.strip()
+                break
+    if not raw_summary and isinstance(fallback_content, str):
+        raw_summary = fallback_content.strip()
+
+    if raw_summary:
+        selected = _select_best_summary_clause(
+            raw_summary,
+            scope=scope,
+            sender_name=sender_name,
+            turn_text=cleaned_turn,
+            multi_asset_batch=multi_asset_batch,
+            max_chars=cap,
+        )
+        if selected:
+            return selected
+
+    # 3. Fall back to the specific turn/message caption when no summary clause matched this image.
+    return cleaned_turn
+
+
+def resolve_summary_image_caption_for_asset(
+    *,
+    asset_id: str = "",
+    asset_user_id: str = "",
+    asset_seen_at: str = "",
+    scope: str = "",
+    rows: Sequence[Mapping[str, Any]] = (),
+    payload: Mapping[str, Any] | None = None,
+    fallback_content: str = "",
+    max_chars: int = DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+    total_bound_assets: int = 1,
+) -> str:
+    """Resolve a clean per-image backfill caption for one asset within a summarized batch."""
+    norm_aid = clean_text(asset_id, 120)
+    norm_uid = clean_text(asset_user_id, 120)
+    seen_dt = parse_iso_utc(asset_seen_at)
+    row_list = [row for row in (rows or ()) if isinstance(row, Mapping)]
+
+    matched_indices: list[int] = []
+    if norm_aid:
+        for idx, row in enumerate(row_list):
+            refs = extract_image_refs_from_metadata(row.get("metadata"))
+            if norm_aid in refs:
+                matched_indices.append(idx)
+
+    # Fallback: match temporally closest timeline row (preferring same sender user_id)
+    if not matched_indices and seen_dt is not None and row_list:
+        best_idx: int | None = None
+        best_rank: tuple[int, float] | None = None
+        for idx, row in enumerate(row_list):
+            row_dt = parse_iso_utc(row.get("occurred_at")) or parse_iso_utc(row.get("created_at"))
+            if row_dt is None:
+                continue
+            delta_s = abs((row_dt - seen_dt).total_seconds())
+            if delta_s > 180.0:
+                continue
+            row_uid = clean_text(row.get("subject_id"), 120)
+            row_type = clean_text(row.get("event_type"), 40).lower()
+            user_mismatch = 0 if (norm_uid and row_uid == norm_uid) else (2 if (norm_uid and row_uid and row_type == "user_message") else 1)
+            rank = (user_mismatch, delta_s)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_idx = idx
+        if best_idx is not None:
+            matched_indices.append(best_idx)
+
+    matched_row_ids: list[str] = []
+    turn_text = ""
+    sender_name = ""
+    for idx in matched_indices:
+        row = row_list[idx]
+        rid = clean_text(row.get("id"), 160)
+        if rid and rid not in matched_row_ids:
+            matched_row_ids.append(rid)
+        meta = _parse_row_metadata_dict(row.get("metadata"))
+        if not sender_name:
+            sender_name = clean_text(meta.get("sender_name") or meta.get("user_name"), 80)
+        row_type = clean_text(row.get("event_type"), 40).lower()
+        if not turn_text and row_type != "bot_response":
+            candidate_text = sanitize_image_caption(row.get("content"), max_chars=max_chars)
+            if candidate_text:
+                turn_text = candidate_text
+        # Include immediate paired bot_response row id for key_fact ref lookup when unambiguous.
+        if idx + 1 < len(row_list):
+            next_row = row_list[idx + 1]
+            if clean_text(next_row.get("event_type"), 40).lower() == "bot_response":
+                t_cur = parse_iso_utc(row.get("occurred_at")) or parse_iso_utc(row.get("created_at"))
+                t_nxt = parse_iso_utc(next_row.get("occurred_at")) or parse_iso_utc(next_row.get("created_at"))
+                if t_cur is None or t_nxt is None or 0.0 <= (t_nxt - t_cur).total_seconds() <= 180.0:
+                    nxt_id = clean_text(next_row.get("id"), 160)
+                    if nxt_id and nxt_id not in matched_row_ids:
+                        matched_row_ids.append(nxt_id)
+
+    if not sender_name and norm_uid:
+        for row in row_list:
+            if clean_text(row.get("subject_id"), 120) == norm_uid:
+                meta = _parse_row_metadata_dict(row.get("metadata"))
+                cand_name = clean_text(meta.get("sender_name") or meta.get("user_name"), 80)
+                if cand_name:
+                    sender_name = cand_name
+                    break
+
+    return build_summary_image_caption(
+        payload,
+        fallback_content=fallback_content,
+        max_chars=max_chars,
+        scope=scope,
+        turn_text=turn_text,
+        sender_name=sender_name,
+        matched_row_ids=matched_row_ids,
+        multi_asset_batch=int(total_bound_assets or 1) > 1,
+    )
 
 
 def extract_image_refs_from_metadata(metadata: Any, *, limit: int = 16) -> list[str]:

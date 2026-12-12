@@ -22616,7 +22616,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         binder = getattr(self.store, "bind_image_assets_to_memory", None)
         if not mid or not callable(binder):
             return []
-        from .image_memory import build_summary_image_caption, parse_iso_utc
+        from .image_memory import (
+            DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+            build_summary_image_caption,
+            parse_iso_utc,
+            resolve_summary_image_caption_for_asset,
+        )
 
         explicit_ids = self._collect_batch_image_refs(rows, payload)
         occurred_dts = [
@@ -22642,25 +22647,53 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         env = ScopeEnvelope.from_context(ctx)
         if env.has_attribution_conflict:
             return []
+        effective_scope = env.scope or clean_text(ctx.scope, 32)
         summary_caption = build_summary_image_caption(
             payload,
             fallback_content=fallback_content,
-            max_chars=240,
+            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+            scope=effective_scope,
+            multi_asset_batch=len(explicit_ids) > 1,
         )
-        try:
-            bound = await binder(
-                memory_id=mid,
-                scope=env.scope or clean_text(ctx.scope, 32),
-                owner_bot_id=env.owner_bot_id or clean_text(ctx.bot_id, 120),
-                persona_id=env.persona_id or clean_text(ctx.persona_id, 120),
-                session_id=env.session_id or clean_text(ctx.session_id, 160),
-                group_id=env.group_id or clean_text(ctx.group_id, 120),
-                user_id=env.user_id or clean_text(ctx.user_id, 120),
-                asset_ids=explicit_ids,
-                caption=summary_caption,
-                window_start=window_start,
-                window_end=window_end,
+
+        def _resolve_asset_caption(asset_info: dict[str, Any]) -> str:
+            return resolve_summary_image_caption_for_asset(
+                asset_id=str(asset_info.get("id") or ""),
+                asset_user_id=str(asset_info.get("user_id") or ""),
+                asset_seen_at=str(
+                    asset_info.get("last_seen_at") or asset_info.get("first_seen_at") or ""
+                ),
+                scope=effective_scope,
+                rows=rows,
+                payload=payload,
+                fallback_content=fallback_content,
+                max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+                total_bound_assets=int(asset_info.get("total_bound_assets") or 1),
             )
+
+        bind_kwargs: dict[str, Any] = {
+            "memory_id": mid,
+            "scope": effective_scope,
+            "owner_bot_id": env.owner_bot_id or clean_text(ctx.bot_id, 120),
+            "persona_id": env.persona_id or clean_text(ctx.persona_id, 120),
+            "session_id": env.session_id or clean_text(ctx.session_id, 160),
+            "group_id": env.group_id or clean_text(ctx.group_id, 120),
+            "user_id": env.user_id or clean_text(ctx.user_id, 120),
+            "asset_ids": explicit_ids,
+            "caption": summary_caption,
+            "window_start": window_start,
+            "window_end": window_end,
+        }
+        try:
+            sig = inspect.signature(binder)
+            if "caption_resolver" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                bind_kwargs["caption_resolver"] = _resolve_asset_caption
+        except (TypeError, ValueError):
+            pass
+        try:
+            bound = await binder(**bind_kwargs)
         except Exception as exc:
             logger.debug(
                 "[MemoryCompanion] 摘要写回绑定视觉资产失败: session=%s memory=%s error=%s",

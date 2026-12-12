@@ -21,7 +21,9 @@ from core.external_api import (
     is_image_asset_accessible_by_key,
 )
 from core.image_memory import (
+    DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
     VISUAL_MEMORY_HINTS_HEADER,
+    build_summary_image_caption,
     compute_dhash64,
     compute_sha256_hex,
     extract_inbound_image_entries,
@@ -29,6 +31,7 @@ from core.image_memory import (
     inject_visual_memory_hints,
     recall_visual_memories,
     record_image_observation,
+    sanitize_image_caption,
     unpack_embedding_f32,
 )
 from core.models import EntityRef, MemoryRecord, SessionContext, utc_now
@@ -1200,5 +1203,258 @@ async def test_fix8_image_only_time_window_binding_and_tool_loop_idempotency(tmp
         beta_hits = await service.recall_and_inject_visual_hints(grp_b_dave, req_beta, event=ev_beta)
         assert beta_hits == []
         assert VISUAL_MEMORY_HINTS_HEADER not in _collect_zone_c_text(req_beta)
+    finally:
+        service.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Summary Backfill Caption Hygiene (No [P0]/[P1]/[P2] Leaks or Multi-Topic Group Dumps)
+# ---------------------------------------------------------------------------
+
+
+def _make_extra_distinct_image(variant: int) -> bytes:
+    img = Image.new("RGB", (128, 128), color=(20, 20, 20))
+    draw = ImageDraw.Draw(img)
+    if variant == 2:
+        # Horizontal alternating bars
+        for y in range(0, 128, 16):
+            color = (245, 210, 80) if (y // 16) % 2 == 0 else (30, 50, 120)
+            draw.rectangle([0, y, 127, y + 15], fill=color)
+    elif variant == 3:
+        # Concentric bright frames
+        for inset in range(0, 56, 12):
+            color = (230, 80, 110) if (inset // 12) % 2 == 0 else (25, 45, 45)
+            draw.rectangle([inset, inset, 127 - inset, 127 - inset], fill=color)
+    else:
+        # Diagonal split with bright corner square
+        draw.polygon([(0, 0), (128, 0), (0, 128)], fill=(240, 240, 240))
+        draw.rectangle([72, 72, 120, 120], fill=(220, 160, 40))
+    return _encode_image(img, "PNG")
+
+
+def test_summary_image_caption_strips_priority_tags_and_enforces_200_char_cap():
+    raw = (
+        "[P0] 2026-12-12 傍晚，群聊中[P1]（林小雨）与[BOT]讨论排练曲目安排，"
+        "[P2]（周小风）补充了周末场地时间，还顺手贴了[图片][CQ:image,file=abc.png]参考图。"
+    )
+    cleaned = sanitize_image_caption(raw)
+    assert "[P0]" not in cleaned
+    assert "[P1]" not in cleaned
+    assert "[P2]" not in cleaned
+    assert "[BOT]" not in cleaned
+    assert "[CQ:" not in cleaned
+    assert "[图片]" not in cleaned
+    assert "林小雨" in cleaned
+    assert "周小风" in cleaned
+    assert len(cleaned) <= DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS
+
+    # Long single clause strictly capped at <= 200 chars
+    long_clause = "2026-12-12 晚上在音乐厅门口拍的复古海报，" + ("细节非常丰富且灯光温暖明亮，" * 25)
+    built = build_summary_image_caption({"canonical_summary": long_clause}, scope="private")
+    assert built
+    assert len(built) <= 200
+
+    # Multi-topic group summary with no matched sender/turn returns "" instead of dumping unrelated topics
+    multi_topic_group = (
+        "2026-12-12 傍晚，群聊中[P1]（林小雨）与Bot讨论舞台走位和排练细节。"
+        "2026-12-12 晚上，[P2]（周小风）测试图片生成功能并分享了结果截图。"
+    )
+    assert build_summary_image_caption({"canonical_summary": multi_topic_group}, scope="group") == ""
+
+    # When sender matches a specific clause, ONLY that matched clause is returned (stripped of [P#])
+    matched = build_summary_image_caption(
+        {"canonical_summary": multi_topic_group},
+        scope="group",
+        sender_name="周小风",
+    )
+    assert "周小风" in matched
+    assert "林小雨" not in matched
+    assert "舞台走位" not in matched
+    assert "[P1]" not in matched and "[P2]" not in matched
+    assert len(matched) <= 200
+
+
+@pytest.mark.asyncio
+async def test_group_summary_backfill_avoids_multi_topic_pollution_and_preserves_existing_captions(
+    tmp_path: Path,
+):
+    plugin_root = Path(__file__).resolve().parents[1]
+    service = MemoryCompanionService(
+        context=None,
+        config=_live_service_config(embedding_enabled=False),
+        plugin_root=plugin_root,
+        data_dir=tmp_path,
+    )
+    try:
+        base_group = {
+            "session_id": "qq:GroupMessage:g_hygiene",
+            "platform": "qq",
+            "scope": "group",
+            "group_id": "g_hygiene",
+            "bot_id": "bot_1",
+            "persona_id": "kazusa",
+        }
+        ctx_turn_cap = SessionContext(user_id="u_alpha", user_name="阿宁", **base_group)
+        ctx_clause_match = SessionContext(user_id="u_beta", user_name="周小风", **base_group)
+        ctx_unmatched = SessionContext(user_id="u_gamma", user_name="小蓝", **base_group)
+        ctx_vlm = SessionContext(user_id="u_delta", user_name="阿岚", **base_group)
+
+        img_turn = _encode_image(_make_distinct_test_image(0), "PNG")
+        img_clause = _encode_image(_make_distinct_test_image(1), "PNG")
+        img_unmatched = _make_extra_distinct_image(2)
+        img_vlm = _make_extra_distinct_image(3)
+
+        rec_turn = await service.observe_inbound_images(ctx_turn_cap, image_bytes_list=[img_turn])
+        rec_clause = await service.observe_inbound_images(ctx_clause_match, image_bytes_list=[img_clause])
+        rec_unmatched = await service.observe_inbound_images(ctx_unmatched, image_bytes_list=[img_unmatched])
+        rec_vlm = await service.observe_inbound_images(
+            ctx_vlm,
+            image_bytes_list=[img_vlm],
+            caption="夕阳下的海边灯塔与白色帆船",
+        )
+        aid_turn = rec_turn[0]["id"]
+        aid_clause = rec_clause[0]["id"]
+        aid_unmatched = rec_unmatched[0]["id"]
+        aid_vlm = rec_vlm[0]["id"]
+
+        now_iso = utc_now()
+        rows = [
+            {
+                "id": "tl_unrelated",
+                "event_type": "user_message",
+                "subject_id": "u_other",
+                "content": "刚才讨论一下周末排练曲目吧",
+                "occurred_at": now_iso,
+                "metadata": {"sender_name": "林小雨"},
+            },
+            {
+                "id": "tl_img_turn",
+                "event_type": "user_message",
+                "subject_id": "u_alpha",
+                "content": "[图片] 今天在咖啡店拍的焦糖布丁",
+                "occurred_at": now_iso,
+                "metadata": {"sender_name": "阿宁", "image_asset_ids": [aid_turn]},
+            },
+            {
+                "id": "tl_img_clause",
+                "event_type": "user_message",
+                "subject_id": "u_beta",
+                "content": "[图片]",
+                "occurred_at": now_iso,
+                "metadata": {"sender_name": "周小风", "image_asset_ids": [aid_clause]},
+            },
+            {
+                "id": "tl_img_unmatched",
+                "event_type": "user_message",
+                "subject_id": "u_gamma",
+                "content": "[图片]",
+                "occurred_at": now_iso,
+                "metadata": {"sender_name": "小蓝", "image_asset_ids": [aid_unmatched]},
+            },
+            {
+                "id": "tl_img_vlm",
+                "event_type": "user_message",
+                "subject_id": "u_delta",
+                "content": "这张海边照片真好看",
+                "occurred_at": now_iso,
+                "metadata": {"sender_name": "阿岚", "image_asset_ids": [aid_vlm]},
+            },
+        ]
+        payload = {
+            "canonical_summary": (
+                "2026-12-12 傍晚，群聊中[P1]（林小雨）与Bot讨论周末排练曲目安排，气氛很热烈。"
+                "2026-12-12 晚上，[P2]（周小风）测试图片生成功能两次失败，Bot输出了报错信息。"
+            ),
+            "key_facts": [
+                {
+                    "fact": "[P1]（林小雨）与Bot讨论了周末排练曲目安排",
+                    "refs": ["tl_unrelated"],
+                }
+            ],
+        }
+
+        bound = await service._bind_summary_image_assets(
+            ctx_clause_match,
+            rows,
+            payload,
+            "mem_group_multi_01",
+        )
+        by_id = {item["id"]: item for item in bound}
+        assert set(by_id.keys()) == {aid_turn, aid_clause, aid_unmatched, aid_vlm}
+        for item in by_id.values():
+            assert "mem_group_multi_01" in item["linked_memory_ids"]
+            assert "[P0]" not in item["caption"]
+            assert "[P1]" not in item["caption"]
+            assert "[P2]" not in item["caption"]
+            assert len(item["caption"]) <= 200
+
+        # 1. Turn with explicit message text keeps its specific turn caption (no group dump!)
+        assert by_id[aid_turn]["caption"] == "今天在咖啡店拍的焦糖布丁"
+
+        # 2. Pure-image turn matched by sender gets ONLY its single short clause (no unrelated topic!)
+        assert "周小风" in by_id[aid_clause]["caption"]
+        assert "林小雨" not in by_id[aid_clause]["caption"]
+        assert "排练曲目" not in by_id[aid_clause]["caption"]
+
+        # 3. Unmatched pure-image turn in multi-topic group batch stays empty (summary only in linked_memory_ids!)
+        assert by_id[aid_unmatched]["caption"] == ""
+
+        # 4. Existing rich per-image VLM caption is preserved untouched!
+        assert by_id[aid_vlm]["caption"] == "夕阳下的海边灯塔与白色帆船"
+    finally:
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_summary_backfill_prefers_matched_key_fact_stripped_of_tags(tmp_path: Path):
+    plugin_root = Path(__file__).resolve().parents[1]
+    service = MemoryCompanionService(
+        context=None,
+        config=_live_service_config(embedding_enabled=False),
+        plugin_root=plugin_root,
+        data_dir=tmp_path,
+    )
+    try:
+        grp_ctx = SessionContext(
+            session_id="qq:GroupMessage:g_fact",
+            platform="qq",
+            scope="group",
+            group_id="g_fact",
+            user_id="u_fact",
+            user_name="阿墨",
+            bot_id="bot_1",
+            persona_id="kazusa",
+        )
+        img_bytes = _make_extra_distinct_image(4)
+        saved = await service.observe_inbound_images(grp_ctx, image_bytes_list=[img_bytes])
+        aid = saved[0]["id"]
+        now_iso = utc_now()
+        rows = [
+            {
+                "id": "tl_fact_1",
+                "event_type": "user_message",
+                "subject_id": "u_fact",
+                "content": "看看这个",
+                "occurred_at": now_iso,
+                "metadata": {"sender_name": "阿墨", "image_asset_ids": [aid]},
+            }
+        ]
+        payload = {
+            "canonical_summary": (
+                "2026-12-12 下午，群聊中[P1]（小晴）聊了考试安排。"
+                "2026-12-12 晚上，[P2]（阿墨）展示了手绘吉他谱照片。"
+            ),
+            "key_facts": [
+                {
+                    "fact": "[P2]（阿墨）分享了手绘吉他谱照片",
+                    "refs": ["tl_fact_1"],
+                }
+            ],
+        }
+        bound = await service._bind_summary_image_assets(grp_ctx, rows, payload, "mem_fact_01")
+        assert len(bound) == 1
+        assert bound[0]["caption"] == "阿墨分享了手绘吉他谱照片"
+        assert "[P2]" not in bound[0]["caption"]
+        assert "mem_fact_01" in bound[0]["linked_memory_ids"]
     finally:
         service.close()

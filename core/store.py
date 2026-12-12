@@ -17810,6 +17810,8 @@ class MemoryStore(SummaryBatchStore):
         user_id: str = "",
         asset_ids: list[str] | tuple[str, ...] = (),
         caption: str = "",
+        captions_by_asset_id: dict[str, str] | None = None,
+        caption_resolver: Any = None,
         window_start: str = "",
         window_end: str = "",
         window_slack_seconds: int = 120,
@@ -17826,6 +17828,8 @@ class MemoryStore(SummaryBatchStore):
             user_id,
             list(asset_ids or ()),
             caption,
+            dict(captions_by_asset_id) if isinstance(captions_by_asset_id, dict) else None,
+            caption_resolver,
             window_start,
             window_end,
             window_slack_seconds,
@@ -17843,12 +17847,18 @@ class MemoryStore(SummaryBatchStore):
         user_id: str = "",
         asset_ids: list[str] | None = None,
         caption: str = "",
+        captions_by_asset_id: dict[str, str] | None = None,
+        caption_resolver: Any = None,
         window_start: str = "",
         window_end: str = "",
         window_slack_seconds: int = 120,
         overwrite_caption: bool = False,
     ) -> list[dict[str, Any]]:
-        from .image_memory import parse_iso_utc
+        from .image_memory import (
+            DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+            parse_iso_utc,
+            sanitize_image_caption,
+        )
 
         norm_mem_id = clean_text(memory_id, 120)
         if not norm_mem_id:
@@ -17859,7 +17869,10 @@ class MemoryStore(SummaryBatchStore):
         norm_session = clean_text(session_id, 160)
         norm_group = clean_text(group_id, 120) if norm_scope == "group" else ""
         norm_user = clean_text(user_id, 120)
-        norm_caption = clean_text(caption, 400)
+        norm_caption = sanitize_image_caption(
+            caption,
+            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+        )
 
         env = ScopeEnvelope.from_fields(
             owner_bot_id=norm_bot,
@@ -17914,7 +17927,7 @@ class MemoryStore(SummaryBatchStore):
                 placeholders = ",".join("?" for _ in explicit_ids)
                 rows_by_id = self._conn.execute(
                     f"""
-                    SELECT id, scope, owner_bot_id, persona_id, session_id, group_id,
+                    SELECT id, scope, owner_bot_id, persona_id, session_id, group_id, user_id,
                            visibility, caption, embedding_blob, linked_memory_ids_json,
                            seen_count, first_seen_at, last_seen_at
                     FROM memory_image_assets
@@ -17930,7 +17943,7 @@ class MemoryStore(SummaryBatchStore):
                 hi = end_dt + slack
                 cand_rows = self._conn.execute(
                     f"""
-                    SELECT id, scope, owner_bot_id, persona_id, session_id, group_id,
+                    SELECT id, scope, owner_bot_id, persona_id, session_id, group_id, user_id,
                            visibility, caption, embedding_blob, linked_memory_ids_json,
                            seen_count, first_seen_at, last_seen_at
                     FROM memory_image_assets
@@ -17954,6 +17967,7 @@ class MemoryStore(SummaryBatchStore):
             if not matched_rows:
                 return []
 
+            total_matched = len(matched_rows)
             updated: list[dict[str, Any]] = []
             for aid, row in matched_rows.items():
                 row_env = ScopeEnvelope.from_record(
@@ -17984,9 +17998,40 @@ class MemoryStore(SummaryBatchStore):
                 links = links[-16:]
 
                 prev_caption = clean_text(row["caption"], 400)
-                if norm_caption and (overwrite_caption or not prev_caption):
-                    merged_caption = norm_caption
-                    caption_updated = merged_caption != prev_caption
+                if overwrite_caption or not prev_caption:
+                    if isinstance(captions_by_asset_id, dict) and aid in captions_by_asset_id:
+                        candidate_caption = sanitize_image_caption(
+                            captions_by_asset_id.get(aid),
+                            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+                        )
+                    elif callable(caption_resolver):
+                        try:
+                            resolved_raw = caption_resolver(
+                                {
+                                    "id": aid,
+                                    "user_id": str(row["user_id"] or ""),
+                                    "scope": str(row["scope"] or norm_scope),
+                                    "group_id": str(row["group_id"] or norm_group),
+                                    "session_id": str(row["session_id"] or norm_session),
+                                    "first_seen_at": str(row["first_seen_at"] or ""),
+                                    "last_seen_at": str(row["last_seen_at"] or ""),
+                                    "total_bound_assets": total_matched,
+                                }
+                            )
+                        except Exception:
+                            resolved_raw = ""
+                        candidate_caption = sanitize_image_caption(
+                            resolved_raw,
+                            max_chars=DEFAULT_SUMMARY_IMAGE_CAPTION_MAX_CHARS,
+                        )
+                    else:
+                        candidate_caption = norm_caption
+                    if candidate_caption:
+                        merged_caption = candidate_caption
+                        caption_updated = merged_caption != prev_caption
+                    else:
+                        merged_caption = prev_caption
+                        caption_updated = False
                 else:
                     merged_caption = prev_caption
                     caption_updated = False
