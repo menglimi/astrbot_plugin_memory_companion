@@ -141,7 +141,7 @@ function makeMockWebGLCanvas() {
   };
 }
 
-test("Graph mode zero-wobble (no idle auto-orbit, 0.0px idle label jitter, 0 ambient leader lines, O(1) spatial grid)", async () => {
+test("Graph mode zero-wobble (serene idle orbit when drift on, 0.0px jitter when paused, 0 ambient leader lines, O(1) spatial grid)", async () => {
   const api3d = (await import(pathToFileURL(ATLAS_3D_PATH).href)).default;
   const hudMod = await import(pathToFileURL(ATLAS_HUD_PATH).href);
 
@@ -203,20 +203,39 @@ test("Graph mode zero-wobble (no idle auto-orbit, 0.0px idle label jitter, 0 amb
     assert.ok(off < 0.01, `Ambient graph label ${lbl.text} must have 0 radial push offset, got ${off.toFixed(2)}px`);
   }
 
-  // Advance idle time by > 5 seconds: yaw MUST NOT orbit, labels MUST have 0.0px jitter, 0 ambient leader lines!
+  // Drift ON (「暂停漂移」 visible): Graph 3D MUST gently orbit like 语义分布 3D, labels stay anchored (0 spokes)!
   hudCanvas.reset();
   for (let t = 30; t < 120; t += 1) {
     eng.render(1000 + t * 50);
   }
   const orbit1 = eng.getOrbitState();
   const labels1 = eng.getVisibleLabels();
-  assert.equal(orbit1.yaw, orbit0.yaw, "Graph mode MUST disable idle auto-orbit (yaw must stay exact)");
-  assert.equal(eng.isIdleOrbiting(), false, "isIdleOrbiting() must be false in Graph mode");
-  assert.equal(eng.needsFrame(), 0, "Settled Graph mode must stop scheduling idle frames (needsFrame === 0)");
-  assert.equal(labels1.length, labels0.length);
-  for (let i = 0; i < labels0.length; i += 1) {
-    assert.equal(labels1[i].sx, labels0[i].sx, "Idle graph label sx must have 0.0px jitter");
-    assert.equal(labels1[i].sy, labels0[i].sy, "Idle graph label sy must have 0.0px jitter");
+  assert.ok(orbit1.yaw > orbit0.yaw, "Graph 3D with drift enabled MUST orbit (was frozen before the fix)");
+  assert.ok(orbit1.yaw - orbit0.yaw < 0.05, `Graph 3D drift must stay serene, got ${(orbit1.yaw - orbit0.yaw).toFixed(4)} rad in 4.5 s`);
+  assert.equal(orbit1.pitch, orbit0.pitch, "Idle drift must never bob pitch");
+  assert.equal(eng.isIdleOrbiting(), true, "isIdleOrbiting() must be true for settled Graph 3D drift (30fps idle pacing)");
+  assert.equal(eng.needsFrame(), 33, "Graph 3D drift must keep a calm 30fps idle cadence");
+  assert.ok(labels1.length >= 2);
+  for (const lbl of labels1) {
+    const off = Math.hypot(lbl.sx - lbl.anchorSx, lbl.sy - lbl.anchorSy);
+    assert.ok(off < 0.01, `Drifting graph label ${lbl.text} must stay anchored, got ${off.toFixed(2)}px`);
+  }
+  assert.equal(hudCanvas.strokes.length, 0, "Graph mode must draw 0 ambient leader lines");
+
+  // Drift PAUSED: yaw exact, zero idle frames, 0.0px label jitter (original zero-wobble contract)
+  eng.setMotionEnabled(false);
+  for (let t = 120; t < 140; t += 1) eng.render(1000 + t * 50);
+  const orbitP = eng.getOrbitState();
+  const labelsP = eng.getVisibleLabels();
+  for (let t = 140; t < 230; t += 1) eng.render(1000 + t * 50);
+  const orbitP2 = eng.getOrbitState();
+  const labelsP2 = eng.getVisibleLabels();
+  assert.equal(orbitP2.yaw, orbitP.yaw, "Paused Graph 3D yaw must stay exact");
+  assert.equal(eng.needsFrame(), 0, "Paused Graph 3D must stop scheduling idle frames (needsFrame === 0)");
+  assert.equal(labelsP2.length, labelsP.length);
+  for (let i = 0; i < labelsP.length; i += 1) {
+    assert.equal(labelsP2[i].sx, labelsP[i].sx, "Paused graph label sx must have 0.0px jitter");
+    assert.equal(labelsP2[i].sy, labelsP[i].sy, "Paused graph label sy must have 0.0px jitter");
   }
   assert.equal(hudCanvas.strokes.length, 0, "Graph mode must draw 0 ambient leader lines");
 
