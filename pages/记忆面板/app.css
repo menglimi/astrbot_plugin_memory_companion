@@ -6150,7 +6150,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
 
 .cfg-search-body {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 360px;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 8px 10px 10px;

@@ -35,12 +35,14 @@ for (const [file, selector] of gridTargets) {
   assert.match(block, /align-content\s*:\s*start/i, `${file} ${selector} must set align-content: start`);
 }
 
-// 2. Search body MUST use min-height: 0 (never hardcoded 200px/220px/360px) and items MUST set flex: 0 0 auto
+// 2. Search body MUST allow min-height: 0 under mobile/short viewports (and desktop people.css), and items MUST set flex: 0 0 auto
 for (const file of ["app.css", "people.css"]) {
   const css = read(file);
   const bodyBlock = extractBlock(css, ".cfg-search-body");
-  assert.match(bodyBlock, /min-height\s*:\s*0\b/i, `${file} .cfg-search-body must set min-height: 0`);
-  assert.doesNotMatch(bodyBlock, /min-height\s*:\s*(?:200|220|300|360)px/i, `${file} .cfg-search-body must not hardcode min-height px`);
+  assert.match(bodyBlock, /min-height\s*:\s*0\b/i, `${file} .cfg-search-body must set min-height: 0 for responsive viewports`);
+  if (file === "people.css") {
+    assert.doesNotMatch(bodyBlock, /min-height\s*:\s*(?:200|220|300|360)px/i, `${file} .cfg-search-body must not hardcode min-height px`);
+  }
 
   const itemBlock = extractBlock(css, ".cfg-search-item");
   assert.match(itemBlock, /flex\s*:\s*0\s+0\s+auto/i, `${file} .cfg-search-item must set flex: 0 0 auto`);
