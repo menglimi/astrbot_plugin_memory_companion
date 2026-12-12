@@ -47,8 +47,9 @@ DEFAULT_PRIVATE_RULES_PROMPT = (
 )
 
 DEFAULT_GROUP_RULES_PROMPT = (
-    "这是群聊窗口。summary 必须写清楚我观察到的群聊讨论、参与者和我自己的发言作用；"
-    "participants 必须列出所有重要发言者的具体昵称；key_facts 必须关联到具体发言者。"
+    "这是群聊窗口。summary 必须以“我”的在场视角写清群内讨论脉络、各参与者言行与我自己的回应；"
+    "若下方提供了 <participant_directory> 锚点表（[P1]、[P2]…），participants、assertions[*].subject 与 key_facts[*].subject_ids 优先填写对应 [P1]/[P2] 锚点以防重名串人，"
+    "summary 正文在无重名时写自然昵称，遇同名成员时附标 [P1]/[P2] 区分。"
 )
 
 DEFAULT_DECAY_SYSTEM_PROMPT = (
