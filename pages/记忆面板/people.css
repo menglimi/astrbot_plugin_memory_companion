@@ -735,6 +735,7 @@ html, body {
 .cfg-search-dialog {
   width: min(820px, 92vw);
   max-height: min(78vh, 680px);
+  max-height: min(78dvh, 680px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -846,8 +847,8 @@ html, body {
   color: var(--text);
 }
 .cfg-search-body {
-  flex: 1;
-  min-height: 300px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 8px 10px 10px;
@@ -982,6 +983,7 @@ html, body {
 .cfg-search-item {
   position: relative;
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 3px;
   width: 100%;
@@ -1573,7 +1575,7 @@ html, body {
   .tools button, .ghost { flex: 1 1 auto; justify-content: center; }
   .search-trigger kbd { display: none; }
   .cfg-search-overlay { padding: 12px 10px 18px; }
-  .cfg-search-dialog { width: 100%; max-height: 86vh; }
+  .cfg-search-dialog { width: 100%; max-height: 86vh; max-height: 86dvh; }
   .cfg-search-head { padding: 11px 13px; gap: 8px; }
   .cfg-search-esc { min-height: 28px; height: 28px; padding: 0 9px; }
   .cfg-search-scopes {
@@ -1585,7 +1587,7 @@ html, body {
   }
   .cfg-search-scopes::-webkit-scrollbar { display: none; }
   .cfg-search-prefix-hint { display: none; }
-  .cfg-search-body { min-height: 220px; padding: 8px; }
+  .cfg-search-body { min-height: 0; padding: 8px; }
   .cfg-search-item { padding: 8px 11px 8px 13px; }
   .cfg-search-row-top { align-items: flex-start; gap: 8px; }
   .cfg-search-crumb { flex-direction: column; align-items: flex-start; gap: 1px; flex: 1 1 auto; min-width: 0; }
@@ -1643,6 +1645,33 @@ html, body {
     min-height: 44px;
     height: auto;
     padding: 8px 14px;
+  }
+}
+
+html:has(.cfg-search-overlay.is-open),
+body:has(.cfg-search-overlay.is-open),
+html:has(dialog[open]),
+body:has(dialog[open]) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .cfg-search-input {
+    font-size: max(16px, 1rem);
+  }
+  .cfg-search-foot {
+    display: none;
+  }
+  .cfg-search-esc,
+  .cfg-search-clear {
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .cfg-search-item {
+    min-height: 44px;
+    padding-top: 10px;
+    padding-bottom: 10px;
   }
 }
 

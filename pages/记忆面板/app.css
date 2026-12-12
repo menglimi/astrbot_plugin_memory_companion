@@ -3084,6 +3084,7 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
   position: sticky;
   top: 0;
   max-height: calc(100vh - 160px);
+  max-height: calc(100dvh - 160px);
   overflow-y: auto;
 }
 .config-nav button {
@@ -3728,6 +3729,7 @@ html[data-ui-mode="cinema"] .tool-btn:not(.mode-toggle) { color: #59604b; border
 .cinema-console {
   position: relative;
   min-height: calc(100vh - 112px);
+  min-height: calc(100dvh - 112px);
   overflow: hidden;
   border: 1px solid rgba(89, 96, 75, 0.24);
   background-color: #e8e5e1;
@@ -3818,7 +3820,7 @@ html[data-ui-mode="cinema"] .tool-btn:not(.mode-toggle) { color: #59604b; border
 .cinema-search { display:flex; align-items:center; gap:7px; width:min(280px, 44%); border-bottom:1px solid rgba(89,96,75,0.42); padding:5px 2px; color:var(--terminal-cyan); }
 .cinema-search input { width:100%; border:0; outline:0; background:transparent; color:var(--terminal-ice); font-size:12px; }
 .cinema-search input::placeholder { color:rgba(36,37,31,0.4); }
-.archive-array { display:grid; grid-template-columns:repeat(auto-fill, minmax(205px, 1fr)); gap:10px; max-height: 452px; overflow:auto; padding: 2px 2px 6px; }
+.archive-array { display:grid; grid-template-columns:repeat(auto-fill, minmax(205px, 1fr)); grid-auto-rows:max-content; align-content:start; gap:10px; max-height: 452px; overflow:auto; padding: 2px 2px 6px; overscroll-behavior:contain; }
 .archive-card { position:relative; display:flex; flex-direction:column; align-items:flex-start; min-height:148px; padding:15px 14px 12px; overflow:hidden; border:1px solid rgba(73,77,61,0.28); background:rgba(246,243,236,0.68); color:var(--terminal-ice); cursor:pointer; text-align:left; transition:transform .2s var(--ease), border-color .2s var(--ease), background .2s var(--ease); }
 .archive-card:hover { transform:translateY(-3px); border-color:rgba(89,96,75,0.78); background:rgba(255,253,247,0.94); }
 .archive-card[hidden] { display:none; }
@@ -3884,7 +3886,7 @@ html[data-ui-mode="cinema"] .tool-btn:not(.mode-toggle) { color: #59604b; border
   .topbar-search { flex: 1; min-width: 0; }
   .content { padding: 16px 18px 40px; }
   html[data-ui-mode="cinema"] .cinema-marquee { margin: 0 -18px; padding-left: 18px; padding-right: 18px; }
-  .cinema-console { min-height: calc(100vh - 92px); }
+  .cinema-console { min-height: calc(100vh - 92px); min-height: calc(100dvh - 92px); }
   .cinema-console-head { padding: 20px 18px 17px; }
   .cinema-console-head h2 { font-size: 23px; }
   .cinema-console-head p { max-width: 230px; }
@@ -4009,7 +4011,7 @@ html[data-ui-mode="cinema"] .cinema-scene { background: rgba(249,247,242,.20); }
 html[data-ui-mode="cinema"] .cinema-marquee { margin: 0 -30px; padding-left: 30px; padding-right: 30px; }
 /* Rhine Lab's actual archive surface: one moving stream of records with a
    single selected callout. Memory fields occupy the original text anchors. */
-.terminal-stage { position: relative; min-height: calc(100vh - 112px); color: #24251f; }
+.terminal-stage { position: relative; min-height: calc(100vh - 112px); min-height: calc(100dvh - 112px); color: #24251f; }
 .terminal-stage-top { display:flex; align-items:center; justify-content:space-between; padding:0 0 12px; border-bottom:1px solid rgba(73,77,61,.24); color:rgba(36,37,31,.56); font:10px var(--font-mono); letter-spacing:.12em; }
 .terminal-kicker { color:#59604b; }
 .terminal-session { display:flex; align-items:center; gap:7px; }
@@ -6032,6 +6034,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
 .cfg-search-dialog {
   width: min(840px, 90vw);
   max-height: min(78vh, 700px);
+  max-height: min(78dvh, 700px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -6146,8 +6149,8 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
 }
 
 .cfg-search-body {
-  flex: 1;
-  min-height: 360px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 8px 10px 10px;
@@ -6258,6 +6261,7 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
 .cfg-search-item {
   position: relative;
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 3px;
   width: 100%;
@@ -6879,6 +6883,7 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
   .cfg-search-dialog {
     width: 100%;
     max-height: 86vh;
+    max-height: 86dvh;
   }
   .cfg-search-head {
     padding: 11px 13px;
@@ -6903,7 +6908,7 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
     display: none;
   }
   .cfg-search-body {
-    min-height: 220px;
+    min-height: 0;
     padding: 8px;
   }
   .cfg-search-item {
@@ -6961,9 +6966,44 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
   }
   .cfg-search-dialog {
     max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
   }
   .cfg-search-body {
-    min-height: 200px;
+    min-height: 0;
+  }
+}
+
+/* Modal scroll-lock & touch-friendly mobile controls */
+html:has(.cfg-search-overlay.is-open),
+body:has(.cfg-search-overlay.is-open),
+html:has(.health-clinic-modal-overlay.is-open),
+body:has(.health-clinic-modal-overlay.is-open),
+html:has(.acl-modal-backdrop.is-open),
+body:has(.acl-modal-backdrop.is-open),
+html:has(.mc-bi-overlay.is-open),
+body:has(.mc-bi-overlay.is-open),
+html:has(dialog[open]),
+body:has(dialog[open]) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .cfg-search-input {
+    font-size: max(16px, 1rem);
+  }
+  .cfg-search-foot {
+    display: none;
+  }
+  .cfg-search-esc,
+  .cfg-search-clear {
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .cfg-search-item {
+    min-height: 44px;
+    padding-top: 10px;
+    padding-bottom: 10px;
   }
 }
 
@@ -9397,7 +9437,9 @@ html[data-ui-mode="cinema"] .mc-as-knob {
   width: min(640px, 92vw);
   max-width: 100%;
   max-height: 86vh;
+  max-height: 86dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .ext-api-warning-banner {
   padding: 10px 12px;
@@ -11336,6 +11378,7 @@ html[data-density="compact"] .kpi {
   width: min(620px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
   max-height: 86vh;
+  max-height: 86dvh;
   display: flex;
   flex-direction: column;
   border-radius: var(--mc-radius-xl);
