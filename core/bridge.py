@@ -3823,6 +3823,26 @@ class MemoryCompanionBridge:
             return {"state": "degraded", "error_code": "p5_status_exception"}
         return dict(result) if isinstance(result, dict) else {"state": "degraded", "error_code": "p5_status_invalid"}
 
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """Expose a strictly read-only, secret-free Laya gate configuration snapshot."""
+        getter = getattr(self._plugin, "laya_gate_status_snapshot", None)
+        if callable(getter):
+            try:
+                result = getter()
+                if isinstance(result, dict):
+                    return dict(result)
+            except Exception:
+                pass
+        from .recall_gate import build_laya_gate_status_snapshot
+
+        plugin_dict = getattr(self._plugin, "__dict__", None)
+        gates = plugin_dict.get("_write_gates_instance") if isinstance(plugin_dict, dict) else None
+        return build_laya_gate_status_snapshot(
+            getattr(self._plugin, "config", None),
+            context=getattr(self._plugin, "context", None),
+            write_gates=gates,
+        )
+
     def provenance_snapshot(self, *, producer_capability: Any = None) -> dict[str, Any]:
         denied = self._authorize_write_capability(producer_capability)
         if denied is not None:

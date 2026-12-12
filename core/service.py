@@ -1630,6 +1630,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._write_gates_instance = gates
         return gates
 
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """Return a read-only, secret-free snapshot of MemoryCompanion's Laya gate settings."""
+        from .recall_gate import build_laya_gate_status_snapshot
+
+        return build_laya_gate_status_snapshot(
+            getattr(self, "config", None),
+            context=getattr(self, "context", None),
+            write_gates=self.__dict__.get("_write_gates_instance"),
+        )
+
     def _p5_gate_enabled(self, sink: str) -> bool:
         key = (
             "private_companion_bridge.enable_p5_b1_recall_gate"
