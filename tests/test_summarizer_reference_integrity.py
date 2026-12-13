@@ -201,8 +201,10 @@ class SummarizerReferenceIntegrityTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(["小王喝了无糖拿铁"], normalized["key_facts"])
         self.assertEqual([], normalized["_validation_errors"])
-        self.assertEqual("low", summarizer.summary_quality(normalized))
-        self.assertIn("已剔除", normalized["_quality_warnings"][0])
+        self.assertEqual([], normalized["_quality_warnings"])
+        self.assertEqual("normal", summarizer.summary_quality(normalized))
+        self.assertIn("已剔除", normalized["_cleanup_warnings"][0])
+        self.assertIn("已剔除", normalized["_validation_warnings"][0])
 
     async def test_summary_refs_are_normalized_like_key_fact_refs(self) -> None:
         """§6.8-4: summary_refs must be normalized with the same helper as key_facts refs.

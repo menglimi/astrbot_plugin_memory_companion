@@ -1561,6 +1561,32 @@
           "max": 86400.0,
           "step": 30.0
         }
+      },
+      "materialize_candidate_limit": {
+        "description": "重要性物化候选上限",
+        "hint": "每轮检索从 SQLite 兜底物化高重要性记忆条目的上限（默认 2000，合法范围 200-5000）。万条以上大规模记忆库可适当调小以降低单轮 SQLite 物化 I/O 延迟。",
+        "type": "int",
+        "default": 2000,
+        "min": 200,
+        "max": 5000,
+        "slider": {
+          "min": 200,
+          "max": 5000,
+          "step": 100
+        }
+      },
+      "fts_candidate_limit": {
+        "description": "FTS 与关键词候选上限",
+        "hint": "每轮检索从 FTS5 全文索引及关键词回退通路提取候选的上限（默认 1200，合法范围 100-5000）。高词频宽匹配场景调小可缩短 SQLite 读取耗时。",
+        "type": "int",
+        "default": 1200,
+        "min": 100,
+        "max": 5000,
+        "slider": {
+          "min": 100,
+          "max": 5000,
+          "step": 100
+        }
       }
     }
   },
