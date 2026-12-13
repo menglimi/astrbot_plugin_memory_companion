@@ -499,7 +499,7 @@ class WriteGatesLayaDecisionPortTests(unittest.IsolatedAsyncioTestCase):
                 plugin_root=ROOT,
                 data_dir=Path(tmpdir),
                 defer_database_initialization=True,
-                plugin_version="2.6.16",
+                plugin_version="2.7.0",
             )
             try:
                 valid_snapshot = {
@@ -599,7 +599,7 @@ class LayaGateStatusSnapshotTests(unittest.TestCase):
                 plugin_root=ROOT,
                 data_dir=Path(tmpdir),
                 defer_database_initialization=True,
-                plugin_version="2.6.16",
+                plugin_version="2.7.0",
             )
             try:
                 bridge = MemoryCompanionBridge(service)

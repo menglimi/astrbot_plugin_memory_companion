@@ -238,6 +238,11 @@ def _request_identity(request: Any) -> tuple[str, str, str]:
 class CompanionMemoryLinkage:
     """向 private_companion 注册 read / summary provider，并在卸载时注销。"""
 
+    _REGISTER_RETRY_SECONDS = 10.0
+    _REGISTRY_CHECK_SECONDS = 30.0
+    _FAST_RETRY_ATTEMPTS = 30
+    _LOG_RETRY_ATTEMPTS = (1, 30)
+
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
         self._registration_id = ""
@@ -330,10 +335,9 @@ class CompanionMemoryLinkage:
     def register(self) -> bool:
         """尝试注册。注册表不存在（private_companion 未加载）时返回 False。"""
 
-        if self._registration_id:
-            return True
         context = getattr(self.plugin, "context", None)
         if context is None:
+            self.unregister()
             self._last_reason = "no_context"
             return False
         registry = getattr(context, REGISTRY_ATTRIBUTE, None)
@@ -347,8 +351,15 @@ class CompanionMemoryLinkage:
                 register = ext_register
                 unregister_attr = "unregister_memory_provider"
         if not callable(register):
+            self.unregister()
             self._last_reason = "no_registry"
             return False
+        if self._registration_id and self._registry is registry:
+            return True
+        if self._registration_id:
+            # private_companion 重载会关闭旧 registry 并安装新实例。
+            # 先清理旧 registration 与授权租约，再绑定当前实例。
+            self.unregister()
         register_kwargs: dict[str, Any] = {
             "plugin": self.plugin,
             "read": self._read,
@@ -399,7 +410,7 @@ class CompanionMemoryLinkage:
             logger.debug("[MemoryCompanion] private_companion provider 注销失败: %s", exc)
 
     def start(self) -> None:
-        """先同步注册一次，失败再挂后台重试（private_companion 可能晚加载）。"""
+        """同步注册，并持续协调宿主重载后的 provider registration。"""
 
         if self._task is not None and not self._task.done():
             return
@@ -408,28 +419,36 @@ class CompanionMemoryLinkage:
         except Exception as exc:  # 注册失败不阻断插件
             first_ok = False
             logger.info("[MemoryCompanion] companion linkage 首次注册异常: %s", exc)
-        if first_ok:
-            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError as exc:
-            logger.info("[MemoryCompanion] companion linkage 无事件循环，跳过重试: %s", exc)
+            if not first_ok:
+                logger.info("[MemoryCompanion] companion linkage 无事件循环，跳过重试: %s", exc)
             return
         self._task = loop.create_task(self._register_with_retry())
-        logger.info("[MemoryCompanion] companion linkage 已排队后台重试注册")
+        logger.info("[MemoryCompanion] companion linkage 已启动后台注册协调")
 
     async def _register_with_retry(self) -> None:
-        logger.info("[MemoryCompanion] companion linkage 重试任务启动")
-        for attempt in range(30):
+        logger.info("[MemoryCompanion] companion linkage 注册协调任务启动")
+        failed_attempts = 0
+        while True:
             if self.register():
-                return
-            if attempt in (0, 29):
+                failed_attempts = 0
+                await asyncio.sleep(self._REGISTRY_CHECK_SECONDS)
+                continue
+            failed_attempts += 1
+            if failed_attempts in self._LOG_RETRY_ATTEMPTS:
                 logger.info(
-                    "[MemoryCompanion] private_companion provider 注册重试 %s/30 未成功: %s",
-                    attempt + 1,
+                    "[MemoryCompanion] private_companion provider 注册重试 %s 次未成功: %s",
+                    failed_attempts,
                     getattr(self, "_last_reason", "") or "unknown",
                 )
-            await asyncio.sleep(10.0)
+            delay = (
+                self._REGISTER_RETRY_SECONDS
+                if failed_attempts < self._FAST_RETRY_ATTEMPTS
+                else self._REGISTRY_CHECK_SECONDS
+            )
+            await asyncio.sleep(delay)
 
     async def close(self) -> None:
         task, self._task = self._task, None
