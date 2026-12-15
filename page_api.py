@@ -8051,7 +8051,7 @@ class PluginPageApi:
             )
             if not path:
                 continue
-            date = clean_text(metadata.get("date"), 16) or clean_text(payload.get("date"), 16) or self._memory_date_key(record)
+            date = self._memory_date_key(record)
             if selected_date and date and date != selected_date:
                 continue
             source = "memory_photo"
@@ -8294,11 +8294,7 @@ class PluginPageApi:
                         if isinstance(diary, dict) and clean_text(diary.get("date"), 16):
                             dates.add(clean_text(diary.get("date"), 16))
         for record in records:
-            metadata = getattr(record, "metadata", {}) or {}
-            if not isinstance(metadata, dict):
-                metadata = {}
-            key = clean_text(metadata.get("date"), 16) if self._is_personal_schedule_memory(record) else ""
-            key = key or self._memory_date_key(record)
+            key = self._memory_date_key(record)
             if key and (
                 self._is_personal_action(record)
                 or self._is_personal_schedule_memory(record)
@@ -8310,8 +8306,17 @@ class PluginPageApi:
 
     def _memory_date_key(self, record: Any) -> str:
         metadata = getattr(record, "metadata", {}) or {}
-        date = clean_text(metadata.get("date"), 16) if isinstance(metadata, dict) else ""
-        return date or self._date_key(getattr(record, "occurred_at", "") or getattr(record, "created_at", ""))
+        if isinstance(metadata, dict):
+            payload = metadata.get("payload") if isinstance(metadata.get("payload"), dict) else {}
+            date = (
+                clean_text(metadata.get("local_date"), 16)
+                or clean_text(metadata.get("date"), 16)
+                or clean_text(payload.get("local_date"), 16)
+                or clean_text(payload.get("date"), 16)
+            )
+            if date:
+                return date
+        return self._date_key(getattr(record, "occurred_at", "") or getattr(record, "created_at", ""))
 
     def _date_key(self, value: Any) -> str:
         text = clean_text(value, 80)
@@ -8409,7 +8414,7 @@ class PluginPageApi:
                 or "daily_detail" in tag_set
                 or bool(clean_text(metadata.get("start"), 20) or clean_text(metadata.get("end"), 20))
                 or bool(
-                    clean_text(payload.get("date"), 16)
+                    clean_text(payload.get("local_date") or payload.get("date"), 16)
                     and (
                         clean_text(payload.get("summary"), 180)
                         or isinstance(payload.get("items"), list)
@@ -8585,7 +8590,7 @@ class PluginPageApi:
             if not isinstance(metadata, dict):
                 metadata = {}
             payload = metadata.get("payload") if isinstance(metadata.get("payload"), dict) else {}
-            date = clean_text(metadata.get("date"), 16) or clean_text(payload.get("date"), 16) or self._memory_date_key(record)
+            date = self._memory_date_key(record)
             if date != selected_date:
                 continue
             start = clean_text(metadata.get("start"), 20) or clean_text(payload.get("start"), 20)
@@ -8643,7 +8648,7 @@ class PluginPageApi:
             if not isinstance(metadata, dict):
                 metadata = {}
             payload = metadata.get("payload") if isinstance(metadata.get("payload"), dict) else {}
-            date = clean_text(metadata.get("date"), 16) or clean_text(payload.get("date"), 16) or self._memory_date_key(record)
+            date = self._memory_date_key(record)
             if date != selected_date:
                 continue
             content = str(getattr(record, "content", "") or "")

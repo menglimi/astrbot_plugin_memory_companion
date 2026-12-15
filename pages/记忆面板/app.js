@@ -5060,6 +5060,69 @@ defineView("core", {
    视图：Bot 日程与相册
    ============================================================ */
 let botLifeDate = "";
+let botLifeDatesExpanded = false;
+const BOT_LIFE_DEFAULT_RECENT_DATES = 14;
+
+function botLifeLocalTodayIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return y + "-" + m + "-" + d;
+}
+
+function botLifeCollapsedDateCount(dates, todayIso) {
+  const list = Array.isArray(dates) ? dates : [];
+  if (list.length <= BOT_LIFE_DEFAULT_RECENT_DATES) return list.length;
+  let nonFuture = 0;
+  let count = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    count += 1;
+    if (!todayIso || list[i] <= todayIso) {
+      nonFuture += 1;
+      if (nonFuture >= BOT_LIFE_DEFAULT_RECENT_DATES) break;
+    }
+  }
+  return count;
+}
+
+function renderBotLifeDatePills(dates, selectedDate, expanded, todayIso) {
+  const list = Array.isArray(dates) ? dates : [];
+  if (!list.length) return '<span class="badge">仅此一天</span>';
+  const anchorToday = todayIso === undefined ? botLifeLocalTodayIso() : todayIso;
+  const collapsedCount = botLifeCollapsedDateCount(list, anchorToday);
+  const hasMore = list.length > collapsedCount;
+  const showAll = !hasMore || Boolean(expanded);
+  const visible = showAll ? list.slice() : list.slice(0, collapsedCount);
+  if (!showAll && selectedDate && list.indexOf(selectedDate) >= collapsedCount) {
+    visible.push(selectedDate);
+  }
+  const pills = visible
+    .map(
+      (d) =>
+        '<button class="pill' +
+        (d === selectedDate ? " is-active" : "") +
+        '" type="button" data-date="' +
+        esc(d) +
+        '" title="' +
+        esc(d) +
+        '">' +
+        esc(fmtDate(d)) +
+        "</button>"
+    )
+    .join("");
+  if (!hasMore) return pills;
+  const hiddenCount = Math.max(0, list.length - visible.length);
+  const toggleLabel = showAll ? "收起日期" : "更多日期（+" + hiddenCount + "）";
+  return (
+    pills +
+    '<button class="pill botlife-dates-toggle" type="button" data-botlife-toggle-dates="1" aria-expanded="' +
+    (showAll ? "true" : "false") +
+    '">' +
+    esc(toggleLabel) +
+    "</button>"
+  );
+}
 
 defineView("botlife", {
   title: "Bot 日程与相册",
@@ -5101,10 +5164,7 @@ defineView("botlife", {
     const details = Array.isArray(snap.details) ? snap.details : [];
     const dates = Array.isArray(data.dates) ? data.dates : [];
 
-    const datePills = dates
-      .slice(0, 14)
-      .map((d) => '<button class="pill' + (d === data.selected_date ? " is-active" : "") + '" type="button" data-date="' + esc(d) + '">' + esc(fmtDate(d)) + "</button>")
-      .join("");
+    const datePills = renderBotLifeDatePills(dates, data.selected_date, botLifeDatesExpanded);
 
     const schedule = items.length
       ? '<div class="schedule-list">' +
@@ -5181,7 +5241,7 @@ defineView("botlife", {
       '<div class="grid" style="gap:16px">' +
       '<div class="section-label"><h2>' + esc(compact(snap.bot_name) || "Bot") + " 的这一天</h2>" +
         '<span class="section-note">' + esc(compact(data.selected_date) || "") + (compact(plan.source) ? " · 来源 " + compact(plan.source) : "") + "</span></div>" +
-      '<div class="pill-row">' + (datePills || '<span class="badge">仅此一天</span>') + "</div>" +
+      '<div class="pill-row botlife-date-pills' + (botLifeDatesExpanded ? " is-expanded" : "") + '" data-botlife-dates="1">' + datePills + "</div>" +
       '<div class="grid split-2">' +
         card("当日日程", items.length + " 个时段" + (compact(current.activity) ? " · 当前：" + compact(current.activity) : ""), schedule) +
         '<div style="display:grid;gap:16px">' +
@@ -5196,11 +5256,25 @@ defineView("botlife", {
       "</div>"
     );
   },
-  mount(node) {
+  mount(node, data) {
     hydratePersonalAlbumImages(node);
-    $$("[data-date]", node).forEach((button) => {
-      button.addEventListener("click", () => go("botlife", { date: button.dataset.date }));
-    });
+    const bindDateBar = () => {
+      const bar = $("[data-botlife-dates]", node);
+      if (!bar) return;
+      $$("[data-date]", bar).forEach((button) => {
+        button.addEventListener("click", () => go("botlife", { date: button.dataset.date }));
+      });
+      const toggleBtn = $("[data-botlife-toggle-dates]", bar);
+      if (toggleBtn && data && Array.isArray(data.dates)) {
+        toggleBtn.addEventListener("click", () => {
+          botLifeDatesExpanded = !botLifeDatesExpanded;
+          bar.classList.toggle("is-expanded", botLifeDatesExpanded);
+          bar.innerHTML = renderBotLifeDatePills(data.dates, data.selected_date, botLifeDatesExpanded);
+          bindDateBar();
+        });
+      }
+    };
+    bindDateBar();
     $$(".album-shot:not(.is-missing)", node).forEach((figure) => {
       figure.addEventListener("click", () => {
         const image = $("img", figure);
