@@ -285,6 +285,23 @@ process.stdout.write(JSON.stringify(out));
         self.assertIn('class="link-label">Bot 个人记忆</span>', out["overviewV2"])
         self.assertIn("日程已启用 · V2 角色状态接管", out["overviewV2"])
 
+    def test_page_api_removes_obsolete_6x_private_companion_status_dead_code(self) -> None:
+        """Refs menglimi/astrbot_plugin_private_companion#1436: no dead 6.x status methods in page_api.py."""
+        import ast
+
+        page_api_src = (ROOT / "page_api.py").read_text(encoding="utf-8")
+        tree = ast.parse(page_api_src)
+        defined_funcs = {
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        self.assertNotIn("_private_companion_status", defined_funcs)
+        self.assertNotIn("_resolve_companion_personal_photo_path_from_request", defined_funcs)
+        self.assertNotIn("_memory_companion_coordination_status", page_api_src)
+        # Active 7.x CompanionPageBridge photo handler stays intact.
+        self.assertIn("_read_companion_photo_from_request", defined_funcs)
+
 
 if __name__ == "__main__":
     unittest.main()
