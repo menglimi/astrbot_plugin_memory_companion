@@ -470,7 +470,11 @@ from .core.structured_llm import (
     normalize_thinking_mode,
     tier_label_zh,
 )
-from .core.write_gates import normalize_write_gate_engine
+from .core.write_gates import (
+    normalize_write_gate_async_timeout_seconds,
+    normalize_write_gate_engine,
+    resolve_write_gate_async_timeout_seconds,
+)
 from .core.group_capture_window import (
     GROUP_CAPTURE_MODE_DIRECTED_ONLY,
     GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
@@ -7106,6 +7110,9 @@ class PluginPageApi:
                     "write_gate_engine": normalize_write_gate_engine(
                         config.get("memory_capture.write_gate_engine", "auto_jev")
                     ),
+                    "write_gate_async_timeout_seconds": resolve_write_gate_async_timeout_seconds(
+                        config
+                    ),
                 },
                 "memory_tools": {
                     "enable_recall_tool": config.bool("memory_tools.enable_recall_tool", True),
@@ -7476,6 +7483,12 @@ class PluginPageApi:
             if "write_gate_engine" in target:
                 target["write_gate_engine"] = normalize_write_gate_engine(
                     target.get("write_gate_engine")
+                )
+            if "write_gate_async_timeout_seconds" in target:
+                target["write_gate_async_timeout_seconds"] = (
+                    normalize_write_gate_async_timeout_seconds(
+                        target.get("write_gate_async_timeout_seconds")
+                    )
                 )
         if module == "conversation_memory":
             if (

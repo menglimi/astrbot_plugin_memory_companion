@@ -135,6 +135,33 @@
         ],
         "default": "auto_jev"
       },
+      "write_gate_async_timeout_seconds": {
+        "description": "后台摘要质量检查等待上限（秒）",
+        "hint": "后台检查记忆摘要有没有「出戏」或串味时的最长等待时间。通常 0.5–1.5 秒就能完成，默认 4.5 秒既稳妥又完全不会卡住前台聊天。",
+        "type": "float",
+        "default": 4.5,
+        "min": 1.0,
+        "max": 15.0,
+        "slider": {
+          "min": 1.0,
+          "max": 15.0,
+          "step": 0.5
+        },
+        "search_aliases": [
+          "capture.write_gate_async_timeout_seconds",
+          "write_gate_async_timeout_seconds",
+          "后台摘要质量检查等待上限",
+          "摘要校验超时",
+          "防出戏超时",
+          "记忆异步摘要写门控超时",
+          "后台摘要门控超时",
+          "摘要门控超时",
+          "写入门控超时",
+          "异步摘要写门控超时",
+          "summary_narrative_frame",
+          "防出戏校验"
+        ]
+      },
       "hybrid_demote_regex_to_candidate": {
         "description": "混合模式下正则命中降级为候选",
         "hint": "仅在 hybrid 捕获模式下生效：开启后将规则提取的画像条目降级为候选再交语义显著性复核，减少口语误捕直接写入正式画像。",
@@ -2141,10 +2168,11 @@
         }
       },
       "suppress_memory_on_low_information": {
-        "description": "低信息量消息（嗯/好的/表情）也允许注入少量相关记忆。默认关掉抑制：真实聊天里短句占多数，抑制会让记忆长期不出现。",
-        "hint": "开启后，弱语义输入不使用长期记忆和陪伴插件检索线索，只根据当前消息与必要的近期原始上下文回复。",
+        "description": "短句寒暄时跳过长期记忆",
+        "hint": "建议保持关闭。开启后，发「嗯嗯」「好的」「表情」等简短消息时会跳过长期记忆；真实聊天里短句占多数，关闭可让相关回忆自然浮现，不必担心失忆。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["conversation_memory.suppress_memory_on_low_information", "弱语义禁用长期召回", "短句寒暄跳过记忆", "低信息量跳过长期记忆"]
       },
       "topic_shift_guard_enabled": {
         "description": "新话题隔离保护",
@@ -2153,10 +2181,11 @@
         "default": true
       },
       "suppress_memory_on_topic_shift": {
-        "description": "话题切换时也允许注入相关记忆。默认关掉抑制：切话题不等于要失忆，检索仍会按相关度过滤。",
-        "hint": "开启后，新话题隔离触发时也会跳过长期记忆召回；用户明确说记得、之前、上次、按我喜欢的等需要记忆时不会跳过。",
+        "description": "切换新话题时跳过长期记忆",
+        "hint": "建议保持关闭。开启后，刚切到新话题时会暂时跳过长期记忆；关闭后依然会按相关度智能筛选，换话题不会突然失忆。",
         "type": "bool",
-        "default": false
+        "default": false,
+        "search_aliases": ["conversation_memory.suppress_memory_on_topic_shift", "新话题禁用长期召回", "切换新话题跳过记忆"]
       },
       "topic_shift_guard_recent_events": {
         "description": "新话题比较事件数",
@@ -3945,8 +3974,8 @@
     "items": {
       "mode": {
         "type": "string",
-        "description": "语义召回门控模式",
-        "hint": "对 20 字以内的简短日常寒暄判断是否需要触发长期记忆重检索：auto（默认）优先零开销复用陪伴插件的 TurnIntentBundle 与共享 Laya 决策总线，未安装时自动回退到 AstrBot 决策提供商，最终安全降级到 0ms 本地规则；laya_only 仅使用共享 Laya 总线或 AstrBot 决策提供商，不可用或熔断时默认放行召回；rules_only 仅使用 0ms 本地确定性规则，不发起网络调用；off 关闭门控，所有对话按原流程检索。",
+        "description": "短寒暄智能跳检模式",
+        "hint": "发「嗯嗯」「哈哈」「晚安」等 20 字以内的简短寒暄时，自动判断是否跳过重型查旧账：智能自动（推荐）会优先复用陪伴插件的意图理解与共享快速决策服务，未安装时自动回退并降级到毫秒级本地规则；始终由语义模型判断在服务不可用时仍会安全放行召回；仅用本机快速规则不发起网络请求；关闭则每轮都完整检索。",
         "default": "auto",
         "options": [
           "auto",
@@ -3955,10 +3984,18 @@
           "off"
         ],
         "labels": [
-          "智能自动：复用决策总线并安全降级（auto · 推荐）",
-          "仅用语义决策模型（laya_only）",
-          "仅用本地快速规则（rules_only）",
-          "关闭语义召回门控（off）"
+          "智能自动（推荐）",
+          "始终由语义模型判断",
+          "仅用本机快速规则",
+          "关闭（每次都完整检索）"
+        ],
+        "search_aliases": [
+          "recall_gate.mode",
+          "语义召回门控模式",
+          "短寒暄智能跳检模式",
+          "TurnIntentBundle",
+          "laya_only",
+          "rules_only"
         ]
       },
       "timeout_seconds": {
