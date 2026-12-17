@@ -76,6 +76,9 @@ licensed assets from GPL/AGPL projects are copied or redistributed.
   Pool** (`core/multi_turn_window.py`, `core/entity_vector_pool.py`): Independent MIT
   clean-room implementations of zero-LLM multi-turn window association and scoped
   entity/relation embedding pools for relational query graph-channel reweighting.
+- **First-Person Direct-Quote Verification & Bi-Temporal Fuzzy Correction Cascade**
+  (`core/first_person_verifier.py`, `core/correction_cascade.py`): 100% original MIT
+  clean-room prompt contracts and bi-temporal preview/apply self-healing pipeline.
 
 ## Perceptual Hashing & Offline Evaluation References (MIT Clean-Room)
 
