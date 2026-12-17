@@ -26,49 +26,21 @@ from typing import Any, Callable, Sequence
 
 from .absorb import RELATION_SOURCE_USER
 from .identity import (
-    clean_group_display_name,
-    is_bloated_group_name_dump,
-    is_synthetic_bot_id,
-    parse_scope_from_session,
-    sanitize_display_name,
-    sanitize_group_name,
+    clean_group_display_name, is_bloated_group_name_dump, is_synthetic_bot_id,
+    parse_scope_from_session, sanitize_display_name, sanitize_group_name,
 )
 from .astrbot_compat import logger
 from .memory_tier import (
-    apply_tier_to_record,
-    classify_tier,
-    durability_for_tier,
-    is_protected_from_retention,
-    tier_of,
+    apply_tier_to_record, classify_tier, durability_for_tier, is_protected_from_retention, tier_of,
 )
-from .person_weight import (
-    BAND_LABELS,
-    band_of,
-    clamp_weight,
-    compute_person_weight,
-)
+from .person_weight import BAND_LABELS, band_of, clamp_weight, compute_person_weight
 from .memory_atom import (
-    DURABILITY_LEVELS,
-    SENSITIVITY_LEVELS,
-    VALIDITY_STATUSES,
-    clamp_score,
-    normalize_durability,
-    normalize_sensitivity,
-    normalize_validity_status,
-    row_value,
-    validity_where_clause,
+    DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES, clamp_score,
+    normalize_durability, normalize_sensitivity, normalize_validity_status, row_value, validity_where_clause,
 )
 from .models import (
-    EntityRef,
-    MemoryRecord,
-    clean_text,
-    normalize_explicit_person_binding,
-    is_memory_placeholder,
-    json_dumps,
-    json_loads,
-    new_id,
-    stable_fingerprint,
-    utc_now,
+    EntityRef, MemoryRecord, clean_text, normalize_explicit_person_binding,
+    is_memory_placeholder, json_dumps, json_loads, new_id, stable_fingerprint, utc_now,
 )
 from .assertions import ASSERTION_MEMORY_TYPE
 from .memory_lifecycle import (
@@ -97,18 +69,7 @@ from .scope_envelope import (
     normalize_scope,
     normalize_visibility,
 )
-from .portrait import (
-    _has_hard_safety_or_credential_redline,
-    classify_sensitivity,
-    cross_scene_whitelisted_fact,
-    escalate_memory_sensitivity,
-    escalate_portrait_sensitivity,
-)
-from .profile_quality import normalize_profile_value, profile_quality_decision
-from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
-from .source_query import SourceQuery, SourceQueryError, source_partition
-from .performance_tuning import MemoryPerformancePlan
 from .backup_manager import (
     BackupCancelledError,
     BackupManager,
@@ -120,6 +81,7 @@ from .backup_manager import (
     _open_readonly_backup_source,
     validate_custom_backup_dir,
 )
+import importlib
 import types
 
 from .summary_batches import SummaryBatchStore
@@ -157,8 +119,6 @@ from .storage.common import (
     SharedTextCache,
     _ACL_UNSET,
     _CANONICAL_ROUTES_TO,
-    _DETECTED_TOTAL_MEMORY_MB_CACHE,
-    _DETECTED_TOTAL_MEMORY_PROBED,
     _DYNAMIC_ROUTES_TO_RE,
     _FTS_REBUILD_REGISTRY,
     _FtsRebuildSpec,
@@ -464,20 +424,76 @@ class MemoryStore(
     )
 
 
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "MemoryPerformancePlan": (".performance_tuning", "MemoryPerformancePlan"),
+    "SourceQuery": (".source_query", "SourceQuery"),
+    "SourceQueryError": (".source_query", "SourceQueryError"),
+    "_has_hard_safety_or_credential_redline": (".portrait", "_has_hard_safety_or_credential_redline"),
+    "classify_sensitivity": (".portrait", "classify_sensitivity"),
+    "cross_scene_whitelisted_fact": (".portrait", "cross_scene_whitelisted_fact"),
+    "escalate_memory_sensitivity": (".portrait", "escalate_memory_sensitivity"),
+    "escalate_portrait_sensitivity": (".portrait", "escalate_portrait_sensitivity"),
+    "normalize_profile_value": (".profile_quality", "normalize_profile_value"),
+    "portrait_scope_kind": (".portrait_namespace", "portrait_scope_kind"),
+    "portrait_scope_persona": (".portrait_namespace", "portrait_scope_persona"),
+    "profile_quality_decision": (".profile_quality", "profile_quality_decision"),
+    "source_partition": (".source_query", "source_partition"),
+}
+
+
+_LIVE_COMMON_STATE_ATTRS: frozenset[str] = frozenset({
+    "_DETECTED_TOTAL_MEMORY_MB_CACHE", "_DETECTED_TOTAL_MEMORY_PROBED",
+})
+
+
+_LAZY_ORIG: dict[str, Any] = {}
+
+
 class _StoreFacadeModule(types.ModuleType):
-    """Propagate module-level monkeypatches on core.store to core.storage submodules."""
+    """Propagate monkeypatches and live scalar state between core.store and storage/lazy modules."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _LIVE_COMMON_STATE_ATTRS:
+            return getattr(_storage_common, name)
+        spec = _LAZY_EXPORTS.get(name)
+        if spec is None:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        mod = importlib.import_module(spec[0], __package__)
+        value = getattr(mod, spec[1]) if spec[1] else mod
+        super().__setattr__(name, value)
+        return value
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if name in _LIVE_COMMON_STATE_ATTRS:
+            setattr(_storage_common, name, value)
+            return
         super().__setattr__(name, value)
         for _submod in _STORAGE_SUBMODULES:
             if name in _submod.__dict__:
                 setattr(_submod, name, value)
+        spec = _LAZY_EXPORTS.get(name)
+        if spec is not None and spec[1]:
+            src_mod = importlib.import_module(spec[0], __package__)
+            if name not in _LAZY_ORIG:
+                _LAZY_ORIG[name] = getattr(src_mod, spec[1])
+            elif value is _LAZY_ORIG[name]:
+                _LAZY_ORIG.pop(name, None)
+            setattr(src_mod, spec[1], value)
 
     def __delattr__(self, name: str) -> None:
+        if name in _LIVE_COMMON_STATE_ATTRS:
+            delattr(_storage_common, name)
+            return
         super().__delattr__(name)
         for _submod in _STORAGE_SUBMODULES:
             if name in _submod.__dict__:
                 delattr(_submod, name)
+        spec = _LAZY_EXPORTS.get(name)
+        if spec is not None and spec[1] and name in _LAZY_ORIG:
+            setattr(importlib.import_module(spec[0], __package__), spec[1], _LAZY_ORIG.pop(name))
+
+    def __dir__(self) -> list[str]:
+        return sorted(set(super().__dir__()) | set(_LAZY_EXPORTS) | set(_LIVE_COMMON_STATE_ATTRS))
 
 
 sys.modules[__name__].__class__ = _StoreFacadeModule

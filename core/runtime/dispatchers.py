@@ -9,7 +9,6 @@ from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 from ..astrbot_compat import logger
-from ..core_memory_consolidator import consolidate_core_memories
 from ..identity import canonical_user_id, normalize_session_context_fields, session_target_id
 from ..json_persistence import BackgroundJsonWriter, plain_json_copy
 from ..latency import detach_memory_hook_budget
@@ -25,8 +24,6 @@ from ..models import (
     json_loads,
     utc_now,
 )
-from ..retrieval import RerankCircuitBreaker, RetrievalEngine
-from ..vector_search import bounded_cache_bytes
 from ..visibility import _platform_family
 
 
@@ -322,6 +319,7 @@ class ServiceDispatchersMixin:
 
     @classmethod
     def _core_distill_source_owner(cls, record: MemoryRecord) -> tuple[str, str, str, str, str, str] | None:
+        from ..retrieval import RetrievalEngine
         if (
             record.memory_type == "core_memory"
             or record.lifecycle not in {"stable_memory", "working_memory", ""}
@@ -966,6 +964,7 @@ class ServiceDispatchersMixin:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Run one serialized core-memory consolidation check/pass."""
+        from ..core_memory_consolidator import consolidate_core_memories
         lock = getattr(self, "_core_consolidator_lock", None)
         if lock is None:
             lock = asyncio.Lock()
@@ -1563,6 +1562,7 @@ class ServiceDispatchersMixin:
         return task
 
     def _configured_rerank_circuit_breaker(self) -> RerankCircuitBreaker:
+        from ..retrieval import RerankCircuitBreaker
         threshold = self.config.int("retrieval_advanced.rerank_failure_cooldown_threshold", 2)
         if threshold < 0:
             threshold = 2
@@ -1589,6 +1589,7 @@ class ServiceDispatchersMixin:
         return breaker
 
     def _configured_embedding_circuit_breaker(self) -> RerankCircuitBreaker:
+        from ..retrieval import RerankCircuitBreaker
         threshold = self.config.int("retrieval_advanced.embedding_failure_cooldown_threshold", 2)
         if threshold < 0:
             threshold = 2
@@ -1616,6 +1617,7 @@ class ServiceDispatchersMixin:
 
     def schedule_startup_vector_warmup(self, *, settle_seconds: float | None = None) -> bool:
         """Schedule background vector corpus warmup right after initialization without API calls."""
+        from ..vector_search import bounded_cache_bytes
         if getattr(self, "_closing", False) or getattr(self, "_closed", False):
             return False
         if not self.config.bool("retrieval.embedding_enabled", False):

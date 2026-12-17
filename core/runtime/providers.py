@@ -26,7 +26,6 @@ from ..models import (
     stable_fingerprint,
     utc_now,
 )
-from ..retrieval import RetrievalEngine, is_transient_provider_failure
 from ..source_evidence import message_source_version
 from ..source_query import source_visible
 from ..source_semantic import (
@@ -55,13 +54,13 @@ from ..source_semantic import (
     store_semantic_document,
     validate_semantic_snapshot,
 )
-from ..vector_search import bounded_cache_bytes
 
 
 class ServiceProvidersMixin:
     """Retrieval engine construction, host provider catalog/rerank/embedding resolution, source semantic indexing, embedding backfill, and LLM provider fallback attempts."""
 
     def _retrieval_validation_engine(self, *, admin_read_all: bool = False) -> RetrievalEngine:
+        from ..retrieval import RetrievalEngine
         return RetrievalEngine(
             self.store,
             self.visibility_policy(admin_read_all=admin_read_all),
@@ -73,6 +72,8 @@ class ServiceProvidersMixin:
         )
 
     async def _retrieval_engine(self, ctx: SessionContext, *, admin_read_all: bool = False) -> RetrievalEngine:
+        from ..retrieval import RetrievalEngine
+        from ..vector_search import bounded_cache_bytes
         mode = clean_text(self.config.get("retrieval.mode", "auto"), 40).lower()
         if mode not in {"auto", "basic", "rerank"}:
             mode = "auto"
@@ -1804,6 +1805,7 @@ class ServiceProvidersMixin:
         strict_input: bool = False,
         input_limit: int = 0,
     ) -> list[float]:
+        from ..retrieval import is_transient_provider_failure
         if strict_input:
             if (not isinstance(text, str) or not text or "\x00" in text
                     or len(text) > max(1, int(input_limit or 1))):

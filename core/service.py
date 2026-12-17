@@ -19,47 +19,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from .astrbot_compat import (
-    _plain_request_text,
-    append_temp_text,
-    clean_private_companion_history_text,
-    detect_private_companion_request,
-    event_capture_observed_at,
-    is_static_begin_dialog_context_item,
-    logger,
-    remove_marked_text,
-    remove_temp_text,
-    retrieval_history_text,
-    sanitize_request_history,
+    _plain_request_text, append_temp_text, clean_private_companion_history_text,
+    detect_private_companion_request, event_capture_observed_at, is_static_begin_dialog_context_item,
+    logger, remove_marked_text, remove_temp_text, retrieval_history_text, sanitize_request_history,
 )
 from .assertions import (
-    ASSERTION_MEMORY_TYPE,
-    CROSS_SCENE_DIMENSIONS,
-    MAX_ASSERTIONS_PER_BATCH,
-    SITUATIONAL_ASSERTION_TTL_DAYS,
-    assertion_is_promotable,
-    assertion_is_short_term_visible,
-    cardinality_for,
-    normalize_assertion,
-    normalize_epistemic_stance,
+    ASSERTION_MEMORY_TYPE, CROSS_SCENE_DIMENSIONS, MAX_ASSERTIONS_PER_BATCH,
+    SITUATIONAL_ASSERTION_TTL_DAYS, assertion_is_promotable, assertion_is_short_term_visible,
+    cardinality_for, normalize_assertion, normalize_epistemic_stance,
 )
-from .audit import MemoryAuditManager
-from .backup_manager import (
-    clamp_backup_max_total_mb,
-    clamp_backup_retention_days,
-)
-from .absorb import (
-    RELATION_SOURCE_USER,
-    merge_relation_profile,
-    parse_relation_hints,
-)
+from .backup_manager import clamp_backup_max_total_mb, clamp_backup_retention_days
+from .absorb import RELATION_SOURCE_USER, merge_relation_profile, parse_relation_hints
 from .person_card import build_person_card, render_person_card
-from .person_weight import (
-    BAND_LABELS,
-    band_of,
-    clamp_weight,
-    decay_factor,
-    merge_external_weight,
-)
+from .person_weight import BAND_LABELS, band_of, clamp_weight, decay_factor, merge_external_weight
 from .bridge import (
     consume_authenticated_companion_projection,
     serialize_memory,
@@ -81,7 +53,6 @@ from .bot_personal_dto import (
 )
 from .profile_api import build_profile_result
 from .profile_quality import apply_write_salience_gate
-from .chat_import import HistoricalChatImporter
 from .classifier import MemoryClassifier
 from .config import ConfigView
 from .context_orchestrator import RetrievalIntent, RetrievalIntentBuilder
@@ -149,8 +120,6 @@ from .injection import (
 )
 from .json_persistence import BackgroundJsonWriter, plain_json_copy
 from .local_time import bind_timezone_provider, local_tz, timezone_name
-from .livingmemory_repair import LivingMemoryOrphanRepairer
-from .migration_livingmemory import BindingTarget, LivingMemoryMigrator
 from .models import (
     EntityRef,
     MemoryRecord,
@@ -165,7 +134,6 @@ from .models import (
     stable_fingerprint,
     utc_now,
 )
-from .core_memory_consolidator import consolidate_core_memories
 from .core_memory_guard import (
     enforce_block_char_limit,
     filter_core_memory_text,
@@ -196,30 +164,8 @@ from .write_gates import (
     normalize_write_gate_engine,
     resolve_write_gate_async_timeout_seconds,
 )
-from .operations import (
-    PRESET_LABELS,
-    PortableMemoryArchive,
-    apply_preset,
-    build_operational_report,
-    detect_preset,
-    persist_runtime_config,
-)
-from .performance_tuning import (
-    MemoryPerformancePlan,
-    build_performance_config_updates,
-    resolve_performance_plan,
-)
 from .provenance import observed_from_companion_snapshot
 from .provenance_store import ProvenanceLedger, load_or_create_integrity_key
-from .correction_cascade import CorrectionCascadeCoordinator
-from .first_person_verifier import (
-    apply_first_person_verdict,
-    is_durable_personal_assertion,
-    verify_first_person_assertions,
-)
-from .multi_turn_window import extract_recent_turns_from_context
-from .portrait_service import PortraitService
-from .qq_history import QQHistoryReader
 from .recall_gate import (
     HybridRecallGate,
     RecallGateDecision,
@@ -232,9 +178,7 @@ from .latency import (
     bounded_model_call_timeout_ms,
     detach_memory_hook_budget,
 )
-from .retrieval import RerankCircuitBreaker, RetrievalEngine, is_transient_provider_failure
 from .store import DEFAULT_VECTOR_PRECISION, MemoryStore, normalize_vector_precision
-from .vector_search import bounded_cache_bytes
 from .source_query import query_sources, source_visible
 from .source_discovery import discover_sources as run_source_discovery
 from .source_evidence import record_source_read, message_source_version, remember_source_reads
@@ -272,11 +216,6 @@ from .source_semantic import (
     store_semantic_document,
     validate_semantic_snapshot,
 )
-from .companion_linkage import (
-    ForegroundLinkedLeaseVerification,
-    pull_foreground_linked_memories_with_verification,
-)
-from .event_query import query_events, rejected as event_query_rejected
 from .query_session import (
     PROFILE_V3 as QUERY_SESSION_PROFILE_V3,
     SOURCE_DISCOVERY_PROFILE,
@@ -327,6 +266,7 @@ from .visibility import (
     can_remember_in_scope,
     parse_structured_weight_adjustment,
 )
+import importlib
 import sys
 import types
 
@@ -367,7 +307,6 @@ from .runtime.common import (
     _LARGE_DIGEST_ENTRY_MAX_BYTES,
     _LARGE_DIGEST_STR_LIMIT,
     _LARGE_STR_DIGEST_CACHE,
-    _LARGE_STR_DIGEST_CACHE_BYTES,
     _LARGE_STR_DIGEST_LOCK,
     _RECALL_EMPTY_HINT,
     _RECALL_EMPTY_HINT_V2,
@@ -538,25 +477,88 @@ class MemoryCompanionService(
     }
 
 
-class _ServiceFacadeModule(types.ModuleType):
-    """Propagate module-level monkeypatches on core.service to core.runtime submodules."""
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BindingTarget": (".migration_livingmemory", "BindingTarget"),
+    "CorrectionCascadeCoordinator": (".correction_cascade", "CorrectionCascadeCoordinator"),
+    "ForegroundLinkedLeaseVerification": (".companion_linkage", "ForegroundLinkedLeaseVerification"),
+    "HistoricalChatImporter": (".chat_import", "HistoricalChatImporter"),
+    "LivingMemoryMigrator": (".migration_livingmemory", "LivingMemoryMigrator"),
+    "LivingMemoryOrphanRepairer": (".livingmemory_repair", "LivingMemoryOrphanRepairer"),
+    "MemoryAuditManager": (".audit", "MemoryAuditManager"),
+    "MemoryPerformancePlan": (".performance_tuning", "MemoryPerformancePlan"),
+    "PRESET_LABELS": (".operations", "PRESET_LABELS"),
+    "PortableMemoryArchive": (".operations", "PortableMemoryArchive"),
+    "PortraitService": (".portrait_service", "PortraitService"),
+    "QQHistoryReader": (".qq_history", "QQHistoryReader"),
+    "RerankCircuitBreaker": (".retrieval", "RerankCircuitBreaker"),
+    "RetrievalEngine": (".retrieval", "RetrievalEngine"),
+    "apply_first_person_verdict": (".first_person_verifier", "apply_first_person_verdict"),
+    "apply_preset": (".operations", "apply_preset"),
+    "bounded_cache_bytes": (".vector_search", "bounded_cache_bytes"),
+    "build_operational_report": (".operations", "build_operational_report"),
+    "build_performance_config_updates": (".performance_tuning", "build_performance_config_updates"),
+    "consolidate_core_memories": (".core_memory_consolidator", "consolidate_core_memories"),
+    "detect_preset": (".operations", "detect_preset"),
+    "event_query_rejected": (".event_query", "rejected"),
+    "extract_recent_turns_from_context": (".multi_turn_window", "extract_recent_turns_from_context"),
+    "is_durable_personal_assertion": (".first_person_verifier", "is_durable_personal_assertion"),
+    "is_transient_provider_failure": (".retrieval", "is_transient_provider_failure"),
+    "persist_runtime_config": (".operations", "persist_runtime_config"),
+    "pull_foreground_linked_memories_with_verification": (".companion_linkage", "pull_foreground_linked_memories_with_verification"),
+    "query_events": (".event_query", "query_events"),
+    "resolve_performance_plan": (".performance_tuning", "resolve_performance_plan"),
+    "verify_first_person_assertions": (".first_person_verifier", "verify_first_person_assertions"),
+}
 
-    def __getattribute__(self, name: str) -> Any:
+
+_LAZY_ORIG: dict[str, Any] = {}
+
+
+class _ServiceFacadeModule(types.ModuleType):
+    """Propagate module-level monkeypatches on core.service to runtime & lazy source modules."""
+
+    def __getattr__(self, name: str) -> Any:
         if name in _LIVE_COMMON_STATE_ATTRS:
             return getattr(_runtime_common, name)
-        return super().__getattribute__(name)
+        spec = _LAZY_EXPORTS.get(name)
+        if spec is None:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        mod = importlib.import_module(spec[0], __package__)
+        value = getattr(mod, spec[1]) if spec[1] else mod
+        super().__setattr__(name, value)
+        return value
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if name in _LIVE_COMMON_STATE_ATTRS:
+            setattr(_runtime_common, name, value)
+            return
         super().__setattr__(name, value)
         for _submod in _RUNTIME_SUBMODULES:
             if name in _submod.__dict__:
                 setattr(_submod, name, value)
+        spec = _LAZY_EXPORTS.get(name)
+        if spec is not None and spec[1]:
+            src_mod = importlib.import_module(spec[0], __package__)
+            if name not in _LAZY_ORIG:
+                _LAZY_ORIG[name] = getattr(src_mod, spec[1])
+            elif value is _LAZY_ORIG[name]:
+                _LAZY_ORIG.pop(name, None)
+            setattr(src_mod, spec[1], value)
 
     def __delattr__(self, name: str) -> None:
+        if name in _LIVE_COMMON_STATE_ATTRS:
+            delattr(_runtime_common, name)
+            return
         super().__delattr__(name)
         for _submod in _RUNTIME_SUBMODULES:
             if name in _submod.__dict__:
                 delattr(_submod, name)
+        spec = _LAZY_EXPORTS.get(name)
+        if spec is not None and spec[1] and name in _LAZY_ORIG:
+            setattr(importlib.import_module(spec[0], __package__), spec[1], _LAZY_ORIG.pop(name))
+
+    def __dir__(self) -> list[str]:
+        return sorted(set(super().__dir__()) | set(_LAZY_EXPORTS) | set(_LIVE_COMMON_STATE_ATTRS))
 
 
 sys.modules[__name__].__class__ = _ServiceFacadeModule

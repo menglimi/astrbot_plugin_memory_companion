@@ -20,7 +20,7 @@ from ..backup_manager import (
 )
 from ..memory_atom import row_value
 from ..models import MemoryRecord, clean_text, json_loads, utc_now
-from ..performance_tuning import MemoryPerformancePlan
+
 from .common import (
     CLOSE_DRAIN_TIMEOUT_SECONDS,
     DEFAULT_SQLITE_ANALYSIS_LIMIT,
@@ -47,6 +47,7 @@ class StoreConnectionMixin:
         backup_retention_days: int = DEFAULT_RETENTION_DAYS,
         backup_dir: str = "",
     ):
+        from ..performance_tuning import MemoryPerformancePlan
         self.db_path = Path(db_path)
         self._read_only = bool(read_only)
         self._performance_plan: MemoryPerformancePlan | None = performance_plan

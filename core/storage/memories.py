@@ -39,7 +39,6 @@ from ..models import (
     normalize_explicit_person_binding,
     utc_now,
 )
-from ..profile_quality import normalize_profile_value
 from ..scope_envelope import (
     ScopeEnvelope,
     can_dedup_merge,
@@ -1497,6 +1496,7 @@ class StoreMemoriesMixin:
         )
 
     def _update_review_status_sync(self, memory_id: str, status: str) -> bool:
+        from ..profile_quality import normalize_profile_value
         memory_id = clean_text(memory_id, 120)
         now = utc_now()
         review_status = (

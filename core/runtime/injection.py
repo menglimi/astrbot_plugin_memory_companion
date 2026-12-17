@@ -17,6 +17,7 @@ from ..astrbot_compat import (
 from ..capture_runtime import get_incoming_capture_receipt, get_incoming_capture_receipts
 from ..companion_linkage import ForegroundLinkedLeaseVerification
 from ..continuity import build_context_snapshot
+from ..image_memory import VISUAL_MEMORY_HINTS_FOOTER, VISUAL_MEMORY_HINTS_HEADER
 from ..injection import (
     DEFAULT_CORE_MEMORY_CHARS,
     DEFAULT_MAX_ITEM_CHARS,
@@ -1356,7 +1357,6 @@ class ServiceInjectionMixin:
             MEMORY_COMPANION_INJECTION_HEADER,
             MEMORY_COMPANION_INJECTION_FOOTER,
         )
-        from ..image_memory import VISUAL_MEMORY_HINTS_FOOTER, VISUAL_MEMORY_HINTS_HEADER
         remove_temp_text(req, VISUAL_MEMORY_HINTS_HEADER, VISUAL_MEMORY_HINTS_FOOTER)
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)

@@ -20,7 +20,6 @@ from ..laya_turn_bundle import extract_laya_turn_bundle
 from ..local_time import local_tz
 from ..models import SessionContext, clean_text, json_dumps, json_loads
 from ..recall_gate import HybridRecallGate, RecallGateDecision, resolve_recall_gate_mode
-from ..retrieval import RetrievalEngine
 from ..scope_envelope import ScopeEnvelope, normalize_persona_id
 from ..time_intent import TimeIntent, parse_time_intent
 from ..turn_signal import message_terms
@@ -2029,6 +2028,7 @@ class ServiceRoutingMixin:
         return any(marker in compact for marker in markers)
 
     def _message_is_contextual_memory_request(self, text: str) -> bool:
+        from ..retrieval import RetrievalEngine
         return self._message_requests_memory_context(text) or RetrievalEngine._looks_like_contextual_recall_query(text)
 
     def _message_has_explicit_memory_target(self, text: str) -> bool:
@@ -2377,6 +2377,7 @@ class ServiceRoutingMixin:
         return cleaned, reasons
 
     def _current_state_query_anchors(self, text: str) -> set[str]:
+        from ..retrieval import RetrievalEngine
         compact = clean_text(text, 500)
         compact = re.sub(r"\s+", "", compact).lower()
         if not compact:

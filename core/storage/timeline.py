@@ -19,7 +19,7 @@ from ..models import (
 )
 from ..scope_envelope import extract_record_persona_id
 from ..sensitive_data import redact_sensitive_text, redact_sensitive_value
-from ..source_query import SourceQuery, SourceQueryError, source_partition
+
 from .common import (
     SQLITE_IN_CHUNK_SIZE,
     _chunk_sequence,
@@ -705,6 +705,7 @@ class StoreTimelineMixin:
         return await self._run_recoverable_database_operation(self._query_progress_revisions_sync)
 
     def _query_progress_revisions_sync(self) -> tuple[str, str]:
+        from ..source_query import SourceQueryError
         with self._lock:
             row = self._conn.execute(
                 "SELECT s.revision, m.revision FROM source_query_revision s "
@@ -715,6 +716,7 @@ class StoreTimelineMixin:
         return str(row[0]), str(row[1])
 
     def _source_revision_sync(self) -> str:
+        from ..source_query import SourceQueryError
         with self._lock:
             row = self._conn.execute("SELECT revision FROM source_query_revision WHERE singleton=1").fetchone()
             if row is None:
@@ -735,6 +737,7 @@ class StoreTimelineMixin:
         boundary: list[Any] | None, expected_revision: str | None,
         group_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from ..source_query import SourceQueryError, source_partition
         partition, owner_params = source_partition(ctx, group_policy=group_policy)
         limit = max(1, min(int(limit), 12))
         conn, lock = self._read_connection_for_bundle()
@@ -889,6 +892,7 @@ class StoreTimelineMixin:
         boundary: list[Any] | None, expected_revision: str | None,
         group_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from ..source_query import SourceQueryError, source_partition
         partition, params = source_partition(ctx, group_policy=group_policy)
         limit = max(1, min(256, int(limit)))
         conn, lock = self._read_connection_for_bundle()

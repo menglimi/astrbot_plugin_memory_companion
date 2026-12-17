@@ -11,9 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from ..astrbot_compat import logger
-from ..audit import MemoryAuditManager
 from ..backup_manager import clamp_backup_max_total_mb, clamp_backup_retention_days
-from ..chat_import import HistoricalChatImporter
 from ..classifier import MemoryClassifier
 from ..config import ConfigView
 from ..context_orchestrator import RetrievalIntentBuilder
@@ -22,26 +20,15 @@ from ..identity import IdentityResolver, maybe_await
 from ..importance import ImportanceEvaluator
 from ..injection import InjectionComposer
 from ..json_persistence import BackgroundJsonWriter
-from ..livingmemory_repair import LivingMemoryOrphanRepairer
 from ..local_time import bind_timezone_provider
 from ..memory_revision import memory_ref
-from ..migration_livingmemory import LivingMemoryMigrator
 from ..models import MemoryRecord, SessionContext, clean_text, json_dumps
-from ..operations import PortableMemoryArchive, persist_runtime_config
-from ..performance_tuning import (
-    MemoryPerformancePlan,
-    build_performance_config_updates,
-    resolve_performance_plan,
-)
-from ..portrait_service import PortraitService
 from ..prompt_overrides import PromptOverrideStore
 from ..provenance import observed_from_companion_snapshot
 from ..provenance_store import ProvenanceLedger, load_or_create_integrity_key
-from ..qq_history import QQHistoryReader
 from ..query_session import precompile_query_tool_schemas
 from ..recall_gate import HybridRecallGate
 from ..reply_chain import ReplyChainResolver
-from ..retrieval import RerankCircuitBreaker
 from ..scoped_store import ScopedStore
 from ..store import MemoryStore, normalize_vector_precision
 from ..structured_llm import (
@@ -52,7 +39,6 @@ from ..structured_llm import (
 )
 from ..summarizer import MemorySummarizer, SummaryFormatError
 from ..summary_admission import SummaryAdmission
-from ..vector_search import bounded_cache_bytes
 from ..write_gates import (
     DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS,
     DEFAULT_WRITE_GATE_ENGINE,
@@ -76,6 +62,7 @@ class ServiceBootstrapMixin:
 
     def performance_plan(self) -> MemoryPerformancePlan:
         """Resolve the current 12-parameter performance plan (preset + sparse overrides + Anti-OOM)."""
+        from ..performance_tuning import resolve_performance_plan
         plan = resolve_performance_plan(self.config)
         self._performance_plan = plan
         return plan
@@ -113,6 +100,7 @@ class ServiceBootstrapMixin:
 
     def refresh_performance_tuning(self) -> dict[str, Any]:
         """Hot-apply the active performance plan to store PRAGMAs, read pool, and runtime knobs."""
+        from ..vector_search import bounded_cache_bytes
         plan = self.performance_plan()
         store_reload = self.store.apply_performance_plan(plan)
         self.store.vector_snapshot_cache_bytes = bounded_cache_bytes(
@@ -151,6 +139,8 @@ class ServiceBootstrapMixin:
         reset_overrides: bool = False,
     ) -> dict[str, Any]:
         """Persist performance profile/overrides and hot-reload store and runtime parameters."""
+        from ..operations import persist_runtime_config
+        from ..performance_tuning import build_performance_config_updates
         raw = self.config.raw
         if not isinstance(raw, dict):
             raise RuntimeError("runtime config is not writable")
@@ -255,6 +245,16 @@ class ServiceBootstrapMixin:
         defer_database_initialization: bool = False,
         plugin_version: str = "",
     ):
+        from ..audit import MemoryAuditManager
+        from ..chat_import import HistoricalChatImporter
+        from ..livingmemory_repair import LivingMemoryOrphanRepairer
+        from ..migration_livingmemory import LivingMemoryMigrator
+        from ..operations import PortableMemoryArchive
+        from ..performance_tuning import MemoryPerformancePlan, resolve_performance_plan
+        from ..portrait_service import PortraitService
+        from ..qq_history import QQHistoryReader
+        from ..retrieval import RerankCircuitBreaker
+        from ..vector_search import bounded_cache_bytes
         self.context = context
         self.config = ConfigView(config)
         self.plugin_root = Path(plugin_root)

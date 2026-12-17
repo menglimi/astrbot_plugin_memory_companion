@@ -10,10 +10,6 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from ..astrbot_compat import detect_private_companion_request, logger, sanitize_request_history
-from ..companion_linkage import (
-    ForegroundLinkedLeaseVerification,
-    pull_foreground_linked_memories_with_verification,
-)
 from ..context_orchestrator import RetrievalIntent
 from ..identity import (
     maybe_await,
@@ -42,7 +38,6 @@ from ..models import (
     utc_now,
 )
 from ..recall_gate import classify_temporal_recall_scope_via_laya
-from ..retrieval import RetrievalEngine
 from ..scope_envelope import normalize_persona_id
 from ..time_intent import (
     TimeIntent,
@@ -526,6 +521,7 @@ class ServiceCompanionMixin:
         Keeps sibling memories strictly out of the Layer-2 frozen system prefix so
         KV cache stability is preserved and scope revocations take effect in 0ms.
         """
+        from ..companion_linkage import pull_foreground_linked_memories_with_verification
         exclude_ids: set[str] = set()
         for item in results or ():
             mid = clean_text(getattr(getattr(item, "memory", None), "id", ""), 120)
@@ -584,6 +580,7 @@ class ServiceCompanionMixin:
         *,
         query_text: str = "",
     ) -> dict[str, list[Any]]:
+        from ..retrieval import RetrievalEngine
         if not slot_map:
             return slot_map
         text = clean_text(query_text or ctx.message_text, 800)

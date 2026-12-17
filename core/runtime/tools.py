@@ -10,8 +10,6 @@ from typing import Any, Mapping
 from ..absorb import RELATION_SOURCE_USER, merge_relation_profile
 from ..astrbot_compat import logger
 from ..bridge import serialize_memory
-from ..correction_cascade import CorrectionCascadeCoordinator
-from ..event_query import query_events, rejected as event_query_rejected
 from ..identity import is_synthetic_bot_id
 from ..injection import InjectionComposer
 from ..local_time import timezone_name
@@ -542,6 +540,7 @@ class ServiceToolsMixin:
         setattr(event, "memory_companion_observed_refs", list(by_ref.values()))
 
     def _correction_cascade_coordinator(self) -> CorrectionCascadeCoordinator:
+        from ..correction_cascade import CorrectionCascadeCoordinator
         coord = getattr(self, "_correction_cascade", None)
         if not isinstance(coord, CorrectionCascadeCoordinator):
             coord = CorrectionCascadeCoordinator()
@@ -1663,6 +1662,7 @@ class ServiceToolsMixin:
 
     @track_query("events")
     async def tool_events(self, event: Any, plan: Any) -> dict[str, Any]:
+        from ..event_query import rejected as event_query_rejected, query_events
         try:
             result = await query_events(self, event, plan)
         except asyncio.CancelledError:

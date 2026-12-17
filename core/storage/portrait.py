@@ -13,13 +13,6 @@ from ..models import (
     stable_fingerprint,
     utc_now,
 )
-from ..portrait import (
-    _has_hard_safety_or_credential_redline,
-    classify_sensitivity,
-    cross_scene_whitelisted_fact,
-    escalate_portrait_sensitivity,
-)
-from ..portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from ..sensitive_data import redact_sensitive_value
 from collections.abc import Sequence
 
@@ -219,6 +212,7 @@ class StorePortraitMixin:
         requested_scope: str,
         legacy_scope: str = "",
     ) -> bool:
+        from ..portrait_namespace import portrait_scope_persona
         usable_scope = clean_text(row["usable_scope"], 80)
         source_scope = clean_text(row["source_scope"], 80)
         if usable_scope == "self_low_global":
@@ -271,6 +265,7 @@ class StorePortraitMixin:
         return await self._run_sync(self._upsert_portrait_fact_sync, deepcopy(fact))
 
     def _upsert_portrait_fact_sync(self, fact: dict[str, Any]) -> dict[str, Any]:
+        from ..portrait import cross_scene_whitelisted_fact, escalate_portrait_sensitivity
         fact = redact_sensitive_value(fact)
         person_id = clean_text(fact.get("person_id"), 80)
         dimension = clean_text(fact.get("dimension"), 80)
@@ -523,6 +518,7 @@ class StorePortraitMixin:
         success_limit: int,
         attempt_limit: int,
     ) -> dict[str, Any]:
+        from ..portrait_namespace import portrait_scope_kind
         person_id = clean_text(person_id, 80)
         run_day = clean_text(run_day, 16)
         if not person_id or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", run_day):
@@ -678,6 +674,7 @@ class StorePortraitMixin:
         usage_min_confidence: float,
         inferred_freshness_days: int,
     ) -> dict[str, Any]:
+        from ..portrait import _has_hard_safety_or_credential_redline, classify_sensitivity, cross_scene_whitelisted_fact
         person_id = clean_text(person_id, 80)
         scope = clean_text(scope, 80)
         legacy_scope = clean_text(legacy_scope, 80)

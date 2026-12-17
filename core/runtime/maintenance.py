@@ -13,7 +13,6 @@ from ..astrbot_compat import logger
 from ..backup_manager import clamp_backup_max_total_mb, clamp_backup_retention_days
 from ..identity import normalize_session_context_fields
 from ..local_time import timezone_name
-from ..migration_livingmemory import BindingTarget
 from ..models import (
     EntityRef,
     MemoryRecord,
@@ -22,13 +21,6 @@ from ..models import (
     json_dumps,
     json_loads,
     utc_now,
-)
-from ..operations import (
-    PRESET_LABELS,
-    apply_preset,
-    build_operational_report,
-    detect_preset,
-    persist_runtime_config,
 )
 from ..person_weight import decay_factor
 from ..prompt_overrides import DEFAULT_DECAY_SYSTEM_PROMPT
@@ -47,6 +39,7 @@ class ServiceMaintenanceMixin:
         configured_path: str = "",
         binding_target: BindingTarget | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from ..migration_livingmemory import BindingTarget
         resolved_binding = BindingTarget.from_mapping(binding_target)
         if self.config.bool("maintenance.backup_before_import", True):
             backup = await self.store.backup_async(".before_livingmemory_import")
@@ -113,10 +106,12 @@ class ServiceMaintenanceMixin:
         return result
 
     def operation_preset_status(self) -> dict[str, Any]:
+        from ..operations import PRESET_LABELS, detect_preset
         preset = detect_preset(self.config)
         return {"preset": preset, "label": PRESET_LABELS[preset]}
 
     def apply_operation_preset(self, name: str) -> dict[str, Any]:
+        from ..operations import apply_preset, persist_runtime_config
         raw = self.config.raw
         if not isinstance(raw, dict):
             raise RuntimeError("runtime config is not writable")
@@ -127,6 +122,7 @@ class ServiceMaintenanceMixin:
         return result
 
     async def operational_report(self) -> dict[str, Any]:
+        from ..operations import build_operational_report
         report = await build_operational_report(self)
         report["summary_progress"] = await self.store.summary_progress()
         # Surface the wall-clock zone the plugin actually uses, so a host

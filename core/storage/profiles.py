@@ -17,8 +17,6 @@ from ..models import (
     stable_fingerprint,
     utc_now,
 )
-from ..portrait import escalate_memory_sensitivity
-from ..profile_quality import normalize_profile_value, profile_quality_decision
 from ..scope_envelope import (
     ScopeEnvelope,
     extract_record_persona_id,
@@ -266,6 +264,7 @@ class StoreProfilesMixin:
         rejected/archived/superseded/pending never qualify, and an unlabelled
         record is judged as a candidate without rewriting it as active.
         """
+        from ..profile_quality import profile_quality_decision
         metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
         state = clean_text(
             metadata.get("profile_state") or metadata.get("profile_status"), 40
@@ -369,6 +368,7 @@ class StoreProfilesMixin:
     def _profile_single_value_invariant_signature(
         self, record: MemoryRecord
     ) -> tuple[Any, ...]:
+        from ..profile_quality import normalize_profile_value
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
         dimension = clean_text(metadata.get("profile_dimension"), 80).lower()
         cardinality = (
@@ -427,6 +427,8 @@ class StoreProfilesMixin:
         is kept with a pointer to its successor so past-tense questions can
         still be answered.
         """
+        from ..portrait import escalate_memory_sensitivity
+        from ..profile_quality import normalize_profile_value
         record.ensure_defaults()
         metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
         dimension = clean_text(metadata.get("profile_dimension"), 80).lower()
@@ -1132,6 +1134,7 @@ class StoreProfilesMixin:
         )
 
     def _upsert_profile_candidate_sync(self, record: MemoryRecord) -> dict[str, Any]:
+        from ..profile_quality import normalize_profile_value, profile_quality_decision
         record.ensure_defaults()
         metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
         extractor = clean_text(metadata.get("extractor"), 40).lower()

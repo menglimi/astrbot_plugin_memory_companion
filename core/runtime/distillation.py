@@ -18,11 +18,6 @@ from ..assertions import (
 )
 from ..astrbot_compat import logger
 from ..emotion_event_contract import normalize_emotion_event
-from ..first_person_verifier import (
-    apply_first_person_verdict,
-    is_durable_personal_assertion,
-    verify_first_person_assertions,
-)
 from ..forward_extractor import timeline_row_has_forward
 from ..models import (
     EntityRef,
