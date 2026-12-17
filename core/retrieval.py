@@ -42,6 +42,7 @@ from .models import (
     memory_embedding_text,
     memory_embedding_text_hash,
 )
+from .evt_probe_pool import EVT_MIN_CORPUS_SIZE, get_cached_evt_probe_pool
 from .profile_quality import PROFILE_MEMORY_TYPES, profile_quality_decision
 from .recall_trace import (
     QueryIntentProfile,
@@ -2606,6 +2607,8 @@ class RetrievalEngine:
                 None,
             )
 
+        evt_probe_context: dict[str, Any] = {}
+
         async def load_vector_candidates():
             nonlocal vector_ms
             vec_started = time.perf_counter()
@@ -2617,6 +2620,7 @@ class RetrievalEngine:
                     time_intent=time_intent,
                     acl_state=acl_state,
                     acl_revision=acl_revision_before,
+                    evt_context_out=evt_probe_context,
                 )
             finally:
                 vector_ms = (time.perf_counter() - vec_started) * 1000.0
@@ -2742,6 +2746,7 @@ class RetrievalEngine:
             target_person_candidates,
             target_filter,
             ppr_result.memory_scores if ppr_result is not None else None,
+            evt_probe_context,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -2808,6 +2813,7 @@ class RetrievalEngine:
         target_person_candidates: list[MemoryRecord] | None = None,
         target_filter: Any = None,
         ppr_memory_scores: Mapping[str, float] | None = None,
+        evt_probe_context: Mapping[str, Any] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
@@ -3191,11 +3197,20 @@ class RetrievalEngine:
         results.sort(key=lambda item: item.score, reverse=True)
         evt_gate_info: dict[str, Any] | None = None
         self.last_evt_gate = None
+        evt_ctx = evt_probe_context if isinstance(evt_probe_context, Mapping) else {}
+        evt_query_embedding = evt_ctx.get("query_embedding")
+        evt_probe_pool = evt_ctx.get("probe_pool")
+        evt_corpus_size_raw = evt_ctx.get("corpus_size")
+        evt_corpus_size = (
+            int(evt_corpus_size_raw)
+            if isinstance(evt_corpus_size_raw, (int, float)) and not isinstance(evt_corpus_size_raw, bool)
+            else max(len(vector_scores), len(searchable))
+        )
         if (
             results
             and self.embedding_enabled
             and vector_scores
-            and len(vector_scores) >= 4
+            and (evt_probe_pool is not None or len(vector_scores) >= 4)
             and not (time_intent is not None and time_intent.active)
             and target_filter is None
             and not target_candidates
@@ -3205,11 +3220,44 @@ class RetrievalEngine:
                 and float(item.score_breakdown.get("bm25", 0.0) or 0.0) > 0.0
                 for item in results[:3]
             )
+            probe_vectors: Any = None
+            excluded_from_pool = 0
+            if evt_probe_pool is not None and evt_query_embedding is not None:
+                # Exclude current Top candidates from the background probe sample so a
+                # familiar multi-memory topic never contaminates its own null baseline,
+                # while bounding exclusion at <=25% of the pool so small-talk noise keeps
+                # an unbiased tail estimate.
+                pool_len = len(evt_probe_pool)
+                exclude_limit = min(10, max(5, len(results)), max(0, pool_len // 4))
+                top_exclude: list[str] = []
+                seen_exclude: set[str] = set()
+                for item in results:
+                    mid = item.memory.id
+                    if mid and mid not in seen_exclude:
+                        seen_exclude.add(mid)
+                        top_exclude.append(mid)
+                        if len(top_exclude) >= exclude_limit:
+                            break
+                if len(top_exclude) < exclude_limit:
+                    for mid, _ in sorted(vector_scores.items(), key=lambda kv: kv[1], reverse=True):
+                        if mid and mid not in seen_exclude:
+                            seen_exclude.add(mid)
+                            top_exclude.append(mid)
+                            if len(top_exclude) >= exclude_limit:
+                                break
+                probe_vectors = evt_probe_pool.select_excluding(seen_exclude)
+                excluded_from_pool = max(0, pool_len - len(probe_vectors))
             evt_decision = evaluate_evt_small_talk_gate(
                 list(vector_scores.values()),
-                effective_n=max(len(vector_scores), len(searchable)),
+                effective_n=max(len(vector_scores), evt_corpus_size, len(searchable)),
+                query_embedding=evt_query_embedding,
+                probe_vectors=probe_vectors,
                 min_confidence=max(0.30, float(self.embedding_score_threshold or 0.34)),
                 strong_lexical_evidence=has_lexical_anchor,
+                corpus_size=evt_corpus_size,
+                min_corpus_size=EVT_MIN_CORPUS_SIZE,
+                require_probes=True,
+                excluded_top_count=excluded_from_pool,
             )
             evt_gate_info = evt_decision.as_dict()
             self.last_evt_gate = evt_gate_info
@@ -3395,6 +3443,7 @@ class RetrievalEngine:
         time_intent: TimeIntent | None = None,
         acl_state: dict[str, object] | None = None,
         acl_revision: str | None = None,
+        evt_context_out: dict[str, Any] | None = None,
     ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
         info: dict[str, Any] = {
             "embedding_enabled": bool(self.embedding_enabled),
@@ -3576,6 +3625,30 @@ class RetrievalEngine:
                             )
                     raise
                 info.update(diagnostics)
+                info["embedding_query_vector_ready"] = True
+                if evt_context_out is not None:
+                    scope_key = (
+                        self.embedding_provider_id,
+                        len(query_vector),
+                        bool(include_pending),
+                        self.embedding_max_text_chars,
+                        authorization_key,
+                    )
+                    vec_rev = str(diagnostics.get("embedding_revision") or revision or "")
+                    evt_corpus_size = int(
+                        diagnostics.get("evt_probe_corpus_size")
+                        or diagnostics.get("embedding_candidates")
+                        or 0
+                    )
+                    evt_context_out["query_embedding"] = query_vector
+                    evt_context_out["scope_key"] = scope_key
+                    evt_context_out["vector_revision"] = vec_rev
+                    evt_context_out["corpus_size"] = evt_corpus_size
+                    evt_context_out["probe_pool"] = get_cached_evt_probe_pool(
+                        self.store,
+                        scope_key=scope_key,
+                        vector_revision=vec_rev,
+                    )
                 return memories, scores, info
             except VectorSnapshotChanged:
                 if attempt == 0:
