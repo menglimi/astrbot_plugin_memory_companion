@@ -1156,6 +1156,67 @@
         "_special": "select_provider",
         "type": "string",
         "default": ""
+      },
+      "multi_turn_window_enabled": {
+        "description": "结合最近几条消息自然联想",
+        "hint": "开启后，查找记忆会自动把最近 3–5 条聊天连起来看——就算你刚只回了句「哈哈」或「嗯嗯」，前几句聊到的旧事（如「上次那家拉面」）也能自然想起来，且不增加额外模型花销。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.multi_turn_window_enabled",
+          "multi_turn_window_enabled",
+          "结合最近几条消息自然联想",
+          "多消息窗口无感联想",
+          "多消息窗口",
+          "多轮无感联想",
+          "上下文窗口联想",
+          "前几条消息联想",
+          "最近消息联想",
+          "位置无关联想",
+          "multi_turn_window",
+          "recent_turns"
+        ]
+      },
+      "csls_hubness_enabled": {
+        "description": "防止泛泛的老记忆霸占前排",
+        "hint": "开启后，会自动压低那些「聊什么都沾点边」的万能旧记忆权重，避免几条笼统的老印象总排在最前面，把真正贴合当下细节的记忆挤掉。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.csls_hubness_enabled",
+          "csls_hubness_enabled",
+          "防止泛泛的老记忆霸占前排",
+          "CSLS 去老记忆霸榜校正",
+          "去老记忆霸榜",
+          "老记忆霸榜",
+          "去Hubness",
+          "CSLS去偏",
+          "中心化去偏",
+          "万能记忆霸榜",
+          "hubness",
+          "csls"
+        ]
+      },
+      "fuzzy_correction_enabled": {
+        "description": "聊天中自然修改或忘掉旧记忆",
+        "hint": "开启后，你可以直接说「我其实不爱吃香菜了」或「帮我忘掉那件记错的事」；系统会先给你看修改预览，经你确认后再安全更新旧记录，并自动同步刷新人物印象与过往摘要。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "memory_tools.fuzzy_correction_enabled",
+          "fuzzy_correction_enabled",
+          "聊天中自然修改或忘掉旧记忆",
+          "自然语言模糊纠错与画像联动",
+          "模糊纠错",
+          "自然语言纠错",
+          "改记忆",
+          "记忆纠错",
+          "纠错级联",
+          "memory_companion_correct",
+          "supersede_value",
+          "rectify_error",
+          "retract_forget"
+        ]
       }
     }
   },

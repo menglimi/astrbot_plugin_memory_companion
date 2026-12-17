@@ -43,6 +43,7 @@ EXPECTED_TOOL_PARAMS = {
         "content", "note_type", "confidence", "importance", "durability",
         "valid_from", "valid_to", "evidence_refs", "rationale",
     },
+    "memory_companion_correct": {"mode", "instruction", "plan_token", "selected_ids"},
     "memory_companion_core_memory": {
         "action", "label", "content", "kind", "priority", "enabled",
         "valid_from", "valid_to",

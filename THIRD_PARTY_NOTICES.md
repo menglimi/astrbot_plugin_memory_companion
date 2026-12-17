@@ -69,6 +69,16 @@ licensed assets from GPL/AGPL projects are copied or redistributed.
 - **Programmatic Group Participant Anchors** (`core/summarizer.py`): Deterministic `[P1]` /
   `[P2]` / `[BOT]` session-local speaker tagging to eliminate same-nickname attribution
   ambiguity in multi-party chat summarization.
+- **Cross-Domain Similarity Local Scaling (CSLS)** (`core/csls_index.py`): Standard public
+  hubness-debiasing formulation `2 * cos(q, x) - r_T(x)` (Conneau et al., ICLR 2018) with
+  lazy per-scope k-NN local density caching (`k=10`) keyed by `vector_revision`.
+- **Position-Independent Multi-Turn Associative Max-Pooling & Independent Graph Entity Vector
+  Pool** (`core/multi_turn_window.py`, `core/entity_vector_pool.py`): Independent MIT
+  clean-room implementations of zero-LLM multi-turn window association and scoped
+  entity/relation embedding pools for relational query graph-channel reweighting.
+- **First-Person Direct-Quote Verification & Bi-Temporal Fuzzy Correction Cascade**
+  (`core/first_person_verifier.py`, `core/correction_cascade.py`): 100% original MIT
+  clean-room prompt contracts and bi-temporal preview/apply self-healing pipeline.
 
 ## Perceptual Hashing & Offline Evaluation References (MIT Clean-Room)
 

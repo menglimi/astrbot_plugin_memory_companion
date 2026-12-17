@@ -30,6 +30,18 @@ class ConfigView:
             "retrieval_advanced.vector_precision",
             "retrieval.vector_precision",
         ),
+        "retrieval.multi_turn_window_enabled": (
+            "retrieval_advanced.multi_turn_window_enabled",
+            "multi_turn_window_enabled",
+        ),
+        "retrieval.csls_hubness_enabled": (
+            "retrieval_advanced.csls_hubness_enabled",
+            "csls_hubness_enabled",
+        ),
+        "retrieval.fuzzy_correction_enabled": (
+            "memory_tools.fuzzy_correction_enabled",
+            "fuzzy_correction_enabled",
+        ),
         # conversation_memory → conversation_memory_advanced
         "conversation_memory.recent_events_for_followup": ("conversation_memory_advanced.recent_events_for_followup",),
         "conversation_memory.time_window_timeline_limit": ("conversation_memory_advanced.time_window_timeline_limit",),

@@ -626,3 +626,36 @@ class PortraitService:
 
     async def rollback_legacy_migration(self, *, operation_id: str) -> dict[str, Any]:
         return await self.store.rollback_portrait_migration(operation_id=clean_text(operation_id, 120))
+
+    async def retract_or_supersede_portrait_facts(
+        self,
+        ctx: SessionContext,
+        *,
+        source_memory_ids: list[str] | tuple[str, ...] = (),
+        source_claims: list[str] | tuple[str, ...] = (),
+        reason: str = "fuzzy_correction_retract",
+    ) -> dict[str, Any]:
+        """Retract/supersede active portrait_facts linked to retracted or replaced memories."""
+        clean_ids = [clean_text(mid, 160) for mid in source_memory_ids if clean_text(mid, 160)]
+        clean_claims = [clean_text(c, 180) for c in source_claims if clean_text(c, 180)]
+        if not clean_ids and not clean_claims:
+            return {"ok": True, "code": "portrait_no_retract_target", "retracted": 0, "fact_ids": []}
+        scope = self._scope_for_context(ctx)
+        person_id = ""
+        source_scope = ""
+        if scope:
+            synced = await self.sync_profile_context(legacy_scope=scope, ctx=ctx)
+            if synced.get("ok") and isinstance(synced.get("person_ref"), dict):
+                person_id = clean_text(synced["person_ref"].get("person_id"), 80)
+                source_scope = clean_text(synced.get("source_scope"), 80)
+        if not person_id:
+            person_id = clean_text(getattr(ctx, "subject_person_id", ""), 80)
+        if not person_id:
+            return {"ok": False, "code": "portrait_person_unresolved", "retracted": 0, "fact_ids": []}
+        return await self.store.retract_portrait_facts_by_source_memories(
+            person_id,
+            source_memory_ids=clean_ids,
+            source_claims=clean_claims,
+            source_scope=source_scope,
+            reason=reason,
+        )
