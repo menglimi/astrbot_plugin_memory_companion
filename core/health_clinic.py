@@ -45,6 +45,20 @@ from typing import Any, Iterable, Sequence
 import unicodedata
 
 from .backup_manager import BackupError, BackupIntegrityError
+from .clinic_tool_availability import (
+    DAILY_LIFE_PROTOTYPE_ANCHORS,
+    DEFAULT_TOOL_CLAIM_MIN_MARGIN,
+    DEFAULT_TOOL_CLAIM_MIN_SIMILARITY,
+    PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
+    TOOL_AVAILABILITY_PROTOTYPE_METADATA_KEY,
+    TOOL_FAILURE_PROTOTYPE_ANCHORS,
+    apply_legacy_tool_availability_claims_sync,
+    build_legacy_tool_claim_preview_fields,
+    inspect_legacy_tool_availability_claims,
+    save_tool_availability_prototype_sync,
+    scan_legacy_tool_availability_claims,
+    warm_tool_availability_prototype,
+)
 from .identity import is_cron_system_prompt_text, is_synthetic_bot_id
 from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
@@ -85,6 +99,7 @@ HEALTH_CLINIC_PROBES: tuple[str, ...] = (
     PROBE_GHOST_PERSON_WEIGHT_ROWS,
     PROBE_META_NARRATIVE_POLLUTION,
     PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS,
+    PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
 )
 
 HEALTH_CLINIC_PROBE_SET: frozenset[str] = frozenset(HEALTH_CLINIC_PROBES)
@@ -3605,7 +3620,8 @@ def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str,
         p5, _ = _scan_ghost_person_weight_rows(conn)
         p6, _ = _scan_meta_narrative_pollution(conn, service=service, store=store)
         p7, _ = _scan_person_links_and_weight_freshness(conn)
-    probes = [p1, p2, p3, p4, p5, p6, p7]
+        p8, _ = scan_legacy_tool_availability_claims(conn, service=service, store=store)
+    probes = [p1, p2, p3, p4, p5, p6, p7, p8]
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
     issue_count = sum(1 for item in probes if not item["healthy"])
     healthy_count = len(probes) - issue_count
@@ -3890,6 +3906,10 @@ def preview_health_clinic_fix_sync(
                 "scanned_memories": int(raw.get("scanned_count") or 0),
                 "prototype_ready": bool(raw.get("prototype_ready")),
             }
+        elif normalized == PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM:
+            probe, affected_items, planned, counts = build_legacy_tool_claim_preview_fields(
+                conn, service=service, store=store
+            )
         else:  # PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS
             probe, raw = _scan_person_links_and_weight_freshness(conn)
             affected_items = []
@@ -4059,6 +4079,7 @@ def _invalidate_caches_after_repair(store: Any, service: Any, probe_id: str) -> 
         PROBE_EMBEDDING_FINGERPRINT_MISMATCH,
         PROBE_EMPTY_TEXT_FTS_DRIFT,
         PROBE_META_NARRATIVE_POLLUTION,
+        PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM,
     }:
         with store._lock:
             cache = getattr(store, "_embedding_candidate_cache", None)
@@ -4115,6 +4136,8 @@ def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> 
         return _apply_meta_narrative_pollution_sync(store, service=service)
     if probe_id == PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS:
         return _apply_person_links_and_weight_freshness_sync(store)
+    if probe_id == PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM:
+        return apply_legacy_tool_availability_claims_sync(store, service=service)
     raise ValueError(f"未知的诊断项：{probe_id}")
 
 
@@ -4165,6 +4188,13 @@ async def run_health_clinic_scan(
             )
         except Exception:
             logger.debug("[MemoryCompanion] 元叙事原型向量预热跳过（回退快速扫描）", exc_info=True)
+        try:
+            await asyncio.wait_for(
+                warm_tool_availability_prototype(store, service=service),
+                timeout=5.0,
+            )
+        except Exception:
+            logger.debug("[MemoryCompanion] 旧工具故障原型向量预热跳过（回退快速扫描）", exc_info=True)
     return await _run_store_op(store, run_health_clinic_scan_sync, store, service=service)
 
 
@@ -4311,9 +4341,12 @@ async def apply_health_clinic_fix(
 
 
 __all__ = [
+    "DAILY_LIFE_PROTOTYPE_ANCHORS",
     "DEFAULT_META_OOC_MIN_DELTA",
     "DEFAULT_META_OOC_MIN_SIMILARITY",
     "DEFAULT_META_OOC_NO_EVIDENCE_SIMILARITY",
+    "DEFAULT_TOOL_CLAIM_MIN_MARGIN",
+    "DEFAULT_TOOL_CLAIM_MIN_SIMILARITY",
     "DIEGETIC_PROTOTYPE_ANCHORS",
     "EMBEDDING_REBUILD_HINT_KEY",
     "HEALTH_CLINIC_PROBES",
@@ -4327,15 +4360,22 @@ __all__ = [
     "PROBE_EMPTY_TEXT_FTS_DRIFT",
     "PROBE_GHOST_PERSON_WEIGHT_ROWS",
     "PROBE_LEGACY_PARTIAL_EDGE_INDEX",
+    "PROBE_LEGACY_TOOL_AVAILABILITY_CLAIM",
     "PROBE_META_NARRATIVE_POLLUTION",
     "PROBE_ONEBOT_ALIAS_CONFLICT",
     "PROBE_PERSON_LINKS_AND_WEIGHT_FRESHNESS",
+    "TOOL_AVAILABILITY_PROTOTYPE_METADATA_KEY",
+    "TOOL_FAILURE_PROTOTYPE_ANCHORS",
     "apply_health_clinic_fix",
+    "apply_legacy_tool_availability_claims_sync",
+    "inspect_legacy_tool_availability_claims",
     "prepare_meta_narrative_probe_vectors",
     "preview_health_clinic_fix",
     "preview_health_clinic_fix_sync",
     "run_health_clinic_scan",
     "run_health_clinic_scan_sync",
     "save_meta_ooc_prototype_sync",
+    "save_tool_availability_prototype_sync",
     "warm_meta_ooc_prototype",
+    "warm_tool_availability_prototype",
 ]
