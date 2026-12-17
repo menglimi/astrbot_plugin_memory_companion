@@ -27,13 +27,17 @@ from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
 SERVICE_PATH = Path(ROOT) / "core" / "service.py"
 
 
-def class_level_definitions(name: str) -> list[int]:
-    tree = ast.parse(SERVICE_PATH.read_text(encoding="utf-8"))
-    lines: list[int] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            lines.append(node.lineno)
-    return sorted(lines)
+def class_level_definitions(name: str) -> list[tuple[str, int]]:
+    paths = [SERVICE_PATH, *sorted((Path(ROOT) / "core" / "runtime").glob("*.py"))]
+    found: list[tuple[str, int]] = []
+    for path in paths:
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                found.append((path.name, node.lineno))
+    return sorted(found)
 
 
 class DatabaseInitializationDefinitionTests(unittest.TestCase):

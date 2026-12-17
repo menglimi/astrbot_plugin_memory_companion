@@ -8,8 +8,8 @@
     "A_PROTOCOL",
     "A_SAFETY"
   ],
-  "max_violations": 166,
-  "max_total_entries": 1784,
+  "max_violations": 163,
+  "max_total_entries": 1729,
   "files": {
     "core/absorb.py": {
       "hits": 2,
@@ -55,13 +55,37 @@
       "hits": 31,
       "entries": 332
     },
+    "core/runtime/bridge.py": {
+      "hits": 4,
+      "entries": 57
+    },
+    "core/runtime/capture_outbound.py": {
+      "hits": 1,
+      "entries": 7
+    },
+    "core/runtime/common.py": {
+      "hits": 7,
+      "entries": 86
+    },
+    "core/runtime/companion.py": {
+      "hits": 7,
+      "entries": 62
+    },
+    "core/runtime/routing.py": {
+      "hits": 35,
+      "entries": 512
+    },
+    "core/runtime/summaries.py": {
+      "hits": 2,
+      "entries": 28
+    },
     "core/sensitive_data.py": {
       "hits": 3,
       "entries": 52
     },
     "core/service.py": {
-      "hits": 58,
-      "entries": 767
+      "hits": 2,
+      "entries": 15
     },
     "core/store.py": {
       "hits": 1,
