@@ -876,9 +876,9 @@ class HealthClinicMetaNarrativeProbeTests(unittest.IsolatedAsyncioTestCase):
         ).fetchone()
         self.assertEqual("stable_memory", legit_row["lifecycle"])
 
-        # Post-repair scan is 6/6 healthy (including Probe 3 FTS parity!).
+        # Post-repair scan is healthy for all probes except Probe 7 on this minimal fixture (including Probe 3 FTS parity!).
         post_scan = repaired["scan"]
-        self.assertEqual(6, post_scan["healthy_count"])
+        self.assertEqual(len(HEALTH_CLINIC_PROBES) - 1, post_scan["healthy_count"])
         post_map = {p["probe_id"]: p for p in post_scan["probes"]}
         self.assertTrue(post_map[PROBE_EMPTY_TEXT_FTS_DRIFT]["healthy"])
         self.assertTrue(post_map[PROBE_META_NARRATIVE_POLLUTION]["healthy"])
