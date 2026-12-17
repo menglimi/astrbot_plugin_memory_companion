@@ -627,9 +627,10 @@ async def test_window_reset_clears_outgoing_dedupe_so_post_reset_greeting_is_cap
 @pytest.mark.asyncio
 async def test_no_pc_xml_coupling_and_empty_segments_fallback_to_single_reply(tmp_path: Path) -> None:
     """MC never parses private_companion <pc_reply> XML tags; absent/empty segments fall back to single capture."""
-    for rel_path in ("core/capture_runtime.py", "core/service.py"):
-        src = (ROOT / rel_path).read_text(encoding="utf-8")
-        assert "<pc_reply" not in src, f"Forbidden PC XML tag parsing found in {rel_path}"
+    targets = [ROOT / "core" / "capture_runtime.py", ROOT / "core" / "service.py", *sorted((ROOT / "core" / "runtime").glob("*.py"))]
+    for path in targets:
+        src = path.read_text(encoding="utf-8")
+        assert "<pc_reply" not in src, f"Forbidden PC XML tag parsing found in {path.relative_to(ROOT)}"
 
     service = _make_service(tmp_path, with_capture_runtime=True)
     try:

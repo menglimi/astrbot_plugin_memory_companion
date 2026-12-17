@@ -37,11 +37,12 @@ class _FakeResponse:
 
 class EvidenceSanitizeTests(unittest.IsolatedAsyncioTestCase):
     def test_static_no_pc_reply_literal_in_service_or_capture_runtime(self) -> None:
-        """Keep core/service.py and core/capture_runtime.py free of raw outbound reply tags."""
+        """Keep core/service.py, core/runtime/*.py, and core/capture_runtime.py free of raw outbound reply tags."""
         forbidden = "<" + "pc_reply"
-        for rel_path in ("core/capture_runtime.py", "core/service.py"):
-            src = (ROOT / rel_path).read_text(encoding="utf-8")
-            self.assertNotIn(forbidden, src, f"Forbidden literal found in {rel_path}")
+        targets = [ROOT / "core" / "capture_runtime.py", ROOT / "core" / "service.py", *sorted((ROOT / "core" / "runtime").glob("*.py"))]
+        for path in targets:
+            src = path.read_text(encoding="utf-8")
+            self.assertNotIn(forbidden, src, f"Forbidden literal found in {path.relative_to(ROOT)}")
 
     def test_tiered_protocol_sanitization_and_boundary_safety(self) -> None:
         # Tier A metadata + Tier C split + mention IDs + Tier D reply chain
