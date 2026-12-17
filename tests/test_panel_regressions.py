@@ -108,7 +108,8 @@ class PanelRegressionTests(unittest.TestCase):
         # 窗口类型改由后端 target_kind 判定，面板原样展示，不再用 id 猜平台。
         self.assertIn('esc(compact(bucket.target_kind) || "window")', self.script)
         self.assertNotIn("/^\\d+$/.test(String(id))", self.script)
-        store_source = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        store_paths = [ROOT / "core" / "store.py", *sorted((ROOT / "core" / "storage").glob("*.py"))]
+        store_source = "\n".join(p.read_text(encoding="utf-8") for p in store_paths if p.exists())
         self.assertIn('return "legacy_live2d"', store_source)
         self.assertIn('return "qq"', store_source)
 

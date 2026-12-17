@@ -158,7 +158,8 @@ class UiBackendContractTests(unittest.TestCase):
         self.assertIn('user_profile: "画像"', self.frontend_source)
 
     def test_memory_category_filter_uses_store_in_query(self) -> None:
-        store_source = (ROOT / "core" / "store.py").read_text(encoding="utf-8")
+        store_paths = [ROOT / "core" / "store.py", *sorted((ROOT / "core" / "storage").glob("*.py"))]
+        store_source = "\n".join(p.read_text(encoding="utf-8") for p in store_paths if p.exists())
         self.assertIn("memory_types=memory_types", self.backend_source)
         self.assertIn("memory_types: list[str] | tuple[str, ...] | None = None", store_source)
         self.assertIn("memory_type IN ({marks})", store_source)
