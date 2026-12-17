@@ -13114,7 +13114,14 @@ const CONFIG_COMMON_KEYS = {
     "max_summary_chars",
   ],
   historical_chat_import: ["max_upload_mb", "qq_max_range_days", "qq_max_messages", "max_retries"],
-  retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
+  retrieval: [
+    "embedding_enabled",
+    "embedding_provider_id",
+    "mode",
+    "rerank_provider_id",
+    "multi_turn_window_enabled",
+    "csls_hubness_enabled",
+  ],
   retrieval_advanced: [
     "vector_precision",
     "embedding_top_k",

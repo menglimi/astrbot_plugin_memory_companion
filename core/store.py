@@ -1216,12 +1216,19 @@ class MemoryStore(SummaryBatchStore):
         return False
 
     def invalidate_vector_caches_sync(self) -> None:
-        """Clear vector search & corpus caches safely under ``_vector_search_lock``."""
+        """Clear vector search, corpus, EVT, CSLS, and entity vector pool caches safely."""
+        from .csls_index import clear_csls_index_cache
+        from .entity_vector_pool import clear_entity_vector_pool_cache
+        from .evt_probe_pool import clear_evt_probe_pool_cache
+
         with self._vector_search_lock:
             self._vector_search_cache.clear()
             self._vector_corpus_cache.clear()
             self._vector_cache_sync_sig = None
             self._vector_cache_epoch = int(getattr(self, "_vector_cache_epoch", 0)) + 1
+            clear_evt_probe_pool_cache(self)
+            clear_csls_index_cache(self)
+            clear_entity_vector_pool_cache(self)
 
     def register_core_memory_invalidation(self, name: str, callback: Callable[..., None]) -> None:
         """Register a listener invoked when core_memory rows are deleted or cleared."""
@@ -7616,10 +7623,7 @@ class MemoryStore(SummaryBatchStore):
 
         # Step 5: Clear in-memory caches under their own locks.
         try:
-            with self._vector_search_lock:
-                self._vector_search_cache.clear()
-                self._vector_corpus_cache.clear()
-                self._vector_cache_sync_sig = None
+            self.invalidate_vector_caches_sync()
         except Exception:
             pass
         try:
@@ -8126,10 +8130,7 @@ class MemoryStore(SummaryBatchStore):
             self._context_checkpoint_sessions.clear()
         with self._buckets_cache_lock:
             self._buckets_cache.clear()
-        with self._vector_search_lock:
-            self._vector_search_cache.clear()
-            self._vector_corpus_cache.clear()
-            self._vector_cache_sync_sig = None
+        self.invalidate_vector_caches_sync()
         light_lock = getattr(self, "_record_light_cache_lock", None)
         light_cache = self.__dict__.get("_record_light_cache")
         if light_lock is not None and light_cache is not None:
@@ -29714,8 +29715,18 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         provider_id = clean_text(provider_id, 160)
         text_hash = clean_text(text_hash, 80)
-        values = [float(item) for item in vector if isinstance(item, (int, float))]
+        values: list[float] = []
+        for item in vector or ():
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return
+            fv = float(item)
+            if not math.isfinite(fv):
+                return
+            values.append(fv)
         if not memory_id or not provider_id or not text_hash or not values:
+            return
+        norm_sq = math.fsum(v * v for v in values)
+        if not math.isfinite(norm_sq) or norm_sq <= 1e-12:
             return
         now = utc_now()
         precision = normalize_vector_precision(getattr(self, "vector_storage_precision", DEFAULT_VECTOR_PRECISION))
