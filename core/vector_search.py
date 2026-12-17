@@ -30,6 +30,7 @@ import time
 import weakref
 from typing import Any, Callable, Iterable
 
+from .evt_probe_pool import clear_evt_probe_pool_cache, ensure_evt_probe_pool
 from .memory_atom import row_value
 from .models import (
     MemoryRecord,
@@ -1734,10 +1735,13 @@ def _ensure_store_vector_caches(store: Any) -> tuple[dict[tuple, VectorSnapshot]
         # Detect external .clear(), dict replacement, snapshot mutation, or parser override.
         if sig[0] != prev_sig[0] or sig[2] != prev_sig[2]:
             corpus_cache.clear()
+            clear_evt_probe_pool_cache(store)
         elif not search_cache and prev_sig[1]:
             corpus_cache.clear()
+            clear_evt_probe_pool_cache(store)
         elif any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1]):
             corpus_cache.clear()
+            clear_evt_probe_pool_cache(store)
     return search_cache, corpus_cache
 
 
@@ -2797,6 +2801,19 @@ def search_embeddings_sync(
                     sc.pop(key, None)
                     sc[key] = hot_snapshot
                     _record_cache_sync_signature(store)
+        hot_authorized_rows = (
+            len(hot_snapshot.candidate_ids)
+            if hot_snapshot.candidate_ids is not None
+            else sum(len(b.refs) for b in hot_snapshot.blocks)
+        )
+        evt_pool = ensure_evt_probe_pool(
+            store,
+            scope_key=key,
+            vector_revision=str(expected_revision),
+            cache_epoch=hot_epoch,
+            blocks=hot_snapshot.blocks,
+            total_rows=hot_authorized_rows,
+        )
         hot_counts.update({
             "embedding_reason": "applied",
             "embedding_hits": len(results_out),
@@ -2820,6 +2837,9 @@ def search_embeddings_sync(
             "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
             "embedding_revision": expected_revision,
             "embedding_threshold": threshold,
+            "evt_probe_corpus_size": hot_authorized_rows,
+            "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
+            "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
         })
         return results_out, scores_out, hot_counts
 
@@ -3080,6 +3100,21 @@ def search_embeddings_sync(
         snapshot_rows_out = len(corpus_to_publish.entries) if corpus_to_publish is not None and corpus_hit else counts["embedding_scanned_rows"]
         if corpus_hit and corpus_delta_rows > 0:
             scanned_out = corpus_delta_rows
+        probe_blocks = target.blocks if target is not None else ()
+        if target is not None and target.candidate_ids is not None:
+            authorized_vector_rows = len(target.candidate_ids)
+        elif probe_blocks:
+            authorized_vector_rows = sum(len(b.refs) for b in probe_blocks)
+        else:
+            authorized_vector_rows = int(counts.get("embedding_candidates") or 0)
+        evt_pool = ensure_evt_probe_pool(
+            store,
+            scope_key=key,
+            vector_revision=str(revision),
+            cache_epoch=cache_epoch,
+            blocks=probe_blocks,
+            total_rows=authorized_vector_rows,
+        )
         counts.update({
             "embedding_reason": "applied",
             "embedding_hits": len(results),
@@ -3103,5 +3138,8 @@ def search_embeddings_sync(
             "embedding_search_ms": round((time.perf_counter() - started) * 1000, 3),
             "embedding_revision": expected_revision,
             "embedding_threshold": threshold,
+            "evt_probe_corpus_size": authorized_vector_rows,
+            "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
+            "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
         })
         return results, scores, counts

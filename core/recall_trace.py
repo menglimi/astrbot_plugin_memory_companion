@@ -153,8 +153,24 @@ def _median(sorted_values: Sequence[float]) -> float:
     return 0.5 * (float(sorted_values[mid - 1]) + float(sorted_values[mid]))
 
 
-def _robust_location_scale(values: Sequence[float], *, min_std: float = _MIN_NULL_STD) -> tuple[float, float]:
-    """Compute robust (median, MAD-anchored sigma) resistant to both outliers and small-n downward bias."""
+def _sorted_quantile(sorted_values: Sequence[float], p: float) -> float:
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    pos = max(0.0, min(float(n - 1), float(p) * (n - 1)))
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_values[lo]) * (1.0 - frac) + float(sorted_values[hi]) * frac
+
+
+def _robust_location_scale(
+    values: Sequence[float],
+    *,
+    min_std: float = _MIN_NULL_STD,
+    excluded_top_count: int = 0,
+) -> tuple[float, float]:
+    """Compute robust (median, MAD-anchored sigma) resistant to outliers and right-truncation bias."""
     clean = sorted(float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)))
     if not clean:
         return 0.0, max(_MIN_NULL_STD, float(min_std))
@@ -170,25 +186,72 @@ def _robust_location_scale(values: Sequence[float], *, min_std: float = _MIN_NUL
         scale = max(mad_sigma, min(sample_std, 1.35 * mad_sigma))
     else:
         scale = sample_std
+    # When Top candidates were excluded from the background probe sample, correct
+    # upper-tail censoring under H0 via the untruncated lower half (p50, p50 - p16).
+    k_excl = max(0, int(excluded_top_count or 0))
+    m = len(clean)
+    if k_excl > 0 and m >= 12:
+        total = m + k_excl
+        p50 = min(0.65, 0.5 * total / m)
+        p16 = min(0.45, 0.158655 * total / m)
+        loc_corr = _sorted_quantile(clean, p50)
+        sigma_lower = max(0.0, loc_corr - _sorted_quantile(clean, p16))
+        loc = max(loc, loc_corr)
+        scale = max(scale, sigma_lower)
     return loc, max(float(min_std), scale)
+
+
+def _probe_cosine_similarities(
+    query_embedding: Sequence[float] | None,
+    probe_vectors: Any,
+) -> list[float]:
+    if query_embedding is None or probe_vectors is None:
+        return []
+    q_len = len(query_embedding)
+    if q_len == 0 or len(probe_vectors) == 0:
+        return []
+    if hasattr(probe_vectors, "ndim") and getattr(probe_vectors, "ndim", 0) == 2:
+        try:
+            import numpy as np
+
+            mat = np.asarray(probe_vectors, dtype=np.float32)
+            if mat.ndim == 2 and mat.shape[1] == q_len and mat.shape[0] > 0:
+                q = np.asarray(query_embedding, dtype=np.float32)
+                q_norm = float(np.linalg.norm(q))
+                if math.isfinite(q_norm) and q_norm > 0.0:
+                    q_unit = q / q_norm
+                    row_norms = np.linalg.norm(mat, axis=1)
+                    valid = np.isfinite(row_norms) & (row_norms > 0.0)
+                    if bool(np.any(valid)):
+                        sims = (mat[valid] @ q_unit) / row_norms[valid]
+                        return [float(s) for s in sims if math.isfinite(float(s))]
+                return []
+        except Exception:
+            pass
+    return [
+        sim
+        for probe in probe_vectors
+        if (sim := _cosine_similarity(query_embedding, probe)) is not None
+    ]
 
 
 def estimate_null_distribution(
     *,
     query_embedding: Sequence[float] | None = None,
-    probe_vectors: Sequence[Sequence[float]] | None = None,
+    probe_vectors: Any = None,
     background_scores: Sequence[float] | None = None,
     min_std: float = _MIN_NULL_STD,
+    excluded_top_count: int = 0,
 ) -> tuple[float, float]:
     """Estimate null similarity (mean, std) from random/background probes or score bulk."""
-    if query_embedding and probe_vectors:
-        probe_sims = [
-            sim
-            for probe in probe_vectors
-            if (sim := _cosine_similarity(query_embedding, probe)) is not None
-        ]
+    if query_embedding is not None and probe_vectors is not None and len(query_embedding) > 0 and len(probe_vectors) > 0:
+        probe_sims = _probe_cosine_similarities(query_embedding, probe_vectors)
         if len(probe_sims) >= 4:
-            return _robust_location_scale(probe_sims, min_std=min_std)
+            return _robust_location_scale(
+                probe_sims,
+                min_std=min_std,
+                excluded_top_count=excluded_top_count,
+            )
     if background_scores:
         return _robust_location_scale(background_scores, min_std=min_std)
     return 0.0, max(_MIN_NULL_STD, float(min_std))
@@ -230,18 +293,27 @@ def evaluate_evt_small_talk_gate(
     *,
     effective_n: int = 0,
     query_embedding: Sequence[float] | None = None,
-    probe_vectors: Sequence[Sequence[float]] | None = None,
+    probe_vectors: Any = None,
     alpha: float = 0.032,
     min_confidence: float = 0.36,
     min_score_gap: float = 0.05,
     strong_lexical_evidence: bool = False,
     bypass_reason: str = "",
+    corpus_size: int | None = None,
+    min_corpus_size: int = 32,
+    require_probes: bool = False,
+    excluded_top_count: int = 0,
 ) -> EvtGateDecision:
     """Zero-LLM statistical score-gap + Gumbel EVT + embedding confidence gate.
 
     Rejects flat, low-confidence noise typical of small talk while preserving
     genuine semantic hits and bypassing cleanly when lexical/temporal/entity
     anchors already establish recall relevance.
+
+    When ``require_probes=True`` (used by ``RetrievalEngine``) or when
+    ``corpus_size < min_corpus_size`` (default 32), only the ``min_confidence``
+    floor is enforced and ``score_gap_too_narrow`` is never falsely triggered
+    against an unrepresentative candidate cluster.
     """
     clean_scores = sorted(
         (
@@ -282,10 +354,20 @@ def evaluate_evt_small_talk_gate(
             effective_n=eff_n,
         )
 
-    has_probes = bool(query_embedding and probe_vectors and len(probe_vectors) >= 4)
-    if not has_probes and len(clean_scores) < 4:
-        # Small corpus fallback: rely strictly on embedding confidence floor
-        # rather than fitting an unreliable tail distribution on <4 points.
+    min_probe_count = 8 if require_probes else 4
+    probe_count = len(probe_vectors) if probe_vectors is not None else 0
+    has_probes = bool(
+        query_embedding is not None
+        and len(query_embedding) > 0
+        and probe_count >= min_probe_count
+    )
+    corpus_too_small = (
+        corpus_size is not None and int(corpus_size) < max(1, int(min_corpus_size))
+    )
+    if corpus_too_small or (require_probes and not has_probes) or (not has_probes and len(clean_scores) < 4):
+        # Small-corpus or unready-probe safeguard: retain strictly the
+        # min_confidence floor and never misclassify a familiar multi-hit
+        # topic cluster as score_gap_too_narrow.
         allow = top_score >= float(min_confidence)
         return EvtGateDecision(
             allow=allow,
@@ -305,8 +387,9 @@ def evaluate_evt_small_talk_gate(
         query_embedding=query_embedding if has_probes else None,
         probe_vectors=probe_vectors if has_probes else None,
         background_scores=None if has_probes else bg_slice,
+        excluded_top_count=excluded_top_count if has_probes else 0,
     )
-    bg_sample_size = len(probe_vectors) if (has_probes and probe_vectors is not None) else len(bg_slice)
+    bg_sample_size = probe_count if has_probes else len(bg_slice)
     tau_evt, a_n, b_n = gumbel_evt_threshold(
         null_mean,
         null_std,
