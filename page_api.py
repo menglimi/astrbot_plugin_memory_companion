@@ -7025,6 +7025,9 @@ class PluginPageApi:
                     "keyword_fallback_min_fts_candidates": config.int(
                         "retrieval.keyword_fallback_min_fts_candidates", 80
                     ),
+                    "multi_turn_window_enabled": config.bool(
+                        "retrieval.multi_turn_window_enabled", True
+                    ),
                 },
                 "knowledge_graph": {
                     "enabled": config.bool("knowledge_graph.enabled", True),
@@ -7187,6 +7190,11 @@ class PluginPageApi:
             "rerank_candidate_limit": max(1, self._int(payload.get("rerank_candidate_limit"), 32)),
             "embedding_enabled": bool(payload.get("embedding_enabled")),
             "embedding_provider_id": clean_text(payload.get("embedding_provider_id"), 160),
+            "multi_turn_window_enabled": (
+                bool(payload.get("multi_turn_window_enabled"))
+                if "multi_turn_window_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.multi_turn_window_enabled", True)
+            ),
         }
         advanced_values = {
             "rerank_timeout_ms": max(0, self._int(payload.get("rerank_timeout_ms"), 2000)),
@@ -7267,6 +7275,10 @@ class PluginPageApi:
                     "embedding_backfill_batch_size": self.plugin.service.config.int(
                         "retrieval.embedding_backfill_batch_size",
                         advanced_values["embedding_backfill_batch_size"],
+                    ),
+                    "multi_turn_window_enabled": self.plugin.service.config.bool(
+                        "retrieval.multi_turn_window_enabled",
+                        core_values["multi_turn_window_enabled"],
                     ),
                 },
                 "rerank_provider_options": await self._rerank_provider_options(),

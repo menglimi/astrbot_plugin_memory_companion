@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from .astrbot_compat import logger
 from .graph_ppr import (
@@ -41,6 +41,13 @@ from .models import (
     is_memory_placeholder,
     memory_embedding_text,
     memory_embedding_text_hash,
+)
+from .multi_turn_window import (
+    MULTI_TURN_ASSOC_THRESHOLD,
+    MultiTurnWindowPlan,
+    build_multi_turn_window,
+    extract_window_search_terms,
+    score_candidates_across_turns,
 )
 from .profile_quality import PROFILE_MEMORY_TYPES, profile_quality_decision
 from .recall_trace import (
@@ -342,6 +349,7 @@ class RetrievalEngine:
         mad_rrf_fusion_enabled: bool = True,
         mad_rrf_blend: float = 0.35,
         mad_rrf_k: int = DEFAULT_RRF_K,
+        multi_turn_window_enabled: bool = True,
     ):
         self.store = store
         self.policy = policy
@@ -459,6 +467,7 @@ class RetrievalEngine:
         self.mad_rrf_fusion_enabled = bool(mad_rrf_fusion_enabled)
         self.mad_rrf_blend = max(0.0, min(1.0, float(mad_rrf_blend if mad_rrf_blend is not None else 0.35)))
         self.mad_rrf_k = max(1, int(mad_rrf_k or DEFAULT_RRF_K))
+        self.multi_turn_window_enabled = bool(multi_turn_window_enabled)
         self.last_ppr_trace: dict[str, Any] = {}
         self._last_ppr_result: PPRDiffusionResult | None = None
         self._last_ppr_seed_labels: list[str] = []
@@ -495,8 +504,16 @@ class RetrievalEngine:
         top_k: int = 6,
         *,
         time_intent: TimeIntent | None = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> list[SearchResult]:
-        results, _blocked = await self.search_with_diagnostics(query, ctx, top_k, time_intent=time_intent)
+        if recent_turns:
+            results, _blocked = await self.search_with_diagnostics(
+                query, ctx, top_k, time_intent=time_intent, recent_turns=recent_turns
+            )
+        else:
+            results, _blocked = await self.search_with_diagnostics(
+                query, ctx, top_k, time_intent=time_intent
+            )
         return results
 
     async def revalidate_cached_results(
@@ -700,17 +717,16 @@ class RetrievalEngine:
         *,
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         total_started = time.perf_counter()
         self.start_latency_budget()
+        rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if target_filter is not None:
-            results, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent, target_filter=target_filter
-            )
-        else:
-            results, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent
-            )
+            rank_kwargs["target_filter"] = target_filter
+        if recent_turns:
+            rank_kwargs["recent_turns"] = recent_turns
+        results, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
         rerank_started = time.perf_counter()
         results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
         rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
@@ -754,17 +770,16 @@ class RetrievalEngine:
         time_intent: TimeIntent | None = None,
         capped_slots: set[str] | None = None,
         target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
         total_started = time.perf_counter()
         self.start_latency_budget()
+        rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if target_filter is not None:
-            ranked, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent, target_filter=target_filter
-            )
-        else:
-            ranked, blocked = await self._rank_candidates(
-                query, ctx, time_intent=time_intent
-            )
+            rank_kwargs["target_filter"] = target_filter
+        if recent_turns:
+            rank_kwargs["recent_turns"] = recent_turns
+        ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
         total = max(1, int(total_limit or 1))
         rerank_started = time.perf_counter()
         ranked = await self._maybe_rerank_results(query, ranked, total)
@@ -2288,9 +2303,32 @@ class RetrievalEngine:
         *,
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         query = clean_text(query, 1000)
         terms = self._terms(query)
+        window_plan: MultiTurnWindowPlan | None = None
+        window_search_terms: list[str] = []
+        if self.multi_turn_window_enabled and recent_turns:
+            cached_turn_vecs: dict[str, list[float]] = {}
+            for raw_turn in recent_turns:
+                t_clean = clean_text(raw_turn, 400)
+                if not t_clean:
+                    continue
+                cached_vec = self._cached_query_vector(t_clean)
+                if cached_vec:
+                    cached_turn_vecs[t_clean] = cached_vec
+            window_plan = build_multi_turn_window(
+                query,
+                recent_turns,
+                tokenize=self._terms,
+                turn_dense_vectors=cached_turn_vecs or None,
+            )
+            if window_plan.has_earlier_turns:
+                window_search_terms = extract_window_search_terms(
+                    window_plan,
+                    exclude_terms=terms,
+                )
         include_pending = not self.policy.hide_pending_review
         time_window_spec: tuple[str, str, int] | None = None
         if time_intent is not None and time_intent.active:
@@ -2327,6 +2365,7 @@ class RetrievalEngine:
 
         load_started = time.perf_counter()
         graph_terms: list[str] = []
+        graph_entity_labels: list[str] = []
         expanded_terms: list[str] = list(terms)
         graph_ms = 0.0
         ppr_result: PPRDiffusionResult | None = None
@@ -2349,14 +2388,15 @@ class RetrievalEngine:
             bool,
             dict[str, Any] | None,
         ]:
-            nonlocal graph_terms, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, bundle_error_type, fts_ms
+            nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, bundle_error_type, fts_ms
+            graph_seed_terms = self._merge_terms(terms, window_search_terms) if window_search_terms else terms
             if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
                 from .scope_envelope import ScopeEnvelope
 
                 graph_started = time.perf_counter()
                 graph_env = ScopeEnvelope.from_context(ctx)
                 graph_labels = await self.store.related_knowledge_terms(
-                    terms,
+                    graph_seed_terms,
                     scope=ctx.scope,
                     session_id=ctx.session_id,
                     group_id=ctx.group_id,
@@ -2370,9 +2410,13 @@ class RetrievalEngine:
                 )
                 graph_terms = self._knowledge_graph_anchor_terms(
                     graph_labels,
-                    seed_terms=terms,
+                    seed_terms=graph_seed_terms,
                     limit=self.knowledge_graph_expansion_limit,
                 )
+                if graph_labels:
+                    graph_entity_labels.extend(
+                        clean_text(lbl, 80) for lbl in graph_labels if clean_text(lbl, 80)
+                    )
                 if self.graph_ppr_enabled and callable(
                     getattr(self.store, "fetch_scoped_knowledge_subgraph", None)
                 ):
@@ -2412,7 +2456,16 @@ class RetrievalEngine:
                                 )
                                 for e in raw_edges
                             ]
-                            seed_weights = match_seed_nodes(g_nodes, terms, raw_query=query)
+                            if g_nodes:
+                                graph_entity_labels.extend(
+                                    clean_text(n.label, 80) for n in g_nodes if clean_text(n.label, 80)
+                                )
+                            ppr_raw_query = (
+                                " ".join([query, *(t.text for t in window_plan.turns if not t.is_current)])
+                                if window_plan is not None and window_plan.has_earlier_turns
+                                else query
+                            )
+                            seed_weights = match_seed_nodes(g_nodes, graph_seed_terms, raw_query=ppr_raw_query)
                             if seed_weights:
                                 ppr_engine = SparseGraphPPR(
                                     g_nodes,
@@ -2441,6 +2494,11 @@ class RetrievalEngine:
             self._last_ppr_seed_labels = list(ppr_seed_labels)
             expanded_terms = self._merge_terms(terms, graph_terms)
             keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
+            fetch_terms = (
+                self._merge_terms(keyword_terms, window_search_terms)
+                if window_search_terms
+                else keyword_terms
+            )
 
             fts_started = time.perf_counter()
             bundle: dict[str, Any] | None = None
@@ -2474,9 +2532,9 @@ class RetrievalEngine:
                         "allow_cross_window": allow_cross_window,
                         "limit": self.current_window_candidate_limit,
                     },
-                    "fts_terms": keyword_terms,
+                    "fts_terms": fetch_terms,
                     "fts_limit": 1200,
-                    "keyword_terms": keyword_terms,
+                    "keyword_terms": fetch_terms,
                     "keyword_limit": 1200,
                     "keyword_fallback_min_fts": self.keyword_fallback_min_fts_candidates,
                     "time_window": time_window_spec,
@@ -2539,7 +2597,7 @@ class RetrievalEngine:
                 )
                 try:
                     return await self.store.list_fts_candidate_memories(
-                        keyword_terms,
+                        fetch_terms,
                         limit=1200,
                         include_pending=include_pending,
                         owner_bot_id="" if self.policy.admin_read_all else ctx.bot_id,
@@ -2553,7 +2611,7 @@ class RetrievalEngine:
                     )
                 except TypeError:
                     return await self.store.list_fts_candidate_memories(
-                        keyword_terms,
+                        fetch_terms,
                         limit=1200,
                         include_pending=include_pending,
                     )
@@ -2586,7 +2644,7 @@ class RetrievalEngine:
             fb_use_keyword = len(fb_fts) < self.keyword_fallback_min_fts_candidates
             fb_keyword = (
                 await self.store.list_keyword_candidate_memories(
-                    keyword_terms,
+                    fetch_terms,
                     limit=1200,
                     include_pending=include_pending,
                 )
@@ -2742,6 +2800,8 @@ class RetrievalEngine:
             target_person_candidates,
             target_filter,
             ppr_result.memory_scores if ppr_result is not None else None,
+            window_plan,
+            tuple(dict.fromkeys(graph_entity_labels)),
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -2808,6 +2868,8 @@ class RetrievalEngine:
         target_person_candidates: list[MemoryRecord] | None = None,
         target_filter: Any = None,
         ppr_memory_scores: Mapping[str, float] | None = None,
+        window_plan: MultiTurnWindowPlan | None = None,
+        window_entity_labels: Sequence[str] = (),
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
@@ -3056,6 +3118,18 @@ class RetrievalEngine:
                     ],
                 }
             )
+        window_associations = (
+            score_candidates_across_turns(
+                window_plan,
+                [memory for memory, _reason, _lc in searchable],
+                haystack_fn=self._haystack,
+                entity_labels=window_entity_labels,
+            )
+            if window_plan is not None and window_plan.has_earlier_turns and searchable
+            else {}
+        )
+        multi_turn_promoted = 0
+        multi_turn_lexical_anchor = False
         for memory, visibility_reason, lifecycle in searchable:
             memory_id = clean_text(memory.id, 120)
             subject = getattr(memory, "subject", None)
@@ -3080,6 +3154,30 @@ class RetrievalEngine:
                 graph_terms=graph_term_set,
                 out_breakdown=breakdown,
             )
+            win_assoc = window_associations.get(memory_id)
+            if (
+                score <= 0
+                and win_assoc is not None
+                and win_assoc.score >= MULTI_TURN_ASSOC_THRESHOLD
+                and (reason == "no_query_terms" or reason.startswith("keyword_hit_too_weak"))
+            ):
+                importance = float(getattr(memory, "importance", 0.5) or 0.5)
+                raw_assoc = max(0.05, min(1.0, 0.24 + 0.56 * win_assoc.score + 0.10 * importance))
+                score = round(apply_lifecycle_score(raw_assoc, lifecycle), 6)
+                reason = (
+                    f"multi_turn_window_assoc;turn=-{win_assoc.best_turn_index};"
+                    f"assoc={win_assoc.score:.3f}"
+                )
+                breakdown["multi_turn_window"] = win_assoc.as_dict()
+                breakdown["final_score"] = score
+                multi_turn_promoted += 1
+                if win_assoc.entity_hits or win_assoc.matched_terms:
+                    multi_turn_lexical_anchor = True
+            elif score > 0 and win_assoc is not None:
+                if win_assoc.best_turn_index > 0:
+                    score = round(score + 0.16 * win_assoc.score, 6)
+                breakdown["multi_turn_window"] = win_assoc.as_dict()
+                breakdown["final_score"] = score
             if score <= 0:
                 rule_code = self._blocked_rule_code(reason)
                 item_stage = (
@@ -3200,10 +3298,14 @@ class RetrievalEngine:
             and target_filter is None
             and not target_candidates
         ):
-            has_lexical_anchor = bool(fts_candidates) or any(
-                isinstance(item.score_breakdown, dict)
-                and float(item.score_breakdown.get("bm25", 0.0) or 0.0) > 0.0
-                for item in results[:3]
+            has_lexical_anchor = (
+                multi_turn_lexical_anchor
+                or bool(fts_candidates)
+                or any(
+                    isinstance(item.score_breakdown, dict)
+                    and float(item.score_breakdown.get("bm25", 0.0) or 0.0) > 0.0
+                    for item in results[:3]
+                )
             )
             evt_decision = evaluate_evt_small_talk_gate(
                 list(vector_scores.values()),
@@ -3234,6 +3336,13 @@ class RetrievalEngine:
         }
         if evt_gate_info is not None:
             stats["evt_gate"] = evt_gate_info
+        if window_plan is not None and window_plan.has_earlier_turns:
+            stats["multi_turn_window"] = {
+                **window_plan.as_diagnostics(),
+                "enabled": True,
+                "matched_count": len(window_associations),
+                "promoted_count": multi_turn_promoted,
+            }
         return results, blocked, stats
 
     async def _apply_posterior_graph_fill(
