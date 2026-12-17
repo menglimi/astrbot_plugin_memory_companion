@@ -470,7 +470,11 @@ from .core.structured_llm import (
     normalize_thinking_mode,
     tier_label_zh,
 )
-from .core.write_gates import normalize_write_gate_engine
+from .core.write_gates import (
+    normalize_write_gate_async_timeout_seconds,
+    normalize_write_gate_engine,
+    resolve_write_gate_async_timeout_seconds,
+)
 from .core.group_capture_window import (
     GROUP_CAPTURE_MODE_DIRECTED_ONLY,
     GROUP_CAPTURE_MODE_ENGAGED_WINDOW,
@@ -7025,6 +7029,15 @@ class PluginPageApi:
                     "keyword_fallback_min_fts_candidates": config.int(
                         "retrieval.keyword_fallback_min_fts_candidates", 80
                     ),
+                    "multi_turn_window_enabled": config.bool(
+                        "retrieval.multi_turn_window_enabled", True
+                    ),
+                    "csls_hubness_enabled": config.bool(
+                        "retrieval.csls_hubness_enabled", True
+                    ),
+                    "fuzzy_correction_enabled": config.bool(
+                        "retrieval.fuzzy_correction_enabled", True
+                    ),
                 },
                 "knowledge_graph": {
                     "enabled": config.bool("knowledge_graph.enabled", True),
@@ -7096,6 +7109,9 @@ class PluginPageApi:
                 "memory_capture": {
                     "write_gate_engine": normalize_write_gate_engine(
                         config.get("memory_capture.write_gate_engine", "auto_jev")
+                    ),
+                    "write_gate_async_timeout_seconds": resolve_write_gate_async_timeout_seconds(
+                        config
                     ),
                 },
                 "memory_tools": {
@@ -7187,6 +7203,21 @@ class PluginPageApi:
             "rerank_candidate_limit": max(1, self._int(payload.get("rerank_candidate_limit"), 32)),
             "embedding_enabled": bool(payload.get("embedding_enabled")),
             "embedding_provider_id": clean_text(payload.get("embedding_provider_id"), 160),
+            "multi_turn_window_enabled": (
+                bool(payload.get("multi_turn_window_enabled"))
+                if "multi_turn_window_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.multi_turn_window_enabled", True)
+            ),
+            "csls_hubness_enabled": (
+                bool(payload.get("csls_hubness_enabled"))
+                if "csls_hubness_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.csls_hubness_enabled", True)
+            ),
+            "fuzzy_correction_enabled": (
+                bool(payload.get("fuzzy_correction_enabled"))
+                if "fuzzy_correction_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.fuzzy_correction_enabled", True)
+            ),
         }
         advanced_values = {
             "rerank_timeout_ms": max(0, self._int(payload.get("rerank_timeout_ms"), 2000)),
@@ -7267,6 +7298,18 @@ class PluginPageApi:
                     "embedding_backfill_batch_size": self.plugin.service.config.int(
                         "retrieval.embedding_backfill_batch_size",
                         advanced_values["embedding_backfill_batch_size"],
+                    ),
+                    "multi_turn_window_enabled": self.plugin.service.config.bool(
+                        "retrieval.multi_turn_window_enabled",
+                        core_values["multi_turn_window_enabled"],
+                    ),
+                    "csls_hubness_enabled": self.plugin.service.config.bool(
+                        "retrieval.csls_hubness_enabled",
+                        core_values["csls_hubness_enabled"],
+                    ),
+                    "fuzzy_correction_enabled": self.plugin.service.config.bool(
+                        "retrieval.fuzzy_correction_enabled",
+                        core_values["fuzzy_correction_enabled"],
                     ),
                 },
                 "rerank_provider_options": await self._rerank_provider_options(),
@@ -7440,6 +7483,12 @@ class PluginPageApi:
             if "write_gate_engine" in target:
                 target["write_gate_engine"] = normalize_write_gate_engine(
                     target.get("write_gate_engine")
+                )
+            if "write_gate_async_timeout_seconds" in target:
+                target["write_gate_async_timeout_seconds"] = (
+                    normalize_write_gate_async_timeout_seconds(
+                        target.get("write_gate_async_timeout_seconds")
+                    )
                 )
         if module == "conversation_memory":
             if (
@@ -7805,97 +7854,6 @@ class PluginPageApi:
                 break
         return rows[:6]
 
-    async def _resolve_companion_personal_photo_path_from_request(self) -> Path | dict[str, Any]:
-        status = self._private_companion_status()
-        if not status["available"]:
-            return {"error": status.get("reason") or "private companion unavailable", "status": 404}
-        plugin = status.get("plugin")
-        data = getattr(plugin, "data", {}) if plugin is not None else {}
-        if not isinstance(data, dict):
-            data = {}
-        selected_date = clean_text(request.args.get("date", ""), 16)
-        photo_id = clean_text(request.args.get("id"), 120)
-        # When looking up by photo_id, skip date filtering so photos from any date can be served
-        lookup_date = "" if photo_id else selected_date
-        records: list[Any] = []
-        try:
-            records = await self.plugin.service.store.list_memories(
-                limit=1200,
-                include_pending=False,
-                query=selected_date if selected_date and not photo_id else "",
-                visibility="bot_self",
-            )
-        except Exception:
-            records = []
-        for item in self._private_companion_album(
-            data,
-            lookup_date,
-            records,
-            limit=1200 if photo_id else 80,
-            plugin=plugin,
-            include_local_path=True,
-        ):
-            if photo_id and clean_text(item.get("id"), 120) != photo_id:
-                continue
-            raw_path = clean_text(item.get("_local_path"), 500)
-            if not raw_path:
-                continue
-            resolved = self._safe_companion_photo_path(raw_path, plugin)
-            if resolved is not None:
-                return resolved
-        return {"error": "photo_not_found", "status": 404}
-
-    def _private_companion_status(self) -> dict[str, Any]:
-        for module_name in (
-            "data.plugins.astrbot_plugin_private_companion.main",
-            "astrbot_plugin_private_companion.main",
-        ):
-            module = sys.modules.get(module_name)
-            if module is None:
-                continue
-            getter = getattr(module, "get_private_companion_api", None)
-            if not callable(getter):
-                continue
-            try:
-                api = getter()
-            except Exception:
-                api = None
-            if api is None:
-                continue
-            plugin = getattr(api, "_plugin", None)
-            bridge_status: dict[str, Any] = {}
-            status_getter = getattr(plugin, "_memory_companion_coordination_status", None) if plugin else None
-            if callable(status_getter):
-                try:
-                    candidate = status_getter()
-                    if isinstance(candidate, dict):
-                        bridge_status = candidate
-                except Exception:
-                    bridge_status = {"available": False, "state": "degraded", "reason": "bridge_status_failed"}
-            bridge_available = bool(
-                bridge_status.get("available")
-                and bridge_status.get("state") not in {"degraded", "local_only", "disabled", "inactive"}
-                and not bridge_status.get("degraded")
-            )
-            return {
-                "available": True,
-                "plugin_name": "astrbot_plugin_private_companion",
-                "daily_plan_enabled": bool(getattr(plugin, "enable_daily_plan", False)) if plugin else False,
-                "detail_enabled": bool(getattr(plugin, "enable_detail_enhancement", False)) if plugin else False,
-                "bridge_available": bridge_available,
-                "bridge_state": clean_text(bridge_status.get("state") or "degraded", 40),
-                "bridge_reason": clean_text(
-                    bridge_status.get("reason") or bridge_status.get("error_code") or "bridge_status_unavailable",
-                    120,
-                ),
-                "plugin": plugin,
-            }
-        return {
-            "available": False,
-            "plugin_name": "astrbot_plugin_private_companion",
-            "reason": "未检测到已加载的主动陪伴插件",
-        }
-
     @staticmethod
     def _merge_records_by_id(primary: list[Any], extra: list[Any]) -> list[Any]:
         rows: list[Any] = []
@@ -7908,7 +7866,6 @@ class PluginPageApi:
             seen.add(key)
             rows.append(record)
         return rows
-
     def _private_companion_snapshot(
         self,
         plugin: Any,
