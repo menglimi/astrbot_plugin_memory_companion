@@ -1047,3 +1047,336 @@ async def test_shared_cache_failed_flag_and_napcat_same_id_multicard_preservatio
     assert empty_mid_groups[0][0] != empty_mid_groups[1][0]
     assert empty_mid_groups[0][0].startswith("forward:fwd_empty_dup:")
     assert empty_mid_groups[1][0].startswith("forward:fwd_empty_dup:")
+
+
+async def test_nested_xml_serviceid35_recursive_expand_and_piggyback_lossless_preview(svc: MemoryCompanionService):
+    from core.forward_extractor import EXTRACTOR_CAPABILITIES
+
+    xml_expandable = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<msg serviceID="35" action="viewMultiMsg" brief="[聊天记录]" m_resid="resid_xml_inner" m_fileName="MultiMsg_001">'
+        '<item><title>群聊的聊天记录</title><title>预览行</title><summary>查看2条转发消息</summary></item>'
+        '<source name="聊天记录" /></msg>'
+    )
+    xml_piggyback_fail = (
+        '<msg serviceID="35" action="viewMultiMsg" brief="[聊天记录]" m_fileName="piggyback_unresolvable">'
+        '<item>'
+        '<title>周末聚餐的聊天记录</title>'
+        '<title>小明: 周六下午去科技馆看展</title>'
+        '<title>小红: 我已经买好门票了</title>'
+        '<summary>查看2条转发消息</summary>'
+        '</item><source name="聊天记录" /></msg>'
+    )
+    rpc_calls: list[dict] = []
+
+    async def fake_rpc(action: str, **kwargs):
+        assert action == "get_forward_msg"
+        rpc_calls.append(dict(kwargs))
+        fid = str(kwargs.get("id") or kwargs.get("message_id") or kwargs.get("resid") or kwargs.get("res_id") or "")
+        if fid == "fwd_outer_xml":
+            return {
+                "data": {
+                    "messages": [
+                        {
+                            "sender": {"nickname": "小王"},
+                            "content": [{"type": "xml", "data": {"data": xml_expandable}}],
+                        },
+                        {
+                            "sender": {"nickname": "小李"},
+                            "content": [{"type": "xml", "data": {"data": xml_piggyback_fail}}],
+                        },
+                        {
+                            "sender": {"nickname": "小张"},
+                            "content": [{"type": "text", "data": {"text": "我也想去"}}],
+                        },
+                    ]
+                }
+            }
+        if fid == "resid_xml_inner":
+            return {
+                "messages": [
+                    {
+                        "sender": {"nickname": "内层甲"},
+                        "content": [{"type": "text", "data": {"text": "递归展开拿到的真实正文"}}],
+                    }
+                ]
+            }
+        return {}
+
+    event = _FakeEvent(
+        message_str="",
+        components=[Forward(id="fwd_outer_xml")],
+        message_id="-2066291999",
+        bot_id="987654321",
+        call_action=fake_rpc,
+    )
+    parsed = await extract_forwards(event)
+    assert parsed is not None
+    assert parsed.extractor_capabilities == EXTRACTOR_CAPABILITIES
+    # self_id must be routed as int when numeric
+    assert rpc_calls[0].get("self_id") == 987654321
+    # Expandable nested XML expands full inner text
+    assert "内层甲: 递归展开拿到的真实正文" in parsed.combined_text
+    # Piggyback XML failure degrades losslessly to structured preview (NEVER black-box [卡片消息]!)
+    assert "[卡片消息]" not in parsed.combined_text
+    assert "[嵌套聊天记录（摘要）:" in parsed.combined_text
+    assert "周末聚餐的聊天记录" in parsed.combined_text
+    assert "小明: 周六下午去科技馆看展" in parsed.combined_text
+    assert "查看2条转发消息" in parsed.combined_text
+    # Shared cache on event carries capability tag and zero black-box [卡片消息]
+    cached = event.get_extra(SHARED_EXTRA_KEY)
+    assert cached["extractor_capabilities"] == EXTRACTOR_CAPABILITIES
+    assert "[卡片消息]" not in cached["combined_text"]
+
+    # End-to-end timeline / capture_sources never stores degraded [卡片消息]
+    receipt = await svc.capture.incoming(event)
+    assert receipt is not None and receipt["status"] == "committed"
+    body = svc.capture.read_original(receipt["source_key"])["body"]
+    assert "递归展开拿到的真实正文" in body
+    assert "小明: 周六下午去科技馆看展" in body
+    assert "[卡片消息]" not in body
+
+
+async def test_nested_json_multimsg_recursive_expand_fallback_mface_and_dict_payload():
+    json_expandable = json.dumps(
+        {
+            "app": "com.tencent.multimsg",
+            "prompt": "[聊天记录]",
+            "view": "contact",
+            "meta": {
+                "detail": {
+                    "resid": "resid_json_inner",
+                    "source": "项目群的聊天记录",
+                    "news": [{"text": "甲: 摘要"}],
+                    "summary": "查看1条转发消息",
+                }
+            },
+        },
+        ensure_ascii=False,
+    )
+    json_no_resid_dict = {
+        "app": "com.tencent.multimsg",
+        "prompt": "[聊天记录]",
+        "view": "contact",
+        "meta": {
+            "detail": {
+                "source": "好友的聊天记录",
+                "news": [{"text": "阿明: 记得带雨伞"}, {"text": "阿华: 好的谢谢"}],
+                "summary": "查看2条转发消息",
+            }
+        },
+    }
+    calls: list[dict] = []
+
+    async def fake_rpc(action: str, **kwargs):
+        calls.append(dict(kwargs))
+        # Only succeed on `resid` parameter for resid_json_inner to verify resid/res_id probing!
+        if kwargs.get("id") == "fwd_json_root":
+            return {
+                "messages": [
+                    {"sender": {"nickname": "转发人A"}, "content": [{"type": "json", "data": {"data": json_expandable}}]},
+                    {"sender": {"nickname": "转发人B"}, "content": [SimpleNamespace(type="Json", data=json_no_resid_dict)]},
+                ]
+            }
+        if kwargs.get("resid") == "resid_json_inner":
+            return {
+                "messages": [
+                    {
+                        "sender": {"nickname": "项目经理"},
+                        "content": [
+                            {"type": "text", "data": {"text": "下周一发版"}},
+                            {"type": "mface", "data": {"url": "https://example.invalid/sticker.png"}},
+                        ],
+                    }
+                ]
+            }
+        return {}
+
+    event = _FakeEvent(
+        message_str="",
+        components=[Forward(id="fwd_json_root")],
+        message_id="msg_json_nested",
+        bot_id="astrbot",  # dummy self_id must NOT be routed to OneBot!
+        call_action=fake_rpc,
+    )
+    parsed = await extract_forwards(event)
+    assert parsed is not None
+    assert all("self_id" not in c for c in calls)
+    assert "项目经理: 下周一发版 [表情]" in parsed.combined_text
+    assert "https://example.invalid/sticker.png" in parsed.image_urls
+    assert "[嵌套聊天记录（摘要）: 好友的聊天记录 | 阿明: 记得带雨伞 | 阿华: 好的谢谢 | 查看2条转发消息]" in parsed.combined_text
+    assert "[卡片消息]" not in parsed.combined_text
+
+
+async def test_max_depth_4_cycle_guard_xxe_malformed_xml_and_typeerror_self_id_fallback():
+    from core.forward_extractor import DEFAULT_MAX_DEPTH
+
+    assert DEFAULT_MAX_DEPTH == 4
+    visited_rpc: list[str] = []
+
+    # Strict signature without **kwargs / self_id to prove TypeError fallback works cleanly
+    async def strict_rpc(action: str, id: str = "", message_id: str = "", resid: str = "", res_id: str = ""):
+        fid = str(id or message_id or resid or res_id)
+        if fid and not (id and fid in visited_rpc):
+            visited_rpc.append(fid)
+        if fid == "d1":
+            return {
+                "messages": [
+                    {
+                        "sender": {"nickname": "L1"},
+                        "content": [
+                            {"type": "text", "data": {"text": "第1层"}},
+                            {
+                                "type": "xml",
+                                "data": {
+                                    "data": '<!DOCTYPE x [<!ENTITY boom "BOOM">]><msg serviceID="35" action="viewMultiMsg" m_resid="d2"><item><title>A & B 第2层标题</title><summary>&boom;</summary></item></msg>'
+                                },
+                            },
+                        ],
+                    }
+                ]
+            }
+        if fid == "d2":
+            return {
+                "messages": [
+                    {
+                        "sender": {"nickname": "L2"},
+                        "content": [
+                            {"type": "text", "data": {"text": "第2层"}},
+                            {
+                                "type": "json",
+                                "data": {
+                                    "data": json.dumps(
+                                        {"app": "com.tencent.multimsg", "meta": {"detail": {"resid": "d3", "source": "第3层"}}}
+                                    )
+                                },
+                            },
+                        ],
+                    }
+                ]
+            }
+        if fid == "d3":
+            return {
+                "messages": [
+                    {
+                        "sender": {"nickname": "L3"},
+                        "content": [
+                            {"type": "text", "data": {"text": "第3层"}},
+                            {"type": "forward", "data": {"res_id": "d4"}},
+                        ],
+                    }
+                ]
+            }
+        if fid == "d4":
+            return {
+                "messages": [
+                    {
+                        "sender": {"nickname": "L4"},
+                        "content": [
+                            {"type": "text", "data": {"text": "第4层正文"}},
+                            # Cycle back to d1 and depth-5 XML card must NOT trigger RPC!
+                            {
+                                "type": "json",
+                                "data": {
+                                    "data": json.dumps(
+                                        {
+                                            "app": "com.tencent.multimsg",
+                                            "meta": {
+                                                "detail": {
+                                                    "resid": "d1",
+                                                    "source": "环回卡片",
+                                                    "news": [{"text": "环回摘要"}],
+                                                }
+                                            },
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                },
+                            },
+                            {
+                                "type": "xml",
+                                "data": {
+                                    "data": '<msg serviceID="35" action="viewMultiMsg" m_resid="d5"><item><title>第5层摘要保留</title><summary>查看1条</summary></item></msg>'
+                                },
+                            },
+                        ],
+                    }
+                ]
+            }
+        raise AssertionError(f"must not fetch beyond max_depth=4 or cycle: {fid}")
+
+    event = _FakeEvent(
+        message_str="",
+        components=[Forward(id="d1")],
+        message_id="msg_depth4",
+        bot_id="123456",
+        call_action=strict_rpc,
+    )
+    parsed = await extract_forwards(event)
+    assert parsed is not None
+    assert "第1层" in parsed.combined_text
+    assert "第2层" in parsed.combined_text
+    assert "第3层" in parsed.combined_text
+    assert "第4层正文" in parsed.combined_text
+    assert "第5层摘要保留" in parsed.combined_text
+    assert "环回摘要" in parsed.combined_text
+    assert "BOOM" not in parsed.combined_text
+    assert "d5" not in visited_rpc
+    assert "[卡片消息]" not in parsed.combined_text
+
+
+async def test_top_level_json_xml_unknown_cq_multimsg_and_regular_xml_card():
+    from core.forward_extractor import has_forward_components
+
+    # 1) Top-level Comp.Json(com.tencent.multimsg)
+    top_json = SimpleNamespace(
+        type="Json",
+        data={
+            "app": "com.tencent.multimsg",
+            "meta": {
+                "detail": {
+                    "resid": "top_json_id",
+                    "source": "顶层JSON聊天记录",
+                    "news": [{"text": "甲: 顶层预览"}],
+                    "summary": "查看1条",
+                }
+            },
+        },
+    )
+
+    async def rpc_top_json(action: str, **kwargs):
+        if kwargs.get("id") == "top_json_id":
+            return {"messages": [{"sender": {"nickname": "甲"}, "content": [{"type": "text", "data": {"text": "顶层JSON展开成功"}}]}]}
+        return {}
+
+    ev_json = _FakeEvent(message_str="", components=[top_json], message_id="msg_top_j", call_action=rpc_top_json)
+    assert has_forward_components(ev_json) is True
+    p_json = await extract_forwards(ev_json)
+    assert p_json is not None and "顶层JSON展开成功" in p_json.combined_text
+
+    # 2) Top-level Unknown backed by raw_message["message"] XML card + malformed ampersand + regular XML card
+    raw_xml = '<msg serviceID="35" action="viewMultiMsg" brief="[聊天记录]"><item><title>A & B 聊天记录</title><title>小陈: 明早九点开会</title><summary>查看1条转发消息</summary></item></msg>'
+    ev_unknown = _FakeEvent(message_str="", components=[SimpleNamespace(type="Unknown")], message_id="msg_top_unk")
+    ev_unknown.message_obj.raw_message = {"message": [{"type": "xml", "data": {"data": raw_xml}}]}
+    assert has_forward_components(ev_unknown) is True
+    p_unk = await extract_forwards(ev_unknown)
+    assert p_unk is not None
+    assert "A & B 聊天记录" in p_unk.combined_text
+    assert "小陈: 明早九点开会" in p_unk.combined_text
+    assert "[卡片消息]" not in p_unk.combined_text
+
+    # 3) CQ-encoded nested XML + ordinary non-multimsg XML card inside string node content
+    cq_xml_multimsg = '[CQ:xml,data=&lt;msg serviceID=&quot;35&quot; action=&quot;viewMultiMsg&quot;&gt;&lt;item&gt;&lt;title&gt;CQ内嵌记录&lt;/title&gt;&lt;summary&gt;查看2条&lt;/summary&gt;&lt;/item&gt;&lt;/msg&gt;]'
+    regular_xml = '<msg serviceID="1"><item><title>周末音乐节</title><summary>点击查看演出排期</summary></item></msg>'
+    inline_nodes = Nodes(
+        [
+            Node(name="小周", uin="301", content=[cq_xml_multimsg]),
+            Node(name="小吴", uin="302", content=[{"type": "xml", "data": {"data": regular_xml}}]),
+        ]
+    )
+    ev_cq = _FakeEvent(message_str="", components=[inline_nodes], message_id="msg_cq_xml")
+    p_cq = await extract_forwards(ev_cq)
+    assert p_cq is not None
+    assert "[嵌套聊天记录（摘要）: CQ内嵌记录 | 查看2条]" in p_cq.combined_text
+    assert "[卡片:周末音乐节 - 点击查看演出排期]" in p_cq.combined_text
+    assert "[卡片消息]" not in p_cq.combined_text
