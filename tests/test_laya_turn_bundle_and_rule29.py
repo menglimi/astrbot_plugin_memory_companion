@@ -226,22 +226,21 @@ class UnifiedLayaBundleContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(dec_safe.needs_recall)
 
     def test_service_has_single_llm_summarizer_health_method_no_duplicate(self) -> None:
-        source = (ROOT / "core" / "service.py").read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        defs = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "_llm_summarizer_active_and_healthy"
-        ]
+        paths = [ROOT / "core" / "service.py", *sorted((ROOT / "core" / "runtime").glob("*.py"))]
+        defs: list[tuple[str, int]] = []
+        bad_defs: list[tuple[str, int]] = []
+        for path in paths:
+            if not path.exists():
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.name == "_llm_summarizer_active_and_healthy":
+                        defs.append((path.name, node.lineno))
+                    elif node.name == "_evaluate_turn_recall_gate":
+                        bad_defs.append((path.name, node.lineno))
         self.assertEqual(1, len(defs), f"Expected exactly 1 _llm_summarizer_active_and_healthy, found {defs}")
         # Also confirm #192's conflicting _evaluate_turn_recall_gate does NOT exist
-        bad_defs = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "_evaluate_turn_recall_gate"
-        ]
         self.assertEqual([], bad_defs)
 
 

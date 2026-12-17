@@ -32,8 +32,10 @@ from typing import Any
 
 from .models import clean_text
 from .recall_gate import (
+    LAYA_LANE_BACKGROUND_MEMORY_WRITE,
     invoke_laya_port_classify_questions,
     is_laya_port_breaker_open,
+    is_laya_port_ready,
     resolve_laya_decision_port,
 )
 
@@ -85,7 +87,15 @@ _SCAR_POLICY_RANK: dict[str, int] = {
 }
 
 _FLOAT32_TOL = 1e-3
-DEFAULT_WRITE_GATE_TIMEOUT_SECONDS = 0.35
+DEFAULT_ONLINE_WRITE_GATE_TIMEOUT_SECONDS = 1.5
+DEFAULT_WRITE_GATE_TIMEOUT_SECONDS = DEFAULT_ONLINE_WRITE_GATE_TIMEOUT_SECONDS
+DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS = 4.5
+MIN_WRITE_GATE_ASYNC_TIMEOUT_SECONDS = 1.0
+MAX_WRITE_GATE_ASYNC_TIMEOUT_SECONDS = 15.0
+WRITE_GATE_ASYNC_TIMEOUT_KEY = "memory_capture.write_gate_async_timeout_seconds"
+WRITE_GATE_ASYNC_TIMEOUT_ALIAS_KEY = "capture.write_gate_async_timeout_seconds"
+WRITE_GATE_LANE = LAYA_LANE_BACKGROUND_MEMORY_WRITE
+SUMMARY_NARRATIVE_FRAME_MAX_STATE_CHARS = 1100
 WRITE_GATE_LOGICAL_SOURCE = "memory_companion.write_gate"
 _PORT_TRANSIENT_SKIP_MARKERS = ("circuit", "rate_limit", "budget", "cooldown", "busy")
 _SELF_REPORTED_META_STANCES: frozenset[str] = frozenset({
@@ -100,6 +110,205 @@ def normalize_write_gate_engine(value: Any) -> str:
     if raw in WRITE_GATE_ENGINES:
         return raw
     return DEFAULT_WRITE_GATE_ENGINE
+
+
+def normalize_write_gate_async_timeout_seconds(
+    value: Any,
+    *,
+    default: float = DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS,
+) -> float:
+    """Validate and clamp the async summary write-gate timeout (default 4.5s, range 1.0–15.0s)."""
+    if value is None or isinstance(value, bool):
+        return float(default)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return float(default)
+    clamped = max(MIN_WRITE_GATE_ASYNC_TIMEOUT_SECONDS, min(MAX_WRITE_GATE_ASYNC_TIMEOUT_SECONDS, parsed))
+    return round(clamped, 3)
+
+
+def resolve_write_gate_async_timeout_seconds(config: Any) -> float:
+    """Read ``memory_capture.write_gate_async_timeout_seconds`` (with legacy ``capture.*`` alias)."""
+    if config is None:
+        return DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS
+    getter = getattr(config, "get", None)
+    marker = object()
+    raw: Any = marker
+    if callable(getter):
+        for key in (
+            WRITE_GATE_ASYNC_TIMEOUT_KEY,
+            WRITE_GATE_ASYNC_TIMEOUT_ALIAS_KEY,
+            "write_gate_async_timeout_seconds",
+        ):
+            try:
+                candidate = getter(key, marker)
+            except TypeError:
+                candidate = marker
+            if candidate is not marker and candidate is not None:
+                raw = candidate
+                break
+    if raw is marker and isinstance(config, Mapping):
+        for section in ("memory_capture", "capture"):
+            sub = config.get(section)
+            if isinstance(sub, Mapping) and sub.get("write_gate_async_timeout_seconds") is not None:
+                raw = sub.get("write_gate_async_timeout_seconds")
+                break
+        if raw is marker and config.get("write_gate_async_timeout_seconds") is not None:
+            raw = config.get("write_gate_async_timeout_seconds")
+    if raw is marker:
+        return DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS
+    return normalize_write_gate_async_timeout_seconds(raw)
+
+
+def _trim_head_tail(text: str, max_chars: int, *, sep: str = " … ") -> str:
+    """Losslessly preserve both opening and closing anchors when trimming long prose."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= len(sep) + 4:
+        return text[:max_chars]
+    avail = max_chars - len(sep)
+    head_len = max(1, int(avail * 0.58))
+    tail_len = max(1, avail - head_len)
+    return f"{text[:head_len].rstrip()}{sep}{text[-tail_len:].lstrip()}"
+
+
+def _is_redundant_canonical_summary(summary: str, canonical: str) -> bool:
+    """Return True when ``canonical`` duplicates ``summary`` without new narrative framing."""
+    norm_s = "".join(ch for ch in summary.lower() if ch.isalnum())
+    norm_c = "".join(ch for ch in canonical.lower() if ch.isalnum())
+    if not norm_c:
+        return True
+    if norm_c in norm_s:
+        return True
+    if len(norm_c) < 4 or len(norm_s) < 4:
+        return norm_c == norm_s
+    bigrams_c = {norm_c[i : i + 2] for i in range(len(norm_c) - 1)}
+    bigrams_s = {norm_s[i : i + 2] for i in range(len(norm_s) - 1)}
+    if not bigrams_c:
+        return True
+    overlap = len(bigrams_c & bigrams_s) / len(bigrams_c)
+    return overlap >= 0.60
+
+
+def _compact_transcript_head_tail(transcript: str, max_chars: int) -> str:
+    """Keep opening and closing turns (preserving user-initiated meta anchors) within ``max_chars``."""
+    if max_chars <= 0:
+        return ""
+    if len(transcript) <= max_chars:
+        return transcript
+    raw_lines = [clean_text(line, 110) for line in transcript.splitlines()]
+    lines = [line for line in raw_lines if line]
+    if len(lines) <= 1:
+        return _trim_head_tail(lines[0] if lines else transcript, max_chars)
+
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+
+    marker = "..."
+    head_lines: list[str] = []
+    tail_lines: list[str] = []
+    used = len(marker) + 2  # newlines around marker
+    hi_max = min(3, len(lines))
+    ti_max = min(4, len(lines))
+    left = 0
+    right = len(lines) - 1
+
+    # Prioritize 1 opening turn + 1 closing turn first, then expand head (up to 3) & tail (up to 4).
+    while left <= right and (len(head_lines) < hi_max or len(tail_lines) < ti_max):
+        progressed = False
+        if len(head_lines) < hi_max and left <= right:
+            cand = lines[left]
+            add = len(cand) + (1 if head_lines else 0)
+            if used + add <= max_chars:
+                head_lines.append(cand)
+                used += add
+                left += 1
+                progressed = True
+        if len(tail_lines) < ti_max and left <= right:
+            cand = lines[right]
+            add = len(cand) + (1 if tail_lines else 0)
+            if used + add <= max_chars:
+                tail_lines.append(cand)
+                used += add
+                right -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    if not head_lines and not tail_lines:
+        return _trim_head_tail(joined, max_chars)
+
+    tail_ordered = list(reversed(tail_lines))
+    if left <= right:
+        assembled = "\n".join([*head_lines, marker, *tail_ordered])
+    else:
+        assembled = "\n".join([*head_lines, *tail_ordered])
+    return _trim_head_tail(assembled, max_chars) if len(assembled) > max_chars else assembled
+
+
+def compact_narrative_frame_state(
+    *,
+    transcript_excerpt: str,
+    summary: str,
+    canonical_summary: str = "",
+    summary_epistemic_stance: str = "",
+    max_state_chars: int = SUMMARY_NARRATIVE_FRAME_MAX_STATE_CHARS,
+) -> dict[str, str]:
+    """Build a compact narrative-frame state whose serialized JSON stays strictly <= ``max_state_chars``."""
+    budget = max(240, int(max_state_chars))
+    raw_summary = clean_text(summary, 4000)
+    raw_canonical = clean_text(canonical_summary, 2000)
+    raw_stance = clean_text(summary_epistemic_stance, 40)
+    raw_transcript = str(transcript_excerpt or "").strip()
+
+    include_canonical = bool(
+        raw_canonical and not _is_redundant_canonical_summary(raw_summary, raw_canonical)
+    )
+    summary_cap = 360 if include_canonical else 440
+    compact_summary = _trim_head_tail(raw_summary, summary_cap)
+    compact_canonical = _trim_head_tail(raw_canonical, 160) if include_canonical else ""
+
+    state: dict[str, str] = {
+        "transcript_excerpt": "",
+        "summary": compact_summary,
+    }
+    if compact_canonical:
+        state["canonical_summary"] = compact_canonical
+    if raw_stance:
+        state["summary_epistemic_stance"] = raw_stance
+
+    def _encoded_len(payload: Mapping[str, str]) -> int:
+        return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+    overhead = _encoded_len(state)
+    # Leave headroom for JSON escaping (newlines/quotes) before final exact trim.
+    transcript_budget = max(80, budget - overhead)
+    state["transcript_excerpt"] = _compact_transcript_head_tail(raw_transcript, transcript_budget)
+
+    # Guarantee exact serialized JSON length <= budget even under heavy escaping.
+    while _encoded_len(state) > budget:
+        excess = _encoded_len(state) - budget
+        cur_t = state["transcript_excerpt"]
+        if len(cur_t) > 80:
+            next_len = max(60, len(cur_t) - max(excess, 16))
+            state["transcript_excerpt"] = _trim_head_tail(cur_t, next_len)
+            continue
+        if "canonical_summary" in state:
+            state.pop("canonical_summary", None)
+            continue
+        cur_s = state["summary"]
+        if len(cur_s) > 80:
+            next_len = max(60, len(cur_s) - max(excess, 16))
+            state["summary"] = _trim_head_tail(cur_s, next_len)
+            continue
+        break
+    return state
 
 
 @dataclass(slots=True)
@@ -564,23 +773,27 @@ class MemoryWriteGates:
             self._cb_open_until = time.monotonic() + self._cb_cooldown_seconds
 
     @staticmethod
-    def _resolve_laya_port_state(context: Any) -> tuple[str, Any | None]:
+    def _resolve_laya_port_state(
+        context: Any,
+        *,
+        lane: str | None = WRITE_GATE_LANE,
+    ) -> tuple[str, Any | None]:
         """Resolve an optional cross-plugin ``LayaDecisionPort`` supporting ``classify_questions``."""
         if context is None:
             return "unavailable", None
         port = resolve_laya_decision_port(context=context)
         if port is None or not callable(getattr(port, "classify_questions", None)):
             return "unavailable", None
-        if is_laya_port_breaker_open(port):
+        if is_laya_port_breaker_open(port, lane=lane):
             return "circuit_open", port
         is_ready_fn = getattr(port, "is_ready", None)
         if callable(is_ready_fn):
             try:
-                ready = bool(is_ready_fn())
+                ready = is_laya_port_ready(port, lane=lane)
             except Exception:
                 return "unavailable", None
             if not ready:
-                if is_laya_port_breaker_open(port):
+                if is_laya_port_breaker_open(port, lane=lane):
                     return "circuit_open", port
                 return "unavailable", None
         return "ready", port
@@ -607,23 +820,35 @@ class MemoryWriteGates:
         extractor: Callable[[Any], Any],
         debug_label: str,
         logical_source: str = WRITE_GATE_LOGICAL_SOURCE,
+        lane: str = WRITE_GATE_LANE,
+        mutate_breaker: bool | None = None,
     ) -> tuple[str, Any, str, str, int]:
         """Dispatch one write micro-gate to shared ``LayaDecisionPort`` first, then AstrBot Decision.
 
         Returns ``(status, extracted_value, provider_id, reason, elapsed_ms)`` where
         ``status`` is one of ``"ok"``, ``"unparseable"``, ``"failed"``, or ``"unavailable"``.
         """
+        from .latency import effective_model_call_timeout_seconds
+
         started = time.monotonic()
-        eff_timeout = max(0.05, float(timeout_seconds))
+        # Explicit write-gate child timeout is never silently clamped by the outer hook ceiling.
+        eff_timeout = max(
+            0.05,
+            effective_model_call_timeout_seconds(
+                float(timeout_seconds),
+                honor_explicit_child_timeout=True,
+            ),
+        )
 
         # Tier 1: Shared cross-plugin LayaDecisionPort (local/remote/jev/workers_ai/gemini_decision/astrbot).
-        port_state, port = self._resolve_laya_port_state(context)
+        port_state, port = self._resolve_laya_port_state(context, lane=lane)
         if port_state == "circuit_open":
             return "failed", None, "laya_decision_port", "laya_circuit_open", 0
         if port_state == "ready" and port is not None:
             state_json = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
             inner_timeout = max(0.05, round(eff_timeout - 0.05, 3)) if eff_timeout > 0.2 else eff_timeout
-            outer_timeout = round(eff_timeout + 0.05, 3)
+            # Align outer wait buffer (> post-timeout ledger flush) so the decision port returns cleanly.
+            outer_timeout = round(inner_timeout + 0.35, 3)
             provider_id = "laya_decision_port"
             cascade_to_astrbot = False
             try:
@@ -633,6 +858,8 @@ class MemoryWriteGates:
                     questions={head: dict(port_question_spec)},
                     logical_source=logical_source,
                     timeout_seconds=inner_timeout,
+                    lane=lane,
+                    mutate_breaker=mutate_breaker,
                 )
                 if inspect.isawaitable(call_coro):
                     async with exclude_model_call_wait():
@@ -1188,7 +1415,7 @@ class MemoryWriteGates:
         transcript_excerpt: str,
         canonical_summary: str = "",
         summary_epistemic_stance: str = "",
-        timeout_seconds: float = DEFAULT_WRITE_GATE_TIMEOUT_SECONDS,
+        timeout_seconds: float = DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS,
         min_confidence: float = 0.65,
     ) -> NarrativeFrameDecision:
         """Independently check whether a generated summary stays diegetic vs breaks the fourth wall.
@@ -1200,8 +1427,8 @@ class MemoryWriteGates:
         (``user_discussed_meta``) are never falsely flagged.
         """
         eff_engine = normalize_write_gate_engine(engine)
-        cleaned_summary = clean_text(summary, 900)
-        cleaned_transcript = clean_text(transcript_excerpt, 1400)
+        cleaned_summary = clean_text(summary, 4000)
+        cleaned_transcript = str(transcript_excerpt or "").strip()
         norm_stance = (
             clean_text(summary_epistemic_stance, 40)
             .lower()
@@ -1277,12 +1504,12 @@ class MemoryWriteGates:
             "instructions": instructions,
             "criteria": dict(criteria_map),
         }
-        state = {
-            "transcript_excerpt": cleaned_transcript,
-            "summary": cleaned_summary,
-            "canonical_summary": clean_text(canonical_summary, 600),
-            "summary_epistemic_stance": clean_text(summary_epistemic_stance, 40),
-        }
+        state = compact_narrative_frame_state(
+            transcript_excerpt=cleaned_transcript,
+            summary=cleaned_summary,
+            canonical_summary=canonical_summary,
+            summary_epistemic_stance=summary_epistemic_stance,
+        )
         status, picked, provider_id, fail_reason, elapsed_ms = await self._invoke_gate_decision(
             context=context,
             head="summary_narrative_frame",
@@ -1336,17 +1563,28 @@ class MemoryWriteGates:
 
 
 __all__ = [
+    "DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS",
+    "DEFAULT_ONLINE_WRITE_GATE_TIMEOUT_SECONDS",
     "DEFAULT_WRITE_GATE_ENGINE",
     "DEFAULT_WRITE_GATE_TIMEOUT_SECONDS",
+    "MAX_WRITE_GATE_ASYNC_TIMEOUT_SECONDS",
     "MEMORY_REACTION_CHOICES",
+    "MIN_WRITE_GATE_ASYNC_TIMEOUT_SECONDS",
     "MemoryWriteGates",
     "NARRATIVE_FRAME_CHOICES",
     "NarrativeFrameDecision",
     "ReactionGateDecision",
     "SCAR_SCENE_POLICY_CHOICES",
+    "SUMMARY_NARRATIVE_FRAME_MAX_STATE_CHARS",
+    "WRITE_GATE_ASYNC_TIMEOUT_ALIAS_KEY",
+    "WRITE_GATE_ASYNC_TIMEOUT_KEY",
     "WRITE_GATE_ENGINES",
+    "WRITE_GATE_LANE",
     "WRITE_GATE_LOGICAL_SOURCE",
     "ScarGateDecision",
     "WriteSalienceDecision",
+    "compact_narrative_frame_state",
+    "normalize_write_gate_async_timeout_seconds",
     "normalize_write_gate_engine",
+    "resolve_write_gate_async_timeout_seconds",
 ]

@@ -252,6 +252,12 @@ def evaluate_memory_lifecycle(
             historical_superseded = True
     if not historical_superseded and (status in NON_RETRIEVABLE_STATUSES or status not in ACTIVE_STATUSES):
         return LifecycleScore(False, f"validity={status}", 0.0, 0.0, 0.0)
+    if (
+        not historical_superseded
+        and _metadata(memory).get("stale") is True
+        and clean_text(_metadata(memory).get("stale_reason"), 48) == "fuzzy_correction_cascade"
+    ):
+        return LifecycleScore(False, "validity=stale_correction_cascade", 0.0, 0.0, 0.0)
 
     if not historical_superseded:
         if valid_from is not None and current < valid_from:

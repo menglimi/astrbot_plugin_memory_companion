@@ -5915,6 +5915,73 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
     box-shadow: 0 0 0 1.5px var(--accent);
   }
 }
+:root[data-motion="off"] .config-field.is-search-hit {
+  animation: none;
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+.config-miss-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--mc-radius-sm);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.config-miss-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.config-miss-copy strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.config-miss-copy span {
+  color: var(--text-2);
+}
+.config-miss-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cfg-num-slider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.cfg-num-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cfg-range {
+  flex: 1 1 96px;
+  min-width: 72px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.cfg-num-slider-row input[type="number"] {
+  width: 92px;
+  flex: 0 0 auto;
+}
+.cfg-range-bounds {
+  font-size: 11px;
+  color: var(--text-3);
+  text-align: right;
+}
 
 @media (max-width: 760px) {
   :root {
@@ -8061,6 +8128,24 @@ body:has(.mc-bi-overlay.is-open) .content {
 
 .backup-over-quota-note b {
   color: var(--warn);
+  font-weight: 600;
+}
+
+.backup-dynamic-quota-note {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: var(--mc-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.backup-dynamic-quota-note b {
+  color: var(--accent-2);
   font-weight: 600;
 }
 

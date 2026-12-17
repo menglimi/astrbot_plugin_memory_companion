@@ -177,10 +177,12 @@ class RecallGateSchemaAndConfigTests(unittest.TestCase):
 
         mode_entry = items["mode"]
         self.assertEqual("string", mode_entry["type"])
-        self.assertEqual("语义召回门控模式", mode_entry["description"])
+        self.assertEqual("短寒暄智能跳检模式", mode_entry["description"])
         self.assertEqual("auto", mode_entry["default"])
         self.assertEqual(["auto", "laya_only", "rules_only", "off"], mode_entry["options"])
-        self.assertIn("TurnIntentBundle", mode_entry["hint"])
+        self.assertIn("陪伴插件的意图理解", mode_entry["hint"])
+        self.assertNotIn("TurnIntentBundle", mode_entry["hint"])
+        self.assertIn("语义召回门控模式", mode_entry.get("search_aliases", []))
 
         timeout_entry = items["timeout_seconds"]
         self.assertEqual("float", timeout_entry["type"])

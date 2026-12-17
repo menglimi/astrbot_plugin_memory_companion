@@ -512,10 +512,15 @@ class ShutdownBarrierAndWindowsHandleHygieneTests(unittest.IsolatedAsyncioTestCa
         self._tmp.cleanup()
 
     def test_ast_zero_bare_to_thread_bypass_in_store_and_summary_batches(self) -> None:
-        allowed_by_file = {
+        allowed_by_file: dict[str, set[str]] = {
             "core/store.py": {"_run_sync", "aclose"},
             "core/summary_batches.py": {"_run_sync"},
         }
+        storage_dir = ROOT / "core" / "storage"
+        if storage_dir.is_dir():
+            for path in sorted(storage_dir.glob("*.py")):
+                rel = path.relative_to(ROOT).as_posix()
+                allowed_by_file[rel] = {"_run_sync", "aclose"} if rel == "core/storage/connection.py" else set()
         for rel_path, allowed in allowed_by_file.items():
             src = (ROOT / rel_path).read_text(encoding="utf-8")
             tree = ast.parse(src)

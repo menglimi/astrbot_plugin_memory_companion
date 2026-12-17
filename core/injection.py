@@ -22,13 +22,6 @@ from .turn_signal import message_terms
 
 MEMORY_COMPANION_INJECTION_HEADER = "<MemoryCompanion-Context>"
 MEMORY_COMPANION_INJECTION_FOOTER = "</MemoryCompanion-Context>"
-_TOOL_SUBJECT_CJK_RE = re.compile(r"(?:插件|工具|控制台)")
-_TOOL_SUBJECT_EN_RE = re.compile(r"\b(?:plugin|tool|console)\b", re.IGNORECASE)
-_TOOL_UNAVAILABLE_CJK_RE = re.compile(r"(?:无法调用|不可用|拿不到|没法刷新)")
-_TOOL_UNAVAILABLE_EN_RE = re.compile(
-    r"\b(?:unavailable|cannot call|can't call|not available|failed to call)\b",
-    re.IGNORECASE,
-)
 
 
 MEMORY_CONTEXT_RULES_HEADER = "<MemoryCompanion-Context-Rules>"
@@ -1548,7 +1541,14 @@ class InjectionComposer:
         memory: Any,
         offered_tools: set[str],
     ) -> list[str] | None:
-        """Return matched active tool names (or [] for generic conflict) if memory claims tool unavailability."""
+        """Return matched active tool names (or [] for generic conflict) if memory claims tool unavailability.
+
+        Strictly driven by structured conflict metadata (``affected_tools``,
+        ``transient_tool_failure``, ``tool_availability_claim``) from the
+        summarizer or Health Clinic offline probe (zero keyword regexes and
+        never blindly suppresses ordinary memories that happen to mention a
+        tool word like ``schedule`` / ``weather`` / ``poke``).
+        """
         if not offered_tools:
             return None
         meta = cls._metadata_dict(memory)
@@ -1574,31 +1574,6 @@ class InjectionComposer:
             # Affected tools were explicitly identified and none are currently offered.
             return None
         if meta.get("transient_tool_failure") is True or meta.get("tool_availability_claim") is True:
-            return []
-        # Positive tool_memory usage guides are exempt from heuristic text matching.
-        memory_type = clean_text(getattr(memory, "memory_type", ""), 60).lower()
-        if memory_type == "tool_memory":
-            return None
-        content = clean_text(getattr(memory, "content", ""), 800)
-        canonical = clean_text(meta.get("canonical_summary"), 800)
-        combined = f"{content}\n{canonical}".strip() if canonical and canonical != content else content
-        if not combined:
-            return None
-        has_unavail = bool(
-            _TOOL_UNAVAILABLE_CJK_RE.search(combined) or _TOOL_UNAVAILABLE_EN_RE.search(combined)
-        )
-        if not has_unavail:
-            return None
-        combined_lower = combined.lower()
-        matched_names: list[str] = []
-        for low_name, orig_name in offered_lower_map.items():
-            if len(low_name) >= 4 and re.search(
-                rf"(?<![a-z0-9_]){re.escape(low_name)}(?![a-z0-9_])", combined_lower
-            ):
-                matched_names.append(orig_name)
-        if matched_names:
-            return sorted(dict.fromkeys(matched_names))[:4]
-        if _TOOL_SUBJECT_CJK_RE.search(combined) or _TOOL_SUBJECT_EN_RE.search(combined):
             return []
         return None
 

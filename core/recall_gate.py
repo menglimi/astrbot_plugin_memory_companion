@@ -62,6 +62,8 @@ SHORT_CASUAL_MAX_CHARS = 20
 TURN_INTENT_BUNDLE_EXTRA = "_companion_v2_laya_turn_bundle"
 CORE_REPLY_CONTEXT_EXTRA = "_companion_v2_core_reply_context"
 LAYA_DECISION_PORT_ATTR = "_companion_v2_laya_decision_port"
+LAYA_LANE_FOREGROUND_REALTIME = "foreground_realtime"
+LAYA_LANE_BACKGROUND_MEMORY_WRITE = "background_memory_write"
 
 _VALID_RECALL_NEEDS = frozenset({"none", "light", "deep"})
 _SYSTEM_ONE_ERROR_PREFIX = "system one endpoint returned an invalid "
@@ -704,7 +706,54 @@ def _build_gate_state(
     return state
 
 
-def is_laya_port_breaker_open(port: Any) -> bool:
+def _call_laya_port_lane_probe(fn: Any, *, lane: str | None = None) -> Any:
+    norm_lane = clean_text(lane, 48) if lane else ""
+    if norm_lane:
+        try:
+            params = inspect.signature(fn).parameters
+            if "lane" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return fn(lane=norm_lane)
+        except (TypeError, ValueError):
+            pass
+    return fn()
+
+
+def _filter_laya_port_kwargs(
+    fn: Any,
+    optional_kwargs: Mapping[str, Any],
+    *,
+    lane: str | None = None,
+    mutate_breaker: bool | None = None,
+) -> dict[str, Any]:
+    """Filter optional LayaDecisionPort kwargs by callable signature for cross-version safety."""
+    merged = dict(optional_kwargs)
+    norm_lane = clean_text(lane, 48) if lane else ""
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        if norm_lane:
+            merged["lane"] = norm_lane
+        if mutate_breaker is not None:
+            merged["mutate_breaker"] = bool(mutate_breaker)
+        return merged
+
+    if norm_lane and (accepts_var_kw or "lane" in params):
+        merged["lane"] = norm_lane
+    if mutate_breaker is not None:
+        if accepts_var_kw or "mutate_breaker" in params:
+            merged["mutate_breaker"] = bool(mutate_breaker)
+    elif norm_lane.startswith("background_") and "mutate_breaker" in params and "lane" not in params:
+        # Single-breaker ports exposing mutate_breaker without lane isolation must not let
+        # background memory gates trip the shared foreground circuit breaker.
+        merged["mutate_breaker"] = False
+
+    if accepts_var_kw:
+        return merged
+    return {k: v for k, v in merged.items() if k in params}
+
+
+def is_laya_port_breaker_open(port: Any, *, lane: str | None = None) -> bool:
     """Return True when a cross-plugin ``LayaDecisionPort`` reports an open circuit breaker."""
     if port is None:
         return False
@@ -712,10 +761,20 @@ def is_laya_port_breaker_open(port: Any) -> bool:
     if not callable(breaker_fn):
         return False
     try:
-        state = breaker_fn()
+        state = _call_laya_port_lane_probe(breaker_fn, lane=lane)
     except Exception:
         return False
     return isinstance(state, Mapping) and str(state.get("state") or "").strip().lower() == "open"
+
+
+def is_laya_port_ready(port: Any, *, lane: str | None = None) -> bool:
+    """Return whether ``LayaDecisionPort.is_ready`` reports ready (lane-aware when supported)."""
+    if port is None:
+        return False
+    is_ready_fn = getattr(port, "is_ready", None)
+    if not callable(is_ready_fn):
+        return True
+    return bool(_call_laya_port_lane_probe(is_ready_fn, lane=lane))
 
 
 def invoke_laya_port_classify_questions(
@@ -725,6 +784,8 @@ def invoke_laya_port_classify_questions(
     questions: Mapping[str, Mapping[str, Any]],
     logical_source: str,
     timeout_seconds: float | None = None,
+    lane: str | None = None,
+    mutate_breaker: bool | None = None,
 ) -> Any:
     """Invoke ``LayaDecisionPort.classify_questions`` with signature-aware optional kwargs."""
     classify_fn = getattr(port, "classify_questions", None)
@@ -735,16 +796,12 @@ def invoke_laya_port_classify_questions(
     }
     if timeout_seconds is not None:
         optional_kwargs["timeout_seconds"] = float(timeout_seconds)
-    try:
-        sig = inspect.signature(classify_fn)
-        params = sig.parameters
-        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if accepts_var_kw:
-            kwargs = optional_kwargs
-        else:
-            kwargs = {k: v for k, v in optional_kwargs.items() if k in params}
-    except (TypeError, ValueError):
-        kwargs = optional_kwargs
+    kwargs = _filter_laya_port_kwargs(
+        classify_fn,
+        optional_kwargs,
+        lane=lane,
+        mutate_breaker=mutate_breaker,
+    )
     return classify_fn(state_text, dict(questions), **kwargs)
 
 
@@ -782,7 +839,12 @@ def build_laya_gate_status_snapshot(
     Designed for low-coupling cross-plugin status inspection (e.g. companion control
     center) with zero disk I/O, zero config mutation, and guaranteed no-throw behavior.
     """
-    from .write_gates import DEFAULT_WRITE_GATE_ENGINE, normalize_write_gate_engine
+    from .write_gates import (
+        DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS,
+        DEFAULT_WRITE_GATE_ENGINE,
+        normalize_write_gate_engine,
+        resolve_write_gate_async_timeout_seconds,
+    )
 
     try:
         recall_mode = resolve_recall_gate_mode(config)
@@ -801,6 +863,10 @@ def build_laya_gate_status_snapshot(
         write_engine = normalize_write_gate_engine(raw_write_engine)
     except Exception:
         write_engine = DEFAULT_WRITE_GATE_ENGINE
+    try:
+        write_async_timeout = round(float(resolve_write_gate_async_timeout_seconds(config)), 3)
+    except Exception:
+        write_async_timeout = DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS
     try:
         p5_recall_gate = _config_bool(
             config,
@@ -821,15 +887,18 @@ def build_laya_gate_status_snapshot(
     port = resolve_laya_decision_port(context=context) if context is not None else None
     port_attached = port is not None
     port_ready = False
-    if port is not None and not is_laya_port_breaker_open(port):
-        is_ready_fn = getattr(port, "is_ready", None)
-        if callable(is_ready_fn):
+    bg_write_port_ready = False
+    if port is not None:
+        if not is_laya_port_breaker_open(port, lane=LAYA_LANE_FOREGROUND_REALTIME):
             try:
-                port_ready = bool(is_ready_fn())
+                port_ready = is_laya_port_ready(port, lane=LAYA_LANE_FOREGROUND_REALTIME)
             except Exception:
                 port_ready = False
-        else:
-            port_ready = True
+        if not is_laya_port_breaker_open(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE):
+            try:
+                bg_write_port_ready = is_laya_port_ready(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE)
+            except Exception:
+                bg_write_port_ready = False
 
     write_circuit_open = False
     if write_gates is not None:
@@ -844,10 +913,12 @@ def build_laya_gate_status_snapshot(
         "recall_gate_mode": recall_mode,
         "recall_gate_timeout_seconds": recall_timeout,
         "write_gate_engine": write_engine,
+        "write_gate_async_timeout_seconds": write_async_timeout,
         "enable_p5_b1_recall_gate": p5_recall_gate,
         "summary_worthiness_gate_enabled": worthiness_enabled,
         "laya_port_attached": port_attached,
         "laya_port_ready": port_ready,
+        "laya_background_write_port_ready": bg_write_port_ready,
         "write_gate_circuit_open": write_circuit_open,
     }
 
@@ -859,6 +930,8 @@ def _invoke_port_ask_boolean(
     instructions: str,
     state_text: str,
     timeout_seconds: float,
+    lane: str | None = LAYA_LANE_FOREGROUND_REALTIME,
+    mutate_breaker: bool | None = None,
 ) -> Any:
     ask_fn = getattr(port, "ask_boolean", None)
     if not callable(ask_fn):
@@ -869,16 +942,12 @@ def _invoke_port_ask_boolean(
         "true_criteria": _TRUE_CRITERIA,
         "false_criteria": _FALSE_CRITERIA,
     }
-    try:
-        sig = inspect.signature(ask_fn)
-        params = sig.parameters
-        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if accepts_var_kw:
-            kwargs = optional_kwargs
-        else:
-            kwargs = {k: v for k, v in optional_kwargs.items() if k in params}
-    except (TypeError, ValueError):
-        kwargs = optional_kwargs
+    kwargs = _filter_laya_port_kwargs(
+        ask_fn,
+        optional_kwargs,
+        lane=lane,
+        mutate_breaker=mutate_breaker,
+    )
     return ask_fn(question_name, instructions, state_text, **kwargs)
 
 
@@ -1259,7 +1328,7 @@ class HybridRecallGate:
         if port is None:
             return None
 
-        if self._port_breaker_is_open(port):
+        if self._port_breaker_is_open(port, lane=LAYA_LANE_FOREGROUND_REALTIME):
             return self._fallback_decision(
                 text=text,
                 active_mode=active_mode,
@@ -1272,7 +1341,7 @@ class HybridRecallGate:
         is_ready_fn = getattr(port, "is_ready", None)
         if callable(is_ready_fn):
             try:
-                ready = bool(is_ready_fn())
+                ready = is_laya_port_ready(port, lane=LAYA_LANE_FOREGROUND_REALTIME)
             except Exception as exc:
                 return self._fallback_decision(
                     text=text,
@@ -1283,7 +1352,7 @@ class HybridRecallGate:
                     reason=f"laya_port_ready_error:{type(exc).__name__}",
                 )
             if not ready:
-                if self._port_breaker_is_open(port):
+                if self._port_breaker_is_open(port, lane=LAYA_LANE_FOREGROUND_REALTIME):
                     return self._fallback_decision(
                         text=text,
                         active_mode=active_mode,
@@ -1307,6 +1376,7 @@ class HybridRecallGate:
                 instructions=_PORT_INSTRUCTIONS,
                 state_text=state_json,
                 timeout_seconds=inner_timeout,
+                lane=LAYA_LANE_FOREGROUND_REALTIME,
             )
             if inspect.isawaitable(call_res):
                 async with exclude_model_call_wait():
@@ -1404,8 +1474,8 @@ class HybridRecallGate:
         )
 
     @staticmethod
-    def _port_breaker_is_open(port: Any) -> bool:
-        return is_laya_port_breaker_open(port)
+    def _port_breaker_is_open(port: Any, *, lane: str | None = None) -> bool:
+        return is_laya_port_breaker_open(port, lane=lane)
 
     async def _try_astrbot_decision_provider(
         self,
@@ -1709,13 +1779,13 @@ async def classify_temporal_recall_scope_via_laya(
     # ``classify_questions`` is absent or unsupported.
     port = resolve_laya_decision_port(context=context, event=event)
     if port is not None:
-        if is_laya_port_breaker_open(port):
+        if is_laya_port_breaker_open(port, lane=LAYA_LANE_FOREGROUND_REALTIME):
             return None, ""
         port_ready = True
         is_ready_fn = getattr(port, "is_ready", None)
         if callable(is_ready_fn):
             try:
-                port_ready = bool(is_ready_fn())
+                port_ready = is_laya_port_ready(port, lane=LAYA_LANE_FOREGROUND_REALTIME)
             except Exception:
                 port_ready = False
 
@@ -1732,6 +1802,7 @@ async def classify_temporal_recall_scope_via_laya(
                         questions={"temporal_recall_scope": port_question_spec},
                         logical_source="memory_companion.temporal_recall_scope",
                         timeout_seconds=inner_timeout,
+                        lane=LAYA_LANE_FOREGROUND_REALTIME,
                     )
                     if inspect.isawaitable(call_coro):
                         async with exclude_model_call_wait():
