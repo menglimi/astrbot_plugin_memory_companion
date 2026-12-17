@@ -843,6 +843,9 @@ let assemblyViewerTicket = 0;
 
 function prefersReducedMotion() {
   try {
+    if (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset && document.documentElement.dataset.motion === "off") {
+      return true;
+    }
     return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   } catch (error) {
     return false;
@@ -10266,6 +10269,12 @@ function renderBackupManagerCard(backupsRes) {
   const maxMbMin = Math.max(1, int(summary.max_total_mb_min || BACKUP_QUOTA_MIN_MB));
   const maxMbLimit = Math.max(maxMbMin, int(summary.max_total_mb_limit || BACKUP_QUOTA_MAX_MB));
   const maxBytes = Math.max(0, int(summary.max_total_bytes || maxMb * 1024 * 1024));
+  const rawEffectiveMaxBytes = int(summary.effective_max_total_bytes);
+  const rawEffectiveMaxMb = int(summary.effective_max_total_mb);
+  const dynamicQuotaApplied = Boolean(summary.dynamic_quota_applied) && rawEffectiveMaxBytes > maxBytes;
+  const effectiveMaxBytes = dynamicQuotaApplied ? rawEffectiveMaxBytes : maxBytes;
+  const effectiveMaxMb = dynamicQuotaApplied ? Math.max(maxMb, rawEffectiveMaxMb || Math.ceil(rawEffectiveMaxBytes / (1024 * 1024))) : maxMb;
+  const minKeepCopies = Math.max(1, int(summary.min_keep_copies || 3));
   const retentionDays = Math.max(1, int(summary.retention_days || 7));
   const retentionMin = Math.max(1, int(summary.retention_days_min || BACKUP_RETENTION_MIN_DAYS));
   const retentionLimit = Math.max(retentionMin, int(summary.retention_days_limit || BACKUP_RETENTION_MAX_DAYS));
@@ -10274,14 +10283,14 @@ function renderBackupManagerCard(backupsRes) {
   const usingCustomDir = Boolean(summary.using_custom_dir);
   const configuredBackupDir = compact(summary.configured_backup_dir);
   const diskFreeBytes = Math.max(0, int(summary.disk_free_bytes));
-  const usagePct = maxBytes > 0 ? Math.min(100, Math.round((totalBytes / maxBytes) * 1000) / 10) : 0;
-  const isOverQuota = maxBytes > 0 && totalBytes > maxBytes;
+  const usagePct = effectiveMaxBytes > 0 ? Math.min(100, Math.round((totalBytes / effectiveMaxBytes) * 1000) / 10) : 0;
+  const isOverQuota = effectiveMaxBytes > 0 && totalBytes > effectiveMaxBytes;
   const latestSnapBytes =
     (list[0] && int(list[0].size_bytes) > 0 ? int(list[0].size_bytes) : 0) ||
     int(summary.db_size_bytes) ||
     totalBytes;
   const fillTone = isOverQuota || usagePct >= 95 ? " is-danger" : usagePct >= 80 ? " is-warn" : "";
-  const maxDisplayLabel = maxMb > 0 ? (maxMb >= 1024 ? formatBackupMbLabel(maxMb) + "（" + maxMb + " MB）" : maxMb + " MB") : "不限";
+  const maxDisplayLabel = effectiveMaxMb > 0 ? (effectiveMaxMb >= 1024 ? formatBackupMbLabel(effectiveMaxMb) + "（" + effectiveMaxMb + " MB）" : effectiveMaxMb + " MB") : "不限";
 
   const kpis =
     '<div class="db-kpi-grid">' +
@@ -10293,7 +10302,7 @@ function renderBackupManagerCard(backupsRes) {
       '<div class="db-kpi">' +
         '<span class="db-kpi-label">备份总占用</span>' +
         '<strong class="db-kpi-val">' + esc(fmtBytes(totalBytes)) + "</strong>" +
-        '<span class="db-kpi-sub">上限 ' + esc(maxMb > 0 ? formatBackupMbLabel(maxMb) : "不限") + "</span>" +
+        '<span class="db-kpi-sub">' + esc(dynamicQuotaApplied ? "动态保底上限 " + formatBackupMbLabel(effectiveMaxMb) : ("上限 " + (maxMb > 0 ? formatBackupMbLabel(maxMb) : "不限"))) + "</span>" +
       "</div>" +
       '<div class="db-kpi">' +
         '<span class="db-kpi-label">每日滚动策略</span>' +
@@ -10312,7 +10321,12 @@ function renderBackupManagerCard(backupsRes) {
         "<b>当前已超出滚动备份空间配额</b>" +
         "<span>当前单份快照约 " + esc(fmtBytes(latestSnapBytes)) + "，超出配额时仍会安全保留最新 1 份；如需保留多天历史快照，请直接在下方调高「滚动备份空间配额」并保存。</span>" +
       "</div>"
-    : "";
+    : dynamicQuotaApplied
+      ? '<div class="backup-dynamic-quota-note" role="status">' +
+          "<b>已启用大库动态保底配额</b>" +
+          "<span>当前数据库较大，系统已自动将实际生效配额放宽至 " + esc(formatBackupMbLabel(effectiveMaxMb)) + "（原配置 " + esc(formatBackupMbLabel(maxMb)) + "），确保滚动备份至少保留最近 " + esc(fmtInt(minKeepCopies)) + " 份快照。</span>" +
+        "</div>"
+      : "";
 
   const capBox =
     '<div class="backup-cap-box">' +
@@ -13091,6 +13105,7 @@ const CONFIG_COMMON_KEYS = {
     "capture_bot_responses",
     "extract_stable_facts",
     "write_gate_engine",
+    "write_gate_async_timeout_seconds",
   ],
   scope_control: [
     "private_capture_enabled",
@@ -13249,10 +13264,10 @@ const CONFIG_OPTION_LABELS = {
     FULL: "FULL（每次提交强刷磁盘 · 防断电）",
   },
   "recall_gate.mode": {
-    auto: "自动复用决策总线并安全降级（auto · 推荐）",
-    laya_only: "仅使用语义决策（laya_only）",
-    rules_only: "仅使用本地规则（rules_only）",
-    off: "关闭语义召回门控（off）",
+    auto: "智能自动（推荐）",
+    laya_only: "始终由语义模型判断",
+    rules_only: "仅用本机快速规则",
+    off: "关闭（每次都完整检索）",
   },
 };
 
@@ -13523,6 +13538,44 @@ defineView("config", {
     const schema = data.schema || {};
     const values = data.values || {};
     const modules = Object.keys(schema).filter((m) => !(schema[m] && schema[m].invisible === true));
+    const target = typeof configSearchState === "object" && configSearchState.pendingTarget;
+    let configMissBanner = "";
+    if (target) {
+      const rawPath = compact(target.rawPath) || (target.moduleId ? target.moduleId + "." + target.fieldKey : compact(target.fieldKey));
+      const isSingleSeg = Boolean(rawPath && !rawPath.includes("."));
+      const matches = [];
+      for (const moduleId of modules) {
+        for (const [fieldKey, item] of Object.entries(visibleSchemaItems(schema[moduleId]))) {
+          const exactFull = rawPath === moduleId + "." + fieldKey;
+          const exactSingle = isSingleSeg && rawPath === fieldKey;
+          const aliasHit = Array.isArray(item.search_aliases) && item.search_aliases.includes(rawPath);
+          if (exactFull || exactSingle || aliasHit) {
+            matches.push({ moduleId, fieldKey, exactFull, exactSingle });
+          }
+        }
+      }
+      const exactFullMatch = matches.find((m) => m.exactFull);
+      const exactSingles = matches.filter((m) => m.exactSingle);
+      const resolved = exactFullMatch || (exactSingles.length === 1 ? exactSingles[0] : (matches.length === 1 ? matches[0] : null));
+      if (!resolved) {
+        configSearchState.pendingTarget = null;
+        const missTitle = matches.length ? "这条设置路径对应多个选项" : "未找到对应的设置项";
+        const missDesc = matches.length
+          ? "当前路径同时匹配了多个模块的配置，已为你保留完整左侧导航，试试直接搜索关键词。"
+          : "这项设置可能已更名或迁移，已为你保留左侧模块导航，试试直接搜索关键词定位。";
+        configMissBanner =
+          '<div class="config-miss-banner" role="status">' +
+            '<div class="config-miss-copy"><strong>' + esc(missTitle) + "</strong><span>" + esc(missDesc) + "</span></div>" +
+            '<div class="config-miss-actions">' +
+              '<button class="btn is-sm is-primary" type="button" data-open-config-search>打开全局搜索</button>' +
+              '<button class="btn is-sm" type="button" data-dismiss-config-miss aria-label="关闭提示">知道了</button>' +
+            "</div>" +
+          "</div>";
+      } else {
+        state.configModule = target.moduleId = resolved.moduleId;
+        target.fieldKey = resolved.fieldKey;
+      }
+    }
     if (!modules.includes(state.configModule)) state.configModule = modules[0] || "appearance";
     const moduleId = state.configModule;
     const moduleSchema = schema[moduleId] || { items: {} };
@@ -13596,7 +13649,34 @@ defineView("config", {
             input =
               '<label class="switch"><input type="checkbox" id="cfg_' + esc(key) + '"' + (value ? " checked" : "") + ' /><span class="switch-track"></span><span>' + (value ? "已启用" : "已关闭") + "</span></label>";
           } else if (item.type === "int" || item.type === "float" || item.type === "number") {
-            input = '<input type="number" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" step="' + (item.type === "float" ? "0.01" : "1") + '" />';
+            const sliderObj = item.slider && typeof item.slider === "object" ? item.slider : null;
+            const rawMin = item.min !== undefined && item.min !== null ? item.min : (sliderObj && sliderObj.min !== undefined ? sliderObj.min : null);
+            const rawMax = item.max !== undefined && item.max !== null ? item.max : (sliderObj && sliderObj.max !== undefined ? sliderObj.max : null);
+            const rawStep = (sliderObj && sliderObj.step !== undefined && sliderObj.step !== null)
+              ? sliderObj.step
+              : (item.step !== undefined && item.step !== null ? item.step : (item.type === "float" ? "0.01" : "1"));
+            const hasMin = rawMin !== null && rawMin !== "" && Number.isFinite(Number(rawMin));
+            const hasMax = rawMax !== null && rawMax !== "" && Number.isFinite(Number(rawMax));
+            const numVal = value === undefined || value === null ? "" : value;
+            const attrs =
+              (hasMin ? ' min="' + esc(rawMin) + '"' : "") +
+              (hasMax ? ' max="' + esc(rawMax) + '"' : "") +
+              ' step="' + esc(rawStep) + '"';
+            const numInput = '<input type="number" id="cfg_' + esc(key) + '" value="' + esc(numVal) + '"' + attrs + " />";
+            if (sliderObj && hasMin && hasMax && !locked) {
+              const unitText = /（秒）|\(秒\)|秒/.test(desc) ? " 秒" : (/（MB）|\(MB\)|MB/.test(desc) ? " MB" : (/（天）|\(天\)|天/.test(desc) ? " 天" : ""));
+              const rangeVal = numVal === "" ? Number(rawMin) : Math.min(Number(rawMax), Math.max(Number(rawMin), Number(numVal)));
+              input =
+                '<div class="cfg-num-slider-wrap">' +
+                  '<div class="cfg-num-slider-row">' +
+                    '<input type="range" class="cfg-range" data-range-for="cfg_' + esc(key) + '" value="' + esc(rangeVal) + '"' + attrs + ' aria-hidden="true" tabindex="-1" />' +
+                    numInput +
+                  "</div>" +
+                  '<div class="cfg-range-bounds">' + esc(rawMin) + " – " + esc(rawMax) + esc(unitText) + "</div>" +
+                "</div>";
+            } else {
+              input = numInput;
+            }
           } else if (item.type === "list" || Array.isArray(value)) {
             input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(Array.isArray(value) ? value.join(",") : compact(value)) + '" />';
           } else {
@@ -13634,6 +13714,7 @@ defineView("config", {
       '<div class="config-layout">' +
       '<nav class="config-nav" aria-label="配置模块">' + nav + "</nav>" +
       '<div class="config-main">' +
+        configMissBanner +
         card(
           moduleLabel(moduleId, moduleSchema),
           moduleSubtitle(moduleId, moduleSchema),
@@ -13767,14 +13848,49 @@ defineView("config", {
       });
     });
 
+    $$("input.cfg-range[data-range-for]", node).forEach((rangeEl) => {
+      const targetId = rangeEl.dataset && rangeEl.dataset.rangeFor;
+      const numEl = targetId ? $("#" + targetId, node) : null;
+      if (!numEl) return;
+      rangeEl.addEventListener("input", () => {
+        numEl.value = rangeEl.value;
+      });
+      numEl.addEventListener("input", () => {
+        const n = Number(numEl.value);
+        if (Number.isFinite(n)) {
+          const mn = Number(rangeEl.min);
+          const mx = Number(rangeEl.max);
+          rangeEl.value = String(Math.min(mx, Math.max(mn, n)));
+        }
+      });
+    });
+
+    const dismissMissBtn = $("[data-dismiss-config-miss]", node);
+    if (dismissMissBtn) {
+      dismissMissBtn.addEventListener("click", () => {
+        const banner = dismissMissBtn.closest(".config-miss-banner");
+        if (banner && typeof banner.remove === "function") banner.remove();
+      });
+    }
+
     bindSmoothDetails(node);
     if (state.configModule === "appearance") {
       mountAppearanceStudioSection(node, data);
     }
 
+    const navEl = $(".config-nav", node);
     const activeNav = $(".config-nav button.is-active", node);
-    if (activeNav && !configSearchState.pendingTarget && typeof activeNav.scrollIntoView === "function") {
-      try { activeNav.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (error) { /* 忽略 */ }
+    if (navEl && activeNav) {
+      try {
+        if (Number(navEl.scrollHeight || 0) > Number(navEl.clientHeight || 0) + 1) {
+          const targetTop = Math.max(0, Number(activeNav.offsetTop || 0) - Math.round((Number(navEl.clientHeight || 0) - Number(activeNav.offsetHeight || 0)) / 2));
+          navEl.scrollTop = targetTop;
+        }
+        if (Number(navEl.scrollWidth || 0) > Number(navEl.clientWidth || 0) + 1) {
+          const targetLeft = Math.max(0, Number(activeNav.offsetLeft || 0) - Math.round((Number(navEl.clientWidth || 0) - Number(activeNav.offsetWidth || 0)) / 2));
+          navEl.scrollLeft = targetLeft;
+        }
+      } catch (error) { /* 忽略 */ }
     }
     applyPendingConfigFocus(node);
   },
@@ -17741,7 +17857,33 @@ function currentPageHash() {
 
 function parseDeepLinkParams(options) {
   const preferHash = Boolean(options && options.preferHash);
-  const out = { view: "", module: "", field: "", focus: "" };
+  const out = { view: "", module: "", field: "", focus: "", rawConfigPath: "" };
+  const applyConfigPath = (params, allowOverwrite) => {
+    if (!params || !params.has("config_path")) return;
+    if (!allowOverwrite && out.rawConfigPath) return;
+    const paths = params.getAll("config_path");
+    out.view = "config";
+    out.focus = "";
+    if (paths.length === 1) {
+      const rawPath = compact(paths[0]);
+      out.rawConfigPath = rawPath;
+      if (!rawPath) {
+        out.module = "invalid";
+        out.field = "invalid";
+      } else if (rawPath.includes(".")) {
+        const parts = rawPath.split(".");
+        out.module = parts.shift() || "invalid";
+        out.field = parts.join(".") || "invalid";
+      } else {
+        out.module = "";
+        out.field = rawPath;
+      }
+    } else {
+      out.rawConfigPath = "";
+      out.module = "invalid";
+      out.field = "invalid";
+    }
+  };
   try {
     const search = currentPageSearch();
     if (search && typeof URLSearchParams === "function") {
@@ -17750,6 +17892,7 @@ function parseDeepLinkParams(options) {
       out.module = compact(params.get("module"));
       out.field = compact(params.get("field"));
       out.focus = compact(params.get("focus"));
+      applyConfigPath(params, true);
     }
   } catch (error) { /* 忽略非法查询串 */ }
   try {
@@ -17764,12 +17907,14 @@ function parseDeepLinkParams(options) {
         if (preferHash || !out.module) out.module = compact(hp.get("module")) || out.module;
         if (preferHash || !out.field) out.field = compact(hp.get("field")) || out.field;
         if (preferHash || !out.focus) out.focus = compact(hp.get("focus")) || out.focus;
+        applyConfigPath(hp, preferHash || !out.view || !out.field);
       } else if (/^[a-z0-9_-]+$/i.test(head) && (preferHash || !out.view)) {
         out.view = head;
         if (preferHash) {
           out.module = "";
           out.field = "";
           out.focus = "";
+          out.rawConfigPath = "";
         }
       }
       if (hashQuery && typeof URLSearchParams === "function") {
@@ -17778,6 +17923,7 @@ function parseDeepLinkParams(options) {
         if (preferHash || !out.module) out.module = compact(qp.get("module")) || out.module;
         if (preferHash || !out.field) out.field = compact(qp.get("field")) || out.field;
         if (preferHash || !out.focus) out.focus = compact(qp.get("focus")) || out.focus;
+        applyConfigPath(qp, preferHash || !out.rawConfigPath);
       }
     }
   } catch (error) { /* 忽略非法 hash */ }
@@ -17788,10 +17934,11 @@ function applyDeepLinkState(deepLink) {
   if (!deepLink || !deepLink.view || !VIEWS[deepLink.view] || VIEWS[deepLink.view].hidden) return "";
   if (deepLink.view === "config") {
     if (deepLink.module) state.configModule = deepLink.module;
-    if (deepLink.module && deepLink.field) {
+    if (deepLink.field || deepLink.rawConfigPath) {
       configSearchState.pendingTarget = {
-        moduleId: deepLink.module,
-        fieldKey: deepLink.field,
+        moduleId: deepLink.module || "",
+        fieldKey: deepLink.field || "",
+        rawPath: deepLink.rawConfigPath || "",
         isAdvanced: false,
       };
     }

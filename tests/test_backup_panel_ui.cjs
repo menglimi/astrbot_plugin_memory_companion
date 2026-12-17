@@ -617,3 +617,30 @@ test("Ctrl+K 索引包含「滚动备份空间配额」「配额」「备份上�
   assert.equal(state.pendingViewFocus.viewId, "migrate");
   assert.equal(state.pendingViewFocus.target, "backupManagerCard");
 });
+
+test("renderBackupManagerCard 尊重后端 effective_max_total_bytes 与 dynamic_quota_applied，不误报红警", () => {
+  const { renderBackupManagerCard } = loadBackupRenderRuntime();
+  const html = renderBackupManagerCard({
+    ok: true,
+    data: {
+      summary: {
+        total_count: 2,
+        total_bytes: 1200 * 1024 * 1024,
+        db_size_bytes: 600 * 1024 * 1024,
+        max_total_mb: 512,
+        max_total_bytes: 512 * 1024 * 1024,
+        effective_max_total_mb: 2070,
+        effective_max_total_bytes: 2070 * 1024 * 1024,
+        min_keep_copies: 3,
+        dynamic_quota_applied: true,
+        retention_days: 7,
+        daily_enabled: true,
+      },
+      backups: [],
+    },
+  });
+  assert.doesNotMatch(html, /当前已超出滚动备份空间配额/, "在动态保底配额内不应误报超额红警");
+  assert.match(html, /已启用大库动态保底配额/);
+  assert.match(html, /动态保底上限/);
+  assert.match(html, /至少保留最近 3 份快照/);
+});
