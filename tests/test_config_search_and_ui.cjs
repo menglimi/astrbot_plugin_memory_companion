@@ -3463,3 +3463,89 @@ test("search jump contract: 100% renderConfig DOM parity, thinking/coalesce Top-
   assert.equal(perfCls.has("is-search-hit"), true);
   assert.equal(Boolean(perfFocusArgs && perfFocusArgs.preventScroll === true), true);
 });
+
+test("配置面板深链与交互：支持 #config?config_path=... Hash深链、单段别名、长侧栏滚动、未命中保留导航、数值 min/max/step 滑块及 data-motion=off", () => {
+  const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
+  const loc = { search: "", hash: "#config?config_path=memory_capture.write_gate_async_timeout_seconds", href: "http://127.0.0.1/#config?config_path=memory_capture.write_gate_async_timeout_seconds" };
+  const docEl = { dataset: {} };
+  const ctx = vm.createContext({
+    console, URL, URLSearchParams,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn) => fn(),
+    location: loc,
+    navigator: { platform: "Win32", userAgent: "Win64" },
+    document: {
+      readyState: "loading",
+      documentElement: docEl,
+      body: { classList: { add: () => {}, remove: () => {}, toggle: () => {} }, appendChild: () => {} },
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ addEventListener: () => {}, classList: { add: () => {}, remove: () => {}, toggle: () => {} }, setAttribute: () => {} }),
+    },
+    window: {
+      MemorySearchEngine: engine,
+      location: loc,
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      requestAnimationFrame: (fn) => fn(),
+      matchMedia: () => ({ matches: false }),
+    },
+  });
+  vm.runInContext(appSource, ctx);
+
+  // 1) Hash #config?config_path=... works
+  const pHash = vm.runInContext("parseDeepLinkParams()", ctx);
+  assert.equal(pHash.view, "config");
+  assert.equal(pHash.module, "memory_capture");
+  assert.equal(pHash.field, "write_gate_async_timeout_seconds");
+
+  // 2) Single-segment key ?config_path=write_gate_async_timeout_seconds resolves cleanly
+  loc.hash = "";
+  loc.search = "?config_path=write_gate_async_timeout_seconds";
+  const pSingle = vm.runInContext("parseDeepLinkParams()", ctx);
+  assert.equal(pSingle.view, "config");
+  assert.equal(pSingle.module, "");
+  assert.equal(pSingle.field, "write_gate_async_timeout_seconds");
+  assert.equal(pSingle.rawConfigPath, "write_gate_async_timeout_seconds");
+
+  // 3) config.render resolves single-segment key, renders min/max/step + slider, and keeps nav on miss
+  vm.runInContext(`state.configSchema = { schema: ${JSON.stringify(realSchema)}, values: {} };`, ctx);
+  vm.runInContext("applyDeepLinkState(parseDeepLinkParams())", ctx);
+  const resolvedHtml = vm.runInContext("VIEWS.config.render(state.configSchema)", ctx);
+  assert.match(resolvedHtml, /data-config-field="write_gate_async_timeout_seconds"/);
+  assert.match(resolvedHtml, /id="cfg_write_gate_async_timeout_seconds"[^>]*min="1"[^>]*max="15"[^>]*step="0\.5"/);
+  assert.match(resolvedHtml, /type="range"[^>]*data-range-for="cfg_write_gate_async_timeout_seconds"/);
+
+  // Missing config_path preserves .config-layout left sidebar nav and shows soft banner
+  loc.search = "?config_path=nonexistent.missing_key";
+  vm.runInContext("applyDeepLinkState(parseDeepLinkParams())", ctx);
+  const missHtml = vm.runInContext("VIEWS.config.render(state.configSchema)", ctx);
+  assert.match(missHtml, /class="config-layout"/);
+  assert.match(missHtml, /class="config-nav"/);
+  assert.match(missHtml, /class="config-miss-banner"/);
+  assert.match(missHtml, /data-open-config-search/);
+
+  // 4) config.mount scrolls .config-nav container to active module even when pendingTarget is set
+  const fakeNav = { scrollHeight: 1200, clientHeight: 400, scrollTop: 0, scrollWidth: 220, clientWidth: 220, scrollLeft: 0 };
+  const fakeActiveNavItem = { offsetTop: 850, offsetHeight: 40, offsetLeft: 0, offsetWidth: 200 };
+  const fakeNode = {
+    querySelector: (sel) => {
+      if (sel === ".config-nav") return fakeNav;
+      if (sel === ".config-nav button.is-active") return fakeActiveNavItem;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  ctx.__fakeNode = fakeNode;
+  vm.runInContext('configSearchState.pendingTarget = { moduleId: "memory_capture", fieldKey: "write_gate_async_timeout_seconds" }; VIEWS.config.mount(__fakeNode, state.configSchema);', ctx);
+  assert.ok(fakeNav.scrollTop > 500, "long config-nav sidebar must scroll to active module even with pendingTarget");
+
+  // 5) prefersReducedMotion honors data-motion="off"
+  assert.equal(vm.runInContext("prefersReducedMotion()", ctx), false);
+  docEl.dataset.motion = "off";
+  assert.equal(vm.runInContext("prefersReducedMotion()", ctx), true);
+});

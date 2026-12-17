@@ -15,7 +15,9 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat as stat_mod
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -60,7 +62,7 @@ def compute_effective_max_total_mb(
         return safe_cfg_mb
     db_mb = safe_db_bytes / (1024 * 1024)
     floor_mb = int(math.ceil(db_mb * safe_keep * max(1.0, float(headroom_factor))))
-    return max(safe_cfg_mb, floor_mb)
+    return min(MAX_TOTAL_MB, max(safe_cfg_mb, floor_mb))
 
 
 def compute_effective_max_total_bytes(
@@ -80,7 +82,7 @@ def compute_effective_max_total_bytes(
     if safe_db_bytes <= 0 or safe_keep <= 0:
         return safe_cfg_bytes
     floor_bytes = int(math.ceil(safe_db_bytes * safe_keep * max(1.0, float(headroom_factor))))
-    return max(safe_cfg_bytes, floor_bytes)
+    return min(MAX_TOTAL_MB * 1024 * 1024, max(safe_cfg_bytes, floor_bytes))
 
 
 def clamp_backup_max_total_mb(value: Any, *, default: int = DEFAULT_MAX_TOTAL_MB) -> int:
@@ -135,10 +137,63 @@ _FORBIDDEN_POSIX_ROOT_DIRS = frozenset(
 )
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """Detect symlinks and Windows NTFS directory junctions."""
-    if path.is_symlink():
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+_WINDOWS_LEGACY_MAX_PATH = 259
+_BACKUP_FILENAME_HEADROOM_CHARS = 80
+_WINDOWS_TRANSIENT_LOCK_WINERRORS = frozenset({5, 32, 33})
+
+
+def _windows_long_paths_enabled() -> bool:
+    if os.name != "nt":
         return True
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\FileSystem",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+            return bool(int(val) == 1)
+    except Exception:
+        return False
+
+
+def _replace_file_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    max_attempts: int = 6,
+    base_delay: float = 0.03,
+) -> None:
+    """Atomic ``os.replace`` with bounded backoff for Windows Defender / indexer transient locks."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_transient = isinstance(exc, PermissionError) or (
+                os.name == "nt" and winerr in _WINDOWS_TRANSIENT_LOCK_WINERRORS
+            )
+            if not is_transient or attempt + 1 >= attempts:
+                raise
+            time.sleep(min(0.25, base_delay * (2**attempt)))
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Detect symlinks and Windows NTFS directory junctions without misflagging 8.3 short paths."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
     is_junction = getattr(path, "is_junction", None)
     if callable(is_junction):
         try:
@@ -148,11 +203,10 @@ def _is_reparse_or_symlink(path: Path) -> bool:
             pass
     if os.name == "nt":
         try:
-            if path.exists():
-                raw_abs = os.path.normcase(os.path.abspath(str(path)))
-                raw_real = os.path.normcase(os.path.realpath(str(path)))
-                if raw_real != raw_abs:
-                    return True
+            st = os.lstat(str(path))
+            attrs = getattr(st, "st_file_attributes", 0)
+            if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+                return True
         except OSError:
             pass
     return False
@@ -198,6 +252,12 @@ def validate_custom_backup_dir(
     raw_parts = [part for part in re.split(r"[\\/]+", cleaned) if part]
     if ".." in raw_parts:
         raise ValueError("自动备份保存目录不允许包含上级目录跳转（..）")
+    for part in raw_parts:
+        if len(part) == 2 and part[1] == ":":
+            continue
+        base_part = part.rstrip(" .").split(".", 1)[0].casefold()
+        if base_part in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ValueError("自动备份保存目录包含系统保留设备名（如 CON/NUL/PRN），请填写普通文件夹路径")
 
     # Reject POSIX system roots even when passed on Windows or cross-platform tests.
     if cleaned.startswith("/") and not (len(cleaned) >= 3 and cleaned[1] == ":"):
@@ -244,13 +304,20 @@ def validate_custom_backup_dir(
         if resolved == live_db_path or resolved == live_db_path.parent:
             raise ValueError("不能直接将记忆主库所在目录设为备份目录，请使用 backups 子目录或其他独立目录")
 
+    if os.name == "nt" and not _windows_long_paths_enabled():
+        effective_dir_len = max(len(cleaned), len(str(resolved)))
+        if effective_dir_len + _BACKUP_FILENAME_HEADROOM_CHARS > _WINDOWS_LEGACY_MAX_PATH:
+            raise ValueError(
+                "自动备份保存目录路径过长（Windows 默认路径上限 260 字符，需为快照文件名预留 80 字符余量，请改用更短路径）"
+            )
+
     if check_writable:
         try:
             resolved.mkdir(parents=True, exist_ok=True)
             _best_effort_chmod(resolved, 0o700)
             if _is_reparse_or_symlink(resolved) or not resolved.is_dir():
                 raise ValueError("备份目录不是有效的本地文件夹")
-            probe = resolved / f".backup_write_probe_{secrets.token_hex(4)}.tmp"
+            probe = resolved / f".memory_companion.daily_auto.probe_{secrets.token_hex(8)}.db.scoped.tmp"
             try:
                 probe.write_bytes(b"ok")
             finally:
@@ -538,7 +605,7 @@ class BackupManager:
         try:
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             _best_effort_chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.manifest_path)
+            _replace_file_with_retry(tmp_path, self.manifest_path)
         finally:
             if tmp_path.exists():
                 try:
@@ -727,7 +794,7 @@ class BackupManager:
             _check_cancelled()
             stat = temp_path.stat()
             _best_effort_chmod(temp_path, 0o600)
-            os.replace(temp_path, final_path)
+            _replace_file_with_retry(temp_path, final_path)
         except BackupError:
             _cleanup_sqlite_sidecars(temp_path)
             if temp_path.exists():

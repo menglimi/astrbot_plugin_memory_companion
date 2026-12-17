@@ -37,6 +37,10 @@ from astrbot_plugin_memory_companion.core.tool_schema import (  # noqa: E402
 )
 
 
+_FIXED_LOCAL_NOW = datetime(2026, 6, 15, 14, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+_FIXED_UTC_NOW = _FIXED_LOCAL_NOW.astimezone(timezone.utc)
+
+
 def _iso_utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -104,7 +108,7 @@ def _memory(
     occurred_at: str = "",
     subject_kind: str = "user",
 ) -> MemoryRecord:
-    ts = occurred_at or _iso_utc(datetime.now(timezone.utc))
+    ts = occurred_at or _iso_utc(_FIXED_UTC_NOW)
     session_id = (
         f"{platform}:GroupMessage:{group_id}"
         if scope == "group"
@@ -200,6 +204,15 @@ class TargetedPersonRecallContractTests(unittest.TestCase):
 
 class TargetedPersonRecallServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        # Anchor local clock to deterministic midday so `now - 10min` never crosses
+        # midnight into yesterday when the suite runs during 00:00-00:10 local time.
+        for target_path in (
+            "astrbot_plugin_memory_companion.core.time_intent._now",
+            "astrbot_plugin_memory_companion.core.local_time.local_now",
+        ):
+            clock_patch = patch(target_path, return_value=_FIXED_LOCAL_NOW)
+            clock_patch.start()
+            self.addCleanup(clock_patch.stop)
         self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
         self.service = MemoryCompanionService(
@@ -229,7 +242,7 @@ class TargetedPersonRecallServiceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.service.close)
 
     async def _seed_identities_and_all_green_acl(self) -> datetime:
-        now = datetime.now(timezone.utc)
+        now = _FIXED_UTC_NOW
         await self.service.store.upsert_identity(
             platform="onebot",
             entity=EntityRef(kind="user", id="u-alpha", name="林秋"),

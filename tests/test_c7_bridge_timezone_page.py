@@ -47,7 +47,8 @@ class BridgeNegativeProbeTests(unittest.TestCase):
 class C7StaticBoundaryTests(unittest.TestCase):
     def test_service_uses_configured_local_timezone_for_wall_clock_checks(self):
         """墙钟时间跟随 AstrBot 全局 timezone，不再写死也不回退系统时区。"""
-        source = (ROOT / "core" / "service.py").read_text(encoding="utf-8")
+        service_paths = [ROOT / "core" / "service.py", *sorted((ROOT / "core" / "runtime").glob("*.py"))]
+        source = "\n".join(p.read_text(encoding="utf-8") for p in service_paths if p.exists())
         self.assertIn("bind_timezone_provider(self._host_timezone_name)", source)
         self.assertIn('config.get("timezone")', source)
         self.assertIn("datetime.now(local_tz())", source)

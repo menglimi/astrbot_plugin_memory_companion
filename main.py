@@ -397,11 +397,26 @@ class MemoryCompanionPlugin(Star):
             stage = "memory_hook"
             await self.service.handle_llm_request(event, req)
 
+        # Explicit child timeout priority: outer hook ceiling must be >= every configured child model timeout.
+        cfg = getattr(self.service, "config", None)
+        child_wait_ceiling = MAX_HOOK_MODEL_CALL_WAIT_SECONDS
+        if cfg is not None:
+            try:
+                child_wait_ceiling = max(
+                    MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
+                    float(cfg.int("retrieval_advanced.embedding_timeout_ms", 2000)) / 1000.0,
+                    float(cfg.int("retrieval_advanced.rerank_timeout_ms", 5000)) / 1000.0,
+                    float(cfg.float("recall_gate.timeout_seconds", 1.2)),
+                    float(cfg.float("memory_capture.write_gate_async_timeout_seconds", 4.5)),
+                )
+            except Exception:
+                child_wait_ceiling = MAX_HOOK_MODEL_CALL_WAIT_SECONDS
+
         try:
             await await_with_memory_hook_budget(
                 initialize_and_handle_request(),
                 budget,
-                max_model_call_wait_seconds=MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
+                max_model_call_wait_seconds=child_wait_ceiling,
             )
         except asyncio.TimeoutError:
             self._log_hook_budget_timeout(
@@ -819,6 +834,41 @@ class MemoryCompanionPlugin(Star):
         except Exception as exc:
             logger.warning("[MemoryCompanion] 主动记忆工具调用失败: %s", exc, exc_info=True)
             result = {"ok": False, "error": "memory write failed"}
+        return json_dumps(result)
+
+    @filter.llm_tool(name="memory_companion_correct")
+    async def memory_companion_correct_tool(
+        self,
+        event: AstrMessageEvent,
+        mode: str = "preview",
+        instruction: str = "",
+        plan_token: str = "",
+        selected_ids: list[str] | None = None,
+    ) -> str:
+        """按用户自然语言纠正、更新或抹除已有长期记忆（两步安全闭环：先 preview 预览方案并向用户自然确认，用户同意后再传 plan_token 调用 apply 落库并自动刷新关联摘要与画像）。
+
+        Args:
+            mode(string): preview（检索匹配并生成修改预览，不改库）或 apply（用户明确同意后凭 plan_token 执行修改并级联刷新）。
+            instruction(string): 用户的自然语言纠错或近况变更描述（preview 必填，例如更正记错的偏好、搬家换工作或要求忘掉某条错误记录）。
+            plan_token(string): apply 模式必填，填入上一步 preview 返回的确认令牌。
+            selected_ids(array[string]): 可选，仅执行预览清单中用户指定的部分记忆编号。
+        """
+        blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
+        if blocked is not None:
+            return blocked
+        if not self.service.config.bool("retrieval.fuzzy_correction_enabled", True):
+            return json_dumps({"ok": False, "code": "fuzzy_correction_disabled", "error": "fuzzy correction disabled"})
+        try:
+            result = await self.service.tool_correct_memory(
+                event,
+                mode=str(mode or "preview"),
+                instruction=str(instruction or ""),
+                plan_token=str(plan_token or ""),
+                selected_ids=list(selected_ids) if isinstance(selected_ids, list) else None,
+            )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 模糊纠错工具调用失败: %s", exc, exc_info=True)
+            result = {"ok": False, "code": "memory_correct_failed", "error": "memory correction failed"}
         return json_dumps(result)
 
     @filter.llm_tool(name="memory_companion_core_memory")

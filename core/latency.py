@@ -161,28 +161,26 @@ def _discard_awaitable(awaitable: Any) -> None:
 MAX_HOOK_MODEL_CALL_WAIT_SECONDS = 12.0
 
 
-def effective_model_call_timeout_seconds(timeout_seconds: float) -> float:
+def effective_model_call_timeout_seconds(
+    timeout_seconds: float,
+    *,
+    honor_explicit_child_timeout: bool = False,
+) -> float:
     """Bound a remote model call timeout against the active memory-hook budget.
 
     Outside an active ``on_llm_request`` hook (or when neither
     ``max_model_call_wait_seconds`` nor ``model_call_budget_fraction`` is set),
     returns ``max(0.0, float(timeout_seconds))`` unchanged.
 
-    Inside a hook with remote-wait protection enabled:
-    - If active local hook budget (``budget.remaining``, excluding
-      ``exclude_model_call_wait()`` pauses) is already exhausted, returns
-      ``0.0`` so downstream remote calls fail fast.
-    - When ``max_model_call_wait_seconds`` is set, caps the call against the
-      remaining shared excluded-wait ceiling ``budget.model_call_wait_remaining``
-      so prior excluded external I/O (such as embedding) does not starve
-      downstream rerank against the local hook budget while still enforcing a
-      hard upper wall safety cap across all remote calls in the hook.
-    - When ``model_call_budget_fraction`` is explicitly set, caps against
-      ``budget.remaining * fraction`` (active remaining time rather than raw
-      wall time) so excluded external waits do not eat into the local budget.
+    When ``honor_explicit_child_timeout=True`` (explicit child timeout priority:
+    outer ceilings take ``max(parent, child)`` and never silently clamp explicit
+    child timeouts), the configured child timeout is returned intact without being
+    clipped by the outer ``MAX_HOOK_MODEL_CALL_WAIT_SECONDS`` cap.
     """
     parsed = float(timeout_seconds)
     configured = 0.0 if math.isnan(parsed) else max(0.0, parsed)
+    if honor_explicit_child_timeout:
+        return configured
     budget = _ACTIVE_MEMORY_HOOK_BUDGET.get()
     if budget is None or budget.closed:
         return configured
