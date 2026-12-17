@@ -8500,6 +8500,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             multi_turn_window_enabled=self.config.bool(
                 "retrieval.multi_turn_window_enabled", True
             ),
+            csls_hubness_enabled=self.config.bool(
+                "retrieval.csls_hubness_enabled", True
+            ),
         )
 
     @staticmethod
