@@ -397,11 +397,26 @@ class MemoryCompanionPlugin(Star):
             stage = "memory_hook"
             await self.service.handle_llm_request(event, req)
 
+        # Explicit child timeout priority: outer hook ceiling must be >= every configured child model timeout.
+        cfg = getattr(self.service, "config", None)
+        child_wait_ceiling = MAX_HOOK_MODEL_CALL_WAIT_SECONDS
+        if cfg is not None:
+            try:
+                child_wait_ceiling = max(
+                    MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
+                    float(cfg.int("retrieval_advanced.embedding_timeout_ms", 2000)) / 1000.0,
+                    float(cfg.int("retrieval_advanced.rerank_timeout_ms", 5000)) / 1000.0,
+                    float(cfg.float("recall_gate.timeout_seconds", 1.2)),
+                    float(cfg.float("memory_capture.write_gate_async_timeout_seconds", 4.5)),
+                )
+            except Exception:
+                child_wait_ceiling = MAX_HOOK_MODEL_CALL_WAIT_SECONDS
+
         try:
             await await_with_memory_hook_budget(
                 initialize_and_handle_request(),
                 budget,
-                max_model_call_wait_seconds=MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
+                max_model_call_wait_seconds=child_wait_ceiling,
             )
         except asyncio.TimeoutError:
             self._log_hook_budget_timeout(

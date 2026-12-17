@@ -24,14 +24,18 @@ from typing import Any
 from .forward_extractor import timeline_row_has_forward
 from .models import clean_text, json_loads
 from .recall_gate import (
+    LAYA_LANE_BACKGROUND_MEMORY_WRITE,
     _AstrBotDecisionCircuitBreaker,
     _ask_system_one_boolean_tolerant,
     _extract_boolean_probability,
+    _filter_laya_port_kwargs,
     _provider_id_of,
     _recover_float32_error_probability,
     _resolve_decision_boolean_question_cls,
     _tolerant_unit_probability,
     exclude_model_call_wait,
+    is_laya_port_breaker_open,
+    is_laya_port_ready,
     is_obvious_phatic_turn,
     is_paid_decision_provider,
     resolve_astrbot_decision_target,
@@ -260,6 +264,8 @@ def _invoke_port_ask_boolean_safe(
     instructions: str,
     state_text: str,
     timeout_seconds: float,
+    lane: str | None = LAYA_LANE_BACKGROUND_MEMORY_WRITE,
+    mutate_breaker: bool | None = None,
 ) -> Any:
     ask_fn = getattr(port, "ask_boolean", None)
     if not callable(ask_fn):
@@ -270,12 +276,12 @@ def _invoke_port_ask_boolean_safe(
         "true_criteria": _SUMMARY_TRUE_CRITERIA,
         "false_criteria": _SUMMARY_FALSE_CRITERIA,
     }
-    try:
-        params = inspect.signature(ask_fn).parameters
-        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        kwargs = optional_kwargs if accepts_var_kw else {k: v for k, v in optional_kwargs.items() if k in params}
-    except (TypeError, ValueError):
-        kwargs = optional_kwargs
+    kwargs = _filter_laya_port_kwargs(
+        ask_fn,
+        optional_kwargs,
+        lane=lane,
+        mutate_breaker=mutate_breaker,
+    )
     return ask_fn(question_name, instructions, state_text, **kwargs)
 
 
@@ -288,15 +294,8 @@ class SummaryWorthinessGate:
         )
 
     @staticmethod
-    def _port_breaker_is_open(port: Any) -> bool:
-        breaker_fn = getattr(port, "breaker_state", None)
-        if not callable(breaker_fn):
-            return False
-        try:
-            state = breaker_fn()
-        except Exception:
-            return False
-        return isinstance(state, Mapping) and str(state.get("state") or "").strip().lower() == "open"
+    def _port_breaker_is_open(port: Any, *, lane: str | None = LAYA_LANE_BACKGROUND_MEMORY_WRITE) -> bool:
+        return is_laya_port_breaker_open(port, lane=lane)
 
     @staticmethod
     def _fallback(reason: str, elapsed_ms_fn: Any, *, provider_id: str = "", backend_mode: str = "") -> SummaryWorthinessDecision:
@@ -313,7 +312,7 @@ class SummaryWorthinessGate:
         session_label: str = "",
         config: Any = None,
         mode: str = "",
-        timeout_seconds: float = DEFAULT_SUMMARY_WORTHINESS_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
         threshold: float = DEFAULT_SUMMARY_WORTHINESS_THRESHOLD,
     ) -> SummaryWorthinessDecision:
         """Evaluate a ``borderline`` summary batch via shared Laya port or AstrBot Decision."""
@@ -326,7 +325,15 @@ class SummaryWorthinessGate:
         if not compact_transcript:
             return SummaryWorthinessDecision(allow=False, source="rules_only", reason="empty_transcript")
 
-        timeout = max(0.2, float(timeout_seconds or DEFAULT_SUMMARY_WORTHINESS_TIMEOUT_SECONDS))
+        if timeout_seconds is not None:
+            resolved_timeout = float(timeout_seconds)
+        elif config is not None:
+            from .write_gates import resolve_write_gate_async_timeout_seconds
+
+            resolved_timeout = float(resolve_write_gate_async_timeout_seconds(config))
+        else:
+            resolved_timeout = DEFAULT_SUMMARY_WORTHINESS_TIMEOUT_SECONDS
+        timeout = max(0.2, resolved_timeout)
         started = time.perf_counter()
         state_dict = {"session": clean_text(session_label, 80), "transcript": compact_transcript}
         state_json = json.dumps(state_dict, ensure_ascii=False)
@@ -348,22 +355,30 @@ class SummaryWorthinessGate:
         port = resolve_laya_decision_port(context=context)
         if port is None:
             return None
-        if self._port_breaker_is_open(port):
+        if self._port_breaker_is_open(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE):
             return self._fallback("laya_circuit_open", elapsed_ms_fn)
         is_ready_fn = getattr(port, "is_ready", None)
         if callable(is_ready_fn):
             try:
-                ready = bool(is_ready_fn())
+                ready = is_laya_port_ready(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE)
             except Exception as exc:
                 return self._fallback(f"laya_port_ready_error:{type(exc).__name__}", elapsed_ms_fn)
             if not ready:
-                return self._fallback("laya_circuit_open", elapsed_ms_fn) if self._port_breaker_is_open(port) else None
+                return (
+                    self._fallback("laya_circuit_open", elapsed_ms_fn)
+                    if self._port_breaker_is_open(port, lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE)
+                    else None
+                )
 
-        inner_timeout, outer_timeout = max(0.2, round(timeout - 0.15, 3)), round(timeout + 0.05, 3)
+        inner_timeout, outer_timeout = max(0.2, round(timeout - 0.15, 3)), round(max(0.2, round(timeout - 0.15, 3)) + 0.35, 3)
         try:
             call_res = _invoke_port_ask_boolean_safe(
-                port, question_name=_SUMMARY_QUESTION_NAME, instructions=_SUMMARY_PORT_INSTRUCTIONS,
-                state_text=state_json, timeout_seconds=inner_timeout,
+                port,
+                question_name=_SUMMARY_QUESTION_NAME,
+                instructions=_SUMMARY_PORT_INSTRUCTIONS,
+                state_text=state_json,
+                timeout_seconds=inner_timeout,
+                lane=LAYA_LANE_BACKGROUND_MEMORY_WRITE,
             )
             if inspect.isawaitable(call_res):
                 async with exclude_model_call_wait():
