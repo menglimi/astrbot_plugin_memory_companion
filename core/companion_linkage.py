@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 import json
+import math
 import re
 import time
 from typing import Any
@@ -33,6 +34,11 @@ from .core_memory_guard import (
 )
 from .identity import session_target_id
 from .injection import DEFAULT_CORE_MEMORY_CHARS, InjectionComposer
+from .latency import (
+    MAX_MEMORY_HOOK_BUDGET_SECONDS,
+    MIN_MEMORY_HOOK_BUDGET_SECONDS,
+    bounded_memory_hook_budget_seconds,
+)
 from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .memory_revision import current_memory
 from .models import SearchResult, SessionContext
@@ -43,8 +49,12 @@ LINKED_MEMORY_SCOPE_SCHEMA = "companion.linked-memory-read.v1"
 PROVIDER_ID = "memory_companion"
 DISPLAY_NAME = "我会牢牢记住你"
 SUMMARY_CATEGORIES = ("profile", "preference", "relationship", "private_conversation", "other")
-_QUERY_SEARCH_TIMEOUT_SECONDS = 3.0
+_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS = 3.0
+_QUERY_SEARCH_TIMEOUT_SECONDS = _DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS
 _FOREGROUND_LINKED_SEARCH_TIMEOUT_SECONDS = 1.5
+_PROVIDER_MIN_TIMEOUT_SECONDS = 5.0
+_PROVIDER_TIMEOUT_HEADROOM_SECONDS = 1.5
+_PROVIDER_MAX_TIMEOUT_SECONDS = 10.0
 _PLACEHOLDER_IDS = frozenset({"", "self", "bot", "bot_self", "unknown", "role", "none", "null"})
 _SYNTHETIC_PROACTIVE_PREFIX = "private_companion_v2:proactive:"
 _CORE_MEMORY_BUNDLE_ID = "core_memory_bundle"
@@ -92,14 +102,92 @@ def _config_int(config: Any, key: str, default: int, low: int, high: int) -> int
 def _config_raw(config: Any, key: str, default: Any = "") -> Any:
     if config is None:
         return default
+    sentinel = object()
     getter = getattr(config, "get", None)
     if callable(getter):
         try:
-            value = getter(key, default)
+            value = getter(key, sentinel)
         except Exception:
-            return default
-        return default if value is None else value
+            value = sentinel
+        if value is not sentinel:
+            return default if value is None else value
+    if isinstance(config, Mapping) and "." in key:
+        cur: Any = config
+        for part in key.split("."):
+            if not isinstance(cur, Mapping) or part not in cur:
+                return default
+            cur = cur[part]
+        return default if cur is None else cur
     return default
+
+
+def _parse_positive_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _resolve_hook_budget_ceiling(config: Any) -> float:
+    """Return the upper bound for linkage semantic/keyword search timeout.
+
+    Honors an explicitly configured positive ``memory_injection.hook_request_budget_seconds``
+    (or legacy top-level ``hook_request_budget_seconds``) clamped to ``[0.1, 8.0]``;
+    when unset or ``<= 0`` (auto), falls back to ``MAX_MEMORY_HOOK_BUDGET_SECONDS``.
+    """
+    if config is None:
+        return MAX_MEMORY_HOOK_BUDGET_SECONDS
+    for key in (
+        "memory_injection.hook_request_budget_seconds",
+        "hook_request_budget_seconds",
+    ):
+        parsed = _parse_positive_finite_float(_config_raw(config, key, None))
+        if parsed is not None:
+            return bounded_memory_hook_budget_seconds(parsed)
+    return MAX_MEMORY_HOOK_BUDGET_SECONDS
+
+
+def _resolve_query_search_timeout_seconds(config: Any) -> float:
+    """Resolve bounded timeout for external linkage semantic/keyword recall."""
+    module_timeout = _parse_positive_finite_float(_QUERY_SEARCH_TIMEOUT_SECONDS)
+    fallback = (
+        module_timeout
+        if module_timeout is not None
+        else _DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS
+    )
+    configured = (
+        _parse_positive_finite_float(
+            _config_raw(config, "private_companion_bridge.linkage_search_timeout_seconds", None)
+        )
+        if config is not None
+        else None
+    )
+    if configured is None or (
+        abs(configured - _DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS) < 1e-9
+        and abs(fallback - _DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS) >= 1e-9
+    ):
+        target = fallback
+    else:
+        target = configured
+    ceiling = _resolve_hook_budget_ceiling(config)
+    return max(MIN_MEMORY_HOOK_BUDGET_SECONDS, min(target, ceiling))
+
+
+def _resolve_provider_timeout_seconds(config: Any) -> float:
+    """Keep outer provider registration timeout above linkage search timeout with fallback headroom."""
+    search_timeout = _resolve_query_search_timeout_seconds(config)
+    return min(
+        _PROVIDER_MAX_TIMEOUT_SECONDS,
+        max(
+            _PROVIDER_MIN_TIMEOUT_SECONDS,
+            round(search_timeout + _PROVIDER_TIMEOUT_HEADROOM_SECONDS, 2),
+        ),
+    )
 
 
 def _neutralize_core_tags(text: str) -> str:
@@ -357,7 +445,7 @@ class CompanionMemoryLinkage:
             "display_name": DISPLAY_NAME,
             "priority": 10,
             "handles_model_memory": self._handles_model_memory(),
-            "timeout_seconds": 5.0,
+            "timeout_seconds": _resolve_provider_timeout_seconds(getattr(self._service, "config", None)),
             "linked_memory_read": True,
         }
         if self._register_accepts_kwarg(register, "handles_group_people"):
@@ -475,7 +563,8 @@ class CompanionMemoryLinkage:
         persona_id = _clean(scope.get("persona_id") if isinstance(scope, Mapping) else "", 96)
         if not isinstance(members, (list, tuple)) or not persona_id:
             return []
-        deadline = time.monotonic() + _QUERY_SEARCH_TIMEOUT_SECONDS
+        config = getattr(self._service, "config", None)
+        deadline = time.monotonic() + _resolve_query_search_timeout_seconds(config)
         scored: dict[str, float] = {}
         seen_sessions: set[str] = set()
         per_member_top_k = max(limit, 8)

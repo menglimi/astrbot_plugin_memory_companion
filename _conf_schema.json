@@ -2722,6 +2722,12 @@
         "hint": "检测到陪伴插件已提供私聊状态时，隐藏重复的用户画像和阶段总结槽。",
         "type": "bool",
         "default": true
+      },
+      "linkage_search_timeout_seconds": {
+        "description": "联动外部检索超时（秒）",
+        "hint": "主动陪伴插件通过外部记忆桥接执行语义与关键词召回时的总等待上限（秒），默认 3.0；若已显式设置 memory_injection.hook_request_budget_seconds，上限受该钩子预算约束（否则最高 8.0 秒）。开启外部 Rerank 且记忆库较大时可按需调至 4.5 左右；超时仍保留核心记忆与近期记忆兜底。",
+        "type": "float",
+        "default": 3.0
       }
     }
   },
