@@ -81,6 +81,8 @@ def _clean_token(value: Any, limit: int = 160) -> str:
     if value is None or isinstance(value, bool):
         return ""
     text = value if type(value) is str else str(value)
+    if not text:
+        return ""
     text = text.strip()
     if len(text) > limit:
         return text[:limit]
@@ -90,6 +92,11 @@ def _clean_token(value: Any, limit: int = 160) -> str:
 def _read_field(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
+    obj_type = type(obj)
+    if obj_type is dict:
+        return obj.get(key, default)
+    if getattr(obj_type, "__getitem__", None) is None:
+        return getattr(obj, key, default)
     if isinstance(obj, Mapping):
         return obj.get(key, default)
     val = getattr(obj, key, _MISSING)
@@ -103,6 +110,8 @@ def _read_field(obj: Any, key: str, default: Any = None) -> Any:
 
 def _extract_metadata(record: Any) -> Mapping[str, Any]:
     raw = _read_field(record, "metadata", None)
+    if type(raw) is dict:
+        return raw
     if isinstance(raw, Mapping):
         return raw
     if isinstance(raw, str):
@@ -118,30 +127,57 @@ def _extract_metadata(record: Any) -> Mapping[str, Any]:
     return {}
 
 
+def _platform_family_from_casefold(raw_platform_cf: str) -> str:
+    if raw_platform_cf in _PLACEHOLDER_PLATFORMS:
+        return ""
+    if raw_platform_cf in _QQ_PLATFORM_ALIASES:
+        return "qq"
+    return raw_platform_cf
+
+
+def _normalize_owner_bot_id_with_platform(
+    value: Any,
+    raw_platform_cf: str,
+    platform_family: str,
+) -> str:
+    if value is None or value == "" or isinstance(value, bool):
+        return ""
+    bot_id = _clean_token(value, 160)
+    if not bot_id:
+        return ""
+    lowered = bot_id.casefold()
+    if lowered in _PLACEHOLDER_BOT_IDS:
+        return ""
+    if raw_platform_cf and lowered == raw_platform_cf:
+        return ""
+    if platform_family and lowered == platform_family:
+        return ""
+    return bot_id
+
+
 def normalize_platform_family(value: Any) -> str:
     """Normalize adapter/product names without merging unrelated platforms.
 
     Placeholders (``""``, ``"unknown"``, ``"default"``) return ``""`` so
     fail-closed callers can reject unattributed platforms explicitly.
     """
-    platform = _clean_token(value, 80).casefold()
-    if platform in _PLACEHOLDER_PLATFORMS:
-        return ""
-    if platform in _QQ_PLATFORM_ALIASES:
-        return "qq"
-    return platform
+    return _platform_family_from_casefold(_clean_token(value, 80).casefold())
 
 
 def normalize_owner_bot_id(value: Any, platform: Any = None) -> str:
     """Normalize a concrete bot owner id; reject placeholders and platform echoes."""
+    if value is None or value == "" or isinstance(value, bool):
+        return ""
     bot_id = _clean_token(value, 160)
+    if not bot_id:
+        return ""
     lowered = bot_id.casefold()
     if lowered in _PLACEHOLDER_BOT_IDS:
         return ""
     raw_platform = _clean_token(platform, 80).casefold()
     if raw_platform and lowered == raw_platform:
         return ""
-    family = normalize_platform_family(raw_platform) if raw_platform else ""
+    family = _platform_family_from_casefold(raw_platform) if raw_platform else ""
     if family and lowered == family:
         return ""
     return bot_id
@@ -295,6 +331,46 @@ def extract_explicit_owner_bot_id(record: Any) -> str:
     return col_owner or meta_owner
 
 
+def _extract_specific_bot_ids_parsed(
+    record: Any,
+    metadata: Mapping[str, Any],
+    raw_platform_cf: str,
+    platform_family: str,
+    *,
+    include_metadata_bot_id: bool = False,
+) -> frozenset[str]:
+    bot_ids: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        cleaned = _normalize_owner_bot_id_with_platform(raw, raw_platform_cf, platform_family)
+        if cleaned:
+            bot_ids.add(cleaned)
+
+    _add(_read_field(record, "owner_bot_id", ""))
+    if metadata:
+        _add(metadata.get("owner_bot_id"))
+        if include_metadata_bot_id:
+            _add(metadata.get("bot_id"))
+    if include_metadata_bot_id:
+        _add(_read_field(record, "bot_id", ""))
+
+    subject = _read_field(record, "subject", None)
+    if subject is not None and _clean_token(getattr(subject, "kind", ""), 32).casefold() == "bot":
+        _add(getattr(subject, "id", ""))
+    obj_entity = _read_field(record, "object", None)
+    if obj_entity is not None and _clean_token(getattr(obj_entity, "kind", ""), 32).casefold() == "bot":
+        _add(getattr(obj_entity, "id", ""))
+
+    subj_kind = _read_field(record, "subject_kind", "")
+    if subj_kind and _clean_token(subj_kind, 32).casefold() == "bot":
+        _add(_read_field(record, "subject_id", ""))
+    obj_kind = _read_field(record, "object_kind", "")
+    if obj_kind and _clean_token(obj_kind, 32).casefold() == "bot":
+        _add(_read_field(record, "object_id", ""))
+
+    return frozenset(bot_ids) if bot_ids else frozenset()
+
+
 def extract_specific_bot_ids(
     record: Any,
     *,
@@ -309,29 +385,15 @@ def extract_specific_bot_ids(
         return frozenset()
     metadata = _extract_metadata(record)
     raw_platform = _extract_raw_platform(record, metadata)
-    candidates: list[Any] = [
-        _read_field(record, "owner_bot_id", ""),
-        metadata.get("owner_bot_id"),
-    ]
-    if include_metadata_bot_id:
-        candidates.append(metadata.get("bot_id"))
-        candidates.append(_read_field(record, "bot_id", ""))
-
-    for attr_name in ("subject", "object"):
-        entity = _read_field(record, attr_name, None)
-        if entity is not None and _clean_token(getattr(entity, "kind", ""), 32).casefold() == "bot":
-            candidates.append(getattr(entity, "id", ""))
-
-    for kind_key, id_key in (("subject_kind", "subject_id"), ("object_kind", "object_id")):
-        if _clean_token(_read_field(record, kind_key, ""), 32).casefold() == "bot":
-            candidates.append(_read_field(record, id_key, ""))
-
-    bot_ids: set[str] = set()
-    for raw in candidates:
-        cleaned = normalize_owner_bot_id(raw, platform=raw_platform)
-        if cleaned:
-            bot_ids.add(cleaned)
-    return frozenset(bot_ids)
+    raw_platform_cf = raw_platform.casefold() if raw_platform else ""
+    platform_family = _platform_family_from_casefold(raw_platform_cf) if raw_platform_cf else ""
+    return _extract_specific_bot_ids_parsed(
+        record,
+        metadata,
+        raw_platform_cf,
+        platform_family,
+        include_metadata_bot_id=include_metadata_bot_id,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +453,37 @@ class ScopeEnvelope:
         )
         object.__setattr__(self, "platform", raw_platform)
         object.__setattr__(self, "user_id", _clean_token(self.user_id, 120))
+
+    @classmethod
+    def _from_normalized(
+        cls,
+        *,
+        owner_bot_id: str,
+        persona_id: str,
+        scope: str,
+        platform_family: str,
+        group_id: str,
+        session_id: str,
+        strict_session_only: bool,
+        visibility_ceiling: str,
+        has_attribution_conflict: bool,
+        platform: str,
+        user_id: str,
+    ) -> ScopeEnvelope:
+        """Fast internal constructor when every field is already canonicalized."""
+        inst = object.__new__(cls)
+        object.__setattr__(inst, "owner_bot_id", owner_bot_id)
+        object.__setattr__(inst, "persona_id", persona_id)
+        object.__setattr__(inst, "scope", scope)
+        object.__setattr__(inst, "platform_family", platform_family)
+        object.__setattr__(inst, "group_id", group_id)
+        object.__setattr__(inst, "session_id", session_id)
+        object.__setattr__(inst, "strict_session_only", strict_session_only)
+        object.__setattr__(inst, "visibility_ceiling", visibility_ceiling)
+        object.__setattr__(inst, "has_attribution_conflict", has_attribution_conflict)
+        object.__setattr__(inst, "platform", platform)
+        object.__setattr__(inst, "user_id", user_id)
+        return inst
 
     @property
     def visibility(self) -> str:
@@ -495,14 +588,16 @@ class ScopeEnvelope:
             _clean_token(_read_field(ctx, "platform", ""), 80)
             or _clean_token(_read_field(ctx, "platform_family", ""), 80)
         )
-        bot_from_ctx = normalize_owner_bot_id(
-            _read_field(ctx, "bot_id", ""), platform=raw_platform
+        raw_platform_cf = raw_platform.casefold() if raw_platform else ""
+        platform_family = _platform_family_from_casefold(raw_platform_cf) if raw_platform_cf else ""
+        bot_from_ctx = _normalize_owner_bot_id_with_platform(
+            _read_field(ctx, "bot_id", ""), raw_platform_cf, platform_family
         )
-        bot_from_owner = normalize_owner_bot_id(
-            _read_field(ctx, "owner_bot_id", ""), platform=raw_platform
+        bot_from_owner = _normalize_owner_bot_id_with_platform(
+            _read_field(ctx, "owner_bot_id", ""), raw_platform_cf, platform_family
         )
         override_bot = (
-            normalize_owner_bot_id(owner_bot_id, platform=raw_platform)
+            _normalize_owner_bot_id_with_platform(owner_bot_id, raw_platform_cf, platform_family)
             if owner_bot_id is not None and _clean_token(owner_bot_id, 160)
             else ""
         )
@@ -531,18 +626,147 @@ class ScopeEnvelope:
                 ceiling = "group_public"
             else:
                 ceiling = "internal"
-        return cls(
+        return cls._from_normalized(
             owner_bot_id=resolved_bot,
-            persona_id=_read_field(ctx, "persona_id", ""),
+            persona_id=normalize_persona_id(_read_field(ctx, "persona_id", "")),
             scope=scope,
-            platform_family=raw_platform,
+            platform_family=platform_family,
             group_id=group_id,
-            session_id=_read_field(ctx, "session_id", ""),
+            session_id=_clean_token(_read_field(ctx, "session_id", ""), 200),
             strict_session_only=bool(_read_field(ctx, "strict_session_only", False)),
             visibility_ceiling=ceiling,
             has_attribution_conflict=has_conflict,
             platform=raw_platform,
             user_id=_clean_token(_read_field(ctx, "user_id", ""), 120),
+        )
+
+    @classmethod
+    def from_record_with_bot_ids(
+        cls,
+        record: Any,
+        *,
+        visibility_ceiling: str | None = None,
+        strict_session_only: bool | None = None,
+    ) -> tuple[ScopeEnvelope, frozenset[str]]:
+        """Build a ``ScopeEnvelope`` and strict ``extract_specific_bot_ids(record)`` in one pass.
+
+        Returns ``(envelope, strict_bot_ids)`` where ``strict_bot_ids`` matches
+        ``extract_specific_bot_ids(record, include_metadata_bot_id=False)`` and
+        ``envelope`` matches ``ScopeEnvelope.from_record(record, ...)``.
+        """
+        if record is None:
+            return cls(visibility_ceiling="internal"), frozenset()
+        if isinstance(record, cls):
+            env = cls.from_record(
+                record,
+                visibility_ceiling=visibility_ceiling,
+                strict_session_only=strict_session_only,
+            )
+            return env, extract_specific_bot_ids(record, include_metadata_bot_id=False)
+        metadata = _extract_metadata(record)
+        raw_platform = _extract_raw_platform(record, metadata)
+        raw_platform_cf = raw_platform.casefold() if raw_platform else ""
+        platform_family = _platform_family_from_casefold(raw_platform_cf) if raw_platform_cf else ""
+        strict_bot_ids = _extract_specific_bot_ids_parsed(
+            record,
+            metadata,
+            raw_platform_cf,
+            platform_family,
+            include_metadata_bot_id=False,
+        )
+        all_bot_ids: frozenset[str] = strict_bot_ids
+        extra_meta = (
+            _normalize_owner_bot_id_with_platform(
+                metadata.get("bot_id"), raw_platform_cf, platform_family
+            )
+            if metadata
+            else ""
+        )
+        extra_attr = _normalize_owner_bot_id_with_platform(
+            _read_field(record, "bot_id", ""), raw_platform_cf, platform_family
+        )
+        if (extra_meta and extra_meta not in strict_bot_ids) or (
+            extra_attr and extra_attr not in strict_bot_ids
+        ):
+            merged = set(strict_bot_ids)
+            if extra_meta:
+                merged.add(extra_meta)
+            if extra_attr:
+                merged.add(extra_attr)
+            all_bot_ids = frozenset(merged)
+        bot_conflict = len(all_bot_ids) > 1
+        owner_bot_id = next(iter(all_bot_ids)) if len(all_bot_ids) == 1 else ""
+
+        direct_persona = normalize_persona_id(_read_field(record, "persona_id", ""))
+        meta_persona = normalize_persona_id(metadata.get("persona_id")) if metadata else ""
+        persona_conflict = bool(
+            direct_persona and meta_persona and direct_persona != meta_persona
+        )
+        persona_id = "" if persona_conflict else (direct_persona or meta_persona)
+
+        direct_scope = normalize_scope(_read_field(record, "scope", ""))
+        meta_scope = normalize_scope(metadata.get("scope", "")) if metadata else ""
+        scope_conflict = bool(
+            direct_scope and meta_scope and direct_scope != meta_scope
+        )
+        scope = "" if scope_conflict else (direct_scope or meta_scope)
+
+        explicit_conflict = bool(_read_field(record, "has_attribution_conflict", False))
+        has_conflict = bool(
+            explicit_conflict or bot_conflict or persona_conflict or scope_conflict
+        )
+
+        group_id = (
+            _clean_token(_read_field(record, "group_id", ""), 160)
+            or (_clean_token(metadata.get("group_id"), 160) if metadata else "")
+        )
+        session_id = (
+            _clean_token(_read_field(record, "session_id", ""), 200)
+            or (_clean_token(metadata.get("session_id"), 200) if metadata else "")
+        )
+        subject = _read_field(record, "subject", None)
+        if subject is not None and _clean_token(getattr(subject, "kind", ""), 32).casefold() == "user":
+            user_id = _clean_token(getattr(subject, "id", ""), 120)
+        elif _clean_token(_read_field(record, "subject_kind", ""), 32).casefold() == "user":
+            user_id = _clean_token(_read_field(record, "subject_id", ""), 120)
+        else:
+            user_id = _clean_token(_read_field(record, "user_id", ""), 120)
+        if strict_session_only is not None:
+            strict_flag = bool(strict_session_only)
+        else:
+            raw_strict = _read_field(record, "strict_session_only", None)
+            if raw_strict is None and metadata:
+                raw_strict = metadata.get("strict_session_only", False)
+            strict_flag = bool(raw_strict)
+
+        if has_conflict:
+            ceiling = ""
+        elif visibility_ceiling is not None:
+            ceiling = normalize_visibility(visibility_ceiling)
+        else:
+            raw_vis = (
+                _clean_token(_read_field(record, "visibility", ""), 32)
+                or _clean_token(_read_field(record, "visibility_ceiling", ""), 32)
+                or (_clean_token(metadata.get("visibility"), 32) if metadata else "")
+                or (_clean_token(metadata.get("visibility_ceiling"), 32) if metadata else "")
+            )
+            ceiling = normalize_visibility(raw_vis)
+
+        return (
+            cls._from_normalized(
+                owner_bot_id=owner_bot_id,
+                persona_id=persona_id,
+                scope=scope,
+                platform_family=platform_family,
+                group_id=group_id,
+                session_id=session_id,
+                strict_session_only=strict_flag,
+                visibility_ceiling=ceiling,
+                has_attribution_conflict=has_conflict,
+                platform=raw_platform,
+                user_id=user_id,
+            ),
+            strict_bot_ids,
         )
 
     @classmethod
@@ -584,80 +808,12 @@ class ScopeEnvelope:
                 platform=record.platform,
                 user_id=record.user_id,
             )
-        metadata = _extract_metadata(record)
-        raw_platform = _extract_raw_platform(record, metadata)
-        bot_ids = extract_specific_bot_ids(record, include_metadata_bot_id=True)
-        bot_conflict = len(bot_ids) > 1
-        owner_bot_id = next(iter(bot_ids)) if len(bot_ids) == 1 else ""
-
-        direct_persona = normalize_persona_id(_read_field(record, "persona_id", ""))
-        meta_persona = normalize_persona_id(metadata.get("persona_id"))
-        persona_conflict = bool(
-            direct_persona and meta_persona and direct_persona != meta_persona
+        env, _ = cls.from_record_with_bot_ids(
+            record,
+            visibility_ceiling=visibility_ceiling,
+            strict_session_only=strict_session_only,
         )
-        persona_id = "" if persona_conflict else (direct_persona or meta_persona)
-
-        direct_scope = normalize_scope(_read_field(record, "scope", ""))
-        meta_scope = normalize_scope(metadata.get("scope", ""))
-        scope_conflict = bool(
-            direct_scope and meta_scope and direct_scope != meta_scope
-        )
-        scope = "" if scope_conflict else (direct_scope or meta_scope)
-
-        explicit_conflict = bool(_read_field(record, "has_attribution_conflict", False))
-        has_conflict = bool(
-            explicit_conflict or bot_conflict or persona_conflict or scope_conflict
-        )
-
-        group_id = (
-            _clean_token(_read_field(record, "group_id", ""), 160)
-            or _clean_token(metadata.get("group_id"), 160)
-        )
-        session_id = (
-            _clean_token(_read_field(record, "session_id", ""), 200)
-            or _clean_token(metadata.get("session_id"), 200)
-        )
-        subject = _read_field(record, "subject", None)
-        if subject is not None and _clean_token(getattr(subject, "kind", ""), 32).casefold() == "user":
-            user_id = _clean_token(getattr(subject, "id", ""), 120)
-        elif _clean_token(_read_field(record, "subject_kind", ""), 32).casefold() == "user":
-            user_id = _clean_token(_read_field(record, "subject_id", ""), 120)
-        else:
-            user_id = _clean_token(_read_field(record, "user_id", ""), 120)
-        if strict_session_only is not None:
-            strict_flag = bool(strict_session_only)
-        else:
-            raw_strict = _read_field(record, "strict_session_only", None)
-            if raw_strict is None:
-                raw_strict = metadata.get("strict_session_only", False)
-            strict_flag = bool(raw_strict)
-
-        if has_conflict:
-            ceiling = ""
-        elif visibility_ceiling is not None:
-            ceiling = normalize_visibility(visibility_ceiling)
-        else:
-            raw_vis = (
-                _clean_token(_read_field(record, "visibility", ""), 32)
-                or _clean_token(_read_field(record, "visibility_ceiling", ""), 32)
-                or _clean_token(metadata.get("visibility"), 32)
-                or _clean_token(metadata.get("visibility_ceiling"), 32)
-            )
-            ceiling = normalize_visibility(raw_vis)
-
-        return cls(
-            owner_bot_id=owner_bot_id,
-            persona_id=persona_id,
-            scope=scope,
-            platform_family=raw_platform,
-            group_id=group_id,
-            session_id=session_id,
-            strict_session_only=strict_flag,
-            visibility_ceiling=ceiling,
-            has_attribution_conflict=has_conflict,
-            platform=raw_platform,
-            user_id=user_id,
-        )
+        return env
 
     @classmethod
     def from_row(cls, row: Any) -> ScopeEnvelope:
@@ -799,14 +955,24 @@ class ScopeEnvelope:
         """Verify bot ownership against ``self.owner_bot_id`` (fail-closed default)."""
         if self.has_attribution_conflict:
             return False, "attribution_conflict"
+        raw_platform_cf = _clean_token(row_platform, 80).casefold()
+        platform_family = _platform_family_from_casefold(raw_platform_cf) if raw_platform_cf else ""
         if isinstance(specific_bot_ids, str):
-            normalized = normalize_owner_bot_id(specific_bot_ids, platform=row_platform)
+            normalized = _normalize_owner_bot_id_with_platform(
+                specific_bot_ids, raw_platform_cf, platform_family
+            )
             bot_ids = {normalized} if normalized else set()
+        elif not specific_bot_ids:
+            bot_ids = set()
         else:
             bot_ids = {
                 normalized
                 for item in specific_bot_ids
-                if (normalized := normalize_owner_bot_id(item, platform=row_platform))
+                if (
+                    normalized := _normalize_owner_bot_id_with_platform(
+                        item, raw_platform_cf, platform_family
+                    )
+                )
             }
         if len(bot_ids) > 1:
             return False, "attribution_conflict"

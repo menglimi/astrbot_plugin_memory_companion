@@ -38,6 +38,7 @@ from .models import (
     memory_embedding_text_hash,
 )
 from .profile_quality import PROFILE_MEMORY_TYPES
+from .scope_envelope import ScopeEnvelope
 
 
 # Retention budget for published snapshots. 64MB used to be hard-coded here,
@@ -774,6 +775,8 @@ class CorpusEntry:
     memory: MemoryRecord
     valid_from_ts: float | None
     valid_to_ts: float | None
+    record_env: ScopeEnvelope | None = None
+    specific_bot_ids: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1942,6 +1945,7 @@ def _populate_corpus_from_rows(
         "embedding_reused_rows": 0,
     }
     fetch_inline_vectors = not reusable_rows
+    accepts_envelope = bool(eligible is not None and getattr(eligible, "_accepts_precomputed_envelope", False))
     for rows in _row_batches(
         conn,
         provider_id,
@@ -1985,8 +1989,20 @@ def _populate_corpus_from_rows(
                 str(row_value(row, "embedding_updated_at", "") or ""),
             )
             slim_memory = _slim_corpus_memory(memory)
-            corpus.entries[mid] = CorpusEntry(ref=ref, memory=slim_memory, valid_from_ts=vf_ts, valid_to_ts=vt_ts)
-            if materialize_all or (eligible is not None and eligible(slim_memory)):
+            entry = CorpusEntry(ref=ref, memory=slim_memory, valid_from_ts=vf_ts, valid_to_ts=vt_ts)
+            corpus.entries[mid] = entry
+            if materialize_all:
+                is_eligible = True
+            elif eligible is None:
+                is_eligible = False
+            elif accepts_envelope:
+                rec_env, bot_ids = ScopeEnvelope.from_record_with_bot_ids(slim_memory)
+                entry.record_env = rec_env
+                entry.specific_bot_ids = bot_ids
+                is_eligible = bool(eligible(slim_memory, record_env=rec_env, specific_bot_ids=bot_ids))
+            else:
+                is_eligible = bool(eligible(slim_memory))
+            if is_eligible:
                 counts["embedding_candidates"] += 1
                 to_normalize.append(ref)
                 if batch_inline_payloads is not None:
@@ -2065,12 +2081,27 @@ def _select_corpus_entries(
     selected: list[str] = []
     valid_until = math.inf
     unauthorized = 0
-    for mid, entry in corpus.entries.items():
-        valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
-        if eligible(entry.memory):
-            selected.append(mid)
-        else:
-            unauthorized += 1
+    accepts_envelope = bool(getattr(eligible, "_accepts_precomputed_envelope", False))
+    if accepts_envelope:
+        for mid, entry in corpus.entries.items():
+            valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
+            rec_env = entry.record_env
+            bot_ids = entry.specific_bot_ids
+            if rec_env is None or bot_ids is None:
+                rec_env, bot_ids = ScopeEnvelope.from_record_with_bot_ids(entry.memory)
+                entry.record_env = rec_env
+                entry.specific_bot_ids = bot_ids
+            if eligible(entry.memory, record_env=rec_env, specific_bot_ids=bot_ids):
+                selected.append(mid)
+            else:
+                unauthorized += 1
+    else:
+        for mid, entry in corpus.entries.items():
+            valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
+            if eligible(entry.memory):
+                selected.append(mid)
+            else:
+                unauthorized += 1
 
     entry_obj = SelectionCacheEntry(
         built_at=selection_time,
