@@ -101,10 +101,20 @@ class VectorSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.search(group))[0])
 
     async def test_group_default_topology_sharing_is_preserved(self):
-        self.seed([(self.record("group", scope="group", group_id="g2", visibility="group_public",
-                                session_id="qq:GroupMessage:g2"), [1., 0.])])
+        shared = self.record("group", scope="group", group_id="g2", visibility="group_public",
+                             session_id="qq:GroupMessage:g2")
+        own = replace(shared, id="own", memory_type="user_preference", content="旅途偏好靠窗座位。")
+        self.seed([(shared, [1., 0.]), (own, [.8, .6])])
         group = replace(self.ctx, scope="group", group_id="g1", session_id="qq:GroupMessage:g1")
+        # A summary mentioning this user can also describe other speakers.
+        # Only the individual public preference follows its author by default.
+        self.assertEqual(["own"], [m.id for m in (await self.search(group))[0]])
+        rule = await self.store.upsert_acl_rule(
+            owner_scope="group", owner_id="g2", reader_scope="group", reader_id="g1", effect="allow",
+        )
         self.assertEqual(["group"], [m.id for m in (await self.search(group))[0]])
+        await self.store.delete_acl_rule(rule["id"])
+        self.assertEqual(["own"], [m.id for m in (await self.search(group))[0]])
         self.engine.group_topology_enabled = False
         self.assertFalse((await self.search(group))[0])
 

@@ -83,6 +83,7 @@ class AclExplainParityAndBatchApiTests(unittest.IsolatedAsyncioTestCase):
                 platform="qq",
                 visibility="group_public",
                 lifecycle="stable_memory",
+                sensitivity="internal",
                 content="群里讨论了周末活动。",
                 occurred_at="2026-10-01T00:00:00+00:00",
                 metadata={"owner_bot_id": "b1"},
@@ -213,7 +214,20 @@ class AclExplainParityAndBatchApiTests(unittest.IsolatedAsyncioTestCase):
                 rules=rules,
                 policies=policies,
             )
-            verdict = evaluate_window_access(o_scope, o_id, r_scope, r_id, eval_ctx)
+            verdict = evaluate_window_access(
+                o_scope,
+                o_id,
+                r_scope,
+                r_id,
+                eval_ctx,
+                speaker_id=ctx.user_id,
+                actors=VisibilityPolicy.public_group_participants(mem),
+                sensitive=VisibilityPolicy.is_cross_window_sensitive(
+                    mem,
+                    strict_group_private=(mem.visibility == "group_public"),
+                ),
+                bot_ids=("b1",),
+            )
             if verdict.effective_allowed != engine_allowed:
                 mismatches.append(
                     f"({o_scope}->{r_scope}, share={o_share}, read={r_read}, rule={rule_effect}, "

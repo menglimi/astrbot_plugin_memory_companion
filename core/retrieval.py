@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
+from .acl_explain import audience_block
 from .astrbot_compat import logger
 from .graph_ppr import (
     DEFAULT_COVERAGE_SUFFICIENT_THRESHOLD,
@@ -53,6 +54,7 @@ from .recall_trace import (
     evaluate_evt_small_talk_gate,
 )
 from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
+from .scope_envelope import extract_specific_bot_ids
 from .score_fusion import DEFAULT_RRF_K, fuse_channel_scores
 
 from .store import MemoryStore
@@ -62,6 +64,13 @@ from .visibility import VisibilityPolicy
 
 _MMR_WHITESPACE_RE = re.compile(r"\s+")
 _MMR_LATIN_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_DEDUPE_WHITESPACE_RE = _MMR_WHITESPACE_RE
+_DEDUPE_OFFLOAD_MIN_ITEMS = 32
+_DEDUPE_MAX_FUZZY_CANDIDATES = 120
+_DEDUPE_MAX_POSTING_LIST = 12
+_DEDUPE_MAX_FUZZY_COMPARISONS_PER_ITEM = 8
+_DEDUPE_MAX_TOTAL_FUZZY_COMPARISONS = 1024
+_DEDUPE_MAX_SHINGLE_CHARS = 360
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 #: Undeclared-but-valid surfaces already reported, so the warning fires once per
@@ -578,6 +587,9 @@ class RetrievalEngine:
             "private_pair_not_current_private",
             "other_private_pair",
             "other_group_public",
+            "other_group_audience",
+            "cross_window_sensitive",
+            "group_private_memory_actor_not_current_sender",
             "other_bot_owner",
             "ambiguous_bot_owner",
             "not_visible",
@@ -718,7 +730,7 @@ class RetrievalEngine:
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
         # 默认 0.0 关闭，行为与历史版本完全一致；MMR 多样化仍然保留。
         if self.dedupe_content_ratio > 0:
-            results = self._dedupe_by_content(results, self.dedupe_content_ratio)
+            results = await self._dedupe_by_content_async(results, self.dedupe_content_ratio)
         results = await self._mmr_diversify_async(results, max(1, int(top_k or 1)))
         selected = results[: max(1, int(top_k or 1))]
         selected, mutable_blocked = self._collapse_mutable_fact_results(
@@ -1652,44 +1664,207 @@ class RetrievalEngine:
         tail = [item for item in ranked if id(item) not in selected_ids]
         return [*selected, *tail]
 
-    def _dedupe_by_content(self, ranked: list[SearchResult], ratio_threshold: float) -> list[SearchResult]:
+    @staticmethod
+    def _content_dedupe_shingles(text: str) -> set[str]:
+        """Build character trigrams for fast candidate pre-filtering."""
+        sample = text if len(text) <= _DEDUPE_MAX_SHINGLE_CHARS else text[:_DEDUPE_MAX_SHINGLE_CHARS]
+        length = len(sample)
+        if length < 4:
+            return set()
+        return {sample[i : i + 3] for i in range(length - 2)}
+
+    async def _dedupe_by_content_async(
+        self,
+        ranked: list[SearchResult],
+        ratio_threshold: float,
+    ) -> list[SearchResult]:
+        """Run content deduplication off the event loop for non-trivial candidate pools."""
+        if len(ranked) < 2 or ratio_threshold <= 0:
+            return ranked
+        if len(ranked) < _DEDUPE_OFFLOAD_MIN_ITEMS:
+            return self._dedupe_by_content(ranked, ratio_threshold)
+        return await asyncio.to_thread(
+            self._dedupe_by_content,
+            list(ranked),
+            ratio_threshold,
+        )
+
+    def _dedupe_by_content(
+        self,
+        ranked: list[SearchResult],
+        ratio_threshold: float,
+        *,
+        max_fuzzy_candidates: int = _DEDUPE_MAX_FUZZY_CANDIDATES,
+    ) -> list[SearchResult]:
         """Collapse near-identical memory contents, keeping the highest-scoring one.
 
-        Compares normalized (whitespace-stripped) content with difflib ratio.
-        Enabled only when dedupe_content_ratio > 0 (default off, historical behavior).
+        Precomputes whitespace-stripped text once, short-circuits exact duplicates
+        across the entire pool in O(1), and restricts fuzzy ``SequenceMatcher``
+        comparisons to the top ``max_fuzzy_candidates`` (default 120) entries
+        using exact length-ratio pruning, a stop-shingle-bounded character-trigram
+        inverted index, and ``quick_ratio`` while preserving original slot order
+        for higher-scoring replacements.
         """
         if len(ranked) < 2 or ratio_threshold <= 0:
             return ranked
         import difflib
 
-        def norm(text: str) -> str:
-            return re.sub(r"\s+", "", text or "")
+        threshold = min(1.0, float(ratio_threshold))
+        exact_only = threshold >= 1.0
+        use_shingle_index = not exact_only and threshold > 0.45
+        fuzzy_limit = max(0, int(max_fuzzy_candidates or 0))
+        min_jaccard = max(0.15, (2.5 * threshold) - 1.65) if use_shingle_index else 0.0
 
         kept: list[SearchResult] = []
-        for item in ranked:
-            content = norm(item.memory.content)
+        kept_texts: list[str] = []
+        kept_lens: list[int] = []
+        kept_shingles: list[set[str]] = []
+        exact_index: dict[str, int] = {}
+        # ``None`` marks a saturated boilerplate shingle skipped in O(1).
+        shingle_postings: dict[str, list[int] | None] = {}
+        short_indices: list[int] = []
+        total_fuzzy_checks = 0
+        ws_sub = _DEDUPE_WHITESPACE_RE.sub
+        _MISSING: Any = object()
+
+        def _index_kept(idx: int, content: str, length: int, shingles: set[str]) -> None:
+            exact_index[content] = idx
+            if not use_shingle_index or idx >= fuzzy_limit:
+                return
+            if length < 4:
+                short_indices.append(idx)
+                return
+            for shingle in shingles:
+                posting = shingle_postings.get(shingle, _MISSING)
+                if posting is _MISSING:
+                    shingle_postings[shingle] = [idx]
+                elif posting is not None:
+                    if len(posting) >= _DEDUPE_MAX_POSTING_LIST:
+                        shingle_postings[shingle] = None
+                    else:
+                        posting.append(idx)
+
+        for rank_pos, item in enumerate(ranked):
+            raw_content = getattr(item.memory, "content", "") or ""
+            content = ws_sub("", raw_content)
             if not content:
+                if rank_pos < fuzzy_limit:
+                    kept_texts.append("")
+                    kept_lens.append(0)
+                    kept_shingles.append(set())
                 kept.append(item)
                 continue
-            duplicate_of = None
-            for other in kept:
-                other_content = norm(other.memory.content)
-                if not other_content:
-                    continue
-                try:
-                    ratio = difflib.SequenceMatcher(None, content, other_content).ratio()
-                except Exception:
-                    ratio = 0.0
-                if ratio >= ratio_threshold:
-                    duplicate_of = other
-                    break
-            if duplicate_of is None:
+
+            dup_idx = exact_index.get(content)
+            if dup_idx is not None:
+                if (item.score or 0.0) > (kept[dup_idx].score or 0.0):
+                    kept[dup_idx] = item
+                continue
+
+            # Tail items beyond the fuzzy head only participate in O(1) exact dedup.
+            if exact_only or rank_pos >= fuzzy_limit:
+                exact_index[content] = len(kept)
                 kept.append(item)
-            elif (item.score or 0.0) > (duplicate_of.score or 0.0):
+                continue
+
+            if not kept:
+                length = len(content)
+                shingles = self._content_dedupe_shingles(content) if use_shingle_index else set()
+                kept.append(item)
+                kept_texts.append(content)
+                kept_lens.append(length)
+                kept_shingles.append(shingles)
+                _index_kept(0, content, length, shingles)
+                continue
+
+            length = len(content)
+            shingles = self._content_dedupe_shingles(content) if use_shingle_index else set()
+            matched_idx: int | None = None
+
+            if total_fuzzy_checks < _DEDUPE_MAX_TOTAL_FUZZY_COMPARISONS:
+                candidates: list[int]
+                if use_shingle_index:
+                    if length < 4:
+                        candidates = short_indices
+                    else:
+                        hit_counts: dict[int, int] = {}
+                        for shingle in shingles:
+                            posting = shingle_postings.get(shingle)
+                            if not posting:
+                                continue
+                            for kept_idx in posting:
+                                hit_counts[kept_idx] = hit_counts.get(kept_idx, 0) + 1
+                        if hit_counts:
+                            min_hits = 2 if len(shingles) >= 10 else 1
+                            filtered_hits = (
+                                [pair for pair in hit_counts.items() if pair[1] >= min_hits]
+                                if min_hits > 1
+                                else list(hit_counts.items())
+                            )
+                            if len(filtered_hits) > _DEDUPE_MAX_FUZZY_COMPARISONS_PER_ITEM:
+                                filtered_hits.sort(key=lambda pair: (-pair[1], pair[0]))
+                                filtered_hits = filtered_hits[:_DEDUPE_MAX_FUZZY_COMPARISONS_PER_ITEM]
+                            else:
+                                filtered_hits.sort(key=lambda pair: pair[0])
+                            candidates = [kept_idx for kept_idx, _hits in filtered_hits]
+                        else:
+                            candidates = []
+                else:
+                    candidates = list(range(min(len(kept), fuzzy_limit)))
+
+                matcher: difflib.SequenceMatcher[str] | None = None
+                shingle_len = len(shingles)
+                for kept_idx in candidates:
+                    if total_fuzzy_checks >= _DEDUPE_MAX_TOTAL_FUZZY_COMPARISONS:
+                        break
+                    other_len = kept_lens[kept_idx]
+                    if other_len <= 0:
+                        continue
+                    min_len = length if length < other_len else other_len
+                    # Exact upper bound for difflib.SequenceMatcher.ratio().
+                    if (2.0 * min_len) < threshold * (length + other_len):
+                        continue
+                    if use_shingle_index and length >= 4 and other_len >= 4:
+                        other_shingles = kept_shingles[kept_idx]
+                        if shingle_len and other_shingles:
+                            overlap = len(shingles & other_shingles)
+                            union = shingle_len + len(other_shingles) - overlap
+                            if union > 0 and (overlap / union) < min_jaccard:
+                                continue
+                    other_content = kept_texts[kept_idx]
+                    try:
+                        if matcher is None:
+                            matcher = difflib.SequenceMatcher(None, other_content, content)
+                        else:
+                            matcher.set_seq1(other_content)
+                        if matcher.quick_ratio() < threshold:
+                            continue
+                        total_fuzzy_checks += 1
+                        ratio = matcher.ratio()
+                    except Exception:
+                        ratio = 0.0
+                    if ratio >= threshold:
+                        matched_idx = kept_idx
+                        break
+
+            if matched_idx is None:
+                new_idx = len(kept)
+                kept.append(item)
+                kept_texts.append(content)
+                kept_lens.append(length)
+                kept_shingles.append(shingles)
+                _index_kept(new_idx, content, length, shingles)
+            elif (item.score or 0.0) > (kept[matched_idx].score or 0.0):
                 # 原地替换，别把这条更好的挪到队尾（R4）：去重之后再按顺序截
                 # top_k 时，被挪到末尾的高分项会被直接截掉。
-                kept[kept.index(duplicate_of)] = item
-            # else: drop this item (duplicate with lower/equal score)
+                old_content = kept_texts[matched_idx]
+                if exact_index.get(old_content) == matched_idx:
+                    exact_index.pop(old_content, None)
+                kept[matched_idx] = item
+                kept_texts[matched_idx] = content
+                kept_lens[matched_idx] = length
+                kept_shingles[matched_idx] = shingles
+                _index_kept(matched_idx, content, length, shingles)
         return kept
 
     def _strong_lexical_match(self, query: str, memory: MemoryRecord) -> bool:
@@ -2446,16 +2621,24 @@ class RetrievalEngine:
             bundle: dict[str, Any] | None = None
             try:
                 acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                disabled_scopes = acl_state.get("disabled_scopes") if isinstance(acl_state, dict) else set()
                 has_acl_allow = bool(
                     (acl_state.get("allow") if isinstance(acl_state, dict) else None)
                     or any(
                         isinstance(pol, dict)
-                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        and (pol.get("read_mode") == "blacklist" or pol.get("share_mode") == "blacklist")
                         for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
                     )
                 )
+                group_speaker_cross_recall = bool(
+                    ctx.scope == "group"
+                    and clean_text(ctx.user_id, 120)
+                    and not ctx.strict_session_only
+                    and "group" not in (disabled_scopes or set())
+                )
                 allow_cross_window = bool(
                     has_acl_allow
+                    or group_speaker_cross_recall
                     or self.policy.allow_group_public_in_private
                     or self.policy.admin_read_all
                 )
@@ -2524,16 +2707,24 @@ class RetrievalEngine:
                 )
             async def _load_fts_fallback() -> list[MemoryRecord]:
                 acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                disabled_scopes = acl_state.get("disabled_scopes") if isinstance(acl_state, dict) else set()
                 has_acl_allow = bool(
                     (acl_state.get("allow") if isinstance(acl_state, dict) else None)
                     or any(
                         isinstance(pol, dict)
-                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        and (pol.get("read_mode") == "blacklist" or pol.get("share_mode") == "blacklist")
                         for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
                     )
                 )
+                group_speaker_cross_recall = bool(
+                    ctx.scope == "group"
+                    and clean_text(ctx.user_id, 120)
+                    and not ctx.strict_session_only
+                    and "group" not in (disabled_scopes or set())
+                )
                 allow_cross = bool(
                     has_acl_allow
+                    or group_speaker_cross_recall
                     or self.policy.allow_group_public_in_private
                     or self.policy.admin_read_all
                 )
@@ -4178,14 +4369,64 @@ class RetrievalEngine:
         if visible:
             if acl_deny_reason:
                 return "", acl_deny_reason
+            if not self.policy.admin_read_all:
+                audience_reason = self._audience_block_reason(visibility_target, ctx, acl_state)
+                if audience_reason:
+                    return "", audience_reason
             return visibility_reason, ""
         if acl_deny_reason:
             return "", acl_deny_reason
+        if visibility_reason == "cross_window_sensitive":
+            return "", visibility_reason
         acl_reason = self._acl_visibility_reason(visibility_target, ctx, visibility_reason, acl_state)
         if acl_reason:
+            if not self.policy.admin_read_all:
+                audience_reason = self._audience_block_reason(visibility_target, ctx, acl_state)
+                if audience_reason:
+                    return "", audience_reason
             return acl_reason, ""
         privacy_reason = self._acl_privacy_guard_reason(visibility_target, ctx, visibility_reason, acl_state)
         return "", privacy_reason or visibility_reason
+
+    def _audience_block_reason(
+        self,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+        acl_state: dict[str, object],
+    ) -> str:
+        if memory.visibility not in {"group_public", "private_pair"}:
+            return ""
+        owner = self._memory_owner(memory)
+        reader = self._reader_window(ctx)
+        if not owner or not reader or owner == reader:
+            return ""
+        if VisibilityPolicy.is_cross_window_sensitive(memory):
+            return "cross_window_sensitive"
+        if reader[0] != "group":
+            return ""
+        allow_pairs = acl_state.get("allow", set())
+        explicit_allowed = (
+            bool(self.policy.enable_acl_rules)
+            and isinstance(allow_pairs, set)
+            and (*owner, *reader) in allow_pairs
+        )
+        bot_ids = set(extract_specific_bot_ids(memory))
+        ctx_bot = clean_text(getattr(ctx, "bot_id", ""), 120)
+        if ctx_bot:
+            bot_ids.add(ctx_bot)
+        is_summary = clean_text(getattr(memory, "memory_type", ""), 64).lower() == "conversation_summary"
+        participants = VisibilityPolicy.public_speakers(memory)
+        speaker = clean_text(getattr(ctx, "user_id", ""), 160)
+        return audience_block(
+            owner,
+            reader,
+            speaker,
+            participants,
+            allowed=explicit_allowed,
+            sensitive=False,
+            bot_ids=bot_ids,
+            is_multi_speaker_summary=is_summary,
+        )
 
     @staticmethod
     def _profile_retrieval_decision(

@@ -245,7 +245,7 @@ class MemoryRecord:
     valid_to: str = ""
     salience: float = 0.3
     durability: str = "normal"
-    sensitivity: str = "private"
+    sensitivity: str = ""
     reinforcement_score: float = 0.0
     injection_count: int = 0
     last_injected_at: str = ""
@@ -265,6 +265,20 @@ class MemoryRecord:
     supersedes_id: str = ""
     subject_person_id: str = ""
     identity_assurance: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.sensitivity:
+            meta_sens = (
+                self.metadata.get("sensitivity")
+                if isinstance(self.metadata, dict)
+                else ""
+            )
+            if meta_sens:
+                self.sensitivity = str(meta_sens)
+            elif self.visibility in {"group_public", "shareable"}:
+                self.sensitivity = "internal"
+            else:
+                self.sensitivity = "private"
 
     def ensure_defaults(self) -> "MemoryRecord":
         now = utc_now()
@@ -315,7 +329,7 @@ class MemoryRecord:
                 durability_source = durability_for_memory_type(self.memory_type, durability_source)
         self.durability = normalize_durability(durability_source)
         sensitivity_source = self.sensitivity
-        if sensitivity_source == "private" and metadata.get("sensitivity"):
+        if sensitivity_source in {"", "private", "internal"} and metadata.get("sensitivity"):
             sensitivity_source = metadata.get("sensitivity")
         self.sensitivity = normalize_sensitivity(sensitivity_source)
         reinforcement_source: Any = self.reinforcement_score

@@ -15564,6 +15564,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             subject_person_id=ctx.subject_person_id,
             identity_assurance=ctx.identity_assurance,
             review_status="auto",
+            sensitivity="internal" if visibility == "group_public" else "private",
             tags=["manual"],
             metadata={"owner_bot_id": self._bot_subject_id(ctx)},
         )
@@ -17765,6 +17766,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 valid_to=memory_proposal.valid_to,
                 durability=requested_durability,
                 validity_status=memory_proposal.validity_status,
+                sensitivity="internal" if visibility == "group_public" else "private",
                 lifecycle="stable_memory" if memory_proposal.confidence >= 0.55 else "short_term_candidate",
                 metadata={
                     "tool": "memory_companion_remember",
