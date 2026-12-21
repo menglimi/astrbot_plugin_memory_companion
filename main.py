@@ -570,7 +570,7 @@ class MemoryCompanionPlugin(Star):
 
     @filter.llm_tool(name="memory_companion_recall")
     async def memory_companion_recall_tool(self, event: AstrMessageEvent, **kwargs: Any) -> str:
-        """按主题回忆当前会话可见记忆。群聊中的 acl_allowed 私聊候选仅用于回答发言者明确问及的本人事实。
+        """按主题回忆当前会话可见记忆。单次传入 target_person 即自动覆盖 UID、昵称与历史别名，勿用不同写法重复并发调用；核查新主题请直接重新调用本工具，勿翻读旧轮次压缩句柄。群聊 acl_allowed 私聊候选仅用于发言者明确问及的本人事实。
 
         Args:
             query(string): 关键词或自然语言问题。
