@@ -11,6 +11,8 @@ from .models import clean_text, json_loads, utc_now
 WAIT_LABELS = {
     'runnable': '可以尝试整理',
     'hourly_budget': '等待每小时额度',
+    'daily_budget': '已达每日总结安全上限',
+    'circuit_open': '模型接口熔断冷却中',
     'running': '正在整理',
     'retry': '等待错误重试',
     'identity': '来源身份缺失或冲突',
@@ -188,7 +190,12 @@ class SummaryStatusMethods:
         enabled = self.config.bool('memory_summary.enabled', True)
         configured_hourly = self.config.int('memory_summary.max_calls_per_session_hour', 24)
         hourly = 0 if configured_hourly == 0 else max(1, configured_hourly)
-        max_calls = max(1, self.config.int('memory_summary.max_retries', 5))
+        max_calls = max(1, self.config.int('memory_summary.max_retries', 3))
+        circuit_snapshot = self._summary_circuit_breaker_snapshot()
+        daily_budget = self._summary_daily_budget_status()
+        high_error_advisory = self._summary_high_error_rate_advisory(
+            circuit_snapshot=circuit_snapshot,
+        )
         gate = self._summary_admission
         waits = {key: 0 for key in WAIT_LABELS}
         oldest = ''
@@ -204,6 +211,10 @@ class SummaryStatusMethods:
                 return 'paused'
             if not self._scope_feature_enabled(context, 'capture'):
                 return 'capture_disabled'
+            if daily_budget['exceeded']:
+                return 'daily_budget'
+            if circuit_snapshot['open']:
+                return 'circuit_open'
             if hourly > 0 and snapshot['budgets'].get(context.session_id, 0) >= hourly:
                 return 'hourly_budget'
             if context.session_id in busy_sessions:
@@ -226,12 +237,21 @@ class SummaryStatusMethods:
                 reason = 'disabled' if not enabled else 'paused'
             elif batch['automatic_calls'] >= max_calls:
                 reason = 'call_limit'
+            elif daily_budget['exceeded']:
+                reason = 'daily_budget'
+            elif circuit_snapshot['open']:
+                reason = 'circuit_open'
             elif hourly > 0 and snapshot['budgets'].get(context.session_id, 0) >= hourly:
                 reason = 'hourly_budget'
             elif not batch['due'] and not (
                 hourly == 0 and batch['retry_reason'] == self.store.BUDGET_RETRY_REASON
             ):
-                reason = 'hourly_budget' if batch['retry_reason'] == self.store.BUDGET_RETRY_REASON else 'retry'
+                if batch['retry_reason'] == self.store.BUDGET_RETRY_REASON:
+                    reason = 'hourly_budget'
+                elif batch['retry_reason'] == self.store.CIRCUIT_OPEN_RETRY_REASON:
+                    reason = 'circuit_open'
+                else:
+                    reason = 'retry'
             else:
                 reason = admission_reason(context)
             waits[reason] += 1
@@ -293,12 +313,29 @@ class SummaryStatusMethods:
         oldest_blocked_seconds = _age_seconds(oldest_blocked, now)
         counts = snapshot['counts']
         memories = snapshot['memories']
+        effective_state = (
+            'circuit_open'
+            if circuit_snapshot['open']
+            else 'daily_budget_reached'
+            if daily_budget['exceeded']
+            else self._summary_recovery_status['state']
+        )
+        status_diagnostics: dict[str, Any] = {
+            'summary_circuit_breaker': circuit_snapshot,
+            'summary_daily_budget': daily_budget,
+        }
+        if high_error_advisory is not None:
+            status_diagnostics['high_error_rate_advisory'] = high_error_advisory
         return {
             'observed_at': timestamp,
+            'state': effective_state,
             'admission': gate.state['mode'],
             'summary_enabled': enabled,
             'recovery_enabled': self.config.bool('memory_summary.recovery_enabled', True),
-            'dispatcher_state': self._summary_recovery_status['state'],
+            'dispatcher_state': effective_state,
+            'circuit_breaker': circuit_snapshot,
+            'daily_budget': daily_budget,
+            'diagnostics': status_diagnostics,
             'pending_batches': len(snapshot['batches']),
             'waits': waits,
             'wait_labels': WAIT_LABELS,
@@ -314,8 +351,12 @@ class SummaryStatusMethods:
                 'adopted_memories': memories.get('adopted', 0),
                 'review_candidates': memories.get('pending', 0),
             },
-            'limits': {'calls_per_session_hour': hourly,
-                       'global_concurrency': max(1, self.config.int('memory_summary.max_concurrent_calls', 1))},
+            'limits': {
+                'calls_per_session_hour': hourly,
+                'global_concurrency': max(1, self.config.int('memory_summary.max_concurrent_calls', 1)),
+                'daily_max_calls': daily_budget['daily_max_calls'],
+                'daily_max_tokens': daily_budget['daily_max_tokens'],
+            },
         }
 
     async def preview_summary_orphan_windows(self) -> dict[str, Any]:

@@ -700,6 +700,37 @@ UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
         "group_coalesce",
         "group_coalesce_max_wait_seconds",
     ),
+    "memory_summary.failure_circuit_threshold": (
+        "总结熔断",
+        "全局熔断",
+        "402熔断",
+        "惊群保护",
+        "failure_circuit_threshold",
+    ),
+    "memory_summary.max_transient_retries": (
+        "瞬时重试上限",
+        "防无限重试",
+        "单批瞬时故障重试上限",
+        "max_transient_retries",
+    ),
+    "memory_summary.quarantine_max_auto_requeues": (
+        "自动重排上限",
+        "毒丸批次",
+        "隔离批次最大自动重排轮次",
+        "quarantine_max_auto_requeues",
+    ),
+    "memory_summary.daily_max_calls": (
+        "每日调用上限",
+        "每日次数上限",
+        "防烧额度",
+        "daily_max_calls",
+    ),
+    "memory_summary.daily_max_tokens": (
+        "每日Token上限",
+        "每日预算刹车",
+        "防烧Token",
+        "daily_max_tokens",
+    ),
 }
 
 # 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）
@@ -7080,7 +7111,7 @@ class PluginPageApi:
                     "trigger_event_count": config.int("memory_summary.trigger_event_count", 20),
                     "trigger_interval_minutes": config.int("memory_summary.trigger_interval_minutes", 60),
                     "max_events_per_summary": config.int("memory_summary.max_events_per_summary", 40),
-                    "max_retries": config.int("memory_summary.max_retries", 5),
+                    "max_retries": config.int("memory_summary.max_retries", 3),
                     "retry_backoff_seconds": config.int("memory_summary.retry_backoff_seconds", 60),
                     "transient_retry_cooldown_minutes": config.int(
                         "memory_summary.transient_retry_cooldown_minutes", 10

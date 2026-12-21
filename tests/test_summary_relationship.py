@@ -1212,13 +1212,14 @@ class SummaryAndRelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(MemoryCompanionService._summary_failure_is_transient("Connection error."))
         self.assertTrue(MemoryCompanionService._summary_failure_is_transient("HTTP 503 Service Unavailable"))
         self.assertTrue(MemoryCompanionService._summary_failure_is_transient("ReadTimeout"))
-        self.assertTrue(
-            MemoryCompanionService._summary_failure_is_transient(
-                "Error code: 402 - {'error': {'message': 'Insufficient Balance', 'code': 'invalid_request_error'}}"
-            )
+        quota_samples = (
+            "Error code: 402 - {'error': {'message': 'Insufficient Balance', 'code': 'invalid_request_error'}}",
+            "type=insufficient_quota",
+            "You exceeded your current quota",
         )
-        self.assertTrue(MemoryCompanionService._summary_failure_is_transient("type=insufficient_quota"))
-        self.assertTrue(MemoryCompanionService._summary_failure_is_transient("You exceeded your current quota"))
+        for sample in quota_samples:
+            self.assertFalse(MemoryCompanionService._summary_failure_is_transient(sample))
+            self.assertTrue(MemoryCompanionService._summary_failure_is_quota_or_billing(sample))
         self.assertFalse(MemoryCompanionService._summary_failure_is_transient("invalid JSON response"))
         self.assertFalse(MemoryCompanionService._summary_failure_is_transient("empty summary content"))
         self.assertFalse(

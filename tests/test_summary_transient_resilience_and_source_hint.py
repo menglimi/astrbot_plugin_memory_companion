@@ -150,6 +150,11 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
                 "UPDATE summary_batches SET next_retry_at=? WHERE id=?",
                 ("2000-01-01T00:00:00+00:00", batch_id),
             )
+        breaker = self.service._configured_summary_circuit_breaker()
+        with breaker._lock:
+            for state in breaker._states.values():
+                if state.open_until > 0.0:
+                    state.open_until = 1.0
 
     def test_transient_classifier_distinguishes_infra_5xx_429_from_content_errors(self) -> None:
         transient_samples = [

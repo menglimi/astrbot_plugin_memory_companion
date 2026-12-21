@@ -62,7 +62,7 @@ class OperationPresetTests(unittest.TestCase):
         self.assertEqual(4, PRESETS["standard"]["memory_injection.top_k"])
         self.assertEqual(1800, PRESETS["standard"]["memory_injection.max_chars"])
         self.assertEqual(240, PRESETS["standard"]["memory_injection.max_item_chars"])
-        self.assertEqual(5, schema["memory_summary"]["items"]["max_retries"]["default"])
+        self.assertEqual(3, schema["memory_summary"]["items"]["max_retries"]["default"])
         self.assertEqual(24, schema["memory_summary"]["items"]["max_calls_per_session_hour"]["default"])
         self.assertEqual(0, schema["memory_summary"]["items"]["max_calls_per_session_hour"]["min"])
         self.assertEqual(0, schema["memory_summary"]["items"]["max_calls_per_session_hour"]["slider"]["min"])
