@@ -207,6 +207,16 @@ def _build_summarizer_schema_cached(
         }
     )
 
+    topic_segment_item = _strict_object(
+        {
+            "topic": _str_field(),
+            "event_ids": _str_array(),
+            "summary": _str_field(),
+            "canonical_summary": _str_field(),
+            "topics": _str_array(),
+        }
+    )
+
     properties: dict[str, Any] = {
         "assertions": _arr_field(assertion_item),
         "outcome": _str_field(enum=["memory", "no_memory"]),
@@ -278,6 +288,7 @@ def _build_summarizer_schema_cached(
     properties["resolved_open_loop_ids"] = _arr_field(resolved_open_loop_item)
     if include_weight_adjustment:
         properties["weight_adjustment"] = weight_adjustment_obj
+    properties["topic_segments"] = _arr_field(topic_segment_item)
     properties["importance"] = _num_field()
 
     return _strict_object(properties)

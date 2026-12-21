@@ -34,6 +34,7 @@ from .memory_atom import row_value
 from .models import (
     MemoryRecord,
     clean_text,
+    is_matching_embedding_hash,
     is_memory_placeholder,
     memory_embedding_text_hash,
 )
@@ -1664,7 +1665,13 @@ def _build_blocks(
                 continue
             counts["embedding_candidates"] += 1
             text_hash = hash_memory(memory, max_text_chars, expected_revision)
-            if not row["embedding_text_hash"] or row["embedding_text_hash"] != text_hash:
+            stored_hash = clean_text(row["embedding_text_hash"], 80)
+            if not stored_hash or not is_matching_embedding_hash(
+                memory,
+                stored_hash,
+                max_chars=max_text_chars,
+                v2_hash=text_hash,
+            ):
                 counts["embedding_stale"] += 1
                 continue
             if row["embedding_dimension"] != dimension:
@@ -1673,7 +1680,7 @@ def _build_blocks(
             allowed.append(
                 VectorRef(
                     memory.id,
-                    text_hash,
+                    stored_hash,
                     memory.updated_at,
                     memory.memory_type,
                     memory_time_ranges(memory),
@@ -1960,7 +1967,13 @@ def _populate_corpus_from_rows(
             vf_ts, vt_ts = _entry_timestamps(memory)
             valid_until = min(valid_until, _boundary_from_timestamps(vf_ts, vt_ts, selection_time))
             text_hash = hash_memory(memory, max_text_chars, expected_revision)
-            if not row["embedding_text_hash"] or row["embedding_text_hash"] != text_hash:
+            stored_hash = clean_text(row["embedding_text_hash"], 80)
+            if not stored_hash or not is_matching_embedding_hash(
+                memory,
+                stored_hash,
+                max_chars=max_text_chars,
+                v2_hash=text_hash,
+            ):
                 corpus.bad_status[mid] = "stale"
                 if eligible is None or eligible(memory):
                     counts["embedding_candidates"] += 1
@@ -1978,7 +1991,7 @@ def _populate_corpus_from_rows(
                 continue
             ref = VectorRef(
                 mid,
-                text_hash,
+                stored_hash,
                 memory.updated_at,
                 memory.memory_type,
                 memory_time_ranges(memory),
@@ -2745,7 +2758,7 @@ def search_embeddings_sync(
             if (
                 memory is None
                 or memory.updated_at != ref.updated_at
-                or memory_embedding_text_hash(memory, max_chars=max_text_chars) != ref.text_hash
+                or not is_matching_embedding_hash(memory, ref.text_hash, max_chars=max_text_chars)
                 or not eligible(memory)
                 or (excluded_types and memory.memory_type in excluded_types)
                 or (post_filter is not None and not post_filter(memory))

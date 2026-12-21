@@ -567,6 +567,25 @@
           "step": 30
         }
       },
+      "private_coalesce_quiet_seconds": {
+        "description": "私聊连发静默合批等待（秒）",
+        "hint": "私聊连续发送多条短气泡达到触发门槛且未满单次事件上限时，若仍在持续发言则等待静默该秒数再合批总结，避免把同一段思路拆成碎块；0 表示关闭（保持原即时触发行为）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 1800,
+        "slider": {
+          "min": 0,
+          "max": 1800,
+          "step": 10
+        }
+      },
+      "topic_segmentation_enabled": {
+        "description": "启用总结主题分段",
+        "hint": "开启后，当单次总结窗口确实包含多个彼此独立的主题或群聊穿插讨论线程时，在同一次总结调用中顺带拆分为主题更纯粹的记忆段（每段单独建向量索引），单一话题仍保持单条总结不拆分，零额外模型调用。",
+        "type": "bool",
+        "default": true
+      },
       "max_input_chars": {
         "description": "总结输入字数",
         "hint": "单次总结最多发送给模型的时间线消息字符数。",

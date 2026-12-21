@@ -5068,6 +5068,8 @@ class MemoryStore(SummaryBatchStore):
             self._conn.execute("DELETE FROM memory_fts WHERE rowid=?", (int(target_rowid),))
 
     def _memory_fts_text(self, row: sqlite3.Row) -> str:
+        from .topic_segmentation import extract_association_search_parts
+
         if is_memory_placeholder(MemoryRecord.from_row_light(row)):
             return ""
         metadata = json_loads(row["metadata"], {})
@@ -5076,6 +5078,7 @@ class MemoryStore(SummaryBatchStore):
         tags = json_loads(row["tags"], [])
         if not isinstance(tags, list):
             tags = []
+        row_content = clean_text(row["content"], 800)
         metadata_parts: list[str] = []
         for key in (
             "canonical_summary",
@@ -5088,12 +5091,19 @@ class MemoryStore(SummaryBatchStore):
             value = metadata.get(key)
             if isinstance(value, dict):
                 value = json_dumps(value)
-            if value:
-                metadata_parts.append(clean_text(value, 800))
+            cleaned_val = clean_text(value, 800) if value else ""
+            if not cleaned_val:
+                continue
+            if key == "persona_summary" and cleaned_val == row_content:
+                continue
+            metadata_parts.append(cleaned_val)
         for key in ("key_facts", "routine_check_notes", "topics", "participants", "aliases", "query_anchors"):
             value = metadata.get(key)
             if isinstance(value, list):
                 metadata_parts.extend(clean_text(item, 160) for item in value if clean_text(item, 160))
+        assoc_parts = extract_association_search_parts(metadata.get("associations"), max_items=8)
+        if assoc_parts:
+            metadata_parts.extend(assoc_parts)
         parts = [
             row["memory_type"],
             row["subject_id"],

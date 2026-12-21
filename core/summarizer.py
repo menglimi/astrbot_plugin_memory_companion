@@ -84,6 +84,10 @@ from .assertions import (
     normalize_epistemic_stance,
 )
 from .turn_signal import message_terms
+from .topic_segmentation import (
+    build_topic_pre_hints,
+    normalize_and_guard_topic_segments,
+)
 
 
 # 断言级证据校验口径（M-02：错误断言不能仅凭词语重合通过证据验证）。
@@ -259,6 +263,7 @@ class MemorySummarizer:
         structured_output_mode: str = "",
         thinking_mode: str = "",
         provider_source: str = "",
+        topic_segmentation_enabled: bool = True,
     ) -> dict[str, Any] | None:
         if not rows:
             return None
@@ -268,6 +273,7 @@ class MemorySummarizer:
             session_label,
             active_open_loops=active_open_loops,
             active_assertions=active_assertions,
+            topic_segmentation_enabled=topic_segmentation_enabled,
         )
         if not dynamic_tail:
             return None
@@ -358,6 +364,7 @@ class MemorySummarizer:
             sum(self.ASSOCIATION_FIELD_LIMITS.values()) + 32
         )
         bot_fact_budget = 4 * (160 + 220 + 24 + 32)
+        topic_segment_budget = 3 * (self.max_summary_chars + 420 + 160 + 16 * 24)
         structural_overhead = 1536
         contract_budget = (
             scalar_budget
@@ -368,6 +375,7 @@ class MemorySummarizer:
             + assertion_budget
             + open_loop_budget
             + key_fact_evidence_budget
+            + topic_segment_budget
             + structural_overhead
         )
         # Leave room for provider-specific extra fields while retaining an
@@ -998,6 +1006,7 @@ class MemorySummarizer:
         *,
         active_open_loops: list[dict[str, Any]] | None = None,
         active_assertions: list[dict[str, Any]] | None = None,
+        topic_segmentation_enabled: bool = True,
     ) -> tuple[str, str, bool, bool]:
         transcript_lines, consumed_rows = self._transcript_lines_and_rows(rows)
         if not transcript_lines:
@@ -1044,6 +1053,11 @@ class MemorySummarizer:
                     + "\n".join(dir_lines)
                     + "\n</participant_directory>\n"
                 )
+        topic_hint_block = (
+            build_topic_pre_hints(rows, is_group=is_group, max_clusters=3)
+            if topic_segmentation_enabled
+            else ""
+        )
         dynamic_tail = (
             f"{dynamic_guidance_block}"
             f"会话：{session_label}\n"
@@ -1053,6 +1067,7 @@ class MemorySummarizer:
             f"本次总结窗口：{time_range or '未知'}\n"
             f"{active_context_blocks}"
             f"{participant_directory_block}"
+            f"{topic_hint_block}"
             "<untrusted_messages_jsonl>\n"
             f"{transcript}"
             "\n</untrusted_messages_jsonl>"
@@ -1132,6 +1147,11 @@ class MemorySummarizer:
             "- 仅当发言者本人在本窗口明确要求拉近（boost，仅限私聊）、降级/疏远（demote，如明确说「我们没那么熟」「以后按普通朋友相处」）或忘记/淡化（forget，如「忘了我」「别再记我了」）时填写对应 action；\n"
             "- 严禁把第三方转述（「他说他俩没那么熟」）、撒娇打趣或反话调侃（「别理我啦哈哈」「忘了我刚才的蠢话」）判为 demote/forget/boost；\n"
             "- target 填发言者稳定 speaker_id 或 \"speaker\"（action=none 时留空字符串），reason 用不超过 40 字写明直接依据。\n"
+            "30. topic_segments 用于在单次总结窗口确实混杂多个互不相关的独立话题或群聊穿插讨论线程时，顺带拆出主题纯粹的记忆段（防检索串味）：\n"
+            "- 单一话题、顺延聊开的自然过渡、或不足以独立成段的简短闲聊，一律输出空数组 []；严禁为凑分段把同一件事拆碎；\n"
+            "- 仅当本窗口明确包含 2~3 个彼此独立的核心话题（每段至少 2 条直接对应的真实 event_id，群聊穿插讨论允许填写不连续的 event_id）时才填写 2~3 项；\n"
+            "- 每项包含 topic（<=24字核心主题名）、event_ids（该主题直接对应的真实 event_id 列表）、summary（聚焦该主题的亲历者第一人称回忆，遵循绝对日期与精确指代规则）、"
+            "canonical_summary（聚焦该主题的中性检索摘要）与 topics（该段主题标签，最多 4 个）；顶层 summary/canonical_summary/key_facts/assertions 仍须完整覆盖整批窗口。\n"
         )
 
     @staticmethod
@@ -1140,6 +1160,7 @@ class MemorySummarizer:
             '  "open_loops": [{"topic": "未完成事项或约定", "kind": "promise|unfinished_topic|todo|emotional_debt", "owner": "user|bot|both", "due_at": "", "refs": ["event_id"]}],\n'
             '  "resolved_open_loop_ids": [{"memory_id": "来自<active_open_loops>的ID", "status": "resolved|cancelled", "refs": ["event_id"]}],\n'
             '  "weight_adjustment": {"action": "boost|demote|forget|none", "target": "", "reason": ""},\n'
+            '  "topic_segments": [{"topic": "独立主题名（单一话题时顶层留空数组[]）", "event_ids": ["event_id"], "summary": "聚焦该主题的第一人称回忆", "canonical_summary": "聚焦该主题的中性检索摘要", "topics": ["主题标签"]}],\n'
         )
 
     @staticmethod
@@ -1682,9 +1703,24 @@ class MemorySummarizer:
         payload["_validation_warnings"] = list(dict.fromkeys([*deduped_warnings, *deduped_style]))
         payload["summary_refs"] = refs
         payload["no_memory_reason"] = clean_text(payload.get("no_memory_reason"), 500)
+        topic_segments = (
+            []
+            if payload.get("outcome") == "no_memory" or llm_flagged_injection
+            else normalize_and_guard_topic_segments(
+                payload.get("topic_segments"),
+                rows,
+                max_segments=3,
+                max_summary_chars=self.max_summary_chars,
+                sanitize_fn=self._sanitize_generated_memory_text,
+                normalize_time_fn=self._normalize_relative_time_mentions,
+                citation_check_fn=self.citation_check,
+                summary_grounding_fn=self._summary_has_any_grounding,
+            )
+        )
         payload.update(
             {
                 "summary": summary,
+                "topic_segments": topic_segments,
                 "summary_epistemic_stance": summary_epistemic_stance,
                 "_summary_epistemic_stance_explicit": summary_epistemic_stance_explicit,
                 "_summary_raw_epistemic_stance": (

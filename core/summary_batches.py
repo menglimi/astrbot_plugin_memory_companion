@@ -1417,17 +1417,19 @@ class SummaryBatchStore:
         no_memory=False,
         reason='',
         record=None,
+        records=None,
         mark_timeline=True,
         lease_token='',
         expected_session_revision=None,
     ):
         def finish():
             result_memory_id = memory_id
+            inserted_memory_ids: list[str] = []
             mismatch_error: SummarySessionRevisionMismatchError | None = None
             with self._lock:
                 with self._transaction_sync():
                     batch_row = self._conn.execute(
-                        "SELECT session_id,state,lease_token,lease_expires_at,leased_session_revision "
+                        "SELECT session_id,state,lease_token,lease_expires_at,leased_session_revision,metadata "
                         "FROM summary_batches WHERE id=?",
                         (batch_id,),
                     ).fetchone()
@@ -1486,27 +1488,60 @@ class SummaryBatchStore:
                         # A reduced prompt budget must release the unconsumed tail for later work.
                         for event_id in owned - consumed:
                             self._conn.execute('DELETE FROM summary_batch_events WHERE event_id=?', (event_id,))
-                        if record is not None:
-                            result_memory_id = self._insert_memory_sync(
-                                record,
+                        record_entries: list[tuple[Any, list[str]]] = []
+                        if records:
+                            for entry in records:
+                                if isinstance(entry, tuple) and len(entry) == 2:
+                                    rec_obj, rec_eids = entry
+                                    clean_eids = [
+                                        clean_text(eid, 160)
+                                        for eid in (rec_eids or [])
+                                        if clean_text(eid, 160) in consumed
+                                    ]
+                                    if rec_obj is not None:
+                                        record_entries.append((rec_obj, clean_eids or list(consumed)))
+                                elif entry is not None:
+                                    record_entries.append((entry, list(consumed)))
+                        elif record is not None:
+                            record_entries.append((record, list(consumed)))
+                        for rec_obj, rec_eids in record_entries:
+                            mid = self._insert_memory_sync(
+                                rec_obj,
                                 _commit=False,
-                                _source_event_ids=list(consumed),
+                                _source_event_ids=rec_eids,
                             )
+                            if mid:
+                                inserted_memory_ids.append(mid)
+                        if inserted_memory_ids:
+                            result_memory_id = inserted_memory_ids[0]
                         if not no_memory and mark_timeline:
                             self._mark_timeline_summarized_sync(list(consumed), _commit=False)
-                        self._conn.execute(
-                            "UPDATE summary_batches SET state=?,memory_id=?,last_error=?,next_retry_at=NULL,retry_reason='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
-                            ('no_memory' if no_memory else 'completed', result_memory_id, clean_text(redact_sensitive_text(reason), 500), utc_now(), batch_id),
-                        )
+                        if len(inserted_memory_ids) > 1 and batch_row is not None:
+                            batch_meta = json_loads(batch_row["metadata"], {})
+                            if not isinstance(batch_meta, dict):
+                                batch_meta = {}
+                            batch_meta["segment_memory_ids"] = list(inserted_memory_ids)
+                            batch_meta["segment_count"] = len(inserted_memory_ids)
+                            self._conn.execute(
+                                "UPDATE summary_batches SET state=?,memory_id=?,last_error=?,metadata=?,next_retry_at=NULL,retry_reason='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
+                                ('no_memory' if no_memory else 'completed', result_memory_id, clean_text(redact_sensitive_text(reason), 500), json_dumps(redact_sensitive_value(batch_meta)), utc_now(), batch_id),
+                            )
+                        else:
+                            self._conn.execute(
+                                "UPDATE summary_batches SET state=?,memory_id=?,last_error=?,next_retry_at=NULL,retry_reason='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
+                                ('no_memory' if no_memory else 'completed', result_memory_id, clean_text(redact_sensitive_text(reason), 500), utc_now(), batch_id),
+                            )
             if mismatch_error is not None:
                 raise mismatch_error
-            if not no_memory and result_memory_id:
+            refresh_ids = inserted_memory_ids or ([result_memory_id] if result_memory_id else [])
+            if not no_memory and refresh_ids:
                 refresher = getattr(self, "_refresh_person_weights_for_memory_sync", None)
                 if callable(refresher):
-                    try:
-                        refresher(result_memory_id)
-                    except Exception:
-                        pass
+                    for mid in refresh_ids:
+                        try:
+                            refresher(mid)
+                        except Exception:
+                            pass
             return result_memory_id
         return await self._run_sync(finish)
 
