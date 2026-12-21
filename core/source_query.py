@@ -183,9 +183,21 @@ def diagnose_source_query_parameters(
         return explain_source_query_error("unknown_parameter", range_batch_enabled=advertise_batch)
     cursor = parameters.get("cursor")
     if isinstance(cursor, str) and cursor.strip():
+        raw_cursor_action = parameters.get("action")
+        bad_cursor_action = (
+            raw_cursor_action is not None
+            and raw_cursor_action not in ("", "search", "cursor")
+        )
+        raw_cursor_limit = parameters.get("limit", 0)
+        bad_cursor_limit = (
+            raw_cursor_limit is not None
+            and (isinstance(raw_cursor_limit, bool) or not isinstance(raw_cursor_limit, int) or raw_cursor_limit < 0)
+        )
+        if bad_cursor_limit:
+            return explain_source_query_error("invalid_limit", parameters, range_batch_enabled=advertise_batch)
         has_extra = (
-            any(parameters.get(name) for name in ("terms", "start_at", "end_at", "source_ref", "excerpt_offset", "limit"))
-            or parameters.get("action", "search") != "search"
+            any(parameters.get(name) for name in ("terms", "start_at", "end_at", "source_ref", "excerpt_offset"))
+            or bad_cursor_action
             or parameters.get("direction", "around") != "around"
         )
         if has_extra:
@@ -279,12 +291,20 @@ def default_range_end_at() -> str:
 
 
 def normalize_source_query_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
-    """Normalize ergonomic range defaults before strict request validation."""
+    """Normalize ergonomic range and cursor defaults before strict request validation."""
     if not isinstance(parameters, dict):
         return parameters
     cursor = parameters.get("cursor")
     if isinstance(cursor, str) and cursor.strip():
-        return parameters
+        normalized = dict(parameters)
+        raw_action = normalized.get("action")
+        if raw_action is None or (isinstance(raw_action, str) and raw_action.strip() in ("", "cursor")):
+            normalized.pop("action", None)
+        if "limit" in normalized:
+            raw_limit = normalized["limit"]
+            if raw_limit is None or (type(raw_limit) is int and raw_limit >= 0):
+                normalized.pop("limit", None)
+        return normalized
     action = parameters.get("action")
     if action not in ("range", "range_batch"):
         return parameters
@@ -660,8 +680,19 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
         turn_key = service._reconstruction_budget_key(event, ctx)
         previous = None
         if cursor:
-            # All filter parameters belong to the server-issued cursor.
-            if set(parameters) - {"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset"} or any(parameters.get(name) for name in ("terms", "start_at", "end_at", "source_ref", "excerpt_offset")) or parameters.get("action", "search") != "search" or parameters.get("direction", "around") != "around" or limit:
+            # All filter parameters belong to the server-issued cursor; ignore
+            # redundant action="cursor" and benign non-negative integer limit.
+            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+                raise SourceQueryError("invalid_limit")
+            raw_cursor_action = parameters.get("action", "search")
+            if raw_cursor_action is None or (isinstance(raw_cursor_action, str) and raw_cursor_action.strip() in ("", "cursor")):
+                raw_cursor_action = "search"
+            if (
+                set(parameters) - {"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset"}
+                or any(parameters.get(name) for name in ("terms", "start_at", "end_at", "source_ref", "excerpt_offset"))
+                or raw_cursor_action != "search"
+                or parameters.get("direction", "around") != "around"
+            ):
                 raise SourceQueryError("cursor_requires_no_query_parameters")
             async with service._reconstruction_lock:
                 state = service._reconstruction_states.get(turn_key, {})

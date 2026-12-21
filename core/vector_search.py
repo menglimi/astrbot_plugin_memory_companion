@@ -849,8 +849,16 @@ def _block_scores_array(block: VectorBlock, query: list[float]) -> Any:
         parent_mat = parent.matrix
         indices = block.row_indices
         count = len(block.refs)
+        parent_rows = int(parent_mat.shape[0])
+        # For dense non-slice views (>=35% of parent block), multiplying the
+        # contiguous parent matrix directly and indexing the tiny 1D result
+        # vector avoids copying O(count * dim) matrix rows on every query while
+        # producing mathematically identical dot products.
+        dense_view = (not isinstance(indices, slice)) and parent_rows > 0 and (count * 100 >= parent_rows * 35)
         if parent.dtype == "<f8":
             q64 = np.asarray(query, dtype=np.float64)
+            if dense_view:
+                return (parent_mat @ q64)[indices]
             if isinstance(indices, slice) or count <= _SCORE_STRIP_ROWS:
                 return parent_mat[indices] @ q64
             out64 = np.empty(count, dtype=np.float64)
@@ -872,6 +880,8 @@ def _block_scores_array(block: VectorBlock, query: list[float]) -> Any:
                 out32[start:end] = sub[start:end].astype(np.float32, copy=False) @ q32
             return out32
 
+        if dense_view and parent_mat.dtype == np.float32:
+            return (parent_mat @ q32)[indices]
         if count <= _SCORE_STRIP_ROWS:
             strip = parent_mat[indices]
             if strip.dtype != np.float32:
@@ -2042,6 +2052,52 @@ def _corpus_base_counts(corpus: VectorCorpus) -> dict[str, int]:
     }
 
 
+_MAX_INCREMENTAL_SELECTION_PATCH_ROWS = 256
+
+
+def _patch_selection_cache_entry(
+    corpus: VectorCorpus,
+    prev_entry: SelectionCacheEntry,
+    changed_ids: Sequence[str],
+    eligible: Callable[[MemoryRecord], bool],
+    selection_time: float,
+) -> SelectionCacheEntry:
+    """Incrementally update a cached scope selection for a small corpus delta.
+
+    Soundness contract: caller MUST verify ``acl_rev`` is unchanged and
+    ``prev_entry.built_at <= selection_time < prev_entry.valid_until`` so every
+    unchanged entry's eligibility and bitemporal validity remain mathematically
+    invariant.
+    """
+    changed_set = set(changed_ids)
+    kept: list[str] = [
+        mid
+        for mid in prev_entry.selected_ids
+        if mid not in changed_set and mid in corpus.entries
+    ]
+    valid_until = prev_entry.valid_until
+    seen_changed: set[str] = set()
+    for mid in changed_ids:
+        if not mid or mid in seen_changed:
+            continue
+        seen_changed.add(mid)
+        entry = corpus.entries.get(mid)
+        if entry is None:
+            continue
+        valid_until = min(valid_until, _entry_next_boundary(entry, selection_time))
+        if eligible(entry.memory):
+            kept.append(mid)
+    total_entries = len(corpus.entries)
+    unauthorized = max(0, total_entries - len(kept))
+    return SelectionCacheEntry(
+        built_at=selection_time,
+        valid_until=valid_until,
+        selected_ids=tuple(kept),
+        candidates_count=len(kept),
+        unauthorized_count=unauthorized,
+    )
+
+
 def _select_corpus_entries(
     corpus: VectorCorpus,
     authorization_key: tuple,
@@ -2388,6 +2444,12 @@ def _search_via_warm_corpus(
     if delta is None:
         return None
     changed_ids, new_last_seq = delta
+    prev_corpus_rev = corpus.corpus_revision
+    prev_sel = (
+        corpus.selection_cache.get((authorization_key, prev_corpus_rev, acl_rev))
+        if (prev_corpus_rev is not None and acl_rev is not None)
+        else None
+    )
     working = corpus.clone_for_update()
     target_dtype = _precision_to_dtype(working.precision)
     where = _candidate_where(store, include_pending)
@@ -2413,6 +2475,21 @@ def _search_via_warm_corpus(
             selection_time=selection_time,
         )
         working.selection_cache.clear()
+        if (
+            prev_sel is not None
+            and corpus_rev is not None
+            and acl_rev is not None
+            and len(changed_ids) <= _MAX_INCREMENTAL_SELECTION_PATCH_ROWS
+            and prev_sel.built_at <= selection_time < prev_sel.valid_until
+        ):
+            patched_sel = _patch_selection_cache_entry(
+                working,
+                prev_sel,
+                changed_ids,
+                eligible,
+                selection_time,
+            )
+            working.selection_cache[(authorization_key, corpus_rev, acl_rev)] = patched_sel
     working.corpus_revision = corpus_rev
     working.last_change_seq = new_last_seq
     working.retrieval_revision = revision

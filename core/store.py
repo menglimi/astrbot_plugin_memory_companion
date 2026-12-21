@@ -1152,7 +1152,7 @@ class MemoryStore(SummaryBatchStore):
         self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
         self._core_memory_invalidation_lock = threading.Lock()
         self._core_memory_invalidation_callbacks: dict[str, Callable[..., None]] = {}
-        self.haystack_cache = SharedTextCache(4096)
+        self.haystack_cache = SharedTextCache(16384)
         self._last_wal_health: dict[str, Any] = {}
         self._last_database_error: dict[str, Any] = {}
         self._last_recovery_failure: dict[str, Any] = {}
@@ -3459,6 +3459,11 @@ class MemoryStore(SummaryBatchStore):
                 "WHERE valid_from != '' AND valid_to != ''"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_active_importance_updated "
+                "ON memories(importance DESC, updated_at DESC) "
+                "WHERE lifecycle != 'archived'"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_validity_list_order "
                 f"ON memories(validity_status, {time_no_updated_sql} DESC, created_at DESC, id DESC)"
             )
@@ -3682,6 +3687,7 @@ class MemoryStore(SummaryBatchStore):
             "idx_memories_time_order_updated_nullif",
             "idx_memories_archive_time_order_nullif",
             "idx_memories_archive_importance_time_nullif",
+            "idx_memories_active_importance_updated",
         }
         try:
             has_bitemporal_rows = (
@@ -4283,6 +4289,39 @@ class MemoryStore(SummaryBatchStore):
             AFTER DELETE ON memory_embeddings
             BEGIN
                 UPDATE retrieval_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TABLE IF NOT EXISTS memories_content_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO memories_content_revision(singleton, revision) VALUES(1, 0);
+
+            CREATE TRIGGER IF NOT EXISTS trg_memories_content_revision_insert
+            AFTER INSERT ON memories
+            BEGIN
+                UPDATE memories_content_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_content_revision_delete
+            AFTER DELETE ON memories
+            BEGIN
+                UPDATE memories_content_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            DROP TRIGGER IF EXISTS trg_memories_content_revision_update;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_content_revision_update
+            AFTER UPDATE OF
+                memory_type, subject_kind, subject_id, subject_name, subject_role,
+                object_kind, object_id, object_name, object_role, scope, session_id,
+                subject_person_id, identity_assurance,
+                platform, message_id, group_id, visibility, sayability, reality_level,
+                lifecycle, content, evidence, confidence, importance, review_status,
+                tags, metadata, created_at, updated_at, occurred_at, source_plugin,
+                import_batch_id, content_fingerprint, merged_count, supersedes_id,
+                owner_bot_id, validity_status, valid_from, valid_to, salience,
+                durability, sensitivity, canonical_key
+            ON memories
+            BEGIN
+                UPDATE memories_content_revision SET revision = revision + 1 WHERE singleton = 1;
             END;
 
             CREATE TABLE IF NOT EXISTS knowledge_revision (
@@ -23999,6 +24038,91 @@ class MemoryStore(SummaryBatchStore):
                     entry.embedding_hashes[limit] = digest
         return digest
 
+    def _read_memories_content_revision_sync(
+        self,
+        conn: sqlite3.Connection,
+        fallback_revision: str = "",
+    ) -> str:
+        """Read ``memories_content_revision`` (unaffected by embedding/ACL writes) with fallback."""
+        try:
+            row = conn.execute(
+                "SELECT revision FROM memories_content_revision WHERE singleton=1"
+            ).fetchone()
+            if row is not None:
+                return f"mc:{int(row[0] or 0)}"
+        except sqlite3.OperationalError:
+            pass
+        return fallback_revision
+
+    def _hydrate_light_rows_from_cache_sync(
+        self,
+        conn: sqlite3.Connection,
+        light_rows: list[Any],
+        *,
+        revision: str,
+    ) -> list[MemoryRecord]:
+        if not light_rows:
+            return []
+        lock = getattr(self, "_record_light_cache_lock", None)
+        resolved: list[MemoryRecord | None] = [None] * len(light_rows)
+        miss_positions: dict[str, list[int]] = {}
+        if lock is not None:
+            with lock:
+                cache = self.__dict__.get("_record_light_cache") or {}
+                for idx, row in enumerate(light_rows):
+                    rid = str(row_value(row, "id", "") or "")
+                    if not rid:
+                        continue
+                    entry = cache.get(rid)
+                    updated_at = row_value(row, "updated_at", "")
+                    if entry is not None and entry.revision == revision and entry.updated_at == updated_at:
+                        tmpl = entry.template
+                        reinforcement = float(row_value(row, "reinforcement_score", 0.0) or 0.0)
+                        injection_count = int(row_value(row, "injection_count", 0) or 0)
+                        last_injected_at = row_value(row, "last_injected_at", "")
+                        last_accessed_at = row_value(row, "last_accessed_at", "")
+                        access_count = int(row_value(row, "access_count", 0) or 0)
+                        if (
+                            reinforcement == tmpl.reinforcement_score
+                            and injection_count == tmpl.injection_count
+                            and last_injected_at == tmpl.last_injected_at
+                            and last_accessed_at == tmpl.last_accessed_at
+                            and access_count == tmpl.access_count
+                        ):
+                            resolved[idx] = tmpl
+                        else:
+                            resolved[idx] = replace(
+                                tmpl,
+                                reinforcement_score=reinforcement,
+                                injection_count=injection_count,
+                                last_injected_at=last_injected_at,
+                                last_accessed_at=last_accessed_at,
+                                access_count=access_count,
+                            )
+                    else:
+                        miss_positions.setdefault(rid, []).append(idx)
+        else:
+            for idx, row in enumerate(light_rows):
+                rid = str(row_value(row, "id", "") or "")
+                if rid:
+                    miss_positions.setdefault(rid, []).append(idx)
+        if miss_positions:
+            miss_ids = list(miss_positions.keys())
+            fetched: dict[str, MemoryRecord] = {}
+            for start in range(0, len(miss_ids), 450):
+                chunk = miss_ids[start : start + 450]
+                marks = ",".join("?" for _ in chunk)
+                for full_row in conn.execute(f"SELECT * FROM memories WHERE id IN ({marks})", chunk).fetchall():
+                    rec = self._cached_from_row_light(full_row, revision=revision, copy=False)
+                    if rec.id:
+                        fetched[rec.id] = rec
+            for rid, positions in miss_positions.items():
+                rec = fetched.get(rid)
+                if rec is not None:
+                    for pos in positions:
+                        resolved[pos] = rec
+        return [rec for rec in resolved if rec is not None]
+
     def _list_retrieval_candidate_bundle_sync(
         self,
         materialize_limit: int,
@@ -24013,43 +24137,85 @@ class MemoryStore(SummaryBatchStore):
         target_filter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         bundle_started = time.perf_counter()
+        mat_cache_lock = self.__dict__.get("_materialized_bundle_cache_lock")
+        if mat_cache_lock is None:
+            mat_cache_lock = self.__dict__.setdefault("_materialized_bundle_cache_lock", threading.Lock())
+        cached_ranked: list[MemoryRecord] | None = None
+        ranked_rows: list[Any] = []
+        cached_cw: list[MemoryRecord] | None = None
+        current_window_rows: list[Any] = []
+        fts_hydrated: list[MemoryRecord] | None = None
+        fts_rows: list[Any] = []
         with self._read_conn_sync() as conn:
             lock_acquired_at = time.perf_counter()
             try:
                 rev_row = conn.execute(
                     "SELECT revision FROM retrieval_revision WHERE singleton=1"
                 ).fetchone()
-                bundle_revision = str(int(rev_row["revision"] or 0)) if rev_row else ""
+                fallback_rev = str(int(rev_row["revision"] or 0)) if rev_row else ""
             except sqlite3.OperationalError:
-                bundle_revision = ""
-            ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
-            current_window_rows = self._current_window_candidate_rows(
-                conn,
-                clean_text(current_window.get("scope", ""), 40),
-                clean_text(current_window.get("session_id", ""), 200),
-                clean_text(current_window.get("user_id", ""), 120),
-                clean_text(current_window.get("group_id", ""), 120),
-                int(current_window.get("limit", 0) or 0),
-                include_pending,
-                clean_text(current_window.get("subject_person_id", ""), 80),
-                clean_text(current_window.get("identity_assurance", ""), 40),
+                fallback_rev = ""
+            bundle_revision = self._read_memories_content_revision_sync(conn, fallback_rev)
+            mat_key = (bundle_revision, max(1, int(materialize_limit)), bool(include_pending))
+            if bundle_revision:
+                with mat_cache_lock:
+                    mat_cache = self.__dict__.get("_materialized_bundle_cache")
+                    if isinstance(mat_cache, dict):
+                        cached_ranked = mat_cache.get(mat_key)
+            if cached_ranked is None:
+                ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
+            cw_scope = clean_text(current_window.get("scope", ""), 40)
+            cw_session = clean_text(current_window.get("session_id", ""), 200)
+            cw_user = clean_text(current_window.get("user_id", ""), 120)
+            cw_group = clean_text(current_window.get("group_id", ""), 120)
+            cw_limit = int(current_window.get("limit", 0) or 0)
+            cw_subject_person = clean_text(current_window.get("subject_person_id", ""), 80)
+            cw_assurance = clean_text(current_window.get("identity_assurance", ""), 40)
+            cw_key = (
+                bundle_revision, cw_scope, cw_session, cw_user, cw_group, cw_limit,
+                bool(include_pending), cw_subject_person, cw_assurance,
             )
+            if bundle_revision:
+                with mat_cache_lock:
+                    cw_cache = self.__dict__.get("_current_window_bundle_cache")
+                    if isinstance(cw_cache, dict):
+                        cached_cw = cw_cache.get(cw_key)
+            if cached_cw is None:
+                current_window_rows = self._current_window_candidate_rows(
+                    conn, cw_scope, cw_session, cw_user, cw_group, cw_limit,
+                    include_pending, cw_subject_person, cw_assurance,
+                )
             cw_admin = bool(current_window.get("admin_read_all", False))
-            fts_rows = self._fts_candidate_rows(
-                conn,
-                fts_terms,
-                fts_limit,
-                include_pending,
+            fts_kw = dict(
                 owner_bot_id="" if cw_admin else clean_text(current_window.get("bot_id", ""), 120),
-                scope="" if cw_admin else clean_text(current_window.get("scope", ""), 40),
-                group_id="" if cw_admin else clean_text(current_window.get("group_id", ""), 120),
-                session_id="" if cw_admin else clean_text(current_window.get("session_id", ""), 200),
-                user_id="" if cw_admin else clean_text(current_window.get("user_id", ""), 120),
-                subject_person_id="" if cw_admin else clean_text(current_window.get("subject_person_id", ""), 80),
+                scope="" if cw_admin else cw_scope,
+                group_id="" if cw_admin else cw_group,
+                session_id="" if cw_admin else cw_session,
+                user_id="" if cw_admin else cw_user,
+                subject_person_id="" if cw_admin else cw_subject_person,
                 strict_session_only=bool(current_window.get("strict_session_only", False)),
                 allow_cross_window=bool(current_window.get("allow_cross_window", False) or cw_admin),
             )
-            keyword_fallback_used = len(fts_rows) < max(0, int(keyword_fallback_min_fts or 0))
+            store_dict = self.__dict__
+            light_cache = store_dict.get("_record_light_cache")
+            use_light_fts = (
+                bool(bundle_revision)
+                and isinstance(light_cache, dict)
+                and bool(light_cache)
+                and "_cached_from_row_light" not in store_dict
+                and "_fts_candidate_rows" not in store_dict
+            )
+            if use_light_fts:
+                light_fts_rows = self._fts_candidate_rows(
+                    conn, fts_terms, fts_limit, include_pending, light_projection=True, **fts_kw
+                )
+                fts_hydrated = self._hydrate_light_rows_from_cache_sync(
+                    conn, light_fts_rows, revision=bundle_revision
+                )
+            else:
+                fts_rows = self._fts_candidate_rows(conn, fts_terms, fts_limit, include_pending, **fts_kw)
+            fts_count = len(fts_hydrated) if fts_hydrated is not None else len(fts_rows)
+            keyword_fallback_used = fts_count < max(0, int(keyword_fallback_min_fts or 0))
             keyword_rows = (
                 self._keyword_candidate_rows(conn, keyword_terms, keyword_limit, include_pending)
                 if keyword_fallback_used
@@ -24065,25 +24231,57 @@ class MemoryStore(SummaryBatchStore):
                 else []
             )
             queries_done_at = time.perf_counter()
+        if cached_ranked is not None:
+            ranked_candidates = list(cached_ranked)
+        else:
+            ranked_candidates = [
+                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in ranked_rows
+            ]
+            if bundle_revision:
+                with mat_cache_lock:
+                    mat_cache = self.__dict__.get("_materialized_bundle_cache")
+                    if not isinstance(mat_cache, dict):
+                        mat_cache = {}
+                        self._materialized_bundle_cache = mat_cache
+                    for k in [k for k in mat_cache if k[0] != bundle_revision]:
+                        mat_cache.pop(k, None)
+                    if len(mat_cache) >= 8:
+                        mat_cache.pop(next(iter(mat_cache)))
+                    mat_cache[mat_key] = list(ranked_candidates)
+        if cached_cw is not None:
+            current_window_candidates = list(cached_cw)
+        else:
+            current_window_candidates = [
+                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in current_window_rows
+            ]
+            if bundle_revision:
+                with mat_cache_lock:
+                    cw_cache = self.__dict__.get("_current_window_bundle_cache")
+                    if not isinstance(cw_cache, dict):
+                        cw_cache = {}
+                        self._current_window_bundle_cache = cw_cache
+                    for k in [k for k in cw_cache if k[0] != bundle_revision]:
+                        cw_cache.pop(k, None)
+                    if len(cw_cache) >= 32:
+                        cw_cache.pop(next(iter(cw_cache)))
+                    cw_cache[cw_key] = list(current_window_candidates)
         parsed = {
-            "ranked_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision) for row in ranked_rows
-            ],
-            "current_window_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision) for row in current_window_rows
-            ],
-            "fts_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision) for row in fts_rows
-            ],
+            "ranked_candidates": ranked_candidates,
+            "current_window_candidates": current_window_candidates,
+            "fts_candidates": (
+                fts_hydrated
+                if fts_hydrated is not None
+                else [self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in fts_rows]
+            ),
             "keyword_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision) for row in keyword_rows
+                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in keyword_rows
             ],
             "keyword_fallback_used": keyword_fallback_used,
             "time_window_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision) for row in time_rows
+                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in time_rows
             ],
             "target_person_candidates": [
-                self._cached_from_row_light(row, revision=bundle_revision) for row in target_rows
+                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in target_rows
             ],
         }
         parsed["_timing"] = {
@@ -24170,6 +24368,7 @@ class MemoryStore(SummaryBatchStore):
         subject_person_id: str = "",
         strict_session_only: bool = False,
         allow_cross_window: bool = False,
+        light_projection: bool = False,
     ) -> list[Any]:
         if not self._fts_enabled:
             return []
@@ -24229,6 +24428,12 @@ class MemoryStore(SummaryBatchStore):
             if self._fts_uses_rowid
             else "JOIN memories m ON m.id = memory_fts.memory_id"
         )
+        select_cols = (
+            "m.id, m.updated_at, m.reinforcement_score, m.injection_count, "
+            "m.last_injected_at, m.last_accessed_at, m.access_count"
+            if light_projection
+            else "m.*"
+        )
         try:
             return conn.execute(
                 f"""
@@ -24244,7 +24449,7 @@ class MemoryStore(SummaryBatchStore):
                     ORDER BY _rank, _imp DESC, _ts DESC
                     LIMIT ?
                 )
-                SELECT m.*
+                SELECT {select_cols}
                 FROM matched
                 JOIN memories m ON m.rowid = matched._rid
                 ORDER BY matched._rank, matched._imp DESC, matched._ts DESC
