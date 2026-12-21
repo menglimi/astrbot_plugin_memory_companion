@@ -13091,6 +13091,7 @@ const CONFIG_COMMON_KEYS = {
     "capture_bot_responses",
     "extract_stable_facts",
     "write_gate_engine",
+    "write_gate_async_timeout_seconds",
   ],
   scope_control: [
     "private_capture_enabled",

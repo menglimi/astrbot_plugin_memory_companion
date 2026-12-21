@@ -135,6 +135,33 @@
         ],
         "default": "auto_jev"
       },
+      "write_gate_async_timeout_seconds": {
+        "description": "后台摘要质量检查等待上限（秒）",
+        "hint": "后台检查记忆摘要有没有「出戏」或串味时的最长等待时间。通常 0.5–1.5 秒就能完成，默认 4.5 秒既稳妥又完全不会卡住前台聊天。",
+        "type": "float",
+        "default": 4.5,
+        "min": 1.0,
+        "max": 15.0,
+        "slider": {
+          "min": 1.0,
+          "max": 15.0,
+          "step": 0.5
+        },
+        "search_aliases": [
+          "capture.write_gate_async_timeout_seconds",
+          "write_gate_async_timeout_seconds",
+          "后台摘要质量检查等待上限",
+          "摘要校验超时",
+          "防出戏超时",
+          "记忆异步摘要写门控超时",
+          "后台摘要门控超时",
+          "摘要门控超时",
+          "写入门控超时",
+          "异步摘要写门控超时",
+          "summary_narrative_frame",
+          "防出戏校验"
+        ]
+      },
       "hybrid_demote_regex_to_candidate": {
         "description": "混合模式下正则命中降级为候选",
         "hint": "仅在 hybrid 捕获模式下生效：开启后将规则提取的画像条目降级为候选再交语义显著性复核，减少口语误捕直接写入正式画像。",
