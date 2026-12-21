@@ -4820,6 +4820,37 @@ defineView("prompts", {
    ============================================================ */
 const CORE_KINDS = { rule: "规则", boundary: "边界", preference: "偏好", profile: "画像", fact: "事实", state: "稳定状态" };
 const CORE_SCOPES = { global: "全局 / Bot", private: "私聊用户", group: "群聊" };
+const CORE_ERROR_TEXT = {
+  missing_target_id: "私聊或群聊作用域必须填写目标 ID",
+  missing_label: "Label 不能为空",
+  missing_content: "内容不能为空",
+  invalid_scope: "作用域无效，请选择全局、私聊或群聊",
+  invalid_kind: "核心块类型无效",
+  invalid_priority: "优先级须为 0–100 的整数",
+  invalid_expected_revision: "版本校验参数无效，请刷新后重试",
+  label_conflict: "同作用域下已存在相同 Label 的核心块，请更换 Label 或先选中原块编辑",
+  revision_conflict: "该核心块已被其他操作修改，请刷新列表后再保存",
+  memory_type_conflict: "目标 ID 对应记录不是核心记忆块",
+  content_filtered_empty: "内容全部命中过滤规则，过滤后为空无法写入",
+  invalid_valid_from: "生效时间（valid_from）格式无效",
+  invalid_valid_to: "过期时间（valid_to）格式无效",
+  invalid_validity_window: "生效时间不能晚于过期时间",
+  not_found: "未找到该核心记忆块，可能已被删除",
+  database_unavailable: "记忆库当前不可写，请稍后重试",
+  database_error: "记忆库读写异常，请稍后重试",
+};
+
+function formatCoreError(errorOrCode) {
+  if (errorOrCode && typeof errorOrCode === "object") {
+    const code = compact(errorOrCode.code);
+    if (code && CORE_ERROR_TEXT[code]) return CORE_ERROR_TEXT[code];
+    const msg = compact(errorOrCode.message);
+    if (msg && CORE_ERROR_TEXT[msg]) return CORE_ERROR_TEXT[msg];
+    return msg || code || "请稍后重试";
+  }
+  const raw = compact(errorOrCode);
+  return (raw && CORE_ERROR_TEXT[raw]) || raw || "请稍后重试";
+}
 
 defineView("core", {
   title: "核心记忆",
@@ -4838,18 +4869,42 @@ defineView("core", {
     const blocks = data.blocks || [];
     const rows = blocks.length
       ? blocks
-          .map(
-            (block) =>
+          .map((block) => {
+            const scopeKey = compact(block.scope) || "global";
+            const scopeTone = scopeKey === "private" ? "private" : scopeKey === "group" ? "group" : "fact";
+            const targetText = scopeKey !== "global" ? (compact(block.target_name) || compact(block.target_id)) : "";
+            const botText = compact(block.bot_id);
+            const personaText = compact(block.persona_id);
+            const managedBy = compact(block.managed_by);
+            const sourcePlugin = compact(block.source_plugin);
+            const sourceBadge =
+              managedBy === "auto_distillation" || sourcePlugin === "memory_companion_core_auto"
+                ? badge("自动沉淀", "personal")
+                : managedBy === "memory_panel_distill"
+                  ? badge("面板提炼", "ok")
+                  : "";
+            const timeBadge = block.expired
+              ? badge("已过期", "danger")
+              : block.not_yet_active
+                ? badge("未生效", "warn")
+                : "";
+            return (
               '<button class="row" type="button" data-core="' + esc(block.id) + '">' +
               '<div class="row-main"><div class="row-title">' + esc(compact(block.label) || "未命名块") + "</div>" +
               '<div class="row-sub">' + esc(clip(compact(block.content), 84)) + "</div></div>" +
               '<div class="row-meta">' +
                 badge(CORE_KINDS[compact(block.kind)] || compact(block.kind) || "事实", "gold") +
-                badge(CORE_SCOPES[compact(block.scope)] || compact(block.scope) || "全局", "fact") +
+                badge(CORE_SCOPES[scopeKey] || scopeKey || "全局", scopeTone) +
+                (targetText ? badge(clip(targetText, 24), scopeTone) : "") +
+                (botText ? badge("Bot:" + clip(botText, 18)) : "") +
+                (personaText ? badge("人格:" + clip(personaText, 18), "relation") : "") +
+                sourceBadge +
                 badge("P" + int(block.priority), "accent") +
+                timeBadge +
                 (block.enabled ? "" : badge("已停用", "warn")) +
               "</div></button>"
-          )
+            );
+          })
           .join("")
       : emptyState("还没有核心记忆块", "核心记忆会在每次对话时优先注入，适合放稳定的人设规则与长期事实。");
 
@@ -4859,9 +4914,9 @@ defineView("core", {
       '<input type="hidden" name="expected_revision" id="coreRevision" value="0" />' +
       '<div class="grid g3" style="gap:10px">' +
         '<label class="field"><span>Label</span><input name="label" id="coreLabel" type="text" maxlength="80" placeholder="例如 preferred_address" required /></label>' +
-        '<label class="field"><span>类型</span><select name="kind" id="coreKind">' + Object.keys(CORE_KINDS).map((k) => '<option value="' + k + '">' + CORE_KINDS[k] + "</option>").join("") + "</select></label>" +
+        '<label class="field"><span>类型</span><select name="kind" id="coreKind">' + Object.keys(CORE_KINDS).map((k) => '<option value="' + k + '"' + (k === "fact" ? " selected" : "") + ">" + CORE_KINDS[k] + "</option>").join("") + "</select></label>" +
         '<label class="field"><span>作用域</span><select name="scope" id="coreScope">' + Object.keys(CORE_SCOPES).map((k) => '<option value="' + k + '">' + CORE_SCOPES[k] + "</option>").join("") + "</select></label>" +
-        '<label class="field"><span>目标 ID</span><input name="target_id" id="coreTarget" type="text" maxlength="160" placeholder="私聊用户或群聊 ID" /></label>' +
+        '<label class="field"><span>目标 ID</span><input name="target_id" id="coreTarget" type="text" maxlength="160" placeholder="全局作用域无需填写" /></label>' +
         '<label class="field"><span>Bot ID</span><input name="bot_id" id="coreBot" type="text" maxlength="120" placeholder="留空表示全部 Bot" /></label>' +
         '<label class="field"><span>人格 ID</span><input name="persona_id" id="corePersona" type="text" maxlength="120" placeholder="留空表示全部人格" /></label>' +
       "</div>" +
@@ -4885,7 +4940,7 @@ defineView("core", {
           (data.blocks || []).length + " 个 · 按优先级排序",
           '<div class="row-actions" style="margin-bottom:10px">' +
             '<button class="btn is-sm" type="button" id="coreExtractBtn">从记忆提炼核心块</button>' +
-            '<span class="cf-desc" style="margin-left:8px">按私聊 / 群聊 / 档案 / 全局汇总最稳定的事实</span>' +
+            '<span class="cf-desc" style="margin-left:8px">按私聊 / 群聊 / 全局隔离窗口汇总稳定事实</span>' +
           "</div>" +
           '<div class="row-list">' + rows + "</div>"
         ) +
@@ -4899,6 +4954,23 @@ defineView("core", {
       acc[block.id] = block;
       return acc;
     }, {});
+    let preservedMeta = null;
+
+    const scopeSelect = $("#coreScope", node);
+    const targetInput = $("#coreTarget", node);
+    const syncTargetField = () => {
+      if (!scopeSelect || !targetInput) return;
+      const scope = compact(scopeSelect.value) || "global";
+      const needsTarget = scope === "private" || scope === "group";
+      targetInput.required = needsTarget;
+      if (scope === "private") {
+        targetInput.placeholder = "必填：私聊用户 ID";
+      } else if (scope === "group") {
+        targetInput.placeholder = "必填：群聊 ID";
+      } else {
+        targetInput.placeholder = "全局作用域无需填写";
+      }
+    };
 
     const fill = (block) => {
       $("#coreId", node).value = block ? compact(block.id) : "";
@@ -4912,9 +4984,27 @@ defineView("core", {
       $("#coreContent", node).value = block ? compact(block.content) : "";
       $("#corePriority", node).value = block ? int(block.priority) : 50;
       $("#coreEnabled", node).checked = block ? block.enabled !== false : true;
+      preservedMeta = block
+        ? {
+            id: compact(block.id),
+            scope: compact(block.scope) || "global",
+            target_id: compact(block.target_id),
+            target_name: compact(block.target_name),
+            platform: compact(block.platform),
+            session_id: compact(block.session_id),
+            valid_from: compact(block.valid_from),
+            valid_to: compact(block.valid_to),
+          }
+        : null;
+      syncTargetField();
       const deleteBtn = $("#coreDeleteBtn", node);
       if (deleteBtn) deleteBtn.disabled = !block;
     };
+
+    if (scopeSelect) {
+      scopeSelect.addEventListener("change", syncTargetField);
+    }
+    fill(null);
 
     $$("[data-core]", node).forEach((row) => {
       row.addEventListener("click", () => fill(blocks[row.dataset.core]));
@@ -4933,7 +5023,7 @@ defineView("core", {
         await withBusy("正在删除…", async () => {
           const result = await apiPost("/core-memory/delete", { id: id });
           if (result && result.ok === false) {
-            toast("删除失败：" + (result.code || "未知原因"), "error");
+            toast("删除失败：" + formatCoreError(result.code), "error");
             return;
           }
           invalidatePool();
@@ -4942,19 +5032,22 @@ defineView("core", {
           refresh();
         }, 3000);
       } catch (error) {
-        toast("删除核心记忆块失败：" + ((error && error.message) || "请稍后重试"), "error");
+        toast("删除核心记忆块失败：" + formatCoreError(error), "error");
       }
     });
 
     $("#coreForm", node).addEventListener("submit", async (event) => {
       event.preventDefault();
+      const id = $("#coreId", node).value.trim();
+      const scope = $("#coreScope", node).value;
+      const targetId = scope === "global" ? "" : $("#coreTarget", node).value.trim();
       const payload = {
-        id: $("#coreId", node).value.trim(),
+        id: id,
         expected_revision: int($("#coreRevision", node).value),
         label: $("#coreLabel", node).value.trim(),
         kind: $("#coreKind", node).value,
-        scope: $("#coreScope", node).value,
-        target_id: $("#coreTarget", node).value.trim(),
+        scope: scope,
+        target_id: targetId,
         bot_id: $("#coreBot", node).value.trim(),
         persona_id: $("#corePersona", node).value.trim(),
         content: $("#coreContent", node).value.trim(),
@@ -4965,17 +5058,35 @@ defineView("core", {
         toast("Label 与内容都不能为空", "error");
         return;
       }
-      await withBusy("正在保存…", async () => {
-        const result = await apiPost("/core-memory/upsert", payload);
-        if (result && result.ok === false) {
-          toast("保存失败：" + (result.code || "未知原因"), "error");
-          return;
+      if ((payload.scope === "private" || payload.scope === "group") && !payload.target_id) {
+        toast(CORE_ERROR_TEXT.missing_target_id, "error");
+        if (targetInput && typeof targetInput.focus === "function") targetInput.focus();
+        return;
+      }
+      if (preservedMeta && id && preservedMeta.id === id) {
+        if (preservedMeta.valid_from) payload.valid_from = preservedMeta.valid_from;
+        if (preservedMeta.valid_to) payload.valid_to = preservedMeta.valid_to;
+        if (preservedMeta.scope === payload.scope && preservedMeta.target_id === payload.target_id) {
+          if (preservedMeta.target_name) payload.target_name = preservedMeta.target_name;
+          if (preservedMeta.platform) payload.platform = preservedMeta.platform;
+          if (preservedMeta.session_id) payload.session_id = preservedMeta.session_id;
         }
-        invalidatePool();
-        toast("核心记忆已保存", "ok");
-        fill(null);
-        refresh();
-      });
+      }
+      try {
+        await withBusy("正在保存…", async () => {
+          const result = await apiPost("/core-memory/upsert", payload);
+          if (result && result.ok === false) {
+            toast("保存失败：" + formatCoreError(result.code), "error");
+            return;
+          }
+          invalidatePool();
+          toast("核心记忆已保存", "ok");
+          fill(null);
+          refresh();
+        });
+      } catch (error) {
+        toast("保存失败：" + formatCoreError(error), "error");
+      }
     });
 
     const extractBtn = $("#coreExtractBtn", node);
@@ -4983,71 +5094,83 @@ defineView("core", {
       extractBtn.addEventListener("click", async () => {
         extractBtn.disabled = true;
         try {
-          const pool = await apiGet("/memories?scope=all&limit=200");
-          const list = Array.isArray(pool.memories) ? pool.memories : [];
-          if (!list.length) {
-            toast("还没有记忆可提炼，先聊几轮或导入历史", "warn");
+          const preview = await apiGet("/core-memory/distill/preview");
+          const candidates = Array.isArray(preview && preview.candidates) ? preview.candidates : [];
+          const summary = (preview && preview.summary && typeof preview.summary === "object") ? preview.summary : {};
+          const writable = candidates.filter((item) => item && (item.action === "create" || item.action === "update"));
+          const skippedMemories = int(
+            preview && preview.skipped_memories !== undefined ? preview.skipped_memories : summary.skipped_memories
+          );
+          const unchangedCount = int(summary.unchanged);
+          const skipManualCount = int(summary.skip_manual);
+
+          if (!writable.length) {
+            if (unchangedCount > 0 || skipManualCount > 0) {
+              const notes = [];
+              if (unchangedCount > 0) notes.push(unchangedCount + " 个已是最新");
+              if (skipManualCount > 0) notes.push(skipManualCount + " 个手工块已保留");
+              toast("当前无需写入新的核心块（" + notes.join("，") + "）", "ok");
+            } else if (skippedMemories > 0) {
+              toast("暂无可安全提炼的记忆（已跳过 " + skippedMemories + " 条归属未明、受限或非活跃记忆）", "warn");
+            } else {
+              toast("还没有可提炼的记忆，先聊几轮或导入历史", "warn");
+            }
             return;
           }
-          const buckets = { private: [], group: [], profile: [], global: [] };
-          list.forEach((memory) => {
-            const key = compact(memory.scope) || "global";
-            (buckets[key] || buckets.global).push(memory);
+
+          const scopeShort = { private: "私聊", group: "群聊", global: "全局" };
+          const previewLines = writable.map((item) => {
+            const scopeText = scopeShort[compact(item.scope)] || compact(item.scope) || "全局";
+            const targetText = compact(item.target_name) || compact(item.target_id) || "Bot 全局";
+            const actionText = item.action === "update" ? "更新" : "新建";
+            return "[" + scopeText + " · " + clip(targetText, 24) + " · " + actionText + "] " + clip(compact(item.content), 46);
           });
-          const labels = { private: "私聊稳定事实", group: "群聊稳定事实", profile: "用户档案要点", global: "全局规则与偏好" };
-          const candidates = Object.keys(labels)
-            .map((scope) => {
-              const items = buckets[scope] || [];
-              if (!items.length) return null;
-              const facts = [];
-              items
-                .slice()
-                .sort((a, b) => (Number(b.salience) || 0) - (Number(a.salience) || 0))
-                .forEach((memory) => {
-                  const keyFacts = Array.isArray(memory.key_facts) ? memory.key_facts : [];
-                  if (keyFacts.length) {
-                    keyFacts.forEach((fact) => {
-                      if (compact(fact)) facts.push(compact(fact));
-                    });
-                  } else if (compact(memory.content)) {
-                    facts.push(clip(compact(memory.content), 60));
-                  }
-                });
-              const unique = Array.from(new Set(facts.filter(Boolean))).slice(0, 8);
-              if (!unique.length) return null;
-              return {
-                label: labels[scope],
-                kind: "fact",
-                scope: scope === "profile" ? "global" : scope,
-                priority: 60,
-                content: unique.join("；"),
-                enabled: true,
-              };
-            })
-            .filter(Boolean);
-          if (!candidates.length) {
-            toast("没提炼出可用的事实", "warn");
-            return;
-          }
-          const previewText = candidates.map((item) => item.label + "：" + clip(item.content, 46)).join("；");
+          const headerParts = ["将写入 " + writable.length + " 个隔离核心块"];
+          if (unchangedCount > 0) headerParts.push("跳过 " + unchangedCount + " 个无变化块");
+          if (skipManualCount > 0) headerParts.push("保留 " + skipManualCount + " 个手工块");
+          if (skippedMemories > 0) headerParts.push("已过滤 " + skippedMemories + " 条不适合提炼的记忆");
+          const confirmMessage = headerParts.join("，") + "：\n" + previewLines.join("\n");
+
           const confirmed = await showInlineConfirmation(
             "从记忆提炼核心块",
-            "将生成 " + candidates.length + " 个核心块，可在列表里再改或删。" + previewText,
-            "写入 " + candidates.length + " 个"
+            confirmMessage,
+            "写入 " + writable.length + " 个",
+            { danger: false }
           );
           if (!confirmed) return;
-          await withBusy("正在写入…", async () => {
-            let done = 0;
-            for (const candidate of candidates) {
-              const result = await apiPost("/core-memory/upsert", candidate);
-              if (result && result.ok !== false) done += 1;
-            }
+
+          await withBusy("正在提炼并写入…", async () => {
+            const result = await apiPost("/core-memory/distill", {});
+            const created = int(result && result.created);
+            const updated = int(result && result.updated);
+            const failed = int(result && result.failed);
+            const manual = int(result && result.skipped_manual);
+            const unchanged = int(result && result.unchanged);
             invalidatePool();
-            toast("已写入 " + done + " 个核心块", done ? "ok" : "warn");
+            const parts = [];
+            if (created > 0) parts.push("新建 " + created + " 个");
+            if (updated > 0) parts.push("更新 " + updated + " 个");
+            if (unchanged > 0) parts.push("无变化 " + unchanged + " 个");
+            if (manual > 0) parts.push("保留手工 " + manual + " 个");
+            if (failed > 0) parts.push("失败 " + failed + " 个");
+            const summaryText = parts.length ? parts.join("，") : "无变更";
+            if (failed > 0 && created === 0 && updated === 0) {
+              const firstErr =
+                Array.isArray(result && result.errors) && result.errors[0]
+                  ? formatCoreError(result.errors[0].code)
+                  : "";
+              toast("提炼写入失败：" + (firstErr || summaryText), "error");
+            } else if (failed > 0) {
+              toast("提炼部分完成（" + summaryText + "）", "warn");
+            } else if (created > 0 || updated > 0) {
+              toast("核心记忆提炼完成：" + summaryText, "ok");
+            } else {
+              toast("核心记忆已是最新（" + summaryText + "）", "ok");
+            }
             refresh();
           }, 900);
         } catch (error) {
-          toast("提炼失败：" + (error.message || error), "error");
+          toast("提炼失败：" + formatCoreError(error), "error");
         } finally {
           extractBtn.disabled = false;
         }

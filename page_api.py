@@ -17,7 +17,7 @@ import secrets
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -1370,6 +1370,8 @@ UI_VIEW_ENDPOINTS = {
     "microscope": ("/search", "/search/blocked-items", "/memory/remediate"),
     "archive": (
         "/core-memory",
+        "/core-memory/distill/preview",
+        "/core-memory/distill",
         "/core-memory/upsert",
         "/core-memory/delete",
         "/context/config",
@@ -1605,6 +1607,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/memories",
         "/memory",
         "/core-memory",
+        "/core-memory/distill/preview",
         "/acl",
         "/acl/matrix",
         "/acl/explain",
@@ -1686,6 +1689,7 @@ UI_SENSITIVE_READ_ENDPOINTS = frozenset(
         "/maintenance/summary_orphans/preview",
         "/import/livingmemory/preview",
         "/atlas/preview",
+        "/core-memory/distill/preview",
     }
 )
 
@@ -1701,6 +1705,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/memory/visibility",
         "/memory/lifecycle",
         "/core-memory/upsert",
+        "/core-memory/distill",
         "/acl/upsert",
         "/acl/policy",
         "/acl/policy/delete",
@@ -1896,6 +1901,18 @@ class PluginPageApi:
             ("/memory/visibility", self.memory_visibility, ["POST"], "MemoryCompanion Page memory visibility"),
             ("/memory/lifecycle", self.memory_lifecycle, ["POST"], "MemoryCompanion Page memory lifecycle"),
             ("/core-memory", self.core_memory_list, ["GET"], "MemoryCompanion core memory blocks"),
+            (
+                "/core-memory/distill/preview",
+                self.core_memory_distill_preview,
+                ["GET"],
+                "MemoryCompanion core memory distill preview",
+            ),
+            (
+                "/core-memory/distill",
+                self.core_memory_distill,
+                ["POST"],
+                "MemoryCompanion core memory distill execute",
+            ),
             ("/core-memory/upsert", self.core_memory_upsert, ["POST"], "MemoryCompanion core memory upsert"),
             ("/core-memory/delete", self.core_memory_delete, ["POST"], "MemoryCompanion core memory delete"),
             ("/acl", self.acl, ["GET"], "MemoryCompanion Page memory ACL rules"),
@@ -5373,7 +5390,34 @@ class PluginPageApi:
         )
 
     @staticmethod
-    def _core_memory_payload(record: Any) -> dict[str, Any]:
+    def _core_memory_time_flags(record: Any) -> tuple[bool, bool]:
+        """Return ``(expired, not_yet_active)`` from valid_from / valid_to / expires_at."""
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        now = datetime.now(timezone.utc)
+        expired = False
+        not_yet_active = False
+        for raw, is_end in (
+            (getattr(record, "valid_from", ""), False),
+            (getattr(record, "valid_to", ""), True),
+            (metadata.get("expires_at", ""), True),
+        ):
+            text = clean_text(raw, 80)
+            if not text:
+                continue
+            try:
+                bound = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if bound.tzinfo is None:
+                bound = bound.replace(tzinfo=timezone.utc)
+            if is_end and now >= bound:
+                expired = True
+            elif not is_end and now < bound:
+                not_yet_active = True
+        return expired, not_yet_active
+
+    @classmethod
+    def _core_memory_payload(cls, record: Any) -> dict[str, Any]:
         metadata = record.metadata if isinstance(record.metadata, dict) else {}
         owner_bot_id = clean_text(metadata.get("owner_bot_id") or record.owner_bot_id, 120)
         try:
@@ -5384,6 +5428,7 @@ class PluginPageApi:
             revision = max(0, int(metadata.get("core_revision") or 0))
         except (TypeError, ValueError):
             revision = 0
+        expired, not_yet_active = cls._core_memory_time_flags(record)
         return {
             "id": clean_text(record.id, 120),
             "label": clean_text(metadata.get("core_label"), 80),
@@ -5399,13 +5444,20 @@ class PluginPageApi:
             "priority": priority,
             "enabled": metadata.get("core_enabled", True) is True,
             "revision": revision,
+            "managed_by": clean_text(metadata.get("managed_by"), 48),
+            "source_plugin": clean_text(getattr(record, "source_plugin", ""), 80),
+            "expired": expired,
+            "not_yet_active": not_yet_active,
             "valid_from": clean_text(record.valid_from, 80),
             "valid_to": clean_text(record.valid_to, 80),
             "updated_at": clean_text(record.updated_at, 80),
         }
 
     async def core_memory_list(self):
-        records = await self.plugin.service.list_core_memory_blocks()
+        try:
+            records = await self.plugin.service.list_core_memory_blocks(include_expired=True)
+        except TypeError:
+            records = await self.plugin.service.list_core_memory_blocks()
         scope = clean_text(request.args.get("scope", ""), 24).lower()
         target_id = clean_text(request.args.get("target_id", ""), 160)
         blocks = [self._core_memory_payload(record) for record in records]
@@ -5415,9 +5467,119 @@ class PluginPageApi:
             blocks = [block for block in blocks if block["target_id"] == target_id]
         return self._ok({"blocks": blocks})
 
+    async def core_memory_distill_preview(self):
+        raw_max = request.args.get("max_blocks", "") if hasattr(request, "args") else ""
+        raw_sal = request.args.get("min_salience", "") if hasattr(request, "args") else ""
+        kwargs: dict[str, Any] = {}
+        if clean_text(raw_max, 16):
+            try:
+                kwargs["max_blocks"] = max(1, min(50, int(raw_max)))
+            except (TypeError, ValueError):
+                return self._err("invalid_max_blocks", 400)
+        if clean_text(raw_sal, 16):
+            try:
+                kwargs["min_salience"] = max(0.0, min(1.0, float(raw_sal)))
+            except (TypeError, ValueError):
+                return self._err("invalid_min_salience", 400)
+        try:
+            result = await self.plugin.service.preview_core_memory_distillation(**kwargs)
+        except MemoryStoreUnavailableError as exc:
+            logger.warning(
+                "[MemoryCompanion] 预览核心记忆提炼时记忆库不可读 reason=%s",
+                exc.reason or "unknown",
+            )
+            return self._err(
+                f"预览失败：{self._database_unavailable_message(exc)}",
+                503,
+                extra={
+                    "code": "database_unavailable",
+                    "reason": exc.reason or "database_unavailable",
+                    "detail": exc.diagnostics,
+                },
+            )
+        except sqlite3.Error as exc:
+            logger.exception("[MemoryCompanion] 预览核心记忆提炼时 SQLite 读取异常")
+            return self._err(
+                f"预览失败：记忆库读取异常（{clean_text(exc, 300)}）",
+                503,
+                extra={"code": "database_error"},
+            )
+        if result.get("ok"):
+            return self._ok(result)
+        code = clean_text(result.get("code"), 80) or "core_memory_distill_preview_failed"
+        return self._err(code, 400)
+
+    async def core_memory_distill(self):
+        payload = await self._json()
+        kwargs: dict[str, Any] = {}
+        if isinstance(payload, dict):
+            if payload.get("max_blocks") not in (None, ""):
+                try:
+                    kwargs["max_blocks"] = max(1, min(50, int(payload.get("max_blocks"))))
+                except (TypeError, ValueError):
+                    return self._err("invalid_max_blocks", 400)
+            if payload.get("min_salience") not in (None, ""):
+                try:
+                    kwargs["min_salience"] = max(0.0, min(1.0, float(payload.get("min_salience"))))
+                except (TypeError, ValueError):
+                    return self._err("invalid_min_salience", 400)
+        try:
+            result = await self.plugin.service.distill_core_memory_blocks(**kwargs)
+        except MemoryStoreUnavailableError as exc:
+            logger.warning(
+                "[MemoryCompanion] 提炼核心记忆时记忆库不可写 reason=%s",
+                exc.reason or "unknown",
+            )
+            return self._err(
+                f"提炼失败：{self._database_unavailable_message(exc)}",
+                503,
+                extra={
+                    "code": "database_unavailable",
+                    "reason": exc.reason or "database_unavailable",
+                    "detail": exc.diagnostics,
+                },
+            )
+        except sqlite3.Error as exc:
+            logger.exception("[MemoryCompanion] 提炼核心记忆时 SQLite 写入异常")
+            return self._err(
+                f"提炼失败：记忆库写入异常（{clean_text(exc, 300)}）",
+                503,
+                extra={"code": "database_error"},
+            )
+        if result.get("ok"):
+            return self._ok(result)
+        code = clean_text(result.get("code"), 80) or "core_memory_distill_failed"
+        status = 409 if code in {"revision_conflict", "memory_type_conflict", "label_conflict"} else 400
+        return self._err(code, status)
+
     async def core_memory_upsert(self):
         payload = await self._json()
-        result = await self.plugin.service.save_core_memory_block(payload)
+        if isinstance(payload, dict):
+            payload = dict(payload)
+            payload["managed_by"] = "memory_panel"
+        try:
+            result = await self.plugin.service.save_core_memory_block(payload)
+        except MemoryStoreUnavailableError as exc:
+            logger.warning(
+                "[MemoryCompanion] 保存核心记忆时记忆库不可写 reason=%s",
+                exc.reason or "unknown",
+            )
+            return self._err(
+                f"保存失败：{self._database_unavailable_message(exc)}",
+                503,
+                extra={
+                    "code": "database_unavailable",
+                    "reason": exc.reason or "database_unavailable",
+                    "detail": exc.diagnostics,
+                },
+            )
+        except sqlite3.Error as exc:
+            logger.exception("[MemoryCompanion] 保存核心记忆时 SQLite 写入异常")
+            return self._err(
+                f"保存失败：记忆库写入异常（{clean_text(exc, 300)}）",
+                503,
+                extra={"code": "database_error"},
+            )
         if result.get("ok"):
             return self._ok(result)
         code = clean_text(result.get("code"), 80) or "core_memory_save_failed"
