@@ -783,6 +783,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
             occurred_at=now - timedelta(hours=1),
         )
 
+        future_valid_to = (max(now, datetime.now(tz)) + timedelta(days=30)).strftime("%Y-%m-%d")
         llm_reply = {
             "actions": [
                 {
@@ -792,7 +793,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
                     "priority": 85,
                     "content": "早上十点上班。包含DROP_SECRET句。晚上去游泳以及非常长的多余补充说明。",
                     "valid_from": "",
-                    "valid_to": "2026-12-20",
+                    "valid_to": future_valid_to,
                     "reason": "班次更新",
                 },
                 {
@@ -867,7 +868,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("unlisted_slot", by_label)
         self.assertNotIn("DROP_SECRET", by_label["schedule"].content)
         self.assertLessEqual(len(by_label["schedule"].content), 26)
-        self.assertEqual("2026-12-20", _local_date_of(by_label["schedule"].valid_to))
+        self.assertEqual(future_valid_to, _local_date_of(by_label["schedule"].valid_to))
 
     async def test_consolidator_skips_cleanly_on_revision_conflict_live_chat_wins(self) -> None:
         service = self.make_service(
