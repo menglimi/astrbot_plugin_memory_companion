@@ -17811,13 +17811,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         target_person: str = "",
         target_scope: str = "auto",
+        target_group: str = "",
         p5_attestation: Any = None,
         p5_attestation_consumer: Any = None,
         laya_turn_bundle: Any = None,
         turn_intent_bundle: Any = None,
     ) -> dict[str, Any]:
         from .target_resolver import (
+            TargetRecallFilter,
             normalize_target_scope,
+            resolve_authorized_target_group,
             resolve_authorized_target_person,
         )
 
@@ -17857,47 +17860,128 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         target_filter = None
         target_needle = clean_text(target_person, 120)
-        if target_needle:
+        group_needle = clean_text(target_group, 120)
+        group_resolution = None
+        if target_needle or group_needle:
             validation_engine = self._retrieval_validation_engine()
             acl_state = (
                 await validation_engine._acl_state()
                 if validation_engine.policy.enable_acl_rules
                 else validation_engine._empty_acl_state()
             )
-            resolution = await resolve_authorized_target_person(
-                self.store,
-                validation_engine.policy,
-                acl_state,
-                ctx,
-                target_needle,
-                normalized_scope,
-            )
-            if resolution.status == "no_authorized_target":
-                return {
-                    "ok": True,
-                    "state": p5_gate.get("state", "legacy"),
-                    "usage": "",
-                    "memories": [],
-                    "target_resolution": {
-                        "status": "no_authorized_target",
-                        "scope": normalized_scope,
-                    },
-                    "hint": "在当前会话有权访问的记忆范围内未找到匹配对象，未返回其他窗口记忆。",
-                }
-            if resolution.status == "ambiguous":
-                return {
-                    "ok": True,
-                    "state": p5_gate.get("state", "legacy"),
-                    "usage": "",
-                    "memories": [],
-                    "target_resolution": {
-                        "status": "ambiguous",
-                        "scope": normalized_scope,
-                        "ambiguous_targets": list(resolution.ambiguous_targets),
-                    },
-                    "hint": "当前授权范围内存在多个相近或重名对象，请结合上下文或向用户确认具体对象后再检索。",
-                }
-            target_filter = resolution.target
+            if group_needle:
+                group_resolution = await resolve_authorized_target_group(
+                    self.store,
+                    validation_engine.policy,
+                    acl_state,
+                    ctx,
+                    group_needle,
+                    normalized_scope,
+                )
+                if group_resolution.status == "scope_conflict":
+                    return {
+                        "ok": True,
+                        "state": p5_gate.get("state", "legacy"),
+                        "usage": "",
+                        "memories": [],
+                        "group_access_status": "scope_conflict",
+                        "group_resolution": {
+                            "status": "scope_conflict",
+                            "scope": normalized_scope,
+                        },
+                        "hint": "指定了 target_group 时 target_scope 不能为 private，请改用 group 或 auto。",
+                    }
+                if group_resolution.status == "unauthorized_cross_group":
+                    return {
+                        "ok": True,
+                        "state": p5_gate.get("state", "legacy"),
+                        "usage": "",
+                        "memories": [],
+                        "group_access_status": "unauthorized_cross_group",
+                        "group_resolution": {
+                            "status": "unauthorized_cross_group",
+                            "scope": normalized_scope,
+                        },
+                        "hint": (
+                            "目标群聊未在当前会话的跨群共享授权范围内（或暂无记录），未返回其他窗口记忆。"
+                            "如需跨群查阅该群摘要与群友记录，请在记忆面板「权限拓扑」中开启对应方向的显式「允许跨群共享」。"
+                        ),
+                    }
+                if group_resolution.status == "ambiguous":
+                    return {
+                        "ok": True,
+                        "state": p5_gate.get("state", "legacy"),
+                        "usage": "",
+                        "memories": [],
+                        "group_access_status": "ambiguous",
+                        "group_resolution": {
+                            "status": "ambiguous",
+                            "scope": normalized_scope,
+                            "ambiguous_groups": list(group_resolution.ambiguous_groups),
+                        },
+                        "hint": "当前授权范围内存在多个相近或重名群聊，请结合上下文或向用户确认具体群聊后再检索。",
+                    }
+            if target_needle:
+                resolution = await resolve_authorized_target_person(
+                    self.store,
+                    validation_engine.policy,
+                    acl_state,
+                    ctx,
+                    target_needle,
+                    normalized_scope,
+                    target_group_id=group_resolution.group_id if group_resolution else "",
+                    target_group_name=group_resolution.display_name if group_resolution else "",
+                    explicit_group_acl=bool(group_resolution.explicit_group_acl) if group_resolution else False,
+                )
+                if resolution.status == "no_authorized_target":
+                    resp: dict[str, Any] = {
+                        "ok": True,
+                        "state": p5_gate.get("state", "legacy"),
+                        "usage": "",
+                        "memories": [],
+                        "target_resolution": {
+                            "status": "no_authorized_target",
+                            "scope": normalized_scope,
+                        },
+                        "hint": "在当前会话有权访问的记忆范围内未找到匹配对象，未返回其他窗口记忆。",
+                    }
+                    if group_resolution is not None and group_resolution.status == "resolved":
+                        resp["group_resolution"] = {
+                            "status": "resolved",
+                            "group_id": group_resolution.group_id,
+                            "display_name": group_resolution.display_name,
+                            "match_tier": group_resolution.match_tier,
+                        }
+                    return resp
+                if resolution.status == "ambiguous":
+                    return {
+                        "ok": True,
+                        "state": p5_gate.get("state", "legacy"),
+                        "usage": "",
+                        "memories": [],
+                        "target_resolution": {
+                            "status": "ambiguous",
+                            "scope": normalized_scope,
+                            "ambiguous_targets": list(resolution.ambiguous_targets),
+                        },
+                        "hint": "当前授权范围内存在多个相近或重名对象，请结合上下文或向用户确认具体对象后再检索。",
+                    }
+                target_filter = resolution.target
+            elif group_resolution is not None and group_resolution.status == "resolved":
+                target_filter = TargetRecallFilter(
+                    user_id="",
+                    display_name="",
+                    scope="group",
+                    allow_private=False,
+                    allow_group=True,
+                    allowed_group_ids=(group_resolution.group_id,),
+                    allow_all_groups=False,
+                    denied_group_ids=(),
+                    raw_query_target=group_needle,
+                    target_group_id=group_resolution.group_id,
+                    target_group_name=group_resolution.display_name,
+                    explicit_group_acl=bool(group_resolution.explicit_group_acl),
+                )
 
         limit = max(1, min(10, int(top_k or 5)))
         time_intent = parse_time_intent(query)
@@ -17913,6 +17997,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 ctx,
                 slot_map,
                 query_text=query,
+                target_filter=target_filter,
+                explicit_tool_recall=True,
             )
             results = self._flatten_slot_map(filtered)
         acl_private_candidate = any(
@@ -17951,7 +18037,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if omitted_count > 0:
                 payload["omitted_count"] = omitted_count
             payload["detail_hint"] = "部分记忆已按预算精简；如需完整原文请使用 memory_companion_sources。"
-        if target_filter is not None:
+        if group_resolution is not None and group_resolution.status == "resolved":
+            payload["group_resolution"] = {
+                "status": "resolved",
+                "group_id": group_resolution.group_id,
+                "display_name": group_resolution.display_name,
+                "match_tier": group_resolution.match_tier,
+            }
+        if target_filter is not None and target_filter.user_id:
             payload["target_resolution"] = {
                 "status": "resolved",
                 "display_name": target_filter.display_name,
@@ -25908,6 +26001,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         slot_map: dict[str, list[Any]],
         *,
         query_text: str = "",
+        target_filter: Any = None,
+        explicit_tool_recall: bool = False,
     ) -> tuple[dict[str, list[Any]], list[dict[str, str]]]:
         """Keep group injections tied to the current speaker without disabling explicit sharing."""
         if ctx.scope != "group" or not slot_map:
@@ -25916,10 +26011,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return slot_map, []
 
         query = clean_text(query_text or ctx.message_text, 1200)
-        explicit_recall = self._message_is_contextual_memory_request(query) or self._message_requests_temporal_aggregate(query)
+        explicit_recall = (
+            bool(explicit_tool_recall)
+            or self._message_is_contextual_memory_request(query)
+            or self._message_requests_temporal_aggregate(query)
+        )
         personalized_context = self._message_requests_personalized_context(query)
         contextual_private_use = explicit_recall or personalized_context
         current_user_id = clean_text(ctx.user_id, 160)
+        target_uid = clean_text(getattr(target_filter, "user_id", ""), 160) if target_filter is not None else ""
         cleaned = {slot: list(items or []) for slot, items in (slot_map or {}).items()}
         blocked: list[dict[str, str]] = []
 
@@ -25931,7 +26031,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     kept.append(item)
                     continue
                 owner_id, owner_names = self._memory_user_actor(memory)
-                actor_mentioned = self._query_mentions_memory_actor(query, owner_id, owner_names)
+                actor_mentioned = (
+                    (bool(target_uid) and bool(owner_id) and owner_id == target_uid)
+                    or self._query_mentions_memory_actor(query, owner_id, owner_names)
+                )
                 memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
                 visibility = clean_text(getattr(memory, "visibility", ""), 80).lower()
                 is_private = clean_text(getattr(memory, "scope", ""), 40).lower() == "private" or visibility == "private_pair"

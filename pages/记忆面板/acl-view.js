@@ -262,6 +262,7 @@
   function effectiveBadgeMeta(verdict, ownerScope, readerScope) {
     const st = compact(verdict && verdict.effective_state);
     const isP2G = ownerScope === "private" && readerScope === "group";
+    const isG2G = ownerScope === "group" && readerScope === "group";
     if (st === "explicit_allow_redundant") {
       return {
         text: "实际可读 · 显式允许（冗余）",
@@ -272,14 +273,26 @@
     }
     if (st === "explicit_allow") {
       return {
-        text: isP2G ? "有条件可读 · 仅限本人相关" : "实际可读 · 显式允许",
-        shortText: isP2G ? "仅本人可读" : "显式允许",
+        text: isP2G
+          ? "有条件可读 · 仅限本人相关"
+          : isG2G
+          ? "完整可读 · 已开启跨群共享"
+          : "实际可读 · 显式允许",
+        shortText: isP2G ? "仅本人可读" : isG2G ? "已开启共享" : "显式允许",
         tone: isP2G ? "accent" : "ok",
         rowClass: "is-readable",
       };
     }
     if (st === "implicit_allow") {
       const code = compact(verdict && verdict.reason_code);
+      if (isG2G && code !== "group_public_allowed_in_private") {
+        return {
+          text: "仅随人可读 · 完整共享需允许",
+          shortText: "仅随人可读",
+          tone: "accent",
+          rowClass: "is-readable",
+        };
+      }
       const why = code === "group_public_allowed_in_private" ? "全局私聊可见群" : "群间默认互通";
       return {
         text: "实际可读 · " + why,
@@ -569,17 +582,36 @@
         }
       });
       const realGroupKeySet = new Set(part.realGroups.map((g) => winKey("group", g.id)));
+      const openGroups = part.realGroups.filter((g) => !keptIsolatedKeys.has(winKey("group", g.id)));
+      const ruleMap = indexRules(rules);
       rules.forEach((rule) => {
         if (compact(rule.owner_scope) !== "group" || compact(rule.reader_scope) !== "group") return;
         const ok = winKey("group", rule.owner_id);
         const rk = winKey("group", rule.reader_id);
         if (!realGroupKeySet.has(ok) || !realGroupKeySet.has(rk)) return;
         if (keptIsolatedKeys.has(ok) || keptIsolatedKeys.has(rk)) return;
-        if (compact(rule.id)) {
-          // Removing both deny rules and now-redundant allow rules restores clean group-to-group mutual default
+        if (compact(rule.effect) === "deny" && compact(rule.id)) {
           delete_rule_ids.push(compact(rule.id));
         }
       });
+      for (let i = 0; i < openGroups.length; i += 1) {
+        for (let j = 0; j < openGroups.length; j += 1) {
+          if (i === j) continue;
+          const oid = compact(openGroups[i].id);
+          const rid = compact(openGroups[j].id);
+          const existing = ruleMap[winKey("group", oid) + ">" + winKey("group", rid)];
+          if (!existing || compact(existing.effect) !== "allow") {
+            upsert_rules.push({
+              owner_scope: "group",
+              owner_id: oid,
+              reader_scope: "group",
+              reader_id: rid,
+              effect: "allow",
+              enabled: true,
+            });
+          }
+        }
+      }
       return { upsert_rules, delete_rule_ids, upsert_policies, delete_policies };
     }
 
@@ -947,6 +979,7 @@
     // 1. Group <-> Group posture
     let g2gTotal = 0;
     let g2gAllowed = 0;
+    let g2gExplicitAllowed = 0;
     const isolatedGroups = [];
     groups.forEach((g) => {
       const gk = winKey("group", g.id);
@@ -960,6 +993,9 @@
         if (vOut && vOut.effective_allowed) {
           g2gAllowed += 1;
           anyLink = true;
+          if (compact(vOut.effective_state) === "explicit_allow" || compact(vOut.effective_state) === "explicit_allow_redundant") {
+            g2gExplicitAllowed += 1;
+          }
         }
         if (vIn && vIn.effective_allowed) anyLink = true;
       });
@@ -1023,6 +1059,7 @@
       privateCount: privates.length,
       g2gTotal,
       g2gAllowed,
+      g2gExplicitAllowed,
       isolatedGroups,
       g2pTotal,
       g2pAllowed,
@@ -1043,22 +1080,27 @@
     // Card 1: Group <-> Group
     let g2gBadge = badgeFn("群数量不足", "");
     let g2gSummary = "目前只有 " + p.groupCount + " 个真实群聊，加入更多群后可在此一键配置互通或隔离。";
-    const g2gAllOpen = p.g2gTotal > 0 && p.g2gAllowed === p.g2gTotal;
+    const g2gExplicitCount = Number(p.g2gExplicitAllowed || 0);
+    const g2gAllOpen = p.g2gTotal > 0 && g2gExplicitCount === p.g2gTotal;
+    const g2gAllImplicitOnly = p.g2gTotal > 0 && p.g2gAllowed === p.g2gTotal && g2gExplicitCount === 0;
     const g2gAllIso = p.g2gTotal > 0 && p.g2gAllowed === 0;
     if (p.groupCount >= 2) {
       if (g2gAllOpen) {
         g2gBadge = badgeFn("全部互通", "ok");
-        g2gSummary = "当前 " + p.groupCount + " 个真实群聊已全部互通，在任一群聊都可想起其他群的公共记忆。";
+        g2gSummary = "当前 " + p.groupCount + " 个真实群聊已开启显式跨群共享，在任一群聊均可查阅其他群的摘要与群友公开记录。";
       } else if (g2gAllIso) {
         g2gBadge = badgeFn("全部隔离", "accent");
         g2gSummary = "当前 " + p.groupCount + " 个真实群聊已彼此完全隔离，互不串话。";
+      } else if (g2gAllImplicitOnly) {
+        g2gBadge = badgeFn("仅随人可读", "accent");
+        g2gSummary = "当前 " + p.groupCount + " 个真实群聊处于默认模式（仅本人公开资料随人可见）；如需共享完整群聊摘要与群友记录，请显式开启跨群共享。";
       } else {
         const isoNames = p.isolatedGroups.slice(0, 2).map(windowDisplayName).join("、");
         g2gBadge = badgeFn("部分互通", "warn");
         g2gSummary = p.isolatedGroups.length
-          ? "当前 " + (p.groupCount - p.isolatedGroups.length) + " 个群互通，" + p.isolatedGroups.length + " 个群已隔离" +
+          ? "当前已开启 " + g2gExplicitCount + " / " + p.g2gTotal + " 对显式跨群共享，" + p.isolatedGroups.length + " 个群已隔离" +
             (isoNames ? "（" + escHtml(isoNames) + (p.isolatedGroups.length > 2 ? " 等" : "") + "）" : "") + "。"
-          : "当前有 " + p.g2gAllowed + " / " + p.g2gTotal + " 对群聊方向互通，其余已拦截。";
+          : "当前已开启 " + g2gExplicitCount + " / " + p.g2gTotal + " 对显式跨群共享，其余方向仍按默认随人模式或已拦截。";
       }
     }
 
@@ -1232,6 +1274,7 @@
     const reasonText = compact(verdict && verdict.reason_zh);
     const condNote = compact(verdict && verdict.conditional_note);
 
+    const isG2G = ownerScope === "group" && readerScope === "group";
     return (
       '<div class="acl-peer-row ' + eff.rowClass + '">' +
         '<div class="acl-peer-info">' +
@@ -1253,7 +1296,7 @@
             ' data-rule-id="' + escHtml(ruleId) + '">跟随默认</button>' +
           '<button class="acl-seg-btn' + (explicit === "allow" ? " is-active" : "") + '" data-tone="ok" type="button"' +
             ' data-acl-set="allow" data-dir="' + direction + '" data-peer="' + escHtml(peerKey) + '"' +
-            ' data-rule-id="' + escHtml(ruleId) + '">允许</button>' +
+            ' data-rule-id="' + escHtml(ruleId) + '">' + (isG2G ? "允许跨群共享" : "允许") + "</button>" +
           '<button class="acl-seg-btn' + (explicit === "deny" ? " is-active" : "") + '" data-tone="danger" type="button"' +
             ' data-acl-set="deny" data-dir="' + direction + '" data-peer="' + escHtml(peerKey) + '"' +
             ' data-rule-id="' + escHtml(ruleId) + '">拒绝</button>' +

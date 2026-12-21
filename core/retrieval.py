@@ -773,6 +773,10 @@ class RetrievalEngine:
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
         allow_profile_fallback = self._query_allows_profile_fallback(query)
         block_profile_retrieval = self._query_blocks_profile_retrieval(query)
+        target_person_profile_fallback = bool(
+            target_filter is not None
+            and clean_text(getattr(target_filter, "user_id", ""), 160)
+        )
 
         def selectable_for_slot(item: SearchResult, slot: str) -> bool:
             if slot != "user_profile":
@@ -783,6 +787,12 @@ class RetrievalEngine:
             if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
                 return False
             if allow_profile_fallback:
+                return True
+            if (
+                target_person_profile_fallback
+                and "target_person_subpool_fallback"
+                in clean_text(getattr(item, "reason", ""), 1600).lower()
+            ):
                 return True
             return (
                 memory_type not in PROFILE_MEMORY_TYPES
@@ -3122,14 +3132,17 @@ class RetrievalEngine:
                     score_breakdown=breakdown or None,
                 )
             )
-        if target_filter is not None and not results and searchable:
+        if target_filter is not None and searchable:
             is_open_ended = (
                 target_filter.is_open_ended_query(query)
                 if hasattr(target_filter, "is_open_ended_query")
                 else not expanded_terms
             )
             if is_open_ended:
+                existing_ids = {clean_text(item.memory.id, 120) for item in results}
                 for memory, visibility_reason, _lifecycle in searchable:
+                    if clean_text(memory.id, 120) in existing_ids:
+                        continue
                     importance = float(getattr(memory, "importance", 0.5) or 0.5)
                     occurred_dt = self._parse_time(memory.occurred_at) or self._parse_time(memory.created_at)
                     recency_bonus = 0.0

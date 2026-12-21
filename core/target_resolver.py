@@ -51,42 +51,50 @@ def normalize_target_scope(raw: Any) -> str:
 
 @dataclass(frozen=True)
 class TargetRecallFilter:
-    """Authorized target-person sub-pool predicate applied inside retrieval."""
+    """Authorized target-person / target-group sub-pool predicate applied inside retrieval."""
 
-    user_id: str
-    display_name: str
-    scope: str
-    allow_private: bool
-    allow_group: bool
+    user_id: str = ""
+    display_name: str = ""
+    scope: str = "auto"
+    allow_private: bool = False
+    allow_group: bool = False
     allowed_group_ids: tuple[str, ...] = ()
     allow_all_groups: bool = False
     denied_group_ids: tuple[str, ...] = ()
     explicit_private_acl: bool = False
     match_tier: str = ""
     raw_query_target: str = ""
+    aliases: tuple[str, ...] = ()
+    linked_memory_ids: frozenset[str] = frozenset()
+    target_group_id: str = ""
+    target_group_name: str = ""
+    explicit_group_acl: bool = False
 
     def is_open_ended_query(self, query: str, *, open_ended: bool | None = None) -> bool:
         """Return True when ``query`` asks broadly about the target without a specific topic.
 
         Prefers explicit structured ``open_ended`` when supplied by tool callers;
-        otherwise uses a zero-wordlist structural check (target name + numeric dates
-        + punctuation stripped -> very short remainder indicates open-ended query).
+        otherwise uses a zero-wordlist structural check (target name + aliases + group +
+        numeric dates + punctuation stripped -> very short remainder indicates open-ended query).
         """
         if open_ended is not None:
             return bool(open_ended)
         remainder = clean_text(query, 240).casefold()
         if not remainder:
             return True
+        raw_tokens = [
+            clean_text(self.raw_query_target, 120).casefold(),
+            clean_text(self.display_name, 80).casefold(),
+            clean_text(self.user_id, 120).casefold(),
+            clean_text(self.target_group_name, 80).casefold(),
+            clean_text(self.target_group_id, 120).casefold(),
+        ]
+        for alias in self.aliases:
+            cleaned_alias = clean_text(alias, 80).casefold()
+            if len(cleaned_alias) >= 2:
+                raw_tokens.append(cleaned_alias)
         tokens = sorted(
-            {
-                tok
-                for tok in (
-                    clean_text(self.raw_query_target, 120).casefold(),
-                    clean_text(self.display_name, 80).casefold(),
-                    clean_text(self.user_id, 120).casefold(),
-                )
-                if tok
-            },
+            {tok for tok in raw_tokens if tok},
             key=len,
             reverse=True,
         )
@@ -113,18 +121,23 @@ class TargetRecallFilter:
             "allowed_group_ids": list(self.allowed_group_ids),
             "allow_all_groups": self.allow_all_groups,
             "denied_group_ids": list(self.denied_group_ids),
+            "target_group_id": self.target_group_id,
+            "aliases": list(self.aliases[:8]),
+            "linked_count": len(self.linked_memory_ids),
         }
 
     def store_query_spec(self, limit: int = 600) -> dict[str, Any]:
         return {
             "user_id": self.user_id,
             "display_name": self.display_name,
+            "aliases": list(self.aliases),
             "scope": self.scope,
             "allow_private": self.allow_private,
             "allow_group": self.allow_group,
             "allowed_group_ids": list(self.allowed_group_ids),
             "allow_all_groups": self.allow_all_groups,
             "denied_group_ids": list(self.denied_group_ids),
+            "target_group_id": self.target_group_id,
             "limit": max(1, int(limit or 600)),
         }
 
@@ -137,6 +150,8 @@ class TargetRecallFilter:
         if not is_private and not is_group:
             return False
 
+        if self.target_group_id and not is_group:
+            return False
         if self.scope == "private" and not is_private:
             return False
         if self.scope == "group" and not is_group:
@@ -147,9 +162,11 @@ class TargetRecallFilter:
             return False
 
         target_uid = self.user_id
-        target_canon = canonical_user_id(target_uid)
+        target_canon = canonical_user_id(target_uid) if target_uid else ""
 
         def _uid_match(raw_id: Any) -> bool:
+            if not target_uid:
+                return False
             cand = clean_text(raw_id, 160)
             if not cand or cand == "self":
                 return False
@@ -158,6 +175,8 @@ class TargetRecallFilter:
             )
 
         if is_private:
+            if not target_uid:
+                return False
             subject = getattr(memory, "subject", None)
             obj = getattr(memory, "object", None)
             if getattr(subject, "kind", "") == "user" and _uid_match(getattr(subject, "id", "")):
@@ -170,7 +189,7 @@ class TargetRecallFilter:
             metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
             return _uid_match(metadata.get("participant_user_id"))
 
-        # Group memory branch: verify group authorization + target involvement.
+        # Group memory branch: verify group authorization + optional group lock + target involvement.
         group_id = clean_text(getattr(memory, "group_id", ""), 160)
         if not group_id:
             obj = getattr(memory, "object", None)
@@ -178,11 +197,20 @@ class TargetRecallFilter:
                 group_id = clean_text(getattr(obj, "id", ""), 160)
         if not group_id:
             group_id = session_target_id(clean_text(getattr(memory, "session_id", ""), 200), "group")
+        if self.target_group_id:
+            if not group_id or group_id != self.target_group_id:
+                return False
         if group_id:
             if group_id in self.denied_group_ids:
                 return False
             if not self.allow_all_groups and group_id not in self.allowed_group_ids:
                 return False
+        if not target_uid:
+            return bool(self.target_group_id and group_id == self.target_group_id)
+
+        mem_id = clean_text(getattr(memory, "id", ""), 120)
+        if mem_id and self.linked_memory_ids and mem_id in self.linked_memory_ids:
+            return True
 
         subject = getattr(memory, "subject", None)
         obj = getattr(memory, "object", None)
@@ -198,14 +226,15 @@ class TargetRecallFilter:
             items = metadata.get(key)
             if isinstance(items, (list, tuple, set)) and any(_uid_match(item) for item in items):
                 return True
-        # Group-level conversation summaries store subject=group; allow a literal
-        # display-name mention match inside authorized group summaries only.
-        if (
-            clean_text(getattr(memory, "memory_type", ""), 60) == "conversation_summary"
-            and len(self.display_name) >= 2
-            and self.display_name.casefold() in clean_text(getattr(memory, "content", ""), 4000).casefold()
-        ):
-            return True
+        # Group-level conversation summaries store subject=bot/group; allow a literal
+        # display-name or known-alias mention match inside authorized group summaries only.
+        if clean_text(getattr(memory, "memory_type", ""), 60) == "conversation_summary":
+            content_fold = clean_text(getattr(memory, "content", ""), 4000).casefold()
+            if content_fold:
+                for name in (self.display_name, *self.aliases):
+                    cleaned_name = clean_text(name, 80).casefold()
+                    if len(cleaned_name) >= 2 and cleaned_name in content_fold:
+                        return True
         return False
 
 
@@ -216,6 +245,18 @@ class TargetResolution:
     status: str  # "unfiltered" | "resolved" | "no_authorized_target" | "ambiguous"
     target: TargetRecallFilter | None = None
     ambiguous_targets: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class GroupResolution:
+    """Outcome of ACL-first target-group resolution."""
+
+    status: str  # "unfiltered" | "resolved" | "unauthorized_cross_group" | "ambiguous" | "scope_conflict"
+    group_id: str = ""
+    display_name: str = ""
+    match_tier: str = ""
+    explicit_group_acl: bool = False
+    ambiguous_groups: tuple[dict[str, Any], ...] = ()
 
 
 def _acl_policy_mode(policies: dict[Any, Any], window: tuple[str, str], field: str) -> str:
@@ -250,15 +291,19 @@ def _compute_authorized_scope_sets(
 
     private_users: dict[str, bool] = {}  # user_id -> explicit_private_acl
     allowed_groups: set[str] = set()
+    explicit_allowed_groups: set[str] = set()
     denied_groups: set[str] = set()
     allow_all_groups = False
+    allow_all_groups_for_full_read = False
 
     if reader is None:
         return {
             "private_users": private_users,
             "allowed_groups": allowed_groups,
+            "explicit_allowed_groups": explicit_allowed_groups,
             "denied_groups": denied_groups,
             "allow_all_groups": allow_all_groups,
+            "allow_all_groups_for_full_read": allow_all_groups_for_full_read,
         }
 
     acl_enabled = bool(policy.enable_acl_rules)
@@ -324,9 +369,12 @@ def _compute_authorized_scope_sets(
                         denied_groups.add(win[1])
         if policy.allow_group_public_in_private:
             allow_all_groups = True
+        explicit_allowed_groups = set(allowed_groups)
+        allow_all_groups_for_full_read = allow_all_groups
 
     elif reader_scope == "group" and reader_group:
         allowed_groups.add(reader_group)
+        explicit_allowed_groups.add(reader_group)
         # In group chat, private memories of OTHER users are never exposed by
         # the group actor guard; only the current speaker's own private pool may
         # be visible when explicitly allowed via private:speaker -> group:current.
@@ -353,6 +401,7 @@ def _compute_authorized_scope_sets(
                     and o_id not in denied_groups
                 ):
                     allowed_groups.add(o_id)
+                    explicit_allowed_groups.add(o_id)
             if _acl_policy_mode(policies, reader, "read_mode") == "blacklist":
                 allow_all_groups = True
                 for win, win_policy in policies.items():
@@ -374,16 +423,22 @@ def _compute_authorized_scope_sets(
         # _acl_deny_reason blocks group -> private cross-window reads.
         if reader_scope == "private":
             allowed_groups.clear()
+            explicit_allowed_groups.clear()
             allow_all_groups = False
+            allow_all_groups_for_full_read = False
         elif reader_scope == "group":
             allowed_groups = {reader_group} if reader_group else set()
+            explicit_allowed_groups = {reader_group} if reader_group else set()
             allow_all_groups = False
+            allow_all_groups_for_full_read = False
 
     return {
         "private_users": private_users,
         "allowed_groups": allowed_groups,
+        "explicit_allowed_groups": explicit_allowed_groups,
         "denied_groups": denied_groups,
         "allow_all_groups": allow_all_groups,
+        "allow_all_groups_for_full_read": allow_all_groups_for_full_read,
     }
 
 
@@ -423,6 +478,137 @@ def _match_candidate_tier(needle: str, candidate: dict[str, Any]) -> int:
     return 0
 
 
+def _match_group_tier(needle: str, candidate: dict[str, Any]) -> int:
+    """Return 1..4 for authorized group match strength (1 strongest), or 0 for no match."""
+    gid = clean_text(candidate.get("group_id"), 160)
+    needle_fold = needle.casefold()
+    if gid and gid.casefold() == needle_fold:
+        return 1
+    display_name = clean_text(candidate.get("display_name"), 120)
+    if display_name and display_name.casefold() == needle_fold:
+        return 2
+    aliases = [
+        clean_text(item, 120)
+        for item in (candidate.get("aliases") or ())
+        if clean_text(item, 120)
+    ]
+    for alt in aliases:
+        if alt.casefold() == needle_fold:
+            return 3
+    if len(needle_fold) >= 2:
+        for text in (display_name, *aliases):
+            if text and needle_fold in text.casefold():
+                return 4
+    return 0
+
+
+async def resolve_authorized_target_group(
+    store: Any,
+    policy: VisibilityPolicy,
+    acl_state: dict[str, Any],
+    ctx: SessionContext,
+    target_group: str,
+    target_scope: str = "auto",
+) -> GroupResolution:
+    """Resolve ``target_group`` strictly inside the caller's authorized group set.
+
+    Security invariant (Authorize-Before-Resolve):
+        Only groups explicitly authorized for full cross-group reading (current
+        group + explicit ALLOW in group chat; authorized groups in private chat)
+        are ever queried. Unauthorized and nonexistent groups collapse into the
+        same fail-closed ``unauthorized_cross_group`` verdict.
+    """
+    needle = clean_text(target_group, 120)
+    scope = normalize_target_scope(target_scope)
+    if not needle:
+        return GroupResolution(status="unfiltered")
+    if scope == "private":
+        return GroupResolution(status="scope_conflict")
+
+    auth = _compute_authorized_scope_sets(ctx, policy, acl_state)
+    full_groups: set[str] = set(auth.get("explicit_allowed_groups") or ())
+    allow_all_full: bool = bool(auth.get("allow_all_groups_for_full_read", False))
+    denied_groups: set[str] = set(auth.get("denied_groups") or ())
+    if not allow_all_full and not full_groups:
+        return GroupResolution(status="unauthorized_cross_group")
+
+    candidates: list[dict[str, Any]] = []
+    lister = getattr(store, "list_authorized_target_groups", None)
+    if callable(lister):
+        candidates = await lister(
+            allowed_group_ids=sorted(full_groups),
+            allow_all_groups=allow_all_full,
+            denied_group_ids=sorted(denied_groups),
+            bot_id=clean_text(ctx.bot_id, 120),
+            platform=clean_text(ctx.platform, 80),
+        )
+    # Always ensure current group is representable even if it has zero historical rows yet.
+    cur_gid = clean_text(ctx.group_id, 160)
+    if (
+        clean_text(ctx.scope, 40).lower() == "group"
+        and cur_gid
+        and cur_gid not in denied_groups
+        and (allow_all_full or cur_gid in full_groups)
+        and not any(clean_text(c.get("group_id"), 160) == cur_gid for c in candidates)
+    ):
+        cur_gname = clean_text(getattr(ctx, "group_name", ""), 120)
+        candidates.append(
+            {
+                "group_id": cur_gid,
+                "display_name": cur_gname,
+                "aliases": [cur_gname] if cur_gname else [],
+            }
+        )
+
+    if not candidates:
+        return GroupResolution(status="unauthorized_cross_group")
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for cand in candidates:
+        gid = clean_text(cand.get("group_id"), 160)
+        if not gid or gid in denied_groups:
+            continue
+        if not allow_all_full and gid not in full_groups:
+            continue
+        tier = _match_group_tier(needle, cand)
+        if tier > 0:
+            scored.append((tier, cand))
+
+    if not scored:
+        return GroupResolution(status="unauthorized_cross_group")
+
+    best_tier = min(tier for tier, _ in scored)
+    best_matches = [cand for tier, cand in scored if tier == best_tier]
+    if len(best_matches) > 1:
+        ambiguous = tuple(
+            {
+                "group_id": clean_text(cand.get("group_id"), 160),
+                "display_name": clean_text(cand.get("display_name"), 120)
+                or clean_text(cand.get("group_id"), 160),
+            }
+            for cand in best_matches[:6]
+        )
+        return GroupResolution(status="ambiguous", ambiguous_groups=ambiguous)
+
+    chosen = best_matches[0]
+    chosen_gid = clean_text(chosen.get("group_id"), 160)
+    chosen_name = clean_text(chosen.get("display_name"), 120) or chosen_gid
+    tier_labels = {1: "group_id", 2: "display_name", 3: "alias", 4: "substring"}
+    is_explicit_cross = bool(
+        clean_text(ctx.scope, 40).lower() == "group"
+        and chosen_gid
+        and chosen_gid != cur_gid
+        and chosen_gid in full_groups
+    )
+    return GroupResolution(
+        status="resolved",
+        group_id=chosen_gid,
+        display_name=chosen_name,
+        match_tier=tier_labels.get(best_tier, ""),
+        explicit_group_acl=is_explicit_cross,
+    )
+
+
 async def resolve_authorized_target_person(
     store: Any,
     policy: VisibilityPolicy,
@@ -430,33 +616,78 @@ async def resolve_authorized_target_person(
     ctx: SessionContext,
     target_person: str,
     target_scope: str = "auto",
+    *,
+    target_group_id: str = "",
+    target_group_name: str = "",
+    explicit_group_acl: bool = False,
 ) -> TargetResolution:
     """Resolve ``target_person`` strictly inside the caller's ACL-authorized pool."""
     needle = clean_text(target_person, 120)
     scope = normalize_target_scope(target_scope)
+    pinned_group_id = clean_text(target_group_id, 160)
+    pinned_group_name = clean_text(target_group_name, 120)
     if not needle:
         return TargetResolution(status="unfiltered")
 
     auth = _compute_authorized_scope_sets(ctx, policy, acl_state)
     private_users: dict[str, bool] = auth["private_users"]
-    allowed_groups: set[str] = auth["allowed_groups"]
-    denied_groups: set[str] = auth["denied_groups"]
-    allow_all_groups: bool = auth["allow_all_groups"]
+    reader_scope = clean_text(ctx.scope, 40).lower()
+    reader_user = clean_text(ctx.user_id, 160)
+    denied_groups: set[str] = set(auth["denied_groups"])
+
+    if pinned_group_id:
+        scope = "group"
+        allowed_groups: set[str] = {pinned_group_id}
+        allow_all_groups = False
+        candidate_private_ids: list[str] = []
+    else:
+        # In group chat, third-party members are ONLY authorized inside the current
+        # group and explicitly ALLOW-ed groups (never implicit blacklist-default peers).
+        if reader_scope == "group":
+            allowed_groups = set(auth.get("explicit_allowed_groups") or ())
+            allow_all_groups = False
+        else:
+            allowed_groups = set(auth["allowed_groups"])
+            allow_all_groups = bool(auth["allow_all_groups"])
+        candidate_private_ids = sorted(private_users.keys()) if scope != "group" else []
 
     include_group_users = scope != "private" and (allow_all_groups or bool(allowed_groups))
-    candidate_private_ids = sorted(private_users.keys()) if scope != "group" else []
     if not candidate_private_ids and not include_group_users:
         return TargetResolution(status="no_authorized_target")
 
-    candidates = await store.list_authorized_target_identities(
-        private_user_ids=candidate_private_ids,
-        allowed_group_ids=sorted(allowed_groups),
-        allow_all_groups=allow_all_groups,
-        denied_group_ids=sorted(denied_groups),
-        include_group_users=include_group_users,
-        bot_id=clean_text(ctx.bot_id, 120),
-        platform=clean_text(ctx.platform, 80),
-    )
+    lister_kwargs: dict[str, Any] = {
+        "private_user_ids": candidate_private_ids,
+        "allowed_group_ids": sorted(allowed_groups),
+        "allow_all_groups": allow_all_groups,
+        "denied_group_ids": sorted(denied_groups),
+        "include_group_users": include_group_users,
+        "bot_id": clean_text(ctx.bot_id, 120),
+        "platform": clean_text(ctx.platform, 80),
+    }
+    candidates = await store.list_authorized_target_identities(**lister_kwargs)
+    # In group chat without an explicit target_group lock, ensure the current speaker
+    # themselves stays resolvable for same_person_other_group solo facts even if they
+    # have no rows in the current group yet.
+    if (
+        reader_scope == "group"
+        and not pinned_group_id
+        and reader_user
+        and scope != "private"
+        and not any(clean_text(c.get("user_id"), 160) == reader_user for c in candidates)
+    ):
+        self_name = clean_text(getattr(ctx, "user_name", ""), 80)
+        candidates = [
+            *candidates,
+            {
+                "user_id": reader_user,
+                "display_name": self_name,
+                "relation_address": "",
+                "aliases": [self_name] if self_name else [],
+                "subject_names": [],
+                "has_private": reader_user in private_users,
+                "has_group": True,
+            },
+        ]
     if not candidates:
         return TargetResolution(status="no_authorized_target")
 
@@ -465,7 +696,7 @@ async def resolve_authorized_target_person(
         uid = clean_text(cand.get("user_id"), 160)
         if not uid:
             continue
-        can_private = uid in private_users
+        can_private = uid in private_users and not pinned_group_id
         can_group = bool(cand.get("has_group")) and include_group_users
         if scope == "private" and not can_private:
             continue
@@ -488,7 +719,7 @@ async def resolve_authorized_target_person(
         for cand in best_matches[:6]:
             uid = clean_text(cand.get("user_id"), 160)
             scopes: list[str] = []
-            if uid in private_users and scope != "group":
+            if uid in private_users and scope != "group" and not pinned_group_id:
                 scopes.append("private")
             if bool(cand.get("has_group")) and include_group_users:
                 scopes.append("group")
@@ -511,8 +742,48 @@ async def resolve_authorized_target_person(
         or clean_text(chosen.get("relation_address"), 60)
         or chosen_uid
     )
-    can_private = chosen_uid in private_users and scope != "group"
+    can_private = chosen_uid in private_users and scope != "group" and not pinned_group_id
     can_group = bool(chosen.get("has_group")) and include_group_users
+
+    # For the speaker asking about themselves in group chat (without a pinned group),
+    # allow solo cross-group facts in non-denied blacklist groups (same_person_other_group).
+    filter_allow_all_groups = allow_all_groups
+    if (
+        reader_scope == "group"
+        and not pinned_group_id
+        and reader_user
+        and chosen_uid == reader_user
+        and bool(auth.get("allow_all_groups", False))
+    ):
+        filter_allow_all_groups = True
+
+    alias_pool: list[str] = []
+    for raw_alias in (
+        chosen.get("relation_address"),
+        *(chosen.get("aliases") or ()),
+        *(chosen.get("subject_names") or ()),
+    ):
+        cleaned = clean_text(raw_alias, 80)
+        if cleaned and cleaned != chosen_name and cleaned not in alias_pool:
+            alias_pool.append(cleaned)
+
+    linked_memory_ids: frozenset[str] = frozenset()
+    link_loader = getattr(store, "list_target_person_linked_memory_ids", None)
+    if can_group and callable(link_loader):
+        try:
+            linked_memory_ids = frozenset(
+                await link_loader(
+                    user_id=chosen_uid,
+                    allowed_group_ids=sorted(allowed_groups),
+                    allow_all_groups=filter_allow_all_groups,
+                    denied_group_ids=sorted(denied_groups),
+                    target_group_id=pinned_group_id,
+                    bot_id=clean_text(ctx.bot_id, 120),
+                )
+            )
+        except Exception:
+            linked_memory_ids = frozenset()
+
     tier_labels = {1: "user_id", 2: "display_name", 3: "alias", 4: "substring"}
     return TargetResolution(
         status="resolved",
@@ -523,10 +794,21 @@ async def resolve_authorized_target_person(
             allow_private=can_private,
             allow_group=can_group,
             allowed_group_ids=tuple(sorted(allowed_groups)),
-            allow_all_groups=allow_all_groups,
+            allow_all_groups=filter_allow_all_groups,
             denied_group_ids=tuple(sorted(denied_groups)),
             explicit_private_acl=bool(private_users.get(chosen_uid, False)),
             match_tier=tier_labels.get(best_tier, ""),
             raw_query_target=needle,
+            aliases=tuple(alias_pool[:16]),
+            linked_memory_ids=linked_memory_ids,
+            target_group_id=pinned_group_id,
+            target_group_name=pinned_group_name,
+            explicit_group_acl=bool(
+                explicit_group_acl
+                or (
+                    reader_scope == "group"
+                    and len(auth.get("explicit_allowed_groups") or ()) > 1
+                )
+            ),
         ),
     )

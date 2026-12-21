@@ -272,7 +272,10 @@ class AclExplainParityAndBatchApiTests(unittest.IsolatedAsyncioTestCase):
         payload = resp.json
         self.assertTrue(payload["visibility_defaults"]["allow_group_public_in_private"])
         diag = payload["diagnostics"]
-        self.assertEqual(set(diag["redundant_rule_ids"]), {r_g1_g2["id"], r_g1_u1["id"]})
+        # group -> group explicit ALLOW unlocks full cross-group summaries/peers (NOT redundant);
+        # group -> private ALLOW remains redundant when allow_group_public_in_private=True.
+        self.assertEqual(set(diag["redundant_rule_ids"]), {r_g1_u1["id"]})
+        self.assertNotIn(r_g1_g2["id"], diag["redundant_rule_ids"])
         open_ids = [w["id"] for w in diag["open_group_warnings"]]
         self.assertIn("g3", open_ids)
         self.assertEqual("high", diag["open_group_warnings"][0]["priority"])
@@ -327,6 +330,9 @@ class AclExplainParityAndBatchApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("implicit_allow", exp.json["effective_state"])
         self.assertEqual("acl_blacklist_default", exp.json["reason_code"])
         self.assertEqual(4, len(exp.json["steps"]))
+        suggested_acts = [a["action"] for a in exp.json.get("suggested_actions", [])]
+        self.assertIn("allow", suggested_acts)
+        self.assertIn("deny", suggested_acts)
 
         # 2. Dry-run batch: isolate g3 (whitelist/whitelist + deny g3->u1)
         batch_payload = {
