@@ -38,6 +38,14 @@ class SummaryBatchStore:
 
     BUDGET_RETRY_REASON = "budget"
     TRANSIENT_RETRY_REASON = "transient"
+    TRANSIENT_EXHAUSTED_REASON = "transient_exhausted"
+    QUOTA_EXHAUSTED_REASON = "quota_exhausted"
+    CIRCUIT_OPEN_RETRY_REASON = "circuit_open"
+    DAILY_BUDGET_RETRY_REASON = "daily_budget"
+    NON_RECOVERABLE_QUARANTINE_REASONS = frozenset({
+        TRANSIENT_EXHAUSTED_REASON,
+        QUOTA_EXHAUSTED_REASON,
+    })
 
     @contextmanager
     def _summary_read_conn(self):
@@ -1016,7 +1024,7 @@ class SummaryBatchStore:
         lease. The reservation still counts toward the hourly provider budget.
         """
         owner_token = clean_text(lease_token, 160)
-        normalized_reason = "" if quarantine else clean_text(retry_reason, 80)
+        normalized_reason = clean_text(retry_reason, 80)
 
         def update():
             with self._lock, self._transaction_sync():
@@ -1111,10 +1119,16 @@ class SummaryBatchStore:
                 self._conn.execute('DELETE FROM summary_batch_events WHERE batch_id=?', (batch_id,))
                 if normalized_mode == 'retry':
                     state = 'retry_pending'
+                    metadata = json_loads(row['metadata'], {})
+                    if not isinstance(metadata, dict):
+                        metadata = {}
+                    metadata.pop('auto_requeue_count', None)
+                    metadata.pop('last_auto_requeued_at', None)
                     self._conn.execute(
                         "UPDATE summary_batches SET state=?,automatic_calls=0,repair_used=0,"
-                        "next_retry_at=NULL,retry_reason='',last_error='',memory_id='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
-                        (state, utc_now(), batch_id),
+                        "next_retry_at=NULL,retry_reason='',last_error='',memory_id='',"
+                        "lease_token='',lease_expires_at=NULL,metadata=?,updated_at=? WHERE id=?",
+                        (state, json_dumps(redact_sensitive_value(metadata)), utc_now(), batch_id),
                     )
                 else:
                     state = 'completed'
@@ -1238,7 +1252,13 @@ class SummaryBatchStore:
         return await self._run_sync(read)
 
     async def release_quarantined_batches(
-        self, *, mode: str = "retry", batch_ids=None, all_quarantined: bool = False, limit=None
+        self,
+        *,
+        mode: str = "retry",
+        batch_ids=None,
+        all_quarantined: bool = False,
+        limit=None,
+        _increment_auto_requeue: bool = False,
     ) -> dict[str, Any]:
         """Release many quarantined batches in one transaction.
 
@@ -1265,9 +1285,10 @@ class SummaryBatchStore:
                     ids = ids[: max(0, int(limit))]
                 released = 0
                 skipped = 0
+                now_text = utc_now()
                 for batch_id in ids:
                     row = self._conn.execute(
-                        "SELECT state FROM summary_batches WHERE id=?", (batch_id,)
+                        "SELECT state, metadata FROM summary_batches WHERE id=?", (batch_id,)
                     ).fetchone()
                     if not row or row["state"] != "quarantined":
                         skipped += 1
@@ -1287,15 +1308,30 @@ class SummaryBatchStore:
                         )
                     self._conn.execute("DELETE FROM summary_batch_events WHERE batch_id=?", (batch_id,))
                     if normalized_mode == "retry":
+                        metadata = json_loads(row["metadata"], {})
+                        if not isinstance(metadata, dict):
+                            metadata = {}
+                        if _increment_auto_requeue:
+                            prev_count = 0
+                            try:
+                                prev_count = max(0, int(metadata.get("auto_requeue_count") or 0))
+                            except (TypeError, ValueError):
+                                prev_count = 0
+                            metadata["auto_requeue_count"] = prev_count + 1
+                            metadata["last_auto_requeued_at"] = now_text
+                        else:
+                            metadata.pop("auto_requeue_count", None)
+                            metadata.pop("last_auto_requeued_at", None)
                         self._conn.execute(
                             "UPDATE summary_batches SET state='retry_pending',automatic_calls=0,repair_used=0,"
-                            "next_retry_at=NULL,retry_reason='',last_error='',memory_id='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
-                            (utc_now(), batch_id),
+                            "next_retry_at=NULL,retry_reason='',last_error='',memory_id='',"
+                            "lease_token='',lease_expires_at=NULL,metadata=?,updated_at=? WHERE id=?",
+                            (json_dumps(redact_sensitive_value(metadata)), now_text, batch_id),
                         )
                     else:
                         self._conn.execute(
                             "UPDATE summary_batches SET state='completed',next_retry_at=NULL,retry_reason='',lease_token='',lease_expires_at=NULL,updated_at=? WHERE id=?",
-                            (utc_now(), batch_id),
+                            (now_text, batch_id),
                         )
                     released += 1
                 return {
@@ -1308,34 +1344,79 @@ class SummaryBatchStore:
         return await self._run_sync(release)
 
     async def reap_stale_quarantined_batches(
-        self, *, older_than_days: int, limit: int = 50, mode: str = "retry"
+        self,
+        *,
+        older_than_days: int,
+        limit: int = 10,
+        mode: str = "retry",
+        max_auto_requeues: int = 2,
     ) -> dict[str, Any]:
         """Re-queue quarantined batches that have been frozen longer than a window.
 
-        Quarantine is meant to be a review pause, not a permanent sink: without
-        this the queue only ever grows.  Releasing a batch refreshes
-        ``updated_at``, so a batch that fails again is not re-reaped until the
-        window has passed once more.
+        Tracks ``auto_requeue_count`` inside ``summary_batches.metadata`` so a
+        poison-pill batch is automatically re-queued at most ``max_auto_requeues``
+        rounds and then stays quarantined for manual review.
         """
         days = int(older_than_days or 0)
+        requeue_cap = max(0, int(max_auto_requeues))
         if days <= 0:
-            return {"ok": True, "released": 0, "mode": mode, "disabled": True}
+            return {
+                "ok": True,
+                "released": 0,
+                "skipped_max_requeues": 0,
+                "max_auto_requeues": requeue_cap,
+                "mode": mode,
+                "disabled": True,
+            }
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        batch_limit = max(1, int(limit))
 
-        def select():
+        def select() -> tuple[list[str], int]:
             with self._lock:
                 rows = self._conn.execute(
-                    "SELECT id FROM summary_batches WHERE state='quarantined' AND updated_at<=? "
-                    "ORDER BY updated_at, id LIMIT ?",
-                    (cutoff, max(1, int(limit))),
+                    "SELECT id, metadata FROM summary_batches WHERE state='quarantined' AND updated_at<=? "
+                    "ORDER BY updated_at, id",
+                    (cutoff,),
                 ).fetchall()
-                return [clean_text(row[0], 160) for row in rows if clean_text(row[0], 160)]
+                eligible: list[str] = []
+                skipped_capped = 0
+                for row in rows:
+                    batch_id = clean_text(row["id"], 160)
+                    if not batch_id:
+                        continue
+                    metadata = json_loads(row["metadata"], {})
+                    if not isinstance(metadata, dict):
+                        metadata = {}
+                    try:
+                        requeue_count = max(0, int(metadata.get("auto_requeue_count") or 0))
+                    except (TypeError, ValueError):
+                        requeue_count = 0
+                    if requeue_count >= requeue_cap:
+                        skipped_capped += 1
+                        continue
+                    eligible.append(batch_id)
+                    if len(eligible) >= batch_limit:
+                        break
+                return eligible, skipped_capped
 
-        ids = await self._run_sync(select)
+        ids, skipped_capped = await self._run_sync(select)
         if not ids:
-            return {"ok": True, "released": 0, "mode": mode, "cutoff": cutoff}
-        result = await self.release_quarantined_batches(mode=mode, batch_ids=ids)
+            return {
+                "ok": True,
+                "released": 0,
+                "skipped_max_requeues": skipped_capped,
+                "max_auto_requeues": requeue_cap,
+                "mode": mode,
+                "cutoff": cutoff,
+            }
+        result = await self.release_quarantined_batches(
+            mode=mode,
+            batch_ids=ids,
+            _increment_auto_requeue=(clean_text(mode, 20).lower() == "retry"),
+        )
         result["cutoff"] = cutoff
+        result["skipped_max_requeues"] = skipped_capped
+        result["max_auto_requeues"] = requeue_cap
         return result
 
     async def release_transient_quarantined_batches(
@@ -1350,14 +1431,15 @@ class SummaryBatchStore:
         keeps ``summary_batch_events`` intact whenever unsummarized events still
         belong to the batch so the recovery dispatcher can immediately resume
         summarizing those exact conversations without waiting for new messages.
-        Batches with non-transient or empty errors stay quarantined untouched.
+        Batches with non-transient, empty, ``transient_exhausted`` or
+        ``quota_exhausted`` quarantine reasons stay quarantined untouched.
         """
         max_release = max(1, int(limit or 100))
 
         def recover() -> dict[str, Any]:
             with self._lock, self._transaction_sync():
                 rows = self._conn.execute(
-                    "SELECT id, last_error FROM summary_batches "
+                    "SELECT id, last_error, retry_reason FROM summary_batches "
                     "WHERE state='quarantined' ORDER BY updated_at ASC, id"
                 ).fetchall()
                 scanned = len(rows)
@@ -1369,6 +1451,9 @@ class SummaryBatchStore:
                         break
                     batch_id = clean_text(row["id"], 160)
                     last_error = clean_text(row["last_error"], 1800)
+                    retry_reason = clean_text(row["retry_reason"], 80).lower()
+                    if retry_reason in self.NON_RECOVERABLE_QUARANTINE_REASONS:
+                        continue
                     if not batch_id or not last_error or not bool(is_transient(last_error)):
                         continue
                     has_pending_events = bool(

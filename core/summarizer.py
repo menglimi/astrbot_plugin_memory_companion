@@ -367,7 +367,6 @@ class MemorySummarizer:
             + bot_fact_budget
             + assertion_budget
             + open_loop_budget
-            + key_fact_evidence_budget
             + structural_overhead
         )
         # Leave room for provider-specific extra fields while retaining an

@@ -2894,8 +2894,8 @@ function summaryWaitDuration(seconds) {
 }
 
 function summaryWaitTone(key) {
-  if (key === "identity" || key === "retry" || key === "paused" || key === "disabled") return "warn";
-  if (key === "call_limit") return "danger";
+  if (key === "identity" || key === "retry" || key === "paused" || key === "disabled" || key === "daily_budget") return "warn";
+  if (key === "call_limit" || key === "circuit_open") return "danger";
   if (key === "running") return "ok";
   return "fact";
 }
@@ -2952,6 +2952,8 @@ function summaryRecoveryCard(status) {
     : "";
   const mode = !status.summary_enabled ? "自动总结已关闭"
     : status.admission !== "normal" ? "已暂停常规整理"
+    : status.state === "circuit_open" || status.dispatcher_state === "circuit_open" ? "模型接口熔断冷却中（已暂停后台整理）"
+    : status.state === "daily_budget_reached" || status.dispatcher_state === "daily_budget_reached" ? "已达每日总结安全上限（次日自动恢复）"
     : !status.recovery_enabled ? "后台恢复已关闭，聊天仍可触发整理"
     : status.dispatcher_state === "degraded" ? "后台恢复已开启（调度器异常）"
     : "后台恢复已开启";

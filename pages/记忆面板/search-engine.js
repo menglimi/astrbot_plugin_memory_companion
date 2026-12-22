@@ -2276,6 +2276,40 @@
       "group_coalesce",
       "group_coalesce_max_wait_seconds",
     ],
+    "memory_summary.failure_circuit_threshold": [
+      "总结接口熔断阈值",
+      "总结熔断",
+      "全局熔断",
+      "402熔断",
+      "惊群保护",
+      "failure_circuit_threshold",
+    ],
+    "memory_summary.max_transient_retries": [
+      "单批瞬时故障重试上限",
+      "瞬时重试上限",
+      "防无限重试",
+      "max_transient_retries",
+    ],
+    "memory_summary.quarantine_max_auto_requeues": [
+      "隔离批次最大自动重排轮次",
+      "自动重排上限",
+      "毒丸批次",
+      "quarantine_max_auto_requeues",
+    ],
+    "memory_summary.daily_max_calls": [
+      "全局每日总结调用上限",
+      "每日调用上限",
+      "每日次数上限",
+      "防烧额度",
+      "daily_max_calls",
+    ],
+    "memory_summary.daily_max_tokens": [
+      "全局每日总结 Token 上限",
+      "每日Token上限",
+      "每日预算刹车",
+      "防烧Token",
+      "daily_max_tokens",
+    ],
   });
 
   const PANEL_NAV_ENTRIES = [
