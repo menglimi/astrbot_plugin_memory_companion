@@ -264,11 +264,15 @@ class CrossPrivateRecallFixesTests(unittest.IsolatedAsyncioTestCase):
             reader_id="u_alpha",
             effect="allow",
         )
+        allowed_reason, deny_reason = engine._search_visibility_reason(mem_b, ctx_a, await engine._acl_state())
+        self.assertIn("acl_allowed:private:u_beta->private:u_alpha", allowed_reason)
+        self.assertEqual("", deny_reason)
         with patch.object(service.identity, "resolve_event_context", AsyncMock(return_value=ctx_a)):
             allowed_res = await service.tool_recall(fake_event, query="测试用户乙推荐了什么咖啡馆", top_k=5)
         allowed_ids = [item["id"] for item in allowed_res["memories"]]
         self.assertEqual(["m-linked-b"], allowed_ids)
-        self.assertIn("acl_allowed:private:u_beta->private:u_alpha", allowed_res["memories"][0]["reason"])
+        self.assertTrue(allowed_res["memories"][0].get("acl_private"))
+        self.assertNotIn("reason", allowed_res["memories"][0])
 
         # 3. With explicit ACL deny rule: veto blocks immediately
         await service.store.upsert_acl_rule(
