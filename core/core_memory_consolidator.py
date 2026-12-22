@@ -66,8 +66,10 @@ _CONSOLIDATOR_SYSTEM_PROMPT = (
     "2. 只根据用户与助手的真实私聊对话更新稳定的生活事实、偏好、状态或近期计划；没有实质变化时输出空 actions 或 noop。\n"
     "3. 绝不修改、覆盖或停用 kind 为 rule 或 boundary 的核心块。\n"
     "4. 如果提供了允许管理的固定槽位标签列表，只能对列表内的标签输出 set/disable/noop，禁止发明列表外的标签。\n"
-    "5. 短期或有明确截止日期的安排可在 valid_to 填写 YYYY-MM-DD（长期有效则留空字符串 \"\"）；"
-    "已经明确结束或过时的短期状态可更新为新状态或通过 disable 停用。\n"
+    "5. 仅对未列入固定槽位白名单的短期块可按需在 valid_to 填写 YYYY-MM-DD（长期有效留空字符串 \"\"）；"
+    "若配置了固定槽位标签白名单，白名单内的固定槽位属于长期常驻档案，禁止设置 valid_to（必须留空 \"\"），"
+    "临时变动或短期安排应写入正文并在后续跨天整理时演进更新，避免整块槽位过期消失。"
+    "已经明确结束或过时的非固定短期状态可更新为新状态或通过 disable 停用。\n"
     "6. 必须严格输出单个合法 JSON 对象，格式为 {\"actions\": [...]}，不要输出 Markdown 代码围栏或额外说明。"
 )
 
@@ -555,6 +557,9 @@ def _build_consolidation_prompt(
             "允许管理的固定槽位标签白名单（仅可对以下标签输出操作）："
             + "、".join(slot_labels)
         )
+        lines.append(
+            "固定槽位约束：白名单内槽位为长期常驻档案，输出 set 时 valid_to 必须留空字符串 \"\"，禁止设置过期截止时间。"
+        )
     else:
         lines.append("未配置固定槽位白名单：请优先维护已有核心块标签，仅在必要时新增简短标签。")
 
@@ -980,6 +985,17 @@ async def consolidate_core_memories(
                 norm_valid_to = norm_valid_to if ok_to else ""
                 if not is_valid_time_order(norm_valid_from, norm_valid_to):
                     norm_valid_from, norm_valid_to = "", ""
+            valid_to_stripped = False
+            if slot_whitelist and label.casefold() in slot_whitelist and norm_valid_to:
+                logger.info(
+                    "[MemoryCompanion] 核心记忆整理器已忽略固定槽位 valid_to，防止整块槽位过期消失 "
+                    "target=%s label=%s raw_valid_to=%s",
+                    target.key,
+                    label,
+                    norm_valid_to,
+                )
+                norm_valid_to = ""
+                valid_to_stripped = True
 
             target_kind = action["kind"] or (
                 existing_kind if existing_kind in _MUTABLE_CONSOLIDATOR_KINDS else "fact"
@@ -1025,6 +1041,7 @@ async def consolidate_core_memories(
                         "expected_revision": expected_rev,
                         "filtered": was_filtered,
                         "truncated": was_truncated,
+                        "valid_to_stripped": valid_to_stripped,
                         "status": "dry_run",
                     }
                 )
