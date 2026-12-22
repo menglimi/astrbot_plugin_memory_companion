@@ -1176,6 +1176,26 @@
           "multi_turn_window",
           "recent_turns"
         ]
+      },
+      "csls_hubness_enabled": {
+        "description": "防止泛泛的老记忆霸占前排",
+        "hint": "开启后，会自动压低那些「聊什么都沾点边」的万能旧记忆权重，避免几条笼统的老印象总排在最前面，把真正贴合当下细节的记忆挤掉。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "retrieval_advanced.csls_hubness_enabled",
+          "csls_hubness_enabled",
+          "防止泛泛的老记忆霸占前排",
+          "CSLS 去老记忆霸榜校正",
+          "去老记忆霸榜",
+          "老记忆霸榜",
+          "去Hubness",
+          "CSLS去偏",
+          "中心化去偏",
+          "万能记忆霸榜",
+          "hubness",
+          "csls"
+        ]
       }
     }
   },

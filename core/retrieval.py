@@ -43,6 +43,11 @@ from .models import (
     memory_embedding_text_hash,
 )
 from .evt_probe_pool import EVT_MIN_CORPUS_SIZE, get_cached_evt_probe_pool
+from .entity_vector_pool import (
+    GRAPH_WEIGHT_DEFAULT,
+    RelationalIntentAssessment,
+    ensure_entity_vector_pool,
+)
 from .multi_turn_window import (
     MULTI_TURN_ASSOC_THRESHOLD,
     MultiTurnWindowPlan,
@@ -351,6 +356,7 @@ class RetrievalEngine:
         mad_rrf_blend: float = 0.35,
         mad_rrf_k: int = DEFAULT_RRF_K,
         multi_turn_window_enabled: bool = True,
+        csls_hubness_enabled: bool = True,
     ):
         self.store = store
         self.policy = policy
@@ -469,6 +475,7 @@ class RetrievalEngine:
         self.mad_rrf_blend = max(0.0, min(1.0, float(mad_rrf_blend if mad_rrf_blend is not None else 0.35)))
         self.mad_rrf_k = max(1, int(mad_rrf_k or DEFAULT_RRF_K))
         self.multi_turn_window_enabled = bool(multi_turn_window_enabled)
+        self.csls_hubness_enabled = bool(csls_hubness_enabled)
         self.last_ppr_trace: dict[str, Any] = {}
         self._last_ppr_result: PPRDiffusionResult | None = None
         self._last_ppr_seed_labels: list[str] = []
@@ -2371,6 +2378,7 @@ class RetrievalEngine:
         graph_ms = 0.0
         ppr_result: PPRDiffusionResult | None = None
         ppr_seed_labels: list[str] = []
+        relational_assessment: RelationalIntentAssessment | None = None
         self._last_ppr_result = None
         self._last_ppr_seed_labels = []
         self.last_ppr_trace = {}
@@ -2389,7 +2397,7 @@ class RetrievalEngine:
             bool,
             dict[str, Any] | None,
         ]:
-            nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, bundle_error_type, fts_ms
+            nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, relational_assessment, bundle_error_type, fts_ms
             graph_seed_terms = self._merge_terms(terms, window_search_terms) if window_search_terms else terms
             if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
                 from .scope_envelope import ScopeEnvelope
@@ -2467,6 +2475,29 @@ class RetrievalEngine:
                                 else query
                             )
                             seed_weights = match_seed_nodes(g_nodes, graph_seed_terms, raw_query=ppr_raw_query)
+                            entity_pool = ensure_entity_vector_pool(
+                                self.store,
+                                scope_key=(
+                                    ctx.scope,
+                                    ctx.session_id,
+                                    ctx.group_id,
+                                    graph_env.owner_bot_id,
+                                    graph_env.persona_id,
+                                    graph_env.user_id,
+                                    bool(graph_env.strict_session_only),
+                                    bool(self.policy.allow_group_public_in_private),
+                                ),
+                                nodes=g_nodes,
+                                edges=g_edges,
+                            )
+                            if entity_pool is not None:
+                                pool_seeds = entity_pool.match_entity_seeds(
+                                    ppr_raw_query,
+                                    query_terms=graph_seed_terms,
+                                )
+                                for sid, weight in pool_seeds.items():
+                                    if weight > seed_weights.get(sid, 0.0):
+                                        seed_weights[sid] = weight
                             if seed_weights:
                                 ppr_engine = SparseGraphPPR(
                                     g_nodes,
@@ -2487,6 +2518,17 @@ class RetrievalEngine:
                                     for sid in ppr_result.seed_node_ids
                                     if sid in ppr_engine.nodes_by_id and ppr_engine.nodes_by_id[sid].label
                                 ]
+                            if entity_pool is not None:
+                                relational_assessment = entity_pool.assess_relational_intent(
+                                    query,
+                                    query_terms=terms,
+                                    matched_seed_ids=list(seed_weights.keys()),
+                                    ppr_result=ppr_result,
+                                    target_person_active=bool(target_filter is not None),
+                                    memory_query_focus=clean_text(
+                                        getattr(ctx, "laya_memory_query_focus", ""), 40
+                                    ),
+                                )
                     except Exception:
                         ppr_result = None
                         ppr_seed_labels = []
@@ -2679,6 +2721,7 @@ class RetrievalEngine:
                     acl_state=acl_state,
                     acl_revision=acl_revision_before,
                     evt_context_out=evt_probe_context,
+                    apply_csls=self.csls_hubness_enabled,
                 )
             finally:
                 vector_ms = (time.perf_counter() - vec_started) * 1000.0
@@ -2807,6 +2850,7 @@ class RetrievalEngine:
             evt_probe_context,
             window_plan,
             tuple(dict.fromkeys(graph_entity_labels)),
+            relational_assessment,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -2876,6 +2920,7 @@ class RetrievalEngine:
         evt_probe_context: Mapping[str, Any] | None = None,
         window_plan: MultiTurnWindowPlan | None = None,
         window_entity_labels: Sequence[str] = (),
+        relational_assessment: RelationalIntentAssessment | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
@@ -3254,6 +3299,19 @@ class RetrievalEngine:
             vec_chan: dict[str, float] = {}
             graph_chan: dict[str, float] = {}
             ppr_map = ppr_memory_scores or {}
+            rel_mem_map = (
+                relational_assessment.relation_memory_scores
+                if relational_assessment is not None
+                else {}
+            )
+            graph_channel_weight = (
+                relational_assessment.graph_channel_weight
+                if relational_assessment is not None
+                else GRAPH_WEIGHT_DEFAULT
+            )
+            is_relational_query = bool(
+                relational_assessment is not None and relational_assessment.is_relational
+            )
             for item in results:
                 mid = clean_text(item.memory.id, 120)
                 if not mid:
@@ -3265,7 +3323,11 @@ class RetrievalEngine:
                 v_val = float(vector_scores.get(mid, 0.0) or 0.0)
                 if v_val > 0.0:
                     vec_chan[mid] = v_val
-                g_val = float(ppr_map.get(mid, 0.0) or 0.0) + float(bd.get("graph", 0.0) or 0.0)
+                g_val = (
+                    float(ppr_map.get(mid, 0.0) or 0.0)
+                    + float(bd.get("graph", 0.0) or 0.0)
+                    + float(rel_mem_map.get(mid, 0.0) or 0.0)
+                )
                 if g_val > 0.0:
                     graph_chan[mid] = g_val
             fused_scores, fusion_diag = fuse_channel_scores(
@@ -3273,7 +3335,7 @@ class RetrievalEngine:
                 weights={
                     "bm25": 1.0,
                     "vector": max(0.4, float(self.embedding_weight or 0.55)),
-                    "graph": 0.75,
+                    "graph": graph_channel_weight,
                 },
                 k=self.mad_rrf_k,
                 blend_robust_sigmoid=self.mad_rrf_blend,
@@ -3286,10 +3348,13 @@ class RetrievalEngine:
                 if item.score_breakdown is not None:
                     item.score_breakdown["mad_rrf_fusion"] = diag
                 active_channels = diag.get("channels") or {}
+                has_graph_hit = "graph" in active_channels
                 if len(active_channels) >= 2:
-                    item.score = round(item.score + 0.10 * fused_scores[mid], 6)
-                elif float(ppr_map.get(mid, 0.0) or 0.0) > 0.0:
-                    item.score = round(item.score + 0.08 * fused_scores[mid], 6)
+                    boost_scale = 0.14 if (is_relational_query and has_graph_hit) else 0.10
+                    item.score = round(item.score + boost_scale * fused_scores[mid], 6)
+                elif float(ppr_map.get(mid, 0.0) or 0.0) > 0.0 or float(rel_mem_map.get(mid, 0.0) or 0.0) > 0.0:
+                    boost_scale = 0.12 if is_relational_query else 0.08
+                    item.score = round(item.score + boost_scale * fused_scores[mid], 6)
                 if item.score_breakdown is not None:
                     item.score_breakdown["final_score"] = round(float(item.score), 6)
         results.sort(key=lambda item: item.score, reverse=True)
@@ -3349,8 +3414,14 @@ class RetrievalEngine:
                                 break
                 probe_vectors = evt_probe_pool.select_excluding(seen_exclude)
                 excluded_from_pool = max(0, pool_len - len(probe_vectors))
+            evt_raw_scores = evt_ctx.get("raw_vector_scores")
+            evt_score_values = (
+                list(evt_raw_scores.values())
+                if isinstance(evt_raw_scores, Mapping) and evt_raw_scores
+                else list(vector_scores.values())
+            )
             evt_decision = evaluate_evt_small_talk_gate(
-                list(vector_scores.values()),
+                evt_score_values,
                 effective_n=max(len(vector_scores), evt_corpus_size, len(searchable)),
                 query_embedding=evt_query_embedding,
                 probe_vectors=probe_vectors,
@@ -3391,6 +3462,8 @@ class RetrievalEngine:
                 "matched_count": len(window_associations),
                 "promoted_count": multi_turn_promoted,
             }
+        if relational_assessment is not None:
+            stats["relational_intent"] = relational_assessment.as_dict()
         return results, blocked, stats
 
     async def _apply_posterior_graph_fill(
@@ -3553,6 +3626,7 @@ class RetrievalEngine:
         acl_state: dict[str, object] | None = None,
         acl_revision: str | None = None,
         evt_context_out: dict[str, Any] | None = None,
+        apply_csls: bool = False,
     ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
         info: dict[str, Any] = {
             "embedding_enabled": bool(self.embedding_enabled),
@@ -3704,6 +3778,8 @@ class RetrievalEngine:
                     if ref_filter is not None:
                         search_kwargs["ref_filter"] = ref_filter
                         search_kwargs["post_filter"] = post_filter
+                    if apply_csls and self.csls_hubness_enabled:
+                        search_kwargs["csls_hubness_enabled"] = True
                     memories, scores, diagnostics = await self.store.search_memory_embeddings(
                         **search_kwargs
                     )
@@ -3758,6 +3834,9 @@ class RetrievalEngine:
                         scope_key=scope_key,
                         vector_revision=vec_rev,
                     )
+                    csls_raw_vec_scores = diagnostics.get("csls_raw_vector_scores")
+                    if isinstance(csls_raw_vec_scores, Mapping) and csls_raw_vec_scores:
+                        evt_context_out["raw_vector_scores"] = dict(csls_raw_vec_scores)
                 return memories, scores, info
             except VectorSnapshotChanged:
                 if attempt == 0:

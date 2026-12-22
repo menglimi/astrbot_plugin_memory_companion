@@ -7028,6 +7028,9 @@ class PluginPageApi:
                     "multi_turn_window_enabled": config.bool(
                         "retrieval.multi_turn_window_enabled", True
                     ),
+                    "csls_hubness_enabled": config.bool(
+                        "retrieval.csls_hubness_enabled", True
+                    ),
                 },
                 "knowledge_graph": {
                     "enabled": config.bool("knowledge_graph.enabled", True),
@@ -7195,6 +7198,11 @@ class PluginPageApi:
                 if "multi_turn_window_enabled" in payload
                 else self.plugin.service.config.bool("retrieval.multi_turn_window_enabled", True)
             ),
+            "csls_hubness_enabled": (
+                bool(payload.get("csls_hubness_enabled"))
+                if "csls_hubness_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.csls_hubness_enabled", True)
+            ),
         }
         advanced_values = {
             "rerank_timeout_ms": max(0, self._int(payload.get("rerank_timeout_ms"), 2000)),
@@ -7279,6 +7287,10 @@ class PluginPageApi:
                     "multi_turn_window_enabled": self.plugin.service.config.bool(
                         "retrieval.multi_turn_window_enabled",
                         core_values["multi_turn_window_enabled"],
+                    ),
+                    "csls_hubness_enabled": self.plugin.service.config.bool(
+                        "retrieval.csls_hubness_enabled",
+                        core_values["csls_hubness_enabled"],
                     ),
                 },
                 "rerank_provider_options": await self._rerank_provider_options(),

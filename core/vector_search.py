@@ -30,6 +30,8 @@ import time
 import weakref
 from typing import Any, Callable, Iterable
 
+from .csls_index import clear_csls_index_cache, ensure_csls_index
+from .entity_vector_pool import clear_entity_vector_pool_cache
 from .evt_probe_pool import clear_evt_probe_pool_cache, ensure_evt_probe_pool
 from .memory_atom import row_value
 from .models import (
@@ -1733,15 +1735,16 @@ def _ensure_store_vector_caches(store: Any) -> tuple[dict[tuple, VectorSnapshot]
     prev_sig = getattr(store, "_vector_cache_sync_sig", None)
     if prev_sig is not None and sig != prev_sig:
         # Detect external .clear(), dict replacement, snapshot mutation, or parser override.
-        if sig[0] != prev_sig[0] or sig[2] != prev_sig[2]:
+        if (
+            sig[0] != prev_sig[0]
+            or sig[2] != prev_sig[2]
+            or (not search_cache and prev_sig[1])
+            or any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1])
+        ):
             corpus_cache.clear()
             clear_evt_probe_pool_cache(store)
-        elif not search_cache and prev_sig[1]:
-            corpus_cache.clear()
-            clear_evt_probe_pool_cache(store)
-        elif any(prev_sig[1].get(k) != v for k, v in sig[1].items() if k in prev_sig[1]):
-            corpus_cache.clear()
-            clear_evt_probe_pool_cache(store)
+            clear_csls_index_cache(store)
+            clear_entity_vector_pool_cache(store)
     return search_cache, corpus_cache
 
 
@@ -2657,6 +2660,7 @@ def search_embeddings_sync(
     excluded_memory_types: frozenset[str] = frozenset(),
     ref_filter: Callable[[VectorRef], bool] | None = None,
     post_filter: Callable[[MemoryRecord], bool] | None = None,
+    csls_hubness_enabled: bool = False,
 ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
     started = time.perf_counter()
     counts = {
@@ -2700,6 +2704,7 @@ def search_embeddings_sync(
     corpus_key = (provider_id, dimension, bool(include_pending), max_text_chars, target_precision)
     budget = cache_budget_bytes(store)
     excluded_types = frozenset(excluded_memory_types) if excluded_memory_types else frozenset()
+    csls_enabled = bool(csls_hubness_enabled)
     selected: list[tuple[float, VectorRef]] = []
 
     def check_cancelled() -> None:
@@ -2763,8 +2768,33 @@ def search_embeddings_sync(
         selected.clear()
         hot_counts = dict(counts)
         hot_counts.update(dict(hot_snapshot.counts))
-        for block in hot_snapshot.blocks:
-            accept(block)
+        hot_csls_applied = False
+        hot_csls_corpus_size = 0
+        hot_csls_median = 0.0
+        hot_csls_raw_cos: dict[str, float] = {}
+        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+            hot_csls_index = ensure_csls_index(
+                store,
+                scope_key=key,
+                vector_revision=str(expected_revision),
+                cache_epoch=hot_epoch,
+                blocks=hot_snapshot.blocks,
+            )
+            if hot_csls_index is not None and hot_csls_index.ready:
+                selected[:], hot_csls_raw_cos, _ = hot_csls_index.select_top_k_across_blocks(
+                    hot_snapshot.blocks,
+                    query,
+                    top_k=top_k,
+                    threshold=threshold,
+                    excluded_types=excluded_types,
+                    ref_filter=ref_filter,
+                )
+                hot_csls_applied = True
+                hot_csls_corpus_size = hot_csls_index.corpus_size
+                hot_csls_median = hot_csls_index.median_density
+        if not hot_csls_applied:
+            for block in hot_snapshot.blocks:
+                accept(block)
         # Materialize the tiny top_k result set without blocking on slow cold builds or prewarm.
         vconn, vlock = store._vector_read_connection()
         acquired_vlock = vlock.acquire(blocking=False)
@@ -2840,6 +2870,10 @@ def search_embeddings_sync(
             "evt_probe_corpus_size": hot_authorized_rows,
             "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
             "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
+            "csls_applied": hot_csls_applied,
+            "csls_corpus_size": hot_csls_corpus_size,
+            "csls_median_density": hot_csls_median,
+            **({"csls_raw_vector_scores": hot_csls_raw_cos} if hot_csls_applied else {}),
         })
         return results_out, scores_out, hot_counts
 
@@ -3060,6 +3094,33 @@ def search_embeddings_sync(
                             counts=counts,
                         )
 
+                csls_applied = False
+                csls_corpus_size = 0
+                csls_median = 0.0
+                csls_raw_cos: dict[str, float] = {}
+                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+                    csls_target = publish if publish is not None else (snapshot if cache_hit else None)
+                    csls_blocks = csls_target.blocks if (csls_target is not None and getattr(csls_target, "complete", False)) else ()
+                    csls_index = ensure_csls_index(
+                        store,
+                        scope_key=key,
+                        vector_revision=str(revision),
+                        cache_epoch=cache_epoch,
+                        blocks=csls_blocks,
+                    ) if csls_blocks else None
+                    if csls_index is not None and csls_index.ready and csls_blocks:
+                        selected[:], csls_raw_cos, _ = csls_index.select_top_k_across_blocks(
+                            csls_blocks,
+                            query,
+                            top_k=top_k,
+                            threshold=threshold,
+                            excluded_types=excluded_types,
+                            ref_filter=ref_filter,
+                        )
+                        csls_applied = True
+                        csls_corpus_size = csls_index.corpus_size
+                        csls_median = csls_index.median_density
+
                 results, scores, materialized_count = _materialize_selected_rows(conn)
             finally:
                 if reusable is not None:
@@ -3141,5 +3202,9 @@ def search_embeddings_sync(
             "evt_probe_corpus_size": authorized_vector_rows,
             "evt_probe_count": len(evt_pool.memory_ids) if evt_pool is not None else 0,
             "evt_probe_bytes": evt_pool.byte_size if evt_pool is not None else 0,
+            "csls_applied": csls_applied,
+            "csls_corpus_size": csls_corpus_size,
+            "csls_median_density": csls_median,
+            **({"csls_raw_vector_scores": csls_raw_cos} if csls_applied else {}),
         })
         return results, scores, counts
