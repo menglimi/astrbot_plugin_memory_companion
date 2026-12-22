@@ -853,7 +853,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
         state_after_dry = await load_consolidator_state(service.store)
         self.assertEqual("", state_after_dry["last_daily_evolution_date"])
 
-        # Real run: applies set (filtered + truncated + valid_to) and disable, blocks unlisted & rule
+        # Real run: applies set (filtered + truncated + fixed-slot valid_to stripped) and disable, blocks unlisted & rule
         live = await consolidate_core_memories(service, dry_run=False, now=now)
         self.assertTrue(live["ok"], live)
         self.assertEqual("consolidated", live["code"])
@@ -868,7 +868,125 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("unlisted_slot", by_label)
         self.assertNotIn("DROP_SECRET", by_label["schedule"].content)
         self.assertLessEqual(len(by_label["schedule"].content), 26)
-        self.assertEqual(future_valid_to, _local_date_of(by_label["schedule"].valid_to))
+        # Fixed whitelist slots are permanent rolling slots: valid_to must be stripped.
+        self.assertEqual("", by_label["schedule"].valid_to)
+
+    async def test_consolidator_forbids_valid_to_on_fixed_slots_and_preserves_unlisted_valid_to(self) -> None:
+        # Part A: Configured consolidator_slot_labels -> valid_to on fixed slots is always stripped,
+        # including healing a previously expired fixed slot back to permanent visibility.
+        fixed_svc = self.make_service(
+            {
+                "consolidator_enabled": True,
+                "consolidator_window_hour": 4,
+                "consolidator_slot_labels": "routine_schedule\nupcoming_plans",
+            }
+        )
+        tz = local_tz()
+        now = datetime.now(tz).replace(hour=6, minute=15, second=0, microsecond=0)
+        past_date = (now - timedelta(days=2)).date().isoformat()
+        today_date = now.date().isoformat()
+        future_date = (now + timedelta(days=5)).date().isoformat()
+
+        # Seed a legacy expired fixed slot to verify healing back to permanent visibility.
+        seeded = await fixed_svc.save_core_memory_block(
+            {
+                "label": "routine_schedule",
+                "content": "前天临时休假一天",
+                "kind": "state",
+                "priority": 70,
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "bot1",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+                "valid_to": past_date,
+            }
+        )
+        self.assertTrue(seeded["ok"], seeded)
+        self.assertEqual([], await fixed_svc.core_memories_for_context(_private_ctx()))
+
+        await self._add_timeline(
+            fixed_svc,
+            event_type="user_message",
+            content="今天恢复朝九晚六的日常作息",
+            occurred_at=now - timedelta(hours=2),
+        )
+        llm_reply = {
+            "actions": [
+                {
+                    "op": "set",
+                    "label": "routine_schedule",
+                    "kind": "state",
+                    "priority": 70,
+                    "content": "日常作息为工作日朝九晚六，周末休息。",
+                    "valid_from": today_date,
+                    "valid_to": future_date,
+                    "reason": "恢复常态作息",
+                }
+            ]
+        }
+        provider = _FakeProvider([llm_reply, llm_reply])
+        fixed_svc._summary_provider = AsyncMock(return_value=provider)
+
+        dry = await consolidate_core_memories(fixed_svc, dry_run=True, now=now)
+        self.assertEqual("dry_run", dry["code"])
+        self.assertIn("valid_to 必须留空", provider.calls[0]["prompt"])
+        self.assertEqual(1, len(dry["planned_actions"]))
+        self.assertEqual("", dry["planned_actions"][0]["valid_to"])
+        self.assertTrue(dry["planned_actions"][0]["valid_to_stripped"])
+
+        live = await consolidate_core_memories(fixed_svc, dry_run=False, now=now)
+        self.assertTrue(live["ok"], live)
+        self.assertEqual(1, live["applied"])
+        reloaded = await fixed_svc.store.get_memory(seeded["id"])
+        self.assertEqual("", reloaded.valid_to)
+        self.assertIn("朝九晚六", reloaded.content)
+        visible = await fixed_svc.core_memories_for_context(_private_ctx())
+        self.assertEqual([seeded["id"]], [rec.id for rec in visible])
+
+        # Part B: Without consolidator_slot_labels -> temporary ad-hoc blocks still honor valid_to.
+        free_svc = self.make_service(
+            {
+                "consolidator_enabled": True,
+                "consolidator_window_hour": 4,
+                "consolidator_slot_labels": "",
+            }
+        )
+        await self._add_timeline(
+            free_svc,
+            event_type="user_message",
+            content="明天临时去出差一天",
+            occurred_at=now - timedelta(hours=1),
+        )
+        free_reply = {
+            "actions": [
+                {
+                    "op": "set",
+                    "label": "short_trip",
+                    "kind": "state",
+                    "priority": 60,
+                    "content": "临时出差行程",
+                    "valid_from": "",
+                    "valid_to": future_date,
+                    "reason": "临时行程",
+                }
+            ]
+        }
+        free_provider = _FakeProvider([free_reply, free_reply])
+        free_svc._summary_provider = AsyncMock(return_value=free_provider)
+
+        dry_free = await consolidate_core_memories(free_svc, dry_run=True, now=now)
+        self.assertEqual("dry_run", dry_free["code"])
+        self.assertEqual(1, len(dry_free["planned_actions"]))
+        self.assertFalse(dry_free["planned_actions"][0]["valid_to_stripped"])
+        self.assertEqual(future_date, _local_date_of(dry_free["planned_actions"][0]["valid_to"]))
+
+        res_free = await consolidate_core_memories(free_svc, dry_run=False, now=now)
+        self.assertTrue(res_free["ok"], res_free)
+        self.assertEqual(1, res_free["applied"])
+        free_visible = await free_svc.core_memories_for_context(_private_ctx())
+        self.assertEqual(1, len(free_visible))
+        self.assertEqual(future_date, _local_date_of(free_visible[0].valid_to))
 
     async def test_consolidator_skips_cleanly_on_revision_conflict_live_chat_wins(self) -> None:
         service = self.make_service(
