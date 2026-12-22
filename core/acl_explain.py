@@ -12,13 +12,17 @@ directly without duplicating implicit-rule logic in frontend JavaScript.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .identity import canonical_user_id, identity_merge_enabled
 from .models import clean_text
 
 _VALID_SCOPES = frozenset({"private", "group"})
+_BOT_PLACEHOLDER_IDS = frozenset(
+    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+)
 
 
 def normalize_acl_mode(mode: Any, *, scope: str = "") -> str:
@@ -207,7 +211,223 @@ def _scope_zh(scope: str) -> str:
     return "群聊" if scope == "group" else "私聊"
 
 
+def _clean_human_actor_ids(
+    actors: Iterable[str] | None,
+    *,
+    bot_ids: Iterable[str] = (),
+    group_id: str = "",
+) -> set[str]:
+    excluded = {clean_text(bid, 160).casefold() for bid in bot_ids if clean_text(bid, 160)}
+    if group_id:
+        excluded.add(clean_text(group_id, 160).casefold())
+    cleaned: set[str] = set()
+    for raw in actors or ():
+        uid = clean_text(raw, 160)
+        folded = uid.casefold()
+        if not uid or folded in _BOT_PLACEHOLDER_IDS or folded in excluded:
+            continue
+        cleaned.add(uid)
+    return cleaned
+
+
+def _speaker_is_solo_actor(speaker_id: str, human_actors: set[str]) -> bool:
+    if not speaker_id or not human_actors:
+        return False
+    if identity_merge_enabled():
+        canon_speaker = canonical_user_id(speaker_id)
+        canon_actors = {canonical_user_id(uid) or uid for uid in human_actors}
+        return bool(canon_speaker) and canon_actors == {canon_speaker}
+    return human_actors == {speaker_id}
+
+
+def audience_block(
+    owner: tuple[str, str] | None,
+    reader: tuple[str, str] | None,
+    speaker: str,
+    actors: Iterable[str],
+    *,
+    allowed: bool,
+    sensitive: bool = False,
+    bot_ids: Iterable[str] = (),
+    is_multi_speaker_summary: bool = False,
+) -> str:
+    """Enforce audience-level privacy when a memory crosses windows.
+
+    Window routes decide whether ``owner -> reader`` is permitted at all; this
+    guard checks whether *this specific memory* may surface for *this speaker*:
+    - Sensitive or restricted memories never cross windows.
+    - Explicitly authorized ``private -> group`` memories are strictly scoped
+      to the private owner speaking in the group.
+    - Cross-group ``group_public`` memories without an explicit ``allow`` rule
+      only follow a single solo human speaker (ignoring Bot-self / group container
+      IDs); multi-speaker summaries and multi-user memories stay blocked as
+      ``other_group_audience`` unless explicitly authorized.
+    """
+    if not owner or not reader or owner == reader:
+        return ""
+    if sensitive:
+        return "cross_window_sensitive"
+    if reader[0] != "group":
+        return ""
+    excluded_bots = {clean_text(b, 160) for b in bot_ids if clean_text(b, 160)}
+    excluded_folded = {b.casefold() for b in excluded_bots}
+    speaker_id = clean_text(speaker, 160)
+    if speaker_id.casefold() in _BOT_PLACEHOLDER_IDS or speaker_id.casefold() in excluded_folded:
+        speaker_id = ""
+    if owner[0] == "private" and allowed and owner[1] != speaker_id:
+        return "group_private_memory_actor_not_current_sender"
+    if owner[0] == "group" and not allowed:
+        if is_multi_speaker_summary:
+            return "other_group_audience"
+        human_actors = _clean_human_actor_ids(
+            actors,
+            bot_ids=excluded_bots,
+            group_id=owner[1],
+        )
+        if not _speaker_is_solo_actor(speaker_id, human_actors):
+            return "other_group_audience"
+    return ""
+
+
 def evaluate_window_access(
+    owner_scope: str,
+    owner_id: str,
+    reader_scope: str,
+    reader_id: str,
+    ctx: AclEvaluationContext,
+    *,
+    speaker_id: str | None = None,
+    actor_id: str = "",
+    actors: Iterable[str] | None = None,
+    sensitive: bool = False,
+    bot_ids: Iterable[str] = (),
+    is_multi_speaker_summary: bool = False,
+) -> WindowAccessVerdict:
+    """Evaluate whether ``reader`` can read long-term memories originating in ``owner``.
+
+    When ``speaker_id`` is omitted, returns the 4-layer window-route verdict used
+    by ``/acl/matrix`` and ``/acl/explain``. When ``speaker_id`` is provided,
+    applies the exact same speaker-participation and audience checks enforced by
+    ``VisibilityPolicy.is_visible`` and ``RetrievalEngine._search_visibility_reason``.
+    """
+    route = _evaluate_window_route(owner_scope, owner_id, reader_scope, reader_id, ctx)
+    o_scope = route.owner_scope
+    o_id = route.owner_id
+    r_scope = route.reader_scope
+    r_id = route.reader_id
+
+    if (
+        (o_scope == r_scope and o_id == r_id)
+        or route.effective_state == "non_recallable"
+        or route.reason_code in {"reader_recall_disabled", "topology_disabled", "acl_denied"}
+    ):
+        return route
+
+    if speaker_id is None:
+        return route
+
+    if sensitive:
+        condition = "敏感或受限内容不会跨窗口召回。"
+        step = AccessDecisionStep(
+            layer=5,
+            title_zh="第 5 层 · 当前发言人与敏感度护栏",
+            passed=False,
+            matched=True,
+            code="cross_window_sensitive",
+            detail_zh=condition,
+        )
+        return replace(
+            route,
+            effective_allowed=False,
+            effective_state="implicit_deny",
+            reason_code="cross_window_sensitive",
+            reason_zh=condition,
+            conditional_note=condition,
+            steps=(*route.steps, step),
+        )
+
+    actor_pool: Iterable[str] = actors if actors is not None else ((actor_id,) if actor_id else ())
+    excluded_bots = {clean_text(b, 160) for b in bot_ids if clean_text(b, 160)}
+    excluded_folded = {b.casefold() for b in excluded_bots}
+    clean_speaker = clean_text(speaker_id, 160)
+    if clean_speaker.casefold() in _BOT_PLACEHOLDER_IDS or clean_speaker.casefold() in excluded_folded:
+        clean_speaker = ""
+    human_actors = _clean_human_actor_ids(
+        actor_pool,
+        bot_ids=excluded_bots,
+        group_id=o_id if o_scope == "group" else "",
+    )
+
+    # Layer 3 parity: non-sensitive group_public memories in which the current
+    # speaker directly participated follow the speaker across groups unless
+    # vetoed by Layer 1 (topology/recall off) or Layer 2 (explicit deny).
+    if (
+        o_scope == "group"
+        and r_scope == "group"
+        and not route.effective_allowed
+        and not is_multi_speaker_summary
+        and _speaker_is_solo_actor(clean_speaker, human_actors)
+    ):
+        note = "当前发言人直接参与了原群的非敏感公开互动，可随人跨群召回（显式拒绝除外）。"
+        step = AccessDecisionStep(
+            layer=5,
+            title_zh="第 5 层 · 当前发言人与敏感度护栏",
+            passed=True,
+            matched=True,
+            code="same_person_other_group",
+            detail_zh=note,
+        )
+        return replace(
+            route,
+            effective_allowed=True,
+            effective_state="implicit_allow",
+            reason_code="same_person_other_group",
+            reason_zh="发言人本人参与的原群公开记忆跨群可见",
+            conditional_note=note,
+            steps=(*route.steps, step),
+        )
+
+    if not route.effective_allowed:
+        return route
+
+    explicit_allowed = route.reason_code == "acl_allowed"
+    blocked = audience_block(
+        (o_scope, o_id),
+        (r_scope, r_id),
+        clean_speaker,
+        human_actors,
+        allowed=explicit_allowed,
+        sensitive=sensitive,
+        bot_ids=excluded_bots,
+        is_multi_speaker_summary=is_multi_speaker_summary,
+    )
+    if not blocked:
+        return route
+
+    if blocked == "group_private_memory_actor_not_current_sender":
+        condition = "已授权的私聊记忆仅限私聊本人发言时作为候选，不会暴露给群内其他成员。"
+    else:
+        condition = "未显式授权跨群互通时，仅当前发言人本人参与过的公开群记忆可跨群召回，他人的原群记忆保持隔离。"
+    step = AccessDecisionStep(
+        layer=5,
+        title_zh="第 5 层 · 当前发言人与敏感度护栏",
+        passed=False,
+        matched=True,
+        code=blocked,
+        detail_zh=condition,
+    )
+    return replace(
+        route,
+        effective_allowed=False,
+        effective_state="implicit_deny",
+        reason_code=blocked,
+        reason_zh=condition,
+        conditional_note=condition,
+        steps=(*route.steps, step),
+    )
+
+
+def _evaluate_window_route(
     owner_scope: str,
     owner_id: str,
     reader_scope: str,

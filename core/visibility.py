@@ -239,12 +239,14 @@ class VisibilityPolicy:
         if memory.visibility == "group_public":
             if ctx.scope == "group" and memory.group_id and memory.group_id == ctx.group_id:
                 return True, "same_group"
-            if ctx.scope == "group" and _clean_id(ctx.user_id):
-                # 一个人的记忆跟着人走：记忆主体就是当前发言人时，跨群也可见。
-                ids = {_clean_id(memory.subject.id), _clean_id(memory.object.id)}
-                if _clean_id(ctx.user_id) in ids:
+            if ctx.scope == "group":
+                if self.is_cross_window_sensitive(memory):
+                    return False, "cross_window_sensitive"
+                if self.solo_group_speaker_matches(memory, ctx):
                     return True, "same_person_other_group"
             if ctx.scope == "private" and self.allow_group_public_in_private:
+                if self.is_cross_window_sensitive(memory):
+                    return False, "cross_window_sensitive"
                 return True, "group_public_allowed_in_private"
             return False, "other_group_public"
         return False, f"unknown_visibility:{memory.visibility}"
@@ -262,6 +264,140 @@ class VisibilityPolicy:
         if cleaned.casefold() in cls._BOT_SELF_PLACEHOLDER_IDS:
             return ""
         return cleaned
+
+    @classmethod
+    def _clean_human_participant_id(
+        cls,
+        value: Any,
+        *,
+        bot_ids: set[str] | frozenset[str] = frozenset(),
+        group_id: str = "",
+    ) -> str:
+        cleaned = cls._clean_real_user_id(value)
+        if not cleaned:
+            return ""
+        folded = cleaned.casefold()
+        if group_id and folded == group_id.casefold():
+            return ""
+        if any(folded == bid.casefold() for bid in bot_ids if bid):
+            return ""
+        return cleaned
+
+    @classmethod
+    def public_group_participants(cls, memory: MemoryRecord) -> set[str]:
+        """Extract real human participant user IDs for a group memory.
+
+        Distinguishes Bot-self and group container entities from human speakers
+        so group summaries and Bot+speaker interactions retain participant
+        identity without misclassifying the bot itself as a third-party user.
+        """
+        bot_ids = _specific_bot_ids(memory)
+        group_id = _clean_id(getattr(memory, "group_id", ""))
+        participants: set[str] = set()
+
+        def _add(raw: Any) -> None:
+            uid = cls._clean_human_participant_id(raw, bot_ids=bot_ids, group_id=group_id)
+            if uid:
+                participants.add(uid)
+
+        for entity in (getattr(memory, "subject", None), getattr(memory, "object", None)):
+            if entity is None:
+                continue
+            kind = _clean_id(getattr(entity, "kind", "")).casefold()
+            if kind in {"bot", "group", "system"}:
+                continue
+            _add(getattr(entity, "id", ""))
+
+        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        _add(metadata.get("participant_user_id"))
+        _add(metadata.get("user_id"))
+        raw_ids = metadata.get("participant_user_ids")
+        if isinstance(raw_ids, (list, tuple, set)):
+            for item in raw_ids:
+                _add(item)
+        return participants
+
+    @classmethod
+    def public_speakers(cls, memory: MemoryRecord) -> set[str]:
+        """Extract solo-eligible human speakers (excluding multi-speaker conversation summaries)."""
+        if _clean_id(getattr(memory, "memory_type", "")).casefold() == "conversation_summary":
+            return set()
+        return cls.public_group_participants(memory)
+
+    @classmethod
+    def solo_group_speaker_matches(
+        cls,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+    ) -> bool:
+        """Return True iff ``memory`` is a non-summary group memory solely about ``ctx.user_id``."""
+        bot_ids = set(_specific_bot_ids(memory))
+        ctx_bot = _clean_id(getattr(ctx, "bot_id", ""))
+        if ctx_bot and ctx_bot.casefold() not in cls._BOT_SELF_PLACEHOLDER_IDS:
+            bot_ids.add(ctx_bot)
+        speaker = cls._clean_human_participant_id(
+            getattr(ctx, "user_id", ""),
+            bot_ids=bot_ids,
+            group_id=_clean_id(getattr(memory, "group_id", "")),
+        )
+        if not speaker:
+            return False
+        speakers = cls.public_speakers(memory)
+        if not speakers:
+            return False
+        if identity_merge_enabled():
+            canon_speaker = canonical_user_id(speaker)
+            canon_speakers = {canonical_user_id(pid) or pid for pid in speakers}
+            return bool(canon_speaker) and canon_speakers == {canon_speaker}
+        return speakers == {speaker}
+
+    @classmethod
+    def speaker_participated_in_group_memory(
+        cls,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+    ) -> bool:
+        """Return True when the current speaker directly participated in ``memory``."""
+        bot_ids = set(_specific_bot_ids(memory))
+        ctx_bot = _clean_id(getattr(ctx, "bot_id", ""))
+        if ctx_bot and ctx_bot.casefold() not in cls._BOT_SELF_PLACEHOLDER_IDS:
+            bot_ids.add(ctx_bot)
+        speaker = cls._clean_human_participant_id(
+            getattr(ctx, "user_id", ""),
+            bot_ids=bot_ids,
+            group_id=_clean_id(getattr(memory, "group_id", "")),
+        )
+        if not speaker:
+            return False
+        participants = cls.public_group_participants(memory)
+        if speaker in participants:
+            return True
+        if identity_merge_enabled():
+            canon_speaker = canonical_user_id(speaker)
+            if canon_speaker and any(
+                canonical_user_id(pid) == canon_speaker for pid in participants
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def is_cross_window_sensitive(
+        memory: MemoryRecord,
+        *,
+        strict_group_private: bool = False,
+    ) -> bool:
+        """Return True when sensitivity metadata forbids cross-window recall."""
+        sens = _clean_id(getattr(memory, "sensitivity", "")).casefold()
+        if sens == "restricted":
+            return True
+        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        llm_sens = _clean_id(metadata.get("llm_sensitivity")).casefold()
+        meta_sens = _clean_id(metadata.get("sensitivity")).casefold()
+        if llm_sens in {"private", "restricted"} or meta_sens in {"private", "restricted"}:
+            return True
+        if strict_group_private and memory.visibility == "group_public" and sens == "private":
+            return True
+        return False
 
     def _bot_self_privacy_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
         """Defense-in-depth for ``visibility == 'bot_self'`` records.

@@ -102,6 +102,12 @@ class _StoreCase(unittest.IsolatedAsyncioTestCase):
             persona_id="p1", session_id="qq:FriendMessage:u1",
         )
 
+    async def grant_common_records(self, *groups):
+        for group in groups:
+            await self.store.upsert_acl_rule(
+                owner_scope="group", owner_id="g_common", reader_scope="group", reader_id=group, effect="allow"
+            )
+
     def seed(self, records: list[tuple[MemoryRecord, list[float]]], *, provider_id: str = "test") -> None:
         with self.store._lock, self.store._conn:
             for record, vector in records:
@@ -633,6 +639,10 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
             bot_id="b1", persona_id="p1", session_id="qq:GroupMessage:g3",
         )
 
+        before, _, _ = await engine._embedding_candidate_memories("授权之前",ctx_a,include_pending=False)
+        self.assertEqual(["only-a"], [r.id for r in before])
+        await self.grant_common_records("g1", "g2", "g3")
+        self.store.invalidate_vector_caches_sync()
         # 会话 A 冷启动：建好快照并归一化 only-a / shared-1 / shared-2。
         m_a, scores_a, info_a = await engine._embedding_candidate_memories(
             "那次临时换了交通方式为什么晚到", ctx_a, include_pending=False,
@@ -706,6 +716,7 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
             subject=EntityRef(kind="user", id="u_common"),
         ).ensure_defaults()
         self.seed([(shared, [1.0, 0.0])])
+        await self.grant_common_records("g1", "g2")
         provider = SimpleNamespace(get_embedding=AsyncMock(return_value=[1.0, 0.0]))
         engine = RetrievalEngine(
             self.store, VisibilityPolicy(), embedding_enabled=True,
@@ -765,6 +776,7 @@ class CrossSessionSharedVectorReuseTests(_StoreCase):
             for i in range(6)
         ]
         self.seed(shared_records)
+        await self.grant_common_records("g1", "g2")
         provider = SimpleNamespace(get_embedding=AsyncMock(return_value=[1.0, 0.0]))
         engine = RetrievalEngine(
             self.store, VisibilityPolicy(), embedding_enabled=True,
@@ -1219,6 +1231,7 @@ class BlockProfileDecouplingAndCachedRowTests(_StoreCase):
             session_id="qq:GroupMessage:g_common",
         )
         self.seed([(shared_profile, [1.0, 0.0])])
+        await self.grant_common_records("g1", "g2")
         ctx_g1 = SessionContext(
             scope="group", platform="qq", user_id="u1", group_id="g1",
             bot_id="b1", persona_id="p1", session_id="qq:GroupMessage:g1",
