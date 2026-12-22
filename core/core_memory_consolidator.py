@@ -979,23 +979,18 @@ async def consolidate_core_memories(
             final_content, was_truncated = enforce_block_char_limit(filtered_content, max_block_chars)
 
             norm_valid_from, ok_from = normalize_core_valid_time(action["valid_from"], is_end=False)
-            norm_valid_to, ok_to = normalize_core_valid_time(action["valid_to"], is_end=True)
-            if not ok_from or not ok_to or not is_valid_time_order(norm_valid_from, norm_valid_to):
-                norm_valid_from = norm_valid_from if ok_from else ""
-                norm_valid_to = norm_valid_to if ok_to else ""
-                if not is_valid_time_order(norm_valid_from, norm_valid_to):
-                    norm_valid_from, norm_valid_to = "", ""
-            valid_to_stripped = False
-            if slot_whitelist and label.casefold() in slot_whitelist and norm_valid_to:
-                logger.info(
-                    "[MemoryCompanion] 核心记忆整理器已忽略固定槽位 valid_to，防止整块槽位过期消失 "
-                    "target=%s label=%s raw_valid_to=%s",
-                    target.key,
-                    label,
-                    norm_valid_to,
-                )
+            # Labels were checked above. Ignore a fixed slot's end date before
+            # comparing bounds so even a stale end date cannot erase its start.
+            valid_to_stripped = bool(slot_whitelist and action["valid_to"])
+            norm_valid_to, ok_to = normalize_core_valid_time(
+                "" if valid_to_stripped else action["valid_to"], is_end=True
+            )
+            if not ok_from:
+                norm_valid_from = ""
+            if not ok_to:
                 norm_valid_to = ""
-                valid_to_stripped = True
+            if not is_valid_time_order(norm_valid_from, norm_valid_to):
+                norm_valid_from, norm_valid_to = "", ""
 
             target_kind = action["kind"] or (
                 existing_kind if existing_kind in _MUTABLE_CONSOLIDATOR_KINDS else "fact"

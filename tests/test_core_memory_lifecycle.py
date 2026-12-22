@@ -920,7 +920,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
                     "priority": 70,
                     "content": "日常作息为工作日朝九晚六，周末休息。",
                     "valid_from": today_date,
-                    "valid_to": future_date,
+                    "valid_to": past_date,
                     "reason": "恢复常态作息",
                 }
             ]
@@ -932,6 +932,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("dry_run", dry["code"])
         self.assertIn("valid_to 必须留空", provider.calls[0]["prompt"])
         self.assertEqual(1, len(dry["planned_actions"]))
+        self.assertEqual(today_date, _local_date_of(dry["planned_actions"][0]["valid_from"]))
         self.assertEqual("", dry["planned_actions"][0]["valid_to"])
         self.assertTrue(dry["planned_actions"][0]["valid_to_stripped"])
 
@@ -939,6 +940,7 @@ class CoreMemoryConsolidatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(live["ok"], live)
         self.assertEqual(1, live["applied"])
         reloaded = await fixed_svc.store.get_memory(seeded["id"])
+        self.assertEqual(today_date, _local_date_of(reloaded.valid_from))
         self.assertEqual("", reloaded.valid_to)
         self.assertIn("朝九晚六", reloaded.content)
         visible = await fixed_svc.core_memories_for_context(_private_ctx())
