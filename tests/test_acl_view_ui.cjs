@@ -224,7 +224,8 @@ test("window mode (default) surfaces 5 real chats, folds 14 system windows, show
   assert.ok(html.includes("项目协作群"));
   assert.ok(html.includes("在这里聊天时，她能想起哪些地方的事？"));
   assert.ok(html.includes("在别的地方聊天时，哪些窗口能想起这里的事？"));
-  assert.ok(html.includes("实际可读 · 群间默认互通"));
+  assert.ok(html.includes("仅随人可读 · 完整共享需允许"));
+  assert.ok(html.includes("允许跨群共享"));
   assert.ok(html.includes("实际可读 · 显式允许（冗余）"));
   assert.ok(html.includes("实际不可读 · 默认隔离"));
   assert.ok(html.includes("沿用全局（开）"));
@@ -416,14 +417,19 @@ test("global quick-strategy plans and bulk window actions produce accurate dry-r
     { id: "r-allow-p-g2", owner_scope: "private", owner_id: "100001", reader_scope: "group", reader_id: "200002", effect: "allow", enabled: true }
   );
 
-  // 1. global_groups_all_open (keepIsolated=true preserves 200003 policy)
+  // 1. global_groups_all_open (keepIsolated=true preserves 200003 policy and keeps/upserts explicit g2g allow rules)
   const keepPlan = aclView.buildPresetPlan("global_groups_all_open", { data, keepIsolated: true });
   assert.equal(keepPlan.delete_policies.length, 0);
-  assert.ok(keepPlan.delete_rule_ids.includes("r1") && keepPlan.delete_rule_ids.includes("r2"));
+  assert.equal(keepPlan.delete_rule_ids.includes("r1"), false);
+  assert.equal(keepPlan.delete_rule_ids.includes("r2"), false);
+  assert.ok(keepPlan.upsert_rules.length >= 4);
+  assert.ok(keepPlan.upsert_rules.every((r) => r.owner_scope === "group" && r.reader_scope === "group" && r.effect === "allow"));
+  assert.equal(keepPlan.upsert_rules.some((r) => r.owner_id === "200003" || r.reader_id === "200003"), false);
 
   // 2. global_groups_all_open (keepIsolated=false deletes 200003 whitelist policy cleanly because tri-states are null)
   const openAllPlan = aclView.buildPresetPlan("global_groups_all_open", { data, keepIsolated: false });
   assert.deepEqual(openAllPlan.delete_policies, [{ window_scope: "group", window_id: "200003" }]);
+  assert.ok(openAllPlan.upsert_rules.some((r) => r.owner_id === "200003" && r.effect === "allow"));
 
   // 3. global_groups_all_isolated sets remaining 3 open groups to whitelist/whitelist while keeping null tri-state
   const isoAllPlan = aclView.buildPresetPlan("global_groups_all_isolated", { data });

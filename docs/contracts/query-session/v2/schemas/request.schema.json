@@ -132,6 +132,11 @@
                 "group"
               ],
               "default": "auto"
+            },
+            "target_group": {
+              "type": "string",
+              "maxLength": 120,
+              "default": ""
             }
           },
           "required": [

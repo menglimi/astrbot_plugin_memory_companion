@@ -256,6 +256,17 @@ class MemoryCompanionPlugin(Star):
                 logger.info("[MemoryCompanion] source discovery v3 binding unavailable; keeping legacy query projection")
             if not bind_source_query_v2_schema(manager, module):
                 logger.info("[MemoryCompanion] source range batch binding unavailable; keeping source query v1")
+            recall_tool = (
+                manager.get_func("memory_companion_recall")
+                if manager is not None and hasattr(manager, "get_func")
+                else None
+            )
+            if recall_tool is not None and getattr(recall_tool, "handler_module_path", None) == module:
+                setattr(
+                    recall_tool,
+                    "always_load",
+                    bool(self.service.config.bool("memory_tools.enable_recall_tool", True)),
+                )
             self._log_disabled_tools()
             self.service._ensure_lifecycle_maintenance_dispatcher()
             self.service._ensure_portrait_daily_dispatcher()
@@ -592,6 +603,7 @@ class MemoryCompanionPlugin(Star):
             top_k(number): 返回条数，默认 5，最多 10。
             target_person(string): 可选人物昵称、别名或用户 ID，在当前授权范围内匹配。
             target_scope(string): auto（默认）、private（授权私聊）或 group（授权群聊）。
+            target_group(string): 可选群号或群名称，仅在当前会话已获授权的群聊范围内定向检索。
         """
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
@@ -608,8 +620,13 @@ class MemoryCompanionPlugin(Star):
         raw_target_scope = kwargs.get("target_scope")
         if raw_target_scope is not None and str(raw_target_scope).strip():
             recall_kwargs["target_scope"] = str(raw_target_scope).strip()
+        raw_target_group = kwargs.get("target_group")
+        if raw_target_group is not None and str(raw_target_group).strip():
+            recall_kwargs["target_group"] = str(raw_target_group).strip()
         result = await self.service.query_for_model(event, "recall", **recall_kwargs)
         return json_dumps(result)
+
+    memory_companion_recall_tool.always_load = True
 
     @filter.llm_tool(name="memory_companion_query")
     async def memory_companion_query_tool(

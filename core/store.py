@@ -23630,6 +23630,53 @@ class MemoryStore(SummaryBatchStore):
                         if sname not in bucket:
                             bucket.append(sname)
 
+                # Also include participants linked via memory_person_links in authorized groups
+                # (covers group conversation summaries whose subject_kind is bot/group).
+                if self._table_exists_sync("memory_person_links", conn=conn):
+                    mpl_clauses = [
+                        "m.lifecycle != 'archived'",
+                        f"({self._recallable_memory_sql('m')})",
+                        "(m.scope = 'group' OR m.visibility = 'group_public')",
+                        "mpl.user_id != ''",
+                        "mpl.user_id != 'self'",
+                    ]
+                    mpl_params: list[Any] = []
+                    if bot_id and bot_id != "self":
+                        mpl_clauses.append("(COALESCE(m.owner_bot_id, '') IN ('', 'self', ?))")
+                        mpl_params.append(bot_id)
+                    if not allow_all_groups:
+                        g_conds: list[str] = []
+                        marks = ",".join("?" for _ in allowed_groups)
+                        g_conds.append(f"m.group_id IN ({marks})")
+                        mpl_params.extend(allowed_groups)
+                        g_conds.append(f"mpl.group_id IN ({marks})")
+                        mpl_params.extend(allowed_groups)
+                        for gid in allowed_groups:
+                            esc_gid = gid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                            g_conds.append("(COALESCE(m.group_id, '') = '' AND m.session_id LIKE ? ESCAPE '\\')")
+                            mpl_params.append(f"%:{esc_gid}")
+                        mpl_clauses.append("(" + " OR ".join(g_conds) + ")")
+                    if denied_groups:
+                        marks = ",".join("?" for _ in denied_groups)
+                        mpl_clauses.append(f"COALESCE(m.group_id, '') NOT IN ({marks})")
+                        mpl_params.extend(denied_groups)
+                    mpl_rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT mpl.user_id, m.platform
+                        FROM memory_person_links mpl
+                        JOIN memories m ON m.id = mpl.memory_id
+                        WHERE {' AND '.join(mpl_clauses)}
+                        LIMIT ?
+                        """,
+                        mpl_params + [limit * 4],
+                    ).fetchall()
+                    for row in mpl_rows:
+                        if not _platform_compatible(row["platform"]):
+                            continue
+                        uid = clean_text(row["user_id"], 160)
+                        if uid:
+                            group_users.add(uid)
+
             authorized_uids = sorted(private_set | group_users)[:limit]
             if not authorized_uids:
                 return []
@@ -23651,18 +23698,253 @@ class MemoryStore(SummaryBatchStore):
                 continue
             ident = self._person_panel_identity(compatible_rows, platform)
             profile = ident.get("profile") if isinstance(ident.get("profile"), dict) else {}
+            merged_aliases: list[str] = list(ident.get("aliases") or ())
+            # Fold per-group nicknames & group_aliases from profile so cross-group
+            # aliases (e.g. different group cards) match deterministically.
+            plat_nick = sanitize_display_name(profile.get("platform_nickname"), 40)
+            if plat_nick and plat_nick not in merged_aliases:
+                merged_aliases.append(plat_nick)
+            raw_gnames = profile.get("group_names")
+            if isinstance(raw_gnames, dict):
+                for entry in raw_gnames.values():
+                    g_nick = (
+                        sanitize_display_name(entry.get("name"), 40)
+                        if isinstance(entry, dict)
+                        else sanitize_display_name(entry, 40)
+                    )
+                    if g_nick and g_nick not in merged_aliases:
+                        merged_aliases.append(g_nick)
+            raw_galiases = profile.get("group_aliases")
+            if isinstance(raw_galiases, dict):
+                for alias_list in raw_galiases.values():
+                    if isinstance(alias_list, list):
+                        for raw_a in alias_list:
+                            a_clean = sanitize_display_name(raw_a, 40)
+                            if a_clean and a_clean not in merged_aliases:
+                                merged_aliases.append(a_clean)
             results.append(
                 {
                     "user_id": uid,
                     "display_name": clean_text(ident.get("display_name"), 80),
                     "relation_address": clean_text(profile.get("relation_address"), 60),
-                    "aliases": list(ident.get("aliases") or ()),
+                    "aliases": merged_aliases,
                     "subject_names": subject_names_by_uid.get(uid, []),
                     "has_private": uid in private_set,
                     "has_group": uid in group_users,
                 }
             )
         return results
+
+    async def list_authorized_target_groups(
+        self,
+        *,
+        allowed_group_ids: list[str] | tuple[str, ...] = (),
+        allow_all_groups: bool = False,
+        denied_group_ids: list[str] | tuple[str, ...] = (),
+        bot_id: str = "",
+        platform: str = "",
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Load group display names & aliases ONLY for ACL-authorized group IDs."""
+        return await self._run_sync(
+            self._list_authorized_target_groups_sync,
+            tuple(allowed_group_ids or ()),
+            bool(allow_all_groups),
+            tuple(denied_group_ids or ()),
+            clean_text(bot_id, 120),
+            clean_text(platform, 80),
+            max(1, min(500, int(limit or 300))),
+        )
+
+    def _list_authorized_target_groups_sync(
+        self,
+        allowed_group_ids: tuple[str, ...],
+        allow_all_groups: bool,
+        denied_group_ids: tuple[str, ...],
+        bot_id: str,
+        platform: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        from .visibility import _platform_family
+
+        caller_family = _platform_family(platform)
+
+        def _platform_compatible(raw_platform: Any) -> bool:
+            if not caller_family:
+                return True
+            row_family = _platform_family(clean_text(raw_platform, 80))
+            return not row_family or row_family == caller_family
+
+        allowed_set = {gid for raw in allowed_group_ids if (gid := clean_text(raw, 160))}
+        denied_set = {gid for raw in denied_group_ids if (gid := clean_text(raw, 160))}
+        if not allow_all_groups and not allowed_set:
+            return []
+
+        discovered_gids: set[str] = set(allowed_set - denied_set)
+        names_by_gid: dict[str, list[str]] = {}
+
+        with self._read_conn_sync() as conn:
+            if allow_all_groups:
+                clauses = [
+                    "lifecycle != 'archived'",
+                    self._recallable_memory_sql(),
+                    "(scope = 'group' OR visibility = 'group_public')",
+                    "group_id != ''",
+                ]
+                params: list[Any] = []
+                if bot_id and bot_id != "self":
+                    clauses.append("(COALESCE(owner_bot_id, '') IN ('', 'self', ?))")
+                    params.append(bot_id)
+                if denied_set:
+                    ordered_denied = sorted(denied_set)
+                    marks = ",".join("?" for _ in ordered_denied)
+                    clauses.append(f"group_id NOT IN ({marks})")
+                    params.extend(ordered_denied)
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT group_id, platform
+                    FROM memories
+                    WHERE {' AND '.join(clauses)}
+                    LIMIT ?
+                    """,
+                    params + [limit * 2],
+                ).fetchall()
+                for row in rows:
+                    if not _platform_compatible(row["platform"]):
+                        continue
+                    gid = clean_text(row["group_id"], 160)
+                    if gid and gid not in denied_set:
+                        discovered_gids.add(gid)
+
+            ordered_gids = sorted(discovered_gids)[:limit]
+            if not ordered_gids:
+                return []
+
+            for chunk in self._chunk_ids(ordered_gids):
+                marks = ",".join("?" for _ in chunk)
+                id_rows = conn.execute(
+                    f"""
+                    SELECT entity_id, display_name, aliases, platform
+                    FROM identities
+                    WHERE entity_kind = 'group' AND entity_id IN ({marks})
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in id_rows:
+                    if not _platform_compatible(row["platform"]):
+                        continue
+                    gid = clean_text(row["entity_id"], 160)
+                    if not gid:
+                        continue
+                    bucket = names_by_gid.setdefault(gid, [])
+                    dname = sanitize_display_name(row["display_name"], 120)
+                    if dname and dname not in bucket:
+                        bucket.append(dname)
+                    raw_aliases = json_loads(row["aliases"], [])
+                    if isinstance(raw_aliases, list):
+                        for raw_a in raw_aliases:
+                            aclean = sanitize_display_name(raw_a, 120)
+                            if aclean and aclean not in bucket:
+                                bucket.append(aclean)
+
+        out: list[dict[str, Any]] = []
+        for gid in ordered_gids:
+            names = names_by_gid.get(gid, [])
+            out.append(
+                {
+                    "group_id": gid,
+                    "display_name": names[0] if names else "",
+                    "aliases": names[1:] if len(names) > 1 else [],
+                }
+            )
+        return out
+
+    async def list_target_person_linked_memory_ids(
+        self,
+        *,
+        user_id: str,
+        allowed_group_ids: list[str] | tuple[str, ...] = (),
+        allow_all_groups: bool = False,
+        denied_group_ids: list[str] | tuple[str, ...] = (),
+        target_group_id: str = "",
+        bot_id: str = "",
+        limit: int = 2000,
+    ) -> list[str]:
+        """Return memory IDs linked to ``user_id`` via ``memory_person_links`` inside authorized groups."""
+        return await self._run_sync(
+            self._list_target_person_linked_memory_ids_sync,
+            clean_text(user_id, 160),
+            tuple(allowed_group_ids or ()),
+            bool(allow_all_groups),
+            tuple(denied_group_ids or ()),
+            clean_text(target_group_id, 160),
+            clean_text(bot_id, 120),
+            max(1, min(4000, int(limit or 2000))),
+        )
+
+    def _list_target_person_linked_memory_ids_sync(
+        self,
+        user_id: str,
+        allowed_group_ids: tuple[str, ...],
+        allow_all_groups: bool,
+        denied_group_ids: tuple[str, ...],
+        target_group_id: str,
+        bot_id: str,
+        limit: int,
+    ) -> list[str]:
+        if not user_id:
+            return []
+        allowed_groups = [gid for raw in allowed_group_ids if (gid := clean_text(raw, 160))]
+        denied_groups = [gid for raw in denied_group_ids if (gid := clean_text(raw, 160))]
+        with self._read_conn_sync() as conn:
+            if not self._table_exists_sync("memory_person_links", conn=conn):
+                return []
+            clauses = [
+                "mpl.user_id = ?",
+                "m.lifecycle != 'archived'",
+                f"({self._recallable_memory_sql('m')})",
+                "(m.scope = 'group' OR m.visibility = 'group_public')",
+            ]
+            params: list[Any] = [user_id]
+            if bot_id and bot_id != "self":
+                clauses.append("(COALESCE(m.owner_bot_id, '') IN ('', 'self', ?))")
+                params.append(bot_id)
+            if target_group_id:
+                esc_gid = target_group_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append(
+                    "(m.group_id = ? OR mpl.group_id = ? OR (COALESCE(m.group_id, '') = '' AND m.session_id LIKE ? ESCAPE '\\'))"
+                )
+                params.extend([target_group_id, target_group_id, f"%:{esc_gid}"])
+            elif not allow_all_groups:
+                if not allowed_groups:
+                    return []
+                g_conds: list[str] = []
+                marks = ",".join("?" for _ in allowed_groups)
+                g_conds.append(f"m.group_id IN ({marks})")
+                params.extend(allowed_groups)
+                g_conds.append(f"mpl.group_id IN ({marks})")
+                params.extend(allowed_groups)
+                for gid in allowed_groups:
+                    esc_gid = gid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    g_conds.append("(COALESCE(m.group_id, '') = '' AND m.session_id LIKE ? ESCAPE '\\')")
+                    params.append(f"%:{esc_gid}")
+                clauses.append("(" + " OR ".join(g_conds) + ")")
+            if denied_groups:
+                marks = ",".join("?" for _ in denied_groups)
+                clauses.append(f"COALESCE(m.group_id, '') NOT IN ({marks})")
+                params.extend(denied_groups)
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT mpl.memory_id
+                FROM memory_person_links mpl
+                JOIN memories m ON m.id = mpl.memory_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY mpl.occurred_at DESC
+                LIMIT ?
+                """,
+                params + [limit],
+            ).fetchall()
+            return [clean_text(row[0], 120) for row in rows if clean_text(row[0], 120)]
 
     async def count_unsummarized_private_timeline(
         self,
@@ -23751,9 +24033,10 @@ class MemoryStore(SummaryBatchStore):
         if not isinstance(target_filter, dict):
             return []
         user_id = clean_text(target_filter.get("user_id"), 160)
-        if not user_id:
+        target_group_id = clean_text(target_filter.get("target_group_id"), 160)
+        if not user_id and not target_group_id:
             return []
-        allow_private = bool(target_filter.get("allow_private", True))
+        allow_private = bool(target_filter.get("allow_private", True)) and not bool(target_group_id)
         allow_group = bool(target_filter.get("allow_group", True))
         if not allow_private and not allow_group:
             return []
@@ -23769,32 +24052,71 @@ class MemoryStore(SummaryBatchStore):
         scope_sql = "(" + " OR ".join(scope_clauses) + ")"
         time_sql = _memory_time_sql(include_updated=True)
 
+        extra_where: list[str] = []
+        params: list[Any] = []
+        if target_group_id:
+            esc_gid = target_group_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            extra_where.append(
+                "(group_id = ? OR (COALESCE(group_id, '') = '' AND session_id LIKE ? ESCAPE '\\'))"
+            )
+            params.extend([target_group_id, f"%:{esc_gid}"])
+
+        if not user_id:
+            # Group-only targeted recall (target_group set without target_person).
+            where_parts = [base_where, scope_sql, *extra_where]
+            return conn.execute(
+                f"""
+                SELECT *
+                FROM memories
+                WHERE {' AND '.join(where_parts)}
+                ORDER BY importance DESC, {time_sql} DESC
+                LIMIT ?
+                """,
+                params + [bounded_limit],
+            ).fetchall()
+
         escaped_uid = user_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         match_clauses = [
             "subject_id = ?",
             "object_id = ?",
             "session_id LIKE ? ESCAPE '\\'",
         ]
-        params: list[Any] = [user_id, user_id, f"%:{escaped_uid}"]
-        display_name = clean_text(target_filter.get("display_name"), 80)
-        if allow_group and len(display_name) >= 2:
-            escaped_name = display_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        match_params: list[Any] = [user_id, user_id, f"%:{escaped_uid}"]
+        if allow_group and self._table_exists_sync("memory_person_links", conn=conn):
             match_clauses.append(
-                "(memory_type = 'conversation_summary' AND (scope = 'group' OR visibility = 'group_public') "
-                "AND content LIKE ? ESCAPE '\\')"
+                "id IN (SELECT memory_id FROM memory_person_links WHERE user_id = ?)"
             )
-            params.append(f"%{escaped_name}%")
+            match_params.append(user_id)
+
+        name_terms: list[str] = []
+        display_name = clean_text(target_filter.get("display_name"), 80)
+        if len(display_name) >= 2:
+            name_terms.append(display_name)
+        raw_aliases = target_filter.get("aliases")
+        if isinstance(raw_aliases, (list, tuple)):
+            for raw_a in raw_aliases:
+                cleaned = clean_text(raw_a, 80)
+                if len(cleaned) >= 2 and cleaned not in name_terms:
+                    name_terms.append(cleaned)
+        if allow_group and name_terms:
+            for term in name_terms[:8]:
+                escaped_name = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                match_clauses.append(
+                    "(memory_type = 'conversation_summary' AND (scope = 'group' OR visibility = 'group_public') "
+                    "AND content LIKE ? ESCAPE '\\')"
+                )
+                match_params.append(f"%{escaped_name}%")
+
+        where_parts = [base_where, scope_sql, *extra_where, "(" + " OR ".join(match_clauses) + ")"]
         return conn.execute(
             f"""
             SELECT *
             FROM memories
-            WHERE {base_where}
-              AND {scope_sql}
-              AND ({' OR '.join(match_clauses)})
+            WHERE {' AND '.join(where_parts)}
             ORDER BY importance DESC, {time_sql} DESC
             LIMIT ?
             """,
-            params + [bounded_limit],
+            params + match_params + [bounded_limit],
         ).fetchall()
 
     async def list_target_person_candidate_memories(
