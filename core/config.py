@@ -126,6 +126,14 @@ class ConfigView:
         "memory_summary.structured_output_mode": ("structured_output_mode",),
         "memory_summary.thinking_mode": ("thinking_mode",),
         "memory_capture.write_gate_engine": ("write_gate_engine",),
+        "memory_capture.write_gate_async_timeout_seconds": (
+            "capture.write_gate_async_timeout_seconds",
+            "write_gate_async_timeout_seconds",
+        ),
+        "capture.write_gate_async_timeout_seconds": (
+            "memory_capture.write_gate_async_timeout_seconds",
+            "write_gate_async_timeout_seconds",
+        ),
         # 2.6.0 新增的渐进淡出四个键：service 仍按老前缀读，靠别名接到新 schema 域，
         # 否则面板上的控件是假的（L2 同类问题）。
         "maintenance.memory_decay_gradual_enabled": ("maintenance_decay.memory_decay_gradual_enabled",),

@@ -27,8 +27,16 @@ from astrbot_plugin_memory_companion.core.recall_gate import (
 )
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
 from astrbot_plugin_memory_companion.core.write_gates import (
+    DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS,
+    DEFAULT_ONLINE_WRITE_GATE_TIMEOUT_SECONDS,
+    DEFAULT_WRITE_GATE_TIMEOUT_SECONDS,
+    SUMMARY_NARRATIVE_FRAME_MAX_STATE_CHARS,
+    WRITE_GATE_LANE,
     WRITE_GATE_LOGICAL_SOURCE,
     MemoryWriteGates,
+    compact_narrative_frame_state,
+    normalize_write_gate_async_timeout_seconds,
+    resolve_write_gate_async_timeout_seconds,
 )
 
 
@@ -609,11 +617,302 @@ class LayaGateStatusSnapshotTests(unittest.TestCase):
                 self.assertEqual("rules_only", svc_snap["recall_gate_mode"])
                 self.assertAlmostEqual(5.0, svc_snap["recall_gate_timeout_seconds"], places=3)
                 self.assertEqual("auto_jev", svc_snap["write_gate_engine"])
+                self.assertAlmostEqual(4.5, svc_snap["write_gate_async_timeout_seconds"], places=3)
                 self.assertTrue(svc_snap["enable_p5_b1_recall_gate"])
                 self.assertTrue(svc_snap["laya_port_attached"])
                 self.assertFalse(svc_snap["laya_port_ready"])
             finally:
                 service.store.close()
+
+
+class WriteGateTimeoutSlimmingAndLaneCompatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_online_default_1_5s_and_async_summary_default_4_5s_timeouts(self) -> None:
+        self.assertAlmostEqual(1.5, DEFAULT_ONLINE_WRITE_GATE_TIMEOUT_SECONDS, places=3)
+        self.assertAlmostEqual(1.5, DEFAULT_WRITE_GATE_TIMEOUT_SECONDS, places=3)
+        self.assertAlmostEqual(4.5, DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS, places=3)
+
+        port = _StrictRealLayaDecisionPort(
+            lambda _state, questions, _src, _to: {
+                "status": "ok",
+                "answers": {
+                    "write_salience": {"type": "score", "score": 0.85},
+                    "memory_reaction": {"choice": "accepted", "answer_confidence": 0.9},
+                    "scar_scene_policy": {"choice": "allow", "answer_confidence": 0.9},
+                    "summary_narrative_frame": {"choice": "diegetic", "answer_confidence": 0.92},
+                },
+                "mode": "astrbot",
+            }
+        )
+        ctx = SimpleNamespace(**{LAYA_DECISION_PORT_ATTR: port})
+        gates = MemoryWriteGates()
+
+        await gates.judge_write_salience(context=ctx, engine="auto_jev", content="每周三晚八点练琴")
+        await gates.classify_memory_reaction(context=ctx, engine="auto_jev", text="对的你还记得")
+        await gates.judge_scar_scene_sensitivity(
+            context=ctx, engine="auto_jev", memory_content="伤心往事", user_message="天气很好", scar_weight=0.7
+        )
+        await gates.judge_summary_narrative_frame(
+            context=ctx,
+            engine="auto_jev",
+            summary="今晚一起散步聊了新专辑。",
+            transcript_excerpt="阿林: 今晚散步真舒服\n小汐: 是呀风很轻",
+        )
+
+        by_head = {next(iter(call["questions"])): call["timeout_seconds"] for call in port.calls}
+        self.assertAlmostEqual(1.45, by_head["write_salience"], places=3)
+        self.assertAlmostEqual(1.45, by_head["memory_reaction"], places=3)
+        self.assertAlmostEqual(1.45, by_head["scar_scene_policy"], places=3)
+        self.assertAlmostEqual(4.45, by_head["summary_narrative_frame"], places=3)
+
+    def test_async_timeout_config_resolution_and_alias_clamping(self) -> None:
+        self.assertAlmostEqual(4.5, resolve_write_gate_async_timeout_seconds(ConfigView({})), places=3)
+        self.assertAlmostEqual(
+            6.5,
+            resolve_write_gate_async_timeout_seconds(
+                ConfigView({"memory_capture": {"write_gate_async_timeout_seconds": 6.5}})
+            ),
+            places=3,
+        )
+        # Legacy capture.* alias resolves seamlessly via ConfigView & plain mapping.
+        self.assertAlmostEqual(
+            7.0,
+            resolve_write_gate_async_timeout_seconds(
+                ConfigView({"capture": {"write_gate_async_timeout_seconds": 7.0}})
+            ),
+            places=3,
+        )
+        self.assertAlmostEqual(
+            5.5,
+            resolve_write_gate_async_timeout_seconds(
+                {"capture": {"write_gate_async_timeout_seconds": 5.5}}
+            ),
+            places=3,
+        )
+        self.assertAlmostEqual(1.0, normalize_write_gate_async_timeout_seconds(0.2), places=3)
+        self.assertAlmostEqual(15.0, normalize_write_gate_async_timeout_seconds(99.0), places=3)
+        self.assertAlmostEqual(4.5, normalize_write_gate_async_timeout_seconds(True), places=3)
+        self.assertAlmostEqual(4.5, normalize_write_gate_async_timeout_seconds("bad"), places=3)
+
+    async def test_summary_narrative_frame_payload_slimming_2940_chars_to_le_1100(self) -> None:
+        # Build a realistic 2,940+ char bloated payload with opening/closing anchors & redundant canonical summary.
+        turns = [
+            "阿林: 开场锚点——我们刚聊完今天雨夜散步去买桂花酒酿圆子的事，路上雨特别大。",
+            "小汐: 我把伞撑过去一点，免得你肩膀淋湿啦。",
+            *[
+                f"阿林: 中间第{i}句日常寒暄与沿途见闻记录，包含很多琐碎的街景细节和笑声片段。"
+                for i in range(1, 40)
+            ],
+            "阿林: 收尾锚点——对了，顺便问一句你最近写故事的世界观设定文档收尾了吗？",
+            "小汐: 写完大半啦，回头整理好了拿给你看。",
+        ]
+        long_transcript = "\n".join(turns)
+        long_summary = (
+            "首段核心叙事：2026-12-16 晚间雨夜，阿林与我一起撑伞散步买了桂花酒酿圆子。"
+            + "我们一路聊着沿途店铺与最近的生活琐事，" * 45
+            + "尾段核心叙事：临近结束时阿林关心了我写故事的进度。"
+        )
+        redundant_canonical = long_summary[:600]
+        self.assertGreaterEqual(len(long_transcript) + len(long_summary) + len(redundant_canonical), 2940)
+
+        captured: list[dict] = []
+
+        def _handler(state_json, _questions, _src, timeout_seconds):
+            captured.append({"state_json": state_json, "timeout_seconds": timeout_seconds})
+            return {
+                "status": "ok",
+                "answers": {"summary_narrative_frame": {"choice": "diegetic", "answer_confidence": 0.94}},
+                "mode": "astrbot",
+            }
+
+        port = _StrictRealLayaDecisionPort(_handler)
+        ctx = SimpleNamespace(**{LAYA_DECISION_PORT_ATTR: port})
+        gates = MemoryWriteGates()
+
+        verdict = await gates.judge_summary_narrative_frame(
+            context=ctx,
+            engine="auto_jev",
+            summary=long_summary,
+            transcript_excerpt=long_transcript,
+            canonical_summary=redundant_canonical,
+            summary_epistemic_stance="direct_fact",
+        )
+        self.assertEqual("diegetic", verdict.frame)
+        self.assertEqual(1, len(captured))
+        sent_json = captured[0]["state_json"]
+        self.assertLessEqual(len(sent_json), SUMMARY_NARRATIVE_FRAME_MAX_STATE_CHARS)
+        self.assertGreaterEqual(captured[0]["timeout_seconds"], 4.0)
+
+        parsed = json.loads(sent_json)
+        self.assertIn("开场锚点", parsed["transcript_excerpt"])
+        self.assertIn("收尾锚点", parsed["transcript_excerpt"])
+        self.assertIn("首段核心叙事", parsed["summary"])
+        self.assertIn("尾段核心叙事", parsed["summary"])
+        self.assertNotIn("canonical_summary", parsed)
+        self.assertEqual("direct_fact", parsed["summary_epistemic_stance"])
+
+        # Distinct canonical_summary is preserved while still respecting the <=1,100-char ceiling.
+        distinct_state = compact_narrative_frame_state(
+            transcript_excerpt=long_transcript + '\n"quoted"\\"line\\"\n' * 10,
+            summary=long_summary,
+            canonical_summary="完全独立视角的元叙事点评：双方在虚构设定中按剧本互动。",
+            summary_epistemic_stance="direct_fact",
+        )
+        distinct_json = json.dumps(distinct_state, ensure_ascii=False, separators=(",", ":"))
+        self.assertLessEqual(len(distinct_json), SUMMARY_NARRATIVE_FRAME_MAX_STATE_CHARS)
+        self.assertIn("canonical_summary", distinct_state)
+        self.assertIn("元叙事点评", distinct_state["canonical_summary"])
+
+    async def test_lane_and_mutate_breaker_compat_across_old_and_new_ports(self) -> None:
+        from astrbot_plugin_memory_companion.core.recall_gate import (
+            HybridRecallGate,
+            LAYA_LANE_FOREGROUND_REALTIME,
+        )
+        from astrbot_plugin_memory_companion.core.summary_worthiness_gate import (
+            SummaryWorthinessGate,
+        )
+
+        # 1) New three-lane port: lane-scoped breaker/readiness + explicit lane kwarg.
+        class _ThreeLaneLayaPort:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+                self.open_lanes: set[str] = set()
+
+            def is_ready(self, *, lane: str | None = None) -> bool:
+                return (lane or "foreground_realtime") not in self.open_lanes
+
+            def breaker_state(self, *, lane: str | None = None) -> dict:
+                is_open = (lane or "foreground_realtime") in self.open_lanes
+                return {"state": "open" if is_open else "closed"}
+
+            async def classify_questions(
+                self,
+                state: str,
+                questions: dict,
+                *,
+                logical_source: str = "external_plugin",
+                timeout_seconds: float | None = None,
+                lane: str | None = None,
+                mutate_breaker: bool = True,
+            ) -> dict:
+                self.calls.append(
+                    {
+                        "method": "classify_questions",
+                        "logical_source": logical_source,
+                        "timeout_seconds": timeout_seconds,
+                        "lane": lane,
+                        "mutate_breaker": mutate_breaker,
+                    }
+                )
+                head = next(iter(questions))
+                if head == "temporal_recall_scope":
+                    return {"status": "ok", "answers": {head: {"choice": "yesterday", "answer_confidence": 0.91}}}
+                return {"status": "ok", "answers": {head: {"choice": "diegetic", "answer_confidence": 0.93}}}
+
+            async def ask_boolean(
+                self,
+                question_name: str,
+                instructions: str,
+                state: str,
+                *,
+                logical_source: str = "external_plugin",
+                timeout_seconds: float | None = None,
+                true_criteria: str = "",
+                false_criteria: str = "",
+                lane: str | None = None,
+                mutate_breaker: bool = True,
+            ) -> dict:
+                self.calls.append(
+                    {
+                        "method": "ask_boolean",
+                        "logical_source": logical_source,
+                        "timeout_seconds": timeout_seconds,
+                        "lane": lane,
+                        "mutate_breaker": mutate_breaker,
+                    }
+                )
+                return {"status": "ok", "answer": True, "confidence": 0.92, "mode": "astrbot"}
+
+        new_port = _ThreeLaneLayaPort()
+        new_ctx = SimpleNamespace(**{LAYA_DECISION_PORT_ATTR: new_port})
+        gates = MemoryWriteGates()
+
+        frame = await gates.judge_summary_narrative_frame(
+            context=new_ctx,
+            engine="auto_jev",
+            summary="一起吃火锅",
+            transcript_excerpt="用户: 今晚吃火锅吧\n助手: 好呀",
+        )
+        self.assertEqual("diegetic", frame.frame)
+        self.assertEqual(WRITE_GATE_LANE, new_port.calls[-1]["lane"])
+        self.assertTrue(new_port.calls[-1]["mutate_breaker"])
+
+        worthiness = SummaryWorthinessGate()
+        w_res = await worthiness.judge_summary_batch_worthy(
+            context=new_ctx,
+            rows=[
+                {"event_type": "user_message", "content": "明天去面试"},
+                {"event_type": "bot_response", "content": "加油呀"},
+            ],
+            mode="laya_only",
+        )
+        self.assertTrue(w_res.allow)
+        self.assertEqual(WRITE_GATE_LANE, new_port.calls[-1]["lane"])
+
+        # Opening background_memory_write breaker must NOT block foreground recall_gate or temporal recall.
+        new_port.open_lanes.add(WRITE_GATE_LANE)
+        blocked_write = await gates.judge_summary_narrative_frame(
+            context=new_ctx,
+            engine="auto_jev",
+            summary="一起吃火锅",
+            transcript_excerpt="用户: 今晚吃火锅吧",
+        )
+        self.assertEqual("laya_circuit_open", blocked_write.reason)
+
+        recall_gate = HybridRecallGate(config={"recall_gate": {"mode": "laya_only"}}, context=new_ctx)
+        r_res = await recall_gate.evaluate("上次那家店", context=new_ctx)
+        self.assertTrue(r_res.needs_recall)
+        self.assertEqual("laya_decision_port", r_res.source)
+        self.assertEqual(LAYA_LANE_FOREGROUND_REALTIME, new_port.calls[-1]["lane"])
+
+        scope, src = await classify_temporal_recall_scope_via_laya("昨天聊过啥", context=new_ctx)
+        self.assertEqual("yesterday", scope)
+        self.assertEqual("laya_standalone", src)
+        self.assertEqual(LAYA_LANE_FOREGROUND_REALTIME, new_port.calls[-1]["lane"])
+
+        # 2) Single-breaker intermediate port (exposes mutate_breaker without lane):
+        # background write gates automatically pass mutate_breaker=False to protect foreground.
+        class _MutateBreakerOnlyPort:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            def is_ready(self) -> bool:
+                return True
+
+            def breaker_state(self) -> dict:
+                return {"state": "closed"}
+
+            async def classify_questions(
+                self,
+                state: str,
+                questions: dict,
+                *,
+                logical_source: str = "external_plugin",
+                timeout_seconds: float | None = None,
+                mutate_breaker: bool = True,
+            ) -> dict:
+                self.calls.append({"logical_source": logical_source, "mutate_breaker": mutate_breaker})
+                return {"status": "ok", "answers": {"summary_narrative_frame": {"choice": "diegetic", "answer_confidence": 0.95}}}
+
+        mid_port = _MutateBreakerOnlyPort()
+        mid_ctx = SimpleNamespace(**{LAYA_DECISION_PORT_ATTR: mid_port})
+        mid_res = await gates.judge_summary_narrative_frame(
+            context=mid_ctx,
+            engine="auto_jev",
+            summary="今晚散步",
+            transcript_excerpt="用户: 去散步吧",
+        )
+        self.assertEqual("diegetic", mid_res.frame)
+        self.assertFalse(mid_port.calls[0]["mutate_breaker"])
 
 
 if __name__ == "__main__":

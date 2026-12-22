@@ -192,9 +192,11 @@ from .structured_llm import (
 )
 from .structured_schemas import get_decay_summary_schema
 from .write_gates import (
+    DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS,
     DEFAULT_WRITE_GATE_ENGINE,
     MemoryWriteGates,
     normalize_write_gate_engine,
+    resolve_write_gate_async_timeout_seconds,
 )
 from .operations import (
     PRESET_LABELS,
@@ -1629,6 +1631,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 return DEFAULT_WRITE_GATE_ENGINE
         return DEFAULT_WRITE_GATE_ENGINE
+
+    def _write_gate_async_timeout_seconds(self) -> float:
+        cfg = getattr(self, "config", None)
+        if cfg is None:
+            return DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS
+        try:
+            return resolve_write_gate_async_timeout_seconds(cfg)
+        except Exception:
+            return DEFAULT_ASYNC_SUMMARY_GATE_TIMEOUT_SECONDS
 
     def _write_gates(self) -> MemoryWriteGates:
         gates = self.__dict__.get("_write_gates_instance")
@@ -12842,6 +12853,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             config=self.config,
                             rows=rows,
                             session_label=ctx.label,
+                            timeout_seconds=self._write_gate_async_timeout_seconds(),
                         )
                         if not gate_verdict.allow:
                             short_circuit_reason = f"{gate_verdict.source}:{gate_verdict.reason}"
@@ -13087,6 +13099,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                         or (payload or {}).get("summary_epistemic_stance"),
                                         40,
                                     ),
+                                    timeout_seconds=self._write_gate_async_timeout_seconds(),
                                 )
                                 if isinstance(payload, dict):
                                     payload["_narrative_frame_guard"] = narrative_decision.to_dict()
@@ -13775,24 +13788,46 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         max_chars: int = 1200,
     ) -> str:
-        """Render a compact raw-transcript excerpt for independent narrative-frame gating."""
-        parts: list[str] = []
-        used = 0
+        """Render a compact head+tail raw-transcript excerpt for independent narrative-frame gating."""
+        lines: list[str] = []
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
-            body = clean_text(row.get("content"), 240)
+            body = clean_text(row.get("content"), 180)
             if not body:
                 continue
             speaker = clean_text(
                 row.get("subject_name") or row.get("subject_id") or row.get("event_type"),
                 48,
             )
-            line = f"{speaker}: {body}" if speaker else body
-            if parts and used + len(line) + 1 > max_chars:
+            lines.append(f"{speaker}: {body}" if speaker else body)
+        if not lines:
+            return ""
+        joined = "\n".join(lines)
+        if len(joined) <= max_chars:
+            return joined
+        head: list[str] = []
+        tail: list[str] = []
+        used = 5  # "\n...\n"
+        left, right = 0, len(lines) - 1
+        while left <= right:
+            progressed = False
+            if left <= right and used + len(lines[left]) + 1 <= max_chars:
+                head.append(lines[left])
+                used += len(lines[left]) + 1
+                left += 1
+                progressed = True
+            if left <= right and used + len(lines[right]) + 1 <= max_chars:
+                tail.append(lines[right])
+                used += len(lines[right]) + 1
+                right -= 1
+                progressed = True
+            if not progressed:
                 break
-            parts.append(line)
-            used += len(line) + 1
+        if not head and not tail:
+            return joined[:max_chars]
+        tail.reverse()
+        parts = [*head, "...", *tail] if left <= right else [*head, *tail]
         return "\n".join(parts)[:max_chars]
 
     @staticmethod
@@ -27272,6 +27307,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 req=req,
                 context=self.context,
                 now=now,
+                timeout_seconds=self.config.float("recall_gate.timeout_seconds", 1.2),
             )
             if standalone_scope is not None:
                 ti = time_intent_from_temporal_scope(
