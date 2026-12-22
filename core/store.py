@@ -3459,11 +3459,6 @@ class MemoryStore(SummaryBatchStore):
                 "WHERE valid_from != '' AND valid_to != ''"
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_memories_active_importance_updated "
-                "ON memories(importance DESC, updated_at DESC) "
-                "WHERE lifecycle != 'archived'"
-            )
-            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_validity_list_order "
                 f"ON memories(validity_status, {time_no_updated_sql} DESC, created_at DESC, id DESC)"
             )
@@ -3687,7 +3682,6 @@ class MemoryStore(SummaryBatchStore):
             "idx_memories_time_order_updated_nullif",
             "idx_memories_archive_time_order_nullif",
             "idx_memories_archive_importance_time_nullif",
-            "idx_memories_active_importance_updated",
         }
         try:
             has_bitemporal_rows = (

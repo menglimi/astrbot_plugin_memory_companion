@@ -264,49 +264,6 @@ class LosslessVectorAccelAndSourcesCursorTests(unittest.IsolatedAsyncioTestCase)
         res4_after, _, _ = _run_vec_search(now_dt.timestamp())
         self.assertNotIn("m-g1-expiring", {m.id for m in res4_after})
 
-    async def test_partial_active_importance_updated_index_exists_and_avoids_temp_btree(self) -> None:
-        store = self.service.store
-        now_iso = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc).isoformat()
-        for i in range(12):
-            await store.insert_memory(
-                MemoryRecord(
-                    id=f"idx-mem-{i}",
-                    memory_type="conversation_summary",
-                    subject=EntityRef(kind="bot", id="bot_1", name="Bot"),
-                    object=EntityRef(kind="group", id="g1", name="群1"),
-                    scope="group",
-                    session_id="qq:GroupMessage:g1",
-                    platform="qq",
-                    group_id="g1",
-                    visibility="group_public",
-                    lifecycle="archived" if i % 4 == 0 else "stable_memory",
-                    owner_bot_id="bot_1",
-                    content=f"索引验证记忆 {i}",
-                    importance=round(0.1 + 0.07 * i, 3),
-                    occurred_at=now_iso,
-                    updated_at=now_iso,
-                )
-            )
-        with store._read_conn_sync() as conn:
-            indexes = {
-                row["name"]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='memories'"
-                ).fetchall()
-            }
-            self.assertIn("idx_memories_active_importance_updated", indexes)
-            plan_rows = [
-                str(row["detail"])
-                for row in conn.execute(
-                    "EXPLAIN QUERY PLAN "
-                    "SELECT id FROM memories WHERE lifecycle != 'archived' "
-                    "ORDER BY importance DESC, updated_at DESC LIMIT 10"
-                ).fetchall()
-            ]
-            plan_text = " | ".join(plan_rows)
-            self.assertIn("idx_memories_active_importance_updated", plan_text)
-            self.assertNotIn("TEMP B-TREE", plan_text.upper())
-
     async def test_sources_cursor_ignores_redundant_action_and_limit_while_rejecting_real_conflicts(
         self,
     ) -> None:
