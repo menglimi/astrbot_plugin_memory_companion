@@ -1511,6 +1511,12 @@ def resolve_performance_plan(
         elif is_override and clamp_info is not None:
             # Keep user override notice visible if clamping brought it equal to tier default.
             overrides[spec.key] = clamped_val
+        elif is_override and spec.key == "performance.sqlite_mmap_size_mb" and int(clamped_val) > 0:
+            # On Windows, MemoryStore disables mmap by default (0) unless
+            # performance.sqlite_mmap_size_mb is present in plan.overrides.
+            # Preserve an explicit positive non-sentinel value even when it
+            # equals the POSIX tier default (e.g. 512 MB on turbo).
+            overrides[spec.key] = clamped_val
         if clamp_info is not None:
             clamped_list.append(clamp_info)
 
@@ -1620,7 +1626,14 @@ def build_performance_config_updates(
             clamped_list.append(clamp_info)
 
         effective_values[spec.key] = clamped_val
-        still_overridden = has_override and not _values_equal(spec, clamped_val, tier_val)
+        preserve_explicit_mmap = (
+            has_override
+            and spec.key == "performance.sqlite_mmap_size_mb"
+            and int(clamped_val) > 0
+        )
+        still_overridden = has_override and (
+            not _values_equal(spec, clamped_val, tier_val) or preserve_explicit_mmap
+        )
 
         if spec.key in SQLITE_SENTINELS:
             if still_overridden:

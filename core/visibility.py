@@ -124,7 +124,15 @@ class VisibilityPolicy:
         self.enable_acl_rules = enable_acl_rules
         self.admin_read_all = admin_read_all
 
-    def is_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
+    def is_visible(
+        self,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+        *,
+        ctx_env: ScopeEnvelope | None = None,
+        record_env: ScopeEnvelope | None = None,
+        specific_bot_ids: frozenset[str] | set[str] | None = None,
+    ) -> tuple[bool, str]:
         if memory.lifecycle == "archived":
             return False, "archived"
         if self.hide_pending_review and memory.review_status == "pending":
@@ -140,11 +148,20 @@ class VisibilityPolicy:
                 return False, "strict_session_mismatch"
         if self.admin_read_all:
             return True, "admin_search"
-        record_env = ScopeEnvelope.from_record(memory)
-        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env is None and specific_bot_ids is None:
+            record_env, specific_bot_ids = ScopeEnvelope.from_record_with_bot_ids(memory)
+        elif record_env is None:
+            record_env = ScopeEnvelope.from_record(memory)
+        if ctx_env is None:
+            ctx_env = ScopeEnvelope.from_context(ctx)
         if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
             return False, "attribution_conflict"
-        if not self.platform_identity_allows(memory, ctx):
+        if not self.platform_identity_allows(
+            memory,
+            ctx,
+            record_env=record_env,
+            ctx_env=ctx_env,
+        ):
             return False, "other_platform"
         if self.is_legacy_together_memory(memory):
             if not self.legacy_together_private_match(memory, ctx):
@@ -163,11 +180,22 @@ class VisibilityPolicy:
                 record_env.owner_bot_id
                 and ctx_env.owner_bot_id
                 and record_env.persona_id == ctx_env.persona_id
-                and self.explicit_person_link_matches(memory, ctx)
+                and self.explicit_person_link_matches(
+                    memory,
+                    ctx,
+                    record_env=record_env,
+                    ctx_env=ctx_env,
+                )
             ):
                 return True, "explicit_linked_person"
         # Bot ownership is a unified hard precondition for all visibilities (including shareable).
-        owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
+        owner_ok, owner_reason = self._bot_owner_visible(
+            memory,
+            ctx,
+            record_env=record_env,
+            ctx_env=ctx_env,
+            specific_bot_ids=specific_bot_ids,
+        )
         if not owner_ok and not (
             memory.visibility == "shareable"
             and owner_reason == "owner_bot_context_missing"
@@ -181,16 +209,17 @@ class VisibilityPolicy:
         if memory.visibility == "shareable":
             return True, "shareable"
         if memory.visibility == "private_pair":
-            memory_person_id, _memory_assurance = normalize_explicit_person_binding(
-                memory.subject_person_id,
-                memory.identity_assurance,
-            )
-            context_person_id, _context_assurance = normalize_explicit_person_binding(
-                ctx.subject_person_id,
-                ctx.identity_assurance,
-            )
-            if memory_person_id and context_person_id and memory_person_id != context_person_id:
-                return False, "other_person"
+            if memory.subject_person_id and ctx.subject_person_id:
+                memory_person_id, _memory_assurance = normalize_explicit_person_binding(
+                    memory.subject_person_id,
+                    memory.identity_assurance,
+                )
+                context_person_id, _context_assurance = normalize_explicit_person_binding(
+                    ctx.subject_person_id,
+                    ctx.identity_assurance,
+                )
+                if memory_person_id and context_person_id and memory_person_id != context_person_id:
+                    return False, "other_person"
             if ctx.scope != "private":
                 return False, "private_pair_not_current_private"
             if memory.scope == "private" and memory.session_id and memory.session_id == ctx.session_id:
@@ -325,30 +354,40 @@ class VisibilityPolicy:
         return True, "bot_self"
 
     @staticmethod
-    def explicit_person_link_matches(memory: MemoryRecord, ctx: SessionContext) -> bool:
+    def explicit_person_link_matches(
+        memory: MemoryRecord,
+        ctx: SessionContext,
+        *,
+        record_env: ScopeEnvelope | None = None,
+        ctx_env: ScopeEnvelope | None = None,
+    ) -> bool:
         if memory.visibility != "private_pair" or memory.scope != "private" or ctx.scope != "private":
             return False
-        record_env = ScopeEnvelope.from_record(memory)
-        ctx_env = ScopeEnvelope.from_context(ctx)
+        if not memory.subject_person_id or not ctx.subject_person_id:
+            return False
+        memory_person_id, memory_assurance = normalize_explicit_person_binding(
+            memory.subject_person_id,
+            memory.identity_assurance,
+        )
+        if not memory_person_id or memory_assurance != "explicit_linked":
+            return False
+        context_person_id, context_assurance = normalize_explicit_person_binding(
+            ctx.subject_person_id,
+            ctx.identity_assurance,
+        )
+        if memory_person_id != context_person_id or context_assurance != "explicit_linked":
+            return False
+        if record_env is None:
+            record_env = ScopeEnvelope.from_record(memory)
+        if ctx_env is None:
+            ctx_env = ScopeEnvelope.from_context(ctx)
         if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
             return False
         if not record_env.owner_bot_id or not ctx_env.owner_bot_id:
             return False
         if record_env.persona_id != ctx_env.persona_id:
             return False
-        memory_person_id, memory_assurance = normalize_explicit_person_binding(
-            memory.subject_person_id,
-            memory.identity_assurance,
-        )
-        context_person_id, context_assurance = normalize_explicit_person_binding(
-            ctx.subject_person_id,
-            ctx.identity_assurance,
-        )
-        return bool(
-            memory_person_id
-            and memory_person_id == context_person_id
-            and memory_assurance == context_assurance == "explicit_linked"
-        )
+        return True
 
     @staticmethod
     def same_private_window(memory: MemoryRecord, ctx: SessionContext) -> bool:
@@ -440,7 +479,14 @@ class VisibilityPolicy:
             return False
         return True
 
-    def platform_identity_allows(self, memory: MemoryRecord, ctx: SessionContext) -> bool:
+    def platform_identity_allows(
+        self,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+        *,
+        record_env: ScopeEnvelope | None = None,
+        ctx_env: ScopeEnvelope | None = None,
+    ) -> bool:
         """Whether a platform difference is backed by explicit identity evidence.
 
         Every platform gate in the plugin asks this one question, so the answer
@@ -462,7 +508,12 @@ class VisibilityPolicy:
         current_platform = _platform_family(getattr(ctx, "platform", ""))
         if not self_platform or not current_platform or self_platform == current_platform:
             return True
-        if self.explicit_person_link_matches(memory, ctx):
+        if self.explicit_person_link_matches(
+            memory,
+            ctx,
+            record_env=record_env,
+            ctx_env=ctx_env,
+        ):
             return True
         if self.same_private_window(memory, ctx):
             return True
@@ -496,13 +547,26 @@ class VisibilityPolicy:
         """Build a canonical ScopeEnvelope from a ``MemoryRecord``."""
         return ScopeEnvelope.from_record(memory, visibility_ceiling=visibility_ceiling)
 
-    def _bot_owner_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
+    def _bot_owner_visible(
+        self,
+        memory: MemoryRecord,
+        ctx: SessionContext,
+        *,
+        record_env: ScopeEnvelope | None = None,
+        ctx_env: ScopeEnvelope | None = None,
+        specific_bot_ids: frozenset[str] | set[str] | None = None,
+    ) -> tuple[bool, str]:
         """Keep bot-owned memories strictly isolated to their owning bot across all visibilities."""
-        record_env = ScopeEnvelope.from_record(memory)
-        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env is None and specific_bot_ids is None:
+            record_env, specific_bot_ids = ScopeEnvelope.from_record_with_bot_ids(memory)
+        elif record_env is None:
+            record_env = ScopeEnvelope.from_record(memory)
+        if ctx_env is None:
+            ctx_env = ScopeEnvelope.from_context(ctx)
         if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
             return False, "attribution_conflict"
-        specific_bot_ids = _specific_bot_ids(memory)
+        if specific_bot_ids is None:
+            specific_bot_ids = extract_specific_bot_ids(memory)
         if len(specific_bot_ids) > 1:
             return False, "attribution_conflict"
         allow_unattributed = not (

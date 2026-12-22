@@ -68,6 +68,7 @@ from .recall_trace import (
 from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
 from .score_fusion import DEFAULT_RRF_K, fuse_channel_scores
 
+from .scope_envelope import ScopeEnvelope
 from .store import MemoryStore
 from .time_intent import TimeIntent
 from .visibility import VisibilityPolicy
@@ -567,12 +568,15 @@ class RetrievalEngine:
         ]
         current = await self.store.get_memories_by_ids([memory_id for memory_id in memory_ids if memory_id])
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
+        ctx_env = ScopeEnvelope.from_context(ctx)
         validated: list[SearchResult] = []
         for item, memory_id in zip(results or [], memory_ids):
             memory = current.get(memory_id)
             if memory is None:
                 continue
-            visible_reason, blocked_reason = self._search_visibility_reason(memory, ctx, acl_state)
+            visible_reason, blocked_reason = self._search_visibility_reason(
+                memory, ctx, acl_state, ctx_env=ctx_env
+            )
             if not visible_reason or blocked_reason:
                 continue
             item.memory = memory
@@ -588,6 +592,7 @@ class RetrievalEngine:
         memory_ids = [clean_text(item.get("id"), 120) for item in blocked if isinstance(item, dict)]
         current = await self.store.get_memories_by_ids([memory_id for memory_id in memory_ids if memory_id])
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
+        ctx_env = ScopeEnvelope.from_context(ctx)
         validated: list[dict[str, Any]] = []
         for item in blocked or []:
             if not isinstance(item, dict):
@@ -599,7 +604,9 @@ class RetrievalEngine:
             memory = current.get(memory_id)
             if memory is None:
                 continue
-            visible_reason, blocked_reason = self._search_visibility_reason(memory, ctx, acl_state)
+            visible_reason, blocked_reason = self._search_visibility_reason(
+                memory, ctx, acl_state, ctx_env=ctx_env
+            )
             if not visible_reason or blocked_reason:
                 continue
             validated.append({**item, "content": clean_text(memory.content, 240)})
@@ -665,6 +672,8 @@ class RetrievalEngine:
         channel.
         """
         acl_state = await self._acl_state() if self.policy.enable_acl_rules else self._empty_acl_state()
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        admin_read_all = bool(getattr(self.policy, "admin_read_all", False))
         visible: list[SearchResult] = []
         blocked: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -685,14 +694,25 @@ class RetrievalEngine:
                     }
                 )
                 continue
-            explicit_person_link = self.policy.explicit_person_link_matches(memory, ctx)
+            record_env, specific_bot_ids = ScopeEnvelope.from_record_with_bot_ids(memory)
+            explicit_person_link = self.policy.explicit_person_link_matches(
+                memory,
+                ctx,
+                record_env=record_env,
+                ctx_env=ctx_env,
+            )
             # One question, one answer: cross-platform candidates survive only
             # when the platform difference is backed by explicit identity
             # evidence (see VisibilityPolicy.platform_identity_allows). Admin
             # full-library diagnostics bypass platform and bot-owner gates here
             # just as VisibilityPolicy.is_visible() does.
-            if not bool(getattr(self.policy, "admin_read_all", False)):
-                if not self.policy.platform_identity_allows(memory, ctx):
+            if not admin_read_all:
+                if not self.policy.platform_identity_allows(
+                    memory,
+                    ctx,
+                    record_env=record_env,
+                    ctx_env=ctx_env,
+                ):
                     blocked.append(
                         {
                             "id": memory_id,
@@ -703,7 +723,13 @@ class RetrievalEngine:
                         }
                     )
                     continue
-                owner_visible, owner_reason = self.policy._bot_owner_visible(memory, ctx)
+                owner_visible, owner_reason = self.policy._bot_owner_visible(
+                    memory,
+                    ctx,
+                    record_env=record_env,
+                    ctx_env=ctx_env,
+                    specific_bot_ids=specific_bot_ids,
+                )
                 if not owner_visible and not explicit_person_link:
                     reason_text = clean_text(owner_reason or "other_bot_owner", 180)
                     blocked.append(
@@ -717,7 +743,13 @@ class RetrievalEngine:
                     )
                     continue
             visibility_reason, blocked_reason = self._search_visibility_reason(
-                memory, ctx, acl_state, include_core_memory=include_core_memory,
+                memory,
+                ctx,
+                acl_state,
+                include_core_memory=include_core_memory,
+                ctx_env=ctx_env,
+                record_env=record_env,
+                specific_bot_ids=specific_bot_ids,
             )
             if not visibility_reason:
                 reason_text = clean_text(blocked_reason or "not_visible", 180)
@@ -2987,6 +3019,7 @@ class RetrievalEngine:
             w_end = self._parse_time(time_intent.end_at)
             if w_start is not None and w_end is not None and w_end <= now_utc:
                 historical_window = (w_start, w_end)
+        ctx_env = ScopeEnvelope.from_context(ctx)
         for memory in candidates:
             memory_id = clean_text(memory.id, 120)
             memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
@@ -2995,6 +3028,7 @@ class RetrievalEngine:
                 ctx,
                 acl_state,
                 allow_historical_superseded=historical_window is not None,
+                ctx_env=ctx_env,
             )
             if visibility_reason:
                 if (
@@ -3808,18 +3842,34 @@ class RetrievalEngine:
                         acl_state.clear()
                         acl_state.update(current_acl_state)
                 selection_time = datetime.now(timezone.utc)
+                ctx_env = ScopeEnvelope.from_context(ctx)
+                admin_read_all = bool(getattr(self.policy, "admin_read_all", False))
 
-                def eligible(memory: MemoryRecord) -> bool:
-                    visible, blocked = self._search_visibility_reason(memory, ctx, current_acl_state)
+                def eligible(
+                    memory: MemoryRecord,
+                    *,
+                    record_env: ScopeEnvelope | None = None,
+                    specific_bot_ids: frozenset[str] | None = None,
+                ) -> bool:
+                    visible, blocked = self._search_visibility_reason(
+                        memory,
+                        ctx,
+                        current_acl_state,
+                        ctx_env=ctx_env,
+                        record_env=record_env,
+                        specific_bot_ids=specific_bot_ids,
+                    )
                     return bool(
                         visible and not blocked
                         and evaluate_memory_lifecycle(
                             memory,
                             ctx,
                             now=selection_time,
-                            admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
+                            admin_read_all=admin_read_all,
                         ).eligible
                     )
+
+                eligible._accepts_precomputed_envelope = True  # type: ignore[attr-defined]
 
                 try:
                     search_kwargs: dict[str, Any] = {
@@ -4472,6 +4522,9 @@ class RetrievalEngine:
         *,
         include_core_memory: bool = False,
         allow_historical_superseded: bool = False,
+        ctx_env: ScopeEnvelope | None = None,
+        record_env: ScopeEnvelope | None = None,
+        specific_bot_ids: frozenset[str] | set[str] | None = None,
     ) -> tuple[str, str]:
         if is_memory_placeholder(memory):
             return "", "placeholder_memory"
@@ -4495,7 +4548,17 @@ class RetrievalEngine:
             if historical_superseded_candidate
             else memory
         )
-        visible, visibility_reason = self.policy.is_visible(visibility_target, ctx)
+        if ctx_env is not None or record_env is not None or specific_bot_ids is not None:
+            same_record = visibility_target is memory
+            visible, visibility_reason = self.policy.is_visible(
+                visibility_target,
+                ctx,
+                ctx_env=ctx_env,
+                record_env=record_env if same_record else None,
+                specific_bot_ids=specific_bot_ids if same_record else None,
+            )
+        else:
+            visible, visibility_reason = self.policy.is_visible(visibility_target, ctx)
         acl_deny_reason = self._acl_deny_reason(visibility_target, ctx, acl_state)
         if visible:
             if acl_deny_reason:
