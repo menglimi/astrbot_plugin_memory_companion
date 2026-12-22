@@ -211,6 +211,7 @@ from .performance_tuning import (
 )
 from .provenance import observed_from_companion_snapshot
 from .provenance_store import ProvenanceLedger, load_or_create_integrity_key
+from .multi_turn_window import extract_recent_turns_from_context
 from .portrait_service import PortraitService
 from .qq_history import QQHistoryReader
 from .recall_gate import (
@@ -8192,6 +8193,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
         recall_depth: str = "normal",
+        recent_turns: list[str] | tuple[str, ...] | None = None,
     ) -> SlotSearchOutcome:
         ctx = self._normalized_session_context(ctx)
         depth = clean_text(recall_depth, 24).lower()
@@ -8228,6 +8230,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         if depth != "normal":
             cache_key = f"{cache_key}:depth={depth}"
+        if recent_turns:
+            turns_digest = hashlib.blake2b(
+                "\n".join(str(t) for t in recent_turns[:5]).encode("utf-8", errors="ignore"),
+                digest_size=8,
+            ).hexdigest()
+            cache_key = f"{cache_key}:mtw={turns_digest}"
         cached = self._get_retrieval_cache(cache_key)
         if isinstance(cached, dict):
             results = deepcopy(cached.get("results") or [])
@@ -8275,12 +8283,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if depth == "light":
             engine.knowledge_graph_enabled = False
         if not self.config.bool("context_orchestration.enabled", True):
+            diag_kwargs: dict[str, Any] = {
+                "time_intent": time_intent,
+                "target_filter": target_filter,
+            }
+            if recent_turns:
+                diag_kwargs["recent_turns"] = recent_turns
             results, blocked = await engine.search_with_diagnostics(
                 query,
                 ctx,
                 top_k,
-                time_intent=time_intent,
-                target_filter=target_filter,
+                **diag_kwargs,
             )
             path_info = dict(engine.last_path_info or {})
             path_info["cache"] = "miss"
@@ -8312,14 +8325,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return SlotSearchOutcome(
                 results, blocked, slot_map, path_info, blocked_index, stage_timings, intent_profile,
             )
+        slot_kwargs: dict[str, Any] = {
+            "slot_limits": slot_limits,
+            "total_limit": top_k,
+            "time_intent": time_intent,
+            "capped_slots": capped_slots,
+            "target_filter": target_filter,
+        }
+        if recent_turns:
+            slot_kwargs["recent_turns"] = recent_turns
         results, blocked, slot_map = await engine.search_by_slots(
             query,
             ctx,
-            slot_limits=slot_limits,
-            total_limit=top_k,
-            time_intent=time_intent,
-            capped_slots=capped_slots,
-            target_filter=target_filter,
+            **slot_kwargs,
         )
         path_info = dict(engine.last_path_info or {})
         path_info["cache"] = "miss"
@@ -8367,6 +8385,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
         recall_depth: str = "normal",
+        recent_turns: list[str] | tuple[str, ...] | None = None,
     ):
         outcome = await self.search_context_slots_with_trace(
             query,
@@ -8376,6 +8395,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             time_intent=time_intent,
             target_filter=target_filter,
             recall_depth=recall_depth,
+            recent_turns=recent_turns,
         )
         return outcome.results, outcome.blocked, outcome.slot_map
 
@@ -8477,6 +8497,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             source_surface_weights=self._source_surface_weights(),
             source_surface_names=self._source_surface_names(),
+            multi_turn_window_enabled=self.config.bool(
+                "retrieval.multi_turn_window_enabled", True
+            ),
         )
 
     @staticmethod
@@ -22133,11 +22156,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             timeline_already_added = False
             retrieval_path_info = dict(self._last_retrieval_path_info or {})
         else:
+            from .multi_turn_window import extract_recent_turns_from_context
+
+            mtw_turns = (
+                extract_recent_turns_from_context(
+                    req_contexts=getattr(req, "contexts", None),
+                    current_query=retrieval_query,
+                    clean_history_fn=retrieval_history_text,
+                    skip_item_fn=is_static_begin_dialog_context_item,
+                )
+                if self.config.bool("retrieval.multi_turn_window_enabled", True)
+                else []
+            )
             search_outcome = await self.search_context_slots_with_trace(
                 retrieval_query,
                 ctx,
                 effective_top_k,
                 time_intent=None,
+                recent_turns=mtw_turns or None,
             )
             results = search_outcome.results
             blocked = list(search_outcome.blocked)
@@ -23351,6 +23387,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     blocked.extend(search_blocked)
                     retrieval_path_info = dict(self._last_retrieval_path_info or {})
                 else:
+                    mtw_turns = (
+                        extract_recent_turns_from_context(
+                            req_contexts=getattr(req, "contexts", None),
+                            current_query=retrieval_query,
+                            clean_history_fn=retrieval_history_text,
+                            skip_item_fn=is_static_begin_dialog_context_item,
+                        )
+                        if self.config.bool("retrieval.multi_turn_window_enabled", True)
+                        else []
+                    )
                     search_outcome = await self._await_profiled_stage(
                         self.search_context_slots_with_trace(
                             retrieval_query,
@@ -23358,6 +23404,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             retrieval_top_k,
                             time_intent=None,
                             recall_depth=recall_depth,
+                            recent_turns=mtw_turns or None,
                         ),
                         stage_timer,
                         "retrieve",
