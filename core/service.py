@@ -221,6 +221,8 @@ from .provenance import observed_from_companion_snapshot
 from .provenance_store import ProvenanceLedger, load_or_create_integrity_key
 from .correction_cascade import CorrectionCascadeCoordinator
 from .first_person_verifier import (
+    FirstPersonVerdict,
+    VERDICT_DOWNGRADE_SITUATIONAL,
     apply_first_person_verdict,
     is_durable_personal_assertion,
     verify_first_person_assertions,
@@ -15660,13 +15662,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         must never be retried or rolled back because one assertion could not be
         stored.
         """
-        from .first_person_verifier import (
-            FirstPersonVerdict,
-            VERDICT_DOWNGRADE_SITUATIONAL,
-            apply_first_person_verdict,
-            is_durable_personal_assertion,
-            verify_first_person_assertions,
-        )
         if not self.config.bool("memory_assertions.enabled", True):
             return []
         raw = payload.get("assertions")

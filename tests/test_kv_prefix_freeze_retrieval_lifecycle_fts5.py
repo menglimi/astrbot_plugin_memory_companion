@@ -304,7 +304,9 @@ class Layer2KvPrefixFreezeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_auto_distill_preserves_active_freeze_while_idle_reset_and_manual_edit_refresh(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            service = _make_service(Path(tmp))
+            # Exercise only the explicit writes below. Asynchronous chat capture can
+            # advance SQLite's revision while the distilled sources are being verified.
+            service = _make_service(Path(tmp), {"scope_control": {"private_capture_enabled": False}})
             try:
                 async def _resolve(ev, **_kw):
                     return SessionContext(

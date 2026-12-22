@@ -781,7 +781,7 @@ class CorrectionCascadeCoordinator:
 
         selected_set = (
             {clean_text(mid, 120) for mid in selected_ids if clean_text(mid, 120)}
-            if selected_ids
+            if selected_ids is not None
             else None
         )
         targets = [

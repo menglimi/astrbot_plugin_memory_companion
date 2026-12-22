@@ -875,16 +875,20 @@ class MemoryCompanionPlugin(Star):
             return blocked
         if not self.service.config.bool("retrieval.fuzzy_correction_enabled", True):
             return json_dumps({"ok": False, "code": "fuzzy_correction_disabled", "error": "fuzzy correction disabled"})
+        if selected_ids is not None and (
+            not isinstance(selected_ids, list) or not all(isinstance(mid, str) for mid in selected_ids)
+        ):
+            return json_dumps({"ok": False, "code": "invalid_selected_ids", "error": "selected_ids must be a list of strings"})
         try:
             result = await self.service.tool_correct_memory(
                 event,
                 mode=str(mode or "preview"),
                 instruction=str(instruction or ""),
                 plan_token=str(plan_token or ""),
-                selected_ids=list(selected_ids) if isinstance(selected_ids, list) else None,
+                selected_ids=selected_ids,
             )
         except Exception as exc:
-            logger.warning("[MemoryCompanion] 模糊纠错工具调用失败: %s", exc, exc_info=True)
+            logger.warning("[MemoryCompanion] 模糊纠错工具调用失败 error_type=%s", type(exc).__name__)
             result = {"ok": False, "code": "memory_correct_failed", "error": "memory correction failed"}
         return json_dumps(result)
 

@@ -626,6 +626,12 @@ class FuzzyCorrectionCascadeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cross_user["ok"])
         self.assertEqual("plan_scope_mismatch", cross_user["code"])
 
+        empty = await self.service.tool_correct_memory(
+            ev, mode="apply", plan_token=preview["plan_token"], selected_ids=[],
+        )
+        self.assertEqual("no_selected_mutations", empty["code"])
+        self.assertEqual("active", (await self.service.store.get_memory("m-pref-coriander")).validity_status)
+
         # Owner confirms -> apply!
         applied = await self.service.tool_correct_memory(
             ev,

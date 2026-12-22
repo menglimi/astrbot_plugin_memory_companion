@@ -79,6 +79,7 @@ class Issue280SchemaAndSummarizerTests(unittest.TestCase):
             sum(summarizer.ASSOCIATION_FIELD_LIMITS.values()) + 32
         )
         bot_fact_budget = 4 * (160 + 220 + 24 + 32)
+        topic_segment_budget = 3 * (600 + 420 + 160 + 16 * 24)
         structural_overhead = 1536
 
         single_counted = (
@@ -89,6 +90,7 @@ class Issue280SchemaAndSummarizerTests(unittest.TestCase):
             + bot_fact_budget
             + assertion_budget
             + open_loop_budget
+            + topic_segment_budget
             + structural_overhead
         )
         # Unclamped ceiling proves key_fact_evidence_budget is counted once, not twice.
