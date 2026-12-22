@@ -29714,8 +29714,18 @@ class MemoryStore(SummaryBatchStore):
         memory_id = clean_text(memory_id, 120)
         provider_id = clean_text(provider_id, 160)
         text_hash = clean_text(text_hash, 80)
-        values = [float(item) for item in vector if isinstance(item, (int, float))]
+        values: list[float] = []
+        for item in vector or ():
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return
+            fv = float(item)
+            if not math.isfinite(fv):
+                return
+            values.append(fv)
         if not memory_id or not provider_id or not text_hash or not values:
+            return
+        norm_sq = math.fsum(v * v for v in values)
+        if not math.isfinite(norm_sq) or norm_sq <= 1e-12:
             return
         now = utc_now()
         precision = normalize_vector_precision(getattr(self, "vector_storage_precision", DEFAULT_VECTOR_PRECISION))
