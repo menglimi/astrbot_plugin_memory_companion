@@ -32444,3 +32444,225 @@ class MemoryStore(SummaryBatchStore):
             DROP TRIGGER IF EXISTS trg_redaction_timeline_update;
             """
         )
+
+    async def apply_fuzzy_correction_mutation(
+        self,
+        memory_id: str,
+        *,
+        expected_version: str = "",
+        replacement_record: MemoryRecord | None = None,
+        new_validity_status: str = "superseded",
+        new_valid_to: str = "",
+        new_lifecycle: str | None = None,
+        metadata_updates: Any = None,
+        now_iso: str = "",
+    ) -> dict[str, Any]:
+        """Atomically supersede/rectify/retract one active memory via SQLite CAS."""
+        return await self._run_recoverable_database_operation(
+            self._apply_fuzzy_correction_mutation_sync,
+            memory_id,
+            expected_version,
+            replacement_record,
+            new_validity_status,
+            new_valid_to,
+            new_lifecycle,
+            dict(metadata_updates or {}),
+            now_iso,
+        )
+
+    def _apply_fuzzy_correction_mutation_sync(
+        self,
+        memory_id: str,
+        expected_version: str,
+        replacement_record: MemoryRecord | None,
+        new_validity_status: str,
+        new_valid_to: str,
+        new_lifecycle: str | None,
+        metadata_updates: dict[str, Any],
+        now_iso: str,
+    ) -> dict[str, Any]:
+        from .memory_revision import memory_ref
+
+        target_id = clean_text(memory_id, 160)
+        if not target_id:
+            return {"ok": False, "code": "not_found"}
+        ts = clean_text(now_iso, 64) or utc_now()
+        mutated_core = False
+        with self._lock, self._transaction_sync():
+            row = self._conn.execute(
+                "SELECT * FROM memories WHERE id=?", (target_id,)
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "code": "not_found"}
+            existing = MemoryRecord.from_row(row)
+            if (
+                clean_text(existing.validity_status, 32).lower() != "active"
+                or clean_text(existing.lifecycle, 32).lower() == "archived"
+            ):
+                return {"ok": False, "code": "revision_conflict"}
+            if expected_version and memory_ref(existing)["version"] != expected_version:
+                return {"ok": False, "code": "revision_conflict"}
+
+            old_meta = dict(existing.metadata) if isinstance(existing.metadata, dict) else {}
+            old_meta.update(metadata_updates)
+            if (
+                new_lifecycle == "archived"
+                and existing.memory_type in getattr(self, "PROFILE_MEMORY_TYPES", ())
+            ):
+                old_meta.setdefault("profile_state", "superseded")
+                old_meta.setdefault("profile_status", "superseded")
+            existing.metadata = old_meta
+            existing.validity_status = clean_text(new_validity_status, 32) or "superseded"
+            existing.valid_to = clean_text(new_valid_to, 64) or ts
+            if new_lifecycle is not None:
+                existing.lifecycle = clean_text(new_lifecycle, 40) or existing.lifecycle
+            existing.updated_at = ts
+
+            self._write_memory_record_sync(existing)
+            new_mem_id = ""
+            if replacement_record is not None:
+                replacement_record.ensure_defaults()
+                self._write_memory_record_sync(replacement_record)
+                new_mem_id = replacement_record.id
+            mutated_core = (
+                clean_text(existing.memory_type, 80).lower() == "core_memory"
+                or bool(old_meta.get("core_memory"))
+            )
+        if mutated_core:
+            self._notify_core_memory_mutation_sync(reason="fuzzy_correction_cascade")
+        return {
+            "ok": True,
+            "old_memory_id": existing.id,
+            "new_memory_id": new_mem_id,
+        }
+
+    async def requeue_summary_batches_for_memories(
+        self,
+        stale_summary_ids: Any,
+    ) -> list[str]:
+        """Re-queue completed summary_batches whose generated summaries became stale."""
+        ids = [clean_text(mid, 120) for mid in (stale_summary_ids or ()) if clean_text(mid, 120)]
+        if not ids:
+            return []
+        return await self._run_recoverable_database_operation(
+            self._requeue_summary_batches_for_memories_sync,
+            ids,
+        )
+
+    def _requeue_summary_batches_for_memories_sync(self, stale_ids: list[str]) -> list[str]:
+        requeued: list[str] = []
+        now = utc_now()
+        with self._lock, self._transaction_sync():
+            if not self._table_exists_sync("summary_batches"):
+                return []
+            placeholders = ",".join("?" for _ in stale_ids)
+            rows = self._conn.execute(
+                f"""
+                SELECT id FROM summary_batches
+                WHERE memory_id IN ({placeholders})
+                  AND state IN ('completed', 'no_memory')
+                """,
+                stale_ids,
+            ).fetchall()
+            batch_ids = [clean_text(r["id"], 160) for r in rows if clean_text(r["id"], 160)]
+            if not batch_ids:
+                return []
+            has_batch_events = self._table_exists_sync("summary_batch_events")
+            for bid in batch_ids:
+                if has_batch_events:
+                    ev_rows = self._conn.execute(
+                        "SELECT event_id FROM summary_batch_events WHERE batch_id=?",
+                        (bid,),
+                    ).fetchall()
+                    ev_ids = [clean_text(r["event_id"], 160) for r in ev_rows if clean_text(r["event_id"], 160)]
+                    if not ev_ids:
+                        continue
+                    ev_ph = ",".join("?" for _ in ev_ids)
+                    self._conn.execute(
+                        f"UPDATE timeline SET summarized_at='' WHERE id IN ({ev_ph})",
+                        ev_ids,
+                    )
+                self._conn.execute(
+                    """
+                    UPDATE summary_batches
+                    SET state='pending', memory_id='', last_error='',
+                        next_retry_at=NULL, retry_reason='fuzzy_correction_stale_refresh',
+                        lease_token='', lease_expires_at=NULL, updated_at=?
+                    WHERE id=?
+                    """,
+                    (now, bid),
+                )
+                requeued.append(bid)
+        return requeued
+
+    async def retract_portrait_facts_by_source_memories(
+        self,
+        person_id: str,
+        *,
+        source_memory_ids: Any = (),
+        source_claims: Any = (),
+        source_scope: str = "",
+        reason: str = "fuzzy_correction_retract",
+        operation_id: str = "",
+    ) -> dict[str, Any]:
+        return await self._run_sync(
+            self._retract_portrait_facts_by_source_memories_sync,
+            person_id,
+            list(source_memory_ids or ()),
+            list(source_claims or ()),
+            source_scope,
+            reason,
+            operation_id,
+        )
+
+    def _retract_portrait_facts_by_source_memories_sync(
+        self,
+        person_id: str,
+        source_memory_ids: list[str],
+        source_claims: list[str],
+        source_scope: str,
+        reason: str,
+        operation_id: str,
+    ) -> dict[str, Any]:
+        pid = clean_text(person_id, 80)
+        ref_set = {clean_text(mid, 160) for mid in source_memory_ids if clean_text(mid, 160)}
+        claim_set = {clean_text(c, 180).casefold() for c in source_claims if clean_text(c, 180)}
+        scope_filter = clean_text(source_scope, 80)
+        if not pid or (not ref_set and not claim_set):
+            return {"ok": True, "retracted": 0, "fact_ids": []}
+        now = utc_now()
+        op_id = clean_text(operation_id, 120) or f"portrait.retract:{clean_text(reason, 40)}:{now}"
+        matched_ids: list[str] = []
+        with self._lock, self._transaction_sync():
+            query = "SELECT id, claim_summary, context_refs, source_scope FROM portrait_facts WHERE person_id=? AND status='active'"
+            params: list[Any] = [pid]
+            if scope_filter:
+                query += " AND source_scope=?"
+                params.append(scope_filter)
+            rows = self._conn.execute(query, params).fetchall()
+            for row in rows:
+                ctx_refs = json_loads(row["context_refs"], [])
+                row_refs = {clean_text(x, 160) for x in ctx_refs if clean_text(x, 160)} if isinstance(ctx_refs, list) else set()
+                row_claim = clean_text(row["claim_summary"], 180).casefold()
+                if (ref_set and (row_refs & ref_set)) or (claim_set and row_claim in claim_set):
+                    matched_ids.append(clean_text(row["id"], 120))
+            if matched_ids:
+                ph = ",".join("?" for _ in matched_ids)
+                self._conn.execute(
+                    f"""
+                    UPDATE portrait_facts
+                    SET status='superseded', revision=revision+1, operation_id=?, updated_at=?
+                    WHERE id IN ({ph})
+                    """,
+                    [op_id, now, *matched_ids],
+                )
+                self._conn.execute(
+                    f"""
+                    UPDATE portrait_learning_queue
+                    SET state='superseded', updated_at=?
+                    WHERE fact_id IN ({ph}) AND state='pending'
+                    """,
+                    [now, *matched_ids],
+                )
+                self._bump_portrait_revision_sync(pid)
+        return {"ok": True, "retracted": len(matched_ids), "fact_ids": matched_ids}

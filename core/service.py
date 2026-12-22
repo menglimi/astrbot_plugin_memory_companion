@@ -211,6 +211,12 @@ from .performance_tuning import (
 )
 from .provenance import observed_from_companion_snapshot
 from .provenance_store import ProvenanceLedger, load_or_create_integrity_key
+from .correction_cascade import CorrectionCascadeCoordinator
+from .first_person_verifier import (
+    apply_first_person_verdict,
+    is_durable_personal_assertion,
+    verify_first_person_assertions,
+)
 from .multi_turn_window import extract_recent_turns_from_context
 from .portrait_service import PortraitService
 from .qq_history import QQHistoryReader
@@ -14329,6 +14335,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         must never be retried or rolled back because one assertion could not be
         stored.
         """
+        from .first_person_verifier import (
+            FirstPersonVerdict,
+            VERDICT_DOWNGRADE_SITUATIONAL,
+            apply_first_person_verdict,
+            is_durable_personal_assertion,
+            verify_first_person_assertions,
+        )
         if not self.config.bool("memory_assertions.enabled", True):
             return []
         raw = payload.get("assertions")
@@ -14352,10 +14365,63 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         promoted = 0
         portrait_batches: dict[str, tuple[SessionContext, list[dict[str, Any]]]] = {}
         assertion_weight_keys: list[tuple[str, str, str]] = []
+        normalized_batch: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for item in raw[:limit]:
             assertion = normalize_assertion(item)
-            if not assertion:
-                continue
+            if assertion:
+                normalized_batch.append((item, assertion))
+        if not normalized_batch:
+            return []
+        fp_verdicts: dict[int, Any] = {}
+        needs_fp_check = any(is_durable_personal_assertion(a) for _, a in normalized_batch)
+        if needs_fp_check:
+            fp_provider = None
+            fp_provider_id = ""
+            distinct_speakers = {
+                clean_text(r.get("subject_id"), 160)
+                for r in rows
+                if clean_text(r.get("event_type"), 40) == "user_message"
+                and clean_text(r.get("subject_id"), 160)
+            }
+            if ctx.scope == "group" or len(distinct_speakers) > 1:
+                try:
+                    attempts = await self._summary_provider_attempts(ctx)
+                    for att in attempts or ():
+                        if isinstance(att, dict) and att.get("provider") is not None:
+                            fp_provider = att.get("provider")
+                            fp_provider_id = clean_text(att.get("provider_id"), 160)
+                            break
+                except Exception:
+                    fp_provider = None
+            try:
+                fp_verdicts = await verify_first_person_assertions(
+                    [a for _, a in normalized_batch],
+                    rows,
+                    is_group=(ctx.scope == "group"),
+                    default_private_user_id=ctx.user_id if ctx.scope != "group" else "",
+                    provider=fp_provider,
+                    provider_id=fp_provider_id,
+                    structured_output_mode=clean_text(
+                        self.config.get("memory_summary.structured_output_mode", "auto"), 32
+                    ),
+                    usage_recorder=self._record_token_usage,
+                )
+            except Exception:
+                # Fail-closed: never promote durable personal assertions when verification fails.
+                fp_verdicts = {
+                    idx: FirstPersonVerdict(
+                        candidate_id=f"cand_{idx}",
+                        verdict=VERDICT_DOWNGRADE_SITUATIONAL,
+                        speaker_verified=False,
+                        direct_quote="",
+                        reason="核验异常保守降级",
+                        source="fallback",
+                    )
+                    for idx, (_, a) in enumerate(normalized_batch)
+                    if is_durable_personal_assertion(a)
+                }
+        for batch_idx, (item, assertion) in enumerate(normalized_batch):
+            assertion = apply_first_person_verdict(assertion, fp_verdicts.get(batch_idx))
             cited = [row_by_id[ref] for ref in assertion["refs"] if ref in row_by_id]
             if not cited or any(ref not in row_by_id for ref in assertion["refs"]):
                 continue
@@ -15267,6 +15333,35 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if len(result) >= 12:
                 break
         return result
+
+    async def _refresh_stale_episodic_summaries(
+        self,
+        ctx: SessionContext,
+        stale_summary_ids: list[str],
+    ) -> dict[str, Any]:
+        """Re-queue backing summary batches for stale summaries and wake the summary worker."""
+        requeued: list[str] = []
+        requeue_fn = getattr(self.store, "requeue_summary_batches_for_memories", None)
+        if callable(requeue_fn) and stale_summary_ids:
+            try:
+                requeued = await requeue_fn(stale_summary_ids)
+            except Exception:
+                requeued = []
+        if requeued:
+            sched = getattr(self, "_schedule_session_summary", None)
+            if callable(sched):
+                try:
+                    sched(ctx, reason="fuzzy_correction_stale_refresh")
+                except Exception:
+                    pass
+        inv_ret = getattr(self, "invalidate_retrieval_cache", None)
+        if callable(inv_ret):
+            inv_ret()
+        return {
+            "ok": True,
+            "requeued_batch_ids": requeued,
+            "stale_summary_ids": list(stale_summary_ids),
+        }
 
     @staticmethod
     def _kg_unique(values: list[str], *, limit: int) -> list[str]:
@@ -17397,6 +17492,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             drop_names.add("memory_companion_remember")
         if not is_group or not self.config.bool("memory_tools.enable_people_tool", True):
             drop_names.add("memory_companion_people")
+        if not self.config.bool("retrieval.fuzzy_correction_enabled", True):
+            drop_names.add("memory_companion_correct")
         if not drop_names:
             return
         if not any(getattr(tool, "name", "") in drop_names for tool in tools):
@@ -17711,6 +17808,42 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         previous = getattr(event, "memory_companion_observed_refs", [])
         by_ref = {(item["id"], item["version"]): item for item in [*previous, *refs]}
         setattr(event, "memory_companion_observed_refs", list(by_ref.values()))
+
+    def _correction_cascade_coordinator(self) -> CorrectionCascadeCoordinator:
+        coord = getattr(self, "_correction_cascade", None)
+        if not isinstance(coord, CorrectionCascadeCoordinator):
+            coord = CorrectionCascadeCoordinator()
+            self._correction_cascade = coord
+        return coord
+
+    async def tool_correct_memory(
+        self,
+        event: Any,
+        *,
+        mode: str = "preview",
+        instruction: str = "",
+        plan_token: str = "",
+        selected_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Thin service entry forwarding fuzzy memory correction to CorrectionCascadeCoordinator."""
+        if not self.config.bool("retrieval.fuzzy_correction_enabled", True):
+            return {
+                "ok": False,
+                "code": "fuzzy_correction_disabled",
+                "error": "fuzzy correction disabled",
+            }
+        ctx = self._normalized_session_context(await self.identity.resolve_event_context(event))
+        op_mode = clean_text(mode, 24).lower() or "preview"
+        coordinator = self._correction_cascade_coordinator()
+        if op_mode == "preview":
+            return await coordinator.preview(self, ctx, instruction)
+        if op_mode == "apply":
+            return await coordinator.apply(self, ctx, plan_token, selected_ids=selected_ids)
+        return {
+            "ok": False,
+            "code": "invalid_mode",
+            "error": "mode must be 'preview' or 'apply'",
+        }
 
     async def tool_remember(
         self,

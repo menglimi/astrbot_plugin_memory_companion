@@ -13121,6 +13121,7 @@ const CONFIG_COMMON_KEYS = {
     "rerank_provider_id",
     "multi_turn_window_enabled",
     "csls_hubness_enabled",
+    "fuzzy_correction_enabled",
   ],
   retrieval_advanced: [
     "vector_precision",

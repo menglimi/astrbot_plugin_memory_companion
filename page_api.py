@@ -7031,6 +7031,9 @@ class PluginPageApi:
                     "csls_hubness_enabled": config.bool(
                         "retrieval.csls_hubness_enabled", True
                     ),
+                    "fuzzy_correction_enabled": config.bool(
+                        "retrieval.fuzzy_correction_enabled", True
+                    ),
                 },
                 "knowledge_graph": {
                     "enabled": config.bool("knowledge_graph.enabled", True),
@@ -7203,6 +7206,11 @@ class PluginPageApi:
                 if "csls_hubness_enabled" in payload
                 else self.plugin.service.config.bool("retrieval.csls_hubness_enabled", True)
             ),
+            "fuzzy_correction_enabled": (
+                bool(payload.get("fuzzy_correction_enabled"))
+                if "fuzzy_correction_enabled" in payload
+                else self.plugin.service.config.bool("retrieval.fuzzy_correction_enabled", True)
+            ),
         }
         advanced_values = {
             "rerank_timeout_ms": max(0, self._int(payload.get("rerank_timeout_ms"), 2000)),
@@ -7291,6 +7299,10 @@ class PluginPageApi:
                     "csls_hubness_enabled": self.plugin.service.config.bool(
                         "retrieval.csls_hubness_enabled",
                         core_values["csls_hubness_enabled"],
+                    ),
+                    "fuzzy_correction_enabled": self.plugin.service.config.bool(
+                        "retrieval.fuzzy_correction_enabled",
+                        core_values["fuzzy_correction_enabled"],
                     ),
                 },
                 "rerank_provider_options": await self._rerank_provider_options(),
