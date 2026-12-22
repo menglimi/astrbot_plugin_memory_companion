@@ -735,6 +735,20 @@ UI_SEARCH_FIELD_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
         "防烧Token",
         "daily_max_tokens",
     ),
+    "memory_summary.private_coalesce_quiet_seconds": (
+        "私聊合批",
+        "连发气泡合批",
+        "私聊静默合批",
+        "private_coalesce",
+        "private_coalesce_quiet_seconds",
+    ),
+    "memory_summary.topic_segmentation_enabled": (
+        "主题分段",
+        "话题分段",
+        "穿插话题拆分",
+        "topic_segments",
+        "topic_segmentation_enabled",
+    ),
 }
 
 # 14 项星图启动默认显示设置声明式元数据（与 ATLAS_DISPLAY_FACTORY_DEFAULTS 1:1 绑定）

@@ -846,6 +846,17 @@
       "group_coalesce",
       "group_coalesce_quiet_seconds",
       "group_coalesce_max_wait_seconds",
+      "私聊合批",
+      "连发气泡合批",
+      "private_coalesce_quiet_seconds",
+    ],
+    [
+      "主题分段",
+      "话题分段",
+      "话题切分",
+      "穿插话题拆分",
+      "topic_segments",
+      "topic_segmentation_enabled",
     ],
   ];
 
@@ -2309,6 +2320,25 @@
       "每日预算刹车",
       "防烧Token",
       "daily_max_tokens",
+    ],
+    "memory_summary.private_coalesce_quiet_seconds": [
+      "私聊连发静默合批等待",
+      "私聊静默合批",
+      "私聊合批",
+      "连发气泡合批",
+      "防碎裂总结",
+      "private_coalesce",
+      "private_coalesce_quiet_seconds",
+    ],
+    "memory_summary.topic_segmentation_enabled": [
+      "启用总结主题分段",
+      "总结主题分段",
+      "主题分段",
+      "话题分段",
+      "穿插话题拆分",
+      "防检索串味",
+      "topic_segments",
+      "topic_segmentation_enabled",
     ],
   });
 

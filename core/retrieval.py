@@ -2462,32 +2462,39 @@ class RetrievalEngine:
         return result_item, score
 
     def _rerank_document_text(self, item: SearchResult) -> str:
+        from .topic_segmentation import (
+            extract_association_search_parts,
+            memory_embedding_text_v2,
+        )
+
         memory = item.memory
         content = clean_text(memory.content, 1000)
         evidence = clean_text(memory.evidence, 600)
         tags = [clean_text(tag, 80) for tag in (memory.tags or []) if clean_text(tag, 80)]
-        if not content and not evidence and not tags:
+        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        if not content and not evidence and not tags and not metadata.get("canonical_summary"):
             return ""
-        parts = [
-            f"类型: {memory.memory_type}",
-            f"范围: {memory.scope}/{memory.visibility}",
-        ]
+        if memory.memory_type == "conversation_summary":
+            denoised = memory_embedding_text_v2(memory, max_chars=1200)
+            if denoised:
+                return denoised
+        parts: list[str] = []
         if tags:
             parts.append(f"标签: {' '.join(tags)}")
         if content:
             parts.append(f"内容: {content}")
-        # Summaries carry their factual core in metadata; the reranker sees at
-        # least as much as the embedding channel does.
-        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
         canonical = clean_text(metadata.get("canonical_summary"), 400)
-        if canonical:
+        if canonical and canonical != content:
             parts.append(f"要点: {canonical}")
         key_facts = metadata.get("key_facts")
         if isinstance(key_facts, list):
             facts_text = " ".join(clean_text(fact, 160) for fact in key_facts if clean_text(fact, 160))
             if facts_text:
                 parts.append(f"事实: {facts_text[:400]}")
-        if evidence:
+        assoc_parts = extract_association_search_parts(metadata.get("associations"), max_items=6)
+        if assoc_parts:
+            parts.append(f"联想: {' '.join(assoc_parts)[:300]}")
+        if evidence and evidence != content:
             parts.append(f"证据: {evidence}")
         return clean_text("\n".join(parts), 1200)
 
@@ -6014,14 +6021,19 @@ class RetrievalEngine:
             self._haystack_cache[cache_key] = haystack
 
     def _haystack(self, memory: MemoryRecord) -> str:
+        from .topic_segmentation import extract_association_search_parts
+
         cache_key = (memory.id, memory.updated_at)
         cached = self._cached_haystack(cache_key)
         if cached is not None:
             return cached
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        persona_summary = clean_text(metadata.get("persona_summary", ""), 1000)
+        distinct_persona = persona_summary if persona_summary and persona_summary != clean_text(memory.content, 1000) else ""
+        assoc_parts = extract_association_search_parts(metadata.get("associations"), max_items=8)
         metadata_text_parts = [
             metadata.get("canonical_summary", ""),
-            metadata.get("persona_summary", ""),
+            distinct_persona,
             metadata.get("profile_dimension", ""),
             metadata.get("profile_value", ""),
             metadata.get("normalized_value", ""),
@@ -6034,6 +6046,7 @@ class RetrievalEngine:
             " ".join(str(item) for item in metadata.get("participants", []) if item)
             if isinstance(metadata.get("participants"), list)
             else "",
+            " ".join(assoc_parts) if assoc_parts else "",
         ]
         haystack = " ".join(
             [
