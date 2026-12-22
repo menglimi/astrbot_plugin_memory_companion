@@ -218,6 +218,97 @@ def _durability(memory: MemoryRecord) -> str:
     return "normal"
 
 
+def is_memory_lifecycle_eligible(
+    memory: MemoryRecord,
+    ctx: SessionContext,
+    *,
+    now: datetime | None = None,
+    admin_read_all: bool = False,
+    historical_window: tuple[datetime, datetime] | None = None,
+    context_bot_id: str | None = None,
+    context_persona_id: str | None = None,
+) -> bool:
+    """Exact boolean eligibility gate matching ``evaluate_memory_lifecycle(...).eligible``.
+
+    Skips decay half-life, tag-set parsing, and salience math when the caller only
+    needs the boolean eligibility filter (e.g. corpus-wide vector selection).
+    """
+    current = now if isinstance(now, datetime) and now.tzinfo is not None else (_moment(now) if now is not None else datetime.now(timezone.utc))
+    if current is None:
+        current = datetime.now(timezone.utc)
+    raw_status = _field(memory, "validity_status", "active")
+    status = raw_status if (isinstance(raw_status, str) and raw_status in ACTIVE_STATUSES) else (clean_text(raw_status, 32).lower() or "active")
+    raw_vf = _field(memory, "valid_from", "")
+    raw_vt = _field(memory, "valid_to", "")
+    valid_from = _moment(raw_vf) if raw_vf else None
+    valid_to = _moment(raw_vt) if raw_vt else None
+    historical_superseded = False
+    if status == "superseded" and historical_window is not None:
+        raw_start, raw_end = historical_window
+        win_start = _moment(raw_start)
+        win_end = _moment(raw_end)
+        eff_start = valid_from or _moment(getattr(memory, "occurred_at", "")) or _moment(getattr(memory, "created_at", ""))
+        eff_end = valid_to
+        if (
+            win_start is not None
+            and win_end is not None
+            and win_start <= win_end
+            and eff_start is not None
+            and eff_end is not None
+            and eff_start <= eff_end
+            and eff_start < win_end
+            and eff_end > win_start
+        ):
+            historical_superseded = True
+    if not historical_superseded and (status in NON_RETRIEVABLE_STATUSES or status not in ACTIVE_STATUSES):
+        return False
+
+    if not historical_superseded:
+        if valid_from is not None and current < valid_from:
+            return False
+        if valid_to is not None and current >= valid_to:
+            return False
+        raw_expires_at = _metadata(memory).get("expires_at")
+        if raw_expires_at:
+            exp_clean = clean_text(raw_expires_at, 96)
+            if exp_clean:
+                expires_at = _moment(exp_clean)
+                if expires_at is None or current >= expires_at:
+                    return False
+        if _is_dedicated_open_loop(memory) and open_loop_expired(memory, now=current):
+            return False
+
+    raw_sens = _field(memory, "sensitivity", "internal")
+    if raw_sens == "restricted" or (
+        isinstance(raw_sens, str) and raw_sens != "internal" and clean_text(raw_sens, 32).lower() == "restricted"
+    ):
+        return False
+
+    owner_bot_id = clean_text(_field(memory, "owner_bot_id", ""), 160)
+    if owner_bot_id and owner_bot_id != "self":
+        platform_id = clean_text(_field(memory, "platform", ""), 160)
+        if platform_id and owner_bot_id.casefold() == platform_id.casefold():
+            owner_bot_id = ""
+        if owner_bot_id:
+            ctx_bot = context_bot_id if context_bot_id is not None else clean_text(getattr(ctx, "bot_id", ""), 160)
+            if not ctx_bot:
+                if not admin_read_all:
+                    return False
+            elif owner_bot_id != ctx_bot:
+                return False
+    raw_persona = _field(memory, "persona_id", "")
+    if raw_persona:
+        persona_id = clean_text(raw_persona, 96)
+        if persona_id and persona_id != "legacy":
+            ctx_persona = context_persona_id if context_persona_id is not None else clean_text(getattr(ctx, "persona_id", ""), 96)
+            if not ctx_persona:
+                if not admin_read_all:
+                    return False
+            elif persona_id != ctx_persona:
+                return False
+    return True
+
+
 def evaluate_memory_lifecycle(
     memory: MemoryRecord,
     ctx: SessionContext,
