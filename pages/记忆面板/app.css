@@ -1053,7 +1053,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   box-shadow: var(--shadow);
 }
 .inline-confirm h2 { margin: 0; font-size: 16px; }
-.inline-confirm p { margin: 10px 0 18px; color: var(--text-2); font-size: 13px; line-height: 1.6; }
+.inline-confirm p { margin: 10px 0 18px; color: var(--text-2); font-size: 13px; line-height: 1.6; white-space: pre-line; max-height: 55vh; overflow-y: auto; }
 .inline-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .inline-confirm-actions button { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text); cursor: pointer; }
 .inline-confirm-actions button.is-primary { border-color: var(--accent-line); color: var(--accent-2); background: var(--accent-soft); }
