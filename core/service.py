@@ -7940,6 +7940,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             "source_surface_weights": self._source_surface_weights(),
             "source_surface_registry": list(self._source_surface_names()),
+            "materialize_candidate_limit": max(
+                200, min(5000, self.config.int("retrieval_advanced.materialize_candidate_limit", 2000))
+            ),
+            "fts_candidate_limit": max(
+                100, min(5000, self.config.int("retrieval_advanced.fts_candidate_limit", 1200))
+            ),
             "current_window_candidate_limit": self.config.int("retrieval.current_window_candidate_limit", 600),
             "keyword_fallback_min_fts_candidates": self.config.int(
                 "retrieval.keyword_fallback_min_fts_candidates", 80
@@ -8465,6 +8471,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             embedding_weight=self.config.float("retrieval.embedding_weight", 0.55),
             embedding_timeout_ms=self._embedding_timeout_ms(),
             embedding_max_text_chars=self.config.int("retrieval.embedding_max_text_chars", 1200),
+            materialize_candidate_limit=max(
+                200, min(5000, self.config.int("retrieval_advanced.materialize_candidate_limit", 2000))
+            ),
+            fts_candidate_limit=max(
+                100, min(5000, self.config.int("retrieval_advanced.fts_candidate_limit", 1200))
+            ),
             current_window_candidate_limit=self.config.int("retrieval.current_window_candidate_limit", 600),
             keyword_fallback_min_fts_candidates=self.config.int(
                 "retrieval.keyword_fallback_min_fts_candidates", 80
@@ -13456,6 +13468,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "evidence_gate_passed": evidence_gate_passed,
                     "raw_timeline_preserved": not evidence_gate_passed,
                     "quality_warnings": list((payload or {}).get("_quality_warnings") or []),
+                    "cleanup_warnings": self.summarizer.cleanup_warnings(payload or {}),
                     "style_warnings": self.summarizer.style_warnings(payload or {}),
                     "canonical_summary": clean_text((payload or {}).get("canonical_summary"), 2000),
                     "persona_summary": clean_text((payload or {}).get("persona_summary") or (payload or {}).get("summary"), 2000),
@@ -22227,6 +22240,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     query=intent.query,
                     selected_memory_ids=static_included_memory_ids,
                     blocked_reasons=blocked,
+                    retrieval_info=self._injection_log_retrieval_info(retrieval_path_info),
                     injection_chars=len(injection),
                     user_id=ctx.user_id,
                     bot_id=ctx.bot_id,
@@ -22265,6 +22279,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     query="",
                     selected_memory_ids=static_included_memory_ids,
                     blocked_reasons=blocked,
+                    retrieval_info=self._injection_log_retrieval_info(retrieval_path_info),
                     injection_chars=len(injection),
                     user_id=ctx.user_id,
                     bot_id=ctx.bot_id,
@@ -22454,11 +22469,39 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 query=intent.query,
                 selected_memory_ids=included_memory_ids,
                 blocked_reasons=blocked[:30],
+                retrieval_info=self._injection_log_retrieval_info(retrieval_path_info),
                 injection_chars=len(injection),
                 user_id=ctx.user_id,
                 bot_id=ctx.bot_id,
             )
         return injection
+
+    @staticmethod
+    def _injection_log_retrieval_info(retrieval_path_info: dict[str, Any] | None) -> dict[str, Any]:
+        info = dict(retrieval_path_info) if isinstance(retrieval_path_info, dict) else {}
+        path = clean_text(info.get("path"), 60)
+        reason = clean_text(info.get("reason"), 180)
+        if "rerank_applied" in info:
+            rerank_applied = bool(info.get("rerank_applied"))
+        else:
+            rerank_applied = path == "rerank" and reason == "rerank_applied"
+        payload: dict[str, Any] = {
+            "path": path,
+            "reason": reason,
+            "rerank_applied": rerank_applied,
+            "slot_counts": info.get("slot_counts") if isinstance(info.get("slot_counts"), dict) else {},
+            "slot_limits": info.get("slot_limits") if isinstance(info.get("slot_limits"), dict) else {},
+            "capped_slots": list(info.get("capped_slots") or []) if isinstance(info.get("capped_slots"), (list, tuple)) else [],
+        }
+        mode = clean_text(info.get("mode"), 40)
+        if mode:
+            payload["mode"] = mode
+        route_layer = clean_text(info.get("route_layer"), 60)
+        if route_layer:
+            payload["route_layer"] = route_layer
+        if isinstance(info.get("recall_gate"), dict):
+            payload["recall_gate"] = dict(info["recall_gate"])
+        return payload
 
     async def _turn_memory_revision(self, *, fresh_if_untracked: bool = False) -> str:
         """Turn-local memoized memory_revision(), automatically invalidated on any in-process write."""
@@ -23146,6 +23189,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             and turn_signal.low_information
             and turn_signal.kind == "affection"
             and self._context_bool(ctx, "suppress_memory_on_low_information", True)
+            and not self._message_requests_memory_context(ctx.message_text)
         )
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         freeze_generation = getattr(self, "_frozen_core_generation", 0)
@@ -23278,7 +23322,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 {"id": "", "reason": "companion_v2_dedup:recent_cross_window_suppressed", "content": ""}
             )
         time_intent = await self._resolve_turn_time_intent(
-            ctx, ctx.message_text, event=event, req=req
+            ctx,
+            ctx.message_text,
+            event=event,
+            req=req,
+            allow_standalone_laya=not skip_long_memory,
+            allow_aux_llm=not skip_long_memory,
         )
         decision = self._memory_route_decision(
             ctx,
@@ -23391,6 +23440,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         query="",
                         selected_memory_ids=actual_injected_memory_ids if published else [],
                         blocked_reasons=blocked,
+                        retrieval_info=self._injection_log_retrieval_info(retrieval_path_info),
                         injection_chars=total_injected_chars if published else 0,
                         user_id=ctx.user_id,
                         bot_id=ctx.bot_id,
@@ -23787,16 +23837,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "selected_memory_ids": actual_injected_memory_ids if published else [],
                 "blocked_reasons": blocked[:30],
                 "injection_chars": total_injected_chars if published else 0,
-                "retrieval_info": {
-                    "slot_counts": retrieval_path_info.get("slot_counts", {}),
-                    "slot_limits": retrieval_path_info.get("slot_limits", {}),
-                    "capped_slots": retrieval_path_info.get("capped_slots", []),
-                    **(
-                        {"recall_gate": retrieval_path_info["recall_gate"]}
-                        if isinstance(retrieval_path_info.get("recall_gate"), dict)
-                        else {}
-                    ),
-                },
+                "retrieval_info": self._injection_log_retrieval_info(retrieval_path_info),
                 "user_id": ctx.user_id,
                 "bot_id": ctx.bot_id,
             }
@@ -29331,6 +29372,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "summary_quality": summary_quality,
             "evidence_gate_passed": summary_quality == "normal",
             "quality_warnings": list(payload.get("_quality_warnings") or []),
+            "cleanup_warnings": self.summarizer.cleanup_warnings(payload),
             "style_warnings": self.summarizer.style_warnings(payload),
         }
         from .source_evidence import message_source_version

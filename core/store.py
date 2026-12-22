@@ -1195,7 +1195,7 @@ class MemoryStore(SummaryBatchStore):
                 if norm_role == "pool":
                     pragmas["cache_size"] = -min(abs_kb, 8192)
                 elif norm_role == "read":
-                    pragmas["cache_size"] = -min(abs_kb, 16384)
+                    pragmas["cache_size"] = -min(abs_kb, 65536)
             return pragmas
         pragmas = _sqlite_connection_pragmas(role=norm_role)
         pragmas.setdefault("synchronous", "NORMAL")

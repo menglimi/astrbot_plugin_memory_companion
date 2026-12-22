@@ -424,6 +424,10 @@ class MemorySummarizer:
         """Advisory style notices that never bury a grounded summary in pending."""
         return list(payload.get("_style_warnings") or [])
 
+    def cleanup_warnings(self, payload: dict[str, Any]) -> list[str]:
+        """Informational notices for safely trimmed child items without downgrading summary quality."""
+        return list(payload.get("_cleanup_warnings") or [])
+
     def repairable_style_warnings(self, payload: dict[str, Any]) -> list[str]:
         """Style notices that merit at most one lightweight repair pass."""
         return list(payload.get("_repairable_style_warnings") or [])
@@ -1601,19 +1605,27 @@ class MemorySummarizer:
         # ``_validation_warnings`` and downgrades the memory to an evidence
         # candidate instead of discarding the conversation.
         errors: list[str] = list(self_fact_errors)
-        warnings: list[str] = list(self_fact_warnings)
+        warnings: list[str] = []
+        cleanup_warnings: list[str] = []
         style_warnings: list[str] = []
         repairable_style_warnings: list[str] = []
+        for item in self_fact_warnings:
+            if "已剔除" in item or "已从本批事实中剔除" in item:
+                cleanup_warnings.append(item)
+            else:
+                warnings.append(item)
         for item in assertion_warnings:
             if "超出每批上限" in item:
                 style_warnings.append(item)
+            elif "已从本批剔除" in item or "已剔除" in item:
+                cleanup_warnings.append(item)
             else:
                 warnings.append(item)
         raw_facts = payload.get("key_facts") or payload.get("facts") or []
         raw_facts = raw_facts if isinstance(raw_facts, list) else [raw_facts]
         if len(raw_facts) > len(key_facts_with_refs):
             detail = "；".join(dict.fromkeys(dropped_facts))[:200]
-            warnings.append("部分关键事实没有有效引用或不受原文支持，已从本批事实中剔除" + (f"（{detail}）" if detail else ""))
+            cleanup_warnings.append("部分关键事实没有有效引用或不受原文支持，已从本批事实中剔除" + (f"（{detail}）" if detail else ""))
         if any(ref not in valid_ids for ref in normalized_refs):
             errors.append("summary_refs 含本批次不存在的 event_id")
         injection_event_ids = [
@@ -1675,12 +1687,14 @@ class MemorySummarizer:
             or llm_flagged_injection
         )
         deduped_warnings = list(dict.fromkeys(warnings))
+        deduped_cleanup = list(dict.fromkeys(cleanup_warnings))
         deduped_style = list(dict.fromkeys(style_warnings))
         payload["_validation_errors"] = errors
         payload["_quality_warnings"] = deduped_warnings
+        payload["_cleanup_warnings"] = deduped_cleanup
         payload["_style_warnings"] = deduped_style
         payload["_repairable_style_warnings"] = list(dict.fromkeys(repairable_style_warnings))
-        payload["_validation_warnings"] = list(dict.fromkeys([*deduped_warnings, *deduped_style]))
+        payload["_validation_warnings"] = list(dict.fromkeys([*deduped_warnings, *deduped_style, *deduped_cleanup]))
         payload["summary_refs"] = refs
         payload["no_memory_reason"] = clean_text(payload.get("no_memory_reason"), 500)
         payload.update(

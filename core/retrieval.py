@@ -294,6 +294,7 @@ ProviderCircuitBreaker = RerankCircuitBreaker
 
 class RetrievalEngine:
     DEFAULT_MATERIALIZE_LIMIT = 2000
+    DEFAULT_FTS_CANDIDATE_LIMIT = 1200
     MAX_BLOCKED_INDEX_PER_RULE = 5000
     # Recall sources that were selected because of the query itself. The
     # importance-priority and current-window scans are session state, not query
@@ -328,6 +329,8 @@ class RetrievalEngine:
         embedding_max_text_chars: int = 1200,
         current_window_candidate_limit: int = 600,
         keyword_fallback_min_fts_candidates: int = 80,
+        materialize_candidate_limit: int | None = None,
+        fts_candidate_limit: int | None = None,
         knowledge_graph_enabled: bool = True,
         knowledge_graph_expansion_limit: int = 12,
         private_topology_enabled: bool = True,
@@ -391,6 +394,16 @@ class RetrievalEngine:
         self.embedding_weight = max(0.0, min(2.0, float(embedding_weight or 0.0)))
         self.embedding_timeout_ms = bounded_model_call_timeout_ms(embedding_timeout_ms)
         self.embedding_max_text_chars = max(200, int(embedding_max_text_chars or 1200))
+        self._materialize_candidate_limit_override = (
+            max(200, min(5000, int(materialize_candidate_limit)))
+            if materialize_candidate_limit is not None
+            else None
+        )
+        self.fts_candidate_limit = (
+            max(100, min(5000, int(fts_candidate_limit)))
+            if fts_candidate_limit is not None
+            else self.DEFAULT_FTS_CANDIDATE_LIMIT
+        )
         self.current_window_candidate_limit = max(1, int(current_window_candidate_limit or 600))
         self.keyword_fallback_min_fts_candidates = max(
             0,
@@ -407,7 +420,12 @@ class RetrievalEngine:
         self.relax_keyword_min_hits = bool(relax_keyword_min_hits)
         # proactive_message_score_penalty：proactive_message（主动消息原文）类记忆的评分乘数。
         # 1.0=不降权（历史行为）；<1.0 降权；0=完全排除。
-        self.proactive_message_score_penalty = max(0.0, min(1.0, float(proactive_message_score_penalty or 1.0)))
+        raw_proactive_penalty = (
+            1.0
+            if proactive_message_score_penalty is None
+            else float(proactive_message_score_penalty)
+        )
+        self.proactive_message_score_penalty = max(0.0, min(1.0, raw_proactive_penalty))
         # dedupe_content_ratio：检索结果内容级去重阈值（规范化文本 difflib ratio）。
         # 0.0=关闭（历史行为）；>0 时同主题高相似候选只保留评分最高的一条。
         self.dedupe_content_ratio = max(0.0, min(1.0, float(dedupe_content_ratio or 0.0)))
@@ -498,12 +516,25 @@ class RetrievalEngine:
             "path": "basic",
             "provider_id": self.rerank_provider_id,
             "reason": "not_started",
+            "rerank_applied": False,
             "embedding_enabled": self.embedding_enabled,
             "embedding_provider_id": self.embedding_provider_id,
             "embedding_reason": "not_started",
             "private_topology_enabled": self.private_topology_enabled,
             "group_topology_enabled": self.group_topology_enabled,
         }
+
+    @property
+    def materialize_candidate_limit(self) -> int:
+        if self._materialize_candidate_limit_override is None:
+            return max(1, int(self.DEFAULT_MATERIALIZE_LIMIT))
+        # Keep test monkeypatching of RetrievalEngine.DEFAULT_MATERIALIZE_LIMIT working.
+        if (
+            int(type(self).DEFAULT_MATERIALIZE_LIMIT) != 2000
+            and self._materialize_candidate_limit_override == 2000
+        ):
+            return max(1, int(type(self).DEFAULT_MATERIALIZE_LIMIT))
+        return self._materialize_candidate_limit_override
 
     async def search(
         self,
@@ -1075,6 +1106,7 @@ class RetrievalEngine:
                 "path": "basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "no_candidates",
+                "rerank_applied": False,
                 "candidate_count": 0,
                 **self._rank_path_info,
             }
@@ -1085,6 +1117,7 @@ class RetrievalEngine:
                 "path": "basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "mode_basic",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1097,6 +1130,7 @@ class RetrievalEngine:
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "latency_budget_spent",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1108,6 +1142,7 @@ class RetrievalEngine:
                 "path": path,
                 "provider_id": self.rerank_provider_id,
                 "reason": "no_rerank_provider",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1121,6 +1156,7 @@ class RetrievalEngine:
                 "path": path,
                 "provider_id": self.rerank_provider_id,
                 "reason": "rerank_skipped_empty_query",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 **self._rank_path_info,
             }
@@ -1147,6 +1183,7 @@ class RetrievalEngine:
                 "path": path,
                 "provider_id": self.rerank_provider_id,
                 "reason": "rerank_skipped_no_valid_documents",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 "rerank_pool": 0,
                 "rerank_filtered": filtered_count,
@@ -1165,6 +1202,7 @@ class RetrievalEngine:
                     "path": "fallback_basic",
                     "provider_id": self.rerank_provider_id,
                     "reason": "rerank_circuit_open",
+                    "rerank_applied": False,
                     "candidate_count": len(ranked),
                     "rerank_pool": len(rerank_pool),
                     "rerank_filtered": filtered_count,
@@ -1188,6 +1226,7 @@ class RetrievalEngine:
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": f"rerank_error:{type(error).__name__}:{clean_text(error, 160)}",
+                "rerank_applied": False,
                 "rerank_error_type": type(error).__name__,
                 "rerank_timeout_ms": self.rerank_timeout_ms,
                 "candidate_count": len(ranked),
@@ -1207,6 +1246,7 @@ class RetrievalEngine:
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
                 "reason": "rerank_empty_response",
+                "rerank_applied": False,
                 "candidate_count": len(ranked),
                 "rerank_pool": len(rerank_pool),
                 "rerank_filtered": filtered_count,
@@ -1270,6 +1310,7 @@ class RetrievalEngine:
             "path": "rerank",
             "provider_id": self.rerank_provider_id or "<auto>",
             "reason": "rerank_applied",
+            "rerank_applied": True,
             "candidate_count": len(ranked),
             "rerank_pool": len(rerank_pool),
             "rerank_filtered": filtered_count,
@@ -2561,7 +2602,7 @@ class RetrievalEngine:
                     or self.policy.admin_read_all
                 )
                 bundle_kwargs: dict[str, Any] = {
-                    "materialize_limit": self.DEFAULT_MATERIALIZE_LIMIT,
+                    "materialize_limit": self.materialize_candidate_limit,
                     "current_window": {
                         "scope": ctx.scope,
                         "session_id": ctx.session_id,
@@ -2576,9 +2617,9 @@ class RetrievalEngine:
                         "limit": self.current_window_candidate_limit,
                     },
                     "fts_terms": fetch_terms,
-                    "fts_limit": 1200,
+                    "fts_limit": self.fts_candidate_limit,
                     "keyword_terms": fetch_terms,
-                    "keyword_limit": 1200,
+                    "keyword_limit": self.fts_candidate_limit,
                     "keyword_fallback_min_fts": self.keyword_fallback_min_fts_candidates,
                     "time_window": time_window_spec,
                     "include_pending": include_pending,
@@ -2641,7 +2682,7 @@ class RetrievalEngine:
                 try:
                     return await self.store.list_fts_candidate_memories(
                         fetch_terms,
-                        limit=1200,
+                        limit=self.fts_candidate_limit,
                         include_pending=include_pending,
                         owner_bot_id="" if self.policy.admin_read_all else ctx.bot_id,
                         scope="" if self.policy.admin_read_all else ctx.scope,
@@ -2655,7 +2696,7 @@ class RetrievalEngine:
                 except TypeError:
                     return await self.store.list_fts_candidate_memories(
                         fetch_terms,
-                        limit=1200,
+                        limit=self.fts_candidate_limit,
                         include_pending=include_pending,
                     )
 
@@ -2667,7 +2708,7 @@ class RetrievalEngine:
                 fb_target,
             ) = await asyncio.gather(
                 self.store.list_candidate_memories(
-                    limit=self.DEFAULT_MATERIALIZE_LIMIT,
+                    limit=self.materialize_candidate_limit,
                     include_pending=include_pending,
                 ),
                 self.store.list_current_window_candidate_memories(
@@ -2688,7 +2729,7 @@ class RetrievalEngine:
             fb_keyword = (
                 await self.store.list_keyword_candidate_memories(
                     fetch_terms,
-                    limit=1200,
+                    limit=self.fts_candidate_limit,
                     include_pending=include_pending,
                 )
                 if fb_use_keyword
@@ -2985,6 +3026,20 @@ class RetrievalEngine:
                     continue
                 if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
                     reason = "profile_intent_not_requested"
+                    prefiltered[reason] = prefiltered.get(reason, 0) + 1
+                    self._record_blocked_index_entry(
+                        blocked_index,
+                        reason,
+                        memory_id,
+                        reason=reason,
+                        stage=self._prefilter_rule_stage(reason),
+                    )
+                    continue
+                if (
+                    memory_type == "proactive_message"
+                    and self.proactive_message_score_penalty <= 0.0
+                ):
+                    reason = "proactive_message_excluded"
                     prefiltered[reason] = prefiltered.get(reason, 0) + 1
                     self._record_blocked_index_entry(
                         blocked_index,
@@ -3526,6 +3581,12 @@ class RetrievalEngine:
         if time_intent is not None and time_intent.active:
             fetched_records = [
                 rec for rec in fetched_records if self._memory_overlaps_time_window(rec, time_intent)
+            ]
+        if self.proactive_message_score_penalty <= 0.0:
+            fetched_records = [
+                rec
+                for rec in fetched_records
+                if clean_text(getattr(rec, "memory_type", ""), 80).lower() != "proactive_message"
             ]
         visible_candidates, _vis_blocked = await self.filter_visible_candidates(
             fetched_records,
