@@ -688,6 +688,16 @@ button.kpi.is-link:hover { border-color: var(--border-strong); }
 }
 
 .pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.botlife-date-pills.is-expanded {
+  max-height: 200px;
+  overflow-y: auto;
+  align-content: flex-start;
+  padding-right: 4px;
+}
+.botlife-dates-toggle {
+  border-style: dashed;
+  color: var(--accent-2);
+}
 
 /* ---------- 按钮 ---------- */
 .btn {
