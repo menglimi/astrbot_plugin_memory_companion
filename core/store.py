@@ -7138,7 +7138,7 @@ class MemoryStore(SummaryBatchStore):
             if low_only:
                 query += " AND sensitivity='low'"
             else:
-                query += " AND sensitivity IN ('low', 'sensitive')"
+                query += " AND sensitivity IN ('low', 'sensitive', 'high')"
             # Read a bounded superset before filtering scope, suppression,
             # confidence and freshness.  The bridge never sees rejected rows.
             query += " ORDER BY confidence DESC, updated_at DESC LIMIT ?"
@@ -7170,7 +7170,7 @@ class MemoryStore(SummaryBatchStore):
                     ):
                         continue
                 elif (
-                    clean_text(row["sensitivity"], 24).lower() not in {"low", "sensitive"}
+                    clean_text(row["sensitivity"], 24).lower() not in {"low", "sensitive", "high"}
                     or _has_hard_safety_or_credential_redline(claim_summary)
                 ):
                     continue
