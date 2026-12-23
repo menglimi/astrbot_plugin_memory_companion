@@ -900,6 +900,10 @@ main { padding: 8px clamp(18px, 2.5vw, 36px) 64px; }
   transform: translateX(0);
   pointer-events: auto;
 }
+html:has(#drawer:not([hidden])) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 .drawer > .close {
   position: absolute; top: 12px; right: 14px; width: 34px; height: 34px;
   border-radius: 50%; border: 1px solid var(--line); background: var(--drawer-card);
@@ -2306,8 +2310,7 @@ html, body {
 }
 
 html:has(.cfg-search-overlay.is-open),
-html:has(dialog[open]),
-html:has(#drawer:not([hidden])) {
+html:has(dialog[open]) {
   overflow: hidden;
   overscroll-behavior: none;
 }

@@ -593,7 +593,9 @@ function applyDensity(density, options) {
   }
   if (opts.persist === true) {
     state.manualDensityToggled = true;
-    request("POST", "ui-preferences/save", null, { density: next }).catch(() => {});
+    request("POST", "ui-preferences/save", null, { density: next }).catch(() => {
+      toast("密度已切换，但保存偏好到服务端失败");
+    });
   }
   return next;
 }
