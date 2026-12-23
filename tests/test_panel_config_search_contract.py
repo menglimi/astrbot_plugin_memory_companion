@@ -462,10 +462,11 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
         self.assertIn("min-height: 360px;", body_rule.group(1))
         self.assertIn("@media (max-height: 620px)", self.app_css)
 
-        # cinema 终端模式弹窗底色/头部/页脚使用不透明档案纸底，避免 58% 半透明浑浊
+        # cinema 终端模式弹窗底色/头部/页脚使用语义化不透明主题底色（深/浅双态自适应，杜绝硬编码米白漏出）
         cinema_dialog = re.search(r'html\[data-ui-mode="cinema"\]\s+\.cfg-search-dialog\s*\{([^}]*)\}', self.app_css)
         self.assertIsNotNone(cinema_dialog)
-        self.assertIn("background: #f4f1ea;", cinema_dialog.group(1))
+        self.assertIn("background: var(--surface);", cinema_dialog.group(1))
+        self.assertNotIn("#f4f1ea", cinema_dialog.group(1))
         self.assertIn('html[data-ui-mode="cinema"] .cfg-search-head', self.app_css)
         self.assertIn('html[data-ui-mode="cinema"] .cfg-search-foot', self.app_css)
 

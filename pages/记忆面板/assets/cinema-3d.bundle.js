@@ -4050,32 +4050,32 @@ void main() {
 function Rg(){if(!zh){zh=new Gs().loadAsync(Ag).catch(err=>{zh=null;throw err})}return zh}
 function Cg(){if(!kh){kh=new Gs().loadAsync(wg).catch(err=>{kh=null;throw err})}return kh}
 function mcPrefersReducedMotion(){try{if(document.documentElement?.dataset?.motion==="off")return!0;return Boolean(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches)}catch{return!1}}
-function mcResolveSceneColors(){const root=document.documentElement,isLight=root?.dataset?.theme==="light",fallbackBg=isLight?"#f4f5f8":"#0b0d12",fallbackGround=isLight?"#e6e9f1":"#151a23";let bg=fallbackBg,ground=fallbackGround;try{const cs=window.getComputedStyle(root),rawBg=cs.getPropertyValue("--bg").trim(),rawGround=cs.getPropertyValue("--surface-2").trim();if(rawBg)bg=rawBg;if(rawGround)ground=rawGround}catch{}const safeColor=(val,fb)=>{try{return new ye(val)}catch{return new ye(fb)}};return{isLight,bg:safeColor(bg,fallbackBg),ground:safeColor(ground,fallbackGround)}}
+function mcResolveSceneColors(){const root=document.documentElement,isLight=root?.dataset?.theme==="light",fallbackBg=isLight?"#f4f5f8":"#0b0d12",fallbackGround=isLight?"#d6dce8":"#151a23";let bg=fallbackBg,ground=fallbackGround;try{const cs=window.getComputedStyle(root),rawBg=cs.getPropertyValue("--bg").trim(),rawGround=cs.getPropertyValue("--surface-2").trim();if(rawBg)bg=rawBg;if(rawGround)ground=rawGround}catch{}const safeColor=(val,fb)=>{try{return new ye(val)}catch{return new ye(fb)}};const groundCol=safeColor(ground,fallbackGround);if(isLight)groundCol.lerp(new ye("#cdd5e3"),.45);return{isLight,bg:safeColor(bg,fallbackBg),ground:groundCol}}
 function bp(r){r.traverse(e=>{e.isMesh&&(e.castShadow=!0,e.receiveShadow=!0,Array.isArray(e.material)?e.material=e.material.map(t=>t&&typeof t.clone==="function"?t.clone():t):e.material&&typeof e.material.clone==="function"&&(e.material=e.material.clone()))})}
 function Sp(r){if(!r)return;r.traverse(e=>{if(!e.isMesh)return;const mats=Array.isArray(e.material)?e.material:[e.material];mats.forEach(n=>{n&&typeof n.dispose==="function"&&n.dispose()})})}
 async function Ig(r){
   if(!r)return null;
+  let palette=mcResolveSceneColors();
   let e=new zs({antialias:!0,alpha:!0,powerPreference:"high-performance"});
   e.setPixelRatio(Math.min(window.devicePixelRatio||1,1.45));
   e.outputColorSpace=lt;
   e.toneMapping=Ar;
-  e.toneMappingExposure=1.08;
+  e.toneMappingExposure=palette.isLight?.92:1.08;
   const canvasEl=e.domElement;
   canvasEl.setAttribute("aria-label","\u4E09\u7EF4\u8BB0\u5FC6\u6863\u6848\u9635\u5217\uFF0C\u53EF\u62D6\u52A8\u65CB\u8F6C\u548C\u6EDA\u8F6E\u7F29\u653E");
   r.replaceChildren(canvasEl);
-  let palette=mcResolveSceneColors();
   let t=new hr;
   t.fog=new cr(palette.bg,14,30);
   let n=new ct(31,1,.1,80);
   n.position.set(8.8,5.8,14.5);
   n.lookAt(0,-.6,0);
-  const hemi=new Mr(palette.isLight?"#fffaf1":"#dfe7ff",palette.isLight?"#8f8878":"#3b4459",palette.isLight?2.2:1.6);
+  const hemi=new Mr(palette.isLight?"#f7f9fc":"#dfe7ff",palette.isLight?"#6d7484":"#3b4459",palette.isLight?1.55:1.6);
   t.add(hemi);
-  let i=new An(palette.isLight?"#fff8ea":"#f0f4ff",palette.isLight?3.3:2.5);
+  let i=new An(palette.isLight?"#fff6e8":"#f0f4ff",palette.isLight?2.2:2.5);
   i.position.set(7,12,8);
   i.castShadow=!0;
   t.add(i);
-  let s=new An(palette.isLight?"#d6ded4":"#8ea2d4",1.1);
+  let s=new An(palette.isLight?"#b9c5d8":"#8ea2d4",palette.isLight?.85:1.1);
   s.position.set(-8,3,-6);
   t.add(s);
   const groundGeo=new qn(44,26);
@@ -4099,14 +4099,16 @@ async function Ig(r){
   const applyThemeColors=()=>{
     if(v)return;
     const next=mcResolveSceneColors();
+    e.toneMappingExposure=next.isLight?.92:1.08;
     if(t.fog)t.fog.color.copy(next.bg);
     groundMat.color.copy(next.ground);
-    hemi.color.set(next.isLight?"#fffaf1":"#dfe7ff");
-    hemi.groundColor.set(next.isLight?"#8f8878":"#3b4459");
-    hemi.intensity=next.isLight?2.2:1.6;
-    i.color.set(next.isLight?"#fff8ea":"#f0f4ff");
-    i.intensity=next.isLight?3.3:2.5;
-    s.color.set(next.isLight?"#d6ded4":"#8ea2d4");
+    hemi.color.set(next.isLight?"#f7f9fc":"#dfe7ff");
+    hemi.groundColor.set(next.isLight?"#6d7484":"#3b4459");
+    hemi.intensity=next.isLight?1.55:1.6;
+    i.color.set(next.isLight?"#fff6e8":"#f0f4ff");
+    i.intensity=next.isLight?2.2:2.5;
+    s.color.set(next.isLight?"#b9c5d8":"#8ea2d4");
+    s.intensity=next.isLight?.85:1.1;
   };
   const syncSize=(force=!1)=>{
     if(v)return!1;
@@ -4179,6 +4181,7 @@ async function Ig(r){
     t.remove(a);
     groundGeo.dispose();
     groundMat.dispose();
+    try{e.forceContextLoss()}catch{}
     e.dispose();
     if(canvasEl.parentNode)canvasEl.parentNode.removeChild(canvasEl);
   };
@@ -4226,25 +4229,25 @@ async function Ig(r){
 var Mp=[["fasteners","\u7D27\u56FA\u4EF6",2.75],["cover","\u900F\u660E\u76D6\u677F",1.85],["optical-lenses","\u6298\u5C04\u73AF\u7EC4",.75],["optical-core","\u5149\u5B66\u6838\u5FC3",-.15],["substrate","\u4FE1\u606F\u57FA\u677F",-1.1],["carrier","\u80CC\u677F\u4E0E\u6846\u67B6",-2.05]];
 async function Pg(r,e={}){
   if(!r)return null;
+  let palette=mcResolveSceneColors();
   let t=new zs({antialias:!0,alpha:!1,powerPreference:"high-performance"});
   t.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5));
   t.outputColorSpace=lt;
   t.toneMapping=Ar;
-  t.toneMappingExposure=1.05;
+  t.toneMappingExposure=palette.isLight?.94:1.05;
   const canvasEl=t.domElement;
   canvasEl.tabIndex=0;
   canvasEl.setAttribute("aria-label","\u6863\u6848\u4E09\u7EF4\u6A21\u578B\uFF0C\u53EF\u62D6\u52A8\u65CB\u8F6C\u3001\u65B9\u5411\u952E\u5E73\u79FB\u548C\u6EDA\u8F6E\u7F29\u653E");
   r.replaceChildren(canvasEl);
-  let palette=mcResolveSceneColors();
   let n=new hr;
   n.background=palette.bg.clone();
   n.fog=new cr(palette.bg.clone(),13.5,26.5);
-  const hemi=new Mr(palette.isLight?"#fffaf1":"#dfe7ff",palette.isLight?"#8f8878":"#3b4459",palette.isLight?2.2:1.65);
+  const hemi=new Mr(palette.isLight?"#f7f9fc":"#dfe7ff",palette.isLight?"#6d7484":"#3b4459",palette.isLight?1.6:1.65);
   n.add(hemi);
-  let i=new An(palette.isLight?"#fff8ea":"#f0f4ff",palette.isLight?3.2:2.4);
+  let i=new An(palette.isLight?"#fff6e8":"#f0f4ff",palette.isLight?2.25:2.4);
   i.position.set(7,12,8);
   n.add(i);
-  let s=new An(palette.isLight?"#d6ded4":"#8ea2d4",1.15);
+  let s=new An(palette.isLight?"#b9c5d8":"#8ea2d4",palette.isLight?.9:1.15);
   s.position.set(-8,3,-6);
   n.add(s);
   const groundGeo=new qn(44,26);
@@ -4277,15 +4280,17 @@ async function Pg(r,e={}){
   const applyThemeColors=()=>{
     if(h)return;
     const next=mcResolveSceneColors();
+    t.toneMappingExposure=next.isLight?.94:1.05;
     n.background=next.bg.clone();
     if(n.fog)n.fog.color.copy(next.bg);
     groundMat.color.copy(next.ground);
-    hemi.color.set(next.isLight?"#fffaf1":"#dfe7ff");
-    hemi.groundColor.set(next.isLight?"#8f8878":"#3b4459");
-    hemi.intensity=next.isLight?2.2:1.65;
-    i.color.set(next.isLight?"#fff8ea":"#f0f4ff");
-    i.intensity=next.isLight?3.2:2.4;
-    s.color.set(next.isLight?"#d6ded4":"#8ea2d4");
+    hemi.color.set(next.isLight?"#f7f9fc":"#dfe7ff");
+    hemi.groundColor.set(next.isLight?"#6d7484":"#3b4459");
+    hemi.intensity=next.isLight?1.6:1.65;
+    i.color.set(next.isLight?"#fff6e8":"#f0f4ff");
+    i.intensity=next.isLight?2.25:2.4;
+    s.color.set(next.isLight?"#b9c5d8":"#8ea2d4");
+    s.intensity=next.isLight?.9:1.15;
   };
   const syncSize=(force=!1)=>{
     if(h)return!1;
@@ -4312,6 +4317,7 @@ async function Pg(r,e={}){
     if(h||contextLost||document.hidden)return;
     if(!canvasEl.isConnected){dispose();return}
     u+=(d-u)*.075;
+    if(Math.abs(d-u)<.004&&u!==d){u=d;f(d?"\u5DF2\u62C6\u89E3":"\u5DF2\u7EC4\u88C5")}
     Mp.forEach(([R,,B])=>{const grp=p.get(R);if(grp)grp.position.z=B*u});
     l.update();
     t.render(n,o);
@@ -4346,6 +4352,7 @@ async function Pg(r,e={}){
     n.remove(a);
     groundGeo.dispose();
     groundMat.dispose();
+    try{t.forceContextLoss()}catch{}
     t.dispose();
     if(canvasEl.parentNode)canvasEl.parentNode.removeChild(canvasEl);
   };
@@ -4379,8 +4386,13 @@ async function Pg(r,e={}){
     let I={
       setExploded(L){
         d=L?1:0;
-        if(mcPrefersReducedMotion()){u=d;renderOnce()}
-        f(L?"\u6B63\u5728\u62C6\u89E3":u>.01?"\u6B63\u5728\u91CD\u7EC4":"\u5DF2\u7EC4\u88C5");
+        if(mcPrefersReducedMotion()||Math.abs(d-u)<.004){
+          u=d;
+          if(mcPrefersReducedMotion())renderOnce();
+          f(d?"\u5DF2\u62C6\u89E3":"\u5DF2\u7EC4\u88C5");
+          return;
+        }
+        f(L?"\u6B63\u5728\u62C6\u89E3":"\u6B63\u5728\u91CD\u7EC4");
       },
       reset(){
         l.target.set(0,0,0);

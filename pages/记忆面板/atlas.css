@@ -479,7 +479,7 @@ body:has(.atlas-root) .toast,
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 4px 3px 10px;
+  padding: 2px 2px 2px 10px;
   border-radius: var(--mc-radius-sm, 8px);
   background: var(--atlas-glass-strong);
   border: 1px solid var(--atlas-rim);
@@ -683,8 +683,8 @@ body:has(.atlas-root) .toast,
   max-height: calc(100% - 120px);
   overflow-y: auto;
   z-index: 16;
-  padding: 12px;
-  border-radius: var(--mc-radius-md, 12px);
+  padding: 10px;
+  border-radius: var(--mc-radius-lg, 16px);
   background: var(--atlas-glass-strong);
   border: 1px solid var(--atlas-rim);
   box-shadow: var(--atlas-shadow-lg);
@@ -716,7 +716,7 @@ body:has(.atlas-root) .toast,
   width: 100%;
   text-align: left;
   padding: 8px 10px;
-  border-radius: var(--mc-radius-xs, 6px);
+  border-radius: var(--mc-radius-sm, 8px);
   border: 1px solid var(--atlas-divider);
   background: var(--atlas-glass-soft);
   color: var(--atlas-ink);
@@ -770,12 +770,16 @@ body:has(.atlas-root) .toast,
   box-shadow: none;
 }
 
+.atlas-pop-grid #atlasHelpBtn {
+  grid-column: 1 / -1;
+}
+
 .atlas-edge-ctl {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding: 8px 9px;
-  border-radius: var(--mc-radius-sm, 8px);
+  padding: 6px;
+  border-radius: var(--mc-radius-md, 12px);
   border: 1px solid var(--atlas-divider);
   background: var(--atlas-glass-soft);
 }
@@ -2696,7 +2700,7 @@ body:has(.atlas-root) .toast,
   background: var(--ins-card);
   color: var(--ins-ink-2);
   border: 1px solid var(--ins-border);
-  border-radius: var(--mc-radius-xs, 6px);
+  border-radius: var(--mc-radius-sm, 8px);
   transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
 }
 

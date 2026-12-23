@@ -1071,7 +1071,7 @@ function showInlineConfirmation(title, message, confirmLabel, options) {
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       if (suspendedBusyLayer && suspendedBusyLayer.classList) {
         suspendedBusyLayer.classList.remove("is-suspended");
         suspendedBusyLayer = null;
@@ -1092,7 +1092,7 @@ function showInlineConfirmation(title, message, confirmLabel, options) {
       if (event.target === overlay || event.target.closest("[data-confirm-cancel]")) finish(false);
       if (event.target.closest("[data-confirm-ok]")) finish(true);
     });
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     document.body.appendChild(overlay);
     if (prefersReducedMotion()) {
       overlay.classList.add("is-open");
@@ -1496,11 +1496,53 @@ function syncPeopleLinks() {
   });
 }
 
+let themeSwitchRaf = 0;
+let themeSwitchTimer = 0;
+
 function applyTheme(theme, options = {}) {
-  state.theme = theme === "light" ? "light" : "dark";
-  document.documentElement.dataset.theme = state.theme;
-  if (document.documentElement.style) {
-    document.documentElement.style.colorScheme = state.theme;
+  const nextTheme = theme === "light" ? "light" : "dark";
+  const root = typeof document !== "undefined" ? document.documentElement : null;
+  const changed = Boolean(root && root.dataset && root.dataset.theme && root.dataset.theme !== nextTheme);
+  state.theme = nextTheme;
+  if (changed && root && root.classList && typeof root.classList.add === "function") {
+    if (themeSwitchRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(themeSwitchRaf);
+      themeSwitchRaf = 0;
+    }
+    if (themeSwitchTimer && typeof clearTimeout === "function") {
+      clearTimeout(themeSwitchTimer);
+      themeSwitchTimer = 0;
+    }
+    root.classList.add("is-theme-switching");
+  }
+  if (root && root.dataset) root.dataset.theme = state.theme;
+  if (root && root.style) {
+    root.style.colorScheme = state.theme;
+  }
+  if (changed && root && root.classList && typeof root.classList.remove === "function") {
+    void root.offsetHeight;
+    const clearSwitch = () => {
+      if (themeSwitchRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(themeSwitchRaf);
+        themeSwitchRaf = 0;
+      }
+      if (themeSwitchTimer && typeof clearTimeout === "function") {
+        clearTimeout(themeSwitchTimer);
+        themeSwitchTimer = 0;
+      }
+      root.classList.remove("is-theme-switching");
+    };
+    if (typeof requestAnimationFrame === "function") {
+      themeSwitchRaf = requestAnimationFrame(() => {
+        themeSwitchRaf = 0;
+        clearSwitch();
+      });
+    }
+    if (typeof setTimeout === "function") {
+      themeSwitchTimer = setTimeout(clearSwitch, 80);
+    } else if (!themeSwitchRaf) {
+      clearSwitch();
+    }
   }
   const label = $("#themeToggleLabel");
   if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
@@ -2904,10 +2946,17 @@ function ensureCinema3DBundle() {
   return cinema3DBundlePromise;
 }
 
+let assemblyViewerCloseTimer = 0;
+
 async function openAssemblyViewer(memoryId) {
   const viewer = $("#assemblyViewer");
   const canvas = $("#assemblyViewerCanvas");
   if (!viewer || !canvas) return;
+  if (assemblyViewerCloseTimer) {
+    window.clearTimeout(assemblyViewerCloseTimer);
+    assemblyViewerCloseTimer = 0;
+  }
+  if (viewer.classList) viewer.classList.remove("is-closing");
   const ticket = ++assemblyViewerTicket;
   // 先彻底销毁可能残存的上一轮三维实例，杜绝僵尸 60FPS WebGLRenderer / OrbitControls 泄漏
   state.assemblyViewer?.dispose?.();
@@ -2942,7 +2991,7 @@ async function openAssemblyViewer(memoryId) {
     if (ticket !== assemblyViewerTicket || viewer.hidden) return;
     if (!window.MemoryCinema3D?.mountAssemblyViewer) {
       canvas.innerHTML = '<span class="scene-loading">ASSEMBLY VIEWER / UNAVAILABLE</span>';
-      $("#assemblyViewerLoading").hidden = true;
+      $("#assemblyViewerLoading").hidden = false;
       $("#assemblyViewerRetry").hidden = false;
       return;
     }
@@ -2953,17 +3002,38 @@ async function openAssemblyViewer(memoryId) {
     return;
   }
   state.assemblyViewer = mounted;
-  $("#assemblyViewerLoading").hidden = true;
+  if (mounted) {
+    $("#assemblyViewerLoading").hidden = true;
+  } else {
+    $("#assemblyViewerLoading").hidden = false;
+    $("#assemblyViewerRetry").hidden = false;
+  }
 }
 
 function closeAssemblyViewer() {
   assemblyViewerTicket += 1;
+  if (assemblyViewerCloseTimer) {
+    window.clearTimeout(assemblyViewerCloseTimer);
+    assemblyViewerCloseTimer = 0;
+  }
   state.assemblyViewer?.dispose?.();
   state.assemblyViewer = null;
   const viewer = $("#assemblyViewer");
   if (viewer) {
-    viewer.hidden = true;
     viewer.setAttribute("aria-hidden", "true");
+    if (prefersReducedMotion() || viewer.hidden || !viewer.classList) {
+      if (viewer.classList) viewer.classList.remove("is-closing");
+      viewer.hidden = true;
+    } else {
+      viewer.classList.add("is-closing");
+      assemblyViewerCloseTimer = window.setTimeout(() => {
+        assemblyViewerCloseTimer = 0;
+        if (viewer.classList.contains("is-closing")) {
+          viewer.classList.remove("is-closing");
+          viewer.hidden = true;
+        }
+      }, 170);
+    }
   }
   document.body.classList.remove("assembly-viewer-open");
   const prev = assemblyViewerLastFocus;
@@ -3974,7 +4044,7 @@ function inspectSelectableRow(memory, index) {
         '<input type="checkbox" class="inspect-check" data-select-memory="' + esc(mid) + '" data-select-index="' + index + '"' + (checked ? " checked" : "") + ' aria-label="勾选此条记忆" />' +
       "</label>" +
       memoryRow(memory, index) +
-      '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点">✦ 在星图中定位</button>' +
+      '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点" aria-label="在星图中定位"><span class="inspect-atlas-jump-icon" aria-hidden="true">✦</span><span class="inspect-atlas-jump-label">在星图中定位</span></button>' +
     "</div>"
   );
 }
@@ -4085,7 +4155,7 @@ defineView("inspect", {
           "</label>" +
           '<span class="inspect-bulk-stat" id="inspectBulkStat">已选 <b>' + fmtInt(selectedCount) + "</b> / " + fmtInt(memories.length) + " 条</span>" +
           '<button class="btn is-sm is-ghost" type="button" id="inspectClearSelectBtn"' + (selectedCount ? "" : " hidden") + ">清空勾选</button>" +
-          '<span class="inspect-bulk-tip">勾选记忆可在底部批量归档、调重要度、导出或删除（支持 Shift 连选）</span>' +
+          '<span class="inspect-bulk-tip">勾选记忆可在底部批量归档、调重要度、导出或删除<span class="inspect-shift-hint">（支持 Shift 连选）</span></span>' +
         "</div>"
       : "";
 
@@ -4125,19 +4195,25 @@ defineView("inspect", {
         "</div>" +
       "</div>";
 
+    const secondaryFilterCount = [filters.memoryType, filters.visibility, filters.lifecycle].filter(Boolean).length;
+    const hasSecondaryFilter = secondaryFilterCount > 0;
+
     return (
       '<div class="grid" style="gap:14px">' +
-      '<section class="card is-tight">' +
-        (botPills ? '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-bottom:10px">' + botPills + "</div>" : "") +
-        '<div style="display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center">' +
+      '<section class="card is-tight inspect-filter-card">' +
+        (botPills ? '<div class="inspect-filter-row" style="margin-bottom:10px">' + botPills + "</div>" : "") +
+        '<div class="inspect-filter-row inspect-filter-primary">' +
           '<div class="pill-row">' + scopePills + "</div>" +
+          '<button class="btn is-sm is-ghost inspect-more-filters-btn' + (hasSecondaryFilter ? " is-active" : "") + '" type="button" id="inspectMoreFiltersBtn" aria-expanded="' + (hasSecondaryFilter ? "true" : "false") + '" aria-controls="inspectSecondaryFilters">更多筛选' + (secondaryFilterCount ? " (" + secondaryFilterCount + ")" : "") + "</button>" +
         "</div>" +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:10px">' +
-          '<div class="pill-row">' + typePills + "</div>" +
-        "</div>" +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:10px">' +
-          '<div class="pill-row">' + visPills + "</div>" +
-          '<div class="pill-row">' + lifePills + "</div>" +
+        '<div class="inspect-filter-secondary' + (hasSecondaryFilter ? " is-expanded" : "") + '" id="inspectSecondaryFilters">' +
+          '<div class="inspect-filter-row">' +
+            '<div class="pill-row">' + typePills + "</div>" +
+          "</div>" +
+          '<div class="inspect-filter-row">' +
+            '<div class="pill-row">' + visPills + "</div>" +
+            '<div class="pill-row">' + lifePills + "</div>" +
+          "</div>" +
         "</div>" +
         '<div class="inspect-search-bar">' +
           '<input id="inspectQuery" class="inspect-query-input" type="search" placeholder="按内容或证据过滤" value="' + esc(filters.q || "") + '" />' +
@@ -4252,6 +4328,16 @@ defineView("inspect", {
       if (incrementalScope === false) return;
       syncBatchCheckboxes(incrementalScope);
     };
+
+    const moreFiltersBtn = $("#inspectMoreFiltersBtn", node);
+    const secondaryFilters = $("#inspectSecondaryFilters", node);
+    if (moreFiltersBtn && secondaryFilters) {
+      moreFiltersBtn.addEventListener("click", () => {
+        const expanded = secondaryFilters.classList.toggle("is-expanded");
+        moreFiltersBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        moreFiltersBtn.classList.toggle("is-active", expanded || Boolean(filters.memoryType || filters.visibility || filters.lifecycle));
+      });
+    }
 
     $$("[data-filter-key]", node).forEach((button) => {
       button.addEventListener("click", () => {
@@ -10356,7 +10442,7 @@ function showHealthClinicPreviewModal(preview) {
     const finish = (choice) => {
       if (settled) return;
       settled = true;
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       overlay.removeEventListener("compositionstart", onCompositionStart);
       overlay.removeEventListener("compositionend", onCompositionEnd);
       overlay.classList.remove("is-open");
@@ -10383,7 +10469,7 @@ function showHealthClinicPreviewModal(preview) {
         finish("repair");
       }
     });
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     document.body.appendChild(overlay);
     if (typeof prefersReducedMotion === "function" && prefersReducedMotion()) {
       overlay.classList.add("is-open");
@@ -16940,7 +17026,9 @@ function applyPendingConfigFocus(rootNode) {
     onSettled: () => {
       const focusable =
         fieldEl.querySelector('.cfg-choice-card.is-active:not([disabled])') ||
-        fieldEl.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), button:not([disabled])');
+        fieldEl.querySelector(
+          'input:not([type="hidden"]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.cfg-range), select:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]), textarea:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]), button:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"])'
+        );
       if (focusable && typeof focusable.focus === "function") {
         try { focusable.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
       }
@@ -16989,9 +17077,9 @@ function mountConfigSearchTrigger() {
 function isTopLayerL0ModalOpen() {
   if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") return false;
   try {
-    if (document.querySelector(".inline-confirm-overlay")) return true;
+    if (document.querySelector(".inline-confirm-overlay:not(.is-closing)")) return true;
     if (document.querySelector("#mcBiOverlay:not([hidden])")) return true;
-    if (document.querySelector("#assemblyViewer:not([hidden])")) return true;
+    if (document.querySelector("#assemblyViewer:not([hidden]):not(.is-closing)")) return true;
   } catch (_) {}
   return false;
 }
@@ -18169,7 +18257,7 @@ function bindShell() {
     if (event && (event.isComposing || event.keyCode === 229)) return;
     if (configSearchState.open) return;
     const viewerEl = $("#assemblyViewer");
-    if (viewerEl && !viewerEl.hidden) {
+    if (viewerEl && !viewerEl.hidden && (!viewerEl.classList || !viewerEl.classList.contains("is-closing"))) {
       if (event.key === "Escape") {
         event.preventDefault();
         closeAssemblyViewer();
@@ -18230,6 +18318,7 @@ function bindShell() {
       }
     }
     if (event.key === "Escape" && !event.defaultPrevented) {
+      if (isTopLayerL0ModalOpen()) return;
       if (mobileMoreOpen) setMobileMoreOpen(false);
       closeDrawer();
       const box = $(".lightbox");

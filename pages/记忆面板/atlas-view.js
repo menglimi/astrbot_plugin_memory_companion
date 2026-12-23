@@ -7396,6 +7396,8 @@
     function syncDrawerOpenState() {
       const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
       const isOpen = Boolean(drawer && drawer.classList && drawer.classList.contains("is-open"));
+      const wasOpen = Boolean(st._wasDrawerOpen);
+      st._wasDrawerOpen = isOpen;
       if (els.root && els.root.classList) {
         els.root.classList.toggle("is-drawer-open", isOpen);
         const rootStyle = els.root.style;
@@ -7441,6 +7443,35 @@
       }
       if (isOpen) {
         hideTooltip();
+      } else if (
+        wasOpen &&
+        !st._closingPeekDrawer &&
+        (st.selected || (drawer && drawer.classList && drawer.classList.contains("is-atlas-inspector")))
+      ) {
+        if (drawer && drawer.classList) {
+          drawer.classList.remove("is-atlas-peek", "is-atlas-inspector");
+          if (drawer.dataset) {
+            delete drawer.dataset.atlasStage;
+            delete drawer.dataset.atlasStarColorway;
+          }
+        }
+        st.selected = null;
+        sync3DSelection();
+        if (st.probeResult && st.probeReturnOpen && els.probePanel) {
+          els.probePanel.hidden = false;
+          st.probeReturnOpen = false;
+          const activeCard = els.probeList && els.probeList.querySelector(".atlas-probe-hit.is-active");
+          if (activeCard && typeof activeCard.scrollIntoView === "function") {
+            activeCard.scrollIntoView({ block: "nearest" });
+          }
+        } else if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.restoreCameraVantage === "function") {
+          st.renderer3d.restoreCameraVantage(true);
+        } else if (st.savedCamera) {
+          const back = st.savedCamera;
+          st.savedCamera = null;
+          flyToWorld(back.x, back.y, back.zoom, { drawerOffset: false, durationMs: 480 });
+        }
+        markDirty();
       }
       if (st.legendItems && st.legendItems.length) {
         fitLegendStrip();
@@ -7473,14 +7504,19 @@
     async function closePeekDrawer(flyBack) {
       if (!(await confirmDiscardDirty())) return false;
       const drawer = document.getElementById("drawer");
-      if (drawer) {
-        drawer.classList.remove("is-atlas-peek", "is-atlas-inspector");
-        delete drawer.dataset.atlasStage;
-        delete drawer.dataset.atlasStarColorway;
+      st._closingPeekDrawer = true;
+      try {
+        if (drawer) {
+          drawer.classList.remove("is-atlas-peek", "is-atlas-inspector");
+          delete drawer.dataset.atlasStage;
+          delete drawer.dataset.atlasStarColorway;
+        }
+        st.selected = null;
+        if (typeof host.closeDrawer === "function") host.closeDrawer();
+        syncDrawerOpenState();
+      } finally {
+        st._closingPeekDrawer = false;
       }
-      if (typeof host.closeDrawer === "function") host.closeDrawer();
-      syncDrawerOpenState();
-      st.selected = null;
       sync3DSelection();
       if (st.probeResult && st.probeReturnOpen && els.probePanel) {
         els.probePanel.hidden = false;

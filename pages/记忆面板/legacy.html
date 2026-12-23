@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0d12" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <title>记忆面板 · 我会牢牢记住你</title>
   <script>
     (() => {
@@ -297,7 +298,8 @@
       <button type="button" id="assemblyViewerRetry" hidden>重试加载</button>
     </div>
     <footer class="assembly-viewer-foot">
-      <div><span>拖动旋转</span><span>滚轮缩放</span><span>右键平移</span></div>
+      <div class="assembly-hints-pointer"><span>拖动旋转</span><span>滚轮缩放</span><span>右键平移</span></div>
+      <div class="assembly-hints-touch"><span>单指旋转</span><span>双指缩放</span><span>双指平移</span></div>
       <span id="assemblyViewerState" class="assembly-viewer-state">已组装</span>
       <div class="assembly-actions">
         <button type="button" id="assemblyExplode" aria-pressed="false">拆解结构</button>
@@ -306,7 +308,7 @@
       </div>
     </footer>
   </section>
-  <div class="busy-layer" id="busyLayer" aria-hidden="true"><span class="busy-ring"></span><b id="busyText">正在处理…</b></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="busy-layer" id="busyLayer" aria-hidden="true"><div class="busy-card"><span class="busy-ring"></span><b id="busyText">正在处理…</b></div></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script>
     (() => {
       const KEY = "memory_companion_intro_shown";

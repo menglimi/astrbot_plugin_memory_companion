@@ -690,3 +690,294 @@ test(
     }
   }
 );
+
+// ============================================================================
+// 3. Console, Config & 3D Cinema UX Regressions: Static + Real Chromium E2E
+// ============================================================================
+
+test("Console, config & 3D cinema static contracts: favicons, cinema zero-beige, WebGL forceContextLoss, assembly state snap, atlas resize guard, and light WCAG AA", () => {
+  const appCss = readPanel("app.css");
+  const aclCss = readPanel("acl.css");
+  const atlasCss = readPanel("atlas.css");
+  const appJs = readPanel("app.js");
+  const atlasViewJs = readPanel("atlas-view.js");
+  const atlas3dJs = readPanel("atlas-3d.js");
+  const cinema3dJs = readPanel("assets/cinema-3d.bundle.js");
+
+  // 1) Favicon linked across console/router HTML entrypoints
+  for (const fname of ["legacy.html", "index.html", "modern.html"]) {
+    const html = readPanel(fname);
+    assert.match(html, /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="\.\/favicon\.svg"\s*\/?>/i, `${fname} must link ./favicon.svg`);
+  }
+
+  // 2) Zero legacy beige/olive hex or rgba leaks in ANY html[data-ui-mode="cinema"] rule across app.css
+  const legacyLeaks = [
+    "#f4f1ea", "#eae6dc", "#e8e5e1", "#f9f7f2", "#faf8f3", "#eae8df", "#59604b", "#24251f", "#39402d", "#f6f3ec", "#f2f0e9", "#a7b49a",
+    "rgba(73, 77, 61", "rgba(89, 96, 75", "rgba(36, 37, 31", "rgba(167, 180, 154", "rgba(232, 235, 224",
+  ];
+  for (const leak of legacyLeaks) {
+    assert.equal(appCss.toLowerCase().includes(leak.toLowerCase()), false, `app.css must not retain legacy cinema color ${leak}`);
+  }
+
+  // 3) Zero body:has(...) overflow-hidden scroll-lock on body itself; html:has(...) covers inline-confirm & assembly-viewer
+  assert.doesNotMatch(appCss, /body:has\([^)]*\)\s*[,{]/, "app.css must not lock overflow on body:has(...) itself");
+  assert.match(appCss, /html:has\(\.inline-confirm-overlay\.is-open\)/, "html scroll-lock must cover .inline-confirm-overlay.is-open");
+  assert.match(appCss, /body:has\(\.inline-confirm-overlay\.is-open\)\s+\.content/, ".content scroll-lock must cover .inline-confirm-overlay.is-open");
+  assert.match(appCss, /\.content\s*\{[^}]*scrollbar-gutter:\s*stable;/s, ".content must permanently reserve scrollbar-gutter: stable");
+
+  // 4) [hidden] guards for .assembly-viewer-loading and .perf-switch-bar + global [hidden]
+  assert.match(appCss, /\.assembly-viewer-loading\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(appCss, /\.perf-switch-bar\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(appCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+
+  // 5) Atomic theme switch (partial 15-selector 0.3s transition block removed)
+  assert.equal(appCss.includes("transition: background-color 0.3s var(--ease)"), false, "partial 0.3s theme transition tearing block must be removed");
+  assert.match(appCss, /html\.is-theme-switching\s*,[\s\S]*?transition:\s*none\s*!important;/);
+  assert.ok(appJs.includes('root.classList.add("is-theme-switching")'), "applyTheme must toggle is-theme-switching atomically");
+
+  // 6) #inspectBatchBar z-index 35 < --z-scrim (40)
+  const batchRule = /\.batch-bar\s*\{([^}]*)\}/.exec(appCss);
+  assert.ok(batchRule && /z-index:\s*35\s*;/.test(batchRule[1]), ".batch-bar z-index must be 35 (below --z-scrim: 40)");
+
+  // 7) Capture-phase Escape listener in showInlineConfirmation + L0 guard before closeDrawer
+  assert.ok(appJs.includes('document.addEventListener("keydown", onKeyDown, true);'));
+  assert.ok(appJs.includes('document.removeEventListener("keydown", onKeyDown, true);'));
+  assert.match(appJs, /if\s*\(event\.key\s*===\s*"Escape"\s*&&\s*!event\.defaultPrevented\)\s*\{\s*if\s*\(isTopLayerL0ModalOpen\(\)\)\s*return;/);
+
+  // 8) Deep-link ?config_path= skips aria-hidden / tabindex="-1" / .cfg-range
+  assert.ok(appJs.includes(':not([aria-hidden="true"]):not([tabindex="-1"]):not(.cfg-range)'));
+
+  // 9) cinema-3d.bundle.js: forceContextLoss() before .dispose() in BOTH Ig & Pg, state label snap, light-mode exposure
+  const forceLossCount = (cinema3dJs.match(/forceContextLoss\(\)/g) || []).length;
+  assert.ok(forceLossCount >= 2, `cinema-3d.bundle.js must call forceContextLoss() in both Ig and Pg, got ${forceLossCount}`);
+  assert.ok(cinema3dJs.includes('Math.abs(d-u)<.004&&u!==d'), "Pg tick() must snap u=d and emit final assembled/exploded state");
+  assert.ok(cinema3dJs.includes('toneMappingExposure=palette.isLight?.92:1.08'), "Ig must dial light-mode exposure to 0.92");
+  assert.ok(cinema3dJs.includes('toneMappingExposure=palette.isLight?.94:1.05'), "Pg must dial light-mode exposure to 0.94");
+
+  // 10) .terminal-scene-wrap .cinema-scene flush fill + cinema skeleton 0px + atlas-3d.js resize guard + atlas-view.js drawerClose sync
+  assert.match(appCss, /\.terminal-scene-wrap\s+\.cinema-scene\s*\{[^}]*height:\s*100%;[^}]*margin:\s*0;[^}]*border-bottom:\s*0;/);
+  assert.match(appCss, /html\[data-ui-mode="cinema"\]\s+\.skeleton\s*\{\s*border-radius:\s*0;\s*\}/);
+  assert.ok(atlas3dJs.includes("canvas.width !== bw || canvas.height !== bh"), "atlas-3d.js must guard canvas resize");
+  assert.ok(atlas3dJs.includes("render(perfNow())"), "atlas-3d.js must synchronously repaint on real resize");
+  assert.ok(atlasViewJs.includes("wasOpen &&") && atlasViewJs.includes("st._closingPeekDrawer"), "atlas-view.js must clear selection and restore camera on external drawerClose");
+
+  // 11) acl.css & atlas.css concentric geometry
+  assert.match(aclCss, /\.acl-bulk-bar\s*\{[^}]*border-radius:\s*var\(--mc-radius-md\);/s);
+  assert.match(aclCss, /\.acl-bulk-bar\s+\.btn\.is-sm\s*\{\s*border-radius:\s*var\(--mc-radius-xs\);\s*\}/);
+  assert.match(atlasCss, /\.atlas-search-wrap\s*\{[^}]*padding:\s*2px\s+2px\s+2px\s+10px;/s);
+  assert.match(atlasCss, /\.atlas-pop-grid\s+#atlasHelpBtn\s*\{\s*grid-column:\s*1\s*\/\s*-1;\s*\}/);
+  assert.match(atlasCss, /\.drawer\.is-atlas-inspector\s+\.btn\s*\{[^}]*border-radius:\s*var\(--mc-radius-sm,\s*8px\);/s);
+
+  // 12) Light-mode semantic badge tokens pass WCAG AA >= 4.5:1 on both #ffffff and #f4f6fa
+  const relLum = (hex) => {
+    const h = hex.replace("#", "");
+    const c = [0, 2, 4].map((i) => {
+      const v = parseInt(h.slice(i, i + 2), 16) / 255;
+      return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  };
+  const ratio = (a, b) => {
+    const l1 = relLum(a), l2 = relLum(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const lightSemBlock = /\[data-theme="light"\]\s*\{([^}]*--c-private:[^}]*)\}/.exec(appCss);
+  assert.ok(lightSemBlock, "app.css must define [data-theme='light'] semantic token overrides");
+  for (const tok of ["--c-private", "--c-group", "--c-personal", "--c-relation", "--c-fact", "--c-gold", "--c-external"]) {
+    const m = new RegExp(`${tok}:\\s*(#[0-9a-fA-F]{6})`).exec(lightSemBlock[1]);
+    assert.ok(m, `missing light token ${tok}`);
+    assert.ok(ratio(m[1], "#ffffff") >= 4.5, `${tok}(${m[1]}) vs #ffffff must reach WCAG AA >= 4.5:1`);
+    assert.ok(ratio(m[1], "#f4f6fa") >= 4.5, `${tok}(${m[1]}) vs #f4f6fa must reach WCAG AA >= 4.5:1`);
+  }
+});
+
+test(
+  "Real Chromium Desktop (1440x900) + Mobile (390x844) E2E: Escape drawer preservation, batch-bar scrim stacking, hidden overlays, config_path focus, Cinema light/dark contrast, mobile scroll lock, and inspect title layout",
+  { skip: !playwright, timeout: 90000 },
+  async () => {
+    const cfg = {
+      uiStyle: "legacy",
+      palette: "",
+      darkMode: true,
+      darkModeSaved: true,
+      failAssemblyGlbOnce: false,
+    };
+    const { server, baseUrl } = await startMockPanelServer(cfg);
+    let browser = null;
+    const pageErrors = [];
+
+    try {
+      browser = await playwright.chromium.launch({ headless: true });
+
+      // A) Desktop 1440x900 checks
+      const deskCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+      await deskCtx.addInitScript(() => {
+        try { sessionStorage.setItem("memory_companion_intro_shown", "1"); } catch (_) {}
+      });
+      const page = await deskCtx.newPage();
+      page.on("pageerror", (e) => pageErrors.push(`desk: ${e.message}`));
+
+      // A1) Inspect view: batch-bar z < scrim, Escape on confirm keeps drawer open, height parity, scrollbar-gutter stable
+      await page.goto(`${baseUrl}/legacy.html?mode=standard&view=inspect`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-memory="mem_001"]', { timeout: 8000 });
+      const desktopChecks = await page.evaluate(() => {
+        const searchBox = document.querySelector(".topbar-search");
+        const toolBtn = document.querySelector(".tool-btn");
+        const qInput = document.querySelector(".inspect-query-input");
+        const applyBtn = document.querySelector("#applyQueryBtn");
+        const batchBar = document.querySelector("#inspectBatchBar");
+        const scrim = document.querySelector("#scrim");
+        const content = document.querySelector("#content");
+        const loadingEl = document.querySelector("#assemblyViewerLoading");
+        loadingEl.hidden = true;
+        return {
+          searchH: Math.round(searchBox.getBoundingClientRect().height),
+          toolH: Math.round(toolBtn.getBoundingClientRect().height),
+          queryH: Math.round(qInput.getBoundingClientRect().height),
+          applyH: Math.round(applyBtn.getBoundingClientRect().height),
+          batchZ: Number(getComputedStyle(batchBar).zIndex),
+          scrimZ: Number(getComputedStyle(scrim).zIndex),
+          gutter: getComputedStyle(content).scrollbarGutter,
+          hiddenLoadingDisplay: getComputedStyle(loadingEl).display,
+        };
+      });
+      assert.equal(desktopChecks.searchH, 34);
+      assert.equal(desktopChecks.toolH, 34);
+      assert.equal(desktopChecks.queryH, 30);
+      assert.equal(desktopChecks.applyH, 30);
+      assert.ok(desktopChecks.batchZ < desktopChecks.scrimZ, `batchBar z=${desktopChecks.batchZ} must sit below scrim z=${desktopChecks.scrimZ}`);
+      assert.equal(desktopChecks.gutter, "stable");
+      assert.equal(desktopChecks.hiddenLoadingDisplay, "none");
+
+      // Open drawer, trigger delete confirmation dialog, press Escape -> confirm closes, drawer STAYS OPEN
+      await page.click('[data-memory="mem_001"]');
+      await page.waitForSelector("#drawer.is-open", { timeout: 5000 });
+      await page.click('button[data-delete-memory], #drawerDeleteBtn, .drawer-body button.is-danger');
+      await page.waitForSelector(".inline-confirm-overlay.is-open", { timeout: 5000 });
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector(".inline-confirm-overlay:not(.is-closing)"), null, { timeout: 5000 });
+      const drawerAfterConfirmEsc = await page.evaluate(() => document.getElementById("drawer").classList.contains("is-open"));
+      assert.equal(drawerAfterConfirmEsc, true, "Escape on confirmation dialog inside #drawer must NOT close #drawer");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.getElementById("drawer").classList.contains("is-open"), null, { timeout: 5000 });
+
+      // A2) Light & Dark Cinema Mode: zero beige leak on Ctrl+K, visible Light Cinema #configSearchBtn contrast
+      await page.goto(`${baseUrl}/legacy.html?mode=cinema&theme=dark&view=overview`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#configSearchBtn", { timeout: 8000 });
+      await page.keyboard.press("Control+k");
+      await page.waitForSelector(".cfg-search-overlay.is-open .cfg-search-dialog", { timeout: 5000 });
+      const darkCinemaDlg = await page.evaluate(() => {
+        const bg = getComputedStyle(document.querySelector(".cfg-search-dialog")).backgroundColor;
+        const m = bg.match(/\d+/g).map(Number);
+        return { bg, maxChan: Math.max(m[0], m[1], m[2]) };
+      });
+      assert.ok(darkCinemaDlg.maxChan < 48, `Dark Cinema Ctrl+K dialog must use dark --surface, got ${darkCinemaDlg.bg}`);
+      await page.keyboard.press("Escape");
+
+      await page.goto(`${baseUrl}/legacy.html?mode=cinema&theme=light&view=overview`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#configSearchBtn", { timeout: 8000 });
+      const lightCinemaSearch = await page.evaluate(() => {
+        const btn = document.getElementById("configSearchBtn");
+        const color = getComputedStyle(btn).color;
+        const m = color.match(/\d+/g).map(Number);
+        return { color, maxChan: Math.max(m[0], m[1], m[2]) };
+      });
+      assert.ok(lightCinemaSearch.maxChan < 150, `Light Cinema #configSearchBtn must use dark legible --text-2, got ${lightCinemaSearch.color}`);
+
+      // A3) ?config_path= skips aria-hidden .cfg-range and focuses real editable input
+      await page.evaluate(() => {
+        const host = document.getElementById("content");
+        const field = document.createElement("div");
+        field.className = "config-field";
+        field.dataset.configField = "demo_range_field";
+        field.innerHTML =
+          '<input type="range" class="cfg-range" aria-hidden="true" tabindex="-1" min="0" max="10" value="3" />' +
+          '<input type="number" id="cfg_demo_range_field" value="3" />';
+        host.appendChild(field);
+        const sel =
+          field.querySelector('.cfg-choice-card.is-active:not([disabled])') ||
+          field.querySelector(
+            'input:not([type="hidden"]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.cfg-range), select:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]), textarea:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]), button:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"])'
+          );
+        sel.focus();
+      });
+      const focusedId = await page.evaluate(() => document.activeElement?.id || "");
+      assert.equal(focusedId, "cfg_demo_range_field", "config focus selector must skip aria-hidden .cfg-range");
+
+      // A4) 0px width shift when opening Ctrl+K search modal on desktop
+      const widthShift = await page.evaluate(() => {
+        const card = document.querySelector(".card, .terminal-stage");
+        const before = card ? Math.round(card.getBoundingClientRect().width) : 0;
+        const ov = document.querySelector(".cfg-search-overlay");
+        if (ov) { ov.hidden = false; ov.classList.add("is-open"); }
+        const during = card ? Math.round(card.getBoundingClientRect().width) : 0;
+        if (ov) { ov.classList.remove("is-open"); ov.hidden = true; }
+        return { before, during };
+      });
+      assert.equal(widthShift.before, widthShift.during, "opening modal must cause 0px desktop width shift");
+      await deskCtx.close();
+
+      // B) Mobile 390x844 checks
+      const mobCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "dark", hasTouch: true });
+      await mobCtx.addInitScript(() => {
+        try { sessionStorage.setItem("memory_companion_intro_shown", "1"); } catch (_) {}
+      });
+      const mPage = await mobCtx.newPage();
+      mPage.on("pageerror", (e) => pageErrors.push(`mob: ${e.message}`));
+
+      await mPage.goto(`${baseUrl}/legacy.html?mode=standard&view=inspect`, { waitUntil: "domcontentloaded" });
+      await mPage.waitForSelector('[data-memory="mem_001"]', { timeout: 8000 });
+      const mobChecks = await mPage.evaluate(() => {
+        const sunDisp = getComputedStyle(document.querySelector("#topbarThemeBtn .theme-svg-sun")).display;
+        const moonDisp = getComputedStyle(document.querySelector("#topbarThemeBtn .theme-svg-moon")).display;
+        const titleW = Math.round(document.querySelector(".inspect-row-wrap .row-title").getBoundingClientRect().width);
+        const filterCardH = Math.round(document.querySelector(".inspect-filter-card").getBoundingClientRect().height);
+        const secDisp = getComputedStyle(document.querySelector("#inspectSecondaryFilters")).display;
+        const cfgSearchBtn = document.querySelector("#topbarConfigSearchBtn");
+        const cfgSearchDisp = cfgSearchBtn ? getComputedStyle(cfgSearchBtn).display : "none";
+        const bodyOvY = getComputedStyle(document.body).overflowY;
+        // Simulate scrolled page + modal open: scrollY must NOT jump to 0!
+        const spacer = document.createElement("div");
+        spacer.style.height = "1800px";
+        document.getElementById("content").appendChild(spacer);
+        window.scrollTo(0, 500);
+        const scrollBefore = Math.round(window.scrollY);
+        const ov = document.createElement("div");
+        ov.className = "inline-confirm-overlay is-open";
+        document.body.appendChild(ov);
+        const scrollDuring = Math.round(window.scrollY);
+        ov.remove();
+        spacer.remove();
+        return { sunDisp, moonDisp, titleW, filterCardH, secDisp, cfgSearchDisp, bodyOvY, scrollBefore, scrollDuring };
+      });
+      assert.equal(mobChecks.sunDisp, "none", "Mobile dark mode must hide sun SVG");
+      assert.equal(mobChecks.moonDisp, "block", "Mobile dark mode must show moon SVG");
+      assert.ok(mobChecks.titleW >= 200, `Mobile inspect row title must not be crushed, got ${mobChecks.titleW}px`);
+      assert.ok(mobChecks.filterCardH < 280, `Mobile filter card must stay compact above the fold, got ${mobChecks.filterCardH}px`);
+      assert.equal(mobChecks.secDisp, "none", "Secondary filter pills should collapse by default on mobile");
+      assert.equal(mobChecks.cfgSearchDisp, "none", "Redundant mobile search button hidden when #globalSearch is visible");
+      assert.equal(mobChecks.bodyOvY, "visible", "Mobile body must let html own scroll");
+      assert.equal(mobChecks.scrollBefore, 500);
+      assert.equal(mobChecks.scrollDuring, 500, "Opening modal on scrolled mobile page must NOT jump scrollY to 0");
+
+      // Mobile Dark Cinema: .mobile-more-sheet must use dark --surface, never beige #e8e5e1
+      await mPage.goto(`${baseUrl}/legacy.html?mode=cinema&theme=dark&view=overview`, { waitUntil: "domcontentloaded" });
+      await mPage.waitForSelector("#mobileMoreSheet", { state: "attached", timeout: 8000 });
+      const mobCinema = await mPage.evaluate(() => {
+        const sheet = document.getElementById("mobileMoreSheet");
+        sheet.hidden = false;
+        const bg = getComputedStyle(sheet).backgroundColor;
+        sheet.hidden = true;
+        const m = bg.match(/\d+/g).map(Number);
+        return { bg, maxChan: Math.max(m[0], m[1], m[2]) };
+      });
+      assert.ok(mobCinema.maxChan < 48, `Mobile Dark Cinema sheet must use dark --surface, got ${mobCinema.bg}`);
+
+      assert.deepEqual(pageErrors, [], `Zero pageerror expected, got: ${pageErrors.join("; ")}`);
+      await mobCtx.close();
+    } finally {
+      if (browser) await browser.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+);
