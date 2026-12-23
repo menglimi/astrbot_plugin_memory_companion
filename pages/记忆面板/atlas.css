@@ -2191,9 +2191,9 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 典藏级「纪念明信片生成器」弹窗 ---------- */
 .atlas-postcard-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 22;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2434,9 +2434,9 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 快捷键速查卡片（? 键） ---------- */
 .atlas-shortcuts-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 20;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3760,9 +3760,9 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 启动默认显示设置弹窗（零 #hex、零 backdrop-filter、token 派生） ---------- */
 .atlas-defaults-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 23;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3933,17 +3933,25 @@ body:has(.atlas-root) .toast,
   outline-offset: -3px;
 }
 
+/* 桌面端与移动端统一：星图弹窗打开时抬升星图根栈并压低/隐藏抽屉，彻底杜绝 #drawer (z-index: 50) 遮挡 */
+body.is-atlas-modal-open .atlas-root {
+  z-index: 92;
+}
+body.is-atlas-modal-open #drawer.is-atlas-peek,
+body.is-atlas-modal-open #drawer.is-open {
+  z-index: 15;
+  pointer-events: none;
+}
+body.is-atlas-modal-open #drawer.is-atlas-peek {
+  visibility: hidden;
+}
+
 @media (max-width: 768px) {
   .atlas-defaults-overlay {
     position: fixed;
     inset: 0;
     z-index: 92;
     padding: 10px;
-  }
-  body.is-atlas-modal-open #drawer.is-atlas-peek {
-    z-index: 15;
-    pointer-events: none;
-    visibility: hidden;
   }
   .atlas-defaults-card {
     padding: 14px 14px;

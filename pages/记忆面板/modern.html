@@ -6,8 +6,22 @@
 <title>记忆面板</title>
 <script>
   (function () {
+    try {
+      var store = typeof window !== "undefined" && window ? window.localStorage : null;
+      if (store && typeof store.setItem === "function") {
+        store.setItem("memory_companion_mode", "cinema");
+      }
+    } catch (_) {}
     var search = location.search || "";
     var hash = location.hash || "";
+    try {
+      var params = new URLSearchParams(search);
+      params.set("mode", "cinema");
+      var serialized = params.toString();
+      search = serialized ? "?" + serialized : "?mode=cinema";
+    } catch (_) {
+      search = search ? (/[?&]mode=/.test(search) ? search.replace(/([?&]mode=)[^&]*/i, "$1cinema") : search + "&mode=cinema") : "?mode=cinema";
+    }
     location.replace("./legacy.html" + search + hash);
   })();
 </script>

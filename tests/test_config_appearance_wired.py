@@ -29,8 +29,10 @@ SCHEMA = ROOT / "_conf_schema.json"
 PAGE_API = ROOT / "page_api.py"
 PANEL = ROOT / "pages" / "记忆面板"
 APP_CSS = PANEL / "app.css"
+THEME_TOKENS_CSS = PANEL / "theme-tokens.css"
 APP_JS = PANEL / "app.js"
 INDEX_HTML = PANEL / "index.html"
+LEGACY_HTML = PANEL / "legacy.html"
 
 
 def _theme_map() -> dict[str, str]:
@@ -107,7 +109,8 @@ class AppearanceThemeIsActuallyWiredTests(unittest.TestCase):
         cls.theme_item = cls.schema["appearance"]["items"]["theme"]
         cls.options = list(cls.theme_item["options"])
         cls.map = _theme_map()
-        cls.css = APP_CSS.read_text(encoding="utf-8")
+        cls.css = THEME_TOKENS_CSS.read_text(encoding="utf-8") + "\n" + APP_CSS.read_text(encoding="utf-8")
+        cls.legacy_html = LEGACY_HTML.read_text(encoding="utf-8")
         cls.js = APP_JS.read_text(encoding="utf-8")
         cls.index = INDEX_HTML.read_text(encoding="utf-8")
 
@@ -123,6 +126,7 @@ class AppearanceThemeIsActuallyWiredTests(unittest.TestCase):
 
     def test_every_backend_key_has_real_css(self) -> None:
         """这一条就是「配了没用」的那道闸。"""
+        self.assertIn("theme-tokens.css", self.legacy_html, "legacy.html 必须加载 theme-tokens.css")
         missing = [
             key for key in self.map.values()
             if f'[data-palette="{key}"]' not in self.css

@@ -535,8 +535,16 @@
     safeSetStorage(ATLAS_STAR_COLORWAY_KEY, clean, storage);
     if (hostApi && typeof hostApi.apiPost === "function") {
       try {
-        Promise.resolve(hostApi.apiPost("/ui-preferences/save", { atlas_star_colorway: clean })).catch(() => {});
-      } catch (_) { /* non-fatal in mock/sandbox host */ }
+        Promise.resolve(hostApi.apiPost("/ui-preferences/save", { atlas_star_colorway: clean })).catch(() => {
+          if (typeof hostApi.toast === "function") {
+            hostApi.toast("星图配色已应用，但同步偏好到服务端失败", "warn");
+          }
+        });
+      } catch (_) {
+        if (typeof hostApi.toast === "function") {
+          hostApi.toast("星图配色已应用，但同步偏好到服务端失败", "warn");
+        }
+      }
     }
     return clean;
   }
@@ -12425,12 +12433,20 @@
         clearAtlasDefaultsFallback();
         syncCachedHostUiPrefs(factory, false, "");
         await applyDisplayDefaultsLive(factory, { applyNavigation: true, isReset: true });
+        let resetSyncFailed = false;
         if (host && typeof host.apiPost === "function") {
           try {
             await host.apiPost("/ui-preferences/save", { atlas_defaults: null, atlas_star_colorway: "" });
-          } catch (_) { /* non-fatal in offline/mock host */ }
+          } catch (_) {
+            resetSyncFailed = true;
+          }
         }
-        if (typeof host.toast === "function") host.toast("已恢复全部默认显示设置", "ok");
+        if (typeof host.toast === "function") {
+          host.toast(
+            resetSyncFailed ? "已恢复本地默认显示设置，但同步到服务端失败" : "已恢复全部默认显示设置",
+            resetSyncFailed ? "warn" : "ok"
+          );
+        }
       });
       on(els.defaultsSaveBtn, "click", async () => {
         const nextDef = readDefaultsForm();
@@ -12438,14 +12454,22 @@
         st.savedDefaultsActive = true;
         saveAtlasDefaultsFallback(nextDef);
         syncCachedHostUiPrefs(nextDef, true, nextDef.star_colorway);
+        let saveSyncFailed = false;
         if (host && typeof host.apiPost === "function") {
           try {
             await host.apiPost("/ui-preferences/save", { atlas_defaults: nextDef });
-          } catch (_) { /* non-fatal in offline/mock host */ }
+          } catch (_) {
+            saveSyncFailed = true;
+          }
         }
         await applyDisplayDefaultsLive(nextDef, { applyNavigation: true, isReset: false });
         closeAtlasModal(els.defaultsModal);
-        if (typeof host.toast === "function") host.toast("已保存启动默认设置", "ok");
+        if (typeof host.toast === "function") {
+          host.toast(
+            saveSyncFailed ? "已保存启动默认设置（仅本地生效，同步服务端失败）" : "已保存启动默认设置",
+            saveSyncFailed ? "warn" : "ok"
+          );
+        }
       });
 
       on(els.helpBtn, "click", () => {
