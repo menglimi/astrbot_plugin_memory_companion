@@ -554,7 +554,8 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(pComfy.pDialog, comfy.searchDialog, "people .cfg-search-dialog must equal console (20px)");
     assert.equal(pComfy.pToast, comfy.toastEl, "people .toast must equal console (12px)");
     assert.equal(pComfy.pSearch, comfy.railSearch, "people search button must equal console (8px)");
-    assert.equal(pComfy.pKbd, comfy.railKbd, "people <kbd> must equal console (6px)");
+    assert.equal(pComfy.pKbd, 4, "people <kbd> inside 8px search trigger must step down to micro-concentric 4px");
+    assert.ok(pComfy.pKbd < pComfy.pSearch, "people <kbd> must be strictly concentric inside search trigger");
     assert.ok(pComfy.pChip < pComfy.pAvatar && pComfy.pAvatar < pComfy.pCard, "people concentricity: chip(6) < avatar(8) < card(16)");
 
     await page.evaluate(() => {

@@ -99,6 +99,8 @@ const state = {
   lastHostIsDark: null,
   explicitTheme: "",
   manualThemeToggled: false,
+  manualDensityToggled: false,
+  drawerClosing: false,
   atlasDefaults: null,
   readinessBarDismissed: false,
   captureStatus: null,
@@ -394,26 +396,97 @@ function applyPalette(key, options) {
   return "";
 }
 
+let themeSwitchToken = 0;
+
 function applyTheme(theme, options) {
   const opts = options && typeof options === "object" ? options : {};
   const next = theme === "light" ? "light" : "dark";
-  state.theme = next;
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
-  if (root && root.dataset) root.dataset.theme = next;
-  else if (root && typeof root.setAttribute === "function") root.setAttribute("data-theme", next);
-  if (root && root.style) root.style.colorScheme = next;
+  const prevTheme =
+    root && root.dataset && (root.dataset.theme === "light" || root.dataset.theme === "dark")
+      ? root.dataset.theme
+      : state.theme;
+  state.theme = next;
   if (opts.persist === true || opts.syncStorage === true) {
     const boot = getThemeBoot();
     if (boot && typeof boot.writeTheme === "function") {
       boot.writeTheme(next);
     }
   }
-  syncThemeChrome(next);
   if (opts.persist === true) {
     state.manualThemeToggled = true;
     state.explicitTheme = next;
     request("POST", "ui-preferences/save", null, { dark_mode: next === "dark" }).catch(() => {});
   }
+
+  const commitDom = () => {
+    if (root && root.dataset) root.dataset.theme = next;
+    else if (root && typeof root.setAttribute === "function") root.setAttribute("data-theme", next);
+    if (root && root.style) root.style.colorScheme = next;
+    syncThemeChrome(next);
+  };
+
+  const themeChanged = prevTheme !== next;
+  if (!themeChanged || opts.animate === false) {
+    commitDom();
+    return;
+  }
+
+  const atomicCommit = () => {
+    const token = ++themeSwitchToken;
+    if (root && root.classList && typeof root.classList.add === "function") {
+      root.classList.add("mc-theme-switching");
+      commitDom();
+      if (typeof root.offsetHeight === "number") void root.offsetHeight;
+      const release = () => {
+        if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
+          root.classList.remove("mc-theme-switching");
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => requestAnimationFrame(release));
+      } else {
+        setTimeout(release, 0);
+      }
+      return;
+    }
+    commitDom();
+  };
+
+  if (
+    typeof document !== "undefined" &&
+    document &&
+    typeof document.startViewTransition === "function" &&
+    !prefersReducedMotionPeople()
+  ) {
+    const token = ++themeSwitchToken;
+    const cleanup = () => {
+      if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
+        root.classList.remove("mc-theme-switching");
+      }
+    };
+    try {
+      const vt = document.startViewTransition(() => {
+        if (root && root.classList && typeof root.classList.add === "function") {
+          root.classList.add("mc-theme-switching");
+        }
+        commitDom();
+        if (root && typeof root.offsetHeight === "number") void root.offsetHeight;
+      });
+      if (vt && vt.finished && typeof vt.finished.then === "function") {
+        vt.finished.then(cleanup, cleanup);
+      } else if (vt && vt.ready && typeof vt.ready.then === "function") {
+        vt.ready.then(cleanup, cleanup);
+      } else {
+        cleanup();
+      }
+      return;
+    } catch (_) {
+      cleanup();
+    }
+  }
+
+  atomicCommit();
 }
 
 function handleBridgeContext(ctx) {
@@ -483,8 +556,33 @@ function sanitizeCustomCss(raw) {
 function applyDensity(density, options) {
   const opts = options && typeof options === "object" ? options : {};
   const next = String(density || "").trim().toLowerCase() === "compact" ? "compact" : "comfortable";
-  state.density = next;
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  const prevDensity =
+    root && root.dataset && root.dataset.density === "compact"
+      ? "compact"
+      : root && root.dataset && root.dataset.density === "comfortable"
+        ? "comfortable"
+        : state.density;
+  state.density = next;
+  const reducedMotion =
+    typeof prefersReducedMotionPeople === "function" ? prefersReducedMotionPeople() : false;
+  const shouldAnimate =
+    prevDensity !== next &&
+    opts.animate !== false &&
+    !reducedMotion &&
+    Boolean(root && root.classList && typeof root.classList.add === "function") &&
+    typeof requestAnimationFrame === "function";
+  if (shouldAnimate) {
+    const token = (applyDensity._animToken = (applyDensity._animToken || 0) + 1);
+    clearTimeout(applyDensity._animTimer);
+    root.classList.add("mc-density-animating");
+    if (typeof root.offsetHeight === "number") void root.offsetHeight;
+    applyDensity._animTimer = setTimeout(() => {
+      if (token === applyDensity._animToken && root && root.classList && typeof root.classList.remove === "function") {
+        root.classList.remove("mc-density-animating");
+      }
+    }, 220);
+  }
   if (root && root.dataset) root.dataset.density = next;
   else if (root && typeof root.setAttribute === "function") root.setAttribute("data-density", next);
   if (opts.syncStorage !== false) {
@@ -492,6 +590,10 @@ function applyDensity(density, options) {
     if (boot && typeof boot.writeDensity === "function") {
       boot.writeDensity(next);
     }
+  }
+  if (opts.persist === true) {
+    state.manualDensityToggled = true;
+    request("POST", "ui-preferences/save", null, { density: next }).catch(() => {});
   }
   return next;
 }
@@ -521,8 +623,8 @@ async function loadPreferences() {
     if (typeof prefs.palette === "string") {
       applyPalette(prefs.palette);
     }
-    if (typeof prefs.density === "string") {
-      applyDensity(prefs.density);
+    if (typeof prefs.density === "string" && !state.manualDensityToggled) {
+      applyDensity(prefs.density, { persist: false, animate: false });
     }
     if (typeof prefs.custom_css === "string") {
       applyCustomCss(prefs.custom_css);
@@ -1211,6 +1313,7 @@ async function load(options) {
   state.loadingMore = false;
   state.loadError = "";
   if (!silent) {
+    state.items = [];
     state.offset = 0;
     state.hasMore = false;
     resetPeopleAutoScroll();
@@ -1716,13 +1819,68 @@ function renderGrid() {
 }
 
 let drawerRequestSeq = 0;
+let drawerAnimSeq = 0;
+let drawerCloseTimer = 0;
+
+function openDrawerSurface() {
+  clearTimeout(drawerCloseTimer);
+  drawerCloseTimer = 0;
+  const animSeq = ++drawerAnimSeq;
+  const wasClosed = Boolean(drawer.hidden || state.drawerClosing);
+  state.drawerClosing = false;
+  drawer.hidden = false;
+  scrim.hidden = false;
+  const hasClassList = Boolean(
+    drawer.classList && typeof drawer.classList.add === "function" &&
+    scrim.classList && typeof scrim.classList.add === "function"
+  );
+  if (!hasClassList) return;
+  if (wasClosed && !prefersReducedMotionPeople() && typeof requestAnimationFrame === "function") {
+    drawer.classList.remove("is-open");
+    scrim.classList.remove("is-open");
+    if (typeof drawer.offsetWidth === "number") void drawer.offsetWidth;
+    requestAnimationFrame(() => {
+      if (animSeq !== drawerAnimSeq || drawer.hidden || state.drawerClosing) return;
+      drawer.classList.add("is-open");
+      scrim.classList.add("is-open");
+    });
+    return;
+  }
+  drawer.classList.add("is-open");
+  scrim.classList.add("is-open");
+}
 
 function closeDrawer() {
   drawerRequestSeq += 1;
-  drawer.hidden = true;
-  scrim.hidden = true;
   state.selected = null;
   state.selectedScope = { platform: "", bot_id: "" };
+  clearTimeout(drawerCloseTimer);
+  drawerCloseTimer = 0;
+  const animSeq = ++drawerAnimSeq;
+  const hasClassList = Boolean(
+    drawer.classList && typeof drawer.classList.remove === "function" &&
+    scrim.classList && typeof scrim.classList.remove === "function"
+  );
+  if (!drawer.hidden && hasClassList && !prefersReducedMotionPeople() && typeof requestAnimationFrame === "function") {
+    state.drawerClosing = true;
+    drawer.classList.remove("is-open");
+    scrim.classList.remove("is-open");
+    drawerCloseTimer = setTimeout(() => {
+      if (animSeq !== drawerAnimSeq) return;
+      drawerCloseTimer = 0;
+      state.drawerClosing = false;
+      drawer.hidden = true;
+      scrim.hidden = true;
+    }, 210);
+    return;
+  }
+  state.drawerClosing = false;
+  if (hasClassList) {
+    drawer.classList.remove("is-open");
+    scrim.classList.remove("is-open");
+  }
+  drawer.hidden = true;
+  scrim.hidden = true;
 }
 
 async function openPerson(userId, platform, botId, options) {
@@ -1732,6 +1890,7 @@ async function openPerson(userId, platform, botId, options) {
   const prevScope = state.selectedScope || {};
   const sameOpenPerson =
     !drawer.hidden &&
+    !state.drawerClosing &&
     state.selected &&
     String(state.selected.user_id || "") === String(userId || "") &&
     (prevScope.platform || "") === nextPlatform &&
@@ -1749,8 +1908,7 @@ async function openPerson(userId, platform, botId, options) {
 
   const reqSeq = drawerRequestSeq + 1;
   drawerRequestSeq = reqSeq;
-  drawer.hidden = false;
-  scrim.hidden = false;
+  openDrawerSurface();
   if (!silent) {
     state.drawerMemoryFilter = "all";
     drawerBody.innerHTML = `<p class="loading">正在翻开她的记忆…</p>`;
@@ -1761,7 +1919,7 @@ async function openPerson(userId, platform, botId, options) {
   state.selectedScope = { platform: nextPlatform, bot_id: nextBotId };
   try {
     const data = await request("GET", "person", { user_id: userId, platform: nextPlatform, bot_id: nextBotId });
-    if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
+    if (reqSeq !== drawerRequestSeq || drawer.hidden || state.drawerClosing) return;
     state.selected = data;
     renderDrawer(data);
     if (silent && prevEraseDraft) {
@@ -1778,7 +1936,7 @@ async function openPerson(userId, platform, botId, options) {
       }
     }
   } catch (error) {
-    if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
+    if (reqSeq !== drawerRequestSeq || drawer.hidden || state.drawerClosing) return;
     if (silent) {
       toast(`没刷新上：${error.message || error}`);
       return;
@@ -3615,7 +3773,7 @@ document.addEventListener("keydown", (event) => {
     !event.metaKey &&
     !event.altKey &&
     !configSearch.open &&
-    drawer.hidden &&
+    (drawer.hidden || state.drawerClosing) &&
     !isPeopleTopLayerL0ModalOpen() &&
     !isPeopleEditableTarget(event.target)
   ) {
@@ -3624,7 +3782,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (key === "Escape" && !isPeopleImeEvent(event, false) && !isPeopleTopLayerL0ModalOpen()) {
-    closeDrawer();
+    if (!drawer.hidden && !state.drawerClosing) closeDrawer();
   }
 });
 

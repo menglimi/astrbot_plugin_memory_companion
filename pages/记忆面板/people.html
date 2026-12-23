@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0d12" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <title>我会牢牢记住你 · 她记得的人</title>
   <script>
     (() => {
@@ -95,6 +96,7 @@
           </span>
           <span id="themeToggleLabel">深色</span>
         </button>
+        <script>(() => { const isLight = document.documentElement.dataset.theme === "light"; const btn = document.getElementById("themeToggle"); const lbl = document.getElementById("themeToggleLabel"); if (btn) { btn.setAttribute("aria-pressed", isLight ? "false" : "true"); btn.setAttribute("title", isLight ? "当前浅色，点击切换为深色主题" : "当前深色，点击切换为浅色主题"); } if (lbl) lbl.textContent = isLight ? "浅色" : "深色"; })();</script>
         <a id="consoleLink" class="ghost console-link-btn" data-console-link href="./legacy.html">
           <span>完整控制台</span>
           <svg class="console-link-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 11 11 5M6.5 5H11v4.5"/></svg>
