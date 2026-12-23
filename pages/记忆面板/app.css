@@ -4400,16 +4400,14 @@ html.is-theme-switching *::after {
     --mc-sticky-clearance: 124px;
   }
 
-  html {
+  html, body {
     height: auto;
     min-height: 100%;
+    overflow-x: hidden;
     overflow-x: clip;
     overflow-y: auto;
   }
   body {
-    height: auto;
-    min-height: 100%;
-    overflow-x: clip;
     overflow-y: visible;
   }
   .shell { display: block; height: auto; min-height: 100dvh; }
@@ -10114,8 +10112,11 @@ html[data-density="compact"] .kpi {
   gap: 10px;
   min-width: 0;
 }
-html:not([data-ui-mode="cinema"]) .card .mc-bi-appearance-card {
+.card .mc-bi-appearance-card {
   border-radius: var(--mc-radius-sm);
+}
+html[data-ui-mode="cinema"] .card .mc-bi-appearance-card {
+  border-radius: 0;
 }
 .studio-section.is-search-hit {
   border-color: var(--accent);
