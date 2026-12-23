@@ -29296,6 +29296,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             entity_id=ctx.current_target_id,
             bot_id=ctx.bot_id,
         )
+        rows = self._filter_rows_after_window_reset(ctx.session_id, rows)
         if ctx.scope == "private":
             group_policy = await self._authorized_private_group_read_policy(ctx)
             if group_policy["enabled"]:
