@@ -42,11 +42,18 @@ PORTRAIT_OWNER_SENSITIVITY_OVERRIDE_CONFIG_KEY = (
 # Hard A-class safety/crisis/credential/PII privacy floor only.  Broad topic
 # classification (food, hobbies, work, daily routines, communication tone) is
 # handled by the summarizer LLM's `sensitivity` and `cross_scene_safe` fields.
-# lexicon-guard: allow(A_SAFETY, reason="Unconditional acute self-harm, non-disclosure, and credential redline")
-_ALWAYS_HARD_SENSITIVE_TOKENS = (
-    "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
-    "密码", "身份证", "[redacted]", "password", "passwd", "api_key", "api-key",
-    "access_token", "refresh_token", "private_key", "client_secret", "密钥", "秘钥",
+# lexicon-guard: allow(A_SAFETY, reason="Unconditional acute self-harm and explicit non-disclosure redline")
+_HARD_RESTRICTED_TOKENS = (
+    "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
+)
+# Idiomatic non-crisis compounds containing "自杀" (e.g., gaming/movies/sports).
+_NON_CRISIS_SELF_HARM_COMPOUNDS = ("自杀式", "自杀小队", "自杀球", "自杀梗")
+# lexicon-guard: allow(A_SAFETY, reason="Explicit secret assignment or redacted credential redline")
+_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"(?:密码|passwd|password|密钥|秘钥)\s*(?:是|为|=|:|：)\s*\S+"
+    r"|\b(?:api[_-]?key|access_token|refresh_token|private_key|client_secret)\b"
+    r"|身份证号?\s*(?:是|为|=|:|：)?\s*[0-9xX]{6,}",
+    re.IGNORECASE,
 )
 _OWNER_OVERRIDE_ALLOWED_DIMENSIONS = frozenset(
     {
@@ -67,19 +74,26 @@ _OWNER_OVERRIDE_ALLOWED_DIMENSIONS = frozenset(
         "education",
         "work",
         "school",
+        "relationship",
+        "intimacy",
+        "emotion",
+        "trauma",
+        "finance",
+        "personal_background",
+        "identity",
+        "family",
+        "lifestyle",
+        "boundary",
     }
 )
-# lexicon-guard: allow(A_SAFETY, reason="Acute self-harm and explicit non-disclosure privacy redline")
-_HARD_RESTRICTED_TOKENS = (
-    "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
-)
-# lexicon-guard: allow(A_SAFETY, reason="Hard PII, medical, financial, crisis, and sexual-privacy redline floor")
+# Cross-scene / third-party privacy floor only (used when private owner override is OFF or in group/cross-scene isolation).
+# lexicon-guard: allow(A_SAFETY, reason="Cross-scene and group PII isolation floor")
 _HARD_PII_SAFETY_TOKENS = (
     "疾病", "病史", "病情", "病历", "生病", "患病", "看病", "过敏", "治疗", "药物",
     "用药", "吃药", "服药", "医院", "政治", "宗教", "信仰", "性别", "性取向",
     "性生活", "性行为", "性经历", "性病", "性侵", "性骚扰", "住址", "地址", "定位",
-    "行程", "财务", "工资", "月薪", "房贷", "银行卡", "密码", "账号", "身份证",
-    "创伤", "自杀", "轻生", "割腕",
+    "行程", "财务", "工资", "月薪", "房贷", "银行卡", "身份证",
+    "创伤", "轻生", "割腕",
 )
 _CROSS_SCENE_ALLOWED_DIMENSIONS = frozenset({
     "preferred_address",
@@ -131,9 +145,24 @@ def portrait_owner_sensitivity_override_enabled(config: Any, *, scope: Any = "")
     return False
 
 
+def _has_acute_self_harm_or_nondisclosure_redline(raw: str) -> bool:
+    lowered = raw.lower()
+    if any(token in lowered for token in _HARD_RESTRICTED_TOKENS):
+        return True
+    if "自杀" in lowered:
+        stripped = lowered
+        for compound in _NON_CRISIS_SELF_HARM_COMPOUNDS:
+            stripped = stripped.replace(compound, "")
+        if "自杀" in stripped:
+            return True
+    return False
+
+
 def _has_hard_safety_or_credential_redline(raw: str) -> bool:
     lowered = raw.lower()
-    if any(token in lowered for token in _ALWAYS_HARD_SENSITIVE_TOKENS):
+    if _has_acute_self_harm_or_nondisclosure_redline(raw):
+        return True
+    if "[redacted]" in lowered or _CREDENTIAL_ASSIGNMENT_RE.search(raw):
         return True
     return redact_sensitive_text(raw) != raw
 
@@ -231,7 +260,7 @@ def deterministic_memory_sensitivity(
     if not raw:
         return "internal"
     lowered = raw.lower()
-    if any(token in lowered for token in _HARD_RESTRICTED_TOKENS):
+    if _has_acute_self_harm_or_nondisclosure_redline(raw):
         return "restricted"
     if _has_hard_safety_or_credential_redline(raw):
         return "private"
@@ -312,7 +341,7 @@ def cross_scene_whitelisted_fact(
         return False
 
     if effective_override:
-        if normalized_sensitivity not in {LOW_SENSITIVITY, "sensitive"}:
+        if normalized_sensitivity not in {LOW_SENSITIVITY, "sensitive", "high"}:
             return False
         if llm_cross_scene_safe is True:
             return normalized_dimension in _OWNER_OVERRIDE_ALLOWED_DIMENSIONS
@@ -496,7 +525,7 @@ def portrait_access_decision(
         "candidates_allowed": True,
         "code": PURPOSE_RESULT_CODES.get(purpose, "bridge_contract_mismatch"),
         "errors": [],
-        "max_sensitivity": "sensitive" if effective_override else LOW_SENSITIVITY,
+        "max_sensitivity": "high" if effective_override else LOW_SENSITIVITY,
     }
 
 
