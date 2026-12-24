@@ -849,6 +849,9 @@ const state = {
    ------------------------------------------------------------ */
 let toastTimer = 0;
 let scrimTimer = 0;
+let drawerCleanupTimer = 0;
+let drawerCloseSeq = 0;
+let drawerCleanupListener = null;
 let drawerLastFocus = null;
 let assemblyViewerTicket = 0;
 
@@ -915,6 +918,8 @@ function openDrawer(title, eyebrow, html, options) {
   const drawer = $("#drawer");
   const scrim = $("#scrim");
   const nonModal = Boolean(options && options.nonModal);
+  drawerCloseSeq += 1;
+  cancelDrawerCleanup(drawer);
   if (drawer && !drawer.classList.contains("is-open")) {
     drawerLastFocus = document.activeElement;
   }
@@ -940,9 +945,36 @@ function openDrawer(title, eyebrow, html, options) {
     }
   }
   if (drawer) {
+    const wasOpen = Boolean(drawer.classList && drawer.classList.contains("is-open"));
+    const wasAtlasPeek = Boolean(drawer.classList && drawer.classList.contains("is-atlas-peek"));
     drawer.inert = false;
-    if (nonModal) drawer.classList.add("is-atlas-peek");
-    else drawer.classList.remove("is-atlas-peek");
+    if (nonModal) {
+      if (options && options.atlasInspector && drawer.classList) {
+        drawer.classList.add("is-atlas-inspector");
+      }
+      if (options && options.atlasStage && drawer.dataset) {
+        drawer.dataset.atlasStage = String(options.atlasStage);
+      }
+      if (options && options.atlasStarColorway && drawer.dataset) {
+        drawer.dataset.atlasStarColorway = String(options.atlasStarColorway);
+      }
+      if (options && options.atlasDetent && drawer.dataset) {
+        drawer.dataset.atlasDetent = String(options.atlasDetent);
+      }
+      if (options && typeof options.atlasSheetY === "string" && drawer.style && typeof drawer.style.setProperty === "function") {
+        if (options.atlasSheetY) drawer.style.setProperty("--atlas-sheet-y", options.atlasSheetY);
+        else drawer.style.removeProperty("--atlas-sheet-y");
+      }
+      drawer.classList.add("is-atlas-peek");
+      if (!wasOpen && !wasAtlasPeek) {
+        const prevTransition = drawer.style ? drawer.style.transition : "";
+        if (drawer.style) drawer.style.transition = "none";
+        void drawer.offsetWidth;
+        if (drawer.style) drawer.style.transition = prevTransition;
+      }
+    } else {
+      clearAtlasDrawerState(drawer);
+    }
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
     if (document.body && document.body.classList && typeof document.body.classList.add === "function") {
@@ -951,19 +983,77 @@ function openDrawer(title, eyebrow, html, options) {
   }
 }
 
+function cancelDrawerCleanup(drawer) {
+  window.clearTimeout(drawerCleanupTimer);
+  drawerCleanupTimer = 0;
+  if (drawer && drawerCleanupListener && typeof drawer.removeEventListener === "function") {
+    drawer.removeEventListener("transitionend", drawerCleanupListener);
+  }
+  drawerCleanupListener = null;
+}
+
+function clearAtlasDrawerState(drawer) {
+  if (!drawer) return;
+  if (drawer.classList) {
+    drawer.classList.remove("is-atlas-peek", "is-atlas-inspector", "is-dragging");
+  }
+  if (drawer.dataset) {
+    delete drawer.dataset.atlasStage;
+    delete drawer.dataset.atlasStarColorway;
+    delete drawer.dataset.atlasDetent;
+  }
+  if (drawer.style && typeof drawer.style.removeProperty === "function") {
+    drawer.style.removeProperty("--atlas-sheet-y");
+  }
+}
+
 function closeDrawer() {
   if (typeof openMemoryGuard !== "undefined" && openMemoryGuard) openMemoryGuard.abort();
   const drawer = $("#drawer");
   const scrim = $("#scrim");
+  const closeSeq = ++drawerCloseSeq;
+  cancelDrawerCleanup(drawer);
   if (drawer) {
     const active = document.activeElement;
     if (active && typeof drawer.contains === "function" && drawer.contains(active) && typeof active.blur === "function") {
       active.blur();
     }
-    drawer.classList.remove("is-open");
-    drawer.classList.remove("is-atlas-peek");
+    const hasAtlasState = Boolean(
+      (drawer.classList && (
+        drawer.classList.contains("is-atlas-peek") ||
+        drawer.classList.contains("is-atlas-inspector") ||
+        drawer.classList.contains("is-dragging")
+      )) ||
+      (drawer.dataset && (drawer.dataset.atlasStage || drawer.dataset.atlasStarColorway || drawer.dataset.atlasDetent))
+    );
+    if (drawer.classList) {
+      drawer.classList.remove("is-dragging");
+      drawer.classList.remove("is-open");
+    }
     drawer.setAttribute("aria-hidden", "true");
     drawer.inert = true;
+    if (hasAtlasState) {
+      const finishAtlasCleanup = () => {
+        if (closeSeq !== drawerCloseSeq) return;
+        cancelDrawerCleanup(drawer);
+        if (!drawer.classList || !drawer.classList.contains("is-open")) {
+          clearAtlasDrawerState(drawer);
+        }
+      };
+      if (prefersReducedMotion()) {
+        finishAtlasCleanup();
+      } else {
+        if (typeof drawer.addEventListener === "function") {
+          drawerCleanupListener = (event) => {
+            if (event && event.target !== drawer) return;
+            if (event && event.propertyName && event.propertyName !== "transform") return;
+            finishAtlasCleanup();
+          };
+          drawer.addEventListener("transitionend", drawerCleanupListener);
+        }
+        drawerCleanupTimer = window.setTimeout(finishAtlasCleanup, 320);
+      }
+    }
   }
   if (document.body && document.body.classList && typeof document.body.classList.remove === "function") {
     document.body.classList.remove("is-drawer-open");
@@ -1662,7 +1752,7 @@ function setMobileMoreOpen(open) {
     if (prefersReducedMotion()) {
       hide();
     } else {
-      window.setTimeout(hide, 220);
+      window.setTimeout(hide, 260);
     }
   }
 }

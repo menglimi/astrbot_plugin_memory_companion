@@ -683,8 +683,24 @@ export function measureDrawerOverlap3D(canvas, w, h) {
   const winH = (docEl && docEl.clientHeight > 0 ? docEl.clientHeight : 0)
     || (typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 0)
     || safeH;
-  const rectH = typeof d.getBoundingClientRect === "function" ? (d.getBoundingClientRect().height || 0) : 0;
-  const dh = (d.offsetHeight > 0 ? d.offsetHeight : 0) || rectH || safeH * 0.5;
+  const dRect = typeof d.getBoundingClientRect === "function" ? d.getBoundingClientRect() : null;
+  const rectH = dRect && isFin(dRect.height) && dRect.height > 0 ? dRect.height : 0;
+  const rawH = (d.offsetHeight > 0 ? d.offsetHeight : 0) || rectH || safeH * 0.5;
+  let dh = rawH;
+  const isAtlasPeek = Boolean(d.classList && d.classList.contains("is-atlas-peek"));
+  const detent = (d.dataset && d.dataset.atlasDetent) || "";
+  if (dRect && isFin(dRect.top)) {
+    const visibleH = clamp(winH - dRect.top, 0, rawH);
+    if (isAtlasPeek && detent === "peek" && visibleH < winH * 0.2) {
+      dh = min(rawH, winH * 0.56);
+    } else if (visibleH > 1) {
+      dh = visibleH;
+    } else if (isAtlasPeek) {
+      dh = min(rawH, winH * 0.56);
+    }
+  } else if (isAtlasPeek && detent === "peek") {
+    dh = min(rawH, winH * 0.56);
+  }
   const rawOverlapY = hasRectH ? (cRect.bottom - (winH - dh)) : dh;
   const overlapY = clamp(rawOverlapY, 0, safeH * 0.65);
   return { ox: 0, oy: -(overlapY / safeH), rightPx: 0, bottomPx: overlapY };

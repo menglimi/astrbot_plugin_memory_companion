@@ -2535,7 +2535,17 @@ body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek {
 .drawer.is-atlas-peek {
   box-shadow: var(--shadow);
   border-left: 1px solid var(--accent-line);
-  transition: transform 0.36s var(--ease-out), opacity 0.18s var(--ease);
+  transition: transform 0.36s var(--ease-out), opacity 0.18s var(--ease), visibility 0s linear 0.28s;
+}
+
+.drawer.is-atlas-peek.is-open {
+  transition: transform 0.36s var(--ease-out), opacity 0.22s var(--ease-out), visibility 0s linear 0s;
+}
+
+.atlas-sheet-grabber,
+.atlas-sheet-scrim,
+.atlas-popover-grabber {
+  display: none;
 }
 
 .drawer.is-atlas-inspector,
@@ -2931,7 +2941,7 @@ body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek {
 
 .atlas-mini-svg {
   width: 100%;
-  height: 158px;
+  height: 186px;
   display: block;
   overflow: visible;
 }
@@ -3469,7 +3479,7 @@ body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek {
     top: 116px;
   }
 
-  /* 手机端「视图/设置」升级为 iOS 磨砂底部抽屉（含顶部手势条与 >=44px 触控项） */
+  /* 手机端「视图/设置」升级为可下拉关闭底抽屉（真实抓手按钮 + >=44px 触控项） */
   .atlas-view-popover {
     top: auto;
     left: 8px;
@@ -3478,18 +3488,43 @@ body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek {
     width: auto;
     max-height: 70%;
     border-radius: var(--mc-radius-xl, 20px);
-    padding: 10px 14px calc(14px + env(safe-area-inset-bottom));
+    padding: 4px 14px calc(14px + env(safe-area-inset-bottom));
     z-index: 20;
+    transform: translate3d(0, var(--atlas-popover-y, 0px), 0);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s var(--ease);
   }
 
-  .atlas-view-popover::before {
-    content: "";
+  .atlas-view-popover.is-dragging {
+    transition: none;
+  }
+
+  .atlas-popover-grabber {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 28px;
+    padding: 6px 0 4px;
+    border: 0;
+    background: transparent;
+    cursor: grab;
+    touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .atlas-popover-grabber-pill {
     display: block;
-    width: 34px;
-    height: 3px;
+    width: 36px;
+    height: 4px;
     border-radius: var(--mc-radius-micro, 4px);
     background: var(--atlas-rim);
-    margin: 0 auto 4px;
+    transition: transform 0.15s var(--ease), opacity 0.15s var(--ease);
+  }
+
+  .atlas-popover-grabber:active .atlas-popover-grabber-pill,
+  .atlas-view-popover.is-dragging .atlas-popover-grabber-pill {
+    transform: scaleX(1.16);
+    opacity: 1;
   }
 
   .atlas-mobile-sheet-quick {
@@ -3694,31 +3729,123 @@ body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* 手机端节点详情采用 52dvh 底部抽屉，上半屏始终保留点亮的聚焦星群 */
-  .drawer.is-atlas-peek {
+  /* 手机端节点详情采用 Apple-Maps 双档上拉底抽屉（默认 56dvh 预览，可拖拽/点按上拉至 88dvh 全览，纯竖直零闪退场） */
+  .atlas-sheet-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 49;
+    background: rgba(6, 9, 16, 0.36);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.26s var(--ease);
+  }
+
+  .atlas-sheet-scrim.is-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  body.is-atlas-modal-open .atlas-sheet-scrim {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .drawer.is-atlas-peek,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage],
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway] {
     top: auto;
     left: 0;
     right: 0;
     bottom: 0;
     width: 100%;
     max-width: 100%;
-    height: auto;
-    max-height: 52dvh;
+    height: 88dvh;
+    max-height: 88dvh;
     border-left: 0;
-    border-top: 1px solid var(--accent-line);
+    border-top: 1px solid var(--ins-border-accent, var(--accent-line));
     border-radius: var(--mc-radius-xl, 20px) var(--mc-radius-xl, 20px) 0 0;
-    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.32);
+    padding-bottom: 0;
+    transform: translate3d(0, 100%, 0);
+    will-change: transform, opacity;
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s var(--ease), visibility 0s linear 0.28s;
   }
 
-  .drawer.is-atlas-peek::before {
-    content: "";
-    display: block;
-    width: 34px;
-    height: 3px;
-    border-radius: var(--mc-radius-micro, 4px);
-    background: var(--border-strong);
-    margin: 8px auto 2px;
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage="light"],
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-star-colorway="archival_ivory"] {
+    box-shadow: 0 -8px 26px rgba(24, 34, 52, 0.14);
+  }
+
+  .drawer.is-atlas-peek.is-open,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector.is-open,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage].is-open,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway].is-open {
+    transform: translate3d(0, var(--atlas-sheet-y, 32dvh), 0);
+    transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s var(--ease-out), visibility 0s linear 0s;
+  }
+
+  .drawer.is-atlas-peek.is-dragging,
+  .drawer.is-atlas-peek.is-open.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector.is-open.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage].is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage].is-open.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway].is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway].is-open.is-dragging {
+    transition: none;
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 28px;
+    padding: 8px 0 4px;
+    border: 0;
+    background: transparent;
+    cursor: grab;
+    touch-action: none;
     flex: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber:active {
+    cursor: grabbing;
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber-pill {
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: var(--mc-radius-micro, 4px);
+    background: var(--ins-border-accent, var(--border-strong));
+    opacity: 0.88;
+    transition: opacity 0.15s var(--ease), transform 0.15s var(--ease);
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber:active .atlas-sheet-grabber-pill,
+  .drawer.is-atlas-peek.is-dragging .atlas-sheet-grabber-pill {
+    opacity: 1;
+    transform: scaleX(1.16);
+  }
+
+  .drawer.is-atlas-peek .drawer-head {
+    padding: 6px 16px 12px;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .drawer.is-atlas-peek .drawer-body {
+    padding: 14px 16px calc(24px + env(safe-area-inset-bottom, 0px) + var(--atlas-sheet-pad, 32dvh));
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .drawer.is-atlas-peek[data-atlas-detent="expanded"] .drawer-body {
+    --atlas-sheet-pad: 0px;
   }
 }
 
@@ -4322,6 +4449,11 @@ body.is-atlas-modal-open #drawer.is-atlas-peek {
     animation: none;
   }
   .drawer.is-atlas-peek,
+  .drawer.is-atlas-peek.is-open,
+  .atlas-sheet-scrim,
+  .atlas-sheet-grabber-pill,
+  .atlas-view-popover,
+  .atlas-popover-grabber-pill,
   .atlas-hud-top,
   .atlas-hud-bottom,
   body.is-atlas-active .topbar,

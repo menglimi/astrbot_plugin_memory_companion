@@ -2149,6 +2149,215 @@
     return chars.length > lim ? chars.slice(0, lim).join("") + "…" : clean;
   }
 
+  function estimateMiniLabelWidth(text, fontSize) {
+    const s = String(text || "");
+    const fs = Number(fontSize) || 9.5;
+    let w = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      w += code > 0x2e80 ? fs * 1.08 : fs * 0.65;
+    }
+    return Math.max(fs * 1.6, w + 4);
+  }
+
+  function boxesOverlap2D(a, b, padX, padY) {
+    const px = padX || 0;
+    const py = padY || 0;
+    return !(
+      a.x2 + px <= b.x1 ||
+      a.x1 - px >= b.x2 ||
+      a.y2 + py <= b.y1 ||
+      a.y1 - py >= b.y2
+    );
+  }
+
+  function computeMiniConstellationLayout(orbitItems, options) {
+    const o = options || {};
+    const W = Number(o.width) || 320;
+    const H = Number(o.height) || 192;
+    const cx = W * 0.5;
+    const cy = H * 0.5;
+    const narrow = Boolean(o.narrow);
+    const maxItems = Number(o.maxItems) || (narrow ? 8 : 10);
+    const rawItems = Array.isArray(orbitItems) ? orbitItems : [];
+    const items = rawItems.slice(0, maxItems);
+    const count = items.length;
+    const fontSize = Number(o.fontSize) || 9.5;
+    const padEdgeX = 8;
+    const padEdgeTop = 12;
+    const padEdgeBot = H - 6;
+    const rxBase = 84;
+    const ryBase = 64;
+
+    const ringFactorFor = (i) => {
+      if (count <= 6) return 0.96;
+      if (count === 10) {
+        return (i === 1 || i === 4 || i === 6 || i === 9) ? 0.60 : 0.98;
+      }
+      return i % 2 === 1 ? 0.60 : 0.98;
+    };
+
+    const nodes = items.map((it, i) => {
+      const ang = (Math.PI * 2 * i) / Math.max(1, count) - Math.PI * 0.5;
+      const ringLayer = ringFactorFor(i);
+      const rx = rxBase * ringLayer;
+      const ry = ryBase * ringLayer;
+      const nx = cx + Math.cos(ang) * rx;
+      const ny = cy + Math.sin(ang) * ry;
+      const strength = clamp(Number(it && it.strength) || 0.65, 0.25, 1.0);
+      const r = clamp(3.4 + strength * 2.4, 3.4, 5.8);
+      return {
+        index: i,
+        item: it,
+        ang,
+        cosA: Math.cos(ang),
+        sinA: Math.sin(ang),
+        ringLayer,
+        nx,
+        ny,
+        r,
+        strength,
+        label: truncateAtlasLabel((it && it.label) || "", narrow ? 5 : 6),
+        anchor: "middle",
+        lx: nx,
+        ly: ny,
+        box: null,
+        hideLabel: false,
+      };
+    });
+
+    const centerBox = { x1: cx - 15, y1: cy - 15, x2: cx + 15, y2: cy + 15 };
+    const dotBoxes = nodes.map((nd) => ({
+      index: nd.index,
+      x1: nd.nx - nd.r - 2.5,
+      y1: nd.ny - nd.r - 2.5,
+      x2: nd.nx + nd.r + 2.5,
+      y2: nd.ny + nd.r + 2.5,
+    }));
+
+    const buildLabelBox = (lx, ly, anchor, text) => {
+      const estW = estimateMiniLabelWidth(text, fontSize);
+      const halfW = estW * 0.5;
+      let clampedX = lx;
+      let x1;
+      let x2;
+      if (anchor === "start") {
+        clampedX = clamp(lx, padEdgeX, Math.max(padEdgeX, W - padEdgeX - estW));
+        x1 = clampedX;
+        x2 = clampedX + estW;
+      } else if (anchor === "end") {
+        clampedX = clamp(lx, Math.min(W - padEdgeX, padEdgeX + estW), W - padEdgeX);
+        x1 = clampedX - estW;
+        x2 = clampedX;
+      } else {
+        clampedX = clamp(lx, padEdgeX + halfW, W - padEdgeX - halfW);
+        x1 = clampedX - halfW;
+        x2 = clampedX + halfW;
+      }
+      const clampedY = clamp(ly, padEdgeTop, padEdgeBot);
+      const y1 = clampedY - 10.5;
+      const y2 = clampedY + 3.0;
+      return { lx: clampedX, ly: clampedY, box: { x1, y1, x2, y2 } };
+    };
+
+    const placedBoxes = [];
+    const order = nodes
+      .map((nd) => nd.index)
+      .sort((a, b) => {
+        const na = nodes[a];
+        const nb = nodes[b];
+        const poleA = Math.abs(na.cosA) < 0.24 ? 1 : 0;
+        const poleB = Math.abs(nb.cosA) < 0.24 ? 1 : 0;
+        if (poleA !== poleB) return poleB - poleA;
+        return nb.strength - na.strength || a - b;
+      });
+
+    for (let oi = 0; oi < order.length; oi += 1) {
+      const nd = nodes[order[oi]];
+      const isPole = Math.abs(nd.cosA) < 0.24;
+      const defaultAnchor = isPole ? "middle" : (nd.cosA > 0 ? "start" : "end");
+      const baseLx = isPole
+        ? nd.nx
+        : (defaultAnchor === "start" ? nd.nx + nd.r + 5 : nd.nx - nd.r - 5);
+      const baseLy = isPole
+        ? (nd.sinA < 0 ? nd.ny - nd.r - 5 : nd.ny + nd.r + 11)
+        : (nd.ny + 3.5 + nd.sinA * 2.5);
+
+      const labelVariants = [nd.label];
+      const shorter = truncateAtlasLabel((nd.item && nd.item.label) || "", 4);
+      if (shorter && shorter !== nd.label) labelVariants.push(shorter);
+
+      const offsets = isPole
+        ? [0, -10, 10, -20, 20]
+        : [0, nd.sinA <= 0 ? -13 : 13, nd.sinA <= 0 ? 13 : -13, -24, 24, -34, 34];
+
+      let chosen = null;
+      for (let vi = 0; vi < labelVariants.length && !chosen; vi += 1) {
+        const textCandidate = labelVariants[vi];
+        const candidates = [];
+        for (let k = 0; k < offsets.length; k += 1) {
+          candidates.push({ anchor: defaultAnchor, lx: baseLx, ly: baseLy + offsets[k] });
+        }
+        if (!isPole) {
+          candidates.push({ anchor: "middle", lx: nd.nx, ly: nd.ny - nd.r - 5 });
+          candidates.push({ anchor: "middle", lx: nd.nx, ly: nd.ny + nd.r + 11 });
+        }
+        for (let ci = 0; ci < candidates.length; ci += 1) {
+          const cand = candidates[ci];
+          const placed = buildLabelBox(cand.lx, cand.ly, cand.anchor, textCandidate);
+          if (boxesOverlap2D(placed.box, centerBox, 2, 1.5)) continue;
+          let hitDot = false;
+          for (let di = 0; di < dotBoxes.length; di += 1) {
+            if (dotBoxes[di].index === nd.index) continue;
+            if (boxesOverlap2D(placed.box, dotBoxes[di], 1.5, 1.5)) {
+              hitDot = true;
+              break;
+            }
+          }
+          if (hitDot) continue;
+          let hitLabel = false;
+          for (let pi = 0; pi < placedBoxes.length; pi += 1) {
+            if (boxesOverlap2D(placed.box, placedBoxes[pi], 3, 2)) {
+              hitLabel = true;
+              break;
+            }
+          }
+          if (!hitLabel) {
+            chosen = {
+              label: textCandidate,
+              anchor: cand.anchor,
+              lx: placed.lx,
+              ly: placed.ly,
+              box: placed.box,
+            };
+            break;
+          }
+        }
+      }
+
+      if (chosen) {
+        nd.label = chosen.label;
+        nd.anchor = chosen.anchor;
+        nd.lx = chosen.lx;
+        nd.ly = chosen.ly;
+        nd.box = chosen.box;
+        nd.hideLabel = false;
+        placedBoxes.push(chosen.box);
+      } else {
+        nd.hideLabel = true;
+      }
+    }
+
+    let overlapCount = 0;
+    for (let i = 0; i < placedBoxes.length; i += 1) {
+      for (let j = i + 1; j < placedBoxes.length; j += 1) {
+        if (boxesOverlap2D(placedBoxes[i], placedBoxes[j], 0, 0)) overlapCount += 1;
+      }
+    }
+
+    return { width: W, height: H, cx, cy, nodes, totalCount: rawItems.length, overlapCount };
+  }
+
   function drawPillRect(ctx, x, y, w, h, radius) {
     const r = Math.min(radius, w * 0.5, h * 0.5);
     ctx.beginPath();
@@ -3272,6 +3481,7 @@
 
         /* 「视图」Settings Popover (Bottom Sheet on <=768px) */
         '<div class="atlas-view-popover" id="atlasViewPopover" hidden role="region" aria-label="视图与工具设置">' +
+          '<button type="button" class="atlas-popover-grabber" id="atlasPopoverGrabber" aria-label="下滑或轻点收起视图设置"><span class="atlas-popover-grabber-pill" aria-hidden="true"></span></button>' +
           '<div class="atlas-pop-section atlas-mobile-sheet-quick">' +
             '<div class="atlas-pop-title">常用功能</div>' +
             '<button class="atlas-pill-btn" type="button" id="atlasMobFilterBtn">多维筛选</button>' +
@@ -3800,6 +4010,7 @@
       liveRegion: q("#atlasLiveRegion"),
       viewMenuToggle: q("#atlasViewMenuToggle"),
       viewPopover: q("#atlasViewPopover"),
+      popoverGrabber: q("#atlasPopoverGrabber"),
       colorwayHint: q("#atlasColorwayHint"),
       mobileSearchToggle: q("#atlasMobileSearchToggle"),
       mobileLegendToggle: q("#atlasMobileLegendToggle"),
@@ -4330,9 +4541,24 @@
       const winH = (docEl && docEl.clientHeight > 0 ? docEl.clientHeight : 0)
         || (typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 0)
         || h;
-      const dh = (drawer.offsetHeight > 0 ? drawer.offsetHeight : 0)
-        || (typeof drawer.getBoundingClientRect === "function" ? drawer.getBoundingClientRect().height : 0)
-        || h * 0.5;
+      const dRect = typeof drawer.getBoundingClientRect === "function" ? drawer.getBoundingClientRect() : null;
+      const rectH = dRect && Number.isFinite(dRect.height) && dRect.height > 0 ? dRect.height : 0;
+      const rawH = (drawer.offsetHeight > 0 ? drawer.offsetHeight : 0) || rectH || h * 0.5;
+      let dh = rawH;
+      const isAtlasPeek = Boolean(drawer.classList && drawer.classList.contains("is-atlas-peek"));
+      const detent = (drawer.dataset && drawer.dataset.atlasDetent) || "";
+      if (dRect && Number.isFinite(dRect.top)) {
+        const visibleH = clamp(winH - dRect.top, 0, rawH);
+        if (isAtlasPeek && detent === "peek" && visibleH < winH * 0.2) {
+          dh = Math.min(rawH, winH * 0.56);
+        } else if (visibleH > 1) {
+          dh = visibleH;
+        } else if (isAtlasPeek) {
+          dh = Math.min(rawH, winH * 0.56);
+        }
+      } else if (isAtlasPeek && detent === "peek") {
+        dh = Math.min(rawH, winH * 0.56);
+      }
       const rawOverlapY = cRect && cRect.height > 0 ? (cRect.bottom - (winH - dh)) : dh;
       const overlapY = clamp(rawOverlapY, 0, h * 0.65);
       return { ox: 0, oy: -overlapY * 0.5 };
@@ -7385,9 +7611,99 @@
       return true;
     }
 
+    function isMobileSheetViewport() {
+      return typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && Number(window.innerWidth || 0) <= 768;
+    }
+
+    function getSheetMetrics() {
+      const docEl = typeof document !== "undefined" ? document.documentElement : null;
+      const vh = (docEl && docEl.clientHeight > 0 ? docEl.clientHeight : 0)
+        || (typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 0)
+        || 844;
+      const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      const sheetH = (drawer && drawer.offsetHeight > 0) ? drawer.offsetHeight : Math.round(vh * 0.88);
+      const peekY = Math.round(vh * 0.32);
+      const dismissY = Math.max(sheetH, Math.round(vh * 0.88));
+      return { vh, sheetH, peekY, dismissY };
+    }
+
+    function ensureSheetControls() {
+      if (typeof document === "undefined") return { drawer: null, grabber: null, scrim: null, head: null, body: null };
+      const drawer = document.getElementById("drawer");
+      let grabber = document.getElementById("atlasSheetGrabber");
+      if (drawer && !grabber && typeof document.createElement === "function") {
+        grabber = document.createElement("button");
+        grabber.type = "button";
+        grabber.id = "atlasSheetGrabber";
+        grabber.className = "atlas-sheet-grabber";
+        grabber.setAttribute("aria-expanded", "false");
+        grabber.setAttribute("aria-label", "展开或收起详情面板");
+        grabber.innerHTML = '<span class="atlas-sheet-grabber-pill" aria-hidden="true"></span>';
+        if (typeof drawer.insertBefore === "function") {
+          drawer.insertBefore(grabber, drawer.firstChild || null);
+        }
+      }
+      let scrim = document.getElementById("atlasSheetScrim");
+      if (!scrim && document.body && typeof document.createElement === "function" && typeof document.body.appendChild === "function") {
+        scrim = document.createElement("div");
+        scrim.id = "atlasSheetScrim";
+        scrim.className = "atlas-sheet-scrim";
+        scrim.setAttribute("aria-hidden", "true");
+        document.body.appendChild(scrim);
+      }
+      const head = drawer && typeof drawer.querySelector === "function" ? drawer.querySelector(".drawer-head") : null;
+      const body = document.getElementById("drawerBody");
+      return { drawer, grabber, scrim, head, body };
+    }
+
+    function syncSheetBackdrop(expanded) {
+      if (typeof document === "undefined") return;
+      const scrim = document.getElementById("atlasSheetScrim");
+      const drawer = document.getElementById("drawer");
+      if (!scrim || !scrim.classList) return;
+      const shouldShow = Boolean(
+        expanded &&
+        isMobileSheetViewport() &&
+        drawer &&
+        drawer.classList &&
+        drawer.classList.contains("is-open") &&
+        drawer.classList.contains("is-atlas-peek")
+      );
+      scrim.classList.toggle("is-visible", shouldShow);
+      if (scrim.style && typeof scrim.style.removeProperty === "function") {
+        scrim.style.removeProperty("opacity");
+      }
+    }
+
+    function setSheetDetent(detent) {
+      const next = detent === "expanded" ? "expanded" : "peek";
+      st.sheetDetent = next;
+      const { drawer, grabber } = ensureSheetControls();
+      if (drawer) {
+        if (drawer.dataset) drawer.dataset.atlasDetent = next;
+        if (drawer.style && typeof drawer.style.setProperty === "function") {
+          if (isMobileSheetViewport()) {
+            const { peekY } = getSheetMetrics();
+            drawer.style.setProperty("--atlas-sheet-y", next === "expanded" ? "0px" : (peekY + "px"));
+          } else {
+            drawer.style.removeProperty("--atlas-sheet-y");
+          }
+        }
+      }
+      if (grabber && typeof grabber.setAttribute === "function") {
+        grabber.setAttribute("aria-expanded", next === "expanded" ? "true" : "false");
+      }
+      syncSheetBackdrop(next === "expanded");
+      if (st.dimMode === "3d" && st.renderer3d) {
+        markDirty();
+      }
+    }
+
     function syncDrawerOpenState() {
       const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
       const isOpen = Boolean(drawer && drawer.classList && drawer.classList.contains("is-open"));
+      const wasOpen = Boolean(st._wasDrawerOpen);
+      st._wasDrawerOpen = isOpen;
       if (els.root && els.root.classList) {
         els.root.classList.toggle("is-drawer-open", isOpen);
         const rootStyle = els.root.style;
@@ -7433,6 +7749,35 @@
       }
       if (isOpen) {
         hideTooltip();
+        if (!drawer || !drawer.classList || !drawer.classList.contains("is-atlas-peek")) {
+          syncSheetBackdrop(false);
+        }
+      } else {
+        syncSheetBackdrop(false);
+      }
+      if (
+        !isOpen &&
+        wasOpen &&
+        !st._closingPeekDrawer &&
+        (st.selected || (drawer && drawer.classList && drawer.classList.contains("is-atlas-inspector")))
+      ) {
+        st.selected = null;
+        sync3DSelection();
+        if (st.probeResult && st.probeReturnOpen && els.probePanel) {
+          els.probePanel.hidden = false;
+          st.probeReturnOpen = false;
+          const activeCard = els.probeList && els.probeList.querySelector(".atlas-probe-hit.is-active");
+          if (activeCard && typeof activeCard.scrollIntoView === "function") {
+            activeCard.scrollIntoView({ block: "nearest" });
+          }
+        } else if (st.dimMode === "3d" && st.renderer3d && typeof st.renderer3d.restoreCameraVantage === "function") {
+          st.renderer3d.restoreCameraVantage(true);
+        } else if (st.savedCamera) {
+          const back = st.savedCamera;
+          st.savedCamera = null;
+          flyToWorld(back.x, back.y, back.zoom, { drawerOffset: false, durationMs: 480 });
+        }
+        markDirty();
       }
       if (st.legendItems && st.legendItems.length) {
         fitLegendStrip();
@@ -7449,30 +7794,58 @@
 
     function openPeekDrawer(title, eyebrow, html) {
       clearHoverAndTooltip();
+      const { drawer, body } = ensureSheetControls();
+      const wasAtlasOpen = Boolean(
+        drawer &&
+        drawer.classList &&
+        drawer.classList.contains("is-open") &&
+        drawer.classList.contains("is-atlas-peek")
+      );
+      const nextDetent = wasAtlasOpen ? (st.sheetDetent || "peek") : "peek";
+      const sheetY = isMobileSheetViewport()
+        ? (nextDetent === "expanded" ? "0px" : (getSheetMetrics().peekY + "px"))
+        : "";
       if (typeof host.openDrawer === "function") {
-        host.openDrawer(title, eyebrow, html, { nonModal: true });
+        host.openDrawer(title, eyebrow, html, {
+          nonModal: true,
+          atlasInspector: true,
+          atlasStage: st.stageTheme || "dark",
+          atlasStarColorway: st.starColorway || "observatory",
+          atlasDetent: nextDetent,
+          atlasSheetY: sheetY,
+        });
       }
-      const drawer = document.getElementById("drawer");
-      if (drawer) {
-        drawer.classList.add("is-atlas-peek", "is-atlas-inspector");
-        drawer.dataset.atlasStage = st.stageTheme || "dark";
-        drawer.dataset.atlasStarColorway = st.starColorway || "observatory";
+      const liveDrawer = drawer || (typeof document !== "undefined" ? document.getElementById("drawer") : null);
+      if (liveDrawer) {
+        if (liveDrawer.classList) liveDrawer.classList.add("is-atlas-peek", "is-atlas-inspector");
+        if (liveDrawer.dataset) {
+          liveDrawer.dataset.atlasStage = st.stageTheme || "dark";
+          liveDrawer.dataset.atlasStarColorway = st.starColorway || "observatory";
+        }
       }
+      setSheetDetent(nextDetent);
+      const liveBody = body || (typeof document !== "undefined" ? document.getElementById("drawerBody") : null);
+      if (liveBody) liveBody.scrollTop = 0;
       syncDrawerOpenState();
       st.drawerDirty = false;
     }
 
     async function closePeekDrawer(flyBack) {
       if (!(await confirmDiscardDirty())) return false;
-      const drawer = document.getElementById("drawer");
-      if (drawer) {
-        drawer.classList.remove("is-atlas-peek", "is-atlas-inspector");
-        delete drawer.dataset.atlasStage;
-        delete drawer.dataset.atlasStarColorway;
+      const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
+      st._closingPeekDrawer = true;
+      try {
+        syncSheetBackdrop(false);
+        st.selected = null;
+        if (typeof host.closeDrawer === "function") {
+          host.closeDrawer();
+        } else if (drawer && drawer.classList) {
+          drawer.classList.remove("is-open", "is-dragging");
+        }
+        syncDrawerOpenState();
+      } finally {
+        st._closingPeekDrawer = false;
       }
-      if (typeof host.closeDrawer === "function") host.closeDrawer();
-      syncDrawerOpenState();
-      st.selected = null;
       sync3DSelection();
       if (st.probeResult && st.probeReturnOpen && els.probePanel) {
         els.probePanel.hidden = false;
@@ -7492,6 +7865,295 @@
       }
       markDirty();
       return true;
+    }
+
+    function bindSheetGestures() {
+      const { drawer, grabber, scrim, head, body } = ensureSheetControls();
+      if (!drawer) return;
+      let lastDragEndMs = 0;
+
+      const isAtlasSheetActive = () =>
+        !st.disposed &&
+        isMobileSheetViewport() &&
+        Boolean(drawer.classList && drawer.classList.contains("is-open") && drawer.classList.contains("is-atlas-peek"));
+
+      const updateScrimProgress = (clampedY, peekY) => {
+        if (!scrim || !scrim.style) return;
+        const progress = clamp(1 - clampedY / Math.max(1, peekY), 0, 1);
+        if (scrim.classList) scrim.classList.toggle("is-visible", progress > 0.05);
+        scrim.style.opacity = progress.toFixed(3);
+      };
+
+      const commitSheetRelease = (startSheetY, currentY, vy, peekY, dismissY) => {
+        if (drawer.classList) drawer.classList.remove("is-dragging");
+        const dismissThreshold = peekY + (dismissY - peekY) * 0.38;
+        if (vy > 0.45) {
+          if (startSheetY === 0 && currentY < dismissThreshold) {
+            setSheetDetent("peek");
+          } else {
+            closePeekDrawer(true);
+          }
+          return;
+        }
+        if (vy < -0.45) {
+          setSheetDetent("expanded");
+          return;
+        }
+        if (currentY > dismissThreshold) {
+          closePeekDrawer(true);
+        } else if (currentY < peekY * 0.5) {
+          setSheetDetent("expanded");
+        } else {
+          setSheetDetent("peek");
+        }
+      };
+
+      // 1) Grabber + drawer-head pointer drag (touch-action: none -> 1:1 60/120fps GPU transform)
+      const bindHandleDrag = (targetEl, isGrabber) => {
+        if (!targetEl) return;
+        let drag = null;
+        const onPointerDown = (ev) => {
+          if (!isAtlasSheetActive()) return;
+          if (ev.pointerType === "mouse" && ev.button !== 0) return;
+          if (!isGrabber && ev.target && typeof ev.target.closest === "function" && ev.target.closest("button, a, input, select, textarea")) {
+            return;
+          }
+          const metrics = getSheetMetrics();
+          const startSheetY = st.sheetDetent === "expanded" ? 0 : metrics.peekY;
+          drag = {
+            pointerId: ev.pointerId,
+            startY: ev.clientY,
+            lastY: ev.clientY,
+            lastTime: Date.now(),
+            vy: 0,
+            startSheetY,
+            currentY: startSheetY,
+            peekY: metrics.peekY,
+            dismissY: metrics.dismissY,
+            moved: false,
+          };
+          if (typeof targetEl.setPointerCapture === "function") {
+            try { targetEl.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+          }
+        };
+        const onPointerMove = (ev) => {
+          if (!drag || ev.pointerId !== drag.pointerId) return;
+          const dy = ev.clientY - drag.startY;
+          if (!drag.moved && Math.abs(dy) >= 4) {
+            drag.moved = true;
+            if (drawer.classList) drawer.classList.add("is-dragging");
+          }
+          if (!drag.moved) return;
+          const now = Date.now();
+          const dt = now - drag.lastTime;
+          if (dt > 0) {
+            const instVy = (ev.clientY - drag.lastY) / dt;
+            drag.vy = drag.vy * 0.4 + instVy * 0.6;
+            drag.lastY = ev.clientY;
+            drag.lastTime = now;
+          }
+          const rawY = drag.startSheetY + dy;
+          const clampedY = rawY < 0 ? rawY * 0.22 : Math.min(drag.dismissY, rawY);
+          drag.currentY = clampedY;
+          if (drawer.style && typeof drawer.style.setProperty === "function") {
+            drawer.style.setProperty("--atlas-sheet-y", clampedY.toFixed(1) + "px");
+          }
+          updateScrimProgress(clampedY, drag.peekY);
+        };
+        const endDrag = (ev) => {
+          if (!drag || (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId)) return;
+          const finished = drag;
+          drag = null;
+          if (typeof targetEl.releasePointerCapture === "function") {
+            try { targetEl.releasePointerCapture(finished.pointerId); } catch (_) { /* ignore */ }
+          }
+          if (!finished.moved) return;
+          lastDragEndMs = Date.now();
+          commitSheetRelease(finished.startSheetY, finished.currentY, finished.vy, finished.peekY, finished.dismissY);
+        };
+        on(targetEl, "pointerdown", onPointerDown);
+        on(targetEl, "pointermove", onPointerMove);
+        on(targetEl, "pointerup", endDrag);
+        on(targetEl, "pointercancel", endDrag);
+      };
+
+      bindHandleDrag(grabber, true);
+      bindHandleDrag(head, false);
+
+      if (grabber) {
+        on(grabber, "click", () => {
+          if (!isAtlasSheetActive()) return;
+          if (Date.now() - lastDragEndMs < 260) return;
+          setSheetDetent(st.sheetDetent === "expanded" ? "peek" : "expanded");
+        });
+      }
+
+      if (scrim) {
+        on(scrim, "click", () => {
+          if (!isAtlasSheetActive()) return;
+          if (st.sheetDetent === "expanded") {
+            setSheetDetent("peek");
+          }
+        });
+      }
+
+      // 2) Body pull-down-at-top handoff: engages sheet drag ONLY when scrollTop <= 0 and downward dy > 8 && dy > |dx| * 1.4
+      if (body) {
+        let touchDrag = null;
+        const onTouchStart = (ev) => {
+          if (!isAtlasSheetActive()) return;
+          if (!ev.touches || ev.touches.length !== 1) return;
+          if (ev.target && typeof ev.target.closest === "function" && ev.target.closest('input[type="range"], textarea, select')) {
+            return;
+          }
+          const t = ev.touches[0];
+          const metrics = getSheetMetrics();
+          touchDrag = {
+            startX: t.clientX,
+            startY: t.clientY,
+            dragOriginY: t.clientY,
+            lastY: t.clientY,
+            lastTime: Date.now(),
+            vy: 0,
+            startScrollTop: body.scrollTop || 0,
+            startSheetY: st.sheetDetent === "expanded" ? 0 : metrics.peekY,
+            currentY: st.sheetDetent === "expanded" ? 0 : metrics.peekY,
+            peekY: metrics.peekY,
+            dismissY: metrics.dismissY,
+            mode: "undecided",
+          };
+        };
+        const onTouchMove = (ev) => {
+          if (!touchDrag || !ev.touches || ev.touches.length !== 1) return;
+          const t = ev.touches[0];
+          const dx = t.clientX - touchDrag.startX;
+          const dy = t.clientY - touchDrag.startY;
+          if (touchDrag.mode === "undecided") {
+            if (touchDrag.startScrollTop <= 0 && (body.scrollTop || 0) <= 0 && dy > 8 && dy > Math.abs(dx) * 1.4) {
+              touchDrag.mode = "sheet";
+              touchDrag.dragOriginY = t.clientY;
+              touchDrag.lastY = t.clientY;
+              touchDrag.lastTime = Date.now();
+              if (drawer.classList) drawer.classList.add("is-dragging");
+            } else if (Math.abs(dy) > 6 || Math.abs(dx) > 6) {
+              touchDrag.mode = "scroll";
+              return;
+            } else {
+              return;
+            }
+          }
+          if (touchDrag.mode !== "sheet") return;
+          if (ev.cancelable) ev.preventDefault();
+          const now = Date.now();
+          const dt = now - touchDrag.lastTime;
+          if (dt > 0) {
+            const instVy = (t.clientY - touchDrag.lastY) / dt;
+            touchDrag.vy = touchDrag.vy * 0.4 + instVy * 0.6;
+            touchDrag.lastY = t.clientY;
+            touchDrag.lastTime = now;
+          }
+          const rawY = touchDrag.startSheetY + (t.clientY - touchDrag.dragOriginY);
+          const clampedY = rawY < 0 ? rawY * 0.22 : Math.min(touchDrag.dismissY, rawY);
+          touchDrag.currentY = clampedY;
+          if (drawer.style && typeof drawer.style.setProperty === "function") {
+            drawer.style.setProperty("--atlas-sheet-y", clampedY.toFixed(1) + "px");
+          }
+          updateScrimProgress(clampedY, touchDrag.peekY);
+        };
+        const endTouchDrag = () => {
+          if (!touchDrag) return;
+          const finished = touchDrag;
+          touchDrag = null;
+          if (finished.mode !== "sheet") return;
+          lastDragEndMs = Date.now();
+          commitSheetRelease(finished.startSheetY, finished.currentY, finished.vy, finished.peekY, finished.dismissY);
+        };
+        body.addEventListener("touchstart", onTouchStart, { passive: true });
+        body.addEventListener("touchmove", onTouchMove, { passive: false });
+        body.addEventListener("touchend", endTouchDrag, { passive: true });
+        body.addEventListener("touchcancel", endTouchDrag, { passive: true });
+        cleanupFns.push(() => {
+          body.removeEventListener("touchstart", onTouchStart);
+          body.removeEventListener("touchmove", onTouchMove);
+          body.removeEventListener("touchend", endTouchDrag);
+          body.removeEventListener("touchcancel", endTouchDrag);
+        });
+      }
+
+      // 3) Re-sync sheet transform cleanly if viewport resizes across 768px breakpoint
+      on(window, "resize", () => {
+        if (st.disposed) return;
+        if (drawer.classList && drawer.classList.contains("is-open") && drawer.classList.contains("is-atlas-peek")) {
+          setSheetDetent(st.sheetDetent || "peek");
+        } else {
+          syncSheetBackdrop(false);
+        }
+      });
+    }
+
+    function bindPopoverSwipeDismiss() {
+      const pop = els.viewPopover;
+      const grabber = els.popoverGrabber;
+      if (!pop) return;
+      let drag = null;
+      let lastPopoverDragMs = 0;
+
+      const finishDrag = (finished) => {
+        if (pop.classList) pop.classList.remove("is-dragging");
+        if (finished.currentY > 56 || finished.vy > 0.42) {
+          closeViewPopover();
+        } else if (pop.style && typeof pop.style.setProperty === "function") {
+          pop.style.setProperty("--atlas-popover-y", "0px");
+        }
+      };
+
+      if (grabber) {
+        on(grabber, "pointerdown", (ev) => {
+          if (!isMobileSheetViewport() || pop.hidden) return;
+          if (ev.pointerType === "mouse" && ev.button !== 0) return;
+          drag = { pointerId: ev.pointerId, startY: ev.clientY, lastY: ev.clientY, lastTime: Date.now(), vy: 0, currentY: 0, moved: false };
+          if (typeof grabber.setPointerCapture === "function") {
+            try { grabber.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+          }
+        });
+        on(grabber, "pointermove", (ev) => {
+          if (!drag || ev.pointerId !== drag.pointerId) return;
+          const dy = Math.max(0, ev.clientY - drag.startY);
+          if (!drag.moved && dy >= 4) {
+            drag.moved = true;
+            if (pop.classList) pop.classList.add("is-dragging");
+          }
+          if (!drag.moved) return;
+          const now = Date.now();
+          const dt = now - drag.lastTime;
+          if (dt > 0) {
+            drag.vy = drag.vy * 0.4 + ((ev.clientY - drag.lastY) / dt) * 0.6;
+            drag.lastY = ev.clientY;
+            drag.lastTime = now;
+          }
+          drag.currentY = dy;
+          if (pop.style && typeof pop.style.setProperty === "function") {
+            pop.style.setProperty("--atlas-popover-y", dy.toFixed(1) + "px");
+          }
+        });
+        const onUp = (ev) => {
+          if (!drag || (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId)) return;
+          const finished = drag;
+          drag = null;
+          if (typeof grabber.releasePointerCapture === "function") {
+            try { grabber.releasePointerCapture(finished.pointerId); } catch (_) { /* ignore */ }
+          }
+          if (!finished.moved) return;
+          lastPopoverDragMs = Date.now();
+          finishDrag(finished);
+        };
+        on(grabber, "pointerup", onUp);
+        on(grabber, "pointercancel", onUp);
+        on(grabber, "click", () => {
+          if (Date.now() - lastPopoverDragMs < 250) return;
+          closeViewPopover();
+        });
+      }
     }
 
     function vectorPairSimilarityPct(aIdx, bIdx) {
@@ -7533,12 +8195,19 @@
         hostEl.innerHTML = '<div class="atlas-mini-caption">暂无直连节点，可点击上方按钮展开关联范围</div>';
         return;
       }
-      const W = 320;
-      const H = 160;
-      const cx = W * 0.5;
-      const cy = H * 0.5;
-      const count = Math.min(14, orbitItems.length);
-      const items = orbitItems.slice(0, count);
+      const viewportW = (typeof window !== "undefined" && Number(window.innerWidth || 0)) || 0;
+      const narrow = viewportW > 0 && viewportW < 400;
+      const layout = computeMiniConstellationLayout(orbitItems, {
+        width: 320,
+        height: 192,
+        narrow,
+      });
+      const W = layout.width;
+      const H = layout.height;
+      const cx = layout.cx;
+      const cy = layout.cy;
+      const count = layout.nodes.length;
+      const items = layout.nodes.map((nd) => nd.item);
       const t = st.tokens;
       const ringStroke = t.isLight ? "rgba(24,34,46,0.10)" : "rgba(226,236,255,0.10)";
       const centerRgb = centerItem.rgb || t.gold;
@@ -7547,37 +8216,33 @@
       const lines = [];
       const nodesSvg = [];
       for (let i = 0; i < count; i += 1) {
-        const it = items[i];
-        const ang = (Math.PI * 2 * i) / count - Math.PI * 0.5;
-        const ringLayer = count > 8 && i % 2 === 1 ? 1.0 : 0.78;
-        const rx = 112 * ringLayer;
-        const ry = 54 * ringLayer;
-        const nx = cx + Math.cos(ang) * rx;
-        const ny = cy + Math.sin(ang) * ry;
-        const strength = clamp(it.strength || 0.65, 0.25, 1.0);
+        const nd = layout.nodes[i];
+        const it = nd.item;
         const rgb = it.rgb || t.accent;
         const fillCss = "rgb(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ")";
-        const r = clamp(3.4 + strength * 2.4, 3.4, 5.8);
         lines.push(
-          '<line x1="' + cx.toFixed(1) + '" y1="' + cy.toFixed(1) + '" x2="' + nx.toFixed(1) + '" y2="' + ny.toFixed(1) +
-          '" stroke="' + fillCss + '" stroke-opacity="' + (0.24 + strength * 0.52).toFixed(2) +
-          '" stroke-width="' + (0.9 + strength * 0.9).toFixed(2) + '" />'
+          '<line x1="' + cx.toFixed(1) + '" y1="' + cy.toFixed(1) + '" x2="' + nd.nx.toFixed(1) + '" y2="' + nd.ny.toFixed(1) +
+          '" stroke="' + fillCss + '" stroke-opacity="' + (0.24 + nd.strength * 0.52).toFixed(2) +
+          '" stroke-width="' + (0.9 + nd.strength * 0.9).toFixed(2) + '" />'
         );
-        const shortLbl = truncateAtlasLabel(it.label, 6);
-        const labelY = ny < cy ? ny - r - 4 : ny + r + 10;
+        const textSvg = nd.hideLabel
+          ? ""
+          : '<text x="' + nd.lx.toFixed(1) + '" y="' + nd.ly.toFixed(1) + '" text-anchor="' + nd.anchor + '" fill="var(--ins-ink-2)" font-size="9.5">' + esc(nd.label) + "</text>";
         nodesSvg.push(
           '<g class="atlas-mini-node" data-mini-key="' + esc(it.key) + '" data-mini-idx="' + i + '" tabindex="0" role="button" aria-label="' + esc(it.label) + '">' +
-            '<circle cx="' + nx.toFixed(1) + '" cy="' + ny.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="' + fillCss + '" fill-opacity="0.92" />' +
-            '<text x="' + nx.toFixed(1) + '" y="' + labelY.toFixed(1) + '" text-anchor="middle" fill="var(--ins-ink-2)" font-size="9.5">' + esc(shortLbl) + "</text>" +
+            '<circle cx="' + nd.nx.toFixed(1) + '" cy="' + nd.ny.toFixed(1) + '" r="' + nd.r.toFixed(1) + '" fill="' + fillCss + '" fill-opacity="0.92" />' +
+            textSvg +
           "</g>"
         );
       }
 
-      const defaultCap = "悬停节点预览关联，点击聚焦对应节点（共 " + count + " 项关联）";
+      const defaultCap = layout.totalCount > count
+        ? "点按星点聚焦（展示前 " + count + " / " + layout.totalCount + " 项强关联）"
+        : "悬停节点预览关联，点击聚焦对应节点（共 " + count + " 项关联）";
       hostEl.innerHTML =
         '<svg class="atlas-mini-svg" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="局部关联微图">' +
-          '<circle cx="' + cx + '" cy="' + cy + '" r="38" fill="none" stroke="' + ringStroke + '" stroke-width="0.9" stroke-dasharray="2 3" />' +
-          '<circle cx="' + cx + '" cy="' + cy + '" r="64" fill="none" stroke="' + ringStroke + '" stroke-width="0.9" />' +
+          '<circle cx="' + cx + '" cy="' + cy + '" r="42" fill="none" stroke="' + ringStroke + '" stroke-width="0.9" stroke-dasharray="2 3" />' +
+          '<circle cx="' + cx + '" cy="' + cy + '" r="74" fill="none" stroke="' + ringStroke + '" stroke-width="0.9" />' +
           lines.join("") +
           '<circle cx="' + cx + '" cy="' + cy + '" r="12" fill="' + centerFill + '" fill-opacity="0.18" />' +
           '<circle cx="' + cx + '" cy="' + cy + '" r="6.2" fill="' + centerFill + '" stroke="var(--ins-ink)" stroke-width="1.2" />' +
@@ -8067,34 +8732,19 @@
           liveBox.innerHTML = '<span class="section-note">这条记录暂无直接知识图谱连边</span>';
           return;
         }
-        const W = 280;
-        const H = 136;
-        const map = new Map();
-        const svgNodes = nodes.map((n, i) => {
-          const isCenter = (ego.center_ids || []).includes(n.id) || i === 0;
-          const ang = (Math.PI * 2 * i) / Math.max(1, nodes.length);
-          const rx = isCenter ? 0 : 94;
-          const ry = isCenter ? 0 : 46;
-          const x = W * 0.5 + Math.cos(ang) * rx;
-          const y = H * 0.5 + Math.sin(ang) * ry;
-          map.set(n.id, { x, y, n, isCenter });
-          return { x, y, n, isCenter };
-        });
-        const lines = edges
-          .map((e) => {
-            const a = map.get(e.source);
-            const b = map.get(e.target);
-            if (!a || !b) return "";
-            return '<line x1="' + a.x.toFixed(1) + '" y1="' + a.y.toFixed(1) + '" x2="' + b.x.toFixed(1) + '" y2="' + b.y.toFixed(1) + '" stroke="var(--accent-line)" stroke-width="1.2" />';
-          })
-          .join("");
-        const dots = svgNodes
-          .map((item) =>
-            '<circle cx="' + item.x.toFixed(1) + '" cy="' + item.y.toFixed(1) + '" r="' + (item.isCenter ? 6 : 4) + '" fill="' + (item.isCenter ? "var(--accent)" : "var(--c-fact)") + '" />' +
-            '<text x="' + item.x.toFixed(1) + '" y="' + (item.y - (item.isCenter ? 9 : 7)).toFixed(1) + '" text-anchor="middle" fill="var(--text-2)" font-size="9.5">' + esc((item.n.label || "").slice(0, 8)) + "</text>"
-          )
-          .join("");
-        liveBox.innerHTML = '<svg class="atlas-mini-svg" viewBox="0 0 ' + W + " " + H + '" aria-hidden="true">' + lines + dots + "</svg>";
+        const centerIds = new Set(ego.center_ids || []);
+        const centerNode = nodes.find((n) => centerIds.has(n.id)) || nodes[0];
+        const orbitNodes = nodes.filter((n) => n !== centerNode).map((n) => ({
+          key: "ego:" + n.id,
+          label: n.label || n.id,
+          strength: 0.65,
+          rgb: st.tokens.accent,
+        }));
+        renderInteractiveMiniSvg(
+          liveBox,
+          { label: (centerNode && centerNode.label) || "", rgb: st.tokens.gold },
+          orbitNodes
+        );
       } catch (err) {
         if (st.disposed || isAbortError(err) || !miniEgoGuard.isCurrent(ticket)) return;
         const liveBox = document.getElementById("atlasMiniGraphHost");
@@ -11577,7 +12227,13 @@
     }
 
     function closeViewPopover() {
-      if (els.viewPopover) els.viewPopover.hidden = true;
+      if (els.viewPopover) {
+        els.viewPopover.hidden = true;
+        if (els.viewPopover.classList) els.viewPopover.classList.remove("is-dragging");
+        if (els.viewPopover.style && typeof els.viewPopover.style.removeProperty === "function") {
+          els.viewPopover.style.removeProperty("--atlas-popover-y");
+        }
+      }
       if (els.viewMenuToggle) {
         els.viewMenuToggle.classList.remove("is-active");
         els.viewMenuToggle.setAttribute("aria-expanded", "false");
@@ -12960,6 +13616,29 @@
         } catch (_) { /* ignore */ }
       }
 
+      const drawerCloseBtn = typeof document !== "undefined" ? document.getElementById("drawerClose") : null;
+      if (drawerCloseBtn && typeof drawerCloseBtn.addEventListener === "function") {
+        const onAtlasDrawerClose = (ev) => {
+          if (st.disposed) return;
+          const d = document.getElementById("drawer");
+          if (
+            d &&
+            d.classList &&
+            d.classList.contains("is-open") &&
+            (d.classList.contains("is-atlas-peek") || d.classList.contains("is-atlas-inspector"))
+          ) {
+            ev.preventDefault();
+            if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+            closePeekDrawer(true);
+          }
+        };
+        drawerCloseBtn.addEventListener("click", onAtlasDrawerClose, true);
+        cleanupFns.push(() => drawerCloseBtn.removeEventListener("click", onAtlasDrawerClose, true));
+      }
+
+      bindSheetGestures();
+      bindPopoverSwipeDismiss();
+
       if (typeof MutationObserver === "function") {
         const obs = new MutationObserver(refreshTokens);
         obs.observe(document.documentElement, {
@@ -13290,9 +13969,19 @@
             drawer.classList.remove("is-open");
           }
         }
-        drawer.classList.remove("is-atlas-peek", "is-atlas-inspector");
+        drawer.classList.remove("is-atlas-peek", "is-atlas-inspector", "is-dragging");
         delete drawer.dataset.atlasStage;
         delete drawer.dataset.atlasStarColorway;
+        delete drawer.dataset.atlasDetent;
+        if (drawer.style && typeof drawer.style.removeProperty === "function") {
+          drawer.style.removeProperty("--atlas-sheet-y");
+        }
+      }
+      if (typeof document !== "undefined") {
+        const grabber = document.getElementById("atlasSheetGrabber");
+        if (grabber && grabber.parentNode) grabber.parentNode.removeChild(grabber);
+        const scrim = document.getElementById("atlasSheetScrim");
+        if (scrim && scrim.parentNode) scrim.parentNode.removeChild(scrim);
       }
       if (els.root && els.root.classList) {
         els.root.classList.remove("is-drawer-open");
@@ -13864,6 +14553,7 @@
     openDenseClusterCoords,
     drawNebulaWash2D,
     truncateAtlasLabel,
+    computeMiniConstellationLayout,
     translateMemoryType,
     readThemeTokens,
     AtlasIdbCache,

@@ -321,3 +321,233 @@ test("Default Light (no data-palette) & all 14 palettes + Dark keep active/selec
     assert.ok(rgbContrast(txt2, activeBg) >= 4.5, `${key} --text-2 over --accent-soft/--surface must be >= 4.5:1`);
   }
 });
+
+test("Wave 10 Atlas zero-flash close, Atlas->Modal dark-token clear, multi-detent pull-up sheet, 3D overlap sync, and zero-overlap mini-graph", async () => {
+  const { pathToFileURL } = require("node:url");
+  const appJs = readPanel("app.js");
+  const atlasCss = readPanel("atlas.css");
+  const atlasJs = readPanel("atlas-view.js");
+  const atlasView = require(path.join(PANEL_DIR, "atlas-view.js"));
+  const geom3d = await import(pathToFileURL(path.join(PANEL_DIR, "atlas-3d-geometry.js")).href);
+
+  // 1) Runtime VM test for app.js openDrawer / closeDrawer deferred teardown + Sibling Bug A fix
+  const start = appJs.indexOf("let toastTimer = 0;");
+  const end = appJs.indexOf("function showInlineConfirmation(", start);
+  assert.ok(start > 0 && end > start, "must locate drawer runtime slice in app.js");
+  const makeClassList = () => {
+    const s = new Set();
+    return {
+      add(...xs) { xs.forEach((x) => s.add(x)); },
+      remove(...xs) { xs.forEach((x) => s.delete(x)); },
+      contains(x) { return s.has(x); },
+      toArray() { return Array.from(s); },
+    };
+  };
+  const drawerListeners = new Map();
+  const drawerProps = new Map();
+  let reflowCount = 0;
+  let transitionAtReflow = null;
+  const drawerEl = {
+    classList: makeClassList(),
+    dataset: {},
+    attrs: {},
+    inert: true,
+    style: {
+      transition: "",
+      setProperty(k, v) { drawerProps.set(k, String(v)); },
+      removeProperty(k) { drawerProps.delete(k); },
+      getPropertyValue(k) { return drawerProps.get(k) || ""; },
+    },
+    get offsetWidth() { reflowCount += 1; transitionAtReflow = this.style.transition; return 390; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    contains() { return false; },
+    addEventListener(type, fn) {
+      if (!drawerListeners.has(type)) drawerListeners.set(type, new Set());
+      drawerListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (drawerListeners.has(type)) drawerListeners.get(type).delete(fn);
+    },
+    dispatch(type, ev) {
+      const fns = drawerListeners.get(type);
+      if (fns) Array.from(fns).forEach((fn) => fn(ev));
+    },
+  };
+  const scrimEl = { hidden: true, classList: makeClassList(), offsetWidth: 390 };
+  const bodyEl = { classList: makeClassList() };
+  const eyebrowEl = { textContent: "" };
+  const titleEl = { textContent: "" };
+  const bodyContentEl = { innerHTML: "" };
+  let timers = [];
+  let nextTimerId = 1;
+  let reducedMotion = false;
+  const ctx = {
+    $: (sel) => {
+      if (sel === "#drawer") return drawerEl;
+      if (sel === "#scrim") return scrimEl;
+      if (sel === "#drawerEyebrow") return eyebrowEl;
+      if (sel === "#drawerTitle") return titleEl;
+      if (sel === "#drawerBody") return bodyContentEl;
+      return null;
+    },
+    document: { body: bodyEl, activeElement: null, contains: () => false },
+    window: {
+      matchMedia: () => ({ matches: reducedMotion }),
+      setTimeout: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.push({ id, fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout: (id) => {
+        const t = timers.find((x) => x.id === id);
+        if (t) t.cleared = true;
+      },
+    },
+    requestAnimationFrame: (fn) => fn(),
+    prefersReducedMotion: () => reducedMotion,
+  };
+  vm.runInNewContext(
+    appJs.slice(start, end) + "\nthis.__api = { openDrawer, closeDrawer };",
+    ctx
+  );
+
+  // Open Atlas peek drawer -> forces cold-start reflow so mobile slides vertically from bottom
+  ctx.__api.openDrawer("示例节点", "图谱节点", "<p>body</p>", {
+    nonModal: true,
+    atlasInspector: true,
+    atlasStage: "dark",
+    atlasStarColorway: "observatory",
+    atlasDetent: "peek",
+    atlasSheetY: "270px",
+  });
+  assert.ok(reflowCount >= 1, "first open of Atlas peek must flush closed vertical layout before adding is-open");
+  assert.equal(transitionAtReflow, "none", "cold-start flush must disable transition so first open slides purely vertically");
+  assert.equal(drawerEl.style.transition, "", "cold-start flush must restore transition before adding is-open");
+  assert.equal(drawerEl.classList.contains("is-open"), true);
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), true);
+  assert.equal(drawerEl.classList.contains("is-atlas-inspector"), true);
+  assert.equal(drawerEl.dataset.atlasStage, "dark");
+  assert.equal(drawerEl.style.getPropertyValue("--atlas-sheet-y"), "270px");
+
+  // Close Atlas peek drawer -> MUST preserve is-atlas-peek/is-atlas-inspector/data-atlas-* during exit transition!
+  ctx.__api.closeDrawer();
+  assert.equal(drawerEl.classList.contains("is-open"), false);
+  assert.equal(bodyEl.classList.contains("is-drawer-open"), false);
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), true, "is-atlas-peek must stay intact during close transition");
+  assert.equal(drawerEl.classList.contains("is-atlas-inspector"), true, "is-atlas-inspector must stay intact during close transition");
+  assert.equal(drawerEl.dataset.atlasStage, "dark", "data-atlas-stage must stay intact during close transition");
+  assert.equal(drawerEl.dataset.atlasStarColorway, "observatory");
+  assert.equal(drawerEl.style.getPropertyValue("--atlas-sheet-y"), "270px");
+
+  // Non-transform transitionend (opacity at 180ms) must NOT strip prematurely; transform transitionend MUST strip cleanly!
+  drawerEl.dispatch("transitionend", { target: drawerEl, propertyName: "opacity" });
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), true, "opacity transitionend must not cut off transform slide");
+  drawerEl.dispatch("transitionend", { target: drawerEl, propertyName: "transform" });
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), false, "transform transitionend must clear is-atlas-peek");
+  assert.equal(drawerEl.classList.contains("is-atlas-inspector"), false);
+  assert.equal(drawerEl.dataset.atlasStage, undefined);
+  assert.equal(drawerEl.dataset.atlasDetent, undefined);
+  assert.equal(drawerEl.style.getPropertyValue("--atlas-sheet-y"), "");
+
+  // Rapid reopen cancels pending close cleanup timer so attrs are never stripped while open!
+  ctx.__api.openDrawer("记忆A", "语义", "<p>a</p>", { nonModal: true, atlasInspector: true, atlasStage: "dark", atlasDetent: "peek", atlasSheetY: "270px" });
+  timers = [];
+  ctx.__api.closeDrawer();
+  const pendingCleanup = timers.find((t) => t.ms === 320);
+  assert.ok(pendingCleanup, "closeDrawer must arm 320ms fallback cleanup timer");
+  ctx.__api.openDrawer("记忆B", "语义", "<p>b</p>", { nonModal: true, atlasInspector: true, atlasStage: "dark", atlasDetent: "peek", atlasSheetY: "270px" });
+  assert.equal(pendingCleanup.cleared, true, "reopening drawer must cancel pending close cleanup timer");
+  pendingCleanup.fn();
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), true);
+  assert.equal(drawerEl.dataset.atlasStage, "dark");
+
+  // Sibling Bug A: Atlas peek -> standard non-Atlas modal MUST immediately clear Atlas dark tokens!
+  ctx.__api.openDrawer("完整记忆", "记忆详情", "<p>modal</p>", { nonModal: false });
+  assert.equal(drawerEl.classList.contains("is-open"), true);
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), false);
+  assert.equal(drawerEl.classList.contains("is-atlas-inspector"), false, "opening standard modal must clear is-atlas-inspector");
+  assert.equal(drawerEl.dataset.atlasStage, undefined, "opening standard modal must clear data-atlas-stage");
+  assert.equal(drawerEl.dataset.atlasStarColorway, undefined);
+  assert.equal(drawerEl.dataset.atlasDetent, undefined);
+  assert.equal(drawerEl.style.getPropertyValue("--atlas-sheet-y"), "");
+
+  // Reduced motion closes and clears immediately (0ms)
+  reducedMotion = true;
+  ctx.__api.openDrawer("记忆C", "语义", "<p>c</p>", { nonModal: true, atlasInspector: true, atlasStage: "dark" });
+  ctx.__api.closeDrawer();
+  assert.equal(drawerEl.classList.contains("is-atlas-peek"), false, "reduced-motion close must clean up synchronously");
+  assert.equal(drawerEl.classList.contains("is-atlas-inspector"), false);
+
+  // 2) CSS & JS contract guards for vertical slide, real interactive grabber, zero fake handles, and #drawerClose capture
+  assert.match(atlasCss, /\.drawer\.is-atlas-peek\s*\{[^}]*opacity 0\.18s[^}]*visibility 0s linear 0\.28s/s);
+  assert.match(atlasCss, /\.drawer\.is-atlas-peek\.is-open\s*\{[^}]*visibility 0s linear 0s/s);
+  assert.equal(atlasCss.includes(".drawer.is-atlas-peek::before"), false, "non-interactive fake ::before handle must be removed from #drawer.is-atlas-peek");
+  assert.equal(atlasCss.includes(".atlas-view-popover::before"), false, "non-interactive fake ::before handle must be removed from .atlas-view-popover");
+  assert.ok(atlasCss.includes(".atlas-sheet-grabber") && atlasCss.includes(".atlas-sheet-scrim") && atlasCss.includes(".atlas-popover-grabber"));
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(atlasCss), "atlas.css must keep 0 #hex colors");
+  assert.ok(!atlasCss.includes("backdrop-filter:"), "atlas.css must keep 0 backdrop-filter:");
+  assert.ok(atlasCss.lastIndexOf("@media (prefers-reduced-motion: reduce)") > atlasCss.lastIndexOf(".atlas-sheet-grabber {"));
+  assert.ok(atlasJs.includes('drawerCloseBtn.addEventListener("click", onAtlasDrawerClose, true)'));
+  assert.ok(atlasJs.includes("function setSheetDetent(") && atlasJs.includes("function bindSheetGestures("));
+  assert.ok(atlasJs.includes("function bindPopoverSwipeDismiss("));
+  assert.ok(appJs.includes("window.setTimeout(hide, 260)"), "mobileMoreSheet hide timer must clear 240ms transition");
+
+  // 3) Mobile 3D camera overlap uses visible Peek height (~56dvh) instead of raw 88dvh offsetHeight
+  const prevDoc = global.document;
+  const prevWin = global.window;
+  try {
+    global.window = { innerWidth: 390, innerHeight: 844 };
+    global.document = {
+      documentElement: { clientWidth: 390, clientHeight: 844 },
+      getElementById: (id) => (id === "drawer" ? {
+        classList: { contains: (c) => c === "is-open" || c === "is-atlas-peek" },
+        dataset: { atlasDetent: "peek" },
+        offsetWidth: 390,
+        offsetHeight: 742,
+        getBoundingClientRect: () => ({ top: 371, bottom: 1113, width: 390, height: 742 }),
+      } : null),
+    };
+    const mockCanvas = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 390, bottom: 844, width: 390, height: 844 }) };
+    const peekOv = geom3d.measureDrawerOverlap3D(mockCanvas, 390, 844);
+    assert.ok(Math.abs(peekOv.bottomPx - 473) <= 2, `settled peek overlap must track visible 473px, got ${peekOv.bottomPx}`);
+
+    // At t=0ms opening (drawer still at top=844 sliding in from 100%), camera immediately targets 56dvh peek sky
+    global.document.getElementById = (id) => (id === "drawer" ? {
+      classList: { contains: (c) => c === "is-open" || c === "is-atlas-peek" },
+      dataset: { atlasDetent: "peek" },
+      offsetWidth: 390,
+      offsetHeight: 742,
+      getBoundingClientRect: () => ({ top: 844, bottom: 1586, width: 390, height: 742 }),
+    } : null);
+    const openStartOv = geom3d.measureDrawerOverlap3D(mockCanvas, 390, 844);
+    assert.ok(Math.abs(openStartOv.bottomPx - 844 * 0.56) <= 2, `t=0ms peek overlap must aim for 56dvh (${(844 * 0.56).toFixed(1)}), got ${openStartOv.bottomPx}`);
+  } finally {
+    global.document = prevDoc;
+    global.window = prevWin;
+  }
+
+  // 4) Zero-overlap mini-graph layout across 1..14 nodes on BOTH narrow (390px) & desktop (1440px)
+  const sampleNodes = [
+    "星云漫步录", "星海夜谈录", "周末咖啡馆", "项目架构评审", "深空配色方案", "回忆整理规范",
+    "群聊核心共识", "旅行清单规划", "秋日银杏散步", "猫咪日常记录", "音乐演出歌单", "书影音笔记库",
+    "冬日火锅聚餐", "灵感碎片归档",
+  ].map((label, i) => ({ key: "n:" + i, label, strength: 1 - i * 0.04 }));
+
+  for (const narrow of [true, false]) {
+    for (const n of [1, 4, 6, 8, 10, 12, 14]) {
+      const layout = atlasView.computeMiniConstellationLayout(sampleNodes.slice(0, n), {
+        width: 320,
+        height: 192,
+        narrow,
+      });
+      assert.equal(layout.overlapCount, 0, `mini-graph must have 0 overlaps (narrow=${narrow}, n=${n})`);
+      assert.ok(layout.nodes.length <= (narrow ? 8 : 10), `orbit count must cap at ${narrow ? 8 : 10}`);
+      const visibleLabels = layout.nodes.filter((nd) => !nd.hideLabel);
+      assert.ok(visibleLabels.length >= Math.min(layout.nodes.length, 6), `must keep labels readable (got ${visibleLabels.length}/${layout.nodes.length})`);
+      for (const nd of visibleLabels) {
+        assert.ok(nd.box.x1 >= 7.5 && nd.box.x2 <= 312.5, `label "${nd.label}" x=[${nd.box.x1.toFixed(1)},${nd.box.x2.toFixed(1)}] must clamp inside [8, 312]`);
+        assert.ok(nd.box.y1 >= 0 && nd.box.y2 <= 192, `label "${nd.label}" y=[${nd.box.y1.toFixed(1)},${nd.box.y2.toFixed(1)}] must clamp inside [0, 192]`);
+      }
+    }
+  }
+});
