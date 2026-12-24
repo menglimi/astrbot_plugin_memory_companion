@@ -1255,12 +1255,29 @@ class MemoryStore(SummaryBatchStore):
             return True
         return False
 
-    def _notify_core_memory_mutation_sync(self, *, reason: str = "", memory_id: str = "") -> None:
+    def _notify_core_memory_mutation_sync(
+        self,
+        *,
+        reason: str = "",
+        memory_id: str = "",
+        source_only: bool = False,
+    ) -> None:
         with self._core_memory_invalidation_lock:
             callbacks = list(self._core_memory_invalidation_callbacks.items())
         for name, callback in callbacks:
             try:
-                callback(reason=reason, memory_id=memory_id)
+                if source_only:
+                    callback(reason=reason, memory_id=memory_id, source_only=True)
+                else:
+                    callback(reason=reason, memory_id=memory_id)
+            except TypeError:
+                if source_only:
+                    continue
+                logger.warning(
+                    "[MemoryCompanion] core_memory 失效回调签名不兼容，已跳过: name=%s reason=%s",
+                    name,
+                    reason,
+                )
             except Exception as exc:
                 logger.warning(
                     "[MemoryCompanion] core_memory 失效回调失败，已跳过: name=%s reason=%s error=%s",
@@ -1268,6 +1285,26 @@ class MemoryStore(SummaryBatchStore):
                     reason,
                     exc,
                 )
+
+    def _notify_memory_mutation_sync(
+        self,
+        *,
+        reason: str = "",
+        memory_id: str = "",
+        is_core: bool = False,
+        core_memory_id: str | None = None,
+    ) -> None:
+        if is_core:
+            self._notify_core_memory_mutation_sync(
+                reason=reason,
+                memory_id=memory_id if core_memory_id is None else core_memory_id,
+            )
+        elif memory_id:
+            self._notify_core_memory_mutation_sync(
+                reason=reason,
+                memory_id=memory_id,
+                source_only=True,
+            )
 
     def _apply_memory_pragmas(self, connection: sqlite3.Connection, *, role: str) -> None:
         pragmas = self._effective_sqlite_pragmas(role=role)
@@ -11739,6 +11776,12 @@ class MemoryStore(SummaryBatchStore):
                     notify_core_reason = ""
         if notify_core_reason:
             self._notify_core_memory_mutation_sync(reason=notify_core_reason)
+        elif _commit and result_id and clean_text(record.source_plugin, 80) != "memory_companion_core_auto":
+            self._notify_core_memory_mutation_sync(
+                reason="insert_memory_source",
+                memory_id=result_id,
+                source_only=True,
+            )
         return result_id
 
     def _person_duplicate_sync(
@@ -27408,8 +27451,13 @@ class MemoryStore(SummaryBatchStore):
                 refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
                 self._upsert_memory_fts_row(refreshed)
                 updated = cur.rowcount > 0
-        if updated and was_core:
-            self._notify_core_memory_mutation_sync(reason="update_memory_owner_bot")
+        if updated:
+            self._notify_memory_mutation_sync(
+                reason="update_memory_owner_bot",
+                memory_id=memory_id,
+                is_core=was_core,
+                core_memory_id="",
+            )
         return updated
 
     async def correct_user_memory(self, ctx, *, action="correct", memory_id="", expected_version="",
@@ -27471,8 +27519,12 @@ class MemoryStore(SummaryBatchStore):
                 clean_text(old.memory_type, 80).lower() == "core_memory"
                 or bool((old.metadata if isinstance(old.metadata, dict) else {}).get("core_memory"))
             )
-        if corrected_core:
-            self._notify_core_memory_mutation_sync(reason="correct_user_memory")
+        self._notify_memory_mutation_sync(
+            reason="correct_user_memory",
+            memory_id=old.id,
+            is_core=corrected_core,
+            core_memory_id="",
+        )
         return receipt
 
     async def update_memory_payload(
@@ -27710,10 +27762,12 @@ class MemoryStore(SummaryBatchStore):
                         or next_review_status != old_review_status
                     )
                     notify_memory_id = "" if scope_or_state_changed else memory_id
-        if notify_core:
-            self._notify_core_memory_mutation_sync(
+        if updated:
+            self._notify_memory_mutation_sync(
                 reason="update_memory_payload",
-                memory_id=notify_memory_id,
+                memory_id=memory_id,
+                is_core=notify_core,
+                core_memory_id=notify_memory_id,
             )
         return updated
 
@@ -27825,10 +27879,11 @@ class MemoryStore(SummaryBatchStore):
             self._upsert_memory_fts_row(row)
             self._conn.commit()
             updated = cur.rowcount > 0
-        if updated and was_core:
-            self._notify_core_memory_mutation_sync(
+        if updated:
+            self._notify_memory_mutation_sync(
                 reason="update_memory_reaction_feedback",
                 memory_id=memory_id,
+                is_core=was_core,
             )
         return updated
 
@@ -27863,8 +27918,11 @@ class MemoryStore(SummaryBatchStore):
                 result = self._delete_memory_cascade_sync(
                     [memory_id], purge_sources=purge_sources
                 )
-        if was_core:
-            self._notify_core_memory_mutation_sync(reason="delete_memory_report", memory_id=memory_id)
+        self._notify_memory_mutation_sync(
+            reason="delete_memory_report",
+            memory_id=memory_id,
+            is_core=was_core,
+        )
         return result
 
     async def erase_person_data(
@@ -27925,6 +27983,7 @@ class MemoryStore(SummaryBatchStore):
         if not targets:
             return 0
         changed = 0
+        changed_ids: list[str] = []
         now = utc_now()
         with self._lock:
             for memory_id, metadata in self._timeline_reference_memories_sync(targets):
@@ -27944,6 +28003,13 @@ class MemoryStore(SummaryBatchStore):
                     (json_dumps(metadata), now, memory_id),
                 )
                 changed += 1
+                changed_ids.append(memory_id)
+        for mid in changed_ids:
+            self._notify_core_memory_mutation_sync(
+                reason="mark_timeline_sources_expired",
+                memory_id=mid,
+                source_only=True,
+            )
         return changed
 
     def _delete_memories_referencing_timeline_ids_sync(self, event_ids: list[str]) -> int:
@@ -27967,6 +28033,12 @@ class MemoryStore(SummaryBatchStore):
                 self._conn.execute("DELETE FROM relationship_edges WHERE source_memory_id=?", (memory_id,))
                 self._delete_memory_fts_row(memory_id)
                 self._conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+        for mid in memory_ids:
+            self._notify_core_memory_mutation_sync(
+                reason="delete_memories_referencing_timeline",
+                memory_id=mid,
+                source_only=True,
+            )
         return len(memory_ids)
 
     def _table_exists_sync(
@@ -28327,8 +28399,11 @@ class MemoryStore(SummaryBatchStore):
                     return False
                 was_core = clean_text(row["memory_type"], 80).lower() == "core_memory" or '"core_memory"' in str(row["metadata"] or "")
                 self._delete_memory_cascade_sync([memory_id], purge_sources=purge_sources)
-        if was_core:
-            self._notify_core_memory_mutation_sync(reason="delete_memory", memory_id=memory_id)
+        self._notify_memory_mutation_sync(
+            reason="delete_memory",
+            memory_id=memory_id,
+            is_core=was_core,
+        )
         return True
 
     def _erase_person_data_sync(
@@ -28617,6 +28692,7 @@ class MemoryStore(SummaryBatchStore):
                     non_rule_done = True
                 else:
                     non_rule_done = False
+                rule_rejected = False
                 if not non_rule_done:
                     if review_status == "rejected":
                         metadata["profile_state"] = "rejected"
@@ -28639,11 +28715,16 @@ class MemoryStore(SummaryBatchStore):
                         )
                         self._embedding_candidate_cache.clear()
                         self._embedding_candidate_cache_revision = ""
-                        return True
-        if non_rule_done:
-            if was_core:
-                self._notify_core_memory_mutation_sync(reason="update_review_status")
+                        rule_rejected = True
+        if non_rule_done or rule_rejected:
+            self._notify_memory_mutation_sync(
+                reason="update_review_status",
+                memory_id=memory_id,
+                is_core=was_core,
+                core_memory_id="",
+            )
             return True
+        superseded_ids: list[str] = []
         with self._lock:  # noqa: SIM117
             with self._transaction_sync():
                 row = self._conn.execute(
@@ -28734,6 +28815,7 @@ class MemoryStore(SummaryBatchStore):
                         other.supersedes_id = record.id
                         other.updated_at = now
                         self._write_memory_record_sync(other)
+                        superseded_ids.append(other.id)
                         self._conn.execute(
                             "DELETE FROM memory_embeddings WHERE memory_id=?",
                             (other.id,),
@@ -28749,7 +28831,19 @@ class MemoryStore(SummaryBatchStore):
                 )
                 self._embedding_candidate_cache.clear()
                 self._embedding_candidate_cache_revision = ""
-                return True
+        self._notify_memory_mutation_sync(
+            reason="update_review_status",
+            memory_id=memory_id,
+            is_core=was_core,
+            core_memory_id="",
+        )
+        for sid in superseded_ids:
+            self._notify_core_memory_mutation_sync(
+                reason="update_review_status",
+                memory_id=sid,
+                source_only=True,
+            )
+        return True
 
     async def approve_livingmemory_imports(self) -> dict[str, Any]:
         return await self._run_sync(self._approve_livingmemory_imports_sync)
@@ -28886,8 +28980,13 @@ class MemoryStore(SummaryBatchStore):
                     self._embedding_candidate_cache.clear()
                     self._embedding_candidate_cache_revision = ""
                 updated = cur.rowcount > 0
-        if updated and was_core:
-            self._notify_core_memory_mutation_sync(reason="update_memory_visibility")
+        if updated:
+            self._notify_memory_mutation_sync(
+                reason="update_memory_visibility",
+                memory_id=memory_id,
+                is_core=was_core,
+                core_memory_id="",
+            )
         return updated
 
     async def update_memory_lifecycle(self, memory_id: str, lifecycle: str) -> bool:
@@ -28924,10 +29023,12 @@ class MemoryStore(SummaryBatchStore):
                 self._embedding_candidate_cache_revision = ""
             self._conn.commit()
             updated = cur.rowcount > 0
-        if updated and was_core:
-            self._notify_core_memory_mutation_sync(
+        if updated:
+            self._notify_memory_mutation_sync(
                 reason="update_memory_lifecycle",
-                memory_id=memory_id if lifecycle == "archived" else "",
+                memory_id=memory_id,
+                is_core=was_core,
+                core_memory_id=memory_id if lifecycle == "archived" else "",
             )
         return updated
 

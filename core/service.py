@@ -876,6 +876,9 @@ class _FrozenCoreMemorySnapshot:
     mutation_seq_seen: int = 0
     expires_at: float = math.inf
     source_revision: int | None = None
+    source_ids: tuple[str, ...] = ()
+    source_fingerprints: tuple[tuple[str, str], ...] = ()
+    acl_revision: str = ""
 
 
 _TURN_TIMELINE_CACHE: ContextVar[
@@ -17918,9 +17921,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return 0.0
         return 0.0
 
-    def _on_store_core_memory_mutation(self, *, reason: str = "", memory_id: str = "") -> None:
+    def _on_store_core_memory_mutation(
+        self,
+        *,
+        reason: str = "",
+        memory_id: str = "",
+        source_only: bool = False,
+    ) -> None:
         norm_reason = clean_text(reason, 80)
         norm_mid = clean_text(memory_id, 120)
+        if source_only:
+            if not norm_mid:
+                return
+            invalidate = getattr(self, "_invalidate_frozen_core_memory_cache", None)
+            if callable(invalidate):
+                invalidate(memory_id=norm_mid, source_only=True)
+            return
+        if norm_reason.startswith("acl_"):
+            self._last_known_acl_revision = ""
         if norm_reason == "save_core_memory":
             bump = getattr(self, "_bump_core_memory_mutation_seq", None)
             if callable(bump):
@@ -17934,6 +17952,63 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             invalidate(memory_id=norm_mid)
         else:
             invalidate()
+
+    async def _current_acl_revision(self) -> str:
+        store = getattr(self, "store", None)
+        getter = getattr(store, "acl_revision", None)
+        if not callable(getter):
+            return ""
+        rev = str(await getter() or "")
+        if rev:
+            self._last_known_acl_revision = rev
+        return rev
+
+    @staticmethod
+    def _source_memory_fingerprints(
+        records: Iterable[MemoryRecord],
+    ) -> tuple[tuple[str, str], ...]:
+        items: list[tuple[str, str]] = []
+        for record in records or ():
+            mid = clean_text(getattr(record, "id", ""), 120)
+            if not mid:
+                continue
+            meta = record.metadata if isinstance(getattr(record, "metadata", None), dict) else {}
+            subject = getattr(record, "subject", None)
+            obj = getattr(record, "object", None)
+            user_id = clean_text(
+                getattr(record, "user_id", "")
+                or (getattr(subject, "id", "") if getattr(subject, "kind", "") == "user" else "")
+                or (getattr(obj, "id", "") if getattr(obj, "kind", "") == "user" else ""),
+                120,
+            )
+            try:
+                ref_ver = str(memory_ref(record).get("version") or "")
+            except Exception:
+                ref_ver = ""
+            raw = "|".join(
+                (
+                    mid,
+                    str(getattr(record, "lifecycle", "") or ""),
+                    str(getattr(record, "validity_status", "") or ""),
+                    str(getattr(record, "memory_status", "") or ""),
+                    str(getattr(record, "visibility", "") or ""),
+                    str(getattr(record, "review_status", "") or ""),
+                    str(getattr(record, "owner_bot_id", "") or meta.get("owner_bot_id") or ""),
+                    str(meta.get("persona_id") or ""),
+                    str(getattr(record, "scope", "") or ""),
+                    str(getattr(record, "session_id", "") or ""),
+                    user_id,
+                    str(getattr(record, "valid_to", "") or ""),
+                    str(meta.get("expires_at") or ""),
+                    str(getattr(record, "updated_at", "") or ""),
+                    str(getattr(record, "content", "") or ""),
+                    ref_ver,
+                )
+            )
+            digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
+            items.append((mid, digest))
+        items.sort(key=lambda pair: pair[0])
+        return tuple(items)
 
     @staticmethod
     def _core_memory_fingerprints(
@@ -17999,11 +18074,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         session_id: str = "",
         memory_id: str = "",
+        source_only: bool = False,
     ) -> None:
         with self._frozen_core_lock():
-            self._frozen_core_generation = getattr(self, "_frozen_core_generation", 0) + 1
             cache = getattr(self, "_frozen_core_memory_cache", None)
             reg_cache = getattr(self, "_frozen_group_regulars_cache", None)
+            if source_only:
+                norm_mid = clean_text(memory_id, 120)
+                if not norm_mid:
+                    return
+                matched_keys = [
+                    key
+                    for key, snap in (list(cache.items()) if isinstance(cache, OrderedDict) else [])
+                    if norm_mid in snap.core_ids or norm_mid in snap.source_ids
+                ]
+                inflight = getattr(self, "_inflight_core_source_ids", None)
+                inflight_hit = bool(
+                    isinstance(inflight, dict)
+                    and any(norm_mid in sids for sids in inflight.values())
+                )
+                if not matched_keys and not inflight_hit:
+                    return
+                if isinstance(cache, OrderedDict):
+                    for key in matched_keys:
+                        cache.pop(key, None)
+                self._frozen_core_generation = getattr(self, "_frozen_core_generation", 0) + 1
+                return
+            self._frozen_core_generation = getattr(self, "_frozen_core_generation", 0) + 1
             if not isinstance(cache, OrderedDict):
                 if isinstance(reg_cache, OrderedDict):
                     if session_id:
@@ -18027,7 +18124,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if memory_id:
                 norm_mid = clean_text(memory_id, 120)
                 for key, snap in list(cache.items()):
-                    if norm_mid in snap.core_ids:
+                    if norm_mid in snap.core_ids or norm_mid in snap.source_ids:
                         cache.pop(key, None)
                 return
             cache.clear()
@@ -18101,13 +18198,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 cache.pop(matched_key, None)
                 return None
             now = time.monotonic() if now_mono is None else float(now_mono)
-            if (
-                time.time() >= snap.expires_at
-                or (
-                    snap.source_revision is not None
-                    and snap.source_revision != self._memory_change_counter()
-                )
-            ):
+            source_rev_invalid = False
+            if snap.source_revision is not None:
+                if snap.source_revision < 0:
+                    source_rev_invalid = True
+                elif not snap.source_ids:
+                    source_rev_invalid = snap.source_revision != self._memory_change_counter()
+            known_acl_rev = clean_text(getattr(self, "_last_known_acl_revision", ""), 80)
+            acl_rev_invalid = bool(
+                snap.acl_revision and known_acl_rev and snap.acl_revision != known_acl_rev
+            )
+            if time.time() >= snap.expires_at or source_rev_invalid or acl_rev_invalid:
                 cache.pop(matched_key, None)
                 return None
             idle_limit = self._core_memory_freeze_idle_seconds()
@@ -18139,6 +18240,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         local_date: str | None = None,
         expires_at: float = math.inf,
         source_revision: int | None = None,
+        source_ids: Iterable[str] = (),
+        source_fingerprints: Iterable[tuple[str, str]] = (),
+        acl_revision: str = "",
         expected_generation: int | None = None,
     ) -> _FrozenCoreMemorySnapshot | None:
         key = self._frozen_core_memory_key(ctx, max_chars=max_chars)
@@ -18148,6 +18252,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if expected_generation is not None and expected_generation != self._frozen_core_generation:
                 return None
             seq = int(getattr(self, "_core_memory_mutation_seq", 0))
+            norm_source_ids = tuple(
+                sorted({clean_text(mid, 120) for mid in (source_ids or ()) if clean_text(mid, 120)})
+            )
+            norm_source_fps = tuple(
+                sorted(
+                    (clean_text(mid, 120), str(fp or ""))
+                    for mid, fp in (source_fingerprints or ())
+                    if clean_text(mid, 120)
+                )
+            )
             snap = _FrozenCoreMemorySnapshot(
                 prefix_text=str(prefix_text or ""),
                 core_ids=tuple(clean_text(mid, 120) for mid in core_ids if clean_text(mid, 120)),
@@ -18160,6 +18274,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 mutation_seq_seen=seq,
                 expires_at=expires_at,
                 source_revision=source_revision,
+                source_ids=norm_source_ids,
+                source_fingerprints=norm_source_fps,
+                acl_revision=clean_text(acl_revision, 80),
             )
             cache = getattr(self, "_frozen_core_memory_cache", None)
             if not isinstance(cache, OrderedDict):
@@ -18641,6 +18758,33 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._apply_group_regulars_prefix_text(req, prefix_text)
         return bool(prefix_text), len(prefix_text)
 
+    def _fallback_prior_valid_core_memory_prefix(
+        self,
+        ctx: SessionContext,
+        req: Any,
+        *,
+        core_memory_max_chars: int,
+        prior_valid_snapshot: _FrozenCoreMemorySnapshot | None,
+    ) -> tuple[list[str], list[dict[str, str]], bool, int]:
+        if prior_valid_snapshot is not None:
+            still_valid = self._get_frozen_core_memory_snapshot(
+                ctx,
+                max_chars=core_memory_max_chars,
+                touch=False,
+                allow_fallback_persona=False,
+                allow_idle_stale=True,
+            )
+            if still_valid is not None and still_valid.prefix_text:
+                self._apply_core_memory_prefix_text(req, still_valid.prefix_text)
+                return (
+                    list(still_valid.core_ids),
+                    [dict(ref) for ref in still_valid.core_refs],
+                    True,
+                    len(still_valid.prefix_text),
+                )
+        self._apply_core_memory_prefix_text(req, "")
+        return [], [], False, 0
+
     async def _publish_core_memory_prefix(
         self,
         ctx: SessionContext,
@@ -18651,124 +18795,237 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         preloaded_core_revision: str = "",
         frozen_snapshot: _FrozenCoreMemorySnapshot | None = None,
         freeze_generation: int | None = None,
+        prior_valid_snapshot: _FrozenCoreMemorySnapshot | None = None,
+        core_load_error: bool = False,
     ) -> tuple[list[str], list[dict[str, str]], bool, int]:
         """Validate and hoist session-frozen <core_memory> blocks into Layer 2 system_prompt."""
+        if not self.config.bool("core_memory.enabled", True):
+            self._apply_core_memory_prefix_text(req, "")
+            return [], [], False, 0
+        if core_load_error:
+            return self._fallback_prior_valid_core_memory_prefix(
+                ctx,
+                req,
+                core_memory_max_chars=core_memory_max_chars,
+                prior_valid_snapshot=prior_valid_snapshot,
+            )
+        reloaded_after_eviction = False
         with self._frozen_core_lock():
             if frozen_snapshot is not None:
-                frozen_snapshot = self._get_frozen_core_memory_snapshot(
+                live_snap = self._get_frozen_core_memory_snapshot(
                     ctx, max_chars=core_memory_max_chars, touch=False
                 )
-                prefix = frozen_snapshot.prefix_text if frozen_snapshot is not None else ""
-                self._apply_core_memory_prefix_text(req, prefix)
-                if not prefix or frozen_snapshot is None:
+                if live_snap is not None:
+                    prefix = live_snap.prefix_text
+                    self._apply_core_memory_prefix_text(req, prefix)
+                    if not prefix:
+                        return [], [], False, 0
+                    return (
+                        list(live_snap.core_ids),
+                        [dict(ref) for ref in live_snap.core_refs],
+                        True,
+                        len(prefix),
+                    )
+                reloaded_after_eviction = True
+        attempt_core_memories = core_memories
+        attempt_core_revision = preloaded_core_revision
+        attempt_generation = freeze_generation
+        for attempt in range(2):
+            inflight_token: int | None = None
+            try:
+                if not self.config.bool("core_memory.enabled", True):
+                    self._apply_core_memory_prefix_text(req, "")
                     return [], [], False, 0
-                return (
-                    list(frozen_snapshot.core_ids),
-                    [dict(ref) for ref in frozen_snapshot.core_refs],
-                    True,
-                    len(prefix),
+                if attempt == 1 or reloaded_after_eviction:
+                    reloaded_after_eviction = False
+                    attempt_generation = getattr(self, "_frozen_core_generation", 0)
+                    attempt_core_revision = await self._turn_memory_revision(fresh_if_untracked=True)
+                    attempt_core_memories = await self.core_memories_for_context(ctx)
+                if not attempt_core_memories:
+                    self._store_frozen_core_memory_snapshot(
+                        ctx,
+                        max_chars=core_memory_max_chars,
+                        prefix_text="",
+                        core_ids=[],
+                        core_refs=[],
+                        core_memories=[],
+                        expected_generation=attempt_generation,
+                    )
+                    self._apply_core_memory_prefix_text(req, "")
+                    return [], [], False, 0
+                render_opts = self._core_memory_render_options(ctx)
+                prefix_text, core_ids, core_refs = self.injection.compose_core_memory_prefix(
+                    attempt_core_memories,
+                    max_chars=core_memory_max_chars,
+                    llm_management_mode=render_opts["llm_management_mode"],
+                    include_updated_date=render_opts["include_updated_date"],
+                    content_filter_patterns=render_opts["content_filter_patterns"],
+                    max_block_chars=render_opts["max_block_chars"],
                 )
-        if not core_memories:
-            self._store_frozen_core_memory_snapshot(
-                ctx,
-                max_chars=core_memory_max_chars,
-                prefix_text="",
-                core_ids=[],
-                core_refs=[],
-                core_memories=[],
-                expected_generation=freeze_generation,
-            )
-            self._apply_core_memory_prefix_text(req, "")
-            return [], [], False, 0
-        render_opts = self._core_memory_render_options(ctx)
-        prefix_text, core_ids, core_refs = self.injection.compose_core_memory_prefix(
-            core_memories,
-            max_chars=core_memory_max_chars,
-            llm_management_mode=render_opts["llm_management_mode"],
-            include_updated_date=render_opts["include_updated_date"],
-            content_filter_patterns=render_opts["content_filter_patterns"],
-            max_block_chars=render_opts["max_block_chars"],
-        )
-        if not prefix_text or not core_refs:
-            self._store_frozen_core_memory_snapshot(
-                ctx,
-                max_chars=core_memory_max_chars,
-                prefix_text="",
-                core_ids=[],
-                core_refs=[],
-                core_memories=[],
-                expected_generation=freeze_generation,
-            )
-            self._apply_core_memory_prefix_text(req, "")
-            return [], [], False, 0
-        # Automatic blocks depend on other rows. A changed source must go through
-        # normal visibility and provenance validation before it can be reused.
-        selected_ids = set(core_ids)
-        selected = [record for record in core_memories if record.id in selected_ids]
-        source_ids = {
-            source_id
-            for record in selected
-            if record.source_plugin == "memory_companion_core_auto"
-            for ref in (record.metadata or {}).get("core_source_refs", [])
-            if isinstance(ref, dict) and (source_id := clean_text(ref.get("id"), 120))
-        }
-        source_revision = self._memory_change_counter() if source_ids else None
-        if source_ids:
-            sources = await self.store.get_memories_by_ids(sorted(source_ids))
-            if set(sources) != source_ids:
-                return [], [], False, 0
-            selected.extend(sources.values())
-        expires_at = min(
-            (
-                dt.timestamp()
-                for record in selected
-                for value in (record.valid_to, (record.metadata or {}).get("expires_at"))
-                if (dt := self._parse_iso(value)) is not None
-            ),
-            default=math.inf,
-        )
-        current, _ = await self._validate_reply_memory_refs(
-            ctx,
-            core_refs,
-            {},
-            preloaded_core_memories=core_memories if preloaded_core_revision else None,
-            preloaded_core_revision=preloaded_core_revision,
-        )
-        if not current:
-            logger.info(
-                "[MemoryCompanion] 核心记忆依据已变化或不可用，本轮跳过核心记忆前缀注入: session=%s",
-                ctx.session_id,
-            )
-            return [], [], False, 0
-        with self._frozen_core_lock():
-            if (
-                time.time() >= expires_at
-                or (source_revision is not None and source_revision != self._memory_change_counter())
-            ):
-                return [], [], False, 0
-            snapshot = self._store_frozen_core_memory_snapshot(
-                ctx,
-                max_chars=core_memory_max_chars,
-                prefix_text=prefix_text,
-                core_ids=core_ids,
-                core_refs=core_refs,
-                core_memories=core_memories,
-                expires_at=expires_at,
-                source_revision=source_revision,
-                expected_generation=freeze_generation,
-            )
-            if snapshot is None:
-                return [], [], False, 0
-            self._apply_core_memory_prefix_text(req, prefix_text)
-        return core_ids, core_refs, True, len(prefix_text)
+                if not prefix_text or not core_refs:
+                    self._store_frozen_core_memory_snapshot(
+                        ctx,
+                        max_chars=core_memory_max_chars,
+                        prefix_text="",
+                        core_ids=[],
+                        core_refs=[],
+                        core_memories=[],
+                        expected_generation=attempt_generation,
+                    )
+                    self._apply_core_memory_prefix_text(req, "")
+                    return [], [], False, 0
+                # Automatic blocks depend on other rows. Track per-source fingerprints and
+                # ACL revision so unrelated DB writes never drop or bust the frozen prefix.
+                selected_ids = set(core_ids)
+                selected = [record for record in attempt_core_memories if record.id in selected_ids]
+                auto_source_refs: list[tuple[str, dict[str, Any]]] = []
+                source_ids: set[str] = set()
+                for record in selected:
+                    if record.source_plugin != "memory_companion_core_auto":
+                        continue
+                    for ref in (record.metadata or {}).get("core_source_refs", []):
+                        if isinstance(ref, dict) and (source_id := clean_text(ref.get("id"), 120)):
+                            source_ids.add(source_id)
+                            auto_source_refs.append((source_id, ref))
+                sorted_source_ids = tuple(sorted(source_ids))
+                with self._frozen_core_lock():
+                    if sorted_source_ids:
+                        inflight_map = getattr(self, "_inflight_core_source_ids", None)
+                        if not isinstance(inflight_map, dict):
+                            inflight_map = {}
+                            self._inflight_core_source_ids = inflight_map
+                        inflight_token = int(getattr(self, "_inflight_core_source_seq", 0)) + 1
+                        self._inflight_core_source_seq = inflight_token
+                        inflight_map[inflight_token] = frozenset(sorted_source_ids)
+                    if attempt_generation is None:
+                        attempt_generation = getattr(self, "_frozen_core_generation", 0)
+                pre_counter = self._memory_change_counter()
+                pre_acl_rev = await self._current_acl_revision()
+                source_fingerprints: tuple[tuple[str, str], ...] = ()
+                if sorted_source_ids:
+                    sources = await self.store.get_memories_by_ids(list(sorted_source_ids))
+                    if set(sources) != source_ids or any(not current_memory(src) for src in sources.values()):
+                        if attempt == 0:
+                            continue
+                        self._apply_core_memory_prefix_text(req, "")
+                        return [], [], False, 0
+                    if any(
+                        "version" in ref and memory_ref(sources[sid]) != ref
+                        for sid, ref in auto_source_refs
+                    ):
+                        if attempt == 0:
+                            continue
+                        self._apply_core_memory_prefix_text(req, "")
+                        return [], [], False, 0
+                    source_fingerprints = self._source_memory_fingerprints(sources.values())
+                    selected.extend(sources.values())
+                expires_at = min(
+                    (
+                        dt.timestamp()
+                        for record in selected
+                        for value in (record.valid_to, (record.metadata or {}).get("expires_at"))
+                        if (dt := self._parse_iso(value)) is not None
+                    ),
+                    default=math.inf,
+                )
+                current, _ = await self._validate_reply_memory_refs(
+                    ctx,
+                    core_refs,
+                    {},
+                    preloaded_core_memories=attempt_core_memories if attempt_core_revision else None,
+                    preloaded_core_revision=attempt_core_revision,
+                    allow_unrelated_revision_drift=True,
+                )
+                if not current:
+                    if attempt == 0:
+                        continue
+                    logger.info(
+                        "[MemoryCompanion] 核心记忆依据已变化或不可用，本轮跳过核心记忆前缀注入: session=%s",
+                        ctx.session_id,
+                    )
+                    self._apply_core_memory_prefix_text(req, "")
+                    return [], [], False, 0
+                post_acl_rev = await self._current_acl_revision()
+                if post_acl_rev != pre_acl_rev:
+                    if attempt == 0:
+                        continue
+                    self._apply_core_memory_prefix_text(req, "")
+                    return [], [], False, 0
+                effective_source_revision = pre_counter if sorted_source_ids else None
+                if (
+                    sorted_source_ids
+                    and pre_counter is not None
+                    and self._memory_change_counter() != pre_counter
+                ):
+                    rechecked_sources = await self.store.get_memories_by_ids(list(sorted_source_ids))
+                    if (
+                        set(rechecked_sources) != source_ids
+                        or any(not current_memory(src) for src in rechecked_sources.values())
+                        or self._source_memory_fingerprints(rechecked_sources.values()) != source_fingerprints
+                        or await self._current_acl_revision() != pre_acl_rev
+                    ):
+                        if attempt == 0:
+                            continue
+                        self._apply_core_memory_prefix_text(req, "")
+                        return [], [], False, 0
+                    effective_source_revision = self._memory_change_counter()
+                with self._frozen_core_lock():
+                    if time.time() >= expires_at:
+                        if attempt == 0:
+                            continue
+                        self._apply_core_memory_prefix_text(req, "")
+                        return [], [], False, 0
+                    snapshot = self._store_frozen_core_memory_snapshot(
+                        ctx,
+                        max_chars=core_memory_max_chars,
+                        prefix_text=prefix_text,
+                        core_ids=core_ids,
+                        core_refs=core_refs,
+                        core_memories=attempt_core_memories,
+                        expires_at=expires_at,
+                        source_revision=effective_source_revision,
+                        source_ids=sorted_source_ids,
+                        source_fingerprints=source_fingerprints,
+                        acl_revision=post_acl_rev,
+                        expected_generation=attempt_generation,
+                    )
+                    if snapshot is None:
+                        if attempt == 0:
+                            continue
+                        self._apply_core_memory_prefix_text(req, "")
+                        return [], [], False, 0
+                    self._apply_core_memory_prefix_text(req, prefix_text)
+                return core_ids, core_refs, True, len(prefix_text)
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "[MemoryCompanion] 核心记忆前缀校验遇到瞬时数据库读取异常，尝试安全回退: session=%s error=%s",
+                    ctx.session_id,
+                    exc,
+                )
+                return self._fallback_prior_valid_core_memory_prefix(
+                    ctx,
+                    req,
+                    core_memory_max_chars=core_memory_max_chars,
+                    prior_valid_snapshot=prior_valid_snapshot,
+                )
+            finally:
+                if inflight_token is not None:
+                    with self._frozen_core_lock():
+                        inflight_map = getattr(self, "_inflight_core_source_ids", None)
+                        if isinstance(inflight_map, dict):
+                            inflight_map.pop(inflight_token, None)
+        self._apply_core_memory_prefix_text(req, "")
+        return [], [], False, 0
 
-    def _reconcile_early_core_memory_prefix(
+    async def _reconcile_early_core_memory_prefix(
         self,
         ctx: SessionContext,
         req: Any,
         *,
         core_memory_max_chars: int,
         core_published: bool,
+        published_generation: int | None = None,
+        published_reset_ts: float | None = None,
     ) -> tuple[list[str], list[dict[str, str]], bool, int]:
         """Re-verify early-published Layer 2 prefix against current hard-validity and re-freeze state."""
         if not core_published:
@@ -18780,16 +19037,47 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             allow_fallback_persona=False,
             allow_idle_stale=True,
         )
-        if still_valid is None or not still_valid.prefix_text:
-            self._apply_core_memory_prefix_text(req, "")
-            return [], [], False, 0
-        self._apply_core_memory_prefix_text(req, still_valid.prefix_text)
-        return (
-            list(still_valid.core_ids),
-            [dict(ref) for ref in still_valid.core_refs],
-            True,
-            len(still_valid.prefix_text),
+        if still_valid is not None:
+            if not still_valid.prefix_text:
+                self._apply_core_memory_prefix_text(req, "")
+                return [], [], False, 0
+            self._apply_core_memory_prefix_text(req, still_valid.prefix_text)
+            return (
+                list(still_valid.core_ids),
+                [dict(ref) for ref in still_valid.core_refs],
+                True,
+                len(still_valid.prefix_text),
+            )
+        current_gen = getattr(self, "_frozen_core_generation", 0)
+        current_reset_ts = self._window_reset_wall_ts_for_session(ctx.session_id)
+        window_was_reset = (
+            published_reset_ts is not None
+            and abs(current_reset_ts - published_reset_ts) > 1e-6
         )
+        if (
+            published_generation is not None
+            and current_gen != published_generation
+            and not window_was_reset
+            and self.config.bool("core_memory.enabled", True)
+        ):
+            try:
+                fresh_rev = await self._turn_memory_revision(fresh_if_untracked=True)
+                fresh_core = await self.core_memories_for_context(ctx)
+                return await self._publish_core_memory_prefix(
+                    ctx,
+                    req,
+                    fresh_core,
+                    core_memory_max_chars,
+                    preloaded_core_revision=fresh_rev,
+                    frozen_snapshot=None,
+                    freeze_generation=current_gen,
+                    prior_valid_snapshot=None,
+                )
+            except Exception:
+                self._apply_core_memory_prefix_text(req, "")
+                return [], [], False, 0
+        self._apply_core_memory_prefix_text(req, "")
+        return [], [], False, 0
 
     def _prune_disallowed_scope_tools(self, req: Any, ctx: SessionContext) -> None:
         """Deterministically omit scope-disallowed tools (e.g. remember in group) per scope.
@@ -24546,7 +24834,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def _inject_memories_body(self, ctx: SessionContext, req: Any, *, event: Any = None) -> None:
         stage_timer = _HOOK_STAGE_TIMER.get() or getattr(self, "_hook_stage_timer", None)
-        self._apply_core_memory_prefix_text(req, "")
         self._apply_group_regulars_prefix_text(req, "")
         self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
         removed = remove_temp_text(
@@ -24559,11 +24846,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if removed:
             logger.info("[MemoryCompanion] 已清理历史记忆包注入片段: session=%s count=%s", ctx.session_id, removed)
         if not self.config.bool("memory_injection.enabled", True):
+            self._apply_core_memory_prefix_text(req, "")
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map={})
             if self.config.bool("memory_injection.debug_log_injection_enabled", False):
                 logger.info("[MemoryCompanion] 记忆注入已关闭: session=%s", ctx.session_id)
             return
         if not self._scope_feature_enabled(ctx, "recall"):
+            self._apply_core_memory_prefix_text(req, "")
             self._mark_memory_companion_injection_state(
                 event, req, injected=False, conversation_memory=False, slot_map={}
             )
@@ -24581,6 +24870,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if stage_timer:
             stage_timer.mark("p5_gate")
         if not p5_gate.get("ok"):
+            self._apply_core_memory_prefix_text(req, "")
             self._mark_memory_companion_injection_state(
                 event,
                 req,
@@ -24611,6 +24901,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             and self._context_bool(ctx, "suppress_memory_on_low_information", True)
             and not self._message_requests_memory_context(ctx.message_text)
         )
+        core_memory_enabled = self.config.bool("core_memory.enabled", True)
+        if not core_memory_enabled:
+            self._apply_core_memory_prefix_text(req, "")
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         freeze_generation = getattr(self, "_frozen_core_generation", 0)
         frozen_core_snapshot = self._get_frozen_core_memory_snapshot(
@@ -24618,6 +24911,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_chars=core_memory_max_chars,
             touch=True,
             allow_fallback_persona=False,
+        )
+        prior_valid_snapshot = (
+            frozen_core_snapshot
+            if frozen_core_snapshot is not None
+            else self._get_frozen_core_memory_snapshot(
+                ctx,
+                max_chars=core_memory_max_chars,
+                touch=False,
+                allow_fallback_persona=False,
+                allow_idle_stale=True,
+            )
         )
         core_memory_tail_delta = ""
         core_memory_delta_records: list[MemoryRecord] = []
@@ -24627,6 +24931,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             and frozen_core_snapshot.mutation_seq_seen != current_core_mutation_seq
         )
         static_core_revision = ""
+        core_load_error = False
         if skip_long_memory:
             # Low-information turns skip Layer 4 dynamic memory & recent fact windows,
             # while Layer 2 <core_memory> stays frozen for the session to keep KV-Cache stable.
@@ -24639,16 +24944,28 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     stage_timer.mark("recent_fact")
                     stage_timer.mark("cross_window")
             else:
-                static_core_revision = await self._turn_memory_revision()
-                core_memories = (
-                    await self._await_profiled_stage(
-                        self._turn_core_memories(ctx),
-                        stage_timer,
-                        "core_memories",
+                try:
+                    static_core_revision = await self._turn_memory_revision()
+                    core_memories = (
+                        await self._await_profiled_stage(
+                            self._turn_core_memories(ctx),
+                            stage_timer,
+                            "core_memories",
+                        )
+                        if core_memory_enabled
+                        else []
                     )
-                    if self.config.bool("core_memory.enabled", True)
-                    else []
-                )
+                except sqlite3.Error as exc:
+                    if prior_valid_snapshot is None:
+                        self._apply_core_memory_prefix_text(req, "")
+                        raise
+                    logger.warning(
+                        "[MemoryCompanion] 核心记忆加载遇到瞬时数据库异常，保留上一份有效快照: session=%s error=%s",
+                        ctx.session_id,
+                        exc,
+                    )
+                    core_memories = []
+                    core_load_error = True
                 if stage_timer:
                     stage_timer.mark("core_memories")
                     stage_timer.mark("recent_fact")
@@ -24656,15 +24973,31 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             skip_core_query = frozen_core_snapshot is not None and not need_live_core_for_delta
             if not skip_core_query:
-                static_core_revision, static_context = await asyncio.gather(
-                    self._turn_memory_revision(),
-                    self._load_static_memory_context(ctx, stage_timer),
-                )
+                try:
+                    static_core_revision, static_context = await asyncio.gather(
+                        self._turn_memory_revision(),
+                        self._load_static_memory_context(ctx, stage_timer),
+                    )
+                    core_memories, recent_fact_context, recent_cross_window_context = static_context
+                except sqlite3.Error as exc:
+                    if prior_valid_snapshot is None:
+                        self._apply_core_memory_prefix_text(req, "")
+                        raise
+                    logger.warning(
+                        "[MemoryCompanion] 核心记忆加载遇到瞬时数据库异常，保留上一份有效快照: session=%s error=%s",
+                        ctx.session_id,
+                        exc,
+                    )
+                    core_memories = []
+                    recent_fact_context = ""
+                    recent_cross_window_context = ""
+                    need_live_core_for_delta = False
+                    core_load_error = frozen_core_snapshot is None
             else:
                 static_context = await self._load_static_memory_context(
                     ctx, stage_timer, skip_core_memories=True
                 )
-            core_memories, recent_fact_context, recent_cross_window_context = static_context
+                core_memories, recent_fact_context, recent_cross_window_context = static_context
         if need_live_core_for_delta and frozen_core_snapshot is not None:
             delta_opts = self._core_memory_render_options(ctx)
             core_memory_tail_delta, core_memory_delta_records = self._compose_core_memory_tail_delta(
@@ -24685,10 +25018,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 preloaded_core_revision=static_core_revision,
                 frozen_snapshot=frozen_core_snapshot,
                 freeze_generation=freeze_generation,
+                prior_valid_snapshot=prior_valid_snapshot,
+                core_load_error=core_load_error,
             ),
             stage_timer,
             "core_memory_publish",
         )
+        published_core_generation = getattr(self, "_frozen_core_generation", 0)
+        published_core_reset_ts = self._window_reset_wall_ts_for_session(ctx.session_id)
         isolate_low_information = False
         isolate_topic_shift = False
         topic_shift_reason = ""
@@ -24832,11 +25169,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     ctx, req, event=event, injection=injection, slot_map={},
                     strategy_id="existing.core_and_recent_context",
                 )
-            core_ids, core_refs, core_published, core_prefix_chars = self._reconcile_early_core_memory_prefix(
+            core_ids, core_refs, core_published, core_prefix_chars = await self._reconcile_early_core_memory_prefix(
                 ctx,
                 req,
                 core_memory_max_chars=core_memory_max_chars,
                 core_published=core_published,
+                published_generation=published_core_generation,
+                published_reset_ts=published_core_reset_ts,
             )
             if core_published:
                 await self._merge_core_memory_publication(
@@ -25224,11 +25563,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         else:
             self._mark_memory_companion_injection_state(event, req, injected=False, conversation_memory=False, slot_map=slot_map)
         layer4_published = published
-        core_ids, core_refs, core_published, core_prefix_chars = self._reconcile_early_core_memory_prefix(
+        core_ids, core_refs, core_published, core_prefix_chars = await self._reconcile_early_core_memory_prefix(
             ctx,
             req,
             core_memory_max_chars=core_memory_max_chars,
             core_published=core_published,
+            published_generation=published_core_generation,
+            published_reset_ts=published_core_reset_ts,
         )
         if core_published:
             await self._merge_core_memory_publication(
@@ -25323,6 +25664,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         preloaded_core_memories: list[MemoryRecord] | None = None,
         preloaded_core_revision: str = "",
         linked_verification: ForegroundLinkedLeaseVerification | None = None,
+        allow_unrelated_revision_drift: bool = False,
     ) -> tuple[bool, str]:
         timeline_items = {
             item.memory.id: item.memory for items in slot_map.values() for item in items
@@ -25330,6 +25672,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             and (item.memory.metadata or {}).get("source") == "time_window_timeline"
         }
         timeline_candidate_ids = [ref["id"] for ref in refs if ref["id"] in timeline_items]
+        acl_rev_before = await self._current_acl_revision() if allow_unrelated_revision_drift else ""
 
         async def _load_records() -> dict[str, MemoryRecord]:
             return await self.store.get_memories_by_ids([ref["id"] for ref in refs]) if refs else {}
@@ -25470,6 +25813,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 return False, revision
         # A concurrent write must not combine rows and ACL from different revisions.
         current = revision == await self._turn_memory_revision(fresh_if_untracked=True)
+        if not current and allow_unrelated_revision_drift and not timeline_ids and not linked_ref_ids:
+            acl_rev_after = await self._current_acl_revision()
+            if acl_rev_after == acl_rev_before:
+                rechecked = (
+                    await self.store.get_memories_by_ids([ref["id"] for ref in refs])
+                    if refs
+                    else {}
+                )
+                all_match = all(
+                    (rec := rechecked.get(ref["id"])) is not None
+                    and current_memory(rec)
+                    and memory_ref(rec) == ref
+                    and (rec.metadata or {}).get("persona_id") in {None, "", "legacy", ctx.persona_id}
+                    for ref in refs
+                )
+                if all_match and await self._current_acl_revision() == acl_rev_after:
+                    current = True
         if current and timeline_reads is not None:
             from .source_evidence import message_source_version
             timeline_reads.extend({**ref, "source_id": ref["id"].removeprefix("timeline_"),

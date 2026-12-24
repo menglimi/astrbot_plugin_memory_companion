@@ -379,8 +379,8 @@ class Layer2KvPrefixFreezeTests(unittest.IsolatedAsyncioTestCase):
                 sha_after_idle = _sha256(req3.system_prompt)
                 self.assertNotEqual(sha_initial, sha_after_idle)
 
-                # A database revision forces provenance revalidation for a frozen
-                # prefix that includes automatically distilled memories.
+                # Manual addition preserves Layer-2 KV prefix freeze even when an auto-distilled
+                # block is present, surfacing immediately via Zone C <core_memory_delta> until reset.
                 manual_saved = await service.save_core_memory_block(
                     {
                         "label": "手动设定C",
@@ -398,8 +398,17 @@ class Layer2KvPrefixFreezeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(manual_saved.get("ok"), manual_saved)
                 req4 = _FakeReq(prompt="再聊一句")
                 await service.handle_llm_request(_FakeEvent("再聊一句", message_id="m4"), req4)
-                self.assertNotEqual(sha_after_idle, _sha256(req4.system_prompt))
-                self.assertIn("手动新增设定C", req4.system_prompt)
+                self.assertEqual(sha_after_idle, _sha256(req4.system_prompt))
+                tail_delta = "\n".join(getattr(p, "text", str(p)) for p in req4.extra_user_content_parts)
+                self.assertIn("<core_memory_delta>", tail_delta)
+                self.assertIn("手动新增设定C", tail_delta)
+
+                # Mutating the referenced non-core source immediately invalidates the auto block.
+                self.assertTrue(await service.store.update_memory_lifecycle(distill_src.id, "archived"))
+                req4b = _FakeReq(prompt="源记忆归档后")
+                await service.handle_llm_request(_FakeEvent("源记忆归档后", message_id="m4b"), req4b)
+                self.assertNotIn("后台提炼设定B", req4b.system_prompt)
+                self.assertIn("手动新增设定C", req4b.system_prompt)
 
                 # Window reset (/new) invalidates frozen snapshot for that session.
                 self.assertTrue(len(service._frozen_core_memory_cache) >= 1)
