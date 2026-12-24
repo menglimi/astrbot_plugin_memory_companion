@@ -13860,7 +13860,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             total_budget_seconds = (
                 max(0.05, float(configured_total_budget))
                 if configured_total_budget > 0
-                else min(120.0, max(30.0, float(provider_timeout_seconds)))
+                else min(600.0, max(30.0, float(provider_timeout_seconds)))
             )
             run_deadline = time.monotonic() + total_budget_seconds
             summary_breaker = self._configured_summary_circuit_breaker()
