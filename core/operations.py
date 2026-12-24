@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import tempfile
+import threading
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import ConfigView
-from .models import EntityRef, MemoryRecord, clean_text, json_loads
+from .models import EntityRef, MemoryRecord, clean_text, json_loads, utc_now
 from .sensitive_data import redact_sensitive_value
 
 
@@ -271,6 +275,104 @@ def scan_plugin_conflicts(plugin_root: Path) -> list[dict[str, Any]]:
     return found
 
 
+_AUTH_ROLE_LABELS = {"embedding": "Embedding（向量）", "rerank": "Rerank（重排）", "summary": "总结模型（Summary）"}
+_AUTH_ERRORS_LOCK = threading.Lock()
+
+
+def extract_auth_status_code(error: BaseException | None) -> int | None:
+    cur: BaseException | None = error
+    for _ in range(3):
+        if cur is None:
+            break
+        resp = getattr(cur, "response", None)
+        vals = [getattr(cur, a, None) for a in ("status_code", "status", "http_status", "code")] + ([getattr(resp, a, None) for a in ("status_code", "status")] if resp is not None else [])
+        for val in vals:
+            if isinstance(val, int) and not isinstance(val, bool) and val in (401, 403):
+                return val
+            if isinstance(val, str) and val.strip() in ("401", "403"):
+                return int(val.strip())
+        nxt = getattr(cur, "__cause__", None)
+        cur = nxt if isinstance(nxt, BaseException) and nxt is not cur else None
+    return None
+
+
+def extract_provider_api_base_host(provider: Any) -> str:
+    if provider is None:
+        return ""
+    cfg = getattr(provider, "provider_config", None)
+    urls = ([cfg.get(k) if isinstance(cfg, Mapping) else getattr(cfg, k, None) for k in ("api_base", "base_url", "rerank_api_base", "embedding_api_base")] if cfg is not None else []) + [getattr(provider, "api_base", None), getattr(provider, "base_url", None), getattr(getattr(provider, "client", None), "base_url", None)]
+    for raw in urls:
+        if text := clean_text(raw, 320):
+            try:
+                if host := (urlparse(text if "://" in text else f"https://{text}").hostname or "").strip().lower().rstrip("."):
+                    return host
+            except ValueError:
+                pass
+    return ""
+
+
+def is_siliconflow_host(host: str) -> bool:
+    norm = clean_text(host, 200).lower().rstrip(".")
+    return norm == "siliconflow.cn" or norm.endswith(".siliconflow.cn")
+
+
+def observe_provider_auth_status(service: Any, role: str, *, provider_id: str = "", provider: Any = None, error: BaseException | None = None, reload_check_only: bool = False) -> dict[str, Any] | None:
+    if service is None or role not in _AUTH_ROLE_LABELS or not hasattr(service, "__dict__"):
+        return None
+    pid, obj_id = clean_text(provider_id, 160) or "<auto>", (id(provider) if provider is not None else None)
+    with _AUTH_ERRORS_LOCK:
+        bucket = service.__dict__.setdefault("_provider_auth_errors", {})
+        old = bucket.get(role)
+        if isinstance(old, dict) and obj_id is not None and (old.get("provider_obj_id") not in (None, obj_id) or (pid != "<auto>" and old.get("provider_id") not in ("", "<auto>", pid))):
+            bucket.pop(role, None)
+        if reload_check_only:
+            return None
+        if error is None:
+            bucket.pop(role, None)
+            return None
+        if (code := extract_auth_status_code(error)) is None:
+            return None
+        bucket[role] = {"provider_id": pid, "status_code": code, "api_base_host": extract_provider_api_base_host(provider), "occurred_at": utc_now(), "provider_obj_id": obj_id}
+        return dict(bucket[role])
+
+
+async def _collect_provider_auth_diagnostics(service: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    with _AUTH_ERRORS_LOCK:
+        raw = service.__dict__.get("_provider_auth_errors") if hasattr(service, "__dict__") else None
+        snap = {k: dict(v) for k, v in raw.items() if isinstance(v, Mapping)} if isinstance(raw, dict) else {}
+    active, warnings = {}, []
+    for role, label in _AUTH_ROLE_LABELS.items():
+        entry = snap.get(role)
+        if not entry or entry.get("status_code") not in (401, 403):
+            continue
+        oid, pid = entry.get("provider_obj_id"), clean_text(entry.get("provider_id"), 160) or "<auto>"
+        if oid is not None:
+            try:
+                res = None
+                if role in ("rerank", "embedding"):
+                    fn = getattr(service, f"_{role}_provider_by_id" if pid != "<auto>" else f"_first_{role}_provider", None)
+                    res = fn(pid) if (pid != "<auto>" and callable(fn)) else (fn() if callable(fn) else None)
+                elif pid not in ("<auto>", "<default>", "configured", "current"):
+                    ctx = getattr(service, "context", None)
+                    imap = getattr(getattr(ctx, "provider_manager", None), "inst_map", None)
+                    res = imap[pid] if isinstance(imap, Mapping) and pid in imap else (ctx.get_provider_by_id(pid) if callable(getattr(ctx, "get_provider_by_id", None)) else None)
+                val = await res if inspect.isawaitable(res) else res
+                live = val[0] if isinstance(val, tuple) and val else val
+                alive = getattr(service, "_is_provider_session_alive", None)
+                if live is not None and (not callable(alive) or alive(live)) and id(live) != oid:
+                    with _AUTH_ERRORS_LOCK:
+                        if isinstance(b := service.__dict__.get("_provider_auth_errors"), dict) and b.get(role, {}).get("provider_obj_id") == oid:
+                            b.pop(role, None)
+                    continue
+            except Exception:
+                pass
+        host, code = str(entry.get("api_base_host") or ""), int(entry["status_code"])
+        active[role] = {"provider_id": pid, "status_code": code, "api_base_host": host, "occurred_at": str(entry.get("occurred_at") or "")}
+        sf_note = " 提示：硅基流动旧版 API Key 将于 2027-01-01 停用，若仍在使用旧 Key 请及时生成新版 Key 并在 AstrBot 替换。" if is_siliconflow_host(host) else ""
+        warnings.append(f"最近一次 {label} 调用鉴权失败（HTTP {code}，Provider：{pid}），请检查 AstrBot 对应供应商的 API Key 有效性、权限与有效期。{sf_note}")
+    return active, warnings
+
+
 async def build_operational_report(service: Any) -> dict[str, Any]:
     stats = await service.store.stats()
     token = service.token_usage_summary()
@@ -325,6 +427,8 @@ async def build_operational_report(service: Any) -> dict[str, Any]:
             "记忆库最近一次写入被拒绝（原因码：%s）。%s"
             % (reason, hint or "请在面板重试，或检查数据目录权限与占用情况。")
         )
+    auth_errors, auth_warnings = await _collect_provider_auth_diagnostics(service)
+    warnings.extend(auth_warnings)
     return {
         "preset": detect_preset(service.config),
         "preset_label": PRESET_LABELS[detect_preset(service.config)],
@@ -354,6 +458,7 @@ async def build_operational_report(service: Any) -> dict[str, Any]:
         },
         "memory": stats,
         "conflicts": conflicts,
+        "auth_errors": auth_errors,
         "warnings": warnings,
         "benchmark_note": "不同插件尚未在同一模型、数据集和硬件下比较。",
     }
