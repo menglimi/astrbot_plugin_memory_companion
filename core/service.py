@@ -15666,6 +15666,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return []
         raw = payload.get("assertions")
         if not isinstance(raw, list) or not raw:
+            await self._supersede_situational_from_summary_payload(
+                ctx, payload, summary_memory_id, rows,
+                segment_memory_id_by_event=segment_memory_id_by_event,
+            )
             return []
         limit = max(1, self.config.int("memory_assertions.max_per_batch", MAX_ASSERTIONS_PER_BATCH))
         row_by_id = {
@@ -15776,14 +15780,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             allowed_subject_ids = allowed_active_by_subject.get(
                 clean_text(subject_ctx.user_id, 120), set()
             )
-            if promotable and allowed_subject_ids:
+            if (promotable or short_term_visible) and allowed_subject_ids:
                 explicit_supersedes = [
                     sid
                     for sid in (assertion.get("supersedes_ids") or [])
                     if sid in allowed_subject_ids
                 ][:4]
                 raw_merge_id = clean_text(assertion.get("merges_with_id"), 120)
-                explicit_merge_id = raw_merge_id if raw_merge_id in allowed_subject_ids else ""
+                explicit_merge_id = (
+                    raw_merge_id if (promotable and raw_merge_id in allowed_subject_ids) else ""
+                )
             else:
                 explicit_supersedes = []
                 explicit_merge_id = ""
@@ -15842,6 +15848,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     except Exception:
                         stored_record = None
                     self._schedule_memory_embedding(stored_id, stored_record or record)
+                if promotable or short_term_visible:
+                    await self._maybe_supersede_cross_scope_situational(
+                        subject_ctx,
+                        completion_text=record.content,
+                        completion_dimension=assertion["dimension"],
+                        completion_memory_id=stored_id,
+                        completion_occurred_at=cited_occurred_at or record.occurred_at,
+                    )
             if promotable:
                 promoted += 1
                 batch_key = clean_text(subject_ctx.user_id, 120)
@@ -15865,12 +15879,136 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     )
         if assertion_weight_keys:
             self._schedule_person_weight_refresh(assertion_weight_keys)
+        await self._supersede_situational_from_summary_payload(
+            ctx, payload, summary_memory_id, rows,
+            segment_memory_id_by_event=segment_memory_id_by_event,
+        )
         if stored:
             logger.info(
                 "[MemoryCompanion] 已提炼断言: session=%s stored=%s promoted=%s",
                 ctx.session_id, len(stored), promoted,
             )
         return stored
+
+    async def _maybe_supersede_cross_scope_situational(
+        self,
+        subject_ctx: SessionContext,
+        *,
+        completion_text: str,
+        completion_dimension: str = "",
+        completion_memory_id: str = "",
+        completion_occurred_at: str = "",
+    ) -> list[str]:
+        from .temporal_freshness import is_completion_fact
+
+        if not is_completion_fact(completion_text):
+            return []
+        try:
+            return await self.store.supersede_completed_situational_assertions(
+                owner_bot_id=self._bot_subject_id(subject_ctx),
+                platform=subject_ctx.platform,
+                subject_id=subject_ctx.user_id,
+                persona_id=normalize_persona_id(getattr(subject_ctx, "persona_id", "")),
+                completion_text=completion_text,
+                completion_dimension=completion_dimension,
+                completion_memory_id=completion_memory_id,
+                completion_occurred_at=completion_occurred_at,
+                source_scope=subject_ctx.scope,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[MemoryCompanion] 跨窗口完成态断言替代失败，已跳过: session=%s error=%s",
+                subject_ctx.session_id,
+                self._describe_exception(exc),
+            )
+            return []
+
+    async def _supersede_situational_from_summary_payload(
+        self,
+        ctx: SessionContext,
+        payload: dict[str, Any],
+        summary_memory_id: str,
+        rows: list[dict[str, Any]],
+        *,
+        segment_memory_id_by_event: dict[str, str] | None = None,
+    ) -> list[str]:
+        from .temporal_freshness import is_completion_fact
+
+        if not isinstance(payload, dict):
+            return []
+        row_by_id = {
+            clean_text(row.get("id"), 160): row
+            for row in rows
+            if clean_text(row.get("id"), 160)
+        }
+        latest_occurred_at = ""
+        for row in reversed(rows or []):
+            latest_occurred_at = clean_text(row.get("occurred_at") or row.get("created_at"), 80)
+            if latest_occurred_at:
+                break
+        superseded: list[str] = []
+        candidates: list[tuple[str, str, str, str]] = []
+        raw_kf = payload.get("key_facts_with_refs") or payload.get("key_facts") or []
+        if isinstance(raw_kf, list):
+            for entry in raw_kf:
+                if not isinstance(entry, dict):
+                    continue
+                fact_text = clean_text(entry.get("fact"), 300)
+                if not fact_text or not is_completion_fact(fact_text):
+                    continue
+                sids = [
+                    clean_text(sid, 120)
+                    for sid in (entry.get("subject_ids") or [])
+                    if clean_text(sid, 120) and clean_text(sid, 120).lower() != "self"
+                ]
+                refs = [clean_text(r, 160) for r in (entry.get("refs") or []) if clean_text(r, 160)]
+                if not sids:
+                    for ref in refs:
+                        src = row_by_id.get(ref)
+                        if src and clean_text(src.get("event_type"), 40) == "user_message":
+                            uid = clean_text(src.get("subject_id"), 120)
+                            if uid and uid not in sids:
+                                sids.append(uid)
+                if not sids and ctx.scope == "private" and clean_text(ctx.user_id, 120):
+                    sids = [clean_text(ctx.user_id, 120)]
+                occ = latest_occurred_at
+                mem_id = summary_memory_id
+                for ref in reversed(refs):
+                    src = row_by_id.get(ref)
+                    if src:
+                        occ = clean_text(src.get("occurred_at") or src.get("created_at"), 80) or occ
+                        if segment_memory_id_by_event and ref in segment_memory_id_by_event:
+                            mem_id = segment_memory_id_by_event[ref]
+                        break
+                for uid in sids[:4]:
+                    candidates.append((uid, fact_text, mem_id, occ))
+        if not candidates:
+            summary_text = clean_text(payload.get("canonical_summary") or payload.get("summary"), 400)
+            if summary_text and is_completion_fact(summary_text):
+                speakers = list(
+                    dict.fromkeys(
+                        clean_text(row.get("subject_id"), 120)
+                        for row in rows
+                        if clean_text(row.get("event_type"), 40) == "user_message"
+                        and clean_text(row.get("subject_id"), 120)
+                        and clean_text(row.get("subject_id"), 120).lower() != "self"
+                    )
+                )
+                if not speakers and ctx.scope == "private" and clean_text(ctx.user_id, 120):
+                    speakers = [clean_text(ctx.user_id, 120)]
+                if len(speakers) == 1:
+                    candidates.append((speakers[0], summary_text, summary_memory_id, latest_occurred_at))
+        for uid, fact_text, mem_id, occ in candidates:
+            s_ctx = ctx if uid == ctx.user_id else replace(ctx, user_id=uid, subject_person_id="", identity_assurance="")
+            superseded.extend(
+                await self._maybe_supersede_cross_scope_situational(
+                    s_ctx,
+                    completion_text=fact_text,
+                    completion_memory_id=mem_id,
+                    completion_occurred_at=occ,
+                )
+            )
+        return superseded
 
     def _assertion_subject_context(
         self,
@@ -15990,10 +16128,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             floor=assertion_memory_floor,
             portrait_allow_owner_sensitivity_override=owner_sensitivity_override,
         )
+        from .temporal_freshness import (
+            SITUATIONAL_TIER_EPHEMERAL_PROGRESS,
+            SITUATIONAL_TIER_MULTI_DAY,
+            classify_situational_tier,
+            situational_ttl_hours_for_tier,
+        )
+
         short_term_auto = (not promotable) and bool(short_term_visible)
         visible_auto = promotable or short_term_auto
+        situational_tier = classify_situational_tier(assertion) if short_term_auto else ""
+        situational_ttl_hours = situational_ttl_hours_for_tier(situational_tier) if short_term_auto else 0
         valid_to = (
-            (datetime.now(timezone.utc) + timedelta(days=SITUATIONAL_ASSERTION_TTL_DAYS)).isoformat(
+            (datetime.now(timezone.utc) + timedelta(hours=situational_ttl_hours)).isoformat(
                 timespec="seconds"
             )
             if short_term_auto
@@ -16014,12 +16161,31 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             extra_meta["about_who"] = assertion["about_who"]
         if llm_cross_scene is not None:
             extra_meta["llm_cross_scene_safe"] = llm_cross_scene
-        if promotable and explicit_supersedes_ids:
+        if (promotable or short_term_auto) and explicit_supersedes_ids:
             extra_meta["assertion_supersedes_ids"] = list(explicit_supersedes_ids)[:4]
         if promotable and explicit_merges_with_id:
             extra_meta["assertion_merges_with_id"] = clean_text(explicit_merges_with_id, 120)
         if short_term_auto:
-            extra_meta["situational_ttl_days"] = SITUATIONAL_ASSERTION_TTL_DAYS
+            extra_meta["situational_tier"] = situational_tier
+            extra_meta["situational_ttl_hours"] = situational_ttl_hours
+            extra_meta["situational_ttl_days"] = (
+                SITUATIONAL_ASSERTION_TTL_DAYS
+                if situational_tier == SITUATIONAL_TIER_MULTI_DAY
+                else round(situational_ttl_hours / 24.0, 4)
+            )
+        record_durability = (
+            "normal"
+            if promotable
+            else ("ephemeral" if situational_tier == SITUATIONAL_TIER_EPHEMERAL_PROGRESS else "short")
+        )
+        record_tags = [
+            "assertion",
+            dimension,
+            assertion["polarity"],
+            "long_term" if promotable else ("short_term_situational" if short_term_auto else "evidence_candidate"),
+        ]
+        if short_term_auto and situational_tier:
+            record_tags.append(situational_tier)
         persona_id = normalize_persona_id(getattr(ctx, "persona_id", ""))
         return MemoryRecord(
             id=self.stable_id(
@@ -16045,18 +16211,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             confidence=quality_score,
             importance=0.6 if promotable else (0.55 if short_term_auto else 0.3),
             review_status="auto" if visible_auto else "pending",
-            tags=[
-                "assertion",
-                dimension,
-                assertion["polarity"],
-                "long_term" if promotable else ("short_term_situational" if short_term_auto else "evidence_candidate"),
-            ],
+            tags=record_tags,
             owner_bot_id=self._bot_subject_id(ctx),
             subject_person_id=ctx.subject_person_id,
             identity_assurance=ctx.identity_assurance,
             valid_to=valid_to,
             occurred_at=occurred_at,
-            durability="normal" if promotable else "short",
+            durability=record_durability,
             sensitivity=memory_sensitivity,
             metadata={
                 "profile_dimension": dimension,
@@ -21590,6 +21751,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             else await self.store.maintenance_repair()
         )
         raw_retention = await self._run_raw_event_retention()
+        legacy_image_retirement = await self.retire_legacy_image_observations()
         knowledge_graph = await self._backfill_knowledge_graph()
         reinforcement_heat_decay = await self._run_reinforcement_heat_decay()
         decay = await self._run_memory_decay()
@@ -21672,6 +21834,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "backup": backup,
             "repair": repair,
             "raw_retention": raw_retention,
+            "legacy_image_retirement": legacy_image_retirement,
             "knowledge_graph": knowledge_graph,
             "reinforcement_heat_decay": reinforcement_heat_decay,
             "decay": decay,
@@ -24736,11 +24899,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         companion_deferred = self._companion_deferred_sections(event, req)
         companion_memory_present = self._companion_memory_context_present(companion_state, companion_deferred)
         companion_v2_blocked: list[dict[str, Any]] = []
-        if companion_memory_present and companion_state.get("has_cross_window") and recent_cross_window_context:
-            recent_cross_window_context = ""
-            companion_v2_blocked.append(
-                {"id": "", "reason": "companion_v2_dedup:recent_cross_window_suppressed", "content": ""}
-            )
+        if companion_memory_present and companion_state.get("has_cross_window"):
+            if recent_cross_window_context:
+                companion_v2_blocked.append(
+                    {"id": "", "reason": "companion_v2_dedup:recent_cross_window_suppressed", "content": ""}
+                )
+            recent_cross_window_context = await self._recent_cross_window_completion_context(ctx)
+        elif not recent_cross_window_context and ctx.scope == "private":
+            recent_cross_window_context = await self._recent_cross_window_completion_context(ctx)
         time_intent = await self._resolve_turn_time_intent(
             ctx,
             ctx.message_text,
@@ -26080,6 +26246,162 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return clean_text(" | ".join(lines), 1100)
 
         return ""
+
+    async def retire_legacy_image_observations(self, *, force: bool = False) -> dict[str, Any]:
+        """Run the one-time idempotent maintenance pass demoting aged legacy image_observation rows."""
+        try:
+            result = await self.store.retire_legacy_image_observations_async(force=force)
+            if int(result.get("migrated") or 0) > 0:
+                self._retrieval_result_cache.clear()
+            return result
+        except Exception as exc:
+            logger.warning(
+                "[MemoryCompanion] 旧图片观察记录归档迁移失败，已跳过: error=%s",
+                self._describe_exception(exc),
+            )
+            return {"ok": False, "error": self._describe_exception(exc)}
+
+    async def _recent_cross_window_completion_context(self, ctx: SessionContext) -> str:
+        """Allow compact 12h group->private state-resolution facts through even under companion_v2_dedup."""
+        from .temporal_freshness import (
+            CROSS_WINDOW_COMPLETION_HOURS,
+            CROSS_WINDOW_COMPLETION_MAX_CHARS,
+            CROSS_WINDOW_COMPLETION_MAX_ITEMS,
+            format_cross_window_completion_context,
+            is_completion_fact,
+        )
+
+        if ctx.scope != "private" or bool(getattr(ctx, "strict_session_only", False)):
+            return ""
+        if not self._context_bool(ctx, "cross_window_recent_continuity_enabled", True):
+            return ""
+        if not (
+            self._scope_feature_enabled("private", "topology")
+            and self._scope_feature_enabled("group", "topology")
+            and self._context_bool(ctx, "cross_window_group_to_private_enabled", True)
+        ):
+            return ""
+        current_session_id = clean_text(ctx.session_id, 200)
+        current_user_id = clean_text(ctx.user_id, 120)
+        current_bot_id = clean_text(ctx.bot_id, 120)
+        current_platform = clean_text(ctx.platform, 80).lower()
+        if not current_session_id or not current_user_id or not current_bot_id or not current_platform:
+            return ""
+
+        envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=current_bot_id)
+        excluded_groups = self._cross_window_excluded_groups(ctx)
+        denied_groups: set[str] = set()
+        if self.config.bool("visibility.enable_acl_rules", True):
+            try:
+                acl_rules = await self.store.list_acl_rules(
+                    reader_scope="private",
+                    reader_id=current_user_id,
+                    enabled_only=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[memory_companion] cross-window completion ACL lookup failed (%s); failing closed for private:%s",
+                    exc,
+                    current_user_id,
+                )
+                return ""
+            for rule in acl_rules or []:
+                if clean_text(rule.get("effect"), 20).lower() != "deny":
+                    continue
+                if clean_text(rule.get("owner_scope"), 40).lower() == "group":
+                    o_id = clean_text(rule.get("owner_id"), 160)
+                    if o_id:
+                        denied_groups.add(o_id)
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=CROSS_WINDOW_COMPLETION_HOURS)
+        cutoff_iso = cutoff.isoformat(timespec="seconds")
+        current_reset_at = self.get_window_reset_at(current_session_id)
+        selected: list[dict[str, Any]] = []
+
+        rows = await self.store.recent_cross_window_timeline(
+            source_scope="group",
+            current_session_id=current_session_id,
+            since_at=cutoff_iso,
+            limit=64,
+            bot_id=ctx.bot_id,
+            subject_id=current_user_id,
+            include_bot_responses=False,
+            excluded_group_ids=tuple(excluded_groups),
+        )
+        for row in rows or []:
+            raw_metadata = row.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else json_loads(raw_metadata, {})
+            if not isinstance(metadata, dict):
+                continue
+            if clean_text(metadata.get("owner_bot_id"), 120) != current_bot_id:
+                continue
+            if clean_text(metadata.get("platform"), 80).lower() != current_platform:
+                continue
+            if not envelope.persona_matches(normalize_persona_id(metadata.get("persona_id")), allow_legacy_empty=False):
+                continue
+            source_group_id = (
+                clean_text(row.get("object_id"), 120)
+                or session_target_id(clean_text(row.get("session_id"), 200), "group")
+            )
+            if source_group_id and (source_group_id in excluded_groups or source_group_id in denied_groups):
+                continue
+            if clean_text(row.get("event_type"), 40) != "user_message":
+                continue
+            if clean_text(row.get("subject_id"), 120) != current_user_id:
+                continue
+            participant_id = clean_text(metadata.get("participant_user_id"), 120)
+            if participant_id and participant_id != current_user_id:
+                continue
+            occurred_at = self._parse_utc_datetime(
+                clean_text(row.get("occurred_at") or row.get("created_at"), 80)
+            )
+            if occurred_at is None or occurred_at < cutoff:
+                continue
+            source_reset_at = self.get_window_reset_at(clean_text(row.get("session_id"), 200))
+            reset_at = max(
+                (boundary for boundary in (current_reset_at, source_reset_at) if boundary is not None),
+                default=None,
+            )
+            if reset_at is not None and not self._timeline_row_after_reset(row, occurred_at, reset_at):
+                continue
+            visible = self._sanitize_visible_timeline_text(row.get("content"))
+            snippet = self.injection._redact_sensitive_text(self._recent_fact_direct_text(visible))
+            if not snippet or not is_completion_fact(snippet):
+                continue
+            selected.append({"occurred_at": occurred_at, "speaker": "当前用户", "text": clean_text(snippet, 110)})
+            if len(selected) >= CROSS_WINDOW_COMPLETION_MAX_ITEMS * 2:
+                break
+
+        if len(selected) < CROSS_WINDOW_COMPLETION_MAX_ITEMS:
+            mem_entries = await self.store.list_recent_group_completion_memories(
+                owner_bot_id=current_bot_id,
+                platform=ctx.platform,
+                subject_id=current_user_id,
+                since_at=cutoff_iso,
+                persona_id=normalize_persona_id(getattr(ctx, "persona_id", "")),
+                excluded_group_ids=tuple(excluded_groups),
+                denied_group_ids=denied_groups,
+                limit=24,
+            )
+            for item in mem_entries or []:
+                occurred_at = item.get("occurred_at")
+                source_reset_at = self.get_window_reset_at(clean_text(item.get("session_id"), 200))
+                reset_at = max(
+                    (boundary for boundary in (current_reset_at, source_reset_at) if boundary is not None),
+                    default=None,
+                )
+                if reset_at is not None and isinstance(occurred_at, datetime) and occurred_at <= reset_at:
+                    continue
+                snippet = self.injection._redact_sensitive_text(clean_text(item.get("text"), 110))
+                if snippet:
+                    selected.append({"occurred_at": occurred_at, "speaker": "当前用户", "text": snippet})
+
+        return format_cross_window_completion_context(
+            selected,
+            hours=CROSS_WINDOW_COMPLETION_HOURS,
+            max_items=CROSS_WINDOW_COMPLETION_MAX_ITEMS,
+            max_chars=CROSS_WINDOW_COMPLETION_MAX_CHARS,
+        )
 
     async def _recent_fact_guard_context(self, ctx: SessionContext) -> str:
         if ctx.scope != "private" or not ctx.session_id or not ctx.user_id:
@@ -30599,6 +30921,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     logger.info(
                         "[MemoryCompanion] 已将内部 Bot 梦境移出私聊用户范围: count=%s",
                         internal_normalized,
+                    )
+                image_retired = self.store.retire_legacy_image_observations()
+                if int((image_retired or {}).get("migrated") or 0) > 0:
+                    logger.info(
+                        "[MemoryCompanion] 已归档迁移旧版 current_window 图片视觉摘要: count=%s",
+                        image_retired["migrated"],
                     )
             except Exception as exc:
                 self._reset_stores_after_failed_initialize()
