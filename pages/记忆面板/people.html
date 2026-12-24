@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0d12" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <title>我会牢牢记住你 · 她记得的人</title>
   <script>
     (() => {
@@ -59,35 +60,58 @@
     </div>
     <script>window.__mcBrandIconBootHydrate&&window.__mcBrandIconBootHydrate();</script>
     <div class="tools">
-      <input id="search" type="search" placeholder="找一个人：名字、称呼、拼音或备注" autocomplete="off" />
-      <select id="botFilter" title="按 bot 筛选" hidden></select>
-      <select id="sort" title="排序">
-        <option value="weight">按分量</option>
-        <option value="recent">按最近</option>
-        <option value="memory">按记得多少</option>
-        <option value="name">按名字</option>
-      </select>
-      <button id="refresh" type="button">刷新</button>
-      <button id="configSearchBtn" class="search-trigger" type="button" aria-label="搜索配置与视图" title="全局搜索全部配置项与视图 (Ctrl+K)">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4 14 14"/></svg>
-        <span>搜索配置</span>
-        <kbd id="configSearchKbd">Ctrl K</kbd>
-      </button>
-      <button id="themeToggle" class="theme-btn" type="button" aria-label="切换深浅主题" aria-pressed="true" title="切换浅色/深色主题">
-        <span class="theme-icon" aria-hidden="true">
-          <svg class="icon-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/></svg>
-          <svg class="icon-moon" viewBox="0 0 16 16"><path d="M12.9 10.2A5.2 5.2 0 015.8 3.1a5.4 5.4 0 107.1 7.1z"/></svg>
+      <div class="tools-tray tools-filter-tray">
+        <label class="search-field" for="search">
+          <svg class="search-field-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4 14 14"/></svg>
+          <input id="search" type="search" placeholder="找一个人：名字、称呼、拼音或备注" autocomplete="off" />
+        </label>
+        <span id="botFilterWrap" class="select-wrap" hidden>
+          <select id="botFilter" title="按 bot 筛选" hidden></select>
+          <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
         </span>
-        <span id="themeToggleLabel">深色</span>
-      </button>
-      <a id="consoleLink" class="ghost" data-console-link href="./legacy.html">完整控制台</a>
+        <span class="select-wrap">
+          <select id="sort" title="排序">
+            <option value="weight">按分量</option>
+            <option value="recent">按最近</option>
+            <option value="memory">按记得多少</option>
+            <option value="name">按名字</option>
+          </select>
+          <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+        </span>
+      </div>
+      <div class="tools-tray tools-action-tray">
+        <button id="refresh" class="tool-refresh-btn" type="button" title="刷新列表" aria-label="刷新">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"/><path d="M13.2 2.8v2.7h-2.7"/></svg>
+          <span>刷新</span>
+        </button>
+        <button id="configSearchBtn" class="search-trigger" type="button" aria-label="搜索配置与视图" title="全局搜索全部配置项与视图 (Ctrl+K)">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4 14 14"/></svg>
+          <span>搜索配置</span>
+          <kbd id="configSearchKbd">Ctrl K</kbd>
+        </button>
+        <button id="themeToggle" class="theme-btn" type="button" aria-label="切换深浅主题" aria-pressed="true" title="切换浅色/深色主题">
+          <span class="theme-icon" aria-hidden="true">
+            <svg class="icon-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/></svg>
+            <svg class="icon-moon" viewBox="0 0 16 16"><path d="M12.9 10.2A5.2 5.2 0 015.8 3.1a5.4 5.4 0 107.1 7.1z"/></svg>
+          </span>
+          <span id="themeToggleLabel">深色</span>
+        </button>
+        <script>(() => { const isLight = document.documentElement.dataset.theme === "light"; const btn = document.getElementById("themeToggle"); const lbl = document.getElementById("themeToggleLabel"); if (btn) { btn.setAttribute("aria-pressed", isLight ? "false" : "true"); btn.setAttribute("title", isLight ? "当前浅色，点击切换为深色主题" : "当前深色，点击切换为浅色主题"); } if (lbl) lbl.textContent = isLight ? "浅色" : "深色"; })();</script>
+        <a id="consoleLink" class="ghost console-link-btn" data-console-link href="./legacy.html">
+          <span>完整控制台</span>
+          <svg class="console-link-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 11 11 5M6.5 5H11v4.5"/></svg>
+        </a>
+      </div>
     </div>
   </header>
 
   <main>
-    <section id="summary" class="summary" hidden></section>
+    <div class="status-strip">
+      <section id="summary" class="summary" hidden></section>
+      <details id="recovery" class="recovery" hidden></details>
+    </div>
+    <nav id="bandFilters" class="band-filters" aria-label="按分量档位快速筛选" hidden></nav>
     <section id="captureModeNotice" class="capture-mode-notice" role="status" aria-live="polite" hidden></section>
-    <details id="recovery" class="recovery" hidden></details>
     <section id="grid" class="grid"></section>
     <div id="peopleAutoScroll" class="people-autoscroll-host"></div>
     <section id="loading" class="loading">正在把她记得的人翻出来…</section>

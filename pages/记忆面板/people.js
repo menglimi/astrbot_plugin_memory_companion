@@ -86,6 +86,7 @@ const state = {
   query: "",
   sort: "weight",
   botId: BOT_FILTER_ALL,
+  bandFilter: "all",
   selected: null,
   selectedScope: { platform: "", bot_id: "" },
   drawerMemoryFilter: "all",
@@ -98,6 +99,8 @@ const state = {
   lastHostIsDark: null,
   explicitTheme: "",
   manualThemeToggled: false,
+  manualDensityToggled: false,
+  drawerClosing: false,
   atlasDefaults: null,
   readinessBarDismissed: false,
   captureStatus: null,
@@ -393,26 +396,97 @@ function applyPalette(key, options) {
   return "";
 }
 
+let themeSwitchToken = 0;
+
 function applyTheme(theme, options) {
   const opts = options && typeof options === "object" ? options : {};
   const next = theme === "light" ? "light" : "dark";
-  state.theme = next;
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
-  if (root && root.dataset) root.dataset.theme = next;
-  else if (root && typeof root.setAttribute === "function") root.setAttribute("data-theme", next);
-  if (root && root.style) root.style.colorScheme = next;
+  const prevTheme =
+    root && root.dataset && (root.dataset.theme === "light" || root.dataset.theme === "dark")
+      ? root.dataset.theme
+      : state.theme;
+  state.theme = next;
   if (opts.persist === true || opts.syncStorage === true) {
     const boot = getThemeBoot();
     if (boot && typeof boot.writeTheme === "function") {
       boot.writeTheme(next);
     }
   }
-  syncThemeChrome(next);
   if (opts.persist === true) {
     state.manualThemeToggled = true;
     state.explicitTheme = next;
     request("POST", "ui-preferences/save", null, { dark_mode: next === "dark" }).catch(() => {});
   }
+
+  const commitDom = () => {
+    if (root && root.dataset) root.dataset.theme = next;
+    else if (root && typeof root.setAttribute === "function") root.setAttribute("data-theme", next);
+    if (root && root.style) root.style.colorScheme = next;
+    syncThemeChrome(next);
+  };
+
+  const themeChanged = prevTheme !== next;
+  if (!themeChanged || opts.animate === false) {
+    commitDom();
+    return;
+  }
+
+  const atomicCommit = () => {
+    const token = ++themeSwitchToken;
+    if (root && root.classList && typeof root.classList.add === "function") {
+      root.classList.add("mc-theme-switching");
+      commitDom();
+      if (typeof root.offsetHeight === "number") void root.offsetHeight;
+      const release = () => {
+        if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
+          root.classList.remove("mc-theme-switching");
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => requestAnimationFrame(release));
+      } else {
+        setTimeout(release, 0);
+      }
+      return;
+    }
+    commitDom();
+  };
+
+  if (
+    typeof document !== "undefined" &&
+    document &&
+    typeof document.startViewTransition === "function" &&
+    !prefersReducedMotionPeople()
+  ) {
+    const token = ++themeSwitchToken;
+    const cleanup = () => {
+      if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
+        root.classList.remove("mc-theme-switching");
+      }
+    };
+    try {
+      const vt = document.startViewTransition(() => {
+        if (root && root.classList && typeof root.classList.add === "function") {
+          root.classList.add("mc-theme-switching");
+        }
+        commitDom();
+        if (root && typeof root.offsetHeight === "number") void root.offsetHeight;
+      });
+      if (vt && vt.finished && typeof vt.finished.then === "function") {
+        vt.finished.then(cleanup, cleanup);
+      } else if (vt && vt.ready && typeof vt.ready.then === "function") {
+        vt.ready.then(cleanup, cleanup);
+      } else {
+        cleanup();
+      }
+      return;
+    } catch (_) {
+      cleanup();
+    }
+  }
+
+  atomicCommit();
 }
 
 function handleBridgeContext(ctx) {
@@ -482,8 +556,33 @@ function sanitizeCustomCss(raw) {
 function applyDensity(density, options) {
   const opts = options && typeof options === "object" ? options : {};
   const next = String(density || "").trim().toLowerCase() === "compact" ? "compact" : "comfortable";
-  state.density = next;
   const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  const prevDensity =
+    root && root.dataset && root.dataset.density === "compact"
+      ? "compact"
+      : root && root.dataset && root.dataset.density === "comfortable"
+        ? "comfortable"
+        : state.density;
+  state.density = next;
+  const reducedMotion =
+    typeof prefersReducedMotionPeople === "function" ? prefersReducedMotionPeople() : false;
+  const shouldAnimate =
+    prevDensity !== next &&
+    opts.animate !== false &&
+    !reducedMotion &&
+    Boolean(root && root.classList && typeof root.classList.add === "function") &&
+    typeof requestAnimationFrame === "function";
+  if (shouldAnimate) {
+    const token = (applyDensity._animToken = (applyDensity._animToken || 0) + 1);
+    clearTimeout(applyDensity._animTimer);
+    root.classList.add("mc-density-animating");
+    if (typeof root.offsetHeight === "number") void root.offsetHeight;
+    applyDensity._animTimer = setTimeout(() => {
+      if (token === applyDensity._animToken && root && root.classList && typeof root.classList.remove === "function") {
+        root.classList.remove("mc-density-animating");
+      }
+    }, 220);
+  }
   if (root && root.dataset) root.dataset.density = next;
   else if (root && typeof root.setAttribute === "function") root.setAttribute("data-density", next);
   if (opts.syncStorage !== false) {
@@ -491,6 +590,12 @@ function applyDensity(density, options) {
     if (boot && typeof boot.writeDensity === "function") {
       boot.writeDensity(next);
     }
+  }
+  if (opts.persist === true) {
+    state.manualDensityToggled = true;
+    request("POST", "ui-preferences/save", null, { density: next }).catch(() => {
+      toast("密度已切换，但保存偏好到服务端失败");
+    });
   }
   return next;
 }
@@ -520,8 +625,8 @@ async function loadPreferences() {
     if (typeof prefs.palette === "string") {
       applyPalette(prefs.palette);
     }
-    if (typeof prefs.density === "string") {
-      applyDensity(prefs.density);
+    if (typeof prefs.density === "string" && !state.manualDensityToggled) {
+      applyDensity(prefs.density, { persist: false, animate: false });
     }
     if (typeof prefs.custom_css === "string") {
       applyCustomCss(prefs.custom_css);
@@ -552,8 +657,121 @@ function esc(value) {
 function initials(name) {
   const text = String(name || "").trim();
   if (!text) return "?";
-  const ch = Array.from(text)[0];
-  return /[a-zA-Z]/.test(ch) ? ch.toUpperCase() : ch;
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i];
+    if (/[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(ch)) return ch;
+    if (/[a-zA-Z]/.test(ch)) return ch.toUpperCase();
+  }
+  for (let i = 0; i < chars.length; i += 1) {
+    if (/[0-9]/.test(chars[i])) return chars[i];
+  }
+  for (let i = 0; i < chars.length; i += 1) {
+    if (!/\s/.test(chars[i])) return chars[i];
+  }
+  return "?";
+}
+
+function avatarTone(userId, displayName) {
+  const seed = String(userId || displayName || "");
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return String((h >>> 0) % 6);
+}
+
+function formatCount(value) {
+  const n = safeInt(value);
+  return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function escapeRegExp(text) {
+  return String(text || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function unwrapOuterQuotes(rawText) {
+  let text = String(rawText || "").trim();
+  const pairs = [["“", "”"], ["\"", "\""], ["「", "」"], ["『", "』"], ["'", "'"]];
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false;
+    for (let i = 0; i < pairs.length; i += 1) {
+      const [open, close] = pairs[i];
+      if (text.startsWith(open) && text.endsWith(close) && text.length > open.length + close.length) {
+        text = text.slice(open.length, text.length - close.length).trim();
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return text;
+}
+
+function stripParenthesizedId(text, regex) {
+  return text.replace(regex, (match, offset, source) => {
+    const prev = offset > 0 ? source[offset - 1] : "";
+    const next = offset + match.length < source.length ? source[offset + match.length] : "";
+    const prevWord = /[A-Za-z0-9]/.test(prev);
+    const nextWord = /[A-Za-z0-9]/.test(next);
+    return prevWord && nextWord ? " " : "";
+  });
+}
+
+function formatCardQuote(raw, item) {
+  let text = String(raw == null ? "" : raw).replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  if (!text) return "";
+
+  const uid = item && item.user_id ? String(item.user_id).trim() : "";
+  const displayName = item && item.display_name ? String(item.display_name).trim() : "";
+
+  // 0. 先解包外层冗余引号（避免引号挡住句首时间戳或提取前缀）
+  text = unwrapOuterQuotes(text);
+  text = text.replace(/^[“"「『']+/, (m) => (m.length === 1 && /[”"」』']/.test(text.slice(1)) ? m : "")).trim();
+
+  // 1. 剥离句首机械时间戳前缀（如 "2026-12-01 晚上，" / "[2026-12-01 22:30]"）
+  text = text.replace(
+    /^(?:\[\s*)?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\s*(?:凌晨|早上|清晨|上午|中午|下午|傍晚|晚上|夜里|深夜)?(?:\s*\])?[，,、：:\s]*/,
+    ""
+  ).trim();
+
+  // 2. 剥离括号内的原始数字 QQ / 平台 ID（纯展示层净化，不改库）
+  if (uid && /^\d{5,20}$/.test(uid)) {
+    text = stripParenthesizedId(
+      text,
+      new RegExp(`\\s*[（(]\\s*(?:(?:qq|u?id)\\s*[:：]?\\s*)?${escapeRegExp(uid)}\\s*[)）]\\s*`, "gi")
+    );
+  }
+  text = stripParenthesizedId(text, /\s*[（(]\s*(?:(?:qq|u?id)\s*[:：]?\s*)?\d{5,15}\s*[)）]\s*/gi);
+  text = stripParenthesizedId(text, /\s*[（(]\s*(?:u?id|qq)\s*[:：]\s*[A-Za-z0-9_-]{4,24}\s*[)）]\s*/gi);
+
+  // 3. 剥离记忆提取器产生的机械句首模板前缀（如 "Lilin明确表达过：职业 ..."）
+  const extractorCore = "(?:曾?明确表达过|明确表示过|明确表示|明确要求过|明确要求|明确提到过|表达过|提到过)\\s*[：:]\\s*";
+  let strippedExtractor = false;
+  if (displayName) {
+    const namedRe = new RegExp(`^${escapeRegExp(displayName)}\\s*${extractorCore}`);
+    if (namedRe.test(text)) {
+      text = text.replace(namedRe, "").trim();
+      strippedExtractor = true;
+    }
+  }
+  if (!strippedExtractor) {
+    const genericNamedRe = new RegExp(`^(?:[\\u4e00-\\u9fffA-Za-z0-9_·-]{1,16}\\s*)?${extractorCore}`);
+    if (genericNamedRe.test(text)) {
+      text = text.replace(genericNamedRe, "").trim();
+      strippedExtractor = true;
+    }
+  }
+  if (strippedExtractor) {
+    const subTagRe = /^(?:职业|明确要求|个人偏好|个人习惯|偏好|习惯|性格|关系|事件|画像|事实|边界|承诺)\s+(?=.{4,})/;
+    text = text.replace(subTagRe, "").trim();
+  }
+
+  // 4. 再次清理剥离后残留的外层引号与多余空格
+  text = unwrapOuterQuotes(text);
+  text = text.replace(/^[“"「『']+/, (m) => (m.length === 1 && /[”"」』']/.test(text.slice(1)) ? m : ""));
+  text = text.replace(/\s{2,}/g, " ").trim();
+  return text;
 }
 
 function fmtDays(days) {
@@ -939,29 +1157,77 @@ function canUseLocalPeopleSearch() {
 }
 
 function personCardMetaText(item) {
-  const total = Number(item.memory_count) || 0;
-  const direct = Number(item.direct_memory_count || 0);
-  const group = Number(item.group_memory_count || 0);
-  const parts = [`${total} 件事`];
-  if (item.imprint_count) parts.push(`${item.imprint_count} 件刻骨`);
-  if (group > 0 && direct > 0) parts.push(`含 ${group} 条群聊`);
+  const total = safeInt(item.memory_count);
+  const direct = safeInt(item.direct_memory_count);
+  const group = safeInt(item.group_memory_count);
+  const imprint = safeInt(item.imprint_count);
+  const parts = [`${formatCount(total)} 件事`];
+  if (imprint > 0) parts.push(`${formatCount(imprint)} 刻骨`);
   else if (group > 0 && direct === 0) parts.push("群聊记忆");
   return parts.join(" · ");
 }
 
-function personCardTopHtml(entry) {
+function personCardMetaTitle(item) {
+  const total = safeInt(item.memory_count);
+  const direct = safeInt(item.direct_memory_count);
+  const group = safeInt(item.group_memory_count);
+  const imprint = safeInt(item.imprint_count);
+  const detail = [];
+  if (direct > 0) detail.push(`私聊 ${formatCount(direct)}`);
+  if (group > 0) detail.push(`群聊 ${formatCount(group)}`);
+  if (imprint > 0) detail.push(`刻骨 ${formatCount(imprint)}`);
+  return detail.length ? `共 ${formatCount(total)} 条记忆（${detail.join(" · ")}）` : `共 ${formatCount(total)} 条记忆`;
+}
+
+function pickCardQuoteEntry(item) {
+  const tops = Array.isArray(item && item.top) ? item.top : [];
+  const tierScore = { imprint: 3, important: 2, normal: 1 };
+  let best = null;
+  let bestScore = -1;
+  for (let i = 0; i < tops.length; i += 1) {
+    const entry = tops[i];
+    if (!entry || typeof entry !== "object") continue;
+    const role = String(entry.link_role || "subject");
+    const rawText = role === "fact_subject" && entry.fact_excerpt ? entry.fact_excerpt : entry.content;
+    const cleaned = formatCardQuote(rawText, item);
+    if (!cleaned) continue;
+    const score = (tierScore[entry.tier] || 0) * 10 + (cleaned.length >= 6 ? 5 : 0) - i;
+    if (score > bestScore) {
+      bestScore = score;
+      best = { entry, text: cleaned };
+    }
+  }
+  if (best) return best;
+  const note = formatCardQuote(item && item.relation_note, item);
+  if (note) return { entry: { link_role: "subject", content: note }, text: note };
+  return null;
+}
+
+function personCardTopHtml(picked) {
+  const entry = picked && picked.entry ? picked.entry : picked;
+  const display = picked && typeof picked.text === "string" ? picked.text : formatCardQuote(entry && entry.content, null);
   const role = String((entry && entry.link_role) || "subject");
   const isGroup = role === "fact_subject" || role === "participant";
   const groupLabel = entry && entry.group_name ? `群 · ${entry.group_name}` : "群聊";
   const tag = isGroup ? `<span class="card-mem-tag">${esc(groupLabel)}</span>` : "";
-  return `<li${isGroup ? ' class="has-origin-tag"' : ""}>${tag}<span class="card-mem-quote">${esc(entry.content)}</span></li>`;
+  return `<li${isGroup ? ' class="has-origin-tag"' : ""}>${tag}<span class="card-mem-quote">${esc(display)}</span></li>`;
+}
+
+function personCardSubText(item) {
+  const parts = [fmtDays(item.days_since_last)];
+  if (item.address) parts.push(`叫她「${item.address}」`);
+  if (item.relation_label) parts.push(item.relation_label);
+  return parts.join(" · ");
 }
 
 function personCardHtml(item) {
-  const top = Array.isArray(item.top) ? item.top.slice(0, 1) : [];
-  const chips = [`<span class="chip band ${bandClass(item.band)}">${esc(item.band_label)}</span>`];
-  if (item.address) chips.push(`<span class="chip">叫她「${esc(item.address)}」</span>`);
-  if (item.relation_label) chips.push(`<span class="chip">${esc(item.relation_label)}</span>`);
+  const pickedQuote = pickCardQuoteEntry(item);
+  const bandKey = bandClass(item.band);
+  const cardBandMod = bandKey ? ` is-${bandKey}` : "";
+  const chips = [`<span class="chip band ${bandKey}">${esc(item.band_label)}</span>`];
+  if (item.source === "user") {
+    chips.push('<span class="chip chip-anchor" title="已手动设定分量">定锚</span>');
+  }
   // 一张卡代表一个人：这个人要是在多个 bot / 平台下都被记过，点开时
   // 不能再按主行的 bot/平台过滤，不然详情只显示其中一份。
   const spansRows =
@@ -974,16 +1240,23 @@ function personCardHtml(item) {
       ? BOT_FILTER_EMPTY
       : item.bot_id || "";
   const cardAtlasUrl = atlasPersonHref(item.user_id, botId);
-  return `<div class="card" role="button" tabindex="0" data-user="${esc(item.user_id)}" data-platform="${esc(platform)}" data-bot="${esc(botId)}">
+  const tone = avatarTone(item.user_id, item.display_name);
+  const isRecentActive = item.days_since_last != null && Number(item.days_since_last) < 1;
+  const meterWidth = Math.max(6, Math.min(100, Number(item.weight) || 0));
+  return `<div class="card${cardBandMod}" role="button" tabindex="0" data-user="${esc(item.user_id)}" data-platform="${esc(platform)}" data-bot="${esc(botId)}" data-band="${esc(item.band || "")}">
     <div class="card-head">
-      <span class="avatar">${esc(initials(item.display_name))}</span>
-      <div class="who"><div class="name">${esc(item.display_name)}</div><div class="sub">${esc(fmtDays(item.days_since_last))}</div></div>
-      <a class="atlas-link atlas-card-jump" data-atlas-link="1" data-atlas-person="${esc(item.user_id)}" data-atlas-bot="${esc(botId)}" href="${esc(cardAtlasUrl)}" title="在记忆星图中定位 TA">✦ 在星图中定位</a>
+      <span class="avatar" data-tone="${esc(tone)}">${esc(initials(item.display_name))}${isRecentActive ? '<span class="avatar-active-dot" aria-hidden="true"></span>' : ""}</span>
+      <div class="who"><div class="name">${esc(item.display_name)}</div><div class="sub">${esc(personCardSubText(item))}</div></div>
+      <a class="atlas-link atlas-card-jump" data-atlas-link="1" data-atlas-person="${esc(item.user_id)}" data-atlas-bot="${esc(botId)}" href="${esc(cardAtlasUrl)}" title="在星图中定位" aria-label="在星图中定位"><span class="atlas-glyph" aria-hidden="true">✦</span><span class="sr-only">在星图中定位</span></a>
     </div>
-    <div class="chips">${chips.join("")}</div>
-    <div class="bar" title="分量 ${esc(item.weight)}"><span style="width:${Math.max(3, Math.min(100, Number(item.weight) || 0))}%"></span></div>
-    <div class="meta">${esc(personCardMetaText(item))}</div>
-    ${top.length ? `<ul class="memories">${top.map(personCardTopHtml).join("")}</ul>` : ""}
+    ${pickedQuote ? `<ul class="memories">${personCardTopHtml(pickedQuote)}</ul>` : ""}
+    <div class="card-foot">
+      <div class="card-tier-group">
+        <div class="chips">${chips.join("")}</div>
+        <div class="bar" title="分量 ${esc(item.weight)} / 100"><span style="width:${meterWidth}%"></span></div>
+      </div>
+      <div class="meta" title="${esc(personCardMetaTitle(item))}">${esc(personCardMetaText(item))}</div>
+    </div>
   </div>`;
 }
 
@@ -1042,6 +1315,7 @@ async function load(options) {
   state.loadingMore = false;
   state.loadError = "";
   if (!silent) {
+    state.items = [];
     state.offset = 0;
     state.hasMore = false;
     resetPeopleAutoScroll();
@@ -1117,6 +1391,7 @@ async function load(options) {
     state.loadError = "";
     state.loading = false;
     renderSummary();
+    renderBandFilters();
     renderCaptureModeNotice();
     renderBotFilter();
     renderGrid();
@@ -1173,7 +1448,14 @@ async function loadMore() {
     }
     if (fresh.length) {
       state.items = state.items.concat(fresh);
-      appendGridCards(fresh);
+      const visibleFresh = fresh.filter((item) => matchesBandFilter(item, state.bandFilter));
+      if (visibleFresh.length) {
+        if (empty && !empty.hidden) {
+          renderGrid();
+        } else {
+          appendGridCards(visibleFresh);
+        }
+      }
     }
     state.offset = reqOffset + batch.length;
     state.hasMore = state.offset < state.total && batch.length > 0;
@@ -1184,6 +1466,7 @@ async function loadMore() {
       state.personIndex = null;
     }
     renderSummary();
+    renderBandFilters();
   } catch (error) {
     if (epoch !== state.loadEpoch) return;
     state.loadError = error && error.message ? error.message : String(error || "请求失败");
@@ -1246,13 +1529,22 @@ function renderRecoveryStatus(status) {
   const blockedLine = blockedCount > 0 || blockedAge > 0
     ? `<p>另有 <b>${blockedCount}</b> 个历史窗口因来源身份受阻滞留（最久 ${formatWaitDuration(blockedAge)}），不影响正常对话记忆整理。</p>`
     : "";
+  const pendingBatches = safeInt(status.pending_batches);
+  const quarantinedBatches = safeInt(progress.quarantined_batches);
+  const isIdle = pendingBatches === 0 && blockedCount === 0 && blockedAge === 0 && quarantinedBatches === 0;
+  if (node.classList && typeof node.classList.toggle === "function") {
+    node.classList.toggle("is-idle", isIdle);
+  }
+  const summaryHtml = isIdle
+    ? `<summary><span class="recovery-dot is-ok" aria-hidden="true"></span><span>整理就绪</span><span class="recovery-sub">0 待处理</span></summary>`
+    : `<summary><span class="recovery-dot is-active" aria-hidden="true"></span><span>记忆整理：待处理 <b>${pendingBatches}</b> 批</span></summary>`;
   node.hidden = false;
-  node.innerHTML = `<summary>记忆整理：待处理 <b>${safeInt(status.pending_batches)}</b> 批</summary>
+  node.innerHTML = `${summaryHtml}
     <p>全局状态，包含所有机器人。最老等待 ${formatWaitDuration(status.oldest_wait_seconds)}。
     ${waits || "没有有效待处理批次"}。</p>
     ${blockedLine}
     <p>未分批原文 ${safeInt(originals.events)} 条，下一轮达到条件且身份有效 ${safeInt(originals.eligible_events)} 条。
-    正式会话记忆 ${safeInt(progress.adopted_memories)} 条，待审候选 ${safeInt(progress.review_candidates)} 条，隔离批次 ${safeInt(progress.quarantined_batches)} 批。</p>
+    正式会话记忆 ${safeInt(progress.adopted_memories)} 条，待审候选 ${safeInt(progress.review_candidates)} 条，隔离批次 ${quarantinedBatches} 批。</p>
     <p>查看状态不会调用模型或通过候选。<a data-console-link href="${esc(pageHref("./legacy.html"))}">在完整控制台查看详细等待原因</a></p>`;
 }
 
@@ -1381,13 +1673,79 @@ function renderCaptureModeNotice() {
     `<a id="captureModeSettingsLink" class="capture-mode-link" data-config-module="conversation_memory" data-config-field="group_capture_mode" href="${esc(settingsHref)}">前往设置切换</a>`;
 }
 
+const BAND_FILTER_SPECS = [
+  { id: "all", label: "全部" },
+  { id: "imprint", label: "刻骨" },
+  { id: "important", label: "很重要" },
+  { id: "familiar", label: "熟悉" },
+];
+
+function matchesBandFilter(item, filterKey) {
+  const key = String(filterKey || "all");
+  if (key === "all") return true;
+  const band = String((item && item.band) || "");
+  if (key === "imprint") return band === "imprint";
+  if (key === "important") return band === "important";
+  if (key === "familiar") return band === "close" || band === "familiar";
+  return true;
+}
+
+function visibleFilteredItems() {
+  if (!state.bandFilter || state.bandFilter === "all") return state.items;
+  return state.items.filter((item) => matchesBandFilter(item, state.bandFilter));
+}
+
+function renderBandFilters() {
+  const host = el("bandFilters");
+  if (!host) return;
+  if (!state.items.length) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+  const counts = {
+    all: state.total || state.items.length,
+    imprint: 0,
+    important: 0,
+    familiar: 0,
+  };
+  for (let i = 0; i < state.items.length; i += 1) {
+    const band = String((state.items[i] && state.items[i].band) || "");
+    if (band === "imprint") counts.imprint += 1;
+    else if (band === "important") counts.important += 1;
+    else if (band === "close" || band === "familiar") counts.familiar += 1;
+  }
+  host.hidden = false;
+  host.innerHTML = BAND_FILTER_SPECS.map((spec) => {
+    const active = state.bandFilter === spec.id;
+    const count = counts[spec.id] || 0;
+    const zeroCls = spec.id !== "all" && count === 0 ? " is-zero" : "";
+    return `<button type="button" class="band-filter-chip${active ? " is-active" : ""}${zeroCls}" data-band="${esc(spec.id)}" aria-pressed="${active ? "true" : "false"}"><span>${esc(spec.label)}</span><span class="band-filter-count">${esc(formatCount(count))}</span></button>`;
+  }).join("");
+  if (typeof host.querySelectorAll === "function") {
+    host.querySelectorAll("[data-band]").forEach((btn) => {
+      if (!btn || typeof btn.addEventListener !== "function") return;
+      btn.addEventListener("click", () => {
+        const nextBand = (btn.dataset && btn.dataset.band) || btn.getAttribute("data-band") || "all";
+        if (state.bandFilter === nextBand) return;
+        state.bandFilter = nextBand;
+        renderBandFilters();
+        renderGrid();
+      });
+    });
+  }
+}
+
 function renderBotFilter() {
   const bots = visibleBots();
+  const wrap = el("botFilterWrap");
   if (bots.length <= 1 && !isBotFiltered()) {
     botFilter.hidden = true;
+    if (wrap) wrap.hidden = true;
     return;
   }
   botFilter.hidden = false;
+  if (wrap) wrap.hidden = false;
   botFilter.innerHTML = [
     `<option value="${BOT_FILTER_ALL}"${!isBotFiltered() ? " selected" : ""}>所有来源（合并视图）</option>`,
   ].concat(
@@ -1422,28 +1780,109 @@ function appendGridCards(items) {
 }
 
 function renderGrid() {
-  if (!state.items.length) {
+  const list = visibleFilteredItems();
+  if (!list.length) {
     grid.innerHTML = "";
+    const hasBandFilter = Boolean(state.bandFilter && state.bandFilter !== "all");
     const hasQuery = Boolean(state.query || isBotFiltered());
     empty.hidden = false;
+    if (hasBandFilter && state.items.length > 0) {
+      empty.innerHTML =
+        `<h2>当前已载入的名单里还没有这一档的人</h2>` +
+        `<p>${state.hasMore ? "可以继续加载更多人物，或者切回全部查看。" : "可以切回全部查看她记得的所有人。"}</p>` +
+        `<div class="empty-actions">` +
+          `<button id="resetBandFilterBtn" class="empty-action-btn" type="button">查看全部</button>` +
+          (state.hasMore ? `<button id="loadMoreBandBtn" class="empty-action-btn" type="button">加载更多再找找</button>` : "") +
+        `</div>`;
+      if (typeof empty.querySelector === "function") {
+        const resetBtn = empty.querySelector("#resetBandFilterBtn");
+        if (resetBtn && typeof resetBtn.addEventListener === "function") {
+          resetBtn.addEventListener("click", () => {
+            state.bandFilter = "all";
+            renderBandFilters();
+            renderGrid();
+          });
+        }
+        const moreBtn = empty.querySelector("#loadMoreBandBtn");
+        if (moreBtn && typeof moreBtn.addEventListener === "function") {
+          moreBtn.addEventListener("click", () => { loadMore().catch(() => {}); });
+        }
+      }
+      return;
+    }
     empty.innerHTML = hasQuery
       ? "<h2>这个人她还没记住</h2><p>换个名字试试，或者清掉筛选。她只会记住真的聊过的人。</p>"
       : `<h2>她还没记住谁</h2><p>等有人跟她多聊几次，人就会自己长出来。这里不用配置，她本来就在记。</p><p class="dim">想看她把每句话记成了什么？去 <a data-console-link href="${esc(pageHref("./legacy.html"))}">完整控制台</a> 翻记忆库。</p>`;
     return;
   }
   empty.hidden = true;
-  grid.innerHTML = state.items.map(personCardHtml).join("");
+  grid.innerHTML = list.map(personCardHtml).join("");
   bindCardElements(grid.querySelectorAll(".card"));
 }
 
 let drawerRequestSeq = 0;
+let drawerAnimSeq = 0;
+let drawerCloseTimer = 0;
+
+function openDrawerSurface() {
+  clearTimeout(drawerCloseTimer);
+  drawerCloseTimer = 0;
+  const animSeq = ++drawerAnimSeq;
+  const wasClosed = Boolean(drawer.hidden || state.drawerClosing);
+  state.drawerClosing = false;
+  drawer.hidden = false;
+  scrim.hidden = false;
+  const hasClassList = Boolean(
+    drawer.classList && typeof drawer.classList.add === "function" &&
+    scrim.classList && typeof scrim.classList.add === "function"
+  );
+  if (!hasClassList) return;
+  if (wasClosed && !prefersReducedMotionPeople() && typeof requestAnimationFrame === "function") {
+    drawer.classList.remove("is-open");
+    scrim.classList.remove("is-open");
+    if (typeof drawer.offsetWidth === "number") void drawer.offsetWidth;
+    requestAnimationFrame(() => {
+      if (animSeq !== drawerAnimSeq || drawer.hidden || state.drawerClosing) return;
+      drawer.classList.add("is-open");
+      scrim.classList.add("is-open");
+    });
+    return;
+  }
+  drawer.classList.add("is-open");
+  scrim.classList.add("is-open");
+}
 
 function closeDrawer() {
   drawerRequestSeq += 1;
-  drawer.hidden = true;
-  scrim.hidden = true;
   state.selected = null;
   state.selectedScope = { platform: "", bot_id: "" };
+  clearTimeout(drawerCloseTimer);
+  drawerCloseTimer = 0;
+  const animSeq = ++drawerAnimSeq;
+  const hasClassList = Boolean(
+    drawer.classList && typeof drawer.classList.remove === "function" &&
+    scrim.classList && typeof scrim.classList.remove === "function"
+  );
+  if (!drawer.hidden && hasClassList && !prefersReducedMotionPeople() && typeof requestAnimationFrame === "function") {
+    state.drawerClosing = true;
+    drawer.classList.remove("is-open");
+    scrim.classList.remove("is-open");
+    drawerCloseTimer = setTimeout(() => {
+      if (animSeq !== drawerAnimSeq) return;
+      drawerCloseTimer = 0;
+      state.drawerClosing = false;
+      drawer.hidden = true;
+      scrim.hidden = true;
+    }, 210);
+    return;
+  }
+  state.drawerClosing = false;
+  if (hasClassList) {
+    drawer.classList.remove("is-open");
+    scrim.classList.remove("is-open");
+  }
+  drawer.hidden = true;
+  scrim.hidden = true;
 }
 
 async function openPerson(userId, platform, botId, options) {
@@ -1453,6 +1892,7 @@ async function openPerson(userId, platform, botId, options) {
   const prevScope = state.selectedScope || {};
   const sameOpenPerson =
     !drawer.hidden &&
+    !state.drawerClosing &&
     state.selected &&
     String(state.selected.user_id || "") === String(userId || "") &&
     (prevScope.platform || "") === nextPlatform &&
@@ -1470,8 +1910,7 @@ async function openPerson(userId, platform, botId, options) {
 
   const reqSeq = drawerRequestSeq + 1;
   drawerRequestSeq = reqSeq;
-  drawer.hidden = false;
-  scrim.hidden = false;
+  openDrawerSurface();
   if (!silent) {
     state.drawerMemoryFilter = "all";
     drawerBody.innerHTML = `<p class="loading">正在翻开她的记忆…</p>`;
@@ -1482,7 +1921,7 @@ async function openPerson(userId, platform, botId, options) {
   state.selectedScope = { platform: nextPlatform, bot_id: nextBotId };
   try {
     const data = await request("GET", "person", { user_id: userId, platform: nextPlatform, bot_id: nextBotId });
-    if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
+    if (reqSeq !== drawerRequestSeq || drawer.hidden || state.drawerClosing) return;
     state.selected = data;
     renderDrawer(data);
     if (silent && prevEraseDraft) {
@@ -1499,7 +1938,7 @@ async function openPerson(userId, platform, botId, options) {
       }
     }
   } catch (error) {
-    if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
+    if (reqSeq !== drawerRequestSeq || drawer.hidden || state.drawerClosing) return;
     if (silent) {
       toast(`没刷新上：${error.message || error}`);
       return;
@@ -1640,9 +2079,10 @@ function renderDrawer(data) {
     : "";
   const memoryItems = renderDrawerMemoryList(data);
   const atlasUrl = atlasPersonHref(data.user_id, personScope().bot_id || "");
+  const drawerTone = avatarTone(data.user_id, name);
   drawerBody.innerHTML = `
     <div class="person-head">
-      <span class="avatar">${esc(initials(name))}</span>
+      <span class="avatar" data-tone="${esc(drawerTone)}">${esc(initials(name))}</span>
       <div><h2>${esc(name)}</h2><div class="sub">${esc(data.user_id)}${data.platform ? ` · ${esc(data.platform)}` : ""}</div></div>
     </div>
     <div class="chips">${chips.join("")}<a class="atlas-link" id="openAtlasPersonLink" data-atlas-link="1" data-atlas-person="${esc(data.user_id)}" data-atlas-bot="${esc(personScope().bot_id || "")}" href="${esc(atlasUrl)}" title="在记忆星图中查看 TA 的关系脉络">在记忆星图中查看脉络 ↗</a></div>
@@ -1891,6 +2331,7 @@ function applyPeopleSearch() {
     state.hasMore = state.offset < state.total;
     state.loadError = "";
     renderSummary();
+    renderBandFilters();
     renderGrid();
     refreshPeopleAutoScroll();
     return;
@@ -1907,6 +2348,7 @@ function applyPeopleSearch() {
     state.hasMore = false;
     state.loadError = "";
     renderSummary();
+    renderBandFilters();
     renderGrid();
     refreshPeopleAutoScroll();
     return;
@@ -3333,7 +3775,7 @@ document.addEventListener("keydown", (event) => {
     !event.metaKey &&
     !event.altKey &&
     !configSearch.open &&
-    drawer.hidden &&
+    (drawer.hidden || state.drawerClosing) &&
     !isPeopleTopLayerL0ModalOpen() &&
     !isPeopleEditableTarget(event.target)
   ) {
@@ -3342,7 +3784,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (key === "Escape" && !isPeopleImeEvent(event, false) && !isPeopleTopLayerL0ModalOpen()) {
-    closeDrawer();
+    if (!drawer.hidden && !state.drawerClosing) closeDrawer();
   }
 });
 
