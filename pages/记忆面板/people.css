@@ -1651,9 +1651,7 @@ html, body {
 }
 
 html:has(.cfg-search-overlay.is-open),
-body:has(.cfg-search-overlay.is-open),
-html:has(dialog[open]),
-body:has(dialog[open]) {
+html:has(dialog[open]) {
   overflow: hidden;
   overscroll-behavior: none;
 }

@@ -1714,13 +1714,41 @@
           imeState.lastCompositionEndAt = imeNow();
         }, true);
       }
+      const getStudioFocusables = (container) => {
+        if (!container || typeof container.querySelectorAll !== "function") return [];
+        const sel = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+        return Array.from(container.querySelectorAll(sel)).filter((el) => {
+          if (!el || el.hidden) return false;
+          if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+          return true;
+        });
+      };
       globalRoot.addEventListener("keydown", (event) => {
-        if (studioState.modalOpen && event && event.key === "Escape") {
+        if (!studioState.modalOpen || !event) return;
+        if (event.key === "Escape") {
           if (isBrandImeComposing(event)) return;
           event.preventDefault();
           if (typeof event.stopPropagation === "function") event.stopPropagation();
           if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
           closeStudio();
+          return;
+        }
+        if (event.key === "Tab" && studioState.overlayEl) {
+          if (isBrandImeComposing(event)) return;
+          const focusables = getStudioFocusables(studioState.overlayEl);
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const cur = globalRoot.document ? globalRoot.document.activeElement : null;
+          if (event.shiftKey) {
+            if (!cur || cur === first || !studioState.overlayEl.contains(cur)) {
+              event.preventDefault();
+              try { last.focus({ preventScroll: true }); } catch (_) { last.focus(); }
+            }
+          } else if (!cur || cur === last || !studioState.overlayEl.contains(cur)) {
+            event.preventDefault();
+            try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+          }
         }
       });
     }

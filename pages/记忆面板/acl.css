@@ -1376,11 +1376,14 @@
   flex-wrap: wrap;
   margin-bottom: 10px;
   padding: 7px 10px;
-  border-radius: var(--mc-radius-xs);
+  border-radius: var(--mc-radius-md);
   background: var(--surface-2);
   border: 1px solid var(--border);
   font-size: 11.5px;
   color: var(--text-3);
+}
+.acl-bulk-bar .btn.is-sm {
+  border-radius: var(--mc-radius-xs);
 }
 .acl-bulk-actions {
   display: inline-flex;
@@ -1477,6 +1480,7 @@ html[data-ui-mode="cinema"] .acl-strategy-summary,
 html[data-ui-mode="cinema"] .acl-strategy-btn,
 html[data-ui-mode="cinema"] .acl-isolate-toggle,
 html[data-ui-mode="cinema"] .acl-bulk-bar,
+html[data-ui-mode="cinema"] .acl-bulk-bar .btn.is-sm,
 html[data-ui-mode="cinema"] .acl-ghost-hint,
 html[data-ui-mode="cinema"] .acl-baseline-bar,
 html[data-ui-mode="cinema"] .acl-diag-banner,

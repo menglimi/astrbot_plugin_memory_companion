@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0d12" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <title>记忆面板 · 我会牢牢记住你</title>
   <script>
     (() => {
@@ -54,13 +55,31 @@
       if (meta) meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#0b0d12");
       const savedNav = safeLsGet(navKey);
       if (savedNav) document.documentElement.dataset.initialNav = savedNav;
-      const savedMode = safeLsGet(modeKey);
-      if (savedMode === "cinema" || savedMode === "standard") {
-        document.documentElement.dataset.initialMode = savedMode;
+      let resolvedMode = "";
+      try {
+        const modeParam = String(new URLSearchParams(location.search).get("mode") || "").trim().toLowerCase();
+        if (modeParam === "cinema" || modeParam === "standard") resolvedMode = modeParam;
+      } catch (_) {}
+      if (!resolvedMode) {
+        const savedMode = safeLsGet(modeKey);
+        if (savedMode === "cinema" || savedMode === "standard") resolvedMode = savedMode;
+      }
+      if (resolvedMode) {
+        document.documentElement.dataset.initialMode = resolvedMode;
       }
       // 首帧就把上次的配色、密度与安全自定义 CSS 打上，避免闪色或布局跳动
-      const savedPalette = safeLsGet(paletteKey);
-      if (savedPalette) document.documentElement.dataset.palette = savedPalette;
+      let resolvedPalette = "";
+      try {
+        const palParam = String(new URLSearchParams(location.search).get("palette") || "").trim().toLowerCase();
+        if (/^[a-z]{2,16}$/.test(palParam)) resolvedPalette = palParam;
+      } catch (_) {}
+      if (!resolvedPalette) {
+        const savedPalette = safeLsGet(paletteKey);
+        if (savedPalette && /^[a-z]{2,16}$/.test(savedPalette.trim().toLowerCase())) {
+          resolvedPalette = savedPalette.trim().toLowerCase();
+        }
+      }
+      if (resolvedPalette) document.documentElement.dataset.palette = resolvedPalette;
       const savedDensity = safeLsGet(densityKey);
       document.documentElement.dataset.density = savedDensity === "compact" ? "compact" : "comfortable";
       try {
@@ -255,7 +274,41 @@
   <div class="mobile-more-scrim" id="mobileMoreScrim" hidden></div>
   <section class="mobile-more-sheet" id="mobileMoreSheet" role="dialog" aria-modal="true" aria-label="更多功能" hidden></section>
   <aside class="drawer" id="drawer" aria-hidden="true" aria-label="记忆详情"><div class="drawer-head"><div><p class="eyebrow" id="drawerEyebrow">记忆</p><h2 id="drawerTitle">未选择</h2></div><button class="icon-btn" id="drawerClose" type="button" aria-label="关闭详情"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div><div class="drawer-body" id="drawerBody"></div></aside>
-  <div class="scrim" id="scrim" hidden></div><div class="busy-layer" id="busyLayer" aria-hidden="true"><span class="busy-ring"></span><b id="busyText">正在处理…</b></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="scrim" id="scrim" hidden></div>
+  <section class="assembly-viewer" id="assemblyViewer" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="assemblyViewerTitle">
+    <div class="assembly-viewer-canvas" id="assemblyViewerCanvas"></div>
+    <header class="assembly-viewer-head">
+      <div>
+        <span class="terminal-label">ARCHIVE ASSEMBLY / 三维结构视图</span>
+        <h2 id="assemblyViewerTitle">档案结构</h2>
+        <p id="assemblyViewerFile">FILE / INTERNAL DATABASE</p>
+      </div>
+      <button class="btn is-sm assembly-viewer-close" id="assemblyViewerClose" type="button" aria-label="关闭三维结构视图">关闭视图</button>
+    </header>
+    <aside class="assembly-parts" aria-label="结构组件清单">
+      <div><b>01</b><span>紧固件</span><em>FASTENERS</em></div>
+      <div><b>02</b><span>透明盖板</span><em>COVER</em></div>
+      <div><b>03</b><span>折射环组</span><em>OPTICAL-LENSES</em></div>
+      <div><b>04</b><span>光学核心</span><em>OPTICAL-CORE</em></div>
+      <div><b>05</b><span>信息基板</span><em>SUBSTRATE</em></div>
+      <div><b>06</b><span>背板与框架</span><em>CARRIER</em></div>
+    </aside>
+    <div class="assembly-viewer-loading" id="assemblyViewerLoading">
+      <span>ASSEMBLY VIEWER / LOADING</span>
+      <button type="button" id="assemblyViewerRetry" hidden>重试加载</button>
+    </div>
+    <footer class="assembly-viewer-foot">
+      <div class="assembly-hints-pointer"><span>拖动旋转</span><span>滚轮缩放</span><span>右键平移</span></div>
+      <div class="assembly-hints-touch"><span>单指旋转</span><span>双指缩放</span><span>双指平移</span></div>
+      <span id="assemblyViewerState" class="assembly-viewer-state">已组装</span>
+      <div class="assembly-actions">
+        <button type="button" id="assemblyExplode" aria-pressed="false">拆解结构</button>
+        <button type="button" id="assemblyAssemble" aria-pressed="true">重组归位</button>
+        <button type="button" id="assemblyReset">重置视角</button>
+      </div>
+    </footer>
+  </section>
+  <div class="busy-layer" id="busyLayer" aria-hidden="true"><div class="busy-card"><span class="busy-ring"></span><b id="busyText">正在处理…</b></div></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script>
     (() => {
       const KEY = "memory_companion_intro_shown";

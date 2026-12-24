@@ -2062,8 +2062,19 @@
     return false;
   }
 
+  function getAclModalFocusables(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    const sel = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(sel)).filter((el) => {
+      if (!el || el.hidden) return false;
+      if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+      return true;
+    });
+  }
+
   function openModal(title, bodyHtml, footerHtml, onMount) {
     closeActiveModals();
+    const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
     const overlay = document.createElement("div");
     overlay.className = "acl-modal-overlay";
     overlay.dataset.aclModal = "1";
@@ -2086,6 +2097,13 @@
       document.removeEventListener("keydown", onEsc);
       document.removeEventListener("compositionstart", onCompStart, true);
       document.removeEventListener("compositionend", onCompEnd, true);
+      if (
+        prevFocus &&
+        typeof prevFocus.focus === "function" &&
+        (typeof document === "undefined" || !document.contains || document.contains(prevFocus))
+      ) {
+        try { prevFocus.focus({ preventScroll: true }); } catch (_) { try { prevFocus.focus(); } catch (__) {} }
+      }
     };
     const onEsc = (ev) => {
       if (isAclImeComposing(ev, modalImeState)) return;
@@ -2093,6 +2111,23 @@
         ev.preventDefault();
         if (typeof ev.stopPropagation === "function") ev.stopPropagation();
         close();
+        return;
+      }
+      if (ev.key === "Tab") {
+        const focusables = getAclModalFocusables(overlay);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const cur = typeof document !== "undefined" ? document.activeElement : null;
+        if (ev.shiftKey) {
+          if (!cur || cur === first || !overlay.contains(cur)) {
+            ev.preventDefault();
+            try { last.focus({ preventScroll: true }); } catch (_) { last.focus(); }
+          }
+        } else if (!cur || cur === last || !overlay.contains(cur)) {
+          ev.preventDefault();
+          try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+        }
       }
     };
     overlay.addEventListener("click", (ev) => {
@@ -2104,6 +2139,14 @@
     document.addEventListener("keydown", onEsc);
     document.body.appendChild(overlay);
     if (typeof onMount === "function") onMount(overlay, close);
+    const activeNow = typeof document !== "undefined" ? document.activeElement : null;
+    if (!activeNow || !overlay.contains(activeNow)) {
+      const focusables = getAclModalFocusables(overlay);
+      const first = focusables[0];
+      if (first && typeof first.focus === "function") {
+        try { first.focus({ preventScroll: true }); } catch (_) { try { first.focus(); } catch (__) {} }
+      }
+    }
     return close;
   }
 

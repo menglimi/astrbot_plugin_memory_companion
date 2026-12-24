@@ -140,18 +140,19 @@ export function create(options) {
     S.tDrX = ov.ox; S.tDrY = ov.oy; S.drawerRightPx = ov.rightPx; S.drawerBottomPx = ov.bottomPx;
     if (S.redM) { S.drX = S.tDrX; S.drY = S.tDrY; }
   }
+  let sz0 = 0;
   function resize(w, h, dpr, hudDpr) {
     S.w = max(200, round(w || S.w)); S.h = max(200, round(h || S.h));
-    const cap = S.w < 768 ? 1.5 : 2;
-    S.dpr = min(cap, dpr || S.dpr || 1);
-    const rawWinDpr = typeof window !== "undefined" && isFin(window.devicePixelRatio) ? window.devicePixelRatio : 0;
-    S.hudDpr = min(cap, max(S.dpr, hudDpr || rawWinDpr || S.dpr || 1));
-    const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr);
-    canvas.width = bw; canvas.height = bh;
-    if (opts.hudCanvas) { opts.hudCanvas.width = round(S.w * S.hudDpr); opts.hudCanvas.height = round(S.h * S.hudDpr); }
+    const cap = S.w < 768 ? 1.5 : 2, rawDpr = typeof window !== "undefined" && isFin(window.devicePixelRatio) ? window.devicePixelRatio : 0;
+    S.dpr = min(cap, dpr || S.dpr || 1); S.hudDpr = min(cap, max(S.dpr, hudDpr || rawDpr || S.dpr || 1));
+    const bw = round(S.w * S.dpr), bh = round(S.h * S.dpr), ch = canvas.width !== bw || canvas.height !== bh, hc = opts.hudCanvas;
+    if (ch) { canvas.width = bw; canvas.height = bh; }
+    if (hc) { const hw = round(S.w * S.hudDpr), hh = round(S.h * S.hudDpr); if (hc.width !== hw || hc.height !== hh) { hc.width = hw; hc.height = hh; } }
     S.vp3[0] = S.w; S.vp3[1] = S.h; S.vp3[2] = S.dpr;
-    gl.viewport(0, 0, bw, bh); bloom.resize(bw, bh);
-    S.rect = null; updateDrawerOff(); pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false }); touchInteract(); wake();
+    if (ch || !sz0) { gl.viewport(0, 0, bw, bh); bloom.resize(bw, bh); sz0 = 1; }
+    S.rect = null; updateDrawerOff(); pickGrid.invalidate(); hudEngine.invalidate({ fontDirty: false }); touchInteract();
+    if (ch && S.lastMs > 0 && !S.disposed && !S.ctxLost) render(perfNow());
+    wake();
   }
   resize(S.w, S.h, S.dpr, opts.hudDpr);
 

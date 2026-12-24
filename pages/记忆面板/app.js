@@ -45,8 +45,14 @@ function safeStorageSet(key, value) {
 /* ------------------------------------------------------------
    基础工具
    ------------------------------------------------------------ */
-const $ = (sel, root) => (root || document).querySelector(sel);
-const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+const $ = (sel, root) => {
+  const target = root || (typeof document !== "undefined" ? document : null);
+  return target && typeof target.querySelector === "function" ? target.querySelector(sel) : null;
+};
+const $$ = (sel, root) => {
+  const target = root || (typeof document !== "undefined" ? document : null);
+  return target && typeof target.querySelectorAll === "function" ? Array.from(target.querySelectorAll(sel)) : [];
+};
 
 function esc(value) {
   return String(value ?? "")
@@ -809,7 +815,14 @@ const state = {
   view: "overview",
   group: "overview",
   theme: document.documentElement.dataset.theme || "dark",
-  mode: document.documentElement.dataset.initialMode === "cinema" ? "cinema" : "standard",
+  mode: (() => {
+    if (document.documentElement.dataset.initialMode === "cinema") return "cinema";
+    try {
+      const m = String(new URLSearchParams(location.search || "").get("mode") || "").trim().toLowerCase();
+      if (m === "cinema") return "cinema";
+    } catch (_) {}
+    return "standard";
+  })(),
   density: document.documentElement.dataset.density === "compact" ? "compact" : "comfortable",
   customCss: "",
   readinessBarDismissed: false,
@@ -827,6 +840,7 @@ const state = {
   configModule: "appearance",
   companion: null,
   acl: null,
+  archiveScene: null,
   assemblyViewer: null,
   lastHostIsDark: null,
   explicitTheme: "",
@@ -839,7 +853,41 @@ const state = {
 let toastTimer = 0;
 let scrimTimer = 0;
 let drawerLastFocus = null;
+let mobileMoreLastFocus = null;
+let assemblyViewerLastFocus = null;
 let assemblyViewerTicket = 0;
+let cachedBridgeReadyQuery = null;
+
+function getModalFocusables(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+  const sel = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(container.querySelectorAll(sel)).filter((el) => {
+    if (!el || el.hidden) return false;
+    if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+    return true;
+  });
+}
+
+function trapModalTabKey(event, container) {
+  if (!event || event.key !== "Tab" || !container) return false;
+  const focusables = getModalFocusables(container);
+  if (!focusables.length) return false;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const cur = typeof document !== "undefined" ? document.activeElement : null;
+  if (event.shiftKey) {
+    if (!cur || cur === first || !container.contains(cur)) {
+      event.preventDefault();
+      try { last.focus({ preventScroll: true }); } catch (_) { last.focus(); }
+      return true;
+    }
+  } else if (!cur || cur === last || !container.contains(cur)) {
+    event.preventDefault();
+    try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+    return true;
+  }
+  return false;
+}
 
 function prefersReducedMotion() {
   try {
@@ -1016,12 +1064,14 @@ function showInlineConfirmation(title, message, confirmLabel, options) {
         if (typeof event.stopPropagation === "function") event.stopPropagation();
         if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
         finish(false);
+        return;
       }
+      trapModalTabKey(event, overlay);
     };
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       if (suspendedBusyLayer && suspendedBusyLayer.classList) {
         suspendedBusyLayer.classList.remove("is-suspended");
         suspendedBusyLayer = null;
@@ -1042,7 +1092,7 @@ function showInlineConfirmation(title, message, confirmLabel, options) {
       if (event.target === overlay || event.target.closest("[data-confirm-cancel]")) finish(false);
       if (event.target.closest("[data-confirm-ok]")) finish(true);
     });
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     document.body.appendChild(overlay);
     if (prefersReducedMotion()) {
       overlay.classList.add("is-open");
@@ -1385,13 +1435,33 @@ async function syncPalette() {
 }
 
 function currentPageSearch() {
+  let raw = "";
   if (typeof location !== "undefined" && location && typeof location.search === "string") {
-    return location.search;
+    raw = location.search;
+  } else if (typeof window !== "undefined" && window && window.location && typeof window.location.search === "string") {
+    raw = window.location.search;
   }
-  if (typeof window !== "undefined" && window && window.location && typeof window.location.search === "string") {
-    return window.location.search;
+  const bridgeQuery =
+    typeof cachedBridgeReadyQuery !== "undefined" && cachedBridgeReadyQuery && typeof cachedBridgeReadyQuery === "object"
+      ? cachedBridgeReadyQuery
+      : null;
+  if (!bridgeQuery || typeof URLSearchParams !== "function") return raw;
+  try {
+    const params = new URLSearchParams(raw || "");
+    let changed = false;
+    Object.keys(bridgeQuery).forEach((key) => {
+      const val = compact(bridgeQuery[key]);
+      if (val && !params.has(key)) {
+        params.set(key, val);
+        changed = true;
+      }
+    });
+    if (!changed) return raw;
+    const serialized = params.toString();
+    return serialized ? "?" + serialized : raw;
+  } catch (error) {
+    return raw;
   }
-  return "";
 }
 
 function peopleHref(extraParams) {
@@ -1426,11 +1496,53 @@ function syncPeopleLinks() {
   });
 }
 
+let themeSwitchRaf = 0;
+let themeSwitchTimer = 0;
+
 function applyTheme(theme, options = {}) {
-  state.theme = theme === "light" ? "light" : "dark";
-  document.documentElement.dataset.theme = state.theme;
-  if (document.documentElement.style) {
-    document.documentElement.style.colorScheme = state.theme;
+  const nextTheme = theme === "light" ? "light" : "dark";
+  const root = typeof document !== "undefined" ? document.documentElement : null;
+  const changed = Boolean(root && root.dataset && root.dataset.theme && root.dataset.theme !== nextTheme);
+  state.theme = nextTheme;
+  if (changed && root && root.classList && typeof root.classList.add === "function") {
+    if (themeSwitchRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(themeSwitchRaf);
+      themeSwitchRaf = 0;
+    }
+    if (themeSwitchTimer && typeof clearTimeout === "function") {
+      clearTimeout(themeSwitchTimer);
+      themeSwitchTimer = 0;
+    }
+    root.classList.add("is-theme-switching");
+  }
+  if (root && root.dataset) root.dataset.theme = state.theme;
+  if (root && root.style) {
+    root.style.colorScheme = state.theme;
+  }
+  if (changed && root && root.classList && typeof root.classList.remove === "function") {
+    void root.offsetHeight;
+    const clearSwitch = () => {
+      if (themeSwitchRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(themeSwitchRaf);
+        themeSwitchRaf = 0;
+      }
+      if (themeSwitchTimer && typeof clearTimeout === "function") {
+        clearTimeout(themeSwitchTimer);
+        themeSwitchTimer = 0;
+      }
+      root.classList.remove("is-theme-switching");
+    };
+    if (typeof requestAnimationFrame === "function") {
+      themeSwitchRaf = requestAnimationFrame(() => {
+        themeSwitchRaf = 0;
+        clearSwitch();
+      });
+    }
+    if (typeof setTimeout === "function") {
+      themeSwitchTimer = setTimeout(clearSwitch, 80);
+    } else if (!themeSwitchRaf) {
+      clearSwitch();
+    }
   }
   const label = $("#themeToggleLabel");
   if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
@@ -1450,7 +1562,9 @@ function applyTheme(theme, options = {}) {
   if (options.persist !== false) {
     state.manualThemeToggled = true;
     state.explicitTheme = state.theme;
-    apiPost("/ui-preferences/save", { dark_mode: state.theme === "dark" }).catch(() => {});
+    apiPost("/ui-preferences/save", { dark_mode: state.theme === "dark" }).catch(() => {
+      toast("主题已切换，但保存偏好到服务端失败", "warn");
+    });
   }
 }
 
@@ -1629,9 +1743,13 @@ function setMobileMoreOpen(open) {
   const sheet = $("#mobileMoreSheet");
   const scrim = $("#mobileMoreScrim");
   const btn = $("#mobileMoreBtn");
+  const wasOpen = Boolean(mobileMoreOpen);
   mobileMoreOpen = Boolean(open);
   if (!sheet || !scrim) return;
   if (mobileMoreOpen) {
+    if (!wasOpen) {
+      mobileMoreLastFocus = typeof document !== "undefined" ? document.activeElement : null;
+    }
     renderMobileMoreSheet();
     scrim.hidden = false;
     sheet.hidden = false;
@@ -1639,6 +1757,10 @@ function setMobileMoreOpen(open) {
     scrim.classList.add("is-open");
     sheet.classList.add("is-open");
     if (btn) btn.setAttribute("aria-expanded", "true");
+    const closeBtn = $("#mobileMoreClose", sheet) || getModalFocusables(sheet)[0];
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      try { closeBtn.focus({ preventScroll: true }); } catch (_) { closeBtn.focus(); }
+    }
   } else {
     scrim.classList.remove("is-open");
     sheet.classList.remove("is-open");
@@ -1652,6 +1774,11 @@ function setMobileMoreOpen(open) {
       hide();
     } else {
       window.setTimeout(hide, 220);
+    }
+    const prev = mobileMoreLastFocus;
+    mobileMoreLastFocus = null;
+    if (prev && typeof prev.focus === "function" && (typeof document === "undefined" || !document.contains || document.contains(prev))) {
+      try { prev.focus({ preventScroll: true }); } catch (_) { prev.focus(); }
     }
   }
 }
@@ -2819,11 +2946,24 @@ function ensureCinema3DBundle() {
   return cinema3DBundlePromise;
 }
 
+let assemblyViewerCloseTimer = 0;
+
 async function openAssemblyViewer(memoryId) {
   const viewer = $("#assemblyViewer");
   const canvas = $("#assemblyViewerCanvas");
   if (!viewer || !canvas) return;
+  if (assemblyViewerCloseTimer) {
+    window.clearTimeout(assemblyViewerCloseTimer);
+    assemblyViewerCloseTimer = 0;
+  }
+  if (viewer.classList) viewer.classList.remove("is-closing");
   const ticket = ++assemblyViewerTicket;
+  // 先彻底销毁可能残存的上一轮三维实例，杜绝僵尸 60FPS WebGLRenderer / OrbitControls 泄漏
+  state.assemblyViewer?.dispose?.();
+  state.assemblyViewer = null;
+  if (viewer.hidden) {
+    assemblyViewerLastFocus = typeof document !== "undefined" ? document.activeElement : null;
+  }
   const title = $("#drawerTitle")?.textContent || "档案结构";
   $("#assemblyViewerTitle").textContent = title;
   $("#assemblyViewerFile").textContent = "FILE " + compact(memoryId) + " / INTERNAL DATABASE";
@@ -2832,6 +2972,14 @@ async function openAssemblyViewer(memoryId) {
   document.body.classList.add("assembly-viewer-open");
   $("#assemblyViewerLoading").hidden = false;
   $("#assemblyViewerRetry").hidden = true;
+  const explodeBtn = $("#assemblyExplode");
+  const assembleBtn = $("#assemblyAssemble");
+  if (explodeBtn) explodeBtn.setAttribute("aria-pressed", "false");
+  if (assembleBtn) assembleBtn.setAttribute("aria-pressed", "true");
+  const closeBtn = $("#assemblyViewerClose");
+  if (closeBtn && typeof closeBtn.focus === "function") {
+    try { closeBtn.focus({ preventScroll: true }); } catch (_) { closeBtn.focus(); }
+  }
   const mount = () => window.MemoryCinema3D?.mountAssemblyViewer(canvas, {
     onState: (value) => { const node = $("#assemblyViewerState"); if (node) node.textContent = value; },
     onError: () => { const node = $("#assemblyViewerRetry"); if (node) node.hidden = false; },
@@ -2840,9 +2988,10 @@ async function openAssemblyViewer(memoryId) {
   if (window.MemoryCinema3D?.mountAssemblyViewer) mounted = await mount();
   else {
     await ensureCinema3DBundle();
+    if (ticket !== assemblyViewerTicket || viewer.hidden) return;
     if (!window.MemoryCinema3D?.mountAssemblyViewer) {
       canvas.innerHTML = '<span class="scene-loading">ASSEMBLY VIEWER / UNAVAILABLE</span>';
-      $("#assemblyViewerLoading").hidden = true;
+      $("#assemblyViewerLoading").hidden = false;
       $("#assemblyViewerRetry").hidden = false;
       return;
     }
@@ -2853,19 +3002,45 @@ async function openAssemblyViewer(memoryId) {
     return;
   }
   state.assemblyViewer = mounted;
-  $("#assemblyViewerLoading").hidden = true;
+  if (mounted) {
+    $("#assemblyViewerLoading").hidden = true;
+  } else {
+    $("#assemblyViewerLoading").hidden = false;
+    $("#assemblyViewerRetry").hidden = false;
+  }
 }
 
 function closeAssemblyViewer() {
   assemblyViewerTicket += 1;
+  if (assemblyViewerCloseTimer) {
+    window.clearTimeout(assemblyViewerCloseTimer);
+    assemblyViewerCloseTimer = 0;
+  }
   state.assemblyViewer?.dispose?.();
   state.assemblyViewer = null;
   const viewer = $("#assemblyViewer");
   if (viewer) {
-    viewer.hidden = true;
     viewer.setAttribute("aria-hidden", "true");
+    if (prefersReducedMotion() || viewer.hidden || !viewer.classList) {
+      if (viewer.classList) viewer.classList.remove("is-closing");
+      viewer.hidden = true;
+    } else {
+      viewer.classList.add("is-closing");
+      assemblyViewerCloseTimer = window.setTimeout(() => {
+        assemblyViewerCloseTimer = 0;
+        if (viewer.classList.contains("is-closing")) {
+          viewer.classList.remove("is-closing");
+          viewer.hidden = true;
+        }
+      }, 170);
+    }
   }
   document.body.classList.remove("assembly-viewer-open");
+  const prev = assemblyViewerLastFocus;
+  assemblyViewerLastFocus = null;
+  if (prev && typeof prev.focus === "function" && (typeof document === "undefined" || !document.contains || document.contains(prev))) {
+    try { prev.focus({ preventScroll: true }); } catch (_) { prev.focus(); }
+  }
 }
 
 function applyMode(mode) {
@@ -3550,8 +3725,13 @@ defineView("overview", {
     if (readinessBar && readinessDismiss) {
       readinessDismiss.addEventListener("click", () => {
         const finishDismiss = () => {
-          Promise.resolve(applyReadinessBarDismissed(true, { persist: true })).catch(() => {});
-          toast("已隐藏状态条，可在「设置 → 外观」或 Ctrl+K 中随时恢复", "ok");
+          Promise.resolve(applyReadinessBarDismissed(true, { persist: true }))
+            .then(() => {
+              toast("已隐藏状态条，可在「设置 → 外观」或 Ctrl+K 中随时恢复", "ok");
+            })
+            .catch(() => {
+              toast("已隐藏状态条（仅本地生效，同步偏好到服务端失败）", "warn");
+            });
         };
         if (prefersReducedMotion()) {
           finishDismiss();
@@ -3568,21 +3748,34 @@ defineView("overview", {
       });
     }
     applyPendingOverviewFocus(node);
+    let overviewDisposed = false;
+    state.archiveScene?.dispose?.();
+    state.archiveScene = null;
     const sceneRoot = $("#cinemaScene", node);
     if (sceneRoot) {
-      const mountScene = () => window.MemoryCinema3D && window.MemoryCinema3D.mountArchiveScene(sceneRoot);
+      const mountScene = async (cinema3D) => {
+        if (!cinema3D || typeof cinema3D.mountArchiveScene !== "function") {
+          if (!overviewDisposed && sceneRoot.isConnected) {
+            sceneRoot.innerHTML = '<span class="scene-loading">ARCHIVE SCENE / UNAVAILABLE</span>';
+          }
+          return;
+        }
+        delete sceneRoot.dataset.waitingForScene;
+        const handle = await cinema3D.mountArchiveScene(sceneRoot);
+        if (overviewDisposed || !sceneRoot.isConnected) {
+          handle?.dispose?.();
+          return;
+        }
+        state.archiveScene?.dispose?.();
+        state.archiveScene = handle || null;
+      };
       if (window.MemoryCinema3D) {
-        mountScene();
+        void mountScene(window.MemoryCinema3D);
       } else {
         sceneRoot.dataset.waitingForScene = "true";
         ensureCinema3DBundle().then((cinema3D) => {
-          if (!sceneRoot.isConnected) return;
-          if (cinema3D && typeof cinema3D.mountArchiveScene === "function") {
-            delete sceneRoot.dataset.waitingForScene;
-            cinema3D.mountArchiveScene(sceneRoot);
-          } else {
-            sceneRoot.innerHTML = '<span class="scene-loading">ARCHIVE SCENE / UNAVAILABLE</span>';
-          }
+          if (overviewDisposed || !sceneRoot.isConnected) return;
+          void mountScene(cinema3D);
         });
       }
     }
@@ -3656,6 +3849,11 @@ defineView("overview", {
     });
     applySearch();
     select(0);
+    return () => {
+      overviewDisposed = true;
+      state.archiveScene?.dispose?.();
+      state.archiveScene = null;
+    };
   },
 });
 
@@ -3846,7 +4044,7 @@ function inspectSelectableRow(memory, index) {
         '<input type="checkbox" class="inspect-check" data-select-memory="' + esc(mid) + '" data-select-index="' + index + '"' + (checked ? " checked" : "") + ' aria-label="勾选此条记忆" />' +
       "</label>" +
       memoryRow(memory, index) +
-      '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点">✦ 在星图中定位</button>' +
+      '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点" aria-label="在星图中定位"><span class="inspect-atlas-jump-icon" aria-hidden="true">✦</span><span class="inspect-atlas-jump-label">在星图中定位</span></button>' +
     "</div>"
   );
 }
@@ -3957,7 +4155,7 @@ defineView("inspect", {
           "</label>" +
           '<span class="inspect-bulk-stat" id="inspectBulkStat">已选 <b>' + fmtInt(selectedCount) + "</b> / " + fmtInt(memories.length) + " 条</span>" +
           '<button class="btn is-sm is-ghost" type="button" id="inspectClearSelectBtn"' + (selectedCount ? "" : " hidden") + ">清空勾选</button>" +
-          '<span class="inspect-bulk-tip">勾选记忆可在底部批量归档、调重要度、导出或删除（支持 Shift 连选）</span>' +
+          '<span class="inspect-bulk-tip">勾选记忆可在底部批量归档、调重要度、导出或删除<span class="inspect-shift-hint">（支持 Shift 连选）</span></span>' +
         "</div>"
       : "";
 
@@ -3997,19 +4195,25 @@ defineView("inspect", {
         "</div>" +
       "</div>";
 
+    const secondaryFilterCount = [filters.memoryType, filters.visibility, filters.lifecycle].filter(Boolean).length;
+    const hasSecondaryFilter = secondaryFilterCount > 0;
+
     return (
       '<div class="grid" style="gap:14px">' +
-      '<section class="card is-tight">' +
-        (botPills ? '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-bottom:10px">' + botPills + "</div>" : "") +
-        '<div style="display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center">' +
+      '<section class="card is-tight inspect-filter-card">' +
+        (botPills ? '<div class="inspect-filter-row" style="margin-bottom:10px">' + botPills + "</div>" : "") +
+        '<div class="inspect-filter-row inspect-filter-primary">' +
           '<div class="pill-row">' + scopePills + "</div>" +
+          '<button class="btn is-sm is-ghost inspect-more-filters-btn' + (hasSecondaryFilter ? " is-active" : "") + '" type="button" id="inspectMoreFiltersBtn" aria-expanded="' + (hasSecondaryFilter ? "true" : "false") + '" aria-controls="inspectSecondaryFilters">更多筛选' + (secondaryFilterCount ? " (" + secondaryFilterCount + ")" : "") + "</button>" +
         "</div>" +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:10px">' +
-          '<div class="pill-row">' + typePills + "</div>" +
-        "</div>" +
-        '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:10px">' +
-          '<div class="pill-row">' + visPills + "</div>" +
-          '<div class="pill-row">' + lifePills + "</div>" +
+        '<div class="inspect-filter-secondary' + (hasSecondaryFilter ? " is-expanded" : "") + '" id="inspectSecondaryFilters">' +
+          '<div class="inspect-filter-row">' +
+            '<div class="pill-row">' + typePills + "</div>" +
+          "</div>" +
+          '<div class="inspect-filter-row">' +
+            '<div class="pill-row">' + visPills + "</div>" +
+            '<div class="pill-row">' + lifePills + "</div>" +
+          "</div>" +
         "</div>" +
         '<div class="inspect-search-bar">' +
           '<input id="inspectQuery" class="inspect-query-input" type="search" placeholder="按内容或证据过滤" value="' + esc(filters.q || "") + '" />' +
@@ -4124,6 +4328,16 @@ defineView("inspect", {
       if (incrementalScope === false) return;
       syncBatchCheckboxes(incrementalScope);
     };
+
+    const moreFiltersBtn = $("#inspectMoreFiltersBtn", node);
+    const secondaryFilters = $("#inspectSecondaryFilters", node);
+    if (moreFiltersBtn && secondaryFilters) {
+      moreFiltersBtn.addEventListener("click", () => {
+        const expanded = secondaryFilters.classList.toggle("is-expanded");
+        moreFiltersBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        moreFiltersBtn.classList.toggle("is-active", expanded || Boolean(filters.memoryType || filters.visibility || filters.lifecycle));
+      });
+    }
 
     $$("[data-filter-key]", node).forEach((button) => {
       button.addEventListener("click", () => {
@@ -5463,24 +5677,46 @@ async function hydratePersonalAlbumImages(root) {
 function closeLightbox(box) {
   if (!box || box.dataset.closing === "1") return;
   box.dataset.closing = "1";
+  if (typeof box._lbKeyDown === "function") {
+    document.removeEventListener("keydown", box._lbKeyDown);
+    box._lbKeyDown = null;
+  }
+  const prevFocus = box._lbPrevFocus || null;
+  box._lbPrevFocus = null;
   box.classList.remove("is-open");
   if (prefersReducedMotion()) {
     box.remove();
   } else {
     window.setTimeout(() => box.remove(), 180);
   }
+  if (prevFocus && typeof prevFocus.focus === "function" && (typeof document === "undefined" || !document.contains || document.contains(prevFocus))) {
+    try { prevFocus.focus({ preventScroll: true }); } catch (_) { prevFocus.focus(); }
+  }
 }
 
 function openLightbox(src, caption) {
+  const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
   const box = document.createElement("div");
   box.className = "lightbox";
   box.setAttribute("role", "dialog");
   box.setAttribute("aria-modal", "true");
   box.setAttribute("aria-label", caption || "查看图片");
+  box._lbPrevFocus = prevFocus;
   box.innerHTML =
     '<button class="lightbox-close" type="button" aria-label="关闭大图">×</button>' +
     '<img src="' + esc(src) + '" alt="" />' +
     '<div class="lightbox-cap">' + esc(caption || "") + "</div>";
+  const onKeyDown = (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeLightbox(box);
+      return;
+    }
+    trapModalTabKey(event, box);
+  };
+  box._lbKeyDown = onKeyDown;
+  document.addEventListener("keydown", onKeyDown);
   box.addEventListener("click", (event) => {
     if (event.target.closest(".lightbox-close") || event.target === box) {
       closeLightbox(box);
@@ -5494,6 +5730,10 @@ function openLightbox(src, caption) {
     requestAnimationFrame(() => {
       if (box.dataset.closing !== "1") box.classList.add("is-open");
     });
+  }
+  const closeBtn = $(".lightbox-close", box);
+  if (closeBtn && typeof closeBtn.focus === "function") {
+    try { closeBtn.focus({ preventScroll: true }); } catch (_) { closeBtn.focus(); }
   }
 }
 
@@ -8429,10 +8669,13 @@ function openExternalKeyRevealModal(created, endpointUrl, scriptPath, extraUrls)
   };
 
   const onKeyDown = (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       closeModal();
+      return;
     }
+    trapModalTabKey(event, overlay);
   };
 
   $$("[data-ext-modal-tab]", overlay).forEach((tabBtn) => {
@@ -10192,12 +10435,14 @@ function showHealthClinicPreviewModal(preview) {
         if (typeof event.stopPropagation === "function") event.stopPropagation();
         if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
         finish("close");
+        return;
       }
+      trapModalTabKey(event, overlay);
     };
     const finish = (choice) => {
       if (settled) return;
       settled = true;
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       overlay.removeEventListener("compositionstart", onCompositionStart);
       overlay.removeEventListener("compositionend", onCompositionEnd);
       overlay.classList.remove("is-open");
@@ -10224,7 +10469,7 @@ function showHealthClinicPreviewModal(preview) {
         finish("repair");
       }
     });
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     document.body.appendChild(overlay);
     if (typeof prefersReducedMotion === "function" && prefersReducedMotion()) {
       overlay.classList.add("is-open");
@@ -13891,7 +14136,7 @@ defineView("config", {
           }
           if (locked && !isChoiceField) input = input.replace(/<(input|select)/, "<$1 disabled");
           return (
-            '<div class="config-field' + (isChoiceField ? " is-choice-field" : "") + '" data-config-field="' + esc(key) + '"><div><div class="cf-label">' + esc(desc) +
+            '<div class="config-field' + (isChoiceField ? " is-choice-field" : "") + '" data-config-field="' + esc(key) + '" data-config-path="' + esc(moduleId + "." + key) + '"><div><div class="cf-label">' + esc(desc) +
             (locked ? ' <span class="cf-desc">（安全键 · 只读）</span>' : "") + "</div>" +
             (hint ? '<div class="cf-desc">' + esc(hint) + "</div>" : "") +
             '<div class="cf-desc mono" style="opacity:.66;margin-top:4px">' + esc(key) + "</div></div>" +
@@ -16781,7 +17026,9 @@ function applyPendingConfigFocus(rootNode) {
     onSettled: () => {
       const focusable =
         fieldEl.querySelector('.cfg-choice-card.is-active:not([disabled])') ||
-        fieldEl.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), button:not([disabled])');
+        fieldEl.querySelector(
+          'input:not([type="hidden"]):not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]):not(.cfg-range), select:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]), textarea:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"]), button:not([disabled]):not([aria-hidden="true"]):not([tabindex="-1"])'
+        );
       if (focusable && typeof focusable.focus === "function") {
         try { focusable.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
       }
@@ -16830,9 +17077,9 @@ function mountConfigSearchTrigger() {
 function isTopLayerL0ModalOpen() {
   if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") return false;
   try {
-    if (document.querySelector(".inline-confirm-overlay")) return true;
+    if (document.querySelector(".inline-confirm-overlay:not(.is-closing)")) return true;
     if (document.querySelector("#mcBiOverlay:not([hidden])")) return true;
-    if (document.querySelector("#assemblyViewer:not([hidden])")) return true;
+    if (document.querySelector("#assemblyViewer:not([hidden]):not(.is-closing)")) return true;
   } catch (_) {}
   return false;
 }
@@ -17863,8 +18110,16 @@ function bindShell() {
     const id = $("#assemblyViewerFile")?.textContent.replace(/^FILE\s+|\s+\/.*$/g, "").trim();
     if (id) openAssemblyViewer(id);
   });
-  $("#assemblyExplode")?.addEventListener("click", () => state.assemblyViewer?.setExploded(true));
-  $("#assemblyAssemble")?.addEventListener("click", () => state.assemblyViewer?.setExploded(false));
+  $("#assemblyExplode")?.addEventListener("click", () => {
+    $("#assemblyExplode")?.setAttribute("aria-pressed", "true");
+    $("#assemblyAssemble")?.setAttribute("aria-pressed", "false");
+    state.assemblyViewer?.setExploded(true);
+  });
+  $("#assemblyAssemble")?.addEventListener("click", () => {
+    $("#assemblyExplode")?.setAttribute("aria-pressed", "false");
+    $("#assemblyAssemble")?.setAttribute("aria-pressed", "true");
+    state.assemblyViewer?.setExploded(false);
+  });
   $("#assemblyReset")?.addEventListener("click", () => state.assemblyViewer?.reset());
 
   $("#refreshBtn").addEventListener("click", () => {
@@ -18001,10 +18256,29 @@ function bindShell() {
   document.addEventListener("keydown", (event) => {
     if (event && (event.isComposing || event.keyCode === 229)) return;
     if (configSearchState.open) return;
-    if (event.key === "Escape" && !$("#assemblyViewer")?.hidden) {
-      event.preventDefault();
-      closeAssemblyViewer();
-      return;
+    const viewerEl = $("#assemblyViewer");
+    if (viewerEl && !viewerEl.hidden && (!viewerEl.classList || !viewerEl.classList.contains("is-closing"))) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeAssemblyViewer();
+        return;
+      }
+      if (event.key === "Tab") {
+        trapModalTabKey(event, viewerEl);
+        return;
+      }
+    }
+    const mobileSheetEl = $("#mobileMoreSheet");
+    if (mobileMoreOpen && mobileSheetEl && !mobileSheetEl.hidden) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileMoreOpen(false);
+        return;
+      }
+      if (event.key === "Tab") {
+        trapModalTabKey(event, mobileSheetEl);
+        return;
+      }
     }
     if (state.mode === "cinema" && state.view === "overview" && !isEditableElement(event.target)) {
       const searchBox = $("#terminalSearch");
@@ -18044,6 +18318,7 @@ function bindShell() {
       }
     }
     if (event.key === "Escape" && !event.defaultPrevented) {
+      if (isTopLayerL0ModalOpen()) return;
       if (mobileMoreOpen) setMobileMoreOpen(false);
       closeDrawer();
       const box = $(".lightbox");
@@ -18429,6 +18704,16 @@ async function boot() {
   bindBridgeContext();
   setRailStatus("loading", "正在连接…");
 
+  try {
+    const readyBridge = getBridge();
+    if (readyBridge && typeof readyBridge.ready === "function") {
+      const readyCtx = await Promise.race([readyBridge.ready(), sleep(600).then(() => null)]).catch(() => null);
+      if (readyCtx && readyCtx.query && typeof readyCtx.query === "object") {
+        cachedBridgeReadyQuery = readyCtx.query;
+      }
+    }
+  } catch (error) { /* 忽略桥接初始化异常 */ }
+
   const deepLink = parseDeepLinkParams();
   const parsedUrl = parseUrlViewTarget();
   const urlView = parsedUrl.view;
@@ -18498,7 +18783,10 @@ async function boot() {
   if (typeof window !== "undefined" && window.CompanionTour && typeof window.CompanionTour.configure === "function") {
     window.CompanionTour.configure({
       initialSeen: Boolean(state.tourSeen),
-      persistSeen: (seen) => apiPost("/ui-preferences/save", { tour_seen: Boolean(seen) }).catch(() => {}),
+      persistSeen: (seen) =>
+        apiPost("/ui-preferences/save", { tour_seen: Boolean(seen) }).catch(() => {
+          toast("导览进度已保存在本地，但同步到服务端失败", "warn");
+        }),
     });
   }
 

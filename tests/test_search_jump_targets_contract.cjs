@@ -986,7 +986,8 @@ test("Contract 11: ACL/.content scroll-lock, people.css desktop search floor, an
   const peopleCss = fs.readFileSync(path.join(PANEL_DIR, "people.css"), "utf8");
 
   assert.doesNotMatch(appCss, /\.acl-modal-backdrop\.is-open/, "app.css 不得保留失效选择器 .acl-modal-backdrop.is-open");
-  assert.match(appCss, /html:has\(\.acl-modal-overlay\),\s*body:has\(\.acl-modal-overlay\)/i, "app.css 应锁定 .acl-modal-overlay 的 html/body 滚动");
+  assert.match(appCss, /html:has\(\.acl-modal-overlay\)/i, "app.css 应锁定 .acl-modal-overlay 的 html 滚动");
+  assert.doesNotMatch(appCss, /body:has\(\.acl-modal-overlay\)\s*[,{]/i, "app.css 不得对 body 自身锁定 overflow:hidden，防止移动端弹窗跳顶");
   assert.match(
     appCss,
     /body:has\(\.acl-modal-overlay\)\s+\.content[\s\S]*?overflow\s*:\s*hidden/i,

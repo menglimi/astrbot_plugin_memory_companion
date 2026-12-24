@@ -309,12 +309,21 @@
     const node = ensureOverlay();
     if (!node) return false;
 
+    const d = doc();
+    let lastFocused = null;
+    const getTourFocusables = () => {
+      if (!popover || typeof popover.querySelectorAll !== "function") return [];
+      return Array.from(popover.querySelectorAll('button:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter(
+        (el) => el && !el.hidden
+      );
+    };
+    if (d) lastFocused = d.activeElement || null;
+    if (overlay) overlay._tourLastFocused = lastFocused;
     active = true;
     index = 0;
     onFinishCallback = typeof opts.onFinish === "function" ? opts.onFinish : null;
     node.classList.add("is-open");
 
-    const d = doc();
     imeComposing = false;
     lastCompositionEndAt = 0;
     if (!onCompositionStart && d) {
@@ -334,6 +343,23 @@
       onKeyDown = (ev) => {
         if (!active) return;
         if (isImeComposingEvent(ev)) return;
+        if (ev.key === "Tab") {
+          const focusables = getTourFocusables();
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const cur = d.activeElement || null;
+          if (ev.shiftKey) {
+            if (!cur || cur === first || !popover.contains(cur)) {
+              ev.preventDefault();
+              try { last.focus({ preventScroll: true }); } catch (_) { last.focus(); }
+            }
+          } else if (!cur || cur === last || !popover.contains(cur)) {
+            ev.preventDefault();
+            try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+          }
+          return;
+        }
         if (ev.key === "Escape") {
           ev.preventDefault();
           stop(true);
@@ -352,6 +378,10 @@
       globalRoot.addEventListener("resize", onViewportChange);
     }
     renderStep();
+    const initialBtn = popover && (popover.querySelector("#mcTourNext") || popover.querySelector("#mcTourClose"));
+    if (initialBtn && typeof initialBtn.focus === "function") {
+      try { initialBtn.focus({ preventScroll: true }); } catch (_) { try { initialBtn.focus(); } catch (__) {} }
+    }
     return true;
   }
 
@@ -394,6 +424,7 @@
       globalRoot.removeEventListener("resize", onViewportChange);
       onViewportChange = null;
     }
+    const prevFocused = overlay && overlay._tourLastFocused ? overlay._tourLastFocused : null;
     if (overlay && overlay.parentNode) {
       overlay.parentNode.removeChild(overlay);
     }
@@ -401,6 +432,9 @@
     maskRect = null;
     ringEl = null;
     popover = null;
+    if (prevFocused && typeof prevFocused.focus === "function" && (!d || !d.contains || d.contains(prevFocused))) {
+      try { prevFocused.focus({ preventScroll: true }); } catch (_) { try { prevFocused.focus(); } catch (__) {} }
+    }
     const cb = onFinishCallback;
     onFinishCallback = null;
     if (cb) cb(Boolean(completed));
