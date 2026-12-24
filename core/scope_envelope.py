@@ -148,6 +148,8 @@ def _normalize_owner_bot_id_with_platform(
     lowered = bot_id.casefold()
     if lowered in _PLACEHOLDER_BOT_IDS:
         return ""
+    if raw_platform_cf == "webchat" and lowered == "webchat":
+        return bot_id
     if raw_platform_cf and lowered == raw_platform_cf:
         return ""
     if platform_family and lowered == platform_family:
@@ -175,6 +177,8 @@ def normalize_owner_bot_id(value: Any, platform: Any = None) -> str:
     if lowered in _PLACEHOLDER_BOT_IDS:
         return ""
     raw_platform = _clean_token(platform, 80).casefold()
+    if raw_platform == "webchat" and lowered == "webchat":
+        return bot_id
     if raw_platform and lowered == raw_platform:
         return ""
     family = _platform_family_from_casefold(raw_platform) if raw_platform else ""

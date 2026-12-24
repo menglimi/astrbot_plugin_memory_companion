@@ -4018,7 +4018,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         metadata_bot_id = clean_text(metadata.get("owner_bot_id"), 120)
         platform = _platform_family(record.platform)
         if (
-            not bot_id or bot_id == "self" or not platform or bot_id.casefold() == platform
+            not bot_id or bot_id == "self" or not platform
+            or (bot_id.casefold() == platform and platform != "webchat")
             or (metadata_bot_id and metadata_bot_id != bot_id)
         ):
             return None

@@ -229,7 +229,9 @@ class MemoryClassifier:
             meta.get("bot_id"),
         ):
             cleaned = clean_text(candidate, 120)
-            if cleaned and cleaned.casefold() not in bot_placeholders and cleaned.casefold() != platform_norm:
+            if cleaned and cleaned.casefold() not in bot_placeholders and (
+                cleaned.casefold() != platform_norm or platform_norm == "webchat"
+            ):
                 owner_bot_id = cleaned
                 break
         if owner_bot_id and not clean_text(meta.get("owner_bot_id"), 120):
