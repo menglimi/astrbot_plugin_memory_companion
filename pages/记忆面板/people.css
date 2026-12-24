@@ -48,7 +48,7 @@
   --dim: var(--text-2);
   --quote: var(--text-2);
   --detail-text: var(--text);
-  --accent-text: var(--accent);
+  --accent-text: var(--accent-2);
   --avatar-1: var(--space-1);
   --avatar-2: var(--space-2);
   --avatar-text: var(--text);

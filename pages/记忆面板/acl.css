@@ -936,6 +936,9 @@
   background: color-mix(in srgb, var(--accent) 14%, var(--surface));
   border-color: var(--accent-line);
 }
+.acl-mx-rh.is-sel em {
+  color: var(--text-2);
+}
 
 .acl-mx-cell {
   height: 36px;

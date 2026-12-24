@@ -221,3 +221,103 @@ test("Wave 9 VQA fixes: Atlas light/ivory --atlas-ink-3 AA, selected subtitle --
   const mountIdx = openBody.indexOf("mountAssemblyViewer(canvas");
   assert.ok(hiddenIdx > 0 && rafIdx > hiddenIdx && mountIdx > rafIdx, "openAssemblyViewer must yield rAF after viewer.hidden = false before mountAssemblyViewer");
 });
+
+test("Default Light (no data-palette) & all 14 palettes + Dark keep active/selected nav, badges, chips, and subtitles >= WCAG AA without shadowed :not([data-palette]) overrides", () => {
+  const appCss = readPanel("app.css");
+  const aclCss = readPanel("acl.css");
+  const peopleCss = readPanel("people.css");
+  const tokensCss = readPanel("theme-tokens.css");
+
+  const parseColor = (str) => {
+    const s = str.trim();
+    if (s.startsWith("#")) return [...hexToRgb(s), 1];
+    const m = /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/.exec(s);
+    assert.ok(m, `unexpected color format: ${str}`);
+    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+  };
+  const composite = (fg, bg) => {
+    const a = fg[3];
+    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+  };
+  const rgbContrast = (a, b) => {
+    const l1 = relLum(a);
+    const l2 = relLum(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const parseVars = (block) => {
+    const vars = {};
+    for (const line of block.split(/\r?\n/)) {
+      const m = /(--[a-z0-9-]+)\s*:\s*([^;]+);/.exec(line);
+      if (m) vars[m[1]] = m[2].trim();
+    }
+    return vars;
+  };
+
+  // High-specificity .config-nav button[data-module].is-active & em rules must not shadow Default Light to var(--accent)
+  assert.match(
+    appCss,
+    /\.config-nav button\[data-module\]\.is-active em\s*\{\s*color:\s*var\(--text-2\);\s*font-weight:\s*620;\s*\}/
+  );
+  assert.match(
+    appCss,
+    /\[data-theme="light"\]:not\(\[data-palette\]\) \.config-nav button\[data-module\]\.is-active\s*\{\s*color:\s*var\(--accent-2\);\s*\}/
+  );
+  assert.match(
+    appCss,
+    /\[data-theme="light"\]:not\(\[data-palette\]\) \.config-nav button\[data-module\]\.is-active em\s*\{\s*color:\s*var\(--text-2\);\s*\}/
+  );
+
+  // Sibling sweep: zero [data-theme="light"]:not([data-palette]) rules may downgrade color/--search-accent-ink to var(--accent)
+  assert.doesNotMatch(
+    appCss,
+    /\[data-theme="light"\]:not\(\[data-palette\]\)[^{]*\{[^}]*(?:color|--search-accent-ink)\s*:\s*var\(--accent\)\s*;/
+  );
+  assert.match(appCss, /\.row\.is-active \.row-sub\s*\{\s*color:\s*var\(--text-2\);\s*\}/);
+  assert.match(appCss, /\.backup-preset-chip\.is-active\s*\{[^}]*color:\s*var\(--accent-2\);/s);
+  assert.match(appCss, /\.backup-preset-chip em\s*\{[^}]*color:\s*var\(--accent-2\);/s);
+  assert.match(appCss, /\.backup-pill\.is-accent\s*\{[^}]*color:\s*var\(--accent-2\);/s);
+  assert.match(appCss, /\.ext-api-preset-btn\.is-active\s*\{[^}]*color:\s*var\(--accent-2\);/s);
+  assert.match(appCss, /\.ext-api-tab\.is-active\s*\{[^}]*color:\s*var\(--accent-2\);/s);
+  assert.match(appCss, /\.resummarize-diff-col\.is-after \.resummarize-diff-label\s*\{\s*color:\s*var\(--accent-2\);\s*\}/);
+  assert.match(aclCss, /\.acl-mx-rh\.is-sel em\s*\{\s*color:\s*var\(--text-2\);\s*\}/);
+  const peopleLight = /:root\[data-theme="light"\]\s*\{([^}]*)\}/.exec(peopleCss);
+  assert.ok(peopleLight, "people.css must define :root[data-theme='light']");
+  assert.match(peopleLight[1], /--accent-text:\s*var\(--accent-2\);/);
+
+  // Exact WCAG contrast math for Default Light (NO data-palette) over BOTH --surface and --bg
+  const defaultLightMatch = /:root\[data-theme="light"\]\s*\{([^}]*)\}/.exec(tokensCss);
+  assert.ok(defaultLightMatch, "theme-tokens.css must define default light block");
+  const dl = parseVars(defaultLightMatch[1]);
+  const dlSurf = parseColor(dl["--surface"]);
+  const dlBg = parseColor(dl["--bg"]);
+  const dlSoft = parseColor(dl["--accent-soft"]);
+  const dlAcc2 = parseColor(dl["--accent-2"]);
+  const dlTxt2 = parseColor(dl["--text-2"]);
+
+  assert.ok(rgbContrast(dlAcc2, composite(dlSoft, dlSurf)) >= 4.9, "Default Light active label on --surface must be >= 4.9:1");
+  assert.ok(rgbContrast(dlAcc2, composite(dlSoft, dlBg)) >= 4.9, "Default Light active label on --bg must be >= 4.9:1");
+  assert.ok(rgbContrast(dlTxt2, composite(dlSoft, dlSurf)) >= 4.9, "Default Light active em on --surface must be >= 4.9:1");
+  assert.ok(rgbContrast(dlTxt2, composite(dlSoft, dlBg)) >= 4.9, "Default Light active em on --bg must be >= 4.9:1");
+
+  // All 14 named Light palettes + Default Dark + all 14 named Dark palettes >= 4.5:1 on --surface
+  const blockRe = /(:root(?:\[data-palette="([^"]+)"\])?(?:\[data-theme="([^"]+)"\])?(?:,\s*:root\[data-theme="dark"\])?)\s*\{([^}]+)\}/g;
+  const themes = new Map();
+  let bm;
+  while ((bm = blockRe.exec(tokensCss)) !== null) {
+    const pal = bm[2] || "default";
+    const mode = bm[3] || (bm[1].includes('data-theme="dark"') ? "dark" : (bm[2] ? "dark" : "root"));
+    if (mode === "root") continue;
+    const key = `${mode}:${pal}`;
+    themes.set(key, Object.assign(themes.get(key) || {}, parseVars(bm[4])));
+  }
+  assert.equal(themes.size, 30, "expected 2 default + 28 named theme blocks in theme-tokens.css");
+  for (const [key, vars] of themes.entries()) {
+    const surf = parseColor(vars["--surface"]);
+    const soft = parseColor(vars["--accent-soft"]);
+    const acc2 = parseColor(vars["--accent-2"]);
+    const txt2 = parseColor(vars["--text-2"]);
+    const activeBg = composite(soft, surf);
+    assert.ok(rgbContrast(acc2, activeBg) >= 4.5, `${key} --accent-2 over --accent-soft/--surface must be >= 4.5:1`);
+    assert.ok(rgbContrast(txt2, activeBg) >= 4.5, `${key} --text-2 over --accent-soft/--surface must be >= 4.5:1`);
+  }
+});
