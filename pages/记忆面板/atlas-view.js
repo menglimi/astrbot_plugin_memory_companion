@@ -9065,6 +9065,15 @@
       if (!row) return;
       st.indexActiveIdx = pos;
       renderVirtualIndexSlice();
+      const isNarrowViewport =
+        typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && Number(window.innerWidth || 0) <= 768;
+      if (isNarrowViewport && els.indexPanel && !els.indexPanel.hidden) {
+        els.indexPanel.hidden = true;
+        if (els.indexToggle) {
+          els.indexToggle.setAttribute("aria-expanded", "false");
+          els.indexToggle.classList.remove("is-active");
+        }
+      }
       if (row.kind === "memory") {
         selectMemoryByIdx(row.idx);
       } else if (row.kind === "node" && row.node) {
@@ -10743,7 +10752,15 @@
         st.lastFittedViewKey = fitKey;
         fitCameraToSafeViewport(true);
       }
-      if (st.dimMode === "3d") sync3DData();
+      if (st.dimMode === "3d") {
+        sync3DData();
+        if (shouldFit && !st.selected) {
+          st.lastFittedViewKey = fitKey;
+          if (st.renderer3d && typeof st.renderer3d.resetCamera === "function") {
+            st.renderer3d.resetCamera(false);
+          }
+        }
+      }
     }
 
     async function runPendingVectorFocus() {
@@ -10958,7 +10975,15 @@
         st.lastFittedViewKey = fitKey;
         fitCameraToSafeViewport(true);
       }
-      if (st.dimMode === "3d") sync3DData();
+      if (st.dimMode === "3d") {
+        sync3DData();
+        if (shouldFit && !st.selected) {
+          st.lastFittedViewKey = fitKey;
+          if (st.renderer3d && typeof st.renderer3d.resetCamera === "function") {
+            st.renderer3d.resetCamera(false);
+          }
+        }
+      }
     }
 
     async function runPendingGraphFocus() {
@@ -11573,6 +11598,10 @@
           st.filters.legendIsolated = "";
           st.filters.legendMuted.clear();
           st.selected = null;
+          st.lastFittedViewKey = "";
+          if (typeof closePeekDrawer === "function") {
+            await closePeekDrawer(false);
+          }
           closeViewPopover();
           closeBottomPopovers();
           syncModeButtons();
@@ -11587,7 +11616,23 @@
       // View settings popover / mobile bottom-sheet toggle
       on(els.viewMenuToggle, "click", () => {
         const nextOpen = els.viewPopover.hidden;
-        if (nextOpen) closeBottomPopovers();
+        if (nextOpen) {
+          closeBottomPopovers();
+          const isNarrowViewport =
+            typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && Number(window.innerWidth || 0) <= 768;
+          if (isNarrowViewport && typeof document !== "undefined") {
+            const openDrawer = document.getElementById("drawer");
+            if (openDrawer && openDrawer.classList && openDrawer.classList.contains("is-open")) {
+              if (typeof closePeekDrawer === "function") {
+                closePeekDrawer(false);
+              } else if (typeof host.closeDrawer === "function") {
+                host.closeDrawer();
+              } else {
+                openDrawer.classList.remove("is-open");
+              }
+            }
+          }
+        }
         els.viewPopover.hidden = !nextOpen;
         els.viewMenuToggle.classList.toggle("is-active", nextOpen);
         els.viewMenuToggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
@@ -11844,6 +11889,22 @@
       // Virtualized index panel
       const toggleIndex = (forceState) => {
         const next = forceState !== undefined ? Boolean(forceState) : els.indexPanel.hidden;
+        if (next) {
+          const isNarrowViewport =
+            typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && Number(window.innerWidth || 0) <= 768;
+          if (isNarrowViewport && typeof document !== "undefined") {
+            const openDrawer = document.getElementById("drawer");
+            if (openDrawer && openDrawer.classList && openDrawer.classList.contains("is-open")) {
+              if (typeof closePeekDrawer === "function") {
+                closePeekDrawer(false);
+              } else if (typeof host.closeDrawer === "function") {
+                host.closeDrawer();
+              } else {
+                openDrawer.classList.remove("is-open");
+              }
+            }
+          }
+        }
         els.indexPanel.hidden = !next;
         if (els.indexToggle) {
           els.indexToggle.setAttribute("aria-expanded", next ? "true" : "false");
@@ -12461,11 +12522,23 @@
       on(document, "compositionstart", () => markImeCompositionStart(atlasImeState), true);
       on(document, "compositionend", () => markImeCompositionEnd(atlasImeState), true);
       on(document, "keydown", async (ev) => {
-        if (st.disposed || isGlobalOverlayBlockingAtlas()) return;
+        if (st.disposed) return;
+        const activeModal = getActiveAtlasModal();
+        if (activeModal) {
+          if (
+            typeof document !== "undefined" &&
+            document &&
+            typeof document.querySelector === "function" &&
+            document.querySelector("#configSearchModal:not([hidden]), #mcBiOverlay:not([hidden]), .inline-confirm-overlay, #assemblyViewer:not([hidden]), #mobileMoreSheet:not([hidden])")
+          ) {
+            return;
+          }
+        } else if (isGlobalOverlayBlockingAtlas()) {
+          return;
+        }
         if (isAtlasImeComposing(ev, atlasImeState)) return;
         const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
         const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ev.target && ev.target.isContentEditable);
-        const activeModal = getActiveAtlasModal();
 
         // WCAG 2.1.2 compliant ARIA dialog focus containment ONLY while a modal dialog is open;
         // outside modals, Tab is NEVER intercepted so users can freely traverse sidebar -> topbar -> canvas -> dock -> drawer!
@@ -13207,6 +13280,16 @@
       }
       const drawer = typeof document !== "undefined" ? document.getElementById("drawer") : null;
       if (drawer) {
+        const ownedByAtlas =
+          drawer.classList.contains("is-atlas-inspector") ||
+          drawer.classList.contains("is-atlas-peek");
+        if (ownedByAtlas) {
+          if (typeof host.closeDrawer === "function") {
+            host.closeDrawer();
+          } else {
+            drawer.classList.remove("is-open");
+          }
+        }
         drawer.classList.remove("is-atlas-peek", "is-atlas-inspector");
         delete drawer.dataset.atlasStage;
         delete drawer.dataset.atlasStarColorway;

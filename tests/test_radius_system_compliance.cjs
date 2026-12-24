@@ -483,7 +483,7 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(comfy.batchBar - comfy.batchBarPad, comfy.batchSummary, "batch-bar(20) - pad(12) == summary(8)");
     assert.equal(comfy.batchBar - comfy.batchBarPad, comfy.batchTune, "batch-bar(20) - pad(12) == tune-panel(8)");
     assert.ok(comfy.batchInput < comfy.batchTune && comfy.batchTune < comfy.batchBar, "batch nesting: 6 < 8 < 20");
-    assert.ok(comfy.structBadge < comfy.structRow && comfy.structRow < comfy.structCard, "structured status nesting: 6 < 8 < 12");
+    assert.ok(comfy.structBadge < comfy.structRow && comfy.structRow < comfy.structCard && comfy.structCard < comfy.mainCard, "structured status nesting: 4 < 6 < 8 < 16");
     assert.ok(comfy.promptEditor < comfy.promptCard && comfy.promptNote < comfy.promptCard, "prompt card nesting: 8 < 16");
     assert.ok(comfy.studioEditor < comfy.studioSection && comfy.studioSection < comfy.studioCard, "studio nesting: 8 < 12 < 16");
     assert.ok(comfy.clinicGuard < comfy.clinicModal, "clinic modal nesting: 8 < 20");
@@ -506,7 +506,7 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(compact.innerRow, 6);
     assert.equal(compact.scopeIcon, 4);
     assert.ok(compact.scopeIcon < compact.innerRow && compact.innerRow < compact.mainCard, "compact mode must preserve scopeIcon(4) < row(6) < card(12)");
-    assert.ok(compact.structBadge < compact.structRow && compact.structRow < compact.structCard, "compact structured status: 4 < 6 < 10");
+    assert.ok(compact.structBadge <= compact.structRow && compact.structRow < compact.structCard && compact.structCard < compact.mainCard, "compact structured status: 4 <= 4 < 6 < 12");
     assert.ok(compact.studioEditor < compact.studioSection && compact.studioSection < compact.studioCard, "compact studio nesting: 6 < 10 < 12");
     assert.ok(compact.biMockSquare < compact.biPreviewCard && compact.biPreviewCard < compact.biModal, "compact brand-icon nesting: 6 < 10 < 16");
     assert.equal(compact.aclTabs - compact.aclTab, 4, "compact acl-tabs(10) - acl-tab(6) == 4px");

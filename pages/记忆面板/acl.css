@@ -397,7 +397,7 @@
   align-items: flex-start;
   gap: 10px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 200px;
 }
 .acl-win-hero-main h2 {
   font-size: 16px;
@@ -1513,6 +1513,9 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
   }
   .acl-strategy-btn {
     min-height: 36px;
+  }
+  .acl-win-hero-main {
+    flex: 1 1 100%;
   }
   .acl-isolate-toggle {
     width: 100%;

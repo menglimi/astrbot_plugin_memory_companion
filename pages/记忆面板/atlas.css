@@ -81,6 +81,7 @@ html[data-ui-mode="cinema"] body.is-atlas-active .content {
 
 body.is-atlas-active .content > :has(> .atlas-root),
 body.is-atlas-active .content > div:has(.atlas-root) {
+  animation: none;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -2190,15 +2191,32 @@ body:has(.atlas-root) .toast,
 }
 
 /* ---------- 典藏级「纪念明信片生成器」弹窗 ---------- */
+@keyframes atlasBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes atlasModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .atlas-postcard-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 22;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 18px;
   background: rgba(4, 6, 14, 0.62);
+  animation: atlasBackdropIn 0.18s var(--ease-out) both;
 }
 
 .atlas-postcard-card {
@@ -2213,6 +2231,7 @@ body:has(.atlas-root) .toast,
   display: flex;
   flex-direction: column;
   gap: 14px;
+  animation: atlasModalIn 0.18s var(--ease-out) both;
 }
 
 .atlas-postcard-body {
@@ -2434,14 +2453,15 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 快捷键速查卡片（? 键） ---------- */
 .atlas-shortcuts-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 20;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
   background: rgba(4, 6, 14, 0.56);
+  animation: atlasBackdropIn 0.18s var(--ease-out) both;
 }
 
 .atlas-shortcuts-card {
@@ -2456,6 +2476,7 @@ body:has(.atlas-root) .toast,
   display: flex;
   flex-direction: column;
   gap: 12px;
+  animation: atlasModalIn 0.18s var(--ease-out) both;
 }
 
 .atlas-shortcuts-grid {
@@ -2510,6 +2531,7 @@ body:has(.atlas-root) .toast,
 .drawer.is-atlas-peek {
   box-shadow: var(--shadow);
   border-left: 1px solid var(--accent-line);
+  transition: transform 0.36s var(--ease-out), opacity 0.18s var(--ease);
 }
 
 .drawer.is-atlas-inspector,
@@ -3760,15 +3782,16 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 启动默认显示设置弹窗（零 #hex、零 backdrop-filter、token 派生） ---------- */
 .atlas-defaults-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 23;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
   box-sizing: border-box;
   background: rgba(4, 6, 14, 0.62);
+  animation: atlasBackdropIn 0.18s var(--ease-out) both;
 }
 
 .atlas-defaults-overlay[hidden] {
@@ -3790,6 +3813,7 @@ body:has(.atlas-root) .toast,
   gap: 12px;
   color: var(--atlas-ink);
   box-sizing: border-box;
+  animation: atlasModalIn 0.18s var(--ease-out) both;
 }
 
 .atlas-defaults-header {
@@ -3933,17 +3957,25 @@ body:has(.atlas-root) .toast,
   outline-offset: -3px;
 }
 
+/* 桌面端与移动端统一：星图弹窗打开时抬升星图根栈并平滑淡出抽屉，彻底杜绝 #drawer (z-index: 50) 遮挡 */
+body.is-atlas-modal-open .atlas-root {
+  z-index: 92;
+}
+body.is-atlas-modal-open #drawer.is-atlas-peek,
+body.is-atlas-modal-open #drawer.is-open {
+  z-index: 15;
+  pointer-events: none;
+}
+body.is-atlas-modal-open #drawer.is-atlas-peek {
+  opacity: 0;
+}
+
 @media (max-width: 768px) {
   .atlas-defaults-overlay {
     position: fixed;
     inset: 0;
     z-index: 92;
     padding: 10px;
-  }
-  body.is-atlas-modal-open #drawer.is-atlas-peek {
-    z-index: 15;
-    pointer-events: none;
-    visibility: hidden;
   }
   .atlas-defaults-card {
     padding: 14px 14px;
@@ -4080,12 +4112,6 @@ body:has(.atlas-root) .toast,
   .atlas-root.is-drawer-open .atlas-compass-3d {
     top: calc(var(--atlas-hud-top-h, 88px) + 24px);
     right: calc(var(--atlas-drawer-width, min(480px, 92vw)) + 16px);
-  }
-
-  body:has(#drawer.is-open) .atlas-defaults-overlay,
-  body.is-drawer-open .atlas-defaults-overlay,
-  .atlas-root.is-drawer-open .atlas-defaults-overlay {
-    right: var(--atlas-drawer-width, min(480px, 92vw));
   }
 }
 
@@ -4246,9 +4272,16 @@ body:has(.atlas-root) .toast,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .atlas-orbit-spinner {
+  .atlas-orbit-spinner,
+  #atlasPostcardModal,
+  #atlasPostcardModal > *,
+  #atlasShortcuts,
+  #atlasShortcuts > *,
+  #atlasDefaultsModal,
+  #atlasDefaultsModal > * {
     animation: none;
   }
+  .drawer.is-atlas-peek,
   .atlas-hud-top,
   .atlas-hud-bottom,
   body.is-atlas-active .topbar,

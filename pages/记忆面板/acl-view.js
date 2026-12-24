@@ -1532,8 +1532,8 @@
               "<span>" + escHtml(fmtInt(selected.memory_count)) + " 条记忆</span>" +
             "</div>" +
           "</div>" +
-          heroActionPill +
         "</div>" +
+        heroActionPill +
       "</div>" +
       '<div class="acl-posture-box">' + postureSummary + "</div>" +
       (presetButtons.length

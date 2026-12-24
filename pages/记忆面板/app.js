@@ -42,6 +42,17 @@ function safeStorageSet(key, value) {
   } catch (error) { /* 忽略沙箱存储禁用 */ }
 }
 
+function readUrlTheme() {
+  try {
+    if (typeof location === "undefined" || !location || typeof location.search !== "string") return "";
+    if (typeof URLSearchParams !== "function") return "";
+    const value = new URLSearchParams(location.search).get("theme");
+    return value === "light" || value === "dark" ? value : "";
+  } catch (error) {
+    return "";
+  }
+}
+
 /* ------------------------------------------------------------
    基础工具
    ------------------------------------------------------------ */
@@ -4125,20 +4136,27 @@ defineView("inspect", {
       syncBatchCheckboxes(incrementalScope);
     };
 
+    const reloadInspectInPlace = () => {
+      if (listEl && listEl.classList) listEl.classList.add("is-loading");
+      Promise.resolve(go("inspect", { inPlace: true, preserveScroll: false })).finally(() => {
+        if (listEl && listEl.isConnected && listEl.classList) listEl.classList.remove("is-loading");
+      });
+    };
+
     $$("[data-filter-key]", node).forEach((button) => {
       button.addEventListener("click", () => {
         const key = button.dataset.filterKey;
         const value = button.dataset.filterValue;
         state.filters[key] = value;
         if (key === "scope") state.filters.target = "";
-        go("inspect");
+        reloadInspectInPlace();
       });
     });
     const applyBtn = $("#applyQueryBtn", node);
     if (applyBtn) {
       applyBtn.addEventListener("click", () => {
         state.filters.q = $("#inspectQuery", node).value.trim();
-        go("inspect");
+        reloadInspectInPlace();
       });
       const inspectInput = $("#inspectQuery", node);
       if (inspectInput) {
@@ -4157,7 +4175,7 @@ defineView("inspect", {
         state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
         const topGlobalSearch = $("#globalSearch");
         if (topGlobalSearch) topGlobalSearch.value = "";
-        go("inspect");
+        reloadInspectInPlace();
       });
     }
     if (listEl) {
@@ -10246,6 +10264,27 @@ function showHealthClinicPreviewModal(preview) {
 }
 
 function renderHealthClinicCard(scanRes, lastRepair) {
+  if (scanRes && scanRes.loading) {
+    const loadingActions =
+      '<button class="btn is-sm" type="button" id="healthClinicRefreshBtn" disabled>体检中…</button>';
+    const loadingBody =
+      '<div class="health-clinic-notice is-loading" role="status" aria-live="polite">' +
+        '<span class="health-clinic-loading-head"><i class="health-clinic-loading-dot" aria-hidden="true"></i><b>正在只读体检数据库…</b></span>' +
+        "<p>后台扫描隐性数据债务中，下方数据库体检、备份、时光机与迁移工具已可直接操作。</p>" +
+      "</div>";
+    return (
+      '<div id="healthClinicCard" class="health-clinic-wrap">' +
+      card(
+        "记忆健康诊所",
+        "开箱毫秒级自检隐性数据债务，干跑预览、自动冷备后一键幂等自愈",
+        loadingBody,
+        loadingActions,
+        "health-clinic-card"
+      ) +
+      "</div>"
+    );
+  }
+
   const actions =
     '<button class="btn is-sm" type="button" id="healthClinicRefreshBtn">重新诊断</button>';
 
@@ -10973,7 +11012,7 @@ function fetchLmOrphanStatusSnapshot(signal) {
 function renderLmImportTargetSelectOptions(targets, selectedKey) {
   const list = Array.isArray(targets) ? targets : [];
   const opts = [
-    '<option value="">导入时不自动认领（保留原状，导入后也可在上方卡片认领）</option>',
+    '<option value="">暂不自动认领（导入后可再认领）</option>',
   ];
   list.forEach((item) => {
     const key = compact(item && item.target_key);
@@ -11198,7 +11237,7 @@ function renderLivingMemoryOrphanCard(orphanRes, uiState) {
 
 function renderMigrateOutputContent(output) {
   return output
-    ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
+    ? '<pre style="margin:0;max-height:min(460px,58dvh);overflow:auto;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
     : emptyState("还没有输出", "执行任一操作后，结果会显示在这里。");
 }
 
@@ -11497,9 +11536,8 @@ defineView("migrate", {
   hint: "记忆健康诊所、记忆时光机、数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
-    const [preset, healthClinic, dbHealth, backups, mutationLedger, shadowEmbed, lmOrphans] = await Promise.all([
+    const [preset, dbHealth, backups, mutationLedger, shadowEmbed, lmOrphans] = await Promise.all([
       apiTry(() => apiGet("/operations/preset", reqOpts), { preset: {}, allowed_import_roots: {} }),
-      fetchHealthClinicScan(reqOpts),
       fetchDbHealthSnapshot(reqOpts),
       fetchBackupsSnapshot(reqOpts),
       fetchMutationLedgerSnapshot(50),
@@ -11508,7 +11546,7 @@ defineView("migrate", {
     ]);
     return {
       preset: preset.preset || {},
-      healthClinic,
+      healthClinic: { loading: true },
       clinicLastRepair: migrateHealthClinicRepair,
       dbHealth,
       backups,
@@ -11678,6 +11716,13 @@ defineView("migrate", {
   },
   mount(node, data) {
     let healthClinicBusy = false;
+    let healthClinicController = null;
+    const abortHealthClinicRequests = () => {
+      if (healthClinicController && typeof healthClinicController.abort === "function") {
+        try { healthClinicController.abort(); } catch (_err) { /* 忽略 */ }
+      }
+      healthClinicController = null;
+    };
     let dbHealthRefreshBusy = false;
     let backupBusy = false;
     let ledgerBusy = false;
@@ -12679,6 +12724,25 @@ defineView("migrate", {
     bindLmOrphanControls();
     scheduleShadowPollIfActive(data && data.shadowEmbed);
 
+    if (data && data.healthClinic && data.healthClinic.loading) {
+      healthClinicBusy = true;
+      abortHealthClinicRequests();
+      healthClinicController = typeof AbortController === "function" ? new AbortController() : null;
+      const clinicSignal = healthClinicController ? healthClinicController.signal : undefined;
+      fetchHealthClinicScan(clinicSignal ? { signal: clinicSignal } : undefined)
+        .then((nextScan) => {
+          if ((clinicSignal && clinicSignal.aborted) || node.isConnected === false || state.view !== "migrate") return;
+          renderHealthClinicSlot(nextScan, migrateHealthClinicRepair);
+        })
+        .catch(() => {
+          if ((clinicSignal && clinicSignal.aborted) || node.isConnected === false || state.view !== "migrate") return;
+          renderHealthClinicSlot({ ok: false, error: "暂无法读取记忆健康诊所诊断结果" }, migrateHealthClinicRepair);
+        })
+        .finally(() => {
+          healthClinicBusy = false;
+        });
+    }
+
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
       const targetId = state.pendingViewFocus.target;
       state.pendingViewFocus = null;
@@ -12934,6 +12998,7 @@ defineView("migrate", {
     return () => {
       stopShadowPoll();
       abortLmOrphanRequests();
+      abortHealthClinicRequests();
     };
   },
 });
@@ -13441,7 +13506,7 @@ const CONFIG_OPTION_LABELS = {
   },
   "conversation_memory.group_capture_mode": {
     auto: "自动（沿用已有设置）",
-    engaged_window: "互动前后滑窗（推荐默认 · 静默群零消耗）",
+    engaged_window: "互动前后滑窗（推荐默认）",
     all_active: "全群旁听模式（记录所有正常群友发言）",
     directed_only: "仅直呼模式（仅记录 @ 或回复她的发言）",
   },
@@ -18483,7 +18548,11 @@ async function boot() {
       if (typeof prefs.tour_seen === "boolean") {
         applyTourSeen(prefs.tour_seen, { persist: false });
       }
-      if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
+      const hasExplicitUrlTheme =
+        typeof readUrlTheme === "function" &&
+        Boolean(readUrlTheme()) &&
+        !(typeof getBridge === "function" && getBridge());
+      if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false && !hasExplicitUrlTheme) {
         const want = prefs.dark_mode ? "dark" : "light";
         state.explicitTheme = want;
         if (!state.manualThemeToggled && want !== state.theme) {
