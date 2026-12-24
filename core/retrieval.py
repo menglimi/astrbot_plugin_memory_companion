@@ -158,6 +158,7 @@ class _BreakerState:
     last_reason: str = ""
     last_error: str = ""
     opened_at_wall: str = ""
+    provider_obj_id: int | None = None
 
 
 class RerankCircuitBreaker:
@@ -235,19 +236,29 @@ class RerankCircuitBreaker:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 self._states.clear()
 
-    def is_open(self, provider_id: str, *, now: float | None = None) -> bool:
+    def _reset_if_reloaded(self, key: str, provider_obj_id: int | None) -> tuple[int | None, bool]:
+        obj_id = None if provider_obj_id is None or isinstance(provider_obj_id, bool) else int(provider_obj_id)
+        if obj_id is not None:
+            state = self._states.get(key)
+            if state is not None and state.provider_obj_id not in (None, obj_id):
+                self._states.pop(key, None)
+                return obj_id, True
+        return obj_id, False
+
+    def is_open(self, provider_id: str, *, now: float | None = None, provider_obj_id: int | None = None) -> bool:
         """Return True when ``provider_id`` is currently inside an open cooldown window."""
         key = clean_text(provider_id, 160) or "<auto>"
         current = time.monotonic() if now is None else float(now)
+        obj_id = None if provider_obj_id is None or isinstance(provider_obj_id, bool) else int(provider_obj_id)
         with self._lock:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 return False
             state = self._states.get(key)
-            if state is None or state.open_until <= 0.0:
+            if state is None or state.open_until <= 0.0 or (obj_id is not None and state.provider_obj_id not in (None, obj_id)):
                 return False
             return current < state.open_until
 
-    def allow_request(self, provider_id: str, *, now: float | None = None) -> tuple[bool, bool]:
+    def allow_request(self, provider_id: str, *, now: float | None = None, provider_obj_id: int | None = None) -> tuple[bool, bool]:
         """Return ``(allowed, is_half_open_probe)`` for ``provider_id``."""
         key = clean_text(provider_id, 160) or "<auto>"
         current = time.monotonic() if now is None else float(now)
@@ -256,27 +267,24 @@ class RerankCircuitBreaker:
                 return True, False
             state = self._states.get(key)
             if state is None or state.open_until <= 0.0:
+                self._reset_if_reloaded(key, provider_obj_id)
                 return True, False
             if current < state.open_until:
+                if self._reset_if_reloaded(key, provider_obj_id)[1]:
+                    return True, False
                 return False, False
             if state.half_open_in_flight:
                 return False, False
             state.half_open_in_flight = True
             return True, True
 
-    def record_success(self, provider_id: str) -> None:
+    def record_success(self, provider_id: str, *, provider_obj_id: int | None = None) -> None:
         """Reset failure count and close the circuit after a successful response."""
         key = clean_text(provider_id, 160) or "<auto>"
         with self._lock:
             self._states.pop(key, None)
 
-    def record_failure(
-        self,
-        provider_id: str,
-        *,
-        is_probe: bool = False,
-        now: float | None = None,
-    ) -> None:
+    def record_failure(self, provider_id: str, *, is_probe: bool = False, now: float | None = None, provider_obj_id: int | None = None) -> None:
         """Record a transport/timeout/provider exception and trip cooldown when needed."""
         key = clean_text(provider_id, 160) or "<auto>"
         current = time.monotonic() if now is None else float(now)
@@ -284,13 +292,16 @@ class RerankCircuitBreaker:
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 self._states.pop(key, None)
                 return
+            obj_id, reloaded = self._reset_if_reloaded(key, provider_obj_id)
             state = self._states.get(key)
             if state is None:
                 state = _BreakerState()
                 self._states[key] = state
+            if obj_id is not None:
+                state.provider_obj_id = obj_id
             state.half_open_in_flight = False
             state.consecutive_failures += 1
-            if is_probe or state.consecutive_failures >= self.failure_threshold:
+            if (is_probe and not reloaded) or state.consecutive_failures >= self.failure_threshold:
                 state.trip_count += 1
                 scaled = self.cooldown_seconds * (self.backoff_factor ** max(0, state.trip_count - 1))
                 effective_cooldown = (
@@ -621,6 +632,7 @@ class RetrievalEngine:
         private_topology_enabled: bool = True,
         group_topology_enabled: bool = True,
         usage_recorder: Any | None = None,
+        auth_status_observer: Any | None = None,
         relax_keyword_min_hits: bool = False,
         proactive_message_score_penalty: float = 1.0,
         dedupe_content_ratio: float = 0.0,
@@ -699,6 +711,7 @@ class RetrievalEngine:
         self.private_topology_enabled = bool(private_topology_enabled)
         self.group_topology_enabled = bool(group_topology_enabled)
         self.usage_recorder = usage_recorder if callable(usage_recorder) else None
+        self.auth_status_observer = auth_status_observer if callable(auth_status_observer) else None
         # relax_keyword_min_hits=False 时词法复核 min_hits 与历史版本完全一致；
         # 开启后把 temporal_aggregate/exact_phrases/长词 分支的 min_hits 降到 1，
         # 让语义相关但关键词不重叠的候选更容易通过词法复核。
@@ -1522,9 +1535,11 @@ class RetrievalEngine:
             return ranked
         breaker = getattr(self, "rerank_circuit_breaker", None)
         provider_key = self.rerank_provider_id or "<auto>"
+        rerank_obj_id = id(self.rerank_provider) if self.rerank_provider is not None else None
+        self._notify_auth("rerank", provider_key, self.rerank_provider, reload_check_only=True)
         is_probe = False
         if breaker is not None:
-            allowed, is_probe = breaker.allow_request(provider_key)
+            allowed, is_probe = breaker.allow_request(provider_key, provider_obj_id=rerank_obj_id)
             if not allowed:
                 self.last_path_info = {
                     "mode": self.retrieval_mode,
@@ -1543,12 +1558,14 @@ class RetrievalEngine:
         try:
             rerank_resp = await self._call_rerank_provider(query_text, documents)
             reranked = self._apply_rerank_response(rerank_resp, rerank_pool)
+            self._notify_auth("rerank", provider_key, self.rerank_provider)
             if breaker is not None:
-                breaker.record_success(provider_key)
+                breaker.record_success(provider_key, provider_obj_id=rerank_obj_id)
                 probe_settled = True
         except Exception as error:
+            self._notify_auth("rerank", provider_key, self.rerank_provider, error=error)
             if breaker is not None:
-                breaker.record_failure(provider_key, is_probe=is_probe)
+                breaker.record_failure(provider_key, is_probe=is_probe, provider_obj_id=rerank_obj_id)
                 probe_settled = True
             self.last_path_info = {
                 "mode": self.retrieval_mode,
@@ -2263,6 +2280,13 @@ class RetrievalEngine:
         if contextual_recall and hits >= 1:
             return True
         return hits >= max(2, int(profile.get("min_hits", 1) or 1))
+
+    def _notify_auth(self, role: str, provider_id: str, provider: Any, *, error: BaseException | None = None, reload_check_only: bool = False) -> None:
+        if callable(self.auth_status_observer):
+            try:
+                self.auth_status_observer(role, provider_id=provider_id, provider=provider, error=error, reload_check_only=reload_check_only)
+            except Exception:
+                pass
 
     async def _call_rerank_provider(self, query: str, documents: list[str]) -> Any:
         method = self.rerank_provider.rerank
@@ -4242,10 +4266,12 @@ class RetrievalEngine:
         else:
             emb_breaker = getattr(self, "embedding_circuit_breaker", None)
             emb_provider_key = self.embedding_provider_id or "<auto>"
+            emb_obj_id = id(self.embedding_provider) if self.embedding_provider is not None else None
+            self._notify_auth("embedding", emb_provider_key, self.embedding_provider, reload_check_only=True)
             emb_is_probe = False
             emb_probe_settled = False
             if emb_breaker is not None:
-                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key)
+                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key, provider_obj_id=emb_obj_id)
                 if not allowed:
                     info["embedding_reason"] = "embedding_circuit_open"
                     info["embedding_fallback"] = "local_fts_keyword"
@@ -4253,18 +4279,22 @@ class RetrievalEngine:
             try:
                 query_vector, was_leader = await self._call_embedding_provider_with_role(query)
                 query_vector = self._normalize_vector(query_vector)
+                if query_vector:
+                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider)
                 if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
-                    emb_breaker.record_success(emb_provider_key)
+                    emb_breaker.record_success(emb_provider_key, provider_obj_id=emb_obj_id)
                     emb_probe_settled = True
             except _SharedInflightEmbeddingError as shared_err:
                 error = shared_err.cause
+                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
                 info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
                 info["embedding_fallback"] = "local_fts_keyword"
                 info["embedding_timeout_ms"] = self.embedding_timeout_ms
                 return [], {}, info
             except Exception as error:
+                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
                 if emb_breaker is not None and is_transient_provider_failure(error):
-                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe)
+                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
                     emb_probe_settled = True
                 info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
                 info["embedding_fallback"] = "local_fts_keyword"

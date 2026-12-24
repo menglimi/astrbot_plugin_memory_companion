@@ -210,6 +210,7 @@ from .operations import (
     apply_preset,
     build_operational_report,
     detect_preset,
+    observe_provider_auth_status,
     persist_runtime_config,
 )
 from .performance_tuning import (
@@ -9024,6 +9025,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             private_topology_enabled=self._scope_feature_enabled("private", "topology"),
             group_topology_enabled=self._scope_feature_enabled("group", "topology"),
             usage_recorder=self._record_token_usage,
+            auth_status_observer=lambda role, **kw: observe_provider_auth_status(self, role, **kw),
             relax_keyword_min_hits=self.config.bool("retrieval_advanced.relax_keyword_min_hits", False),
             proactive_message_score_penalty=self.config.float(
                 "retrieval_advanced.proactive_message_score_penalty", 1.0
@@ -11876,10 +11878,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         return cached_vec
 
         emb_breaker = self._configured_embedding_circuit_breaker() if not strict_input else None
+        emb_obj_id = id(provider) if provider is not None else None
+        observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider, reload_check_only=True)
         emb_is_probe = False
         emb_probe_settled = False
         if emb_breaker is not None:
-            allowed, emb_is_probe = emb_breaker.allow_request(resolved_provider_id)
+            allowed, emb_is_probe = emb_breaker.allow_request(resolved_provider_id, provider_obj_id=emb_obj_id)
             if not allowed:
                 raise RuntimeError("embedding_circuit_open")
 
@@ -11919,12 +11923,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 success = False
                 error = "invalid_embedding_vector"
                 if emb_breaker is not None:
-                    emb_breaker.record_failure(resolved_provider_id, is_probe=emb_is_probe)
+                    emb_breaker.record_failure(resolved_provider_id, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
                     emb_probe_settled = True
                 return []
             success = True
+            observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider)
             if emb_breaker is not None:
-                emb_breaker.record_success(resolved_provider_id)
+                emb_breaker.record_success(resolved_provider_id, provider_obj_id=emb_obj_id)
                 emb_probe_settled = True
             if short_msg_cache_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
                 put_short_message_embedding(provider, resolved_provider_id, text, normalized_vec)
@@ -11978,8 +11983,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             raise
         except Exception as exc:
             error = self._describe_exception(exc)
+            observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider, error=exc)
             if emb_breaker is not None and is_transient_provider_failure(exc):
-                emb_breaker.record_failure(resolved_provider_id, is_probe=emb_is_probe)
+                emb_breaker.record_failure(resolved_provider_id, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
                 emb_probe_settled = True
             raise
         finally:
@@ -12077,8 +12083,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     if all(coerced):
                         batch_vectors = coerced
                         success = True
+                        observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider)
             except Exception as exc:
                 error = self._describe_exception(exc)
+                observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider, error=exc)
                 batch_vectors = None
             finally:
                 self._record_token_usage(
@@ -13998,6 +14006,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         clean_text(attempt.get("provider_id") or attempt.get("source"), 160)
                         or "<default>"
                     )
+                    attempt_provider = attempt.get("provider")
+                    observe_provider_auth_status(self, "summary", provider_id=provider_key, provider=attempt_provider, reload_check_only=True)
                     is_circuit_probe = False
                     if not force:
                         allowed, is_circuit_probe = summary_breaker.allow_request(provider_key)
@@ -14067,6 +14077,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             timeout=call_timeout,
                         )
                         summary_breaker.record_success(provider_key)
+                        observe_provider_auth_status(self, "summary", provider_id=provider_key, provider=attempt_provider)
                         errors = self.summarizer.validation_errors(payload or {})
                         content = self.summarizer.compose_memory_content(payload or {})
                         used_summary = attempt
@@ -14172,6 +14183,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                                 summary_breaker.release_probe(provider_key)
                             break
                         request_error = self._describe_exception(exc)
+                        observe_provider_auth_status(self, "summary", provider_id=provider_key, provider=attempt_provider, error=exc)
                         has_usable_body = bool(payload and self.summarizer.compose_memory_content(payload))
                         if self._summary_exception_is_quota_or_billing(exc, request_error):
                             quota_cooldown = max(
