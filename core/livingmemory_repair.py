@@ -702,7 +702,7 @@ class LivingMemoryOrphanRepairer:
             hint_bot, hint_persona = session_owner_hint.get(session_id, ("", ""))
             owner_bot_id = clean_text(bucket.get("owner_bot_id") or hint_bot, 120)
             if owner_bot_id.casefold() in _PLACEHOLDER_IDS or (
-                platform and owner_bot_id.casefold() == platform.casefold()
+                platform and owner_bot_id.casefold() == platform.casefold() and platform.casefold() != "webchat"
             ):
                 owner_bot_id = ""
             persona_id = clean_text(bucket.get("persona_id") or hint_persona, 96)

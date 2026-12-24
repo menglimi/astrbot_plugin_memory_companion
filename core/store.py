@@ -26121,6 +26121,7 @@ class MemoryStore(SummaryBatchStore):
         *,
         include_raw_events: bool = False,
         include_archive: bool = False,
+        explicit_webchat_targets: Any = None,
     ) -> list[dict[str, Any]]:
         """Aggregate navigation buckets over recallable memories.
 
@@ -26138,6 +26139,7 @@ class MemoryStore(SummaryBatchStore):
             limit,
             include_raw_events,
             include_archive,
+            explicit_webchat_targets,
         )
 
     async def preferred_private_session_id(self, user_id: str, bot_id: str = "") -> str:
@@ -26220,7 +26222,10 @@ class MemoryStore(SummaryBatchStore):
         limit: int | None,
         include_raw_events: bool = False,
         include_archive: bool = False,
+        explicit_webchat_targets: Any = None,
     ) -> list[dict[str, Any]]:
+        from .webchat_hygiene import finalize_bucket_tiering_sync
+
         source = "memories" if include_archive else self.RECALLABLE_MEMORY_VIEW
         sep = "\x1f"
         with self._read_conn_sync() as conn:
@@ -26238,7 +26243,14 @@ class MemoryStore(SummaryBatchStore):
                         with self._buckets_cache_lock:
                             cached_buckets = self._buckets_cache.get(cache_key)
                         if cached_buckets is not None:
-                            return self._clone_bucket_items(cached_buckets, limit)
+                            cloned = self._clone_bucket_items(cached_buckets, None)
+                            return finalize_bucket_tiering_sync(
+                                conn,
+                                cloned,
+                                limit=limit,
+                                explicit_webchat_targets=explicit_webchat_targets,
+                                clean_name_fn=self._clean_window_display_name,
+                            )
                 rows = conn.execute(
                     f"""
                     WITH normalized AS (
@@ -26302,6 +26314,11 @@ class MemoryStore(SummaryBatchStore):
                                 THEN 1
                                 ELSE 0
                             END AS is_bot_personal_archive,
+                            CASE
+                                WHEN source_plugin IN ('astrbot_plugin_private_companion', 'private_companion', 'PrivateCompanion')
+                                THEN 1
+                                ELSE 0
+                            END AS is_companion_bound,
                             occurred_at,
                             {_memory_time_sql()} AS sort_time
                         FROM {source}
@@ -26316,6 +26333,7 @@ class MemoryStore(SummaryBatchStore):
                         SUM(CASE WHEN lifecycle='archived' THEN 1 ELSE 0 END) AS archived_count,
                         SUM(is_searchable) AS searchable_count,
                         SUM(is_bot_personal_archive) AS bot_personal_count,
+                        SUM(is_companion_bound) AS companion_bound_count,
                         MAX(CASE WHEN is_searchable=1 THEN sort_time ELSE 0 END) AS active_latest_sort,
                         MAX(sort_time) AS latest_sort,
                         MAX(
@@ -26407,6 +26425,7 @@ class MemoryStore(SummaryBatchStore):
                     current["archived_count"] = int(current.get("archived_count") or 0) + int(bucket.get("archived_count") or 0)
                     current["searchable_count"] = int(current.get("searchable_count") or 0) + int(bucket.get("searchable_count") or 0)
                     current["bot_personal_count"] = int(current.get("bot_personal_count") or 0) + int(bucket.get("bot_personal_count") or 0)
+                    current["companion_bound_count"] = int(current.get("companion_bound_count") or 0) + int(bucket.get("companion_bound_count") or 0)
                     if sample_context["active_latest_sort"] > float(current.get("active_latest_sort") or 0):
                         current["active_latest_at"] = sample_context["active_latest_at"]
                         current["active_latest_sort"] = sample_context["active_latest_sort"]
@@ -26544,8 +26563,21 @@ class MemoryStore(SummaryBatchStore):
                         if len(self._buckets_cache) >= 8:
                             self._buckets_cache.clear()
                         self._buckets_cache[cache_key] = buckets
-                    return self._clone_bucket_items(buckets, limit)
-                return buckets[: max(1, int(limit))] if limit is not None else buckets
+                    cloned = self._clone_bucket_items(buckets, None)
+                    return finalize_bucket_tiering_sync(
+                        conn,
+                        cloned,
+                        limit=limit,
+                        explicit_webchat_targets=explicit_webchat_targets,
+                        clean_name_fn=self._clean_window_display_name,
+                    )
+                return finalize_bucket_tiering_sync(
+                    conn,
+                    buckets,
+                    limit=limit,
+                    explicit_webchat_targets=explicit_webchat_targets,
+                    clean_name_fn=self._clean_window_display_name,
+                )
             finally:
                 if started_snapshot:
                     try:
@@ -26666,34 +26698,18 @@ class MemoryStore(SummaryBatchStore):
         session_id: str = "",
         *,
         bot_personal_only: bool = False,
+        promote_webchat: bool = False,
     ) -> tuple[str, bool]:
-        """Classify a memory bucket into a user-facing window category and system flag.
+        """Classify a memory bucket into a user-facing window category and system flag."""
+        from .webchat_hygiene import classify_window_category as _classify_window_category
 
-        Returns ``(window_category, is_system)`` where ``window_category`` is one of:
-        ``group``, ``private``, ``bot_personal_archive``, ``companion_bridge``,
-        ``webchat_ephemeral``.
-        """
-        scope_clean = clean_text(scope, 40).lower()
-        if scope_clean == "group":
-            return "group", False
-        tid = clean_text(target_id, 160)
-        tid_lower = tid.lower()
-        sess_lower = clean_text(session_id, 200).lower()
-        if bot_personal_only or tid_lower.startswith("bot_personal:") or sess_lower.startswith("bot_personal:"):
-            return "bot_personal_archive", True
-        if (
-            tid_lower.startswith(("private_companion:", "private_companion_v2:", "together_companion:"))
-            or sess_lower.startswith(("private_companion:", "private_companion_v2:", "together_companion:"))
-            or "live2d" in sess_lower
-        ):
-            return "companion_bridge", True
-        if (
-            "webchat!" in tid_lower
-            or sess_lower.startswith("webchat:")
-            or bool(re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", tid))
-        ):
-            return "webchat_ephemeral", True
-        return "private", False
+        return _classify_window_category(
+            scope,
+            target_id,
+            session_id,
+            bot_personal_only=bot_personal_only,
+            promote_webchat=promote_webchat,
+        )
 
     @classmethod
     def friendly_window_display_name(
@@ -26704,45 +26720,24 @@ class MemoryStore(SummaryBatchStore):
         target_name: str = "",
         label: str = "",
         window_category: str = "",
+        session_id: str = "",
         known_user_names: dict[str, str] | None = None,
+        disambiguate_webchat: bool = False,
     ) -> str:
         """Build a clean, human-readable title for any real or synthetic window."""
-        tid = clean_text(target_id, 160)
-        names = known_user_names or {}
-        for candidate in (label, target_name):
-            cleaned = cls._clean_window_display_name(candidate)
-            if cleaned and cleaned != tid:
-                return cleaned
-        category = clean_text(window_category, 40) or cls.classify_window_category(scope, tid)[0]
-        if category == "bot_personal_archive":
-            digest = tid.split(":", 1)[1] if ":" in tid else tid
-            short = digest[:4] if len(digest) >= 4 else digest
-            return f"Bot 自我日程归档 #{short}" if short else "Bot 自我日程归档"
-        if category == "companion_bridge":
-            lower = tid.lower()
-            if lower.startswith("private_companion_v2:proactive:"):
-                uid = tid.split(":", 2)[2].strip()
-                owner_name = names.get(uid) or uid
-                return f"主动陪伴通道 · {owner_name}" if owner_name else "主动陪伴通道"
-            if lower.startswith("together_companion:"):
-                uid = tid.split(":", 1)[1].strip()
-                owner_name = names.get(uid) or uid
-                return f"共同陪伴通道 · {owner_name}" if owner_name else "共同陪伴通道"
-            if lower.startswith(("private_companion:", "private_companion_v2:")):
-                tail = tid.split(":", 1)[1].strip()
-                return f"陪伴联动通道 · {tail}" if tail else "陪伴联动通道"
-            return f"外部联动通道 · {tid[:12]}" if tid else "外部联动通道"
-        if category == "webchat_ephemeral":
-            if "webchat!" in tid.lower():
-                parts = tid.split("!")
-                user_part = parts[1].strip() if len(parts) >= 2 else ""
-                sess_part = parts[2].strip()[:6] if len(parts) >= 3 else ""
-                if user_part and sess_part:
-                    return f"网页对话 · {user_part} ({sess_part})"
-                if user_part:
-                    return f"网页对话 · {user_part}"
-            return f"网页临时会话 · {tid[:8]}" if tid else "网页临时会话"
-        return tid or "未命名窗口"
+        from .webchat_hygiene import friendly_window_display_name as _friendly_window_display_name
+
+        return _friendly_window_display_name(
+            scope,
+            target_id,
+            target_name=target_name,
+            label=label,
+            window_category=window_category,
+            session_id=session_id,
+            known_user_names=known_user_names,
+            clean_name_fn=cls._clean_window_display_name,
+            disambiguate_webchat=disambiguate_webchat,
+        )
 
     def _resolve_bucket_target_name_sync(self, scope: str, target_id: str, fallback: str = "") -> str:
         fallback = self._clean_window_display_name(fallback)
@@ -31167,6 +31162,8 @@ class MemoryStore(SummaryBatchStore):
         def _specific_owner(raw_bot: Any, raw_platform: Any) -> str:
             candidate = clean_text(raw_bot, 120)
             plat = clean_text(raw_platform, 80)
+            if candidate and candidate.casefold() == "webchat" and plat.casefold() == "webchat":
+                return candidate
             if not candidate or candidate.casefold() in generic_bot_labels:
                 return ""
             if plat and candidate.casefold() == plat.casefold():

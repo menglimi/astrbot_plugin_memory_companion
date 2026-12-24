@@ -4588,6 +4588,8 @@ class PluginPageApi:
             scope for scope in ("private", "group")
             if scope_control[f"{scope}_topology_enabled"]
         }
+        from .core.webchat_hygiene import collect_configured_webchat_targets, should_promote_referenced_webchat_window
+        explicit_webchat_targets = collect_configured_webchat_targets(self.plugin.service.config, self.plugin)
         buckets = await store.list_memory_buckets(
             limit=200,
             include_raw_events=self.plugin.service.config.bool(
@@ -4595,6 +4597,7 @@ class PluginPageApi:
                 False,
             ),
             include_archive=True,
+            explicit_webchat_targets=explicit_webchat_targets,
         )
         rules = await store.list_acl_rules(enabled_only=False)
         policies = await store.list_acl_policies()
@@ -4690,6 +4693,7 @@ class PluginPageApi:
                 "target_kind": clean_text(b.get("target_kind"), 40),
                 "window_category": category,
                 "is_system": is_system,
+                **({"webchat_bound": True} if b.get("webchat_bound") else {}),
                 "is_archived": searchable_count == 0 and archived_count > 0,
                 "searchable_count": searchable_count,
                 "sample_session_id": clean_text(b.get("sample_session_id"), 200),
@@ -4702,7 +4706,10 @@ class PluginPageApi:
             seen_windows.add(key)
         for scope, tid in sorted(referenced_windows - seen_windows):
             key = (scope, tid)
-            category, is_system = store.classify_window_category(scope, tid)
+            promote_ref = should_promote_referenced_webchat_window(
+                scope, tid, policies=filtered_policies, rules=filtered_rules, explicit_webchat_targets=explicit_webchat_targets,
+            )
+            category, is_system = store.classify_window_category(scope, tid, promote_webchat=promote_ref)
             windows.append({
                 "scope": scope,
                 "id": tid,
@@ -4764,12 +4771,14 @@ class PluginPageApi:
             return self._err(f"权限矩阵读取失败: {exc}", 500)
 
     async def buckets(self):
+        from .core.webchat_hygiene import collect_configured_webchat_targets
         buckets = await self.plugin.service.store.list_memory_buckets(
             limit=self._query_int("limit", 160, min_value=1, max_value=500),
             include_raw_events=self.plugin.service.config.bool(
                 "memory_injection.include_raw_events",
                 False,
             ),
+            explicit_webchat_targets=collect_configured_webchat_targets(self.plugin.service.config, self.plugin),
         )
         for bucket in buckets:
             bucket.pop("pending_count", None)

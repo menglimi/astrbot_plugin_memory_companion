@@ -6471,19 +6471,93 @@ function highlightMicroExcerpt(text, query) {
   return out;
 }
 
+function isMicroSyntheticBucket(b) {
+  if (!b || typeof b !== "object") return false;
+  const tid = compact(b.target_id).toLowerCase();
+  const sess = compact(b.sample_session_id).toLowerCase();
+  const cat = compact(b.window_category).toLowerCase();
+  return (
+    cat === "bot_personal_archive" ||
+    cat === "companion_bridge" ||
+    tid.indexOf("bot_personal:") === 0 ||
+    tid.indexOf("private_companion") === 0 ||
+    tid.indexOf("together_companion") === 0 ||
+    sess.indexOf("bot_personal:") === 0 ||
+    sess.indexOf("private_companion") === 0 ||
+    sess.indexOf("together_companion") === 0
+  );
+}
+
+function isMicroWebchatBucket(b) {
+  if (!b || typeof b !== "object" || isMicroSyntheticBucket(b)) return false;
+  const tid = compact(b.target_id).toLowerCase();
+  const sess = compact(b.sample_session_id).toLowerCase();
+  const kind = compact(b.target_kind).toLowerCase();
+  return (
+    kind === "webchat" ||
+    tid.indexOf("webchat!") >= 0 ||
+    tid.indexOf("webchat:") === 0 ||
+    sess.indexOf("webchat:") === 0 ||
+    sess.indexOf("webchat!") >= 0
+  );
+}
+
+function hasExternalRealMicroBucket(list) {
+  return list.some((b) => {
+    if (!b || typeof b !== "object") return false;
+    const sc = compact(b.scope).toLowerCase();
+    if (sc !== "private" && sc !== "group") return false;
+    const tid = compact(b.target_id);
+    if (!tid || isMicroSyntheticBucket(b) || isMicroWebchatBucket(b)) return false;
+    if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(tid)) return false;
+    if (typeof b.is_system === "boolean") return !b.is_system;
+    return true;
+  });
+}
+
+function formatMicroWebchatLabel(b) {
+  const tid = compact(b && b.target_id);
+  const rawLabel = compact((b && (b.display_name || b.target_name || b.label)) || "");
+  if (rawLabel && rawLabel !== tid && rawLabel.toLowerCase().indexOf("webchat!") !== 0 && rawLabel.indexOf("网页对话 · ") !== 0) {
+    return rawLabel;
+  }
+  const idx = tid.toLowerCase().indexOf("webchat!");
+  if (idx >= 0) {
+    const parts = tid.slice(idx + 8).split("!");
+    const userPart = compact(parts[0]);
+    if (userPart) return "WebChat · " + userPart;
+  }
+  return tid;
+}
+
 function microBucketSuggestions(scope) {
   const list = Array.isArray(state.buckets) ? state.buckets : [];
+  const hasExternal = hasExternalRealMicroBucket(list);
   const seen = new Set();
   const options = [];
   list.forEach((b) => {
     if (!b || compact(b.scope).toLowerCase() !== scope) return;
     const tid = compact(b.target_id);
     if (!tid || seen.has(tid)) return;
-    if (tid.indexOf("bot_personal:") === 0 || tid.indexOf("webchat!") === 0 || tid.indexOf("private_companion") === 0) {
+    if (isMicroSyntheticBucket(b)) return;
+    if (isMicroWebchatBucket(b)) {
+      const explicitPromoted =
+        b.webchat_bound === true ||
+        b.is_system === false ||
+        (compact(b.window_category).toLowerCase() === "private" && b.is_system !== true);
+      const activeCount = b.memory_count === undefined || Number(b.memory_count) > 0;
+      if (hasExternal) {
+        if (!explicitPromoted) return;
+      } else if (!explicitPromoted && !activeCount) {
+        return;
+      }
+    } else if (b.is_system === true) {
       return;
     }
     seen.add(tid);
-    const label = compact(b.display_name || b.target_name || b.label);
+    const label = isMicroWebchatBucket(b)
+      ? formatMicroWebchatLabel(b)
+      : compact(b.display_name || b.target_name || b.label);
     options.push({ id: tid, label: label && label !== tid ? label + " (" + tid + ")" : tid });
   });
   return options.slice(0, 30);

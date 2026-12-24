@@ -287,7 +287,7 @@ def is_memory_lifecycle_eligible(
     owner_bot_id = clean_text(_field(memory, "owner_bot_id", ""), 160)
     if owner_bot_id and owner_bot_id != "self":
         platform_id = clean_text(_field(memory, "platform", ""), 160)
-        if platform_id and owner_bot_id.casefold() == platform_id.casefold():
+        if platform_id and owner_bot_id.casefold() == platform_id.casefold() and platform_id.casefold() != "webchat":
             owner_bot_id = ""
         if owner_bot_id:
             ctx_bot = context_bot_id if context_bot_id is not None else clean_text(getattr(ctx, "bot_id", ""), 160)
@@ -371,7 +371,7 @@ def evaluate_memory_lifecycle(
 
     owner_bot_id = clean_text(_field(memory, "owner_bot_id", ""), 160)
     platform_id = clean_text(_field(memory, "platform", ""), 160)
-    if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold():
+    if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold() and platform_id.casefold() != "webchat":
         owner_bot_id = ""
     context_bot_id = clean_text(getattr(ctx, "bot_id", ""), 160)
     # Empty, ``self``, or a platform label does not identify a specific bot.

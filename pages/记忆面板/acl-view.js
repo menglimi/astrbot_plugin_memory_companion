@@ -91,10 +91,101 @@
     return text.trim();
   }
 
+  function isLegacyUuidWindow(win) {
+    if (!win) return false;
+    const id = compact(win.id);
+    return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+  }
+
+  function isWebchatWindow(win) {
+    if (!win) return false;
+    if (compact(win.scope).toLowerCase() !== "private") return false;
+    const id = compact(win.id).toLowerCase();
+    const sess = compact(win.sample_session_id).toLowerCase();
+    if (
+      id.indexOf("bot_personal:") === 0 ||
+      id.indexOf("private_companion") === 0 ||
+      id.indexOf("together_companion") === 0 ||
+      sess.indexOf("bot_personal:") === 0 ||
+      sess.indexOf("private_companion") === 0 ||
+      sess.indexOf("together_companion") === 0
+    ) {
+      return false;
+    }
+    return (
+      compact(win.target_kind).toLowerCase() === "webchat" ||
+      id.indexOf("webchat!") >= 0 ||
+      id.indexOf("webchat:") === 0 ||
+      sess.indexOf("webchat:") === 0 ||
+      sess.indexOf("webchat!") >= 0
+    );
+  }
+
+  function parseWebchatUserAndCid(win) {
+    const candidates = [compact(win && win.id), compact(win && win.sample_session_id)];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const text = candidates[i];
+      if (!text) continue;
+      const idx = text.toLowerCase().indexOf("webchat!");
+      if (idx >= 0) {
+        const parts = text.slice(idx + 8).split("!");
+        const user = compact(parts[0]);
+        const cid = compact(parts[1]);
+        if (user) return { user, cid };
+      }
+    }
+    const id = compact(win && win.id);
+    return { user: id && id.toLowerCase().indexOf("webchat:") !== 0 ? id : "", cid: "" };
+  }
+
+  function formatPromotedWebchatName(win, disambiguate) {
+    const id = compact(win && win.id);
+    const direct = compact(win && win.display_name);
+    if (direct && direct !== id && direct.toLowerCase().indexOf("webchat!") !== 0 && direct.indexOf("网页对话 · ") !== 0) {
+      return direct;
+    }
+    const parsed = parseWebchatUserAndCid(win);
+    const cleaned = cleanFallbackName(win && win.label) || cleanFallbackName(win && win.target_name);
+    const baseUser = (cleaned && cleaned !== id && cleaned.toLowerCase().indexOf("webchat!") !== 0) ? cleaned : parsed.user;
+    if (baseUser) {
+      if (baseUser.indexOf("WebChat · ") === 0) return baseUser;
+      if (disambiguate && parsed.cid) return "WebChat · " + baseUser + " (" + parsed.cid.slice(0, 6) + ")";
+      return "WebChat · " + baseUser;
+    }
+    return id ? "WebChat · " + id.slice(0, 8) : "WebChat";
+  }
+
+  function hasExternalRealWindows(windows) {
+    return (Array.isArray(windows) ? windows : []).some((win) => {
+      if (!win) return false;
+      const id = compact(win.id).toLowerCase();
+      const sess = compact(win.sample_session_id).toLowerCase();
+      const rawCat = compact(win.window_category).toLowerCase();
+      if (
+        rawCat === "bot_personal_archive" ||
+        rawCat === "companion_bridge" ||
+        id.indexOf("bot_personal:") === 0 ||
+        id.indexOf("private_companion") === 0 ||
+        id.indexOf("together_companion") === 0 ||
+        sess.indexOf("bot_personal:") === 0 ||
+        sess.indexOf("private_companion") === 0 ||
+        sess.indexOf("together_companion") === 0
+      ) {
+        return false;
+      }
+      if (isWebchatWindow(win) || isLegacyUuidWindow(win)) return false;
+      if (typeof win.is_system === "boolean") return !win.is_system;
+      return true;
+    });
+  }
+
   function windowDisplayName(win) {
     if (!win) return "未命名窗口";
     const direct = compact(win.display_name);
     if (direct) return direct;
+    if (isWebchatWindow(win) && !isSystemWindow(win)) {
+      return formatPromotedWebchatName(win, false);
+    }
     const cleaned = cleanFallbackName(win.label) || cleanFallbackName(win.target_name);
     if (cleaned) return cleaned;
     return compact(win.id) || "未命名窗口";
@@ -179,15 +270,55 @@
     const systemWindows = [];
     const byKey = {};
     let systemRuleCount = 0;
+    const externalExists = hasExternalRealWindows(list);
+    const allowedWebchatKeys = {};
+    ruleList.forEach((rule) => {
+      if (rule && rule.enabled !== false && compact(rule.effect).toLowerCase() === "allow") {
+        if (compact(rule.owner_scope).toLowerCase() === "private" && compact(rule.owner_id)) {
+          allowedWebchatKeys[winKey("private", rule.owner_id)] = true;
+        }
+        if (compact(rule.reader_scope).toLowerCase() === "private" && compact(rule.reader_id)) {
+          allowedWebchatKeys[winKey("private", rule.reader_id)] = true;
+        }
+      }
+    });
 
-    list.forEach((win) => {
+    const promotedWebchatUserCounts = {};
+    const resolvedItems = list.map((win) => {
       const key = winKey(win.scope, win.id);
-      byKey[key] = win;
-      if (isSystemWindow(win)) {
-        systemWindows.push(win);
-        systemRuleCount += (outDeg[key] || 0) + (inDeg[key] || 0);
+      if (!isWebchatWindow(win)) {
+        return { key, win, promotedWebchat: false, sys: isSystemWindow(win), webUserKey: "" };
+      }
+      const explicitBound =
+        win.webchat_bound === true ||
+        (typeof win.is_system === "boolean" && win.is_system === false) ||
+        (compact(win.window_category).toLowerCase() === "private" && win.is_system !== true) ||
+        (typeof win.is_system !== "boolean" && (win.has_custom_policy === true || Boolean(allowedWebchatKeys[key])));
+      const isActive = win.memory_count === undefined ? true : Number(win.memory_count) > 0;
+      const shouldPromote = externalExists ? explicitBound : (explicitBound || isActive);
+      const webUserKey = shouldPromote ? parseWebchatUserAndCid(win).user.toLowerCase() : "";
+      if (shouldPromote && webUserKey) {
+        promotedWebchatUserCounts[webUserKey] = (promotedWebchatUserCounts[webUserKey] || 0) + 1;
+      }
+      return { key, win, promotedWebchat: shouldPromote, sys: !shouldPromote, webUserKey };
+    });
+
+    resolvedItems.forEach((entry) => {
+      let item = entry.win;
+      if (entry.promotedWebchat) {
+        const disambiguate = Boolean(entry.webUserKey && promotedWebchatUserCounts[entry.webUserKey] > 1);
+        item = Object.assign({}, item, {
+          window_category: "private",
+          is_system: false,
+          display_name: formatPromotedWebchatName(item, disambiguate),
+        });
+      }
+      byKey[entry.key] = item;
+      if (entry.sys) {
+        systemWindows.push(item);
+        systemRuleCount += (outDeg[entry.key] || 0) + (inDeg[entry.key] || 0);
       } else {
-        realWindows.push(win);
+        realWindows.push(item);
       }
     });
 
@@ -3072,6 +3203,8 @@
     inferWindowCategory,
     windowCategoryMeta,
     isSystemWindow,
+    isWebchatWindow,
+    hasExternalRealWindows,
     partitionWindows,
     indexEffectivePairs,
     indexRules,
