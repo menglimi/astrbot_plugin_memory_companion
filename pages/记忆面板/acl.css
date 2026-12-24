@@ -338,6 +338,9 @@
   white-space: nowrap;
   margin-top: 1px;
 }
+.acl-win-item.is-sel .acl-win-sub {
+  color: var(--text-2);
+}
 .acl-win-flags {
   display: flex;
   align-items: center;
@@ -1512,7 +1515,7 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
     grid-template-columns: minmax(0, 1fr);
   }
   .acl-strategy-btn {
-    min-height: 36px;
+    min-height: 44px;
   }
   .acl-win-hero-main {
     flex: 1 1 100%;
@@ -1520,13 +1523,20 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
   .acl-isolate-toggle {
     width: 100%;
     justify-content: center;
-    min-height: 36px;
+    min-height: 44px;
   }
   .acl-picker-search,
   .acl-picker-card .acl-search-input {
-    height: 38px;
-    min-height: 38px;
-    max-height: 38px;
+    height: auto;
+    min-height: 44px;
+    max-height: none;
+  }
+  .acl-win-item,
+  .acl-sys-fold > summary,
+  .acl-details > summary,
+  .acl-copy-id,
+  .acl-popover-actions button {
+    min-height: 44px;
   }
   .acl-tabs {
     width: 100%;
@@ -1535,7 +1545,7 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
   }
   .acl-tab {
     justify-content: center;
-    min-height: 40px;
+    min-height: 44px;
     padding: 0 8px;
   }
   .acl-peer-row {
@@ -1549,7 +1559,7 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .acl-seg-btn {
-    min-height: 36px;
+    min-height: 44px;
     text-align: center;
     padding: 0 4px;
   }
@@ -1574,7 +1584,8 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
   .acl-toolbar .acl-search-input {
     flex: 1 1 100%;
     width: 100%;
-    height: 38px;
+    height: auto;
+    min-height: 44px;
   }
   .acl-checker-row {
     flex-direction: column;
@@ -1588,7 +1599,8 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
     width: 100%;
     max-width: 100%;
     flex: 0 0 auto;
-    height: 38px;
+    height: auto;
+    min-height: 44px;
   }
   .acl-bulk-bar {
     flex-direction: column;
@@ -1599,7 +1611,7 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
   }
   .acl-bulk-actions .btn {
     flex: 1 1 auto;
-    min-height: 36px;
+    min-height: 44px;
   }
   .acl-modal-overlay {
     padding: 12px 12px max(16px, env(safe-area-inset-bottom));
@@ -1608,7 +1620,7 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
     max-height: min(86dvh, 720px);
   }
   .acl-modal-foot .btn {
-    min-height: 38px;
+    min-height: 44px;
   }
 }
 

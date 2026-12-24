@@ -157,3 +157,67 @@ test("Standalone cold-boot ?theme=dark|light URL query is not overwritten by ser
   await ctx.loadPreferences();
   assert.equal(state.theme, "dark", "standalone explicit ?theme=dark URL query must not be overwritten by server dark_mode:false");
 });
+
+test("Wave 9 VQA fixes: Atlas light/ivory --atlas-ink-3 AA, selected subtitle --text-2 AA, Atlas immersive hides overlays, mobile >=44px touch targets, Cinema Light backdrop + aria-hidden /, and Assembly 3D rAF yield", () => {
+  const atlasCss = readPanel("atlas.css");
+  const aclCss = readPanel("acl.css");
+  const appCss = readPanel("app.css");
+  const peopleCss = readPanel("people.css");
+  const appJs = readPanel("app.js");
+
+  const rgbContrast = (a, b) => {
+    const l1 = relLum(a);
+    const l2 = relLum(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  // P1-1: Atlas Light & Archival Ivory --atlas-ink-3 contrast >= 5.2 / 5.5
+  assert.match(atlasCss, /data-atlas-stage="light"[\s\S]*?--atlas-ink-3:\s*rgb\(86,\s*102,\s*126\);/);
+  assert.match(atlasCss, /data-atlas-star-colorway="archival_ivory"[\s\S]*?--atlas-ink-3:\s*rgb\(98,\s*90,\s*79\);/);
+  assert.ok(rgbContrast([86, 102, 126], [250, 252, 255]) >= 5.2, "Light --atlas-ink-3 on #fafcff must be >= 5.2:1");
+  assert.ok(rgbContrast([86, 102, 126], [244, 247, 252]) >= 5.2, "Light --atlas-ink-3 on --atlas-glass-soft must be >= 5.2:1");
+  assert.ok(rgbContrast([98, 90, 79], [249, 246, 240]) >= 5.5, "Archival Ivory --atlas-ink-3 on glass must be >= 5.5:1");
+  assert.ok(rgbContrast([98, 90, 79], [239, 233, 222]) >= 5.5, "Archival Ivory --atlas-ink-3 on glass-soft must be >= 5.5:1");
+
+  // P1-2: Selected item subtitles use --text-2 over --accent-soft
+  assert.match(aclCss, /\.acl-win-item\.is-sel \.acl-win-sub\s*\{\s*color:\s*var\(--text-2\);\s*\}/);
+  assert.match(appCss, /\.config-nav button\.is-active em\s*\{\s*color:\s*var\(--text-2\);\s*\}/);
+
+  // P1-3: Atlas immersive mode hides floating probe panel, geo-spot pill, bottom popovers, and peek drawer
+  const immBlock = /\.atlas-root\.is-immersive[\s\S]{0,600}?\{[\s\S]*?opacity:\s*0;\s*pointer-events:\s*none;\s*\}/.exec(atlasCss);
+  assert.ok(immBlock, "atlas.css must define .atlas-root.is-immersive hide rule");
+  for (const sel of [
+    ".atlas-root.is-immersive .atlas-probe-panel",
+    ".atlas-root.is-immersive .atlas-geo-spot-pill",
+    ".atlas-root.is-immersive .atlas-bottom-popover",
+    "body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek",
+  ]) {
+    assert.ok(immBlock[0].includes(sel), `immersive rule must hide ${sel}`);
+  }
+
+  // P1-4: Mobile >=44px controls
+  assert.match(appCss, /\.topbar-actions \.tool-btn\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s);
+  assert.match(peopleCss, /@media \(max-width:\s*768px\)[\s\S]*?\.tools input\s*\{[^}]*min-height:\s*44px;/s);
+  assert.match(peopleCss, /@media \(max-width:\s*768px\)[\s\S]*?\.recovery summary\s*\{[^}]*min-height:\s*44px;/s);
+  assert.match(peopleCss, /@media \(max-width:\s*768px\)[\s\S]*?\.atlas-link\s*\{[^}]*min-height:\s*44px;/s);
+  assert.match(aclCss, /@media \(max-width:\s*640px\)[\s\S]*?\.acl-strategy-btn\s*\{\s*min-height:\s*44px;\s*\}/s);
+  assert.match(aclCss, /@media \(max-width:\s*640px\)[\s\S]*?\.acl-seg-btn\s*\{[^}]*min-height:\s*44px;/s);
+  assert.match(atlasCss, /@media \(max-width:\s*768px\)[\s\S]*?\.atlas-seg-btn\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s);
+  assert.match(atlasCss, /@media \(max-width:\s*768px\)[\s\S]*?#atlasViewMenuToggle\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s);
+
+  // P2-1: Decorative "/" separators marked aria-hidden="true" & Light .terminal-scene-wrap backdrop deepened
+  assert.ok(appJs.includes('<i aria-hidden="true">/</i>'));
+  assert.ok(appJs.includes('通道 <span aria-hidden="true">/</span> <kbd>↑</kbd><kbd>↓</kbd> 档案 <span aria-hidden="true">/</span> <kbd>ENTER</kbd>'));
+  assert.match(appCss, /\[data-theme="light"\] \.terminal-scene-wrap\s*\{[^}]*radial-gradient/);
+  assert.match(appCss, /\.terminal-scene-wrap \.cinema-scene\s*\{[^}]*background:\s*transparent;/);
+
+  // P2-2: openAssemblyViewer yields 1 requestAnimationFrame before mounting WebGL
+  const openStart = appJs.indexOf("async function openAssemblyViewer(");
+  const openEnd = appJs.indexOf("function closeAssemblyViewer(", openStart);
+  assert.ok(openStart >= 0 && openEnd > openStart);
+  const openBody = appJs.slice(openStart, openEnd);
+  const hiddenIdx = openBody.indexOf("viewer.hidden = false;");
+  const rafIdx = openBody.indexOf("window.requestAnimationFrame");
+  const mountIdx = openBody.indexOf("mountAssemblyViewer(canvas");
+  assert.ok(hiddenIdx > 0 && rafIdx > hiddenIdx && mountIdx > rafIdx, "openAssemblyViewer must yield rAF after viewer.hidden = false before mountAssemblyViewer");
+});
